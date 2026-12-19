@@ -85,6 +85,7 @@ jobs:
       - name: 生成更新清单并发布
         env:
           GH_TOKEN: ${{ github.token }}
+          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
         shell: bash
         run: |
           gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > release-notes.md

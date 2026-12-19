@@ -42,7 +42,8 @@ test("MCP 表单错误位于模态框内部，并与输入字段建立读屏关�
 
 test("静默保存把错误交回表单，不再创建模态框外的错误 Toast", () => {
   const store = read("../src/stores/workbench.tsx");
-  assert.match(store, /upsertMcpServer: \([\s\S]*options\?: \{ silent\?: boolean \}[\s\S]*Promise<\{ ok: boolean; error\?: string \}>/);
+  const types = read("../src/stores/workbenchTypes.ts");
+  assert.match(types, /upsertMcpServer: \([\s\S]*options\?: \{ silent\?: boolean \}[\s\S]*Promise<\{ ok: boolean; error\?: string \}>/);
   assert.match(store, /if \(!options\?\.silent\) pushToast\(`已保存 MCP 服务/);
   assert.match(store, /if \(!options\?\.silent\) pushToast\(msg, "error"\)/);
   assert.match(store, /return \{ ok: false, error: msg \}/);

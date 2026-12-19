@@ -308,6 +308,7 @@ test("结构化引用限制数量和总长度，并始终保留追问空间", ()
 test("回复正文以结构化卡片接入选区右键菜单、输入区和已发送消息", () => {
   const markdown = readFileSync(new URL("../src/components/MarkdownRenderer.tsx", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../src/components/ChatStage.tsx", import.meta.url), "utf8");
+  const cards = readFileSync(new URL("../src/components/chat/ChatMessageCards.tsx", import.meta.url), "utf8");
   const workbench = readFileSync(new URL("../src/stores/workbench.tsx", import.meta.url), "utf8");
   assert.match(markdown, /onContextMenu=\{event =>/u);
   assert.match(markdown, /body\.current\.contains\(range\.startContainer\)/u);
@@ -318,9 +319,10 @@ test("回复正文以结构化卡片接入选区右键菜单、输入区和已�
   assert.match(chat, /fitComposerReplyQuote\(currentText, composerTextStore\.getQuotes\(key\), selectedText\)/u);
   assert.match(chat, /composerTextStore\.addQuote\(key,[\s\S]*truncated: fit\.truncated/u);
   assert.match(chat, /className="composer-quote-card"/u);
-  assert.match(chat, /className="msg-user-quote"/u);
+  assert.match(cards, /className="msg-user-quote"/u);
   assert.match(chat, /restoreText: restoredText,\s*restoreQuotes: restoredQuotes/u);
   assert.doesNotMatch(chat, /appendMessageQuote/u);
+  assert.doesNotMatch(cards, /appendMessageQuote/u);
   assert.match(chat, /onQuoteReply=\{quoteReplyToComposer\}/u);
   assert.match(workbench, /composerTextStore\.restore\(targetKey,[\s\S]*?quotes: options\.restoreQuotes/u);
 });

@@ -40,7 +40,8 @@ test("Lucian Toast 保留可关闭、可暂停和滑动关闭交互", () => {
 
 test("Toast 计时由展示层管理，工作台提供显式关闭与上限控制", () => {
   const store = read("../src/stores/workbench.tsx");
-  assert.match(store, /dismissToast: \(id: string\) => void/);
+  const types = read("../src/stores/workbenchTypes.ts");
+  assert.match(types, /dismissToast: \(id: string\) => void/);
   assert.match(store, /\.slice\(-3\)/);
   assert.doesNotMatch(store, /setTimeout\(\(\) => \{\s*setToasts/);
 });

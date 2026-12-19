@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, sign } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { canonicalUpdateManifestPayload } from '../common/update-signature.ts';
 
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const { GITHUB_REF_NAME: tag, GITHUB_REPOSITORY: repository } = process.env;
@@ -25,4 +26,13 @@ const downloads = {
   darwin: macArm64,
 };
 const notes = (await readFile(notesPath, 'utf8')).trim();
-await writeFile(join(directory, 'latest.json'), JSON.stringify({ version, publishedAt: new Date().toISOString(), notes, downloads }, null, 2) + '\n');
+const manifest = { version, publishedAt: new Date().toISOString(), notes, downloads };
+const signingPrivateKey = process.env.CREAONE_UPDATE_SIGNING_PRIVATE_KEY?.trim();
+if (signingPrivateKey) {
+  manifest.signature = sign(
+    null,
+    Buffer.from(canonicalUpdateManifestPayload(manifest), 'utf8'),
+    signingPrivateKey,
+  ).toString('base64');
+}
+await writeFile(join(directory, 'latest.json'), JSON.stringify(manifest, null, 2) + '\n');

@@ -40,7 +40,7 @@ interface SessionRowProps {
 }
 
 /** 复用会话列表行组件：支持悬停重命名按钮与双击标题内联编辑 */
-const SessionRow: React.FC<SessionRowProps> = ({
+const SessionRow: React.FC<SessionRowProps> = React.memo(function SessionRow({
   session,
   isActive,
   sceneShortLabel,
@@ -48,7 +48,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
   onSelect,
   onRename,
   onDelete
-}) => {
+}: SessionRowProps) {
   const rowRef = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(session.title);
@@ -189,7 +189,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
       </div>
     </div>
   );
-};
+});
 
 export const Sidebar: React.FC = () => {
   const {

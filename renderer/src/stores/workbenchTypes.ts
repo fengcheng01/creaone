@@ -1,0 +1,440 @@
+/**
+ * 工作台 Context 接口与状态类型定义（自 workbench.tsx 拆离）
+ */
+
+import type {
+  AcpHarnessPreset,
+  ActBrowserInput,
+  ActivateWorkflowGraphResult,
+  AgentRuntimeConfig,
+  AgentTaskRecord,
+  ApprovalDecision,
+  ApproveWorkflowInput,
+  BrowserMode,
+  BrowserSessionState,
+  ChatEntry,
+  ContextStatusPayload,
+  ContextWindowResolution,
+  CreateAcpHarnessInput,
+  CreateMemoryInput,
+  CreateSceneInput,
+  CreateWorkflowGraphInput,
+  CreateWorkspaceInput,
+  DesktopConfig,
+  DiscoverModelsInput,
+  DiscoverModelsResult,
+  DraftAttachment,
+  DraftPreview,
+  DraftSubmitInput,
+  DraftSubmitResult,
+  ExportArtifactResult,
+  ExportExcelInput,
+  ExportWordInput,
+  ExportWorkflowResult,
+  ExtensionPlugin,
+  ExtensionSkill,
+  ExternalSessionImportResult,
+  ExternalSessionRef,
+  FileSnapshot,
+  GitCheckpoint,
+  GuidanceResult,
+  HarnessId,
+  HarnessInfo,
+  HarnessUpgradeInfo,
+  HealthData,
+  Input,
+  MagpieStatusData,
+  McpServer,
+  MemoryItem,
+  MemoryPatch,
+  MessageQueue,
+  ModelCheckReport,
+  ModelContextWindowItem,
+  ModelProvider,
+  OrchestrationPreflightInput,
+  OrchestrationPreflightResult,
+  OrchestrationPreset,
+  OrchestrationProfile,
+  OrchestrationProfilePatch,
+  PendingApprovalRecord,
+  PermissionMode,
+  ReasoningLevel,
+  ReviewItemLevel,
+  RightTabType,
+  RuntimeConfig,
+  SavedReview,
+  ScanSkillsResult,
+  SceneConfig,
+  SceneType,
+  Session,
+  SessionGroupMode,
+  SessionStats,
+  SettingsTabType,
+  StartWorkflowInput,
+  SyncMagpieInput,
+  SyncTeamBundleInput,
+  TablePreviewPayload,
+  TeamBundleConfig,
+  TeamBundleSyncResult,
+  TestMcpServerResult,
+  ToastMessage,
+  ToolGroupId,
+  TurnInputSnapshot,
+  UpdateCheckResult,
+  UpdateConfig,
+  UpdateConfigPatch,
+  UpdateHarnessConfigInput,
+  UpdateSceneInput,
+  UpdateWorkflowGraphInput,
+  UpsertMcpServerInput,
+  UpsertModelProviderInput,
+  UpsertSkillInput,
+  WorkflowGraphRecord,
+  WorkflowGraphsState,
+  WorkflowRetryStageInput,
+  WorkflowRun,
+  Workspace
+} from "../types/contract";
+import type { AgentTaskProgressMeta } from "../utils/agentTasks";
+import type { CodeLocation } from "../utils/codeQuote";
+import type { ComposerReplyQuote } from "../utils/composerDraft";
+import type { DeliverableSelection } from "../utils/deliverableState";
+import type { DeliveryCardState } from "../utils/deliveryCard";
+import type { TurnInputAction } from "../utils/turnInput";
+
+export interface WorkbenchContextValue {
+  // 界面与主题状态
+  theme: "light" | "dark";
+  osStyle: "mac" | "win";
+  mainView: "chat" | "studio";
+  studioMode: "design" | "runtime";
+  studioSelectedNodeId: string | null;
+  studioSelectedRunId: string | null;
+  dagStudioOpen: boolean;
+  rightCollapsed: boolean;
+  rightTab: RightTabType;
+  deliverable: DeliverableSelection | null;
+  openDeliverable: (sessionId: string, path: string, location?: CodeLocation) => void;
+  closeDeliverable: () => void;
+  settingsOpen: boolean;
+  settingsTab: SettingsTabType;
+  toggleTheme: () => void;
+  toggleOsStyle: () => void;
+  setMainView: (view: "chat" | "studio") => void;
+  setStudioMode: (mode: "design" | "runtime") => void;
+  setStudioSelectedNodeId: (nodeId: string | null) => void;
+  setStudioSelectedRunId: (runId: string | null) => void;
+  openOrchestratorStudio: (mode?: "design" | "runtime", nodeId?: string | null, runId?: string | null) => void;
+  closeOrchestratorStudio: () => void;
+  openDagStudio: () => void;
+  closeDagStudio: () => void;
+  toggleRightPanel: () => void;
+  setRightTab: (tab: RightTabType) => void;
+  openSettings: (tab?: SettingsTabType) => void;
+  closeSettings: () => void;
+  setSettingsTab: (tab: SettingsTabType) => void;
+  storageRequest: {
+    sessionId: string; scope: "session" | "all"; selection?: string[]; expandFiles?: boolean; nonce: number;
+  } | null;
+  openStoragePanel: (sessionId: string, scope?: "session" | "all",
+    options?: { selection?: string[]; expandFiles?: boolean }) => Promise<void>;
+  consumeStorageRequest: (sessionId: string) => void;
+
+  // Runtime 连接状态
+  runtimeStatus: "connecting" | "online" | "offline";
+  runtimeError: string | null;
+  runtimeBaseUrl: string;
+  health: HealthData | null;
+  reconnectRuntime: (overrideConfig?: RuntimeConfig | null) => Promise<void>;
+
+  // 工作空间与会话
+  workspaces: Workspace[];
+  activeWorkspace: Workspace | null;
+  sessions: Session[];
+  activeSession: Session | null;
+  activeScene: SceneType;
+  activePermissionMode: PermissionMode;
+  scenes: SceneConfig[];
+  agentConfig: AgentRuntimeConfig;
+  createCustomScene: (input: CreateSceneInput) => Promise<SceneConfig | null>;
+  updateSceneConfig: (id: string, patch: UpdateSceneInput) => Promise<SceneConfig | null>;
+  deleteCustomScene: (id: string) => Promise<boolean>;
+  saveAgentConfig: (input: Partial<AgentRuntimeConfig>) => Promise<AgentRuntimeConfig | null>;
+  sessionGroupMode: SessionGroupMode;
+  collapsedSpaces: Record<string, boolean>;
+  searchQuery: string;
+  setSearchQuery: (q: string) => void;
+  setSessionGroupMode: (mode: SessionGroupMode) => void;
+  toggleSpaceCollapsed: (workspaceId: string) => void;
+  selectWorkspace: (workspaceId: string) => Promise<void>;
+  createWorkspace: (input: CreateWorkspaceInput) => Promise<Workspace | null>;
+  deleteWorkspace: (id: string) => Promise<void>;
+  selectSession: (sessionId: string) => Promise<void>;
+  createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
+  importExternalSession: (input: ExternalSessionRef & {
+    workspaceId?: string;
+    createWorkspace?: boolean;
+    mode: "resume" | "history";
+  }) => Promise<ExternalSessionImportResult | null>;
+  renameSession: (sessionId: string, title: string) => Promise<Session | null>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  switchScene: (scene: SceneType) => Promise<void>;
+  switchPermissionMode: (mode: PermissionMode) => Promise<void>;
+
+  // 对话消息、输入与流式控制
+  chatEntries: ChatEntry[];
+  sourceTask: { sessionId: string; turnId: string; path: string; callId?: string } | null;
+  setSourceTask: (task: WorkbenchContextValue["sourceTask"]) => void;
+  history: HistoryState;
+  loadEarlier: () => Promise<void>;
+  loadingSessionData: boolean;
+  isStreaming: boolean;
+  isStopping: boolean;
+  streamingTurnId: string | null;
+  sessionStats: SessionStats;
+  compactingSession: boolean;
+  /** 当前会话最近一次上下文衔接状态；没有可靠事件时为空，不显示进度。 */
+  contextStatus: ContextStatusPayload | undefined;
+  /** 下一次发送时按需加载的工具组；只影响 CreaOne 提供的工具，不放宽审批。 */
+  pendingToolGroups: ToolGroupId[];
+  togglePendingToolGroup: (id: ToolGroupId) => void;
+  compactCurrentSession: () => Promise<boolean>;
+  attachments: DraftAttachment[];
+  addAttachments: (list: DraftAttachment[]) => void;
+  updateAttachment: (id: string, patch: Partial<DraftAttachment>) => void;
+  removeAttachment: (id: string) => void;
+  retryAttachment: (id: string) => Promise<void>;
+  enqueueAttachmentFiles: (files: File[]) => Promise<void>;
+  clearAllDrafts: () => void;
+  selectedSkillId: string | null;
+  setSelectedSkillId: (skillId: string | null) => void;
+  messageQueue: MessageQueue | null;
+  editQueue: (sessionId: string, input: Input<"queueEdit">) => Promise<boolean>;
+  sendGuidance: (
+    content: string,
+    options?: {
+      restoreTextOnFailure?: boolean;
+      restoreText?: string;
+      restoreQuotes?: readonly ComposerReplyQuote[];
+    }
+  ) => Promise<GuidanceResult | null>;
+  sendMessage: (
+    content: string,
+    options?: {
+      restoreTextOnFailure?: boolean;
+      restoreText?: string;
+      restoreQuotes?: readonly ComposerReplyQuote[];
+      queue?: boolean;
+    }
+  ) => Promise<boolean>;
+  abortGeneration: () => Promise<void>;
+  /** 当前会话的轮次能力与「停止当前轮并发送」操作记录；非当前会话时为空。 */
+  turnInput: TurnInputSnapshot | null;
+  /** 登记停止当前轮并发送；任何拒绝都把原文留在输入框，由用户决定下一步。 */
+  stopAndSend: (
+    content: string,
+    options?: {
+      restoreTextOnFailure?: boolean;
+      restoreText?: string;
+      restoreQuotes?: readonly ComposerReplyQuote[];
+    }
+  ) => Promise<boolean>;
+  /** 处理一条操作记录：取消待发、重试、转为排队、撤回、放回输入框或确认结果。 */
+  resolveTurnInput: (requestId: string, revision: number, action: TurnInputAction) => Promise<boolean>;
+  pendingApprovals: PendingApprovalRecord[];
+  resolvingApprovalIds: Record<string, boolean>;
+  resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
+
+  // Prompt Cache 延迟生效提示
+  cacheDirty: boolean;
+  refreshContextCache: () => Promise<void>;
+
+  // 右侧快照、Git Checkpoint、多 Agent 协同任务、交付验证卡、表格预览、评审清单与导出
+  snapshots: FileSnapshot[];
+  checkpoints: GitCheckpoint[];
+  sessionTasks: AgentTaskRecord[];
+  taskProgressMap: Record<string, AgentTaskProgressMeta>;
+  turnHarnessMap: Record<string, HarnessId>;
+  deliveryCard: DeliveryCardState;
+  refreshSnapshots: () => Promise<void>;
+  refreshCheckpoints: () => Promise<void>;
+  refreshSessionTasks: () => Promise<void>;
+  cancelAgentTask: (taskId: string) => Promise<boolean>;
+  mergeAgentTask: (
+    taskId: string,
+    force?: boolean
+  ) => Promise<{ conflict?: boolean; message?: string; merged?: boolean }>;
+  discardAgentTask: (taskId: string) => Promise<boolean>;
+  /** 只读预览受管工作树里的试改；不改动工作树或主工作区。 */
+  previewTaskDraft: (taskId: string) => Promise<DraftPreview>;
+  /** 用户确认后把试改冻结为候选；预览过期等错误原样抛出，由对话框提示重新预览。 */
+  submitTaskDraft: (taskId: string, input: DraftSubmitInput) => Promise<DraftSubmitResult>;
+  revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
+  revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
+  revertCheckpoint: (
+    checkpointId: string,
+    filePath?: string,
+    force?: boolean
+  ) => Promise<{ conflict?: boolean; message?: string }>;
+  tablePreviews: TablePreviewPayload[];
+  reviewChecklists: SavedReview[];
+  savingReview: boolean;
+  toggleReviewItem: (checklistIndex: number, itemId: string) => void;
+  addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => Promise<boolean>;
+  exportExcelArtifact: (payload: ExportExcelInput) => Promise<ExportArtifactResult | null>;
+  exportWordArtifact: (payload: ExportWordInput) => Promise<ExportArtifactResult | null>;
+
+  // 多 Agent Harness 控制面
+  harnesses: HarnessInfo[];
+  acpPresets: AcpHarnessPreset[];
+  probingHarnessId: HarnessId | null;
+  switchingHarness: boolean;
+  activeHarness: HarnessId;
+  activeHarnessInfo: HarnessInfo;
+  selectedHarnessModelId: string;
+  selectedHarnessProviderId: string;
+  selectedHarnessModelSource: "default" | "native" | "creaone";
+  setSelectedHarnessModelId: (
+    harnessId: HarnessId,
+    modelId: string,
+    providerId?: string,
+    modelSource?: "default" | "native" | "creaone"
+  ) => void;
+  refreshHarnesses: () => Promise<HarnessInfo[]>;
+  refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
+  probeHarness: (id: HarnessId, options?: { silent?: boolean }) => Promise<HarnessInfo | null>;
+  checkHarnessUpdates: () => Promise<HarnessUpgradeInfo[] | null>;
+  installHarness: (id: HarnessId, upgrade?: boolean) => Promise<boolean>;
+  updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
+  createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
+  deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
+  switchSessionHarness: (harnessId: HarnessId, modelId?: string) => Promise<boolean>;
+
+  // 内置多 Agent 闭环编排流水线与可视化图文档
+  orchestrationPresets: OrchestrationPreset[];
+  orchestrationProfile: OrchestrationProfile;
+  workflowGraphsState: WorkflowGraphsState;
+  sessionWorkflows: WorkflowRun[];
+  hasActiveWorkflow: boolean;
+  refreshOrchestrationConfig: () => Promise<void>;
+  updateOrchestrationProfile: (patch: OrchestrationProfilePatch) => Promise<OrchestrationProfile | null>;
+  refreshWorkflowGraphs: () => Promise<WorkflowGraphsState | null>;
+  createWorkflowGraph: (input: CreateWorkflowGraphInput) => Promise<WorkflowGraphRecord | null>;
+  updateWorkflowGraph: (graphId: string, input: UpdateWorkflowGraphInput) => Promise<WorkflowGraphRecord | null>;
+  activateWorkflowGraph: (graphId: string) => Promise<ActivateWorkflowGraphResult | null>;
+  resetWorkflowGraph: (graphId: string) => Promise<WorkflowGraphRecord | null>;
+  deleteWorkflowGraph: (graphId: string) => Promise<boolean>;
+  preflightOrchestration: (
+    input?: OrchestrationPreflightInput
+  ) => Promise<OrchestrationPreflightResult | null>;
+  startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
+  queueWorkflow: (input: StartWorkflowInput) => Promise<MessageQueue | null>;
+  retryWorkflowStage: (runId: string, role: string, input: WorkflowRetryStageInput) => Promise<WorkflowRun | null>;
+  continueWorkflow: (runId: string, extraRounds?: number) => Promise<WorkflowRun | null>;
+  recoverWorkflow: (runId: string) => Promise<WorkflowRun | null>;
+  approveWorkflow: (runId: string, input: ApproveWorkflowInput) => Promise<WorkflowRun | null>;
+  abortWorkflow: (runId: string) => Promise<boolean>;
+  exportWorkflowMarkdown: (runId: string) => Promise<ExportWorkflowResult | null>;
+
+  // 模型、Magpie 路由、MCP、插件/Skill、团队配置包、两级记忆
+  models: ModelProvider[];
+  discoveredContextWindows: Record<string, number>;
+  modelContextWindows: Record<string, ModelContextWindowItem>;
+  modelContextWindowsLoaded: boolean;
+  currentModelContextResolution: ContextWindowResolution | null;
+  refreshModelContextWindows: () => Promise<void>;
+  setModelContextWindowOverride: (
+    providerId: string,
+    modelId: string,
+    tokens: number
+  ) => Promise<ModelContextWindowItem | null>;
+  selectedModelKey: string;
+  setSelectedModelKey: (key: string) => void;
+  reasoningLevel: ReasoningLevel;
+  setReasoningLevel: (level: ReasoningLevel) => void;
+  upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
+  deleteModel: (id: string) => Promise<void>;
+  testModel: (id: string, modelId?: string) => Promise<ModelCheckReport | null>;
+  discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;
+  magpieStatus: MagpieStatusData | null;
+  refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
+  syncMagpieModels: (input: SyncMagpieInput) => Promise<boolean>;
+  mcpServers: McpServer[];
+  upsertMcpServer: (
+    input: UpsertMcpServerInput,
+    options?: { silent?: boolean }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  toggleMcpServer: (id: string, enabled: boolean) => Promise<void>;
+  deleteMcpServer: (id: string) => Promise<void>;
+  testMcpServer: (id: string) => Promise<TestMcpServerResult | null>;
+  plugins: ExtensionPlugin[];
+  skills: ExtensionSkill[];
+  togglePlugin: (id: string, enabled: boolean) => Promise<void>;
+  installPluginZip: (fileName: string, base64Data: string) => Promise<boolean>;
+  reloadPlugins: () => Promise<void>;
+  deletePlugin: (id: string) => Promise<void>;
+  teamBundleConfig: TeamBundleConfig | null;
+  refreshTeamBundleConfig: () => Promise<void>;
+  syncTeamBundle: (input: SyncTeamBundleInput) => Promise<TeamBundleSyncResult | null>;
+  upsertSkill: (input: UpsertSkillInput) => Promise<boolean>;
+  scanSkills: (workspaceId?: string) => Promise<ScanSkillsResult | null>;
+  toggleSkill: (id: string, enabled: boolean) => Promise<void>;
+  updateSkillScene: (id: string, scene: SceneType) => Promise<void>;
+  memories: MemoryItem[];
+  createMemory: (input: CreateMemoryInput) => Promise<boolean>;
+  deleteMemory: (id: string) => Promise<void>;
+  updateMemory: (id: string, patch: MemoryPatch) => Promise<boolean>;
+
+  // 宿主平台信息与工作浏览器状态（Wave 2）
+  platformInfo: { platform: "win32" | "darwin" | "linux"; version: string } | null;
+  browserState: BrowserSessionState | null;
+  browserBusy: boolean;
+  refreshBrowserState: () => Promise<BrowserSessionState | null>;
+  openBrowserUrl: (url: string, mode?: BrowserMode) => Promise<BrowserSessionState | null>;
+  observeBrowser: (mode?: BrowserMode) => Promise<BrowserSessionState | null>;
+  actBrowser: (input: ActBrowserInput) => Promise<BrowserSessionState | null>;
+  toggleBrowserVisibility: (visible?: boolean) => Promise<BrowserSessionState | null>;
+  closeBrowserPage: () => Promise<BrowserSessionState | null>;
+  resolveBrowserHandoff: (action: "resume" | "cancel") => Promise<BrowserSessionState | null>;
+  clearWorkBrowserStorage: () => Promise<boolean>;
+
+  // 轻量检查更新状态与配置（Wave 2）
+  updateConfig: UpdateConfig | null;
+  updateCheckResult: UpdateCheckResult | null;
+  updateBannerDismissed: boolean;
+  checkingUpdate: boolean;
+  savingUpdateConfig: boolean;
+  updateError: string | null;
+  appUpdateDownload: AppUpdateDownloadState | null;
+  dismissUpdateBanner: () => void;
+  saveUpdateConfig: (patch: UpdateConfigPatch) => Promise<UpdateConfig | null>;
+  checkAppUpdate: (options?: { feedUrl?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
+  downloadAppUpdate: () => Promise<void>;
+  cancelAppUpdateDownload: () => Promise<void>;
+  installAppUpdate: () => Promise<void>;
+
+  // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
+  desktopConfig: DesktopConfig | null;
+  savingGlobalShortcut: boolean;
+  savingTrayLowMemory: boolean;
+  saveGlobalShortcut: (accelerator: string) => Promise<DesktopConfig | null>;
+  saveTrayLowMemory: (config: NonNullable<DesktopConfig["trayLowMemory"]>) => Promise<DesktopConfig | null>;
+
+  // Toast 通知
+  toasts: ToastMessage[];
+  pushToast: (text: string, kind?: "info" | "error") => void;
+  dismissToast: (id: string) => void;
+}
+
+export type HistoryState = { before: number | null; pages: ChatEntry[][]; loading: boolean };
+export const initialHistory: HistoryState = { before: null, pages: [], loading: false };
+
+/** 应用内更新下载与安装的界面状态；version 用于丢弃过期安装包。 */
+export interface AppUpdateDownloadState {
+  phase: "idle" | "downloading" | "verifying" | "ready" | "installing";
+  version: string;
+  received: number;
+  total: number | null;
+  error: string | null;
+  filePath: string | null;
+}

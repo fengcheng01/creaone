@@ -1,4 +1,6 @@
+import { verify } from 'node:crypto';
 import { z } from 'zod';
+import { canonicalUpdateManifestPayload } from '../../common/update-signature.ts';
 import { httpUrl } from '../shared/contract.ts';
 import type { UpdateCheckResult } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -71,6 +73,7 @@ const manifestSchema = z.object({
   notes: z.string().max(256_000).default(''),
   publishedAt: z.iso.datetime({ offset: true }).nullish(),
   downloads: z.record(z.string(), asset).optional(),
+  signature: z.string().min(1).max(512).optional(),
 });
 
 /** 内置取数实现：直接使用 Node 内置 fetch，不读取系统代理设置。 */
@@ -138,7 +141,7 @@ function describeFeedFailure(error: unknown): string {
   return '无法拉取或解析更新清单';
 }
 
-async function readManifest(response: UpdateManifestResponse) {
+async function readManifest(response: UpdateManifestResponse, publicKeyPem?: string) {
   if (!response.ok) throw new ApiError(50201, `更新源返回 HTTP ${response.status}`);
   const text = await response.text();
   if (Buffer.byteLength(text, 'utf8') > maxManifestBytes) throw new ApiError(50201, '更新清单过大');
@@ -150,6 +153,24 @@ async function readManifest(response: UpdateManifestResponse) {
   }
   const parsed = manifestSchema.safeParse(payload);
   if (!parsed.success) throw new ApiError(50201, '更新源清单字段不符合约定');
+  const expectedKey = publicKeyPem?.trim() || process.env.CREAONE_UPDATE_PUBLIC_KEY?.trim();
+  if (expectedKey) {
+    const signature = parsed.data.signature;
+    if (!signature) throw new ApiError(50201, '更新源清单签名校验失败，已拒绝更新');
+    let valid = false;
+    try {
+      const signatureBytes = Buffer.from(signature, 'base64');
+      valid = signatureBytes.length > 0 && verify(
+        null,
+        Buffer.from(canonicalUpdateManifestPayload(parsed.data), 'utf8'),
+        expectedKey,
+        signatureBytes,
+      );
+    } catch {
+      valid = false;
+    }
+    if (!valid) throw new ApiError(50201, '更新源清单签名校验失败，已拒绝更新');
+  }
   return parsed.data;
 }
 
@@ -158,6 +179,7 @@ export async function checkUpdate(
   currentVersion: string,
   shutdown: AbortSignal,
   fetcher: UpdateFetcher = defaultFetcher,
+  options?: { publicKeyPem?: string },
 ): Promise<UpdateCheckResult> {
   const allowed = httpUrl.safeParse(inputUrl);
   if (!allowed.success) throw new ApiError(40001, '更新清单地址必须是有效的 HTTPS 地址');
@@ -177,7 +199,7 @@ export async function checkUpdate(
   if (response.url && !secureUpdateUrl(response.url)) {
     throw new ApiError(50201, '更新清单最终地址必须使用 HTTPS');
   }
-  const { version, notes, publishedAt, downloads } = await readManifest(response);
+  const { version, notes, publishedAt, downloads } = await readManifest(response, options?.publicKeyPem);
   let latest: ReturnType<typeof parseVersion>;
   let current: ReturnType<typeof parseVersion>;
   try {

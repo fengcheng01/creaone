@@ -220,6 +220,7 @@
 }
 .tiny-del-btn:hover { background: var(--red-soft); color: var(--red); }
 .session-item-wrap { position: relative; margin: 1px 0; }
+.session-item-wrap:not(.editing) { content-visibility: auto; contain-intrinsic-size: auto 34px; }
 .session-item {
   width: 100%;
   min-height: 33px;

@@ -72,7 +72,6 @@ import {
   type McpServer,
   type MemoryItem,
   type MemoryPatch,
-  type ModelCheckReport,
   type ModelContextWindowItem,
   type ModelProvider,
   type OrchestrationPreflightInput,
@@ -84,9 +83,6 @@ import {
   type PublicAgentModelConnection,
   type PermissionMode,
   type ReasoningLevel,
-  type RevertSnapshotResult,
-  type ReviewChecklistItem,
-  type ReviewChecklistPayload,
   type ReviewItemLevel,
   type RightTabType,
   type RuntimeConfig,
@@ -127,7 +123,7 @@ import {
   mergeBrowserStateOnHandoffResolved,
   normalizeUpdateFeedPatch
 } from "../utils/browserUpdate";
-import { deriveDeliveryCardState, type DeliveryCardState } from "../utils/deliveryCard";
+import { deriveDeliveryCardState } from "../utils/deliveryCard";
 import {
   normalizeDefaultPermissionMode,
   normalizePermissionMode,
@@ -136,11 +132,8 @@ import {
 } from "../utils/permissions";
 import { refreshSkillsAfterScan } from "../utils/skills";
 import {
-  DISCOVERED_CTX_V2_STORAGE_KEY,
   extractDiscoveredContextMap,
-  parseDiscoveredContextCacheV2,
   resolveContextWindow,
-  serializeDiscoveredContextCacheV2,
   withReportedModelContextWindow,
   type DiscoveredContextCacheEntryV2
 } from "../utils/modelContext";
@@ -148,8 +141,6 @@ import {
   COMPOSER_ATTACHMENTS_STORAGE_KEY,
   NEW_SESSION_DRAFT_KEY,
   draftKeyForSession,
-  parseAttachmentDrafts,
-  serializeAttachmentDrafts,
   type AttachmentDraftMap,
   type ComposerReplyQuote
 } from "../utils/composerDraft";
@@ -235,624 +226,36 @@ import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../
 import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
 
 export { projectEventsToChatEntries };
-
-const MAX_SESSION_EVENTS = 2000;
-const DELIVERY_EDIT_TOOLS = new Set([
-  "write_file",
-  "patch_file",
-  "office_export_spreadsheet",
-  "office_export_word"
-]);
-
-/** 仅保留 turnHarnessMap 与 deliveryCard 所需的精简元数据，丢弃大体积工具输出正文。 */
-function compactSessionEventForState(ev: SessionEventRecord): SessionEventRecord | null {
-  const p = (ev.payload ?? {}) as Record<string, unknown>;
-  if (ev.type === "turn_started") {
-    const turnId = typeof p.turnId === "string" ? p.turnId : "";
-    const harnessId = typeof p.harnessId === "string" ? p.harnessId.trim() : "";
-    if (!turnId || !harnessId) return null;
-    return { ...ev, payload: { turnId, harnessId } };
-  }
-  if (ev.type === "snapshot_created") {
-    const snapObj = p.snapshot && typeof p.snapshot === "object"
-      ? (p.snapshot as Record<string, unknown>)
-      : null;
-    const filePath = snapObj && typeof snapObj.filePath === "string" ? snapObj.filePath : "";
-    return { ...ev, payload: { snapshot: { filePath } } };
-  }
-  if (ev.type === "checkpoint_created") {
-    const cpObj = p.checkpoint && typeof p.checkpoint === "object"
-      ? (p.checkpoint as Record<string, unknown>)
-      : null;
-    const files = Array.isArray(cpObj?.files)
-      ? cpObj.files
-          .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
-          .map((f) => ({ filePath: typeof f.filePath === "string" ? f.filePath : "" }))
-          .filter((f) => Boolean(f.filePath))
-      : [];
-    return { ...ev, payload: { checkpoint: { files } } };
-  }
-  if (ev.type === "tool_result") {
-    const toolName = typeof p.toolName === "string" ? p.toolName : "";
-    if (toolName === "run_project_action") {
-      return { ...ev, payload: { toolName, ok: Boolean(p.ok), output: p.output } };
-    }
-    if (Boolean(p.ok) && DELIVERY_EDIT_TOOLS.has(toolName)) {
-      const outObj = p.output && typeof p.output === "object"
-        ? (p.output as Record<string, unknown>)
-        : null;
-      const path = outObj && typeof outObj.path === "string" ? outObj.path : "";
-      return { ...ev, payload: { toolName, ok: true, output: path ? { path } : undefined } };
-    }
-    return null;
-  }
-  return null;
-}
-
-function appendCompactSessionEvent(
-  prev: SessionEventRecord[],
-  incoming: SessionEventRecord
-): SessionEventRecord[] {
-  const compact = compactSessionEventForState(incoming);
-  if (!compact) return prev;
-  const next = [...prev, compact];
-  return next.length > MAX_SESSION_EVENTS ? next.slice(-MAX_SESSION_EVENTS) : next;
-}
-
-function skippedRevertToast(skipped: NonNullable<RevertSnapshotResult["skippedFiles"]>) {
-  const count = (reason: "unowned" | "unverified" | "changed" | "conflict") =>
-    skipped.filter(item => item.reason === reason).length;
-  const changed = count("changed");
-  const unverified = count("unverified");
-  const unowned = count("unowned");
-  const conflict = count("conflict");
-  if (changed === skipped.length && skipped.every(item => item.detail === "permission_changed")) {
-    return `已保留 ${skipped.length} 个文件：文件权限已被后续修改`;
-  }
-  if (changed === skipped.length && skipped.every(item => item.detail === "content_changed")) {
-    return `已保留 ${skipped.length} 个文件：文件内容已被后续修改`;
-  }
-  if (unverified === skipped.length && skipped.every(item => item.detail === "missing_after_digest")) {
-    return `已保留 ${skipped.length} 个文件：外部引擎只申报了路径，缺少写后内容摘要`;
-  }
-  if (unverified === skipped.length && skipped.every(item =>
-    item.detail === "legacy_snapshot_lacks_permission" || item.detail === "legacy_snapshot_lacks_evidence")) {
-    return `已保留 ${skipped.length} 个文件：旧记录缺少写后证据，无法安全恢复`;
-  }
-  if (unowned === skipped.length) return `已保留 ${skipped.length} 个文件：无法确认它们来自本轮 Agent 修改`;
-  if (conflict === skipped.length) return `已保留 ${skipped.length} 个文件：文件内容已被后续修改`;
-  const detail = (value: NonNullable<typeof skipped[number]["detail"]>) =>
-    skipped.filter(item => item.detail === value).length;
-  const contentChanged = detail("content_changed");
-  const permissionChanged = detail("permission_changed");
-  const chainChanged = detail("write_chain_changed");
-  const missingDigest = detail("missing_after_digest");
-  const legacyEvidence =
-    detail("legacy_snapshot_lacks_permission") + detail("legacy_snapshot_lacks_evidence");
-  const verificationFailed = detail("verification_failed");
-  const otherChanged = Math.max(0, changed - contentChanged - permissionChanged - chainChanged - verificationFailed);
-  const otherUnverified = Math.max(0, unverified - missingDigest - legacyEvidence);
-  const details = [
-    contentChanged ? `内容已变化 ${contentChanged}` : "",
-    permissionChanged ? `权限已变化 ${permissionChanged}` : "",
-    chainChanged ? `写入归属已变化 ${chainChanged}` : "",
-    verificationFailed ? `写后状态无法核验 ${verificationFailed}` : "",
-    otherChanged ? `检测到其他修改 ${otherChanged}` : "",
-    missingDigest ? `外部引擎只申报路径 ${missingDigest}` : "",
-    legacyEvidence ? `旧记录缺少写后证据 ${legacyEvidence}` : "",
-    otherUnverified ? `缺少写后依据 ${otherUnverified}` : "",
-    unowned ? `无法确认归属 ${unowned}` : "",
-    conflict ? `内容已变化 ${conflict}` : ""
-  ].filter(Boolean).join("，");
-  return details
-    ? `已保留 ${skipped.length} 个文件：${details}`
-    : `已保留 ${skipped.length} 个文件：检测到其他修改，请核对差异`;
-}
-
-const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
-/** 流式增量的合并窗口：窗口内的增量合并成一次状态更新，模型输出再快也不逐个增量重渲染 */
-const STREAM_FLUSH_INTERVAL_MS = 50;
-
-/** 读取已缓存的模型发现上下文窗口（v2，含 30 天 TTL，不读取旧 creaone.discoveredContextWindows） */
-function loadSavedDiscoveredContextCacheV2(): Record<string, DiscoveredContextCacheEntryV2> {
-  try {
-    const raw = localStorage.getItem(DISCOVERED_CTX_V2_STORAGE_KEY);
-    return parseDiscoveredContextCacheV2(raw);
-  } catch {
-    return {};
-  }
-}
-
-/** 持久化 v2 模型发现上下文窗口缓存 */
-function saveDiscoveredContextCacheV2(cache: Record<string, DiscoveredContextCacheEntryV2>): void {
-  try {
-    const serialized = serializeDiscoveredContextCacheV2(cache);
-    if (serialized === "{}") {
-      localStorage.removeItem(DISCOVERED_CTX_V2_STORAGE_KEY);
-    } else {
-      localStorage.setItem(DISCOVERED_CTX_V2_STORAGE_KEY, serialized);
-    }
-  } catch {
-    // 忽略存储配额或隐私模式异常
-  }
-}
-
-/** 读取已持久化的就绪附件草稿元数据 */
-function loadSavedAttachmentDrafts(): AttachmentDraftMap {
-  try {
-    return parseAttachmentDrafts(localStorage.getItem(COMPOSER_ATTACHMENTS_STORAGE_KEY));
-  } catch {
-    return {};
-  }
-}
-
-/** 持久化就绪附件草稿元数据（仅 ready 且含服务端 ID / 工作区路径） */
-function saveAttachmentDrafts(map: AttachmentDraftMap): void {
-  try {
-    const serialized = serializeAttachmentDrafts(map);
-    if (serialized === "{}") {
-      localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
-    } else {
-      localStorage.setItem(COMPOSER_ATTACHMENTS_STORAGE_KEY, serialized);
-    }
-  } catch {
-    // 忽略存储配额或隐私模式异常
-  }
-}
-
-/** 规范化评审条目级别 */
-function normalizeReviewLevel(raw: unknown): ReviewItemLevel {
-  if (raw === "高危" || raw === "中危" || raw === "边界" || raw === "测试") {
-    return raw;
-  }
-  return "边界";
-}
-
-/** 规范化评审清单载荷，确保每条具有唯一 id 与合法 level */
-function normalizeReviewChecklistPayload(raw: Record<string, unknown>, fallbackPrefix: string): ReviewChecklistPayload {
-  const rawItems = Array.isArray(raw.items) ? raw.items : [];
-  const items: ReviewChecklistItem[] = rawItems.map((item, idx) => {
-    const obj = (typeof item === "object" && item !== null ? item : {}) as Record<string, unknown>;
-    return {
-      id: typeof obj.id === "string" && obj.id ? obj.id : `${fallbackPrefix}-${idx}`,
-      level: normalizeReviewLevel(obj.level),
-      text: typeof obj.text === "string" ? obj.text : String(obj.text ?? ""),
-      done: Boolean(obj.done)
-    };
-  });
-  return {
-    kind: "review",
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "需求评审清单",
-    summary: typeof raw.summary === "string" ? raw.summary : "",
-    items
-  };
-}
-
-/** 规范化表格预览载荷 */
-function normalizeTablePreviewPayload(raw: Record<string, unknown>): TablePreviewPayload {
-  const columns = Array.isArray(raw.columns)
-    ? raw.columns.filter((c): c is string => typeof c === "string")
-    : [];
-  const rows = Array.isArray(raw.rows)
-    ? raw.rows.filter((r): r is Record<string, string | number | boolean | null> => typeof r === "object" && r !== null)
-    : [];
-  const rawChart = typeof raw.chart === "object" && raw.chart !== null ? (raw.chart as Record<string, unknown>) : null;
-  const chart: TablePreviewPayload["chart"] =
-    rawChart && typeof rawChart.labelKey === "string" && typeof rawChart.valueKey === "string"
-      ? {
-          type: rawChart.type === "line" || rawChart.type === "horizontalBar" || rawChart.type === "donut"
-            ? rawChart.type
-            : ("bar" as const),
-          labelKey: rawChart.labelKey,
-          valueKey: rawChart.valueKey,
-          unit: typeof rawChart.unit === "string" ? rawChart.unit : undefined
-        }
-      : undefined;
-
-  return {
-    kind: "table",
-    eventId: typeof raw.eventId === "string" ? raw.eventId : undefined,
-    rowCount: typeof raw.rowCount === "number" ? raw.rowCount : undefined,
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "数据表格预览",
-    columns,
-    rows,
-    chart
-  };
-}
-
-/** 从持久化会话历史事件中还原右侧表格预览与需求评审清单 */
-function extractArtifactPreviewsFromEvents(events: SessionEventRecord[]): {
-  tables: TablePreviewPayload[];
-  reviews: SavedReview[];
-} {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq);
-  const tables: TablePreviewPayload[] = [];
-  const reviews: SavedReview[] = [];
-
-  for (const ev of sorted) {
-    if (ev.type !== "artifact_preview") continue;
-    const p = ev.payload ?? {};
-    const inner =
-      typeof p.payload === "object" && p.payload !== null
-        ? (p.payload as Record<string, unknown>)
-        : (p as Record<string, unknown>);
-    const kind = p.kind === "table" || p.kind === "review" ? p.kind : inner.kind;
-    if (kind === "table") {
-      tables.push(normalizeTablePreviewPayload(inner));
-    } else if (kind === "review") {
-      reviews.push({ ...normalizeReviewChecklistPayload(inner, `rev-${ev.id}`), checklistId: ev.id });
-    }
-  }
-
-  return { tables, reviews };
-}
-
-/** 构造模型选项唯一键 */
-export function buildModelKey(providerId: string, modelId: string): string {
-  return `${providerId}::${modelId}`;
-}
-
-/** 拆分模型唯一键 */
-export function parseModelKey(key: string): { providerId: string; modelId: string } | null {
-  const idx = key.indexOf("::");
-  if (idx <= 0) return null;
-  return {
-    providerId: key.slice(0, idx),
-    modelId: key.slice(idx + 2)
-  };
-}
-
-export interface WorkbenchContextValue {
-  // 界面与主题状态
-  theme: "light" | "dark";
-  osStyle: "mac" | "win";
-  mainView: "chat" | "studio";
-  studioMode: "design" | "runtime";
-  studioSelectedNodeId: string | null;
-  studioSelectedRunId: string | null;
-  dagStudioOpen: boolean;
-  rightCollapsed: boolean;
-  rightTab: RightTabType;
-  deliverable: DeliverableSelection | null;
-  openDeliverable: (sessionId: string, path: string, location?: CodeLocation) => void;
-  closeDeliverable: () => void;
-  settingsOpen: boolean;
-  settingsTab: SettingsTabType;
-  toggleTheme: () => void;
-  toggleOsStyle: () => void;
-  setMainView: (view: "chat" | "studio") => void;
-  setStudioMode: (mode: "design" | "runtime") => void;
-  setStudioSelectedNodeId: (nodeId: string | null) => void;
-  setStudioSelectedRunId: (runId: string | null) => void;
-  openOrchestratorStudio: (mode?: "design" | "runtime", nodeId?: string | null, runId?: string | null) => void;
-  closeOrchestratorStudio: () => void;
-  openDagStudio: () => void;
-  closeDagStudio: () => void;
-  toggleRightPanel: () => void;
-  setRightTab: (tab: RightTabType) => void;
-  openSettings: (tab?: SettingsTabType) => void;
-  closeSettings: () => void;
-  setSettingsTab: (tab: SettingsTabType) => void;
-  storageRequest: {
-    sessionId: string; scope: "session" | "all"; selection?: string[]; expandFiles?: boolean; nonce: number;
-  } | null;
-  openStoragePanel: (sessionId: string, scope?: "session" | "all",
-    options?: { selection?: string[]; expandFiles?: boolean }) => Promise<void>;
-  consumeStorageRequest: (sessionId: string) => void;
-
-  // Runtime 连接状态
-  runtimeStatus: "connecting" | "online" | "offline";
-  runtimeError: string | null;
-  runtimeBaseUrl: string;
-  health: HealthData | null;
-  reconnectRuntime: (overrideConfig?: RuntimeConfig | null) => Promise<void>;
-
-  // 工作空间与会话
-  workspaces: Workspace[];
-  activeWorkspace: Workspace | null;
-  sessions: Session[];
-  activeSession: Session | null;
-  activeScene: SceneType;
-  activePermissionMode: PermissionMode;
-  scenes: SceneConfig[];
-  agentConfig: AgentRuntimeConfig;
-  createCustomScene: (input: CreateSceneInput) => Promise<SceneConfig | null>;
-  updateSceneConfig: (id: string, patch: UpdateSceneInput) => Promise<SceneConfig | null>;
-  deleteCustomScene: (id: string) => Promise<boolean>;
-  saveAgentConfig: (input: Partial<AgentRuntimeConfig>) => Promise<AgentRuntimeConfig | null>;
-  sessionGroupMode: SessionGroupMode;
-  collapsedSpaces: Record<string, boolean>;
-  searchQuery: string;
-  setSearchQuery: (q: string) => void;
-  setSessionGroupMode: (mode: SessionGroupMode) => void;
-  toggleSpaceCollapsed: (workspaceId: string) => void;
-  selectWorkspace: (workspaceId: string) => Promise<void>;
-  createWorkspace: (input: CreateWorkspaceInput) => Promise<Workspace | null>;
-  deleteWorkspace: (id: string) => Promise<void>;
-  selectSession: (sessionId: string) => Promise<void>;
-  createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
-  importExternalSession: (input: ExternalSessionRef & {
-    workspaceId?: string;
-    createWorkspace?: boolean;
-    mode: "resume" | "history";
-  }) => Promise<ExternalSessionImportResult | null>;
-  renameSession: (sessionId: string, title: string) => Promise<Session | null>;
-  deleteSession: (sessionId: string) => Promise<void>;
-  switchScene: (scene: SceneType) => Promise<void>;
-  switchPermissionMode: (mode: PermissionMode) => Promise<void>;
-
-  // 对话消息、输入与流式控制
-  chatEntries: ChatEntry[];
-  sourceTask: { sessionId: string; turnId: string; path: string; callId?: string } | null;
-  setSourceTask: (task: WorkbenchContextValue["sourceTask"]) => void;
-  history: HistoryState;
-  loadEarlier: () => Promise<void>;
-  loadingSessionData: boolean;
-  isStreaming: boolean;
-  isStopping: boolean;
-  streamingTurnId: string | null;
-  sessionStats: SessionStats;
-  compactingSession: boolean;
-  /** 当前会话最近一次上下文衔接状态；没有可靠事件时为空，不显示进度。 */
-  contextStatus: ContextStatusPayload | undefined;
-  /** 下一次发送时按需加载的工具组；只影响 CreaOne 提供的工具，不放宽审批。 */
-  pendingToolGroups: ToolGroupId[];
-  togglePendingToolGroup: (id: ToolGroupId) => void;
-  compactCurrentSession: () => Promise<boolean>;
-  attachments: DraftAttachment[];
-  addAttachments: (list: DraftAttachment[]) => void;
-  updateAttachment: (id: string, patch: Partial<DraftAttachment>) => void;
-  removeAttachment: (id: string) => void;
-  retryAttachment: (id: string) => Promise<void>;
-  enqueueAttachmentFiles: (files: File[]) => Promise<void>;
-  clearAllDrafts: () => void;
-  selectedSkillId: string | null;
-  setSelectedSkillId: (skillId: string | null) => void;
-  messageQueue: MessageQueue | null;
-  editQueue: (sessionId: string, input: Input<"queueEdit">) => Promise<boolean>;
-  sendGuidance: (
-    content: string,
-    options?: {
-      restoreTextOnFailure?: boolean;
-      restoreText?: string;
-      restoreQuotes?: readonly ComposerReplyQuote[];
-    }
-  ) => Promise<GuidanceResult | null>;
-  sendMessage: (
-    content: string,
-    options?: {
-      restoreTextOnFailure?: boolean;
-      restoreText?: string;
-      restoreQuotes?: readonly ComposerReplyQuote[];
-      queue?: boolean;
-    }
-  ) => Promise<boolean>;
-  abortGeneration: () => Promise<void>;
-  /** 当前会话的轮次能力与「停止当前轮并发送」操作记录；非当前会话时为空。 */
-  turnInput: TurnInputSnapshot | null;
-  /** 登记停止当前轮并发送；任何拒绝都把原文留在输入框，由用户决定下一步。 */
-  stopAndSend: (
-    content: string,
-    options?: {
-      restoreTextOnFailure?: boolean;
-      restoreText?: string;
-      restoreQuotes?: readonly ComposerReplyQuote[];
-    }
-  ) => Promise<boolean>;
-  /** 处理一条操作记录：取消待发、重试、转为排队、撤回、放回输入框或确认结果。 */
-  resolveTurnInput: (requestId: string, revision: number, action: TurnInputAction) => Promise<boolean>;
-  pendingApprovals: PendingApprovalRecord[];
-  resolvingApprovalIds: Record<string, boolean>;
-  resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
-
-  // Prompt Cache 延迟生效提示
-  cacheDirty: boolean;
-  refreshContextCache: () => Promise<void>;
-
-  // 右侧快照、Git Checkpoint、多 Agent 协同任务、交付验证卡、表格预览、评审清单与导出
-  snapshots: FileSnapshot[];
-  checkpoints: GitCheckpoint[];
-  sessionTasks: AgentTaskRecord[];
-  taskProgressMap: Record<string, AgentTaskProgressMeta>;
-  turnHarnessMap: Record<string, HarnessId>;
-  deliveryCard: DeliveryCardState;
-  refreshSnapshots: () => Promise<void>;
-  refreshCheckpoints: () => Promise<void>;
-  refreshSessionTasks: () => Promise<void>;
-  cancelAgentTask: (taskId: string) => Promise<boolean>;
-  mergeAgentTask: (
-    taskId: string,
-    force?: boolean
-  ) => Promise<{ conflict?: boolean; message?: string; merged?: boolean }>;
-  discardAgentTask: (taskId: string) => Promise<boolean>;
-  /** 只读预览受管工作树里的试改；不改动工作树或主工作区。 */
-  previewTaskDraft: (taskId: string) => Promise<DraftPreview>;
-  /** 用户确认后把试改冻结为候选；预览过期等错误原样抛出，由对话框提示重新预览。 */
-  submitTaskDraft: (taskId: string, input: DraftSubmitInput) => Promise<DraftSubmitResult>;
-  revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
-  revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
-  revertCheckpoint: (
-    checkpointId: string,
-    filePath?: string,
-    force?: boolean
-  ) => Promise<{ conflict?: boolean; message?: string }>;
-  tablePreviews: TablePreviewPayload[];
-  reviewChecklists: SavedReview[];
-  savingReview: boolean;
-  toggleReviewItem: (checklistIndex: number, itemId: string) => void;
-  addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => Promise<boolean>;
-  exportExcelArtifact: (payload: ExportExcelInput) => Promise<ExportArtifactResult | null>;
-  exportWordArtifact: (payload: ExportWordInput) => Promise<ExportArtifactResult | null>;
-
-  // 多 Agent Harness 控制面
-  harnesses: HarnessInfo[];
-  acpPresets: AcpHarnessPreset[];
-  probingHarnessId: HarnessId | null;
-  switchingHarness: boolean;
-  activeHarness: HarnessId;
-  activeHarnessInfo: HarnessInfo;
-  selectedHarnessModelId: string;
-  selectedHarnessProviderId: string;
-  selectedHarnessModelSource: "default" | "native" | "creaone";
-  setSelectedHarnessModelId: (
-    harnessId: HarnessId,
-    modelId: string,
-    providerId?: string,
-    modelSource?: "default" | "native" | "creaone"
-  ) => void;
-  refreshHarnesses: () => Promise<HarnessInfo[]>;
-  refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
-  probeHarness: (id: HarnessId, options?: { silent?: boolean }) => Promise<HarnessInfo | null>;
-  checkHarnessUpdates: () => Promise<HarnessUpgradeInfo[] | null>;
-  installHarness: (id: HarnessId, upgrade?: boolean) => Promise<boolean>;
-  updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
-  createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
-  deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
-  switchSessionHarness: (harnessId: HarnessId, modelId?: string) => Promise<boolean>;
-
-  // 内置多 Agent 闭环编排流水线与可视化图文档
-  orchestrationPresets: OrchestrationPreset[];
-  orchestrationProfile: OrchestrationProfile;
-  workflowGraphsState: WorkflowGraphsState;
-  sessionWorkflows: WorkflowRun[];
-  hasActiveWorkflow: boolean;
-  refreshOrchestrationConfig: () => Promise<void>;
-  updateOrchestrationProfile: (patch: OrchestrationProfilePatch) => Promise<OrchestrationProfile | null>;
-  refreshWorkflowGraphs: () => Promise<WorkflowGraphsState | null>;
-  createWorkflowGraph: (input: CreateWorkflowGraphInput) => Promise<WorkflowGraphRecord | null>;
-  updateWorkflowGraph: (graphId: string, input: UpdateWorkflowGraphInput) => Promise<WorkflowGraphRecord | null>;
-  activateWorkflowGraph: (graphId: string) => Promise<ActivateWorkflowGraphResult | null>;
-  resetWorkflowGraph: (graphId: string) => Promise<WorkflowGraphRecord | null>;
-  deleteWorkflowGraph: (graphId: string) => Promise<boolean>;
-  preflightOrchestration: (
-    input?: OrchestrationPreflightInput
-  ) => Promise<OrchestrationPreflightResult | null>;
-  startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
-  queueWorkflow: (input: StartWorkflowInput) => Promise<MessageQueue | null>;
-  retryWorkflowStage: (runId: string, role: string, input: WorkflowRetryStageInput) => Promise<WorkflowRun | null>;
-  continueWorkflow: (runId: string, extraRounds?: number) => Promise<WorkflowRun | null>;
-  recoverWorkflow: (runId: string) => Promise<WorkflowRun | null>;
-  approveWorkflow: (runId: string, input: ApproveWorkflowInput) => Promise<WorkflowRun | null>;
-  abortWorkflow: (runId: string) => Promise<boolean>;
-  exportWorkflowMarkdown: (runId: string) => Promise<ExportWorkflowResult | null>;
-
-  // 模型、Magpie 路由、MCP、插件/Skill、团队配置包、两级记忆
-  models: ModelProvider[];
-  discoveredContextWindows: Record<string, number>;
-  modelContextWindows: Record<string, ModelContextWindowItem>;
-  modelContextWindowsLoaded: boolean;
-  currentModelContextResolution: ContextWindowResolution | null;
-  refreshModelContextWindows: () => Promise<void>;
-  setModelContextWindowOverride: (
-    providerId: string,
-    modelId: string,
-    tokens: number
-  ) => Promise<ModelContextWindowItem | null>;
-  selectedModelKey: string;
-  setSelectedModelKey: (key: string) => void;
-  reasoningLevel: ReasoningLevel;
-  setReasoningLevel: (level: ReasoningLevel) => void;
-  upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
-  deleteModel: (id: string) => Promise<void>;
-  testModel: (id: string, modelId?: string) => Promise<ModelCheckReport | null>;
-  discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;
-  magpieStatus: MagpieStatusData | null;
-  refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
-  syncMagpieModels: (input: SyncMagpieInput) => Promise<boolean>;
-  mcpServers: McpServer[];
-  upsertMcpServer: (
-    input: UpsertMcpServerInput,
-    options?: { silent?: boolean }
-  ) => Promise<{ ok: boolean; error?: string }>;
-  toggleMcpServer: (id: string, enabled: boolean) => Promise<void>;
-  deleteMcpServer: (id: string) => Promise<void>;
-  testMcpServer: (id: string) => Promise<TestMcpServerResult | null>;
-  plugins: ExtensionPlugin[];
-  skills: ExtensionSkill[];
-  togglePlugin: (id: string, enabled: boolean) => Promise<void>;
-  installPluginZip: (fileName: string, base64Data: string) => Promise<boolean>;
-  reloadPlugins: () => Promise<void>;
-  deletePlugin: (id: string) => Promise<void>;
-  teamBundleConfig: TeamBundleConfig | null;
-  refreshTeamBundleConfig: () => Promise<void>;
-  syncTeamBundle: (input: SyncTeamBundleInput) => Promise<TeamBundleSyncResult | null>;
-  upsertSkill: (input: UpsertSkillInput) => Promise<boolean>;
-  scanSkills: (workspaceId?: string) => Promise<ScanSkillsResult | null>;
-  toggleSkill: (id: string, enabled: boolean) => Promise<void>;
-  updateSkillScene: (id: string, scene: SceneType) => Promise<void>;
-  memories: MemoryItem[];
-  createMemory: (input: CreateMemoryInput) => Promise<boolean>;
-  deleteMemory: (id: string) => Promise<void>;
-  updateMemory: (id: string, patch: MemoryPatch) => Promise<boolean>;
-
-  // 宿主平台信息与工作浏览器状态（Wave 2）
-  platformInfo: { platform: "win32" | "darwin" | "linux"; version: string } | null;
-  browserState: BrowserSessionState | null;
-  browserBusy: boolean;
-  refreshBrowserState: () => Promise<BrowserSessionState | null>;
-  openBrowserUrl: (url: string, mode?: BrowserMode) => Promise<BrowserSessionState | null>;
-  observeBrowser: (mode?: BrowserMode) => Promise<BrowserSessionState | null>;
-  actBrowser: (input: ActBrowserInput) => Promise<BrowserSessionState | null>;
-  toggleBrowserVisibility: (visible?: boolean) => Promise<BrowserSessionState | null>;
-  closeBrowserPage: () => Promise<BrowserSessionState | null>;
-  resolveBrowserHandoff: (action: "resume" | "cancel") => Promise<BrowserSessionState | null>;
-  clearWorkBrowserStorage: () => Promise<boolean>;
-
-  // 轻量检查更新状态与配置（Wave 2）
-  updateConfig: UpdateConfig | null;
-  updateCheckResult: UpdateCheckResult | null;
-  updateBannerDismissed: boolean;
-  checkingUpdate: boolean;
-  savingUpdateConfig: boolean;
-  updateError: string | null;
-  appUpdateDownload: AppUpdateDownloadState | null;
-  dismissUpdateBanner: () => void;
-  saveUpdateConfig: (patch: UpdateConfigPatch) => Promise<UpdateConfig | null>;
-  checkAppUpdate: (options?: { feedUrl?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
-  downloadAppUpdate: () => Promise<void>;
-  cancelAppUpdateDownload: () => Promise<void>;
-  installAppUpdate: () => Promise<void>;
-
-  // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
-  desktopConfig: DesktopConfig | null;
-  savingGlobalShortcut: boolean;
-  savingTrayLowMemory: boolean;
-  saveGlobalShortcut: (accelerator: string) => Promise<DesktopConfig | null>;
-  saveTrayLowMemory: (config: NonNullable<DesktopConfig["trayLowMemory"]>) => Promise<DesktopConfig | null>;
-
-  // Toast 通知
-  toasts: ToastMessage[];
-  pushToast: (text: string, kind?: "info" | "error") => void;
-  dismissToast: (id: string) => void;
-}
-
-type HistoryState = { before: number | null; pages: ChatEntry[][]; loading: boolean };
-const initialHistory: HistoryState = { before: null, pages: [], loading: false };
-
-/** 应用内更新下载与安装的界面状态；version 用于丢弃过期安装包。 */
-export interface AppUpdateDownloadState {
-  phase: "idle" | "downloading" | "verifying" | "ready" | "installing";
-  version: string;
-  received: number;
-  total: number | null;
-  error: string | null;
-  filePath: string | null;
-}
+import {
+  EMPTY_ATTACHMENTS,
+  MAX_SESSION_EVENTS,
+  STREAM_FLUSH_INTERVAL_MS,
+  DELIVERY_EDIT_TOOLS,
+  appendCompactSessionEvent,
+  normalizeReviewChecklistPayload,
+  normalizeTablePreviewPayload,
+  buildModelKey,
+  compactSessionEventForState,
+  detectInitialOsStyle,
+  extractArtifactPreviewsFromEvents,
+  loadSavedAttachmentDrafts,
+  loadSavedDiscoveredContextCacheV2,
+  parseModelKey,
+  saveAttachmentDrafts,
+  saveDiscoveredContextCacheV2,
+  skippedRevertToast
+} from "./workbenchHelpers";
+import {
+  initialHistory,
+  type AppUpdateDownloadState,
+  type HistoryState,
+  type WorkbenchContextValue
+} from "./workbenchTypes";
+export { buildModelKey, parseModelKey };
+export type { AppUpdateDownloadState, HistoryState, WorkbenchContextValue };
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
 
-/** 读取宿主平台并推导窗口控件默认样式 */
-async function detectInitialOsStyle(): Promise<"mac" | "win"> {
-  if (window.creaoneHost?.getPlatformInfo) {
-    try {
-      const info = await window.creaoneHost.getPlatformInfo();
-      return info.platform === "darwin" ? "mac" : "win";
-    } catch {
-      // 忽略异常回退 UA 检测
-    }
-  }
-  return navigator.userAgent.toLowerCase().includes("mac") ? "mac" : "win";
-}
 
 export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 1. 界面外观状态

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { APP_USER_MODEL_ID } from '../electron/app-identity.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { checkUpdate } from '../src/runtime/updater.ts';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
 
@@ -262,6 +263,58 @@ test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 
     }])),
     darwin: manifest.downloads['darwin-arm64'],
   });
+});
+
+test('发布清单支持 Ed25519 离线签名，配置公钥后拦截缺失签名与篡改清单', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-release-sig-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const { version } = JSON.parse(read('package.json'));
+  const assets = {
+    win32: `CreaOne-${version}-win-x64.exe`,
+    'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
+    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
+  };
+  for (const [key, fileName] of Object.entries(assets)) writeFileSync(join(directory, fileName), key);
+  const notesPath = join(directory, 'notes.md');
+  writeFileSync(notesPath, '签名验证发布说明\n');
+  execFileSync(process.execPath, ['scripts/release-manifest.mjs', directory, notesPath], {
+    env: {
+      ...process.env,
+      GITHUB_REF_NAME: 'v' + version,
+      GITHUB_REPOSITORY: 'example/creaone',
+      CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privateKeyPem,
+    },
+  });
+  const manifest = JSON.parse(readFileSync(join(directory, 'latest.json'), 'utf8'));
+  assert.equal(typeof manifest.signature, 'string');
+  const signal = AbortSignal.timeout(5000);
+  const makeFetcher = body => async url => ({
+    ok: true, status: 200, url, text: async () => JSON.stringify(body),
+  });
+  const verified = await checkUpdate('https://example.test/latest.json', version, signal,
+    makeFetcher(manifest), { publicKeyPem });
+  assert.equal(verified.latestVersion, version);
+
+  const unsigned = { ...manifest };
+  delete unsigned.signature;
+  await assert.rejects(
+    checkUpdate('https://example.test/latest.json', version, signal, makeFetcher(unsigned), { publicKeyPem }),
+    /签名校验失败/u,
+  );
+  const tampered = {
+    ...manifest,
+    downloads: {
+      ...manifest.downloads,
+      win32: { ...manifest.downloads.win32, sha256: '0'.repeat(64) },
+    },
+  };
+  await assert.rejects(
+    checkUpdate('https://example.test/latest.json', version, signal, makeFetcher(tampered), { publicKeyPem }),
+    /签名校验失败/u,
+  );
 });
 
 /** 用事件驱动的假请求模拟 Electron net.request 的响应，让下载流程可以在 Node 里跑通。 */
