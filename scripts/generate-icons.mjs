@@ -51,6 +51,7 @@ const traySizes = [16, 20, 24, 32, 40, 48];
 
 mkdirSync(new URL('../build/', import.meta.url), { recursive: true });
 writeFileSync(new URL('../build/icon.png', import.meta.url), render(512));
+writeFileSync(new URL('../assets/brand/app-icon.png', import.meta.url), render(512));
 writeFileSync(new URL('../build/icon.ico', import.meta.url), encodeIco(
   taskbarSizes,
   size => render(size, compactTaskbarSizes.has(size) ? compactTaskbarSource : source),

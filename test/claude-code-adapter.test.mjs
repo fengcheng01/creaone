@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { resolveCliExecutable, runProcess } from '../src/platform/process.ts';
-import { buildClaudePermissionRules, buildClaudeSdkOptions, ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
+import {
+  buildClaudeManagedSettings,
+  buildClaudePermissionRules,
+  buildClaudeSdkOptions,
+  ClaudeCodeAdapter
+} from '../src/runtime/harnesses/claude-code-adapter.ts';
 
 test('Claude Worker 的只读工具不进入主动审批规则', () => {
   const reads = ['Read', 'Glob', 'Grep', 'LS'];
@@ -13,6 +18,14 @@ test('Claude Worker 的只读工具不进入主动审批规则', () => {
   assert.deepEqual(buildClaudePermissionRules(reads).ask, []);
   assert.deepEqual(buildClaudePermissionRules([...reads, ...writes, ...shells]).ask, [...writes, ...shells]);
   assert.deepEqual(buildClaudePermissionRules().ask, [...shells, ...writes, 'Agent', 'Task']);
+});
+
+test('Claude 托管会话关闭自身通知与 hooks，统一交给 CreaOne 提醒', () => {
+  assert.deepEqual(buildClaudeManagedSettings(['Read']), {
+    disableAllHooks: true,
+    preferredNotifChannel: 'notifications_disabled',
+    permissions: { ask: [] },
+  });
 });
 
 test('Claude 仅给 Master 注入编排 MCP 并放行已配置服务的工具', async () => {

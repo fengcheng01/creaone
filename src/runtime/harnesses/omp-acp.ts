@@ -6,14 +6,16 @@
  *   所以只有「只读工具 + bash」的白名单能让全部写入经过 CreaOne 审批：bash 在 ACP 下逐次请求客户端确认。
  * - 未登录时握手与建会话都成功，只是不返回 model 配置项，要到发提示才报 No model selected。
  * - session/load 应答后约 50ms 才完成会话登记，紧随其后的提示会被拒为「会话不存在」。
- * 受限参数只约束 OMP 自带的写入工具，不是沙箱：read 等工具读取工作区外的文件不会请求确认，
- * 用户自己的 OMP 全局设置（如 tools.approval 覆盖）、扩展与钩子也不在此处约束之内。
+ * 受限参数只约束 OMP 自带的写入工具，不是沙箱：read 等工具读取工作区外的文件不会请求确认。
+ * 预设关闭扩展发现，避免扩展与钩子绕过宿主通知归属；显式追加的扩展参数或配置覆盖仍不在约束之内。
  * 所以 OMP 暂不承担写入型 Worker，与启动参数无关；主对话与只读角色不受影响。
  */
 import { basename } from 'node:path';
 
 /** 预设的受限启动参数：没有直接落盘的工具，全部写入只能经 bash。 */
-export const OMP_ACP_ARGS: readonly string[] = ['acp', '--approval-mode=always-ask', '--tools=read,grep,glob,todo,bash'];
+export const OMP_ACP_ARGS: readonly string[] = [
+  'acp', '--approval-mode=always-ask', '--tools=read,grep,glob,todo,bash', '--no-extensions',
+];
 /** 白名单内的工具都不直接写盘；todo 只维护会话内的任务清单。 */
 const gatedTools = new Set(['read', 'grep', 'glob', 'todo', 'bash']);
 

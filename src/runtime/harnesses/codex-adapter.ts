@@ -20,6 +20,7 @@ import {
 } from './external-sessions-util.ts';
 
 type CodexProcessFactory = (executable: string, options?: { env?: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
+export const CODEX_APP_SERVER_ARGS = ['app-server', '--disable', 'hooks', '-c', 'notify=[]'] as const;
 const turnTimeoutMs = 25 * 60_000;
 type Item = Record<string, unknown>;
 type ActiveTurn = {
@@ -593,7 +594,8 @@ export class CodexAdapter implements HarnessAdapter {
   private readonly isolated = new Set<CodexConnection>();
   readonly externalSessions: HarnessExternalSessionSource;
 
-  constructor(spawn: CodexProcessFactory = (executable, options) => spawnCliProcess(executable, ['app-server'], options)) {
+  constructor(spawn: CodexProcessFactory = (executable, options) =>
+    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], options)) {
     this.spawn = spawn;
     this.externalSessions = {
       harnessId: 'codex',

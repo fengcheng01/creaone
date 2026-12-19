@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
+import { PI_RPC_ARGS, PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
 import { agentPackage } from '../src/runtime/harnesses/install.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { Models } from '../src/runtime/models.ts';
@@ -14,6 +14,12 @@ import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
+
+test('Pi 托管 RPC 不发现用户扩展，只加载 CreaOne 自身的审批扩展', () => {
+  assert.ok(PI_RPC_ARGS.includes('--no-extensions'));
+  assert.ok(PI_RPC_ARGS.includes('--no-mcp'));
+  assert.equal(PI_RPC_ARGS.includes('--extension'), false);
+});
 
 // 独立进程模拟 Pi JSONL 协议。只加载适配器明确传入的审批扩展，无需安装 Pi 或登录。
 const fixture = String.raw`

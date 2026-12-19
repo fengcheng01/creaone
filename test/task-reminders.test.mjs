@@ -21,7 +21,11 @@ test('后台任务结果只在窗口后台且对应结果开启时进入待提�
   assert.equal(reminders.shouldNotify(true, both), true);
   assert.equal(reminders.shouldNotify(false, both), false);
   assert.equal(reminders.shouldNotify(true, { completed: false, failed: false }), false);
-  assert.equal(reminders.notificationBody(), '后台任务有完成和失败，请打开任务中心查看。');
+  assert.deepEqual(reminders.notificationContent(), {
+    title: 'CreaOne · 后台任务已结束',
+    body: '1 个任务已完成，1 个任务执行失败。点击查看详情。',
+  });
+  assert.equal(reminders.notificationBody(), reminders.notificationContent().body);
   assert.deepEqual(reminders.notificationTarget(), { sessionId: 's2' });
   reminders.acknowledge();
   assert.equal(reminders.unseenCount, 0);
@@ -35,12 +39,18 @@ test('窗口前台、通知关闭或回到工作台后不会补发旧结果', ()
   reminders.record({ key: 'disabled', outcome: 'failed', sessionId: 's2' }, true, { completed: true, failed: false });
   assert.equal(reminders.unseenCount, 0);
   reminders.record({ key: 'background', outcome: 'completed', sessionId: 's1', workflowId: 'w1' }, true, both);
-  assert.equal(reminders.notificationBody(), '后台任务已完成，请打开任务中心查看。');
+  assert.deepEqual(reminders.notificationContent(), {
+    title: 'CreaOne · 任务已完成',
+    body: '后台任务已完成，点击查看结果。',
+  });
   assert.deepEqual(reminders.notificationTarget(), { sessionId: 's1', workflowId: 'w1' });
   reminders.markActive();
   assert.equal(reminders.unseenCount, 0);
   reminders.record({ key: 'failed', outcome: 'failed', sessionId: 's2' }, true, both);
-  assert.equal(reminders.notificationBody(), '后台任务执行失败，请打开任务中心查看。');
+  assert.deepEqual(reminders.notificationContent(), {
+    title: 'CreaOne · 任务执行失败',
+    body: '后台任务执行失败，点击查看原因。',
+  });
   assert.deepEqual(reminders.notificationTarget(), { sessionId: 's2' });
   reminders.markActive();
   assert.equal(reminders.unseenCount, 0);
@@ -53,7 +63,7 @@ test('成功与失败通知分别生效，关闭期间的结果不会在重新�
   reminders.record({ key: 'failed-on', outcome: 'failed', sessionId: 's2' }, true, onlyFailed);
   assert.equal(reminders.unseenCount, 1);
   assert.equal(reminders.shouldNotify(true, onlyFailed), true);
-  assert.equal(reminders.notificationBody(), '后台任务执行失败，请打开任务中心查看。');
+  assert.equal(reminders.notificationBody(), '后台任务执行失败，点击查看原因。');
 
   reminders.record({ key: 'completed-off', outcome: 'completed', sessionId: 's1' }, true, both);
   assert.equal(reminders.unseenCount, 1, '已经按关闭偏好忽略的完成结果不应重新进入队列');
@@ -61,7 +71,7 @@ test('成功与失败通知分别生效，关闭期间的结果不会在重新�
   assert.equal(reminders.unseenCount, 2);
   reminders.retainEnabled(onlyFailed);
   assert.equal(reminders.unseenCount, 1);
-  assert.equal(reminders.notificationBody(), '后台任务执行失败，请打开任务中心查看。');
+  assert.equal(reminders.notificationBody(), '后台任务执行失败，点击查看原因。');
 });
 
 test('合并通知优先定位最近失败任务，没有失败时定位最近结束任务', () => {
@@ -188,7 +198,7 @@ test('会话单独静音只忽略该会话的结果，重新启用后不会补�
 
   reminders.record({ key: 'visible', outcome: 'failed', sessionId: 's1' }, true, muted);
   assert.equal(reminders.unseenCount, 1);
-  assert.equal(reminders.notificationBody(), '后台任务执行失败，请打开任务中心查看。');
+  assert.equal(reminders.notificationBody(), '后台任务执行失败，点击查看原因。');
   assert.deepEqual(reminders.notificationTarget(), { sessionId: 's1' });
 });
 

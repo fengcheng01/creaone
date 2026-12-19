@@ -13,7 +13,7 @@ import type {
   HarnessAdapter, HarnessSteer, HarnessSteerOutcome, HarnessSteerReceipt, HarnessTurnCallbacks, HarnessTurnRequest,
 } from './types.ts';
 
-const rpcArgs = ['--mode', 'rpc', '--offline', '--no-approve', '--no-extensions', '--no-mcp',
+export const PI_RPC_ARGS = ['--mode', 'rpc', '--offline', '--no-approve', '--no-extensions', '--no-mcp',
   '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files'];
 const ready = 'creaone-pi-approval-ready';
 const reads = ['read', 'ls', 'find', 'grep'];
@@ -40,7 +40,7 @@ type Send = (frame: Frame) => void;
 async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
   handle: (event: Frame, send: Send) => Promise<boolean>, softFail?: (id: unknown) => boolean) {
   signal.throwIfAborted();
-  const child = spawnCliProcess(executable, [...rpcArgs, ...args], { cwd, env });
+  const child = spawnCliProcess(executable, [...PI_RPC_ARGS, ...args], { cwd, env });
   const failed = () => new ApiError(50001, 'Pi RPC 已中断，请检查 Pi 版本、配置和会话后重试');
   const fail = () => child.stdout.destroy(failed());
   const timer = setTimeout(fail, 20_000);

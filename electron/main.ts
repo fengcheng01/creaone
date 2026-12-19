@@ -28,6 +28,7 @@ import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
+import { APP_USER_MODEL_ID } from './app-identity.ts';
 import {
   isTaskNotificationQuiet,
   normalizeTaskNotificationSettings,
@@ -196,10 +197,14 @@ function monitorWorkbench(target: BrowserWindow) {
   });
 }
 
-function showSystemNotification(body: string, onClick?: () => void) {
+function appIcon() {
+  return nativeImage.createFromPath(join(app.getAppPath(), 'assets', 'brand', 'app-icon.png'));
+}
+
+function showSystemNotification(title: string, body: string, onClick?: () => void) {
   if (!Notification.isSupported()) return false;
   // 锁屏与系统通知中不展示项目名称、路径或命令。
-  const notification = new Notification({ title: 'CreaOne', body });
+  const notification = new Notification({ title, body, icon: appIcon() });
   notification.once('click', onClick ?? showWindow);
   notification.show();
   return true;
@@ -404,7 +409,7 @@ function syncApprovalReminders() {
     const approvalId = approvalReminders.notificationApprovalId();
     const sessionId = approvalId ? pendingApprovalSessions.get(approvalId) : undefined;
     approvalReminders.acknowledge();
-    showSystemNotification('有任务等待确认，请打开任务中心查看。',
+    showSystemNotification('CreaOne · 任务需要确认', '有任务等待你的确认，点击进入 CreaOne 处理。',
       sessionId ? () => openTaskFromNotification({ sessionId, ...(approvalId ? { approvalId } : {}) }) : undefined);
   }, 160);
   approvalNotifyTimer.unref();
@@ -443,10 +448,10 @@ function syncTaskReminders(result?: TaskResultSignal) {
       if (isTaskNotificationQuiet(taskNotificationSettings, now)) taskReminders?.markActive();
       return;
     }
-    const body = taskReminders.notificationBody();
+    const content = taskReminders.notificationContent();
     const target = taskReminders.notificationTarget();
     taskReminders.acknowledge();
-    showSystemNotification(body, target ? () => openTaskFromNotification(target) : undefined);
+    showSystemNotification(content.title, content.body, target ? () => openTaskFromNotification(target) : undefined);
   }, 160);
   taskNotifyTimer.unref();
 }
@@ -495,7 +500,7 @@ function setupIpc() {
   ipcMain.handle('creaone:notify-approval', (event, rawTarget: unknown) => {
     trusted(event);
     const target = normalizeTaskNavigationTarget(rawTarget);
-    return showSystemNotification('有任务等待确认，请打开任务中心查看。',
+    return showSystemNotification('CreaOne · 任务需要确认', '有任务等待你的确认，点击进入 CreaOne 处理。',
       target ? () => openTaskFromNotification(target) : undefined);
   });
   ipcMain.handle('creaone:task-notifications', (event, rawSettings: unknown) => {
@@ -510,11 +515,11 @@ function setupIpc() {
   });
   ipcMain.handle('creaone:notify-test', event => {
     trusted(event);
-    return showSystemNotification('这是一条测试通知，CreaOne 桌面提醒工作正常。');
+    return showSystemNotification('CreaOne · 通知测试', 'CreaOne 桌面提醒工作正常。');
   });
   ipcMain.handle('creaone:notify-storage', event => {
     trusted(event);
-    return showSystemNotification('历史副本空间需要整理，请打开工作台查看。');
+    return showSystemNotification('CreaOne · 需要整理工作区', '历史副本空间需要整理，点击打开工作台查看。');
   });
   ipcMain.handle('creaone:notification-status', event => {
     trusted(event);
@@ -779,6 +784,8 @@ async function bootstrap() {
   await createWorkbenchWindow();
 }
 
+if (process.platform === 'win32') app.setAppUserModelId(APP_USER_MODEL_ID);
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -814,6 +821,7 @@ if (!app.requestSingleInstanceLock()) {
     })().catch(() => {});
   });
   void app.whenReady().then(() => {
+    if (process.platform === 'darwin') app.dock?.setIcon(appIcon());
     startMetricsTrace();
     return bootstrap();
   }).catch(error => {

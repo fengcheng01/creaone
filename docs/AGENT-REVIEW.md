@@ -1902,3 +1902,12 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - 复审指出受限预设不是沙箱：它只约束 OMP 自带的写入工具，OMP 在 ACP 下读取工作区外的文件不会请求确认，用户自己的 OMP 全局设置、扩展与钩子也不受约束。此前受限参数下的 OMP 可以被派成写入型 Worker，文案也容易读成「工作区内只读」。现在[编排器](../src/runtime/orchestrator.ts)对 OMP 一律拒绝 `workspace_write` 派单并说明原因，与启动参数无关；主对话和只读角色不受影响。引擎能力新增 `supportsWriteWorker`，为 false 即不承担写入型 Worker。
 - 这项约束和「写入绕过审批」的标记都只取决于启动命令与参数，[适配器](../src/runtime/harnesses/acp-adapter.ts)在构造时就写入能力，不再等探测结果：重启后引擎尚未重新探测时同样生效。绕过审批的提示改为说明「不会标为就绪」，不再暗示换成受限参数就能承担写入型 Worker。
 - [引擎卡片](../renderer/src/components/settings/HarnessesTab.tsx)标出「暂不承担写入型 Worker」，预设描述、快速开始文档和适配器说明都按同一口径改写，不使用「工作区内只读」这类说法。[回归](../test/acp-adapter.test.mjs)覆盖预设描述、受限与默认参数下的能力标记，以及尚未探测时写入型派单被拒绝、只读派单照常、其它 ACP 引擎不受影响；[编排器回归](../test/orchestrator.test.mjs)覆盖是否使用工作树都被拒绝；[前端回归](../renderer/test/harness-events.test.mjs)覆盖卡片标记与预设描述。真实 OMP 19.3.0 上只重跑了探测这一条（握手与登录态，没有发送模型请求）：受限与默认参数下都报告不承担写入型 Worker；已登录后的续接、停止和写入审批没有在这轮重跑，待验。
+
+## 2026-12-19 桌面通知统一由 CreaOne 接管
+
+- [主进程](../electron/main.ts)统一发送审批、任务结果、测试和存储提醒，标题写明 CreaOne 与结果类型，正文说明完成数量、失败原因入口或需要处理的动作。Windows 设置与打包一致的 [AppUserModelID](../electron/app-identity.ts)，每条通知携带 CreaOne 图标；macOS 同步设置 Dock 图标。任务结果仍保持成功、失败独立开关、勿扰、会话静音和点击直达，不在系统通知中暴露提示词、路径或命令。
+- Claude Code 的托管设置关闭全部 hooks 和自身通知通道；Codex 使用 `--disable hooks -c notify=[]`；Pi 的 RPC 启动保持 `--no-extensions`/`--no-mcp`，只加载 CreaOne 自己的审批扩展；OMP 的受限预设加入 `--no-extensions`，旧配置缺少该参数时运行时补齐。
+- 其余受管 ACP 引擎使用各自提供的非侵入开关：MiMo 在 `acp` 子命令前使用 `--pure`，Qoder/Qoder CN 通过 `--settings` 关闭 `disableAllHooks` 与 `hooksConfig.enabled`，Gemini CLI 以 `--extensions none` 关闭扩展，并通过优先级最高的临时系统设置关闭 hooks，Antigravity 在主会话和 Worker 都关闭 `--include-default-customizations`。DeepSeek Harness ACP 与 ZCode 桥接本身只输出协议事件；自定义 ACP 或用户在命令中显式追加的第三方扩展仍属于无法由宿主控制的边界。
+- [OpenCode 隔离](../src/runtime/harnesses/opencode-isolation.ts)只作用于 CreaOne 启动的子进程：复制并清理全局/显式 JSONC 配置中的 `plugin`，不复制 `plugin`、`plugins` 与依赖目录；认证仍使用原 `XDG_DATA_HOME`，供应商和模型配置保留。项目含自动发现的插件时关闭项目执行配置；临时目录在探测、轮次、握手重试和异常退出路径都会清理。该处理针对通知归属，不把 OpenCode 变成安全沙箱。
+
+相关回归覆盖桌面标题/正文与图标配置、各引擎启动参数、旧配置补齐、OpenCode JSONC 清理、认证目录隔离、项目插件拦截和临时目录回收。全量后端 `1000` 项中 `991` 项通过、`8` 个平台跳过，唯一失败仍是既有的旧 HTTP 更新源被 HTTPS 校验拒绝；前后端类型检查、Lint 与生产构建通过。本机 OpenCode `1.2.15` 实测隔离后解析到 `plugins: []`，同时保留原供应商配置；Codex `0.179.0` 接受禁用 hooks 与空 notify 的启动参数，OMP `19.3.0` 接受 `--no-extensions` 启动。Qoder、Gemini CLI、MiMo 和 Windows 原生通知中心未在本机实机复测，对应回归验证了约定的参数与配置；macOS/Windows 最终气泡外观仍以真实安装版为准。

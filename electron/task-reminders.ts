@@ -13,6 +13,10 @@ export interface TaskReminderRecord extends TaskNavigationTarget {
   key: string;
   outcome: TaskReminderOutcome;
 }
+export interface TaskNotificationContent {
+  title: string;
+  body: string;
+}
 
 function normalizeClock(value: unknown) {
   return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(value) ? value : undefined;
@@ -141,15 +145,32 @@ export class TaskReminderState {
     return false;
   }
 
-  notificationBody() {
+  notificationContent(): TaskNotificationContent {
     let failed = 0;
     for (const entry of this.unseen.values()) {
       if (entry.outcome === 'failed') failed += 1;
     }
     const completed = this.unseen.size - failed;
-    if (failed && completed) return '后台任务有完成和失败，请打开任务中心查看。';
-    if (failed) return '后台任务执行失败，请打开任务中心查看。';
-    return '后台任务已完成，请打开任务中心查看。';
+    if (failed && completed) {
+      return {
+        title: 'CreaOne · 后台任务已结束',
+        body: `${completed} 个任务已完成，${failed} 个任务执行失败。点击查看详情。`,
+      };
+    }
+    if (failed) {
+      return {
+        title: 'CreaOne · 任务执行失败',
+        body: failed === 1 ? '后台任务执行失败，点击查看原因。' : `${failed} 个后台任务执行失败，点击查看原因。`,
+      };
+    }
+    return {
+      title: 'CreaOne · 任务已完成',
+      body: completed === 1 ? '后台任务已完成，点击查看结果。' : `${completed} 个后台任务已完成，点击查看结果。`,
+    };
+  }
+
+  notificationBody() {
+    return this.notificationContent().body;
   }
 
   acknowledge() {

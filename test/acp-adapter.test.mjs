@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { resolveCliExecutable, spawnCliProcess } from '../src/platform/process.ts';
-import { ACP_HARNESS_PRESETS, AcpAdapter, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels } from '../src/runtime/harnesses/acp-adapter.ts';
+import {
+  ACP_HARNESS_PRESETS, AcpAdapter, QODER_NOTIFICATION_SETTINGS, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels,
+} from '../src/runtime/harnesses/acp-adapter.ts';
 import { JsonRpcStdio } from '../src/runtime/harnesses/jsonrpc-stdio.ts';
 import { OMP_ACP_ARGS, isOmpCommand, ompLaunchPolicy, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
 import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
@@ -338,13 +340,16 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     presets.data.find(item => item.id === 'qoder'),
     {
       id: 'qoder', name: 'Qoder (ACP)', description: 'Qoder 官方编程 Agent（qoder --acp）',
-      command: 'qoder', args: ['--acp'], defaultModel: '',
+      command: 'qoder', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS], defaultModel: '',
     },
   );
   assert.deepEqual(presets.data.find(item => item.id === 'qoder-cn'), {
     id: 'qoder-cn', name: 'Qoder CN (ACP)', description: 'Qoder 中国版编程 Agent（qodercn --acp）',
-    command: 'qodercn', args: ['--acp'], defaultModel: '',
+    command: 'qodercn', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS], defaultModel: '',
   });
+  assert.deepEqual(presets.data.find(item => item.id === 'mimo-code').args, ['--pure', 'acp']);
+  assert.deepEqual(presets.data.find(item => item.id === 'gemini-cli').args,
+    ['--experimental-acp', '--extensions', 'none']);
   assert.equal((await api('/harnesses')).data[0].kind, 'builtin');
   const plain = '仅供测试的值';
   const input = { name: '测试引擎', command: process.execPath, args: [fixture, '--env-added'],
@@ -658,7 +663,7 @@ async function waitTurn(api, path, id, expected = 'turn_completed') {
   assert.fail('没有收到轮次结束事件');
 }
 
-test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，且只读 Worker 放行 L1 命令并保留 rawOutput 错误', { timeout: 20000 }, async t => {
+test('acpRuntimeArgs 隔离各引擎的通知插件与 hooks，且只读 Worker 放行 L1 命令并保留 rawOutput 错误', { timeout: 20000 }, async t => {
   assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 1), ['--include-default-customizations=false']);
   assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 1, '/tmp/empty'),
     ['--include-default-customizations=false', '--gemini-dir', '/tmp/empty']);
@@ -666,9 +671,27 @@ test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，
     ['--include-default-customizations=false']);
   assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--gemini_dir=/custom'] }, 1, '/tmp/empty'),
     ['--include-default-customizations=false']);
-  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 0, '/tmp/empty'), []);
-  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--include-default-customizations=true'] }, 1), []);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 0, '/tmp/empty'),
+    ['--include-default-customizations=false']);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--include-default-customizations=true'] }, 1),
+    ['--include-default-customizations=false']);
+  assert.deepEqual(acpRuntimeArgs({
+    presetId: 'antigravity', args: ['acp', '--include-default-customizations', 'false'],
+  }, 0), []);
   assert.deepEqual(acpRuntimeArgs({ presetId: 'opencode', args: ['acp'] }, 1, '/tmp/empty'), []);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'qoder', args: ['--acp'] }, 0),
+    ['--settings', QODER_NOTIFICATION_SETTINGS]);
+  assert.deepEqual(acpRuntimeArgs({
+    presetId: 'qoder-cn', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS],
+  }, 0), []);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'gemini-cli', args: ['--experimental-acp'] }, 0),
+    ['--extensions', 'none']);
+  assert.deepEqual(acpRuntimeArgs({
+    presetId: 'gemini-cli', args: ['--experimental-acp', '-e', 'none'],
+  }, 0), []);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'omp', args: ['acp', '--approval-mode=always-ask',
+    '--tools=read,grep,glob,todo,bash'] }, 0), ['--no-extensions']);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'omp', args: [...OMP_ACP_ARGS] }, 0), []);
 
   const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-acp-readonly-shell-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -740,6 +763,53 @@ test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，
     engine.run(request('提前取消', { cwd, depth: 1, worker: { mode: 'read_only', hasWorkspace: true } }), emptyCallbacks),
     { code: 50001, message: /提前中止/u },
   );
+});
+
+test('旧 MiMo 配置缺少 --pure 时在 acp 子命令前补齐，避免外部插件重复通知', async () => {
+  let launched = [];
+  const engine = new AcpAdapter({
+    id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['acp'], presetId: 'mimo-code',
+  }, (_executable, args) => {
+    launched = args;
+    throw new Error('仅检查启动参数');
+  });
+  await engine.probe({ executablePath: process.execPath }, AbortSignal.timeout(1000));
+  assert.deepEqual(launched, ['--pure', 'acp']);
+  await engine.close();
+});
+
+test('ACP 探测为 OpenCode 与 Gemini 注入通知隔离配置并在结束后清理', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'creaone-acp-notification-env-'));
+  const configHome = join(root, 'xdg');
+  mkdirSync(join(configHome, 'opencode'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  let openCodeRoot;
+  const openCode = new AcpAdapter({
+    id: 'opencode', name: 'OpenCode', command: 'opencode', args: ['acp'], presetId: 'opencode',
+    readEnv: () => ({ XDG_CONFIG_HOME: configHome }),
+  }, (_executable, _args, options) => {
+    openCodeRoot = options.env.XDG_CONFIG_HOME;
+    assert.notEqual(openCodeRoot, configHome);
+    throw new Error('仅检查隔离环境');
+  });
+  t.after(() => openCode.close());
+  await openCode.probe({ executablePath: process.execPath }, AbortSignal.timeout(1000));
+  assert.equal(typeof openCodeRoot, 'string');
+  assert.equal(existsSync(openCodeRoot), false);
+
+  let geminiSettings;
+  const gemini = new AcpAdapter({
+    id: 'gemini-cli', name: 'Gemini CLI', command: 'gemini', args: ['--experimental-acp'], presetId: 'gemini-cli',
+  }, (_executable, _args, options) => {
+    geminiSettings = options.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+    assert.deepEqual(JSON.parse(readFileSync(geminiSettings, 'utf8')), { hooksConfig: { enabled: false } });
+    throw new Error('仅检查隔离环境');
+  });
+  t.after(() => gemini.close());
+  await gemini.probe({ executablePath: process.execPath }, AbortSignal.timeout(1000));
+  assert.equal(typeof geminiSettings, 'string');
+  assert.equal(existsSync(geminiSettings), false);
 });
 
 test('引擎握手超时会换新进程重试一次并继续执行', { timeout: 20000 }, async t => {
@@ -887,6 +957,7 @@ test('OMP 预设使用受限参数：没有直接落盘的工具，写入只经�
   assert.match(preset.description, /暂不承担写入型 Worker/u);
   assert.doesNotMatch(preset.description, /工作区内只读/u);
   assert.deepEqual(OMP_ACP_ARGS[2].split('=')[1].split(','), ['read', 'grep', 'glob', 'todo', 'bash']);
+  assert.ok(OMP_ACP_ARGS.includes('--no-extensions'));
 });
 
 test('按启动参数判断 OMP 写入是否受客户端审批约束：认不出的参数一律按绕过处理', () => {

@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,10 +18,16 @@ import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision } from './native-config.ts';
 import { OMP_ACP_ARGS, isOmpCommand, ompAuthenticationProblem, ompLaunchPolicy, ompMessages } from './omp-acp.ts';
+import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
 import { modelOptions, resolveHarnessExecutable } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
+
+export const QODER_NOTIFICATION_SETTINGS = JSON.stringify({
+  disableAllHooks: true,
+  hooksConfig: { enabled: false },
+});
 
 export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
   { id: 'deepseek-harness', name: 'DeepSeek Harness (ACP)', description: 'DeepSeek 官方编码 Agent Harness（dsh --profile acp）',
@@ -29,17 +35,17 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
   { id: 'opencode', name: 'OpenCode (ACP)', description: 'OpenCode 终端编程 Agent（opencode acp）',
     command: 'opencode', args: ['acp'], defaultModel: '' },
   { id: 'mimo-code', name: 'MiMo Code (ACP)', description: '小米 MiMo Code 编程 Agent（mimo acp）',
-    command: 'mimo', args: ['acp'], defaultModel: '' },
+    command: 'mimo', args: ['--pure', 'acp'], defaultModel: '' },
   { id: 'antigravity', name: 'Antigravity (ACP)', description: 'Google Antigravity CLI（agy acp）',
     command: 'agy', args: ['acp'], defaultModel: '' },
   { id: 'qoder', name: 'Qoder (ACP)', description: 'Qoder 官方编程 Agent（qoder --acp）',
-    command: 'qoder', args: ['--acp'], defaultModel: '' },
+    command: 'qoder', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS], defaultModel: '' },
   { id: 'qoder-cn', name: 'Qoder CN (ACP)', description: 'Qoder 中国版编程 Agent（qodercn --acp）',
-    command: 'qodercn', args: ['--acp'], defaultModel: '' },
+    command: 'qodercn', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS], defaultModel: '' },
   { id: 'zcode', name: 'ZCode (ACP)', description: '智谱 Z.AI ZCode CLI（GLM 模型，经 acp-extension-zcode 桥接为 ACP）',
     command: 'acp-extension-zcode', args: [], defaultModel: '' },
   { id: 'gemini-cli', name: 'Gemini CLI (ACP)', description: 'Google Gemini CLI（通过 ACP 协议接入）',
-    command: 'gemini', args: ['--experimental-acp'], defaultModel: '' },
+    command: 'gemini', args: ['--experimental-acp', '--extensions', 'none'], defaultModel: '' },
   // 可选外部引擎：只出现在「添加 ACP 引擎」的预设里，不进默认模板，也不随安装器分发。
   // 受限参数下没有直接落盘的工具，写入全部经 bash 逐次请求 CreaOne 审批（依据见 omp-acp.ts）。
   { id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）',
@@ -164,10 +170,11 @@ export function createBuiltinAcpHarnesses(): AcpAdapter[] {
   return [
     new AcpAdapter({ id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh', args: ['--profile', 'acp'], presetId: 'deepseek-harness' }),
     new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: 'opencode', args: ['acp'], presetId: 'opencode' }),
-    new AcpAdapter({ id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['acp'], presetId: 'mimo-code' }),
+    new AcpAdapter({ id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['--pure', 'acp'], presetId: 'mimo-code' }),
     new AcpAdapter({ id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], presetId: 'antigravity' }),
-    new AcpAdapter({ id: 'qoder', name: 'Qoder', command: 'qoder', args: ['--acp'], presetId: 'qoder' }),
-    new AcpAdapter({ id: 'qoder-cn', name: 'Qoder CN', command: 'qodercn', args: ['--acp'], presetId: 'qoder-cn' }),
+    new AcpAdapter({ id: 'qoder', name: 'Qoder', command: 'qoder', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS], presetId: 'qoder' }),
+    new AcpAdapter({ id: 'qoder-cn', name: 'Qoder CN', command: 'qodercn', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS],
+      presetId: 'qoder-cn' }),
     new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
   ];
 }
@@ -176,14 +183,32 @@ function hasFlag(args: string[], ...names: string[]) {
   return args.some(arg => names.some(name => arg === name || arg.startsWith(`${name}=`)));
 }
 
-/** 为深度大于 0 的 Antigravity Worker 禁用默认及用户自定义插件，避免全局规则或 MCP 干扰流水线。 */
+function hasFlagValue(args: string[], names: string[], value: string) {
+  return args.some((arg, index) => names.some(name => arg === `${name}=${value}` ||
+    (arg === name && args[index + 1] === value)));
+}
+
+/** 隔离会导致重复系统通知的插件、扩展与 hooks；CreaOne 仍从协议事件统一发送提醒。 */
 export function acpRuntimeArgs(config: Pick<AcpConfig, 'presetId' | 'args'>, depth: number, isolatedGeminiDir?: string): string[] {
-  if (config.presetId !== 'antigravity' || depth <= 0) return [];
   const extra: string[] = [];
-  if (!hasFlag(config.args, '--include-default-customizations')) {
+  if (config.presetId === 'omp' && !hasFlag(config.args, '--no-extensions', '-ne')) {
+    extra.push('--no-extensions');
+  }
+  if ((config.presetId === 'qoder' || config.presetId === 'qoder-cn') &&
+      !config.args.some((arg, index) => arg === '--settings' && config.args[index + 1] === QODER_NOTIFICATION_SETTINGS)) {
+    extra.push('--settings', QODER_NOTIFICATION_SETTINGS);
+  }
+  if (config.presetId === 'gemini-cli' &&
+      !hasFlagValue(config.args, ['--extensions', '-e'], 'none')) {
+    extra.push('--extensions', 'none');
+  }
+  if (config.presetId === 'antigravity' &&
+      !config.args.some((arg, index) => arg === '--include-default-customizations=false' ||
+        (arg === '--include-default-customizations' && config.args[index + 1] === 'false'))) {
     extra.push('--include-default-customizations=false');
   }
-  if (isolatedGeminiDir && !hasFlag(config.args, '--gemini-dir', '--gemini_dir')) {
+  if (config.presetId === 'antigravity' && depth > 0 && isolatedGeminiDir &&
+      !hasFlag(config.args, '--gemini-dir', '--gemini_dir')) {
     extra.push('--gemini-dir', isolatedGeminiDir);
   }
   return extra;
@@ -280,6 +305,20 @@ function environment(overrides: Record<string, string>): NodeJS.ProcessEnv {
   return Object.fromEntries(new Map(entries.map(entry => [entry[0].toUpperCase(), entry])).values());
 }
 
+function prepareGeminiNotificationIsolation(baseEnv: NodeJS.ProcessEnv) {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-gemini-hooks-'));
+  const settings = join(directory, 'system-settings.json');
+  writeFileSync(settings, JSON.stringify({ hooksConfig: { enabled: false } }));
+  return {
+    env: { ...baseEnv, GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings },
+    dispose: async () => {
+      await rm(directory, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }).catch(() => {
+        /* 临时配置目录清理失败不影响轮次结果。 */
+      });
+    },
+  };
+}
+
 export class AcpAdapter implements HarnessAdapter {
   readonly kind = 'acp' as const;
   readonly id: string;
@@ -309,12 +348,18 @@ export class AcpAdapter implements HarnessAdapter {
     return this.id === 'opencode' ? nativeConfigRevision(this.id) : '';
   }
 
-  private connect(executable: string, cwd: string, handlers: RpcHandlers, extraArgs: string[] = []) {
+  private connect(executable: string, cwd: string, handlers: RpcHandlers, extraArgs: string[] = [],
+    runtimeEnv?: NodeJS.ProcessEnv) {
     if (this.stopped) throw new ApiError(40301, 'ACP 引擎已关闭');
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = this.processFactory(executable, [...this.config.args, ...extraArgs], {
-        cwd, env: environment(this.config.readEnv?.() ?? {}),
+      let args = [...this.config.args, ...extraArgs];
+      if (this.config.presetId === 'mimo-code' && !hasFlag(args, '--pure')) {
+        const command = args.findIndex(arg => arg === 'acp');
+        if (command >= 0) args = [...args.slice(0, command), '--pure', ...args.slice(command)];
+      }
+      child = this.processFactory(executable, args, {
+        cwd, env: runtimeEnv ?? environment(this.config.readEnv?.() ?? {}),
       });
     } catch {
       throw new ApiError(50001, '无法启动 ACP 引擎，请检查命令和系统钥匙串');
@@ -405,8 +450,20 @@ export class AcpAdapter implements HarnessAdapter {
       }
       if (canConnect) {
         let rpc: JsonRpcStdio | undefined;
+        let openCodeRuntime: ReturnType<typeof prepareOpenCodeNotificationIsolation> | undefined;
+        let geminiRuntime: ReturnType<typeof prepareGeminiNotificationIsolation> | undefined;
         try {
-          rpc = this.connect(executablePath, homedir(), { notify: () => {}, request: async () => cancelled, closed: () => {} });
+          const baseEnv = environment(this.config.readEnv?.() ?? {});
+          let runtimeEnv: NodeJS.ProcessEnv | undefined;
+          if (this.config.presetId === 'opencode') {
+            openCodeRuntime = prepareOpenCodeNotificationIsolation(baseEnv, homedir());
+            runtimeEnv = openCodeRuntime.env;
+          } else if (this.config.presetId === 'gemini-cli') {
+            geminiRuntime = prepareGeminiNotificationIsolation(baseEnv);
+            runtimeEnv = geminiRuntime.env;
+          }
+          rpc = this.connect(executablePath, homedir(), { notify: () => {}, request: async () => cancelled, closed: () => {} },
+            acpRuntimeArgs(this.config, 0), runtimeEnv);
           result = await this.initialize(rpc, signal);
           reason = null;
           let sessionError: unknown;
@@ -452,6 +509,8 @@ export class AcpAdapter implements HarnessAdapter {
           }
         } finally {
           if (rpc) await this.disconnect(rpc);
+          await openCodeRuntime?.dispose();
+          await geminiRuntime?.dispose();
         }
       }
       signal.throwIfAborted();
@@ -570,6 +629,8 @@ export class AcpAdapter implements HarnessAdapter {
     const workerAssessmentRoot = request.worker?.worktreeRoot ??
       (request.worker?.mode === 'read_only' ? request.cwd : undefined);
     let isolatedGeminiDir: string | undefined;
+    let openCodeRuntime: ReturnType<typeof prepareOpenCodeNotificationIsolation> | undefined;
+    let geminiRuntime: ReturnType<typeof prepareGeminiNotificationIsolation> | undefined;
     let sessionId = '';
     let prompting = false;
     let delivered = false;
@@ -628,8 +689,17 @@ export class AcpAdapter implements HarnessAdapter {
       if (this.config.presetId === 'antigravity' && depth > 0 && !hasFlag(this.config.args, '--gemini-dir', '--gemini_dir')) {
         isolatedGeminiDir = mkdtempSync(join(tmpdir(), 'creaone-agy-worker-'));
       }
+      const baseEnv = environment(this.config.readEnv?.() ?? {});
+      let runtimeEnv: NodeJS.ProcessEnv | undefined;
+      if (this.config.presetId === 'opencode') {
+        openCodeRuntime = prepareOpenCodeNotificationIsolation(baseEnv, cwd);
+        runtimeEnv = openCodeRuntime.env;
+      } else if (this.config.presetId === 'gemini-cli') {
+        geminiRuntime = prepareGeminiNotificationIsolation(baseEnv);
+        runtimeEnv = geminiRuntime.env;
+      }
       const extraArgs = acpRuntimeArgs(this.config, depth, isolatedGeminiDir);
-      rpc = this.connect(executable, cwd, handlers, extraArgs);
+      rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
       let init: Awaited<ReturnType<AcpAdapter['initialize']>>;
       try {
         init = await this.initialize(rpc, signal);
@@ -639,7 +709,7 @@ export class AcpAdapter implements HarnessAdapter {
         if (signal.aborted || !isHandshakeTimeout(error)) throw error;
         await this.disconnect(rpc);
         signal.throwIfAborted();
-        rpc = this.connect(executable, cwd, handlers, extraArgs);
+        rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
         init = await this.initialize(rpc, signal);
       }
       signal.throwIfAborted();
@@ -659,7 +729,7 @@ export class AcpAdapter implements HarnessAdapter {
           if (!rpc.alive) {
             await this.disconnect(rpc);
             signal.throwIfAborted();
-            rpc = this.connect(executable, cwd, handlers, extraArgs);
+            rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
             init = await this.initialize(rpc, signal);
             setup = setupSession(init.capabilities.canInjectMcp);
           }
@@ -763,6 +833,8 @@ export class AcpAdapter implements HarnessAdapter {
             /* 临时配置目录清理失败不影响轮次结果。 */
           });
         }
+        await openCodeRuntime?.dispose();
+        await geminiRuntime?.dispose();
       }
     }
   }

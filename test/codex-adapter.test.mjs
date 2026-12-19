@@ -7,8 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
+import { CODEX_APP_SERVER_ARGS, CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { externalProfileIdentity } from '../src/runtime/harnesses/external-sessions-util.ts';
+
+test('Codex 托管进程关闭 hooks 和外部 notify 命令，由 CreaOne 统一发送通知', () => {
+  assert.deepEqual([...CODEX_APP_SERVER_ARGS], ['app-server', '--disable', 'hooks', '-c', 'notify=[]']);
+});
 
 function replaceFile(path, content) {
   const temporary = `${path}.${process.pid}.tmp`;

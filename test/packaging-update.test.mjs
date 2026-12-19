@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { APP_USER_MODEL_ID } from '../electron/app-identity.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
 import { startRuntime } from '../src/runtime/server.ts';
@@ -159,7 +160,7 @@ test('更新源取数实现可注入，取数失败时给出可读原因', async
 test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完整', () => {
   const pkg = JSON.parse(read('package.json'));
   const config = parse(read('electron-builder.yml').toString());
-  assert.equal(config.appId, 'com.creaone.workbench');
+  assert.equal(config.appId, APP_USER_MODEL_ID);
   assert.equal(config.productName, 'CreaOne');
   assert.deepEqual(config.win.target, ['nsis']);
   assert.deepEqual(config.mac.target, ['dmg']);
@@ -186,6 +187,9 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   const png = read('build/icon.png');
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);
+  const notificationIcon = read('assets/brand/app-icon.png');
+  assert.equal(notificationIcon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.deepEqual([notificationIcon.readUInt32BE(16), notificationIcon.readUInt32BE(20)], [512, 512]);
   const ico = read('build/icon.ico');
   assert.equal(ico.readUInt16LE(2), 1);
   const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
@@ -212,6 +216,10 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   }
   assert.ok(config.files.includes('assets/brand/*.png'));
   assert.ok(config.files.includes('assets/brand/*.ico'));
+  const mainSource = read('electron/main.ts').toString();
+  assert.match(mainSource, /app\.setAppUserModelId\(APP_USER_MODEL_ID\)/u);
+  assert.match(mainSource, /app\.dock\?\.setIcon\(appIcon\(\)\)/u);
+  assert.match(mainSource, /new Notification\(\{ title, body, icon: appIcon\(\) \}\)/u);
   assert.match(read('electron/main.ts').toString(), /process\.platform === 'win32' \? 'tray-win\.ico'/u);
   assert.ok(statSync(new URL('../assets/builtin/plugins/.keep', import.meta.url)).isFile());
   const workflowText = read('.github/workflows/release.yml').toString();
