@@ -606,6 +606,89 @@ test('最终验证写出的构建产物按新内容复验一次，持续变化�
   assert.match(blocked.error ?? '', /工作区内容发生变化，结果已过期/u);
 });
 
+test('多条必需验证逐条绑定最终内容，后项改变测试依赖后会复验前项并阻断失败', { timeout: 60_000 }, async t => {
+  exposeNpmRuntime(t);
+  const { engine, home, store } = engineFixture(t);
+  writeFileSync(join(home, 'package.json'), JSON.stringify({
+    scripts: { test: 'node test.cjs', build: 'node build.cjs' },
+  }));
+  writeFileSync(join(home, 'test.cjs'), [
+    "const fs = require('node:fs');",
+    "if (fs.existsSync('dependency.txt')) { console.error('构建改变了测试依赖'); process.exit(1); }",
+  ].join('\n'));
+  writeFileSync(join(home, 'build.cjs'), [
+    "const fs = require('node:fs');",
+    "fs.writeFileSync('dependency.txt', '已构建');",
+  ].join('\n'));
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['writer', 'gate']], { requiredActions: ['npm_test', 'npm_build'] });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '多条验证绑定最终内容',
+    triggerSource: 'manual', triggerReason: '真实 npm 复验测试',
+  });
+  const waiting = await until(() => engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const gate = waiting.state.nodes.gate;
+  engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision, validationActions: ['npm_test', 'npm_build'],
+  });
+  const blocked = await until(() => engine.run(waiting.id), run => ['completed', 'blocked'].includes(run.status), 30_000);
+  assert.equal(blocked.status, 'blocked', blocked.error);
+  assert.match(blocked.error ?? '', /必需验证 npm_test 未通过/u);
+  assert.equal(storeHasReport(store, blocked.id), false);
+  const validations = new Map(blocked.state.validations.map(result => [result.actionId, result]));
+  assert.equal(validations.get('npm_test').status, 'failed');
+  assert.equal(validations.get('npm_test').finalContentDigest, undefined);
+  assert.equal(validations.get('npm_build').status, 'passed');
+  assert.equal(validations.get('npm_test').contentDigest, validations.get('npm_build').contentDigest);
+});
+
+test('多条必需验证中后项改变内容时，前项按原审批复验到同一最终内容后才完成', async t => {
+  exposeNpmRuntime(t);
+  const success = {
+    stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null,
+  };
+  const calls = [];
+  const { engine, home } = engineFixture(t, undefined, {
+    projectActionExecutor: async (_executable, args, cwd) => {
+      const script = args.at(-1);
+      calls.push(script);
+      if (script === 'build') writeFileSync(join(cwd, 'dependency.txt'), '稳定构建产物');
+      return success;
+    },
+  });
+  writeFileSync(join(home, 'package.json'), JSON.stringify({
+    scripts: { test: 'node test.cjs', build: 'node build.cjs' },
+  }));
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['writer', 'gate']], { requiredActions: ['npm_test', 'npm_build'] });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '多条验证复验通过',
+    triggerSource: 'manual', triggerReason: '复验通过测试',
+  });
+  const waiting = await until(() => engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const gate = waiting.state.nodes.gate;
+  engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision, validationActions: ['npm_test', 'npm_build'],
+  });
+  const completed = await until(() => engine.run(waiting.id), run => ['completed', 'blocked'].includes(run.status));
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.deepEqual(calls, ['test', 'build', 'build', 'test']);
+  const validations = new Map(completed.state.validations.map(result => [result.actionId, result]));
+  assert.equal(validations.get('npm_test').status, 'passed');
+  assert.match(validations.get('npm_test').summary, /后续验证更新了最终内容，已按原审批重新执行/u);
+  assert.equal(validations.get('npm_test').contentDigest, validations.get('npm_build').contentDigest);
+  assert.equal(validations.get('npm_test').finalContentDigest, validations.get('npm_build').finalContentDigest);
+  assert.equal(validations.get('npm_test').contentDigest, validations.get('npm_test').finalContentDigest);
+});
+
 test('停止运行会取消在途最终验证，迟到结果不能改成完成或写交付报告', async t => {
   exposeNpmRuntime(t);
   const started = Promise.withResolvers();

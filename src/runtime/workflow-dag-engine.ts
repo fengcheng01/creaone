@@ -793,89 +793,144 @@ export class DagWorkflowEngine {
 
   /**
    * 项目验证只针对所有节点停止写入后的最终候选执行一次。审批时冻结命令和配置摘要，
-   * 执行前后核对整个工作区内容；中间失败或内容漂移都会阻断，不用更早的通过结果覆盖。
+   * 每条通过结果都必须绑定到同一份最终内容。后续验证改变工作区时，用原审批复验受影响的旧结果；
+   * 单条命令连续两次仍改变内容、复验失败或无法收敛都会阻断，不把更早的通过结果记到最终内容上。
    */
   private async validateFinalCandidate(run: DagWorkflowRun, signal: AbortSignal) {
     run.state.validations ??= [];
     const required = [...new Set(run.workflow.requiredActions ?? [])] as ProjectActionId[];
     if (!required.length) return true;
     if (signal.aborted) return false;
-    if (required.every(action => run.state.validations.some(result =>
-      result.actionId === action && result.status === 'passed' && result.contentDigest === result.finalContentDigest))) return true;
     const rootPath = this.store.workspace(run.workspaceId).rootPath;
     if (!rootPath) {
       run.error = '模板声明了必需项目验证，但当前工作区没有可用目录';
       return false;
     }
     const grants = this.validationGrants.get(run.id) ?? [];
-    const before = await captureWorkspaceFingerprint(rootPath);
-    if (signal.aborted) return false;
-    let contentDigest = before.fingerprint?.digest;
-    if (!contentDigest) {
-      run.error = `无法核对最终交付内容，未执行必需验证：${before.reason ?? '工作区摘要不可用'}`;
-      return false;
-    }
-    const results = [];
+    const freshConfig = () => this.store.getWorkspaceProjectActions(run.workspaceId);
+    const currentDigest = (actionId: ProjectActionId) => isNpmProjectAction(actionId)
+      ? npmProjectActionContext(actionId, rootPath)?.configurationDigest
+      : validationGrantConfigDigest(freshConfig());
+    const captureContent = async (phase: string) => {
+      const capture = await captureWorkspaceFingerprint(rootPath);
+      if (signal.aborted) return undefined;
+      const digest = capture.fingerprint?.digest;
+      if (!digest) run.error = `无法核对${phase}：${capture.reason ?? '工作区摘要不可用'}`;
+      return digest;
+    };
+    type ValidationRecord = DagRunState['validations'][number];
+    const results = new Map<ProjectActionId, ValidationRecord>();
     for (const actionId of required) {
-      const grant = grants.find(item => item.actionId === actionId);
-      if (!grant) {
-        run.error = `必需验证 ${actionId} 还没有得到人工批准，不能继续交付`;
-        return false;
-      }
-      const freshConfig = () => this.store.getWorkspaceProjectActions(run.workspaceId);
-      const currentDigest = () => isNpmProjectAction(actionId)
-        ? npmProjectActionContext(actionId, rootPath)?.configurationDigest
-        : validationGrantConfigDigest(freshConfig());
-      if (!grant.configurationDigest || currentDigest() !== grant.configurationDigest) {
-        run.error = `必需验证 ${actionId} 的命令或运行配置在批准后发生变化，需要重新确认`;
-        return false;
-      }
-      let rerun = false;
-      let output!: Awaited<ReturnType<typeof executeProjectAction>>;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (signal.aborted) return false;
-        output = await executeProjectAction(
-          actionId, freshConfig(), rootPath, signal, this.options.projectActionExecutor, () =>
-            !signal.aborted && currentDigest() === grant.configurationDigest,
-        );
-        if (signal.aborted) return false;
-        if (currentDigest() !== grant.configurationDigest) {
-          run.error = `必需验证 ${actionId} 执行期间配置发生变化，结果已作废`;
-          return false;
-        }
-        if (output.status !== 'passed' || attempt > 0) break;
-        const afterAction = await captureWorkspaceFingerprint(rootPath);
-        if (signal.aborted) return false;
-        const nextDigest = afterAction.fingerprint?.digest;
-        if (!nextDigest) {
-          run.error = `无法核对必需验证 ${actionId} 后的工作区内容：${afterAction.reason ?? '工作区摘要不可用'}`;
-          return false;
-        }
-        if (nextDigest === contentDigest) break;
-        contentDigest = nextDigest;
-        rerun = true;
-      }
-      results.push({
-        actionId, status: output.status,
-        summary: output.summary + (rerun ? '；命令执行期间工作区内容有变化，已按变化后的内容重新执行' : ''),
-        configDigest: grant.configurationDigest, contentDigest, executedAt: output.executedAt,
-      });
-      run.state.validations = [...run.state.validations.filter(item => item.actionId !== actionId), results.at(-1)!];
-      if (output.status !== 'passed') {
-        run.error = `必需验证 ${actionId} 未通过：${output.summary}`;
-        return false;
-      }
+      const existing = [...run.state.validations].reverse().find(item => item.actionId === actionId);
+      if (existing) results.set(actionId, existing);
     }
-    const after = await captureWorkspaceFingerprint(rootPath);
+    const record = (actionId: ProjectActionId, result: ValidationRecord) => {
+      results.set(actionId, result);
+      run.state.validations = [...run.state.validations.filter(item => item.actionId !== actionId), result];
+    };
+    let contentDigest = await captureContent('最终交付内容');
     if (signal.aborted) return false;
-    const finalContentDigest = after.fingerprint?.digest;
-    if (!finalContentDigest || finalContentDigest !== contentDigest) {
-      run.error = '必需验证通过后工作区内容发生变化，结果已过期，禁止交付';
-      return false;
+    if (!contentDigest) return false;
+
+    // 每轮只复验与当前内容不一致的结果；有界重试防止多条命令反复改写工作区时无限执行。
+    for (let pass = 0; pass <= required.length; pass++) {
+      for (const actionId of required) {
+        if (signal.aborted) return false;
+        const configurationDigest = currentDigest(actionId);
+        const previous = results.get(actionId);
+        if (previous?.status === 'passed' && previous.contentDigest === contentDigest &&
+            configurationDigest && previous.configDigest === configurationDigest) continue;
+        const grant = grants.find(item => item.actionId === actionId);
+        if (!grant) {
+          run.error = `必需验证 ${actionId} 还没有得到人工批准，不能继续交付`;
+          return false;
+        }
+        if (!grant.configurationDigest || configurationDigest !== grant.configurationDigest) {
+          run.error = `必需验证 ${actionId} 的命令或运行配置在批准后发生变化，需要重新确认`;
+          return false;
+        }
+        const staleRerun = previous?.status === 'passed' && previous.contentDigest !== contentDigest;
+        let rerun = false;
+        let testedDigest: string = contentDigest;
+        let output!: Awaited<ReturnType<typeof executeProjectAction>>;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (signal.aborted) return false;
+          output = await executeProjectAction(
+            actionId, freshConfig(), rootPath, signal, this.options.projectActionExecutor, () =>
+              !signal.aborted && currentDigest(actionId) === grant.configurationDigest,
+          );
+          if (signal.aborted) return false;
+          if (currentDigest(actionId) !== grant.configurationDigest) {
+            run.error = `必需验证 ${actionId} 执行期间配置发生变化，结果已作废`;
+            return false;
+          }
+          const after = await captureContent(`必需验证 ${actionId} 后的工作区内容`);
+          if (signal.aborted) return false;
+          if (!after) return false;
+          if (output.status !== 'passed') {
+            contentDigest = after;
+            record(actionId, {
+              actionId, status: output.status, summary: output.summary,
+              configDigest: grant.configurationDigest, contentDigest: testedDigest, executedAt: output.executedAt,
+            });
+            run.error = `必需验证 ${actionId} 未通过：${output.summary}`;
+            return false;
+          }
+          if (after === testedDigest) {
+            contentDigest = after;
+            break;
+          }
+          if (attempt === 0) {
+            contentDigest = after;
+            testedDigest = after;
+            rerun = true;
+            continue;
+          }
+          contentDigest = after;
+          record(actionId, {
+            actionId, status: output.status, summary: output.summary,
+            configDigest: grant.configurationDigest, contentDigest: testedDigest, executedAt: output.executedAt,
+          });
+          run.error = `必需验证 ${actionId} 连续两次执行后工作区内容发生变化，结果已过期，禁止交付`;
+          return false;
+        }
+        const notes = [
+          ...(rerun ? ['命令执行期间工作区内容有变化，已按变化后的内容重新执行'] : []),
+          ...(staleRerun ? ['后续验证更新了最终内容，已按原审批重新执行'] : []),
+        ];
+        record(actionId, {
+          actionId, status: output.status,
+          summary: output.summary + (notes.length ? '；' + notes.join('；') : ''),
+          configDigest: grant.configurationDigest, contentDigest: testedDigest, executedAt: output.executedAt,
+        });
+        contentDigest = testedDigest;
+      }
+      const finalContentDigest = await captureContent('最终交付内容');
+      if (signal.aborted) return false;
+      if (!finalContentDigest) return false;
+      contentDigest = finalContentDigest;
+      if (required.every(actionId => {
+        const result = results.get(actionId);
+        return result?.status === 'passed' && result.contentDigest === finalContentDigest;
+      })) {
+        run.state.validations = run.state.validations.map(item => {
+          const actionId = item.actionId as ProjectActionId;
+          const result = results.get(actionId);
+          return result ? { ...result, finalContentDigest } : item;
+        });
+        return true;
+      }
     }
-    run.state.validations = run.state.validations.map(result =>
-      required.includes(result.actionId as ProjectActionId) ? { ...result, finalContentDigest } : result);
-    return true;
+    const stale = required.filter(actionId => {
+      const result = results.get(actionId);
+      return result?.status !== 'passed' || result.contentDigest !== contentDigest;
+    });
+    run.state.validations = run.state.validations.map(item =>
+      required.includes(item.actionId as ProjectActionId) ? { ...item, finalContentDigest: undefined } : item);
+    run.error = stale.length
+      ? `必需验证 ${stale.join('、')} 的结果没有绑定到同一份最终内容，已过期，禁止交付`
+      : '必需验证结果未能在稳定工作区上全部通过，已过期，禁止交付';
+    return false;
   }
 
   private async dispatchNode(runId: string, nodeId: string, attemptId: string) {
