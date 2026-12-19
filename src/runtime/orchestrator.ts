@@ -5,15 +5,18 @@ import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeFileState, MergeTaskResult, ProjectActionId, Publish,
-  ReasoningLevel, Session, WorkflowModelBinding, WorkflowTraceEntry, WorkflowValidationResult,
+  AgentTaskDraft, AgentTaskRecord, CancelTaskResult, DiscardTaskResult, DraftPreview, DraftSubmitInput, DraftSubmitResult,
+  HarnessId, MergeFileState, MergeTaskResult, ProjectActionId, Publish, ReasoningLevel, Session, ToolGroupId,
+  WorkflowModelBinding, WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
+import { classifyDraftFiles, detectSecret, draftPreviewDigest, maxSecretScanBytes } from './task-draft.ts';
+import type { TreeEntry } from './task-draft.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import { classifyWorkflowToolOperation } from '../../common/workflow-review.ts';
 import { publicAgentTask } from '../storage/db.ts';
 import type { Store, StoredAgentTask } from '../storage/db.ts';
-import { captureTree, changedFiles, detectGitRepo } from '../storage/git-checkpoints.ts';
+import { captureTree, changedFiles, detectGitRepo, entries, git } from '../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
@@ -45,6 +48,8 @@ export interface OrchestratorContext {
   /** Master 轮次生命周期。MCP 单次请求的 signal 在响应结束后会中止，不能用来取消其派生的后台 Worker。 */
   parentSignal?: AbortSignal;
   captureWorkspaceDiff?: boolean;
+  /** 本轮按需加载的工具组：只增加 CreaOne 提供的工具，每个工具仍走原有审批。 */
+  toolGroups?: readonly ToolGroupId[];
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -88,7 +93,9 @@ type Work = {
   reasoning?: ReasoningLevel;
   validationGrants?: readonly WorkerValidationGrant[];
   validationCwd?: string;
-  pendingValidationCalls: Map<string, { actionId: ProjectActionId; testedContentDigest?: string }>;
+  pendingValidationCalls: Map<string, {
+    actionId: ProjectActionId; testedContentDigest?: string; contentScope?: WorkflowValidationResult['contentScope'];
+  }>;
   validationResults: WorkflowValidationResult[];
   dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
@@ -122,6 +129,12 @@ interface Options {
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
   /** 仅记录真实执行返回的项目验证结果，供编排交付门禁使用。 */
   onTaskValidationResult?(task: AgentTaskRecord, result: WorkflowValidationResult): void;
+  /** 试改送审后把新候选登记到所属编排阶段；旧候选上的验证与审测随之失效。 */
+  onDraftSubmitted?(task: AgentTaskRecord, draft: AgentTaskDraft): void;
+  /** 所属编排运行仍在执行等不允许送审的情况；没有返回值时没有额外限制。 */
+  draftBlockers?(task: AgentTaskRecord): string[];
+  /** 用户在改动区采纳了任务工作树后，把合并事实登记到所属编排阶段；失败不改变已完成的合并。 */
+  onTaskMerged?(task: AgentTaskRecord, mergedFiles: string[]): void | Promise<void>;
   /** 最后一个后台 Worker 退出后通知会话空闲；只应在没有 queued/running Worker 时调用。 */
   onSettled?(sessionId: string): void;
   withRepoLock<T>(sessionId: string, repo: string, callback: () => Promise<T>): Promise<T>;
@@ -289,6 +302,14 @@ export class OrchestratorEngine {
     const { workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
     let modelId = requestedModelId;
     const adapter = this.options.registry.get(workerHarness);
+    if (mode === 'workspace_write' && adapter.capabilities?.writesBypassApproval === true) {
+      throw new ApiError(40301, '该引擎的写入工具不经过 CreaOne 审批，不能承担写入型 Worker；请改用受限启动参数，或以只读模式派单');
+    }
+    // 受限预设不是沙箱的引擎（目前是 OMP）在任何启动参数下都不承担写入型 Worker，只读派单不受影响。
+    if (mode === 'workspace_write' && adapter.capabilities?.supportsWriteWorker === false) {
+      throw new ApiError(40301, '该引擎暂不承担写入型 Worker：受限预设只约束引擎自带的写入工具，不是沙箱。'
+        + '请以只读模式派单，或改用其它引擎');
+    }
     const session = this.store.session(ctx.sessionId);
     const { rootPath } = this.store.workspace(session.workspaceId);
     const cwd = rootPath ?? hostHomeDirectory();
@@ -602,8 +623,14 @@ export class OrchestratorEngine {
               const pendingValidation = callId ? work.pendingValidationCalls.get(callId) : undefined;
               if (callId && pendingValidation) {
                 work.pendingValidationCalls.delete(callId);
-                const testedContent = pendingValidation.testedContentDigest
-                  ? { testedContentDigest: pendingValidation.testedContentDigest } : {};
+                const testedContent = {
+                  ...(pendingValidation.testedContentDigest
+                    ? { testedContentDigest: pendingValidation.testedContentDigest } : {}),
+                  ...(pendingValidation.contentScope ? { contentScope: pendingValidation.contentScope } : {}),
+                };
+                // 实际执行的命令来自计划批准时冻结的授权，不取模型自述。
+                const grantedCommand = work.validationGrants?.find(item => item.actionId === pendingValidation.actionId)?.command;
+                const command = grantedCommand ? { commandPreview: grantedCommand } : {};
                 const structured = parsedAction?.success && parsedAction.data.actionId === pendingValidation.actionId
                   ? parsedAction.data : undefined;
                 const timestamp = now();
@@ -618,6 +645,8 @@ export class OrchestratorEngine {
                         ? 'failed' : structured.status,
                       summary: structured.summary,
                       exitCode: structured.exitCode,
+                      ...command,
+                      ...(structured.testStats ? { testStats: structured.testStats } : {}),
                       executedAt: structured.executedAt,
                       recordedAt: timestamp,
                       callId,
@@ -633,6 +662,7 @@ export class OrchestratorEngine {
                         : exitCode !== undefined
                           ? `项目验证命令执行失败（退出码 ${exitCode}）`
                           : '项目验证命令执行失败',
+                      ...command,
                       ...(exitCode !== undefined ? { exitCode } : {}),
                       executedAt: timestamp,
                       recordedAt: timestamp,
@@ -651,6 +681,8 @@ export class OrchestratorEngine {
                     ? 'failed' : structured.status,
                   summary: structured.summary,
                   exitCode: structured.exitCode,
+                  ...(structured.commandPreview ? { commandPreview: structured.commandPreview } : {}),
+                  ...(structured.testStats ? { testStats: structured.testStats } : {}),
                   executedAt: structured.executedAt,
                   recordedAt: timestamp,
                   callId,
@@ -859,11 +891,16 @@ export class OrchestratorEngine {
   private async captureValidationContent(work: Work, actionId: ProjectActionId, callId: string, cwd?: string) {
     const existing = work.pendingValidationCalls.get(callId);
     if (existing?.actionId === actionId && existing.testedContentDigest) return;
-    const capture = await captureWorkspaceFingerprint(this.validationContentRoot(work, cwd))
+    const root = this.validationContentRoot(work, cwd);
+    const capture = await captureWorkspaceFingerprint(root)
       .catch(() => ({ fingerprint: undefined, reason: '无法读取工作区内容' }));
+    // 只有绑定到主工作区根的结果才能和审测记录的工作区摘要对应；隔离工作树的摘要属于另一棵树。
+    const contentScope = work.task.worktreePath ? 'worktree' as const
+      : root && root === work.workspaceRoot ? 'workspace' as const : undefined;
     work.pendingValidationCalls.set(callId, {
       actionId,
       ...(capture.fingerprint ? { testedContentDigest: capture.fingerprint.digest } : {}),
+      ...(contentScope ? { contentScope } : {}),
     });
   }
 
@@ -1106,6 +1143,171 @@ export class OrchestratorEngine {
     return this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
   }
 
+  /**
+   * 试改送审的只读预览：只对 CreaOne 创建的工作树有效，列出目标分支、候选范围与不带入的文件。
+   * 不改动工作树、分支、登记引用或主工作区。
+   */
+  async draftPreview(sessionId: string, taskId: string): Promise<DraftPreview> {
+    return (await this.draftState(sessionId, taskId)).preview;
+  }
+
+  /** 预览与送审共用的一次完整计算；送审在仓库锁内会用它再核对一遍。 */
+  private async draftState(sessionId: string, taskId: string) {
+    const task = this.ownedTask(sessionId, taskId);
+    const blockers: string[] = [];
+    if (task.status !== 'completed') blockers.push('只有已完成、尚未采纳的任务才能把试改送审');
+    if (!task.worktreePath || !task.baseTree) blockers.push('该任务没有 CreaOne 创建的工作树，试改送审只支持受管工作树');
+    const scope = this.scope(sessionId);
+    const repo = scope ? detectGitRepo(scope) : null;
+    if (!scope || !repo) blockers.push('主工作区仓库不可用，无法确定候选要合入的位置');
+    blockers.push(...(this.options.draftBlockers?.(publicAgentTask(task)) ?? []));
+    const preview: DraftPreview = {
+      taskId, role: task.role, worktreeBranch: task.worktreeBranch,
+      target: { repoRoot: repo ?? '', branch: null, head: null },
+      files: [], additions: 0, deletions: 0, trial: { files: 0, additions: 0, deletions: 0 },
+      excluded: [], blockers, canSubmit: false, previewDigest: '', previewedAt: now(),
+    };
+    const state = {
+      preview, tree: '', agentEntries: null as Map<string, TreeEntry> | null,
+      overrides: [] as AgentTaskDraft['overrides'],
+    };
+    if (blockers.length) return state;
+    let current: Awaited<ReturnType<GitWorktrees['previewWorktree']>>;
+    try {
+      const [branch, head] = await Promise.all([
+        git(repo!, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFailure: true }),
+        git(repo!, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true }),
+      ]);
+      preview.target = { repoRoot: repo!, branch: branch.toString('utf8').trim() || null, head: head.toString('utf8').trim() || null };
+      current = await this.worktrees.previewWorktree(repo!, task.worktreePath!, task.baseTree!);
+    } catch (error) {
+      if (!(error instanceof ApiError) || ![40301, 40401, 50001].includes(error.code)) throw error;
+      blockers.push('受管工作树已不存在或无法读取，原试改无法送审');
+      return state;
+    }
+    const [agentEntries, currentEntries, baseEntries] = await Promise.all([
+      current.agentTree ? entries(repo!, current.agentTree) : Promise.resolve(null),
+      entries(repo!, current.tree),
+      entries(repo!, task.baseTree!),
+    ]);
+    const stats = new Map(current.files.map(file => [file.filePath, { additions: file.additions, deletions: file.deletions }]));
+    for (const file of classifyDraftFiles({ current: currentEntries, base: baseEntries, agent: agentEntries, stats })) {
+      // 只扫描试改触碰的文本文件；Agent 原有内容在派单时已经过工具审批，不重复判定。
+      if (file.origin === 'agent') continue;
+      const entry = currentEntries.get(file.filePath);
+      if (!entry) continue;
+      let secret: string | null = null;
+      try {
+        const size = Number((await git(repo!, ['cat-file', '-s', entry.hash])).toString('utf8').trim());
+        secret = size <= maxSecretScanBytes ? detectSecret(await git(repo!, ['cat-file', 'blob', entry.hash])) : null;
+      } catch {
+        secret = '无法读取文件内容以确认是否含密钥';
+      }
+      if (!secret) continue;
+      // 试改新增的文件直接排除；试改修改的文件换回 Agent 原候选的版本，都不把疑似密钥带进候选。
+      state.overrides.push({ path: file.filePath, entry: agentEntries?.get(file.filePath) ?? null });
+      preview.excluded.push({ filePath: file.filePath, reason: `含疑似密钥（${secret}），未带入候选` });
+    }
+    // 预览清单与摘要都出自同一次读取到的树，之后的磁盘变化不进入预览。
+    state.tree = current.tree;
+    const candidateTree = await this.worktrees.candidateTree(repo!, current.tree, state.overrides);
+    const changes = await changedFiles(repo!, task.baseTree!, candidateTree, '二进制文件，可采纳工作树版本');
+    const changeStats = new Map(changes.map(file => [file.filePath, { additions: file.additions, deletions: file.deletions }]));
+    state.agentEntries = agentEntries;
+    preview.files = classifyDraftFiles({ current: await entries(repo!, candidateTree), base: baseEntries, agent: agentEntries, stats: changeStats });
+    preview.additions = changes.reduce((sum, item) => sum + item.additions, 0);
+    preview.deletions = changes.reduce((sum, item) => sum + item.deletions, 0);
+    const trial = preview.files.filter(file => file.origin !== 'agent');
+    preview.trial = {
+      files: trial.length, additions: trial.reduce((sum, item) => sum + item.additions, 0),
+      deletions: trial.reduce((sum, item) => sum + item.deletions, 0),
+    };
+    if (!trial.length) {
+      if (preview.excluded.length) blockers.push('试改内容全部被排除，没有可送审的改动');
+      else if (task.draft) {
+        // 工作树被改回 Agent 原始内容：允许再送审一次，把候选换回原始内容。
+        preview.note = '工作树已回到 Agent 原始改动，送审会把候选换回原始内容，之前送审的试改不再采纳。';
+      } else blockers.push('工作树里没有新的试改：当前内容与 Agent 候选一致');
+    }
+    preview.blockers = blockers;
+    preview.canSubmit = blockers.length === 0;
+    preview.previewDigest = draftPreviewDigest({
+      taskId, agentTree: current.agentTree, currentTree: current.tree, target: preview.target,
+      automaticExclusions: preview.excluded.map(item => item.filePath),
+    });
+    return state;
+  }
+
+  /**
+   * 用户确认预览后，把预览时核对过的那份内容冻结为候选并登记到任务：不移动工作树、不切分支、不提交、不推送。
+   * 候选只从核对过的树对象生成，确认之后写到工作树里的内容不会进入候选，采纳时会提示重新预览。
+   * 同一份预览重复提交不会生成新的候选；预览后试改或目标分支有变化时要求重新预览。
+   */
+  async draftSubmit(sessionId: string, taskId: string, input: DraftSubmitInput): Promise<DraftSubmitResult> {
+    if (input.confirmed !== true) throw new ApiError(40001, '请先核对预览再确认送审');
+    if (!/^[a-f0-9]{64}$/u.test(input.previewDigest)) throw new ApiError(40001, '预览摘要无效，请重新预览');
+    const exclude = [...new Set(input.excludeFiles ?? [])];
+    const same = (left: readonly string[]) => left.length === exclude.length && left.every(item => exclude.includes(item));
+    /** 返回已登记的同一份候选；预览过期、无法送审或排除项无效时直接报错。 */
+    const check = (
+      { preview }: Awaited<ReturnType<OrchestratorEngine['draftState']>>, task: StoredAgentTask,
+    ): DraftSubmitResult | undefined => {
+      if (!preview.canSubmit) throw new ApiError(40001, preview.blockers[0] ?? '当前没有可送审的试改');
+      if (preview.previewDigest !== input.previewDigest) {
+        throw new ApiError(40901, '试改或目标分支在预览后发生了变化，请重新预览再送审');
+      }
+      for (const path of exclude) {
+        if (!preview.files.some(file => file.filePath === path && file.excludable)) {
+          throw new ApiError(40001, `「${path}」不是可以排除的试改文件，请重新预览`);
+        }
+      }
+      const draft = task.draft;
+      if (draft?.previewDigest === preview.previewDigest && same(draft.excludeFiles)) {
+        return { task: publicAgentTask(task), candidateTree: draft.candidateTree, previewDigest: preview.previewDigest, reused: true };
+      }
+      return undefined;
+    };
+    const reused = check(await this.draftState(sessionId, taskId), this.ownedTask(sessionId, taskId));
+    if (reused) {
+      // 上次送审若在登记阶段中断，这里补登记；已登记过则不重复作废验证结果。
+      const draft = this.ownedTask(sessionId, taskId).draft;
+      if (draft) this.options.onDraftSubmitted?.(reused.task, draft);
+      return reused;
+    }
+    const scope = this.scope(sessionId), repo = detectGitRepo(scope);
+    if (!scope || !repo) throw new ApiError(40301, '主工作区仓库不可用，无法送审');
+    if (this.merging.has(taskId) || this.discarding.has(taskId)) throw new ApiError(40301, '该工作树正在处理');
+    return this.options.withRepoLock(sessionId, repo, async (): Promise<DraftSubmitResult> => {
+      // 等待仓库锁期间试改、目标分支或任务状态可能又变了，锁内重新核对。
+      const latest = this.ownedTask(sessionId, taskId);
+      const checked = await this.draftState(sessionId, taskId);
+      const again = check(checked, latest);
+      if (again) return again;
+      const { preview } = checked;
+      const overrides: AgentTaskDraft['overrides'] = [
+        ...checked.overrides,
+        ...exclude.map(path => ({ path, entry: checked.agentEntries?.get(path) ?? null })),
+      ];
+      // 候选直接出自刚才核对过的树对象：复核之后才写到磁盘上的内容没有经过确认，不能进入候选。
+      const candidateTree = await this.worktrees.candidateTree(repo, checked.tree, overrides);
+      const files = await changedFiles(repo, latest.baseTree!, candidateTree, '二进制文件，可采纳工作树版本');
+      if (!files.length) throw new ApiError(40001, '候选没有可送审的改动');
+      await this.worktrees.markCandidate(repo, latest.worktreePath!, candidateTree);
+      const draft: AgentTaskDraft = {
+        candidateTree, previewDigest: preview.previewDigest, submittedAt: now(), excludeFiles: exclude, overrides,
+        trialFiles: Math.max(0, preview.trial.files - exclude.length),
+      };
+      const result: DraftSubmitResult = {
+        task: publicAgentTask(this.store.updateAgentTask(taskId, { files, draft })), candidateTree,
+        previewDigest: preview.previewDigest, reused: false,
+      };
+      this.options.onDraftSubmitted?.(result.task, draft);
+      this.store.append(sessionId, 'system', 'task_draft_submitted', { ...result, sessionId, taskId });
+      this.options.publish('task_draft_submitted', { ...result, sessionId, taskId });
+      return result;
+    });
+  }
+
   async mergeTask(sessionId: string, taskId: string, force = false): Promise<MergeTaskResult> {
     const task = this.ownedTask(sessionId, taskId);
     const { worktreePath, baseTree } = task;
@@ -1126,6 +1328,7 @@ export class OrchestratorEngine {
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
           scope, expectedFiles,
+          ...(task.draft ? { candidate: { tree: task.draft.candidateTree, overrides: task.draft.overrides } } : {}),
           prepare: plan => {
             writeIds = this.store.transaction(() => plan.map(item =>
               journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
@@ -1153,6 +1356,8 @@ export class OrchestratorEngine {
           ...(checkpointId && { checkpointId }), task: updated!,
         };
         this.options.publish('task_merged', payload);
+        try { await this.options.onTaskMerged?.(updated!, mergedFiles); }
+        catch { /* 采纳已经落盘；登记失败只影响验收卡，不改变合并结果。 */ }
         return { merged: true, task: payload.task, mergedFiles, mergedFileStates, ...(checkpointId && { checkpointId }) };
       } catch (error) {
         // 合并异常可能发生在回退过程中，保留实际磁盘状态供核对，不单独重放合并步骤。

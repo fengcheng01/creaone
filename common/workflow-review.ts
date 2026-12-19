@@ -1,4 +1,6 @@
-import type { WorkflowOperationKind, WorkflowReviewIssue, WorkflowTraceEntry } from '../src/shared/contract.ts';
+import type {
+  WorkflowOperationKind, WorkflowReviewIssue, WorkflowReviewIssueImpact, WorkflowTraceEntry,
+} from '../src/shared/contract.ts';
 
 export type WorkflowReviewSeverity = WorkflowReviewIssue['severity'] | 'unknown';
 export type WorkflowReviewOwner = WorkflowReviewIssue['owner'] | 'unknown';
@@ -8,6 +10,12 @@ export interface WorkflowReviewIssueView {
   severity: WorkflowReviewSeverity;
   owner: WorkflowReviewOwner;
   file?: string;
+  /** 问题所在行号（从 1 开始）；审测没有给出时缺省。 */
+  line?: number;
+  /** 审测引用的代码、日志或测试输出片段。 */
+  evidence?: string;
+  /** 问题影响面；旧记录或模型未标明时缺省。 */
+  impact?: WorkflowReviewIssueImpact;
   summary: string;
   suggestion?: string;
   sourceNodeId?: string;
@@ -40,6 +48,27 @@ export function workflowIssueSeverityLabel(value: WorkflowReviewSeverity) {
   return '待分级';
 }
 
+/** 是否阻塞交付只看严重级别：blocker 阻塞，major 须处理后才能放行，minor 不阻塞。 */
+export function workflowIssueBlockingLabel(value: WorkflowReviewSeverity) {
+  if (value === 'blocker') return '阻塞交付';
+  if (value === 'major') return '须处理';
+  if (value === 'minor') return '不阻塞';
+  return '待分级';
+}
+
+export function workflowIssueImpactLabel(value: WorkflowReviewIssueImpact | undefined) {
+  if (value === 'style') return '仅样式';
+  if (value === 'behavior') return '影响运行行为';
+  if (value === 'contract') return '影响接口契约';
+  return '影响面未标明';
+}
+
+/** 问题的位置：文件加行号；两者都没有时如实说明审测没有给出位置。 */
+export function workflowIssueLocation(issue: Pick<WorkflowReviewIssueView, 'file' | 'line'>) {
+  if (issue.file) return issue.file + (issue.line ? ':' + issue.line : '');
+  return '位置未标明';
+}
+
 export function workflowIssueOwnerLabel(value: WorkflowReviewOwner) {
   if (value === 'frontend') return '前端';
   if (value === 'backend') return '后端';
@@ -54,6 +83,8 @@ export function toWorkflowReviewIssueView(value: Partial<WorkflowReviewIssue>): 
   const severity = value.severity && severities.has(value.severity) ? value.severity : 'unknown';
   const owner = value.owner && owners.has(value.owner) ? value.owner : 'unknown';
   const file = typeof value.file === 'string' ? value.file.trim() : '';
+  const line = typeof value.line === 'number' && Number.isInteger(value.line) && value.line > 0 ? value.line : undefined;
+  const evidence = typeof value.evidence === 'string' ? value.evidence.trim() : '';
   const suggestion = typeof value.suggestion === 'string' ? value.suggestion.trim() : '';
   const sourceTitle = typeof value.sourceTitle === 'string' ? value.sourceTitle.trim() : '';
   return {
@@ -62,6 +93,9 @@ export function toWorkflowReviewIssueView(value: Partial<WorkflowReviewIssue>): 
     owner,
     summary,
     ...(file && { file }),
+    ...(line && { line }),
+    ...(evidence && { evidence }),
+    ...(value.impact && { impact: value.impact }),
     ...(suggestion && { suggestion }),
     ...(value.sourceNodeId && { sourceNodeId: value.sourceNodeId }),
     ...(sourceTitle && { sourceTitle })

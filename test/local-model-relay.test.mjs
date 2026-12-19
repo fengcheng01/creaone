@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
-import { probeSharedModel } from '../src/runtime/shared-model-probe.ts';
+import { checkSharedModel } from '../src/runtime/shared-model-probe.ts';
 
 async function upstream(handler) {
   const server = createServer(handler);
@@ -302,6 +302,9 @@ test('共享票据：区分本地票据耗尽与上游限流', async t => {
   assert.match(await localLimited.text(), /ticket_request_limit|生成请求次数已达上限/u);
 });
 
+const verdicts = report => Object.fromEntries(
+  Object.entries(report.phases).map(([phase, result]) => [phase, result.verdict + (result.error ? ':' + result.error.kind : '')]));
+
 function sse(response, frames) {
   response.writeHead(200, { 'content-type': 'text/event-stream' });
   for (const [event, data] of frames) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -343,9 +346,12 @@ test('连接探测确认 Anthropic 流式工具调用和工具结果回传', asy
     connectionId: 'anthropic', revision: 'rev', protocol: 'anthropic-messages', baseUrl: up.url,
     apiKey: 'secret', authMode: 'x-api-key', modelId: 'claude-test',
   });
-  assert.deepEqual(await probeSharedModel(lease, new AbortController().signal), {
-    modelId: 'claude-test', protocol: 'anthropic-messages', toolRoundTrip: true,
-  });
+  const report = await checkSharedModel(lease, new AbortController().signal);
+  assert.deepEqual(verdicts(report), { reachable: 'passed', streaming: 'passed', toolCalling: 'passed' });
+  assert.equal(report.replyPreview, '连接正常');
+  // 工具只校验名称与参数：第一次请求强制调用，第二次只带回结果，不执行任何动作。
+  assert.equal(received[0].tool_choice.type, 'any');
+  assert.deepEqual(received[0].tools.map(tool => tool.name), ['creaone_ping']);
   assert.equal(received.length, 2);
   assert.equal(received[1].messages.at(-1).content[0].type, 'tool_result');
   assert.equal(received[1].messages.at(-1).content[0].tool_use_id, 'tool-1');
@@ -377,9 +383,9 @@ test('连接探测确认 Responses 工具调用和后续 completed 事件', asyn
     connectionId: 'responses', revision: 'rev', protocol: 'openai-responses', baseUrl: up.url,
     apiKey: 'secret', authMode: 'bearer', modelId: 'codex-test',
   });
-  assert.deepEqual(await probeSharedModel(lease, new AbortController().signal), {
-    modelId: 'codex-test', protocol: 'openai-responses', toolRoundTrip: true,
-  });
+  const report = await checkSharedModel(lease, new AbortController().signal);
+  assert.deepEqual(verdicts(report), { reachable: 'passed', streaming: 'passed', toolCalling: 'passed' });
+  assert.equal(report.replyPreview, '连接正常');
   assert.equal(received.length, 2);
   assert.equal(received[1].input.at(-1).type, 'function_call_output');
   assert.equal(received[1].input.at(-1).call_id, 'call-1');
@@ -400,6 +406,7 @@ test('连接探测拒绝只有结束帧、没有文本回复的工具回传', as
           ['content_block_delta', { type: 'content_block_delta', delta: {
             type: 'input_json_delta', partial_json: '{"ok":true}'
           } }],
+          ['message_stop', { type: 'message_stop' }],
         ] : [
           ['response.output_item.done', { type: 'response.output_item.done', item: {
             type: 'function_call', call_id: 'empty-call', name: 'creaone_ping', arguments: '{"ok":true}'
@@ -424,12 +431,150 @@ test('连接探测拒绝只有结束帧、没有文本回复的工具回传', as
       authMode: protocol === 'anthropic-messages' ? 'x-api-key' : 'bearer',
       modelId: 'probe-model',
     });
-    await assert.rejects(
-      probeSharedModel(lease, new AbortController().signal),
-      protocol === 'openai-responses'
-        ? /工具调用返回前未正常结束/u
-        : /工具结果回传后没有返回可用的文本回复/u,
-    );
-    if (protocol === 'openai-responses') assert.equal(received.length, 1);
+    const report = await checkSharedModel(lease, new AbortController().signal);
+    if (protocol === 'openai-responses') {
+      // 工具调用帧之后流没有正常结束：流式无效，不再回传工具结果。
+      assert.deepEqual(verdicts(report), { reachable: 'passed', streaming: 'failed:invalid_response', toolCalling: 'skipped' });
+      assert.equal(report.phases.streaming.error.message, '工具调用返回前流没有正常结束');
+      assert.equal(received.length, 1);
+    } else {
+      assert.deepEqual(verdicts(report), { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:invalid_response' });
+      assert.equal(report.phases.toolCalling.error.message, '工具结果回传后没有返回可用的文本回复');
+      assert.equal(received.length, 2);
+    }
   }
+});
+
+test('转发链路把 401、模型不存在、429 与上游连不上分别归类，供应商原文与密钥不进入结果', async t => {
+  const cases = [
+    [401, { error: { message: 'Invalid API key sk-upstream-secret', type: 'authentication_error' } }, 'auth'],
+    [404, { error: { message: "The model `model-a` does not exist", code: 'model_not_found' } }, 'model_not_found'],
+    [429, { error: { message: 'rate limited sk-upstream-secret', type: 'rate_limit_error' } }, 'rate_limited'],
+    [404, { detail: 'Not Found' }, 'protocol_incompatible'],
+  ];
+  for (const [status, body, kind] of cases) {
+    const up = await upstream((_request, response) => {
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(body));
+    });
+    const relay = await startLocalModelRelay();
+    t.after(async () => { await relay.close(); await up.close(); });
+    const lease = relay.issue({
+      connectionId: 'classify-' + status + kind, revision: 'rev', protocol: 'openai-responses', baseUrl: up.url,
+      apiKey: 'sk-upstream-secret', authMode: 'bearer', modelId: 'model-a',
+    });
+    const report = await checkSharedModel(lease, new AbortController().signal);
+    assert.deepEqual(verdicts(report), { reachable: 'passed', streaming: 'failed:' + kind, toolCalling: 'skipped' });
+    assert.equal(JSON.stringify(report).includes('sk-upstream-secret'), false);
+    assert.equal(JSON.stringify(report).includes('Invalid API key'), false);
+  }
+
+  // 上游直接拒绝连接：转发器如实带回连不上，而不是当成上游报了 502。
+  const probe = createServer();
+  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const closedPort = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  for (const [protocol, upstreamProtocol, authMode] of [
+    ['openai-responses', undefined, 'bearer'], ['anthropic-messages', 'openai-chat-completions', 'bearer'],
+  ]) {
+    const relay = await startLocalModelRelay();
+    t.after(async () => { await relay.close(); });
+    const lease = relay.issue({
+      connectionId: 'offline-' + protocol, revision: 'rev', protocol, upstreamProtocol,
+      baseUrl: `http://127.0.0.1:${closedPort}/v1`, apiKey: 'sk-secret', authMode, modelId: 'model-a',
+    });
+    const report = await checkSharedModel(lease, new AbortController().signal);
+    assert.deepEqual(verdicts(report), { reachable: 'failed:network', streaming: 'skipped', toolCalling: 'skipped' }, protocol);
+  }
+});
+
+test('转发链路不把 200 当成通过：非 SSE、空流、只有文本、参数不合规、流中错误与转发器自身的限额各有结论', async t => {
+  const scenarios = [
+    {
+      name: '非 SSE 的 JSON 应答',
+      handler: (_request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"content":[{"type":"text","text":"pong"}]}');
+      },
+      expect: { reachable: 'passed', streaming: 'failed:protocol_incompatible', toolCalling: 'skipped' },
+    },
+    {
+      name: '只有结束帧的流',
+      handler: (_request, response) => sse(response, [['message_stop', { type: 'message_stop' }]]),
+      expect: { reachable: 'passed', streaming: 'failed:invalid_response', toolCalling: 'skipped' },
+      message: '返回了 HTTP 200，但流里没有有效内容',
+    },
+    {
+      name: '只有文本、没有调用工具',
+      handler: (_request, response) => sseChunked(response, [
+        ['content_block_delta', { type: 'content_block_delta', delta: { type: 'text_delta', text: 'pong' } }],
+        ['message_stop', { type: 'message_stop' }],
+      ]),
+      expect: { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:protocol_incompatible' },
+      requests: 1,
+    },
+    {
+      name: '工具参数不合规',
+      handler: (_request, response) => sse(response, [
+        ['content_block_start', { type: 'content_block_start', content_block: { type: 'tool_use', id: 'tool-1', name: 'creaone_ping', input: {} } }],
+        ['content_block_delta', { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"ok":"yes"}' } }],
+        ['message_stop', { type: 'message_stop' }],
+      ]),
+      expect: { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:invalid_response' },
+      message: '连接返回了无法解析的 Anthropic Messages 工具参数',
+      requests: 1,
+    },
+    {
+      name: '流中返回限流错误事件',
+      handler: (_request, response) => sse(response, [
+        ['error', { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }],
+      ]),
+      expect: { reachable: 'passed', streaming: 'failed:rate_limited', toolCalling: 'skipped' },
+    },
+    {
+      name: '上游要求重定向',
+      handler: (_request, response) => { response.writeHead(302, { location: 'http://127.0.0.1:1/stolen' }); response.end(); },
+      expect: { reachable: 'passed', streaming: 'failed:protocol_incompatible', toolCalling: 'skipped' },
+    },
+  ];
+  for (const scenario of scenarios) {
+    let requests = 0;
+    const up = await upstream((request, response) => {
+      requests++;
+      void request.resume();
+      scenario.handler(request, response);
+    });
+    const relay = await startLocalModelRelay();
+    t.after(async () => { await relay.close(); await up.close(); });
+    const lease = relay.issue({
+      connectionId: 'shape-' + scenario.name, revision: 'rev', protocol: 'anthropic-messages', baseUrl: up.url,
+      apiKey: 'secret', authMode: 'x-api-key', modelId: 'claude-test',
+    });
+    const report = await checkSharedModel(lease, new AbortController().signal);
+    assert.deepEqual(verdicts(report), scenario.expect, scenario.name);
+    if (scenario.message) assert.equal(report.phases[Object.keys(report.phases).find(key => report.phases[key].error)].error.message,
+      scenario.message);
+    if (scenario.requests) assert.equal(requests, scenario.requests, scenario.name);
+  }
+
+  // 转发器自己的请求限额不是上游限流：第二次请求被本机拦下时如实说明。
+  let requests = 0;
+  const up = await upstream((request, response) => {
+    void request.resume();
+    sseChunked(response, ++requests === 1 ? [
+      ['content_block_start', { type: 'content_block_start', content_block: { type: 'tool_use', id: 'tool-1', name: 'creaone_ping', input: {} } }],
+      ['content_block_delta', { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"ok":true}' } }],
+      ['message_stop', { type: 'message_stop' }],
+    ] : [['message_stop', { type: 'message_stop' }]]);
+  });
+  const relay = await startLocalModelRelay();
+  t.after(async () => { await relay.close(); await up.close(); });
+  const lease = relay.issue({
+    connectionId: 'limited', revision: 'rev', protocol: 'anthropic-messages', baseUrl: up.url,
+    apiKey: 'secret', authMode: 'x-api-key', modelId: 'claude-test', maxRequests: 1,
+  });
+  const limited = await checkSharedModel(lease, new AbortController().signal);
+  assert.deepEqual(verdicts(limited), { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:unknown' });
+  assert.match(limited.phases.toolCalling.error.message, /本机转发器未放行/u);
+  assert.equal(requests, 1);
 });

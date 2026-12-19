@@ -5,6 +5,7 @@ import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserToolSpecs } from '../tools/browser-tools.ts';
+import { resolveToolGroups } from './tool-groups.ts';
 import type { BrowserToolSpec } from '../tools/browser-tools.ts';
 import {
   exportSpreadsheet, exportWord, officeInputs, readDocument, readSpreadsheet,
@@ -13,7 +14,7 @@ import type { BrowserManager } from './browser-manager.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
 import type { PermissionGate } from './permission-gate.ts';
 
-type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth'> & {
+type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups'> & {
   signal: AbortSignal;
 };
 
@@ -123,6 +124,8 @@ export class SessionHostTools {
     const session = this.store.session(context.sessionId);
     const root = this.store.workspace(session.workspaceId).rootPath;
     const plugins = this.readyPlugins();
+    // 按需加载的工具组并入本轮的 MCP 工具清单；这里只认已安装且可用的插件，审批入口不变。
+    for (const group of resolveToolGroups(this.store.extensions().plugins, context.toolGroups)) plugins.add(group);
     const tools: SessionHostTool[] = [];
     const exportContext = {
       sessionId: context.sessionId,

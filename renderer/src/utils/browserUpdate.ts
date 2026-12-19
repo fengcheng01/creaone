@@ -3,6 +3,7 @@
  */
 
 import type {
+  BrowserActionReceipt,
   BrowserSessionState,
   CreaOneHostBridge,
   SseBrowserHandoffRequiredPayload,
@@ -323,4 +324,21 @@ export async function openExternalSafe(
   }
 
   return { ok: false, error: "当前运行环境不支持外部链接打开" };
+}
+
+const browserActionLabels: Record<string, string> = {
+  click: "点击", type: "输入", press: "按键", select: "选择", scroll: "滚动", back: "返回", reload: "刷新"
+};
+
+const browserReceiptLabels: Record<BrowserActionReceipt["state"], string> = {
+  dispatched: "输入已交给页面，效果需要重新观察确认；不要重复提交或发送",
+  not_dispatched: "页面没有收到输入，修正原因并重新观察后可以重试",
+  unknown: "可能已经发出但无法确认，不要重复；先重新观察确认结果，无法确认时请人工检查"
+};
+
+/** 浏览器面板上「最近动作回执」的一行说明：只区分三种状态，不把结果未知的动作说成成功或失败。 */
+export function browserReceiptText(receipt: BrowserActionReceipt): string {
+  const target = receipt.targetName ? `「${receipt.targetName}」` : "";
+  const reason = receipt.error ? `（${receipt.error}）` : "";
+  return `${browserActionLabels[receipt.action] ?? receipt.action}${target}：${browserReceiptLabels[receipt.state]}${reason}`;
 }

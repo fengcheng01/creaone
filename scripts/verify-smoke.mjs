@@ -416,7 +416,9 @@ export async function verifySmoke() {
     } finally {
       database.close();
     }
-    assert.equal((await api('/models/' + model.id + '/test', 'POST', {})).replyPreview, 'pong');
+    const checked = await api('/models/' + model.id + '/test', 'POST', {});
+    assert.deepEqual(Object.values(checked.phases).map(phase => phase.verdict), ['passed', 'passed', 'passed']);
+    assert.equal(checked.replyPreview, 'pong');
     const skill = await api('/extensions/skills', 'POST', { name: '验证', scene: 'coding', contentMd: '工作区技能标记' });
     const memory = await api('/memories', 'POST', { scope: 'project', workspaceId: workspace.id, title: '约定', content: '工作区记忆标记' });
     assert.equal((await api('/memories?workspaceId=' + workspace.id))[0].id, memory.id);

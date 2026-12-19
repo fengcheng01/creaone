@@ -39,6 +39,9 @@ import type {
   DesktopConfig,
   DesktopConfigPatch,
   DiscardTaskResult,
+  DraftPreview,
+  DraftSubmitInput,
+  DraftSubmitResult,
   DiscoverModelsInput,
   DiscoverModelsResult,
   ExportArtifactResult,
@@ -71,6 +74,7 @@ import type {
   MemoryPatch,
   MergeTaskInput,
   MergeTaskResult,
+  ModelCheckReport,
   ModelContextWindowItem,
   ModelProvider,
   ObserveBrowserInput,
@@ -108,6 +112,7 @@ import type {
   SseBrowserStateUpdatedPayload,
   SseHeartbeatPayload,
   SseReasoningDeltaPayload,
+  SseContextStatusPayload,
   SseSessionCompactedPayload,
   SseSessionTitleUpdatedPayload,
   SseSnapshotCreatedPayload,
@@ -128,6 +133,7 @@ import type {
   SyncMagpieInput,
   SyncTeamBundleInput,
   TaskCompletedPayload,
+  TaskDraftSubmittedPayload,
   TaskDiscardedPayload,
   TaskDispatchedPayload,
   TaskHistory,
@@ -139,7 +145,6 @@ import type {
   TeamBundleConfig,
   TeamBundleSyncResult,
   TestMcpServerResult,
-  TestModelResult,
   UpdateCheckResult,
   UpdateConfig,
   UpdateConfigPatch,
@@ -867,6 +872,28 @@ class CreaOneApiClient {
     );
   }
 
+  /** 只读预览受管工作树里的试改：目标分支、候选范围与不带入的文件。 */
+  public previewSessionTaskDraft(sessionId: string, taskId: string): Promise<DraftPreview> {
+    return this.request<DraftPreview>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/draft`
+    );
+  }
+
+  /** 用户确认预览后把试改冻结为候选；预览过期时返回 40901，需要重新预览。 */
+  public submitSessionTaskDraft(
+    sessionId: string,
+    taskId: string,
+    input: DraftSubmitInput
+  ): Promise<DraftSubmitResult> {
+    return this.request<DraftSubmitResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/draft`,
+      {
+        method: "POST",
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
   /* -------------------- 接口 10：模型配置 -------------------- */
   public listModels(): Promise<ModelProvider[]> {
     return this.request<ModelProvider[]>("/models");
@@ -892,9 +919,8 @@ class CreaOneApiClient {
     });
   }
 
-  public testAgentModelConnection(id: string, modelId: string): Promise<{
-    modelId: string; protocol: "anthropic-messages" | "openai-responses"; toolRoundTrip: true;
-  }> {
+  /** 用户点选后才调用：会向该模型发送最多三次极短的真实请求，可能产生少量 API 费用。 */
+  public testAgentModelConnection(id: string, modelId: string): Promise<ModelCheckReport> {
     return this.request(`/agent-model-connections/${encodeURIComponent(id)}/test`, {
       method: "POST", body: JSON.stringify({ modelId })
     });
@@ -913,8 +939,9 @@ class CreaOneApiClient {
     });
   }
 
-  public testModel(id: string, modelId?: string): Promise<TestModelResult> {
-    return this.request<TestModelResult>(`/models/${encodeURIComponent(id)}/test`, {
+  /** 用户点选后才调用：会向该模型发送最多三次极短的真实请求，可能产生少量 API 费用。 */
+  public testModel(id: string, modelId?: string): Promise<ModelCheckReport> {
+    return this.request<ModelCheckReport>(`/models/${encodeURIComponent(id)}/test`, {
       method: "POST",
       body: JSON.stringify(modelId ? { modelId } : {})
     });
@@ -1585,6 +1612,7 @@ class CreaOneApiClient {
       onTaskUsage?: (p: TaskUsage) => void;
       onTurnMetrics?: (p: SseTurnMetricsPayload) => void;
       onSessionCompacted?: (p: SseSessionCompactedPayload) => void;
+      onContextStatus?: (p: SseContextStatusPayload) => void;
       onArtifactPreview?: (p: SseArtifactPreviewPayload) => void;
       onSubagentStarted?: (p: SseSubagentStartedPayload) => void;
       onSubagentCompleted?: (p: SseSubagentCompletedPayload) => void;
@@ -1597,6 +1625,7 @@ class CreaOneApiClient {
       onWorktreeReady?: (p: WorktreeReadyPayload) => void;
       onTaskMerged?: (p: TaskMergedPayload) => void;
       onTaskDiscarded?: (p: TaskDiscardedPayload) => void;
+      onTaskDraftSubmitted?: (p: TaskDraftSubmittedPayload) => void;
       onWorkflowUpdated?: (p: SseWorkflowUpdatedPayload) => void;
       onWorkflowDelta?: (p: SseWorkflowDeltaPayload) => void;
     }
@@ -1641,6 +1670,7 @@ class CreaOneApiClient {
     bind("task_usage", handlers.onTaskUsage);
     bind("turn_metrics", handlers.onTurnMetrics);
     bind("session_compacted", handlers.onSessionCompacted);
+    bind("context_status", handlers.onContextStatus);
     bind("artifact_preview", handlers.onArtifactPreview);
     bind("subagent_started", handlers.onSubagentStarted);
     bind("subagent_completed", handlers.onSubagentCompleted);
@@ -1653,6 +1683,7 @@ class CreaOneApiClient {
     bind("worktree_ready", handlers.onWorktreeReady);
     bind("task_merged", handlers.onTaskMerged);
     bind("task_discarded", handlers.onTaskDiscarded);
+    bind("task_draft_submitted", handlers.onTaskDraftSubmitted);
     bind("workflow_updated", handlers.onWorkflowUpdated);
     bind("workflow_delta", handlers.onWorkflowDelta);
 

@@ -4,6 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   DEFAULT_ACP_PRESETS,
   DEFAULT_HARNESS_LIST,
@@ -18,6 +19,8 @@ import {
   shouldShowPersonalHarnessHint,
   syncHarnessDrafts
 } from "../src/utils/harness.ts";
+
+const harnessesTab = readFileSync(new URL("../src/components/settings/HarnessesTab.tsx", import.meta.url), "utf8");
 
 test("projectEventsToChatEntries 能准确投影 turn_started.harnessId 与 harness_switched 分隔卡", () => {
   const events = [
@@ -362,8 +365,24 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   // 本地兜底 ACP 预设完整包含内置与自定义模板
   assert.deepEqual(
     DEFAULT_ACP_PRESETS.map((p) => p.id),
-    ["deepseek-harness", "opencode", "mimo-code", "antigravity", "qoder", "qoder-cn", "zcode", "gemini-cli", "custom"]
+    ["deepseek-harness", "opencode", "mimo-code", "antigravity", "qoder", "qoder-cn", "zcode", "gemini-cli", "omp", "custom"]
   );
+  // OMP 预设使用受限参数：写入只经逐次审批的 bash。
+  assert.deepEqual(DEFAULT_ACP_PRESETS.find((p) => p.id === "omp"), {
+    id: "omp",
+    name: "Oh My Pi (ACP)",
+    description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
+    command: "omp",
+    args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash"],
+    defaultModel: ""
+  });
+  // 写入不经过审批的引擎不显示为就绪，原因栏如实说明。
+  assert.match(harnessesTab, /h\.capabilities\.writesBypassApproval === true/u);
+  assert.match(harnessesTab, /bypassesApproval\s*\? "写入未受审批约束"/u);
+  // 受限预设不是沙箱：引擎卡片如实标出暂不承担写入型 Worker，不标成「工作区内只读」。
+  assert.match(harnessesTab, /supportsWriteWorker === false/u);
+  assert.match(harnessesTab, /暂不承担写入型 Worker/u);
+  assert.doesNotMatch(harnessesTab, /工作区内只读/u);
 
   // zcode 作为内置 ACP 预设接入，兜底元信息解析为 acp 色调且命名正确
   assert.equal(resolveHarnessDisplayMeta("zcode", DEFAULT_HARNESS_LIST).badgeTone, "acp");

@@ -61,6 +61,8 @@ import {
 } from "../utils/messageQuote";
 import { resolveOutgoingMessageMode } from "../utils/messageQueue";
 import { pendingStopAndSend, resolveStopAndSendGate } from "../utils/turnInput";
+import { contextStatusLabel, contextStatusLines, contextStatusTone } from "../utils/contextStatus";
+import { ToolGroupPicker } from "./ToolGroupPicker";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -1448,6 +1450,7 @@ export const ChatStage: React.FC = () => {
     streamingTurnId,
     sessionStats: reportedStats,
     compactingSession,
+    contextStatus,
     compactCurrentSession,
     attachments,
     selectedSkillId,
@@ -2746,8 +2749,10 @@ export const ChatStage: React.FC = () => {
     usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务用量，旧会话仅估算已加载记录。" : "",
     contextEstimated ? "上下文用量或窗口为估算值，可能不含引擎内部记录" : "",
     telemetrySourceLine,
-    "上下文与速度对应当前引擎，轮次、步数和用量按会话累计"
+    "上下文与速度对应当前引擎，轮次、步数和用量按会话累计",
+    ...contextStatusLines(contextStatus, activeHarness)
   ].filter(Boolean).join("\n");
+  const contextOrganizing = contextStatus?.state === "running";
 
   const handleDraftRecovery = useCallback((text: string) => {
     const current = composerTextStore.getText(draftKeyForSession(activeDraftSessionId));
@@ -3349,6 +3354,8 @@ export const ChatStage: React.FC = () => {
               </span>
             </div>
           )}
+
+          <ToolGroupPicker disabled={isStreaming} />
 
           {/* Agent 回复引用卡片：独立于正文，不把选区写成输入框里的原始 Markdown */}
           {hasReplyQuotes && (
@@ -4378,8 +4385,10 @@ export const ChatStage: React.FC = () => {
               className={`telemetry-context-btn ${
                 isContextCritical ? "danger" : isContextHigh ? "warn" : ""
               }`}
-              disabled={compactingSession || runtimeStatus !== "online"}
+              disabled={compactingSession || contextOrganizing || runtimeStatus !== "online"}
               aria-haspopup="dialog"
+              aria-busy={contextOrganizing}
+              data-testid="context-usage"
               onClick={() => setCompactConfirmOpen(true)}
               title={telemetryDetailTooltip + "\n点击确认后压缩历史（也可使用 /compact）"}
             >
@@ -4395,15 +4404,26 @@ export const ChatStage: React.FC = () => {
                 />
               </svg>
               <span>
-                {compactingSession
+                {contextOrganizing
+                  ? contextStatusLabel(contextStatus)
+                  : compactingSession
                   ? "压缩中…"
                   : contextTokens ? `上下文 ${contextEstimated ? "≈" : ""}${formatCompactTokens(contextTokens)}${hasValidContextWindow ? " / " + formatContextWindowTag(safeContextWindow) + " · " + percentLabel : ""}`
                     : "上下文 —"}
               </span>
-              {!compactingSession && isContextHigh && (
+              {!compactingSession && !contextOrganizing && isContextHigh && (
                 <span className="telemetry-compact-hint">压缩</span>
               )}
             </button>
+            {contextStatus && !contextOrganizing && (
+              <span
+                className={`telemetry-context-status tone-${contextStatusTone(contextStatus)}`}
+                title={contextStatusLines(contextStatus, activeHarness).join("\n")}
+                data-testid="context-status"
+              >
+                {contextStatus.state === "completed" ? "✓" : "✕"} {contextStatusLabel(contextStatus)}
+              </span>
+            )}
           </div>
         )}
       </div>

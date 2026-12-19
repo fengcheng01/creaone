@@ -68,6 +68,50 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
   assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
 });
 
+test('写入工具不经过审批的引擎不能承担写入型 Worker，只读派单不受影响', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-bypass-'));
+  const store = new Store(home);
+  let runs = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({ capabilities: { writesBypassApproval: true }, async run() { runs++; } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  store.saveHarnessConfig('acp-omp', { executablePath: process.execPath });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const input = { workerHarness: 'acp-omp', role: '编辑', taskPrompt: '修改文件' };
+  assert.throws(() => engine.dispatchTask(context, { ...input, mode: 'workspace_write' }),
+    error => error.code === 40301 && /不经过 CreaOne 审批/u.test(error.message));
+  assert.deepEqual(store.agentTasks(sessionId), []);
+  engine.dispatchTask(context, { ...input, mode: 'read_only' });
+  for (let i = 0; i < 200 && runs === 0; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(runs, 1);
+});
+
+test('受限预设不是沙箱的引擎不承担写入型 Worker，是否使用工作树都被拒绝，只读派单不受影响', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-no-write-worker-'));
+  const store = new Store(home);
+  let runs = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({ capabilities: { supportsWriteWorker: false }, async run() { runs++; } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  store.saveHarnessConfig('acp-omp', { executablePath: process.execPath });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const input = { workerHarness: 'acp-omp', role: '编辑', taskPrompt: '修改文件' };
+  for (const useWorktree of [undefined, true, false]) {
+    assert.throws(() => engine.dispatchTask(context, { ...input, mode: 'workspace_write', useWorktree }),
+      error => error.code === 40301 && /暂不承担写入型 Worker.*不是沙箱/u.test(error.message));
+  }
+  assert.deepEqual(store.agentTasks(sessionId), []);
+  engine.dispatchTask(context, { ...input, mode: 'read_only' });
+  for (let i = 0; i < 200 && runs === 0; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(runs, 1);
+});
+
 test('最后一个后台 Worker 退出时通知会话由忙转闲且只通知一次', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-worker-settled-'));
   const store = new Store(home);

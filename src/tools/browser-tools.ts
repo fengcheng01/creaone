@@ -5,7 +5,7 @@ import {
   browserActSchema, browserHandoffSchema, browserObserveSchema, browserOpenSchema, browserReadSchema,
   browserScrollToSchema,
 } from '../shared/contract.ts';
-import type { BrowserSessionState, Risk } from '../shared/contract.ts';
+import type { BrowserActionReceipt, BrowserSessionState, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 type DefineTool = <I extends object, O>(
@@ -20,6 +20,24 @@ export type BrowserToolSpec<I extends object = object, O = unknown> = {
   run: (input: I) => Promise<O>;
   assess: (input: I) => { riskLevel: Risk; commandOrPath: string };
 };
+
+/** 动作回执带给模型的下一步说明。 */
+export const browserActGuidance: Record<BrowserActionReceipt['state'], string> = {
+  dispatched: '输入已经交给页面，但是否生效需要重新观察确认；不要因为页面没有立刻变化就重复提交或发送。',
+  not_dispatched: '页面没有收到任何输入。按原因修正后重新 browser_observe 定位目标，即可再次执行。',
+  unknown: '动作可能已经发出但结果无法确认（超时、断线或页面在执行途中跳转）：不要重复提交或发送，也不能当作失败直接重试。'
+    + '先重新 browser_observe 确认是否已经生效；确认未生效后传 retry: true 显式重试，无法确认时请用户人工检查。',
+};
+
+export interface BrowserActResult {
+  url: string;
+  title: string;
+  receipt: BrowserActionReceipt;
+  /** 下一步说明。 */
+  next: string;
+  /** 页面当前的提示（例如点击打开的新窗口已被拦截）。 */
+  error?: string;
+}
 
 export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScope) {
   const { sessionId } = scope;
@@ -58,9 +76,38 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
       assess: () => ({ riskLevel: 'L2' as const, commandOrPath: '滚动工作浏览器到正文位置' }),
     },
     browser_act: {
-      description: '用最新 observationId 执行一个网页动作。click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY。',
+      description: '用最新 observationId 执行一个网页动作，并返回回执 receipt.state。not_dispatched：页面没有收到输入，'
+        + '修正并重新观察后可以重试；dispatched：输入已交给页面，效果要重新观察确认；unknown：可能已经发出但无法确认'
+        + '（超时、断线或页面跳转），不要重复该动作，先重新 browser_observe 确认结果，确认未生效后传 retry: true 显式重试，'
+        + '无法确认时请人工检查。动作发出后原观察失效，必须先重新 browser_observe。上一个相同的点击、按键或输入已经发出'
+        + '或结果未知时，不传 retry 不会重放；中间做过滚动、观察或其它动作也不会解除。'
+        + 'click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY。',
       schema: browserActSchema,
-      run: async (input: z.infer<typeof browserActSchema>) => page(await checked(await manager.act(sessionId, input, scope))),
+      run: async (input: z.infer<typeof browserActSchema>): Promise<BrowserActResult> => {
+        const result = (state: BrowserSessionState | undefined, receipt: BrowserActionReceipt): BrowserActResult => ({
+          url: state?.url ?? '', title: state?.title ?? '', receipt, next: browserActGuidance[receipt.state],
+          ...(state?.error ? { error: state.error } : {}),
+        });
+        try {
+          let state = await manager.act(sessionId, input, scope);
+          // 宿主没有给出回执（旧桥接）时，返回即视为已经发出。
+          const receipt = state.lastAction ?? { state: 'dispatched' as const, action: input.action, at: new Date().toISOString() };
+          // 页面需要人工处理（登录、验证码）时动作没有发出：等用户交还后如实说明，需要重新观察并再次执行。
+          if (state.handoffReason && receipt.state === 'not_dispatched') {
+            state = await manager.handoff(scope, state.handoffReason);
+            return result(state, { ...receipt, error: receipt.error ?? '页面需要人工处理后才能操作' });
+          }
+          return result(state, receipt);
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          // 走到这里页面没有收到任何输入：把原因作为「未发出」的回执返回，而不是笼统的失败。
+          let state: BrowserSessionState | undefined;
+          if (error.code === 40302) state = await manager.handoff(scope, error.message);
+          return result(state, {
+            state: 'not_dispatched', action: input.action, error: error.message, at: new Date().toISOString(),
+          });
+        }
+      },
       assess: ({ action }: z.infer<typeof browserActSchema>) => ({
         riskLevel: 'L2' as const, commandOrPath: '工作浏览器 · ' + action,
       }),

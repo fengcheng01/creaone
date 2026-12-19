@@ -134,6 +134,8 @@ export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
   deltaY: z.number().min(-100_000).max(100_000).optional(),
+  /** 显式重试：上一个相同动作已发出或结果未知时，重新观察并确认未生效后才能带上。 */
+  retry: z.boolean().optional(),
 }).strict().refine(input => {
   if (input.action === 'click') return input.targetId !== undefined;
   if (input.action === 'type' || input.action === 'select') return input.targetId !== undefined && input.text !== undefined;
@@ -317,6 +319,10 @@ export interface HarnessCapabilities {
   supportsOfficeAndBrowser: boolean;
   /** 当前引擎能否安全地把用户新指令送入正在执行的轮次；不支持时必须明确走下一轮队列。 */
   supportsSteering?: boolean;
+  /** 已确认该引擎有写入工具不经过 CreaOne 审批：不能承担写入型 Worker，也不得标为通过写入约束。 */
+  writesBypassApproval?: boolean;
+  /** 为 false 表示该引擎暂不承担写入型 Worker（受限预设只约束引擎自带的写入工具，不是沙箱）；主对话与只读角色不受影响。 */
+  supportsWriteWorker?: boolean;
 }
 
 export interface HarnessModelOption {
@@ -461,7 +467,7 @@ export const createAcpHarnessSchema = z.strictObject({
   args: acpArgs.optional(),
   env: acpEnv.optional(),
   defaultModel: harnessDefaultModel.optional(),
-  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'gemini-cli', 'zcode', 'custom']).optional(),
+  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'gemini-cli', 'zcode', 'omp', 'custom']).optional(),
 });
 export interface AcpHarnessPreset {
   id: NonNullable<CreateAcpHarnessInput['presetId']>;
@@ -569,7 +575,69 @@ export interface AgentTaskRecord {
   startedAt: string | null;
   finishedAt: string | null;
   mergedAt: string | null;
+  /** 试改送审后登记的候选身份；原草稿仍留在工作树里，不被移动、提交或推送。 */
+  draft?: AgentTaskDraft;
 }
+
+/** 试改送审后登记的候选身份。 */
+export interface AgentTaskDraft {
+  /** 送审时冻结的候选内容（Git tree）；采纳合并只认这份内容，试改再变化就需要重新送审。 */
+  candidateTree: string;
+  /** 依据的预览摘要；同一份预览重复提交不会生成新的候选。 */
+  previewDigest: string;
+  submittedAt: string;
+  /** 用户选择排除的试改文件：不进入候选。 */
+  excludeFiles: string[];
+  /** 候选相对工作树当前内容的完整差异（自动排除、用户排除与换回原版本的文件），采纳合并时原样重放。 */
+  overrides: Array<{ path: string; entry: { mode: string; hash: string } | null }>;
+  /** 候选中属于试改的文件数（新增与修改）。 */
+  trialFiles: number;
+}
+
+export interface DraftPreviewFile {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  /** agent：与 Agent 原候选一致；trial：试改新增；trial-modified：试改修改了 Agent 原有或基线文件。 */
+  origin: 'agent' | 'trial' | 'trial-modified';
+  /** 试改文件可以排除出候选：新增的移出候选，修改过的换回 Agent 原版本；Agent 原有内容不可排除。 */
+  excludable: boolean;
+}
+export interface DraftPreview {
+  taskId: string;
+  role: string;
+  worktreeBranch: string | null;
+  /** 候选将要合入的位置：主工作区所在仓库、当前分支与提交。预览后分支或提交变化需要重新预览。 */
+  target: { repoRoot: string; branch: string | null; head: string | null };
+  files: DraftPreviewFile[];
+  additions: number;
+  deletions: number;
+  /** 试改（新增与修改）的文件数与增删行数。 */
+  trial: { files: number; additions: number; deletions: number };
+  /** 自动排除的试改文件及原因（疑似密钥等）：不进入候选，但仍留在工作树里。 */
+  excluded: Array<{ filePath: string; reason: string }>;
+  /** 无法送审的原因；为空时可以送审。 */
+  blockers: string[];
+  /** 送审前需要用户知道的提示，例如候选将换回 Agent 原始内容。 */
+  note?: string;
+  canSubmit: boolean;
+  previewDigest: string;
+  previewedAt: string;
+}
+export const draftSubmitSchema = z.strictObject({
+  confirmed: z.literal(true),
+  previewDigest: label,
+  excludeFiles: z.array(label).max(200).optional(),
+});
+export type DraftSubmitInput = z.infer<typeof draftSubmitSchema>;
+export interface DraftSubmitResult {
+  task: AgentTaskRecord;
+  candidateTree: string;
+  previewDigest: string;
+  /** 同一份预览已经送审过：没有生成新的候选。 */
+  reused: boolean;
+}
+export type TaskDraftSubmittedPayload = DraftSubmitResult & { sessionId: string; taskId: string };
 
 export const mergeTaskSchema = z.strictObject({ force: z.boolean().optional() });
 export type MergeTaskInput = z.infer<typeof mergeTaskSchema>;
@@ -792,6 +860,7 @@ export const workflowContinueSchema = z.strictObject({
 });
 export type WorkflowContinueInput = z.infer<typeof workflowContinueSchema>;
 
+export type WorkflowReviewIssueImpact = 'style' | 'behavior' | 'contract' | 'unknown';
 export interface WorkflowReviewIssue {
   sourceNodeId?: string;
   sourceTitle?: string;
@@ -799,8 +868,12 @@ export interface WorkflowReviewIssue {
   severity: 'blocker' | 'major' | 'minor';
   owner: 'frontend' | 'backend' | 'contract';
   /** 问题影响面；旧记录缺失时按未知处理，沿真实实现依赖保守扩大返工范围。 */
-  impact?: 'style' | 'behavior' | 'contract' | 'unknown';
+  impact?: WorkflowReviewIssueImpact;
   file?: string;
+  /** 问题所在行号（从 1 开始）；审测没有给出时缺省。 */
+  line?: number;
+  /** 审测引用的代码、日志或测试输出片段，用来核对问题是否属实。 */
+  evidence?: string;
   summary: string;
   suggestion?: string;
 }
@@ -843,6 +916,14 @@ export interface WorkflowValidationResult {
   testedContentDigest?: string;
   /** Worker 结束写文件时的工作区内容摘要；与测试摘要不一致时结论立即过期。 */
   finalContentDigest?: string;
+  /**
+   * 两个摘要覆盖的范围：workspace 是整个主工作区，可与审测记录的工作区摘要对应到交付内容；
+   * worktree 是隔离工作树，changed-files 只覆盖本次改动文件。旧记录没有此字段，不做跨阶段对应。
+   */
+  contentScope?: 'workspace' | 'worktree' | 'changed-files';
+  /** 实际执行的命令预览与解析到的测试统计；命令本身已脱敏。 */
+  commandPreview?: string;
+  testStats?: { run: number; failures: number; errors: number; skipped: number };
   executedAt: string;
   recordedAt: string;
   callId?: string;
@@ -983,6 +1064,8 @@ export interface WorkflowStageRecord {
   invalidatedAt?: string;
   invalidatedReason?: string;
   invalidatedByRound?: number;
+  /** 试改送审时间：晚于它的审测与验证才对应当前候选。 */
+  draftSubmittedAt?: string;
   reviewResult?: WorkflowStageReviewResult;
   reviewWorkspaceFingerprint?: WorkflowWorkspaceFingerprint;
 }
@@ -1076,12 +1159,19 @@ export const setModelContextWindowSchema = z.strictObject({
 
 const movePath = z.string().min(1).max(4096);
 const moveDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+/** 可按任务加载的工具组：都是 CreaOne 自己提供的可选插件；编码基础属于核心能力，不在此列。 */
+export const toolGroupIds = ['work-browser', 'office-suite', 'review-triage-kit'] as const;
+export const toolGroupIdSchema = z.enum(toolGroupIds);
+export type ToolGroupId = z.infer<typeof toolGroupIdSchema>;
+
 /** 普通消息输入；停止当前轮并发送复用同一组字段，再在运行时收窄为纯文本。 */
 const messageInput = z.object({
   content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
   providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
   modelSource: sessionModelSourceSchema.optional(),
   skillIds: z.array(id).max(64).optional(),
+  /** 本次任务按需加载的工具组，只对这一轮生效；不改变全局插件开关，也不放宽审批。 */
+  toolGroups: z.array(toolGroupIdSchema).max(toolGroupIds.length).optional(),
   reasoning: reasoningLevelSchema.optional(),
   attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
   /** @deprecated Use attachments. */
@@ -1480,6 +1570,53 @@ export interface PublicAgentModelConnection extends AgentModelConnection {
 
 export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & { hasApiKey: boolean; maskedKey: string };
 
+// ---------------- 模型验真 ----------------
+/** 「测试连接」依次验证的三个阶段；前一阶段未通过时不再发送后续请求，记为 skipped。 */
+export const modelCheckPhases = ['reachable', 'streaming', 'toolCalling'] as const;
+export type ModelCheckPhase = typeof modelCheckPhases[number];
+export type ModelCheckVerdict = 'passed' | 'failed' | 'skipped';
+/** 未通过原因的稳定类别：界面与排障据此区分，不使用供应商原始报文。 */
+export type ModelCheckErrorKind =
+  | 'auth' | 'model_not_found' | 'rate_limited' | 'protocol_incompatible' | 'invalid_response'
+  | 'timeout' | 'network' | 'server_error' | 'unknown';
+export interface ModelCheckPhaseResult {
+  verdict: ModelCheckVerdict;
+  latencyMs?: number;
+  /** 未通过时的类别与可读原因；原因中不含供应商原始报文、密钥与项目内容。 */
+  error?: { kind: ModelCheckErrorKind; message: string };
+}
+export interface ModelCheckTarget {
+  kind: 'provider' | 'agent_connection';
+  id: string;
+  /** 实际发请求所用的协议。 */
+  protocol: AgentModelProtocol;
+  /** 经本机转发器转换时的上游协议。 */
+  upstreamProtocol?: AgentModelProtocol;
+  modelId: string;
+  /** 去掉查询串与凭证的接口地址。 */
+  endpoint: string;
+}
+export interface ModelCheckClient {
+  harness: HarnessId;
+  /** unverified：这条链路可供该 Agent 使用，但客户端本身未在本次测试中验证；
+   *  unavailable：该 Agent 在当前版本不经这条链路使用模型。 */
+  status: 'unverified' | 'unavailable';
+}
+export type ModelCheckPhases = Record<ModelCheckPhase, ModelCheckPhaseResult>;
+export interface ModelCheckOutcome {
+  phases: ModelCheckPhases;
+  latencyMs: number;
+  /** 文本回复的简短预览，已抹掉密钥。 */
+  replyPreview?: string;
+}
+/** 「测试连接」的结果只对 target 这一份身份有效：同名模型换了连接、协议或地址都不能沿用。 */
+export interface ModelCheckReport extends ModelCheckOutcome {
+  target: ModelCheckTarget;
+  checkedAt: string;
+  /** 上游链路通过不代表这些客户端已通过，分别标记。 */
+  clients: ModelCheckClient[];
+}
+
 export interface ModelDiscoverItem {
   id: string;
   displayName: string;
@@ -1618,6 +1755,23 @@ export interface TaskUsage extends Turn, UsageTotals {
 export type SseTurnMetricsPayload = Turn & { stats: SessionStats };
 type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats; auto?: boolean };
 export type CompactSessionResult = SessionCompactedPayload & { compactedCount: number };
+/** 上下文的衔接方式：同引擎压缩、同会话续接、跨引擎交接。 */
+export type ContextTransitionKind = 'compaction' | 'resume' | 'handoff';
+/**
+ * 上下文状态只随真实事件变化。running 只在 CreaOne 自己执行压缩时出现；
+ * 外部引擎内部的压缩没有可靠事件，不会报告进度。
+ */
+export interface ContextStatusPayload {
+  sessionId: string;
+  turnId?: string;
+  kind: ContextTransitionKind;
+  state: 'running' | 'completed' | 'failed';
+  harnessId: HarnessId;
+  at: string;
+  /** 完成或失败说明，例如压缩后的上下文占用、续接回退的原因。 */
+  detail?: string;
+  stats?: SessionStats;
+}
 export type TablePreviewPayload = { kind: 'table'; eventId?: string; rowCount?: number } & z.infer<typeof tablePreviewSchema>;
 export type ReviewChecklistPayload = { kind: 'review' } & z.infer<typeof reviewChecklistSchema>;
 export type SavedReview = ReviewChecklistPayload & { checklistId: string };
@@ -1660,6 +1814,23 @@ export interface BrowserElementInfo {
   box?: { x: number; y: number; width: number; height: number };
 }
 
+/**
+ * 动作回执：这次动作是否真的发给了页面。
+ * - not_dispatched：发出前就被拒绝，页面没有收到任何输入，刷新目标后可以重试；
+ * - dispatched：输入事件已被页面接收，效果需要重新观察确认；
+ * - unknown：可能已经发出（超时、断线或页面跳转打断了确认），不能直接算失败也不能算成功。
+ */
+export type BrowserActionReceiptState = 'not_dispatched' | 'dispatched' | 'unknown';
+export interface BrowserActionReceipt {
+  state: BrowserActionReceiptState;
+  action: BrowserActionType;
+  /** 目标元素的名称（点击、输入、选择时）。 */
+  targetName?: string;
+  /** 未发出或结果未知时的原因；是固定文案，不含页面内容。 */
+  error?: string;
+  at: string;
+}
+
 export interface BrowserSessionState {
   sessionId: string;
   supported: boolean;
@@ -1674,6 +1845,8 @@ export interface BrowserSessionState {
   screenshotDataUrl: string | null;
   elements: BrowserElementInfo[];
   error: string | null;
+  /** 最近一次动作的回执；没有执行过动作时缺省。 */
+  lastAction?: BrowserActionReceipt;
   updatedAt: string;
 }
 
@@ -2177,6 +2350,7 @@ export interface StreamEvents {
   worktree_ready: WorktreeReadyPayload;
   task_merged: TaskMergedPayload;
   task_discarded: TaskDiscardedPayload;
+  task_draft_submitted: TaskDraftSubmittedPayload;
   user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
@@ -2194,6 +2368,7 @@ export interface StreamEvents {
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;
+  context_status: ContextStatusPayload;
   artifact_preview: ArtifactPreviewPayload;
   subagent_started: SubagentEventPayload & { task: string };
   subagent_completed: SubagentEventPayload & { ok: boolean; summary: string; durationMs: number };

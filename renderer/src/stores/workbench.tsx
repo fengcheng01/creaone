@@ -70,6 +70,7 @@ import {
   type McpServer,
   type MemoryItem,
   type MemoryPatch,
+  type ModelCheckReport,
   type ModelContextWindowItem,
   type ModelProvider,
   type OrchestrationPreflightInput,
@@ -191,8 +192,14 @@ import {
   applyWorktreeReady,
   formatCancelTaskFeedback,
   resolveAgentTaskRoleLabel,
+  upsertAgentTask,
   type AgentTaskProgressMeta
 } from "../utils/agentTasks";
+import { draftSubmitFeedback } from "../utils/taskDraft";
+import { applyContextStatus, clearContextStatus } from "../utils/contextStatus";
+import { onDemandToolGroupOptions, requestedToolGroups, toggleToolGroup } from "../utils/toolGroups";
+import type { ContextStatusPayload, ToolGroupId } from "../types/contract";
+import type { DraftPreview, DraftSubmitInput, DraftSubmitResult } from "../types/contract";
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
   DEFAULT_ORCHESTRATION_PROFILE,
@@ -221,6 +228,7 @@ import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { sharedConnectionModelError } from "../utils/modelConnection";
+import { modelCheckPhaseLabels, modelCheckSummary } from "../utils/modelCheck";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
 
@@ -520,6 +528,11 @@ export interface WorkbenchContextValue {
   streamingTurnId: string | null;
   sessionStats: SessionStats;
   compactingSession: boolean;
+  /** 当前会话最近一次上下文衔接状态；没有可靠事件时为空，不显示进度。 */
+  contextStatus: ContextStatusPayload | undefined;
+  /** 下一次发送时按需加载的工具组；只影响 CreaOne 提供的工具，不放宽审批。 */
+  pendingToolGroups: ToolGroupId[];
+  togglePendingToolGroup: (id: ToolGroupId) => void;
   compactCurrentSession: () => Promise<boolean>;
   attachments: DraftAttachment[];
   addAttachments: (list: DraftAttachment[]) => void;
@@ -587,6 +600,10 @@ export interface WorkbenchContextValue {
     force?: boolean
   ) => Promise<{ conflict?: boolean; message?: string; merged?: boolean }>;
   discardAgentTask: (taskId: string) => Promise<boolean>;
+  /** 只读预览受管工作树里的试改；不改动工作树或主工作区。 */
+  previewTaskDraft: (taskId: string) => Promise<DraftPreview>;
+  /** 用户确认后把试改冻结为候选；预览过期等错误原样抛出，由对话框提示重新预览。 */
+  submitTaskDraft: (taskId: string, input: DraftSubmitInput) => Promise<DraftSubmitResult>;
   revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertCheckpoint: (
@@ -672,7 +689,7 @@ export interface WorkbenchContextValue {
   setReasoningLevel: (level: ReasoningLevel) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
   deleteModel: (id: string) => Promise<void>;
-  testModel: (id: string, modelId?: string) => Promise<{ ok: boolean; latencyMs: number; replyPreview: string } | null>;
+  testModel: (id: string, modelId?: string) => Promise<ModelCheckReport | null>;
   discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;
   magpieStatus: MagpieStatusData | null;
   refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
@@ -830,6 +847,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   const [sessionStatsMap, setSessionStatsMap] = useState<Record<string, SessionStats>>({});
   const [compactingSession, setCompactingSession] = useState(false);
+  // 每个会话最近一次上下文衔接状态，只由运行时的 context_status 事件改写。
+  const [contextStatusMap, setContextStatusMap] = useState<Record<string, ContextStatusPayload>>({});
+  // 下一次发送时按需加载的工具组；发送后清空，不改变全局插件开关。
+  const [pendingToolGroups, setPendingToolGroups] = useState<ToolGroupId[]>([]);
   const [attachmentDrafts, setAttachmentDrafts] = useState<AttachmentDraftMap>(() =>
     loadSavedAttachmentDrafts()
   );
@@ -1852,8 +1873,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== sessionId) return;
         appendTurnInstruction(turnId, id, content);
       },
+      onContextStatus: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setContextStatusMap((prev) => applyContextStatus(prev, p));
+      },
       onTurnStarted: (p) => {
         streamFirstDeltaAtRef.current = null;
+        // 新一轮开始后，上一轮的衔接结论不再代表当前上下文。
+        setContextStatusMap((prev) => clearContextStatus(prev, p.sessionId));
         streamDeltaCharsRef.current = 0;
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
@@ -2541,6 +2568,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onTaskDiscarded: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
         setSessionTasks((prev) => applyTaskDiscarded(prev, p));
+      },
+      onTaskDraftSubmitted: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => upsertAgentTask(prev, p.task));
       },
       onWorkflowUpdated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
@@ -4088,6 +4119,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       );
       const skillObj = skills.find((s) => s.id === selectedSkillId && s.enabled);
       const skillIds = skillObj ? [skillObj.id] : undefined;
+      // 全局已启用的插件本来就会加载，不重复带上门。
+      const toolGroups = requestedToolGroups(pendingToolGroups, onDemandToolGroupOptions(plugins));
 
       // 乐观展示用户消息（发送成功前保留 previewUrl，失败时完整回滚草稿与预览）
       const optimisticId = `user-opt-${Date.now()}`;
@@ -4122,11 +4155,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           modelId: effectiveModelId,
           harnessId: currentHarness,
           skillIds,
+          ...(toolGroups ? { toolGroups } : {}),
           reasoning: reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
         };
         const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
         if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));
+        // 已受理或已排队：按需工具组只对这一次发送生效。
+        setPendingToolGroups([]);
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (res && activeSessionIdRef.current === targetSessionId) {
           setStreamingTurnId(res.turnId);
@@ -4206,6 +4242,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selectedHarnessProviderId,
       selectedModelKey,
       selectedSkillId,
+      pendingToolGroups,
+      plugins,
       applyQueue,
       sessionWorkflows,
       skills,
@@ -4574,6 +4612,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
         return false;
       }
+    },
+    [activeSessionId, pushToast]
+  );
+
+  /** 预览受管工作树里的试改；只读，失败时把原因交给对话框展示 */
+  const previewTaskDraft = useCallback(
+    async (taskId: string): Promise<DraftPreview> => {
+      if (!activeSessionId) throw new Error("没有打开的会话");
+      return apiClient.previewSessionTaskDraft(activeSessionId, taskId);
+    },
+    [activeSessionId]
+  );
+
+  /** 确认后把试改冻结为候选并刷新任务；错误不吞掉，对话框据 40901 提示重新预览 */
+  const submitTaskDraft = useCallback(
+    async (taskId: string, input: DraftSubmitInput): Promise<DraftSubmitResult> => {
+      if (!activeSessionId) throw new Error("没有打开的会话");
+      const res = await apiClient.submitSessionTaskDraft(activeSessionId, taskId, input);
+      setSessionTasks((prev) => upsertAgentTask(prev, res.task));
+      pushToast(draftSubmitFeedback(res));
+      return res;
     },
     [activeSessionId, pushToast]
   );
@@ -5429,14 +5488,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (id: string, modelId?: string) => {
       try {
         const res = await apiClient.testModel(id, modelId);
-        if (res.ok) {
-          pushToast(`连通测试成功 (${res.latencyMs}ms)：${res.replyPreview}`);
+        const summary = modelCheckSummary(res);
+        if (summary.passed) {
+          pushToast(`模型测试通过 (${res.latencyMs}ms)：连接可达、流式有效、工具调用有效；各客户端仍需单独确认`);
         } else {
-          pushToast("模型连通测试返回异常", "error");
+          pushToast(`${modelCheckPhaseLabels[summary.phase]}未通过：${summary.result.error?.message ?? "原因无法归类"}`, "error");
         }
         return res;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "连通测试失败";
+        const msg = err instanceof Error ? err.message : "模型测试失败";
         pushToast(msg, "error");
         return null;
       }
@@ -6442,6 +6502,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     streamingTurnId,
     sessionStats,
     compactingSession,
+    contextStatus: contextStatusMap[activeSessionId ?? ""],
+    pendingToolGroups,
+    togglePendingToolGroup: (id: ToolGroupId) => setPendingToolGroups((prev) =>
+      toggleToolGroup(prev, id, onDemandToolGroupOptions(plugins))),
     compactCurrentSession,
     attachments,
     addAttachments,
@@ -6479,6 +6543,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     cancelAgentTask,
     mergeAgentTask,
     discardAgentTask,
+    previewTaskDraft,
+    submitTaskDraft,
     revertSingleSnapshot,
     revertTurnSnapshots,
     revertCheckpoint,

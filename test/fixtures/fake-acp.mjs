@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -20,6 +20,8 @@ const options = [
 const model = { id: 'model', type: 'select', category: 'model', currentValue: '原模型' };
 const approvals = new Map();
 let setup, sessionId, promptId, stopped = false;
+// 模拟 OMP 19.3.0 的行为：load 后首个提示被拒一次；或提示一律被拒（会话不存在）。
+let loadRaceUsed = false;
 const notify = update => send({ method: 'session/update', params: { sessionId, update } });
 const chunk = (text, sessionUpdate = 'agent_message_chunk') => notify({ sessionUpdate, content: { type: 'text', text } });
 const finish = stopReason => send({ id: promptId, result: { stopReason } });
@@ -50,6 +52,7 @@ async function callMcp(name, args) {
 async function prompt(params) {
   assert.equal(params.sessionId, sessionId);
   const text = params.prompt[0].text;
+  if (flag('omp')) appendFileSync(join(setup.cwd, 'omp-prompts.txt'), text + '\n');
   const master = text.endsWith('委派工作树写入');
   const worker = !master && text.endsWith('工作树写入');
   if (flag('master-mcp')) assert.equal(setup.mcpServers[0]?.type, 'http');
@@ -62,6 +65,11 @@ async function prompt(params) {
     chunk('已核对示例。');
     notify({ sessionUpdate: 'usage_update', used: 2345, size: 64000 });
     send({ id: promptId, result: { stopReason: 'end_turn', usage: { inputTokens: 3000, outputTokens: 120, cachedReadTokens: 900 } } });
+    return;
+  }
+  if (flag('omp-prompt-missing') || (flag('omp-load-race') && setup.sessionId && !loadRaceUsed)) {
+    loadRaceUsed = true;
+    send({ id: promptId, error: { code: -32002, message: 'Resource not found: ' } });
     return;
   }
   if (master) {
@@ -118,7 +126,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   } else if (method === 'initialize') {
     assert.equal(params.protocolVersion, 1);
     if (!flag('no-initialize')) reply({ protocolVersion: flag('bad-version') ? 2 : 1,
-      agentInfo: { version: flag('placeholder-version') ? '0.0.1' : '1.2.3' },
+      agentInfo: { version: flag('placeholder-version') ? '0.0.1' : '1.2.3', ...(flag('omp') ? { name: 'omp' } : {}) },
       agentCapabilities: { loadSession: !flag('no-resume'), mcpCapabilities: { http: !flag('no-mcp') } } });
   } else if (method === 'session/new' || method === 'session/load') {
     assert.ok(Array.isArray(params.mcpServers));
@@ -142,7 +150,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
     setup = params;
     sessionId = params.sessionId ?? 'saved';
     if (params.sessionId) chunk('历史回放不得重复进入时间线');
-    reply({ ...(params.sessionId ? {} : { sessionId }), configOptions: [model] });
+    // 与 OMP 一致：未登录时建会话成功，只是没有 model 配置项。
+    const configOptions = flag('omp-no-login')
+      ? [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [] }] : [model];
+    reply({ ...(params.sessionId ? {} : { sessionId }), configOptions });
   } else if (method === 'session/set_config_option') {
     assert.equal(params.configId, 'model');
     assert.equal(params.value, '测试模型');

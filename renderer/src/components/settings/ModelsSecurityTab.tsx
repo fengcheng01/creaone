@@ -8,10 +8,13 @@ import type {
   DefaultPermissionMode,
   DesktopConfig,
   DiscoveredModelItem,
+  ModelCheckReport,
   ModelProvider,
   ProcessMemoryDiagnostic
 } from "../../types/contract";
 import { DatabaseStorage } from "./DatabaseStorage";
+import { ModelCheckPanel } from "./ModelCheckPanel";
+import { modelCheckKey, providerCheckTarget, recordModelCheck } from "../../utils/modelCheck";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
 import {
   DEFAULT_PERMISSION_MODE_OPTIONS,
@@ -341,11 +344,10 @@ export const ModelsSecurityTab: React.FC = () => {
   const [discoveringForm, setDiscoveringForm] = useState(false);
   const [formDiscoveredModels, setFormDiscoveredModels] = useState<DiscoveredModelItem[] | null>(null);
 
-  // 已保存供应商卡片的连通测试与模型刷新状态
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<
-    Record<string, { ok: boolean; latencyMs: number; replyPreview: string }>
-  >({});
+  // 模型测试：结果按被测身份（连接、协议、模型、地址）存放，换一个选择就不会沿用旧结果
+  const [testModels, setTestModels] = useState<Record<string, string>>({});
+  const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
+  const [testingKey, setTestingKey] = useState<string | null>(null);
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
   const [cardDiscoveredMap, setCardDiscoveredMap] = useState<
     Record<string, { items: DiscoveredModelItem[]; selected: string[] }>
@@ -665,6 +667,8 @@ export const ModelsSecurityTab: React.FC = () => {
       });
       if (ok) {
         setModelFormOpen(false);
+        // 供应商配置（地址、协议或密钥）可能变了：旧结果不再对应当前配置。
+        setTestResults({});
       }
     } finally {
       setSavingModel(false);
@@ -672,15 +676,15 @@ export const ModelsSecurityTab: React.FC = () => {
   };
 
   /* -------------------- 已保存供应商卡片操作 -------------------- */
-  const handleTestProvider = async (provider: ModelProvider) => {
-    setTestingId(provider.id);
+  const handleTestProvider = async (provider: ModelProvider, modelId: string) => {
+    const key = modelCheckKey(providerCheckTarget(provider, modelId));
+    setTestingKey(key);
     try {
-      const res = await testModel(provider.id, provider.models[0]);
-      if (res) {
-        setTestResults((prev) => ({ ...prev, [provider.id]: res }));
-      }
+      const res = await testModel(provider.id, modelId);
+      // 结果只落在它自己的身份上：切换了模型之后才回来的旧结果不会盖到新的选择上。
+      if (res) setTestResults((prev) => recordModelCheck(prev, key, res));
     } finally {
-      setTestingId(null);
+      setTestingKey(null);
     }
   };
 
@@ -1253,7 +1257,8 @@ export const ModelsSecurityTab: React.FC = () => {
         </div>
       ) : (
         models.map((m) => {
-          const testRes = testResults[m.id];
+          const testModelId = testModels[m.id] ?? m.models[0] ?? "";
+          const testRes = testModelId ? testResults[modelCheckKey(providerCheckTarget(m, testModelId))] : undefined;
           const discoveredEntry = cardDiscoveredMap[m.id];
           return (
             <div key={m.id} className="ext-card">
@@ -1371,21 +1376,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 })}
               </div>
 
-              {testRes && (
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    padding: "6px 8px",
-                    borderRadius: "var(--radius-sm)",
-                    background: testRes.ok ? "var(--green-soft)" : "var(--red-soft)",
-                    color: testRes.ok ? "var(--green)" : "var(--red)"
-                  }}
-                >
-                  {testRes.ok
-                    ? `✓ 连通性测试通过 (${testRes.latencyMs}ms)：${testRes.replyPreview}`
-                    : `✕ 连通失败 (${testRes.latencyMs}ms)：${testRes.replyPreview}`}
-                </div>
-              )}
+              {testRes && <ModelCheckPanel report={testRes} />}
 
               {discoveredEntry && (
                 <DiscoveredModelPicker
@@ -1428,15 +1419,28 @@ export const ModelsSecurityTab: React.FC = () => {
                 />
               )}
 
-              <div style={{ display: "flex", gap: 8, marginTop: 2, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", gap: 8, marginTop: 2, flexWrap: "wrap", alignItems: "center" }}>
+                {m.models.length > 0 && (
+                  <select
+                    aria-label={`${m.name} 待测试模型`}
+                    value={testModelId}
+                    onChange={(event) => setTestModels((prev) => ({ ...prev, [m.id]: event.target.value }))}
+                    style={{ fontSize: 11.5, maxWidth: 220 }}
+                  >
+                    {m.models.map((modelId) => (
+                      <option key={modelId} value={modelId}>{modelId}</option>
+                    ))}
+                  </select>
+                )}
                 <button
                   type="button"
                   className="btn btn-subtle"
                   style={{ padding: "4px 10px", fontSize: 11.5 }}
-                  disabled={testingId === m.id}
-                  onClick={() => void handleTestProvider(m)}
+                  disabled={testingKey !== null || !testModelId}
+                  onClick={() => void handleTestProvider(m, testModelId)}
+                  title="点击后才会向该模型发送最多三次极短的真实请求（可能产生少量 API 费用）；工具只验证名称与参数，不执行任何动作"
                 >
-                  {testingId === m.id ? "测试中…" : "测试连通性"}
+                  {testingKey !== null ? "测试中…" : "测试模型"}
                 </button>
                 <button
                   type="button"
@@ -1464,6 +1468,7 @@ export const ModelsSecurityTab: React.FC = () => {
                   删除
                 </button>
               </div>
+              <div className="model-check-hint">「测试模型」会发送真实的模型请求，可能产生少量 API 费用；不会自动运行。</div>
             </div>
           );
         })

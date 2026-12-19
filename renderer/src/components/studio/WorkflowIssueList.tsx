@@ -1,6 +1,9 @@
 import React from "react";
 import {
   summarizeWorkflowReviewIssues,
+  workflowIssueBlockingLabel,
+  workflowIssueImpactLabel,
+  workflowIssueLocation,
   workflowIssueOwnerLabel,
   workflowIssueSeverityLabel,
   type WorkflowReviewIssueView
@@ -73,8 +76,22 @@ export const WorkflowIssueList: React.FC<WorkflowIssueListProps> = ({
                 <span className="workflow-issue-owner">{workflowIssueOwnerLabel(issue.owner)}</span>
                 {issue.sourceTitle && <span className="workflow-issue-source">{issue.sourceTitle}</span>}
               </div>
-              {issue.file && <code className="workflow-issue-file" title={issue.file}>{issue.file}</code>}
+              <div className="workflow-issue-facts">
+                <span className={`workflow-issue-fact is-${issue.severity}`} title="是否阻塞交付">
+                  {workflowIssueBlockingLabel(issue.severity)}
+                </span>
+                <span className="workflow-issue-fact">{workflowIssueImpactLabel(issue.impact)}</span>
+                <span className="workflow-issue-fact is-location" title={issue.file}>
+                  {issue.file || issue.line ? `位置 ${workflowIssueLocation(issue)}` : "位置未标明"}
+                </span>
+              </div>
               <p>{issue.summary}</p>
+              {issue.evidence && (
+                <div className="workflow-issue-evidence">
+                  <strong>证据</strong>
+                  <pre>{issue.evidence}</pre>
+                </div>
+              )}
               {issue.suggestion && (
                 <div className="workflow-issue-suggestion">
                   <strong>修复建议</strong>

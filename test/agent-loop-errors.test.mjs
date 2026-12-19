@@ -515,3 +515,31 @@ test('内置单次对话只读取轻量历史投影，不再加载或解析完�
   assert.equal(terminal.type, 'turn_completed');
   assert.equal(fullReads, 0);
 });
+
+test('压缩按真实进度报告上下文状态，失败如实标记', { timeout: 10_000 }, async t => {
+  const seedHistory = fixture => {
+    fixture.store.append(fixture.session.id, 'user', 'user_message', { turnId: 'u1', content: '先讨论方案' });
+    fixture.store.append(fixture.session.id, 'assistant', 'assistant_message', { turnId: 'a1', content: '方案已确认' });
+  };
+  const done = setup(t, new MockLanguageModelV3({ doGenerate: [summaryResponse('压缩摘要：方案已确认')] }),
+    undefined, 'openai-compatible');
+  seedHistory(done);
+  const result = await done.agent.compactSession(done.session.id);
+  const statuses = done.events.filter(event => event.type === 'context_status').map(event => event.data);
+  assert.deepEqual(statuses.map(status => [status.kind, status.state, status.harnessId]),
+    [['compaction', 'running', 'creaone-native'], ['compaction', 'completed', 'creaone-native']]);
+  assert.equal(statuses[1].sessionId, done.session.id);
+  assert.equal(statuses[1].stats.lastContextTokens, result.stats.lastContextTokens);
+  assert.match(statuses[1].detail, /归档 2 条历史消息/u);
+  assert.equal(done.events.filter(event => event.type === 'session_compacted').length, 1);
+
+  const failed = setup(t, new MockLanguageModelV3({
+    doGenerate: [{ type: 'error', error: new Error('摘要模型不可用') }],
+  }), undefined, 'openai-compatible');
+  seedHistory(failed);
+  await assert.rejects(failed.agent.compactSession(failed.session.id));
+  const failures = failed.events.filter(event => event.type === 'context_status').map(event => event.data);
+  assert.deepEqual(failures.map(status => status.state), ['running', 'failed']);
+  assert.ok(failures[1].detail);
+  assert.equal(failed.events.some(event => event.type === 'session_compacted'), false);
+});

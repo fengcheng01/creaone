@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
-import { workflowDeliveryEvidence } from '../common/workflow-delivery.ts';
+import { workflowDeliveryEvidence, workflowValidationEvidence } from '../common/workflow-delivery.ts';
+import { runProcess } from '../src/platform/process.ts';
 import { diagnoseWorkflowRun } from '../common/workflow-diagnosis.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE, workflowRecoveryPlan } from '../common/workflow-recovery.ts';
 import { startRuntime } from '../src/runtime/server.ts';
@@ -39,6 +40,8 @@ const failedReview = '```json\n' + JSON.stringify({
     owner: 'backend',
     impact: 'behavior',
     file: 'backend.txt',
+    line: 42,
+    evidence: 'return List.of(); // 缺少 displayName',
     summary: '修正后端实现',
   }],
 }) + '\n```';
@@ -49,6 +52,36 @@ function commitPackageManifest(root, testScript) {
   execFileSync('git', ['-C', root, '-c', 'user.name=CreaOne Test', '-c', 'user.email=test@example.invalid',
     'commit', '-m', 'add package manifest'], { stdio: 'ignore' });
 }
+
+/**
+ * 提交一个真实的 npm 项目：脚本与文件由用例给定。产物与测试标记目录写进 .gitignore，
+ * 但它们不在内容摘要的忽略清单里，和真实项目里 dist/ 的情况一致。
+ */
+function commitProject(root, scripts, files = {}) {
+  for (const [path, content] of Object.entries({ 'package.json': JSON.stringify({ scripts }), '.gitignore': '.cache/\ndist/\n', ...files })) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+  execFileSync('git', ['-C', root, 'add', '.']);
+  execFileSync('git', ['-C', root, '-c', 'user.name=CreaOne Test', '-c', 'user.email=test@example.invalid',
+    'commit', '-m', 'add project'], { stdio: 'ignore' });
+}
+
+/** 测试依赖 lib/dependency.txt 的用例：读完依赖后写一个标记，供用例在命令执行期间改动依赖。 */
+const dependentTestFiles = {
+  'lib/dependency.txt': 'ok\n',
+  'test/depends.test.mjs': [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';",
+    "test('依赖文件保持可用', () => {",
+    "  const content = readFileSync(new URL('../lib/dependency.txt', import.meta.url), 'utf8');",
+    "  mkdirSync(new URL('../.cache/', import.meta.url), { recursive: true });",
+    "  writeFileSync(new URL('../.cache/dependency-read', import.meta.url), 'read');",
+    "  assert.equal(content, 'ok\\n');",
+    "});",
+  ].join('\n'),
+};
 
 function adapter(id, state) {
   const capabilities = {
@@ -113,6 +146,7 @@ function adapter(id, state) {
         return;
       }
       if (role === 'reviewer') {
+        state.onReview?.(request);
         const index = state.reviewIndex++;
         const response = state.reviews[index] ?? state.defaultReview ?? passedReview;
         callbacks.emit('text_delta', { delta: response });
@@ -173,6 +207,7 @@ async function fixture(t, configure = {}) {
     writeFrontend: configure.writeFrontend ?? false,
     writeAfterValidation: configure.writeAfterValidation ?? false,
     mutatePackageManifest: configure.mutatePackageManifest ?? false,
+    onReview: configure.onReview,
     failFirstImplementation: configure.failFirstImplementation ?? false,
     holdFirstImplementation: configure.holdFirstImplementation ?? false,
     maxReviewRounds: configure.maxReviewRounds ?? 3,
@@ -208,7 +243,9 @@ async function fixture(t, configure = {}) {
       host: createKeychain(),
       home: join(home, 'data'),
       externalHarnesses: adapters,
-      ...(configure.fakeProjectExecutor ? { projectActionExecutor: fakeProjectActionExecutor } : {}),
+      ...(configure.projectActionExecutor
+        ? { projectActionExecutor: configure.projectActionExecutor(runProcess) }
+        : configure.fakeProjectExecutor ? { projectActionExecutor: fakeProjectActionExecutor } : {}),
     });
   };
   t.after(async () => {
@@ -343,6 +380,11 @@ test('三个步骤各用不同 Agent，审查失败由唯一统一实现 Worker 
   assert.equal(tasks.filter(task => task.role === 'unified').length, 2);
   assert.equal(tasks.some(task => task.role === 'frontend' || task.role === 'backend'), false);
   assert.equal(workflowDeliveryEvidence(done).state, 'ready');
+  // 审测给出的位置与证据原样保存，验收卡据此显示「是否阻塞、影响、位置、证据」。
+  assert.deepEqual(done.reviews[0].issues[0], {
+    id: 'backend-contract', severity: 'major', owner: 'backend', impact: 'behavior', file: 'backend.txt', line: 42,
+    evidence: 'return List.of(); // 缺少 displayName', summary: '修正后端实现',
+  });
   const diagnosis = diagnoseWorkflowRun(done, { scenario: 'backend' });
   assert.deepEqual(diagnosis.actualPath, diagnosis.expectedPath);
 });
@@ -447,6 +489,20 @@ test('同一候选先失败后重跑通过，才解除必需验证阻塞', { tim
   assert.deepEqual(finished.stages.flatMap(stage => stage.validationResults ?? [])
     .map(result => result.status), ['failed', 'passed']);
   assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+  // 验收卡：两次执行各计一次，只认最新一次；命令预览随结果保存，合并状态由真实合并记录给出。
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.acceptance.state, 'merged');
+  assert.equal(evidence.acceptance.merge.state, 'completed');
+  assert.equal(evidence.acceptance.merge.total, 1);
+  assert.equal(evidence.acceptance.verification.state, 'passed');
+  assert.equal(evidence.execution.runs, 2);
+  assert.equal(evidence.execution.passedRuns, 1);
+  assert.equal(evidence.execution.failedRuns, 1);
+  assert.equal(evidence.validations[0].runs, 2);
+  assert.ok(finished.stages.flatMap(stage => stage.validationResults ?? []).every(result => result.commandPreview));
+  assert.equal(evidence.changes.length, 1);
+  assert.ok(evidence.changes[0].files.length > 0);
+  assert.equal(evidence.changes[0].location, 'applied');
 });
 
 test('返工后旧候选上的验证通过不能替新候选放行', { timeout: 30_000 }, async t => {
@@ -495,10 +551,15 @@ test('必需测试通过后 Worker 又改文件，验证已过期且不能交付
   assert.ok(validation?.testedContentDigest);
   assert.ok(validation?.finalContentDigest);
   assert.notEqual(validation.testedContentDigest, validation.finalContentDigest);
+  // Worker 在隔离工作树里执行：摘要属于那棵树，不与审测时的主工作区摘要做跨阶段对应。
+  assert.equal(validation.contentScope, 'worktree');
   const evidence = workflowDeliveryEvidence(finished);
   assert.equal(evidence.state, 'blocked');
   assert.equal(evidence.validations[0].state, 'expired');
   assert.ok(evidence.blockers.some(item => /验证已过期/u.test(item)));
+  // 内容变化后旧证据失效：候选仍是未验证，不会显示成实现完成或已合并。
+  assert.equal(evidence.acceptance.state, 'unverified');
+  assert.equal(evidence.acceptance.verification.state, 'unverified');
 });
 
 test('前后端分开跑时，合并候选上的必需测试失败不能被单工作树的通过结果放行', { timeout: 30_000 }, async t => {
@@ -550,6 +611,209 @@ test('前后端分开跑时，必需测试在合并候选上通过才交付', { 
   assert.equal(finished.status, 'completed', JSON.stringify(finished));
   assert.ok(f.state.projectExecutionCount >= 1);
   assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+});
+
+test('前后端分开跑时，合并复验期间改动测试依赖的文件不能被判为通过', { timeout: 60_000 }, async t => {
+  let executions = 0;
+  let interruptFirst = true;
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    validationOutcomes: { npm_test: ['passed', 'passed'] },
+    // 真实 npm test：第一次执行等测试读完依赖文件后再改坏它。这次执行仍然通过，但最终工作区已经不一样了。
+    projectActionExecutor: run => async (...args) => {
+      executions += 1;
+      if (!interruptFirst) return run(...args);
+      interruptFirst = false;
+      const [, , cwd] = args;
+      const started = run(...args);
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(join(cwd, '.cache', 'dependency-read')) && Date.now() < deadline) await delay(10);
+      writeFileSync(join(cwd, 'lib', 'dependency.txt'), 'broken\n');
+      return started;
+    },
+  });
+  commitProject(f.root, { test: 'node --test' }, dependentTestFiles);
+  const started = await f.launch('前后端分开实现，合并复验期间有人改了测试依赖的文件');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'review_not_passed');
+  assert.match(finished.errorMessage, /必需验证「测试（npm run test）」未通过/u);
+  // 复验发现命令执行期间内容有变化，按变化后的内容重新执行了一次，并以重新执行的结果为准。
+  assert.equal(executions, 2);
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'failed');
+  // 与复现步骤一致：同一条 npm run test 在最终工作区确实失败（去掉测试进程继承的 node:test 上下文变量）。
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const npm = join(dirname(process.execPath), 'npm');
+  const rerun = spawnSync(npm, ['run', 'test'], { cwd: f.root, encoding: 'utf8', env: childEnv });
+  assert.notEqual(rerun.status, 0, rerun.stdout);
+});
+
+test('合并复验之后、审测暂停后手工修改再继续，旧的通过结果不能替改过的内容放行', { timeout: 60_000 }, async t => {
+  let edits = 0;
+  let editing = true;
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    validationOutcomes: { npm_test: ['passed', 'passed'] },
+    fakeProjectExecutor: true,
+    mergedValidationExitCode: 0,
+    // 审测期间有人在改测试依赖的文件：两轮只读检查都发现工作区在变，运行按既有口径暂停。
+    onReview: request => {
+      if (!editing) return;
+      edits += 1;
+      writeFileSync(join(request.cwd, 'lib', 'dependency.txt'), 'edited ' + edits + '\n');
+    },
+  });
+  commitProject(f.root, { test: 'node -e "process.exit(0)"' }, { 'lib/dependency.txt': 'ok\n' });
+  const started = await f.launch('合并复验通过后，审测期间继续有人改文件');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const paused = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(paused.status, 'halted', JSON.stringify(paused));
+  assert.equal(paused.haltReason, 'review_workspace_changed');
+  // 编辑结束后点「继续」：只读复核通过，但通过结果对应的是改动之前的内容，不能交付。
+  editing = false;
+  await f.ok('/workflows/' + paused.id + '/continue', 'POST', { extraRounds: 0 });
+  const finished = await f.latestRun(run => run.id === started.id && (['completed', 'failed', 'cancelled'].includes(run.status)
+    || (run.status === 'halted' && run.haltReason !== 'review_workspace_changed')));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'review_not_passed');
+  assert.match(finished.errorMessage, /验证已过期/u);
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'expired');
+  assert.equal(evidence.review.state, 'passed');
+});
+
+test('合并复验里构建写出的产物不会让构建自己的结果过期：在改写后的内容上再执行一次', { timeout: 60_000 }, async t => {
+  const builds = [];
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    validationOutcomes: { npm_build: ['passed', 'passed'], npm_test: ['passed', 'passed'] },
+    // 真实 npm 脚本：build 每次都把产物写进 dist/（被 Git 忽略，但仍在内容摘要里），test 不写任何文件。
+    projectActionExecutor: run => async (...args) => {
+      const [, command, cwd] = args;
+      if (command.includes('build')) {
+        mkdirSync(join(cwd, 'dist'), { recursive: true });
+        writeFileSync(join(cwd, 'dist', 'out.js'), 'built\n');
+        builds.push(cwd);
+      }
+      return run(...args);
+    },
+  });
+  commitProject(f.root, { build: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' });
+  const started = await f.launch('前后端分开实现，合并后先构建再测试');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_build', 'npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'completed', JSON.stringify(finished));
+  assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+  // 构建在主工作区执行了两次：第一次写出产物后内容有变化，按变化后的内容再执行一次才稳定；测试只执行一次。
+  assert.equal(builds.length, 2);
+  assert.ok(builds.every(cwd => cwd === f.root));
+  const results = finished.stages.flatMap(stage => stage.validationResults ?? []);
+  const build = results.filter(result => result.actionId === 'npm_build').at(-1);
+  assert.equal(build.contentScope, 'workspace');
+  assert.match(build.summary, /已按变化后的内容重新执行/u);
+  assert.equal(build.testedContentDigest, build.finalContentDigest);
+  const test = results.filter(result => result.actionId === 'npm_test').at(-1);
+  assert.doesNotMatch(test.summary, /重新执行/u);
+});
+
+test('工作区无法整体核对时，合并复验退回只核对合并文件：命令结果保留，但核验范围不足不计入交付', {
+  skip: process.platform === 'win32', timeout: 60_000,
+}, async t => {
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    validationOutcomes: { npm_test: ['passed', 'passed'] },
+    fakeProjectExecutor: true,
+    mergedValidationExitCode: 0,
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  // 工作区里有一个无法读取内容的特殊文件：整个工作区的内容核对会失败。
+  execFileSync('mkfifo', [join(f.root, 'watch.sock')]);
+  const started = await f.launch('工作区无法整体核对，合并复验退回只核对合并文件');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  // 审测通过但必需验证只核对了合并文件：不作为交付通过依据，运行停下并说明原因。
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'review_not_passed');
+  assert.match(finished.errorMessage, /核验范围不足/u);
+  // 命令结果保留供排查：确实执行过且通过，摘要写明降级范围；摘要一致说明之后没人改合并文件。
+  const validation = finished.stages.flatMap(stage => stage.validationResults ?? []).at(-1);
+  assert.equal(validation.status, 'passed');
+  assert.equal(validation.contentScope, 'changed-files');
+  assert.match(validation.summary, /工作区无法整体核对（.+），内容核对只覆盖本次合并的文件/u);
+  assert.equal(validation.testedContentDigest, validation.finalContentDigest);
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'insufficient-scope');
+  assert.equal(evidence.acceptance.verification.state, 'unverified');
+  assert.ok(evidence.blockers.some(item => /核验范围不足/u.test(item)));
+});
+
+test('绑定整个工作区的验证结果要对得上审测时的内容；隔离工作树与旧记录不做跨阶段对应，只核对合并文件的结果不计入交付', () => {
+  const result = {
+    actionId: 'npm_test', status: 'passed', summary: '项目验证通过',
+    executedAt: '2026-12-19T00:00:00.000Z', recordedAt: '2026-12-19T00:00:00.000Z',
+    testedContentDigest: 'a'.repeat(64), finalContentDigest: 'a'.repeat(64), contentScope: 'workspace',
+  };
+  const stage = { id: 's1', phase: 'implementing', status: 'completed', round: 1 };
+  const verified = (digest, verification = { status: 'consistent', scope: 'workspace', files: 3, bytes: 9 }) => ({
+    round: 1, passed: true, summary: '', issues: [], finishedAt: '2026-12-19T00:01:00.000Z',
+    workspaceFingerprint: { digest, files: 3, bytes: 9 }, workspaceVerification: verification,
+  });
+  const evidenceFor = (validationResult, review) => workflowValidationEvidence({
+    planApproval: { validationActions: ['npm_test'] },
+    stages: [{ ...stage, validationResults: [validationResult] }],
+    reviews: [review],
+  })[0].state;
+  // 审测时的工作区已不是验证通过时的内容：通过结果过期。
+  assert.equal(evidenceFor(result, verified('b'.repeat(64))), 'expired');
+  assert.equal(evidenceFor(result, verified('a'.repeat(64))), 'passed');
+  // 隔离工作树里的结果、没有记录范围的旧记录，只核对改动文件或未能确认稳定性的审测：无从对应，保持原有判定。
+  assert.equal(evidenceFor({ ...result, contentScope: 'worktree' }, verified('b'.repeat(64))), 'passed');
+  assert.equal(evidenceFor({ ...result, contentScope: undefined }, verified('b'.repeat(64))), 'passed');
+  assert.equal(evidenceFor(result, verified('b'.repeat(64),
+    { status: 'consistent', scope: 'changed-files', files: 1, bytes: 1 })), 'passed');
+  assert.equal(evidenceFor(result, verified('b'.repeat(64),
+    { status: 'unverified', scope: 'none', files: 0, bytes: 0 })), 'passed');
+  // 合并复验退回只核对合并文件的通过结果：无论审测时的工作区是否一致，都不作为交付通过依据。
+  const limited = { ...result, contentScope: 'changed-files' };
+  assert.equal(evidenceFor(limited, verified('a'.repeat(64))), 'insufficient-scope');
+  assert.equal(evidenceFor(limited, verified('b'.repeat(64),
+    { status: 'consistent', scope: 'changed-files', files: 1, bytes: 1 })), 'insufficient-scope');
+  // 审测记录本身不稳定时由审测证据阻断，这里不重复判过期。
+  assert.equal(evidenceFor(result, { ...verified('b'.repeat(64)), workspaceVerification: undefined }), 'passed');
 });
 
 test('合并复验沿用原审批：审批后 npm 脚本变化会暂停并要求重新审批', { timeout: 30_000 }, async t => {

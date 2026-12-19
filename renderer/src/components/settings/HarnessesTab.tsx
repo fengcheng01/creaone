@@ -597,9 +597,13 @@ export const HarnessesTab: React.FC = () => {
         const isCurrent = activeHarness === h.id;
         const expanded = !!openCards[h.id];
         const update = harnessUpdates[h.id]?.currentVersion === h.version ? harnessUpdates[h.id] : undefined;
-        const statusTone = !h.available ? "offline" : h.authenticated ? "ready" : "unauth";
+        // 已连接但写入工具不经过 CreaOne 审批的引擎不标为就绪：原因栏会说明，且不能承担写入型 Worker。
+        const bypassesApproval = h.available && h.authenticated && h.capabilities.writesBypassApproval === true;
+        const statusTone = !h.available ? "offline" : h.authenticated && !bypassesApproval ? "ready" : "unauth";
         const statusLabel = !h.available
           ? h.executablePath ? "连接异常" : h.id === "zcode" && h.version ? "未安装桥接" : "未检测到"
+          : bypassesApproval
+            ? "写入未受审批约束"
           : h.authenticated
             ? "已就绪"
             : h.id === "qoder" || h.id === "qoder-cn"
@@ -616,6 +620,12 @@ export const HarnessesTab: React.FC = () => {
                   {isAcpProtocol && <span className="harness-badge tone-acp">ACP</span>}
                   <span className={`harness-status-pill ${statusTone}`}>{statusLabel}</span>
                   {isCurrent && <span className="source-tag local">当前会话使用中</span>}
+                  {h.capabilities.supportsWriteWorker === false && (
+                    <span className="source-tag"
+                      title="受限预设只约束引擎自带的写入工具，不是沙箱：OMP 读取工作区外的文件不会请求确认。主对话与只读角色不受影响。">
+                      暂不承担写入型 Worker
+                    </span>
+                  )}
                 </div>
                 {!isNative && (h.version || update || h.id === "zcode") && (
                   <div className="harness-version">
@@ -743,7 +753,7 @@ export const HarnessesTab: React.FC = () => {
                   </span>
                 )}
               </div>
-              {/* 未就绪或未认证时的原因提示 */}
+              {/* 未就绪、未认证或写入未受审批约束时的原因提示 */}
               {h.reason && (
                 <div className={`harness-reason-banner ${statusTone}`}>
                   <span>{!h.available ? "✕" : "⚠"} {h.reason}</span>

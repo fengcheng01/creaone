@@ -3,8 +3,12 @@ import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import type {
   AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, HarnessId,
-  PublicAgentModelConnection
+  ModelCheckReport, PublicAgentModelConnection
 } from "../../types/contract";
+import { ModelCheckPanel } from "./ModelCheckPanel";
+import {
+  connectionCheckTarget, modelCheckKey, modelCheckPhaseLabels, modelCheckSummary, recordModelCheck
+} from "../../utils/modelCheck";
 
 const harnessProtocol: Partial<Record<HarnessId, AgentModelProtocol>> = {
   "claude-code": "anthropic-messages",
@@ -28,9 +32,10 @@ export const AgentModelSharing: React.FC = () => {
   const [baseUrl, setBaseUrl] = useState("");
   const [authMode, setAuthMode] = useState<AgentModelAuthMode>("x-api-key");
   const [saving, setSaving] = useState(false);
-  const [testingId, setTestingId] = useState("");
+  const [testingKey, setTestingKey] = useState<string | null>(null);
   const [testModels, setTestModels] = useState<Record<string, string>>({});
-  const [testResults, setTestResults] = useState<Record<string, "passed" | string>>({});
+  // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
+  const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
   const [bindings, setBindings] = useState<Record<string, { connectionId: string; modelId: string }>>({});
 
   const load = async () => {
@@ -42,6 +47,16 @@ export const AgentModelSharing: React.FC = () => {
   };
 
   useEffect(() => { void load(); }, []);
+  // 供应商或连接的配置变了（地址、协议、模型列表、被删除）：旧结果不再对应当前配置，清掉。
+  const configFingerprint = JSON.stringify([
+    models.map(item => [item.id, item.apiType, item.baseUrl, item.hasApiKey, item.models]),
+    connections.map(item => [item.id, item.revision, item.protocol, item.upstreamProtocol, item.baseUrl, item.models]),
+  ]);
+  const [checkedFingerprint, setCheckedFingerprint] = useState(configFingerprint);
+  if (checkedFingerprint !== configFingerprint) {
+    setCheckedFingerprint(configFingerprint);
+    setTestResults({});
+  }
   useEffect(() => {
     setBindings(Object.fromEntries(harnesses.filter(item => harnessProtocol[item.id]).map(item => [
       item.id, { connectionId: item.sharedConnectionId ?? "", modelId: item.sharedModelId ?? "" }
@@ -81,13 +96,7 @@ export const AgentModelSharing: React.FC = () => {
     setSaving(true);
     try {
       await apiClient.saveAgentModelConnection(input, editingId || undefined);
-      if (savedId) {
-        setTestResults(prev => {
-          const next = { ...prev };
-          delete next[savedId];
-          return next;
-        });
-      }
+      if (savedId) setTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== savedId)));
       resetForm();
       await load();
       pushToast("Agent 模型连接已保存", "info");
@@ -109,25 +118,25 @@ export const AgentModelSharing: React.FC = () => {
     }
   };
 
-  const testConnection = async (connection: PublicAgentModelConnection) => {
-    const modelId = testModels[connection.id] || connection.models[0] || "";
-    if (!modelId || !connection.supportedHarnesses.length) return;
-    setTestingId(connection.id);
-    setTestResults(prev => {
-      const next = { ...prev };
-      delete next[connection.id];
-      return next;
-    });
+  /** 用户点选后才发请求：经本机转发器按该 Agent 实际使用的协议测试，不代表客户端本身已验证。 */
+  const testConnection = async (connection: PublicAgentModelConnection, modelId: string) => {
+    if (!modelId) return;
+    const key = modelCheckKey(connectionCheckTarget(connection, modelId));
+    setTestingKey(key);
     try {
-      await apiClient.testAgentModelConnection(connection.id, modelId);
-      setTestResults(prev => ({ ...prev, [connection.id]: "passed" }));
-      pushToast("流式文本与无副作用工具往返均通过", "info");
+      const report = await apiClient.testAgentModelConnection(connection.id, modelId);
+      // 结果只落在它自己的身份上：切换了连接或模型之后才回来的旧结果不会盖到新的选择上。
+      setTestResults(prev => recordModelCheck(prev, key, report));
+      const summary = modelCheckSummary(report);
+      if (summary.passed) {
+        pushToast("链路测试通过：连接可达、流式有效、工具调用有效；客户端本身仍未验证", "info");
+      } else {
+        pushToast(`${modelCheckPhaseLabels[summary.phase]}未通过：${summary.result.error?.message ?? "原因无法归类"}`, "error");
+      }
     } catch (error) {
-      setTestResults(prev => ({
-        ...prev, [connection.id]: error instanceof Error ? error.message : "连接测试失败"
-      }));
+      pushToast(error instanceof Error ? error.message : "连接测试失败", "error");
     } finally {
-      setTestingId("");
+      setTestingKey(null);
     }
   };
 
@@ -175,6 +184,7 @@ export const AgentModelSharing: React.FC = () => {
           const selection = bindings[id] ?? { connectionId: "", modelId: "" };
           const options = connections.filter(item => item.protocol === expected);
           const selected = options.find(item => item.id === selection.connectionId);
+          const checkKey = selected && selection.modelId ? modelCheckKey(connectionCheckTarget(selected, selection.modelId)) : "";
           return (
             <div className="agent-model-binding" key={id}>
               <strong>{agentName} 默认模型来源</strong>
@@ -212,6 +222,21 @@ export const AgentModelSharing: React.FC = () => {
               >
                 保存
               </button>
+              {selected && selection.modelId && (
+                <button
+                  type="button" className="btn"
+                  disabled={testingKey !== null}
+                  onClick={() => void testConnection(selected, selection.modelId)}
+                  title="点击后才会按该 Agent 实际使用的协议经本机转发器发送最多两次极短的真实请求（可能产生少量 API 费用）；不代表该客户端已验证"
+                >
+                  {testingKey === checkKey ? "测试中…" : "测试这条链路"}
+                </button>
+              )}
+              {checkKey && testResults[checkKey] && (
+                <div className="agent-model-binding-check">
+                  <ModelCheckPanel report={testResults[checkKey]} />
+                </div>
+              )}
             </div>
           );
         })}
@@ -225,44 +250,46 @@ export const AgentModelSharing: React.FC = () => {
         </div>
         {legacyConnections.length > 0 && (
           <div className="agent-model-connections">
-            {legacyConnections.map(connection => (
-              <div className="agent-model-connection" key={connection.id}>
-                <div>
-                  <strong>{connection.name}</strong>
-                  <span>{protocolLabels[connection.protocol]} · {connection.providerName}</span>
-                  <small>{connection.models.slice(0, 3).join("、")}{connection.models.length > 3 ? ` 等 ${connection.models.length} 个模型` : ""}</small>
-                  {connection.supportedHarnesses.length === 0 && (
-                    <small className="agent-model-test-fail">当前版本没有 Agent 使用此协议，保存后暂不能选择。</small>
-                  )}
-                  {testResults[connection.id] && (
-                    <small className={testResults[connection.id] === "passed" ? "agent-model-test-pass" : "agent-model-test-fail"}>
-                      {testResults[connection.id] === "passed"
-                        ? "测试通过 · SSE 与工具结果回传正常"
-                        : `测试未通过 · ${testResults[connection.id]}`}
-                    </small>
+            {legacyConnections.map(connection => {
+              const testModelId = testModels[connection.id] || connection.models[0] || "";
+              const checkKey = testModelId ? modelCheckKey(connectionCheckTarget(connection, testModelId)) : "";
+              return (
+                <div className="agent-model-connection" key={connection.id}>
+                  <div>
+                    <strong>{connection.name}</strong>
+                    <span>{protocolLabels[connection.protocol]} · {connection.providerName}</span>
+                    <small>{connection.models.slice(0, 3).join("、")}{connection.models.length > 3 ? ` 等 ${connection.models.length} 个模型` : ""}</small>
+                    {connection.supportedHarnesses.length === 0 && (
+                      <small className="agent-model-test-fail">当前版本没有 Agent 使用此协议，保存后暂不能选择。</small>
+                    )}
+                  </div>
+                  <div>
+                    <select
+                      aria-label={connection.name + " 待测试模型"}
+                      value={testModelId}
+                      onChange={event => setTestModels(prev => ({ ...prev, [connection.id]: event.target.value }))}
+                    >
+                      {connection.models.map(model => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                    <button
+                      type="button" className="btn"
+                      disabled={testingKey !== null || !testModelId || !connection.supportedHarnesses.length}
+                      onClick={() => void testConnection(connection, testModelId)}
+                      title="点击后才会经本机转发器发送最多两次极短的真实请求（可能产生少量 API 费用）；工具只验证名称与参数，不执行任何动作"
+                    >
+                      {testingKey === checkKey ? "测试中…" : connection.supportedHarnesses.length ? "测试链路" : "暂不支持"}
+                    </button>
+                    <button type="button" className="btn" onClick={() => edit(connection)}>编辑</button>
+                    <button type="button" className="btn btn-danger" onClick={() => void removeConnection(connection)}>删除</button>
+                  </div>
+                  {checkKey && testResults[checkKey] && (
+                    <div className="agent-model-connection-check">
+                      <ModelCheckPanel report={testResults[checkKey]} />
+                    </div>
                   )}
                 </div>
-                <div>
-                  <select
-                    aria-label={connection.name + " 待测试模型"}
-                    value={testModels[connection.id] || connection.models[0] || ""}
-                    onChange={event => setTestModels(prev => ({ ...prev, [connection.id]: event.target.value }))}
-                  >
-                    {connection.models.map(model => <option key={model} value={model}>{model}</option>)}
-                  </select>
-                  <button
-                    type="button" className="btn"
-                    disabled={testingId === connection.id || !connection.models.length || !connection.supportedHarnesses.length}
-                    onClick={() => void testConnection(connection)}
-                    title="会向上游发送极短文本并完成一次无副作用工具往返，可能产生少量 API 费用"
-                  >
-                    {testingId === connection.id ? "测试中…" : connection.supportedHarnesses.length ? "测试协议与工具" : "暂不支持"}
-                  </button>
-                  <button type="button" className="btn" onClick={() => edit(connection)}>编辑</button>
-                  <button type="button" className="btn btn-danger" onClick={() => void removeConnection(connection)}>删除</button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
         <div className="agent-model-form-grid">

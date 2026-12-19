@@ -6,9 +6,9 @@ import type {
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
-  AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
+  AgentRuntimeConfig, AgentTaskDraft, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
   ApprovalApplicant,
-  AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionType, BrowserElementInfo, BrowserMode,
+  AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionReceipt, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
   VersionStorage, VersionStorageFile, VersionStorageSession, VersionCleanupRecord, VersionStorageSelection,
   VersionStorageSchedule, VersionScheduleRun, VersionScheduleMode, VersionScheduleHistoryEntry,
@@ -20,15 +20,18 @@ export type {
   StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
   WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
-  ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
+  ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
+  DraftPreview, DraftPreviewFile, DraftSubmitInput, DraftSubmitResult,
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
   ExternalSessionRef, ExternalSessionSummary,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
   MagpieStatusData, McpStatus,
   ProcessMemoryDiagnostic,
-  MergeTaskInput, MergeTaskResult, ModelContextWindowItem, ObserveBrowserInput, OpenBrowserInput,
+  MergeTaskInput, MergeTaskResult, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
+  ModelCheckPhaseResult, ModelCheckReport, ModelCheckTarget, ModelCheckVerdict, ModelContextWindowItem,
+  ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,
   PendingApprovalRecord, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
@@ -42,7 +45,7 @@ export type {
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryStatus,
   TaskHistorySummary, TaskHistoryTrendPoint,
-  TaskMergedPayload, TaskProgressPayload,
+  TaskDraftSubmittedPayload, TaskMergedPayload, TaskProgressPayload, ToolGroupId,
   TeamBundleConfig, TeamBundleSyncResult, TurnInputOperation, TurnInputOperationState, TurnInputSnapshot, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
   UpdateHarnessConfigInput, UpdateInstallResult, UpdateWorkflowGraphInput, WorkflowGraphEdge,
@@ -96,6 +99,7 @@ export type SseBrowserStateUpdatedPayload = Wire.StreamEvents["browser_state_upd
 export type SseHeartbeatPayload = Wire.StreamEvents["heartbeat"];
 export type SseReasoningDeltaPayload = Wire.StreamEvents["reasoning_delta"];
 export type SseSessionCompactedPayload = Wire.StreamEvents["session_compacted"];
+export type SseContextStatusPayload = Wire.StreamEvents["context_status"];
 export type SseSessionTitleUpdatedPayload = Wire.StreamEvents["session_title_updated"];
 export type SseSnapshotCreatedPayload = Wire.StreamEvents["snapshot_created"];
 export type SseSubagentCompletedPayload = Wire.StreamEvents["subagent_completed"];
@@ -217,12 +221,6 @@ export interface RevertSnapshotResult {
   partial?: boolean;
 }
 
-/** 模型连通性测试响应 */
-export interface TestModelResult {
-  ok: boolean;
-  latencyMs: number;
-  replyPreview: string;
-}
 
 /** 实时拉取可用模型列表响应 */
 export interface DiscoverModelsResult {

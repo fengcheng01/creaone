@@ -243,5 +243,14 @@ export function apiError(error: unknown): ApiError {
 }
 
 export function staleObservation() {
-  return new ApiError(40902, 'stale_observation: 页面观察已过期，请先重新执行 browser_observe');
+  return new ApiError(40902, 'stale_observation: 页面观察已过期，动作没有发出，请先重新执行 browser_observe 定位目标');
+}
+
+/**
+ * 上一个相同的点击、按键或输入已经交给页面，或结果未知。替模型重放可能造成重复提交或重复发送，
+ * 所以只拦不猜：要求先重新观察，确认未生效后由调用方显式重试。
+ */
+export function replayBlockedAction() {
+  return new ApiError(40902, 'action_replay_blocked: 上一个相同动作已经发出或结果未知，没有自动重放。'
+    + '请先重新 browser_observe 确认它是否生效；确认未生效后传 retry: true 显式重试，无法确认时请用户人工检查');
 }

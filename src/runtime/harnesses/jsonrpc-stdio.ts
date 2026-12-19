@@ -94,6 +94,9 @@ export class JsonRpcStdio {
           if (typeof detail === 'string' && detail) {
             Object.defineProperty(failure, 'rpcDetail', { value: detail, enumerable: false });
           }
+          if (typeof errorCode === 'number') {
+            Object.defineProperty(failure, 'rpcCode', { value: errorCode, enumerable: false });
+          }
         }
         this.pending.get(requestId)?.(failure, result);
       }

@@ -1608,3 +1608,60 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
   assert.equal((await waitTurn(delayed.data.turnId)).type, 'turn_completed');
   assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 0);
 });
+
+test('外部引擎送达时如实报告上下文衔接：续接原会话、交接新会话与续接失败', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-context-status-')));
+  const fake = id => ({
+    id, name: id,
+    async probe(config) { return { id, defaultModel: config.defaultModel }; },
+    async run(request, callbacks) {
+      if (request.externalSessionId && request.input.content === '续接会失败') callbacks.resumeFallback();
+      callbacks.bind(request.externalSessionId ?? id + '-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: id + ' 的答复' });
+    },
+  });
+  const runtime = await startRuntime({
+    host: createKeychain(), home, externalHarnesses: [fake('claude-code'), fake('codex')],
+  });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  for (const id of ['claude-code', 'codex']) {
+    assert.equal((await request('/harnesses/' + id + '/config', 'PATCH', {
+      executablePath: process.execPath, defaultModel: 'fake',
+    })).code, 0);
+  }
+  const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const turn = async (harnessId, content) => {
+    const response = await fetch(baseUrl + path + '/stream', {
+      headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(15000),
+    });
+    const accepted = await request(path + '/messages', 'POST', { harnessId, content });
+    assert.equal(accepted.code, 0, accepted.message);
+    const statuses = [];
+    for await (const frame of stream(response)) {
+      if (frame.data.turnId !== accepted.data.turnId) continue;
+      if (frame.type === 'context_status') statuses.push(frame.data);
+      if (frame.type === 'turn_error') assert.fail(frame.data.message);
+      if (frame.type === 'turn_completed') return statuses;
+    }
+    assert.fail('缺少轮次结束事件');
+  };
+  // 首次使用引擎时新建会话，没有上下文衔接，不报告状态。
+  assert.deepEqual(await turn('codex', '第一问'), []);
+  // 同一引擎继续：在引擎原会话里续接。
+  assert.deepEqual((await turn('codex', '继续')).map(status => [status.kind, status.state]), [['resume', 'completed']]);
+  // 换引擎：把交接上下文交给新的引擎会话。
+  assert.deepEqual((await turn('claude-code', '换引擎继续')).map(status => [status.kind, status.state]),
+    [['handoff', 'completed']]);
+  // 引擎续接失败后另起会话：不能算按原样衔接。
+  const failed = await turn('claude-code', '续接会失败');
+  assert.deepEqual(failed.map(status => [status.kind, status.state]), [['resume', 'failed']]);
+  assert.match(failed[0].detail, /引擎未能续接原会话/u);
+  assert.ok(failed.every(status => status.harnessId === 'claude-code' && status.sessionId === session.id));
+});

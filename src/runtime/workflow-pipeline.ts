@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
+  AgentTaskDraft, AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
   WorkflowModelBinding,
   WorkflowFileFingerprint, WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult,
@@ -398,6 +398,10 @@ function stageInputContextDigest(input: {
   return digestWorkflowValue(input);
 }
 
+const activeWorkflowStatuses = new Set<WorkflowRunStatus>([
+  'planning', 'awaiting_approval', 'implementing', 'reviewing', 'fixing',
+]);
+
 function refreshCompletedStageEvidence(stage: WorkflowStageRecord, capturedAt = now()): WorkflowStageRecord {
   if (!stage.reuseEvidence) return stage;
   return {
@@ -547,6 +551,8 @@ const reviewSchema = z.object({
     id: z.string().trim().min(1), severity: z.enum(['blocker', 'major', 'minor']),
     owner: z.enum(['frontend', 'backend', 'contract']),
     impact: z.enum(['style', 'behavior', 'contract', 'unknown']).optional(), file: z.string().optional(),
+    line: z.number().int().min(1).max(1_000_000).optional(),
+    evidence: z.string().trim().max(2_000).optional(),
     summary: z.string().trim().min(1), suggestion: z.string().optional(),
   })),
   roleReviews: z.array(z.object({
@@ -639,7 +645,10 @@ function reviewMarkdown(review: WorkflowReviewRound) {
     '### 第 ' + review.round + ' 轮 · ' + (review.passed && !review.issues.some(unresolved) ? '通过' : '未通过'),
     review.summary,
     ...review.issues.map(issue => '- **' + issue.severity + ' / ' + issue.owner + '** ' +
-      (issue.sourceTitle ? '【' + issue.sourceTitle + '】' : '') + (issue.file ? issue.file + ' · ' : '') + issue.summary + (issue.suggestion ? '。建议：' + issue.suggestion : '')),
+      (issue.sourceTitle ? '【' + issue.sourceTitle + '】' : '') +
+      (issue.file ? issue.file + (issue.line ? ':' + issue.line : '') + ' · ' : '') + issue.summary +
+      (issue.evidence ? '。证据：' + issue.evidence : '') +
+      (issue.suggestion ? '。建议：' + issue.suggestion : '')),
   ].join('\n');
 }
 
@@ -1840,11 +1849,71 @@ export class WorkflowPipelineEngine {
     }
   }
 
+  /** 任务所属的编排运行；不是编排派出的任务没有对应运行。 */
+  private owningRun(task: AgentTaskRecord) {
+    return this.store.workflowRuns(task.sessionId).find(item => item.stages.some(stage => stage.taskId === task.id));
+  }
+
+  /** 所属运行尚未结算（执行中或等待审批）的任务不能送审：流水线随后可能直接采纳它的工作树。 */
+  draftBlockers(task: AgentTaskRecord): string[] {
+    const run = this.owningRun(task);
+    if (run && activeWorkflowStatuses.has(run.status)) {
+      return ['该任务所属的编排运行尚未结束，等运行结束或中止后再送审'];
+    }
+    return [];
+  }
+
+  /**
+   * 试改送审后把新候选登记到所属阶段：文件清单换成候选内容，产物版本随之变化，
+   * 旧候选上的验证结果全部移除，早于送审的审测结论不再对应当前实现。不重新派发实现 Agent。
+   * 同一次送审只登记一次：之后重新执行得到的验证结果不会在重复提交时被清掉。
+   */
+  draftSubmitted(task: AgentTaskRecord, draft: AgentTaskDraft) {
+    const run = this.owningRun(task);
+    if (!run || this.active.get(run.sessionId)?.run.id === run.id) return;
+    const stage = run.stages.find(item => item.taskId === task.id);
+    if (!stage || stage.draftSubmittedAt === draft.submittedAt) return;
+    const files = task.files.map(({ filePath, additions, deletions }) => ({ filePath, additions, deletions }));
+    this.publish(this.store.updateWorkflowRun(run.id, {
+      stages: run.stages.map(item => item.taskId !== task.id ? item : refreshCompletedStageEvidence({
+        ...item, files, draftSubmittedAt: draft.submittedAt,
+        // 旧候选上的验证与审测不对应试改后的内容。
+        validationResults: [],
+      }, draft.submittedAt)),
+    }));
+  }
+
+  /** 用户在改动区采纳了任务工作树：把合并事实登记到所属阶段，验收卡不再把它算作待合并。 */
+  async taskMerged(task: AgentTaskRecord, mergedFiles: string[]) {
+    const run = this.owningRun(task);
+    if (!run || this.active.get(run.sessionId)?.run.id === run.id) return;
+    const stage = run.stages.find(item => item.taskId === task.id);
+    if (!stage || stage.changeApplied === true) return;
+    const fileFingerprints = await captureFileFingerprints(
+      this.store.workspace(run.workspaceId).rootPath, mergedFiles);
+    const stages = run.stages.map(item => item.taskId !== task.id ? item :
+      refreshCompletedStageEvidence({ ...item, changeApplied: true, fileFingerprints }));
+    const adoptable = (item: WorkflowStageRecord) => !item.invalidatedAt && item.status === 'completed' &&
+      (item.phase === 'implementing' || item.phase === 'fixing') && Boolean(item.files?.length);
+    const total = stages.filter(adoptable).length;
+    const pending = stages.filter(item => adoptable(item) && item.changeApplied !== true).length;
+    this.publish(this.store.updateWorkflowRun(run.id, {
+      stages,
+      // 运行因合并冲突或失败停下后由用户手动采纳：按阶段里的合并事实重算进度。
+      ...(run.mergeState === 'conflict' || run.mergeState === 'failed' ? {
+        mergeCompleted: total - pending, mergeTotal: total,
+        ...(pending ? {} : { mergeState: 'completed', mergeFinishedAt: now() }),
+      } : {}),
+    }));
+  }
+
   taskValidationResult(task: AgentTaskRecord, result: WorkflowValidationResult) {
     const execution = this.active.get(task.sessionId);
     if (execution?.run.turnId !== task.parentTurnId) return;
     const stage = execution.run.stages.find(item => item.taskId === task.id);
     if (!stage || stage.invalidatedAt || (stage.phase !== 'implementing' && stage.phase !== 'fixing')) return;
+    // 试改送审后到达的旧结果属于之前的候选，不能写回新候选。
+    if (stage.draftSubmittedAt && result.recordedAt && stage.draftSubmittedAt > result.recordedAt) return;
     const existing = stage.validationResults ?? [];
     const next: WorkflowValidationResult = {
       ...result,
@@ -2547,7 +2616,10 @@ export class WorkflowPipelineEngine {
   /**
    * 在合并后的交付候选上重新执行必需验证。前后端分开的工作树合并后，
    * 单个工作树里的通过结果不能代表合并结果，必须在真实合并内容上复验。
-   * 结果绑定到合并改动文件的内容摘要，测试通过后又改动这些文件会被判为过期。
+   * 结果绑定到执行时整个工作区的内容摘要（与 Worker 路径同一口径），不只是本次合并的文件：
+   * 测试依赖的输入可能在合并文件之外，通过后又改动任何未被忽略的文件都会被判为过期。
+   * 命令执行期间工作区有变化时（可能是它自己写出的构建产物，也可能是复验期间有人改了文件，两者无法区分），
+   * 按变化后的内容再执行一次并以这一次为准；连续两次都在变化则保留结果，由交付门禁判为过期。
    * 复验沿用审批时冻结的验证快照：命令或配置在审批后变化、或恢复后拿不到快照时，
    * 暂停并要求重新审批，不用当前配置偷偷放大授权。
    */
@@ -2573,8 +2645,17 @@ export class WorkflowPipelineEngine {
         '合并复验需要重新审批验证动作后再交付。',
     });
     const uniqueFiles = [...new Set(changedFiles)];
-    const before = await captureChangedFileFingerprint(rootPath, uniqueFiles);
-    const testedContentDigest = before.fingerprint?.digest;
+    // 测试依赖的输入不限于合并文件：优先记录整个工作区；工作区超出扫描上限时退回只核对合并改动文件，并如实标注范围。
+    const captureContent = async (): Promise<{
+      digest?: string; scope?: WorkflowValidationResult['contentScope']; reason?: string;
+    }> => {
+      const whole = await captureWorkspaceFingerprint(rootPath);
+      if (whole.fingerprint) return { digest: whole.fingerprint.digest, scope: 'workspace' };
+      const scoped = await captureChangedFileFingerprint(rootPath, uniqueFiles);
+      return scoped.fingerprint
+        ? { digest: scoped.fingerprint.digest, scope: 'changed-files', reason: whole.reason }
+        : { reason: whole.reason + '；' + scoped.reason };
+    };
     const results: WorkflowValidationResult[] = [];
     for (const actionId of actions) {
       execution.controller.signal.throwIfAborted();
@@ -2594,21 +2675,46 @@ export class WorkflowPipelineEngine {
         }
         return true;
       };
-      const output = await executeProjectAction(
-        actionId, freshConfig(), rootPath, execution.controller.signal, this.options.projectActionExecutor, isCurrent);
+      let content = await captureContent();
       execution.controller.signal.throwIfAborted();
-      // 启动前配置被改（含执行器在执行中途发现的变化）也暂停，不把新配置当结果。
-      if (drifted || currentDigest(actionId) !== expected) return reapproval(actionId, driftReason(actionId));
+      let rerun = false;
+      let output!: Awaited<ReturnType<typeof executeProjectAction>>;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        output = await executeProjectAction(
+          actionId, freshConfig(), rootPath, execution.controller.signal, this.options.projectActionExecutor, isCurrent);
+        execution.controller.signal.throwIfAborted();
+        // 启动前配置被改（含执行器在执行中途发现的变化）也暂停，不把新配置当结果。
+        if (drifted || currentDigest(actionId) !== expected) return reapproval(actionId, driftReason(actionId));
+        if (output.status !== 'passed' || attempt > 0) break;
+        const after = await captureContent();
+        execution.controller.signal.throwIfAborted();
+        if (!content.digest || !after.digest || after.scope !== content.scope || after.digest === content.digest) break;
+        content = after;
+        rerun = true;
+      }
+      const notes = [
+        ...(rerun ? ['命令执行期间工作区内容有变化，已按变化后的内容重新执行'] : []),
+        ...(content.scope === 'changed-files'
+          ? ['工作区无法整体核对（' + content.reason + '），内容核对只覆盖本次合并的文件'] : []),
+      ];
       results.push({
-        actionId, status: output.status, summary: output.summary,
+        actionId, status: output.status,
+        summary: output.summary + (notes.length ? '；' + notes.join('；') : ''),
         exitCode: output.exitCode ?? null,
-        ...(testedContentDigest ? { testedContentDigest } : {}),
+        ...(output.commandPreview ? { commandPreview: output.commandPreview } : {}),
+        ...(output.testStats ? { testStats: output.testStats } : {}),
+        ...(content.digest ? { testedContentDigest: content.digest } : {}),
+        ...(content.scope ? { contentScope: content.scope } : {}),
         executedAt: output.executedAt, recordedAt: now(),
       });
     }
-    const after = await captureChangedFileFingerprint(rootPath, uniqueFiles);
-    const finalContentDigest = after.fingerprint?.digest;
-    if (finalContentDigest) for (const result of results) result.finalContentDigest = finalContentDigest;
+    const finalContent = await captureContent();
+    // 收尾摘要只与同一范围的结果对应：范围不同的摘要无从比较，留空后由交付门禁按未记录处理。
+    if (finalContent.digest) {
+      for (const result of results) {
+        if (result.contentScope === finalContent.scope) result.finalContentDigest = finalContent.digest;
+      }
+    }
     // 合并候选上的结果才是交付依据：先移除本轮这些动作在单工作树里的旧结果，
     // 否则“工作树通过 + 合并失败”会被并列记录，无法明确交付判定。
     const revalidated = new Set(actions);
@@ -2781,7 +2887,7 @@ export class WorkflowPipelineEngine {
     const reviewInstructions =
         '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
         ownershipInstructions +
-        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、impact（style、behavior、contract 或 unknown）、summary，以及可选的 file 和 suggestion。只改视觉样式且接口不变时填 style；会影响运行时行为或接口消费时填 behavior；会改变接口字段、协议、错误码或兼容约束时填 contract。' +
+        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor；blocker 表示阻塞交付）、owner（frontend、backend 或 contract）、impact（style、behavior、contract 或 unknown）、summary，以及可选的 file、line（问题所在行号）、evidence（引用能证明问题真实存在的代码、日志或测试输出片段，不要转述）和 suggestion。只改视觉样式且接口不变时填 style；会影响运行时行为或接口消费时填 behavior；会改变接口字段、协议、错误码或兼容约束时填 contract。' +
         '若存在未完成的必要角色，还必须输出 roleReviews 数组，每项包含 role、decision（change_required 或 no_change_required）和 reason。' +
         requiredRoleContext + '\n\n' +
         this.reviewerEvidenceContext(execution.run) + '\n\n' +
