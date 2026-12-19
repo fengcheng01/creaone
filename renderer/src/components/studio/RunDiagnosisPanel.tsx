@@ -21,11 +21,12 @@ import {
   type WorkflowRunTiming
 } from "../../../../common/workflow-diagnosis";
 import {
+  type WorkflowAcceptanceState,
   type WorkflowDeliveryEvidence,
   type WorkflowDeliveryEvidenceState,
   type WorkflowPlanEvidence,
   type WorkflowReviewEvidence,
-  type WorkflowRoleEvidenceState,
+  type WorkflowRoleEvidence,
   type WorkflowValidationEvidence
 } from "../../../../common/workflow-delivery";
 
@@ -227,8 +228,9 @@ function deliveryStateLabel(state: WorkflowDeliveryEvidenceState) {
   }
 }
 
-function roleEvidenceLabel(state: WorkflowRoleEvidenceState) {
-  switch (state) {
+function roleEvidenceLabel(role: WorkflowRoleEvidence) {
+  if (role.legacy) return "历史未记录";
+  switch (role.state) {
     case "delivered": return "已交付";
     case "reviewed-no-change": return "复核无需变更";
     case "running": return "执行中";
@@ -236,15 +238,35 @@ function roleEvidenceLabel(state: WorkflowRoleEvidenceState) {
   }
 }
 
-function validationEvidenceLabel(state: WorkflowValidationEvidence["state"]) {
-  switch (state) {
+function validationEvidenceLabel(item: WorkflowValidationEvidence) {
+  switch (item.state) {
     case "passed": return "通过（当前内容）";
-    case "failed": return "未通过";
+    case "failed": return item.status === "no_tests" ? "未实际执行测试" : "未通过";
     case "missing": return "未执行";
     case "stale": return "旧候选结果";
+    case "unrecorded": return "历史未记录";
     case "expired": return "验证已过期";
     default: return "待确认";
   }
+}
+
+const acceptanceTone: Record<WorkflowAcceptanceState, string> = {
+  none: "neutral",
+  implementing: "info",
+  "review-only": "neutral",
+  unverified: "warn",
+  implemented: "success",
+  "pending-merge": "info",
+  merging: "info",
+  "partially-merged": "warn",
+  merged: "success"
+};
+
+const changeLocationLabels = { applied: "已在主工作区", pending: "待合并", unknown: "未记录" } as const;
+const maxListedChangeFiles = 8;
+
+function formatTestStats(stats: { run: number; failures: number; errors: number; skipped: number }) {
+  return `用例 ${stats.run} · 失败 ${stats.failures} · 错误 ${stats.errors} · 跳过 ${stats.skipped}`;
 }
 
 function planEvidenceDetail(plan: WorkflowPlanEvidence) {
@@ -285,6 +307,47 @@ function DeliveryEvidence({
         <strong>{evidence.label}</strong>
         <p>{evidence.summary}</p>
       </div>
+      <div className={`delivery-acceptance is-${acceptanceTone[evidence.acceptance.state]}`} data-testid="delivery-acceptance">
+        <div className="delivery-acceptance-head">
+          <span>验收状态</span>
+          <strong className={`delivery-acceptance-state is-${evidence.acceptance.state}`}>{evidence.acceptance.label}</strong>
+          <span className="delivery-acceptance-merge">
+            合并：{evidence.acceptance.merge.label}
+            {evidence.acceptance.merge.total > 0 ? ` ${evidence.acceptance.merge.completed}/${evidence.acceptance.merge.total}` : ""}
+          </span>
+          <span className="delivery-acceptance-verification">{evidence.acceptance.verification.label}</span>
+        </div>
+        <p>{evidence.acceptance.detail}</p>
+      </div>
+      {evidence.changes.length > 0 ? (
+        <div className="delivery-changes" aria-label="候选变更">
+          <strong>候选变更</strong>
+          {evidence.changes.map(change => (
+            <article key={change.stageId} className={`delivery-change-row is-${change.location}`}>
+              <div>
+                <span>{change.label} · {change.files.length} 个文件</span>
+                <em>+{change.additions} / -{change.deletions}</em>
+                <span className={`delivery-change-location is-${change.location}`}>{changeLocationLabels[change.location]}</span>
+              </div>
+              {change.files.length > 0 && (
+                <ul>
+                  {change.files.slice(0, maxListedChangeFiles).map(file => (
+                    <li key={file.path}>
+                      <code title={file.path}>{file.path}</code>
+                      <span>+{file.additions} / -{file.deletions}</span>
+                    </li>
+                  ))}
+                  {change.files.length > maxListedChangeFiles && (
+                    <li className="delivery-change-more">另有 {change.files.length - maxListedChangeFiles} 个文件</li>
+                  )}
+                </ul>
+              )}
+            </article>
+          ))}
+        </div>
+      ) : (
+        <p className="delivery-validation-note">当前候选没有记录到文件改动。</p>
+      )}
       <div className="delivery-evidence-grid">
         <article className={`delivery-evidence-card is-${evidence.plan.state}`}>
           <div>
@@ -312,8 +375,8 @@ function DeliveryEvidence({
       {evidence.roles.length > 0 && (
         <div className="delivery-role-list" aria-label="必要角色交付证据">
           {evidence.roles.map(role => (
-            <article key={role.role} className={`delivery-role-row is-${role.state}`}>
-              <span className="delivery-role-state">{roleEvidenceLabel(role.state)}</span>
+            <article key={role.role} className={`delivery-role-row is-${role.legacy ? "legacy" : role.state}`}>
+              <span className="delivery-role-state">{roleEvidenceLabel(role)}</span>
               <div>
                 <strong>{role.label}</strong>
                 <p>{role.reason}</p>
@@ -343,12 +406,33 @@ function DeliveryEvidence({
       )}
       {evidence.validations.length > 0 ? (
         <div className="delivery-validation-list" aria-label="必需验证结果">
-          <strong>必需验证</strong>
+          <div className="delivery-validation-head">
+            <strong>必需验证</strong>
+            <span>
+              {evidence.plan.approvedVersion !== undefined
+                ? `批准第 ${evidence.plan.approvedVersion} 版计划时选定 · `
+                : ""}
+              当前候选共执行 {evidence.execution.runs} 次 · 其中通过 {evidence.execution.passedRuns} 次、未通过 {evidence.execution.failedRuns} 次
+            </span>
+            <span data-testid="delivery-test-stats">
+              {evidence.execution.tests ? formatTestStats(evidence.execution.tests) : "未解析到测试统计"}
+            </span>
+          </div>
           {evidence.validations.map(item => (
             <article key={item.actionId} className={`delivery-validation-row is-${item.state}`}>
-              <span className="delivery-validation-state">{validationEvidenceLabel(item.state)}</span>
+              <span className="delivery-validation-state">{validationEvidenceLabel(item)}</span>
               <div>
                 <strong>{item.label}</strong>
+                {item.commandPreview && <code className="delivery-validation-command">{item.commandPreview}</code>}
+                <p className="delivery-validation-stats">
+                  {item.runs > 0
+                    ? [
+                        item.exitCode !== undefined ? `退出码 ${item.exitCode}` : "退出码未记录",
+                        item.testStats ? formatTestStats(item.testStats) : "无测试统计",
+                        `候选上第 ${item.runs} 次执行`
+                      ].join(" · ")
+                    : "当前候选上尚未执行"}
+                </p>
                 <p>{item.summary}</p>
               </div>
             </article>

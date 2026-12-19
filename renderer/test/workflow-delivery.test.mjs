@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
   diagnoseWorkflowRun,
   workflowRunAuditMarkdown
 } from "../../common/workflow-diagnosis.ts";
 import {
+  workflowAcceptanceEvidence,
   workflowDeliveryMarkdown,
   workflowDeliveryEvidence,
   workflowRoleEvidence
@@ -239,4 +241,197 @@ test("导出保留计划、审测、未合入改动和缺口的具体原因", ()
   assert.match(markdown, /- 有效审测：结论属于旧版计划 · 第 1 轮 · 计划 v1/u);
   assert.match(markdown, /#### 尚未合入的改动[\s\S]*前端：1 个文件 · 前端 \| 待手工合入/u);
   assert.match(markdown, /#### 交付缺口[\s\S]*- 当前计划的批准已失效/u);
+});
+
+const digestA = "a".repeat(64);
+const digestB = "b".repeat(64);
+const passedValidation = (overrides = {}) => ({
+  actionId: "npm_test", status: "passed", summary: "测试通过", exitCode: 0,
+  commandPreview: "npm test -- --watchAll=false",
+  testStats: { run: 12, failures: 0, errors: 0, skipped: 1 },
+  testedContentDigest: digestA, finalContentDigest: digestA,
+  executedAt: "2026-12-17T08:08:00.000Z", recordedAt: "2026-12-17T08:08:01.000Z",
+  ...overrides
+});
+const withValidation = (run, ...results) => ({
+  ...run,
+  planApproval: { ...approved, validationActions: ["npm_test"] },
+  stages: run.stages.map((stage, index) => index === 0 ? { ...stage, validationResults: results } : stage),
+});
+
+test("验收状态区分实现完成、未验证、待合并、合并中、部分合并与已合并", () => {
+  const base = sampleRun();
+  // 改动直接落在工作区、没有需要合并的工作树：实现完成。
+  const direct = workflowDeliveryEvidence({ ...base, mergeState: "completed", mergeCompleted: 0, mergeTotal: 0 });
+  assert.equal(direct.acceptance.state, "implemented");
+  assert.equal(direct.acceptance.merge.state, "not-needed");
+  assert.equal(direct.acceptance.verification.state, "not-selected");
+  assert.equal(workflowAcceptanceEvidence(base, direct).state, "implemented");
+
+  // 工作树改动已全部合入：已合并，合并进度来自真实合并记录。
+  const merged = workflowDeliveryEvidence({ ...base, mergeState: "completed", mergeCompleted: 2, mergeTotal: 2 });
+  assert.equal(merged.acceptance.state, "merged");
+  assert.deepEqual([merged.acceptance.merge.state, merged.acceptance.merge.completed, merged.acceptance.merge.total],
+    ["completed", 2, 2]);
+  assert.match(merged.acceptance.detail, /2 个工作树/u);
+
+  // 合并途中：合并中。
+  const merging = workflowDeliveryEvidence({ ...base, status: "implementing", mergeState: "merging", mergeCompleted: 1, mergeTotal: 2 });
+  assert.equal(merging.acceptance.state, "merging");
+  assert.equal(merging.state, "in-progress");
+
+  // 冲突且已合入一部分：部分合并；一件都没合入：仍是待合并（被冲突挡住）。
+  const pendingStages = roles => base.stages.map(stage => ({ ...stage, changeApplied: false, role: stage.role }));
+  const conflict = workflowDeliveryEvidence({
+    ...base, status: "halted", haltReason: "merge_conflict", mergeState: "conflict", mergeCompleted: 1, mergeTotal: 2,
+    stages: pendingStages(),
+  });
+  assert.equal(conflict.acceptance.state, "partially-merged");
+  assert.equal(conflict.acceptance.merge.state, "partial");
+  assert.match(conflict.acceptance.detail, /合并发生文件冲突（已完成 1\/2）/u);
+  const conflictNone = workflowDeliveryEvidence({
+    ...base, status: "halted", haltReason: "merge_conflict", mergeState: "conflict", mergeCompleted: 0, mergeTotal: 2,
+    stages: pendingStages(),
+  });
+  assert.equal(conflictNone.acceptance.state, "pending-merge");
+  assert.equal(conflictNone.acceptance.merge.state, "conflict");
+
+  // 依据齐全、改动仍在工作树里：待合并。
+  const pending = workflowDeliveryEvidence({ ...base, stages: pendingStages() });
+  assert.equal(pending.acceptance.state, "pending-merge");
+  assert.equal(pending.acceptance.merge.state, "pending");
+  assert.match(pending.acceptance.detail, /等待合入主工作区/u);
+
+  // 审测或必需验证未通过：未验证，即使改动已合入也不说成已验收。
+  const failed = workflowDeliveryEvidence(withValidation({ ...base, stages: pendingStages() },
+    passedValidation({ status: "failed", summary: "用例失败", exitCode: 1, testStats: { run: 12, failures: 2, errors: 0, skipped: 0 } })));
+  assert.equal(failed.acceptance.state, "unverified");
+  assert.equal(failed.acceptance.verification.label, "验证或审测未通过");
+  // 标题取更保守的事实：改动已合入但验证未通过，仍是未验证；合并情况作为并列字段显示。
+  const mergedButFailed = workflowDeliveryEvidence(withValidation({
+    ...base, mergeState: "completed", mergeCompleted: 2, mergeTotal: 2,
+  }, passedValidation({ status: "failed" })));
+  assert.equal(mergedButFailed.acceptance.state, "unverified");
+  assert.equal(mergedButFailed.acceptance.merge.state, "completed");
+  assert.match(mergedButFailed.acceptance.detail, /已合入主工作区，但验证或审测未通过，不能视为已验收/u);
+
+  // 尚无实现结束、仅审测与进行中的运行如实说明。
+  assert.equal(workflowDeliveryEvidence({ ...base, stages: [], reviews: [] }).acceptance.state, "none");
+  assert.equal(workflowDeliveryEvidence({
+    ...base, status: "implementing", stages: [{ ...implementation("frontend"), status: "running", finishedAt: undefined }],
+    reviews: [],
+  }).acceptance.state, "implementing");
+  assert.equal(workflowDeliveryEvidence({ ...base, mode: "review_only", stages: [] }).acceptance.state, "review-only");
+});
+
+test("验收卡列出当前候选的实际文件改动，旧一轮和已作废阶段不算", () => {
+  const run = sampleRun({
+    stages: [
+      implementation("frontend", { round: 1, files: [{ filePath: "old.txt", additions: 9, deletions: 9 }] }),
+      implementation("backend", { round: 1 }),
+      implementation("backend", {
+        id: "fix-stage", phase: "fixing", round: 2, changeApplied: false,
+        files: [
+          { filePath: "src/api.ts", additions: 12, deletions: 3 },
+          { filePath: "src/util.ts", additions: 4, deletions: 0 }
+        ],
+      }),
+      implementation("frontend", { id: "stale-fix", phase: "fixing", round: 2, invalidatedAt: "2026-12-17T08:20:00.000Z",
+        files: [{ filePath: "stale.txt", additions: 1, deletions: 1 }] }),
+    ],
+  });
+  const evidence = workflowDeliveryEvidence(run);
+  assert.equal(evidence.changes.length, 1);
+  assert.deepEqual(evidence.changes[0], {
+    role: "backend", label: "后端", stageId: "fix-stage",
+    files: [{ path: "src/api.ts", additions: 12, deletions: 3 }, { path: "src/util.ts", additions: 4, deletions: 0 }],
+    additions: 16, deletions: 3, location: "pending",
+  });
+  assert.deepEqual(workflowDeliveryEvidence(sampleRun()).changes.map(change => change.location), ["applied", "applied"]);
+});
+
+test("命令与测试执行统计按当前候选的执行次数汇总，每个动作只取最新一次的测试数字", () => {
+  const first = passedValidation({
+    status: "failed", exitCode: 1, executedAt: "2026-12-17T08:07:00.000Z",
+    testStats: { run: 12, failures: 2, errors: 0, skipped: 0 },
+  });
+  const evidence = workflowDeliveryEvidence(withValidation(sampleRun(), first, passedValidation()));
+  assert.deepEqual(evidence.execution, {
+    runs: 2, passedRuns: 1, failedRuns: 1, tests: { run: 12, failures: 0, errors: 0, skipped: 1 },
+  });
+  assert.equal(evidence.validations[0].runs, 2);
+  assert.equal(evidence.validations[0].commandPreview, "npm test -- --watchAll=false");
+  assert.equal(evidence.validations[0].exitCode, 0);
+  assert.equal(evidence.validations[0].state, "passed");
+  // 没有可解析的统计时如实说明，不补 0 冒充执行过。
+  const noStats = workflowDeliveryEvidence(withValidation(sampleRun(), passedValidation({ testStats: undefined })));
+  assert.equal(noStats.execution.tests, null);
+  assert.equal(noStats.execution.runs, 1);
+});
+
+test("用例全部被跳过时退出码为 0 也不算通过；没有摘要的旧通过记录标为历史未记录", () => {
+  const skipped = workflowDeliveryEvidence(withValidation(sampleRun(), passedValidation({
+    testStats: { run: 8, failures: 0, errors: 0, skipped: 8 },
+  })));
+  assert.equal(skipped.validations[0].state, "failed");
+  assert.equal(skipped.validations[0].status, "no_tests");
+  assert.match(skipped.validations[0].summary, /全部被跳过.*不算通过/u);
+  assert.equal(skipped.acceptance.state, "unverified");
+  assert.ok(skipped.blockers.some(item => /未通过（.*全部被跳过/u.test(item)));
+
+  const legacy = workflowDeliveryEvidence(withValidation(sampleRun(),
+    { actionId: "npm_test", status: "passed", summary: "测试通过", executedAt: "2026-12-17T08:08:00.000Z", recordedAt: "" }));
+  assert.equal(legacy.validations[0].state, "unrecorded");
+  assert.match(legacy.validations[0].summary, /^历史未记录/u);
+  assert.equal(legacy.acceptance.state, "unverified");
+  assert.ok(legacy.blockers.some(item => /历史未记录被测内容/u.test(item)));
+
+  // 升级前完成的旧阶段没有可核对的证据：角色标为历史未记录，而不是笼统的待补齐。
+  const oldStage = implementation("backend", { reuseEvidence: undefined });
+  const roles = workflowRoleEvidence(sampleRun({ stages: [implementation("frontend"), oldStage] }));
+  assert.equal(roles[1].legacy, true);
+  assert.match(roles[1].reason, /^历史未记录/u);
+  assert.equal(roles[0].legacy, undefined);
+});
+
+test("导出包含验收状态、合并与验证结论、候选变更和执行统计", () => {
+  const markdown = workflowDeliveryMarkdown(workflowDeliveryEvidence(withValidation(
+    sampleRun({ mergeState: "completed", mergeCompleted: 1, mergeTotal: 1 }), passedValidation(),
+  )));
+  assert.match(markdown, /验收：已合并（合并：已合并 · 验证：必需验证与审测通过）/u);
+  assert.match(markdown, /#### 候选变更/u);
+  assert.match(markdown, /前端：1 个文件 · \+2 \/ -0 · 已在主工作区/u);
+  assert.match(markdown, /必需验证执行：共 1 次 · 其中通过 1 次、未通过 0 次 · 用例 12（失败 0、错误 0、跳过 1）/u);
+});
+
+test("验收卡展示验收状态、候选变更与执行统计；审测问题单展示是否阻塞、影响、位置与证据", () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+  const panel = read("../src/components/studio/RunDiagnosisPanel.tsx");
+  assert.match(panel, /data-testid="delivery-acceptance"/u);
+  assert.match(panel, /className=\{`delivery-acceptance-state is-\$\{evidence\.acceptance\.state\}`\}/u);
+  assert.match(panel, /合并：\{evidence\.acceptance\.merge\.label\}/u);
+  assert.match(panel, /aria-label="候选变更"/u);
+  assert.match(panel, /changeLocationLabels\[change\.location\]/u);
+  assert.match(panel, /批准第 \$\{evidence\.plan\.approvedVersion\} 版计划时选定/u);
+  assert.match(panel, /data-testid="delivery-test-stats"/u);
+  assert.match(panel, /evidence\.execution\.passedRuns/u);
+  // 旧记录如实标为历史未记录，不显示成已验证或笼统的待补齐。
+  assert.match(panel, /case "unrecorded": return "历史未记录"/u);
+  assert.match(panel, /if \(role\.legacy\) return "历史未记录"/u);
+  assert.match(panel, /item\.status === "no_tests" \? "未实际执行测试"/u);
+
+  const issues = read("../src/components/studio/WorkflowIssueList.tsx");
+  assert.match(issues, /workflowIssueBlockingLabel\(issue\.severity\)/u);
+  assert.match(issues, /workflowIssueImpactLabel\(issue\.impact\)/u);
+  assert.match(issues, /workflowIssueLocation\(issue\)/u);
+  assert.match(issues, /issue\.evidence &&/u);
+
+  const styles = read("../src/styles/app.css");
+  for (const selector of [
+    ".delivery-acceptance-state.is-unverified", ".delivery-acceptance-state.is-pending-merge",
+    ".delivery-acceptance-state.is-partially-merged", ".delivery-acceptance-state.is-merged",
+    ".delivery-change-location.is-pending", ".workflow-issue-fact.is-blocker", ".workflow-issue-evidence pre",
+  ]) {
+    assert.ok(styles.includes(selector), selector);
+  }
 });

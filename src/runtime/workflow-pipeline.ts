@@ -547,6 +547,8 @@ const reviewSchema = z.object({
     id: z.string().trim().min(1), severity: z.enum(['blocker', 'major', 'minor']),
     owner: z.enum(['frontend', 'backend', 'contract']),
     impact: z.enum(['style', 'behavior', 'contract', 'unknown']).optional(), file: z.string().optional(),
+    line: z.number().int().min(1).max(1_000_000).optional(),
+    evidence: z.string().trim().max(2_000).optional(),
     summary: z.string().trim().min(1), suggestion: z.string().optional(),
   })),
   roleReviews: z.array(z.object({
@@ -639,7 +641,10 @@ function reviewMarkdown(review: WorkflowReviewRound) {
     '### 第 ' + review.round + ' 轮 · ' + (review.passed && !review.issues.some(unresolved) ? '通过' : '未通过'),
     review.summary,
     ...review.issues.map(issue => '- **' + issue.severity + ' / ' + issue.owner + '** ' +
-      (issue.sourceTitle ? '【' + issue.sourceTitle + '】' : '') + (issue.file ? issue.file + ' · ' : '') + issue.summary + (issue.suggestion ? '。建议：' + issue.suggestion : '')),
+      (issue.sourceTitle ? '【' + issue.sourceTitle + '】' : '') +
+      (issue.file ? issue.file + (issue.line ? ':' + issue.line : '') + ' · ' : '') + issue.summary +
+      (issue.evidence ? '。证据：' + issue.evidence : '') +
+      (issue.suggestion ? '。建议：' + issue.suggestion : '')),
   ].join('\n');
 }
 
@@ -2602,6 +2607,8 @@ export class WorkflowPipelineEngine {
       results.push({
         actionId, status: output.status, summary: output.summary,
         exitCode: output.exitCode ?? null,
+        ...(output.commandPreview ? { commandPreview: output.commandPreview } : {}),
+        ...(output.testStats ? { testStats: output.testStats } : {}),
         ...(testedContentDigest ? { testedContentDigest } : {}),
         executedAt: output.executedAt, recordedAt: now(),
       });
@@ -2781,7 +2788,7 @@ export class WorkflowPipelineEngine {
     const reviewInstructions =
         '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
         ownershipInstructions +
-        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、impact（style、behavior、contract 或 unknown）、summary，以及可选的 file 和 suggestion。只改视觉样式且接口不变时填 style；会影响运行时行为或接口消费时填 behavior；会改变接口字段、协议、错误码或兼容约束时填 contract。' +
+        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor；blocker 表示阻塞交付）、owner（frontend、backend 或 contract）、impact（style、behavior、contract 或 unknown）、summary，以及可选的 file、line（问题所在行号）、evidence（引用能证明问题真实存在的代码、日志或测试输出片段，不要转述）和 suggestion。只改视觉样式且接口不变时填 style；会影响运行时行为或接口消费时填 behavior；会改变接口字段、协议、错误码或兼容约束时填 contract。' +
         '若存在未完成的必要角色，还必须输出 roleReviews 数组，每项包含 role、decision（change_required 或 no_change_required）和 reason。' +
         requiredRoleContext + '\n\n' +
         this.reviewerEvidenceContext(execution.run) + '\n\n' +

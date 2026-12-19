@@ -10091,6 +10091,69 @@ svg.studio-edge-layer {
   overflow-wrap: anywhere;
 }
 
+/* 问题事实行：是否阻塞、影响面、位置；证据用等宽引用块，保留审测给出的原始片段。 */
+.workflow-issue-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.workflow-issue-fact {
+  padding: 1px 6px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.workflow-issue-fact.is-blocker {
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+  color: var(--red);
+  font-weight: 700;
+}
+
+.workflow-issue-fact.is-major {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+  color: var(--amber);
+  font-weight: 700;
+}
+
+.workflow-issue-fact.is-location {
+  max-width: 100%;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.workflow-issue-evidence {
+  display: grid;
+  gap: 2px;
+  padding: 6px 7px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--bg-shell);
+  font-size: 11px;
+}
+
+.workflow-issue-evidence strong {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.workflow-issue-evidence pre {
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .studio-raw-output {
   border: 1px solid var(--border-hairline);
   border-radius: 7px;
@@ -12591,6 +12654,72 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 .delivery-state.is-ready { color: var(--green) !important; background: color-mix(in srgb, var(--green) 12%, transparent); }
 .delivery-state.is-blocked { color: var(--amber) !important; background: color-mix(in srgb, var(--amber) 14%, transparent); }
+/* 验收状态：由合并记录、验证与审测证据推导；与“交付依据”是否齐全分开展示。 */
+.delivery-acceptance {
+  display: grid;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+.delivery-acceptance.is-success { border-color: color-mix(in srgb, var(--green) 35%, var(--border)); }
+.delivery-acceptance.is-warn { border-color: color-mix(in srgb, var(--amber) 55%, var(--border)); background: color-mix(in srgb, var(--amber) 4%, var(--bg-panel)); }
+.delivery-acceptance.is-info { border-color: color-mix(in srgb, var(--accent) 30%, var(--border)); }
+.delivery-acceptance-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.delivery-acceptance-head > span { font-size: 9.5px; font-weight: 700; color: var(--text-muted); }
+.delivery-acceptance-state {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  font-size: 10.5px;
+  color: var(--text-primary) !important;
+}
+.delivery-acceptance-state.is-implemented, .delivery-acceptance-state.is-merged { color: var(--green) !important; background: color-mix(in srgb, var(--green) 12%, transparent); }
+.delivery-acceptance-state.is-unverified, .delivery-acceptance-state.is-partially-merged { color: var(--amber) !important; background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.delivery-acceptance-state.is-pending-merge, .delivery-acceptance-state.is-merging, .delivery-acceptance-state.is-implementing { color: var(--accent) !important; background: var(--accent-soft); }
+.delivery-acceptance-merge, .delivery-acceptance-verification { color: var(--text-secondary) !important; font-weight: 600 !important; }
+.delivery-acceptance p { margin: 0; font-size: 10px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+/* 候选变更：当前候选的实际文件改动，不拿规划文字或提交标题代替。 */
+.delivery-changes { display: grid; gap: 5px; min-width: 0; }
+.delivery-changes > strong { font-size: 10px; font-weight: 700; color: var(--text-muted); }
+.delivery-change-row {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+.delivery-change-row > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 10px; color: var(--text-secondary); }
+.delivery-change-row > div em { font-style: normal; font-family: var(--font-mono); color: var(--text-primary); }
+.delivery-change-location { padding: 0 6px; border-radius: 999px; background: var(--bg-muted); }
+.delivery-change-location.is-applied { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
+.delivery-change-location.is-pending { color: var(--accent); background: var(--accent-soft); }
+.delivery-change-row ul { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.delivery-change-row li { display: flex; justify-content: space-between; gap: 8px; min-width: 0; font-size: 10px; }
+.delivery-change-row li code { min-width: 0; font-family: var(--font-mono); color: var(--text-primary); overflow-wrap: anywhere; }
+.delivery-change-row li span { flex-shrink: 0; font-family: var(--font-mono); color: var(--text-secondary); }
+.delivery-change-row li.delivery-change-more { color: var(--text-muted); }
+.delivery-role-row.is-legacy .delivery-role-state { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.delivery-validation-row.is-unrecorded .delivery-validation-state { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.delivery-validation-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.delivery-validation-head strong { font-size: 10px; font-weight: 700; color: var(--text-muted); }
+.delivery-validation-head span { font-size: 9.8px; color: var(--text-secondary); }
+.delivery-validation-command {
+  display: block;
+  margin-top: 2px;
+  padding: 3px 5px;
+  border-radius: 4px;
+  background: var(--bg-shell);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.delivery-validation-row p.delivery-validation-stats { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
 .delivery-evidence-summary { display: grid; gap: 2px; min-width: 0; }
 .delivery-evidence-summary strong { font-size: 11.5px; color: var(--text-primary); }
 .delivery-evidence-summary p { margin: 0; font-size: 10.5px; line-height: 1.55; color: var(--text-secondary); overflow-wrap: anywhere; }

@@ -4,6 +4,10 @@ import {
   classifyWorkflowToolOperation,
   parseWorkflowReviewOutput,
   summarizeWorkflowReviewIssues,
+  toWorkflowReviewIssueView,
+  workflowIssueBlockingLabel,
+  workflowIssueImpactLabel,
+  workflowIssueLocation,
   workflowTraceOperationKind
 } from "../../common/workflow-review.ts";
 
@@ -80,4 +84,36 @@ test("失败工具按真实子命令和结构化动作分类，不从标题或�
   assert.equal(classifyWorkflowToolOperation("custom_mcp", { title: "run tests" }), "unknown");
   assert.equal(workflowTraceOperationKind({}), "unknown");
   assert.equal(workflowTraceOperationKind({ operationKind: "build" }), "build");
+});
+
+test("审测问题带位置、证据与影响，并按严重级别标明是否阻塞交付", () => {
+  const parsed = parseWorkflowReviewOutput(JSON.stringify({
+    passed: false,
+    summary: "存在两处问题",
+    issues: [
+      {
+        id: "block-1", severity: "blocker", owner: "backend", impact: "contract",
+        file: "src/OrderService.java", line: 88, evidence: "public List<String> listOptions() { … }",
+        summary: "接口返回类型与契约不一致"
+      },
+      { id: "minor-1", severity: "minor", owner: "frontend", summary: "按钮间距不一致" }
+    ],
+  }));
+  assert.equal(parsed.issues[0].line, 88);
+  assert.equal(parsed.issues[0].evidence, "public List<String> listOptions() { … }");
+  assert.equal(parsed.issues[0].impact, "contract");
+  // 行号不是正整数、证据为空时不带入，界面如实显示未标明。
+  assert.equal("line" in parsed.issues[1], false);
+  assert.equal("evidence" in parsed.issues[1], false);
+  assert.equal(workflowIssueLocation(parsed.issues[0]), "src/OrderService.java:88");
+  assert.equal(workflowIssueLocation(parsed.issues[1]), "位置未标明");
+  assert.deepEqual([
+    workflowIssueBlockingLabel("blocker"), workflowIssueBlockingLabel("major"), workflowIssueBlockingLabel("minor"),
+    workflowIssueBlockingLabel("unknown")
+  ], ["阻塞交付", "须处理", "不阻塞", "待分级"]);
+  assert.deepEqual([
+    workflowIssueImpactLabel("style"), workflowIssueImpactLabel("behavior"), workflowIssueImpactLabel("contract"),
+    workflowIssueImpactLabel("unknown"), workflowIssueImpactLabel(undefined)
+  ], ["仅样式", "影响运行行为", "影响接口契约", "影响面未标明", "影响面未标明"]);
+  assert.equal(toWorkflowReviewIssueView({ line: 0, line2: 3, evidence: "  ", summary: "x" }).line, undefined);
 });

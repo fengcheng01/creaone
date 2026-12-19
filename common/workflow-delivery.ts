@@ -4,6 +4,35 @@ import type {
 import { isUnifiedWorkflow, participants, type Implementer } from './workflow-routing.ts';
 
 export type WorkflowRoleEvidenceState = 'delivered' | 'reviewed-no-change' | 'running' | 'unresolved';
+/**
+ * 验收状态只由持久化事实推导：实现阶段是否结束、必需验证与审测是否对应候选、工作树改动是否合入。
+ * 未验证：实现已结束，但审测或必需验证缺失、过期或未通过；待合并：依据齐全、改动仍在工作树里。
+ */
+export type WorkflowAcceptanceState =
+  | 'none' | 'implementing' | 'review-only' | 'unverified' | 'implemented'
+  | 'pending-merge' | 'merging' | 'partially-merged' | 'merged';
+export type WorkflowMergeEvidenceState =
+  'not-needed' | 'pending' | 'merging' | 'partial' | 'conflict' | 'failed' | 'completed' | 'unknown';
+export type WorkflowVerificationState = 'passed' | 'unverified' | 'not-selected';
+export interface WorkflowChangeFile { path: string; additions: number; deletions: number }
+export interface WorkflowChangeEvidence {
+  role: Implementer;
+  label: string;
+  stageId: string;
+  files: WorkflowChangeFile[];
+  additions: number;
+  deletions: number;
+  /** applied：已在主工作区；pending：仍在隔离工作树里等待合并；unknown：没有记录。 */
+  location: 'applied' | 'pending' | 'unknown';
+}
+export interface WorkflowExecutionEvidence {
+  /** 当前候选上必需验证的执行次数，以及其中通过（用例全部被跳过不算）与未通过的次数。 */
+  runs: number;
+  passedRuns: number;
+  failedRuns: number;
+  /** 每个动作取最新一次结果的测试统计后求和；没有可解析的统计时为 null。 */
+  tests: { run: number; failures: number; errors: number; skipped: number } | null;
+}
 export type WorkflowReviewEvidenceState = 'passed' | 'failed' | 'missing' | 'stale-plan' | 'unstable-workspace' | 'stale-implementation';
 export type WorkflowDeliveryEvidenceState = 'ready' | 'in-progress' | 'blocked';
 
@@ -14,6 +43,8 @@ export interface WorkflowRoleEvidence {
   summary: string;
   reason: string;
   files: number;
+  /** 升级前完成的旧阶段：没有保存可核对的证据，标为历史未记录而不是笼统的待补齐。 */
+  legacy?: true;
   stageId?: string;
   nodeId?: string;
   finishedAt?: string;
@@ -51,16 +82,36 @@ export interface WorkflowUnmergedEvidence {
 export interface WorkflowValidationEvidence {
   actionId: ProjectActionId;
   label: string;
-  state: 'passed' | 'failed' | 'missing' | 'stale' | 'expired';
+  /** unrecorded：通过记录没有保存被测内容摘要（升级前的旧记录），不计入验收。 */
+  state: 'passed' | 'failed' | 'missing' | 'stale' | 'expired' | 'unrecorded';
   status?: ProjectActionStatus;
   summary: string;
   executedAt?: string;
+  commandPreview?: string;
+  exitCode?: number | null;
+  testStats?: { run: number; failures: number; errors: number; skipped: number };
+  /** 当前候选上该动作的执行次数。 */
+  runs: number;
+}
+
+export interface WorkflowAcceptanceEvidence {
+  state: WorkflowAcceptanceState;
+  label: string;
+  detail: string;
+  merge: { state: WorkflowMergeEvidenceState; label: string; completed: number; total: number };
+  verification: { state: WorkflowVerificationState; label: string };
 }
 
 export interface WorkflowDeliveryEvidence {
   state: WorkflowDeliveryEvidenceState;
   label: string;
   summary: string;
+  /** 验收状态：实现完成、未验证、待合并、部分合并、已合并等，由下面的证据推导。 */
+  acceptance: WorkflowAcceptanceEvidence;
+  /** 当前候选的实际文件改动。 */
+  changes: WorkflowChangeEvidence[];
+  /** 必需验证的命令与测试执行统计。 */
+  execution: WorkflowExecutionEvidence;
   plan: WorkflowPlanEvidence;
   roles: WorkflowRoleEvidence[];
   review: WorkflowReviewEvidence;
@@ -185,10 +236,11 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
     return {
       ...base,
       state: 'unresolved' as const,
+      ...(stage?.status === 'completed' && files > 0 && !evidenceReady ? { legacy: true as const } : {}),
       reason: stage?.invalidatedAt
         ? `该阶段已被新的上游或契约版本作废：${stage.invalidatedReason || '需要重新执行'}`
         : stage?.status === 'completed' && files > 0 && !evidenceReady
-          ? '旧阶段缺少可核对的输入与产物版本，不能继续放行交付'
+          ? '历史未记录：旧阶段没有保存可核对的输入与产物版本，不计入交付依据'
           : stage?.changeApplied === false && files > 0
         ? `${files} 个文件尚未合入`
         : hasStaleReviewWithoutChange(run, role)
@@ -317,6 +369,11 @@ function currentImplementationCandidate(run: WorkflowRun) {
     (!stage.attemptId || !latest.attemptId || stage.attemptId === latest.attemptId));
 }
 
+/** 测试用例全部被跳过时，命令退出码为 0 也不算实际执行了测试。 */
+function allTestsSkipped(stats?: WorkflowValidationEvidence['testStats']) {
+  return Boolean(stats && stats.run > 0 && stats.run === stats.skipped);
+}
+
 /** 必需验证只认当前候选阶段中、当前审测前最后一次真实执行结果。 */
 export function workflowValidationEvidence(
   run: WorkflowRun,
@@ -338,41 +395,54 @@ export function workflowValidationEvidence(
       Date.parse(left.result.executedAt) - Date.parse(right.result.executedAt) ||
       left.order - right.order).at(-1)?.result;
     const label = validationActionNames[actionId];
+    const stats = latest ? {
+      runs: current.length,
+      ...(latest.commandPreview ? { commandPreview: latest.commandPreview } : {}),
+      ...(latest.exitCode !== undefined && latest.exitCode !== null ? { exitCode: latest.exitCode } : {}),
+      ...(latest.testStats ? { testStats: latest.testStats } : {}),
+    } : { runs: 0 };
     if (!latest) {
       const old = run.stages.some(stage => (stage.validationResults ?? [])
         .some(result => result.actionId === actionId));
       return {
         actionId, label, state: old ? 'stale' as const : 'missing' as const,
         summary: old ? '已有结果不属于当前实现候选或当前审测' : '尚未在当前实现候选上执行',
+        ...stats,
+      };
+    }
+    if (allTestsSkipped(latest.testStats)) {
+      return {
+        actionId, label, state: 'failed' as const, status: 'no_tests',
+        summary: '测试全部被跳过，没有实际执行测试（退出码为 0 也不算通过）',
+        executedAt: latest.executedAt, ...stats,
       };
     }
     if (latest.status === 'passed') {
-      // 结果必须绑定到最终交付内容：测试启动前与 Worker 收尾时的摘要需一致，
-      // 否则说明通过后又改了文件，旧结论不再适用。
+      // 结果必须绑定到最终交付内容：没有摘要的旧记录无从对应；两次摘要不一致说明通过后又改了文件。
       if (!latest.testedContentDigest || !latest.finalContentDigest) {
         return {
-          actionId, label, state: 'expired' as const, status: latest.status,
-          summary: '无法确认验证结果对应最终交付内容，需重新执行',
-          executedAt: latest.executedAt,
+          actionId, label, state: 'unrecorded' as const, status: latest.status,
+          summary: '历史未记录：这条通过结果没有保存被测内容摘要，无法对应到当前候选，不计入验收',
+          executedAt: latest.executedAt, ...stats,
         };
       }
       if (latest.testedContentDigest !== latest.finalContentDigest) {
         return {
           actionId, label, state: 'expired' as const, status: latest.status,
           summary: '验证通过后工作区内容又发生变化，验证已过期',
-          executedAt: latest.executedAt,
+          executedAt: latest.executedAt, ...stats,
         };
       }
       return {
         actionId, label, state: 'passed' as const, status: latest.status,
         summary: latest.summary || '验证通过',
-        executedAt: latest.executedAt,
+        executedAt: latest.executedAt, ...stats,
       };
     }
     return {
       actionId, label, state: 'failed' as const, status: latest.status,
       summary: validationStatusNames[latest.status] + (latest.summary ? '：' + latest.summary : ''),
-      executedAt: latest.executedAt,
+      executedAt: latest.executedAt, ...stats,
     };
   });
 }
@@ -385,9 +455,154 @@ export function workflowValidationBlockers(
     if (item.state === 'passed') return [];
     if (item.state === 'missing') return [`必需验证「${item.label}」尚未在当前候选上执行`];
     if (item.state === 'stale') return [`必需验证「${item.label}」缺少属于当前候选和本轮审测的结果`];
+    if (item.state === 'unrecorded') return [`必需验证「${item.label}」历史未记录被测内容，需重新执行`];
     if (item.state === 'expired') return [`必需验证「${item.label}」${item.summary}`];
     return [`必需验证「${item.label}」未通过（${item.summary}）`];
   });
+}
+
+/** 当前候选的实际文件改动：取最新一轮未作废的实现或返工阶段。 */
+export function workflowChangeEvidence(run: WorkflowRun, roles: WorkflowRoleEvidence[]): WorkflowChangeEvidence[] {
+  if (run.mode === 'review_only') return [];
+  return currentImplementationCandidate(run).map(stage => {
+    // 实现与返工阶段只属于必要实现角色；统一实现沿用角色证据里的节点标题。
+    const role = stage.role as Implementer;
+    const files = (stage.files ?? []).map(file => ({
+      path: file.filePath, additions: file.additions, deletions: file.deletions,
+    }));
+    const label = roles.find(item => item.stageId === stage.id)?.label ?? roleLabel(run, role);
+    return {
+      role, label, stageId: stage.id, files,
+      additions: files.reduce((sum, file) => sum + file.additions, 0),
+      deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+      location: stage.changeApplied === true ? 'applied' : stage.changeApplied === false ? 'pending' : 'unknown',
+    };
+  });
+}
+
+/** 必需验证的命令与测试执行统计：按次数统计结果，测试数字按每个动作的最新一次结果汇总。 */
+export function workflowExecutionEvidence(
+  run: WorkflowRun,
+  validations: WorkflowValidationEvidence[],
+  review: WorkflowReviewRound | undefined = run.reviews.at(-1),
+): WorkflowExecutionEvidence {
+  // 与必需验证口径一致：只统计当前候选上、当前审测之前的结果。
+  const reviewTime = review ? Date.parse(review.finishedAt) : Number.POSITIVE_INFINITY;
+  const results = currentImplementationCandidate(run).flatMap(stage => (stage.validationResults ?? []))
+    .filter(result => Number.isFinite(Date.parse(result.executedAt)) && Date.parse(result.executedAt) <= reviewTime);
+  const passedRuns = results.filter(result => result.status === 'passed' && !allTestsSkipped(result.testStats)).length;
+  const withStats = validations.filter(item => item.testStats);
+  return {
+    runs: results.length,
+    passedRuns,
+    failedRuns: results.length - passedRuns,
+    tests: withStats.length ? withStats.reduce((total, item) => ({
+      run: total.run + item.testStats!.run,
+      failures: total.failures + item.testStats!.failures,
+      errors: total.errors + item.testStats!.errors,
+      skipped: total.skipped + item.testStats!.skipped,
+    }), { run: 0, failures: 0, errors: 0, skipped: 0 }) : null,
+  };
+}
+
+const acceptanceLabels: Record<WorkflowAcceptanceState, string> = {
+  none: '尚未产生候选变更',
+  implementing: '实现中',
+  'review-only': '仅审测',
+  unverified: '未验证',
+  implemented: '实现完成',
+  'pending-merge': '待合并',
+  merging: '合并中',
+  'partially-merged': '部分合并',
+  merged: '已合并',
+};
+
+const mergeLabels: Record<WorkflowMergeEvidenceState, string> = {
+  'not-needed': '无需合并', pending: '待合并', merging: '合并中', partial: '部分合并', conflict: '合并冲突',
+  failed: '合并失败', completed: '已合并', unknown: '未记录',
+};
+
+type AcceptanceInput = Pick<WorkflowDeliveryEvidence, 'unmerged' | 'review' | 'validations'>;
+
+/**
+ * 验收状态由合并记录、验证与审测证据和实现阶段共同推导，每一步都对应持久化事实。
+ * 标题取更保守的那个：已合入但验证或审测未通过的候选仍是「未验证」，合并情况作为并列字段如实显示。
+ */
+export function workflowAcceptanceEvidence(run: WorkflowRun, evidence: AcceptanceInput): WorkflowAcceptanceEvidence {
+  const progress = `已完成 ${Math.max(0, run.mergeCompleted ?? 0)}/${Math.max(0, run.mergeTotal ?? 0)}`;
+  const noMerge = { state: 'not-needed' as const, label: mergeLabels['not-needed'], completed: 0, total: 0 };
+  if (run.mode === 'review_only') {
+    return {
+      state: 'review-only', label: acceptanceLabels['review-only'],
+      detail: '本次运行只做审测，不产生候选变更。', merge: noMerge,
+      verification: { state: 'not-selected', label: '未设必需验证' },
+    };
+  }
+  if (!latestImplementationFinish(run)) {
+    const ended = terminalStatuses.has(run.status);
+    const state = ended ? 'none' as const : 'implementing' as const;
+    return {
+      state, label: acceptanceLabels[state],
+      detail: ended ? '没有任何实现或返工阶段正常结束，没有可验收的候选变更。' : '实现或返工阶段尚未结束。',
+      merge: noMerge, verification: { state: 'not-selected', label: '尚无候选可验证' },
+    };
+  }
+  const unverified = evidence.review.state !== 'passed' || evidence.validations.some(item => item.state !== 'passed');
+  const verification = {
+    state: (evidence.validations.length === 0 ? 'not-selected' : unverified ? 'unverified' : 'passed') as WorkflowVerificationState,
+    label: evidence.validations.length === 0 ? '未设必需验证'
+      : unverified ? '验证或审测未通过' : '必需验证与审测通过',
+  };
+  const verificationFact = evidence.validations.length === 0
+    ? '本次未设必需验证。'
+    : unverified ? '验证或审测未通过，详见下方缺口。' : '必需验证与审测均对应当前候选。';
+  const total = Math.max(0, run.mergeTotal ?? 0);
+  const completed = Math.min(total, Math.max(0, run.mergeCompleted ?? 0));
+  const pendingCount = Math.max(evidence.unmerged.length, total - completed);
+  const withMerge = (
+    state: WorkflowAcceptanceState, merge: WorkflowAcceptanceEvidence['merge'], mergeFact: string, unverifiedFact: string,
+  ): WorkflowAcceptanceEvidence => ({
+    state, label: acceptanceLabels[state], merge,
+    detail: (unverified ? unverifiedFact : mergeFact) + ' ' + verificationFact,
+    verification,
+  });
+
+  if (run.mergeState === 'merging') {
+    return withMerge('merging',
+      { state: 'merging', label: mergeLabels.merging, completed, total },
+      `正在把工作树改动合入主工作区（${progress}）。`, `正在合并工作树改动（${progress}）。`);
+  }
+  if (run.mergeState === 'conflict' || run.mergeState === 'failed') {
+    const kind = run.mergeState === 'conflict' ? '合并发生文件冲突' : '合并执行失败';
+    const partial = completed > 0;
+    const merge: WorkflowAcceptanceEvidence['merge'] = {
+      state: partial ? 'partial' : run.mergeState, label: partial ? mergeLabels.partial : mergeLabels[run.mergeState],
+      completed, total,
+    };
+    return withMerge(partial && !unverified ? 'partially-merged' : unverified ? 'unverified' : 'pending-merge', merge,
+      `${kind}（${progress}），其余 ${pendingCount} 个角色的改动尚未合入主工作区。`,
+      `${kind}（${progress}），${partial ? `已合入的部分` : '改动'}尚未通过验证或审测。`);
+  }
+  if (run.mergeState === 'completed' && !evidence.unmerged.length) {
+    if (total > 0) {
+      return withMerge(unverified ? 'unverified' : 'merged',
+        { state: 'completed', label: mergeLabels.completed, completed, total },
+        `${total} 个工作树的改动已全部合入主工作区（由真实合并事件记录）。`,
+        `${total} 个工作树的改动已合入主工作区，但验证或审测未通过，不能视为已验收。`);
+    }
+    return withMerge(unverified ? 'unverified' : 'implemented', noMerge,
+      '编码结果已直接落在工作区，没有需要合并的工作树改动。',
+      '编码结果已直接落在工作区，但验证或审测未通过。');
+  }
+  if (evidence.unmerged.length) {
+    return withMerge(unverified ? 'unverified' : 'pending-merge',
+      { state: 'pending', label: mergeLabels.pending, completed, total: pendingCount },
+      `${evidence.unmerged.length} 个角色的改动已在工作树里通过验证与审测，等待合入主工作区。`,
+      `${evidence.unmerged.length} 个角色的改动仍在工作树里，尚未通过验证或审测。`);
+  }
+  return withMerge(unverified ? 'unverified' : 'implemented',
+    { state: 'unknown', label: mergeLabels.unknown, completed, total },
+    '实现已结束，验证与审测均对应当前候选。', '实现已结束，但验证或审测未通过。');
 }
 
 /** 汇总当前运行真正可用于交付核对的依据；历史尝试仍留作诊断，不参与这里。 */
@@ -397,11 +612,14 @@ export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvid
   const review = workflowReviewEvidence(run);
   const unmerged = workflowUnmergedEvidence(run, roles);
   const validations = workflowValidationEvidence(run);
+  const acceptance = workflowAcceptanceEvidence(run, { unmerged, review, validations });
+  const changes = workflowChangeEvidence(run, roles);
+  const execution = workflowExecutionEvidence(run, validations);
   const blockers: string[] = [];
   if (plan.state === 'pending') blockers.push(plan.label);
   for (const role of roles) {
     if (role.state === 'unresolved' || role.state === 'running') {
-      blockers.push(`${role.label}尚未交付可核验结果`);
+      blockers.push(`${role.label}${role.legacy ? '历史未记录' : '尚未交付可核验结果'}`);
     }
   }
   if (review.state !== 'passed') blockers.push(review.label);
@@ -419,7 +637,7 @@ export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvid
       ? blockers.length ? '运行结束后会再次核对下列依据；等待审批或阶段执行期间出现缺口属于正常过程。'
         : '当前可核对的依据已经齐全，等待运行完成最终结算。'
       : `尚有 ${blockers.length} 项依据不满足交付条件，先核对缺失阶段或重新审测。`;
-  return { state, label, summary, plan, roles, review, unmerged, validations, blockers };
+  return { state, label, summary, acceptance, changes, execution, plan, roles, review, unmerged, validations, blockers };
 }
 
 function markdownCell(value: string) {
@@ -452,13 +670,24 @@ export function workflowDeliveryMarkdown(evidence: WorkflowDeliveryEvidence) {
     evidence.review.planVersion === undefined ? '' : `计划 v${evidence.review.planVersion}`,
     evidence.review.summary.replace(/\s+/gu, ' ').trim(),
   ].filter(Boolean).join(' · ');
+  const tests = evidence.execution.tests;
   const lines = [
     '### 交付核对',
     `- 状态：${deliveryStateLabel(evidence.state)}`,
+    `- 验收：${evidence.acceptance.label}（合并：${evidence.acceptance.merge.label} · 验证：${evidence.acceptance.verification.label}）`,
     `- 结论：${evidence.summary}`,
     `- 实施计划：${plan}`,
     `- 有效审测：${review}`,
   ];
+  if (evidence.changes.length) {
+    lines.push('', '#### 候选变更', ...evidence.changes.map(change =>
+      `- ${change.label}：${change.files.length} 个文件 · +${change.additions} / -${change.deletions} · `
+      + (change.location === 'applied' ? '已在主工作区' : change.location === 'pending' ? '待合并' : '未记录')));
+  }
+  if (evidence.validations.length) {
+    lines.push('', `- 必需验证执行：共 ${evidence.execution.runs} 次 · 其中通过 ${evidence.execution.passedRuns} 次、未通过 ${evidence.execution.failedRuns} 次`
+      + (tests ? ` · 用例 ${tests.run}（失败 ${tests.failures}、错误 ${tests.errors}、跳过 ${tests.skipped}）` : ' · 未解析到测试统计'));
+  }
   if (evidence.roles.length) {
     lines.push(
       '',
@@ -473,7 +702,8 @@ export function workflowDeliveryMarkdown(evidence: WorkflowDeliveryEvidence) {
       const state = item.state === 'passed' ? '通过'
         : item.state === 'missing' ? '尚未执行'
           : item.state === 'stale' ? '旧候选结果，不计入本轮'
-            : item.state === 'expired' ? '验证已过期' : '未通过';
+            : item.state === 'unrecorded' ? '历史未记录，不计入验收'
+              : item.state === 'expired' ? '验证已过期' : '未通过';
       return `- ${item.label}：${state}${item.summary ? ' · ' + markdownCell(item.summary) : ''}`;
     }));
   }

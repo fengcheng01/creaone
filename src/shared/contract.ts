@@ -783,6 +783,7 @@ export const workflowContinueSchema = z.strictObject({
 });
 export type WorkflowContinueInput = z.infer<typeof workflowContinueSchema>;
 
+export type WorkflowReviewIssueImpact = 'style' | 'behavior' | 'contract' | 'unknown';
 export interface WorkflowReviewIssue {
   sourceNodeId?: string;
   sourceTitle?: string;
@@ -790,8 +791,12 @@ export interface WorkflowReviewIssue {
   severity: 'blocker' | 'major' | 'minor';
   owner: 'frontend' | 'backend' | 'contract';
   /** 问题影响面；旧记录缺失时按未知处理，沿真实实现依赖保守扩大返工范围。 */
-  impact?: 'style' | 'behavior' | 'contract' | 'unknown';
+  impact?: WorkflowReviewIssueImpact;
   file?: string;
+  /** 问题所在行号（从 1 开始）；审测没有给出时缺省。 */
+  line?: number;
+  /** 审测引用的代码、日志或测试输出片段，用来核对问题是否属实。 */
+  evidence?: string;
   summary: string;
   suggestion?: string;
 }
@@ -834,6 +839,9 @@ export interface WorkflowValidationResult {
   testedContentDigest?: string;
   /** Worker 结束写文件时的工作区内容摘要；与测试摘要不一致时结论立即过期。 */
   finalContentDigest?: string;
+  /** 实际执行的命令预览与解析到的测试统计；命令本身已脱敏。 */
+  commandPreview?: string;
+  testStats?: { run: number; failures: number; errors: number; skipped: number };
   executedAt: string;
   recordedAt: string;
   callId?: string;

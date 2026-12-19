@@ -607,6 +607,9 @@ export class OrchestratorEngine {
                 work.pendingValidationCalls.delete(callId);
                 const testedContent = pendingValidation.testedContentDigest
                   ? { testedContentDigest: pendingValidation.testedContentDigest } : {};
+                // 实际执行的命令来自计划批准时冻结的授权，不取模型自述。
+                const grantedCommand = work.validationGrants?.find(item => item.actionId === pendingValidation.actionId)?.command;
+                const command = grantedCommand ? { commandPreview: grantedCommand } : {};
                 const structured = parsedAction?.success && parsedAction.data.actionId === pendingValidation.actionId
                   ? parsedAction.data : undefined;
                 const timestamp = now();
@@ -621,6 +624,8 @@ export class OrchestratorEngine {
                         ? 'failed' : structured.status,
                       summary: structured.summary,
                       exitCode: structured.exitCode,
+                      ...command,
+                      ...(structured.testStats ? { testStats: structured.testStats } : {}),
                       executedAt: structured.executedAt,
                       recordedAt: timestamp,
                       callId,
@@ -636,6 +641,7 @@ export class OrchestratorEngine {
                         : exitCode !== undefined
                           ? `项目验证命令执行失败（退出码 ${exitCode}）`
                           : '项目验证命令执行失败',
+                      ...command,
                       ...(exitCode !== undefined ? { exitCode } : {}),
                       executedAt: timestamp,
                       recordedAt: timestamp,
@@ -654,6 +660,8 @@ export class OrchestratorEngine {
                     ? 'failed' : structured.status,
                   summary: structured.summary,
                   exitCode: structured.exitCode,
+                  ...(structured.commandPreview ? { commandPreview: structured.commandPreview } : {}),
+                  ...(structured.testStats ? { testStats: structured.testStats } : {}),
                   executedAt: structured.executedAt,
                   recordedAt: timestamp,
                   callId,

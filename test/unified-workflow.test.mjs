@@ -39,6 +39,8 @@ const failedReview = '```json\n' + JSON.stringify({
     owner: 'backend',
     impact: 'behavior',
     file: 'backend.txt',
+    line: 42,
+    evidence: 'return List.of(); // 缺少 displayName',
     summary: '修正后端实现',
   }],
 }) + '\n```';
@@ -343,6 +345,11 @@ test('三个步骤各用不同 Agent，审查失败由唯一统一实现 Worker 
   assert.equal(tasks.filter(task => task.role === 'unified').length, 2);
   assert.equal(tasks.some(task => task.role === 'frontend' || task.role === 'backend'), false);
   assert.equal(workflowDeliveryEvidence(done).state, 'ready');
+  // 审测给出的位置与证据原样保存，验收卡据此显示「是否阻塞、影响、位置、证据」。
+  assert.deepEqual(done.reviews[0].issues[0], {
+    id: 'backend-contract', severity: 'major', owner: 'backend', impact: 'behavior', file: 'backend.txt', line: 42,
+    evidence: 'return List.of(); // 缺少 displayName', summary: '修正后端实现',
+  });
   const diagnosis = diagnoseWorkflowRun(done, { scenario: 'backend' });
   assert.deepEqual(diagnosis.actualPath, diagnosis.expectedPath);
 });
@@ -447,6 +454,20 @@ test('同一候选先失败后重跑通过，才解除必需验证阻塞', { tim
   assert.deepEqual(finished.stages.flatMap(stage => stage.validationResults ?? [])
     .map(result => result.status), ['failed', 'passed']);
   assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+  // 验收卡：两次执行各计一次，只认最新一次；命令预览随结果保存，合并状态由真实合并记录给出。
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.acceptance.state, 'merged');
+  assert.equal(evidence.acceptance.merge.state, 'completed');
+  assert.equal(evidence.acceptance.merge.total, 1);
+  assert.equal(evidence.acceptance.verification.state, 'passed');
+  assert.equal(evidence.execution.runs, 2);
+  assert.equal(evidence.execution.passedRuns, 1);
+  assert.equal(evidence.execution.failedRuns, 1);
+  assert.equal(evidence.validations[0].runs, 2);
+  assert.ok(finished.stages.flatMap(stage => stage.validationResults ?? []).every(result => result.commandPreview));
+  assert.equal(evidence.changes.length, 1);
+  assert.ok(evidence.changes[0].files.length > 0);
+  assert.equal(evidence.changes[0].location, 'applied');
 });
 
 test('返工后旧候选上的验证通过不能替新候选放行', { timeout: 30_000 }, async t => {
@@ -499,6 +520,9 @@ test('必需测试通过后 Worker 又改文件，验证已过期且不能交付
   assert.equal(evidence.state, 'blocked');
   assert.equal(evidence.validations[0].state, 'expired');
   assert.ok(evidence.blockers.some(item => /验证已过期/u.test(item)));
+  // 内容变化后旧证据失效：候选仍是未验证，不会显示成实现完成或已合并。
+  assert.equal(evidence.acceptance.state, 'unverified');
+  assert.equal(evidence.acceptance.verification.state, 'unverified');
 });
 
 test('前后端分开跑时，合并候选上的必需测试失败不能被单工作树的通过结果放行', { timeout: 30_000 }, async t => {
