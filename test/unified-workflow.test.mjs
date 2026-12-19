@@ -742,7 +742,7 @@ test('合并复验里构建写出的产物不会让构建自己的结果过期�
   assert.doesNotMatch(test.summary, /重新执行/u);
 });
 
-test('工作区无法整体核对时，合并复验退回只核对合并改动文件，并在结果里如实标注范围', {
+test('工作区无法整体核对时，合并复验退回只核对合并文件：命令结果保留，但核验范围不足不计入交付', {
   skip: process.platform === 'win32', timeout: 60_000,
 }, async t => {
   const f = await fixture(t, {
@@ -764,15 +764,24 @@ test('工作区无法整体核对时，合并复验退回只核对合并改动�
   });
   const finished = await f.latestRun(run => run.id === started.id
     && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
-  assert.equal(finished.status, 'completed', JSON.stringify(finished));
+  // 审测通过但必需验证只核对了合并文件：不作为交付通过依据，运行停下并说明原因。
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'review_not_passed');
+  assert.match(finished.errorMessage, /核验范围不足/u);
+  // 命令结果保留供排查：确实执行过且通过，摘要写明降级范围；摘要一致说明之后没人改合并文件。
   const validation = finished.stages.flatMap(stage => stage.validationResults ?? []).at(-1);
+  assert.equal(validation.status, 'passed');
   assert.equal(validation.contentScope, 'changed-files');
   assert.match(validation.summary, /工作区无法整体核对（.+），内容核对只覆盖本次合并的文件/u);
   assert.equal(validation.testedContentDigest, validation.finalContentDigest);
-  assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'insufficient-scope');
+  assert.equal(evidence.acceptance.verification.state, 'unverified');
+  assert.ok(evidence.blockers.some(item => /核验范围不足/u.test(item)));
 });
 
-test('绑定整个工作区的验证结果要对得上审测时的内容，隔离工作树、旧记录与范围不足的审测不做跨阶段对应', () => {
+test('绑定整个工作区的验证结果要对得上审测时的内容；隔离工作树与旧记录不做跨阶段对应，只核对合并文件的结果不计入交付', () => {
   const result = {
     actionId: 'npm_test', status: 'passed', summary: '项目验证通过',
     executedAt: '2026-12-19T00:00:00.000Z', recordedAt: '2026-12-19T00:00:00.000Z',
@@ -798,6 +807,11 @@ test('绑定整个工作区的验证结果要对得上审测时的内容，隔�
     { status: 'consistent', scope: 'changed-files', files: 1, bytes: 1 })), 'passed');
   assert.equal(evidenceFor(result, verified('b'.repeat(64),
     { status: 'unverified', scope: 'none', files: 0, bytes: 0 })), 'passed');
+  // 合并复验退回只核对合并文件的通过结果：无论审测时的工作区是否一致，都不作为交付通过依据。
+  const limited = { ...result, contentScope: 'changed-files' };
+  assert.equal(evidenceFor(limited, verified('a'.repeat(64))), 'insufficient-scope');
+  assert.equal(evidenceFor(limited, verified('b'.repeat(64),
+    { status: 'consistent', scope: 'changed-files', files: 1, bytes: 1 })), 'insufficient-scope');
   // 审测记录本身不稳定时由审测证据阻断，这里不重复判过期。
   assert.equal(evidenceFor(result, { ...verified('b'.repeat(64)), workspaceVerification: undefined }), 'passed');
 });

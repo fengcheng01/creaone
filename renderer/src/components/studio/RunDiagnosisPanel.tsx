@@ -246,6 +246,7 @@ function validationEvidenceLabel(item: WorkflowValidationEvidence) {
     case "stale": return "旧候选结果";
     case "unrecorded": return "历史未记录";
     case "expired": return "验证已过期";
+    case "insufficient-scope": return "核验范围不足";
     default: return "待确认";
   }
 }

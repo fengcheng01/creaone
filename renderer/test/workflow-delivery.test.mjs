@@ -386,6 +386,14 @@ test("用例全部被跳过时退出码为 0 也不算通过；没有摘要的�
   assert.equal(legacy.acceptance.state, "unverified");
   assert.ok(legacy.blockers.some(item => /历史未记录被测内容/u.test(item)));
 
+  // 合并复验退回只核对合并文件的通过结果：标为核验范围不足，不作为交付通过依据，命令结果保留。
+  const limited = workflowDeliveryEvidence(withValidation(sampleRun(),
+    passedValidation({ contentScope: "changed-files" })));
+  assert.equal(limited.validations[0].state, "insufficient-scope");
+  assert.match(limited.validations[0].summary, /核验范围不足.*不作为交付通过依据.*保留供排查/u);
+  assert.equal(limited.acceptance.verification.state, "unverified");
+  assert.ok(limited.blockers.some(item => /核验范围不足/u.test(item)));
+
   // 升级前完成的旧阶段没有可核对的证据：角色标为历史未记录，而不是笼统的待补齐。
   const oldStage = implementation("backend", { reuseEvidence: undefined });
   const roles = workflowRoleEvidence(sampleRun({ stages: [implementation("frontend"), oldStage] }));
@@ -415,8 +423,9 @@ test("验收卡展示验收状态、候选变更与执行统计；审测问题�
   assert.match(panel, /批准第 \$\{evidence\.plan\.approvedVersion\} 版计划时选定/u);
   assert.match(panel, /data-testid="delivery-test-stats"/u);
   assert.match(panel, /evidence\.execution\.passedRuns/u);
-  // 旧记录如实标为历史未记录，不显示成已验证或笼统的待补齐。
+  // 旧记录如实标为历史未记录，不显示成已验证或笼统的待补齐；降级范围如实标为核验范围不足。
   assert.match(panel, /case "unrecorded": return "历史未记录"/u);
+  assert.match(panel, /case "insufficient-scope": return "核验范围不足"/u);
   assert.match(panel, /if \(role\.legacy\) return "历史未记录"/u);
   assert.match(panel, /item\.status === "no_tests" \? "未实际执行测试"/u);
 

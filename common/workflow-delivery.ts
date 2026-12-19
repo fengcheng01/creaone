@@ -82,8 +82,12 @@ export interface WorkflowUnmergedEvidence {
 export interface WorkflowValidationEvidence {
   actionId: ProjectActionId;
   label: string;
-  /** unrecorded：通过记录没有保存被测内容摘要（升级前的旧记录），不计入验收。 */
-  state: 'passed' | 'failed' | 'missing' | 'stale' | 'expired' | 'unrecorded';
+  /**
+   * unrecorded：通过记录没有保存被测内容摘要（升级前的旧记录），不计入验收。
+   * insufficient-scope：命令通过，但内容核对退回只覆盖合并改动文件（工作区无法整体核对），
+   * 测试依赖的输入可能在合并文件之外，所以不作为交付通过依据；命令结果保留供排查。
+   */
+  state: 'passed' | 'failed' | 'missing' | 'stale' | 'expired' | 'unrecorded' | 'insufficient-scope';
   status?: ProjectActionStatus;
   summary: string;
   executedAt?: string;
@@ -445,6 +449,14 @@ export function workflowValidationEvidence(
     if (latest.status === 'passed') {
       // 结果必须绑定到最终交付内容：没有摘要的旧记录无从对应；两次摘要不一致说明通过后又改了文件，
       // 摘要对不上审测时的内容说明验证与交付之间工作区有变化。
+      // 只核对合并文件的结果即使通过也不算交付依据：测试依赖的输入可能在合并文件之外。
+      if (latest.contentScope === 'changed-files') {
+        return {
+          actionId, label, state: 'insufficient-scope' as const, status: latest.status,
+          summary: '核验范围不足：工作区无法整体核对，本次结果只覆盖合并改动的文件，不作为交付通过依据；命令结果保留供排查',
+          executedAt: latest.executedAt, ...stats,
+        };
+      }
       if (!latest.testedContentDigest || !latest.finalContentDigest) {
         return {
           actionId, label, state: 'unrecorded' as const, status: latest.status,
@@ -483,6 +495,7 @@ export function workflowValidationBlockers(
     if (item.state === 'stale') return [`必需验证「${item.label}」缺少属于当前候选和本轮审测的结果`];
     if (item.state === 'unrecorded') return [`必需验证「${item.label}」历史未记录被测内容，需重新执行`];
     if (item.state === 'expired') return [`必需验证「${item.label}」${item.summary}`];
+    if (item.state === 'insufficient-scope') return [`必需验证「${item.label}」${item.summary}`];
     return [`必需验证「${item.label}」未通过（${item.summary}）`];
   });
 }
@@ -729,7 +742,8 @@ export function workflowDeliveryMarkdown(evidence: WorkflowDeliveryEvidence) {
         : item.state === 'missing' ? '尚未执行'
           : item.state === 'stale' ? '旧候选结果，不计入本轮'
             : item.state === 'unrecorded' ? '历史未记录，不计入验收'
-              : item.state === 'expired' ? '验证已过期' : '未通过';
+              : item.state === 'expired' ? '验证已过期'
+                : item.state === 'insufficient-scope' ? '核验范围不足，不作为交付通过依据' : '未通过';
       return `- ${item.label}：${state}${item.summary ? ' · ' + markdownCell(item.summary) : ''}`;
     }));
   }
