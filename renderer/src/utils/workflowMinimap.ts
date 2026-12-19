@@ -1,6 +1,6 @@
 import type { WorkflowGraphNode } from "../types/contract";
 
-type MinimapNodeStatus = "idle" | "running" | "waiting" | "done" | "failed";
+type MinimapNodeStatus = import("./workflowGraph.ts").NodeRuntimeStatus;
 const MINIMAP_NODE_WIDTH = 242;
 const MINIMAP_NODE_HEIGHT = 112;
 

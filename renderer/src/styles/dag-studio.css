@@ -911,6 +911,9 @@ button.dag-resource-row:hover,
   }
   .dag-run-layout { grid-template-columns: 188px minmax(0, 1fr); }
   .dag-icon-button.dag-inspector-toggle { display: inline-grid; }
+  .dag-canvas-viewport { transition: margin 240ms ease-out; }
+  .dag-studio:not(.is-inspector-collapsed) .dag-canvas-viewport { margin-right: min(320px, calc(100% - 112px)); }
+  .dag-studio:not(.is-library-collapsed) .dag-canvas-viewport { margin-left: min(288px, calc(100% - 112px)); }
   .dag-inspector,
   .dag-run-inspector {
     position: absolute;

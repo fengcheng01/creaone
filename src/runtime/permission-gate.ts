@@ -54,6 +54,7 @@ interface Request {
   writePaths?: string[];
   cwd?: string;
   blockedPath?: string;
+  attachmentName?: string;
 }
 
 type PendingWaiter = {
@@ -140,7 +141,23 @@ function approvalCopy(request: Request, allowSession: boolean) {
       detail: '将在当前工作浏览器页面执行交互动作，不会修改本地文件。',
     };
   }
-  return { title: '允许修改文件？', detail: '修改前会保留可撤销的文件快照。' };
+  const operation = request.toolName.toLowerCase();
+  if (!request.writePaths?.length && ['read', 'read_file', 'read_text_file', 'notebookread'].includes(operation)) {
+    const target = request.attachmentName ? `附件「${request.attachmentName}」的临时副本` : '下方文件';
+    return {
+      title: '允许读取文件？',
+      detail: `${request.outsideWorkspace ? '目标位于工作区外，需单独确认。' : ''}` +
+        `${allowSession ? '选择“允许本次”仅授权' : '本次仅授权'}读取${target}，不授权修改文件。`,
+    };
+  }
+  if (!request.writePaths?.length && ['ls', 'glob', 'grep', 'find', 'list_dir', 'search_text'].includes(operation)) {
+    return { title: '允许查找文件或内容？', detail: '本次允许在下方路径查找文件或内容，不授权修改文件。' };
+  }
+  if (request.writePaths?.length || ['write', 'write_file', 'edit', 'edit_file', 'multiedit', 'notebookedit',
+    'apply_patch', 'delete_file', 'move_file', 'create_file', 'replace_in_file'].includes(operation)) {
+    return { title: '允许修改文件？', detail: '修改前会保留可撤销的文件快照。' };
+  }
+  return { title: '允许调用工具？', detail: '请核对工具名称和下方操作目标后再决定是否授权。' };
 }
 
 export class PermissionGate {

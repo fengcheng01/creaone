@@ -8,9 +8,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UsageBadge } from "../UsageBadge";
+import { ConfirmDialog } from "../ConfirmDialog";
 import { apiClient } from "../../api/client";
 import { PanelLeft, PanelRight } from "lucide-react";
 import type {
+  OrchestrationPreflightResult,
   ProjectActionId,
   ProjectActionPresetSummary,
   WorkflowGraphEdge,
@@ -21,6 +23,8 @@ import type {
 import { useWorkbench } from "../../stores/workbench";
 import {
   WORKFLOW_MODE_OPTIONS,
+  orchestrationImplementationMode,
+  orchestrationRoleMeta,
   isWorkflowRunActive,
   resolveWorkflowCurrentPhaseLabel,
   resolveWorkflowHaltReasonLabel,
@@ -97,6 +101,8 @@ export const OrchestratorStudio: React.FC = () => {
     activateWorkflowGraph,
     resetWorkflowGraph,
     deleteWorkflowGraph,
+    openSettings,
+    preflightOrchestration,
     startWorkflow,
     queueWorkflow,
     retryWorkflowStage,
@@ -139,6 +145,14 @@ export const OrchestratorStudio: React.FC = () => {
 
   const [railOpen, setRailOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(Boolean(studioSelectedNodeId) || studioMode === "runtime");
+  useEffect(() => {
+    if (!railOpen || !inspectorOpen) return;
+    const narrow = window.matchMedia("(max-width: 900px)");
+    const keepInspector = () => { if (narrow.matches) setRailOpen(false); };
+    keepInspector();
+    narrow.addEventListener("change", keepInspector);
+    return () => narrow.removeEventListener("change", keepInspector);
+  }, [railOpen, inspectorOpen]);
 
   // 画布选中与聚焦信号
   const [selected, setSelected] = useState<StudioSelection>(() =>
@@ -187,6 +201,10 @@ export const OrchestratorStudio: React.FC = () => {
 
   const [rulesOpen, setRulesOpen] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const [missingRoles, setMissingRoles] = useState<OrchestrationPreflightResult["missing"]>([]);
+  const [deleteTarget, setDeleteTarget] = useState<WorkflowGraphRecord | null>(null);
+  const [deletedCopy, setDeletedCopy] = useState<WorkflowGraphRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [quickPrompt, setQuickPrompt] = useState("");
   const [quickMode, setQuickMode] = useState<WorkflowRunMode>("full");
   const [startingRun, setStartingRun] = useState(false);
@@ -596,13 +614,32 @@ export const OrchestratorStudio: React.FC = () => {
   }, [draftGraph.builtin, draftGraph.id, resetWorkflowGraph]);
 
   /** 删除自定义图副本 */
-  const handleDeleteCustomGraph = useCallback(async () => {
-    if (draftGraph.builtin) return;
-    const ok = await deleteWorkflowGraph(draftGraph.id);
-    if (ok) {
-      setIsDirty(false);
+  const handleDeleteCustomGraph = async () => {
+    if (!deleteTarget || deleteTarget.builtin || deleting) return;
+    setDeleting(true);
+    try {
+      if (await deleteWorkflowGraph(deleteTarget.id)) {
+        setDeletedCopy(deleteTarget);
+        setIsDirty(false);
+        setDeleteTarget(null);
+      }
+    } finally {
+      setDeleting(false);
     }
-  }, [deleteWorkflowGraph, draftGraph.builtin, draftGraph.id]);
+  };
+
+  const restoreDeletedCopy = async () => {
+    if (!deletedCopy || cloning) return;
+    const { name, description, nodes, edges, execution } = deletedCopy;
+    setCloning(true);
+    try {
+      if (await createWorkflowGraph({ name, description, nodes, edges, execution, activate: false })) {
+        setDeletedCopy(null);
+      }
+    } finally {
+      setCloning(false);
+    }
+  };
 
   /** 提交新建自定义副本 */
   const handleCreateCloneSubmit = async (e: React.FormEvent) => {
@@ -665,6 +702,13 @@ export const OrchestratorStudio: React.FC = () => {
           setQuickStartOpen(false);
           setQuickPrompt("");
         }
+        return;
+      }
+      setMissingRoles([]);
+      const preflight = await preflightOrchestration({ mode: quickMode });
+      if (!preflight) return;
+      if (!preflight.ok) {
+        setMissingRoles(preflight.missing);
         return;
       }
       const run = await startWorkflow({ prompt, mode: quickMode });
@@ -742,7 +786,10 @@ export const OrchestratorStudio: React.FC = () => {
       {/* 指挥台次级工具栏 */}
       <div className="studio-topbar">
         <div className="studio-brand-group">
-          <button className="icon-btn" aria-expanded={railOpen} onClick={() => setRailOpen(!railOpen)}>
+          <button className="icon-btn" aria-expanded={railOpen} onClick={() => {
+            if (!railOpen && window.matchMedia("(max-width: 900px)").matches) setInspectorOpen(false);
+            setRailOpen(!railOpen);
+          }}>
             <PanelLeft size={15} /> {studioMode === "design" ? "模板" : "进度"}
           </button>
           {studioMode === "design" && !draftGraph.builtin ? (
@@ -834,7 +881,7 @@ export const OrchestratorStudio: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-danger studio-btn-sm"
-                  onClick={() => void handleDeleteCustomGraph()}
+                  onClick={() => setDeleteTarget(draftGraph)}
                 >
                   删除副本
                 </button>
@@ -862,7 +909,7 @@ export const OrchestratorStudio: React.FC = () => {
                   className="btn btn-accent studio-btn-sm"
                   disabled={isDirty || savingGraph}
                   title={isDirty ? "请先在设计页保存当前画布" : undefined}
-                  onClick={() => setQuickStartOpen(true)}
+                  onClick={() => { setMissingRoles([]); setQuickStartOpen(true); }}
                 >
                   启动任务
                 </button>
@@ -908,6 +955,16 @@ export const OrchestratorStudio: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {deletedCopy && (
+        <div className="studio-deleted-copy" role="status">
+          <span>已删除「{deletedCopy.name}」</span>
+          <button className="btn btn-subtle studio-btn-sm" disabled={cloning}
+            onClick={() => void restoreDeletedCopy()}>恢复为新副本</button>
+          <button className="icon-btn" aria-label="关闭恢复提示" disabled={cloning}
+            onClick={() => setDeletedCopy(null)}>×</button>
+        </div>
+      )}
 
       {/* 主工作区：左栏 + 中间画布舞台 + 右侧检查/观测抽屉 */}
       <div className={`studio-workspace-body ${railOpen ? "" : "hide-rail"} ${inspectorOpen ? "" : "hide-inspector"}`}>
@@ -1199,7 +1256,7 @@ export const OrchestratorStudio: React.FC = () => {
                       disabled={submittingApproval}
                       onClick={() => void handleGateDecision("reject")}
                     >
-                      ✕ 拒绝熔断
+                      拒绝并停止
                     </button>
                   </div>
                 </>
@@ -1254,6 +1311,8 @@ export const OrchestratorStudio: React.FC = () => {
                     核对变更
                   </button>
                 </>
+              ) : observedRun.haltReason === "user_rejected" ? (
+                <span><strong>已拒绝规划</strong> · {observedRun.errorMessage || "本次运行已停止，未进入实现阶段"}</span>
               ) : observedRun.status === "cancelled" ? (
                 <>
                   <span>
@@ -1457,7 +1516,7 @@ export const OrchestratorStudio: React.FC = () => {
                         ? `${visual.liveStepCount}步 · ${visual.durationText || "运行中"}`
                         : visual.queued
                           ? "已排队"
-                          : visual.durationText || (visual.status === "idle" ? "待命" : visual.status);
+                          : visual.durationText || ({ idle: "待命", done: "已完成", failed: "失败", running: "运行中", waiting: "等待审批", rejected: "已拒绝", cancelled: "已取消" }[visual.status]);
                     const showActivity =
                       Boolean(visual.subtitle) &&
                       (visual.status === "running" ||
@@ -1588,6 +1647,14 @@ export const OrchestratorStudio: React.FC = () => {
         </div>
       )}
 
+      {deleteTarget && (
+        <ConfirmDialog title="删除编排副本？" tone="danger" confirmLabel="删除副本" busy={deleting}
+          description={`将删除「${deleteTarget.name}」及其节点和角色配置。历史运行不受影响。关闭恢复提示或离开画布前，可恢复最近一次删除的配置为新副本。`}
+          detail={deleteTarget.id === workflowGraphsState.activeGraphId
+            ? "删除后将激活「统一实现」，并同步该模板的角色配置。" : "当前激活的编排和角色配置保持不变。"}
+          onCancel={() => setDeleteTarget(null)} onConfirm={() => void handleDeleteCustomGraph()} />
+      )}
+
       {/* 运行态快捷启动闭环任务弹窗 */}
       {quickStartOpen && (
         <div className="modal-backdrop" onClick={() => setQuickStartOpen(false)}>
@@ -1616,7 +1683,8 @@ export const OrchestratorStudio: React.FC = () => {
                 <select
                   className="form-select"
                   value={quickMode}
-                  onChange={(e) => setQuickMode(e.target.value as WorkflowRunMode)}
+                  disabled={startingRun}
+                  onChange={(e) => { setMissingRoles([]); setQuickMode(e.target.value as WorkflowRunMode); }}
                 >
                   {WORKFLOW_MODE_OPTIONS.map((opt) => (
                     <option key={opt.id} value={opt.id}>
@@ -1637,6 +1705,19 @@ export const OrchestratorStudio: React.FC = () => {
                 />
               </label>
             </div>
+            {missingRoles.length > 0 && (
+              <section className="studio-start-errors" role="alert">
+                <strong>以下角色暂时无法启动</strong>
+                {missingRoles.map(item => (
+                  <div key={item.role}>
+                    <b>{orchestrationRoleMeta(item.role, orchestrationImplementationMode(orchestrationProfile)).label} · {item.name || item.harnessId}</b>
+                    <span>{item.reason}</span>
+                  </div>
+                ))}
+                <button type="button" className="btn btn-subtle" onClick={() => openSettings("orchestration")}>调整角色配置</button>
+                <button type="button" className="btn btn-subtle" onClick={() => openSettings("harnesses")}>检查 Agent 引擎</button>
+              </section>
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button
                 type="button"

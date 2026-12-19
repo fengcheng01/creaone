@@ -333,10 +333,11 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer,
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'notifyTest', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'notifyTest', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveTaskHistory', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'windowControl']);
   assert.deepEqual(bridge.diagnoseProcesses(), ['creaone:diagnose-processes']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
+  assert.deepEqual(bridge.saveTaskHistory('name', 'csv'), ['creaone:save-task-history', 'name', 'csv']);
   assert.deepEqual(bridge.exportWorkbookFilters([], '销售.xlsx'), ['creaone:export-workbook-filters', [], '销售.xlsx']);
   assert.deepEqual(bridge.importWorkbookFilters(), ['creaone:import-workbook-filters']);
   assert.deepEqual(bridge.revealStorageEntry('exports', 's/report.docx'), ['creaone:reveal-storage-entry', 'exports', 's/report.docx']);

@@ -297,7 +297,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
       const matchesNode = Boolean(runtimeNode) && (
         stage.nodeId ? stage.nodeId === runtimeNode!.id : stage.role === runtimeNode!.role
       );
-      const values: Array<string | undefined> = [stage.startedAt, stage.finishedAt];
+      const values: Array<string | undefined> = [stage.startedAt, stage.lastActivityAt, stage.finishedAt];
       for (const tr of stage.traces ?? []) values.push(tr.startedAt, tr.finishedAt);
       for (const value of values) {
         runMax = bump(value, runMax);
@@ -420,7 +420,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     : null;
 
   return (
-    <aside className="studio-right-drawer" style={{ width: drawerWidth }}>
+    <aside className="studio-right-drawer" style={{ "--drawer-width": `${drawerWidth}px` } as React.CSSProperties}>
       <div
         className="studio-drawer-resizer"
         role="separator"

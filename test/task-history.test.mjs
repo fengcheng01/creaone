@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,26 @@ import {
   taskHistoryCsvHeader, taskHistoryCsvRow, taskHistoryTrend, taskHistoryTrendLayout,
 } from '../common/task-history.ts';
 import { Store } from '../src/storage/db.ts';
+import { saveTaskHistoryCsv } from '../electron/task-history-export.ts';
+
+test('历史 CSV 等待保存选择，取消静默，写入完成才返回路径，错误不报成功', async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-export-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const name = 'creaone-task-history-24h-202612191800.csv';
+  const csv = taskHistoryCsvHeader() + '示例\r\n';
+  const filePath = join(root, name);
+  const choose = Promise.withResolvers();
+  const pending = saveTaskHistoryCsv(name, csv, () => choose.promise);
+  choose.resolve({ canceled: true, filePath });
+  assert.deepEqual(await pending, { saved: false });
+  assert.throws(() => readFileSync(filePath), { code: 'ENOENT' });
+  const saved = await saveTaskHistoryCsv(name, csv, async () => ({ canceled: false, filePath }));
+  assert.deepEqual(saved, { saved: true, filePath });
+  assert.equal(readFileSync(filePath, 'utf8'), csv);
+  const failed = await saveTaskHistoryCsv(name, csv, async () => ({ canceled: false, filePath: join(root, 'missing', name) }));
+  assert.equal(failed.saved, false);
+  assert.ok(failed.message);
+});
 
 function fixture(t) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-task-history-')));

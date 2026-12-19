@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { app, BrowserWindow, ipcMain } from 'electron';
+import { createKeychain } from '../electron/dist/electron/keychain.js';
+import { saveTaskHistoryCsv } from '../electron/dist/electron/task-history-export.js';
+import { Store } from '../electron/dist/src/storage/db.js';
+import { startRuntime } from '../electron/dist/src/runtime/server.js';
+
+const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-studio-')));
+const output = join(home, 'history.csv');
+app.setPath('userData', home);
+app.setPath('sessionData', home);
+app.on('window-all-closed', () => {});
+
+function seed() {
+  const db = new Store(home);
+  try {
+    const workspaceId = db.workspaces()[0].id;
+    const { id } = db.createSession({ workspaceId, title: '导出与编排回归' });
+    const turnId = 'ui-test';
+    db.append(id, 'user', 'user_message', { turnId, content: '导出与编排回归' });
+    db.append(id, 'system', 'turn_started', { turnId, scene: 'coding', harnessId: 'creaone-native', modelId: 'test' });
+    db.append(id, 'assistant', 'assistant_message', { turnId, content: '完成' });
+    db.append(id, 'system', 'turn_completed', { turnId, finishReason: 'stop' });
+    db.patchUpdateConfig({ autoCheckOnStartup: false });
+  } finally {
+    db.close();
+  }
+}
+
+async function checkUI(width) {
+  const $ = selector => document.querySelector(selector);
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const wait = async (check, message) => {
+    for (let i = 0; i < 100; i++) {
+      if (check()) return;
+      await sleep(50);
+    }
+    throw new Error(message + ' ' + document.body.innerText.slice(0, 500));
+  };
+  const check = (value, message) => { if (!value) throw new Error(message); };
+  await wait(() => innerWidth === width && $('.titlebar-view-tab'), '未进入工作台');
+  if (width === 634) {
+    const sidebar = $('[aria-label="切换侧栏"]');
+    if (sidebar.getAttribute('aria-expanded') === 'false') {
+      sidebar.click();
+      await sleep(350);
+    }
+    await sleep(300);
+    const el = $('.sidebar');
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const start = getComputedStyle(el).opacity;
+    sidebar.click();
+    await sleep(30);
+    const style = getComputedStyle(el);
+    const animations = el.getAnimations().map(a => a.transitionProperty);
+    check(reduced || animations.includes('opacity'), '侧栏未渐隐 ' + [start, style.opacity, style.transition, $('.workspace-layout').className, animations]);
+    await sleep(300);
+    sidebar.click();
+    await sleep(350);
+    $('button[aria-label="任务中心"]').click();
+    await wait(() => $('.task-dialog[open]'), '任务中心未打开');
+    const height = $('.task-dialog').offsetHeight;
+    $('.task-view-tabs button:last-child').click();
+    await wait(() => $('.task-history-export:enabled'), '导出未就绪');
+    check(height === $('.task-dialog').offsetHeight, '切换时高度发生变化');
+    check($('.task-trend-detail').textContent.includes('GMT'), '趋势缺少时区');
+    $('.task-history-export').click();
+    await wait(() => $('.task-history-export:disabled'), '未进入导出中');
+    await wait(() => $('.task-history-export:enabled'), '取消导出未结束');
+    check(!$('.task-export-result'), '取消后仍显示导出成功');
+    $('.task-history-export').click();
+    await wait(() => $('.task-export-result[role="alert"]'), '写入失败时没有原因');
+    $('.task-history-export').click();
+    await wait(() => $('.task-export-result')?.textContent.includes('history.csv'), '未显示导出路径');
+    $('[aria-label="关闭任务中心"]').click();
+    $('.titlebar-view-tab:last-child').click();
+    await wait(() => $('.studio-node-card'), '未进入画布');
+    $('.studio-mode-tab:first-child').click();
+    await wait(() => $('.studio-preset-name'), '编排模板未加载');
+    const names = Array.from(document.querySelectorAll('.studio-preset-name'), el => el.textContent);
+    check(names.length === 2 && names[0].includes('统一实现') && names[1].includes('全明星多引擎'), names.join(','));
+    const toolbar = text => Array.from(document.querySelectorAll('.studio-topbar-actions button'))
+      .find(button => button.textContent.trim() === text);
+    toolbar('创建副本').click();
+    await wait(() => $('.studio-root .dialog-card button[type="submit"]'), '无法创建副本');
+    $('.studio-root .dialog-card button[type="submit"]').click();
+    await wait(() => toolbar('删除副本'), '副本未激活');
+    toolbar('删除副本').click();
+    await wait(() => $('.confirm-dialog[open]'), '没有删除确认');
+    check($('.confirm-dialog').textContent.includes('统一实现'), '未显示回退模板');
+    $('.confirm-dialog-actions .btn-subtle').click();
+    await wait(() => !$('.confirm-dialog') && toolbar('删除副本'), '取消后副本丢失');
+    toolbar('删除副本').click();
+    await wait(() => $('.confirm-dialog[open]'), '没有删除确认');
+    $('.confirm-dialog-actions .btn-danger').click();
+    await wait(() => $('.studio-deleted-copy') && document.querySelectorAll('.studio-preset-name').length === 2, '未删除副本');
+    $('.studio-deleted-copy button').click();
+    await wait(() => !$('.studio-deleted-copy') && document.querySelectorAll('.studio-preset-name').length === 3, '未恢复副本');
+    check(!toolbar('删除副本'), '恢复时不应切换激活模板');
+    $('.studio-mode-tab:last-child').click();
+    await wait(() => toolbar('启动任务'), '缺少启动入口');
+    toolbar('启动任务').click();
+    await wait(() => $('.studio-root .dialog-card textarea'), '缺少启动表单');
+    const input = $('.studio-root .dialog-card textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, '离线预检');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait(() => $('.studio-root .dialog-card button[type="submit"]:enabled'), '启动按钮未启用');
+    $('.studio-root .dialog-card button[type="submit"]').click();
+    await wait(() => document.querySelectorAll('.studio-start-errors > div').length >= 2, '未列出不可用角色');
+    check($('.studio-start-errors button'), '缺少配置入口');
+    $('.studio-root .dialog-card .icon-btn').click();
+  }
+  const results = [];
+  for (const open of [true, false]) {
+    const toggle = $('.studio-topbar-actions button[aria-expanded]');
+    if ((toggle.getAttribute('aria-expanded') === 'true') !== open) toggle.click();
+    await sleep(380);
+    const fit = Array.from(document.querySelectorAll('.studio-canvas-controls button')).find(el => el.textContent.includes('适应视图'));
+    fit.click();
+    await sleep(200);
+    const viewport = $('.studio-canvas-viewport').getBoundingClientRect();
+    const controls = $('.studio-canvas-controls').getBoundingClientRect();
+    const nodes = document.querySelectorAll('.studio-node-card, .studio-worktree-pod, .studio-edge-layer g path');
+    check(nodes.length >= 6, '缺少画布节点');
+    check(controls.bottom <= innerHeight && controls.top > viewport.top, '缩放控件超出窗口 ' + JSON.stringify(controls));
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      check(rect.left >= viewport.left && rect.right <= viewport.right && rect.top >= viewport.top && rect.bottom <= controls.top,
+        '节点超出可用画布 ' + JSON.stringify({ rect, viewport, controls }));
+    }
+    results.push([width, open, viewport.width, viewport.height, $('.studio-zoom-readout').textContent]);
+  }
+  return results;
+}
+
+let runtime, win;
+void app.whenReady().then(async () => {
+  seed();
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [], islandBridgePath: null });
+  ipcMain.handle('creaone:runtime', () => runtime.config);
+  ipcMain.handle('creaone:platform', () => ({ platform: process.platform, version: app.getVersion() }));
+  for (const key of ['approval-notifications', 'task-notifications', 'notification-status']) {
+    ipcMain.handle('creaone:' + key, () => ({ enabled: false }));
+  }
+  let attempts = 0;
+  ipcMain.handle('creaone:save-task-history', async (_, name, csv) => saveTaskHistoryCsv(name, csv, async () => {
+    attempts++;
+    await new Promise(resolve => setTimeout(resolve, 160));
+    assert.equal(await win.webContents.executeJavaScript('Boolean(document.querySelector(".task-export-result"))'), false);
+    if (attempts === 1) return { canceled: true };
+    return { canceled: false, filePath: attempts === 2 ? join(home, 'missing', 'history.csv') : output };
+  }));
+  win = new BrowserWindow({ show: false, width: 634, height: 445, useContentSize: true, webPreferences: {
+    preload: resolve('electron/dist/electron/preload.cjs'), backgroundThrottling: false, contextIsolation: true, sandbox: true,
+  } });
+  await win.loadFile(resolve('renderer/dist/index.html'));
+  for (const [width, height] of [[634, 445], [1280, 800]]) {
+    win.setContentSize(width, height);
+    console.log(await win.webContents.executeJavaScript('(' + checkUI.toString() + ')(' + width + ')'));
+  }
+  win.webContents.debugger.attach();
+  await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+  });
+  assert.equal(await win.webContents.executeJavaScript(
+    'getComputedStyle(document.querySelector(".studio-right-drawer")).transitionDuration'), '0s');
+  win.webContents.debugger.detach();
+  assert.equal(attempts, 3);
+  assert.match(readFileSync(output, 'utf8'), /导出与编排回归/u);
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(async () => {
+  win?.destroy();
+  await runtime?.close();
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  app.exit(process.exitCode ?? 0);
+});

@@ -57,6 +57,7 @@ ipcRenderer.on('creaone:prepare-tray-sleep', (_event, requestId: unknown) => {
 const bridge: Host = {
   saveVersionAs: (...args) => ipcRenderer.invoke('creaone:save-version-as', ...args),
   saveDiffAs: (...args) => ipcRenderer.invoke('creaone:save-diff-as', ...args),
+  saveTaskHistory: (name, csv) => ipcRenderer.invoke('creaone:save-task-history', name, csv),
   exportWorkbookFilters: (...args) => ipcRenderer.invoke('creaone:export-workbook-filters', ...args),
   importWorkbookFilters: () => ipcRenderer.invoke('creaone:import-workbook-filters'),
   revealStorageEntry: (...args) => ipcRenderer.invoke('creaone:reveal-storage-entry', ...args),

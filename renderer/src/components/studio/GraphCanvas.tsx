@@ -14,8 +14,7 @@ import type {
   WorkflowRun
 } from "../../types/contract";
 import {
-  GRAPH_NODE_HEIGHT,
-  GRAPH_NODE_WIDTH,
+  fitWorkflowViewport,
   buildGraphEdgePath,
   collectWorkflowFlowTokens,
   computeCenteredViewportPosition,
@@ -82,8 +81,7 @@ type DragSession =
       moved: boolean;
     };
 
-const MANUAL_MIN_ZOOM = 0.56;
-const FIT_MIN_ZOOM = 0.72;
+const MANUAL_MIN_ZOOM = 0.05;
 const OVERVIEW_ZOOM_THRESHOLD = 0.8;
 const KEYBOARD_NODE_STEP = 16;
 export const WORKFLOW_FLOW_MOTION_MS = 450;
@@ -132,6 +130,8 @@ function renderRuntimeStatusChipText(
   if (status === "running") return "● 运行中";
   if (status === "done") return "✓ 已完成";
   if (status === "failed") return "× 失败";
+  if (status === "rejected") return "已拒绝";
+  if (status === "cancelled") return "已取消";
   return "○ 未触发";
 }
 
@@ -331,36 +331,37 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const worktreePod = useMemo(() => computeWorktreePodBounds(nodes), [nodes]);
 
   const autoFit = useRef(true);
+  const [minimapOverlap, setMinimapOverlap] = useState(false);
 
   /** 计算视口适应全部节点的居中变换 */
   const handleFitView = useCallback(() => {
-    const rect = viewportRef.current?.getBoundingClientRect();
-    const nodes = nodesRef.current;
-    if (!rect || nodes.length === 0) return;
+    const element = viewportRef.current;
+    if (!element) return;
+    const boxes = Array.from(element.querySelectorAll<HTMLElement>(".studio-node-card, .studio-worktree-pod"),
+      card => ({ x: card.offsetLeft, y: card.offsetTop, width: card.offsetWidth, height: card.offsetHeight }));
+    const paths = element.querySelector<SVGSVGElement>(".studio-edge-layer")?.getBBox();
+    if (paths?.width || paths?.height) boxes.push(paths);
+    const controls = element.querySelector<HTMLElement>(".studio-canvas-controls");
+    const rect = element.getBoundingClientRect();
+    const fit = fitWorkflowViewport(boxes, rect, controls?.offsetHeight);
+    if (!fit) return;
+    const minimap = element.querySelector<HTMLElement>(".studio-minimap");
+    if (minimap) {
+      const style = getComputedStyle(minimap);
+      const left = rect.width - parseFloat(style.right) - parseFloat(style.width);
+      const bottom = parseFloat(style.top) + parseFloat(style.height);
+      setMinimapOverlap(boxes.some(box => fit.x + (box.x + box.width) * fit.zoom > left - 8 &&
+        fit.y + box.y * fit.zoom < bottom + 8));
+    }
     autoFit.current = true;
-
-    const minX = Math.min(...nodes.map((n) => n.x));
-    const maxX = Math.max(...nodes.map((n) => n.x + GRAPH_NODE_WIDTH));
-    const minY = Math.min(...nodes.map((n) => n.y));
-    const maxY = Math.max(...nodes.map((n) => n.y + GRAPH_NODE_HEIGHT));
-
-    const contentW = Math.max(420, maxX - minX);
-    const contentH = Math.max(300, maxY - minY);
-    const zoom = Math.min(
-      1.05,
-      Math.max(FIT_MIN_ZOOM, Math.min((rect.width - 68) / contentW, (rect.height - 124) / contentH))
-    );
-
-    setViewport({
-      zoom,
-      x: (rect.width - (maxX - minX) * zoom) / 2 - minX * zoom + 10,
-      y: (rect.height - (maxY - minY) * zoom) / 2 - minY * zoom
-    });
+    setViewport(fit);
   }, []);
 
-  useEffect(() => {
-    if (autoFit.current) handleFitView();
-  }, [nodes.length, handleFitView]);
+  const geometry = nodes.map(node => [node.id, node.x, node.y].join(",")).join("|") +
+    edges.map(edge => [edge.from, edge.to, edge.kind].join(",")).join("|");
+  React.useLayoutEffect(() => {
+    if (autoFit.current && !dragRef.current) handleFitView();
+  }, [geometry, isDesign, handleFitView]);
 
   // 展开模板或属性后重新适配画布，保留用户手动平移、缩放与节点聚焦。
   useEffect(() => {
@@ -378,8 +379,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     syncCanvas();
     const observer = new ResizeObserver(syncCanvas);
     observer.observe(el);
+    el.querySelectorAll(".studio-node-card, .studio-canvas-controls").forEach(item => observer.observe(item));
     return () => observer.disconnect();
-  }, [handleFitView]);
+  }, [handleFitView, geometry]);
 
   /** 切换至运行态或退出设计态时清理连线起手状态 */
   useEffect(() => {
@@ -405,13 +407,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   /** 围绕指定视口坐标缩放画布 */
   const applyZoom = useCallback((nextZoom: number, centerX?: number, centerY?: number) => {
     autoFit.current = false;
-    const clamped = Math.min(1.5, Math.max(MANUAL_MIN_ZOOM, Number(nextZoom.toFixed(2))));
     const rect = viewportRef.current?.getBoundingClientRect();
     if (rect) {
       centerX ??= rect.width / 2;
       centerY ??= rect.height / 2;
     }
     setViewport((prev) => {
+      const minimum = Math.min(MANUAL_MIN_ZOOM, prev.zoom);
+      const clamped = Math.min(1.5, Math.max(minimum, Number(nextZoom.toFixed(2))));
       if (centerX !== undefined && centerY !== undefined) {
         const ratio = clamped / prev.zoom;
         return {
@@ -1060,6 +1063,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       <button
         type="button"
         className="u104 studio-minimap"
+        hidden={canvasSize.width < 540 || canvasSize.height < 350 || (autoFit.current && minimapOverlap)}
         aria-label="画布缩略导航，拖动定位，方向键移动，Home 适应视图"
         title="画布缩略导航：拖动定位，方向键移动，Home 适应视图"
         onPointerDown={(event) => {

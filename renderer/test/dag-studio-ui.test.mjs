@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  DAG_FIT_MIN_ZOOM,
   DAG_NODE_HEIGHT,
   DAG_NODE_WIDTH,
   calculateDagFit,
@@ -13,7 +12,7 @@ const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const source = read("../src/components/studio/DagStudioOverlay.tsx");
 const css = read("../src/styles/dag-studio.css");
 
-test("适应画布只按真实节点边界计算，并保留可读缩放下限", () => {
+test("适应画布只按真实节点边界计算，并适配超出视口的大图", () => {
   const nodes = [0, 236, 472].flatMap(x => [0, 128, 256].map(y => ({ x, y })));
   const bounds = getDagNodeBounds(nodes);
   assert.deepEqual(bounds, {
@@ -28,10 +27,11 @@ test("适应画布只按真实节点边界计算，并保留可读缩放下限",
   const compact = calculateDagFit(nodes, 776, 416);
   assert.ok(compact.zoom > 0.9);
   assert.ok(compact.zoom <= 1);
-  assert.equal(DAG_FIT_MIN_ZOOM, 0.68);
 
   const oversized = calculateDagFit([{ x: 0, y: 0 }, { x: 1400, y: 900 }], 680, 400);
-  assert.equal(oversized.zoom, DAG_FIT_MIN_ZOOM);
+  assert.ok(oversized.zoom > 0);
+  assert.ok(oversized.zoom * (1400 + DAG_NODE_WIDTH) <= 680 - 96);
+  assert.ok(oversized.zoom * (900 + DAG_NODE_HEIGHT) <= 400 - 88);
   assert.match(source, /calculateDagFit\(nodes, viewport\.clientWidth, viewport\.clientHeight\)/);
   assert.match(source, /fitCanvas\(copy\.nodes\)/);
   assert.doesNotMatch(source, /Math\.max\(1000, \.\.\.copy\.nodes/);

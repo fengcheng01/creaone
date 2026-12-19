@@ -70,7 +70,7 @@ function createSampleRun(overrides = {}) {
   };
 }
 
-test("标准 7 节点、统一实现 6 节点与 5 套离线兜底图集符合规格", () => {
+test("标准 7 节点、统一实现 6 节点与 2 套离线兜底图集符合规格", () => {
   const { nodes, edges } = buildDefaultStandardGraphElements(DEFAULT_ORCHESTRATION_PROFILE);
   assert.equal(nodes.length, 7);
   assert.equal(edges.length, 10);
@@ -110,7 +110,7 @@ test("标准 7 节点、统一实现 6 节点与 5 套离线兜底图集符合�
     DEFAULT_ORCHESTRATION_PROFILE
   );
   assert.equal(fallbackState.activeGraphId, "unified-implementation");
-  assert.equal(fallbackState.graphs.length, 5);
+  assert.equal(fallbackState.graphs.length, 2);
   const unified = fallbackState.graphs.find(graph => graph.id === "unified-implementation");
   assert.equal(unified.nodes.length, 6);
   assert.equal(unified.edges.length, 7);
@@ -174,6 +174,27 @@ test("Git Worktree 并行隔离舱动态包围盒随节点坐标实时伸缩", (
   assert.equal(computeWorktreePodBounds(noWtNodes), null);
 });
 
+test("适配视图让节点和回跳连线在窄窗与左右侧栏组合下留有边距", async () => {
+  const { fitWorkflowViewport } = await import("../src/utils/workflowGraph.ts");
+  const boxes = [
+    { x: -60, y: 20, width: 242, height: 112 },
+    { x: 1380, y: 300, width: 242, height: 112 },
+    { x: 15, y: 135, width: 1510, height: 405 }
+  ];
+  for (const width of [1440, 1072, 840, 634, 354, 260]) {
+    for (const height of [620, 235, 146]) {
+      const fit = fitWorkflowViewport(boxes, { width, height });
+      assert.ok(fit.zoom > 0 && fit.zoom <= 1.05);
+      for (const box of boxes) {
+        assert.ok(fit.x + box.x * fit.zoom >= 33);
+        assert.ok(fit.y + box.y * fit.zoom >= 29);
+        assert.ok(fit.x + (box.x + box.width) * fit.zoom <= width - 17);
+        assert.ok(fit.y + (box.y + box.height) * fit.zoom <= height - 61);
+      }
+    }
+  }
+});
+
 test("运行态状态投影：门禁挂起、Worktree 并行亮绿、回跳流光、三泳道与监控排序", () => {
   const { nodes, edges } = buildDefaultStandardGraphElements();
   const graph = { nodes, edges };
@@ -201,6 +222,10 @@ test("运行态状态投影：门禁挂起、Worktree 并行亮绿、回跳流�
   const awaitingProj = projectWorkflowRunVisuals(awaitingRun, graph);
   assert.equal(awaitingProj.nodeVisuals["n-plan"].status, "done");
   assert.equal(awaitingProj.nodeVisuals["n-gate"].status, "waiting");
+  const rejected = projectWorkflowRunVisuals({ ...awaitingRun, status: "halted", haltReason: "user_rejected" }, graph);
+  assert.equal(rejected.nodeVisuals["n-gate"].status, "rejected");
+  assert.equal(rejected.nodeVisuals["n-done"].status, "cancelled");
+  assert.equal(rejected.nodeVisuals["n-fe"].status, "idle");
   assert.equal(awaitingProj.edgeStates["e1"], "waiting");
   assert.equal(awaitingProj.worktreePodActive, false);
   assert.equal(awaitingProj.sortedMonitorNodes[0].node.id, "n-gate");

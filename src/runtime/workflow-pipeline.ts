@@ -1827,6 +1827,7 @@ export class WorkflowPipelineEngine {
     else traces[index] = trace;
     const nextStage: WorkflowStageRecord = {
       ...stage,
+      lastActivityAt: now(),
       traces: traces.slice(-40),
       ...(output !== undefined && { output: output.slice(-16_000) }),
     };

@@ -20,6 +20,7 @@ import { createBrowserHost } from './browser-host.ts';
 import { appendCrashLog } from './crash-log.ts';
 import { attachDevTools, devToolsEnabled } from './devtools.ts';
 import { createKeychain } from './keychain.ts';
+import { saveTaskHistoryCsv } from './task-history-export.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
 import { createUpdateFetcher } from './update-fetcher.ts';
 import { createUpdateInstaller } from './update-installer.ts';
@@ -46,6 +47,7 @@ let installer: UpdateInstaller | undefined;
 let trayLowMemory: TrayLowMemoryController | undefined;
 let lastWindowBounds: { x: number; y: number; width: number; height: number } | undefined;
 let lastWindowMaximized = false;
+// 启动时等工作台读取并同步本地偏好，避免抢在用户已关闭的设置之前发送。
 let approvalNotificationsEnabled = false;
 let approvalReminders: ApprovalReminderState | undefined;
 let approvalNotifyTimer: NodeJS.Timeout | undefined;
@@ -602,6 +604,12 @@ function setupIpc() {
     } catch (error) {
       return { saved: false, message: error instanceof ApiError ? error.message : '无法导出差异，请检查目标目录' };
     }
+  });
+  ipcMain.handle('creaone:save-task-history', (event, name: unknown, csv: unknown) => {
+    trusted(event);
+    return saveTaskHistoryCsv(name, csv, defaultPath => dialog.showSaveDialog(window!, {
+      title: '导出历史任务', buttonLabel: '保存 CSV', defaultPath, filters: [{ name: 'CSV', extensions: ['csv'] }],
+    }));
   });
   ipcMain.handle('creaone:export-workbook-filters', async (event, presets: unknown, suggestedName: unknown) => {
     trusted(event);

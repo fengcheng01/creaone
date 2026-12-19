@@ -63,7 +63,22 @@ type TaskFocusTarget = {
   queueCount?: number;
 };
 
+const tokenExplanation = "按任务累计模型上报的输入和输出，输入可能包含系统提示和上下文。缓存按引擎上报口径计入，此处不单列。";
+
+function UsageDetail({ usage }: { usage: NonNullable<SessionActivity["usage"]> }) {
+  const { inputTokens, outputTokens, calls, elapsedMs, partialCalls } = usage;
+  return <span title={tokenExplanation}>
+    {formatStepTime(elapsedMs)} · {calls} 次调用 · {(inputTokens + outputTokens).toLocaleString()} Token
+    （输入 {inputTokens.toLocaleString()} · 输出 {outputTokens.toLocaleString()}{partialCalls ? ` · ${partialCalls} 次上报不完整` : ""}）
+  </span>;
+}
+
 function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
+  const [hovered, setHovered] = useState<number | null>(null);
+  const [focused, setFocused] = useState<number | null>(null);
+  const time = new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset"
+  });
   const width = 600, height = 78, left = 10, right = 10, top = 10, bottom = 8;
   const innerWidth = width - left - right;
   const innerHeight = height - top - bottom;
@@ -73,16 +88,16 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
   const x = (index: number) => left + step * (index + 0.5);
   const durationY = (value: number) => height - bottom - value / maxDuration * innerHeight;
   const successY = (value: number) => top + (1 - value / 100) * innerHeight;
-  const description = points.map(point => `${point.label} ${point.taskCount} 项，` +
-    `成功率 ${point.successRate === null ? "无" : Math.round(point.successRate) + "%"}，` +
-    `耗时中位数 ${point.medianMs === null ? "无" : formatStepTime(point.medianMs)}`).join("；");
+  const details = points.map(point => `${time.format(new Date(point.startAt))} – ${time.format(new Date(point.endAt))} · ${point.taskCount} 项 · ` +
+    `成功率 ${point.successRate === null ? "—" : Math.round(point.successRate) + "%"} · ` +
+    `耗时中位数 ${point.medianMs === null ? "—" : formatStepTime(point.medianMs)}`);
   return (
     <section className="task-trend" aria-label="执行效率趋势">
       <div className="task-trend-head">
         <strong>执行效率趋势</strong>
-        <span>成功率折线 · 耗时柱</span>
+        <span>折线为成功率 · 柱高为耗时中位数 · 横轴为区间起点</span>
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={description}>
+      <svg viewBox={`0 0 ${width} ${height}`} aria-hidden="true" onMouseLeave={() => setHovered(null)}>
         <line className="task-trend-guide" x1={left} x2={width - right}
           y1={successY(50)} y2={successY(50)} />
         {points.map((point, index) => point.medianMs === null ? null : (
@@ -106,15 +121,22 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
             <title>{`${point.label}：成功率 ${Math.round(point.successRate)}%`}</title>
           </circle>
         ))}
+        {points.map((point, index) => (
+          <rect key={point.key} x={left + step * index} width={step} height={height}
+            fill={index === (hovered ?? focused) ? "var(--accent-soft)" : "transparent"}
+            onMouseEnter={() => setHovered(index)} />
+        ))}
       </svg>
       <ol style={{ gridTemplateColumns: `repeat(${points.length}, minmax(0, 1fr))` }}>
-        {points.map(point => (
-          <li key={point.key} title={point.medianMs === null ? "没有已完成且记录耗时的任务"
-            : `耗时中位数 ${formatStepTime(point.medianMs)}`}>
+        {points.map((point, index) => (
+          <li key={point.key} tabIndex={0} aria-label={details[index]}
+            onMouseEnter={() => setHovered(index)} onMouseLeave={() => setHovered(null)}
+            onFocus={() => setFocused(index)} onBlur={() => setFocused(null)}>
             <span>{point.label}</span><small>{point.taskCount ? `${point.taskCount} 项` : "—"}</small>
           </li>
         ))}
       </ol>
+      <div className="task-trend-detail">{details[hovered ?? focused ?? (points.length - 1)]}</div>
     </section>
   );
 }
@@ -179,6 +201,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
   const [historyExporting, setHistoryExporting] = useState(false);
+  const [savedHistory, setSavedHistory] = useState("");
+  const [exportError, setExportError] = useState("");
   const [historyStale, setHistoryStale] = useState(false);
   const [expandedQueue, setExpandedQueue] = useState<string | null>(null);
   const [queueDetail, setQueueDetail] = useState<MessageQueue | null>(null);
@@ -407,6 +431,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     }
   };
   const resetHistoryView = () => {
+    setSavedHistory("");
+    setExportError("");
     historyMoreRequest.current++;
     setHistoryLoadingMore(false);
     setHistoryLoading(true);
@@ -456,6 +482,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       : history.counts[requestedStatus];
     if (!expected) return;
     setHistoryExporting(true);
+    setSavedHistory("");
+    setExportError("");
     try {
       const exported = await apiClient.exportTaskHistory(requestedRange, {
         query: requestedQuery,
@@ -463,23 +491,30 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         issue: requestedIssue
       });
       if (!exported.records) {
-        pushToast("当前筛选没有可导出的历史任务", "info");
+        setExportError("当前筛选没有可导出的历史任务");
         return;
       }
-      const downloaded = triggerCsvDownload(
-        taskHistoryExportName(requestedRange, exported.generatedAt),
-        exported.csv
-      );
-      if (!downloaded) {
-        pushToast("当前环境无法导出历史任务", "error");
+      const filename = taskHistoryExportName(requestedRange, exported.generatedAt);
+      if (!window.creaoneHost?.saveTaskHistory) {
+        if (triggerCsvDownload(filename, exported.csv)) {
+          setSavedHistory("已请求浏览器下载，请在下载列表确认保存结果");
+        } else {
+          setExportError("当前环境无法导出历史任务");
+        }
+        return;
+      }
+      const result = await window.creaoneHost.saveTaskHistory(filename, exported.csv);
+      if (!result.saved) {
+        if (result.message) setExportError(result.message);
         return;
       }
       const maxMiB = Math.floor(TASK_HISTORY_EXPORT_MAX_BYTES / (1024 * 1024));
-      pushToast(exported.truncated
+      const summary = exported.truncated
         ? `已导出前 ${exported.records} 条历史任务，达到 ${TASK_HISTORY_EXPORT_MAX_RECORDS.toLocaleString()} 条或 ${maxMiB} MiB 上限，请收窄条件后导出其余任务`
-        : `已导出全部 ${exported.records} 条历史任务`);
+        : `已导出全部 ${exported.records} 条历史任务`;
+      setSavedHistory(`${summary} · ${result.filePath}`);
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : "导出历史任务失败，请稍后重试", "error");
+      setExportError(error instanceof Error ? error.message : "导出历史任务失败，请稍后重试");
     } finally {
       setHistoryExporting(false);
     }
@@ -855,6 +890,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               </div>
             </div>
           )}
+          {view === "history" && savedHistory && <div role="status" className="task-export-result">{savedHistory}</div>}
+          {view === "history" && exportError && <div role="alert" className="task-export-result">{exportError}</div>}
           <nav aria-label="筛选任务">
             {filterKeys.map((key) => (
               <button key={key} aria-pressed={filter === key} onClick={() => {
@@ -870,7 +907,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             <div className="task-metrics" aria-label="筛选结果用量">
               <span>有记录的会话<strong>{summary.measured} / {shownCurrent.length}</strong></span>
               <span>模型调用<strong>{summary.calls.toLocaleString()} 次</strong></span>
-              <span>{summary.partial ? "已上报 Token（部分）" : "已上报 Token"}<strong>{summary.tokens.toLocaleString()}</strong></span>
+              <span title={tokenExplanation}>{summary.partial ? "已上报 Token（部分）" : "已上报 Token"}<strong>{summary.tokens.toLocaleString()}</strong></span>
               <span title={`按 ${summary.completed} 个已完成任务统计`}>完成耗时中位数
                 <strong>{summary.median === null ? "—" : formatStepTime(summary.median)}</strong>
               </span>
@@ -886,7 +923,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 <strong>{historySummary.medianMs === null ? "—" : formatStepTime(historySummary.medianMs)}</strong>
               </span>
               <span>模型调用<strong>{historySummary.calls.toLocaleString()} 次</strong></span>
-              <span>{historySummary.partial ? "已上报 Token（部分）" : "已上报 Token"}
+              <span title={tokenExplanation}>{historySummary.partial ? "已上报 Token（部分）" : "已上报 Token"}
                 <strong>{historySummary.tokens.toLocaleString()}</strong>
               </span>
             </div>
@@ -923,7 +960,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                             {queue?.reason && <span className="task-queue-reason" title={queue.reason}>{queue.reason}</span>}
                             {(r.issue || r.usage) && <span className="task-detail">
                               {r.issue && <em>{issueLabels[r.issue]}</em>}
-                              {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
+                              {r.usage && <UsageDetail usage={r.usage} />}
                             </span>}
                           </span>
                           <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
@@ -1074,7 +1111,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                         {" · "}{context}{r.round ? ` · 第 ${r.round} 轮` : ""}</small>
                       {(r.issue || r.usage) && <span className="task-detail">
                         {r.issue && <em>{issueLabels[r.issue]}</em>}
-                        {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
+                        {r.usage && <UsageDetail usage={r.usage} />}
                       </span>}
                     </span>
                     <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {

@@ -1,8 +1,8 @@
 import { documentMime, invalidFile, officeZipMime } from '../shared/office-format.ts';
 import { randomBytes } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { attachmentIdPattern, maxAttachmentFileBytes } from '../shared/contract.ts';
 import type { AttachmentMeta, Input } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -236,6 +236,19 @@ export class AttachmentStore {
       if (!readRegularFile(file, meta.size).equals(bytes)) throw new ApiError(40301, '附件临时文件不合法');
     }
     return { path: file, created };
+  }
+
+  tempAttachmentName(sessionId: string, path: string) {
+    const id = basename(path, extname(path));
+    if (!attachmentIdPattern.test(id)) return undefined;
+    try {
+      const preview = this.previewTemp(sessionId, id);
+      if (preview.path === path) return preview.meta.name;
+      const canonical = join(realpathSync.native(tempRoot), sessionId, basename(preview.path));
+      return canonical === path ? preview.meta.name : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   materializeTemp(sessionId: string, id: string): string {

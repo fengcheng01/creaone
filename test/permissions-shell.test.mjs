@@ -70,6 +70,27 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
   assert.equal(store.agentConfig().defaultPermissionMode, 'workspace');
 });
 
+test('附件 Read 只提示本次读取，Write 提示修改，均保持原有授权限制', async () => {
+  const gate = new PermissionGate(() => {}, 0);
+  for (const toolName of ['Read', 'Write']) {
+    const pending = gate.wait({
+      sessionId: 's', turnId: 'turn', workspaceId: 'w', callId: toolName, toolName,
+      commandOrPath: '/tmp/creaone-attachments/sample.txt', attachmentName: '测试样本.txt',
+      riskLevel: toolName === 'Read' ? 'L1' : 'L2', outsideWorkspace: true, allowSession: false,
+    }, new AbortController().signal);
+    const [record] = gate.listPending('s');
+    assert.equal(record.allowSession, false);
+    assert.equal(record.title, toolName === 'Read' ? '允许读取文件？' : '允许修改文件？');
+    if (toolName === 'Read') {
+      assert.match(record.detail, /本次仅授权读取附件「测试样本.txt」的临时副本/u);
+      assert.match(record.detail, /工作区外/u);
+      assert.doesNotMatch(record.detail, /快照/u);
+    }
+    gate.resolve(record.approvalId, 'allow_once');
+    assert.equal(await pending, true);
+  }
+});
+
 test('标准与工作区模式保留分级审批，完整访问直接放行并取消逐次确认', async () => {
   const events = [];
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') events.push(data); });

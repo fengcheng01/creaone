@@ -9,6 +9,8 @@ import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
+import { LEGACY_ORCHESTRATION_PRESETS } from '../src/shared/orchestration-profile.ts';
+import { createBuiltinWorkflowGraph } from '../src/shared/workflow-graph.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 const graphPath = '/orchestration/graphs';
@@ -59,7 +61,7 @@ test('图管理接口校验拓扑并持久化激活图与双向同步结果', as
   const initial = await ok(graphPath);
   assert.equal(initial.activeGraphId, 'unified-implementation');
   assert.deepEqual(initial.graphs.map(graph => graph.id), [
-    'unified-implementation', 'all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only',
+    'unified-implementation', 'all-star',
   ]);
   const unified = initial.graphs[0];
   assert.deepEqual(unified.nodes.map(node => node.id), ['n-plan', 'n-gate', 'n-unified', 'n-merge', 'n-review', 'n-done']);
@@ -155,7 +157,9 @@ test('运行态通过 SSE 推送三泳道和 Diff，审测阻断策略随运行�
     return true;
   } });
   const { ok, sessions, subscribe, restart } = await setupRun(t, model);
+  await ok(profilePath, 'PATCH', { presetId: 'creaone-native-only' });
   const native = (await ok(graphPath)).graphs.find(graph => graph.id === 'creaone-native-only');
+  assert.equal(native.builtin, false);
   const custom = await ok(graphPath, 'POST', {
     name: '阻断', sourceGraphId: native.id, activate: true,
     nodes: native.nodes.map(node => node.role === 'reviewer' ? { ...node, onFail: 'block' } : node),
@@ -197,7 +201,8 @@ test('运行态通过 SSE 推送三泳道和 Diff，审测阻断策略随运行�
   assert.ok(backend.traces.every(entry => entry.finishedAt && entry.status === 'ok' && entry.durationMs >= 0));
   assert.doesNotMatch(JSON.stringify(backend.traces), new RegExp(secret, 'u'));
   assert.ok(liveStages.some(stage => stage.traces?.some(entry => entry.lane === 'tool' && entry.status === 'running')));
-  assert.ok(liveStages.some(stage => stage.status === 'running' && stage.output));
+  assert.ok(liveStages.some(stage => stage.status === 'running' && stage.output &&
+    Date.parse(stage.lastActivityAt) >= Date.parse(stage.startedAt)));
   for (const edge of ['e1', 'e3', 'e5', 'e6', 'e9']) assert.ok(seen.some(run => run.activeEdgeIds?.includes(edge)), edge);
   assert.equal(backend.files[0]?.filePath, 'backend.txt');
   assert.equal(backend.files[0]?.additions, 1);
@@ -253,6 +258,33 @@ for (const [owners, expectedEdgeIds] of [
   assert.deepEqual(done.checkpointIds, []);
 });
 
+test('旧版内置编排只保留激活或编辑过的配置为副本，删除后不再次生成', t => {
+  const data = mkdtempSync(join(tmpdir(), 'creaone-graph-presets-'));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const original = new Store(data);
+  const custom = original.createWorkflowGraph({ name: '已有副本' });
+  original.close();
+  const legacy = new DatabaseSync(join(data, 'creaone.sqlite'));
+  const [untouched, edited, active] = LEGACY_ORCHESTRATION_PRESETS.map(preset => createBuiltinWorkflowGraph(preset));
+  edited.nodes[0].prompt = '自定义规划';
+  legacy.prepare("UPDATE app_settings SET value_json=? WHERE key='orchestration_graphs'").run(JSON.stringify({
+    activeGraphId: active.id, graphs: [untouched, edited, active, custom],
+  }));
+  legacy.close();
+  const upgraded = new Store(data);
+  try {
+    const state = upgraded.workflowGraphs();
+    assert.equal(state.activeGraphId, active.id);
+    assert.deepEqual(state.graphs.filter(graph => !graph.builtin).map(graph => graph.id), [edited.id, active.id, custom.id]);
+    assert.equal(state.graphs.find(graph => graph.id === edited.id).nodes[0].prompt, '自定义规划');
+    upgraded.deleteWorkflowGraph(active.id);
+    assert.equal(upgraded.workflowGraphs().activeGraphId, 'unified-implementation');
+    assert.equal(upgraded.workflowGraphs().graphs.some(graph => graph.id === active.id), false);
+  } finally {
+    upgraded.close();
+  }
+});
+
 test('旧版 SQLite 运行记录升级后可读，旧表单设置用于生成默认激活图', t => {
   const data = mkdtempSync(join(tmpdir(), 'creaone-graph-migrate-'));
   t.after(() => rmSync(data, { recursive: true, force: true }));
@@ -277,6 +309,7 @@ test('旧版 SQLite 运行记录升级后可读，旧表单设置用于生成默
     assert.deepEqual(upgraded.workflowRun(run.id), run);
     const state = upgraded.workflowGraphs();
     assert.equal(state.activeGraphId, 'claude-codex');
+    assert.deepEqual(state.graphs.filter(item => item.builtin).map(item => item.id), ['unified-implementation', 'all-star']);
     const graph = state.graphs.find(item => item.id === state.activeGraphId);
     assert.equal(graph.nodes.find(node => node.role === 'reviewer').prompt, '旧配置');
     const interrupted = upgraded.createWorkflowRun({ ...run, status: 'fixing', currentPhase: 'fixing',

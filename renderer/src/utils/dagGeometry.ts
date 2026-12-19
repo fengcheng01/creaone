@@ -1,6 +1,5 @@
 export const DAG_NODE_WIDTH = 208;
 export const DAG_NODE_HEIGHT = 86;
-export const DAG_FIT_MIN_ZOOM = 0.68;
 
 type PositionedNode = { x: number; y: number };
 
@@ -31,10 +30,8 @@ export function calculateDagFit(
   if (!bounds) return null;
   const zoom = Math.min(
     1,
-    Math.max(
-      DAG_FIT_MIN_ZOOM,
-      Math.min((viewportWidth - 96) / bounds.width, (viewportHeight - 88) / bounds.height),
-    ),
+    Math.max(1, viewportWidth - 96) / bounds.width,
+    Math.max(1, viewportHeight - 88) / bounds.height,
   );
   return {
     zoom,

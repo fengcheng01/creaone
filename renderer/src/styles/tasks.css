@@ -289,7 +289,7 @@
 .task-rows {
   flex: 1 1 auto;
   min-height: 120px;
-  max-height: min(450px, 50vh);
+  overscroll-behavior: auto;
   overflow-y: auto;
   padding: 6px 10px;
   border-block: 1px solid var(--border-hairline);
@@ -495,7 +495,16 @@
 .task-history-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .task-detail { display: flex; align-items: center; gap: 7px; margin-top: 5px; flex-wrap: wrap; }
 .task-detail em { color: var(--red); font-style: normal; }
-.task-dialog > div { display: flex; flex-direction: column; max-height: 90vh; }
+.task-dialog > div { display: flex; flex-direction: column; height: min(760px, 90dvh); overflow-y: auto; }
+.task-dialog > div > :not(.task-rows) { flex-shrink: 0; }
+.task-export-result { margin: 0 18px 10px; font-size: 12px; color: var(--green); overflow-wrap: anywhere; user-select: text; }
+.task-export-result[role="alert"] { color: var(--red); }
+.task-trend-detail { text-align: center; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-secondary); margin-top: 7px; }
+.task-trend li:is(:focus-visible, :hover) { border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+@media (max-height: 680px) {
+  .task-dialog > div .task-rows { flex: 1 0 auto; overflow: visible; }
+  .task-dialog header { position: sticky; top: 0; background: var(--bg-panel); z-index: 1; }
+}
 .task-trend {
   margin: 0 18px 12px;
   padding: 11px 12px 8px;

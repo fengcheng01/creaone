@@ -35,6 +35,26 @@ import {
 export const GRAPH_NODE_WIDTH = 242;
 export const GRAPH_NODE_HEIGHT = 112;
 
+export function fitWorkflowViewport(
+  boxes: readonly { x: number; y: number; width: number; height: number }[],
+  viewport: { width: number; height: number },
+  controlsHeight = 36
+) {
+  if (!boxes.length || viewport.width <= 0 || viewport.height <= 0) return null;
+  const left = Math.min(...boxes.map(box => box.x));
+  const top = Math.min(...boxes.map(box => box.y));
+  const right = Math.max(...boxes.map(box => box.x + box.width));
+  const bottom = Math.max(...boxes.map(box => box.y + box.height));
+  const width = Math.max(1, viewport.width - 52);
+  const height = Math.max(1, viewport.height - controlsHeight - 56);
+  const zoom = Math.min(1.05, width / Math.max(1, right - left), height / Math.max(1, bottom - top));
+  return {
+    zoom,
+    x: 34 + (width - (left + right) * zoom) / 2,
+    y: 30 + (height - (top + bottom) * zoom) / 2,
+  };
+}
+
 /** 标准 7 节点默认坐标规范（严格对齐 01-spec.md 第 4.1 节） */
 export const STANDARD_NODE_POSITIONS: Record<string, { x: number; y: number }> = {
   "n-plan": { x: 56, y: 184 },
@@ -487,7 +507,7 @@ export function computeWorktreePodBounds(
 }
 
 /** 运行态单节点投影状态 */
-export type NodeRuntimeStatus = "idle" | "running" | "waiting" | "done" | "failed";
+export type NodeRuntimeStatus = "idle" | "running" | "waiting" | "done" | "failed" | "rejected" | "cancelled";
 
 /** 运行态边视觉状态 */
 export type EdgeRuntimeState = "idle" | "active" | "waiting" | "done" | "loop-active";
@@ -646,11 +666,13 @@ export function describeRuntimeActivityBadge(input: {
       : {
           tone: "live",
           text: activity.label ? `运行中 · ${activity.label}` : "运行中",
-          title: "整条编排正在运行"
+          title: "按所有阶段最近的模型输出、工具事件或状态变化计时"
         };
   }
 
   const visual = input.visual;
+  if (visual?.status === "rejected") return { tone: "ended", text: "已拒绝", title: "用户拒绝了实施计划" };
+  if (visual?.status === "cancelled") return { tone: "ended", text: "已取消", title: "当前节点已取消" };
   if (!input.runActive) {
     if (visual?.status === "done") {
       return { tone: "done", text: "已完成", title: "所选节点已完成" };
@@ -692,7 +714,7 @@ export function describeRuntimeActivityBadge(input: {
       : {
           tone: "live",
           text: activity.label ? `运行中 · ${activity.label}` : "运行中",
-          title: "所选节点正在运行"
+          title: "按所选节点最近的模型输出、工具事件或状态变化计时"
         };
   }
   return { tone: "ended", text: "待执行", title: "所选节点当前没有运行中的阶段" };
@@ -1134,6 +1156,8 @@ const MONITOR_PRIORITY: Record<NodeRuntimeStatus, number> = {
   waiting: 0,
   running: 1,
   failed: 2,
+  rejected: 2,
+  cancelled: 2,
   done: 3,
   idle: 4
 };
@@ -1284,12 +1308,13 @@ export function projectWorkflowRunVisuals(
         status = "waiting";
         subtitle = "等待人工批准放行";
         durationText = "待审批";
-      } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" ||
-        run.haltReason === "plan_changed" || run.haltReason === "model_route_changed") {
+      } else if (run.haltReason === "user_rejected") {
+        status = "rejected";
+        subtitle = "用户已拒绝规划";
+      } else if (run.haltReason === "revision_limit" || run.haltReason === "plan_changed" || run.haltReason === "model_route_changed") {
         status = "failed";
         subtitle = run.haltReason === "revision_limit" ? "修订已达上限"
-          : run.haltReason === "plan_changed" ? "规划已更新，等待重新确认"
-            : run.haltReason === "model_route_changed" ? "模型连接已变化，等待重新确认" : "用户已拒绝规划";
+          : run.haltReason === "plan_changed" ? "规划已更新，等待重新确认" : "模型连接已变化，等待重新确认";
       } else if (hasEnteredImplement) {
         status = "done";
         subtitle = node.requireApproval === false ? "自动放行" : "人工门禁已批准";
@@ -1305,7 +1330,10 @@ export function projectWorkflowRunVisuals(
       if (run.status === "completed") {
         status = "done";
         subtitle = "已生成终审报告";
-      } else if (run.status === "failed" || run.status === "halted" || run.status === "cancelled") {
+      } else if (run.haltReason === "user_rejected" || run.status === "cancelled") {
+        status = "cancelled";
+        subtitle = run.haltReason === "user_rejected" ? "用户拒绝规划，已取消交付" : "运行已取消";
+      } else if (run.status === "failed" || run.status === "halted") {
         status = "failed";
         subtitle = run.haltReason ? "已熔断终止" : "流程未通过";
       }

@@ -23,6 +23,9 @@ export const ORCHESTRATION_PRESETS = [
     'antigravity', 'antigravity', 'antigravity', 'claude-code', 'unified'),
   preset('all-star', '全明星多引擎', 'Antigravity 规划并实现前端，Codex 实现后端，Claude Code 审测。',
     'antigravity', 'antigravity', 'codex', 'claude-code'),
+];
+
+export const LEGACY_ORCHESTRATION_PRESETS = [
   preset('claude-codex', 'Claude + Codex 双核', 'Claude Code 负责规划、前端与审测，Codex 负责后端。',
     'claude-code', 'claude-code', 'codex', 'claude-code'),
   preset('deepseek-opencode', 'DeepSeek + OpenCode 轻快', 'DeepSeek Harness 负责规划、后端与审测，OpenCode 负责前端。',

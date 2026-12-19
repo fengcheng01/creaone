@@ -14,8 +14,8 @@ const aboutUpdate = read("../src/components/settings/AboutUpdateTab.tsx");
 const appCss = read("../src/styles/app.css");
 const tasksCss = read("../src/styles/tasks.css");
 
-test("编排画布保留可读缩放下限，低缩放切换概览并保留键盘节点操作", () => {
-  assert.match(graph, /const FIT_MIN_ZOOM = 0\.72;/);
+test("编排画布按实际内容适配，低缩放切换概览并保留键盘节点操作", () => {
+  assert.match(graph, /fitWorkflowViewport\(boxes/);
   assert.match(graph, /const OVERVIEW_ZOOM_THRESHOLD = 0\.8;/);
   assert.match(graph, /\$\{isOverview \? "is-overview" : ""\}/);
   assert.match(graph, /role=\{showInlineGateActions \? "group" : "button"\}[\s\S]*tabIndex=\{0\}[\s\S]*onKeyDown=/);

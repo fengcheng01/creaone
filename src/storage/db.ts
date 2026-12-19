@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseConnection } from './database-connection.ts';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
@@ -25,7 +26,7 @@ import {
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
-import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
+import { DEFAULT_ORCHESTRATION_PROFILE, LEGACY_ORCHESTRATION_PRESETS, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
 import { compactPayload } from './artifact-view.ts';
@@ -1824,7 +1825,7 @@ export class Store extends DatabaseConnection {
       const current = this.orchestrationProfile();
       const state = this.workflowGraphs();
       const preset = patch.presetId !== current.presetId
-        ? ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId)
+        ? [...ORCHESTRATION_PRESETS, ...LEGACY_ORCHESTRATION_PRESETS].find(item => item.id === patch.presetId)
         : undefined;
       const baseRoles = preset ? presetRoleConfigs(preset) : current.roles;
       const next = orchestrationProfileSchema.parse({
@@ -1865,6 +1866,9 @@ export class Store extends DatabaseConnection {
       const currentGraph = this.findWorkflowGraph(state, state.activeGraphId);
       const currentMode = currentGraph.execution?.implementationMode ?? 'standard';
       const targetMode = profile.implementationMode ?? 'standard';
+      if (preset && currentMode !== targetMode && !state.graphs.some(graph => graph.id === preset.id)) {
+        state.graphs.push({ ...createBuiltinWorkflowGraph(preset), builtin: false });
+      }
       const targetGraph = preset && currentMode !== targetMode
         ? this.findWorkflowGraph(state, preset.id)
         : currentGraph;
@@ -1888,6 +1892,13 @@ export class Store extends DatabaseConnection {
     const builtins = ORCHESTRATION_PRESETS.map(preset => createBuiltinWorkflowGraph(preset));
     if (row) {
       const saved = workflowGraphsStateSchema.parse(JSON.parse(row.value));
+      const retained = LEGACY_ORCHESTRATION_PRESETS.flatMap(preset => {
+        const copy = saved.graphs.find(graph => graph.id === preset.id);
+        if (copy && !copy.builtin) return [];
+        const original = createBuiltinWorkflowGraph(preset);
+        if (saved.activeGraphId !== preset.id && (!copy || isDeepStrictEqual({ ...copy, updatedAt: '' }, original))) return [];
+        return [{ ...(copy ?? syncGraphWithProfile(original, this.orchestrationProfile())), builtin: false }];
+      });
       return { activeGraphId: saved.activeGraphId, graphs: [
         ...builtins.map(graph => {
           const copy = saved.graphs.find(item => item.id === graph.id);
@@ -1902,10 +1913,12 @@ export class Store extends DatabaseConnection {
                 || node.onFail === graph.nodes.find(item => item.id === node.id)?.onFail)));
           return { ...copy, edges: [...copy.edges, ...missingLoops] };
         }),
-        ...saved.graphs.filter(graph => !graph.builtin),
+        ...retained, ...saved.graphs.filter(graph => !graph.builtin),
       ] };
     }
     const profile = this.orchestrationProfile();
+    const legacy = LEGACY_ORCHESTRATION_PRESETS.find(preset => preset.id === profile.presetId);
+    if (legacy) builtins.push({ ...createBuiltinWorkflowGraph(legacy), builtin: false });
     const activeGraphId = builtins.find(graph => graph.id === profile.presetId)?.id
       ?? builtins.find(graph => graph.id === DEFAULT_ORCHESTRATION_PROFILE.presetId)?.id
       ?? builtins[0].id;
@@ -1945,7 +1958,10 @@ export class Store extends DatabaseConnection {
   createWorkflowGraph({ name, description, sourceGraphId, nodes, edges, execution, activate }: CreateWorkflowGraphInput) {
     return this.transaction(() => {
       const state = this.workflowGraphs();
-      const source = this.findWorkflowGraph(state, sourceGraphId ?? state.activeGraphId);
+      const legacy = LEGACY_ORCHESTRATION_PRESETS.find(preset => preset.id === sourceGraphId);
+      const source = legacy && !state.graphs.some(graph => graph.id === legacy.id)
+        ? createBuiltinWorkflowGraph(legacy)
+        : this.findWorkflowGraph(state, sourceGraphId ?? state.activeGraphId);
       const slug = name.toLowerCase().replace(/[^a-z0-9]+/gu, '-').slice(0, 80).replace(/^-|-$/gu, '') || 'graph';
       let id: string;
       do { id = 'custom-' + slug + '-' + randomUUID().slice(0, 8); } while (state.graphs.some(graph => graph.id === id));

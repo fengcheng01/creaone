@@ -73,7 +73,22 @@
 
 .workspace-layout.left-collapsed { --sidebar-width: 0px; }
 .workspace-layout.right-collapsed { --panel-width: 0px; }
-.left-collapsed .sidebar, .right-collapsed .right-panel { display: none; }
+.workspace-layout:not(:has(.right-panel-resizer:active)) {
+  transition: grid-template-columns 220ms cubic-bezier(.22, .8, .28, 1);
+}
+.workspace-layout :is(.sidebar, .right-panel) {
+  transition: opacity 160ms ease-out 45ms, translate 220ms ease-out, visibility 0s;
+}
+.workspace-layout.left-collapsed .sidebar,
+.workspace-layout.right-collapsed .right-panel {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 125ms ease-in, translate 190ms ease-out, visibility 0s 220ms;
+}
+.left-collapsed .sidebar { translate: -14px 0; }
+.right-collapsed .right-panel { translate: 14px 0; }
+.workspace-layout .sidebar { overflow: clip; }
 .sidebar { grid-row: 1; }
 .main-stage { grid-column: 2; grid-row: 1; }
 .right-panel { grid-column: 3; grid-row: 1; }

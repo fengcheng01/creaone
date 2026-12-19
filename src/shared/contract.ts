@@ -1028,6 +1028,7 @@ export interface WorkflowStageHandoff {
   verificationCommands: string[];
 }
 export interface WorkflowStageRecord {
+  lastActivityAt?: string;
   /** 所属执行尝试；取消与恢复按该标识隔离旧尝试留下的阶段。 */
   attemptId?: string;
   trigger?: string;
@@ -2813,6 +2814,7 @@ export interface CreaOneHostBridge {
   saveVersionAs(sessionId: string, path: string, version: string, versionHash: string): Promise<{
     saved: boolean; message?: string;
   }>;
+  saveTaskHistory(name: string, csv: string): Promise<{ saved: boolean; filePath?: string; message?: string }>;
   saveDiffAs(sessionId: string, path: string, version: string, versionHash: string, currentHash: string,
     base?: string, sheet?: string, query?: string, fields?: string[], kinds?: string[]): Promise<{
       saved: boolean; message?: string; rows?: number;

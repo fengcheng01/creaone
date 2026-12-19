@@ -151,7 +151,7 @@ const successfulProjectAction = async (_command, args) => {
 test('编排预设、配置校验与持久化，预检按模式拦截并仅对本次运行回退', async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { bridge: true });
   assert.deepEqual((await f.api('/orchestration/presets')).data?.map(p => p.id),
-    ['unified-implementation', 'all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only']);
+    ['unified-implementation', 'all-star']);
   assert.equal((await f.api('/orchestration/profile')).data.presetId, 'unified-implementation');
   assert.equal((await f.configure({ maxReviewRounds: 6 })).code, 40001);
   assert.equal((await f.configure({ roles: { backend: { harnessId: ' ' } } })).code, 40001);
@@ -2151,6 +2151,7 @@ test('编排流水线启动后自动总结会话标题，review_only 空提示�
 
 async function saveRoute(f, rules = {}, rounds = 3) {
   const { applyRouting } = await import('../common/workflow-routing.ts');
+  await f.configure({});
   const { graphs } = (await f.api('/orchestration/graphs')).data;
   const graph = graphs.find(item => item.id === 'creaone-native-only');
   const { nodes, edges, execution } = applyRouting(graph, {

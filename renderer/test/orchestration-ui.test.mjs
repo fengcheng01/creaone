@@ -63,23 +63,22 @@ function createWorkflowRun(overrides = {}) {
   };
 }
 
-test("内置 5 套编排预设匹配与一键填充逻辑准确", () => {
-  assert.equal(DEFAULT_ORCHESTRATION_PRESETS.length, 5);
+test("内置 2 套编排预设匹配与一键填充逻辑准确", () => {
+  assert.equal(DEFAULT_ORCHESTRATION_PRESETS.length, 2);
   assert.equal(
     resolveMatchingPresetId(DEFAULT_ORCHESTRATION_PROFILE, DEFAULT_ORCHESTRATION_PRESETS),
     "unified-implementation"
   );
 
-  // 切换为 Claude + Codex 双核预设
-  const claudeCodexPreset = DEFAULT_ORCHESTRATION_PRESETS.find((p) => p.id === "claude-codex");
-  assert.ok(claudeCodexPreset);
-  const applied = applyOrchestrationPreset(DEFAULT_ORCHESTRATION_PROFILE, claudeCodexPreset);
-  assert.equal(applied.presetId, "claude-codex");
-  assert.equal(applied.roles.planner.harnessId, "claude-code");
+  const allStar = DEFAULT_ORCHESTRATION_PRESETS.find((p) => p.id === "all-star");
+  assert.ok(allStar);
+  const applied = applyOrchestrationPreset(DEFAULT_ORCHESTRATION_PROFILE, allStar);
+  assert.equal(applied.presetId, "all-star");
+  assert.equal(applied.roles.planner.harnessId, "antigravity");
   assert.equal(applied.roles.backend.harnessId, "codex");
   assert.equal(
     resolveMatchingPresetId(applied, DEFAULT_ORCHESTRATION_PRESETS),
-    "claude-codex"
+    "all-star"
   );
 
   // 手动修改单一角色后应识别为 custom 自定义组合

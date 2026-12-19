@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,6 +97,9 @@ test('附件物化写到一半失败时只清理本次残片，原附件可直�
 
   const retried = store.materializeTemp(sessionId, saved.id);
   assert.equal(retried, materialized);
+  assert.equal(store.tempAttachmentName(sessionId, retried), 'large.txt');
+  assert.equal(store.tempAttachmentName(sessionId, realpathSync.native(retried)), 'large.txt');
+  assert.equal(store.tempAttachmentName(sessionId, join(home, saved.id + '.txt')), undefined);
   assert.equal(readFileSync(retried, 'utf8'), content);
   assert.equal(readFileSync(join(home, 'attachments', sessionId, saved.id), 'utf8'), content, '原附件保持完好');
 });

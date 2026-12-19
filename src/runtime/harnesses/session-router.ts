@@ -1191,7 +1191,9 @@ export class SessionRouter {
       if (paths.some(path => hostPathProtection(path, this.snapshots.home))) return false;
       if (outside || paths.some(path => !within(cwd, path))) tool = { ...tool, outsideWorkspace: true, allowSession: false };
     }
-    return this.gate.wait({ ...tool, sessionId: current.id, turnId, workspaceId: current.workspaceId, permissionMode: current.permissionMode },
+    const attachmentName = !command && !tool.writePaths?.length
+      ? this.attachments?.tempAttachmentName(current.id, resolve(toolCwd, tool.commandOrPath)) : undefined;
+    return this.gate.wait({ ...tool, attachmentName, sessionId: current.id, turnId, workspaceId: current.workspaceId, permissionMode: current.permissionMode },
       signal, { rejectOnTimeout: true });
   }
 

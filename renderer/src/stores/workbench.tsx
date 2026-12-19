@@ -5144,6 +5144,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteWorkflowGraph = useCallback(
     async (graphId: string): Promise<boolean> => {
       try {
+        const deletingActive = workflowGraphsState.activeGraphId === graphId;
         const res = await apiClient.deleteWorkflowGraph(graphId);
         setWorkflowGraphsState((prev) => ({
           activeGraphId: res.activeGraphId,
@@ -5159,7 +5160,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (latestProfile) {
           setOrchestrationProfile(normalizeOrchestrationProfile(latestProfile));
         }
-        pushToast("已删除自定义编排图");
+        pushToast(deletingActive ? "已删除副本，已切换到「统一实现」并同步角色配置" : "已删除自定义编排图");
         return res.deleted;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "删除编排图失败";
@@ -5167,7 +5168,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [pushToast]
+    [pushToast, workflowGraphsState.activeGraphId]
   );
 
   /** 发起流水线前探测所涉角色引擎是否可用及已认证 */

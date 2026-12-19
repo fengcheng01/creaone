@@ -200,6 +200,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     typeof window === "undefined" || !window.matchMedia("(max-width: 900px)").matches
   ));
   const canvasViewportRef = useRef<HTMLDivElement>(null);
+  const autoFitCanvas = useRef(true);
   const canvasSurfaceRef = useRef<HTMLDivElement>(null);
   const runCanvasViewportRef = useRef<HTMLDivElement>(null);
   const libraryScrollRef = useRef<HTMLDivElement>(null);
@@ -529,6 +530,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     event.stopPropagation();
     const card = event.currentTarget.closest(".dag-node") as HTMLElement | null;
     if (!card) return;
+    autoFitCanvas.current = false;
     const bounds = card.getBoundingClientRect();
     dragMovedRef.current = false;
     setDragging({
@@ -556,19 +558,46 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     if (!viewport) return;
     const fit = calculateDagFit(nodes, viewport.clientWidth, viewport.clientHeight);
     if (!fit) return;
+    autoFitCanvas.current = true;
     setZoom(fit.zoom);
     window.requestAnimationFrame(() => {
       viewport.scrollTo({
         left: Math.max(0, fit.contentCenterX - viewport.clientWidth / 2),
         top: Math.max(0, fit.contentCenterY - viewport.clientHeight / 2),
-        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        behavior: "instant",
       });
     });
   };
 
+  useEffect(() => {
+    const viewport = canvasViewportRef.current;
+    if (!viewport || tab !== "design") return;
+    const observer = new ResizeObserver(() => {
+      if (autoFitCanvas.current) fitCanvas(workflow.nodes);
+    });
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [tab, workflow.nodes]);
+
+  const adjustZoom = (amount: number) => {
+    autoFitCanvas.current = false;
+    setZoom(current => clamp(current + amount, Math.min(current, 0.05), 1.25));
+  };
+
+  const openLibrary = (section: typeof libraryTab) => {
+    if (window.matchMedia("(max-width: 900px)").matches) setInspectorOpen(false);
+    setLibraryTab(section);
+    setLibraryCollapsed(false);
+  };
+
+  const toggleInspector = (open: boolean) => {
+    if (open && window.matchMedia("(max-width: 900px)").matches) setLibraryCollapsed(true);
+    setInspectorOpen(open);
+  };
+
   const selectRunNode = (nodeId: string, reveal = false) => {
     setSelectedRunNodeId(nodeId);
-    setInspectorOpen(true);
+    toggleInspector(true);
     if (!reveal) return;
     window.requestAnimationFrame(() => {
       const node = Array.from(runCanvasViewportRef.current?.querySelectorAll<HTMLButtonElement>("[data-run-node-id]") ?? [])
@@ -634,7 +663,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
         <button className="dag-icon-button dag-inspector-toggle" type="button"
           aria-label={inspectorOpen ? "收起检查器" : "展开检查器"} aria-expanded={inspectorOpen}
           aria-controls={tab === "design" ? "dag-design-inspector" : "dag-run-inspector"}
-          onClick={() => setInspectorOpen(current => !current)}>
+          onClick={() => toggleInspector(!inspectorOpen)}>
           {inspectorOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
         </button>
         <button className="dag-icon-button" type="button" onClick={onClose} aria-label="关闭自由编排"><X size={17} /></button>
@@ -645,9 +674,9 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       <div className="dag-design-layout">
         <aside className={`dag-resource-pane ${libraryCollapsed ? "is-collapsed" : ""}`} aria-label="流程资源库">
           <div className="dag-rail" aria-label="折叠的资源库">
-            <button type="button" className={libraryTab === "templates" ? "is-active" : ""} onClick={() => { setLibraryTab("templates"); setLibraryCollapsed(false); }} title="完整模板" aria-label="完整模板"><FolderOpen size={18} /></button>
-            <button type="button" className={libraryTab === "roles" ? "is-active" : ""} onClick={() => { setLibraryTab("roles"); setLibraryCollapsed(false); }} title="角色库" aria-label="角色库"><Users size={18} /></button>
-            <button type="button" className={libraryTab === "modules" ? "is-active" : ""} onClick={() => { setLibraryTab("modules"); setLibraryCollapsed(false); }} title="流程模块" aria-label="流程模块"><Boxes size={18} /></button>
+            <button type="button" className={libraryTab === "templates" ? "is-active" : ""} onClick={() => openLibrary("templates")} title="完整模板" aria-label="完整模板"><FolderOpen size={18} /></button>
+            <button type="button" className={libraryTab === "roles" ? "is-active" : ""} onClick={() => openLibrary("roles")} title="角色库" aria-label="角色库"><Users size={18} /></button>
+            <button type="button" className={libraryTab === "modules" ? "is-active" : ""} onClick={() => openLibrary("modules")} title="流程模块" aria-label="流程模块"><Boxes size={18} /></button>
           </div>
 
           <div className="dag-library-full">
@@ -847,7 +876,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
                     <button className="dag-node-main" type="button" aria-pressed={node.id === selectedNodeId} onClick={event => {
                       if (dragMovedRef.current) { dragMovedRef.current = false; return; }
                       setSelectedNodeId(node.id);
-                      setInspectorOpen(true);
+                    toggleInspector(true);
                       if (event.shiftKey) setModuleNodeIds(current => { const next = new Set(current); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; });
                     }} title={node.kind === "agent" ? "查看职责、权限、提示词和上下游连接" : "查看控制节点的作用和上下游连接"}>
                       <span className="dag-node-icon" aria-hidden="true">{node.kind === "agent" ? (role?.name || node.title).slice(0, 1) : node.kind === "approval" ? "门" : "合"}</span>
@@ -870,9 +899,9 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
               {!validation.ok && <span className="dag-validation-detail">{validation.issues.map(issue => issue.message).join("；")}</span>}
             </div>
             <div className="dag-zoom-controls" aria-label="画布缩放">
-              <button type="button" aria-label="缩小画布" onClick={() => setZoom(current => clamp(current - 0.1, 0.45, 1.25))}><Minus size={14} /></button>
+              <button type="button" aria-label="缩小画布" onClick={() => adjustZoom(-0.1)}><Minus size={14} /></button>
               <span>{Math.round(zoom * 100)}%</span>
-              <button type="button" aria-label="放大画布" onClick={() => setZoom(current => clamp(current + 0.1, 0.45, 1.25))}><Plus size={14} /></button>
+              <button type="button" aria-label="放大画布" onClick={() => adjustZoom(+0.1)}><Plus size={14} /></button>
               <button type="button" aria-label="适应画布" onClick={() => fitCanvas()}><Maximize2 size={14} /></button>
             </div>
           </footer>

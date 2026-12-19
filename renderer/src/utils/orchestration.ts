@@ -1,6 +1,6 @@
 /**
  * 内置多 Agent 闭环编排流水线纯逻辑工具
- * 包含内置 5 套预设兜底、角色与状态文案映射、配置校验、进度条投影及斜杠命令解析
+ * 包含内置预设兜底、角色与状态文案映射、配置校验、进度条投影及斜杠命令解析
  * 无 React / DOM 强依赖，供前端组件、Store 与 Node 单元测试共用
  */
 
@@ -111,7 +111,6 @@ export const WORKFLOW_MODE_OPTIONS: Array<{
   }
 ];
 
-/** 内置 5 套编排预设模板（与后端契约严格一致） */
 export const DEFAULT_ORCHESTRATION_PRESETS: OrchestrationPreset[] = [
   {
     id: "unified-implementation",
@@ -128,45 +127,13 @@ export const DEFAULT_ORCHESTRATION_PRESETS: OrchestrationPreset[] = [
   {
     id: "all-star",
     name: "全明星多引擎",
-    description: "Antigravity 规划与前端 + Codex 后端 + Claude Code 只读审测（默认推荐）",
+    description: "Antigravity 规划与前端 + Codex 后端 + Claude Code 只读审测",
+    implementationMode: "standard",
     roles: {
       planner: { harnessId: "antigravity" },
       frontend: { harnessId: "antigravity" },
       backend: { harnessId: "codex" },
       reviewer: { harnessId: "claude-code" }
-    }
-  },
-  {
-    id: "claude-codex",
-    name: "Claude + Codex 双核",
-    description: "Claude Code 承担规划、前端与只读审测，Codex 专注后端实现",
-    roles: {
-      planner: { harnessId: "claude-code" },
-      frontend: { harnessId: "claude-code" },
-      backend: { harnessId: "codex" },
-      reviewer: { harnessId: "claude-code" }
-    }
-  },
-  {
-    id: "deepseek-opencode",
-    name: "DeepSeek + OpenCode 轻快",
-    description: "DeepSeek Harness 负责规划、后端与审测，OpenCode 负责前端实现",
-    roles: {
-      planner: { harnessId: "deepseek-harness" },
-      frontend: { harnessId: "opencode" },
-      backend: { harnessId: "deepseek-harness" },
-      reviewer: { harnessId: "deepseek-harness" }
-    }
-  },
-  {
-    id: "creaone-native-only",
-    name: "CreaOne 全内置零依赖",
-    description: "四角色全部使用 CreaOne 内置引擎，无需安装外部 CLI 即可跑通闭环",
-    roles: {
-      planner: { harnessId: "creaone-native" },
-      frontend: { harnessId: "creaone-native" },
-      backend: { harnessId: "creaone-native" },
-      reviewer: { harnessId: "creaone-native" }
     }
   }
 ];
@@ -539,6 +506,7 @@ export function resolveWorkflowStatusMeta(status: WorkflowRunStatus, haltReason?
     case "completed":
       return { label: "已完成交付", tone: "completed", isActive: false };
     case "halted":
+      if (haltReason === "user_rejected") return { label: "已拒绝", tone: "cancelled", isActive: false };
       if (haltReason === "review_workspace_changed" || haltReason === "model_route_changed") {
         return { label: "已暂停待复查", tone: "halted", isActive: false };
       }
