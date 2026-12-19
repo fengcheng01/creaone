@@ -271,11 +271,25 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     return () => { cancelled = true; };
   }, [sessionId]);
 
+  const hasActiveDagRun = useMemo(
+    () => runs.some(run => run.status === "running" || run.status === "queued"),
+    [runs],
+  );
   useEffect(() => {
-    if (tab !== "run" || !sessionId) return;
-    const timer = window.setInterval(() => void refreshRuns().catch(() => {}), 1200);
-    return () => window.clearInterval(timer);
-  }, [refreshRuns, sessionId, tab]);
+    if (tab !== "run" || !sessionId || !hasActiveDagRun) return;
+    let inFlight = false;
+    let cancelled = false;
+    const tick = () => {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      void refreshRuns().catch(() => {}).finally(() => { inFlight = false; });
+    };
+    const timer = window.setInterval(tick, 1200);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasActiveDagRun, refreshRuns, sessionId, tab]);
 
   useEffect(() => {
     const appRoot = document.getElementById("root");
@@ -328,10 +342,6 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     lastApprovalAttentionRef.current = approvalAttentionKey;
     setSelectedRunNodeId(awaitingApprovalNodes[0].id);
   }, [approvalAttentionKey, tab]);
-
-  useEffect(() => {
-    setPreview(undefined);
-  }, [workflow, task]);
 
   useEffect(() => {
     if (tab !== "run" || !selectedRun || selectedRun.status !== "blocked") {

@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { ClientRequest } from 'electron';
 import type {
@@ -23,18 +23,37 @@ const maxPackageBytes = 1024 * 1024 * 1024;
 /** 进度回调的最小间隔，避免大文件下载时刷爆 IPC。 */
 const progressIntervalMs = 200;
 
-/** macOS 替换应用包并重新启动的脚本：等旧进程退出后再换，失败时保留原安装。 */
+/** macOS 替换应用包并重新启动的脚本：等旧进程退出后再换，失败时自动回滚保留原安装。 */
 const macInstallScript = `#!/bin/sh
 # 由 CreaOne 应用内更新写入：等待旧进程退出，用 DMG 里的应用包替换安装目录后重新启动。
-pid="$1"; dmg="$2"; target="$3"; staged="$3.new"
-while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+pid="$1"; dmg="$2"; target="$3"; staged="$3.new"; backup="$3.old"
+waited=0
+while kill -0 "$pid" 2>/dev/null; do
+  waited=$((waited + 1))
+  [ "$waited" -le 120 ] || exit 1
+  sleep 0.5
+done
 rm -rf "$staged"
 mount="$(mktemp -d "\${TMPDIR:-/tmp}/creaone-update.XXXXXX")" || exit 1
+cleanup() {
+  hdiutil detach -quiet "$mount" 2>/dev/null || true
+  rmdir "$mount" 2>/dev/null || true
+}
+trap cleanup EXIT
 hdiutil attach -nobrowse -quiet -mountpoint "$mount" "$dmg" || exit 1
-ditto "$mount/CreaOne.app" "$staged" || { hdiutil detach -quiet "$mount"; rm -rf "$staged"; exit 1; }
-hdiutil detach -quiet "$mount"
+ditto "$mount/CreaOne.app" "$staged" || { rm -rf "$staged"; exit 1; }
+hdiutil detach -quiet "$mount" 2>/dev/null || true
 [ -x "$staged/Contents/MacOS/CreaOne" ] || { rm -rf "$staged"; exit 1; }
-rm -rf "$target" && mv "$staged" "$target" || { rm -rf "$staged"; exit 1; }
+rm -rf "$backup"
+if [ -e "$target" ]; then
+  mv "$target" "$backup" || { rm -rf "$staged"; exit 1; }
+fi
+if ! mv "$staged" "$target"; then
+  rm -rf "$staged"
+  [ -e "$backup" ] && mv "$backup" "$target" || true
+  exit 1
+fi
+rm -rf "$backup"
 open "$target"
 `;
 
@@ -136,6 +155,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       };
 
       const complete = async () => {
+        if (cancelled || settled) return fail('已取消下载');
         emit('verifying', true);
         try {
           await new Promise<void>((done, reject) => {
@@ -145,7 +165,9 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
         } catch {
           return fail('无法写入更新包文件');
         }
+        if (cancelled || settled) return fail('已取消下载');
         const digest = await sha256File(partPath).catch(() => null);
+        if (cancelled || settled) return fail('已取消下载');
         if (!digest) return fail('无法校验更新包完整性');
         if (digest.toLowerCase() !== expectedSha256) {
           await discard(partPath);
@@ -159,7 +181,17 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
         finish({ ok: true, filePath });
       };
 
+      // 进入异步 mkdir 前立即占位，避免并发下载同写一个 .part 文件或丢失取消操作。
+      active = {
+        abort: () => {
+          cancelled = true;
+          try { request?.abort(); } catch { /* 请求已结束。 */ }
+          if (request === null) fail('已取消下载');
+        },
+      };
+
       const start = (url: string) => {
+        if (cancelled || settled) return fail('已取消下载');
         let req: ClientRequest;
         try { req = deps.request(url); } catch { return fail('更新包下载请求失败'); }
         request = req;
@@ -219,10 +251,24 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       return { ok: false, error: '安装包在下载后发生变化，已阻止安装，请重新下载' };
     }
 
+    const cleanupOldPackages = async (keepPath: string) => {
+      try {
+        const entries = await readdir(deps.directory);
+        await Promise.all(entries.map(async name => {
+          const full = resolve(deps.directory, name);
+          if (full === keepPath || name === 'install-update.sh') return;
+          if (/\.(?:part|dmg|exe)$/iu.test(name)) await rm(full, { force: true }).catch(() => {});
+        }));
+      } catch {
+        // 清理旧包失败不影响本次更新安装。
+      }
+    };
+
     if (platform === 'win32') {
       // NSIS：/S 静默安装覆盖原目录，--updated 让安装器按「更新」处理（含等待旧进程退出）。
       // 安装完成后的自动启动由 build/installer.nsh 的 customInstall 直接拉起新版本。
       if (!/\.exe$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
+      await cleanupOldPackages(resolved);
       launchInstaller(resolved, ['/S', '--updated']);
       deps.quit();
       return { ok: true };
@@ -245,6 +291,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       } catch {
         return { ok: false, requiresManualInstall: true, error: '无法准备安装脚本，请手动打开已下载的 DMG' };
       }
+      await cleanupOldPackages(resolved);
       launchInstaller('/bin/sh', [script, String(process.pid), resolved, bundle]);
       deps.quit();
       return { ok: true };

@@ -289,6 +289,7 @@ export const Sidebar: React.FC = () => {
   // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
   const query = searchQuery.trim();
   const [matches, setMatches] = useState<{ query: string; ids: Set<string> } | null>(null);
+  const sessionCount = allSessions.length;
   useEffect(() => {
     if (!query || runtimeStatus !== "online") {
       setMatches(null);
@@ -310,7 +311,7 @@ export const Sidebar: React.FC = () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, runtimeStatus, allSessions, pushToast]);
+  }, [query, runtimeStatus, sessionCount, pushToast]);
 
   const sessions = useMemo(() => query
     ? allSessions.filter((s) => matches?.query === query && matches.ids.has(s.id))

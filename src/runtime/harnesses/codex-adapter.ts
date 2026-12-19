@@ -35,6 +35,7 @@ type ActiveTurn = {
   lastTotal?: number;
   pauseTimeout: () => void;
   resumeTimeout: () => void;
+  resetTimeout?: () => void;
   notify: (params: Item) => void;
   fail: (error: Error) => void;
 };
@@ -390,12 +391,15 @@ class CodexConnection {
     const completed = Promise.withResolvers<Item>();
     void completed.promise.catch(() => {});
     const deadline = new PausableTimeout(turnTimeoutMs, () => {
-      void this.close();
+      // 多会话共享同一连接时仅中断超时轮次，避免误杀其他活跃会话。
+      if (this.turns.size <= 1) void this.close();
+      else if (turn.remoteId) void this.rpc.request('turn/interrupt', { threadId, turnId: turn.remoteId }, undefined, 2500).catch(() => {});
       completed.reject(new ApiError(50001, 'Codex 轮次等待响应超时，已自动中止'));
     });
     const turn: ActiveTurn = {
       callbacks, worker, orchestratorMcp, approvalSignal: new AbortController(), items: new Map(), textItems: new Set(),
       pauseTimeout: () => deadline.pause(), resumeTimeout: () => deadline.resume(),
+      resetTimeout: () => deadline.reset(),
       notify: completed.resolve, fail: completed.reject,
     };
     if (this.turns.has(threadId)) throw new ApiError(40301, '该 Codex 会话已有进行中的轮次');
@@ -407,10 +411,10 @@ class CodexConnection {
       turn.approvalSignal.abort();
       if (!interrupt && turn.remoteId) {
         interrupt = this.rpc.request('turn/interrupt', { threadId, turnId: turn.remoteId }, undefined, 2500)
-          .catch(() => this.close());
+          .catch(() => { if (this.turns.size <= 1) return this.close(); });
       }
       interruptDeadline ??= setTimeout(() => {
-        void this.close();
+        if (this.turns.size <= 1) void this.close();
         completed.reject(signal.reason);
       }, turn.remoteId ? 3500 : 1500);
       interruptDeadline.unref();
@@ -509,6 +513,8 @@ class CodexConnection {
     const turnId = string(params.turnId) || string(remote.id);
     if (turnId && turn.remoteId && turnId !== turn.remoteId) return;
     if (turnId && !turn.remoteId) turn.remoteId = turnId;
+    // 收到活跃轮次的任何有效通知即续期空闲计时器，避免持续工作的长任务被 25 分钟上限误杀。
+    turn.resetTimeout?.();
     const { callbacks } = turn;
     try {
       if (method === 'turn/completed') turn.notify(remote);

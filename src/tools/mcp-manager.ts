@@ -14,8 +14,10 @@ const connectTimeoutMs = 15_000;
 const connectionError = 'MCP 连接或工具列表请求失败，请检查配置和服务状态';
 const credentialKey = /(?:^|[-_])(token|api[-_]?key|(?:access|private|client)[-_]?key(?:[-_]id)?|secret|password|passwd|authorization|header|auth|bearer|credentials?|cookie)$/iu;
 const shortHeaderFlag = /^-H(?=$|=|[\w-]+:)/u;
-const inlineCredential = /(?:Authorization:|Bearer[ \t])/iu;
+const inlineCredential = /(?:Authorization:|X-API-Key:|Bearer[ \t])/iu;
 const queryUrl = /https?:\/\/[^\s"'<>?]*\?[^\s"'<>]+/giu;
+const credentialUrl = /[a-z][a-z\d+.-]*:\/\/[^/\s"'<>@]+:[^/\s"'<>@]+@[^\s"'<>]+/giu;
+const trivialConfigValue = /^(?:true|false|yes|no|on|off|debug|info|warn|error|trace|verbose|silent|utf-?8|json|text|development|production|test|\d+)$/iu;
 const masked = '••••••••';
 
 function waitWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -35,17 +37,50 @@ function credentialArgument(arg: string) {
 }
 
 function redactArgs(args: McpConnection['args']) {
-  return args?.some(arg => credentialArgument(arg) || inlineCredential.test(arg) || arg.match(queryUrl)) ? undefined : args;
+  return args?.some(arg =>
+    credentialArgument(arg) ||
+    inlineCredential.test(arg) ||
+    Boolean(arg.match(queryUrl)) ||
+    Boolean(arg.match(credentialUrl)) ||
+    keyValueSecret(arg) !== undefined,
+  ) ? undefined : args;
+}
+
+function keyValueSecret(arg: string): string | undefined {
+  const match = /^([A-Za-z_][\w-]*)\s*=\s*(.+)$/u.exec(arg.trim());
+  if (!match) return undefined;
+  const normalized = match[1].replace(/([a-z0-9])([A-Z])/gu, '$1-$2');
+  return credentialKey.test(normalized) ? match[2] : undefined;
+}
+
+function shouldMaskEntry(key: string, value: string): boolean {
+  if (!value) return false;
+  const normalized = key.replace(/([a-z0-9])([A-Z])/gu, '$1-$2');
+  if (credentialKey.test(normalized)) return true;
+  if (value.length < 8 || trivialConfigValue.test(value)) return false;
+  return true;
 }
 
 function redactor({ args = [], env, headers, url }: McpConnection) {
-  const secrets = [...Object.values(env ?? {}), ...Object.values(headers ?? {})];
+  const secrets: string[] = [];
+  for (const [key, value] of Object.entries(env ?? {})) {
+    if (typeof value === 'string' && shouldMaskEntry(key, value)) secrets.push(value);
+  }
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (typeof value === 'string' && shouldMaskEntry(key, value)) secrets.push(value);
+  }
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    for (const [url] of arg.matchAll(queryUrl)) {
-      const target = URL.parse(url);
+    for (const [matchedUrl] of arg.matchAll(queryUrl)) {
+      const target = URL.parse(matchedUrl);
       if (target) secrets.push(target.username, target.password, ...target.searchParams.values());
     }
+    for (const [matchedUrl] of arg.matchAll(credentialUrl)) {
+      const target = URL.parse(matchedUrl);
+      if (target) secrets.push(target.username, target.password);
+    }
+    const kv = keyValueSecret(arg);
+    if (kv) secrets.push(kv);
     const credential = credentialArgument(arg);
     if (!credential) continue;
     const value = credential.rest ? credential.rest.trimStart().replace(/^=/u, '') : args[i + 1] ?? '';
@@ -60,19 +95,21 @@ function redactor({ args = [], env, headers, url }: McpConnection) {
     secrets.push(target.username, target.password, ...target.searchParams.values());
   }
   for (const secret of [...secrets, ...args.filter(arg => inlineCredential.test(arg))]) {
-    const authorization = /Authorization:[ \t]*([^\r\n]+)/iu.exec(secret)?.[1].trim();
+    const authorization = /(?:Authorization|X-API-Key):[ \t]*([^\r\n]+)/iu.exec(secret)?.[1].trim();
     if (authorization) secrets.push(authorization);
     const token = /^(?:Bearer|Basic)\s+(.+)$/iu.exec(authorization ?? secret)?.[1];
     if (token) secrets.push(token);
     for (const [, bearerToken] of secret.matchAll(/Bearer[ \t]+([A-Z\d._~+/-]+=*)/giu)) secrets.push(bearerToken);
   }
   const values = [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length);
+  const keyValues = values.filter(secret => secret.length >= 8);
   const text = (value: string) => values.reduce((result, secret) => result.replaceAll(secret, masked), value);
+  const keyText = (value: string) => keyValues.reduce((result, secret) => result.replaceAll(secret, masked), value);
   function scrub<T>(value: T): T {
     if (typeof value === 'string') return text(value) as T;
     if (Array.isArray(value)) return value.map(item => scrub(item)) as T;
     if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [text(key), scrub(item)])) as T;
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [keyText(key), scrub(item)])) as T;
     }
     return value;
   }

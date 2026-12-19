@@ -13,6 +13,7 @@ import type {
 import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
+import { ompVersionFromOutput } from './omp-acp.ts';
 import type { HarnessAdapter } from './types.ts';
 
 export interface HarnessProbeCacheRecord {
@@ -463,7 +464,10 @@ export class HarnessRegistry {
     else if (path) {
       try {
         const result = await runProcess(path, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
-        if (result.exitCode === 0) version = cliVersion(result.stdout + '\n' + result.stderr);
+        if (result.exitCode === 0) {
+          const combined = result.stdout + '\n' + result.stderr;
+          version = id === 'omp' ? ompVersionFromOutput(combined) : cliVersion(combined);
+        }
       } catch {
         signal.throwIfAborted();
       }
@@ -605,10 +609,17 @@ export async function probeCli(
       return false;
     }
   };
+  const canonical = (value: string) => {
+    try { return realpathSync.native(value); } catch { return resolve(value); }
+  };
+  const seen = new Set(candidates.map(canonical));
   const extend = async () => {
     if (!identity?.moreCandidates || manual) return;
     for (const next of await identity.moreCandidates()) {
-      if (!candidates.includes(next)) candidates.push(next);
+      const key = canonical(next);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(next);
     }
   };
   if (!candidates.length && !manual) await extend();
@@ -633,14 +644,16 @@ export async function probeCli(
   return {
     id: adapter.id, name: adapter.name, capabilities: adapter.capabilities, executablePath, configuredPath, defaultModel,
     available: Boolean(adopted), authenticated, version: adopted ? cliVersion(output) : null,
-    reason: foreignReason !== undefined
-      ? manual ? foreignReason
+    reason: adopted
+      ? (!authenticated ? '未检测到引擎登录态' : null)
+      : foreignReason !== undefined
+        ? manual ? foreignReason
+          : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
+          : identity?.foreignOnly?.() ?? foreignReason
+        : !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
         : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
-        : identity?.foreignOnly?.() ?? foreignReason
-      : !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
-      : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
-      : emptyCandidate ? '无法运行引擎，请检查可执行文件'
-      : !authenticated ? '未检测到引擎登录态' : null,
+        : emptyCandidate ? '无法运行引擎，请检查可执行文件'
+        : !authenticated ? '未检测到引擎登录态' : null,
     models: modelOptions([], defaultModel), checkedAt: new Date().toISOString(),
   };
 }

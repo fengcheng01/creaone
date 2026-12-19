@@ -401,7 +401,8 @@ async function* runCli(executable: string, options: RunnerOptions) {
       ...(options.modelRoute ? ['--setting-sources', ''] : ['--setting-sources', 'user']),
       '--strict-mcp-config', '--settings', settings.path];
     if (options.resume) args.push('--resume', options.resume);
-    if (options.model) args.push('--model', options.model);
+    const effectiveModel = options.modelRoute?.modelId ?? options.model;
+    if (effectiveModel) args.push('--model', effectiveModel);
     if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
     if (options.tools) args.push('--tools', options.tools.join(','), '--no-session-persistence');
     const running = child = spawnCliProcess(executable, args, {
@@ -418,13 +419,22 @@ async function* runCli(executable: string, options: RunnerOptions) {
     options.signal.addEventListener('abort', abort, { once: true });
     const lines = createInterface({ input: running.stdout, crlfDelay: Infinity });
     const send = (value: object) => {
-      if (!running.stdin.destroyed) running.stdin.write(JSON.stringify(value) + '\n');
+      if (!running.stdin.destroyed && running.stdin.writable) {
+        running.stdin.write(JSON.stringify(value) + '\n');
+      }
     };
     send({ type: 'control_request', request_id: 'creaone-init', request: { subtype: 'initialize' } });
     let sent = false;
     for await (const line of lines) {
       options.signal.throwIfAborted();
-      const event = object(JSON.parse(line));
+      if (!line.trim()) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const event = object(parsed);
       if (event.type === 'control_response' && object(event.response).request_id === 'creaone-init') {
         if (object(event.response).subtype !== 'success') throw resultError(event.response);
         if (!sent) send(userMessage(options.prompt, options.messageUuid));
@@ -436,7 +446,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
             string(request.tool_name), input, string(request.tool_use_id) || string(event.request_id), undefined, string(request.blocked_path),
           ), input).then(response => {
           send({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response } });
-        });
+        }).catch(() => {});
       } else {
         yield event;
         if (event.type === 'result') return;

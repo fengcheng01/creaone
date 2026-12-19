@@ -523,14 +523,26 @@ export class GitCheckpoints {
         companion?.commit();
       });
     } catch (error) {
+      const cleanupCreated = () => {
+        for (const dir of [...created].sort((a, b) => b.length - a.length)) {
+          try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }
+        }
+      };
+      // 先逆序删除新建的空目录再逐个还原，避免「文件↔多级目录」互换时 ENOTEMPTY 中断回滚。
+      cleanupCreated();
       for (const item of applied.reverse()) {
-        const path = safeTarget(repo, scope, item.key, this.home);
-        if (sameState(fileState(path), item.next, false)) applyFile(path, item.current, created);
+        try {
+          const path = safeTarget(repo, scope, item.key, this.home);
+          if (sameState(fileState(path), item.next, false)) applyFile(path, item.current, created);
+          cleanupCreated();
+        } catch {
+          // 单项回滚失败不阻断其余文件与 companion 的回滚。
+        }
       }
-      for (const dir of [...created].sort((a, b) => b.length - a.length)) {
-        try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }
+      cleanupCreated();
+      if (companionApplied) {
+        try { companion!.rollback(); } catch { /* 保留原始异常。 */ }
       }
-      if (companionApplied) companion!.rollback();
       if ((error as NodeJS.ErrnoException).code === 'ENOTEMPTY' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') throw conflict();
       throw error;
     }

@@ -60,7 +60,7 @@ export class OrchestratorMcpServer {
   private readonly tickets = new Map<string, Ticket>();
   private readonly lifetime = new AbortController();
   private readonly requests = new Set<Promise<void>>();
-  private readonly http = createServer({ headersTimeout: 10_000, requestTimeout: 30_000 }, (req, res) => {
+  private readonly http = createServer({ headersTimeout: 10_000, requestTimeout: 150_000 }, (req, res) => {
     const request = this.handle(req, res).catch(() => {
       if (res.headersSent) res.destroy();
       else this.reply(res, 500, '编排 MCP 请求处理失败');

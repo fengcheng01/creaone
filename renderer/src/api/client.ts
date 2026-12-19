@@ -1740,6 +1740,15 @@ class CreaOneApiClient {
       if (this.config.token) headers.set("Authorization", `Bearer ${this.config.token}`);
       if (lastEventId) headers.set("Last-Event-ID", lastEventId);
       void (async () => {
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        let watchdog: number | null = null;
+        const resetWatchdog = () => {
+          if (watchdog !== null) window.clearTimeout(watchdog);
+          // 服务端每 15s 发送心跳，45s 无任何数据视为半开挂起并主动中止重连。
+          watchdog = window.setTimeout(() => {
+            if (!closed && controller === current) current.abort();
+          }, 45_000);
+        };
         try {
           const response = await fetch(query.size ? `${streamUrl}?${query}` : streamUrl,
             { headers, cache: "no-store", signal: current.signal });
@@ -1747,12 +1756,14 @@ class CreaOneApiClient {
           if (closed || controller !== current) return;
           attempt = 0;
           handlers.onOpen?.();
-          const reader = response.body.getReader();
+          reader = response.body.getReader();
           const decoder = new TextDecoder();
           const parser = new SseFrameParser();
+          resetWatchdog();
           while (!closed && controller === current) {
             const { value, done } = await reader.read();
             if (done) break;
+            resetWatchdog();
             for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
               consume(frame.event, frame.data, frame.id);
             }
@@ -1764,6 +1775,9 @@ class CreaOneApiClient {
         } catch (error) {
           if (error instanceof Error && error.name === "AbortError" && (closed || controller !== current)) return;
           scheduleReconnect(current);
+        } finally {
+          if (watchdog !== null) window.clearTimeout(watchdog);
+          if (reader) void reader.cancel().catch(() => {});
         }
       })();
     };

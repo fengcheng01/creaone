@@ -376,11 +376,31 @@ export class PluginLoader {
   }
 }
 
+const blockedMetadataHosts = new Set([
+  '169.254.169.254', '[fd00:ec2::254]', 'fd00:ec2::254', 'metadata.google.internal', 'metadata.goog',
+]);
+
+function isBlockedMetadataUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return blockedMetadataHosts.has(host) || host.startsWith('169.254.');
+  } catch {
+    return true;
+  }
+}
+
 async function fetchBundle(url: string, signal: AbortSignal) {
   try {
+    let sawHttps = false;
     for (let redirects = 0; redirects <= 5; redirects++) {
       const parsed = schemas.teamBundleSync.safeParse({ url });
       if (!parsed.success) throw new ApiError(40001, '团队订阅必须是无凭证的 HTTP 或 HTTPS 地址');
+      if (isBlockedMetadataUrl(url)) throw new ApiError(40301, '团队订阅不允许访问链路本地或云元数据地址');
+      const protocol = new URL(url).protocol;
+      if (sawHttps && protocol !== 'https:') {
+        throw new ApiError(40001, '团队订阅重定向不得从 HTTPS 降级为 HTTP');
+      }
+      if (protocol === 'https:') sawHttps = true;
       const response = await fetch(url, { redirect: 'manual', signal, headers: { Accept: 'application/json' } });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         await response.body?.cancel();

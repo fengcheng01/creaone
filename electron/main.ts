@@ -5,7 +5,7 @@ import { ApiError } from '../src/shared/errors.ts';
 import type { DeliverableResult, ProcessMemoryDiagnostic, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
 import { buildProcessMemoryDiagnostic, parsePsProcesses, parseWindowsProcesses } from '../src/shared/desktop-processes.ts';
 import type { SystemProcess } from '../src/shared/desktop-processes.ts';
-import { dataHome, hostPathProtection, realHostPath } from '../src/platform/paths.ts';
+import { dataHome, hostPathProtection, realHostPath, registerProtectedRuntimeDir } from '../src/platform/paths.ts';
 import { inspectDeliverable } from '../src/runtime/deliverables.ts';
 import { basename, extname, join } from 'node:path';
 import { types } from 'node:util';
@@ -764,6 +764,8 @@ async function bootstrap() {
     rendererUrl.username || rendererUrl.password)) {
     throw new Error('开发服务器必须使用本机回环地址');
   }
+  // 将 Electron userData 纳入运行时红线，保护更新脚本与工作浏览器持久化登录态。
+  registerProtectedRuntimeDir(app.getPath('userData'));
   browser = createBrowserHost();
   installer = createUpdateInstaller({
     request: url => net.request({ url, method: 'GET', redirect: 'manual' }),

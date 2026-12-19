@@ -1,31 +1,47 @@
 // Read only the two immutable artifact columns. SQLite owns the connection,
 // snapshot and page cache. No second SQLite library or filesystem handle.
 // Access the host API directly, without the sqlite3_* macro aliases.
+#ifndef _WIN32
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
 #define SQLITE_CORE
 #include <sqlite3ext.h>
 #include <string.h>
 #include <stdatomic.h>
 static _Atomic(const sqlite3_api_routines *) host_api;
 
+typedef struct {
+  int snapshot;
+  sqlite3_blob *blob;
+} CachedBlob;
+
 static void close_blob(void *ptr) {
   const sqlite3_api_routines *api = atomic_load(&host_api);
-  api->blob_close((sqlite3_blob *)ptr);
+  CachedBlob *cached = (CachedBlob *)ptr;
+  if (!cached) return;
+  if (cached->blob) api->blob_close(cached->blob);
+  api->free(cached);
 }
 
 // The first two arguments are constant for one cursor. SQLite may discard
 // auxdata at any time, so a cache miss must always be able to reopen the blob.
+// Track the snapshot flag alongside the blob handle to prevent cross-table reuse.
 static void chunk(sqlite3_context *ctx, int argc, sqlite3_value **args) {
   (void)argc;
   const sqlite3_api_routines *api = atomic_load(&host_api);
-  int snapshot = api->value_int(args[0]);
+  int snapshot = api->value_int(args[0]) ? 1 : 0;
   sqlite3_int64 offset = api->value_int64(args[2]);
-  int length = api->value_int(args[3]);
-  if (offset < 0 || length < 1 || length > 524288) {
+  sqlite3_int64 raw_length = api->value_int64(args[3]);
+  if (offset < 0 || raw_length < 1 || raw_length > 524288) {
     api->result_error(ctx, "Invalid artifact range", -1);
     return;
   }
-  sqlite3_blob *blob = api->get_auxdata(ctx, 1);
-  int opened = !blob;
+  int length = (int)raw_length;
+  CachedBlob *cached = api->get_auxdata(ctx, 1);
+  int opened = !cached || cached->snapshot != snapshot;
+  sqlite3_blob *blob = opened ? NULL : cached->blob;
   if (opened) {
     int rc = api->blob_open(api->context_db_handle(ctx), "main",
         snapshot ? "file_snapshots" : "events", snapshot ? "diff_text" : "payload_json",
@@ -52,7 +68,16 @@ static void chunk(sqlite3_context *ctx, int argc, sqlite3_value **args) {
       }
     }
   }
-  if (opened) api->set_auxdata(ctx, 1, blob, close_blob);
+  if (opened) {
+    CachedBlob *entry = api->malloc(sizeof(CachedBlob));
+    if (entry) {
+      entry->snapshot = snapshot;
+      entry->blob = blob;
+      api->set_auxdata(ctx, 1, entry, close_blob);
+    } else {
+      api->blob_close(blob);
+    }
+  }
 }
 
 // Return a one-based byte position inside the verified body, or zero.
@@ -70,18 +95,20 @@ static void find_text(sqlite3_context *ctx, int argc, sqlite3_value **args) {
   }
   const unsigned char *base = body + (start - 1);
   int width = api->value_bytes(args[3]);
+  if (width < 1 || width > length) {
+    api->result_int(ctx, 0);
+    return;
+  }
   const unsigned char *hit = NULL;
 #ifdef _WIN32
   // The Windows CRT has no memmem. Work with byte lengths, including embedded NULs.
-  if (width > 0 && width <= length) {
-    const unsigned char *last = base + (length - width);
-    const unsigned char *p = base;
-    while (p <= last) {
-      p = memchr(p, *(const unsigned char *)term, (size_t)(last - p) + 1);
-      if (!p) break;
-      if (memcmp(p, term, width) == 0) { hit = p; break; }
-      p++;
-    }
+  const unsigned char *last = base + (length - width);
+  const unsigned char *p = base;
+  while (p <= last) {
+    p = memchr(p, *(const unsigned char *)term, (size_t)(last - p) + 1);
+    if (!p) break;
+    if (memcmp(p, term, width) == 0) { hit = p; break; }
+    p++;
   }
 #else
   hit = memmem(base, length, term, width);

@@ -331,8 +331,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     return 368;
   });
   const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => resizeCleanupRef.current?.(), []);
   const handleResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     resizeStateRef.current = { startX: e.clientX, startWidth: drawerWidth };
     const onMove = (ev: PointerEvent) => {
       const state = resizeStateRef.current;
@@ -341,17 +344,24 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
       const next = Math.min(760, Math.max(320, state.startWidth + (state.startX - ev.clientX)));
       setDrawerWidth(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       resizeStateRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
       setDrawerWidth((w) => {
         try { localStorage.setItem("creaone.studio.drawerWidth", String(w)); } catch { /* 忽略存储写入失败 */ }
         return w;
       });
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   const selectedEdge = useMemo(

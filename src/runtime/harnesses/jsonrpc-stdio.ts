@@ -1,11 +1,13 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { terminateTree } from '../../platform/process.ts';
 import { ApiError, classifyProviderError, providerFailure } from '../../shared/errors.ts';
 import { object } from './types.ts';
 
 type Params = Record<string, unknown>;
 type Id = string | number;
+const maxRpcLineChars = 32 * 1024 * 1024;
 const disconnected = () => new ApiError(50001, '引擎进程连接已中断，请重试本轮请求');
 
 export async function stopCli(child: ChildProcessWithoutNullStreams) {
@@ -43,9 +45,16 @@ export class JsonRpcStdio {
     this.child = child;
     this.versionField = jsonrpc ? { jsonrpc: '2.0' } : {};
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const stderrDecoder = new StringDecoder('utf8');
+    let exitTimer: NodeJS.Timeout | undefined;
     const closed = () => {
+      if (exitTimer) {
+        clearTimeout(exitTimer);
+        exitTimer = undefined;
+      }
       if (this.stopped) return;
       this.stopped = true;
+      this.stderrTail = (this.stderrTail + stderrDecoder.end()).slice(-2000);
       lines.close();
       const error = disconnected();
       for (const settle of this.pending.values()) settle(error);
@@ -53,18 +62,28 @@ export class JsonRpcStdio {
       void this.close();
     };
     child.stderr.on('error', () => {});
-    // 只留尾部供限长、脱敏后的诊断；结构化错误优先，标准错误流不作为主要来源。
+    // 只留尾部供限长、脱敏后的诊断；使用 StringDecoder 避免跨 chunk 截断多字节 UTF-8 字符。
     child.stderr.on('data', chunk => {
-      this.stderrTail = (this.stderrTail + chunk).slice(-2000);
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      this.stderrTail = (this.stderrTail + text).slice(-2000);
     });
     child.on('error', closed);
-    child.on('exit', closed);
+    // 监听 close 以排空退出前的尾帧与 stderr；exit 仅挂短兜底定时器防孙进程占用管道拖死。
+    child.on('exit', () => {
+      if (this.stopped || exitTimer) return;
+      exitTimer = setTimeout(closed, 150);
+      exitTimer.unref();
+    });
     child.on('close', closed);
     child.stdin.on('error', closed);
     child.stdout.on('error', closed);
     lines.on('error', closed);
     lines.on('line', line => {
       if (this.stopped || !line.trim()) return;
+      if (line.length > maxRpcLineChars) {
+        closed();
+        return;
+      }
       let message: Params;
       try {
         message = object(JSON.parse(line));

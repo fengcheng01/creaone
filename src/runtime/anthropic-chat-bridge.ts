@@ -548,9 +548,32 @@ export async function* anthropicSseFromChatResponse(
   signal.throwIfAborted();
   const contentType = response.headers.get('content-type') || '';
   if (!/text\/event-stream/iu.test(contentType)) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, 'utf8') > maxResponseBytes) {
-      throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');
+    const reader = response.body?.getReader();
+    let text = '';
+    if (reader) {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          signal.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxResponseBytes) {
+            await reader.cancel().catch(() => {});
+            throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      text = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
+    } else {
+      text = await response.text();
+      if (Buffer.byteLength(text, 'utf8') > maxResponseBytes) {
+        throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');
+      }
     }
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch {
@@ -755,6 +778,8 @@ export async function* anthropicSseFromChatResponse(
     }
     return frames;
   };
+  let completed = false;
+  let scanOffset = 0;
   try {
     const initial = start();
     if (initial) yield initial;
@@ -768,10 +793,16 @@ export async function* anthropicSseFromChatResponse(
       }
       buffer += decoder.decode(value, { stream: true });
       for (;;) {
-        const separator = /\r?\n\r?\n/u.exec(buffer);
-        if (!separator) break;
-        const block = buffer.slice(0, separator.index);
-        buffer = buffer.slice(separator.index + separator[0].length);
+        const searchFrom = Math.max(0, scanOffset - 3);
+        const separator = /\r?\n\r?\n/u.exec(buffer.slice(searchFrom));
+        if (!separator) {
+          scanOffset = buffer.length;
+          break;
+        }
+        const matchEnd = searchFrom + separator.index;
+        const block = buffer.slice(0, matchEnd);
+        buffer = buffer.slice(matchEnd + separator[0].length);
+        scanOffset = 0;
         const data = sseData(block);
         if (!data) continue;
         for (const frame of consume(data)) yield frame;
@@ -831,7 +862,9 @@ export async function* anthropicSseFromChatResponse(
       },
     });
     yield sseFrame('message_stop', { type: 'message_stop' });
+    completed = true;
   } finally {
+    if (!completed) await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

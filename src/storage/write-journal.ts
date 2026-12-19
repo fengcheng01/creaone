@@ -92,6 +92,7 @@ export class WriteJournal {
       this.store.run("UPDATE file_writes SET needs_review=1 WHERE status='prepared'");
       const active = this.store.all<{ sessionId: string; turnId: string }>(`
         SELECT session_id AS sessionId,turn_id AS turnId FROM workflow_runs WHERE status IN (${activeWorkflowStatuses.map(() => '?').join(',')})
+        UNION SELECT session_id,turn_id FROM dag_workflow_runs WHERE status IN ('running','awaiting_approval')
         UNION SELECT session_id,parent_turn_id FROM agent_tasks WHERE status IN ('queued','running')`, ...activeWorkflowStatuses);
       for (const row of [...this.store.unfinishedTurns(), ...active]) this.markInterruptedTurn(row.sessionId, row.turnId);
     });

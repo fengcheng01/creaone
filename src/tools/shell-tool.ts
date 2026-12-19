@@ -1007,7 +1007,7 @@ export function shellRisk(command: string, root = process.cwd(), protectedHome =
 }
 
 function usesReadOnlyGit(command: string): boolean {
-  const { stages } = inspectSyntax(command);
+  const { stages } = inspectSyntax(stripSafeShellRedirects(command) ?? command);
   if (stages.some(words => commandName(words[0] ?? '') === 'git' && words[1] !== '--version')) return true;
   const script = stages.length === 1 ? staticInterpreterScript(command, stages[0]) : undefined;
   return script !== undefined && usesReadOnlyGit(script);
@@ -1022,7 +1022,7 @@ export async function runShell(
   const assessment = assessShellCommand(command, root, protectedHome, worktreeRoot);
   if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
   const env = shellEnvironment(root, protectedHome);
-  if (assessment.riskLevel === 'L1' && usesReadOnlyGit(command)) {
+  if ((assessment.riskLevel === 'L1' || assessment.workerSafeCompound === 'read_only') && usesReadOnlyGit(command)) {
     if (worktreeRoot && repoRoot) {
       checkGitRepository(repoRoot, protectedHome);
       const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();

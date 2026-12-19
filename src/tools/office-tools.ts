@@ -158,6 +158,15 @@ export async function readDocumentBytes(bytes: Buffer, extension: '.docx' | '.pd
   signal?.throwIfAborted();
   try {
     if (extension === '.docx') {
+      try {
+        const inspection = inspectOfficeZip(bytes, {
+          maxExpandedBytes: 64 * 1024 * 1024, maxEntries: 5_000, maxEntryBytes: 32 * 1024 * 1024,
+        });
+        if (inspection.mime !== documentMime.docx) throw new ApiError(40001, 'Word 文件格式无效');
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        throw new ApiError(40001, 'Word 归档结构无效或声明规模超过安全上限');
+      }
       const { value } = await mammoth.extractRawText({ buffer: bytes });
       const text = value.trim();
       return { format: 'docx', text: text.slice(0, maxChars), truncated: text.length > maxChars };

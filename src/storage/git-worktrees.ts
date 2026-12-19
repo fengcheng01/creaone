@@ -289,15 +289,24 @@ export class GitWorktrees {
       }
       await options.finalize?.(files, expectedStates);
     } catch (error) {
+      const cleanupCreated = () => {
+        for (const dir of [...created].sort((a, b) => b.length - a.length)) {
+          try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }
+        }
+      };
+      cleanupCreated();
       for (const item of applied.reverse()) {
-        const path = target(repoRoot, item.key);
-        const current = state(path);
-        // 回滚被删/修改文件时精确恢复原文件权限。
-        if (item.next ? current?.bytes.equals(item.next.bytes) : !current) apply(path, item.old, true);
+        try {
+          const path = target(repoRoot, item.key);
+          const current = state(path);
+          // 回滚被删/修改文件时精确恢复原文件权限，且每项后清理已空目录防止 ENOTEMPTY 中断。
+          if (item.next ? current?.bytes.equals(item.next.bytes) : !current) apply(path, item.old, true);
+          cleanupCreated();
+        } catch {
+          // 单项回滚失败不阻断其余文件还原。
+        }
       }
-      for (const dir of [...created].sort((a, b) => b.length - a.length)) {
-        try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }
-      }
+      cleanupCreated();
       if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw conflict();
       throw error;
     }

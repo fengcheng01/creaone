@@ -13,6 +13,19 @@ export function isLoopbackHostHeader(host: string | undefined, port: number): bo
   return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}` || normalized === `[::1]:${port}`;
 }
 
+/** 判断主机名是否为本机回环或未指定地址（含 IPv4 映射 IPv6 形式），防止 SSRF 或转发回环绕过。 */
+export function isLoopbackOrUnspecifiedHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/\.$/u, '').replace(/^\[|\]$/gu, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '0.0.0.0' || host === '::' || host === '::1') return true;
+  if (/^127(?:\.\d{1,3}){3}$/u.test(host)) return true;
+  if (/^::ffff:127(?:\.\d{1,3}){3}$/u.test(host)) return true;
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/u.test(host)) return true;
+  if (host === '::ffff:0.0.0.0' || host === '::ffff:0:0') return true;
+  return false;
+}
+
 export async function listenLoopback(server: Server, port = 0): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt++) {
     server.listen(port, '127.0.0.1');

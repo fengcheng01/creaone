@@ -37,13 +37,26 @@ const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接�
 const readSnapshotTtlMs = 10 * 60_000;
 const defaultHiddenWindowIdleMs = 30 * 60_000;
 
+const cloudMetadataHosts = new Set([
+  '169.254.169.254', '[fd00:ec2::254]', 'fd00:ec2::254', 'metadata.google.internal', 'metadata.goog',
+]);
+
+function isMetadataUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return cloudMetadataHosts.has(host) || host.startsWith('169.254.');
+  } catch {
+    return false;
+  }
+}
+
 function configurePartition(partition: Session) {
   partition.setPermissionCheckHandler(() => false);
   partition.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   partition.on('will-download', event => event.preventDefault());
   partition.webRequest.onBeforeRequest(({ url, resourceType }, callback) => {
     const frame = resourceType === 'mainFrame' || resourceType === 'subFrame';
-    callback({ cancel: frame && !isHttpUrl(url) });
+    callback({ cancel: (frame && !isHttpUrl(url)) || isMetadataUrl(url) });
   });
 }
 

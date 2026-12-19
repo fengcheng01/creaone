@@ -1592,8 +1592,11 @@ export const ChatStage: React.FC = () => {
     } catch { /* 忽略存储读取失败 */ }
     return 760;
   });
+  const docResizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => docResizeCleanupRef.current?.(), []);
   const handleDocViewerResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    docResizeCleanupRef.current?.();
     const startX = e.clientX;
     const startWidth = docViewerWidth;
     const onMove = (ev: PointerEvent) => {
@@ -1601,16 +1604,23 @@ export const ChatStage: React.FC = () => {
       const next = Math.min(1200, Math.max(420, startWidth + (startX - ev.clientX)));
       setDocViewerWidth(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (docResizeCleanupRef.current === cleanup) docResizeCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
       setDocViewerWidth((w) => {
         try { localStorage.setItem("creaone.docViewer.width", String(w)); } catch { /* 忽略存储写入失败 */ }
         return w;
       });
     };
+    docResizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
   const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);

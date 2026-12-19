@@ -973,7 +973,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
     if (result.sourceRevision !== imported.sourceRevision) {
       throw new ApiError(40901, '源会话在导入后已有变化，已停止续接；请重新导入同一会话并选择「继续原会话」同步新增历史，若历史已被改写或截断则改从历史交接');
     }
-    if (source.sourceRevisionCoversHistory === true || options.fullHistory === false) return;
+    if (result.sourceRevisionCoversHistory === true || source.sourceRevisionCoversHistory === true || options.fullHistory === false) return;
 
     // Codex/Claude 的版本号目前主要来自元数据摘要。版本相同也可能隐藏历史
     // 缩短或中段改写，因此直接续接和排队续接前都重新顺序核对完整历史。

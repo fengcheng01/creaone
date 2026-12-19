@@ -1585,14 +1585,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [history.before, history.loading, loadingSessionData, pendingApprovals, pushToast, updateUsage]);
 
   /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
-  const loadSessionDetail = useCallback(async (sessionId: string) => {
+  const loadSessionDetail = useCallback(async (sessionId: string, options?: { preserveHistory?: boolean }) => {
+    const preserveHistory = Boolean(options?.preserveHistory);
     const request = ++sessionDetailRequestRef.current;
     sessionDetailAbortRef.current?.abort();
     const controller = new AbortController();
     sessionDetailAbortRef.current = controller;
     const { signal } = controller;
-    pageRequest.current++;
-    setHistory(initialHistory);
+    if (!preserveHistory) {
+      pageRequest.current++;
+      setHistory(initialHistory);
+    }
     setLoadingSessionData(true);
     try {
       if (pendingReview.current) await pendingReview.current.catch(() => null);
@@ -1611,7 +1614,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updateUsage(sessionId, page.usage);
       const events = page.context.concat(page.events);
       const entries = projectEventsToChatEntries(page.events, harnessesRef.current);
-      setHistory({ before: page.before, loading: false, pages: [] });
+      if (!preserveHistory) setHistory({ before: page.before, loading: false, pages: [] });
       const previews = extractArtifactPreviewsFromEvents(events);
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
       // 若会话已压缩但历史事件流未记录 session_compacted 事件，兜底补一条摘要条幅
@@ -1845,7 +1848,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!p.replayGap) return;
         // 缓冲区无法补齐时重新读取落库事件，回合结束后再补齐未落库的增量。
         replayGap = true;
-        void loadSessionDetail(sid);
+        void loadSessionDetail(sid, { preserveHistory: true });
       },
       onUserMessage: (p) => {
         if (activeSessionIdRef.current !== sid) return;
@@ -2496,7 +2499,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const endedEntry = streamBatch.peek(chatEntriesRef.current).find((e) => e.turnId === p.turnId && e.role === "assistant");
         if (replayGap || !endedEntry || ((endedEntry.content?.trim() ?? "") === "" && (endedEntry.toolCalls?.length ?? 0) === 0)) {
           replayGap = false;
-          void loadSessionDetail(p.sessionId);
+          void loadSessionDetail(p.sessionId, { preserveHistory: true });
         }
       },
       onTurnError: (p) => {
@@ -2518,7 +2521,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const erroredEntry = streamBatch.peek(chatEntriesRef.current).find((e) => e.turnId === p.turnId && e.role === "assistant");
         if (replayGap || !erroredEntry || ((erroredEntry.content?.trim() ?? "") === "" && (erroredEntry.toolCalls?.length ?? 0) === 0)) {
           replayGap = false;
-          void loadSessionDetail(p.sessionId);
+          void loadSessionDetail(p.sessionId, { preserveHistory: true });
         }
       },
       onBrowserStateUpdated: (p) => {

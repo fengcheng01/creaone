@@ -869,7 +869,6 @@ export class AcpAdapter implements HarnessAdapter {
         }
         const promptResult = object(accepted);
         signal.throwIfAborted();
-        markDelivered();
         const usage = object(promptResult.usage);
         if (typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
           callbacks.usage?.({ inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
@@ -886,6 +885,8 @@ export class AcpAdapter implements HarnessAdapter {
           throw new ApiError(50001, '引擎未返回内容：本轮已正常结束，但没有回复正文或工具结果。' +
             '请检查引擎状态或换用其它引擎重试' + (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
         }
+        // 仅在确认未提前中止且产出有效内容后才标记送达，避免静默失败误推进交接游标。
+        markDelivered();
       } catch (error) {
         signal.throwIfAborted();
         throw error;

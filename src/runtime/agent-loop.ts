@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { extname, relative, resolve } from 'node:path';
-import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
+import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
+import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
@@ -268,9 +269,10 @@ function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, bu
       break;
     } else break;
   }
-  const omittedStart = preservedFirst ? first.seq + 1 : (recent[0]?.seq ?? first.seq);
-  const omittedEnd = recent.at(-1)?.seq ?? first.seq;
-  const omitted = history.length - recent.length - (preservedFirst ? 1 : 0);
+  const omittedSlice = history.slice(preservedFirst ? 1 : 0, history.length - recent.length);
+  const omitted = omittedSlice.length;
+  const omittedStart = omittedSlice[0]?.seq ?? first.seq;
+  const omittedEnd = omittedSlice.at(-1)?.seq ?? omittedStart;
   const marker = omitted > 0
     ? `[系统说明] 目标模型上下文不足，已省略序号 ${omittedStart}–${omittedEnd} 之间的 ${omitted} 条历史消息。已保留首轮约束和最近对话；需要细节时调用 read_session_history 按序号回查。`
     : '[系统说明] 旧历史已按目标模型窗口裁剪，需要细节时可调用 read_session_history 回查。';
@@ -511,7 +513,12 @@ export class AgentLoop {
         });
         for await (const part of result.fullStream) {
           if (part.type === 'error') throw part.error;
+          if (part.type === 'abort') throw executionSignal.reason ?? new DOMException('已取消', 'AbortError');
           if (part.type === 'text-delta') callbacks.emit('text_delta', { delta: part.text });
+        }
+        const finish = await result.finishReason;
+        if (finish === 'error' || finish === 'content-filter') {
+          throw new ApiError(50001, 'Worker 模型未能返回可用响应');
         }
       } finally {
         turn.releaseModelSlot = undefined;
@@ -682,7 +689,8 @@ export class AgentLoop {
         const systemCost = estimateTokens(system);
         const currentCost = estimateTokens(promptText) + imageAttachments.length * 1024;
         const handoffCost = handoffPrefix ? estimateTokens(handoffPrefix) : 0;
-        const outputReserve = Math.min(maxOutputTokens ?? 2_048, Math.max(256, Math.floor(contextWindow * 0.2)));
+        const originalMaxOutputTokens = maxOutputTokens;
+        const outputReserve = Math.min(originalMaxOutputTokens ?? 8_192, Math.max(256, Math.floor(contextWindow * 0.2)));
         const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
         const toolBudget = contextWindow - systemCost - currentCost - handoffCost - outputReserve - summaryCost;
         tools = fitToolsToBudget(tools, toolBudget);
@@ -691,8 +699,10 @@ export class AgentLoop {
         if (mandatoryCost > contextWindow) {
           throw new ApiError(40901, `目标模型上下文不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，窗口为 ${contextWindow}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
         }
-        // 上游请求的最大输出必须落在本次已预留的额度内，不能按模型默认值单独超发。
-        maxOutputTokens = outputReserve;
+        // 未声明上限的大窗口模型保留上游默认值，避免硬截断至 2048；已声明上限或窗口吃紧时限制在预留额度内。
+        if (originalMaxOutputTokens !== undefined || contextWindow <= 16_384) {
+          maxOutputTokens = outputReserve;
+        }
         const historyBudget = contextWindow - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
       }
@@ -740,6 +750,35 @@ export class AgentLoop {
             afterTools = false;
             const instruction = this.takeInstruction?.(sessionId, turnId);
             if (instruction) messages.push({ role: 'user', content: instruction });
+          }
+          // 多步工具循环中动态监控上下文占用，接近窗口上限时裁剪较早的大工具输出，避免中途 context_overflow。
+          if (step > 0 && contextWindow > 0) {
+            const estimateMessageTokens = () => messages.reduce((sum, msg) => {
+              const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+              return sum + estimateTokens(raw ?? '');
+            }, estimateTokens(system));
+            const threshold = Math.floor(contextWindow * 0.92);
+            if (estimateMessageTokens() > threshold) {
+              for (let i = 1; i < messages.length - 4; i++) {
+                const msg = messages[i];
+                if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
+                let shrunk = false;
+                const nextContent = msg.content.map(part => {
+                  if (part.type === 'tool-result' && typeof part.output === 'object' && part.output !== null) {
+                    const serialized = JSON.stringify(part.output);
+                    if (serialized.length > 600) {
+                      shrunk = true;
+                      return { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按上下文预算裁剪；如需完整结果可重新读取]' } };
+                    }
+                  }
+                  return part;
+                });
+                if (shrunk) {
+                  messages[i] = { ...msg, content: nextContent };
+                  if (estimateMessageTokens() <= threshold) break;
+                }
+              }
+            }
           }
           executedCallIds.clear();
           const stepStartMs = performance.now();
@@ -1073,8 +1112,8 @@ export class AgentLoop {
           const { guardrail, workerSafeCompound, ...request } = assessment;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
           if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
-            const hostname = new URL(request.commandOrPath).hostname.replace(/\.$/u, '');
-            if (hostname === 'localhost' || hostname.endsWith('.localhost') || /^127(?:\.\d{1,3}){3}$/u.test(hostname) || hostname === '[::1]') {
+            const hostname = new URL(request.commandOrPath).hostname;
+            if (isLoopbackOrUnspecifiedHost(hostname)) {
               throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
             }
           }
@@ -1425,9 +1464,19 @@ export class AgentLoop {
             } else {
               if (!ref.path) throw new ApiError(40901, '附件引用不完整');
               const sourceRoot = this.store.workspace(session.workspaceId).rootPath;
-              const target = sourceRoot ? resolve(sourceRoot, ref.path) : undefined;
-              if (!sourceRoot || !target || !within(sourceRoot, target)) throw new ApiError(40301, '附件路径不在当前工作区');
-              bytes = fileInfo(target)?.isFile() ? readFileSync(target) : Buffer.alloc(0);
+              if (!sourceRoot) throw new ApiError(40301, '附件路径不在当前工作区');
+              const target = workspacePath(sourceRoot, ref.path, false, this.snapshots.home);
+              if (!within(sourceRoot, target)) throw new ApiError(40301, '附件路径不在当前工作区');
+              let stat;
+              try {
+                stat = statSync(target);
+              } catch {
+                throw new ApiError(40901, '附件内容已变化，请重新运行编排');
+              }
+              if (!stat.isFile() || stat.size !== ref.size) {
+                throw new ApiError(40901, '附件内容已变化，请重新运行编排');
+              }
+              bytes = readFileSync(target);
             }
             if (bytes.length !== ref.size || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) {
               throw new ApiError(40901, '附件内容已变化，请重新运行编排');

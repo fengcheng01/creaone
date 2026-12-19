@@ -380,6 +380,7 @@ export async function startRuntime({
     plugins.reload();
     mcp = new McpManager(store, host);
   } catch (error) {
+    await Promise.allSettled([modelRelay.close(), jobs.close()]);
     store.close();
     throw error;
   }
@@ -622,7 +623,6 @@ export async function startRuntime({
       else queues.pause(id, '自由编排执行失败');
     },
   });
-  dag.recoverInterrupted();
   const turnInputOperations = new TurnInputOperations(store);
   const guidance = new GuidanceTracker({
     operations: turnInputOperations, publish: publishAll, transaction: work => store.transaction(work),
@@ -641,8 +641,7 @@ export async function startRuntime({
       await pipeline.startQueued(id, input, consumeQueueItem);
     },
     startDag: async (runId, consumeQueueItem) => {
-      dag?.startQueued(runId);
-      consumeQueueItem();
+      dag?.startQueued(runId, consumeQueueItem);
     },
     editDagPrompt: (runId, prompt) => { dag?.editQueuedPrompt(runId, prompt); },
     cancelQueuedDag: runId => { dag?.cancelQueued(runId); },
@@ -1357,7 +1356,7 @@ export async function startRuntime({
       }
       if (id === 'acp' && count === 3 && action && method === 'DELETE') {
         if (!action.startsWith('acp-') || registry.get(action).kind !== 'acp') throw new ApiError(40301, '内置引擎不可删除');
-        if (agent.isHarnessActive(action) || orchestrator.usesHarness(action) || pipeline.usesHarness(action)) {
+        if (agent.isHarnessActive(action) || orchestrator.usesHarness(action) || pipeline.usesHarness(action) || dag?.usesHarness(action)) {
           throw new ApiError(40301, '该引擎仍有运行中的轮次、协同任务或流水线');
         }
         store.deleteCustomAcpHarness(action);
@@ -1372,7 +1371,7 @@ export async function startRuntime({
       if (count === 3 && id && (action === 'install' || action === 'upgrade') && method === 'POST') {
         await readBody(req, emptyBodySchema);
         if (!registry.has(id)) throw new ApiError(40401, '引擎不存在');
-        if (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id)) {
+        if (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id) || dag?.usesHarness(id)) {
           throw new ApiError(40301, '该引擎正在执行任务或安装更新，请稍后再试');
         }
         return registry.withInstallation(id, async () => {
@@ -1395,7 +1394,7 @@ export async function startRuntime({
         const adapter = registry.get(id);
         if (id.startsWith('acp-') && adapter.kind === 'acp') {
           registry.replace(acpAdapter(store.saveCustomAcpHarness(id, config, host, receiverChanged => {
-            if (receiverChanged && (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id))) {
+            if (receiverChanged && (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id) || dag?.usesHarness(id))) {
               throw new ApiError(40301, '该 ACP 接收方仍有运行中的轮次或任务，请结束后再修改命令、参数或环境配置');
             }
           })));
@@ -1673,6 +1672,15 @@ export async function startRuntime({
                 externalSessions.verifyResume(id, target, externalSessionId, cwd, shutdown.signal, {
                   fullHistory: false,
                 }));
+              // 异步核验期间可能被删除、启动编排、入队或发起「停止当前轮并发送」，需二次复核。
+              assertSessionAvailable(id);
+              if (turnInputOperations.pending(id)) {
+                throw new ApiError(40901, '请先处理「停止当前轮并发送」；也可以把新要求加入队列', 'OPERATION_ACTIVE');
+              }
+              const latestQueue = queues.get(id);
+              if (latestQueue.items.length && !latestQueue.paused) {
+                throw new ApiError(40301, '请加入队列，或先处理待发送指令');
+              }
             }
           }
           const started = agent.start(id, input);
@@ -2125,6 +2133,7 @@ export async function startRuntime({
     turnInputOperations.prune();
     store.recoverInterruptedWorkflowRuns();
     pipeline.recoverWorkflowChatDeliveries();
+    dag.recoverInterrupted();
     store.recoverInterruptedApprovals();
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();

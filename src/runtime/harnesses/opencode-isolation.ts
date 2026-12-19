@@ -2,10 +2,14 @@ import {
   copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
   statSync, writeFileSync,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 const excludedDirectories = new Set(['node_modules', '.git', 'plugin', 'plugins']);
+const maxCopiedFiles = 500;
+const maxCopiedFileBytes = 2 * 1024 * 1024;
+const maxCopiedTotalBytes = 16 * 1024 * 1024;
 const configNames = ['config.json', 'opencode.json', 'opencode.jsonc'];
 
 type RuntimeEnvironment = {
@@ -130,8 +134,11 @@ function copySafeDirectory(source: string, destination: string) {
   } catch {
     return;
   }
+  let copiedFiles = 0;
+  let copiedBytes = 0;
   const copy = (current: string) => {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (copiedFiles >= maxCopiedFiles || copiedBytes >= maxCopiedTotalBytes) return;
       if (excludedDirectories.has(entry.name)) continue;
       const from = join(current, entry.name);
       const rel = relative(source, from);
@@ -141,8 +148,17 @@ function copySafeDirectory(source: string, destination: string) {
         mkdirSync(to, { recursive: true });
         copy(from);
       } else if (entry.isFile()) {
+        let size = 0;
+        try {
+          size = statSync(from).size;
+        } catch {
+          continue;
+        }
+        if (size > maxCopiedFileBytes || copiedBytes + size > maxCopiedTotalBytes) continue;
         mkdirSync(dirname(to), { recursive: true });
         copyFileSync(from, to);
+        copiedFiles += 1;
+        copiedBytes += size;
       }
     }
   };
@@ -250,7 +266,7 @@ export function prepareOpenCodeNotificationIsolation(
     return {
       env,
       dispose: async () => {
-        rmSync(root, { recursive: true, force: true });
+        await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
       },
     };
   } catch (error) {

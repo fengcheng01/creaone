@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
 import {
   ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
@@ -194,7 +194,7 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
 }
 
 export function TaskCenter({ children }: { children: React.ReactNode }) {
-  const { runtimeStatus, runtimeBaseUrl, sessions, activeSession, pendingApprovals, loadingSessionData,
+  const { runtimeStatus, runtimeBaseUrl, sessions, activeSession, loadingSessionData,
     selectSession, openOrchestratorStudio, setMainView, pushToast, rightCollapsed, setRightTab, toggleRightPanel } = useWorkbench();
   const [rows, setRows] = useState<SessionActivity[]>([]);
   const [stale, setStale] = useState(false);
@@ -350,7 +350,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       unsubscribeActivity?.();
       window.removeEventListener("focus", refresh);
     };
-  }, [online, runtimeBaseUrl, visible, pageVisible, notify, pendingApprovals, pushToast]);
+  }, [online, runtimeBaseUrl, visible, pageVisible, notify, pushToast]);
 
   useEffect(() => {
     if (!visible || view !== "history" || !online || !pageVisible) return;
@@ -817,13 +817,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         : "系统支持通知。未收到时，请检查通知权限和勿扰模式。";
   const mutedSessionIds = taskNotify.mutedSessionIds ?? [];
 
+  const openTaskCenter = useCallback(() => {
+    setView("current");
+    setFilter("all");
+    setSearch("");
+    setVisible(true);
+  }, []);
+  const activityContextValue = useMemo(() => ({
+    bySession,
+    stale: stale || !online,
+    open: openTaskCenter,
+  }), [bySession, stale, online, openTaskCenter]);
+
   return (
-    <ActivityContext.Provider value={{ bySession, stale: stale || !online, open: () => {
-      setView("current");
-      setFilter("all");
-      setSearch("");
-      setVisible(true);
-    } }}>
+    <ActivityContext.Provider value={activityContextValue}>
       {children}
       <dialog className="task-dialog" aria-label="任务中心" ref={dialog} onCancel={() => setVisible(false)}
         onClick={(e) => { if (e.target === dialog.current) setVisible(false); }}>

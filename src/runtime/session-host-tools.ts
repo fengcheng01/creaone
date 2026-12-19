@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
+import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import type { ArtifactPreviewPayload, Publish, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -109,9 +110,8 @@ export class SessionHostTools {
       const assessment = spec.assess(input);
       if (name === 'browser_open' && !root && !plugins.has('coding-essentials')) {
         const value = (input as { url: string }).url;
-        const hostname = new URL(value).hostname.replace(/\.$/u, '');
-        if (hostname === 'localhost' || hostname.endsWith('.localhost') ||
-            /^127(?:\.\d{1,3}){3}$/u.test(hostname) || hostname === '[::1]') {
+        const hostname = new URL(value).hostname;
+        if (isLoopbackOrUnspecifiedHost(hostname)) {
           throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
         }
       }

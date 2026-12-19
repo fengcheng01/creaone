@@ -63,10 +63,32 @@ async function responseEvents(response: Response, signal: AbortSignal): Promise<
   return events;
 }
 
-/** 只为分类读取一小段错误正文；读不到就只按状态码分类。 */
+/** 只为分类读取一小段错误正文；流式限量避免异常响应引发 OOM。 */
 async function boundedText(response: Response, signal: AbortSignal) {
   try {
-    return (await response.text()).slice(0, maxErrorBodyBytes);
+    const reader = response.body?.getReader();
+    if (!reader) return (await response.text()).slice(0, maxErrorBodyBytes);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxErrorBodyBytes) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        const remaining = maxErrorBodyBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
   } catch {
     signal.throwIfAborted();
     return '';

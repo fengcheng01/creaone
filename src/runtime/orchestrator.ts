@@ -359,14 +359,17 @@ export class OrchestratorEngine {
     // 宽限退出流程收尾，避免上层已经返回“已取消”，后台模型或可写工具还在继续。
     const stopWithParent = () => { void this.cancel(work); };
     const parentSignal = ctx.parentSignal ?? (ctx.depth === 0 ? ctx.signal : undefined);
-    if (parentSignal) {
-      if (parentSignal.aborted) stopWithParent();
-      else {
-        parentSignal.addEventListener('abort', stopWithParent, { once: true });
-        work.detachParentAbort = () => parentSignal.removeEventListener('abort', stopWithParent);
-      }
-    }
+    // 先插入 active 再处理中止，避免 parentSignal 已中止时 cancel 先删后插留下永久僵尸任务。
     this.active.set(task.id, work);
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        stopWithParent();
+        this.options.publish('task_dispatched', this.turnEvent(task));
+        return publicAgentTask(task);
+      }
+      parentSignal.addEventListener('abort', stopWithParent, { once: true });
+      work.detachParentAbort = () => parentSignal.removeEventListener('abort', stopWithParent);
+    }
     this.options.publish('task_dispatched', this.turnEvent(task));
     queueMicrotask(() => this.schedule(session.id));
     return publicAgentTask(task);

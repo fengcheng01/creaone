@@ -1385,6 +1385,7 @@ export class WorkflowPipelineEngine {
       this.update(execution, { status: priorStatus, currentPhase: priorPhase, activeEdgeIds });
       return { run: execution.run, retryError };
     } finally {
+      this.cleanupExecutionTimers(execution);
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
       this.clearExecution(execution);
       this.releaseSlot(sessionId, slot);
@@ -1529,6 +1530,7 @@ export class WorkflowPipelineEngine {
       });
       return execution.run;
     } finally {
+      this.cleanupExecutionTimers(execution);
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
       this.clearExecution(execution);
       this.releaseSlot(sessionId, slot);
@@ -1537,6 +1539,14 @@ export class WorkflowPipelineEngine {
       // 中止与关闭流程会等待这次执行退出，继续结束后必须给出信号。
       execution.done.resolve();
     }
+  }
+
+  private cleanupExecutionTimers(execution: Execution) {
+    if (execution.traceFlushTimer) {
+      clearTimeout(execution.traceFlushTimer);
+      execution.traceFlushTimer = undefined;
+    }
+    execution.dirtyTraceStages = undefined;
   }
 
   private publish(run: WorkflowRun) {
@@ -3485,9 +3495,7 @@ export class WorkflowPipelineEngine {
       // 终态与待投递记录在同一事务中成功提交后，队列才可据此推进。
       committedStatus = committed.status;
     } finally {
-      clearTimeout(execution.traceFlushTimer);
-      execution.traceFlushTimer = undefined;
-      execution.dirtyTraceStages = undefined;
+      this.cleanupExecutionTimers(execution);
       this.options.island?.clearWorkflowGate(execution.run.id);
       this.clearExecution(execution);
       if (execution.slot) this.releaseSlot(sessionId, execution.slot);

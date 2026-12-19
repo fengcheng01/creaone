@@ -120,9 +120,22 @@ export function realHostPath(target: string): string {
   }
 }
 
+const extraRuntimeDirs = new Set<string>();
+
+/** 注册额外的运行时受保护目录（例如 Electron 的 userData 目录）。 */
+export function registerProtectedRuntimeDir(dir: string) {
+  if (dir && dir.trim()) extraRuntimeDirs.add(resolve(dir));
+}
+
 export function hostPathProtection(target: string, protectedHome: string, worktreeRoot?: string): 'runtime' | 'credential' | undefined {
-  const runtime = [protectedHome, join(homedir(), '.creaone')];
-  const credentials = ['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name));
+  const runtime = [protectedHome, join(homedir(), '.creaone'), ...extraRuntimeDirs];
+  const credentials = [
+    ...['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name)),
+    join(homedir(), '.docker', 'config.json'),
+    join(homedir(), '.npmrc'),
+    join(homedir(), '.netrc'),
+    join(homedir(), '.git-credentials'),
+  ];
   if (process.platform === 'win32') {
     credentials.push(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'config'));
   } else {

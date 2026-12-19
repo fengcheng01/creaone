@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { isLoopbackHostHeader } from '../platform/loopback.ts';
+import { isLoopbackHostHeader, isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import type { AgentModelAuthMode, AgentModelProtocol, ModelCheckErrorKind } from '../shared/contract.ts';
 import {
   anthropicSseFromChatResponse, anthropicToChatCompletionRequest, BoundedChatReasoningCache,
@@ -10,6 +10,29 @@ import {
 
 const maxRequestBytes = 16 * 1024 * 1024;
 const maxResponseBytes = 128 * 1024 * 1024;
+const upstreamIdleTimeoutMs = 5 * 60_000;
+
+function isSameRelayEndpoint(destination: URL, relayBaseUrl: string): boolean {
+  const relay = new URL(relayBaseUrl);
+  const relayPort = Number(relay.port || (relay.protocol === 'https:' ? 443 : 80));
+  const destPort = Number(destination.port || (destination.protocol === 'https:' ? 443 : 80));
+  return isLoopbackOrUnspecifiedHost(destination.hostname) && destPort === relayPort;
+}
+
+function attachUpstreamIdleWatchdog(controller: AbortController, timeoutMs = upstreamIdleTimeoutMs) {
+  let timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref();
+  return {
+    reset() {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      timer.unref();
+    },
+    stop() {
+      clearTimeout(timer);
+    },
+  };
+}
 
 export interface RelayGrantInput {
   connectionId: string;
@@ -272,15 +295,17 @@ async function forwardAnthropicToChat(
     return;
   }
   const destination = providerEndpoint(grant.baseUrl, 'chat/completions');
-  if (destination.origin === new URL(baseUrl).origin) {
+  if (isSameRelayEndpoint(destination, baseUrl)) {
     sendAnthropicError(response, 400, '模型连接不能指向 CreaOne 的本机模型转发地址', 'invalid_request_error', 'relay_loop');
     return;
   }
+  const watchdog = attachUpstreamIdleWatchdog(controller);
   try {
     const upstream = await fetch(destination, {
       method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
       body: JSON.stringify(chatBody), signal: controller.signal,
     });
+    watchdog.reset();
     if (upstream.status >= 300 && upstream.status < 400) {
       await upstream.body?.cancel();
       sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址', 'api_error', 'redirect_blocked');
@@ -400,7 +425,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   response.once('finish', release);
   response.once('close', release);
   const destination = upstreamUrl(grant.baseUrl, suffix, incoming.search);
-  if (destination.origin === new URL(baseUrl).origin) {
+  if (isSameRelayEndpoint(destination, baseUrl)) {
     sendError(response, 400, 'relay_loop', '模型连接不能指向 CreaOne 的本机模型转发地址');
     return;
   }
@@ -456,6 +481,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     sendError(response, 400, 'protocol_bridge_unsupported', '该模型连接暂不支持此协议转换');
     return;
   }
+  const watchdog = attachUpstreamIdleWatchdog(controller);
   try {
     const upstream = await fetch(destination, {
       method: request.method, headers: upstreamHeaders(grant.protocol, grant, request),
@@ -463,7 +489,9 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
         ? Uint8Array.from(body) : undefined,
       redirect: 'manual', signal: controller.signal,
     });
+    watchdog.reset();
     if (upstream.status >= 300 && upstream.status < 400) {
+      await upstream.body?.cancel().catch(() => {});
       sendError(response, 502, 'redirect_blocked', '上游要求重定向，已阻止以免把凭据发送到其他地址');
       return;
     }
@@ -477,6 +505,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     let bytes = 0;
     if (upstream.body) {
       for await (const chunk of upstream.body) {
+        watchdog.reset();
         bytes += chunk.byteLength;
         if (bytes > maxResponseBytes) {
           controller.abort();
@@ -494,6 +523,8 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     } else {
       response.destroy();
     }
+  } finally {
+    watchdog.stop();
   }
 }
 

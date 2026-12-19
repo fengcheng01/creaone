@@ -126,6 +126,7 @@ export class DagWorkflowEngine {
   private readonly controllers = new Map<string, AbortController>();
   private readonly runControllers = new Map<string, AbortController>();
   private readonly validationGrants = new Map<string, WorkerValidationGrant[]>();
+  private readonly startingSessions = new Set<string>();
   private closed = false;
 
   constructor(options: Options) { this.options = options; }
@@ -604,16 +605,26 @@ export class DagWorkflowEngine {
     input: StartDagWorkflowInput,
     beforeCommit?: (runId: string) => void,
   ) {
-    this.options.assertCanStart(sessionId);
-    await this.assertRunnable(sessionId, input);
-    const run = this.buildRun(input, sessionId, false);
-    this.store.transaction(() => {
-      this.persistNewRun(run);
-      beforeCommit?.(run.id);
-    });
-    this.announceNewRun(run);
-    void this.pump(run.id);
-    return run;
+    if (this.startingSessions.has(sessionId)) {
+      throw new ApiError(40901, '该会话正在启动自由编排，请稍候');
+    }
+    this.startingSessions.add(sessionId);
+    try {
+      this.options.assertCanStart(sessionId);
+      await this.assertRunnable(sessionId, input);
+      // 异步探活返回后在事务前再次确认会话可用性，避免并发启动多个活跃运行。
+      this.options.assertCanStart(sessionId);
+      const run = this.buildRun(input, sessionId, false);
+      this.store.transaction(() => {
+        this.persistNewRun(run);
+        beforeCommit?.(run.id);
+      });
+      this.announceNewRun(run);
+      void this.pump(run.id);
+      return run;
+    } finally {
+      this.startingSessions.delete(sessionId);
+    }
   }
 
   /** 入队时已经写入不可变图快照；出队只恢复同一运行，不重新查询模板。 */
@@ -627,12 +638,19 @@ export class DagWorkflowEngine {
     return run;
   }
 
-  startQueued(runId: string) {
+  startQueued(runId: string, beforeCommit?: () => void) {
     const run = this.run(runId);
-    if (run.status !== 'queued') return run;
+    if (run.status !== 'queued') {
+      beforeCommit?.();
+      return run;
+    }
     this.options.assertCanStart(run.sessionId);
     run.status = 'running';
-    this.save(run);
+    this.store.transaction(() => {
+      this.save(run, false);
+      beforeCommit?.();
+    });
+    this.publishRun(run);
     void this.pump(run.id);
     return run;
   }
@@ -1855,6 +1873,7 @@ export class DagWorkflowEngine {
     let paused = 0;
     for (const run of this.runs()) {
       if (!['running', 'awaiting_approval'].includes(run.status)) continue;
+      let blockedNonApproval = false;
       for (const node of run.workflow.nodes) {
         if (node.kind === 'approval') continue;
         const state = run.state.nodes[node.id];
@@ -1867,7 +1886,10 @@ export class DagWorkflowEngine {
         }
         state.status = 'blocked';
         state.error = '应用重启时该步骤尚未结束，请核对输入、工作树和合并凭证后显式重试';
+        blockedNonApproval = true;
       }
+      // 仅停留在人工确认节点的运行不强制变为阻塞态，允许用户重启后直接继续审批。
+      if (run.status === 'awaiting_approval' && !blockedNonApproval) continue;
       run.status = 'blocked';
       run.error = '应用重启时运行尚未结束。请核对节点和文件状态后显式重试，系统不会自动重派写入。';
       this.save(run);

@@ -3094,13 +3094,26 @@ export class Store extends DatabaseConnection {
     const rows = this.all<{ id: string }>(
       `SELECT DISTINCT attachment.value ->> 'id' AS id
        FROM events, json_each(payload_json, '$.attachments') AS attachment
-       WHERE events.session_id=? AND events.type='user_message'
+       WHERE events.session_id=? AND events.type='user_message' AND json_valid(payload_json)
          AND json_type(attachment.value, '$.id')='text' AND attachment.value ->> 'path' IS NULL
        UNION
        SELECT DISTINCT attachment.value ->> 'id' AS id
        FROM workflow_runs, json_each(workflow_runs.attachments_json) AS attachment
-       WHERE workflow_runs.session_id=? AND json_type(attachment.value, '$.id')='text'`,
-    sessionId, sessionId);
+       WHERE workflow_runs.session_id=? AND json_valid(workflow_runs.attachments_json)
+         AND json_type(attachment.value, '$.id')='text'
+       UNION
+       SELECT DISTINCT attachment.value ->> 'id' AS id
+       FROM session_queues, json_each(session_queues.items_json) AS item,
+            json_each(item.value, '$.input.attachments') AS attachment
+       WHERE session_queues.session_id=? AND json_valid(session_queues.items_json)
+         AND json_type(attachment.value, '$.id')='text'
+       UNION
+       SELECT DISTINCT attachment.value ->> 'id' AS id
+       FROM turn_input_operations, json_each(turn_input_operations.input_json, '$.attachments') AS attachment
+       WHERE turn_input_operations.session_id=? AND acknowledged_at IS NULL
+         AND json_valid(turn_input_operations.input_json)
+         AND json_type(attachment.value, '$.id')='text'`,
+      sessionId, sessionId, sessionId, sessionId);
     return new Set(rows.map(row => row.id));
   }
 

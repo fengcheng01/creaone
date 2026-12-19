@@ -287,7 +287,8 @@ export class MessageQueues {
   edit(id: string, change: Input<'queueEdit'>) {
     const q = this.get(id);
     if (q.revision !== change.revision || !q.items.length) throw new ApiError(40301, '队列已变化，请核对后重试');
-    if (this.starting.has(id)) throw new ApiError(40301, '队列项正在启动，请稍候');
+    // 允许用户在异步启动核对（如外部会话续接校验）期间手动暂停队列，其余变更仍需等待本次启动落定。
+    if (this.starting.has(id) && change.op !== 'pause') throw new ApiError(40301, '队列项正在启动，请稍候');
     if (change.op === 'resume') {
       if (!q.paused) throw new ApiError(40301, '队列正在运行');
       if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) throw new ApiError(40301, missed);
@@ -369,6 +370,7 @@ export class MessageQueues {
       if (!manual && input.permissionMode !== store.session(id).permissionMode) {
         throw new ApiError(40301, '会话权限已变更，请确认后按当前权限继续');
       }
+      this.starting.add(id);
       const started = agent.start(id, { ...input, permissionMode: undefined }, () => {
         const current = this.get(id);
         if (current.paused || current.revision !== q.revision || current.items[0]?.id !== head.id) {
@@ -384,10 +386,13 @@ export class MessageQueues {
         const current = this.get(id);
         if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
       });
-      // 续接最终核对失败时由 reject 回调暂停队首；这里消费同一 Promise，避免冒泡为未处理拒绝。
-      void started.ready.catch(() => {});
+      // 续接最终核对失败时由 reject 回调暂停队首；这里消费同一 Promise，并保持 starting 保护至落定。
+      void started.ready.catch(() => {}).finally(() => {
+        this.starting.delete(id);
+      });
       this.notify(this.get(id));
     } catch (error) {
+      this.starting.delete(id);
       this.pause(id, apiError(error).message);
     }
   }

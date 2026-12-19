@@ -42,8 +42,11 @@ export function createUpdateFetcher(): UpdateFetcher {
       try { request.abort(); } catch { /* 请求已结束时忽略。 */ }
       finish(new Error('更新源请求已取消'));
     };
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
 
     request.on('redirect', (_status, _method, redirectUrl) => {
       hops += 1;
