@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
 import { createKeychain } from '../electron/keychain.ts';
-import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
 import { fakeMagpieModels, fakeSummary, startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
@@ -105,18 +103,16 @@ async function verifyBrowserAndUpdate({ api, raw, id, browser }) {
   assert.ok(history.some(event => event.type === 'browser_state_updated'));
   assert.ok(!JSON.stringify(history).includes(screenshot));
 
-  const feed = createServer((_req, res) => res.end(JSON.stringify({ version: '9.0.0', notes: '冒烟更新' })));
-  await listenLoopback(feed);
-  try {
-    const feedUrl = 'http://127.0.0.1:' + feed.address().port + '/latest.json';
-    await api('/app/update/config', 'PATCH', { feedUrl, autoCheckOnStartup: false });
-    assert.deepEqual(await api('/app/update/config'), { feedUrl, autoCheckOnStartup: false });
-    const result = await api('/app/update/check', 'POST', { feedUrl });
-    assert.equal(result.hasUpdate, true);
-    assert.equal(result.latestVersion, '9.0.0');
-  } finally {
-    await new Promise(resolve => feed.close(resolve));
-  }
+  const insecureFeedUrl = 'http://127.0.0.1:1/latest.json';
+  const insecure = await raw('/app/update/check', 'POST', { feedUrl: insecureFeedUrl });
+  assert.equal(insecure.status, 400);
+  assert.equal((await insecure.json()).code, 40001);
+  const feedUrl = 'https://updates.example.test/latest.json';
+  await api('/app/update/config', 'PATCH', { feedUrl, autoCheckOnStartup: false });
+  assert.deepEqual(await api('/app/update/config'), { feedUrl, autoCheckOnStartup: false });
+  const result = await api('/app/update/check', 'POST', { feedUrl });
+  assert.equal(result.hasUpdate, true);
+  assert.equal(result.latestVersion, '9.0.0');
   const desktop = '/app/desktop/config';
   assert.deepEqual(await api(desktop), { globalShortcut: 'Alt+Space' });
   assert.deepEqual(await api(desktop, 'PATCH', { globalShortcut: 'Ctrl+Shift+Space' }), { globalShortcut: 'Ctrl+Shift+Space' });
@@ -369,7 +365,17 @@ export async function verifySmoke() {
     });
     const browser = memoryBrowser();
     runtime = await startRuntime({
-      host: { ...createKeychain(), browser }, islandBridgePath: join(temp, 'island', 'external-agents.json'),
+      host: { ...createKeychain(), browser },
+      islandBridgePath: join(temp, 'island', 'external-agents.json'),
+      updateFetch: async url => {
+        if (url === 'https://updates.example.test/latest.json') {
+          return {
+            ok: true, status: 200, url,
+            text: async () => JSON.stringify({ version: '9.0.0', notes: '冒烟更新' }),
+          };
+        }
+        throw new Error('意外的更新清单地址: ' + url);
+      },
     });
     const { baseUrl, token } = runtime.config;
     const endpoint = baseUrl.endsWith('/api/v1') ? baseUrl : baseUrl + '/api/v1';

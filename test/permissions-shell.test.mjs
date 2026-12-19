@@ -967,3 +967,31 @@ test('模块限定 Provider 路径（::）拒绝 L1，越界与凭据真实路�
   assert.deepEqual(shell.assessShellCommand('Get-Item package.json', root, data),
     { riskLevel: 'L1', guardrail: 'none', outsideWorkspace: false });
 });
+
+test('POSIX 反斜杠转义与通配符无法绕过 hard_deny，含通配符读取不评为 L1', () => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-shell-bypass-')));
+  const root = join(home, 'repo');
+  const data = join(homedir(), '.creaone');
+  mkdirSync(root, { recursive: true });
+  try {
+    if (process.platform !== 'win32') {
+      for (const command of [
+        'cat ~/.crea\\one/creaone.sqlite',
+        'cat ~/.ss\\h/id_rsa',
+        'cat /etc/shad\\ow',
+      ]) {
+        assert.equal(shell.assessShellCommand(command, root, data).guardrail, 'hard_deny', command);
+      }
+    }
+    for (const command of [
+      'cat ~/.crea[o]ne/creaone.sqlite',
+      'cat ~/.s[s]h/id_rsa',
+      'cat /etc/sh?dow',
+    ]) {
+      assert.equal(shell.assessShellCommand(command, root, data).guardrail, 'hard_deny', command);
+    }
+    assert.notEqual(shell.assessShellCommand('cat *.txt', root, data).riskLevel, 'L1');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

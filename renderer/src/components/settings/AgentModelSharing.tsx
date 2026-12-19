@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
+import { confirmAction } from "../../utils/appDialog";
 import { useWorkbench } from "../../stores/workbench";
 import type {
   AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, HarnessId, HarnessInfo,
@@ -137,7 +138,12 @@ export const AgentModelSharing: React.FC = () => {
   };
 
   const removeConnection = async (connection: PublicAgentModelConnection) => {
-    if (!window.confirm(`删除「${connection.name}」？使用它的会话下次发送时会暂停并要求重新选择。`)) return;
+    if (!(await confirmAction({
+      title: "删除模型连接？",
+      description: `删除「${connection.name}」？使用它的会话下次发送时会暂停并要求重新选择。`,
+      confirmLabel: "删除连接",
+      tone: "danger",
+    }))) return;
     try {
       await apiClient.deleteAgentModelConnection(connection.id);
       await load();

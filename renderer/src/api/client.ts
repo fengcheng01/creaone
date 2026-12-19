@@ -201,8 +201,9 @@ function normalizeApiBase(rawBaseUrl: string): string {
   return `${trimmed}/api/v1`;
 }
 
-/** 读取已保存的浏览器开发调试连接配置 */
+/** 读取已保存的浏览器开发调试连接配置（仅开发态启用，生产构建剔除 localStorage 凭据回退） */
 export function getSavedDevRuntimeConfig(): RuntimeConfig | null {
+  if (!import.meta.env.DEV) return null;
   try {
     const raw = localStorage.getItem(DEV_STORAGE_KEY);
     if (!raw) return null;
@@ -219,8 +220,9 @@ export function getSavedDevRuntimeConfig(): RuntimeConfig | null {
   }
 }
 
-/** 保存或清除浏览器开发调试连接配置 */
+/** 保存或清除浏览器开发调试连接配置（仅开发态启用） */
 export function saveDevRuntimeConfig(config: RuntimeConfig | null): void {
+  if (!import.meta.env.DEV) return;
   if (!config || !config.baseUrl.trim()) {
     localStorage.removeItem(DEV_STORAGE_KEY);
     return;
@@ -490,9 +492,9 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 4：会话历史事件 -------------------- */
-  public historyPage(sessionId: string, before?: number) {
+  public historyPage(sessionId: string, before?: number, signal?: AbortSignal) {
     const query = "?view=compact" + (before === undefined ? "" : "&before=" + before);
-    return this.request<HistoryPage & { usage: TaskUsage[] }>(`/sessions/${encodeURIComponent(sessionId)}/history${query}`);
+    return this.request<HistoryPage & { usage: TaskUsage[] }>(`/sessions/${encodeURIComponent(sessionId)}/history${query}`, { signal });
   }
 
   public artifactDetail<T>(sessionId: string, kind: "args" | "output" | "table" | "diff", id: string, signal: AbortSignal, query = "", preview?: (value: ArtifactPreview) => void) {
@@ -658,9 +660,10 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 8：风险审批 -------------------- */
-  public listPendingApprovals(sessionId: string): Promise<PendingApprovalRecord[]> {
+  public listPendingApprovals(sessionId: string, signal?: AbortSignal): Promise<PendingApprovalRecord[]> {
     return this.request<PendingApprovalRecord[]>(
-      `/sessions/${encodeURIComponent(sessionId)}/approvals`
+      `/sessions/${encodeURIComponent(sessionId)}/approvals`,
+      { signal }
     );
   }
 
@@ -732,8 +735,8 @@ class CreaOneApiClient {
     return this.request<FileCatalog>(`/sessions/${encodeURIComponent(sessionId)}/files`, { signal });
   }
 
-  public listSnapshots(sessionId: string): Promise<FileSnapshot[]> {
-    return this.request<FileSnapshot[]>(`/sessions/${encodeURIComponent(sessionId)}/snapshots?view=compact`);
+  public listSnapshots(sessionId: string, signal?: AbortSignal): Promise<FileSnapshot[]> {
+    return this.request<FileSnapshot[]>(`/sessions/${encodeURIComponent(sessionId)}/snapshots?view=compact`, { signal });
   }
 
   public revertSnapshot(snapshotId: string, force = false): Promise<RevertSnapshotResult> {
@@ -815,8 +818,8 @@ class CreaOneApiClient {
     );
   }
 
-  public listCheckpoints(sessionId: string): Promise<GitCheckpoint[]> {
-    return this.request<GitCheckpoint[]>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints?view=compact`);
+  public listCheckpoints(sessionId: string, signal?: AbortSignal): Promise<GitCheckpoint[]> {
+    return this.request<GitCheckpoint[]>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints?view=compact`, { signal });
   }
 
   public revertCheckpoint(
@@ -834,8 +837,8 @@ class CreaOneApiClient {
   }
 
   /* -------------------- M2 & M3：多 Agent 派单任务与 Worktree 合并 -------------------- */
-  public listSessionTasks(sessionId: string): Promise<AgentTaskRecord[]> {
-    return this.request<AgentTaskRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks?view=compact`);
+  public listSessionTasks(sessionId: string, signal?: AbortSignal): Promise<AgentTaskRecord[]> {
+    return this.request<AgentTaskRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks?view=compact`, { signal });
   }
 
   public cancelSessionTask(sessionId: string, taskId: string): Promise<CancelTaskResult> {
@@ -1030,9 +1033,9 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 12：两级记忆 -------------------- */
-  public listMemories(workspaceId?: string): Promise<MemoryItem[]> {
+  public listMemories(workspaceId?: string, signal?: AbortSignal): Promise<MemoryItem[]> {
     const qs = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
-    return this.request<MemoryItem[]>(`/memories${qs}`);
+    return this.request<MemoryItem[]>(`/memories${qs}`, { signal });
   }
 
   public createMemory(input: CreateMemoryInput): Promise<MemoryItem> {
@@ -1122,8 +1125,8 @@ class CreaOneApiClient {
   }
 
   /* -------------------- Wave 2：双会话工作浏览器与人工接管 -------------------- */
-  public getBrowserState(sessionId: string): Promise<BrowserSessionState> {
-    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser`);
+  public getBrowserState(sessionId: string, signal?: AbortSignal): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser`, { signal });
   }
 
   public openBrowserUrl(sessionId: string, input: OpenBrowserInput): Promise<BrowserSessionState> {
@@ -1499,8 +1502,8 @@ class CreaOneApiClient {
   }
 
   /** 获取指定会话的全部闭环编排流水线记录（按创建时间倒序） */
-  public listSessionWorkflows(sessionId: string): Promise<WorkflowRun[]> {
-    return this.request<WorkflowRun[]>(`/sessions/${encodeURIComponent(sessionId)}/workflows`);
+  public listSessionWorkflows(sessionId: string, signal?: AbortSignal): Promise<WorkflowRun[]> {
+    return this.request<WorkflowRun[]>(`/sessions/${encodeURIComponent(sessionId)}/workflows`, { signal });
   }
 
   /** 对处于 awaiting_approval 状态的流水线执行审批放行、打回重规划或取消 */

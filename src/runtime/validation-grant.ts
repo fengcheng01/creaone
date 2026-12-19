@@ -10,6 +10,11 @@ import type { WorkerValidationGrant } from './worker-approval.ts';
 
 function quoteArgument(value: string) {
   if (!/[\s"'&|<>;()$`*?[\]]/u.test(value)) return value;
+  // 含 $ 或 ` 时优先使用单引号包裹，与 parseStaticCommand 对双引号内动态展开的拒绝语义保持一致。
+  if (/[$`]/u.test(value) && !value.includes("'")) return "'" + value + "'";
+  if (/[$`]/u.test(value)) {
+    return "'" + value.replaceAll("'", `'"'"'`) + "'";
+  }
   return '"' + value.replaceAll('"', '') + '"';
 }
 
@@ -182,8 +187,30 @@ export function parseStaticMavenCommand(command: string): string[] | undefined {
   return words.slice(1);
 }
 
+/**
+ * 将 Maven 参数规范化为结构化条目并按确定性码点比较，
+ * 绑定选项与参数值为不可拆分二元组且保留 goal 的相对顺序，防止 `-pl deploy` 被重排为生命周期目标。
+ */
 function canonicalArguments(args: readonly string[]) {
-  return [...args].sort((left, right) => left.localeCompare(right));
+  const options: string[] = [];
+  const goals: string[] = [];
+  const pairsWithValue = new Set([
+    '-pl', '--projects', '-f', '--file', '-s', '--settings', '-gs', '--global-settings',
+    '-T', '--threads', '-P', '--activate-profiles', '-rf', '--resume-from',
+  ]);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (pairsWithValue.has(arg)) {
+      const value = i + 1 < args.length ? args[++i] : '';
+      options.push(`opt:${arg}\0${value}`);
+    } else if (arg.startsWith('-')) {
+      options.push(`flag:${arg}`);
+    } else {
+      goals.push(`goal:${arg}`);
+    }
+  }
+  options.sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+  return [...options, ...goals];
 }
 
 export function matchValidationGrant(command: string, grants: readonly WorkerValidationGrant[]) {

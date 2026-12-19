@@ -855,7 +855,7 @@ export class AgentLoop {
             const generationMs = generationEndMs - generationStartMs;
             stats = await collectStepStats(stats, result, generatedCharacters, generationMs);
             const finish = await result.finishReason;
-            if (this.gate.hasPending(sessionId)) throw new ApiError(50001, '仍有未处理的工具审批');
+            if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
             return { result, toolCount, stepText, finish };
           } catch (error) {
@@ -1322,7 +1322,7 @@ export class AgentLoop {
       tools.run_project_action = tool({
         description: worker
           ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译、指定测试类或 npm ci/build/test 准备与验证动作，使用当前 Worktree 和冻结预设。未获批动作仍需用户确认。'
-          : '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
+          : '运行本机配置中的 Maven 编译或指定测试类验证预设。标准/工作区模式下每次执行须获得用户批准，完整访问下直接执行。',
         inputSchema: projectActionInputSchema,
         execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId,
           () => this.runProjectAction(turn, root, actionId, toolCallId), true),

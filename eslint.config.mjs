@@ -68,11 +68,32 @@ export default [
   { files: ['src/shared/**/*.{ts,tsx,cts}'], rules: restrict([noHost, noRuntime(false), contractOnly]) },
   {
     files: ['renderer/src/**/*.{ts,tsx,cts}'],
-    rules: restrict([{
-      group: ['**/../src/**'],
-      dynamic: String.raw`(?:^|\/)\.\.\/src\/`,
-      allowTypeImports: true,
-      message: '前端只能以 `import type` 引用共享契约，不得在运行时依赖后端代码。',
-    }, frontendOnly]),
+    rules: {
+      ...restrict([{
+        group: ['**/../src/**'],
+        dynamic: String.raw`(?:^|\/)\.\.\/src\/`,
+        allowTypeImports: true,
+        message: '前端只能以 `import type` 引用共享契约，不得在运行时依赖后端代码。',
+      }, frontendOnly]),
+      'no-restricted-globals': ['error',
+        { name: 'alert', message: 'Electron 渲染层请使用应用内弹窗替代 alert。' },
+        { name: 'confirm', message: '请使用 appDialog.confirmAction 替代原生 confirm。' },
+        { name: 'prompt', message: 'Electron 不支持 window.prompt，请使用 appDialog.promptInput 或 chooseOption。' },
+      ],
+      'no-restricted-syntax': ['error',
+        {
+          selector: String.raw`ImportExpression[source.value=/(?:^|\/)\.\.\/src\//]`,
+          message: '前端只能以 `import type` 引用共享契约，不得在运行时依赖后端代码。',
+        },
+        {
+          selector: String.raw`ImportExpression[source.value=/^(?:node:|electron(?:\/|$))/]`,
+          message: '前端不得直接使用 Node 内置模块或 Electron，数据读写经 HTTP/SSE 与 preload 桥完成。',
+        },
+        {
+          selector: `MemberExpression[object.name=/^(?:window|globalThis|self)$/][property.name=/^(?:alert|confirm|prompt)$/]`,
+          message: 'Electron 渲染层禁止调用原生 alert / confirm / prompt，请改用 utils/appDialog。',
+        },
+      ],
+    },
   },
 ];

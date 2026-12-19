@@ -12,6 +12,7 @@ import { Sidebar } from "./components/Sidebar";
 import { DeliverableProvider } from "./components/Deliverable";
 import { ChatStage } from "./components/ChatStage";
 import { ToastContainer } from "./components/ToastContainer";
+import { AppDialogHost } from "./components/AppDialogHost";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   clampRightPanelWidth,
@@ -220,6 +221,7 @@ const WorkbenchShell: React.FC = () => {
       )}
       {settingsOpen && <ErrorBoundary scope="设置"><Suspense fallback={null}><SettingsModal /></Suspense></ErrorBoundary>}
       <ToastContainer />
+      <AppDialogHost />
     </div>
   );
 };

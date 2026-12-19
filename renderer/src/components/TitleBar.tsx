@@ -194,7 +194,7 @@ export const TitleBar: React.FC<{
               role="tab"
               aria-selected={mainView === "chat"}
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
-              onClick={() => { if (confirmLeaveStudio()) setMainView("chat"); }}
+              onClick={() => { void confirmLeaveStudio().then((ok) => { if (ok) setMainView("chat"); }); }}
             >
               <MessageSquare size={14} /> 对话
             </button>

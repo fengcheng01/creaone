@@ -929,3 +929,41 @@ test('HTTP 接口可管理角色、图版本，并对 B 模式返回待确认候
   assert.ok(trigger.data.candidates.some(candidate => candidate.graphId === saved.data.graphId));
   assert.equal((await request('/sessions/' + session.id + '/dags')).data.length, 0);
 });
+
+test('DAG 并行写入校验不漏检 z-serial 与 a-worktree 配对，且 editQueuedPrompt 持久化 prompt 与事件正文', t => {
+  const parallel = validateDag({
+    schemaVersion: 1,
+    graphId: 'g-parallel',
+    name: '并行写入检查',
+    description: '',
+    execution: { maxConcurrency: 2, failStrategy: 'stop' },
+    triggers: { mode: 'manual', keywords: [], excludeKeywords: [], workspaceKinds: [] },
+    reworkRules: [],
+    nodes: [
+      { id: 'z-serial', kind: 'agent', title: '串行写', role: '后端', prompt: '执行', access: 'serial_write',
+        moduleRef: null, harnessId: null, modelId: null, x: 0, y: 0, assignmentTargets: [] },
+      { id: 'a-worktree', kind: 'agent', title: '隔离写', role: '前端', prompt: '执行', access: 'worktree_write',
+        moduleRef: null, harnessId: null, modelId: null, x: 200, y: 0, assignmentTargets: [] },
+    ],
+    edges: [],
+  });
+  assert.equal(parallel.ok, false);
+  assert.ok(parallel.issues.some(issue => issue.code === 'parallel_write'));
+
+  const { engine, store } = engineFixture(t);
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  const queued = engine.queue('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '旧需求',
+    triggerSource: 'manual', triggerReason: '编辑队列测试',
+  });
+  engine.editQueuedPrompt(queued.id, '新需求');
+  assert.equal(engine.run(queued.id).prompt, '新需求');
+  const row = store.get(
+    `SELECT payload_json FROM events
+     WHERE session_id=? AND type='user_message' AND json_valid(payload_json)
+       AND json_extract(payload_json, '$.turnId')=?
+     ORDER BY seq DESC LIMIT 1`,
+    'session', queued.turnId,
+  );
+  assert.equal(JSON.parse(row.payload_json).content, '新需求');
+});

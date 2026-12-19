@@ -10,14 +10,14 @@ import type { Plugin } from "vite";
 /**
  * 生产构建的内容安全策略。渲染层只从自身加载脚本与样式；数据与图片附件经回环地址上的运行时读写，
  * 所以运行时地址必须出现在 connect-src、img-src 与 media-src 里；样式需要内联（React 的行内样式），
- * 图片另允许 data: 与 blob:（附件预览与截图）以及模型输出里的 https: 远程图片。
+ * 图片另允许 data: 与 blob:（附件预览与截图），默认禁止任意第三方 https: 外图以防提示词注入静默外泄。
  * connect-src 不含 'self'：页面由 file:// 加载，'self' 等于放行读取任意本地文件。
  */
 export const contentSecurityPolicy = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https: http://127.0.0.1:*",
+  "img-src 'self' data: blob: http://127.0.0.1:*",
   "media-src 'self' blob: http://127.0.0.1:*",
   "font-src 'self' data:",
   "connect-src http://127.0.0.1:*",

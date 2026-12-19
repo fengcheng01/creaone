@@ -578,3 +578,29 @@ test('转发链路不把 200 当成通过：非 SSE、空流、只有文本、�
   assert.match(limited.phases.toolCalling.error.message, /本机转发器未放行/u);
   assert.equal(requests, 1);
 });
+
+test('本机转发拒绝非法 Host 头（防 DNS Rebinding）', async t => {
+  const relay = await startLocalModelRelay();
+  t.after(() => relay.close());
+  const lease = relay.issue({
+    connectionId: 'host-check', revision: 'rev', protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1:9',
+    apiKey: 'secret', authMode: 'x-api-key', modelId: 'claude-test',
+  });
+  const parsed = new URL(lease.baseUrl);
+  const { request: httpRequest } = await import('node:http');
+  const status = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      hostname: parsed.hostname,
+      port: Number(parsed.port),
+      path: parsed.pathname + '/v1/messages',
+      method: 'POST',
+      headers: { Host: 'evil.example:' + parsed.port, 'Content-Type': 'application/json' },
+    }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end('{}');
+  });
+  assert.equal(status, 403);
+});

@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { isLoopbackHostHeader } from '../platform/loopback.ts';
 import type { AgentModelAuthMode, AgentModelProtocol, ModelCheckErrorKind } from '../shared/contract.ts';
 import {
   anthropicSseFromChatResponse, anthropicToChatCompletionRequest, BoundedChatReasoningCache,
@@ -222,9 +223,30 @@ async function boundedText(response: Response, maxBytes: number) {
   return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
 }
 
-async function writeResponseBody(response: ServerResponse, body: AsyncIterable<string>) {
+/** 等待响应可继续写入；若对端断开或请求已中止则立即返回 false，避免 drain 永远悬挂。 */
+function waitForDrain(response: ServerResponse, signal: AbortSignal): Promise<boolean> {
+  if (response.destroyed || response.writableEnded || signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>(resolve => {
+    const finish = (ok: boolean) => {
+      response.off('drain', onDrain);
+      response.off('close', onDone);
+      response.off('error', onDone);
+      signal.removeEventListener('abort', onDone);
+      resolve(ok);
+    };
+    const onDrain = () => finish(true);
+    const onDone = () => finish(false);
+    response.once('drain', onDrain);
+    response.once('close', onDone);
+    response.once('error', onDone);
+    signal.addEventListener('abort', onDone, { once: true });
+  });
+}
+
+async function writeResponseBody(response: ServerResponse, body: AsyncIterable<string>, signal: AbortSignal) {
   for await (const chunk of body) {
-    if (!response.write(chunk)) await new Promise<void>(resolve => response.once('drain', resolve));
+    if (response.destroyed || response.writableEnded || signal.aborted) break;
+    if (!response.write(chunk) && !(await waitForDrain(response, signal))) break;
   }
 }
 
@@ -311,7 +333,7 @@ async function forwardAnthropicToChat(
     try {
       await writeResponseBody(response, anthropicSseFromChatResponse(
         upstream, grant.modelId, controller.signal, maxResponseBytes, grant.reasoningCache,
-      ));
+      ), controller.signal);
       response.end();
     } catch (error) {
       if (controller.signal.aborted || response.destroyed) {
@@ -461,7 +483,8 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
           sendError(response, 502, 'response_too_large', '模型响应超过本机转发大小上限');
           return;
         }
-        if (!response.write(chunk)) await new Promise<void>(resolve => response.once('drain', resolve));
+        if (response.destroyed || response.writableEnded || controller.signal.aborted) break;
+        if (!response.write(chunk) && !(await waitForDrain(response, controller.signal))) break;
       }
     }
     response.end();
@@ -477,7 +500,12 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
 export async function startLocalModelRelay(): Promise<LocalModelRelay> {
   const grants = new Map<string, Grant>();
   let baseUrl = '';
+  let listeningPort = 0;
   const server = createServer((request, response) => {
+    if (!isLoopbackHostHeader(request.headers.host, listeningPort)) {
+      sendError(response, 403, 'invalid_host', '不允许的请求主机头');
+      return;
+    }
     const path = request.url ?? '';
     const match = /^\/creaone-model\/([^/]+)/u.exec(path);
     const grant = match ? grants.get(match[1]) : undefined;
@@ -496,7 +524,8 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
       resolve();
     });
   });
-  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  listeningPort = (server.address() as AddressInfo).port;
+  baseUrl = `http://127.0.0.1:${listeningPort}`;
   const cleanup = setInterval(() => {
     const now = Date.now();
     for (const [id, grant] of grants) {

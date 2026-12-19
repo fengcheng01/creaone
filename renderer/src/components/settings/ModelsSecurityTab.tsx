@@ -13,6 +13,7 @@ import type {
   ProcessMemoryDiagnostic
 } from "../../types/contract";
 import { DatabaseStorage } from "./DatabaseStorage";
+import { confirmAction } from "../../utils/appDialog";
 import { ModelCheckPanel } from "./ModelCheckPanel";
 import { modelCheckKey, providerCheckTarget, recordModelCheck } from "../../utils/modelCheck";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
@@ -232,8 +233,12 @@ export const ModelsSecurityTab: React.FC = () => {
   const handleSelectDefaultPermission = async (mode: DefaultPermissionMode) => {
     if (savingDefaultPerm || mode === currentDefaultPermission) return;
     // 首次把“完整访问”设为新会话默认时，明确提示作用范围与旧会话不受影响。
-    if (mode === "full" && currentDefaultPermission !== "full" &&
-        !window.confirm("将「完整访问」设为新会话默认后，之后新建的会话会自动放行非红线操作（含常规复合命令、构建测试、跨目录读写与已启用 MCP），绝对红线仍直接拒绝。已存在的会话保持各自当前权限，不会自动升级。确定继续？")) {
+    if (mode === "full" && currentDefaultPermission !== "full" && !(await confirmAction({
+      title: "将「完整访问」设为新会话默认？",
+      description: "之后新建的会话会自动放行非红线操作（含常规复合命令、构建测试、跨目录读写与已启用 MCP），绝对红线仍直接拒绝。已存在的会话保持各自当前权限，不会自动升级。",
+      confirmLabel: "确定继续",
+      tone: "danger",
+    }))) {
       return;
     }
     setSavingDefaultPerm(true);

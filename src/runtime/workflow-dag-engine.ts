@@ -641,13 +641,46 @@ export class DagWorkflowEngine {
     const run = this.run(runId);
     if (run.status !== 'queued') throw new ApiError(40901, '该运行已出队，不能再修改需求');
     run.prompt = prompt;
-    return this.save(run);
+    run.revision++;
+    run.updatedAt = now();
+    this.store.transaction(() => {
+      const updated = this.store.run(
+        `UPDATE dag_workflow_runs SET prompt=?,revision=?,updated_at=? WHERE id=? AND status='queued'`,
+        run.prompt, run.revision, run.updatedAt, run.id,
+      );
+      if (updated.changes === 0) throw new ApiError(40901, '该运行已出队，不能再修改需求');
+      // 同步更新入队时写入的用户消息事件正文，避免重新加载历史与执行内容不一致。
+      const row = this.store.get<{ id: string; payload_json: string }>(
+        `SELECT id, payload_json FROM events
+         WHERE session_id=? AND type='user_message' AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.turnId')=?
+         ORDER BY seq DESC LIMIT 1`,
+        run.sessionId, run.turnId,
+      );
+      if (row) {
+        try {
+          const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+          payload.content = prompt;
+          this.store.run(`UPDATE events SET payload_json=? WHERE id=?`, JSON.stringify(payload), row.id);
+        } catch {
+          // 历史事件损坏时不阻塞队列更新。
+        }
+      }
+    });
+    this.publishRun(run);
+    return run;
+  }
+
+  private cleanupRunResources(runId: string) {
+    this.validationGrants.delete(runId);
+    this.runControllers.delete(runId);
   }
 
   cancelQueued(runId: string) {
     const run = this.run(runId);
     if (run.status !== 'queued') return run;
     run.status = 'cancelled';
+    this.cleanupRunResources(runId);
     return this.save(run);
   }
 
@@ -779,16 +812,40 @@ export class DagWorkflowEngine {
         const validated = await this.validateFinalCandidate(run, runController.signal);
         // 最终验证期间用户可能已经停止运行。终态和报告只能由仍有效的这次运行提交。
         if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
-        if ((run.workflow.requiredActions?.length ?? 0) > 0) {
-          // 项目验证可能执行任意脚本，结束前再核对一次，防止通过验证后产物被改写。
-          const finalIssues = await this.verifyMergedArtifacts(runId);
-          if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
-          if (finalIssues.length) {
-            this.blockForMergeVerification(runId, finalIssues);
-            return;
+        if (validated === 'needs_approval') {
+          const decisionNodeIds = [...run.state.decisions].reverse()
+            .filter(item => item.validationActions?.length)
+            .map(item => item.nodeId);
+          const candidateNodeId = decisionNodeIds.find(id => run.workflow.nodes.some(node => node.id === id && node.kind === 'approval'))
+            ?? [...run.workflow.nodes].reverse().find(node => node.kind === 'approval' && run.state.nodes[node.id]?.status === 'completed')?.id;
+          if (candidateNodeId) {
+            const nodeState = run.state.nodes[candidateNodeId];
+            if (nodeState) {
+              nodeState.status = 'awaiting_approval';
+              nodeState.attempts.push({
+                id: randomUUID(), number: nodeState.attempts.length + 1,
+                status: 'running', startedAt: now(),
+              });
+              run.status = 'awaiting_approval';
+              run.error = undefined;
+              this.save(run);
+              this.options.onSettled?.(run.sessionId, run.status);
+              return;
+            }
           }
+          run.status = 'blocked';
+        } else {
+          if ((run.workflow.requiredActions?.length ?? 0) > 0) {
+            // 项目验证可能执行任意脚本，结束前再核对一次，防止通过验证后产物被改写。
+            const finalIssues = await this.verifyMergedArtifacts(runId);
+            if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
+            if (finalIssues.length) {
+              this.blockForMergeVerification(runId, finalIssues);
+              return;
+            }
+          }
+          run.status = validated === 'passed' ? 'completed' : 'blocked';
         }
-        run.status = validated ? 'completed' : 'blocked';
       } catch (error) {
         if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
         run.status = 'blocked';
@@ -802,7 +859,7 @@ export class DagWorkflowEngine {
         });
         this.publishRun(run);
         this.deliverReports(run.id);
-        this.runControllers.delete(runId);
+        this.cleanupRunResources(runId);
       } else {
         this.save(run);
       }
@@ -883,15 +940,15 @@ export class DagWorkflowEngine {
    * 每条通过结果都必须绑定到同一份最终内容。后续验证改变工作区时，用原审批复验受影响的旧结果；
    * 单条命令连续两次仍改变内容、复验失败或无法收敛都会阻断，不把更早的通过结果记到最终内容上。
    */
-  private async validateFinalCandidate(run: DagWorkflowRun, signal: AbortSignal) {
+  private async validateFinalCandidate(run: DagWorkflowRun, signal: AbortSignal): Promise<'passed' | 'blocked' | 'needs_approval'> {
     run.state.validations ??= [];
     const required = [...new Set(run.workflow.requiredActions ?? [])] as ProjectActionId[];
-    if (!required.length) return true;
-    if (signal.aborted) return false;
+    if (!required.length) return 'passed';
+    if (signal.aborted) return 'blocked';
     const rootPath = this.store.workspace(run.workspaceId).rootPath;
     if (!rootPath) {
       run.error = '模板声明了必需项目验证，但当前工作区没有可用目录';
-      return false;
+      return 'blocked';
     }
     const grants = this.validationGrants.get(run.id) ?? [];
     const freshConfig = () => this.store.getWorkspaceProjectActions(run.workspaceId);
@@ -916,13 +973,13 @@ export class DagWorkflowEngine {
       run.state.validations = [...run.state.validations.filter(item => item.actionId !== actionId), result];
     };
     let contentDigest = await captureContent('最终交付内容');
-    if (signal.aborted) return false;
-    if (!contentDigest) return false;
+    if (signal.aborted) return 'blocked';
+    if (!contentDigest) return 'blocked';
 
     // 每轮只复验与当前内容不一致的结果；有界重试防止多条命令反复改写工作区时无限执行。
     for (let pass = 0; pass <= required.length; pass++) {
       for (const actionId of required) {
-        if (signal.aborted) return false;
+        if (signal.aborted) return 'blocked';
         const configurationDigest = currentDigest(actionId);
         const previous = results.get(actionId);
         if (previous?.status === 'passed' && previous.contentDigest === contentDigest &&
@@ -930,30 +987,30 @@ export class DagWorkflowEngine {
         const grant = grants.find(item => item.actionId === actionId);
         if (!grant) {
           run.error = `必需验证 ${actionId} 还没有得到人工批准，不能继续交付`;
-          return false;
+          return 'needs_approval';
         }
         if (!grant.configurationDigest || configurationDigest !== grant.configurationDigest) {
           run.error = `必需验证 ${actionId} 的命令或运行配置在批准后发生变化，需要重新确认`;
-          return false;
+          return 'needs_approval';
         }
         const staleRerun = previous?.status === 'passed' && previous.contentDigest !== contentDigest;
         let rerun = false;
         let testedDigest: string = contentDigest;
         let output!: Awaited<ReturnType<typeof executeProjectAction>>;
         for (let attempt = 0; attempt < 2; attempt++) {
-          if (signal.aborted) return false;
+          if (signal.aborted) return 'blocked';
           output = await executeProjectAction(
             actionId, freshConfig(), rootPath, signal, this.options.projectActionExecutor, () =>
               !signal.aborted && currentDigest(actionId) === grant.configurationDigest,
           );
-          if (signal.aborted) return false;
+          if (signal.aborted) return 'blocked';
           if (currentDigest(actionId) !== grant.configurationDigest) {
             run.error = `必需验证 ${actionId} 执行期间配置发生变化，结果已作废`;
-            return false;
+            return 'needs_approval';
           }
           const after = await captureContent(`必需验证 ${actionId} 后的工作区内容`);
-          if (signal.aborted) return false;
-          if (!after) return false;
+          if (signal.aborted) return 'blocked';
+          if (!after) return 'blocked';
           if (output.status !== 'passed') {
             contentDigest = after;
             record(actionId, {
@@ -961,7 +1018,7 @@ export class DagWorkflowEngine {
               configDigest: grant.configurationDigest, contentDigest: testedDigest, executedAt: output.executedAt,
             });
             run.error = `必需验证 ${actionId} 未通过：${output.summary}`;
-            return false;
+            return 'blocked';
           }
           if (after === testedDigest) {
             contentDigest = after;
@@ -979,7 +1036,7 @@ export class DagWorkflowEngine {
             configDigest: grant.configurationDigest, contentDigest: testedDigest, executedAt: output.executedAt,
           });
           run.error = `必需验证 ${actionId} 连续两次执行后工作区内容发生变化，结果已过期，禁止交付`;
-          return false;
+          return 'blocked';
         }
         const notes = [
           ...(rerun ? ['命令执行期间工作区内容有变化，已按变化后的内容重新执行'] : []),
@@ -993,8 +1050,8 @@ export class DagWorkflowEngine {
         contentDigest = testedDigest;
       }
       const finalContentDigest = await captureContent('最终交付内容');
-      if (signal.aborted) return false;
-      if (!finalContentDigest) return false;
+      if (signal.aborted) return 'blocked';
+      if (!finalContentDigest) return 'blocked';
       contentDigest = finalContentDigest;
       if (required.every(actionId => {
         const result = results.get(actionId);
@@ -1005,7 +1062,7 @@ export class DagWorkflowEngine {
           const result = results.get(actionId);
           return result ? { ...result, finalContentDigest } : item;
         });
-        return true;
+        return 'passed';
       }
     }
     const stale = required.filter(actionId => {
@@ -1017,7 +1074,7 @@ export class DagWorkflowEngine {
     run.error = stale.length
       ? `必需验证 ${stale.join('、')} 的结果没有绑定到同一份最终内容，已过期，禁止交付`
       : '必需验证结果未能在稳定工作区上全部通过，已过期，禁止交付';
-    return false;
+    return 'blocked';
   }
 
   private async dispatchNode(runId: string, nodeId: string, attemptId: string) {
@@ -1780,6 +1837,7 @@ export class DagWorkflowEngine {
     }
     run.status = 'cancelled';
     run.error = undefined;
+    this.cleanupRunResources(runId);
     this.save(run);
     this.options.onSettled?.(run.sessionId, run.status);
     // 先把不可交付的终态落盘，再等待任务真正退出。迟到的 Worker 或验证回调会重新读取状态并退出。

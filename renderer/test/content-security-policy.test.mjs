@@ -27,9 +27,9 @@ test("数据与图片附件经回环地址上的运行时加载，两个指令�
   for (const name of ["connect-src", "img-src"]) {
     assert.ok(directives().get(name).includes("http://127.0.0.1:*"), `${name} 应放行运行时地址`);
   }
-  // 截图、附件预览与模型输出里的远程图片。
+  // 仅允许本地回环地址、附件预览与截图，阻断任意第三方 https: 外图防提示词注入静默外泄。
   assert.deepEqual(directives().get("img-src").filter(source => source !== "http://127.0.0.1:*"),
-    ["'self'", "data:", "blob:", "https:"]);
+    ["'self'", "data:", "blob:"]);
 });
 
 test("视频产物只允许从自身、blob 与回环地址运行时加载", () => {

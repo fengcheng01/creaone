@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, openSync, writeSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
 import type { DeliverableResult, ProcessMemoryDiagnostic, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
 import { buildProcessMemoryDiagnostic, parsePsProcesses, parseWindowsProcesses } from '../src/shared/desktop-processes.ts';
 import type { SystemProcess } from '../src/shared/desktop-processes.ts';
+import { dataHome, hostPathProtection, realHostPath } from '../src/platform/paths.ts';
 import { inspectDeliverable } from '../src/runtime/deliverables.ts';
 import { basename, extname, join } from 'node:path';
 import { types } from 'node:util';
@@ -88,11 +89,24 @@ function logMainError(event: 'uncaughtException' | 'unhandledRejection' | 'boots
     ...(typeof code === 'string' && crashCodes.has(code) && { code }), ...(summary && { summary }) });
 }
 
+/** 校验诊断采样文件路径，拒绝受保护目录与符号链接目标。 */
+function safeMetricsTracePath(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const resolved = realHostPath(raw);
+    if (hostPathProtection(resolved, dataHome())) return null;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
 /** 性能基线专用的被动采样：仅设置 CREAONE_METRICS_FILE 时启用，不改变正常运行时行为。 */
 function startMetricsTrace() {
-  const file = process.env.CREAONE_METRICS_FILE;
+  const file = safeMetricsTracePath(process.env.CREAONE_METRICS_FILE);
   if (!file || metricsTraceTimer) return;
   metricsTraceTimer = setInterval(() => {
+    let fd: number | undefined;
     try {
       const metrics = app.getAppMetrics().map(metric => ({
         pid: metric.pid,
@@ -101,12 +115,19 @@ function startMetricsTrace() {
         workingSetKb: metric.memory.workingSetSize,
         ...(typeof metric.memory.privateBytes === 'number' ? { privateKb: metric.memory.privateBytes } : {}),
       }));
-      appendFileSync(file, JSON.stringify({
+      const flags = fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT |
+        (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+      fd = openSync(file, flags, 0o600);
+      writeSync(fd, JSON.stringify({
         timestamp: Date.now(), pid: process.pid, platform: process.platform, arch: process.arch,
         version: app.getVersion(), metrics,
-      }) + '\n', 'utf8');
+      }) + '\n', undefined, 'utf8');
     } catch {
-      // 诊断文件不可写时不影响应用。
+      // 诊断文件不可写或被替换为链接时不影响应用。
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* 忽略关闭错误 */ }
+      }
     }
   }, 500);
   metricsTraceTimer.unref();
@@ -228,7 +249,8 @@ async function createWorkbenchWindow() {
   if (window && !window.isDestroyed()) return window;
   if (windowCreating) return windowCreating;
   const creating = (async () => {
-    const dev = process.env.VITE_DEV_SERVER_URL;
+    // 打包版彻底忽略开发服务器地址，避免外部环境变量绕过 ASAR 完整性与 Fuses。
+    const dev = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
     const devTools = devToolsEnabled(dev, process.env.CREAONE_DEVTOOLS);
     const target = new BrowserWindow({
       ...workbenchBounds(), minWidth: 840, minHeight: 600, show: false, frame: false,
@@ -705,8 +727,12 @@ function setupIpc() {
       || (sha256 !== undefined && typeof sha256 !== 'string')) {
       return { ok: false, error: '更新包参数无效' };
     }
+    const candidate = { url, fileName, ...(sha256 ? { sha256 } : {}) };
+    if (!runtime?.verifyUpdateAsset(candidate)) {
+      return { ok: false, error: '更新包未通过最新清单校验，请重新检查更新' };
+    }
     // 下载进度只能单向从主进程推出：渲染层通过 preload 订阅同名事件。
-    return installer.download({ url, fileName, ...(sha256 ? { sha256 } : {}) }, progress => {
+    return installer.download(candidate, progress => {
       if (!window || window.isDestroyed()) return;
       window.webContents.send('creaone:update-progress', progress);
     });
@@ -731,7 +757,8 @@ function trayIcon() {
 }
 
 async function bootstrap() {
-  const dev = process.env.VITE_DEV_SERVER_URL;
+  // 打包版强制从 ASAR 内的构建产物加载，禁止外部 VITE_DEV_SERVER_URL 劫持。
+  const dev = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
   rendererUrl = dev ? new URL(dev) : pathToFileURL(join(app.getAppPath(), 'renderer', 'dist', 'index.html'));
   if (dev && (!['http:', 'https:'].includes(rendererUrl.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(rendererUrl.hostname) ||
     rendererUrl.username || rendererUrl.password)) {

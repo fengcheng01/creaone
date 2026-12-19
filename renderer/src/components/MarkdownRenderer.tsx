@@ -294,6 +294,17 @@ export function AnswerProse({
   );
 }
 
+/** 判断图片地址是否为本地安全来源；阻止第三方远程图片自动发起请求导致提示词注入静默外泄。 */
+function isSafeLocalImageSrc(src: string | undefined): boolean {
+  if (!src) return false;
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  if (/^(?:data:image\/|blob:)/iu.test(trimmed)) return true;
+  if (/^https?:\/\/127\.0\.0\.1(?::\d+)?\//iu.test(trimmed)) return true;
+  if (/^[a-z][a-z\d+.-]*:/iu.test(trimmed) || trimmed.startsWith('//')) return false;
+  return true;
+}
+
 /**
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
  * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
@@ -301,7 +312,19 @@ export function AnswerProse({
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, localPreview, onLinkError }) {
   const components = useMemo<Components>(
     () => ({
-      ...(localPreview ? { img: ({ alt }: { alt?: string }) => <span>[图片 · {alt || "已阻止外部加载"}]</span> } : {}),
+      img: ({ alt, src, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) => {
+        if (localPreview) return <span>[图片 · {alt || "已阻止外部加载"}]</span>;
+        if (!isSafeLocalImageSrc(src)) {
+          let label = alt || "外部图片";
+          try {
+            if (src) label = alt ? `${alt} · ${new URL(src).hostname}` : new URL(src).hostname;
+          } catch {
+            // 保留回退文本
+          }
+          return <span>[已阻止自动加载外部图片 · {label}]</span>;
+        }
+        return <img src={src} alt={alt ?? ""} {...props} />;
+      },
       p({ children, node: _node, ...props }) {
         return <p {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></p>;
       },

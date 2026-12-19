@@ -20,6 +20,7 @@ import {
   parseSurefireSummary
 } from '../src/tools/project-actions.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
+import { matchValidationGrant } from '../src/runtime/validation-grant.ts';
 
 function fixture(t) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-验证 动作-')));
@@ -575,4 +576,14 @@ test('Agent 取消验证时等候执行器清理并落盘，再结束轮次', as
   assert.equal(output?.status, 'aborted');
   assert.equal(events.at(-1).data.finishReason, 'aborted');
   assert.deepEqual((await env.api(route + '/events')).find(event => event.type === 'tool_result').payload.output, output);
+});
+
+test('验证授权 Maven 参数绑定 -pl 选项值，拒绝目标重排为生命周期 goal', () => {
+  const grants = [{
+    actionId: 'compile',
+    label: '编译',
+    command: 'mvn -B test-compile -pl deploy -am',
+  }];
+  assert.ok(matchValidationGrant('mvn -B -am -pl deploy test-compile', grants));
+  assert.equal(matchValidationGrant('mvn -B -pl test-compile deploy -am', grants), undefined);
 });

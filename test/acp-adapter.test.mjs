@@ -1361,3 +1361,18 @@ test('MiMo 手动停止按取消处理，不报「引擎未返回内容」', { t
   });
 });
 
+test('ompLaunchPolicy 拒绝重复参数覆盖（last-wins 绕过审批验收）', () => {
+  assert.equal(ompLaunchPolicy('omp', [
+    'acp', '--approval-mode=always-ask', '--approval-mode=never', '--tools=read,bash',
+  ]), 'bypasses_approval');
+  assert.equal(ompLaunchPolicy('omp', [
+    'acp', '--approval-mode=always-ask', '--tools=read,bash', '--tools=write',
+  ]), 'bypasses_approval');
+  assert.equal(ompLaunchPolicy('omp', [
+    'acp', '--approval-mode=always-ask', '--tools=read,bash', '--tools', 'edit',
+  ]), 'bypasses_approval');
+  assert.equal(ompLaunchPolicy('omp', [
+    'acp', '--approval-mode=always-ask', '--tools=read,bash',
+  ]), 'gated');
+});
+

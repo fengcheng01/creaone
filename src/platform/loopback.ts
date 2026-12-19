@@ -7,6 +7,12 @@ import type { AddressInfo } from 'node:net';
 const blockedPorts = new Set([1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
   6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
 
+export function isLoopbackHostHeader(host: string | undefined, port: number): boolean {
+  if (!host || !Number.isInteger(port) || port <= 0) return false;
+  const normalized = host.trim().toLowerCase();
+  return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}` || normalized === `[::1]:${port}`;
+}
+
 export async function listenLoopback(server: Server, port = 0): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt++) {
     server.listen(port, '127.0.0.1');

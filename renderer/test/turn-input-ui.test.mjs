@@ -259,9 +259,9 @@ test("重试命中原记录：原文已无处可取时放回输入框，否则�
 test("轮次能力与操作变化都有订阅，重连与回到窗口时重新读取；未了结时原队列不能继续", () => {
   assert.match(client, /bind\("turn_input_capabilities_changed", handlers\.onTurnInputCapabilitiesChanged\)/u);
   assert.match(client, /bind\("turn_input_changed", handlers\.onTurnInputChanged\)/u);
-  assert.match(workbench, /onTurnInputCapabilitiesChanged: \(\) => void refreshTurnInput\(sid\)/u);
-  assert.match(workbench, /onTurnInputChanged: \(\) => void refreshTurnInput\(sid\)/u);
-  assert.match(workbench, /onOpen: \(\) => \{\s*void refreshQueue\(sid\);\s*void refreshTurnInput\(sid\);/u);
+  assert.match(workbench, /onTurnInputCapabilitiesChanged: \(\) => \{[\s\S]*?if \(activeSessionIdRef\.current !== sid\) return;[\s\S]*?void refreshTurnInput\(sid\)/u);
+  assert.match(workbench, /onTurnInputChanged: \(\) => \{[\s\S]*?if \(activeSessionIdRef\.current !== sid\) return;[\s\S]*?void refreshTurnInput\(sid\)/u);
+  assert.match(workbench, /onOpen: \(\) => \{\s*if \(activeSessionIdRef\.current !== sid\) return;\s*void refreshQueue\(sid\);\s*void refreshTurnInput\(sid\);/u);
   assert.match(workbench, /const unsubscribe = window\.creaoneHost\?\.onActivityChanged[\s\S]{0,600}\[activeSessionId, runtimeStatus, syncPendingApprovals, refreshTurnInput\]/u);
   assert.match(chatStage, /priorityPending=\{Boolean\(pendingStopAndSend\(turnInput\)\)\}/u);
   assert.match(queueBar, /disabled=\{busy \|\| !!draft \|\| priorityPending/u);

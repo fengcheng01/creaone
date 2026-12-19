@@ -12,6 +12,7 @@ import { dagEdgePath, validateDagStructure as validateDag } from "../../../../co
 import { apiClient } from "../../api/client";
 import { calculateDagFit, findDagNodePosition } from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { confirmAction, promptInput } from "../../utils/appDialog";
 import "../../styles/dag-studio.css";
 
 type Props = {
@@ -658,14 +659,33 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     if (!attempt) return;
     setBusy(true);
     try {
-      const validationActions = decision === "approve" && (run.workflow.requiredActions?.length ?? 0) > 0
-        && typeof window !== "undefined"
-        ? window.confirm(`本次批准将授权在最终候选上执行：${run.workflow.requiredActions.join("、")}\n确认会同时冻结命令与项目配置。`) ? run.workflow.requiredActions : undefined
-        : run.workflow.requiredActions;
-      if (decision === "approve" && (run.workflow.requiredActions?.length ?? 0) > 0 && !validationActions) {
-        setBusy(false); return;
+      const validationActions = run.workflow.requiredActions;
+      if (decision === "approve" && (run.workflow.requiredActions?.length ?? 0) > 0) {
+        const confirmed = await confirmAction({
+          title: "授权执行必需项目验证？",
+          description: `本次批准将授权在最终候选上执行：${run.workflow.requiredActions!.join("、")}\n确认会同时冻结命令与项目配置。`,
+          confirmLabel: "批准并授权",
+        });
+        if (!confirmed) {
+          setBusy(false);
+          return;
+        }
       }
-      const feedback = decision === "reject" ? window.prompt("停止原因", "用户拒绝继续") ?? "" : "";
+      let feedback = "";
+      if (decision === "reject") {
+        const input = await promptInput({
+          title: "停止原因",
+          description: "可选填写拒绝继续执行的原因。",
+          defaultValue: "用户拒绝继续",
+          confirmLabel: "拒绝并停止",
+          tone: "danger",
+        });
+        if (input === null) {
+          setBusy(false);
+          return;
+        }
+        feedback = input;
+      }
       await apiClient.decideDagNode(run.id, {
         nodeId, attemptId: attempt.id, decision, feedback, expectedRevision: run.revision,
         ...(targetId ? { targetId } : {}), ...(validationActions ? { validationActions } : {}),
@@ -1304,7 +1324,22 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
                   {state?.output && <section className="dag-output-card"><div className="dag-section-title"><span>执行结果</span></div><pre>{state.output}</pre></section>}
                   {nodeEvidence && <details className="dag-evidence-card"><summary><span>完整 Diff</span><small>{evidence && evidence.revision < selectedRun.revision ? "结果可能已更新" : `${nodeEvidence.attempts.length} 次执行`}</small></summary>{nodeEvidence.attempts.map(item => <div key={item.attemptId} className="dag-diff-attempt"><strong>第 {item.number} 次 · {item.taskStatus}</strong>{item.files.map(file => <div key={item.attemptId + file.path} className="dag-diff-file"><div><code>{file.path}</code><span>{file.isNew ? "新增" : file.isDeleted ? "删除" : "修改"} · +{file.additions}/-{file.deletions}</span></div><pre>{file.diffText}{file.diffTruncated ? "\n…（Diff 已截断）" : ""}</pre></div>)}</div>)}{evidence?.truncated && <p className="dag-disclosure-note">本次 Diff 总量超过展示上限，后续文件请在各节点的文件视图中核对。</p>}</details>}
                   {status === "awaiting_approval" && <section className="dag-decision-card"><div className="dag-section-title"><span>等待你的决定</span></div><div className="dag-decision-actions"><button className="dag-button is-primary" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "approve")}>批准并继续</button><button className="dag-button is-danger-quiet" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "reject")}>拒绝并停止</button></div>{reworkTargets.map(target => <button key={target} className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "rework", target)}>返工给 {selectedRun.workflow.nodes.find(item => item.id === target)?.title}</button>)}{!reworkTargets.length && upstream.filter(id => selectedRun.workflow.nodes.find(item => item.id === id)?.access !== "read_only").slice(-1).map(target => <button key={target} className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "rework", target)}>要求上游修改</button>)}</section>}
-                  {!["completed", "cancelled"].includes(selectedRun.status) && (["failed", "blocked"].includes(status) || (selectedRun.status === "blocked" && status === "completed" && node.kind === "agent")) && <button className="dag-button is-primary is-full" type="button" disabled={busy} onClick={async () => { const feedback = status === "completed" ? window.prompt("请说明要修改什么（只有该 Agent 及其下游会重跑）", "") ?? "" : ""; await apiClient.retryDagNode(selectedRun.id, node.id, selectedRun.revision, feedback || undefined).catch(error => setNotice(message(error))); await refreshRuns(); }}>{status === "completed" ? "定向返工并重试" : "显式重试"} </button>}
+                  {!["completed", "cancelled"].includes(selectedRun.status) && (["failed", "blocked"].includes(status) || (selectedRun.status === "blocked" && status === "completed" && node.kind === "agent")) && <button className="dag-button is-primary is-full" type="button" disabled={busy} onClick={async () => {
+                    let feedback = "";
+                    if (status === "completed") {
+                      const input = await promptInput({
+                        title: "定向返工说明",
+                        description: "请说明要修改什么（只有该 Agent 及其下游会重跑）。",
+                        defaultValue: "",
+                        placeholder: "输入修改意见…",
+                        confirmLabel: "开始返工",
+                      });
+                      if (input === null) return;
+                      feedback = input;
+                    }
+                    await apiClient.retryDagNode(selectedRun.id, node.id, selectedRun.revision, feedback || undefined).catch(error => setNotice(message(error)));
+                    await refreshRuns();
+                  }}>{status === "completed" ? "定向返工并重试" : "显式重试"} </button>}
                 </>;
               })() : <div className="dag-inspector-empty"><Workflow size={26} /><strong>选择一个运行节点</strong><span>查看输入、输出、Diff 和恢复证据。</span></div>}
             </div>

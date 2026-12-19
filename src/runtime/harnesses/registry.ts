@@ -1,6 +1,7 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { within } from '../../platform/paths.ts';
 import {
   agentCliEnvironment, refreshAgentCliEnvironment, resolveCliExecutable, runProcess,
   type AgentCliEnvironmentOptions,
@@ -61,6 +62,7 @@ export class HarnessRegistry {
     models: Map<string, number>;
     reported: Map<string, number>;
   }>();
+  private readonly verifiedExecutables = new Map<HarnessId, { fingerprint: string; path: string }>();
   private readonly configFor: (id: HarnessId) => HarnessRuntimeConfig;
   private readonly options: HarnessRegistryOptions;
   private readonly shutdown = new AbortController();
@@ -140,6 +142,7 @@ export class HarnessRegistry {
   private retire(adapter: HarnessAdapter) {
     this.cache.delete(adapter.id);
     this.cacheFingerprints.delete(adapter.id);
+    this.verifiedExecutables.delete(adapter.id);
     const closed = (this.users.get(adapter)?.idle.promise ?? Promise.resolve())
       .then(() => adapter.close?.()).catch(() => {}).finally(() => this.retiring.delete(closed));
     this.retiring.add(closed);
@@ -225,6 +228,47 @@ export class HarnessRegistry {
     return this.startProbe(id, force);
   }
 
+  /**
+   * 优先复用探测阶段已通过 CLI 身份核对的可执行入口（例如 Pi 跳过 PATH 前置 OMP 别名后采纳的官方 Pi），
+   * 手动路径或安装器路径仍严格按指定位置解析，并尊重 excludedRoots 工作区排除约束。
+   */
+  resolveExecutable(
+    id: HarnessId,
+    config?: HarnessRuntimeConfig,
+    options: AgentCliEnvironmentOptions = {},
+  ): string | null {
+    const effective = config ?? this.configFor(id);
+    if (effective?.executablePath?.trim() || effective?.installedExecutablePath?.trim()) {
+      return resolveHarnessExecutable(id, effective, options);
+    }
+    const fingerprint = this.cacheFingerprint(id, effective);
+    const inMemory = this.verifiedExecutables.get(id);
+    const persisted = this.options.probeCache?.get(id);
+    const candidate = inMemory?.fingerprint === fingerprint
+      ? inMemory.path
+      : persisted?.fingerprint === fingerprint && persisted.info.available
+        ? persisted.info.executablePath ?? null
+        : null;
+    if (candidate) {
+      const excluded = (options.excludedRoots ?? []).some(root => {
+        try {
+          return within(realpathSync.native(root), realpathSync.native(candidate));
+        } catch {
+          return within(resolve(root), resolve(candidate));
+        }
+      });
+      if (!excluded) {
+        try {
+          const resolved = realpathSync.native(candidate);
+          if (statSync(resolved).isFile()) return resolved;
+        } catch {
+          // 缓存路径已失效时回退常规解析。
+        }
+      }
+    }
+    return resolveHarnessExecutable(id, effective, options);
+  }
+
   /** 用户显式重新检测：先强制刷新 macOS 的 npm 前缀，再绕过探测缓存。 */
   refreshProbe(id: HarnessId): Promise<HarnessInfo> {
     if (process.platform !== 'darwin') return this.startProbe(id, true);
@@ -265,6 +309,11 @@ export class HarnessRegistry {
           } : {}),
         };
         this.rememberModelWindows(id, resolved, fingerprint);
+        if (resolved.available && resolved.executablePath) {
+          this.verifiedExecutables.set(id, { fingerprint, path: resolved.executablePath });
+        } else {
+          this.verifiedExecutables.delete(id);
+        }
         const enriched = this.withKnownContextWindows(id, resolved);
         if (id !== NATIVE_HARNESS && this.options.probeCache) {
           try {
@@ -453,13 +502,16 @@ const BUILTIN_COMMANDS: Record<string, string> = {
  */
 function ompInstallDirEntry(env: NodeJS.ProcessEnv = process.env): string | null {
   const isWindows = process.platform === 'win32';
-  const entries = ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
+  const entries = isWindows
+    ? ['omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat']
+    : ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
   for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
     if (!base) continue;
     for (const name of entries) {
       const candidate = join(base, 'omp', name);
       try {
         const file = realpathSync.native(candidate);
+        if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
         if (!statSync(file).isFile()) continue;
         accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
         return file;

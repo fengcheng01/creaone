@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FileCheck2, RefreshCw } from "lucide-react";
 import type { WriteRecovery } from "../../../src/shared/contract.ts";
 import { apiClient } from "../api/client";
+import { confirmAction } from "../utils/appDialog";
 import { useComposerText } from "../stores/composerDrafts";
 import { useWorkbench } from "../stores/workbench";
 import { useSessionActivity } from "./TaskCenter";
@@ -50,9 +51,17 @@ export function RecoveryPanel({ sessionId }: { sessionId: string }) {
   if (!visible || (!count && activity?.workflowId && !items?.length)) return null;
   const resolve = async (item: WriteRecovery, decision: "apply" | "keep") => {
     if (busy) return;
-    if (decision === "apply" && !window.confirm(`确认仅补写「${item.filePath}」？将再次核对文件并保留撤销快照。`)) return;
-    if (decision === "keep" && item.canApply &&
-        !window.confirm("保留当前文件并放弃这次补写？保存的待写内容将被清除。")) return;
+    if (decision === "apply" && !(await confirmAction({
+      title: "确认补写文件？",
+      description: `确认仅补写「${item.filePath}」？将再次核对文件并保留撤销快照。`,
+      confirmLabel: "确认补写",
+    }))) return;
+    if (decision === "keep" && item.canApply && !(await confirmAction({
+      title: "放弃这次补写？",
+      description: "保留当前文件并放弃这次补写？保存的待写内容将被清除。",
+      confirmLabel: "保留并放弃",
+      tone: "danger",
+    }))) return;
     setBusy(true);
     try {
       const result = await apiClient.resolveWrite(sessionId, item.id, { decision, observedHash: item.observedHash });

@@ -1,4 +1,5 @@
 import { UsageContext, useUsageFeed } from "./usage";
+import { chooseOption, confirmAction } from "../utils/appDialog";
 import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../../../src/shared/contract.ts";
 import type { CodeLocation } from "../utils/codeQuote";
 import {
@@ -1025,6 +1026,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
   const workflowResyncRef = useRef<Set<string>>(new Set());
   const sessionDetailRequestRef = useRef(0);
+  const sessionDetailAbortRef = useRef<AbortController | null>(null);
+  /** 同步更新活跃会话 Ref 并立即中断旧会话详情请求与待应用的流式增量，消除切换竞态。 */
+  const switchActiveSessionId = useCallback((nextId: string | null) => {
+    activeSessionIdRef.current = nextId;
+    streamBatchRef.current?.clear();
+    sessionDetailAbortRef.current?.abort();
+    sessionDetailAbortRef.current = null;
+    setActiveSessionId(nextId);
+  }, []);
 
   useEffect(() => {
     return window.creaoneHost?.onTraySleepPrepare?.(() => {
@@ -1577,22 +1587,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     const request = ++sessionDetailRequestRef.current;
+    sessionDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionDetailAbortRef.current = controller;
+    const { signal } = controller;
     pageRequest.current++;
     setHistory(initialHistory);
     setLoadingSessionData(true);
     try {
       if (pendingReview.current) await pendingReview.current.catch(() => null);
+      if (signal.aborted || activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
       const approvalSnapshot = approvalSnapshotRef.current!.beginSnapshot(sessionId);
       const [page, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
-        apiClient.historyPage(sessionId),
-        apiClient.listSnapshots(sessionId),
-        apiClient.listCheckpoints(sessionId).catch(() => [] as GitCheckpoint[]),
-        apiClient.listSessionTasks(sessionId).catch(() => [] as AgentTaskRecord[]),
-        apiClient.listSessionWorkflows(sessionId).catch(() => [] as WorkflowRun[]),
-        apiClient.getBrowserState(sessionId).catch(() => null),
-        apiClient.listPendingApprovals(sessionId).catch(() => null as PendingApprovalRecord[] | null)
+        apiClient.historyPage(sessionId, undefined, signal),
+        apiClient.listSnapshots(sessionId, signal),
+        apiClient.listCheckpoints(sessionId, signal).catch(() => [] as GitCheckpoint[]),
+        apiClient.listSessionTasks(sessionId, signal).catch(() => [] as AgentTaskRecord[]),
+        apiClient.listSessionWorkflows(sessionId, signal).catch(() => [] as WorkflowRun[]),
+        apiClient.getBrowserState(sessionId, signal).catch(() => null),
+        apiClient.listPendingApprovals(sessionId, signal).catch(() => null as PendingApprovalRecord[] | null)
       ]);
-      if (activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
+      if (signal.aborted || activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
       updateUsage(sessionId, page.usage);
       const events = page.context.concat(page.events);
       const entries = projectEventsToChatEntries(page.events, harnessesRef.current);
@@ -1664,10 +1679,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setStreamingTurnId(runningEntry?.turnId ?? null);
       if (!runningEntry) setStoppingTurnId(null);
     } catch (err) {
-      if (activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
+      if (controller.signal.aborted || activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
       const msg = err instanceof Error ? err.message : "加载会话详情失败";
       pushToast(msg, "error");
     } finally {
+      if (sessionDetailAbortRef.current === controller) sessionDetailAbortRef.current = null;
       if (activeSessionIdRef.current === sessionId && sessionDetailRequestRef.current === request) {
         setLoadingSessionData(false);
       }
@@ -1718,13 +1734,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveWorkspaceId(targetWorkspaceId);
 
         if (firstSession) {
-          setActiveSessionId(firstSession.id);
+          switchActiveSessionId(firstSession.id);
           setActiveScene(firstSession.scene);
           setActivePermissionMode(normalizePermissionMode(firstSession.permissionMode));
           setRightTab(resolveSceneMeta(firstSession.scene, scenesRef.current).defaultRightTab);
           await loadSessionDetail(firstSession.id);
         } else {
-          setActiveSessionId(null);
+          switchActiveSessionId(null);
           const ws = wsList.find((w) => w.id === targetWorkspaceId);
           const defaultScene: SceneType = ws?.kind === "personal" ? "office" : "coding";
           setActiveScene(defaultScene);
@@ -1786,13 +1802,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       intervalMs: STREAM_FLUSH_INTERVAL_MS,
       schedule: (callback) => window.setTimeout(callback, STREAM_FLUSH_INTERVAL_MS),
       cancel: (handle) => window.clearTimeout(handle as number),
-      apply: (batches) => setChatEntries((prev) => applyStreamBatches(prev, batches)),
+      apply: (batches) => {
+        if (activeSessionIdRef.current !== sid) return;
+        setChatEntries((prev) => applyStreamBatches(prev, batches));
+      },
     });
     streamBatchRef.current = streamBatch;
 
     let connected = false;
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
       onOpen: () => {
+        if (activeSessionIdRef.current !== sid) return;
         void refreshQueue(sid);
         void refreshTurnInput(sid);
         // REST 详情与 SSE 建连之间可能恰好产生审批；建连后立即以服务端挂起集合补齐。
@@ -1800,18 +1820,35 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (connected) void loadUsage(sid);
         connected = true;
       },
-      onTaskUsage: (row) => updateUsage(sid, [row]),
-      onQueueChanged: () => void refreshQueue(sid),
-      onTurnInputCapabilitiesChanged: () => void refreshTurnInput(sid),
-      onTurnInputChanged: () => void refreshTurnInput(sid),
-      beforeEvent: () => streamBatch.flush(),
+      onTaskUsage: (row) => {
+        if (activeSessionIdRef.current !== sid) return;
+        updateUsage(sid, [row]);
+      },
+      onQueueChanged: () => {
+        if (activeSessionIdRef.current !== sid) return;
+        void refreshQueue(sid);
+      },
+      onTurnInputCapabilitiesChanged: () => {
+        if (activeSessionIdRef.current !== sid) return;
+        void refreshTurnInput(sid);
+      },
+      onTurnInputChanged: () => {
+        if (activeSessionIdRef.current !== sid) return;
+        void refreshTurnInput(sid);
+      },
+      beforeEvent: () => {
+        if (activeSessionIdRef.current !== sid) return;
+        streamBatch.flush();
+      },
       onHeartbeat: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         if (!p.replayGap) return;
         // 缓冲区无法补齐时重新读取落库事件，回合结束后再补齐未落库的增量。
         replayGap = true;
         void loadSessionDetail(sid);
       },
       onUserMessage: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         const normalizedAttachments = normalizeEventAttachments(p.attachments, p.attachedFiles);
         setChatEntries((prev) => {
           // 按 turnId 去重，避免乐观消息与 SSE user_message 重复出现
@@ -1878,6 +1915,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setContextStatusMap((prev) => applyContextStatus(prev, p));
       },
       onTurnStarted: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         streamFirstDeltaAtRef.current = null;
         // 新一轮开始后，上一轮的衔接结论不再代表当前上下文。
         setContextStatusMap((prev) => clearContextStatus(prev, p.sessionId));
@@ -2027,14 +2065,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           .catch(() => {});
       },
       onTextDelta: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         bumpLocalStreamRate(sid, p.delta.length);
         streamBatch.push(p.turnId, "text", p.delta);
       },
       onReasoningDelta: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         bumpLocalStreamRate(sid, p.delta.length);
         streamBatch.push(p.turnId, "reasoning", p.delta);
       },
       onToolCall: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setChatEntries((prev) => {
           const base = prev.some((e) => e.turnId === p.turnId && e.role === "assistant")
             ? prev
@@ -2065,6 +2106,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
       },
       onToolResult: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setSessionEvents((prev) => {
           const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
           return [
@@ -2181,6 +2223,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onSnapshotCreated: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setSessionEvents((prev) => {
           const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
           return [
@@ -2327,6 +2370,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       },
       onSubagentStarted: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setChatEntries((prev) => {
           const exists = prev.some((e) => e.turnId === p.turnId && e.role === "assistant");
           const item = {
@@ -2359,6 +2403,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
       },
       onSubagentCompleted: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -2394,6 +2439,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onTurnCompleted: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
         if (p.stats) {
@@ -2454,6 +2500,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       },
       onTurnError: (p) => {
+        if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
         markPendingApprovalsChanged();
@@ -2696,10 +2743,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 刷新会话记忆列表 */
   useEffect(() => {
     if (runtimeStatus !== "online") return;
+    const controller = new AbortController();
     void apiClient
-      .listMemories(activeWorkspaceId ?? undefined)
-      .then(setMemories)
+      .listMemories(activeWorkspaceId ?? undefined, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setMemories(list);
+      })
       .catch(() => {});
+    return () => {
+      controller.abort();
+    };
   }, [activeWorkspaceId, runtimeStatus]);
 
   const activeWorkspace = useMemo(
@@ -2906,7 +2959,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const target = sessions.find((s) => s.id === sessionId);
       if (!target) return;
       if (activeSessionIdRef.current !== target.id) resetActiveSessionData();
-      setActiveSessionId(target.id);
+      switchActiveSessionId(target.id);
       setActiveWorkspaceId(target.workspaceId);
       setActiveScene(target.scene);
       setActivePermissionMode(normalizePermissionMode(target.permissionMode));
@@ -2953,7 +3006,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (firstSess) {
         await selectSession(firstSess.id);
       } else {
-        setActiveSessionId(null);
+        switchActiveSessionId(null);
         const nextScene: SceneType = ws.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
@@ -2973,7 +3026,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSearchQuery("");
         setWorkspaces((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.id);
-        setActiveSessionId(null);
+        switchActiveSessionId(null);
         const nextScene: SceneType = created.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
@@ -3010,7 +3063,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             await selectWorkspace(remaining[0].id);
           } else {
             setActiveWorkspaceId(null);
-            setActiveSessionId(null);
+            switchActiveSessionId(null);
             setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
             resetPendingDraftHarness();
             resetActiveSessionData();
@@ -3059,7 +3112,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSearchQuery("");
         setSessions((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.workspaceId);
-        setActiveSessionId(created.id);
+        switchActiveSessionId(created.id);
         setActiveScene(created.scene);
         setActivePermissionMode(normalizePermissionMode(created.permissionMode));
         draftHarnessManualRef.current = false;
@@ -3112,7 +3165,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
         setSessions((prev) => [session, ...prev.filter((item) => item.id !== session.id)]);
         setActiveWorkspaceId(workspace.id);
-        setActiveSessionId(session.id);
+        switchActiveSessionId(session.id);
         setActiveScene(session.scene);
         setActivePermissionMode(normalizePermissionMode(session.permissionMode));
         setDraftHarnessId(session.activeHarness ?? "creaone-native");
@@ -3197,7 +3250,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (next) {
             await selectSession(next.id);
           } else {
-            setActiveSessionId(null);
+            switchActiveSessionId(null);
             const scene = activeWorkspace?.kind === "personal" ? "office" : "coding";
             setActiveScene(scene);
             setRightTab(resolveSceneMeta(scene, scenesRef.current).defaultRightTab);
@@ -4065,19 +4118,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (trigger?.action === "confirm") {
           const choices = trigger.candidates.filter(candidate => candidate.mode === "recommend");
           let chosen = choices.length === 1 ? choices[0] : undefined;
-          if (choices.length > 1 && typeof window !== "undefined") {
-            const pick = window.prompt(
-              "检测到多个自由编排模板，输入编号运行；留空则发送普通对话：\n" +
-              choices.map((candidate, index) => `${index + 1}. ${candidate.name} v${candidate.revision} — ${candidate.reason}`).join("\n"),
-              ""
-            );
-            const index = Number(pick) - 1;
-            if (Number.isInteger(index)) chosen = choices[index];
+          if (choices.length > 1) {
+            const pickedId = await chooseOption({
+              title: "选择自由编排模板",
+              description: "检测到多个匹配的自由编排模板，选择一个运行；取消则按普通对话发送。",
+              options: choices.map((candidate) => ({
+                id: `${candidate.graphId}@${candidate.revision}`,
+                label: `${candidate.name} v${candidate.revision}`,
+                description: candidate.reason,
+              })),
+              cancelLabel: "发送普通对话",
+            });
+            chosen = choices.find((candidate) => `${candidate.graphId}@${candidate.revision}` === pickedId);
           }
-          if (chosen && typeof window !== "undefined" && window.confirm(
-            `推荐运行「${chosen.name}」v${chosen.revision}\n原因：${chosen.reason}\n\n` +
-            "确认后才会启动，图内人工确认和工具权限仍然有效。"
-          )) {
+          if (chosen && await confirmAction({
+            title: `启动「${chosen.name}」v${chosen.revision}？`,
+            description: `原因：${chosen.reason}\n\n确认后才会启动，图内人工确认和工具权限仍然有效。`,
+            confirmLabel: "启动编排",
+            cancelLabel: "发送普通对话",
+          })) {
             const confirmed = await apiClient.confirmDagTrigger(
               targetSessionId, messageId, content, chosen.graphId, chosen.revision
             ).catch(() => null);
@@ -4281,10 +4340,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 处理 L2/L3 风险审批（含 40401 失效自动收敛） */
   const resolveApproval = useCallback(
     async (approvalId: string, decision: ApprovalDecision, reason?: string) => {
+      const originSessionId = activeSessionIdRef.current;
       setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
       setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, true));
       try {
         const resolved = await apiClient.resolveApproval(approvalId, { decision, reason });
+        if (activeSessionIdRef.current !== originSessionId) return;
         markPendingApprovalsChanged();
         setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
         setChatEntries((prev) =>
@@ -4296,6 +4357,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           })
         );
       } catch (err) {
+        if (activeSessionIdRef.current !== originSessionId) return;
         if (isApprovalExpiredOrNotFoundError(err)) {
           markPendingApprovalsChanged();
           setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
@@ -4313,12 +4375,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, false));
         }
       } finally {
-        setResolvingApprovalIds((prev) => {
-          if (!prev[approvalId]) return prev;
-          const next = { ...prev };
-          delete next[approvalId];
-          return next;
-        });
+        if (activeSessionIdRef.current === originSessionId) {
+          setResolvingApprovalIds((prev) => {
+            if (!prev[approvalId]) return prev;
+            const next = { ...prev };
+            delete next[approvalId];
+            return next;
+          });
+        }
       }
     },
     [markPendingApprovalsChanged, pushToast]

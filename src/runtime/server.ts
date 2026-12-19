@@ -10,7 +10,7 @@ import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
 import type { TaskResultSignal } from './activity-results.ts';
 import { resolveDeliverableWithJobs } from './deliverables.ts';
-import { listenLoopback } from '../platform/loopback.ts';
+import { isLoopbackHostHeader, listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, hostHomeDirectory, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, agentModelConnectionSchema, agentModelConnectionTestSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
@@ -117,6 +117,8 @@ export interface Runtime {
   pendingApprovalIds(): string[];
   /** 返回待审批的会话目标，供桌面通知点击后直达原审批卡片。 */
   pendingApprovalTargets(): Array<{ approvalId: string; sessionId: string }>;
+  /** 核对即将下载的更新包是否与最近一次已校验清单中的当前平台资产完全一致。 */
+  verifyUpdateAsset(asset: { url: string; fileName: string; sha256?: string }): boolean;
   /** 任务状态或审批发生可观察变化时通知桌面宿主，不携带高频流式正文。 */
   subscribeActivity(listener: (change: ActivityChange) => void): () => void;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
@@ -882,7 +884,13 @@ export async function startRuntime({
     }
   }
 
+  let listeningPort = 0;
+  let lastVerifiedUpdateAsset: { url: string; fileName: string; sha256?: string } | null = null;
+
   async function route(req: IncomingMessage, res: ServerResponse) {
+    if (!isLoopbackHostHeader(req.headers.host, listeningPort)) {
+      throw new ApiError(40301, '不允许的请求主机头');
+    }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const method = req.method;
     const origin = req.headers.origin;
@@ -913,7 +921,8 @@ export async function startRuntime({
     const ticketRecord = previewTicket && id ? previewTickets.get(id) : undefined;
     const ticketValid = Boolean(ticketRecord && ticketRecord.expiresAt > Date.now());
     if (method === 'OPTIONS' && origin && req.headers['access-control-request-method']) {
-      if (req.headers['access-control-request-private-network'] === 'true') {
+      // 禁止对 Origin: null 反射 Private-Network 授权，避免恶意 sandbox iframe 绕过隔离。
+      if (origin !== 'null' && req.headers['access-control-request-private-network'] === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
       }
       res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
@@ -1932,7 +1941,15 @@ export async function startRuntime({
       if (action === 'check' && method === 'POST') {
         const { feedUrl } = await readBody(req, updateCheckSchema);
         const url = feedUrl ?? process.env.CREAONE_UPDATE_FEED_URL ?? store.updateConfig().feedUrl;
-        return send(res, await checkUpdate(url, version, shutdown.signal, updateFetch));
+        const checked = await checkUpdate(url, version, shutdown.signal, updateFetch);
+        lastVerifiedUpdateAsset = checked.download
+          ? {
+              url: checked.download.url,
+              fileName: checked.download.fileName,
+              ...(checked.download.sha256 ? { sha256: checked.download.sha256 } : {}),
+            }
+          : null;
+        return send(res, checked);
       }
     }
     if (resource === 'app' && count === 3 && id === 'desktop' && action === 'config') {
@@ -2112,6 +2129,7 @@ export async function startRuntime({
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();
     await listenLoopback(server, port);
+    listeningPort = (server.address() as AddressInfo).port;
     scheduleIndex();
     scheduleVersionCleanup();
     scheduleStorageRetention();
@@ -2130,6 +2148,14 @@ export async function startRuntime({
     desktopConfig: () => store.desktopConfig(),
     pendingApprovalIds: () => gate.listPending().map(row => row.approvalId),
     pendingApprovalTargets: () => gate.listPending().map(row => ({ approvalId: row.approvalId, sessionId: row.sessionId })),
+    verifyUpdateAsset(asset) {
+      if (!lastVerifiedUpdateAsset) return false;
+      return asset.url === lastVerifiedUpdateAsset.url &&
+        asset.fileName === lastVerifiedUpdateAsset.fileName &&
+        (lastVerifiedUpdateAsset.sha256
+          ? asset.sha256 === lastVerifiedUpdateAsset.sha256
+          : asset.sha256 === undefined);
+    },
     subscribeActivity(listener) {
       activityListeners.add(listener);
       return () => { activityListeners.delete(listener); };

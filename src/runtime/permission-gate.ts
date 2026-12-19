@@ -55,6 +55,8 @@ interface Request {
   cwd?: string;
   blockedPath?: string;
   attachmentName?: string;
+  /** 明确要求人工审批（如只读 Worker 越界读取、预算确认），不受完整访问模式自动放行影响。 */
+  requireApproval?: boolean;
 }
 
 type PendingWaiter = {
@@ -179,8 +181,9 @@ export class PermissionGate {
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
     const isGuardrailForced = request.guardrail === 'force_confirm';
-    // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把其他操作变成审批。
-    if (permissionMode === 'full') return Promise.resolve(true);
+    const mustApprove = request.requireApproval === true || request.kind === 'budget';
+    // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
+    if (permissionMode === 'full' && !mustApprove) return Promise.resolve(true);
     const forced = isGuardrailForced || request.allowSession === false;
     const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
     let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;
@@ -383,15 +386,24 @@ export class PermissionGate {
     return { approvalId: id, decision };
   }
 
-  /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行。 */
+  /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行（保留必审与预算确认）。 */
   allowPendingForFullAccess(sessionId: string) {
     for (const entry of [...this.pending.values()]) {
-      if (entry.request.sessionId === sessionId) this.completeEntry(entry.id, 'allow_once');
+      const mustApprove = entry.request.requireApproval === true || entry.request.kind === 'budget';
+      if (entry.request.sessionId === sessionId && !mustApprove) this.completeEntry(entry.id, 'allow_once');
     }
   }
 
   hasPending(sessionId: string) {
     return [...this.pending.values()].some(({ record }) => record.sessionId === sessionId);
+  }
+
+  /** 仅检查指定主轮自身是否有未处理审批，避免后台 Worker 的挂起审批打断主对话。 */
+  hasPendingTurn(sessionId: string, turnId: string) {
+    return [...this.pending.values()].some(entry =>
+      entry.record.sessionId === sessionId &&
+      [...entry.waiters.values()].some(({ request }) =>
+        request.turnId === turnId && !request.taskId && !trustedApplicant(request)));
   }
 
   /** 供编排器判断后台任务是否正在等待人工审批。 */

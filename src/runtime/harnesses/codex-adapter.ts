@@ -154,6 +154,8 @@ class CodexConnection {
     }, false);
     this.ready = this.rpc.request('initialize', { clientInfo: { name: 'creaone', title: 'CreaOne', version: '1.0.0' } })
       .then(() => this.rpc.notify('initialized'));
+    // 防止孤立连接在握手期间取消并关闭时产生未捕获的 Promise 拒绝。
+    void this.ready.catch(() => {});
   }
 
   get alive() { return this.rpc.alive; }

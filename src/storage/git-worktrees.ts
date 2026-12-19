@@ -255,14 +255,14 @@ export class GitWorktrees {
         try { rmdirSync(parent); } catch { break; }
       }
     };
-    const apply = (path: string, next: FileState) => {
+    const apply = (path: string, next: FileState, preserveMode = false) => {
       if (!next) {
         if (info(path)?.isFile()) rmSync(path, { force: true });
       } else {
         if (info(path)?.isDirectory()) rmdirSync(path);
         const first = mkdirSync(dirname(path), { recursive: true });
         if (first) for (let dir = dirname(path); within(first, dir); dir = dirname(dir)) created.add(dir);
-        replaceFile(path, next);
+        replaceFile(path, next, undefined, { preserveMode });
       }
     };
     plan.sort((a, b) => Number(Boolean(a.next)) - Number(Boolean(b.next)) || b.path.length - a.path.length);
@@ -273,11 +273,18 @@ export class GitWorktrees {
     options.prepare?.(plan);
     const applied: typeof plan = [];
     try {
-      for (const item of plan) {
+      for (const [index, item] of plan.entries()) {
         const path = target(repoRoot, item.key);
         if (!same(state(path), item.old)) throw conflict();
         apply(path, item.next);
         applied.push(item);
+        // 新建文件遵循进程 umask，同步更新预期状态为真实落盘权限，避免非默认 umask 下 DAG 核对必败。
+        if (item.next) {
+          const actualMode = state(path)?.mode;
+          if (actualMode !== undefined && expectedStates[index].state === 'file') {
+            expectedStates[index] = { ...expectedStates[index], mode: actualMode };
+          }
+        }
         if (!item.next) clearEmpty(path);
       }
       await options.finalize?.(files, expectedStates);
@@ -285,7 +292,8 @@ export class GitWorktrees {
       for (const item of applied.reverse()) {
         const path = target(repoRoot, item.key);
         const current = state(path);
-        if (item.next ? current?.bytes.equals(item.next.bytes) : !current) apply(path, item.old);
+        // 回滚被删/修改文件时精确恢复原文件权限。
+        if (item.next ? current?.bytes.equals(item.next.bytes) : !current) apply(path, item.old, true);
       }
       for (const dir of [...created].sort((a, b) => b.length - a.length)) {
         try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }

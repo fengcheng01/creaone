@@ -170,6 +170,77 @@ function splitSubstitutions(command: string) {
   return { source: source + command.slice(cursor), scripts };
 }
 
+/** 非 Windows 下还原词元内的 POSIX 引号与反斜杠转义，避免 `~/.crea\one` 等写法绕过路径红线。 */
+function unquoteWord(token: string) {
+  if (process.platform === 'win32') {
+    return token.replace(/'([^']*)'|"((?:\\["\\]|[^"])*)"/gu, (_, single, double) => single ?? double)
+      .replace(/`(.)/gu, '$1');
+  }
+  let result = '';
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < token.length; i++) {
+    const char = token[i];
+    if (quote === "'") {
+      if (char === "'") quote = undefined;
+      else result += char;
+    } else if (quote === '"') {
+      if (char === '"') quote = undefined;
+      else if (char === '\\' && i + 1 < token.length && ['"', '\\', '$', '`'].includes(token[i + 1])) result += token[++i];
+      else result += char;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+    } else if (char === '\\' && i + 1 < token.length) {
+      result += token[++i];
+    } else if (char === '`' && i + 1 < token.length) {
+      result += token[++i];
+    } else {
+      result += char;
+    }
+  }
+  return result;
+}
+
+/** 单段 POSIX glob 转正则，用于检测含通配符的路径是否可能命中受保护目录或敏感系统文件。 */
+function globSegmentMatches(patternSeg: string, targetSeg: string): boolean {
+  let regex = '^';
+  for (let i = 0; i < patternSeg.length; i++) {
+    const char = patternSeg[i];
+    if (char === '*') regex += '[^/]*';
+    else if (char === '?') regex += '[^/]';
+    else if (char === '[') {
+      const end = patternSeg.indexOf(']', i + 1);
+      if (end > i + 1) {
+        let body = patternSeg.slice(i + 1, end);
+        if (body.startsWith('!') || body.startsWith('^')) body = '^' + body.slice(1);
+        regex += `[${body}]`;
+        i = end;
+      } else {
+        regex += '\\[';
+      }
+    } else {
+      regex += char.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    }
+  }
+  regex += '$';
+  try {
+    return new RegExp(regex, process.platform === 'win32' ? 'iu' : 'u').test(targetSeg);
+  } catch {
+    return true;
+  }
+}
+
+function globPathCouldHit(patternPath: string, targetPath: string): boolean {
+  const norm = (value: string) => resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '').split('/').filter(Boolean);
+  const patSegs = norm(patternPath);
+  const tgtSegs = norm(targetPath);
+  if (patSegs.includes('**')) return true;
+  const limit = Math.min(patSegs.length, tgtSegs.length);
+  if (limit === 0) return false;
+  for (let i = 0; i < limit; i++) {
+    if (!globSegmentMatches(patSegs[i], tgtSegs[i])) return false;
+  }
+  return patSegs.length >= tgtSegs.length || patSegs.at(-1)?.includes('*') === true;
+}
 function inspectSyntax(command: string) {
   const { source, scripts } = splitSubstitutions(command);
   const stages: string[][] = [[]];
@@ -193,8 +264,7 @@ function inspectSyntax(command: string) {
       stageCmdSubWords.push(new Set());
     } else {
       if (token === "'" || token === '"') compound = true;
-      let word = token.replace(/'([^']*)'|"((?:\\["\\]|[^"])*)"/gu, (_, single, double) => single ?? double)
-        .replace(/`(.)/gu, '$1');
+      let word = unquoteWord(token);
       const stageIndex = stages.length - 1;
       if (word.includes('\u0008')) stageProcSub[stageIndex] = true;
       if (word.includes('\u0007')) stageCmdSubWords[stageIndex].add(stages[stageIndex].length);
@@ -758,6 +828,31 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     const glob = /[*?[\]]/u.exec(expanded);
     const prefix = glob ? expanded.slice(0, glob.index).replace(/[^\\/]*$/u, '') : expanded;
     const path = resolve(root, prefix || '.');
+    if (glob) {
+      // 文件/目录通配符目标无法静态枚举真实落盘文件，禁止评为 L1 免审批；
+      // 但 --include=*.ts / --exclude=... 等检索过滤模式选项本身不是路径目标，避免误伤 L1 只读检索。
+      const isFilterPatternOption = /^--?(?:include|exclude|glob|iglob|exclude-dir)=/iu.test(word);
+      if (!isFilterPatternOption) uncertainPath = true;
+      const expandedAbsolute = resolve(root, expanded);
+      const protectedCandidates: Array<{ target: string; reason: string }> = [
+        ...(protectedHome ? [{ target: protectedHome, reason: runtimeReason }] : []),
+        { target: resolve(homedir(), '.ssh'), reason: credentialReason },
+        { target: resolve(homedir(), '.aws'), reason: credentialReason },
+        { target: resolve(homedir(), '.kube'), reason: credentialReason },
+        { target: resolve(homedir(), '.gnupg'), reason: credentialReason },
+        { target: '/etc/shadow', reason: credentialReason },
+        { target: '/etc/gshadow', reason: credentialReason },
+        { target: '/etc/sudoers', reason: credentialReason },
+        { target: '/etc/sudoers.d', reason: credentialReason },
+      ];
+      for (const candidate of protectedCandidates) {
+        if (worktreeRoot && candidate.target === protectedHome && within(worktreeRoot, path)) continue;
+        if (within(path, candidate.target) && globPathCouldHit(expandedAbsolute, candidate.target)) {
+          hard = candidate.reason;
+          break;
+        }
+      }
+    }
     // 相对路径的链接与 Windows 短路径同样按真实目标评估。
     if (!systemExecutable && (portable.split('/').includes('..') || !within(root, path) ||
         (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/u.test(effective)))) outsideWorkspace = true;

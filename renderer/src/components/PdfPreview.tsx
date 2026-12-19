@@ -10,6 +10,9 @@ export default function PdfPreview({ bytes }: { bytes: Uint8Array }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     let active = true;
+    setFailed(false);
+    setPage(1);
+    setPdf(undefined);
     const port = new Worker(workerUrl, { type: "module" });
     const worker = PDFWorker.create({ port });
     const task = getDocument({

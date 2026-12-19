@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { confirmAction } from "../utils/appDialog";
 import {
   ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
   Pause, Pencil, Play, Search, X
@@ -148,9 +149,15 @@ const ActivityContext = createContext<{
   open: () => void;
 }>({ bySession: new Map(), stale: false, open: () => {} });
 
-export function confirmLeaveStudio() {
-  return !document.querySelector('.studio-root[data-unsaved="true"]') ||
-    window.confirm("编排有尚未保存的修改。确定放弃修改并离开吗？");
+export async function confirmLeaveStudio(): Promise<boolean> {
+  if (!document.querySelector('.studio-root[data-unsaved="true"]')) return true;
+  return confirmAction({
+    title: "放弃未保存的修改？",
+    description: "编排有尚未保存的修改。确定放弃修改并离开吗？",
+    confirmLabel: "放弃并离开",
+    cancelLabel: "继续编辑",
+    tone: "danger",
+  });
 }
 
 export function useSessionActivity(sessionId: string) {
@@ -613,18 +620,24 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       pushToast("通知对应的会话已不存在，已打开任务中心", "info");
       return;
     }
-    if (!confirmLeaveStudio()) return;
-    setVisible(false);
-    setMainView("chat");
-    void selectSession(next.sessionId)
-      .then(() => {
-        setTarget({ sessionId: next.sessionId, approvalId: next.approvalId, workflowId: next.workflowId });
-      })
-      .catch((error) => {
-        setSearch("");
-        setVisible(true);
-        pushToast(error instanceof Error ? error.message : "无法打开通知对应的会话", "error");
-      });
+    let cancelled = false;
+    void confirmLeaveStudio().then((ok) => {
+      if (cancelled || !ok) return;
+      setVisible(false);
+      setMainView("chat");
+      void selectSession(next.sessionId)
+        .then(() => {
+          setTarget({ sessionId: next.sessionId, approvalId: next.approvalId, workflowId: next.workflowId });
+        })
+        .catch((error) => {
+          setSearch("");
+          setVisible(true);
+          pushToast(error instanceof Error ? error.message : "无法打开通知对应的会话", "error");
+        });
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [navigationTarget, runtimeStatus, sessions, selectSession, setMainView, pushToast]);
 
   useEffect(() => {
@@ -647,7 +660,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   }, [target, loadingSessionData, activeSession?.id, openOrchestratorStudio, pushToast, rightCollapsed, setRightTab, toggleRightPanel]);
 
   const jump = async (row: SessionActivity) => {
-    if (!confirmLeaveStudio()) return;
+    if (!(await confirmLeaveStudio())) return;
     setVisible(false);
     setMainView("chat");
     await selectSession(row.sessionId);
@@ -662,7 +675,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   };
 
   const jumpHistory = async (row: TaskHistoryRecord) => {
-    if (!confirmLeaveStudio()) return;
+    if (!(await confirmLeaveStudio())) return;
     setVisible(false);
     setMainView("chat");
     await selectSession(row.sessionId);

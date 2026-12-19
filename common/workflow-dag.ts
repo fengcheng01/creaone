@@ -223,7 +223,9 @@ export function validateDagStructure<
   const serialWriters = writers.filter(node => node.access === 'serial_write');
   for (const writer of serialWriters) {
     for (const other of writers) {
-      if (writer.id >= other.id) continue;
+      if (writer.id === other.id) continue;
+      // 仅在两端同为 serial_write 时按 ID 去重；serial_write 与 worktree_write 组合必须全量检查。
+      if (other.access === 'serial_write' && writer.id > other.id) continue;
       const ordered = descendants[writer.id].includes(other.id) || descendants[other.id].includes(writer.id);
       if (!ordered) {
         issues.push({

@@ -42,15 +42,44 @@ export function isOmpCommand(command: string) {
  */
 export function ompLaunchPolicy(command: string, args: readonly string[]): OmpLaunchPolicy | undefined {
   if (!isOmpCommand(command)) return undefined;
-  const value = (flag: string) => {
-    const index = args.indexOf(flag);
-    const inline = args.find(arg => arg.startsWith(`${flag}=`));
-    return inline ? inline.slice(flag.length + 1) : index >= 0 ? args[index + 1] : undefined;
-  };
-  if (value('--mode') !== 'acp' && !args.includes('acp')) return undefined;
-  if (args.includes('--auto-approve') || value('--approval-mode') !== 'always-ask' ||
-      value('--config') !== undefined || value('--profile') !== undefined) return 'bypasses_approval';
-  const tools = value('--tools')?.split(',').map(name => name.trim()).filter(Boolean) ?? [];
+  // 顺序收集全部出现位置，防止重复参数按 last-wins 覆盖前置受限参数绕过审批验收。
+  const values = new Map<string, string[]>();
+  const flags = new Set(['--mode', '--approval-mode', '--tools', '--config', '--profile']);
+  let hasAcpSubcommand = false;
+  let hasBypassFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') break;
+    if (arg === 'acp') {
+      hasAcpSubcommand = true;
+      continue;
+    }
+    if (arg === '--auto-approve' || arg.startsWith('--auto-approve=')) {
+      hasBypassFlag = true;
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    const key = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (flags.has(key)) {
+      const val = eq >= 0 ? arg.slice(eq + 1) : args[++i] ?? '';
+      const list = values.get(key) ?? [];
+      list.push(val);
+      values.set(key, list);
+      continue;
+    }
+    // 短参数别名或未知配置覆盖（如 -c / -p）保守按绕过审批处理。
+    if (key === '-c' || key === '-p') hasBypassFlag = true;
+  }
+  const modes = values.get('--mode') ?? [];
+  if (!hasAcpSubcommand && modes.at(-1) !== 'acp') return undefined;
+  const approvalModes = values.get('--approval-mode') ?? [];
+  const toolSpecs = values.get('--tools') ?? [];
+  if (hasBypassFlag || values.has('--config') || values.has('--profile') ||
+      approvalModes.length !== 1 || approvalModes[0] !== 'always-ask' ||
+      toolSpecs.length !== 1) {
+    return 'bypasses_approval';
+  }
+  const tools = toolSpecs[0].split(',').map(name => name.trim()).filter(Boolean);
   return tools.length > 0 && tools.every(name => gatedTools.has(name)) ? 'gated' : 'bypasses_approval';
 }
 
