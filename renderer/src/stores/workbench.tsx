@@ -437,6 +437,7 @@ export interface WorkbenchContextValue {
   studioMode: "design" | "runtime";
   studioSelectedNodeId: string | null;
   studioSelectedRunId: string | null;
+  dagStudioOpen: boolean;
   rightCollapsed: boolean;
   rightTab: RightTabType;
   deliverable: DeliverableSelection | null;
@@ -452,6 +453,8 @@ export interface WorkbenchContextValue {
   setStudioSelectedRunId: (runId: string | null) => void;
   openOrchestratorStudio: (mode?: "design" | "runtime", nodeId?: string | null, runId?: string | null) => void;
   closeOrchestratorStudio: () => void;
+  openDagStudio: () => void;
+  closeDagStudio: () => void;
   toggleRightPanel: () => void;
   setRightTab: (tab: RightTabType) => void;
   openSettings: (tab?: SettingsTabType) => void;
@@ -780,6 +783,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
+  const [dagStudioOpen, setDagStudioOpen] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(
     () => localStorage.getItem("creaone.panelOpen") !== "true"
   );
@@ -3962,12 +3966,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
 
-      if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId) && !options?.queue) {
-        pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止后再发送普通对话", "error");
-        restoreTextIfNeeded(initialDraftKey);
-        return false;
-      }
-
       const currentHarness = activeSessionId
         ? activeHarness
         : resolvePendingDraftHarness();
@@ -4024,6 +4022,46 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
+      // 只在用户主动发送的纯文本任务上做本地规则初筛。附件、Worker 回复和运行报告不会触发另一次编排。
+      // 普通消息未命中时继续原有发送流程，不增加模型分类调用。
+      if (trimmedContent && currentDrafts.length === 0) {
+        const messageId = crypto.randomUUID();
+        const trigger = await apiClient.checkDagTrigger(targetSessionId, messageId, content).catch(() => null);
+        if (trigger && ["started", "already_claimed", "in_progress"].includes(trigger.action)) {
+          pushToast(trigger.action === "started" ? "已按匹配规则启动自由编排" : "这条任务已经进入自由编排，未重复启动", "info");
+          return true;
+        }
+        if (trigger?.action === "confirm") {
+          const choices = trigger.candidates.filter(candidate => candidate.mode === "recommend");
+          let chosen = choices.length === 1 ? choices[0] : undefined;
+          if (choices.length > 1 && typeof window !== "undefined") {
+            const pick = window.prompt(
+              "检测到多个自由编排模板，输入编号运行；留空则发送普通对话：\n" +
+              choices.map((candidate, index) => `${index + 1}. ${candidate.name} v${candidate.revision} — ${candidate.reason}`).join("\n"),
+              ""
+            );
+            const index = Number(pick) - 1;
+            if (Number.isInteger(index)) chosen = choices[index];
+          }
+          if (chosen && typeof window !== "undefined" && window.confirm(
+            `推荐运行「${chosen.name}」v${chosen.revision}\n原因：${chosen.reason}\n\n` +
+            "确认后才会启动，图内人工确认和工具权限仍然有效。"
+          )) {
+            const confirmed = await apiClient.confirmDagTrigger(
+              targetSessionId, messageId, content, chosen.graphId, chosen.revision
+            ).catch(() => null);
+            if (confirmed) {
+              pushToast(confirmed.action === "started" ? "已启动确认的自由编排" : "已处理这条自由编排任务", "info");
+              return true;
+            }
+          }
+        }
+      }
+      if (hasActiveWorkflowRun(sessionWorkflows, targetSessionId) && !options?.queue) {
+        pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止后再发送普通对话", "error");
+        restoreTextIfNeeded(effectiveDraftKey);
+        return false;
+      }
       if (currentHarness !== "creaone-native") {
         // 指纹未变时后端直接复用缓存；配置刚变化时在发送前完成一次轻量核对。
         await syncHarnessList();
@@ -4494,6 +4532,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             sessionId: activeSessionId,
             taskId,
             mergedFiles: res.mergedFiles,
+            mergedFileStates: res.mergedFileStates,
             checkpointId: res.checkpointId,
             task: res.task
           })
@@ -4918,7 +4957,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 关闭编排指挥台并返回对话工作台 */
   const closeOrchestratorStudio = useCallback(() => {
+    setDagStudioOpen(false);
     setMainView("chat");
+  }, []);
+
+  /** 从主工作区直接进入自由流程图，不必先打开传统编排指挥台。 */
+  const openDagStudio = useCallback(() => {
+    setMainView("studio");
+    setDagStudioOpen(true);
+  }, []);
+
+  const closeDagStudio = useCallback(() => {
+    setDagStudioOpen(false);
   }, []);
 
   /** 拉取最新可视化编排图列表与激活图 ID */
@@ -6319,6 +6369,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     studioMode,
     studioSelectedNodeId,
     studioSelectedRunId,
+    dagStudioOpen,
     rightCollapsed,
     rightTab,
     settingsOpen,
@@ -6331,6 +6382,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setStudioSelectedRunId,
     openOrchestratorStudio,
     closeOrchestratorStudio,
+    openDagStudio,
+    closeDagStudio,
     toggleRightPanel,
     deliverable: deliverable?.sessionId === activeSessionId ? deliverable : null,
     openDeliverable,

@@ -49,6 +49,7 @@ import {
   type RuntimeDrawerTab
 } from "./NodeInspectorDrawer";
 import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
+import { DagStudioOverlay } from "./DagStudioOverlay";
 import { workflowRunInterrupted } from "../../../../common/workflow-recovery";
 import {
   summarizeWorkflowReviewIssues,
@@ -74,6 +75,9 @@ export const OrchestratorStudio: React.FC = () => {
     setStudioSelectedNodeId,
     studioSelectedRunId,
     closeOrchestratorStudio,
+    dagStudioOpen,
+    openDagStudio,
+    closeDagStudio,
     workflowGraphsState,
     orchestrationPresets,
     orchestrationProfile,
@@ -790,6 +794,9 @@ export const OrchestratorStudio: React.FC = () => {
 
         {/* 右侧上下文操作按钮组 */}
         <div className="studio-topbar-actions">
+          <button type="button" className="btn btn-subtle studio-btn-sm" onClick={openDagStudio}>
+            自由编排
+          </button>
           {studioMode === "runtime" && observedRun && <UsageBadge turnId={observedRun.turnId} />}
           {studioMode === "design" ? (
             <>
@@ -1689,6 +1696,12 @@ export const OrchestratorStudio: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {dagStudioOpen && (
+        <DagStudioOverlay
+          sessionId={activeSession?.id}
+          onClose={closeDagStudio}
+        />
       )}
     </div>
   );

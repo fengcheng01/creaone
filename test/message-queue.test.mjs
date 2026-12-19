@@ -569,6 +569,55 @@ test('旧库升级回填编排计数，撤回和编排出队始终同步 workflo
   }
 });
 
+test('会话忙时自由图入队保存展示快照，编辑和撤回同步到运行', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-dag-queue-')));
+  const store = new Store(dir);
+  try {
+    const session = store.createSession({
+      workspaceId: 'personal', title: '自由图队列', permissionMode: 'workspace',
+    });
+    let edited;
+    let cancelled;
+    const queues = new MessageQueues({
+      store,
+      publish() {},
+      agent: {},
+      hasPending: () => false,
+      acceptsInstruction: () => false,
+      checkAvailable() {},
+      isBusy: () => true,
+      async startWorkflow() {},
+      async startDag() {},
+      editDagPrompt(runId, prompt) { edited = { runId, prompt }; },
+      cancelQueuedDag(runId) { cancelled = runId; },
+    });
+    const added = queues.addDag(session.id, 'dag-run-1', {
+      title: '产品研发团队', prompt: '实现支付超时处理', attachmentCount: 2,
+    });
+    const item = added.items[0];
+    assert.equal(item.kind, 'dag');
+    assert.equal(item.title, '产品研发团队');
+    assert.equal(item.prompt, '实现支付超时处理');
+    assert.equal(item.attachmentCount, 2);
+
+    const rewritten = queues.edit(session.id, {
+      revision: added.revision, op: 'edit', id: item.id, content: '改为实现退款超时',
+    });
+    assert.deepEqual(edited, { runId: 'dag-run-1', prompt: '改为实现退款超时' });
+    assert.equal(rewritten.items[0].prompt, '改为实现退款超时');
+    assert.equal(queues.get(session.id).items[0].prompt, '改为实现退款超时');
+
+    const removed = queues.edit(session.id, {
+      revision: rewritten.revision, op: 'remove', id: item.id,
+    });
+    assert.equal(cancelled, 'dag-run-1');
+    assert.deepEqual(removed.items, []);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('不支持实时引导时转为队列仍保留显式模型来源', async () => {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-guide-source-')));
   const store = new Store(dir);

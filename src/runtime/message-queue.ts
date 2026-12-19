@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  GuidanceResult, Input, MessageQueue, MessageQueueItem, MessageQueueMessageItem, MessageQueueWorkflowItem,
+  GuidanceResult, Input, MessageQueue, MessageQueueDagItem, MessageQueueItem, MessageQueueMessageItem, MessageQueueWorkflowItem,
   Publish, WorkflowStartInput,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -19,6 +19,9 @@ interface Options {
   checkAvailable: (id: string) => void;
   isBusy: (id: string) => boolean;
   startWorkflow: (id: string, input: WorkflowStartInput, consumeQueueItem: () => void) => Promise<void>;
+  startDag: (runId: string, consumeQueueItem: () => void) => Promise<void>;
+  editDagPrompt?: (runId: string, prompt: string) => void;
+  cancelQueuedDag?: (runId: string) => void;
   /** 已登记未了结的「停止当前轮并发送」时由优先操作接管推进，普通队列保持暂停。 */
   priority?: { pending(id: string): boolean; settle(id: string): void };
   /** 带请求标识的外部引擎引导：登记并了结真实进度，受理不等于送达。 */
@@ -60,15 +63,22 @@ export class MessageQueues {
       'SELECT revision, paused, items_json FROM session_queues WHERE session_id=?', sessionId);
     const stored = row ? JSON.parse(row.items_json) as Array<MessageQueueItem | (Omit<MessageQueueMessageItem, 'kind'> & { kind?: undefined })> : [];
     return { sessionId, revision: row?.revision ?? 0, paused: row?.paused ?? null,
-      items: stored.map(item => item.kind === 'workflow'
-        ? item
-        : { ...item, kind: 'message' as const }) };
+      items: stored.map(item => {
+        if (item.kind === 'dag') {
+          // 兼容升级前只保存 runId 的队列项，避免旧数据进入前端后按普通消息读取。
+          return {
+            ...item, title: item.title || '自由流程', prompt: item.prompt ?? '',
+            attachmentCount: Number.isInteger(item.attachmentCount) ? item.attachmentCount : 0,
+          };
+        }
+        return item.kind === 'workflow' ? item : { ...item, kind: 'message' as const };
+      }) };
   }
 
   private save(q: MessageQueue, notify = true) {
     if (!q.items.length) q.paused = null;
     const json = JSON.stringify(q.items);
-    const workflowCount = q.items.reduce((count, item) => count + (item.kind === 'workflow' ? 1 : 0), 0);
+    const workflowCount = q.items.reduce((count, item) => count + (item.kind === 'workflow' || item.kind === 'dag' ? 1 : 0), 0);
     if (q.items.length > 20 || Buffer.byteLength(json) > 4 * 1024 * 1024) {
       throw new ApiError(40001, '每个会话最多排队 20 条，总大小不超过 4 MB');
     }
@@ -109,6 +119,20 @@ export class MessageQueues {
     q.items.push({ id: randomUUID(), kind: 'workflow', workflow });
     const saved = this.save(q);
     if (!saved.paused && !this.isBusy(id)) this.advance(id);
+    return saved;
+  }
+
+  addDag(
+    id: string, runId: string,
+    details: Pick<MessageQueueDagItem, 'title' | 'prompt' | 'attachmentCount'>,
+    deferAdvance = false,
+  ) {
+    const q = this.get(id);
+    if (this.options.hasPending(id)) q.paused = approval;
+    else if (!this.isBusy(id) && q.items.length) q.paused ??= '队列已暂停，请确认后继续';
+    q.items.push({ id: randomUUID(), kind: 'dag', runId, ...details });
+    const saved = this.save(q);
+    if (!deferAdvance && !saved.paused && !this.isBusy(id)) this.advance(id);
     return saved;
   }
 
@@ -305,11 +329,18 @@ export class MessageQueues {
         if (item.kind === 'workflow') {
           if (change.content.length > 24_000) throw new ApiError(40001, '编排需求最多 24,000 字符');
           item.workflow.prompt = change.content;
+        } else if (item.kind === 'dag') {
+          if (change.content.length > 24_000) throw new ApiError(40001, '编排需求最多 24,000 字符');
+          this.options.editDagPrompt?.(item.runId, change.content);
+          item.prompt = change.content;
         } else {
           item.input.content = change.content;
         }
       }
-      if (change.op === 'remove') q.items.splice(i, 1);
+      if (change.op === 'remove') {
+        if (item.kind === 'dag') this.options.cancelQueuedDag?.(item.runId);
+        q.items.splice(i, 1);
+      }
       if (change.op === 'move') {
         const j = i + (change.direction === 'up' ? -1 : 1);
         if (!q.items[j]) throw new ApiError(40001, '无法继续移动');
@@ -329,6 +360,7 @@ export class MessageQueues {
     if (this.isBusy(id)) return;
     const head = q.items[0];
     if (head.kind === 'workflow') return void this.advanceWorkflow(id, head);
+    if (head.kind === 'dag') return void this.advanceDag(id, head);
     const { checkAvailable, hasPending, agent, store } = this.options;
     try {
       checkAvailable(id);
@@ -395,5 +427,34 @@ export class MessageQueues {
     // 极快的编排可能在 startWorkflow 返回前已经结束；完成回调当时会被 starting 挡住，
     // 所以先释放启动标记，再补一次推进，避免下一条永久等待。
     if (started) this.advance(id);
+  }
+
+  private async advanceDag(id: string, item: MessageQueueDagItem) {
+    this.starting.add(id);
+    let failed: unknown;
+    try {
+      this.options.checkAvailable(id);
+      if (this.options.hasPending(id)) throw new ApiError(40301, approval);
+      await this.options.startDag(item.runId, () => {
+        const current = this.get(id);
+        if (current.items[0]?.id !== item.id) throw new ApiError(40301, '队列项已变化，请稍候重试');
+        current.items.shift();
+        this.save(current, false);
+      });
+    } catch (error) {
+      failed = error;
+    } finally {
+      this.starting.delete(id);
+    }
+    const current = this.get(id);
+    if (current.items[0]?.id !== item.id) {
+      this.notify(current);
+      if (failed && current.items.length) this.pause(id, apiError(failed).message);
+      else if (!failed) this.advance(id);
+    } else if (failed) {
+      this.pause(id, apiError(failed).message);
+    } else {
+      this.pause(id, '自由编排启动后未消费队列项，请核对后重试');
+    }
   }
 }

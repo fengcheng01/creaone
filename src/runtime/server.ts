@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { TaskResultTracker } from './activity-results.ts';
+import { DagWorkflowEngine } from './workflow-dag-engine.ts';
 import type { TaskResultSignal } from './activity-results.ts';
 import { resolveDeliverableWithJobs } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
@@ -31,6 +32,10 @@ import {
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
+import {
+  dagDecisionSchema, dagModuleSchema, dagRolePresetSchema, dagTriggerCheckSchema, dagWorkflowDraftSchema,
+  dagWorkflowSchema, startDagWorkflowSchema,
+} from '../shared/workflow-dag.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs, LARGE_PREVIEW_BYTES } from '../storage/database-jobs.ts';
 import { cachedTableExport } from '../storage/artifact-blocks.ts';
@@ -350,7 +355,7 @@ export async function startRuntime({
   const activityListeners = new Set<(change: ActivityChange) => void>();
   const taskResults = new TaskResultTracker();
   const activityEvents = new Set<keyof StreamEvents>([
-    'queue_changed', 'workflow_updated', 'task_dispatched', 'task_completed', 'task_merged', 'task_discarded',
+    'queue_changed', 'workflow_updated', 'dag_workflow_updated', 'task_dispatched', 'task_completed', 'task_merged', 'task_discarded',
     'turn_started', 'turn_completed', 'turn_error', 'turn_metrics', 'approval_required', 'approval_resolved',
     'snapshot_created', 'session_title_updated', 'harness_switched',
   ]);
@@ -523,13 +528,16 @@ export async function startRuntime({
   const updatingVersions = new Set<string>();
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
   const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
+  let dag: DagWorkflowEngine | undefined;
+  const dagTriggersInFlight = new Set<string>();
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
     store, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
     sharedModels,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
-      (context.masterHarness === NATIVE_HARNESS && pipeline.isTurnActive(context.sessionId, context.turnId)),
+      (context.masterHarness === NATIVE_HARNESS &&
+        (pipeline.isTurnActive(context.sessionId, context.turnId) || dag?.isTurnActive(context.sessionId, context.turnId) === true)),
     onTaskRunning: task => pipeline.taskRunning(task),
     onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
     onTaskValidationResult: (task, result) => pipeline.taskValidationResult(task, result),
@@ -562,6 +570,28 @@ export async function startRuntime({
       else queues.pause(id, '编排执行失败');
     },
   });
+  dag = new DagWorkflowEngine({
+    store, orchestrator, publish: publishAll, projectActionExecutor,
+    resolveModelBinding: (harnessId, node, sessionId) => sharedModels.resolveModelBinding(harnessId, {
+      modelSource: node.modelSource,
+      ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}),
+      ...(node.modelId ? { modelId: node.modelId } : {}),
+    }, harnessId === NATIVE_HARNESS ? store.session(sessionId).activeModel : ''),
+    assertCanStart(id) {
+      assertSessionAvailable(id);
+      if (agent.isActive(id) || pipeline.hasActiveRun(id) || orchestrator.hasActiveTasks(id) || dag?.hasActiveRun(id)) {
+        throw new ApiError(40301, '该会话已有进行中的轮次或编排任务');
+      }
+    },
+    onSettled(id, status) {
+      if (shutdown.signal.aborted) return;
+      if (status === 'completed') advanceSession(id);
+      else if (status === 'cancelled') queues.pause(id, '自由编排已停止');
+      else if (status === 'blocked') queues.pause(id, '自由编排已暂停，请核对后继续');
+      else queues.pause(id, '自由编排执行失败');
+    },
+  });
+  dag.recoverInterrupted();
   const turnInputOperations = new TurnInputOperations(store);
   const guidance = new GuidanceTracker({
     operations: turnInputOperations, publish: publishAll, transaction: work => store.transaction(work),
@@ -570,7 +600,7 @@ export async function startRuntime({
     store, agent, publish: publishAll, hasPending: id => gate.hasPending(id),
     acceptsInstruction: (id, turnId, input) => agent.acceptsInstruction(id, turnId, input),
     isBusy(id) {
-      return agent.isActive(id) || pipeline.hasActiveRun(id) || orchestrator.hasActiveTasks(id);
+      return agent.isActive(id) || pipeline.hasActiveRun(id) || dag?.hasActiveRun(id) === true || orchestrator.hasActiveTasks(id);
     },
     checkAvailable(id) {
       const { workspaceId } = store.session(id);
@@ -579,9 +609,29 @@ export async function startRuntime({
     startWorkflow: async (id, input, consumeQueueItem) => {
       await pipeline.startQueued(id, input, consumeQueueItem);
     },
+    startDag: async (runId, consumeQueueItem) => {
+      dag?.startQueued(runId);
+      consumeQueueItem();
+    },
+    editDagPrompt: (runId, prompt) => { dag?.editQueuedPrompt(runId, prompt); },
+    cancelQueuedDag: runId => { dag?.cancelQueued(runId); },
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,
   });
+  const enqueueDag = (
+    sessionId: string,
+    input: ReturnType<typeof startDagWorkflowSchema.parse>,
+    beforeCommit?: (runId: string) => void,
+  ) => {
+    const run = dag!.queue(sessionId, input, runId => {
+      beforeCommit?.(runId);
+      queues.addDag(sessionId, runId, {
+        title: run.workflow.name, prompt: run.prompt, attachmentCount: 0,
+      }, true);
+    });
+    queues.advance(sessionId);
+    return { run: dag!.run(run.id), queue: queues.get(sessionId) };
+  };
   const turnInput = new TurnInputCoordinator({
     store, operations: turnInputOperations, queues, publish: publishAll,
     activeTurn: id => agent.turnState(id),
@@ -591,14 +641,14 @@ export async function startRuntime({
       const { workspaceId } = store.session(id);
       if (updatingVersions.has(id)) return '正在更新历史版本，请稍后再试';
       if (deletingSessions.has(id) || deletingWorkspaces.has(workspaceId)) return '会话或工作空间正在删除';
-      if (pipeline.hasActiveRun(id)) return '编排运行中，目前只能停止编排或加入队列';
+      if (pipeline.hasActiveRun(id) || dag?.hasActiveRun(id)) return '编排运行中，目前只能停止编排或加入队列';
       if (orchestrator.hasActiveTasks(id)) return '仍有协同任务在执行，目前只能停止或加入队列';
       return undefined;
     },
     waitingReason(id) {
       if (shutdown.signal.aborted) return '运行时正在关闭';
       if (agent.isActive(id)) return '当前轮次仍在收尾';
-      if (pipeline.hasActiveRun(id)) return '编排仍在运行';
+      if (pipeline.hasActiveRun(id) || dag?.hasActiveRun(id)) return '编排仍在运行';
       if (orchestrator.hasActiveTasks(id)) return '协同任务仍在收尾';
       if (gate.hasPending(id)) return '仍有待处理的审批';
       return undefined;
@@ -623,7 +673,8 @@ export async function startRuntime({
   function storageWorkBusy() {
     return store.sessions().some(session =>
       agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
-      pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0 ||
+      pipeline.hasActiveRun(session.id) || dag?.hasActiveRun(session.id) ||
+      queues.get(session.id).items.length > 0 ||
       turnInput.hasPending(session.id));
   }
 
@@ -749,7 +800,7 @@ export async function startRuntime({
   function assertSessionAvailable(id: string) {
     const { workspaceId } = store.session(id);
     assertSessionNotDeleting(id, workspaceId);
-    if (pipeline.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃流水线');
+    if (pipeline.hasActiveRun(id) || dag?.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃编排');
   }
 
   /** 仅清理运行时目录下属于该会话的快照备份与导出文件。 */
@@ -787,7 +838,7 @@ export async function startRuntime({
     }
     for (const session of store.sessions()) {
       if ((session.activeHarness ?? NATIVE_HARNESS) !== NATIVE_HARNESS) continue;
-      if (agent.isActive(session.id) || pipeline.hasActiveRun(session.id)) continue;
+      if (agent.isActive(session.id) || pipeline.hasActiveRun(session.id) || dag?.hasActiveRun(session.id)) continue;
       const providerId = store.sessionProvider(session.id);
       if (providerId ? providerId !== provider.id : !provider.isDefault) continue;
       const modelId = session.activeModel || provider.models[0] || '';
@@ -795,7 +846,8 @@ export async function startRuntime({
       const resolution = models.resolveContextWindow({ id: modelId, provider });
       const stats: SessionStats = { ...session.stats, contextWindow: resolution.tokens, contextWindowSource: resolution.source };
       store.updateSessionStats(session.id, stats);
-      const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ?? store.latestEventTurnId(session.id) ?? '';
+      const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ??
+        dag?.activeTurnId(session.id) ?? store.latestEventTurnId(session.id) ?? '';
       publishAll('turn_metrics', { sessionId: session.id, turnId, stats });
     }
   }
@@ -934,7 +986,7 @@ export async function startRuntime({
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'compact' && method === 'POST') {
       await readBody(req, emptyBodySchema);
       if (compacting || mutations > 1 || store.sessions().some(s =>
-        agent.isActive(s.id) || pipeline.hasActiveRun(s.id) || orchestrator.hasActiveTasks(s.id))) {
+        agent.isActive(s.id) || pipeline.hasActiveRun(s.id) || dag?.hasActiveRun(s.id) || orchestrator.hasActiveTasks(s.id))) {
         throw new ApiError(40901, '请等待当前任务或写入完成后再整理数据库');
       }
       compacting = true;
@@ -1017,12 +1069,15 @@ export async function startRuntime({
         if (deletingWorkspaces.has(id)) throw new ApiError(40301, '该工作空间正在删除');
         store.workspace(id);
         const sessions = store.sessions(id);
-        if (sessions.some(({ id }) => deletingSessions.has(id) || updatingVersions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id)))) {
+        if (sessions.some(({ id }) => deletingSessions.has(id) || updatingVersions.has(id) ||
+          (agent.isActive(id) && !pipeline.hasActiveRun(id) && !dag?.hasActiveRun(id)))) {
           throw new ApiError(40301, '请先停止该工作空间中的任务');
         }
         deletingWorkspaces.add(id);
         try {
-          await Promise.all(sessions.map(session => pipeline.abortSessionRuns(session.id)));
+          await Promise.all(sessions.map(async session => {
+            await Promise.all([pipeline.abortSessionRuns(session.id), dag?.abortSessionRuns(session.id)]);
+          }));
           await agent.forget(sessions.map(session => session.id), () => store.deleteWorkspace(id));
           await Promise.all(sessions.map(session => forgetSession(session.id)));
           return send(res, { deleted: true });
@@ -1052,6 +1107,144 @@ export async function startRuntime({
       if (count === 4 && action && method === 'POST' && (nested === 'activate' || nested === 'reset')) {
         await readBody(req, emptyBodySchema);
         return send(res, nested === 'activate' ? store.activateWorkflowGraph(action) : store.resetWorkflowGraph(action));
+      }
+    }
+    if (resource === 'orchestration' && id === 'roles') {
+      if (count === 2 && method === 'GET') return send(res, dag!.roles());
+      if (count === 3 && action && (method === 'PUT' || method === 'PATCH')) {
+        const input = await readBody(req, dagRolePresetSchema.omit({ roleId: true, revision: true, origin: true }).strip());
+        return send(res, dag!.saveRole({ ...input, roleId: action }));
+      }
+      if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteRole(action));
+      if (count === 4 && action && nested === 'reset' && method === 'POST') {
+        await readBody(req, emptyBodySchema);
+        return send(res, dag!.resetRole(action));
+      }
+    }
+    if (resource === 'orchestration' && id === 'modules') {
+      if (count === 2 && method === 'GET') return send(res, dag!.modules());
+      if (count === 3 && action && (method === 'PUT' || method === 'PATCH')) {
+        const input = await readBody(req, dagModuleSchema.omit({ moduleId: true, revision: true, origin: true }).strip());
+        return send(res, dag!.saveModule({ ...input, moduleId: action }));
+      }
+      if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteModule(action));
+    }
+    if (resource === 'orchestration' && id === 'dags') {
+      if (count === 2 && method === 'GET') return send(res, dag!.templates());
+      if (count === 2 && method === 'POST') {
+        return send(res, dag!.createTemplate(await readBody(req, dagWorkflowSchema)));
+      }
+      if (count === 3 && action && method === 'GET') {
+        const revision = url.searchParams.has('revision') ? Number(url.searchParams.get('revision')) : undefined;
+        if (revision !== undefined && (!Number.isInteger(revision) || revision < 1)) throw badRequest();
+        return send(res, dag!.template(action, revision));
+      }
+      if (count === 3 && action && method === 'PUT') {
+        const input = await readBody(req, z.strictObject({
+          expectedRevision: z.number().int().min(1), workflow: dagWorkflowSchema,
+        }));
+        return send(res, dag!.updateTemplate(action, input.expectedRevision, input.workflow));
+      }
+      if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteTemplate(action));
+      if (count === 3 && action === 'preview' && method === 'POST') {
+        const input = await readBody(req, z.union([
+          z.strictObject({ workflow: dagWorkflowDraftSchema, prompt: z.string().max(24_000).default('') }),
+          dagWorkflowDraftSchema,
+        ]));
+        const workflow = 'workflow' in input ? input.workflow : input;
+        const prompt = 'workflow' in input ? input.prompt : '';
+        const normalized = dagWorkflowSchema.parse(workflow);
+        return send(res, { ...dag!.preview(normalized, prompt), workflow: normalized });
+      }
+      if (count === 3 && action === 'trigger' && method === 'POST') {
+        const input = await readBody(req, dagTriggerCheckSchema);
+        const session = store.session(input.sessionId);
+        const existing = dag!.triggerClaim(input.sessionId, input.messageId);
+        if (existing) return send(res, { action: 'already_claimed', run: existing, candidates: [] });
+        if (input.confirmedGraphId || input.confirmedRevision) {
+          if (!input.confirmedGraphId || !input.confirmedRevision) throw badRequest();
+          const record = dag!.template(input.confirmedGraphId, input.confirmedRevision);
+          if (record.workflow.trigger.mode !== 'recommend') {
+            throw new ApiError(40001, '只有智能推荐模板需要二次确认');
+          }
+          const startInput = {
+            graphId: record.graphId, revision: record.revision, prompt: input.text,
+            triggerSource: 'recommend_confirmed' as const, triggerReason: '用户确认了智能推荐',
+          };
+          const key = input.sessionId + '\u0000' + input.messageId;
+          if (dagTriggersInFlight.has(key)) return send(res, { action: 'in_progress', candidates: [] });
+          dagTriggersInFlight.add(key);
+          try {
+            let run;
+            try {
+              run = await dag!.start(input.sessionId, startInput,
+                runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); });
+            }
+            catch (error) {
+              if (!(error instanceof ApiError) || error.code !== 40301 ||
+                  !['进行中', '活跃', '协同任务'].some(text => error.message.includes(text))) throw error;
+              run = enqueueDag(input.sessionId, startInput,
+                runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); }).run;
+            }
+            return send(res, { action: 'started', run, candidates: [] });
+          } finally { dagTriggersInFlight.delete(key); }
+        }
+        const matches = dag!.triggerMatches(input.text, session.workspaceId);
+        if (!matches.length) return send(res, { action: 'none', candidates: [] });
+        const summary = matches.map(match => ({
+          graphId: match.record.graphId, revision: match.record.revision, name: match.record.workflow.name,
+          mode: match.mode, reason: match.reason, explicit: match.explicit,
+          nodes: match.record.workflow.nodes.map(node => ({ id: node.id, title: node.title, kind: node.kind, access: node.access })),
+        }));
+        if (matches.length !== 1 || matches[0].mode !== 'auto') {
+          return send(res, { action: 'confirm', candidates: summary });
+        }
+        const key = input.sessionId + '\u0000' + input.messageId;
+        if (dagTriggersInFlight.has(key)) return send(res, { action: 'in_progress', candidates: summary });
+        dagTriggersInFlight.add(key);
+        try {
+          const match = matches[0];
+          const startInput = {
+            graphId: match.record.graphId, revision: match.record.revision, prompt: input.text,
+            triggerSource: 'auto' as const, triggerReason: match.reason,
+          };
+          let run;
+          try {
+            run = await dag!.start(input.sessionId, startInput,
+              runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); });
+          }
+          catch (error) {
+            if (!(error instanceof ApiError) || error.code !== 40301 ||
+                !['进行中', '活跃', '协同任务'].some(text => error.message.includes(text))) throw error;
+            run = enqueueDag(input.sessionId, startInput,
+              runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); }).run;
+          }
+          return send(res, { action: 'started', run, candidates: summary });
+        } finally { dagTriggersInFlight.delete(key); }
+      }
+    }
+    if (resource === 'dag-runs') {
+      if (count === 1 && method === 'GET') return send(res, dag!.runs());
+      if (count === 2 && id && method === 'GET') return send(res, dag!.run(id));
+      if (count === 3 && id && action === 'recovery' && method === 'GET') {
+        return send(res, dag!.recoveryPreview(id));
+      }
+      if (count === 3 && id && action === 'evidence' && method === 'GET') {
+        return send(res, dag!.runEvidence(id));
+      }
+      if (count === 3 && id && action === 'decision' && method === 'POST') {
+        return send(res, dag!.decide(id, await readBody(req, dagDecisionSchema)));
+      }
+      if (count === 3 && id && action === 'retry' && method === 'POST') {
+        const input = await readBody(req, z.strictObject({
+          nodeId: z.string().min(1), expectedRevision: z.number().int().min(1),
+          feedback: z.string().max(8000).optional(),
+        }));
+        return send(res, dag!.retry(id, input.nodeId, input.expectedRevision, input.feedback));
+      }
+      if (count === 3 && id && action === 'abort' && method === 'POST') {
+        await readBody(req, emptyBodySchema);
+        return send(res, await dag!.abort(id));
       }
     }
     if (resource === 'workflows' && id && count === 3) {
@@ -1198,12 +1391,13 @@ export async function startRuntime({
       }
       if (count === 2 && method === 'DELETE' && id) {
         const { workspaceId } = store.session(id);
-        if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || updatingVersions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id))) {
+        if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || updatingVersions.has(id) ||
+          (agent.isActive(id) && !pipeline.hasActiveRun(id) && !dag?.hasActiveRun(id))) {
           throw new ApiError(40301, '请先停止该会话中的任务');
         }
         deletingSessions.add(id);
         try {
-          await pipeline.abortSessionRuns(id);
+          await Promise.all([pipeline.abortSessionRuns(id), dag?.abortSessionRuns(id)]);
           await agent.forget([id], () => store.deleteSession(id));
           await forgetSession(id);
           return send(res, { deleted: true });
@@ -1216,6 +1410,20 @@ export async function startRuntime({
         const { workspaceId } = store.session(id);
         assertSessionNotDeleting(id, workspaceId);
         return send(res, queues.addWorkflow(id, input));
+      }
+      if (count === 4 && id && action === 'queue' && nested === 'dags' && method === 'POST') {
+        const input = await readBody(req, startDagWorkflowSchema);
+        const { workspaceId } = store.session(id);
+        assertSessionNotDeleting(id, workspaceId);
+        const queued = enqueueDag(id, input);
+        return send(res, { ...queued.queue, dagRunId: queued.run.id });
+      }
+      if (count === 3 && id && action === 'dags' && method === 'GET') return send(res, dag!.runs(id));
+      if (count === 3 && id && action === 'dags' && method === 'POST') {
+        const input = await readBody(req, startDagWorkflowSchema);
+        const { workspaceId } = store.session(id);
+        assertSessionNotDeleting(id, workspaceId);
+        return send(res, await dag!.start(id, input));
       }
       if (attachmentPreview && id) {
         store.session(id);
@@ -1370,7 +1578,8 @@ export async function startRuntime({
           store.session(id);
           // 浏览器 EventSource 不能自定义请求头，重连时通过 after 查询参数带上最后收到的事件 ID，只补发其后的帧。
           const last = req.headers['last-event-id'] ?? url.searchParams.get('after');
-          return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id), compact);
+          return streams.connect(id, res, typeof last === 'string' ? last : undefined,
+            agent.activeTurnId(id) ?? pipeline.activeTurnId(id) ?? dag?.activeTurnId(id), compact);
         }
         if (method === 'GET' && action === 'usage') {
           store.session(id);
@@ -1445,11 +1654,15 @@ export async function startRuntime({
           // 旧客户端不带请求体；新版带上预期轮次，迟到的停止不会波及后来启动的轮次。
           const { turnId } = await readBody(req, schemas.sessionAbort);
           store.session(id);
-          if (turnId && (agent.activeTurnId(id) ?? pipeline.activeTurnId(id)) !== turnId) {
+          if (turnId && (agent.activeTurnId(id) ?? pipeline.activeTurnId(id) ?? dag?.activeTurnId(id)) !== turnId) {
             throw new ApiError(40901, '当前轮次已变化，没有发送停止请求', 'TURN_CHANGED');
           }
           if (pipeline.hasActiveRun(id)) {
             await pipeline.abortSessionRuns(id);
+            return send(res, { aborted: true });
+          }
+          if (dag?.hasActiveRun(id)) {
+            await dag.abortSessionRuns(id);
             return send(res, { aborted: true });
           }
           return send(res, { aborted: await agent.abort(id) });
@@ -1552,7 +1765,7 @@ export async function startRuntime({
         const batch = job.input.action === 'linkBatch';
         if (clean || batch || job.input.action === 'link' || job.input.action === 'unlink') {
           if (cleanSessions.some(sessionId => agent.isActive(sessionId) || orchestrator.hasActiveTasks(sessionId) ||
-              pipeline.hasActiveRun(sessionId)) ||
+              pipeline.hasActiveRun(sessionId) || dag?.hasActiveRun(sessionId)) ||
               ((clean || batch) && (mutations > 1 || cleanSessions.some(sessionId => queues.get(sessionId).items.length)))) {
             throw new ApiError(40901, '请在任务及文件操作结束后重试');
           }
@@ -1597,7 +1810,7 @@ export async function startRuntime({
         assertSessionAvailable(id);
         const { workspaceId } = store.session(id);
         if (store.sessions(workspaceId).some(s =>
-          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id))) {
+          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id) || dag?.hasActiveRun(s.id))) {
           throw new ApiError(40301, '工作空间有运行中的任务，请结束后再恢复版本');
         }
         const root = store.workspace(workspaceId).rootPath;
@@ -1635,7 +1848,7 @@ export async function startRuntime({
         assertSessionAvailable(id);
         const { workspaceId } = store.session(id);
         const busy = store.sessions(workspaceId).some(s =>
-          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id));
+          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id) || dag?.hasActiveRun(s.id));
         if (busy) throw new ApiError(40301, '工作空间有运行中的任务，请结束后再核对写入');
         const result = snapshots.resolveWrite(id, nested, input);
         if (result.snapshot) agent.recordSnapshot(id, result.snapshot.turnId, result.snapshot);
@@ -1861,6 +2074,7 @@ export async function startRuntime({
     scheduleStorageRetention();
   } catch (error) {
     island.close();
+    dag?.close();
     await pipeline.close();
     await Promise.allSettled([magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(), modelRelay.close()]);
     store.close();
@@ -1993,6 +2207,7 @@ export async function startRuntime({
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();
         try {
+          dag?.close();
           await Promise.allSettled([
             magpie.close(),
             pipeline.close().then(() => agent.close()),

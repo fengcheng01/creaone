@@ -300,6 +300,54 @@ const schema = /* sql */ `
   );
   CREATE INDEX IF NOT EXISTS workflow_chat_deliveries_pending
     ON workflow_chat_deliveries(session_id, status, updated_at);
+  CREATE TABLE IF NOT EXISTS dag_workflow_versions (
+    graph_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    workflow_json TEXT NOT NULL,
+    execution_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(graph_id, revision)
+  );
+  CREATE TABLE IF NOT EXISTS dag_workflow_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    graph_id TEXT NOT NULL,
+    graph_revision INTEGER NOT NULL,
+    graph_snapshot_json TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    trigger_source TEXT NOT NULL,
+    trigger_reason TEXT NOT NULL,
+    status TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    error TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS dag_workflow_runs_session ON dag_workflow_runs(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS dag_workflow_runs_active_status ON dag_workflow_runs(status, updated_at);
+  CREATE TABLE IF NOT EXISTS dag_trigger_claims (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES dag_workflow_runs(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, message_id)
+  );
+  CREATE TABLE IF NOT EXISTS dag_report_deliveries (
+    run_id TEXT PRIMARY KEY REFERENCES dag_workflow_runs(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    delivered_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS dag_report_deliveries_pending
+    ON dag_report_deliveries(status, updated_at);
   CREATE TABLE IF NOT EXISTS file_checkpoint_pending (
     checkpoint_id TEXT PRIMARY KEY REFERENCES git_checkpoints(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL, token TEXT NOT NULL
@@ -603,6 +651,7 @@ export function migrate(db: DatabaseSync): void {
       report_md: 'TEXT',
       run_revision: 'INTEGER',
     });
+    addMissingColumns(db, 'dag_workflow_runs', { error: 'TEXT' });
     addMissingColumns(db, 'session_harness_bindings', {
       receiver_version: 'INTEGER NOT NULL DEFAULT 0',
       route_id: "TEXT NOT NULL DEFAULT ''",

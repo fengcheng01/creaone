@@ -2352,6 +2352,8 @@ export class Store extends DatabaseConnection {
       FROM (
         SELECT ${historyBaseColumns} FROM workflow_history
         UNION ALL
+        SELECT ${historyBaseColumns} FROM dag_history
+        UNION ALL
         SELECT ${historyBaseColumns} FROM turn_history
       )
     )`;
@@ -2373,6 +2375,25 @@ export class Store extends DatabaseConnection {
         LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
         WHERE w.status IN ('completed','halted','failed','cancelled')
           AND w.updated_at>=? AND w.updated_at<=?
+      ),
+      dag_history AS (
+        SELECT d.id AS id, d.session_id AS sessionId, s.title AS sessionTitle,
+          ws.name AS workspaceName, d.turn_id AS turnId, substr(d.prompt, 1, 4096) AS prompt,
+          CASE
+            WHEN d.status='completed' THEN 'completed'
+            WHEN d.status='cancelled' THEN 'cancelled'
+            ELSE 'failed'
+          END AS status,
+          d.updated_at AS updatedAt, tu.usage_json AS usageJson,
+          NULL AS workflowId, NULL AS workflowStatus, NULL AS round,
+          COALESCE(NULLIF(d.error,''), '自由编排 ' || d.graph_revision) AS message,
+          NULL AS eventType, NULL AS interrupted, NULL AS limited
+        FROM dag_workflow_runs d
+        JOIN sessions s ON s.id=d.session_id
+        JOIN workspaces ws ON ws.id=s.workspace_id
+        LEFT JOIN task_usage tu ON tu.session_id=d.session_id AND tu.turn_id=d.turn_id
+        WHERE d.status IN ('completed','blocked','failed','cancelled')
+          AND d.updated_at>=? AND d.updated_at<=?
       ),
       turn_candidates AS (
         SELECT e.session_id AS sessionId, s.title AS sessionTitle, ws.name AS workspaceName,
@@ -2408,6 +2429,10 @@ export class Store extends DatabaseConnection {
             SELECT 1 FROM workflow_runs w WHERE w.session_id=e.session_id
               AND w.turn_id=json_extract(e.payload_json, '$.turnId')
           )
+          AND NOT EXISTS (
+            SELECT 1 FROM dag_workflow_runs d WHERE d.session_id=e.session_id
+              AND d.turn_id=json_extract(e.payload_json, '$.turnId')
+          )
       ),
       turn_history AS (
         SELECT recordId AS id, sessionId, sessionTitle, workspaceName, turnId, prompt,
@@ -2426,7 +2451,7 @@ export class Store extends DatabaseConnection {
       ),
       ${taskHistoryCte}
     `;
-    const cteParams = [interruptedWorkflow, from, generatedAt, from, generatedAt];
+    const cteParams = [interruptedWorkflow, from, generatedAt, from, generatedAt, from, generatedAt];
     const searchWhere = searchTerms.map(() => 'AND instr(searchText, ?) > 0').join(' ');
     const issueWhere = issue === 'all' ? '' : 'AND issue=?';
     const snapshotTable = 'task_history_snapshot';

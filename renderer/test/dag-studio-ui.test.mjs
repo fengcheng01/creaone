@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  DAG_FIT_MIN_ZOOM,
+  DAG_NODE_HEIGHT,
+  DAG_NODE_WIDTH,
+  calculateDagFit,
+  getDagNodeBounds,
+} from "../src/utils/dagGeometry.ts";
+
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+const source = read("../src/components/studio/DagStudioOverlay.tsx");
+const css = read("../src/styles/dag-studio.css");
+
+test("适应画布只按真实节点边界计算，并保留可读缩放下限", () => {
+  const nodes = [0, 236, 472].flatMap(x => [0, 128, 256].map(y => ({ x, y })));
+  const bounds = getDagNodeBounds(nodes);
+  assert.deepEqual(bounds, {
+    minX: 0,
+    minY: 0,
+    maxX: 472 + DAG_NODE_WIDTH,
+    maxY: 256 + DAG_NODE_HEIGHT,
+    width: 472 + DAG_NODE_WIDTH,
+    height: 256 + DAG_NODE_HEIGHT,
+  });
+
+  const compact = calculateDagFit(nodes, 776, 416);
+  assert.ok(compact.zoom > 0.9);
+  assert.ok(compact.zoom <= 1);
+  assert.equal(DAG_FIT_MIN_ZOOM, 0.68);
+
+  const oversized = calculateDagFit([{ x: 0, y: 0 }, { x: 1400, y: 900 }], 680, 400);
+  assert.equal(oversized.zoom, DAG_FIT_MIN_ZOOM);
+  assert.match(source, /calculateDagFit\(nodes, viewport\.clientWidth, viewport\.clientHeight\)/);
+  assert.match(source, /fitCanvas\(copy\.nodes\)/);
+  assert.doesNotMatch(source, /Math\.max\(1000, \.\.\.copy\.nodes/);
+  assert.match(source, /fit\.contentCenterX - viewport\.clientWidth \/ 2/);
+  assert.match(source, /fit\.contentCenterY - viewport\.clientHeight \/ 2/);
+});
+
+test("返工虚线从审查节点指向返工目标", () => {
+  assert.match(
+    source,
+    /className="dag-edge is-rework" d=\{connectorPath\(from, to\)\} markerEnd="url\(#dag-arrow-rework\)"/,
+  );
+  assert.doesNotMatch(source, /connectorPath\(to, from\)/);
+});
+
+test("窄窗口把检查器改为可收起抽屉，并让流程设置脱离横滚工具区", () => {
+  assert.match(source, /className="dag-canvas-tools-scroll"/);
+  assert.match(source, /className="dag-icon-button dag-inspector-toggle"/);
+  assert.match(source, /aria-controls=\{tab === "design" \? "dag-design-inspector" : "dag-run-inspector"\}/);
+  assert.match(source, /useState\(\(\) => \([\s\S]*max-width: 900px[\s\S]*\)\);/);
+  assert.match(source, /if \(window\.matchMedia\("\(max-width: 900px\)"\)\.matches\) setLibraryCollapsed\(true\)/);
+  assert.match(css, /\.dag-canvas-tools-scroll \{[^}]*min-width: 0;[^}]*overflow-x: auto;/);
+  assert.match(css, /@media \(max-width: 900px\)[\s\S]*\.dag-design-layout,[\s\S]*grid-template-columns: 64px minmax\(0, 1fr\);/);
+  assert.match(css, /\.dag-inspector,\s*\.dag-run-inspector \{\s*position: absolute;/);
+  assert.doesNotMatch(css, /@media \(max-width: 900px\)[\s\S]{0,1200}\.dag-design-layout[^}]*286px/);
+});
+
+test("资源库和检查器的展开与收回都有双向过渡，并尊重减少动态效果", () => {
+  assert.match(css, /\.dag-library-full \{[\s\S]*transition: opacity 0\.2s ease, transform 0\.42s/);
+  assert.match(css, /\.dag-resource-pane\.is-collapsed \.dag-library-full \{[\s\S]*transform: translateX\(-14px\);/);
+  assert.match(css, /\.dag-rail \{[\s\S]*width: 0;[\s\S]*opacity: 0;/);
+  assert.match(css, /\.dag-resource-pane\.is-collapsed \.dag-rail \{[\s\S]*width: 64px;[\s\S]*opacity: 1;/);
+  assert.match(css, /@media \(max-width: 900px\)[\s\S]*\.dag-inspector,[\s\S]*transition: transform 0\.34s/);
+  assert.match(css, /\.dag-studio\.is-inspector-collapsed \.dag-run-inspector \{[^}]*transform: translateX\(calc\(100% \+ 18px\)\);/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*transition-duration: 0\.001ms !important;/);
+});
+
+test("等待审批使用明确中文状态、琥珀色入口并定位到待审批节点", () => {
+  assert.match(source, /awaiting_approval: "等待人工确认"/);
+  assert.match(source, /className=\{`dag-run-item \$\{run\.id === selectedRunId \? "is-selected" : ""\} is-\$\{run\.status\}`\}/);
+  assert.match(source, /selectedRun\.workflow\.nodes\.find\(node => selectedRun\.state\.nodes\[node\.id\]\?\.status === "awaiting_approval"\)/);
+  assert.match(source, /className="dag-approval-attention"/);
+  assert.match(source, /onClick=\{\(\) => selectRunNode\(awaitingApprovalNodes\[0\]\.id, true\)\}>查看待审批/);
+  assert.match(source, /node\?\.scrollIntoView\(\{[\s\S]*block: "center"[\s\S]*inline: "center"/);
+  assert.match(css, /\.dag-run-state-dot\.is-awaiting_approval \{ background: var\(--amber\); \}/);
+  assert.match(css, /\.dag-approval-attention \{[\s\S]*background: var\(--amber-soft\);/);
+  assert.match(css, /\.dag-run-item\.is-selected \{[^}]*var\(--accent\)/);
+});

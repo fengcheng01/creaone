@@ -1,0 +1,1072 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronRight, FolderOpen,
+  Maximize2, Minus, PanelLeftClose, PanelRightClose, PanelRightOpen, Play, Plus, RefreshCw, Save,
+  Settings2, StopCircle, Users, Workflow, X,
+} from "lucide-react";
+import type {
+  DagModule, DagNode, DagRolePreset, DagTriggerMode, DagWorkflow, DagWorkflowRecord, DagWorkflowRun,
+} from "../../../../src/shared/workflow-dag";
+import { validateDagStructure as validateDag } from "../../../../common/workflow-dag";
+import { apiClient } from "../../api/client";
+import { calculateDagFit } from "../../utils/dagGeometry";
+import "../../styles/dag-studio.css";
+
+type Props = { sessionId?: string; onClose: () => void; onRunStarted?: () => void };
+
+const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const ACCESS_EXPLANATIONS: Record<DagNode["access"], string> = {
+  read_only: "只读取任务和上游材料，输出方案、说明或审查意见，不修改工作区文件。",
+  serial_write: "在主工作区直接修改文件。与其他写入节点处在同一路径时，必须用连线明确先后顺序。",
+  worktree_write: "在独立 Git Worktree 中修改文件，完成后必须连接到合并节点，多个隔离写入可以并行。",
+  control: "控制节点本身不调用模型，用于人工确认或显式合并。",
+};
+const OUTPUT_EXPLANATIONS: Record<DagNode["outputMode"], string> = {
+  text: "输出普通文本或结构化结果，并沿下游连线传递。",
+  assignments: "输出结构化任务单，只能给预先声明的下游 Agent 分配任务和验收标准。",
+  review: "输出通过或返工决定。返工只能按预设规则退回指定上游，并受次数上限约束。",
+};
+const TRIGGER_EXPLANATIONS: Record<DagTriggerMode, string> = {
+  manual: "手动：只有你在画布或聊天中确认启动时运行。",
+  recommend: "推荐：输入匹配时先给候选，等你确认后才创建运行。",
+  auto: "自动：工作区、包含词组和排除词都匹配时自动启动，并记录触发原因。",
+};
+
+const NODE_STATUS_LABELS: Record<string, string> = {
+  idle: "未开始",
+  waiting: "等待上游",
+  running: "执行中",
+  completed: "已完成",
+  failed: "失败",
+  blocked: "已阻塞",
+  cancelled: "已取消",
+  awaiting_approval: "等待人工确认",
+  skipped: "已跳过",
+};
+
+const RUN_STATUS_LABELS: Record<string, string> = {
+  queued: "排队中",
+  running: "运行中",
+  awaiting_approval: "等待人工确认",
+  completed: "已完成",
+  failed: "失败",
+  blocked: "已阻塞",
+  cancelled: "已取消",
+};
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+function connectorPath(from: DagNode, to: DagNode): string {
+  const x1 = from.x + 208;
+  const y1 = from.y + 43;
+  const x2 = to.x;
+  const y2 = to.y + 43;
+  const bend = Math.max(54, Math.abs(x2 - x1) * 0.42);
+  const direction = x2 >= x1 ? 1 : -1;
+  return `M ${x1} ${y1} C ${x1 + bend * direction} ${y1}, ${x2 - bend * direction} ${y2}, ${x2} ${y2}`;
+}
+
+function layoutOverlappingNodes(nodes: DagNode[], edges: DagWorkflow["edges"]): DagNode[] {
+  const occupied = new Set<string>();
+  const hasOverlap = nodes.some(node => {
+    const key = `${node.x}:${node.y}`;
+    if (occupied.has(key)) return true;
+    occupied.add(key);
+    return false;
+  });
+  if (!hasOverlap) return nodes;
+
+  const levels = new Map(nodes.map(node => [node.id, 0]));
+  const incoming = new Map(nodes.map(node => [node.id, 0]));
+  const outgoing = new Map<string, string[]>(nodes.map(node => [node.id, []]));
+  for (const edge of edges) {
+    if (!incoming.has(edge.to) || !outgoing.has(edge.from)) continue;
+    incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + 1);
+    outgoing.get(edge.from)!.push(edge.to);
+  }
+  const queue = nodes.filter(node => incoming.get(node.id) === 0).map(node => node.id);
+  const visited = new Set<string>();
+  while (queue.length) {
+    const id = queue.shift()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    for (const target of outgoing.get(id) ?? []) {
+      levels.set(target, Math.max(levels.get(target) ?? 0, (levels.get(id) ?? 0) + 1));
+      incoming.set(target, (incoming.get(target) ?? 1) - 1);
+      if (incoming.get(target) === 0) queue.push(target);
+    }
+  }
+  const slots = new Map<number, number>();
+  return nodes.map((node, index) => {
+    const level = levels.get(node.id) ?? index;
+    const slot = slots.get(level) ?? 0;
+    slots.set(level, slot + 1);
+    return { ...node, x: 40 + level * 236, y: 48 + slot * 128 };
+  });
+}
+
+const DagField: React.FC<{
+  label: string;
+  hint?: string;
+  wide?: boolean;
+  children: React.ReactNode;
+}> = ({ label, hint, wide, children }) => (
+  <label className={`dag-field ${wide ? "is-wide" : ""}`}>
+    <span className="dag-field-label">
+      <span>{label}</span>
+      {hint && <small>{hint}</small>}
+    </span>
+    {children}
+  </label>
+);
+
+const blankWorkflow = (): DagWorkflow => ({
+  engine: "dag-v1",
+  name: "未命名自由流程",
+  description: "",
+  globalPrompt: "",
+  trigger: { mode: "recommend", useWhen: "", examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+  nodes: [{
+    id: newId("agent"), kind: "agent", title: "执行节点", modulePrompt: "", prompt: "完成分配给你的任务，并给出明确结果。",
+    harnessId: "creaone-native", modelId: "", modelSource: "inherit", access: "read_only", outputMode: "text",
+    outputFormat: "", assignmentTargets: [], approvalMessage: "", x: 80, y: 120,
+  }],
+  edges: [], reworkRules: [], requiredActions: [],
+  execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true },
+});
+
+function cloneWorkflow(workflow: DagWorkflow): DagWorkflow {
+  return structuredClone(workflow);
+}
+
+function remapModule(
+  module: DagModule,
+  index: number,
+  offset: { x: number; y: number },
+): { nodes: DagNode[]; edges: DagWorkflow["edges"]; rules: DagWorkflow["reworkRules"] } {
+  const prefix = `${module.moduleId}-${index}-`;
+  const map = new Map(module.nodes.map(node => [node.id, prefix + node.id]));
+  const nodes = module.nodes.map(node => ({
+    ...structuredClone(node), id: map.get(node.id)!,
+    assignmentTargets: node.assignmentTargets.flatMap(id => map.get(id) ? [map.get(id)!] : []),
+    modulePrompt: [module.modulePrompt, node.modulePrompt].filter(Boolean).join("\n\n"),
+    x: node.x + offset.x, y: node.y + offset.y,
+  }));
+  const edges = module.edges.map(edge => ({ ...edge, id: prefix + edge.id, from: map.get(edge.from)!, to: map.get(edge.to)! }));
+  const rules = module.reworkRules.flatMap(rule => {
+    const from = map.get(rule.from), to = map.get(rule.to);
+    return from && to ? [{ ...rule, id: prefix + rule.id, from, to }] : [];
+  });
+  return { nodes, edges, rules };
+}
+
+export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunStarted }) => {
+  const [templates, setTemplates] = useState<DagWorkflowRecord[]>([]);
+  const [roles, setRoles] = useState<DagRolePreset[]>([]);
+  const [modules, setModules] = useState<DagModule[]>([]);
+  const [record, setRecord] = useState<DagWorkflowRecord | null>(null);
+  const [workflow, setWorkflow] = useState<DagWorkflow>(() => blankWorkflow());
+  const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(workflow.nodes[0]?.id);
+  const [runs, setRuns] = useState<DagWorkflowRun[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState<string>();
+  const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof apiClient.getDagRecovery>>>();
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof apiClient.previewDagTemplate>>>();
+  const [evidence, setEvidence] = useState<Awaited<ReturnType<typeof apiClient.getDagEvidence>>>();
+  const [evidenceBusy, setEvidenceBusy] = useState(false);
+  const [task, setTask] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [tab, setTab] = useState<"design" | "run">("design");
+  const [editRole, setEditRole] = useState<DagRolePreset | null>(null);
+  const [moduleName, setModuleName] = useState("");
+  const [moduleDescription, setModuleDescription] = useState("");
+  const [modulePrompt, setModulePrompt] = useState("");
+  const [moduleNodeIds, setModuleNodeIds] = useState<Set<string>>(() => new Set());
+  const [inspectedRoleId, setInspectedRoleId] = useState<string>();
+  const [inspectedModuleId, setInspectedModuleId] = useState<string>();
+  const [edgeFrom, setEdgeFrom] = useState("");
+  const [edgeTo, setEdgeTo] = useState("");
+  const [dragging, setDragging] = useState<{ nodeId: string; offsetX: number; offsetY: number } | null>(null);
+  const [libraryTab, setLibraryTab] = useState<"templates" | "roles" | "modules">("templates");
+  const [libraryCollapsed, setLibraryCollapsed] = useState(() => (
+    typeof window !== "undefined" && window.matchMedia("(max-width: 900px)").matches
+  ));
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [selectedRunNodeId, setSelectedRunNodeId] = useState<string>();
+  const [inspectorOpen, setInspectorOpen] = useState(() => (
+    typeof window === "undefined" || !window.matchMedia("(max-width: 900px)").matches
+  ));
+  const canvasViewportRef = useRef<HTMLDivElement>(null);
+  const canvasSurfaceRef = useRef<HTMLDivElement>(null);
+  const runCanvasViewportRef = useRef<HTMLDivElement>(null);
+  const libraryScrollRef = useRef<HTMLDivElement>(null);
+  const dragMovedRef = useRef(false);
+  const lastApprovalAttentionRef = useRef("");
+  const validation = useMemo(() => validateDag(workflow), [workflow]);
+  const selectedNode = workflow.nodes.find(node => node.id === selectedNodeId);
+  const inspectedRole = roles.find(role => role.roleId === inspectedRoleId);
+  const inspectedModule = modules.find(module => module.moduleId === inspectedModuleId);
+  const selectedRole = selectedNode?.roleRef
+    ? roles.find(role => role.roleId === selectedNode.roleRef?.roleId)
+    : undefined;
+  const selectedRun = runs.find(run => run.id === selectedRunId);
+  const selectedRunNode = selectedRun?.workflow.nodes.find(node => node.id === selectedRunNodeId);
+  const awaitingApprovalNodes = selectedRun
+    ? selectedRun.workflow.nodes.filter(node => selectedRun.state.nodes[node.id]?.status === "awaiting_approval")
+    : [];
+  const approvalAttentionKey = selectedRun && awaitingApprovalNodes.length
+    ? `${selectedRun.id}:${awaitingApprovalNodes.map(node => node.id).join(",")}`
+    : "";
+
+  const refreshRuns = useCallback(async () => {
+    if (!sessionId) return;
+    const next = await apiClient.listDagRuns(sessionId);
+    setRuns(next);
+    setSelectedRunId(current => current && next.some(run => run.id === current) ? current : next[0]?.id);
+  }, [sessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([apiClient.listDagTemplates(), apiClient.listDagRoles(), apiClient.listDagModules(), sessionId ? apiClient.listDagRuns(sessionId) : []])
+      .then(([nextTemplates, nextRoles, nextModules, nextRuns]) => {
+        if (cancelled) return;
+        setTemplates(nextTemplates); setRoles(nextRoles); setModules(nextModules); setRuns(nextRuns);
+        setSelectedRunId(nextRuns[0]?.id);
+      }).catch(error => setNotice(message(error)));
+    return () => { cancelled = true; };
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (tab !== "run" || !sessionId) return;
+    const timer = window.setInterval(() => void refreshRuns().catch(() => {}), 1200);
+    return () => window.clearInterval(timer);
+  }, [refreshRuns, sessionId, tab]);
+
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onClose]);
+
+  useEffect(() => {
+    const appRoot = document.getElementById("root");
+    if (!appRoot) return;
+    const wasInert = appRoot.hasAttribute("inert");
+    const previousAriaHidden = appRoot.getAttribute("aria-hidden");
+    appRoot.setAttribute("inert", "");
+    appRoot.setAttribute("aria-hidden", "true");
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>(".dag-studio")?.focus());
+    return () => {
+      if (!wasInert) appRoot.removeAttribute("inert");
+      if (previousAriaHidden === null) appRoot.removeAttribute("aria-hidden");
+      else appRoot.setAttribute("aria-hidden", previousAriaHidden);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedRun) {
+      setSelectedRunNodeId(undefined);
+      return;
+    }
+    setSelectedRunNodeId(current => {
+      if (current && selectedRun.workflow.nodes.some(node => node.id === current)) return current;
+      return selectedRun.workflow.nodes.find(node => selectedRun.state.nodes[node.id]?.status === "awaiting_approval")?.id
+        ?? selectedRun.workflow.nodes.find(node => selectedRun.state.nodes[node.id]?.status === "running")?.id
+        ?? selectedRun.workflow.nodes.find(node => selectedRun.state.nodes[node.id]?.status === "blocked")?.id
+        ?? selectedRun.workflow.nodes[0]?.id;
+    });
+    setEvidence(undefined);
+  }, [selectedRun?.id]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 900px)");
+    const syncViewport = () => {
+      setInspectorOpen(!media.matches);
+      setLibraryCollapsed(media.matches);
+    };
+    syncViewport();
+    media.addEventListener("change", syncViewport);
+    return () => media.removeEventListener("change", syncViewport);
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "run") return;
+    if (!approvalAttentionKey) {
+      lastApprovalAttentionRef.current = "";
+      return;
+    }
+    if (lastApprovalAttentionRef.current === approvalAttentionKey) return;
+    lastApprovalAttentionRef.current = approvalAttentionKey;
+    setSelectedRunNodeId(awaitingApprovalNodes[0].id);
+  }, [approvalAttentionKey, tab]);
+
+  useEffect(() => {
+    setPreview(undefined);
+  }, [workflow, task]);
+
+  useEffect(() => {
+    if (tab !== "run" || !selectedRun || selectedRun.status !== "blocked") {
+      setRecovery(undefined);
+      return;
+    }
+    let cancelled = false;
+    void apiClient.getDagRecovery(selectedRun.id)
+      .then(result => { if (!cancelled) setRecovery(result); })
+      .catch(() => { if (!cancelled) setRecovery(undefined); });
+    return () => { cancelled = true; };
+  }, [selectedRun?.id, selectedRun?.revision, selectedRun?.status, tab]);
+
+  const loadRecord = (next: DagWorkflowRecord) => {
+    const copy = cloneWorkflow(next.workflow);
+    setRecord(next); setWorkflow(copy); setSelectedNodeId(copy.nodes[0]?.id);
+    setModuleNodeIds(new Set()); setInspectedRoleId(undefined); setInspectedModuleId(undefined); setNotice("");
+    if (window.matchMedia("(max-width: 900px)").matches) setLibraryCollapsed(true);
+    window.requestAnimationFrame(() => {
+      fitCanvas(copy.nodes);
+    });
+  };
+
+  const patchNode = (id: string, patch: Partial<DagNode>) => {
+    setWorkflow(current => ({ ...current, nodes: current.nodes.map(node => node.id === id ? { ...node, ...patch } : node) }));
+  };
+
+  const patchReworkRule = (id: string, patch: Partial<DagWorkflow["reworkRules"][number]>) => {
+    setWorkflow(current => ({
+      ...current,
+      reworkRules: current.reworkRules.map(rule => rule.id === id ? { ...rule, ...patch } : rule),
+    }));
+  };
+
+  const addReworkRule = (from: string, to: string) => {
+    setWorkflow(current => {
+      if (!to || current.reworkRules.some(rule => rule.from === from && rule.to === to)) return current;
+      return {
+        ...current,
+        reworkRules: [...current.reworkRules, { id: newId("rework"), from, to, maxReturns: 2, label: "未通过时返工" }],
+      };
+    });
+  };
+
+  const addRole = (role: DagRolePreset) => {
+    const id = newId(role.roleId);
+    const node: DagNode = {
+      id, kind: "agent", title: role.name, roleRef: { roleId: role.roleId, revision: role.revision },
+      modulePrompt: "", prompt: role.defaultPrompt, harnessId: role.defaults.harnessId, modelId: role.defaults.modelId,
+      modelSource: role.defaults.modelSource, ...(role.defaults.sharedConnectionId ? { sharedConnectionId: role.defaults.sharedConnectionId } : {}),
+      access: role.defaults.access, outputMode: role.defaults.outputMode,
+      outputFormat: "", assignmentTargets: [], approvalMessage: "",
+      x: 60 + (workflow.nodes.length % 4) * 220, y: 60 + Math.floor(workflow.nodes.length / 4) * 150,
+    };
+    setWorkflow(current => ({ ...current, nodes: [...current.nodes, node] }));
+    setSelectedNodeId(id);
+    setInspectedRoleId(role.roleId);
+  };
+
+  const addControl = (kind: "approval" | "merge") => {
+    const id = newId(kind);
+    const node: DagNode = {
+      id, kind, title: kind === "approval" ? "人工确认" : "合并改动", modulePrompt: "", prompt: "",
+      harnessId: "creaone-native", modelId: "", modelSource: "inherit", access: "control", outputMode: "text",
+      outputFormat: "", assignmentTargets: [], approvalMessage: kind === "approval" ? "请核对上游产物和执行范围" : "",
+      x: 60 + (workflow.nodes.length % 4) * 220, y: 60 + Math.floor(workflow.nodes.length / 4) * 150,
+    };
+    setWorkflow(current => ({ ...current, nodes: [...current.nodes, node] }));
+    setSelectedNodeId(id);
+  };
+
+  const removeNode = (id: string) => {
+    setWorkflow(current => ({
+      ...current,
+      nodes: current.nodes.filter(node => node.id !== id).map(node => ({
+        ...node, assignmentTargets: node.assignmentTargets.filter(target => target !== id),
+      })),
+      edges: current.edges.filter(edge => edge.from !== id && edge.to !== id),
+      reworkRules: current.reworkRules.filter(rule => rule.from !== id && rule.to !== id),
+    }));
+    if (selectedNodeId === id) setSelectedNodeId(undefined);
+    setModuleNodeIds(current => {
+      const next = new Set(current);
+      next.delete(id);
+      return next;
+    });
+  };
+
+  const duplicateNode = (id: string) => {
+    const source = workflow.nodes.find(node => node.id === id);
+    if (!source) return;
+    const copyId = newId(source.kind);
+    const copy: DagNode = {
+      ...structuredClone(source), id: copyId, title: `${source.title} 副本`,
+      x: source.x + 40, y: source.y + 100,
+    };
+    setWorkflow(current => ({ ...current, nodes: [...current.nodes, copy] }));
+    setSelectedNodeId(copyId);
+    setNotice("已复制节点。复制会保留独立配置，但不会自动复制连线与返工规则。");
+  };
+
+  const addEdge = () => {
+    if (!edgeFrom || !edgeTo) return;
+    if (edgeFrom === edgeTo || workflow.edges.some(edge => edge.from === edgeFrom && edge.to === edgeTo)) {
+      setNotice("不能重复连接，也不能连接节点自身"); return;
+    }
+    setWorkflow(current => ({ ...current, edges: [...current.edges, { id: newId("edge"), from: edgeFrom, to: edgeTo }] }));
+    setNotice("");
+  };
+
+  const insertModule = (module: DagModule) => {
+    const mapped = remapModule(module, workflow.nodes.length, {
+      x: 80,
+      y: Math.max(0, ...workflow.nodes.map(node => node.y + 180)),
+    });
+    setWorkflow(current => ({
+      ...current, nodes: [...current.nodes, ...mapped.nodes], edges: [...current.edges, ...mapped.edges],
+      reworkRules: [...current.reworkRules, ...mapped.rules],
+    }));
+    setSelectedNodeId(mapped.nodes[0]?.id);
+    setModuleNodeIds(new Set());
+    setNotice(module.ports?.inputs.length || module.ports?.outputs.length
+      ? `已插入 ${module.name}。待连接输入：${module.ports.inputs.join("、") || "无"}；待连接输出：${module.ports.outputs.join("、") || "无"}`
+      : `已插入 ${module.name}`);
+  };
+
+  const save = async (copy: boolean) => {
+    if (!validation.ok) { setNotice("请先修复校验问题"); return; }
+    setBusy(true);
+    try {
+      const saved = record && !copy
+        ? await apiClient.updateDagTemplate(record.graphId, record.revision, workflow)
+        : await apiClient.saveDagTemplate(workflow);
+      setTemplates(current => [saved, ...current.filter(item => item.graphId !== saved.graphId)]);
+      loadRecord(saved);
+      setNotice(`已保存 ${saved.workflow.name} · v${saved.revision}`);
+    } catch (error) { setNotice(message(error)); }
+    finally { setBusy(false); }
+  };
+
+  const saveModule = async () => {
+    if (!moduleName.trim()) { setNotice("请填写模块名称"); return; }
+    if (moduleNodeIds.size === 0) { setNotice("请先勾选要保存为模块的节点"); return; }
+    setBusy(true);
+    try {
+      const ids = moduleNodeIds;
+      const selectedNodes = workflow.nodes.filter(node => ids.has(node.id)).map(node => ({
+        ...structuredClone(node),
+        assignmentTargets: node.assignmentTargets.filter(target => ids.has(target)),
+      }));
+      const inputs = workflow.edges.filter(edge => !ids.has(edge.from) && ids.has(edge.to))
+        .map(edge => workflow.nodes.find(node => node.id === edge.from)?.title ?? edge.from);
+      const outputs = workflow.edges.filter(edge => ids.has(edge.from) && !ids.has(edge.to))
+        .map(edge => workflow.nodes.find(node => node.id === edge.to)?.title ?? edge.to);
+      const module = await apiClient.saveDagModule({
+        moduleId: newId("module"), name: moduleName.trim(), description: moduleDescription.trim(),
+        modulePrompt, ports: { inputs: [...new Set(inputs)], outputs: [...new Set(outputs)] },
+        nodes: selectedNodes,
+        edges: structuredClone(workflow.edges.filter(edge => ids.has(edge.from) && ids.has(edge.to))),
+        reworkRules: structuredClone(workflow.reworkRules.filter(rule => ids.has(rule.from) && ids.has(rule.to))),
+      });
+      setModules(current => [...current, module]); setModuleName(""); setModuleDescription(""); setModulePrompt("");
+      setModuleNodeIds(new Set()); setInspectedModuleId(module.moduleId); setNotice(`已保存模块：${module.name}`);
+    } catch (error) { setNotice(message(error)); }
+    finally { setBusy(false); }
+  };
+
+  const start = async (queued: boolean) => {
+    if (!sessionId || !record || !task.trim()) { setNotice("请先保存模板并填写本次任务"); return; }
+    setBusy(true);
+    try {
+      const input = { graphId: record.graphId, revision: record.revision, prompt: task.trim(), triggerSource: "manual" as const, triggerReason: "Studio 手动启动" };
+      let run: DagWorkflowRun | undefined;
+      if (queued) {
+        const messageQueue = await apiClient.queueDagWorkflow(sessionId, input);
+        run = (await apiClient.listDagRuns(sessionId)).find(item => item.id === messageQueue.dagRunId);
+      } else {
+        run = await apiClient.startDagWorkflow(sessionId, input);
+      }
+      setTask(""); setTab("run"); await refreshRuns();
+      if (run) setSelectedRunId(run.id);
+      onRunStarted?.(); setNotice(queued ? "已按当前版本入队" : "已启动");
+    } catch (error) { setNotice(message(error)); }
+    finally { setBusy(false); }
+  };
+
+  const decide = async (run: DagWorkflowRun, nodeId: string, decision: "approve" | "rework" | "reject", targetId?: string) => {
+    const attempt = run.state.nodes[nodeId]?.attempts.at(-1);
+    if (!attempt) return;
+    setBusy(true);
+    try {
+      const validationActions = decision === "approve" && (run.workflow.requiredActions?.length ?? 0) > 0
+        && typeof window !== "undefined"
+        ? window.confirm(`本次批准将授权在最终候选上执行：${run.workflow.requiredActions.join("、")}\n确认会同时冻结命令与项目配置。`) ? run.workflow.requiredActions : undefined
+        : run.workflow.requiredActions;
+      if (decision === "approve" && (run.workflow.requiredActions?.length ?? 0) > 0 && !validationActions) {
+        setBusy(false); return;
+      }
+      const feedback = decision === "reject" ? window.prompt("停止原因", "用户拒绝继续") ?? "" : "";
+      await apiClient.decideDagNode(run.id, {
+        nodeId, attemptId: attempt.id, decision, feedback, expectedRevision: run.revision,
+        ...(targetId ? { targetId } : {}), ...(validationActions ? { validationActions } : {}),
+      });
+      await refreshRuns();
+    } catch (error) { setNotice(message(error)); }
+    finally { setBusy(false); }
+  };
+
+  const canvasHeight = Math.max(520, ...workflow.nodes.map(node => node.y + 190));
+  const canvasWidth = Math.max(1000, ...workflow.nodes.map(node => node.x + 270));
+  const runDisplayNodes = layoutOverlappingNodes(selectedRun?.workflow.nodes ?? [], selectedRun?.workflow.edges ?? []);
+  const runDisplayById = new Map(runDisplayNodes.map(node => [node.id, node]));
+  const runCanvasHeight = Math.max(430, ...runDisplayNodes.map(node => node.y + 160));
+  const runCanvasWidth = Math.max(760, ...runDisplayNodes.map(node => node.x + 250));
+
+  const beginNodeDrag = (event: React.PointerEvent<HTMLButtonElement>, node: DagNode) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const card = event.currentTarget.closest(".dag-node") as HTMLElement | null;
+    if (!card) return;
+    const bounds = card.getBoundingClientRect();
+    dragMovedRef.current = false;
+    setDragging({
+      nodeId: node.id,
+      offsetX: (event.clientX - bounds.left) / zoom,
+      offsetY: (event.clientY - bounds.top) / zoom,
+    });
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const moveNodeDrag = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragging || !canvasSurfaceRef.current) return;
+    const bounds = canvasSurfaceRef.current.getBoundingClientRect();
+    const nextX = Math.max(0, Math.round((event.clientX - bounds.left) / zoom - dragging.offsetX));
+    const nextY = Math.max(0, Math.round((event.clientY - bounds.top) / zoom - dragging.offsetY));
+    if (nextX !== workflow.nodes.find(node => node.id === dragging.nodeId)?.x
+      || nextY !== workflow.nodes.find(node => node.id === dragging.nodeId)?.y) {
+      dragMovedRef.current = true;
+    }
+    patchNode(dragging.nodeId, { x: nextX, y: nextY });
+  };
+
+  const fitCanvas = (nodes: readonly DagNode[] = workflow.nodes) => {
+    const viewport = canvasViewportRef.current;
+    if (!viewport) return;
+    const fit = calculateDagFit(nodes, viewport.clientWidth, viewport.clientHeight);
+    if (!fit) return;
+    setZoom(fit.zoom);
+    window.requestAnimationFrame(() => {
+      viewport.scrollTo({
+        left: Math.max(0, fit.contentCenterX - viewport.clientWidth / 2),
+        top: Math.max(0, fit.contentCenterY - viewport.clientHeight / 2),
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+    });
+  };
+
+  const selectRunNode = (nodeId: string, reveal = false) => {
+    setSelectedRunNodeId(nodeId);
+    setInspectorOpen(true);
+    if (!reveal) return;
+    window.requestAnimationFrame(() => {
+      const node = Array.from(runCanvasViewportRef.current?.querySelectorAll<HTMLButtonElement>("[data-run-node-id]") ?? [])
+        .find(item => item.dataset.runNodeId === nodeId);
+      node?.scrollIntoView({
+        block: "center",
+        inline: "center",
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+      node?.focus({ preventScroll: true });
+    });
+  };
+
+  const moveTabFocus = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    activate: (button: HTMLButtonElement) => void,
+  ) => {
+    const previousKey = event.key === "ArrowLeft" || event.key === "Left";
+    const nextKey = event.key === "ArrowRight" || event.key === "Right";
+    if (!previousKey && !nextKey && event.key !== "Home" && event.key !== "End") return;
+    const tabs = Array.from(event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]:not(:disabled)') || []);
+    const current = tabs.indexOf(event.currentTarget);
+    if (current < 0 || !tabs.length) return;
+    event.preventDefault();
+    const nextIndex = event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? tabs.length - 1
+        : (current + (nextKey ? 1 : -1) + tabs.length) % tabs.length;
+    activate(tabs[nextIndex]);
+    tabs[nextIndex].focus();
+  };
+
+  const studio = <div className={`ux dag-studio ${libraryCollapsed ? "is-library-collapsed" : ""} ${inspectorOpen ? "" : "is-inspector-collapsed"}`} role="dialog"
+    aria-modal="true" aria-label="自由编排 Studio" tabIndex={-1}>
+    <header className="dag-topbar">
+      <div className="dag-topbar-leading">
+        <button className="dag-back-button" type="button" onClick={onClose} aria-label="返回工作台">
+          <ArrowLeft size={16} />
+        </button>
+        <span className="dag-brand-mark" aria-hidden="true"><Workflow size={17} /></span>
+        <div className="dag-topbar-title">
+          <strong>自由编排</strong>
+          <span>{tab === "design" ? workflow.name || "未命名流程" : selectedRun?.workflow.name || "运行记录"}</span>
+        </div>
+      </div>
+
+      <div className="dag-tabs" role="tablist" aria-label="Studio 视图" data-active={tab}>
+        <span className="dag-tabs-thumb" aria-hidden="true" />
+        <button type="button" role="tab" aria-selected={tab === "design"} tabIndex={tab === "design" ? 0 : -1}
+          onClick={() => setTab("design")} onKeyDown={event => moveTabFocus(event, () => setTab("design"))}>设计</button>
+        <button type="button" role="tab" aria-selected={tab === "run"} tabIndex={tab === "run" ? 0 : -1}
+          onClick={() => { setTab("run"); void refreshRuns(); }} onKeyDown={event => moveTabFocus(event, () => { setTab("run"); void refreshRuns(); })}>运行</button>
+      </div>
+
+      <div className="dag-topbar-actions">
+        {tab === "design" && (
+          <button className="dag-button is-quiet" type="button" disabled={busy || !validation.ok} onClick={() => void save(false)}>
+            <Save size={14} /> 保存
+          </button>
+        )}
+        {record && tab === "design" && <span className="dag-version-pill">版本 v{record.revision}</span>}
+        <button className="dag-icon-button dag-inspector-toggle" type="button"
+          aria-label={inspectorOpen ? "收起检查器" : "展开检查器"} aria-expanded={inspectorOpen}
+          aria-controls={tab === "design" ? "dag-design-inspector" : "dag-run-inspector"}
+          onClick={() => setInspectorOpen(current => !current)}>
+          {inspectorOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+        </button>
+        <button className="dag-icon-button" type="button" onClick={onClose} aria-label="关闭自由编排"><X size={17} /></button>
+      </div>
+    </header>
+
+    {tab === "design" ? (
+      <div className="dag-design-layout">
+        <aside className={`dag-resource-pane ${libraryCollapsed ? "is-collapsed" : ""}`} aria-label="流程资源库">
+          <div className="dag-rail" aria-label="折叠的资源库">
+            <button type="button" className={libraryTab === "templates" ? "is-active" : ""} onClick={() => { setLibraryTab("templates"); setLibraryCollapsed(false); }} title="完整模板" aria-label="完整模板"><FolderOpen size={18} /></button>
+            <button type="button" className={libraryTab === "roles" ? "is-active" : ""} onClick={() => { setLibraryTab("roles"); setLibraryCollapsed(false); }} title="角色库" aria-label="角色库"><Users size={18} /></button>
+            <button type="button" className={libraryTab === "modules" ? "is-active" : ""} onClick={() => { setLibraryTab("modules"); setLibraryCollapsed(false); }} title="流程模块" aria-label="流程模块"><Boxes size={18} /></button>
+          </div>
+
+          <div className="dag-library-full">
+            <div className="dag-pane-heading">
+              <div><span className="dag-eyebrow">资源库</span><strong>从已有内容开始</strong></div>
+              <button className="dag-icon-button is-small" type="button" onClick={() => setLibraryCollapsed(true)} aria-label="折叠资源库"><PanelLeftClose size={15} /></button>
+            </div>
+
+            <div className="dag-library-tabs" role="tablist" aria-label="资源类型">
+              <button type="button" role="tab" aria-selected={libraryTab === "templates"} tabIndex={libraryTab === "templates" ? 0 : -1}
+                onClick={() => setLibraryTab("templates")} onKeyDown={event => moveTabFocus(event, () => setLibraryTab("templates"))}><FolderOpen size={14} />模板</button>
+              <button type="button" role="tab" aria-selected={libraryTab === "roles"} tabIndex={libraryTab === "roles" ? 0 : -1}
+                onClick={() => setLibraryTab("roles")} onKeyDown={event => moveTabFocus(event, () => setLibraryTab("roles"))}><Users size={14} />角色</button>
+              <button type="button" role="tab" aria-selected={libraryTab === "modules"} tabIndex={libraryTab === "modules" ? 0 : -1}
+                onClick={() => setLibraryTab("modules")} onKeyDown={event => moveTabFocus(event, () => setLibraryTab("modules"))}><Boxes size={14} />模块</button>
+            </div>
+
+            <div className="dag-library-scroll" ref={libraryScrollRef}>
+              {libraryTab === "templates" && <>
+                <button className="dag-primary-row" type="button" onClick={() => {
+                  setRecord(null); setWorkflow(blankWorkflow()); setSelectedNodeId(undefined); setModuleNodeIds(new Set());
+                  setLibraryCollapsed(window.matchMedia("(max-width: 900px)").matches);
+                }}><Plus size={15} /><span><strong>空白流程</strong><small>从一个 Agent 开始自由连接</small></span></button>
+                <div className="dag-list-label">已保存模板</div>
+                <div className="dag-resource-list">
+                  {templates.map(item => (
+                    <button key={item.graphId} type="button" className={`dag-resource-row ${record?.graphId === item.graphId ? "is-selected" : ""}`} onClick={() => loadRecord(item)}>
+                      <span className="dag-resource-icon"><Workflow size={15} /></span>
+                      <span className="dag-resource-copy"><strong>{item.workflow.name}</strong><small>{item.workflow.description || `${item.workflow.nodes.length} 个节点`} · v{item.revision}</small></span>
+                      <ChevronRight size={14} className="dag-row-arrow" />
+                    </button>
+                  ))}
+                  {!templates.length && <div className="dag-inline-empty"><FolderOpen size={22} /><span>还没有保存的完整模板</span></div>}
+                </div>
+              </>}
+
+              {libraryTab === "roles" && <>
+                <button className="dag-primary-row" type="button" onClick={() => setEditRole({
+                  roleId: newId("role"), revision: 1, origin: "custom", name: "", description: "", defaultPrompt: "",
+                  defaults: { harnessId: "creaone-native", modelId: "", modelSource: "inherit", access: "read_only", outputMode: "text" },
+                })}><Plus size={15} /><span><strong>新建角色</strong><small>配置名称、职责和默认提示词</small></span></button>
+                <div className="dag-list-label">可用角色</div>
+                <div className="dag-resource-list">
+                  {roles.map(role => (
+                    <div key={role.roleId} className={`dag-resource-row ${inspectedRoleId === role.roleId ? "is-selected" : ""}`}>
+                      <button type="button" className="dag-resource-main" aria-expanded={inspectedRoleId === role.roleId}
+                        onClick={() => { setInspectedRoleId(role.roleId); setEditRole(null); if (libraryScrollRef.current) libraryScrollRef.current.scrollTop = 0; }}>
+                        <span className="dag-role-monogram">{{ builtin: "内", custom: "自" }[role.origin] || "角"}</span>
+                        <span className="dag-resource-copy"><strong>{role.name}</strong><small>{role.description || "点击查看职责与默认提示词"}</small></span>
+                      </button>
+                      <button type="button" className="dag-row-add" title={`加入${role.name}`} aria-label={`把${role.name}加入当前流程`} onClick={() => addRole(role)}><Plus size={15} /></button>
+                    </div>
+                  ))}
+                </div>
+
+                {inspectedRole && !editRole && <section className="dag-selection-card">
+                  <div className="dag-card-heading"><div><span className="dag-eyebrow">{inspectedRole.origin === "builtin" ? "内置角色" : "自定义角色"}</span><strong>{inspectedRole.name}</strong></div><span className="dag-status-pill is-neutral">{inspectedRole.defaults.access === "read_only" ? "只读" : "可写入"}</span></div>
+                  <p>{inspectedRole.description || "这个角色还没有填写职责说明。"}</p>
+                  <dl className="dag-fact-list">
+                    <div><dt>写入边界</dt><dd>{ACCESS_EXPLANATIONS[inspectedRole.defaults.access]}</dd></div>
+                    <div><dt>结果用途</dt><dd>{OUTPUT_EXPLANATIONS[inspectedRole.defaults.outputMode]}</dd></div>
+                  </dl>
+                  <details className="dag-disclosure"><summary>默认提示词</summary><pre>{inspectedRole.defaultPrompt || "尚未填写"}</pre></details>
+                  <div className="dag-card-actions">
+                    <button className="dag-button is-primary" type="button" onClick={() => addRole(inspectedRole)}><Plus size={14} /> 加入流程</button>
+                    <button className="dag-button is-quiet" type="button" onClick={() => setEditRole(structuredClone(inspectedRole))}>编辑角色</button>
+                    {inspectedRole.origin === "builtin" ? <button className="dag-button is-quiet" type="button" onClick={async () => {
+                      const reset = await apiClient.resetDagRole(inspectedRole.roleId).catch(error => { setNotice(message(error)); return undefined; });
+                      if (reset) setRoles(current => current.map(item => item.roleId === reset.roleId ? reset : item));
+                    }}>恢复默认</button> : <button className="dag-button is-danger-quiet" type="button" onClick={async () => {
+                      const deleted = await apiClient.deleteDagRole(inspectedRole.roleId).then(() => true).catch(error => { setNotice(message(error)); return false; });
+                      if (deleted) { setRoles(current => current.filter(item => item.roleId !== inspectedRole.roleId)); setInspectedRoleId(undefined); }
+                    }}>删除</button>}
+                  </div>
+                </section>}
+
+                {editRole && <section className="dag-editor-card">
+                  <div className="dag-card-heading"><div><span className="dag-eyebrow">角色配置</span><strong>{editRole.name || "新角色"}</strong></div><button className="dag-icon-button is-small" type="button" onClick={() => setEditRole(null)} aria-label="关闭角色编辑"><X size={14} /></button></div>
+                  <DagField label="角色名称" wide><input value={editRole.name} onChange={event => setEditRole({ ...editRole, name: event.target.value })} placeholder="例如：性能审查工程师" /></DagField>
+                  <DagField label="职责说明" wide><textarea value={editRole.description} onChange={event => setEditRole({ ...editRole, description: event.target.value })} placeholder="说明这个角色负责什么" /></DagField>
+                  <DagField label="默认提示词" wide><textarea className="dag-prompt-area" value={editRole.defaultPrompt} onChange={event => setEditRole({ ...editRole, defaultPrompt: event.target.value })} placeholder="新增节点时使用的默认提示词" /></DagField>
+                  <div className="dag-field-grid">
+                    <DagField label="默认引擎"><input value={editRole.defaults.harnessId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, harnessId: event.target.value } })} /></DagField>
+                    <DagField label="默认模型"><input value={editRole.defaults.modelId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelId: event.target.value } })} placeholder="继承默认" /></DagField>
+                    <DagField label="模型来源"><select value={editRole.defaults.modelSource} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelSource: event.target.value as DagRolePreset["defaults"]["modelSource"] } })}><option value="inherit">继承引擎默认</option><option value="native">引擎原生模型</option><option value="creaone">CreaOne 连接</option></select></DagField>
+                    {editRole.defaults.modelSource === "creaone" && <DagField label="共享连接 ID"><input value={editRole.defaults.sharedConnectionId ?? ""} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, sharedConnectionId: event.target.value || undefined } })} /></DagField>}
+                    <DagField label="默认权限"><select value={editRole.defaults.access} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, access: event.target.value as DagRolePreset["defaults"]["access"] } })}><option value="read_only">只读</option><option value="serial_write">串行写</option><option value="worktree_write">隔离写</option></select></DagField>
+                    <DagField label="默认输出"><select value={editRole.defaults.outputMode} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, outputMode: event.target.value as DagRolePreset["defaults"]["outputMode"] } })}><option value="text">普通结果</option><option value="assignments">分工</option><option value="review">审查</option></select></DagField>
+                  </div>
+                  <button className="dag-button is-primary is-full" type="button" onClick={async () => {
+                    try { const saved = await apiClient.saveDagRole(editRole); setRoles(current => [...current.filter(role => role.roleId !== saved.roleId), saved]); setInspectedRoleId(saved.roleId); setEditRole(null); }
+                    catch (error) { setNotice(message(error)); }
+                  }}><Save size={14} /> 保存角色</button>
+                </section>}
+              </>}
+
+              {libraryTab === "modules" && <>
+                <div className="dag-list-label">常用流程模块</div>
+                <div className="dag-resource-list">
+                  {modules.map(module => (
+                    <div key={module.moduleId} className={`dag-resource-row ${inspectedModuleId === module.moduleId ? "is-selected" : ""}`}>
+                      <button type="button" className="dag-resource-main" onClick={() => { setInspectedModuleId(module.moduleId); if (libraryScrollRef.current) libraryScrollRef.current.scrollTop = 0; }}>
+                        <span className="dag-resource-icon"><Boxes size={15} /></span>
+                        <span className="dag-resource-copy"><strong>{module.name}</strong><small>{module.nodes.length} 个节点 · {module.description || "流程模块"}</small></span>
+                      </button>
+                      <button type="button" className="dag-row-add" title={`插入${module.name}`} aria-label={`把${module.name}插入当前流程`} onClick={() => insertModule(module)}><Plus size={15} /></button>
+                    </div>
+                  ))}
+                </div>
+                {inspectedModule && <section className="dag-selection-card">
+                  <div className="dag-card-heading"><div><span className="dag-eyebrow">{inspectedModule.origin === "builtin" ? "内置模块" : "自定义模块"}</span><strong>{inspectedModule.name}</strong></div>{inspectedModule.origin === "custom" && <button className="dag-button is-danger-quiet" type="button" onClick={async () => {
+                    const deleted = await apiClient.deleteDagModule(inspectedModule.moduleId).then(() => true).catch(error => { setNotice(message(error)); return false; });
+                    if (deleted) { setModules(current => current.filter(item => item.moduleId !== inspectedModule.moduleId)); setInspectedModuleId(undefined); }
+                  }}>删除</button>}</div>
+                  <p>{inspectedModule.description || "这个模块还没有填写用途说明。"}</p>
+                  <dl className="dag-fact-list">
+                    <div><dt>展开节点</dt><dd>{inspectedModule.nodes.map(node => node.title).join("、")}</dd></div>
+                    <div><dt>共同要求</dt><dd>{inspectedModule.modulePrompt || "无"}</dd></div>
+                    <div><dt>外部输入</dt><dd>{inspectedModule.ports?.inputs.join("、") || "无"}</dd></div>
+                    <div><dt>外部输出</dt><dd>{inspectedModule.ports?.outputs.join("、") || "无"}</dd></div>
+                  </dl>
+                  <button className="dag-button is-primary is-full" type="button" onClick={() => insertModule(inspectedModule)}><Plus size={14} /> 展开到当前流程</button>
+                </section>}
+                <details className="dag-disclosure dag-module-builder">
+                  <summary>把所选节点保存为模块</summary>
+                  <DagField label="模块名称" wide><input value={moduleName} onChange={event => setModuleName(event.target.value)} placeholder="例如：前后端协作" /></DagField>
+                  <DagField label="用途说明" wide><input value={moduleDescription} onChange={event => setModuleDescription(event.target.value)} placeholder="什么场景下复用" /></DagField>
+                  <DagField label="模块共同要求" wide><textarea value={modulePrompt} onChange={event => setModulePrompt(event.target.value)} /></DagField>
+                  <div className="dag-inline-actions"><button type="button" onClick={() => setModuleNodeIds(new Set(workflow.nodes.map(node => node.id)))}>全选</button><button type="button" onClick={() => setModuleNodeIds(new Set())}>清空</button></div>
+                  <div className="dag-check-list">{workflow.nodes.map(node => <label key={node.id}><input type="checkbox" checked={moduleNodeIds.has(node.id)} onChange={event => setModuleNodeIds(current => { const next = new Set(current); if (event.target.checked) next.add(node.id); else next.delete(node.id); return next; })} /><span>{node.title}</span></label>)}</div>
+                  <button className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void saveModule()}>保存模块{moduleNodeIds.size ? `（已选 ${moduleNodeIds.size} 项）` : ""}</button>
+                </details>
+              </>}
+            </div>
+          </div>
+        </aside>
+
+        <main className="dag-design-center">
+          <div className="dag-canvas-toolbar">
+            <div className="dag-canvas-tools-scroll" aria-label="画布创建与连接工具">
+              <div className="dag-toolbar-group">
+                <button className="dag-button is-quiet" type="button" onClick={() => addRole({ roleId: "blank", revision: 1, origin: "custom", name: "空白 Agent", description: "", defaultPrompt: "", defaults: { harnessId: "creaone-native", modelId: "", modelSource: "inherit", access: "read_only", outputMode: "text" } })}><Plus size={14} /> Agent</button>
+                <button className="dag-button is-quiet" type="button" onClick={() => addControl("approval")}><Plus size={14} /> 人工确认</button>
+                <button className="dag-button is-quiet" type="button" onClick={() => addControl("merge")}><Plus size={14} /> 合并</button>
+              </div>
+              <div className="dag-toolbar-group is-connector">
+                <select aria-label="连接起点" value={edgeFrom} onChange={event => setEdgeFrom(event.target.value)}><option value="">起点</option>{workflow.nodes.map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                <span aria-hidden="true">→</span>
+                <select aria-label="连接终点" value={edgeTo} onChange={event => setEdgeTo(event.target.value)}><option value="">终点</option>{workflow.nodes.map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                <button className="dag-button is-quiet" type="button" onClick={addEdge}>连接</button>
+              </div>
+            </div>
+            <button className={`dag-button ${settingsOpen ? "is-active" : "is-quiet"}`} type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen(current => !current)}><Settings2 size={14} /> 流程设置</button>
+          </div>
+
+          {settingsOpen && <section className="dag-config-panel" aria-label="流程全局设置">
+            <div className="dag-config-heading"><div><span className="dag-eyebrow">流程级配置</span><strong>触发、全局提示词与最终验证</strong></div><button className="dag-icon-button is-small" type="button" onClick={() => setSettingsOpen(false)} aria-label="收起流程设置"><X size={14} /></button></div>
+            <div className="dag-config-grid">
+              <DagField label="模板名称"><input value={workflow.name} onChange={event => setWorkflow({ ...workflow, name: event.target.value })} /></DagField>
+              <DagField label="适用说明"><input value={workflow.description} onChange={event => setWorkflow({ ...workflow, description: event.target.value })} placeholder="这个流程适合处理什么" /></DagField>
+              <DagField label="触发方式"><select value={workflow.trigger.mode} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, mode: event.target.value as DagTriggerMode } })}><option value="manual">A 手动</option><option value="recommend">B 智能推荐</option><option value="auto">C 自动</option></select><small className="dag-field-help">{TRIGGER_EXPLANATIONS[workflow.trigger.mode]}</small></DagField>
+              <DagField label="全局提示词" wide><textarea value={workflow.globalPrompt} onChange={event => setWorkflow({ ...workflow, globalPrompt: event.target.value })} placeholder="适用于流程中的所有 Agent" /></DagField>
+              <DagField label="适合做什么"><input value={workflow.trigger.useWhen} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, useWhen: event.target.value } })} /></DagField>
+              <DagField label="自动触发包含词组"><textarea value={workflow.trigger.includeGroups.map(group => group.join(" + ")).join("\n")} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, includeGroups: event.target.value.split("\n").map(line => line.split(/[+＋]/u).map(word => word.trim()).filter(Boolean)).filter(group => group.length) } })} placeholder="每行一组，组内用 +" /></DagField>
+              <DagField label="排除词"><input value={workflow.trigger.excludePhrases.join(",")} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, excludePhrases: event.target.value.split(",").map(value => value.trim()).filter(Boolean) } })} placeholder="逗号分隔" /></DagField>
+              <DagField label="适用工作区 ID"><input value={workflow.trigger.workspaceIds.join(",")} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, workspaceIds: event.target.value.split(",").map(value => value.trim()).filter(Boolean) } })} placeholder="留空不限" /></DagField>
+            </div>
+            <div className="dag-required-actions"><span>最终必需验证</span>{(["npm_ci", "npm_build", "npm_test", "compile", "test_class"] as const).map(action => <label key={action}><input type="checkbox" checked={workflow.requiredActions.includes(action)} onChange={event => setWorkflow({ ...workflow, requiredActions: event.target.checked ? [...workflow.requiredActions, action] : workflow.requiredActions.filter(item => item !== action) })} /><span>{action}</span></label>)}</div>
+          </section>}
+
+          <div className="dag-canvas-viewport" ref={canvasViewportRef}>
+            <div className="dag-canvas-stage" style={{ width: canvasWidth * zoom, height: canvasHeight * zoom }}>
+              <div className="dag-canvas-surface" ref={canvasSurfaceRef} style={{ width: canvasWidth, height: canvasHeight, transform: `scale(${zoom})` }}
+                onPointerUp={() => setDragging(null)} onPointerCancel={() => setDragging(null)}>
+                <svg className="dag-edge-layer" width={canvasWidth} height={canvasHeight} aria-hidden="true">
+                  <defs>
+                    <marker id="dag-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
+                    <marker id="dag-arrow-rework" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
+                  </defs>
+                  {workflow.edges.map(edge => {
+                    const from = workflow.nodes.find(node => node.id === edge.from);
+                    const to = workflow.nodes.find(node => node.id === edge.to);
+                    return from && to ? <path key={edge.id} className="dag-edge" d={connectorPath(from, to)} markerEnd="url(#dag-arrow)" /> : null;
+                  })}
+                  {workflow.reworkRules.map(rule => {
+                    const from = workflow.nodes.find(node => node.id === rule.from);
+                    const to = workflow.nodes.find(node => node.id === rule.to);
+                    return from && to ? <path key={rule.id} className="dag-edge is-rework" d={connectorPath(from, to)} markerEnd="url(#dag-arrow-rework)" /> : null;
+                  })}
+                </svg>
+                {workflow.nodes.map(node => {
+                  const incoming = workflow.edges.filter(edge => edge.to === node.id).length;
+                  const outgoing = workflow.edges.filter(edge => edge.from === node.id).length;
+                  const role = node.roleRef ? roles.find(item => item.roleId === node.roleRef?.roleId) : undefined;
+                  return <article key={node.id} className={`dag-node ${node.id === selectedNodeId ? "is-selected" : ""} ${moduleNodeIds.has(node.id) ? "is-module-selected" : ""} is-${node.kind}`}
+                    data-access={node.access} style={{ left: node.x, top: node.y }}>
+                    <button className="dag-node-main" type="button" aria-pressed={node.id === selectedNodeId} onClick={event => {
+                      if (dragMovedRef.current) { dragMovedRef.current = false; return; }
+                      setSelectedNodeId(node.id);
+                      setInspectorOpen(true);
+                      if (event.shiftKey) setModuleNodeIds(current => { const next = new Set(current); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; });
+                    }} title={node.kind === "agent" ? "查看职责、权限、提示词和上下游连接" : "查看控制节点的作用和上下游连接"}>
+                      <span className="dag-node-icon" aria-hidden="true">{node.kind === "agent" ? (role?.name || node.title).slice(0, 1) : node.kind === "approval" ? "门" : "合"}</span>
+                      <span className="dag-node-copy"><strong>{node.title}</strong><small>{node.kind === "agent" ? `${node.harnessId} · ${node.access === "read_only" ? "只读" : node.access === "serial_write" ? "串行写" : "隔离写"}` : node.kind === "approval" ? "等待人工确认" : "汇总并核对改动"}</small></span>
+                      <span className={`dag-node-state ${node.kind === "agent" ? (node.access === "read_only" ? "is-read" : "is-write") : "is-control"}`}>{node.kind === "agent" ? (node.outputMode === "review" ? "审查" : node.outputMode === "assignments" ? "分工" : "执行") : node.kind === "approval" ? "人工" : "合并"}</span>
+                    </button>
+                    <div className="dag-node-meta"><span>上游 {incoming}</span><span>下游 {outgoing}</span><button className="dag-node-grip" type="button" aria-label={`拖动${node.title}`} title="拖动调整位置" onPointerDown={event => beginNodeDrag(event, node)} onPointerMove={moveNodeDrag} onPointerUp={() => setDragging(null)}><span /><span /><span /><span /><span /><span /></button></div>
+                  </article>;
+                })}
+                {!workflow.nodes.length && <div className="dag-canvas-empty"><Workflow size={28} /><strong>画布还是空的</strong><span>从左侧加入角色，或直接新建一个 Agent。</span></div>}
+              </div>
+            </div>
+            <div className="dag-canvas-hint">拖动节点右上角手柄调整位置 · Shift 点击可加入模块选区</div>
+          </div>
+
+          <footer className="dag-canvas-footer">
+            <div className={`dag-validation-pill ${validation.ok ? "is-valid" : "is-invalid"}`} role={validation.ok ? "status" : "alert"}>
+              {validation.ok ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+              <span>{validation.ok ? "结构校验通过，可保存或启动" : `${validation.issues.length} 个问题需要处理`}</span>
+              {!validation.ok && <span className="dag-validation-detail">{validation.issues.map(issue => issue.message).join("；")}</span>}
+            </div>
+            <div className="dag-zoom-controls" aria-label="画布缩放">
+              <button type="button" aria-label="缩小画布" onClick={() => setZoom(current => clamp(current - 0.1, 0.45, 1.25))}><Minus size={14} /></button>
+              <span>{Math.round(zoom * 100)}%</span>
+              <button type="button" aria-label="放大画布" onClick={() => setZoom(current => clamp(current + 0.1, 0.45, 1.25))}><Plus size={14} /></button>
+              <button type="button" aria-label="适应画布" onClick={() => fitCanvas()}><Maximize2 size={14} /></button>
+            </div>
+          </footer>
+        </main>
+
+        <aside className="dag-inspector" id="dag-design-inspector" aria-label="节点检查器">
+          <div className="dag-inspector-scroll">
+            {selectedNode ? <>
+              <div className="dag-pane-heading is-inspector">
+                <div><span className="dag-eyebrow">节点检查器</span><strong>{selectedNode.title}</strong></div>
+                <span className="dag-status-pill is-neutral">{selectedNode.kind === "agent" ? (selectedNode.roleRef ? selectedRole?.origin === "builtin" ? "内置角色" : "流程角色" : "自定义 Agent") : selectedNode.kind === "approval" ? "人工控制" : "合并控制"}</span>
+              </div>
+              <section className="dag-inspection-summary">
+                {selectedNode.kind === "agent" ? <>
+                  <p>{selectedRole?.description?.trim() || (selectedNode.roleRef ? "该角色来自已保存的角色库，当前没有填写职责说明。" : "这是直接加入画布的自定义 Agent，职责由当前节点提示词决定。")}</p>
+                  <dl className="dag-fact-list">
+                    <div><dt>写入边界</dt><dd>{ACCESS_EXPLANATIONS[selectedNode.access]}</dd></div>
+                    <div><dt>结果用途</dt><dd>{OUTPUT_EXPLANATIONS[selectedNode.outputMode]}</dd></div>
+                    <div><dt>上游输入</dt><dd>{workflow.edges.filter(edge => edge.to === selectedNode.id).map(edge => workflow.nodes.find(node => node.id === edge.from)?.title ?? edge.from).join("、") || "直接从本次任务取得输入"}</dd></div>
+                    <div><dt>下游接收</dt><dd>{workflow.edges.filter(edge => edge.from === selectedNode.id).map(edge => workflow.nodes.find(node => node.id === edge.to)?.title ?? edge.to).join("、") || "尚未连接"}</dd></div>
+                  </dl>
+                  {selectedRole && <details className="dag-disclosure"><summary>角色默认提示词</summary><p className="dag-disclosure-note">当前节点可独立修改，实际执行以节点提示词为准。</p><pre>{selectedRole.defaultPrompt}</pre></details>}
+                </> : selectedNode.kind === "approval" ? <>
+                  <p>流程会在这里暂停并等待你确认。系统不会代替你批准，只有你放行后下游才会继续。</p>
+                  <dl className="dag-fact-list"><div><dt>确认说明</dt><dd>{selectedNode.approvalMessage || "未填写补充说明"}</dd></div><div><dt>上游输入</dt><dd>{workflow.edges.filter(edge => edge.to === selectedNode.id).map(edge => workflow.nodes.find(node => node.id === edge.from)?.title ?? edge.from).join("、") || "尚未连接"}</dd></div></dl>
+                </> : <>
+                  <p>合并节点收集上游隔离写入的结果，并把改动应用到主工作区。多路改动冲突时会暂停，等待人工处理后显式重试。</p>
+                  <dl className="dag-fact-list"><div><dt>上游输入</dt><dd>{workflow.edges.filter(edge => edge.to === selectedNode.id).map(edge => workflow.nodes.find(node => node.id === edge.from)?.title ?? edge.from).join("、") || "尚未连接"}</dd></div><div><dt>下游接收</dt><dd>{workflow.edges.filter(edge => edge.from === selectedNode.id).map(edge => workflow.nodes.find(node => node.id === edge.to)?.title ?? edge.to).join("、") || "尚未连接"}</dd></div></dl>
+                </>}
+              </section>
+
+              <section className="dag-form-section">
+                <div className="dag-section-title"><span>基础设置</span></div>
+                <DagField label="节点名称" wide><input value={selectedNode.title} onChange={event => patchNode(selectedNode.id, { title: event.target.value })} /></DagField>
+                {selectedNode.kind === "agent" && <>
+                  <div className="dag-field-grid">
+                    <DagField label="执行引擎"><input value={selectedNode.harnessId} onChange={event => patchNode(selectedNode.id, { harnessId: event.target.value })} /></DagField>
+                    <DagField label="模型来源"><select value={selectedNode.modelSource} onChange={event => patchNode(selectedNode.id, { modelSource: event.target.value as DagNode["modelSource"] })}><option value="inherit">继承引擎默认</option><option value="native">引擎原生模型</option><option value="creaone">CreaOne 模型连接</option></select></DagField>
+                    <DagField label="模型"><input value={selectedNode.modelId} onChange={event => patchNode(selectedNode.id, { modelId: event.target.value })} placeholder="留空继承默认" /></DagField>
+                    <DagField label="推理强度"><select value={selectedNode.reasoning ?? ""} onChange={event => patchNode(selectedNode.id, { reasoning: event.target.value ? event.target.value as DagNode["reasoning"] : undefined })}><option value="">继承引擎默认</option><option value="low">低：减少等待</option><option value="medium">中：平衡质量与速度</option><option value="high">高：复杂任务</option></select></DagField>
+                    {selectedNode.modelSource === "creaone" && <DagField label="共享连接 ID" wide><input value={selectedNode.sharedConnectionId ?? ""} onChange={event => patchNode(selectedNode.id, { sharedConnectionId: event.target.value || undefined })} /></DagField>}
+                    <DagField label="文件权限"><select value={selectedNode.access} onChange={event => patchNode(selectedNode.id, { access: event.target.value as DagNode["access"] })}><option value="read_only">只读</option><option value="serial_write">串行写入</option><option value="worktree_write">隔离写入</option></select></DagField>
+                    <DagField label="输出方式"><select value={selectedNode.outputMode} onChange={event => patchNode(selectedNode.id, { outputMode: event.target.value as DagNode["outputMode"] })}><option value="text">普通结果</option><option value="assignments">结构化分工</option><option value="review">结构化审查</option></select></DagField>
+                  </div>
+                </>}
+              </section>
+
+              {selectedNode.kind === "agent" && <section className="dag-form-section">
+                <div className="dag-section-title"><span>提示词与输出</span><small>角色默认值不会覆盖这里的节点配置</small></div>
+                <DagField label="模块要求" wide><textarea value={selectedNode.modulePrompt} onChange={event => patchNode(selectedNode.id, { modulePrompt: event.target.value })} /></DagField>
+                <DagField label="节点提示词" wide><textarea className="dag-prompt-area is-tall" value={selectedNode.prompt} onChange={event => patchNode(selectedNode.id, { prompt: event.target.value })} /></DagField>
+                <DagField label="输出格式" wide><input value={selectedNode.outputFormat} onChange={event => patchNode(selectedNode.id, { outputFormat: event.target.value })} /></DagField>
+                <DagField label="分工目标节点 ID" wide><input value={selectedNode.assignmentTargets.join(",")} onChange={event => patchNode(selectedNode.id, { assignmentTargets: event.target.value.split(",").map(value => value.trim()).filter(Boolean) })} placeholder="用逗号分隔" /></DagField>
+                {selectedNode.outputMode === "review" && <div className="dag-rework-editor">
+                  <div className="dag-section-title"><span>未通过时允许返工</span><small>自动返工受目标与次数限制</small></div>
+                  {workflow.reworkRules.filter(rule => rule.from === selectedNode.id).map(rule => <div key={rule.id} className="dag-rework-row">
+                    <select aria-label="返工目标" value={rule.to} onChange={event => patchReworkRule(rule.id, { to: event.target.value })}>{validation.ancestors[selectedNode.id]?.map(nodeId => workflow.nodes.find(node => node.id === nodeId)).filter((node): node is DagNode => Boolean(node && node.kind === "agent" && node.access !== "read_only")).map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                    <input aria-label="最大返工次数" type="number" min={1} max={10} value={rule.maxReturns} onChange={event => patchReworkRule(rule.id, { maxReturns: Math.max(1, Math.min(10, Number(event.target.value) || 1)) })} />
+                    <button className="dag-icon-button is-small is-danger" type="button" aria-label={`删除返工规则 ${rule.label}`} onClick={() => setWorkflow({ ...workflow, reworkRules: workflow.reworkRules.filter(item => item.id !== rule.id) })}><X size={14} /></button>
+                  </div>)}
+                  {(() => {
+                    const used = new Set(workflow.reworkRules.filter(rule => rule.from === selectedNode.id).map(rule => rule.to));
+                    const target = (validation.ancestors[selectedNode.id] ?? []).find(nodeId => !used.has(nodeId) && workflow.nodes.some(node => node.id === nodeId && node.kind === "agent" && node.access !== "read_only"));
+                    return target ? <button className="dag-button is-quiet is-full" type="button" onClick={() => addReworkRule(selectedNode.id, target)}><Plus size={14} /> 指定返工目标</button> : <small className="dag-field-help">没有其他可写入的上游节点可添加。</small>;
+                  })()}
+                </div>}
+              </section>}
+
+              {selectedNode.kind === "approval" && <section className="dag-form-section"><DagField label="确认说明" wide><textarea value={selectedNode.approvalMessage} onChange={event => patchNode(selectedNode.id, { approvalMessage: event.target.value })} /></DagField></section>}
+
+              <section className="dag-form-section">
+                <div className="dag-section-title"><span>画布位置</span></div>
+                <div className="dag-field-grid"><DagField label="X"><input type="number" value={selectedNode.x} onChange={event => patchNode(selectedNode.id, { x: Number(event.target.value) })} /></DagField><DagField label="Y"><input type="number" value={selectedNode.y} onChange={event => patchNode(selectedNode.id, { y: Number(event.target.value) })} /></DagField></div>
+                <div className="dag-inline-actions"><button className="dag-button is-quiet" type="button" onClick={() => duplicateNode(selectedNode.id)}>复制节点</button><button className="dag-button is-danger-quiet" type="button" onClick={() => removeNode(selectedNode.id)}>删除节点</button></div>
+              </section>
+
+              {preview && <details className="dag-preview-card" open>
+                <summary><span><CheckCircle2 size={15} /> 执行预检</span><code>{preview.executionHash.slice(0, 12)}…</code></summary>
+                <p><strong>调度顺序</strong>{preview.plan.map(item => `${item.title}（第 ${item.level + 1} 层）`).join(" → ")}</p>
+                <p><strong>可并行</strong>{preview.parallelGroups.filter(group => group.length > 1).map(group => group.map(id => workflow.nodes.find(node => node.id === id)?.title ?? id).join(" + ")).join("；") || "无"}</p>
+                <details className="dag-disclosure"><summary>查看每个 Agent 的输入预览</summary><p className="dag-disclosure-note">上游结果运行时才会填入，以下为当前可确定的输入。</p>{preview.inputs.map(input => <details key={input.nodeId} className="dag-input-preview"><summary><strong>{input.title}</strong><span>{input.characters} 字符{input.overflowed ? " · 内容超限" : input.truncated ? " · 上游背景已裁剪" : ""}</span></summary>{input.overflowed && <p role="alert">全局要求、节点提示词、本次任务和验收必要内容超过单次输入上限，请先精简再启动。</p>}<pre>{input.prompt}</pre></details>)}</details>
+              </details>}
+            </> : <div className="dag-inspector-empty"><Settings2 size={26} /><strong>选择一个节点</strong><span>在画布中点击节点，查看职责、提示词和连接关系。</span></div>}
+          </div>
+
+          <div className="dag-task-dock">
+            <div className="dag-task-dock-heading"><strong>本次任务</strong><span>只作用于本次运行，不写回模板</span></div>
+            <textarea value={task} onChange={event => setTask(event.target.value)} placeholder="描述这次要完成的任务、范围与验收标准" />
+            <div className="dag-dock-primary">
+              <button className="dag-button is-primary" type="button" disabled={busy || !record || !task.trim()} onClick={() => void start(false)}><Play size={14} fill="currentColor" /> 启动</button>
+              <button className="dag-button is-quiet" type="button" disabled={busy || !record || !task.trim()} onClick={() => void start(true)}>加入队列</button>
+            </div>
+            <div className="dag-dock-secondary">
+              <button type="button" disabled={busy || !validation.ok} onClick={() => void save(false)}>保存新版本</button>
+              <button type="button" disabled={busy || !validation.ok} onClick={() => void save(true)}>另存模板</button>
+              <button type="button" onClick={async () => { try { setPreview(await apiClient.previewDagTemplate(workflow, task)); } catch (error) { setNotice(message(error)); } }}>试运行预检</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    ) : (
+      <div className="dag-run-layout">
+        <aside className="dag-run-list-pane" aria-label="运行记录">
+          <div className="dag-pane-heading"><div><span className="dag-eyebrow">本次会话</span><strong>运行记录</strong></div><button className="dag-icon-button is-small" type="button" onClick={() => void refreshRuns()} aria-label="刷新运行记录"><RefreshCw size={14} /></button></div>
+          <div className="dag-run-list">
+            {runs.map(run => <button key={run.id} type="button" className={`dag-run-item ${run.id === selectedRunId ? "is-selected" : ""} is-${run.status}`} onClick={() => setSelectedRunId(run.id)}>
+              <span className={`dag-run-state-dot is-${run.status}`} />
+              <span><strong>{run.workflow.name}</strong><small>{RUN_STATUS_LABELS[run.status] ?? run.status} · v{run.graphRevision}</small></span>
+              <ChevronRight size={14} />
+            </button>)}
+            {!runs.length && <div className="dag-inline-empty"><Play size={22} /><span>还没有运行记录</span><small>完成一次手动启动后，会在这里持续更新状态。</small></div>}
+          </div>
+        </aside>
+
+        {selectedRun ? <>
+          <main className="dag-run-center">
+            <div className="dag-run-heading">
+              <div className="dag-run-title"><div><span className="dag-eyebrow">运行版本 v{selectedRun.graphRevision}</span><h2>{selectedRun.workflow.name}</h2></div><span className={`dag-status-pill is-${selectedRun.status}`}>{RUN_STATUS_LABELS[selectedRun.status] ?? selectedRun.status}</span></div>
+              <p>{selectedRun.prompt}</p>
+              <div className="dag-run-actions">
+                <button className="dag-button is-quiet" type="button" disabled={evidenceBusy} onClick={async () => {
+                  setEvidenceBusy(true);
+                  try { setEvidence(await apiClient.getDagEvidence(selectedRun.id)); }
+                  catch (error) { setNotice(message(error)); }
+                  finally { setEvidenceBusy(false); }
+                }}>{evidenceBusy ? <RefreshCw size={14} className="is-spinning" /> : <Workflow size={14} />} {evidence?.runId === selectedRun.id ? "刷新完整 Diff" : "加载完整 Diff"}</button>
+                <button className="dag-button is-danger-quiet" type="button" disabled={busy || selectedRun.status === "completed" || selectedRun.status === "cancelled"} onClick={async () => { await apiClient.abortDagRun(selectedRun.id).catch(error => setNotice(message(error))); await refreshRuns(); }}><StopCircle size={14} /> 停止运行</button>
+              </div>
+            </div>
+            {awaitingApprovalNodes.length > 0 && <section className="dag-approval-attention" role="status">
+              <span className="dag-approval-attention-icon"><AlertCircle size={16} /></span>
+              <div><strong>等待人工确认</strong><small>{awaitingApprovalNodes.map(node => node.title).join("、")}需要你批准后继续</small></div>
+              <button className="dag-button is-approval" type="button" onClick={() => selectRunNode(awaitingApprovalNodes[0].id, true)}>查看待审批 <ChevronRight size={14} /></button>
+            </section>}
+            {selectedRun.error && <div className="dag-run-banner is-error" role="alert"><AlertCircle size={16} /><span>{selectedRun.error}</span></div>}
+            <div className="dag-run-canvas-viewport" ref={runCanvasViewportRef}>
+              <div className="dag-run-canvas-surface" style={{ width: runCanvasWidth, height: runCanvasHeight }}>
+                <svg className="dag-edge-layer" width={runCanvasWidth} height={runCanvasHeight} aria-hidden="true"><defs><marker id="dag-run-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker></defs>{selectedRun.workflow.edges.map(edge => {
+                  const from = runDisplayById.get(edge.from);
+                  const to = runDisplayById.get(edge.to);
+                  const active = selectedRun.state.nodes[edge.from]?.status === "completed";
+                  return from && to ? <path key={edge.id} className={`dag-edge ${active ? "is-active" : ""}`} d={connectorPath(from, to)} markerEnd="url(#dag-run-arrow)" /> : null;
+                })}</svg>
+                {runDisplayNodes.map(node => {
+                  const state = selectedRun.state.nodes[node.id];
+                  const status = state?.status ?? "idle";
+                  return <button key={node.id} type="button" data-run-node-id={node.id} className={`dag-run-node ${selectedRunNodeId === node.id ? "is-selected" : ""} is-${status}`} style={{ left: node.x, top: node.y }} onClick={() => selectRunNode(node.id)}>
+                    <span className="dag-run-node-icon">{status === "completed" ? <CheckCircle2 size={17} /> : status === "failed" || status === "blocked" ? <AlertCircle size={17} /> : status === "running" ? <RefreshCw size={17} className="is-spinning" /> : status === "awaiting_approval" ? "门" : node.kind === "merge" ? "合" : (node.title || "A").slice(0, 1)}</span>
+                    <span className="dag-run-node-copy"><strong>{node.title}</strong><small>{NODE_STATUS_LABELS[status] ?? status}{node.kind === "agent" ? ` · ${node.access === "read_only" ? "只读" : "写入"}` : ""}</small></span>
+                  </button>;
+                })}
+              </div>
+            </div>
+          </main>
+
+          <aside className="dag-run-inspector" id="dag-run-inspector" aria-label="运行节点检查器">
+            <div className="dag-run-inspector-scroll">
+              {recovery?.nodes.length ? <section className="dag-recovery-card">
+                <div className="dag-card-heading"><div><span className="dag-eyebrow">恢复核对</span><strong>需要你确认后再继续</strong></div><AlertCircle size={18} /></div>
+                <p>系统不会自动重派。请核对以下证据后，在对应节点选择人工决定或显式重试。</p>
+                {recovery.nodes.map(node => <div key={node.nodeId} className="dag-recovery-item"><strong>{node.title}</strong><span>{NODE_STATUS_LABELS[node.status] ?? node.status} · {node.action === "review_approval" ? "重新核对审批" : "需要显式重试"}</span><dl><div><dt>任务</dt><dd>{node.evidence.taskStatus ?? "未派发"}</dd></div><div><dt>独立工作树</dt><dd>{node.evidence.hasWorktree ? "有" : "无"}</dd></div><div><dt>合并完成</dt><dd>{node.evidence.merged ? "是" : "否"}</dd></div></dl>{node.evidence.inputDigest && <code>输入摘要 {node.evidence.inputDigest.slice(0, 16)}…</code>}</div>)}
+              </section> : null}
+
+              {selectedRunNode ? (() => {
+                const node = selectedRunNode;
+                const state = selectedRun.state.nodes[node.id];
+                const attempt = state?.attempts.at(-1);
+                const nodeEvidence = evidence?.runId === selectedRun.id ? evidence.nodes.find(item => item.nodeId === node.id) : undefined;
+                const waitingParents = selectedRun.workflow.edges.filter(edge => edge.to === node.id && selectedRun.state.nodes[edge.from]?.status !== "completed").map(edge => edge.from);
+                const upstream = validation.ancestors[node.id] ?? [];
+                const reworkTargets = selectedRun.workflow.reworkRules.filter(rule => rule.from === node.id).map(rule => rule.to);
+                const status = state?.status ?? "idle";
+                return <>
+                  <div className="dag-pane-heading is-run-inspector"><div><span className="dag-eyebrow">节点详情</span><strong>{node.title}</strong></div><span className={`dag-status-pill is-${status}`}>{NODE_STATUS_LABELS[status] ?? status}</span></div>
+                  {status === "waiting" && waitingParents.length > 0 && <div className="dag-node-message is-waiting"><strong>等待上游完成</strong><span>{waitingParents.map(id => selectedRun.workflow.nodes.find(item => item.id === id)?.title ?? id).join("、")}</span></div>}
+                  {state?.error && <div className="dag-node-message is-error" role="alert"><AlertCircle size={15} /><span>{state.error}</span></div>}
+                  {attempt && <details className="dag-evidence-card" open><summary><span>本次输入与执行证据</span><small>{attempt.finishedAt ? `${Math.max(0, Math.round((Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt)) / 100) / 10)} 秒` : "执行中"}</small></summary><dl className="dag-fact-list">{attempt.inputDigest && <div><dt>输入摘要</dt><dd><code>{attempt.inputDigest.slice(0, 16)}…</code></dd></div>}{attempt.files?.length ? <div><dt>改动文件</dt><dd>{attempt.files.map(file => `${file.path}（+${file.additions}/-${file.deletions}）`).join("、")}</dd></div> : null}</dl>{attempt.inputPreview && <pre>{attempt.inputPreview}</pre>}</details>}
+                  {state?.output && <section className="dag-output-card"><div className="dag-section-title"><span>执行结果</span></div><pre>{state.output}</pre></section>}
+                  {nodeEvidence && <details className="dag-evidence-card"><summary><span>完整 Diff</span><small>{evidence && evidence.revision < selectedRun.revision ? "结果可能已更新" : `${nodeEvidence.attempts.length} 次执行`}</small></summary>{nodeEvidence.attempts.map(item => <div key={item.attemptId} className="dag-diff-attempt"><strong>第 {item.number} 次 · {item.taskStatus}</strong>{item.files.map(file => <div key={item.attemptId + file.path} className="dag-diff-file"><div><code>{file.path}</code><span>{file.isNew ? "新增" : file.isDeleted ? "删除" : "修改"} · +{file.additions}/-{file.deletions}</span></div><pre>{file.diffText}{file.diffTruncated ? "\n…（Diff 已截断）" : ""}</pre></div>)}</div>)}{evidence?.truncated && <p className="dag-disclosure-note">本次 Diff 总量超过展示上限，后续文件请在各节点的文件视图中核对。</p>}</details>}
+                  {status === "awaiting_approval" && <section className="dag-decision-card"><div className="dag-section-title"><span>等待你的决定</span></div><div className="dag-decision-actions"><button className="dag-button is-primary" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "approve")}>批准并继续</button><button className="dag-button is-danger-quiet" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "reject")}>拒绝并停止</button></div>{reworkTargets.map(target => <button key={target} className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "rework", target)}>返工给 {selectedRun.workflow.nodes.find(item => item.id === target)?.title}</button>)}{!reworkTargets.length && upstream.filter(id => selectedRun.workflow.nodes.find(item => item.id === id)?.access !== "read_only").slice(-1).map(target => <button key={target} className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "rework", target)}>要求上游修改</button>)}</section>}
+                  {!["completed", "cancelled"].includes(selectedRun.status) && (["failed", "blocked"].includes(status) || (selectedRun.status === "blocked" && status === "completed" && node.kind === "agent")) && <button className="dag-button is-primary is-full" type="button" disabled={busy} onClick={async () => { const feedback = status === "completed" ? window.prompt("请说明要修改什么（只有该 Agent 及其下游会重跑）", "") ?? "" : ""; await apiClient.retryDagNode(selectedRun.id, node.id, selectedRun.revision, feedback || undefined).catch(error => setNotice(message(error))); await refreshRuns(); }}>{status === "completed" ? "定向返工并重试" : "显式重试"} </button>}
+                </>;
+              })() : <div className="dag-inspector-empty"><Workflow size={26} /><strong>选择一个运行节点</strong><span>查看输入、输出、Diff 和恢复证据。</span></div>}
+            </div>
+          </aside>
+        </> : <main className="dag-run-empty"><div><Workflow size={34} /><span className="dag-eyebrow">自由编排运行</span><h2>还没有可查看的运行</h2><p>回到设计视图，保存模板并填写本次任务后即可启动。运行时，节点状态、输入证据和 Diff 会集中显示在这里。</p><button className="dag-button is-primary" type="button" onClick={() => setTab("design")}>返回设计</button></div></main>}
+      </div>
+    )}
+
+    {notice && <div className={`dag-notice ${/请|不能|失败|错误/.test(notice) ? "is-error" : ""}`} role="status">
+      {/请|不能|失败|错误/.test(notice) ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+      <span>{notice}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><X size={14} /></button>
+    </div>}
+  </div>;
+
+  return createPortal(studio, document.body);
+};

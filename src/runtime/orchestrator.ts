@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, ProjectActionId, Publish,
+  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeFileState, MergeTaskResult, ProjectActionId, Publish,
   ReasoningLevel, Session, WorkflowModelBinding, WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -1122,6 +1122,7 @@ export class OrchestratorEngine {
       let updated: AgentTaskRecord | undefined;
       const journal = new WriteJournal(this.store, this.options.home);
       let writeIds: string[] = [];
+      let mergedFileStates: MergeFileState[] = [];
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
           scope, expectedFiles,
@@ -1129,7 +1130,8 @@ export class OrchestratorEngine {
             writeIds = this.store.transaction(() => plan.map(item =>
               journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
           },
-          finalize: async files => {
+          finalize: async (files, expectedStates) => {
+            mergedFileStates = expectedStates.map(state => ({ ...state }));
             const ownership = journal.ownership(writeIds);
             const result = await this.options.checkpoints.captureAfter(checkpoint, scope, files,
               ownership);
@@ -1138,15 +1140,20 @@ export class OrchestratorEngine {
               for (const writeId of writeIds) journal.finish(writeId, 'applied');
               const row = publicAgentTask(this.store.updateAgentTask(taskId, { status: 'merged', mergedAt: now() }));
               if (result) this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
-              this.store.append(sessionId, 'system', 'task_merged', { sessionId, taskId, mergedFiles: files, checkpointId, task: row });
+              this.store.append(sessionId, 'system', 'task_merged', {
+                sessionId, taskId, mergedFiles: files, mergedFileStates, checkpointId, task: row,
+              });
               return row;
             });
             if (result) this.options.publish('checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
           },
         });
-        const payload = { sessionId, taskId, mergedFiles, ...(checkpointId && { checkpointId }), task: updated! };
+        const payload = {
+          sessionId, taskId, mergedFiles, mergedFileStates,
+          ...(checkpointId && { checkpointId }), task: updated!,
+        };
         this.options.publish('task_merged', payload);
-        return { merged: true, task: payload.task, mergedFiles, ...(checkpointId && { checkpointId }) };
+        return { merged: true, task: payload.task, mergedFiles, mergedFileStates, ...(checkpointId && { checkpointId }) };
       } catch (error) {
         // 合并异常可能发生在回退过程中，保留实际磁盘状态供核对，不单独重放合并步骤。
         this.store.transaction(() => {

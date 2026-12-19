@@ -989,7 +989,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                                             <div className="task-queue-editor">
                                               <textarea autoFocus rows={3}
                                                 aria-label={`编辑第 ${index + 1} 项`}
-                                                maxLength={item.kind === "workflow" ? 24_000 : 1_000_000}
+                                                maxLength={item.kind === "workflow" || item.kind === "dag" ? 24_000 : 1_000_000}
                                                 value={queueEditing.content}
                                                 disabled={Boolean(queueBusy)}
                                                 onChange={event => setQueueEditing({

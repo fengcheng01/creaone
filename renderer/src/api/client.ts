@@ -1,5 +1,9 @@
 import { readArtifactStream } from "./artifact-stream.ts";
 import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot } from "../../../src/shared/contract.ts";
+import type {
+  DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowRecord, DagWorkflowRun,
+  StartDagWorkflowInput,
+} from "../../../src/shared/workflow-dag.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -1260,6 +1264,151 @@ class CreaOneApiClient {
   /** 获取内置 4 套多 Agent 编排预设 */
   public listOrchestrationPresets(): Promise<OrchestrationPreset[]> {
     return this.request<OrchestrationPreset[]>("/orchestration/presets");
+  }
+
+  /** 自由编排的版本、角色和流程模块。所有运行都绑定一个不可变版本。 */
+  public listDagTemplates(): Promise<DagWorkflowRecord[]> {
+    return this.request<DagWorkflowRecord[]>("/orchestration/dags");
+  }
+
+  public saveDagTemplate(workflow: DagWorkflow): Promise<DagWorkflowRecord> {
+    return this.request<DagWorkflowRecord>("/orchestration/dags", {
+      method: "POST", body: JSON.stringify(workflow),
+    });
+  }
+
+  public updateDagTemplate(graphId: string, expectedRevision: number, workflow: DagWorkflow): Promise<DagWorkflowRecord> {
+    return this.request<DagWorkflowRecord>(`/orchestration/dags/${encodeURIComponent(graphId)}`, {
+      method: "PUT", body: JSON.stringify({ expectedRevision, workflow }),
+    });
+  }
+
+  public previewDagTemplate(workflow: DagWorkflow, prompt = ""): Promise<{
+    ok: boolean; issues: Array<{ code: string; message: string; nodeId?: string }>;
+    executionHash: string; plan: Array<{ nodeId: string; level: number; title: string }>;
+    parallelGroups: string[][];
+    inputs: Array<{
+      nodeId: string; title: string; prompt: string; characters: number; truncated: boolean; overflowed: boolean;
+    }>;
+  }> {
+    return this.request(`/orchestration/dags/preview`, {
+      method: "POST", body: JSON.stringify({ workflow, prompt }),
+    });
+  }
+
+  /** 本地规则初筛。B 模式只返回待确认候选；唯一 C 模式会由服务端启动或入队。 */
+  public checkDagTrigger(sessionId: string, messageId: string, text: string): Promise<{
+    action: "none" | "confirm" | "started" | "already_claimed" | "in_progress";
+    run?: DagWorkflowRun;
+    candidates: Array<{ graphId: string; revision: number; name: string; mode: string; reason: string }>;
+  }> {
+    return this.request('/orchestration/dags/trigger', {
+      method: 'POST', body: JSON.stringify({ sessionId, messageId, text }),
+    });
+  }
+
+  public confirmDagTrigger(sessionId: string, messageId: string, text: string, graphId: string, revision: number) {
+    return this.request<{
+      action: "started" | "already_claimed" | "in_progress";
+      run?: DagWorkflowRun;
+    }>('/orchestration/dags/trigger', {
+      method: 'POST', body: JSON.stringify({ sessionId, messageId, text, confirmedGraphId: graphId, confirmedRevision: revision }),
+    });
+  }
+
+  public listDagRoles(): Promise<DagRolePreset[]> {
+    return this.request<DagRolePreset[]>("/orchestration/roles");
+  }
+
+  public saveDagRole(input: Omit<DagRolePreset, 'revision' | 'origin'>): Promise<DagRolePreset> {
+    return this.request<DagRolePreset>(`/orchestration/roles/${encodeURIComponent(input.roleId)}`, {
+      method: 'PUT', body: JSON.stringify(input),
+    });
+  }
+
+  public deleteDagRole(roleId: string): Promise<{ deleted: true }> {
+    return this.request(`/orchestration/roles/${encodeURIComponent(roleId)}`, { method: 'DELETE' });
+  }
+
+  public resetDagRole(roleId: string): Promise<DagRolePreset> {
+    return this.request<DagRolePreset>(`/orchestration/roles/${encodeURIComponent(roleId)}/reset`, { method: 'POST' });
+  }
+
+  public listDagModules(): Promise<DagModule[]> {
+    return this.request<DagModule[]>("/orchestration/modules");
+  }
+
+  public saveDagModule(input: Omit<DagModule, 'revision' | 'origin'>): Promise<DagModule> {
+    return this.request<DagModule>(`/orchestration/modules/${encodeURIComponent(input.moduleId)}`, {
+      method: 'PUT', body: JSON.stringify(input),
+    });
+  }
+
+  public deleteDagModule(moduleId: string): Promise<{ deleted: true }> {
+    return this.request(`/orchestration/modules/${encodeURIComponent(moduleId)}`, { method: 'DELETE' });
+  }
+
+  public startDagWorkflow(sessionId: string, input: StartDagWorkflowInput): Promise<DagWorkflowRun> {
+    return this.request<DagWorkflowRun>(`/sessions/${encodeURIComponent(sessionId)}/dags`, {
+      method: 'POST', body: JSON.stringify(input),
+    });
+  }
+
+  public queueDagWorkflow(sessionId: string, input: StartDagWorkflowInput): Promise<MessageQueue & { dagRunId: string }> {
+    return this.request<MessageQueue & { dagRunId: string }>(`/sessions/${encodeURIComponent(sessionId)}/queue/dags`, {
+      method: 'POST', body: JSON.stringify(input),
+    });
+  }
+
+  public listDagRuns(sessionId?: string): Promise<DagWorkflowRun[]> {
+    return this.request<DagWorkflowRun[]>(sessionId
+      ? `/sessions/${encodeURIComponent(sessionId)}/dags`
+      : '/dag-runs');
+  }
+
+  public getDagRecovery(runId: string): Promise<{
+    runId: string; status: DagWorkflowRun["status"];
+    nodes: Array<{
+      nodeId: string; title: string; access: DagWorkflowRun["workflow"]["nodes"][number]["access"];
+      status: string; action: "review_approval" | "explicit_retry"; canResume: boolean; reason: string;
+      evidence: { inputDigest?: string; taskStatus?: string; hasWorktree: boolean; merged: boolean; lastOutput?: string };
+    }>;
+  }> {
+    return this.request(`/dag-runs/${encodeURIComponent(runId)}/recovery`);
+  }
+
+  public getDagEvidence(runId: string): Promise<{
+    runId: string; revision: number; truncated: boolean;
+    nodes: Array<{
+      nodeId: string; title: string;
+      attempts: Array<{
+        attemptId: string; number: number; status: string; taskStatus: string;
+        files: Array<{
+          path: string; isNew: boolean; isDeleted: boolean; additions: number; deletions: number;
+          diffText: string; diffTruncated: boolean;
+        }>;
+      }>;
+    }>;
+  }> {
+    return this.request(`/dag-runs/${encodeURIComponent(runId)}/evidence`);
+  }
+
+  public decideDagNode(runId: string, input: DagDecisionInput): Promise<DagWorkflowRun> {
+    return this.request<DagWorkflowRun>(`/dag-runs/${encodeURIComponent(runId)}/decision`, {
+      method: 'POST', body: JSON.stringify(input),
+    });
+  }
+
+  public retryDagNode(runId: string, nodeId: string, expectedRevision: number, feedback?: string): Promise<DagWorkflowRun> {
+    return this.request<DagWorkflowRun>(`/dag-runs/${encodeURIComponent(runId)}/retry`, {
+      method: 'POST', body: JSON.stringify({ nodeId, expectedRevision, ...(feedback ? { feedback } : {}) }),
+    });
+  }
+
+  public abortDagRun(runId: string): Promise<DagWorkflowRun> {
+    return this.request<DagWorkflowRun>(`/dag-runs/${encodeURIComponent(runId)}/abort`, {
+      method: 'POST', body: JSON.stringify({}),
+    });
   }
 
   /** 获取当前全局多 Agent 编排配置 */

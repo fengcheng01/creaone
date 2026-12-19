@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { DagWorkflowRun } from './workflow-dag.ts';
 
 export const VERSION = '1.2.10';
 export const DEFAULT_TITLE = '新会话';
@@ -572,7 +573,19 @@ export interface AgentTaskRecord {
 
 export const mergeTaskSchema = z.strictObject({ force: z.boolean().optional() });
 export type MergeTaskInput = z.infer<typeof mergeTaskSchema>;
-export type MergeTaskResult = { merged: true; task: AgentTaskRecord; mergedFiles: string[]; checkpointId?: string };
+export interface MergeFileState {
+  path: string;
+  state: 'file' | 'missing';
+  size?: number;
+  sha256?: string;
+  mode?: number;
+}
+export type MergeTaskResult = {
+  merged: true; task: AgentTaskRecord; mergedFiles: string[];
+  /** 真正写入主工作区的预期状态，供编排器在暂停恢复和交付前核对，不能从当前文件反推。 */
+  mergedFileStates: MergeFileState[];
+  checkpointId?: string;
+};
 export type DiscardTaskResult = { discarded: true; task: AgentTaskRecord };
 export type CancelTaskResult = { cancelled: boolean; task: AgentTaskRecord };
 
@@ -1821,7 +1834,18 @@ export interface MessageQueueWorkflowItem {
   workflow: WorkflowStartInput;
 }
 
-export type MessageQueueItem = MessageQueueMessageItem | MessageQueueWorkflowItem;
+export interface MessageQueueDagItem {
+  id: string;
+  kind: 'dag';
+  /** 入队前已冻结完整图快照的自由运行；出队只启动这条运行。 */
+  runId: string;
+  /** 入队时复制到队列，保证队列界面不必额外查询运行即可显示和编辑。 */
+  title: string;
+  prompt: string;
+  attachmentCount: number;
+}
+
+export type MessageQueueItem = MessageQueueMessageItem | MessageQueueWorkflowItem | MessageQueueDagItem;
 
 export interface MessageQueue {
   sessionId: string;
@@ -2140,6 +2164,7 @@ export interface SessionHandoffCard {
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
+  dag_workflow_updated: { sessionId: string; run: DagWorkflowRun };
   workflow_delta: Turn & {
     runId: string;
     revision: number;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  queueItemAttachmentCount,
   queueItemEditText,
   queueItemKindLabel,
   queueItemMeta,
@@ -34,6 +35,28 @@ test("队列同时识别普通消息与编排任务，并展示模式、附件�
   assert.equal(queueItemEditText(message), "继续补充校验");
   assert.equal(queueItemMeta(message, null), "");
   assert.equal(queueItemKindLabel({ ...message, targetTurnId: "turn-1" }), "本轮补充");
+});
+
+test("自由流程队列项展示冻结标题、正文、附件与状态，不按普通消息读取 input", () => {
+  const dag = {
+    id: "dag-queue-1",
+    kind: "dag",
+    runId: "run-1",
+    title: "产品研发团队",
+    prompt: "实现支付超时处理",
+    attachmentCount: 2,
+  };
+  assert.equal(queueItemTitle(dag), "产品研发团队");
+  assert.equal(queueItemKindLabel(dag), "自由流程");
+  assert.equal(queueItemEditText(dag), "实现支付超时处理");
+  assert.match(queueItemMeta(dag, null), /自由流程队列.*2 个附件.*等待空闲自动启动/u);
+  assert.match(queueItemMeta(dag, "当前轮次仍在收尾"), /等待手动继续/u);
+
+  const legacyDag = { id: "dag-queue-old", kind: "dag", runId: "run-old" };
+  assert.equal(queueItemTitle(legacyDag), "自由流程");
+  assert.equal(queueItemEditText(legacyDag), "");
+  assert.equal(queueItemAttachmentCount(legacyDag), 0);
+  assert.equal(queueItemMeta(legacyDag, null), "自由流程队列 · 等待空闲自动启动");
 });
 
 test("本轮引导只匹配消息项，编排任务不会被误当成本轮补充", () => {

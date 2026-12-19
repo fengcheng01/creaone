@@ -1,0 +1,337 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
+import { DagWorkflowEngine } from '../src/runtime/workflow-dag-engine.ts';
+import { Store } from '../src/storage/db.ts';
+import { GitCheckpoints } from '../src/storage/git-checkpoints.ts';
+
+const node = (id, title, patch = {}) => ({
+  id, kind: 'agent', title, modulePrompt: '', prompt: `执行 ${title}`,
+  harnessId: 'creaone-native', modelId: '', modelSource: 'inherit', access: 'read_only', outputMode: 'text',
+  outputFormat: '', assignmentTargets: [], approvalMessage: '', x: 0, y: 0, ...patch,
+});
+
+const mergeWorkflow = (writers) => ({
+  engine: 'dag-v1', name: '真实工作树集成', description: '', globalPrompt: '',
+  trigger: { mode: 'manual', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+  nodes: [
+    node('a', 'A 写入', { access: 'worktree_write', prompt: 'WRITE_A' }),
+    node('b', 'B 写入', { access: 'worktree_write', prompt: 'WRITE_B' }),
+    { ...node('merge', '合并改动', { prompt: '' }), kind: 'merge', access: 'control' },
+  ],
+  edges: [{ id: 'e-a', from: 'a', to: 'merge' }, { id: 'e-b', from: 'b', to: 'merge' }],
+  reworkRules: [], requiredActions: [],
+  execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true },
+  ...writers,
+});
+
+async function until(read, predicate, timeout = 15000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const value = read();
+    if (predicate(value)) return value;
+    await delay(10);
+  }
+  throw new Error('等待自由编排工作树状态超时');
+}
+
+async function fixture(t, write) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-dag-worktree-')));
+  const repo = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(repo);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'CreaOne');
+  git('config', 'user.email', 'creaone@example.invalid');
+  writeFileSync(join(repo, 'base.txt'), '基线\n');
+  git('add', '.');
+  git('commit', '-q', '-m', '基线');
+
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '真实仓库', kind: 'coding', rootPath: repo });
+  const session = store.createSession({ workspaceId: workspace.id, scene: 'coding', permissionMode: 'full' });
+  let activeWorkers = 0;
+  let peakWorkers = 0;
+  const orchestrator = new OrchestratorEngine({
+    store, home: data, publish() {}, isMasterActive: () => true,
+    checkpoints: new GitCheckpoints(store, data), gate: { async wait() { return false; } },
+    withRepoLock: (_id, _repo, work) => work(),
+    registry: { get: () => ({ id: 'creaone-native', async run(request, callbacks) {
+      activeWorkers++;
+      peakWorkers = Math.max(peakWorkers, activeWorkers);
+      try {
+        await delay(30);
+        await write(request, callbacks, repo);
+      } finally {
+        activeWorkers--;
+      }
+    } }) },
+  });
+  const dag = new DagWorkflowEngine({
+    store, orchestrator, publish() {}, assertCanStart() {},
+  });
+  t.after(async () => {
+    dag.close();
+    await orchestrator.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  return { dag, orchestrator, store, repo, session, peakWorkers: () => peakWorkers };
+}
+
+test('两路真实 Git Worktree 并行写入后只由合并节点落盘', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'a-only.txt'), '来自 A\n');
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'b-only.txt'), '来自 B\n');
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const saved = f.dag.createTemplate(mergeWorkflow());
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '并行实现',
+    triggerSource: 'manual', triggerReason: '真实工作树测试',
+  });
+  const run = await until(() => f.dag.runs(f.session.id)[0],
+    item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(run.status, 'completed', run.error);
+  assert.equal(f.peakWorkers(), 2);
+  assert.equal(run.state.nodes.merge.output, '已合并文件：\na-only.txt\nb-only.txt');
+  assert.equal(f.dag.recoveryPreview(run.id).nodes.length, 0);
+  assert.equal(readFileSync(join(f.repo, 'a-only.txt'), 'utf8'), '来自 A\n');
+  assert.equal(readFileSync(join(f.repo, 'b-only.txt'), 'utf8'), '来自 B\n');
+  const evidence = f.dag.runEvidence(run.id);
+  assert.match(evidence.nodes.find(item => item.nodeId === 'a').attempts[0].files[0].diffText, /\+来自 A/u);
+  const tasks = f.store.agentTasks(f.session.id);
+  assert.deepEqual(tasks.map(task => task.status).sort(), ['merged', 'merged']);
+  assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
+  assert.ok(tasks.every(task => task.files.length === 1));
+});
+
+test('真实合并冲突暂停并保留首个结果，人工处理后重试不重复应用已完成分支', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) {
+      writeFileSync(join(request.cwd, 'a-only.txt'), '来自 A\n');
+      writeFileSync(join(request.cwd, 'conflict.txt'), 'A 版本\n');
+    }
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'conflict.txt'), 'B 版本\n');
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const saved = f.dag.createTemplate(mergeWorkflow());
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '制造合并冲突',
+    triggerSource: 'manual', triggerReason: '冲突恢复测试',
+  });
+  const blocked = await until(() => f.dag.runs(f.session.id)[0],
+    item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error, /合并冲突|无法核对|已暂停/);
+  assert.equal(blocked.state.nodes.a.status, 'completed');
+  assert.equal(blocked.state.nodes.b.status, 'completed');
+  assert.equal(blocked.state.nodes.merge.status, 'failed');
+  assert.equal(readFileSync(join(f.repo, 'a-only.txt'), 'utf8'), '来自 A\n');
+  assert.equal(readFileSync(join(f.repo, 'conflict.txt'), 'utf8'), 'A 版本\n');
+
+  const before = f.store.agentTasks(f.session.id);
+  const taskA = before.find(task => task.role === 'A 写入');
+  const taskB = before.find(task => task.role === 'B 写入');
+  assert.equal(taskA.status, 'merged');
+  assert.equal(taskB.status, 'completed');
+  assert.ok(taskB.worktreePath && existsSync(taskB.worktreePath));
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
+    taskA.id).count, 1);
+
+  // 用户在暂停期间解决主工作区冲突后，只重试合并节点。已合并分支必须由凭证跳过。
+  rmSync(join(f.repo, 'conflict.txt'));
+  f.dag.retry(blocked.id, 'merge', blocked.revision, '已手工解决冲突，重新核对剩余分支');
+  const completed = await until(() => f.dag.run(blocked.id),
+    item => item.status === 'completed' || item.status === 'blocked' && item.revision > blocked.revision);
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(readFileSync(join(f.repo, 'conflict.txt'), 'utf8'), 'B 版本\n');
+  assert.equal(completed.state.nodes.merge.attempts.length, 2);
+  assert.equal(completed.state.nodes.merge.output, '已合并文件：\nconflict.txt');
+  const after = f.store.agentTasks(f.session.id);
+  assert.equal(after.find(task => task.id === taskA.id).mergedAt, taskA.mergedAt);
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
+    taskA.id).count, 1);
+  assert.equal(after.find(task => task.id === taskB.id).status, 'merged');
+});
+
+test('合并期间其他分支阻塞时保存补丁凭证，恢复后只处理剩余补丁', async t => {
+  const releaseGateFailure = Promise.withResolvers();
+  const releaseFirstMergeReceipt = Promise.withResolvers();
+  const firstMergeApplied = Promise.withResolvers();
+  let gateAttempts = 0;
+  let mergeCalls = 0;
+  const f = await fixture(t, async (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'a-only.txt'), '来自 A\n');
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'b-only.txt'), '来自 B\n');
+    if (prompt.includes('WRITE_C')) writeFileSync(join(request.cwd, 'c-only.txt'), '来自 C\n');
+    if (prompt.includes('FAIL_ONCE')) {
+      gateAttempts++;
+      if (gateAttempts === 1) {
+        await releaseGateFailure.promise;
+        throw new Error('门禁第一次失败');
+      }
+    }
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const originalMergeTask = f.orchestrator.mergeTask.bind(f.orchestrator);
+  f.orchestrator.mergeTask = async (sessionId, taskId) => {
+    mergeCalls++;
+    const result = await originalMergeTask(sessionId, taskId);
+    if (mergeCalls === 1) {
+      firstMergeApplied.resolve();
+      await releaseFirstMergeReceipt.promise;
+    }
+    return result;
+  };
+  const gateway = node('gate', '无关门禁', { prompt: 'FAIL_ONCE' });
+  const merge = { ...node('merge', '合并改动', { prompt: '' }), kind: 'merge', access: 'control' };
+  const saved = f.dag.createTemplate(mergeWorkflow({
+    nodes: [
+      node('a', 'A 写入', { access: 'worktree_write', prompt: 'WRITE_A' }),
+      node('b', 'B 写入', { access: 'worktree_write', prompt: 'WRITE_B' }),
+      node('c', 'C 写入', { access: 'worktree_write', prompt: 'WRITE_C' }),
+      gateway,
+      merge,
+    ],
+    edges: [
+      { id: 'e-a', from: 'a', to: 'merge' },
+      { id: 'e-b', from: 'b', to: 'merge' },
+      { id: 'e-c', from: 'c', to: 'merge' },
+    ],
+  }));
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '验证合并阻塞恢复',
+    triggerSource: 'manual', triggerReason: '合并回执阻塞回归',
+  });
+
+  await firstMergeApplied.promise;
+  const firstTask = f.store.agentTasks(f.session.id).find(task => task.role === 'A 写入');
+  assert.equal(firstTask.status, 'merged');
+  releaseGateFailure.resolve();
+  const blocked = await until(() => f.dag.runs(f.session.id)[0], run =>
+    run.status === 'blocked' && run.state.nodes.gate.status === 'failed');
+  // 合并器已经把 A 落盘，但回执尚未返回；此时 DAG 不能丢弃这个正在执行的结果。
+  assert.equal(blocked.state.nodes.merge.status, 'running');
+  assert.equal(mergeCalls, 1);
+
+  releaseFirstMergeReceipt.resolve();
+  const paused = await until(() => f.dag.run(blocked.id), run =>
+    run.state.nodes.merge.status === 'waiting' &&
+    run.state.nodes.merge.attempts.at(-1)?.status === 'paused');
+  const credentials = paused.state.nodes.merge.attempts.at(-1)?.mergeCredentials ?? [];
+  assert.equal(credentials.length, 1);
+  assert.equal(credentials[0].taskId, firstTask.id);
+  assert.match(paused.state.nodes.merge.error ?? '', /只处理剩余补丁/);
+  await delay(40);
+  assert.equal(mergeCalls, 1, '整图阻塞后不能继续派发剩余合并补丁');
+
+  // 模拟合并器已提交任务与事件、DAG 凭证尚未写入就退出。恢复时必须从
+  // task_merged 事件取回落盘时的摘要，不能把当前工作区内容当成新预期。
+  const recoveredState = structuredClone(paused.state);
+  for (const attempt of recoveredState.nodes.merge.attempts) delete attempt.mergeCredentials;
+  f.store.run('UPDATE dag_workflow_runs SET state_json=? WHERE id=?', JSON.stringify(recoveredState), paused.id);
+
+  f.dag.retry(paused.id, 'gate', paused.revision);
+  rmSync(join(f.repo, 'a-only.txt'));
+  const missingArtifact = await until(() => f.dag.run(paused.id), run =>
+    run.status === 'completed' || run.status === 'blocked' && run.revision > paused.revision);
+  assert.equal(missingArtifact.status, 'blocked');
+  assert.equal(missingArtifact.state.nodes.merge.status, 'blocked');
+  assert.equal(missingArtifact.state.nodes.merge.attempts[0].mergeCredentials.length, 1);
+  assert.match(missingArtifact.error ?? '', /a-only\.txt（文件已被删除）/u);
+  assert.equal(mergeCalls, 1, '发现已合入文件被删除后不能继续合入 B、C');
+  assert.equal(existsSync(join(f.repo, 'b-only.txt')), false);
+  assert.equal(existsSync(join(f.repo, 'c-only.txt')), false);
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?",
+    missingArtifact.id).count, 0);
+
+  // 只恢复用户文件后显式重试，系统不会自动回写已删除的产物。
+  writeFileSync(join(f.repo, 'a-only.txt'), '来自 A\n');
+  f.dag.retry(missingArtifact.id, 'merge', missingArtifact.revision, '已恢复 A 的合并产物');
+  const completed = await until(() => f.dag.run(paused.id), run =>
+    run.status === 'completed' || run.status === 'blocked' && run.revision > missingArtifact.revision);
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(mergeCalls, 3, '恢复后只处理 B、C，不重复合入 A');
+  assert.equal(completed.state.nodes.merge.attempts.length, 2);
+  assert.equal(completed.state.nodes.merge.attempts[0].status, 'failed');
+  assert.equal(completed.state.nodes.merge.attempts[1].status, 'completed');
+  assert.equal(completed.state.nodes.merge.output, '已合并文件：\nb-only.txt\nc-only.txt');
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
+    firstTask.id).count, 1);
+});
+
+test('同一路径以最后补丁为准，交付前变化只暂停且不覆盖用户文件', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_FIRST')) writeFileSync(join(request.cwd, 'shared.txt'), '第一版\n');
+    if (prompt.includes('WRITE_SECOND')) {
+      assert.equal(readFileSync(join(request.cwd, 'shared.txt'), 'utf8'), '第一版\n');
+      writeFileSync(join(request.cwd, 'shared.txt'), '最新版\n');
+    }
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const firstMerge = { ...node('merge-1', '首次合并', { prompt: '' }), kind: 'merge', access: 'control' };
+  const secondMerge = { ...node('merge-2', '更新合并', { prompt: '' }), kind: 'merge', access: 'control' };
+  const approval = {
+    ...node('approve', '交付确认', { prompt: '', approvalMessage: '确认最终文件' }),
+    kind: 'approval', access: 'control',
+  };
+  const saved = f.dag.createTemplate(mergeWorkflow({
+    nodes: [
+      node('first', '首次写入', { access: 'worktree_write', prompt: 'WRITE_FIRST' }),
+      firstMerge,
+      node('second', '后续写入', { access: 'worktree_write', prompt: 'WRITE_SECOND' }),
+      secondMerge,
+      approval,
+    ],
+    edges: [
+      { id: 'e-first', from: 'first', to: 'merge-1' },
+      { id: 'e-update', from: 'merge-1', to: 'second' },
+      { id: 'e-second', from: 'second', to: 'merge-2' },
+      { id: 'e-approve', from: 'merge-2', to: 'approve' },
+    ],
+  }));
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '验证后续补丁更新同一路径',
+    triggerSource: 'manual', triggerReason: '交付前产物核对',
+  });
+  const waiting = await until(() => f.dag.runs(f.session.id)[0], run => run.status === 'awaiting_approval');
+  assert.equal(readFileSync(join(f.repo, 'shared.txt'), 'utf8'), '最新版\n');
+  const credentials = ['merge-1', 'merge-2'].map(nodeId =>
+    waiting.state.nodes[nodeId].attempts.at(-1).mergeCredentials.find(item => item.files.includes('shared.txt')));
+  assert.ok(credentials.every(Boolean));
+  assert.ok(credentials[0].sequence < credentials[1].sequence);
+  assert.notEqual(credentials[0].fileStates[0].sha256, credentials[1].fileStates[0].sha256);
+
+  // 文件在最终交付前被用户修改。审批只允许继续检查，不能把最后一次合并内容再覆盖回来。
+  writeFileSync(join(f.repo, 'shared.txt'), '手工改\n');
+  const gate = waiting.state.nodes.approve;
+  f.dag.decide(waiting.id, {
+    nodeId: 'approve', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision,
+  });
+  const changed = await until(() => f.dag.run(waiting.id), run =>
+    run.status === 'blocked' && run.state.nodes['merge-2'].status === 'blocked');
+  assert.match(changed.error ?? '', /shared\.txt（文件内容已变化）/u);
+  assert.equal(readFileSync(join(f.repo, 'shared.txt'), 'utf8'), '手工改\n');
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?",
+    changed.id).count, 0);
+
+  writeFileSync(join(f.repo, 'shared.txt'), '最新版\n');
+  f.dag.retry(changed.id, 'merge-2', changed.revision, '已恢复最后一次合并产物');
+  const completed = await until(() => f.dag.run(waiting.id), run => run.status === 'completed');
+  assert.equal(readFileSync(join(f.repo, 'shared.txt'), 'utf8'), '最新版\n');
+  assert.equal(completed.state.nodes['merge-2'].attempts.at(-1).output, '已核对合并文件：\nshared.txt');
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?",
+    completed.id).count, 1);
+});

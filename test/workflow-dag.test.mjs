@@ -1,0 +1,700 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DAG_BUILTIN_MODULES, DAG_BUILTIN_TEMPLATES } from '../src/shared/workflow-dag-builtins.ts';
+import {
+  composeDagPrompt, invalidatedByRework, matchDagTrigger, validateAssignments, validateDag, validateDagModule,
+} from '../src/shared/workflow-dag.ts';
+import { validateDagStructure } from '../common/workflow-dag.ts';
+import { DagWorkflowEngine } from '../src/runtime/workflow-dag-engine.ts';
+import { Store } from '../src/storage/db.ts';
+import { createKeychain } from '../electron/keychain.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+
+const node = (id, title, patch = {}) => ({
+  id, kind: 'agent', title, modulePrompt: '', prompt: `完成 ${title}`,
+  harnessId: 'creaone-native', modelId: '', modelSource: 'inherit', access: 'read_only', outputMode: 'text',
+  outputFormat: '', assignmentTargets: [], approvalMessage: '', x: 0, y: 0, ...patch,
+});
+const workflow = (nodes, edges = [], patch = {}) => ({
+  engine: 'dag-v1', name: '测试图', description: '', globalPrompt: '全局要求',
+  trigger: { mode: 'manual', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+  nodes, edges: edges.map(([from, to], index) => ({ id: `e${index}`, from, to })), reworkRules: [],
+  execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true }, ...patch,
+});
+const moduleFragment = (nodes, edges = [], patch = {}) => ({
+  moduleId: 'fragment', revision: 1, origin: 'custom', name: '模块片段', description: '',
+  modulePrompt: '', nodes, edges: edges.map(([from, to], index) => ({ id: `e${index}`, from, to })),
+  reworkRules: [], ...patch,
+});
+
+test('内置角色、模块和模板都通过独立 DAG 校验', () => {
+  for (const item of [...DAG_BUILTIN_MODULES, ...DAG_BUILTIN_TEMPLATES]) {
+    assert.deepEqual(validateDag(item).issues, [], item.name);
+    assert.deepEqual(validateDagStructure(item).issues, [], item.name);
+  }
+});
+
+test('普通连线拒绝成环，并行写入必须隔离并显式合并', () => {
+  const cyclic = workflow([node('a', 'A'), node('b', 'B')], [['a', 'b'], ['b', 'a']]);
+  assert.ok(validateDag(cyclic).issues.some(issue => issue.code === 'cycle'));
+
+  const unsafeWrite = workflow([
+    node('a', 'A', { access: 'serial_write' }), node('b', 'B', { access: 'serial_write' }),
+  ]);
+  assert.ok(validateDag(unsafeWrite).issues.some(issue => issue.code === 'parallel_write'));
+
+  const isolated = workflow([
+    node('a', 'A', { access: 'worktree_write' }), node('b', 'B', { access: 'worktree_write' }),
+    { ...node('m', '合并'), kind: 'merge', access: 'control', prompt: '' },
+  ], [['a', 'm'], ['b', 'm']]);
+  assert.equal(validateDag(isolated).ok, true);
+});
+
+test('模块只放宽可由外部端口补齐的边界，最终图仍执行完整校验', () => {
+  const writer = node('writer', '隔离写入', { access: 'worktree_write' });
+  const writerModule = moduleFragment([writer], [], {
+    ports: { inputs: [], outputs: ['合并节点'] },
+  });
+  assert.equal(validateDagModule(writerModule).ok, true);
+  assert.ok(validateDag(writerModule).issues.some(issue => issue.code === 'worktree_without_merge'));
+
+  const merge = { ...node('merge', '合并'), kind: 'merge', access: 'control', prompt: '' };
+  const mergeModule = moduleFragment([merge], [], {
+    ports: { inputs: ['隔离写入节点'], outputs: [] },
+  });
+  assert.equal(validateDagModule(mergeModule).ok, true);
+  assert.ok(validateDag(mergeModule).issues.some(issue => issue.code === 'empty_merge'));
+  assert.ok(validateDag(mergeModule).issues.some(issue => issue.code === 'missing_agent'));
+
+  const noPorts = moduleFragment([merge]);
+  assert.ok(validateDagModule(noPorts).issues.some(issue => issue.code === 'empty_merge'));
+  assert.ok(validateDagModule(noPorts).issues.some(issue => issue.code === 'missing_agent'));
+
+  const outputOnlyControl = moduleFragment([merge], [], {
+    ports: { inputs: [], outputs: ['后续节点'] },
+  });
+  assert.ok(validateDagModule(outputOnlyControl).issues.some(issue => issue.code === 'missing_agent'));
+});
+
+test('模块不掩盖内部接线、提示词、权限、环和返工错误', () => {
+  const ports = { inputs: ['外部输入'], outputs: ['外部输出'] };
+  const wrongWriter = moduleFragment([
+    node('writer', '隔离写入', { access: 'worktree_write' }),
+    node('agent', '普通节点'),
+  ], [['writer', 'agent']], { ports });
+  assert.ok(validateDagModule(wrongWriter).issues.some(issue => issue.code === 'worktree_without_merge'));
+
+  const cyclic = moduleFragment([
+    node('a', 'A'), node('b', 'B'),
+  ], [['a', 'b'], ['b', 'a']], { ports });
+  assert.ok(validateDagModule(cyclic).issues.some(issue => issue.code === 'cycle'));
+
+  const unknown = moduleFragment([node('a', 'A')], [['a', 'missing']], { ports });
+  assert.ok(validateDagModule(unknown).issues.some(issue => issue.code === 'dangling_edge'));
+
+  const missingPrompt = moduleFragment([node('a', 'A', { prompt: ' ' })], [], { ports });
+  assert.ok(validateDagModule(missingPrompt).issues.some(issue => issue.code === 'missing_prompt'));
+
+  const wrongAccess = moduleFragment([
+    { ...node('approval', '确认'), kind: 'approval', access: 'read_only', prompt: '' },
+  ], [], { ports });
+  assert.ok(validateDagModule(wrongAccess).issues.some(issue => issue.code === 'control_access'));
+
+  const badRework = moduleFragment([
+    node('review', '审查', { outputMode: 'review' }),
+    node('sibling', '独立分支', { access: 'serial_write' }),
+  ], [], {
+    ports,
+    reworkRules: [{ id: 'r1', from: 'review', to: 'sibling', maxReturns: 2, label: '返工' }],
+  });
+  assert.equal(validateDagModule(badRework).issues.some(issue => issue.code === 'rework_not_ancestor'), false);
+
+  const badReworkWithoutPorts = moduleFragment(badRework.nodes, [], {
+    reworkRules: badRework.reworkRules,
+  });
+  assert.ok(validateDagModule(badReworkWithoutPorts).issues.some(issue => issue.code === 'rework_not_ancestor'));
+});
+
+test('分工只接受声明目标，返工只作废目标及普通后继', () => {
+  const planner = node('plan', '规划', { outputMode: 'assignments', assignmentTargets: ['api'] });
+  assert.deepEqual(validateAssignments(planner, {
+    summary: '公共方案', assignments: [{ targetId: 'api', task: '实现接口', acceptance: ['测试通过'] }],
+  }), {
+    ok: true, summary: '公共方案',
+    assignments: [{ targetId: 'api', task: '实现接口', acceptance: ['测试通过'] }],
+  });
+  assert.equal(validateAssignments(planner, {
+    summary: '公共方案', assignments: [{ targetId: 'forged', task: '越权', acceptance: ['无'] }],
+  }).ok, false);
+
+  const graph = workflow([
+    node('a', 'A', { access: 'serial_write' }), node('b', 'B'),
+    node('c', 'C'), node('independent', '独立分支'),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['a', 'b'], ['a', 'c'], ['b', 'c'], ['c', 'review']]);
+  const invalidated = invalidatedByRework(graph, 'a');
+  assert.ok(invalidated.has('a') && invalidated.has('b') && invalidated.has('c') && invalidated.has('review'));
+  assert.equal(invalidated.has('independent'), false);
+});
+
+test('提示词按固定层次组装，超长时只裁剪背景', () => {
+  const composed = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '模块', nodePrompt: '节点', userTask: '用户任务',
+    assignedTask: '专属任务', acceptance: ['必须验证'], upstream: [{ nodeId: 'a', title: '上游', output: '证据' }],
+    outputFormat: '列出结果',
+  });
+  assert.match(composed.prompt, /全局[\s\S]*模块[\s\S]*节点[\s\S]*用户任务[\s\S]*专属任务[\s\S]*必须验证[\s\S]*证据/);
+  const trimmed = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '节点', userTask: '用户任务',
+    upstream: [{ nodeId: 'a', title: '很长的背景', output: 'x'.repeat(2000) }], maxCharacters: 400,
+  });
+  assert.equal(trimmed.truncated, true);
+  assert.match(trimmed.prompt, /用户任务/);
+  assert.ok(trimmed.prompt.length <= 400);
+  const overflowed = composeDagPrompt({
+    globalPrompt: '必须保留的全局要求', modulePrompt: '', nodePrompt: '必须保留的节点要求',
+    userTask: '必须保留的用户任务', upstream: [], maxCharacters: 20,
+  });
+  assert.equal(overflowed.overflowed, true);
+  assert.match(overflowed.prompt, /全局要求[\s\S]*用户任务/);
+});
+
+test('自动触发要求工作区和正向条件，排除词优先', () => {
+  const trigger = {
+    mode: 'auto', useWhen: '', examples: [], workspaceIds: ['repo'],
+    includeGroups: [['审查', '当前改动']], excludePhrases: ['只解释'],
+  };
+  assert.equal(matchDagTrigger(trigger, { text: '请审查当前改动', workspaceId: 'repo' }).matched, true);
+  assert.equal(matchDagTrigger(trigger, { text: '只解释如何审查当前改动', workspaceId: 'repo' }).matched, false);
+  assert.equal(matchDagTrigger(trigger, { text: '请审查当前改动', workspaceId: 'other' }).matched, false);
+});
+
+function engineFixture(t, output, options = {}) {
+  const { waitTask, ...engineOptions } = options;
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-dag-')));
+  const store = new Store(home);
+  const createdAt = new Date().toISOString();
+  store.run('INSERT INTO workspaces(id,name,kind,root_path,last_opened_at) VALUES(?,?,?,?,?)',
+    'workspace', '测试', 'coding', home, createdAt);
+  store.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at) VALUES(?,?,?,?,?,?,?)',
+    'session', 'workspace', 'coding', 'workspace', 'DAG 测试', 0, createdAt);
+  const calls = [];
+  let taskNumber = 0;
+  let reviewRound = 0;
+  const orchestrator = {
+    dispatchTask(_context, input, authorization) {
+      calls.push({ ...input, ...(authorization?.modelBinding ? { modelBinding: authorization.modelBinding } : {}) });
+      return { id: `task-${++taskNumber}` };
+    },
+    async waitTasks(_context, request) {
+      const id = request.taskIds[0];
+      const call = calls[Number(id.split('-')[1]) - 1];
+      let summary = output ? output(call, { reviewRound: () => reviewRound }) : `结果：${call.role}`;
+      if (call.role === '审查') {
+        reviewRound++;
+        summary = reviewRound === 1
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '已修复' });
+      }
+      const result = { id, status: 'completed', summary, errorMessage: null, files: [] };
+      return waitTask ? waitTask({ call, result, request, context: _context }) : [result];
+    },
+    async cancelSessionTask(_sessionId, id) {
+      return { cancelled: true, task: { id, status: 'cancelled' } };
+    },
+    async mergeTask() { return { merged: true, task: {}, mergedFiles: [] }; },
+  };
+  const engine = new DagWorkflowEngine({
+    store, orchestrator, publish() {}, assertCanStart() {}, onSettled() {},
+    ...engineOptions,
+  });
+  t.after(() => { engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  return { store, engine, calls, home };
+}
+
+async function until(read, predicate, timeout = 3000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const value = read();
+    if (predicate(value)) return value;
+    await delay(5);
+  }
+  throw new Error('等待 DAG 状态超时');
+}
+
+test('三节点只派三个 Worker，汇合节点拿到两份本轮结果并回写一次报告', async t => {
+  const { engine, calls, store } = engineFixture(t);
+  const graph = workflow([
+    node('facts', '资料核对'), node('risk', '技术风险'), node('summary', '汇总'),
+  ], [['facts', 'summary'], ['risk', 'summary']]);
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '核对方案', triggerSource: 'manual', triggerReason: '测试',
+  });
+  const run = await until(() => engine.runs('session')[0], item => item.status === 'completed');
+  assert.equal(calls.length, 3);
+  assert.equal(run.state.nodes.summary.output, '结果：汇总');
+  const summaryPrompt = calls.find(call => call.role === '汇总').taskPrompt;
+  assert.match(summaryPrompt, /资料核对[\s\S]*风险/);
+  assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='user_message'").count, 1);
+  const reports = store.all("SELECT payload_json AS payload FROM events WHERE type='assistant_message'");
+  assert.equal(reports.length, 1);
+  assert.equal(JSON.parse(reports[0].payload).dagRunId, run.id);
+  const history = store.taskHistory('24h');
+  assert.equal(history.records.filter(item => item.id === run.id).length, 1);
+  assert.equal(history.records.find(item => item.id === run.id).status, 'completed');
+});
+
+test('并行分支失败后仍收录另一分支结果，重试成功后汇总只启动一次', async t => {
+  const releaseFailure = Promise.withResolvers();
+  const releaseSibling = Promise.withResolvers();
+  let firstAlpha = true;
+  let summaryCalls = 0;
+  const { engine, calls } = engineFixture(t, undefined, {
+    async waitTask({ call, result }) {
+      if (call.role === '甲' && firstAlpha) {
+        firstAlpha = false;
+        await releaseFailure.promise;
+        return [{ ...result, status: 'failed', summary: '甲第一次失败', errorMessage: '甲第一次失败' }];
+      }
+      if (call.role === '乙') {
+        await releaseSibling.promise;
+        return [{ ...result, summary: '乙已经完成的有效结果' }];
+      }
+      if (call.role === '汇总') summaryCalls++;
+      return [result];
+    },
+  });
+  const saved = engine.createTemplate(workflow([
+    node('alpha', '甲'), node('beta', '乙'), node('summary', '汇总'),
+  ], [['alpha', 'summary'], ['beta', 'summary']]));
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '乱序完成回归',
+    triggerSource: 'manual', triggerReason: '并行分支失败恢复',
+  });
+  await until(() => calls.length, count => count === 2);
+  releaseFailure.resolve();
+  await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  releaseSibling.resolve();
+  const partiallyFinished = await until(() => engine.run(engine.runs('session')[0].id), run =>
+    run.status === 'blocked' && run.state.nodes.beta.status === 'completed');
+  assert.equal(partiallyFinished.state.nodes.beta.attempts.length, 1);
+  assert.match(partiallyFinished.state.nodes.beta.output ?? '', /乙已经完成的有效结果/);
+
+  engine.retry(partiallyFinished.id, 'alpha', partiallyFinished.revision);
+  const completed = await until(() => engine.run(partiallyFinished.id), run => run.status === 'completed');
+  assert.equal(summaryCalls, 1);
+  assert.equal(completed.state.nodes.beta.attempts.length, 1);
+  assert.deepEqual(calls.map(call => call.role), ['甲', '乙', '甲', '汇总']);
+  const summaryCall = calls.find(call => call.role === '汇总');
+  assert.match(summaryCall.taskPrompt, /乙已经完成的有效结果/);
+});
+
+test('完成报告使用持久投递记录，上次在事件写入前中断时重启可补写一次', async t => {
+  const { engine, store } = engineFixture(t);
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '生成报告',
+    triggerSource: 'manual', triggerReason: '投递恢复测试',
+  });
+  const run = await until(() => engine.runs('session')[0], item => item.status === 'completed');
+  const report = store.get('SELECT content FROM dag_report_deliveries WHERE run_id=?', run.id).content;
+  store.transaction(() => {
+    store.run("DELETE FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?", run.id);
+    store.run('DELETE FROM dag_report_deliveries WHERE run_id=?', run.id);
+    const at = new Date().toISOString();
+    store.run(`INSERT INTO dag_report_deliveries(run_id,session_id,turn_id,content,status,attempts,created_at,updated_at)
+      VALUES(?,?,?,?,'pending',0,?,?)`, run.id, 'session', run.turnId, report, at, at);
+  });
+  assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message'").count, 0);
+  engine.recoverInterrupted();
+  assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message'").count, 1);
+  assert.equal(store.get('SELECT status FROM dag_report_deliveries WHERE run_id=?', run.id).status, 'delivered');
+  engine.recoverInterrupted();
+  assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message'").count, 1);
+});
+
+test('入队即冻结版本，之后修改模板不影响已入队运行', async t => {
+  const { engine, calls } = engineFixture(t);
+  const first = engine.createTemplate(workflow([node('a', 'A')]));
+  const queued = engine.queue('session', {
+    graphId: first.graphId, revision: first.revision, prompt: '初始任务',
+    triggerSource: 'manual', triggerReason: '测试入队',
+  });
+  engine.updateTemplate(first.graphId, first.revision, workflow([node('a', 'A'), node('b', 'B')], [['a', 'b']]));
+  engine.startQueued(queued.id);
+  const finished = await until(() => engine.run(queued.id), run => run.status === 'completed');
+  assert.equal(calls.length, 1);
+  assert.equal(finished.graphRevision, 1);
+  assert.equal(finished.workflow.nodes.length, 1);
+});
+
+test('入队与队列写入同事务，失败不留下孤立运行或用户消息', async t => {
+  const { engine, store } = engineFixture(t);
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  assert.throws(() => engine.queue('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '不能提交',
+    triggerSource: 'manual', triggerReason: '事务测试',
+  }, () => { throw new Error('队列已满'); }), /队列已满/);
+  await assert.rejects(engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '不能触发两次',
+    triggerSource: 'auto', triggerReason: '事务测试',
+  }, () => { throw new Error('消息已经认领'); }), /消息已经认领/);
+  assert.equal(store.get('SELECT COUNT(*) AS count FROM dag_workflow_runs').count, 0);
+  assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='user_message'").count, 0);
+});
+
+test('入队时解析并冻结实际模型绑定，出队后不重新采用模板或默认模型', async t => {
+  const binding = {
+    source: 'creaone', modelId: 'frozen-model', connectionId: 'connection-a', connectionRevision: 'r1',
+    protocol: 'openai-chat-completions', baseUrl: 'https://models.example/v1', authMode: 'bearer',
+  };
+  const { engine, calls } = engineFixture(t, undefined, {
+    resolveModelBinding: () => ({ binding }),
+  });
+  const first = engine.createTemplate(workflow([node('a', 'A', {
+    modelSource: 'creaone', sharedConnectionId: 'connection-a', modelId: 'task-model',
+  })]));
+  const queued = engine.queue('session', {
+    graphId: first.graphId, revision: first.revision, prompt: '冻结绑定',
+    triggerSource: 'manual', triggerReason: '模型绑定测试',
+  });
+  assert.deepEqual(queued.state.bindings.a.modelBinding, binding);
+  engine.updateTemplate(first.graphId, first.revision, workflow([node('a', 'A', {
+    modelSource: 'native', modelId: 'new-default',
+  })]));
+  engine.startQueued(queued.id);
+  await until(() => engine.run(queued.id), run => run.status === 'completed');
+  assert.equal(calls[0].modelId, 'frozen-model');
+  assert.deepEqual(calls[0].modelBinding, binding);
+});
+
+test('重启会把未知写入状态标为可核对的阻塞节点，错误可持久读取且显式重试后继续', async t => {
+  const { engine, calls } = engineFixture(t);
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  const run = engine.queue('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '恢复测试',
+    triggerSource: 'manual', triggerReason: '恢复测试',
+  });
+  run.status = 'running';
+  run.state.nodes.a.status = 'running';
+  run.state.nodes.a.attempts.push({
+    id: 'interrupted-attempt', number: 1, status: 'running', startedAt: new Date().toISOString(),
+  });
+  engine.save(run);
+  assert.deepEqual(engine.recoverInterrupted(), { paused: 1 });
+  const interrupted = engine.run(run.id);
+  assert.equal(interrupted.status, 'blocked');
+  assert.match(interrupted.error, /核对节点和文件状态/);
+  assert.equal(interrupted.state.nodes.a.status, 'blocked');
+  assert.equal(interrupted.state.nodes.a.attempts[0].status, 'cancelled');
+  assert.equal(engine.recoveryPreview(run.id).nodes[0].action, 'explicit_retry');
+  engine.retry(run.id, 'a', interrupted.revision);
+  await until(() => engine.run(run.id), item => item.status === 'completed');
+  assert.equal(calls.length, 1);
+});
+
+test('人工确认只能由用户放行，批准后继续下游', async t => {
+  const { engine, calls } = engineFixture(t);
+  const graph = workflow([
+    node('a', '分析'),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+    node('b', '执行'),
+  ], [['a', 'gate'], ['gate', 'b']]);
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '确认后继续',
+    triggerSource: 'manual', triggerReason: '测试',
+  });
+  const waiting = await until(() => engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  assert.equal(calls.length, 1);
+  const gate = waiting.state.nodes.gate;
+  engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision,
+  });
+  await until(() => engine.run(waiting.id), run => run.status === 'completed');
+  assert.equal(calls.length, 2);
+});
+
+function exposeNpmRuntime(t) {
+  const bin = mkdtempSync(join(tmpdir(), 'creaone-dag-npm-'));
+  const npm = process.platform === 'win32'
+    ? execFileSync('where.exe', ['npm.cmd'], { encoding: 'utf8' }).trim().split(/\r?\n/u)[0]
+    : execFileSync('which', ['npm'], { encoding: 'utf8' }).trim();
+  symlinkSync(process.execPath, join(bin, process.platform === 'win32' ? 'node.exe' : 'node'));
+  symlinkSync(realpathSync(npm), join(bin, 'npm-cli.js'));
+  const previous = process.env.PATH;
+  process.env.PATH = bin + delimiter + (previous ?? '');
+  t.after(() => {
+    process.env.PATH = previous;
+    rmSync(bin, { recursive: true, force: true });
+  });
+}
+
+test('最终必需验证在所有节点停止写入后执行，失败结果不能交付', async t => {
+  exposeNpmRuntime(t);
+  const successes = [];
+  const passing = engineFixture(t, undefined, {
+    projectActionExecutor: async (...args) => {
+      successes.push(args);
+      return { stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+    },
+  });
+  writeFileSync(join(passing.home, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  const passingGraph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['writer', 'gate']], { requiredActions: ['npm_test'] });
+  const passingSaved = passing.engine.createTemplate(passingGraph);
+  await passing.engine.start('session', {
+    graphId: passingSaved.graphId, revision: passingSaved.revision, prompt: '验证通过',
+    triggerSource: 'manual', triggerReason: '最终验证测试',
+  });
+  const passingWaiting = await until(() => passing.engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const passingGate = passingWaiting.state.nodes.gate;
+  passing.engine.decide(passingWaiting.id, {
+    nodeId: 'gate', attemptId: passingGate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: passingWaiting.revision, validationActions: ['npm_test'],
+  });
+  const passed = await until(() => passing.engine.run(passingWaiting.id), run => run.status === 'completed');
+  assert.equal(successes.length, 1);
+  assert.equal(passed.state.validations.at(-1).status, 'passed');
+  assert.ok(passed.state.validations.at(-1).finalContentDigest);
+
+  const failing = engineFixture(t, undefined, {
+    projectActionExecutor: async () =>
+      ({ stdout: '', stderr: 'failed', exitCode: 1, timedOut: false, truncated: false, treeTerminated: null }),
+  });
+  writeFileSync(join(failing.home, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  const failingSaved = failing.engine.createTemplate(passingGraph);
+  await failing.engine.start('session', {
+    graphId: failingSaved.graphId, revision: failingSaved.revision, prompt: '验证失败',
+    triggerSource: 'manual', triggerReason: '最终验证测试',
+  });
+  const failingWaiting = await until(() => failing.engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const failingGate = failingWaiting.state.nodes.gate;
+  failing.engine.decide(failingWaiting.id, {
+    nodeId: 'gate', attemptId: failingGate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: failingWaiting.revision, validationActions: ['npm_test'],
+  });
+  const failed = await until(() => failing.engine.run(failingWaiting.id), run => run.status === 'blocked');
+  assert.match(failed.error ?? JSON.stringify(failed), /必需验证 npm_test 未通过/);
+  assert.equal(storeHasReport(failing.store, failed.id), false);
+});
+
+test('停止运行会取消在途最终验证，迟到结果不能改成完成或写交付报告', async t => {
+  exposeNpmRuntime(t);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let validationSignal;
+  const { engine, store, home } = engineFixture(t, undefined, {
+    projectActionExecutor: async (_executable, _args, _cwd, signal) => {
+      validationSignal = signal;
+      started.resolve();
+      await release.promise;
+      return { stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+    },
+  });
+  writeFileSync(join(home, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  const saved = engine.createTemplate(workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['writer', 'gate']], { requiredActions: ['npm_test'] }));
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '停止最终验证',
+    triggerSource: 'manual', triggerReason: '取消测试',
+  });
+  const waiting = await until(() => engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const gate = waiting.state.nodes.gate;
+  engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision, validationActions: ['npm_test'],
+  });
+  await Promise.race([
+    started.promise,
+    delay(3000).then(() => { throw new Error('最终验证没有开始'); }),
+  ]);
+  try {
+    const cancelled = await engine.abort(waiting.id);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(validationSignal?.aborted, true);
+    release.resolve();
+    await delay(50);
+    const settled = engine.run(waiting.id);
+    assert.equal(settled.status, 'cancelled');
+    assert.equal(settled.state.validations.length, 0);
+    assert.equal(storeHasReport(store, waiting.id), false);
+    assert.equal(store.get('SELECT COUNT(*) AS count FROM dag_report_deliveries WHERE run_id=?', waiting.id).count, 0);
+    assert.throws(() => engine.retry(waiting.id, 'writer', settled.revision), /运行已停止/);
+  } finally {
+    release.resolve();
+  }
+});
+
+function storeHasReport(store, runId) {
+  return Boolean(store.get("SELECT 1 AS found FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?",
+    runId));
+}
+
+test('结构化审查按规则自动返工一次，并携带返工意见重跑受影响节点', async t => {
+  const { engine, calls } = engineFixture(t);
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 1, label: '修正实现' }],
+  });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '实现并审查',
+    triggerSource: 'manual', triggerReason: '测试',
+  });
+  const finished = await until(() => engine.runs('session')[0], run => run.status === 'completed');
+  assert.equal(calls.filter(call => call.role === '实现').length, 2);
+  assert.equal(calls.filter(call => call.role === '审查').length, 2);
+  assert.match(calls.filter(call => call.role === '实现')[1].taskPrompt, /修正边界/);
+  assert.equal(finished.state.reworkCounts['review-writer'], 1);
+});
+
+test('审查返回普通文字时标记节点失败，显式重试只重跑审查节点', async t => {
+  let first = true;
+  const { engine, calls } = engineFixture(t, call => {
+    if (call.role === '质量检查') {
+      if (first) { first = false; return '我认为实现基本正确，但这不是约定格式'; }
+      return JSON.stringify({ decision: 'pass', reason: '已按约定重新核对' });
+    }
+    return '实现完成';
+  });
+  const saved = engine.createTemplate(workflow([
+    node('writer', '实现'), node('review', '质量检查', { outputMode: 'review' }),
+  ], [['writer', 'review']]));
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '审查输出重试',
+    triggerSource: 'manual', triggerReason: '错误恢复测试',
+  });
+  const blocked = await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  assert.equal(blocked.state.nodes.review.status, 'failed');
+  assert.equal(blocked.state.nodes.review.attempts[0].status, 'failed');
+  assert.ok(blocked.state.nodes.review.attempts[0].finishedAt);
+  engine.retry(blocked.id, 'review', blocked.revision);
+  const completed = await until(() => engine.run(blocked.id), run => run.status === 'completed');
+  assert.equal(completed.state.nodes.review.status, 'completed');
+  assert.deepEqual(calls.map(call => call.role), ['实现', '质量检查', '质量检查']);
+});
+
+test('分工返回错误结构时标记规划节点失败，重试只补派规划及其必要下游', async t => {
+  let first = true;
+  const { engine, calls } = engineFixture(t, call => {
+    if (call.role === '规划') {
+      if (first) { first = false; return '请让执行节点完成这个需求'; }
+      return JSON.stringify({
+        summary: '公共方案', assignments: [{
+          targetId: 'worker', task: '完成实现', acceptance: ['给出验证结果'],
+        }],
+      });
+    }
+    return '执行完成';
+  });
+  const planner = node('planner', '规划', { outputMode: 'assignments', assignmentTargets: ['worker'] });
+  const saved = engine.createTemplate(workflow([
+    planner, node('worker', '执行'),
+  ], [['planner', 'worker']]));
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '分工输出重试',
+    triggerSource: 'manual', triggerReason: '错误恢复测试',
+  });
+  const blocked = await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  assert.equal(blocked.state.nodes.planner.status, 'failed');
+  assert.equal(blocked.state.nodes.planner.attempts[0].status, 'failed');
+  assert.ok(blocked.state.nodes.planner.attempts[0].finishedAt);
+  engine.retry(blocked.id, 'planner', blocked.revision);
+  const completed = await until(() => engine.run(blocked.id), run => run.status === 'completed');
+  assert.equal(completed.state.nodes.planner.status, 'completed');
+  assert.deepEqual(calls.map(call => call.role), ['规划', '规划', '执行']);
+});
+
+test('声明必需验证后，批准方案必须明确列出授权动作', async t => {
+  const { engine } = engineFixture(t);
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['writer', 'gate']], { requiredActions: ['npm_test'] });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '实现后验证',
+    triggerSource: 'manual', triggerReason: '测试',
+  });
+  const waiting = await until(() => engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const gate = waiting.state.nodes.gate;
+  assert.throws(() => engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision,
+  }), /必需验证/);
+});
+
+test('HTTP 接口可管理角色、图版本，并对 B 模式返回待确认候选而不启动', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-dag-api-'));
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const request = async (path, method = 'GET', body) => {
+    const response = await fetch(runtime.config.baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return response.json();
+  };
+  assert.equal((await request('/orchestration/roles')).data.length, 9);
+  assert.equal((await request('/orchestration/dags')).data.length, 3);
+  const role = (await request('/orchestration/roles/payment-reviewer', 'PUT', {
+    name: '支付验收员', description: '核对支付边界',
+    defaultPrompt: '核对重复支付、超时和退款路径。',
+    defaults: {
+      harnessId: 'creaone-native', modelId: '', modelSource: 'inherit', access: 'read_only', outputMode: 'text',
+    },
+  })).data;
+  assert.equal(role.origin, 'custom');
+  const module = (await request('/orchestration/modules/payment-flow', 'PUT', {
+    name: '支付节点组', description: '', modulePrompt: '核对支付证据',
+    ports: { inputs: ['产品经理'], outputs: ['交付负责人'] },
+    nodes: [node('a', '复核支付')], edges: [], reworkRules: [],
+  })).data;
+  assert.equal(module.modulePrompt, '核对支付证据');
+  assert.deepEqual(module.ports, { inputs: ['产品经理'], outputs: ['交付负责人'] });
+
+  const graph = workflow([node('a', '分析')], [], {
+    name: '候选分析',
+    trigger: {
+      mode: 'recommend', useWhen: '', examples: ['请做候选分析'], workspaceIds: [],
+      includeGroups: [], excludePhrases: [],
+    },
+  });
+  const saved = await request('/orchestration/dags', 'POST', graph);
+  assert.equal(saved.code, 0, saved.message);
+  assert.equal(saved.data.revision, 1);
+  const preview = await request('/orchestration/dags/preview', 'POST', graph);
+  assert.equal(preview.data.ok, true);
+  const detailedPreview = await request('/orchestration/dags/preview', 'POST', {
+    workflow: graph, prompt: '只核对本次登录改动',
+  });
+  assert.match(detailedPreview.data.inputs[0].prompt, /全局要求[\s\S]*完成 分析[\s\S]*只核对本次登录改动/);
+  assert.equal(detailedPreview.data.inputs[0].truncated, false);
+
+  const workspace = (await request('/workspaces', 'POST', {
+    name: '分析空间', kind: 'personal',
+  })).data;
+  const session = (await request('/sessions', 'POST', {
+    workspaceId: workspace.id, scene: 'coding', permissionMode: 'workspace',
+  })).data;
+  const trigger = await request('/orchestration/dags/trigger', 'POST', {
+    sessionId: session.id, messageId: 'message-1', text: '请做候选分析',
+  });
+  assert.equal(trigger.data.action, 'confirm');
+  assert.ok(trigger.data.candidates.some(candidate => candidate.graphId === saved.data.graphId));
+  assert.equal((await request('/sessions/' + session.id + '/dags')).data.length, 0);
+});

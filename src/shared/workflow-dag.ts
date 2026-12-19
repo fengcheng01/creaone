@@ -1,0 +1,442 @@
+import { z } from 'zod';
+import { invalidatedDagNodes, validateDagStructure, type DagValidation } from '../../common/workflow-dag.ts';
+import type { WorkflowModelBinding } from './contract.ts';
+
+const id = z.string().trim().min(1).max(128);
+const prompt = z.string().max(24_000);
+const nonEmptyPrompt = z.string().trim().min(1).max(24_000);
+
+export const dagTriggerModeSchema = z.enum(['manual', 'recommend', 'auto']);
+export type DagTriggerMode = z.infer<typeof dagTriggerModeSchema>;
+
+export const dagTriggerSchema = z.strictObject({
+  mode: dagTriggerModeSchema.default('recommend'),
+  useWhen: z.string().max(2000).default(''),
+  examples: z.array(z.string().trim().min(1).max(500)).max(20).default([]),
+  workspaceIds: z.array(id).max(100).default([]),
+  includeGroups: z.array(z.array(z.string().trim().min(1).max(100)).min(1).max(20)).max(20).default([]),
+  excludePhrases: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
+});
+export type DagTrigger = z.infer<typeof dagTriggerSchema>;
+
+export const dagRoleRefSchema = z.strictObject({
+  roleId: id,
+  revision: z.number().int().min(1),
+});
+export type DagRoleRef = z.infer<typeof dagRoleRefSchema>;
+
+export const dagNodeSchema = z.strictObject({
+  id,
+  kind: z.enum(['agent', 'approval', 'merge']),
+  title: z.string().trim().min(1).max(160),
+  roleRef: dagRoleRefSchema.optional(),
+  modulePrompt: prompt.default(''),
+  prompt: prompt.default(''),
+  harnessId: id.default('creaone-native'),
+  modelId: z.string().max(256).default(''),
+  modelSource: z.enum(['inherit', 'native', 'creaone']).default('inherit'),
+  sharedConnectionId: id.optional(),
+  reasoning: z.enum(['low', 'medium', 'high']).optional(),
+  access: z.enum(['read_only', 'serial_write', 'worktree_write', 'control']).default('read_only'),
+  outputMode: z.enum(['text', 'assignments', 'review']).default('text'),
+  outputFormat: z.string().max(4000).default(''),
+  assignmentTargets: z.array(id).max(32).default([]),
+  approvalMessage: z.string().max(4000).default(''),
+  x: z.number().finite().default(0),
+  y: z.number().finite().default(0),
+});
+export type DagNode = z.infer<typeof dagNodeSchema>;
+
+export const dagEdgeSchema = z.strictObject({
+  id,
+  from: id,
+  to: id,
+});
+export type DagEdge = z.infer<typeof dagEdgeSchema>;
+
+export const dagReworkRuleSchema = z.strictObject({
+  id,
+  from: id,
+  to: id,
+  maxReturns: z.number().int().min(1).max(10),
+  label: z.string().trim().min(1).max(160).default('返工'),
+});
+export type DagReworkRule = z.infer<typeof dagReworkRuleSchema>;
+
+export const dagExecutionSchema = z.strictObject({
+  maxConcurrency: z.number().int().min(1).max(4).default(4),
+  requireIsolationForParallelWrites: z.literal(true).default(true),
+});
+
+export const dagWorkflowSchema = z.strictObject({
+  engine: z.literal('dag-v1').default('dag-v1'),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(2000).default(''),
+  globalPrompt: prompt.default(''),
+  trigger: dagTriggerSchema.default({
+    mode: 'recommend', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [],
+  }),
+  nodes: z.array(dagNodeSchema).min(1).max(32),
+  edges: z.array(dagEdgeSchema).max(128).default([]),
+  reworkRules: z.array(dagReworkRuleSchema).max(64).default([]),
+  requiredActions: z.array(z.enum(['compile', 'test_class', 'npm_ci', 'npm_build', 'npm_test'])).max(5).default([]),
+  execution: dagExecutionSchema.default({ maxConcurrency: 4, requireIsolationForParallelWrites: true }),
+});
+export type DagWorkflow = z.infer<typeof dagWorkflowSchema>;
+
+export const dagWorkflowDraftSchema = dagWorkflowSchema.omit({
+  engine: true,
+  trigger: true,
+}).extend({
+  engine: z.literal('dag-v1').optional(),
+  trigger: dagTriggerSchema.partial().optional(),
+});
+export type DagWorkflowDraft = z.input<typeof dagWorkflowDraftSchema>;
+
+export const dagWorkflowRecordSchema = z.strictObject({
+  graphId: id,
+  revision: z.number().int().min(1),
+  workflow: dagWorkflowSchema,
+  executionHash: z.string().min(1),
+  createdAt: z.string().datetime(),
+});
+export type DagWorkflowRecord = z.infer<typeof dagWorkflowRecordSchema>;
+
+export const dagRolePresetSchema = z.strictObject({
+  roleId: id,
+  revision: z.number().int().min(1),
+  origin: z.enum(['builtin', 'custom']),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(1000).default(''),
+  defaultPrompt: nonEmptyPrompt,
+  defaults: z.strictObject({
+    harnessId: id.default('creaone-native'),
+    modelId: z.string().max(256).default(''),
+    modelSource: z.enum(['inherit', 'native', 'creaone']).default('inherit'),
+    sharedConnectionId: id.optional(),
+    access: z.enum(['read_only', 'serial_write', 'worktree_write']).default('read_only'),
+    outputMode: z.enum(['text', 'assignments', 'review']).default('text'),
+  }).default({
+    harnessId: 'creaone-native', modelId: '', modelSource: 'inherit', access: 'read_only', outputMode: 'text',
+  }),
+});
+export type DagRolePreset = z.infer<typeof dagRolePresetSchema>;
+
+export const dagModuleSchema = z.strictObject({
+  moduleId: id,
+  revision: z.number().int().min(1),
+  origin: z.enum(['builtin', 'custom']),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(1000).default(''),
+  modulePrompt: prompt.default(''),
+  /** 只记录保存时跨出模块的接口提示；展开后仍需在目标画布重新连线。 */
+  ports: z.strictObject({
+    inputs: z.array(z.string().trim().min(1).max(160)).max(64).default([]),
+    outputs: z.array(z.string().trim().min(1).max(160)).max(64).default([]),
+  }).optional(),
+  nodes: z.array(dagNodeSchema).min(1).max(32),
+  edges: z.array(dagEdgeSchema).max(128).default([]),
+  reworkRules: z.array(dagReworkRuleSchema).max(64).default([]),
+});
+export type DagModule = z.infer<typeof dagModuleSchema>;
+
+export interface DagIssue {
+  code: string;
+  message: string;
+  nodeId?: string;
+  edgeId?: string;
+  ruleId?: string;
+}
+
+export type DagRunStatus = 'queued' | 'running' | 'awaiting_approval' | 'blocked' | 'completed' | 'failed' | 'cancelled';
+export type DagAttemptStatus = 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+export type DagNodeRunStatus = 'waiting' | 'running' | 'awaiting_approval' | 'completed' | 'failed' | 'blocked' | 'invalidated';
+
+export interface DagAssignment {
+  targetId: string;
+  task: string;
+  acceptance: string[];
+}
+
+export interface DagMergedFileState {
+  /** 相对 DAG 运行工作区根目录，便于后续不依赖当前 Git 根位置直接复核。 */
+  path: string;
+  state: 'file' | 'missing' | 'unverified';
+  size?: number;
+  sha256?: string;
+  mode?: number;
+  reason?: string;
+}
+
+export interface DagMergeCredential {
+  taskId: string;
+  sourceNodeId: string;
+  files: string[];
+  fileStates: DagMergedFileState[];
+  /** 同一运行内实际应用补丁的单调序号，同一路径以最后应用的补丁为准。 */
+  sequence: number;
+  mergedAt: string;
+}
+
+export interface DagAttemptRecord {
+  id: string;
+  number: number;
+  status: DagAttemptStatus;
+  taskId?: string;
+  inputDigest?: string;
+  inputPreview?: string;
+  files?: Array<{ path: string; additions: number; deletions: number }>;
+  startedAt: string;
+  finishedAt?: string;
+  output?: string;
+  error?: string;
+  reviewDecision?: 'pass' | 'rework' | 'block';
+  reworkTargetId?: string;
+  invalidatedAt?: string;
+  invalidatedReason?: string;
+  /** 每个成功补丁的任务身份和落盘时间，用于阻塞恢复时跳过已经应用的补丁。 */
+  mergeCredentials?: DagMergeCredential[];
+}
+
+export interface DagNodeRunRecord {
+  nodeId: string;
+  status: DagNodeRunStatus;
+  attempts: DagAttemptRecord[];
+  output?: string;
+  error?: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  reworkFeedback?: string;
+}
+
+export interface DagRunState {
+  nodes: Record<string, DagNodeRunRecord>;
+  assignments: Record<string, { sourceNodeId: string; sourceAttemptId: string; summary: string; items: DagAssignment[] }>;
+  /** 创建运行时解析的模型绑定。执行只读取这里，不在出队时悄悄改用新默认值。 */
+  bindings?: Record<string, { harnessId: string; modelBinding: WorkflowModelBinding }>;
+  reworkCounts: Record<string, number>;
+  decisions: Array<{
+    id: string; nodeId: string; attemptId: string; decision: 'approve' | 'rework' | 'reject';
+    feedback: string; actor: string; createdAt: string; validationActions?: string[];
+  }>;
+  validations: Array<{
+    actionId: string; status: string; summary: string; configDigest: string;
+    contentDigest?: string; finalContentDigest?: string; executedAt: string;
+  }>;
+  nextMergeSequence?: number;
+  nextAttempt: number;
+}
+
+export interface DagWorkflowRun {
+  id: string;
+  sessionId: string;
+  workspaceId: string;
+  turnId: string;
+  graphId: string;
+  graphRevision: number;
+  workflow: DagWorkflow;
+  prompt: string;
+  triggerSource: 'manual' | 'recommend_confirmed' | 'auto';
+  triggerReason: string;
+  status: DagRunStatus;
+  state: DagRunState;
+  error?: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const startDagWorkflowSchema = z.strictObject({
+  graphId: id,
+  revision: z.number().int().min(1),
+  prompt: nonEmptyPrompt,
+  triggerSource: z.enum(['manual', 'recommend_confirmed', 'auto']).default('manual'),
+  triggerReason: z.string().max(2000).default('用户手动启动'),
+});
+export type StartDagWorkflowInput = z.infer<typeof startDagWorkflowSchema>;
+
+export const dagDecisionSchema = z.strictObject({
+  nodeId: id,
+  attemptId: id,
+  decision: z.enum(['approve', 'rework', 'reject']),
+  feedback: z.string().max(8000).default(''),
+  targetId: id.optional(),
+  validationActions: z.array(z.enum(['compile', 'test_class', 'npm_ci', 'npm_build', 'npm_test'])).max(5).optional(),
+  expectedRevision: z.number().int().min(1),
+});
+export type DagDecisionInput = z.infer<typeof dagDecisionSchema>;
+
+export const dagTriggerCheckSchema = z.strictObject({
+  sessionId: id,
+  messageId: id,
+  text: nonEmptyPrompt,
+  /** B 模式推荐卡确认后携带，服务端会再次核对版本与触发模式。 */
+  confirmedGraphId: id.optional(),
+  confirmedRevision: z.number().int().min(1).optional(),
+});
+export type DagTriggerCheckInput = z.infer<typeof dagTriggerCheckSchema>;
+
+/** 服务端与画布共用的唯一校验实现；类型在这里收窄，规则不再复制。 */
+export function validateDag(
+  workflow: Pick<DagWorkflow, 'nodes' | 'edges' | 'reworkRules'> & { requiredActions?: readonly string[] },
+): DagValidation {
+  return validateDagStructure({
+    nodes: workflow.nodes,
+    edges: workflow.edges,
+    reworkRules: workflow.reworkRules,
+    requiredActions: workflow.requiredActions,
+  });
+}
+
+/**
+ * 模块允许保留外部端口：只放行可以由重新接线补齐的完整图约束，
+ * 未知目标、环路、控制权限和空提示词仍必须在保存模块时拒绝。
+ */
+export function validateDagModule(module: Pick<DagModule, 'nodes' | 'edges' | 'reworkRules' | 'ports'>): DagValidation {
+  const validation = validateDag(module);
+  const hasExternalInputs = Boolean(module.ports?.inputs.length);
+  const hasExternalOutputs = Boolean(module.ports?.outputs.length);
+  const outgoing = new Map<string, string[]>();
+  for (const edge of module.edges) {
+    outgoing.set(edge.from, [...outgoing.get(edge.from) ?? [], edge.to]);
+  }
+  const issues = validation.issues.filter(issue => {
+    // 只有确实能由外部端口补齐的边界缺口才放宽；模块内部的错误仍立即拒绝。
+    if (issue.code === 'missing_agent') return !hasExternalInputs;
+    if (issue.code === 'empty_merge') return !hasExternalInputs;
+    if (issue.code === 'worktree_without_merge') {
+      return !(hasExternalOutputs && issue.nodeId && (outgoing.get(issue.nodeId)?.length ?? 0) === 0);
+    }
+    if (issue.code === 'parallel_write' || issue.code === 'rework_not_ancestor') {
+      return !(hasExternalInputs && hasExternalOutputs);
+    }
+    // 分工路径要经过外部节点闭合时，既要从模块出去，也要重新进入目标。
+    if (issue.code === 'assignment_path') return !(hasExternalInputs && hasExternalOutputs);
+    return true;
+  });
+  return { ...validation, ok: issues.length === 0, issues };
+}
+
+export function readyNodeIds(workflow: DagWorkflow, completed: ReadonlySet<string>) {
+  const validation = validateDag(workflow);
+  if (!validation.ok) return [];
+  const incoming = new Map<string, string[]>();
+  for (const edge of workflow.edges) {
+    incoming.set(edge.to, [...incoming.get(edge.to) ?? [], edge.from]);
+  }
+  return validation.order.filter(nodeId => !completed.has(nodeId) &&
+    (incoming.get(nodeId) ?? []).every(parent => completed.has(parent)));
+}
+
+export function invalidatedByRework(workflow: DagWorkflow, targetId: string) {
+  return invalidatedDagNodes(workflow, targetId);
+}
+
+export interface DagPromptContext {
+  globalPrompt: string;
+  modulePrompt: string;
+  nodePrompt: string;
+  userTask: string;
+  assignedTask?: string;
+  acceptance?: readonly string[];
+  upstream: ReadonlyArray<{ nodeId: string; title: string; output: string }>;
+  reworkFeedback?: string;
+  outputFormat?: string;
+  maxCharacters?: number;
+}
+
+/** 所有派发入口共用同一组装顺序，审查、预览和实际执行不会出现不同提示词。 */
+export function composeDagPrompt(input: DagPromptContext) {
+  const sections = [
+    input.globalPrompt && `## 流程全局要求\n${input.globalPrompt}`,
+    input.modulePrompt && `## 模块要求\n${input.modulePrompt}`,
+    input.nodePrompt && `## 本节点职责\n${input.nodePrompt}`,
+    `## 本次用户任务\n${input.userTask}`,
+    input.assignedTask && `## 分配给你的任务\n${input.assignedTask}`,
+    input.acceptance?.length && `## 验收标准\n${input.acceptance.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
+    input.upstream.length && `## 上游结果\n${input.upstream.map(item =>
+      `### ${item.title} (${item.nodeId})\n${item.output}`).join('\n\n')}`,
+    input.reworkFeedback && `## 本次返工意见\n${input.reworkFeedback}`,
+    input.outputFormat && `## 输出要求\n${input.outputFormat}`,
+  ].filter(Boolean) as string[];
+  const max = input.maxCharacters ?? 64_000;
+  const combined = sections.join('\n\n');
+  if (combined.length <= max) return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
+
+  // 只裁剪上游背景，核心任务、分工、验收与权限要求不得静默消失。
+  const core = sections.filter(section => !section.startsWith('## 上游结果')).join('\n\n');
+  if (core.length + 200 > max) {
+    return { prompt: core, truncated: false, droppedCharacters: 0, overflowed: true };
+  }
+  const room = Math.max(0, max - core.length - 80);
+  const excerpts = input.upstream.map(item => {
+    const share = Math.max(80, Math.floor(room / Math.max(1, input.upstream.length)));
+    return `${item.title} (${item.nodeId}): ${item.output.slice(-share)}`;
+  });
+  const excerpt = `## 上游结果（按总长度优先级保留末尾）\n${excerpts.join('\n\n')}`.slice(0, room);
+  return {
+    prompt: `${core}\n\n${excerpt}`, truncated: true,
+    droppedCharacters: combined.length - core.length - excerpt.length, overflowed: false,
+  };
+}
+
+export function validateAssignments(
+  source: DagNode,
+  raw: unknown,
+): { ok: true; summary: string; assignments: Array<{ targetId: string; task: string; acceptance: string[] }> }
+  | { ok: false; message: string } {
+  if (!raw || typeof raw !== 'object') return { ok: false, message: '分工输出不是 JSON 对象' };
+  const value = raw as { summary?: unknown; assignments?: unknown };
+  if (typeof value.summary !== 'string' || !value.summary.trim()) return { ok: false, message: '分工输出缺少 summary' };
+  if (!Array.isArray(value.assignments)) return { ok: false, message: '分工输出缺少 assignments 数组' };
+  const expected = new Set(source.assignmentTargets);
+  const seen = new Set<string>();
+  const assignments: Array<{ targetId: string; task: string; acceptance: string[] }> = [];
+  for (const item of value.assignments) {
+    if (!item || typeof item !== 'object') return { ok: false, message: '分工条目格式无效' };
+    const assignment = item as { targetId?: unknown; task?: unknown; acceptance?: unknown };
+    if (typeof assignment.targetId !== 'string' || !expected.has(assignment.targetId)) {
+      return { ok: false, message: `分工包含未授权目标：${String(assignment.targetId)}` };
+    }
+    if (seen.has(assignment.targetId)) return { ok: false, message: `分工重复指定目标：${assignment.targetId}` };
+    if (typeof assignment.task !== 'string' || !assignment.task.trim()) return { ok: false, message: `${assignment.targetId} 缺少任务内容` };
+    if (!Array.isArray(assignment.acceptance) || !assignment.acceptance.length ||
+      assignment.acceptance.some(item => typeof item !== 'string' || !item.trim())) {
+      return { ok: false, message: `${assignment.targetId} 缺少验收标准` };
+    }
+    seen.add(assignment.targetId);
+    assignments.push({
+      targetId: assignment.targetId,
+      task: assignment.task.trim(),
+      acceptance: assignment.acceptance.map(item => String(item).trim()),
+    });
+  }
+  const missing = [...expected].filter(target => !seen.has(target));
+  if (missing.length) return { ok: false, message: `分工缺少以下目标：${missing.join('、')}` };
+  return { ok: true, summary: value.summary.trim(), assignments };
+}
+
+export function matchDagTrigger(trigger: DagTrigger, input: { text: string; workspaceId: string }) {
+  const text = input.text.toLocaleLowerCase();
+  const excluded = trigger.excludePhrases.find(phrase => text.includes(phrase.toLocaleLowerCase()));
+  if (excluded) return { matched: false as const, reason: `命中排除词：${excluded}` };
+  if (trigger.workspaceIds.length && !trigger.workspaceIds.includes(input.workspaceId)) {
+    return { matched: false as const, reason: '不适用于当前工作区' };
+  }
+  const groups = trigger.includeGroups.filter(group => group.length);
+  if (!groups.length) return { matched: false as const, reason: '没有可验证的正向触发条件' };
+  const matchedGroup = groups.find(group => group.every(phrase => text.includes(phrase.toLocaleLowerCase())));
+  if (!matchedGroup) return { matched: false as const, reason: '未同时满足任一组包含词' };
+  return { matched: true as const, reason: `命中条件：${matchedGroup.join(' + ')}` };
+}
+
+export function parseStructuredJson(output: string): unknown {
+  const trimmed = output.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
+  try { return JSON.parse(trimmed); } catch {
+    const start = trimmed.indexOf('{'), end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try { return JSON.parse(trimmed.slice(start, end + 1)); } catch { /* 由调用方给出明确错误 */ }
+    }
+    return undefined;
+  }
+}

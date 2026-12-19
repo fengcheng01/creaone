@@ -1,0 +1,1710 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { z } from 'zod';
+import {
+  composeDagPrompt, invalidatedByRework, matchDagTrigger, parseStructuredJson, validateAssignments, validateDag,
+  validateDagModule,
+  type DagAttemptRecord, type DagDecisionInput, type DagMergeCredential, type DagMergedFileState, type DagModule,
+  type DagNode, type DagRolePreset, type DagRunState,
+  type DagWorkflow, type DagWorkflowRecord, type DagWorkflowRun, type StartDagWorkflowInput,
+} from '../shared/workflow-dag.ts';
+import {
+  DAG_BUILTIN_MODULES, DAG_BUILTIN_ROLES, DAG_BUILTIN_TEMPLATES,
+} from '../shared/workflow-dag-builtins.ts';
+import { ApiError } from '../shared/errors.ts';
+import type { ProjectActionId, Publish, WorkflowModelBinding } from '../shared/contract.ts';
+import { fileInfo, workspacePath } from '../platform/paths.ts';
+import { detectGitRepo } from '../storage/git-checkpoints.ts';
+import { redactSensitiveText } from '../shared/redaction.ts';
+import type { Store } from '../storage/db.ts';
+import type { OrchestratorEngine, OrchestratorContext } from './orchestrator.ts';
+import {
+  executeProjectAction, isNpmProjectAction, npmProjectActionContext, projectActionPresets,
+} from '../tools/project-actions.ts';
+import type { ProjectActionExecutor } from '../tools/project-actions.ts';
+import {
+  createValidationGrants, validationGrantConfigDigest,
+} from './validation-grant.ts';
+import type { WorkerValidationGrant } from './worker-approval.ts';
+import { captureWorkspaceFingerprint, digestRegularFile } from './workflow-workspace-fingerprint.ts';
+
+const now = () => new Date().toISOString();
+const BUILTIN_TEMPLATE_IDS = ['analysis', 'cross-review', 'product-team'];
+
+const customModuleSchema = z.array(z.unknown());
+
+type CreateRoleInput = Omit<DagRolePreset, 'revision' | 'origin'> & { revision?: number; origin?: 'builtin' | 'custom' };
+type CreateModuleInput = Omit<DagModule, 'revision' | 'origin'> & { revision?: number; origin?: 'builtin' | 'custom' };
+
+interface MergeArtifactIssue {
+  path: string;
+  mergeNodeId: string;
+  reason: string;
+}
+
+interface ExpectedMergeArtifact extends DagMergedFileState {
+  mergeNodeId: string;
+  sequence?: number;
+  mergedAt: string;
+}
+
+function executionHash(workflow: DagWorkflow) {
+  const executable = {
+    ...workflow,
+    nodes: workflow.nodes.map(({ x: _x, y: _y, ...node }) => node),
+  };
+  return createHash('sha256').update(JSON.stringify(executable)).digest('hex');
+}
+
+function digest(value: string) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function initialState(
+  workflow: DagWorkflow,
+  bindings?: DagRunState['bindings'],
+): DagRunState {
+  return {
+    nodes: Object.fromEntries(workflow.nodes.map(node => [node.id, { nodeId: node.id, status: 'waiting', attempts: [] }])),
+    assignments: {}, ...(bindings ? { bindings } : {}), reworkCounts: {}, decisions: [], validations: [],
+    nextMergeSequence: 1, nextAttempt: 1,
+  };
+}
+
+interface RunRow {
+  id: string; sessionId: string; workspaceId: string; turnId: string; graphId: string; graphRevision: number;
+  workflowJson: string; prompt: string; triggerSource: DagWorkflowRun['triggerSource']; triggerReason: string;
+  status: DagWorkflowRun['status']; stateJson: string; error?: string;
+  revision: number; createdAt: string; updatedAt: string;
+}
+
+interface VersionRow {
+  graphId: string; revision: number; workflowJson: string; executionHash: string; createdAt: string;
+}
+
+const runColumns = `id, session_id AS sessionId, workspace_id AS workspaceId, turn_id AS turnId,
+  graph_id AS graphId, graph_revision AS graphRevision, graph_snapshot_json AS workflowJson,
+  prompt, trigger_source AS triggerSource, trigger_reason AS triggerReason, status, state_json AS stateJson, error,
+  revision, created_at AS createdAt, updated_at AS updatedAt`;
+
+interface Options {
+  store: Store;
+  orchestrator: OrchestratorEngine;
+  publish: Publish;
+  assertCanStart: (sessionId: string) => void;
+  resolveModelBinding?: (
+    harnessId: string,
+    node: Pick<DagNode, 'modelSource' | 'sharedConnectionId' | 'modelId'>,
+    sessionId: string,
+  ) => { binding?: WorkflowModelBinding; reason?: string };
+  onSettled?: (sessionId: string, status: DagWorkflowRun['status']) => void;
+  projectActionExecutor?: ProjectActionExecutor;
+}
+
+/**
+ * 自由图的持久化调度器。一次只由一个进程持有一个运行的调度锁；每个节点尝试、
+ * 人工决定和返工额度先落盘再派发，因此在多个上游同时完成时也只会认领一次。
+ */
+export class DagWorkflowEngine {
+  private readonly options: Options;
+  private readonly pumping = new Map<string, Promise<void>>();
+  private readonly pumpRequested = new Set<string>();
+  private readonly watching = new Set<string>();
+  private readonly mergingRuns = new Set<string>();
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly runControllers = new Map<string, AbortController>();
+  private readonly validationGrants = new Map<string, WorkerValidationGrant[]>();
+  private closed = false;
+
+  constructor(options: Options) { this.options = options; }
+
+  private runController(runId: string) {
+    let controller = this.runControllers.get(runId);
+    if (!controller) {
+      controller = new AbortController();
+      this.runControllers.set(runId, controller);
+    }
+    return controller;
+  }
+
+  private get store() { return this.options.store; }
+
+  private resolveModelBinding(
+    harnessId: string,
+    node: Pick<DagNode, 'modelSource' | 'sharedConnectionId' | 'modelId'>,
+    sessionId: string,
+  ) {
+    if (this.options.resolveModelBinding) return this.options.resolveModelBinding(harnessId, node, sessionId);
+    return { binding: { source: 'native' as const, modelId: node.modelId } };
+  }
+
+  private setting<T>(key: string, fallback: T, schema?: z.ZodType<T>): T {
+    const row = this.store.get<{ value: string }>('SELECT value_json AS value FROM app_settings WHERE key=?', key);
+    if (!row) return fallback;
+    try {
+      const parsed: unknown = JSON.parse(row.value);
+      return schema ? schema.parse(parsed) : parsed as T;
+    } catch { return fallback; }
+  }
+
+  private saveSetting(key: string, value: unknown) {
+    this.store.run(`INSERT INTO app_settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`,
+      key, JSON.stringify(value));
+  }
+
+  roles(): DagRolePreset[] {
+    const custom = this.setting<Array<Record<string, unknown>>>('dag_custom_roles', []);
+    const overrides = this.setting<Record<string, Partial<DagRolePreset>>>('dag_role_overrides', {});
+    const builtins = DAG_BUILTIN_ROLES.map(role => ({ ...role, ...overrides[role.roleId], roleId: role.roleId, origin: role.origin }));
+    return [...builtins, ...custom as unknown as DagRolePreset[]]
+      .sort((left, right) => Number(right.origin === 'custom') - Number(left.origin === 'custom') || left.name.localeCompare(right.name));
+  }
+
+  saveRole(input: CreateRoleInput): DagRolePreset {
+    const current = this.roles().find(role => role.roleId === input.roleId);
+    const role = {
+      ...input, origin: current?.origin === 'builtin' ? 'builtin' as const : 'custom' as const,
+      revision: current?.origin === 'builtin' ? current.revision : (current?.revision ?? 0) + 1,
+    } as DagRolePreset;
+    if (!role.name.trim() || !role.defaultPrompt.trim()) throw new ApiError(40001, '角色名称和默认提示词不能为空');
+    if (current?.origin === 'builtin') {
+      const overrides = this.setting<Record<string, DagRolePreset>>('dag_role_overrides', {});
+      overrides[role.roleId] = { ...role, revision: current.revision + 1 };
+      this.saveSetting('dag_role_overrides', overrides);
+      return overrides[role.roleId];
+    }
+    const custom = this.roles().filter(item => item.origin === 'custom').filter(item => item.roleId !== role.roleId);
+    this.saveSetting('dag_custom_roles', [...custom, role]);
+    return role;
+  }
+
+  resetRole(roleId: string) {
+    const overrides = this.setting<Record<string, DagRolePreset>>('dag_role_overrides', {});
+    delete overrides[roleId];
+    this.saveSetting('dag_role_overrides', overrides);
+    const role = this.roles().find(item => item.roleId === roleId);
+    if (!role) throw new ApiError(40401, '角色不存在');
+    return role;
+  }
+
+  deleteRole(roleId: string) {
+    if (DAG_BUILTIN_ROLES.some(role => role.roleId === roleId)) throw new ApiError(40001, '内置角色只能恢复默认值，不能删除');
+    this.saveSetting('dag_custom_roles', this.roles().filter(item => item.origin === 'custom' && item.roleId !== roleId));
+    return { deleted: true as const };
+  }
+
+  modules(): DagModule[] {
+    const custom = this.setting<DagModule[]>('dag_custom_modules', [], customModuleSchema as unknown as z.ZodType<DagModule[]>);
+    return [...DAG_BUILTIN_MODULES, ...custom];
+  }
+
+  saveModule(input: CreateModuleInput): DagModule {
+    const current = this.modules().find(module => module.moduleId === input.moduleId);
+    if (current?.origin === 'builtin') throw new ApiError(40001, '内置模块请复制后另存为自定义模块');
+    const module = { ...input, origin: 'custom' as const, revision: (current?.revision ?? 0) + 1 } as DagModule;
+    const validation = validateDagModule(module);
+    if (!validation.ok) throw new ApiError(40001, validation.issues.map(issue => issue.message).join('；'));
+    this.saveSetting('dag_custom_modules', [
+      ...this.modules().filter(item => item.origin === 'custom' && item.moduleId !== module.moduleId), module,
+    ]);
+    return module;
+  }
+
+  deleteModule(moduleId: string) {
+    if (DAG_BUILTIN_MODULES.some(module => module.moduleId === moduleId)) {
+      throw new ApiError(40001, '内置模块不能删除');
+    }
+    this.saveSetting('dag_custom_modules', this.modules().filter(item => item.origin === 'custom' && item.moduleId !== moduleId));
+    return { deleted: true as const };
+  }
+
+  private seedBuiltins() {
+    DAG_BUILTIN_TEMPLATES.forEach((workflow, index) => {
+      const graphId = BUILTIN_TEMPLATE_IDS[index];
+      const existing = this.store.get<{ revision: number }>(
+        'SELECT MAX(revision) AS revision FROM dag_workflow_versions WHERE graph_id=?', graphId);
+      if (!existing?.revision) this.saveVersion(workflow, graphId);
+    });
+  }
+
+  private versions(graphId?: string) {
+    const rows = graphId
+      ? this.store.all<VersionRow>(`SELECT graph_id AS graphId, revision, workflow_json AS workflowJson,
+          execution_hash AS executionHash, created_at AS createdAt FROM dag_workflow_versions
+          WHERE graph_id=? ORDER BY revision DESC`, graphId)
+      : this.store.all<VersionRow>(`SELECT graph_id AS graphId, revision, workflow_json AS workflowJson,
+          execution_hash AS executionHash, created_at AS createdAt FROM dag_workflow_versions
+          ORDER BY graph_id, revision DESC`);
+    return rows.map((row): DagWorkflowRecord => ({
+      graphId: row.graphId, revision: row.revision, workflow: JSON.parse(row.workflowJson),
+      executionHash: row.executionHash, createdAt: row.createdAt,
+    }));
+  }
+
+  templates() {
+    this.seedBuiltins();
+    const latest = new Map<string, DagWorkflowRecord>();
+    for (const record of this.versions()) if (!latest.has(record.graphId)) latest.set(record.graphId, record);
+    return [...latest.values()].sort((left, right) =>
+      Number(BUILTIN_TEMPLATE_IDS.includes(right.graphId)) - Number(BUILTIN_TEMPLATE_IDS.includes(left.graphId)) ||
+      left.workflow.name.localeCompare(right.workflow.name));
+  }
+
+  template(graphId: string, revision?: number): DagWorkflowRecord {
+    this.seedBuiltins();
+    const records = this.versions(graphId);
+    const record = revision === undefined ? records[0] : records.find(item => item.revision === revision);
+    if (!record) throw new ApiError(40401, '编排模板或版本不存在');
+    return record;
+  }
+
+  preview(workflow: DagWorkflow, userTask = '') {
+    const validation = validateDag(workflow);
+    const level = new Map<string, number>();
+    for (const nodeId of validation.order) {
+      const parents = workflow.edges.filter(edge => edge.to === nodeId).map(edge => edge.from);
+      level.set(nodeId, parents.length ? Math.max(...parents.map(parent => level.get(parent) ?? 0)) + 1 : 0);
+    }
+    return {
+      ok: validation.ok,
+      issues: validation.issues,
+      executionHash: executionHash(workflow),
+      plan: validation.order.map(nodeId => ({
+        nodeId,
+        level: level.get(nodeId) ?? 0,
+        title: workflow.nodes.find(node => node.id === nodeId)?.title ?? nodeId,
+      })),
+      parallelGroups: [...new Set(level.values())].sort((a, b) => a - b)
+        .map(value => [...level].filter(([, item]) => item === value).map(([nodeId]) => nodeId)),
+      inputs: workflow.nodes.filter(node => node.kind === 'agent').map(node => {
+        const parents = workflow.edges.filter(edge => edge.to === node.id).map(edge => {
+          const parent = workflow.nodes.find(item => item.id === edge.from)!;
+          return { nodeId: parent.id, title: parent.title, output: '（运行到这里时填入该节点本轮的实际结果）' };
+        });
+        const assigned = workflow.nodes.some(item =>
+          item.outputMode === 'assignments' && item.assignmentTargets.includes(node.id));
+        const composed = composeDagPrompt({
+          globalPrompt: workflow.globalPrompt,
+          modulePrompt: node.modulePrompt,
+          nodePrompt: node.prompt,
+          userTask: userTask.trim() || '（启动前填写本次任务，只用于这一次运行）',
+          assignedTask: assigned ? '（上游分工节点运行时生成的专属任务）' : undefined,
+          acceptance: assigned ? ['（上游分工节点运行时生成的验收标准）'] : undefined,
+          upstream: parents,
+          outputFormat: node.outputFormat,
+        });
+        return {
+          nodeId: node.id, title: node.title, prompt: composed.prompt,
+          characters: composed.prompt.length, truncated: composed.truncated, overflowed: composed.overflowed,
+        };
+      }),
+    };
+  }
+
+  private saveVersion(workflow: DagWorkflow, graphId = 'dag-' + randomUUID(), expectedRevision?: number) {
+    const validation = validateDag(workflow);
+    if (!validation.ok) throw new ApiError(40001, validation.issues.map(issue => issue.message).join('；'));
+    if (workflow.trigger.mode === 'auto' &&
+        (!workflow.trigger.includeGroups.length || !workflow.trigger.workspaceIds.length)) {
+      throw new ApiError(40001, '自动触发模板必须同时指定适用工作区和至少一组正向包含词，不能空条件匹配所有请求');
+    }
+    const current = this.versions(graphId)[0];
+    if (expectedRevision !== undefined && (current?.revision ?? 0) !== expectedRevision) {
+      throw new ApiError(40901, '模板已被修改，请重新加载后再保存');
+    }
+    const revision = (current?.revision ?? 0) + 1;
+    const createdAt = now(), hash = executionHash(workflow);
+    this.store.run(`INSERT INTO dag_workflow_versions(graph_id,revision,workflow_json,execution_hash,created_at)
+      VALUES(?,?,?,?,?)`, graphId, revision, JSON.stringify(workflow), hash, createdAt);
+    return { graphId, revision, workflow, executionHash: hash, createdAt } satisfies DagWorkflowRecord;
+  }
+
+  createTemplate(input: DagWorkflow, expectedRevision?: number) {
+    return this.saveVersion(input, undefined, expectedRevision);
+  }
+
+  updateTemplate(graphId: string, expectedRevision: number, workflow: DagWorkflow) {
+    return this.saveVersion(workflow, graphId, expectedRevision);
+  }
+
+  deleteTemplate(graphId: string) {
+    if (BUILTIN_TEMPLATE_IDS.includes(graphId)) throw new ApiError(40001, '内置模板不能删除');
+    const active = this.store.get<{ count: number }>(`SELECT COUNT(*) AS count FROM dag_workflow_runs
+      WHERE graph_id=? AND status IN ('queued','running','awaiting_approval')`, graphId);
+    if (active?.count) throw new ApiError(40901, '模板仍有活动运行，不能删除');
+    this.store.run('DELETE FROM dag_workflow_versions WHERE graph_id=?', graphId);
+    return { deleted: true as const };
+  }
+
+  private rowToRun(row: RunRow): DagWorkflowRun {
+    const { workflowJson: _workflowJson, stateJson: _stateJson, ...visible } = row;
+    return {
+      ...visible, error: visible.error ?? undefined,
+      workflow: JSON.parse(row.workflowJson), state: JSON.parse(row.stateJson),
+    };
+  }
+
+  runs(sessionId?: string) {
+    const rows = sessionId
+      ? this.store.all<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs WHERE session_id=? ORDER BY created_at DESC`, sessionId)
+      : this.store.all<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs ORDER BY created_at DESC`);
+    return rows.map(row => this.rowToRun(row));
+  }
+
+  run(id: string) {
+    const row = this.store.get<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs WHERE id=?`, id);
+    if (!row) throw new ApiError(40401, '自由编排运行不存在');
+    return this.rowToRun(row);
+  }
+
+  triggerMatches(text: string, workspaceId: string) {
+    const lowered = text.toLocaleLowerCase();
+    return this.templates().flatMap(record => {
+      if (record.workflow.trigger.mode === 'manual') return [];
+      const exact = matchDagTrigger(record.workflow.trigger, { text, workspaceId });
+      if (exact.matched) return [{ record, mode: record.workflow.trigger.mode, reason: exact.reason, explicit: true }];
+      if (record.workflow.trigger.mode !== 'recommend' || record.workflow.trigger.includeGroups.length) return [];
+      const candidates = [
+        record.workflow.name,
+        ...record.workflow.trigger.examples,
+        ...record.workflow.trigger.useWhen.split(/[，。；：、,.!:：]/u).map(value => value.trim()),
+      ].filter(value => value.length >= 2);
+      const matched = candidates.find(value => lowered.includes(value.toLocaleLowerCase()));
+      return matched ? [{ record, mode: record.workflow.trigger.mode, reason: `匹配模板描述：${matched}`, explicit: false }] : [];
+    });
+  }
+
+  triggerClaim(sessionId: string, messageId: string) {
+    const row = this.store.get<{ runId: string }>(
+      'SELECT run_id AS runId FROM dag_trigger_claims WHERE session_id=? AND message_id=?', sessionId, messageId);
+    return row ? this.run(row.runId) : undefined;
+  }
+
+  claimTrigger(sessionId: string, messageId: string, runId: string) {
+    const result = this.store.run(`INSERT OR IGNORE INTO dag_trigger_claims(session_id,message_id,run_id,created_at)
+      VALUES(?,?,?,?)`, sessionId, messageId, runId, now());
+    if (Number(result.changes) !== 1) throw new ApiError(40901, '这条消息已经确定了编排去向，不能重复启动');
+    return this.run(runId);
+  }
+
+  private save(run: DagWorkflowRun, notify = true) {
+    run.revision++;
+    run.updatedAt = now();
+    this.store.run(`UPDATE dag_workflow_runs SET status=?,state_json=?,error=?,revision=?,updated_at=? WHERE id=?`,
+      run.status, JSON.stringify(run.state), run.error ?? null, run.revision, run.updatedAt, run.id);
+    if (notify) this.publishRun(run);
+    return run;
+  }
+
+  private publishRun(run: DagWorkflowRun) {
+    this.options.publish('dag_workflow_updated', { sessionId: run.sessionId, run: structuredClone(run) }, run.turnId);
+  }
+
+  private reportContent(run: DagWorkflowRun) {
+    // 报告由程序汇总既有产物，不再增加一次模型调用。保留最近的有效 Agent 结论，
+    // 完整的逐节点输入和输出仍可在运行详情查看。
+    const reportNodes = run.workflow.nodes.filter(node =>
+      node.kind === 'agent' && run.state.nodes[node.id]?.status === 'completed').slice(-8);
+    const sections = reportNodes.flatMap(node => {
+      const output = run.state.nodes[node.id]?.output?.trim();
+      return output ? [`### ${node.title}\n\n${output.slice(-2500)}`] : [];
+    });
+    const validations = run.state.validations?.length
+      ? '\n\n### 最终候选验证\n' + run.state.validations.map(result =>
+        `- ${result.actionId}：${result.status === 'passed' ? '通过' : result.status} · ${result.summary}`).join('\n')
+      : '';
+    const report = `自由编排 **${run.workflow.name}** 已完成（版本 v${run.graphRevision}）。\n\n` +
+      `${sections.join('\n\n') || '各节点已完成，没有额外文字产物。'}${validations}`;
+    return report;
+  }
+
+  private queueReport(run: DagWorkflowRun, report: string) {
+    const at = now();
+    this.store.run(`INSERT INTO dag_report_deliveries(run_id,session_id,turn_id,content,status,attempts,created_at,updated_at)
+      VALUES(?,?,?,?,'pending',0,?,?) ON CONFLICT(run_id) DO NOTHING`,
+    run.id, run.sessionId, run.turnId, report, at, at);
+  }
+
+  /** 事件与投递状态同事务提交；从这里崩溃后，下次启动会补投待处理报告。 */
+  private deliverReports(runId?: string) {
+    const rows = this.store.all<{
+      runId: string; sessionId: string; turnId: string; content: string;
+    }>(`SELECT run_id AS runId,session_id AS sessionId,turn_id AS turnId,content
+      FROM dag_report_deliveries WHERE status='pending'${runId ? ' AND run_id=?' : ''}
+      ORDER BY created_at`, ...(runId ? [runId] : []));
+    for (const row of rows) {
+      let appended = false;
+      try {
+        const run = this.run(row.runId);
+        this.store.transaction(() => {
+          const pending = this.store.get<{ found: number }>(
+            `SELECT 1 AS found FROM dag_report_deliveries WHERE run_id=? AND status='pending'`, row.runId);
+          if (!pending) return;
+          const existing = this.store.get<{ found: number }>(
+            `SELECT 1 AS found FROM events WHERE session_id=? AND type='assistant_message'
+             AND json_extract(payload_json,'$.dagRunId')=? LIMIT 1`, row.sessionId, row.runId);
+          if (!existing) {
+            this.store.append(row.sessionId, 'assistant', 'assistant_message', {
+              turnId: row.turnId, content: row.content, sourceKind: 'dag_workflow',
+              dagRunId: row.runId, dagRunRevision: run.revision,
+            });
+            appended = true;
+          }
+          const at = now();
+          this.store.run(`UPDATE dag_report_deliveries SET status='delivered',attempts=attempts+1,
+            updated_at=?,delivered_at=? WHERE run_id=? AND status='pending'`, at, at, row.runId);
+        });
+      } catch {
+        const at = now();
+        this.store.run(`UPDATE dag_report_deliveries SET attempts=attempts+1,updated_at=?
+          WHERE run_id=? AND status='pending'`, at, row.runId);
+        continue;
+      }
+      if (!appended) continue;
+      this.options.publish('text_delta', {
+        sessionId: row.sessionId, turnId: row.turnId, delta: row.content,
+      }, row.turnId);
+      this.options.publish('turn_completed', {
+        sessionId: row.sessionId, turnId: row.turnId,
+        stats: this.store.session(row.sessionId).stats, finishReason: 'stop',
+      }, row.turnId);
+    }
+  }
+
+  private buildRun(input: StartDagWorkflowInput, sessionId: string, queued: boolean) {
+    const record = this.template(input.graphId, input.revision);
+    const session = this.store.session(sessionId);
+    const bindings: NonNullable<DagRunState['bindings']> = {};
+    for (const node of record.workflow.nodes) {
+      if (node.kind !== 'agent') continue;
+      const resolved = this.resolveModelBinding(node.harnessId, node, sessionId);
+      if (!resolved.binding) {
+        throw new ApiError(40001, `${node.title} 的模型无法解析：${resolved.reason ?? '请检查模型来源和连接'}`);
+      }
+      bindings[node.id] = { harnessId: node.harnessId, modelBinding: resolved.binding };
+    }
+    return {
+      id: randomUUID(), sessionId, workspaceId: session.workspaceId, turnId: randomUUID(),
+      graphId: record.graphId, graphRevision: record.revision, workflow: structuredClone(record.workflow),
+      prompt: input.prompt, triggerSource: input.triggerSource, triggerReason: input.triggerReason,
+      status: queued ? 'queued' : 'running', state: initialState(record.workflow, bindings),
+      revision: 1, createdAt: now(), updatedAt: now(),
+    } satisfies DagWorkflowRun;
+  }
+
+  private persistNewRun(run: DagWorkflowRun) {
+    this.store.run(`INSERT INTO dag_workflow_runs(id,session_id,workspace_id,turn_id,graph_id,graph_revision,
+      graph_snapshot_json,prompt,trigger_source,trigger_reason,status,state_json,error,revision,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    run.id, run.sessionId, run.workspaceId, run.turnId, run.graphId, run.graphRevision, JSON.stringify(run.workflow),
+    run.prompt, run.triggerSource, run.triggerReason, run.status, JSON.stringify(run.state), run.error ?? null,
+    run.revision, run.createdAt, run.updatedAt);
+    this.store.append(run.sessionId, 'user', 'user_message', {
+      turnId: run.turnId, content: run.prompt, attachedFiles: [], attachments: [],
+      sourceKind: 'dag_workflow', dagRunId: run.id,
+    });
+  }
+
+  private announceNewRun(run: DagWorkflowRun) {
+    this.options.publish('user_message', {
+      sessionId: run.sessionId, turnId: run.turnId, content: run.prompt, attachedFiles: [], attachments: [],
+    }, run.turnId);
+    this.options.publish('dag_workflow_updated', { sessionId: run.sessionId, run: structuredClone(run) }, run.turnId);
+    return run;
+  }
+
+  async start(
+    sessionId: string,
+    input: StartDagWorkflowInput,
+    beforeCommit?: (runId: string) => void,
+  ) {
+    this.options.assertCanStart(sessionId);
+    const run = this.buildRun(input, sessionId, false);
+    this.store.transaction(() => {
+      this.persistNewRun(run);
+      beforeCommit?.(run.id);
+    });
+    this.announceNewRun(run);
+    void this.pump(run.id);
+    return run;
+  }
+
+  /** 入队时已经写入不可变图快照；出队只恢复同一运行，不重新查询模板。 */
+  queue(sessionId: string, input: StartDagWorkflowInput, beforeCommit?: (runId: string) => void) {
+    const run = this.buildRun(input, sessionId, true);
+    this.store.transaction(() => {
+      this.persistNewRun(run);
+      beforeCommit?.(run.id);
+    });
+    this.announceNewRun(run);
+    return run;
+  }
+
+  startQueued(runId: string) {
+    const run = this.run(runId);
+    if (run.status !== 'queued') return run;
+    this.options.assertCanStart(run.sessionId);
+    run.status = 'running';
+    this.save(run);
+    void this.pump(run.id);
+    return run;
+  }
+
+  editQueuedPrompt(runId: string, prompt: string) {
+    const run = this.run(runId);
+    if (run.status !== 'queued') throw new ApiError(40901, '该运行已出队，不能再修改需求');
+    run.prompt = prompt;
+    return this.save(run);
+  }
+
+  cancelQueued(runId: string) {
+    const run = this.run(runId);
+    if (run.status !== 'queued') return run;
+    run.status = 'cancelled';
+    return this.save(run);
+  }
+
+  activeTurnId(sessionId: string) {
+    return this.store.get<{ turnId: string }>(`SELECT turn_id AS turnId FROM dag_workflow_runs
+      WHERE session_id=? AND status IN ('running','awaiting_approval') ORDER BY created_at DESC LIMIT 1`, sessionId)?.turnId;
+  }
+
+  isTurnActive(sessionId: string, turnId: string) {
+    return Boolean(this.store.get<{ found: number }>(`SELECT 1 AS found FROM dag_workflow_runs
+      WHERE session_id=? AND turn_id=? AND status IN ('running','awaiting_approval') LIMIT 1`, sessionId, turnId));
+  }
+
+  hasActiveRun(sessionId: string) {
+    return Boolean(this.store.get<{ found: number }>(`SELECT 1 AS found FROM dag_workflow_runs
+      WHERE session_id=? AND status IN ('running','awaiting_approval') LIMIT 1`, sessionId));
+  }
+
+  usesHarness(id: string) {
+    return this.runs().some(run => ['running', 'awaiting_approval'].includes(run.status) &&
+      run.workflow.nodes.some(node => node.kind === 'agent' && node.harnessId === id));
+  }
+
+  private context(run: DagWorkflowRun, signal?: AbortSignal): OrchestratorContext {
+    return { sessionId: run.sessionId, turnId: run.turnId, masterHarness: 'creaone-native', depth: 0, signal };
+  }
+
+  private continuableStatus(run: DagWorkflowRun): DagWorkflowRun['status'] {
+    if (Object.values(run.state.nodes).some(node => node.status === 'awaiting_approval')) return 'awaiting_approval';
+    if (Object.values(run.state.nodes).some(node => node.status === 'failed' || node.status === 'blocked')) return 'blocked';
+    return 'running';
+  }
+
+  private markContinuable(run: DagWorkflowRun) {
+    run.status = this.continuableStatus(run);
+    if (run.status !== 'blocked') run.error = undefined;
+  }
+
+  private prompt(run: DagWorkflowRun, node: DagNode, state: DagRunState, reworkFeedback?: string) {
+    const parents = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
+    const assignment = state.assignments[node.id];
+    const assigned = assignment?.items.find(item => item.targetId === node.id);
+    const composedResult = composeDagPrompt({
+      globalPrompt: run.workflow.globalPrompt,
+      modulePrompt: node.modulePrompt,
+      nodePrompt: node.prompt,
+      userTask: run.prompt,
+      assignedTask: assigned ? `公共方案：\n${assignment!.summary}\n\n本节点任务：\n${assigned.task}` : undefined,
+      acceptance: assigned?.acceptance,
+      upstream: parents.flatMap(nodeId => {
+        const parent = state.nodes[nodeId], workflowNode = run.workflow.nodes.find(item => item.id === nodeId);
+        return workflowNode && parent?.output ? [{ nodeId, title: workflowNode.title, output: parent.output }] : [];
+      }),
+      reworkFeedback,
+      outputFormat: node.outputFormat,
+    });
+    if (composedResult.overflowed) {
+      throw new Error('全局要求、节点提示词和本次任务的必要内容超过单次 Worker 输入上限，请精简节点提示词或任务后再试');
+    }
+    let composed = composedResult.prompt;
+    if (node.outputMode === 'assignments') {
+      const targets = node.assignmentTargets.map(targetId => {
+        const target = run.workflow.nodes.find(item => item.id === targetId)!;
+        return `- ${targetId}：${target.title}（${target.access}）`;
+      }).join('\n');
+      composed += `\n\n## 系统提供的分配目标\n只能给下列节点各生成一份任务，不能增加或改写目标 ID：\n${targets}\n\n` +
+        '只输出 JSON：{"summary":"公共方案","assignments":[{"targetId":"目标 ID","task":"任务","acceptance":["可验证标准"]}]}';
+    }
+    if (node.outputMode === 'review') {
+      const targets = run.workflow.reworkRules.filter(rule => rule.from === node.id)
+        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}，最多 ${rule.maxReturns} 次`)
+        .join('\n');
+      composed += `\n\n## 系统允许的审查结论\n只输出 JSON：` +
+        '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
+        (targets ? `\n可返工目标：\n${targets}` : '\n此节点没有自动返工目标；发现问题时只能 pass 或 block。');
+    }
+    if (composed.length > 64_000) {
+      throw new Error('节点必要输入及结构化输出约定超过单次 Worker 输入上限，请精简节点提示词或任务后再试');
+    }
+    return composed;
+  }
+
+  private schedule(runId: string) {
+    if (this.closed) return Promise.resolve();
+    if (this.pumping.has(runId)) {
+      this.pumpRequested.add(runId);
+      return this.pumping.get(runId)!;
+    }
+    const job = Promise.resolve().then(() => this.pumpNow(runId)).finally(() => {
+      this.pumping.delete(runId);
+      if (this.pumpRequested.delete(runId)) void this.schedule(runId);
+    });
+    this.pumping.set(runId, job);
+    return job;
+  }
+
+  private async pump(runId: string) { await this.schedule(runId); }
+
+  private async pumpNow(runId: string) {
+    const run = this.run(runId);
+    const runController = this.runController(runId);
+    if (runController.signal.aborted) return;
+    if (run.status !== 'running') return;
+    const validation = validateDag(run.workflow);
+    if (!validation.ok) {
+      run.status = 'blocked';
+      run.error = validation.issues.map(issue => issue.message).join('；');
+      this.save(run);
+      this.options.onSettled?.(run.sessionId, run.status);
+      return;
+    }
+    if (run.workflow.nodes.every(node => run.state.nodes[node.id]?.status === 'completed')) {
+      try {
+        const initialIssues = await this.verifyMergedArtifacts(runId);
+        if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
+        if (initialIssues.length) {
+          this.blockForMergeVerification(runId, initialIssues);
+          return;
+        }
+        const validated = await this.validateFinalCandidate(run, runController.signal);
+        // 最终验证期间用户可能已经停止运行。终态和报告只能由仍有效的这次运行提交。
+        if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
+        if ((run.workflow.requiredActions?.length ?? 0) > 0) {
+          // 项目验证可能执行任意脚本，结束前再核对一次，防止通过验证后产物被改写。
+          const finalIssues = await this.verifyMergedArtifacts(runId);
+          if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
+          if (finalIssues.length) {
+            this.blockForMergeVerification(runId, finalIssues);
+            return;
+          }
+        }
+        run.status = validated ? 'completed' : 'blocked';
+      } catch (error) {
+        if (this.run(runId).status !== 'running' || runController.signal.aborted) return;
+        run.status = 'blocked';
+        run.error = `最终验证无法完成：${error instanceof Error ? error.message : String(error)}`;
+      }
+      if (run.status === 'completed') {
+        const report = this.reportContent(run);
+        this.store.transaction(() => {
+          this.save(run, false);
+          this.queueReport(run, report);
+        });
+        this.publishRun(run);
+        this.deliverReports(run.id);
+        this.runControllers.delete(runId);
+      } else {
+        this.save(run);
+      }
+      this.options.onSettled?.(run.sessionId, run.status);
+      return;
+    }
+    let workerSlots = Math.max(1, run.workflow.execution.maxConcurrency) - run.workflow.nodes.filter(node =>
+      node.kind === 'agent' && run.state.nodes[node.id]?.status === 'running').length;
+    const criticalPath = new Map<string, number>();
+    for (const nodeId of [...validation.order].reverse()) {
+      const children = run.workflow.edges.filter(edge => edge.from === nodeId)
+        .map(edge => criticalPath.get(edge.to) ?? 0);
+      criticalPath.set(nodeId, 1 + Math.max(0, ...children));
+    }
+    const candidates = [...run.workflow.nodes].sort((left, right) =>
+      (criticalPath.get(right.id) ?? 0) - (criticalPath.get(left.id) ?? 0) ||
+      left.y - right.y || left.x - right.x || left.id.localeCompare(right.id));
+    for (const node of candidates) {
+      const nodeState = run.state.nodes[node.id];
+      if (nodeState.status !== 'waiting') continue;
+      const parents = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
+      if (!parents.every(parent => run.state.nodes[parent]?.status === 'completed')) continue;
+      if (node.kind === 'approval') {
+        const attemptId = `approval-${run.state.nextAttempt++}`;
+        nodeState.status = 'awaiting_approval';
+        nodeState.attempts.push({ id: attemptId, number: nodeState.attempts.length + 1, status: 'running', startedAt: now() });
+        this.save(run);
+        continue;
+      }
+      if (node.kind === 'merge') {
+        void this.mergeNode(run.id, node.id);
+        continue;
+      }
+      if (workerSlots <= 0) continue;
+      workerSlots--;
+      void this.dispatchNode(run.id, node.id);
+    }
+    const waitingApproval = Object.values(run.state.nodes).some(node => node.status === 'awaiting_approval');
+    if (waitingApproval && run.status === 'running') {
+      run.status = 'awaiting_approval';
+      this.save(run);
+    }
+  }
+
+  /**
+   * 项目验证只针对所有节点停止写入后的最终候选执行一次。审批时冻结命令和配置摘要，
+   * 执行前后核对整个工作区内容；中间失败或内容漂移都会阻断，不用更早的通过结果覆盖。
+   */
+  private async validateFinalCandidate(run: DagWorkflowRun, signal: AbortSignal) {
+    run.state.validations ??= [];
+    const required = [...new Set(run.workflow.requiredActions ?? [])] as ProjectActionId[];
+    if (!required.length) return true;
+    if (signal.aborted) return false;
+    if (required.every(action => run.state.validations.some(result =>
+      result.actionId === action && result.status === 'passed' && result.contentDigest === result.finalContentDigest))) return true;
+    const rootPath = this.store.workspace(run.workspaceId).rootPath;
+    if (!rootPath) {
+      run.error = '模板声明了必需项目验证，但当前工作区没有可用目录';
+      return false;
+    }
+    const grants = this.validationGrants.get(run.id) ?? [];
+    const before = await captureWorkspaceFingerprint(rootPath);
+    if (signal.aborted) return false;
+    const contentDigest = before.fingerprint?.digest;
+    if (!contentDigest) {
+      run.error = `无法核对最终交付内容，未执行必需验证：${before.reason ?? '工作区摘要不可用'}`;
+      return false;
+    }
+    const results = [];
+    for (const actionId of required) {
+      const grant = grants.find(item => item.actionId === actionId);
+      if (!grant) {
+        run.error = `必需验证 ${actionId} 还没有得到人工批准，不能继续交付`;
+        return false;
+      }
+      const config = this.store.getWorkspaceProjectActions(run.workspaceId);
+      const currentDigest = () => isNpmProjectAction(actionId)
+        ? npmProjectActionContext(actionId, rootPath)?.configurationDigest
+        : validationGrantConfigDigest(config);
+      if (!grant.configurationDigest || currentDigest() !== grant.configurationDigest) {
+        run.error = `必需验证 ${actionId} 的命令或运行配置在批准后发生变化，需要重新确认`;
+        return false;
+      }
+      if (signal.aborted) return false;
+      const output = await executeProjectAction(
+        actionId, config, rootPath, signal, this.options.projectActionExecutor, () =>
+          !signal.aborted && currentDigest() === grant.configurationDigest,
+      );
+      if (signal.aborted) return false;
+      if (currentDigest() !== grant.configurationDigest) {
+        run.error = `必需验证 ${actionId} 执行期间配置发生变化，结果已作废`;
+        return false;
+      }
+      results.push({
+        actionId, status: output.status, summary: output.summary,
+        configDigest: grant.configurationDigest, contentDigest, executedAt: output.executedAt,
+      });
+      run.state.validations = [...run.state.validations.filter(item => item.actionId !== actionId), results.at(-1)!];
+      if (output.status !== 'passed') {
+        run.error = `必需验证 ${actionId} 未通过：${output.summary}`;
+        return false;
+      }
+    }
+    const after = await captureWorkspaceFingerprint(rootPath);
+    if (signal.aborted) return false;
+    const finalContentDigest = after.fingerprint?.digest;
+    if (!finalContentDigest || finalContentDigest !== contentDigest) {
+      run.error = '必需验证通过后工作区内容发生变化，结果已过期，禁止交付';
+      return false;
+    }
+    run.state.validations = run.state.validations.map(result =>
+      required.includes(result.actionId as ProjectActionId) ? { ...result, finalContentDigest } : result);
+    return true;
+  }
+
+  private async dispatchNode(runId: string, nodeId: string) {
+    // 调度锁外再次读取并认领，防止两个完成事件同时把同一节点派发两次。
+    const run = this.run(runId);
+    const node = run.workflow.nodes.find(item => item.id === nodeId);
+    const nodeState = run.state.nodes[nodeId];
+    if (!node || !nodeState || nodeState.status !== 'waiting' || run.status !== 'running') return;
+    const parents = run.workflow.edges.filter(edge => edge.to === nodeId).map(edge => edge.from);
+    if (!parents.every(parent => run.state.nodes[parent]?.status === 'completed')) return;
+    const attemptId = randomUUID();
+    const attempt: DagAttemptRecord = { id: attemptId, number: nodeState.attempts.length + 1, status: 'running', startedAt: now() };
+    nodeState.status = 'running';
+    nodeState.attempts.push(attempt);
+    nodeState.error = undefined;
+    this.save(run);
+    const controller = new AbortController();
+    this.controllers.set(attemptId, controller);
+    try {
+      const prompt = this.prompt(run, node, run.state, nodeState.reworkFeedback);
+      attempt.inputDigest = digest(prompt);
+      const safePrompt = redactSensitiveText(prompt);
+      attempt.inputPreview = safePrompt.length <= 8000
+        ? safePrompt
+        : `${safePrompt.slice(0, 4000)}\n\n…（中间内容已省略）…\n\n${safePrompt.slice(-4000)}`;
+      if (!run.state.bindings) run.state.bindings = {};
+      let frozen = run.state.bindings[nodeId];
+      if (!frozen) {
+        const resolved = this.resolveModelBinding(node.harnessId, node, run.sessionId);
+        if (!resolved.binding) throw new Error(`模型无法解析：${resolved.reason ?? '请检查模型来源和连接'}`);
+        frozen = run.state.bindings[nodeId] = { harnessId: node.harnessId, modelBinding: resolved.binding };
+      }
+      this.save(run);
+      const task = this.options.orchestrator.dispatchTask(this.context(run, controller.signal), {
+        workerHarness: frozen.harnessId, role: node.title, taskPrompt: prompt,
+        mode: node.access === 'read_only' ? 'read_only' : 'workspace_write',
+        modelId: frozen.modelBinding.modelId || undefined,
+        useWorktree: node.access === 'worktree_write',
+        ...(node.reasoning ? { reasoning: node.reasoning } : {}),
+      }, {
+        ...(frozen.modelBinding.source === 'creaone' && frozen.modelBinding.connectionId
+          ? { modelConnectionId: frozen.modelBinding.connectionId } : {}),
+        modelBinding: frozen.modelBinding,
+      });
+      attempt.taskId = task.id;
+      this.save(run);
+      void this.watchTask(runId, nodeId, attemptId, task.id);
+    } catch (error) {
+      attempt.status = 'failed';
+      attempt.error = error instanceof Error ? error.message : String(error);
+      attempt.finishedAt = now();
+      nodeState.status = 'failed';
+      nodeState.error = attempt.error;
+      run.status = 'blocked';
+      run.error = `${node.title} 无法派发：${attempt.error}`;
+      this.controllers.delete(attemptId);
+      this.save(run);
+      this.options.onSettled?.(run.sessionId, run.status);
+    }
+  }
+
+  private async waitTask(run: DagWorkflowRun, taskId: string, signal: AbortSignal) {
+    const ctx = this.context(run, signal);
+    for (;;) {
+      if (signal.aborted) throw new Error('任务已取消');
+      const [task] = await this.options.orchestrator.waitTasks(ctx, { taskIds: [taskId], timeoutMs: 1000 });
+      if (!['queued', 'running'].includes(task.status)) return task;
+    }
+  }
+
+  private async watchTask(runId: string, nodeId: string, attemptId: string, taskId: string) {
+    const watchKey = `${runId}:${attemptId}`;
+    if (this.watching.has(watchKey)) return;
+    this.watching.add(watchKey);
+    try {
+      const initial = this.run(runId);
+      const task = await this.waitTask(initial, taskId, this.controllers.get(attemptId)?.signal ?? new AbortController().signal);
+      let run = this.run(runId);
+      // blocked 只停止新派单。已经派出的兄弟分支仍要收录结果，否则重试失败分支后会永远等不到它们。
+      // 取消、完成或已失效的尝试才不能写入终态。
+      if (['cancelled', 'completed'].includes(run.status)) return;
+      let nodeState = run.state.nodes[nodeId];
+      let attempt = nodeState.attempts.find(item => item.id === attemptId);
+      if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+      attempt.finishedAt = now();
+      if (task.status !== 'completed') {
+        attempt.status = task.status === 'cancelled' ? 'cancelled' : 'failed';
+        attempt.error = task.errorMessage ?? task.summary ?? `Worker 状态：${task.status}`;
+        nodeState.status = attempt.status === 'cancelled' ? 'blocked' : 'failed';
+        nodeState.error = attempt.error;
+        run.status = 'blocked';
+        run.error = `${run.workflow.nodes.find(node => node.id === nodeId)?.title ?? nodeId}：${attempt.error}`;
+        this.save(run);
+        this.options.onSettled?.(run.sessionId, run.status);
+        return;
+      }
+      const output = task.summary ?? '';
+      attempt.files = task.files.slice(0, 100).map(file => ({
+        path: file.filePath, additions: file.additions, deletions: file.deletions,
+      }));
+      if (!output.trim()) {
+        attempt.status = 'failed';
+        attempt.error = 'Worker 已完成但没有返回可交付结果';
+        nodeState.status = 'failed';
+        nodeState.error = attempt.error;
+        run.status = 'blocked';
+        run.error = attempt.error;
+        this.save(run);
+        this.options.onSettled?.(run.sessionId, run.status);
+        return;
+      }
+      const node = run.workflow.nodes.find(item => item.id === nodeId)!;
+      if (node.outputMode === 'assignments') {
+        const parsed = validateAssignments(node, parseStructuredJson(output));
+        if (!parsed.ok) {
+          attempt.status = 'failed';
+          attempt.error = parsed.message;
+          attempt.finishedAt = now();
+          nodeState.status = 'failed';
+          nodeState.error = parsed.message;
+          run.status = 'blocked';
+          run.error = `${node.title} 的分工无法执行：${parsed.message}`;
+          this.save(run);
+          this.options.onSettled?.(run.sessionId, run.status);
+          return;
+        }
+        for (const assignment of parsed.assignments) {
+          run.state.assignments[assignment.targetId] = {
+            sourceNodeId: nodeId, sourceAttemptId: attemptId, summary: parsed.summary,
+            items: [assignment],
+          };
+        }
+      }
+      if (node.outputMode === 'review') {
+        const parsed = parseStructuredJson(output) as { decision?: unknown; targetId?: unknown; reason?: unknown } | undefined;
+        if (!parsed || !['pass', 'rework', 'block'].includes(String(parsed.decision))) {
+          attempt.status = 'failed';
+          attempt.error = '审查结果必须包含 decision=pass|rework|block';
+          attempt.finishedAt = now();
+          nodeState.status = 'failed';
+          nodeState.error = attempt.error;
+          run.status = 'blocked';
+          run.error = `${node.title}：${attempt.error}`;
+          this.save(run);
+          this.options.onSettled?.(run.sessionId, run.status);
+          return;
+        }
+        const decision = parsed.decision as 'pass' | 'rework' | 'block';
+        attempt.reviewDecision = decision;
+        if (decision === 'block') {
+          attempt.status = 'completed';
+          attempt.output = output;
+          nodeState.output = output;
+          nodeState.status = 'blocked';
+          nodeState.error = typeof parsed.reason === 'string' ? parsed.reason : '审查阻断';
+          run.status = 'blocked';
+          run.error = `${node.title}：${nodeState.error}`;
+          this.save(run);
+          this.options.onSettled?.(run.sessionId, run.status);
+          return;
+        }
+        if (decision === 'rework') {
+          const targetId = typeof parsed.targetId === 'string' ? parsed.targetId : '';
+          const rule = run.workflow.reworkRules.find(item => item.from === nodeId && item.to === targetId);
+          if (!rule || (run.state.reworkCounts[rule.id] ?? 0) >= rule.maxReturns) {
+            attempt.status = 'failed';
+            attempt.error = rule ? '返工次数已用尽' : '审查选择了未授权或不存在的返工目标';
+            attempt.finishedAt = now();
+            nodeState.status = 'blocked';
+            nodeState.error = attempt.error;
+            run.status = 'blocked';
+            run.error = `${node.title}：${attempt.error}`;
+            this.save(run);
+            this.options.onSettled?.(run.sessionId, run.status);
+            return;
+          }
+          const feedback = typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : '审查要求修改';
+          attempt.status = 'completed';
+          attempt.output = output;
+          attempt.reworkTargetId = targetId;
+          run.state.reworkCounts[rule.id] = (run.state.reworkCounts[rule.id] ?? 0) + 1;
+          this.invalidateAndResume(
+            run, targetId, feedback,
+            `${node.title} 要求 ${run.workflow.nodes.find(item => item.id === targetId)?.title ?? targetId} 返工`,
+          );
+          return;
+        }
+      }
+      attempt.status = 'completed';
+      attempt.output = output;
+      nodeState.output = output;
+      nodeState.status = 'completed';
+      nodeState.error = undefined;
+      this.markContinuable(run);
+      this.save(run);
+      void this.pump(runId);
+    } catch (error) {
+      const run = this.run(runId);
+      if (['cancelled', 'completed'].includes(run.status)) return;
+      const nodeState = run.state.nodes[nodeId];
+      const attempt = nodeState.attempts.find(item => item.id === attemptId);
+      if (attempt && !attempt.invalidatedAt && nodeState.status === 'running') {
+        attempt.status = 'failed';
+        attempt.error = error instanceof Error ? error.message : String(error);
+        attempt.finishedAt = now();
+        nodeState.status = 'failed';
+        nodeState.error = attempt.error;
+        run.status = 'blocked';
+        run.error = `${run.workflow.nodes.find(node => node.id === nodeId)?.title ?? nodeId}：${attempt.error}`;
+        this.save(run);
+        this.options.onSettled?.(run.sessionId, run.status);
+      }
+    } finally {
+      this.controllers.delete(attemptId);
+      this.watching.delete(watchKey);
+    }
+  }
+
+  private async mergeNode(runId: string, nodeId: string) {
+    // 主工作区的实际写入本来就串行执行，编排侧也一次只跑一个合并节点。
+    // 这样凭证序号与真实落盘顺序一致，核对时不会遇到另一个尚未记账的合法合并。
+    if (this.mergingRuns.has(runId)) return;
+    this.mergingRuns.add(runId);
+    try {
+      await this.runMergeNode(runId, nodeId);
+    } finally {
+      this.mergingRuns.delete(runId);
+      void this.pump(runId);
+    }
+  }
+
+  private async runMergeNode(runId: string, nodeId: string) {
+    let run = this.run(runId);
+    const nodeState = run.state.nodes[nodeId];
+    if (!nodeState || nodeState.status !== 'waiting' || run.status !== 'running') return;
+    const previousAttempt = nodeState.attempts.at(-1);
+    const resuming = previousAttempt?.status === 'paused' && !previousAttempt.invalidatedAt;
+    const attempt = resuming
+      ? previousAttempt
+      : { id: randomUUID(), number: nodeState.attempts.length + 1, status: 'running' as const, startedAt: now() };
+    attempt.status = 'running';
+    if (!resuming) nodeState.attempts.push(attempt);
+    nodeState.status = 'running';
+    nodeState.error = undefined;
+    this.save(run);
+    try {
+      if (resuming) {
+        // 自动续跑前先确认暂停期间已合入的产物没被删除或改写。冲突后的显式重试会继续处理
+        // 尚未合入的补丁，让合并器按原来的基线检查处理冲突，不能把手工修复再次覆盖。
+        const priorIssues = await this.verifyMergedArtifacts(runId);
+        if (['cancelled', 'completed'].includes(this.run(runId).status)) return;
+        if (priorIssues.length) {
+          this.blockInFlightMerge(runId, nodeId, attempt.id, priorIssues);
+          return;
+        }
+      }
+      const sources = run.workflow.edges.filter(edge => edge.to === nodeId).map(edge => edge.from);
+      // 暂停后继续的是同一次合并尝试，保留这次尝试此前已经确认的文件。
+      const merged = new Set(resuming
+        ? (attempt.mergeCredentials ?? []).flatMap(credential => credential.files)
+        : []);
+      for (const source of sources) {
+        run = this.run(runId);
+        let currentState = run.state.nodes[nodeId];
+        let currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
+        if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
+          currentAttempt.invalidatedAt || currentState.status !== 'running') return;
+        const sourceState = run.state.nodes[source];
+        const sourceNode = run.workflow.nodes.find(item => item.id === source)!;
+        if (sourceNode.access !== 'worktree_write') continue;
+        const taskId = sourceState.attempts.filter(item => item.status === 'completed').at(-1)?.taskId;
+        if (!taskId) throw new Error(`${sourceNode.title} 缺少已完成的写入任务`);
+        if (this.findMergeCredential(run, nodeId, source, taskId)) continue;
+        const task = this.store.agentTask(taskId);
+        if (task?.status === 'merged') {
+          // 合并器先提交任务状态，再返回给编排器。若两者之间阻塞或应用退出，以任务状态补记凭证。
+          const storedStates = this.taskMergedFileStates(run, taskId);
+          this.recordMergeCredential(run, nodeId, attempt.id, {
+            taskId, sourceNodeId: source,
+            files: task.files.map(file => file.filePath),
+            fileStates: storedStates ?? task.files.map(file => ({
+              path: file.filePath, state: 'unverified' as const,
+              reason: '旧合并记录没有保存合入时的文件状态，无法证明产物未被修改',
+            })),
+            mergedAt: task.mergedAt ?? now(),
+          });
+          const reconciledIssues = await this.verifyMergedArtifacts(runId);
+          if (['cancelled', 'completed'].includes(this.run(runId).status)) return;
+          if (reconciledIssues.length) {
+            this.blockInFlightMerge(runId, nodeId, attempt.id, reconciledIssues);
+            return;
+          }
+          continue;
+        }
+        if (run.status !== 'running') return this.pauseMerge(runId, nodeId, attempt.id);
+        const result = await this.options.orchestrator.mergeTask(run.sessionId, taskId);
+        run = this.run(runId);
+        currentState = run.state.nodes[nodeId];
+        currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
+        if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
+          currentAttempt.invalidatedAt) return;
+        const credential = {
+          taskId, sourceNodeId: source, files: [...new Set(result.mergedFiles)],
+          fileStates: this.normalizeMergeFileStates(run,
+            result.mergedFileStates ?? result.mergedFiles.map(path => ({
+              path, state: 'unverified' as const,
+              reason: '合并器没有返回落盘后的文件状态，无法证明产物未被修改',
+            }))),
+          mergedAt: result.task.mergedAt ?? now(),
+        };
+        this.recordMergeCredential(run, nodeId, attempt.id, credential);
+        for (const file of credential.files) merged.add(file);
+      }
+      run = this.run(runId);
+      const currentState = run.state.nodes[nodeId];
+      const currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
+      if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
+        currentAttempt.invalidatedAt) return;
+      if (!merged.size) {
+        // 只做恢复核对的重试不会再调用合并器。节点完成前直接复核一次，避免界面短暂显示完成。
+        const issues = await this.verifyMergedArtifacts(runId);
+        if (['cancelled', 'completed'].includes(this.run(runId).status)) return;
+        if (issues.length) {
+          this.blockInFlightMerge(runId, nodeId, attempt.id, issues);
+          return;
+        }
+      }
+      currentAttempt.status = 'completed';
+      currentAttempt.finishedAt = now();
+      const verifiedFiles = new Set(currentState.attempts.filter(item => !item.invalidatedAt)
+        .flatMap(item => item.mergeCredentials ?? []).flatMap(credential => credential.files));
+      currentAttempt.output = merged.size
+        ? `已合并文件：\n${[...merged].join('\n')}`
+        : verifiedFiles.size ? `已核对合并文件：\n${[...verifiedFiles].join('\n')}` : '无需合并文件';
+      currentState.output = currentAttempt.output;
+      currentState.status = 'completed';
+      this.markContinuable(run);
+      this.save(run);
+    } catch (error) {
+      const current = this.run(runId);
+      const currentState = current.state.nodes[nodeId];
+      const currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
+      if (['cancelled', 'completed'].includes(current.status) || !currentAttempt ||
+        currentAttempt.invalidatedAt || currentState.status !== 'running') return;
+      currentAttempt.status = 'failed';
+      currentAttempt.error = error instanceof Error ? error.message : String(error);
+      currentAttempt.finishedAt = now();
+      currentState.status = 'failed';
+      currentState.error = currentAttempt.error;
+      current.status = 'blocked';
+      current.error = `合并冲突或无法核对，已暂停：${currentAttempt.error}`;
+      this.save(current);
+      this.options.onSettled?.(current.sessionId, current.status);
+    }
+  }
+
+  /**
+   * 合并流程已经取得一个补丁的有效结果后，如果整图因其他分支阻塞，就只暂停后续补丁。
+   * 已合入的任务和凭证均已落盘；阻塞解除后由普通调度继续同一次尝试。
+   */
+  private pauseMerge(runId: string, nodeId: string, attemptId: string) {
+    const run = this.run(runId);
+    if (['cancelled', 'completed'].includes(run.status)) return;
+    const nodeState = run.state.nodes[nodeId];
+    const attempt = nodeState?.attempts.find(item => item.id === attemptId);
+    if (!nodeState || !attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+    attempt.status = 'paused';
+    nodeState.status = 'waiting';
+    nodeState.error = '其他分支阻塞，已保存已合入凭证并暂停后续合并；恢复后只处理剩余补丁';
+    this.save(run);
+  }
+
+  private findMergeCredential(run: DagWorkflowRun, nodeId: string, sourceNodeId: string, taskId: string) {
+    return run.state.nodes[nodeId]?.attempts
+      .filter(attempt => !attempt.invalidatedAt)
+      .flatMap(attempt => attempt.mergeCredentials ?? [])
+      .find(credential => credential.sourceNodeId === sourceNodeId && credential.taskId === taskId);
+  }
+
+  private recordMergeCredential(
+    run: DagWorkflowRun,
+    nodeId: string,
+    attemptId: string,
+    credential: Omit<DagMergeCredential, 'sequence'>,
+  ) {
+    const attempt = run.state.nodes[nodeId]?.attempts.find(item => item.id === attemptId);
+    if (!attempt || attempt.invalidatedAt) return;
+    if (this.findMergeCredential(run, nodeId, credential.sourceNodeId, credential.taskId)) return;
+    const existingSequence = Math.max(0, ...Object.values(run.state.nodes).flatMap(nodeState =>
+      nodeState.attempts.flatMap(item => (item.mergeCredentials ?? []).map(value => value.sequence ?? 0))));
+    const sequence = Math.max(run.state.nextMergeSequence ?? 1, existingSequence + 1);
+    run.state.nextMergeSequence = sequence + 1;
+    const fileStates = credential.fileStates.length || !credential.files.length
+      ? credential.fileStates
+      : credential.files.map(path => ({
+        path, state: 'unverified' as const,
+        reason: '合并凭证没有保存落盘后的文件状态，无法证明产物未被修改',
+      }));
+    attempt.mergeCredentials = [...(attempt.mergeCredentials ?? []), {
+      ...credential, files: [...new Set(credential.files)], fileStates, sequence,
+    }];
+    this.save(run);
+  }
+
+  private normalizeMergeFileStates(
+    run: DagWorkflowRun,
+    states: readonly DagMergedFileState[],
+  ): DagMergedFileState[] {
+    const rootPath = this.store.workspace(run.workspaceId).rootPath;
+    const repoRoot = rootPath ? detectGitRepo(rootPath) ?? rootPath : null;
+    return states.map(state => {
+      if (state.state === 'unverified') return { ...state };
+      if (state.state === 'file' && (!Number.isSafeInteger(state.size) || state.size! < 0 ||
+          !/^[a-f0-9]{64}$/u.test(state.sha256 ?? ''))) {
+        return { path: state.path, state: 'unverified', reason: '合并文件状态格式不完整' };
+      }
+      try {
+        if (!rootPath || !repoRoot || isAbsolute(state.path)) throw new Error('路径不是工作区相对路径');
+        const workspaceRelative = relative(rootPath, resolve(repoRoot, state.path));
+        if (!workspaceRelative || workspaceRelative === '..' || workspaceRelative.startsWith('..' + sep) ||
+            isAbsolute(workspaceRelative)) throw new Error('产物位于已授权工作区之外');
+        const normalized = workspaceRelative.split(sep).join('/');
+        workspacePath(rootPath, normalized, true);
+        return { ...state, path: normalized };
+      } catch {
+        return {
+          path: state.path, state: 'unverified',
+          reason: '无法把合并产物定位到当前运行工作区，未自动按当前目录猜测',
+        };
+      }
+    });
+  }
+
+  private taskMergedFileStates(run: DagWorkflowRun, taskId: string): DagMergedFileState[] | undefined {
+    const row = this.store.get<{ payloadJson: string }>(
+      `SELECT payload_json AS payloadJson FROM events
+       WHERE session_id=? AND type='task_merged' AND json_extract(payload_json,'$.taskId')=?
+       ORDER BY seq DESC LIMIT 1`, run.sessionId, taskId);
+    if (!row) return undefined;
+    try {
+      const payload = JSON.parse(row.payloadJson) as { mergedFileStates?: unknown };
+      if (!Array.isArray(payload.mergedFileStates) || !payload.mergedFileStates.length) return undefined;
+      const states = payload.mergedFileStates as Array<Record<string, unknown>>;
+      if (!states.every(state => typeof state.path === 'string' &&
+          (state.state === 'missing' || state.state === 'file' && typeof state.size === 'number' &&
+            typeof state.sha256 === 'string'))) return undefined;
+      return this.normalizeMergeFileStates(run, states as unknown as DagMergedFileState[]);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private expectedMergeArtifacts(run: DagWorkflowRun): ExpectedMergeArtifact[] {
+    const values: ExpectedMergeArtifact[] = [];
+    for (const [mergeNodeId, nodeState] of Object.entries(run.state.nodes)) {
+      if (run.workflow.nodes.find(node => node.id === mergeNodeId)?.kind !== 'merge') continue;
+      for (const attempt of nodeState.attempts.filter(item => !item.invalidatedAt)) {
+        for (const credential of attempt.mergeCredentials ?? []) {
+          const fileStates = Array.isArray(credential.fileStates) && credential.fileStates.length
+            ? credential.fileStates
+            : credential.files.map(path => ({
+              path, state: 'unverified' as const,
+              reason: '旧合并凭证没有保存合入时的文件状态，无法证明产物未被修改',
+            }));
+          for (const state of fileStates) {
+            values.push({
+              ...state, mergeNodeId,
+              sequence: Number.isFinite(credential.sequence) ? credential.sequence : undefined,
+              mergedAt: credential.mergedAt,
+            });
+          }
+        }
+      }
+    }
+    values.sort((left, right) => {
+      if (left.sequence !== undefined && right.sequence !== undefined && left.sequence !== right.sequence) {
+        return left.sequence - right.sequence;
+      }
+      if ((left.sequence === undefined) !== (right.sequence === undefined)) return left.sequence === undefined ? -1 : 1;
+      return left.mergedAt.localeCompare(right.mergedAt);
+    });
+    const latest = new Map<string, ExpectedMergeArtifact>();
+    for (const value of values) latest.set(value.path, value);
+    return [...latest.values()];
+  }
+
+  private async verifyMergedArtifacts(runId: string): Promise<MergeArtifactIssue[]> {
+    const run = this.run(runId);
+    const expected = this.expectedMergeArtifacts(run);
+    if (!expected.length) return [];
+    const rootPath = this.store.workspace(run.workspaceId).rootPath;
+    if (!rootPath) {
+      return expected.map(item => ({
+        path: item.path, mergeNodeId: item.mergeNodeId,
+        reason: '当前运行的工作区目录不可用，无法核对重试产物',
+      }));
+    }
+    const issues = await Promise.all(expected.map(async item => {
+      if (item.state === 'unverified') {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: item.reason ?? '无法确认合入时的文件状态',
+        };
+      }
+      let target: string;
+      try {
+        target = workspacePath(rootPath, item.path, true);
+      } catch {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: '路径已越界、变为链接或无法安全读取',
+        };
+      }
+      const currentInfo = fileInfo(target);
+      if (!currentInfo) {
+        return item.state === 'missing' ? undefined : {
+          path: item.path, mergeNodeId: item.mergeNodeId, reason: '文件已被删除',
+        };
+      }
+      if (!currentInfo.isFile()) {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: item.state === 'missing' ? '预期已删除，但当前路径重新出现其他类型文件' : '不再是可以核对的普通文件',
+        };
+      }
+      if (item.state === 'missing') {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: '预期已删除，但当前文件重新出现',
+        };
+      }
+      const digest = await digestRegularFile(target);
+      if (!digest) {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: '当前文件无法读取或在核对期间持续变化',
+        };
+      }
+      if (digest.size !== item.size) {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: `文件大小已变化（预期 ${item.size} 字节，当前 ${digest.size} 字节）`,
+        };
+      }
+      if (digest.sha256 !== item.sha256) {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: '文件内容已变化',
+        };
+      }
+      if (process.platform !== 'win32' && item.mode !== undefined && (digest.mode & 0o777) !== (item.mode & 0o777)) {
+        return {
+          path: item.path, mergeNodeId: item.mergeNodeId,
+          reason: `文件权限已变化（预期 ${(item.mode & 0o777).toString(8)}，当前 ${(digest.mode & 0o777).toString(8)}）`,
+        };
+      }
+      return undefined;
+    }));
+    return issues.filter((issue): issue is MergeArtifactIssue => Boolean(issue));
+  }
+
+  private mergeArtifactSummary(issues: readonly MergeArtifactIssue[]) {
+    return issues.map(issue => `${issue.path}（${issue.reason}）`).join('；');
+  }
+
+  /** 交付前核对失败只阻断运行，保留用户当前文件，不把旧补丁再次覆盖上去。 */
+  private blockForMergeVerification(runId: string, issues: readonly MergeArtifactIssue[]) {
+    const run = this.run(runId);
+    if (['cancelled', 'completed'].includes(run.status)) return;
+    const grouped = new Map<string, MergeArtifactIssue[]>();
+    for (const issue of issues) grouped.set(issue.mergeNodeId, [...grouped.get(issue.mergeNodeId) ?? [], issue]);
+    for (const [nodeId, nodeIssues] of grouped) {
+      const nodeState = run.state.nodes[nodeId];
+      if (!nodeState) continue;
+      nodeState.status = 'blocked';
+      nodeState.error = `合并产物核对未通过：${this.mergeArtifactSummary(nodeIssues)}。当前文件未被覆盖，请恢复预期产物后显式重试`;
+    }
+    run.status = 'blocked';
+    run.error = `合并产物核对未通过，已暂停且未覆盖当前文件：${this.mergeArtifactSummary(issues)}`;
+    this.save(run);
+    this.options.onSettled?.(run.sessionId, run.status);
+  }
+
+  private blockInFlightMerge(
+    runId: string,
+    nodeId: string,
+    attemptId: string,
+    issues: readonly MergeArtifactIssue[],
+  ) {
+    const run = this.run(runId);
+    if (['cancelled', 'completed'].includes(run.status)) return;
+    const nodeState = run.state.nodes[nodeId];
+    const attempt = nodeState?.attempts.find(item => item.id === attemptId);
+    if (!nodeState || !attempt || attempt.invalidatedAt) return;
+    const detail = this.mergeArtifactSummary(issues);
+    attempt.status = 'failed';
+    attempt.finishedAt = now();
+    attempt.error = `合并产物核对未通过：${detail}`;
+    nodeState.status = 'blocked';
+    nodeState.error = `${attempt.error}。当前文件未被覆盖，请恢复预期产物后显式重试`;
+    run.status = 'blocked';
+    run.error = `合并产物核对未通过，已暂停且未覆盖当前文件：${detail}`;
+    this.save(run);
+    this.options.onSettled?.(run.sessionId, run.status);
+  }
+
+  /**
+   * 先把失效状态落盘，再等待被取消的 Worker 真正退出。只有全部退出后才允许
+   * 调度器派发新尝试，避免旧 Worker 在返工提交后继续写入。
+   */
+  private invalidateAndResume(run: DagWorkflowRun, targetId: string, feedback: string, reason: string) {
+    const affected = invalidatedByRework(run.workflow, targetId);
+    const at = now();
+    const cancellations: Array<Promise<{ cancelled: boolean; task: { status: string } }>> = [];
+    for (const affectedId of affected) {
+      const affectedNode = run.state.nodes[affectedId];
+      if (!affectedNode) continue;
+      for (const old of affectedNode.attempts) {
+        if (old.status === 'running') {
+          this.controllers.get(old.id)?.abort();
+          if (old.taskId) {
+            cancellations.push(this.options.orchestrator.cancelSessionTask(run.sessionId, old.taskId));
+          }
+        }
+        old.invalidatedAt ??= at;
+        old.invalidatedReason ??= reason;
+      }
+      affectedNode.status = 'waiting';
+      affectedNode.output = undefined;
+      affectedNode.error = undefined;
+      delete affectedNode.approvedAt;
+      delete affectedNode.approvedBy;
+      if (affectedId === targetId) affectedNode.reworkFeedback = feedback;
+    }
+    for (const target of Object.keys(run.state.assignments)) {
+      if (affected.has(target)) delete run.state.assignments[target];
+    }
+    run.state.validations = [];
+    run.error = undefined;
+    this.markContinuable(run);
+    this.save(run);
+    if (!cancellations.length) {
+      void this.pump(run.id);
+      return run;
+    }
+    void Promise.allSettled(cancellations).then(results => {
+      const stillRunning = results.some(result => result.status === 'rejected' ||
+        (result.status === 'fulfilled' && ['queued', 'running'].includes(result.value.task.status)));
+      if (stillRunning) {
+        const current = this.run(run.id);
+        if (!['running', 'awaiting_approval'].includes(current.status)) return;
+        current.status = 'blocked';
+        current.error = '旧 Worker 尚未确认退出，系统已暂停，不能同时启动新的写入尝试';
+        this.save(current);
+        this.options.onSettled?.(current.sessionId, current.status);
+        return;
+      }
+      return this.pump(run.id);
+    });
+    return run;
+  }
+
+  decide(runId: string, input: DagDecisionInput) {
+    const run = this.run(runId);
+    if (run.revision !== input.expectedRevision) throw new ApiError(40901, '运行已变化，请刷新后重试');
+    const nodeState = run.state.nodes[input.nodeId];
+    const node = run.workflow.nodes.find(item => item.id === input.nodeId);
+    const current = nodeState?.attempts.at(-1);
+    if (!node || !nodeState || !current || current.id !== input.attemptId || nodeState.status !== 'awaiting_approval') {
+      throw new ApiError(40901, '该确认已处理或已失效');
+    }
+    const validationActions = input.decision === 'approve' ? [...new Set(input.validationActions ?? [])] : [];
+    const requiredActions = run.workflow.requiredActions ?? [];
+    if (input.decision === 'approve' && requiredActions.length) {
+      const missing = requiredActions.filter(action => !validationActions.includes(action));
+      if (missing.length) throw new ApiError(40001, `批准方案时还需要明确勾选必需验证：${missing.join('、')}`);
+      const workspace = this.store.workspace(run.workspaceId);
+      const config = this.store.getWorkspaceProjectActions(run.workspaceId);
+      const enabled = new Set(projectActionPresets(config, workspace.rootPath).filter(preset => preset.enabled).map(preset => preset.id));
+      const disabled = validationActions.filter(action => !enabled.has(action));
+      if (disabled.length) throw new ApiError(40001, `以下项目验证尚未启用：${disabled.join('、')}`);
+      if (validationActions.some(action => !isNpmProjectAction(action)) && config.trusted !== true) {
+        throw new ApiError(40001, '请先在项目设置中开启本机项目信任，再批准项目验证');
+      }
+      this.validationGrants.set(run.id, createValidationGrants(validationActions, config, workspace.rootPath));
+    }
+    run.state.decisions.push({
+      id: randomUUID(), nodeId: input.nodeId, attemptId: input.attemptId,
+      decision: input.decision, feedback: input.feedback, actor: 'user', createdAt: now(),
+      ...(validationActions.length ? { validationActions } : {}),
+    });
+    if (input.decision === 'reject') {
+      current.status = 'cancelled';
+      current.finishedAt = now();
+      nodeState.status = 'blocked';
+      nodeState.error = input.feedback || '用户拒绝继续';
+      run.status = 'blocked';
+      run.error = `${node.title}：${nodeState.error}`;
+      this.save(run);
+      this.options.onSettled?.(run.sessionId, run.status);
+      return run;
+    }
+    current.status = 'completed';
+    current.finishedAt = now();
+    if (input.decision === 'approve') {
+      nodeState.status = 'completed';
+      nodeState.approvedAt = now();
+      nodeState.approvedBy = 'user';
+      nodeState.output = `已由用户批准${input.feedback ? `：${input.feedback}` : ''}`;
+      this.markContinuable(run);
+      this.save(run);
+      void this.pump(run.id);
+      return run;
+    }
+    if (!input.targetId) throw new ApiError(40001, '要求修改时请指定上游返工目标');
+    if (!validateDag(run.workflow).ancestors[input.nodeId]?.includes(input.targetId)) {
+      throw new ApiError(40001, '返工目标不在当前节点的普通上游路径中');
+    }
+    return this.invalidateAndResume(
+      run, input.targetId, input.feedback || '用户要求修改方案', `${node.title} 要求上游返工`,
+    );
+  }
+
+  retry(runId: string, nodeId: string, expectedRevision: number, feedback = '') {
+    const run = this.run(runId);
+    if (run.revision !== expectedRevision) throw new ApiError(40901, '运行已变化，请刷新后重试');
+    if (['completed', 'cancelled'].includes(run.status)) {
+      throw new ApiError(40901, run.status === 'cancelled'
+        ? '运行已停止，不能重试；请重新发起一次运行'
+        : '运行已经完成，不能重试节点');
+    }
+    const state = run.state.nodes[nodeId];
+    const node = run.workflow.nodes.find(item => item.id === nodeId);
+    if (!state || !node) throw new ApiError(40001, '节点不存在');
+    if (!['failed', 'blocked'].includes(state.status)) {
+      if (!(run.status === 'blocked' && state.status === 'completed' && node.kind === 'agent')) {
+        throw new ApiError(40001, '当前节点不需要重试');
+      }
+      this.invalidateAndResume(
+        run, nodeId, feedback || '请核对阻塞原因并重新完成该节点',
+        feedback || '用户基于最终验证或阻塞原因要求重新执行',
+      );
+    } else {
+      state.status = 'waiting';
+      state.error = undefined;
+      if (feedback) state.reworkFeedback = feedback;
+      this.markContinuable(run);
+      this.save(run);
+      void this.pump(runId);
+    }
+    return run;
+  }
+
+  async abort(runId: string) {
+    const run = this.run(runId);
+    if (['completed', 'cancelled'].includes(run.status)) return run;
+    this.runControllers.get(runId)?.abort(new Error('自由编排已停止'));
+    const cancellations: Array<Promise<{ cancelled: boolean; task: { status: string } }>> = [];
+    for (const node of Object.values(run.state.nodes)) {
+      for (const attempt of node.attempts) {
+        if (attempt.status === 'running' && attempt.taskId) {
+          this.controllers.get(attempt.id)?.abort();
+          const taskId = attempt.taskId;
+          cancellations.push(Promise.resolve().then(() =>
+            this.options.orchestrator.cancelSessionTask(run.sessionId, taskId)));
+        }
+      }
+      const current = node.attempts.at(-1);
+      if (current?.status === 'running') {
+        current.status = 'cancelled';
+        current.finishedAt = now();
+        if (node.status === 'running' || node.status === 'awaiting_approval') node.status = 'blocked';
+      }
+    }
+    run.status = 'cancelled';
+    run.error = undefined;
+    this.save(run);
+    this.options.onSettled?.(run.sessionId, run.status);
+    // 先把不可交付的终态落盘，再等待任务真正退出。迟到的 Worker 或验证回调会重新读取状态并退出。
+    await Promise.allSettled(cancellations);
+    return this.run(runId);
+  }
+
+  async abortSessionRuns(sessionId: string) {
+    const active = this.runs(sessionId).filter(run => ['running', 'awaiting_approval', 'queued'].includes(run.status));
+    await Promise.all(active.map(run => this.abort(run.id)));
+  }
+
+  /** 重启时不在未知写入状态下自动重派。恢复接口核对证据后才应重新调用 retry。 */
+  recoverInterrupted() {
+    let paused = 0;
+    for (const run of this.runs()) {
+      if (!['running', 'awaiting_approval'].includes(run.status)) continue;
+      for (const node of run.workflow.nodes) {
+        if (node.kind === 'approval') continue;
+        const state = run.state.nodes[node.id];
+        if (!state || !['running', 'awaiting_approval'].includes(state.status)) continue;
+        for (const attempt of state.attempts) {
+          if (attempt.status !== 'running') continue;
+          attempt.status = 'cancelled';
+          attempt.finishedAt = now();
+          attempt.error = '应用重启，Worker 结果和写入状态尚未确认';
+        }
+        state.status = 'blocked';
+        state.error = '应用重启时该步骤尚未结束，请核对输入、工作树和合并凭证后显式重试';
+      }
+      run.status = 'blocked';
+      run.error = '应用重启时运行尚未结束。请核对节点和文件状态后显式重试，系统不会自动重派写入。';
+      this.save(run);
+      paused++;
+    }
+    this.deliverReports();
+    return { paused };
+  }
+
+  recoveryPreview(runId: string) {
+    const run = this.run(runId);
+    return {
+      runId,
+      status: run.status,
+      // 恢复只展示证据；真正执行仍必须走已有的人工决定或显式重试。
+      nodes: run.workflow.nodes.flatMap(node => {
+        const state = run.state.nodes[node.id];
+        if (!state) return [];
+        const retryCompleted = run.status === 'blocked' && state.status === 'completed' && node.kind === 'agent';
+        if (!retryCompleted && !['failed', 'blocked', 'awaiting_approval'].includes(state.status)) return [];
+        const attempt = state.attempts.at(-1);
+        const task = attempt?.taskId ? this.store.agentTask(attempt.taskId) : undefined;
+        return [{
+          nodeId: node.id, title: node.title, access: node.access, status: state.status,
+          action: state.status === 'awaiting_approval' ? 'review_approval' as const : 'explicit_retry' as const,
+          canResume: node.kind === 'agent' || node.kind === 'merge',
+          reason: state.error ?? run.error ?? '',
+          evidence: {
+            inputDigest: attempt?.inputDigest,
+            taskStatus: task?.status,
+            hasWorktree: Boolean(task?.worktreePath),
+            merged: task?.status === 'merged',
+            lastOutput: state.output?.slice(-500),
+          },
+        }];
+      }),
+    };
+  }
+
+  /** 大段 Diff 单独按需读取，常规运行轮询只传状态和文件统计。 */
+  runEvidence(runId: string) {
+    const run = this.run(runId);
+    let remaining = 240_000;
+    let truncated = false;
+    const nodes = run.workflow.nodes.flatMap(node => {
+      const state = run.state.nodes[node.id];
+      if (!state) return [];
+      const attempts = state.attempts.flatMap(attempt => {
+        const task = attempt.taskId ? this.store.agentTask(attempt.taskId) : undefined;
+        if (!task?.files.length) return [];
+        const files = task.files.slice(0, 200).flatMap(file => {
+          if (remaining <= 0) {
+            truncated = true;
+            return [];
+          }
+          const safe = redactSensitiveText(file.diffText ?? '');
+          const limit = Math.min(24_000, remaining);
+          if (safe.length > limit) truncated = true;
+          const diffText = safe.slice(0, limit);
+          remaining -= diffText.length;
+          return [{
+            path: file.filePath, isNew: file.isNew, isDeleted: file.isDeleted,
+            additions: file.additions, deletions: file.deletions, diffText,
+            diffTruncated: diffText.length < safe.length,
+          }];
+        });
+        return [{
+          attemptId: attempt.id, number: attempt.number, status: attempt.status,
+          taskStatus: task.status, files,
+        }];
+      });
+      return attempts.length ? [{ nodeId: node.id, title: node.title, attempts }] : [];
+    });
+    return { runId, revision: run.revision, truncated, nodes };
+  }
+
+  close() {
+    this.closed = true;
+    for (const controller of this.controllers.values()) controller.abort();
+    for (const controller of this.runControllers.values()) controller.abort();
+  }
+}

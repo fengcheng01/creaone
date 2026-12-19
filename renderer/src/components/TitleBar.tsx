@@ -4,7 +4,7 @@
  */
 
 import React, { useState } from "react";
-import { ChevronRight, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Sun, Workflow } from "lucide-react";
+import { ChevronRight, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Sun, Workflow } from "lucide-react";
 import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
@@ -19,6 +19,8 @@ export const TitleBar: React.FC<{
     mainView,
     setMainView,
     openOrchestratorStudio,
+    dagStudioOpen,
+    openDagStudio,
     hasActiveWorkflow,
     sessionWorkflows,
     pendingApprovals,
@@ -178,6 +180,14 @@ export const TitleBar: React.FC<{
         </div>
 
         <div className="tb-right">
+          <button
+            type="button"
+            className={`titlebar-flow-entry ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
+            onClick={openDagStudio}
+            title="打开自由流程图：配置角色、连线、触发方式并查看运行"
+          >
+            <GitBranch size={14} /> 自由流程
+          </button>
           <nav className="titlebar-view-switcher" role="tablist" aria-label="主工作区视图">
             <button
               type="button"

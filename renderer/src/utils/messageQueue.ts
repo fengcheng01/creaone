@@ -16,24 +16,36 @@ export function resolveOutgoingMessageMode(input: {
 }
 
 export function queueItemTitle(item: MessageQueueItem): string {
+  if (item.kind === "dag") return item.title || item.prompt || "自由流程";
   return item.kind === "workflow" ? item.workflow.prompt : item.input.content || "附件";
 }
 
 export function queueItemKindLabel(item: MessageQueueItem): string {
   if (item.kind === "workflow") return "编排";
+  if (item.kind === "dag") return "自由流程";
   return item.targetTurnId ? "本轮补充" : "消息";
 }
 
 export function queueItemEditText(item: MessageQueueItem): string {
+  if (item.kind === "dag") return item.prompt ?? "";
   return item.kind === "workflow" ? item.workflow.prompt : item.input.content;
 }
 
 export function queueItemAttachmentCount(item: MessageQueueItem): number {
+  if (item.kind === "dag") return item.attachmentCount ?? 0;
   if (item.kind === "workflow") return item.workflow.attachments?.length ?? 0;
   return item.input.attachments?.length || item.input.attachedFiles?.length || 0;
 }
 
 export function queueItemMeta(item: MessageQueueItem, paused: string | null): string {
+  if (item.kind === "dag") {
+    const count = queueItemAttachmentCount(item);
+    return [
+      "自由流程队列",
+      count ? count + " 个附件" : "",
+      paused ? "等待手动继续" : "等待空闲自动启动",
+    ].filter(Boolean).join(" · ");
+  }
   if (item.kind === "workflow") {
     const count = queueItemAttachmentCount(item);
     return [

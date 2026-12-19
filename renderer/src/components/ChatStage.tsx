@@ -152,7 +152,7 @@ import {
 import { projectEventsToChatEntries, useWorkbench } from "../stores/workbench";
 import { approvalButtonLabel, reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
 
-type SlashCommandId = "/orchestrate" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
+type SlashCommandId = "/orchestrate" | "/flow" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
 
 interface SlashCommandItem {
   id: SlashCommandId;
@@ -169,6 +169,13 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     desc: "按规划 -> 门禁 -> 前后端实现 -> 只读审测 -> 汇报闭环交付（支持 /orchestrate 需求）",
     badge: "编排",
     keywords: ["orchestrate", "workflow", "pipeline", "bianpai", "编排", "协同", "流水线"]
+  },
+  {
+    id: "/flow",
+    title: "打开自由流程图",
+    desc: "自己增删角色、连接依赖并选择触发方式；运行严格按保存的图执行",
+    badge: "流程",
+    keywords: ["flow", "dag", "graph", "ziyou", "流程", "流程图", "自由编排", "角色"]
   },
   {
     id: "/compact",
@@ -1504,6 +1511,7 @@ export const ChatStage: React.FC = () => {
     refreshContextCache,
     openSettings,
     openOrchestratorStudio,
+    openDagStudio,
     pushToast
   } = useWorkbench();
 
@@ -2263,6 +2271,14 @@ export const ChatStage: React.FC = () => {
       setSlashActiveIndex(0);
       setOrchestrateBarOpen(true);
       textareaRef.current?.focus();
+      return;
+    }
+    if (cmdId === "/flow") {
+      setInputText("");
+      setSlashSubView(null);
+      setSlashDismissed(false);
+      setSlashActiveIndex(0);
+      openDagStudio();
       return;
     }
     if (cmdId === "/skill") {

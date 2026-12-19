@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileInfo, hostPathProtection, within, workspacePath } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
+import type { MergeFileState } from '../shared/contract.ts';
 import { captureTree, changedFiles, detectGitRepo, entries, git } from './git-checkpoints.ts';
 import { readFileState, replaceFile } from './snapshots.ts';
 
@@ -126,7 +128,8 @@ export class GitWorktrees {
 
   async mergeWorktree(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
     prepare?: (plan: ReadonlyArray<{ path: string; old: FileState; next: FileState }>) => void;
-    scope?: string; expectedFiles?: string[]; finalize?: (files: string[]) => Promise<void>;
+    scope?: string; expectedFiles?: string[];
+    finalize?: (files: string[], expectedStates: MergeFileState[]) => Promise<void>;
   } = {}) {
     if (detectGitRepo(repoRoot) !== repoRoot) throw denied();
     const after = await this.worktreeTree(worktreePath, baseTree);
@@ -180,6 +183,10 @@ export class GitWorktrees {
       }
     };
     plan.sort((a, b) => Number(Boolean(a.next)) - Number(Boolean(b.next)) || b.path.length - a.path.length);
+    const expectedStates: MergeFileState[] = plan.map(item => item.next ? {
+      path: item.key, state: 'file', size: item.next.bytes.length,
+      sha256: createHash('sha256').update(item.next.bytes).digest('hex'), mode: item.next.mode,
+    } : { path: item.key, state: 'missing' });
     options.prepare?.(plan);
     const applied: typeof plan = [];
     try {
@@ -190,7 +197,7 @@ export class GitWorktrees {
         applied.push(item);
         if (!item.next) clearEmpty(path);
       }
-      await options.finalize?.(files);
+      await options.finalize?.(files, expectedStates);
     } catch (error) {
       for (const item of applied.reverse()) {
         const path = target(repoRoot, item.key);
