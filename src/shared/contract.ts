@@ -901,6 +901,11 @@ export interface WorkflowValidationResult {
   testedContentDigest?: string;
   /** Worker 结束写文件时的工作区内容摘要；与测试摘要不一致时结论立即过期。 */
   finalContentDigest?: string;
+  /**
+   * 两个摘要覆盖的范围：workspace 是整个主工作区，可与审测记录的工作区摘要对应到交付内容；
+   * worktree 是隔离工作树，changed-files 只覆盖本次改动文件。旧记录没有此字段，不做跨阶段对应。
+   */
+  contentScope?: 'workspace' | 'worktree' | 'changed-files';
   /** 实际执行的命令预览与解析到的测试统计；命令本身已脱敏。 */
   commandPreview?: string;
   testStats?: { run: number; failures: number; errors: number; skipped: number };

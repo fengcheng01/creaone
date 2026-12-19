@@ -1,5 +1,5 @@
 import type {
-  ProjectActionId, ProjectActionStatus, WorkflowReviewRound, WorkflowRun, WorkflowStageRecord,
+  ProjectActionId, ProjectActionStatus, WorkflowReviewRound, WorkflowRun, WorkflowStageRecord, WorkflowValidationResult,
 } from '../src/shared/contract.ts';
 import { isUnifiedWorkflow, participants, type Implementer } from './workflow-routing.ts';
 
@@ -387,6 +387,18 @@ function allTestsSkipped(stats?: WorkflowValidationEvidence['testStats']) {
   return Boolean(stats && stats.run > 0 && stats.run === stats.skipped);
 }
 
+/**
+ * 绑定到整个主工作区的结果还要对得上交付时的内容：验证通过后、审测之前又有改动（包括审测暂停后
+ * 手工修改再继续），同一条命令在最终工作区未必还能通过。审测只核对了改动文件或未能确认时无从对应，不臆断。
+ */
+function validatedContentSuperseded(result: WorkflowValidationResult, review?: WorkflowReviewRound) {
+  if (result.contentScope !== 'workspace' || !review?.workspaceFingerprint) return false;
+  if (review.workspaceVerification?.status !== 'consistent' || review.workspaceVerification.scope !== 'workspace') {
+    return false;
+  }
+  return review.workspaceFingerprint.digest !== result.finalContentDigest;
+}
+
 /** 必需验证只认当前候选阶段中、当前审测前最后一次真实执行结果。 */
 export function workflowValidationEvidence(
   run: WorkflowRun,
@@ -431,7 +443,8 @@ export function workflowValidationEvidence(
       };
     }
     if (latest.status === 'passed') {
-      // 结果必须绑定到最终交付内容：没有摘要的旧记录无从对应；两次摘要不一致说明通过后又改了文件。
+      // 结果必须绑定到最终交付内容：没有摘要的旧记录无从对应；两次摘要不一致说明通过后又改了文件，
+      // 摘要对不上审测时的内容说明验证与交付之间工作区有变化。
       if (!latest.testedContentDigest || !latest.finalContentDigest) {
         return {
           actionId, label, state: 'unrecorded' as const, status: latest.status,
@@ -439,7 +452,7 @@ export function workflowValidationEvidence(
           executedAt: latest.executedAt, ...stats,
         };
       }
-      if (latest.testedContentDigest !== latest.finalContentDigest) {
+      if (latest.testedContentDigest !== latest.finalContentDigest || validatedContentSuperseded(latest, review)) {
         return {
           actionId, label, state: 'expired' as const, status: latest.status,
           summary: '验证通过后工作区内容又发生变化，验证已过期',

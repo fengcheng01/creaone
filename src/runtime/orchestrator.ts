@@ -93,7 +93,9 @@ type Work = {
   reasoning?: ReasoningLevel;
   validationGrants?: readonly WorkerValidationGrant[];
   validationCwd?: string;
-  pendingValidationCalls: Map<string, { actionId: ProjectActionId; testedContentDigest?: string }>;
+  pendingValidationCalls: Map<string, {
+    actionId: ProjectActionId; testedContentDigest?: string; contentScope?: WorkflowValidationResult['contentScope'];
+  }>;
   validationResults: WorkflowValidationResult[];
   dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
@@ -616,8 +618,11 @@ export class OrchestratorEngine {
               const pendingValidation = callId ? work.pendingValidationCalls.get(callId) : undefined;
               if (callId && pendingValidation) {
                 work.pendingValidationCalls.delete(callId);
-                const testedContent = pendingValidation.testedContentDigest
-                  ? { testedContentDigest: pendingValidation.testedContentDigest } : {};
+                const testedContent = {
+                  ...(pendingValidation.testedContentDigest
+                    ? { testedContentDigest: pendingValidation.testedContentDigest } : {}),
+                  ...(pendingValidation.contentScope ? { contentScope: pendingValidation.contentScope } : {}),
+                };
                 // 实际执行的命令来自计划批准时冻结的授权，不取模型自述。
                 const grantedCommand = work.validationGrants?.find(item => item.actionId === pendingValidation.actionId)?.command;
                 const command = grantedCommand ? { commandPreview: grantedCommand } : {};
@@ -881,11 +886,16 @@ export class OrchestratorEngine {
   private async captureValidationContent(work: Work, actionId: ProjectActionId, callId: string, cwd?: string) {
     const existing = work.pendingValidationCalls.get(callId);
     if (existing?.actionId === actionId && existing.testedContentDigest) return;
-    const capture = await captureWorkspaceFingerprint(this.validationContentRoot(work, cwd))
+    const root = this.validationContentRoot(work, cwd);
+    const capture = await captureWorkspaceFingerprint(root)
       .catch(() => ({ fingerprint: undefined, reason: '无法读取工作区内容' }));
+    // 只有绑定到主工作区根的结果才能和审测记录的工作区摘要对应；隔离工作树的摘要属于另一棵树。
+    const contentScope = work.task.worktreePath ? 'worktree' as const
+      : root && root === work.workspaceRoot ? 'workspace' as const : undefined;
     work.pendingValidationCalls.set(callId, {
       actionId,
       ...(capture.fingerprint ? { testedContentDigest: capture.fingerprint.digest } : {}),
+      ...(contentScope ? { contentScope } : {}),
     });
   }
 

@@ -2616,7 +2616,10 @@ export class WorkflowPipelineEngine {
   /**
    * 在合并后的交付候选上重新执行必需验证。前后端分开的工作树合并后，
    * 单个工作树里的通过结果不能代表合并结果，必须在真实合并内容上复验。
-   * 结果绑定到合并改动文件的内容摘要，测试通过后又改动这些文件会被判为过期。
+   * 结果绑定到执行时整个工作区的内容摘要（与 Worker 路径同一口径），不只是本次合并的文件：
+   * 测试依赖的输入可能在合并文件之外，通过后又改动任何未被忽略的文件都会被判为过期。
+   * 命令执行期间工作区有变化时（可能是它自己写出的构建产物，也可能是复验期间有人改了文件，两者无法区分），
+   * 按变化后的内容再执行一次并以这一次为准；连续两次都在变化则保留结果，由交付门禁判为过期。
    * 复验沿用审批时冻结的验证快照：命令或配置在审批后变化、或恢复后拿不到快照时，
    * 暂停并要求重新审批，不用当前配置偷偷放大授权。
    */
@@ -2642,8 +2645,17 @@ export class WorkflowPipelineEngine {
         '合并复验需要重新审批验证动作后再交付。',
     });
     const uniqueFiles = [...new Set(changedFiles)];
-    const before = await captureChangedFileFingerprint(rootPath, uniqueFiles);
-    const testedContentDigest = before.fingerprint?.digest;
+    // 测试依赖的输入不限于合并文件：优先记录整个工作区；工作区超出扫描上限时退回只核对合并改动文件，并如实标注范围。
+    const captureContent = async (): Promise<{
+      digest?: string; scope?: WorkflowValidationResult['contentScope']; reason?: string;
+    }> => {
+      const whole = await captureWorkspaceFingerprint(rootPath);
+      if (whole.fingerprint) return { digest: whole.fingerprint.digest, scope: 'workspace' };
+      const scoped = await captureChangedFileFingerprint(rootPath, uniqueFiles);
+      return scoped.fingerprint
+        ? { digest: scoped.fingerprint.digest, scope: 'changed-files', reason: whole.reason }
+        : { reason: whole.reason + '；' + scoped.reason };
+    };
     const results: WorkflowValidationResult[] = [];
     for (const actionId of actions) {
       execution.controller.signal.throwIfAborted();
@@ -2663,23 +2675,46 @@ export class WorkflowPipelineEngine {
         }
         return true;
       };
-      const output = await executeProjectAction(
-        actionId, freshConfig(), rootPath, execution.controller.signal, this.options.projectActionExecutor, isCurrent);
+      let content = await captureContent();
       execution.controller.signal.throwIfAborted();
-      // 启动前配置被改（含执行器在执行中途发现的变化）也暂停，不把新配置当结果。
-      if (drifted || currentDigest(actionId) !== expected) return reapproval(actionId, driftReason(actionId));
+      let rerun = false;
+      let output!: Awaited<ReturnType<typeof executeProjectAction>>;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        output = await executeProjectAction(
+          actionId, freshConfig(), rootPath, execution.controller.signal, this.options.projectActionExecutor, isCurrent);
+        execution.controller.signal.throwIfAborted();
+        // 启动前配置被改（含执行器在执行中途发现的变化）也暂停，不把新配置当结果。
+        if (drifted || currentDigest(actionId) !== expected) return reapproval(actionId, driftReason(actionId));
+        if (output.status !== 'passed' || attempt > 0) break;
+        const after = await captureContent();
+        execution.controller.signal.throwIfAborted();
+        if (!content.digest || !after.digest || after.scope !== content.scope || after.digest === content.digest) break;
+        content = after;
+        rerun = true;
+      }
+      const notes = [
+        ...(rerun ? ['命令执行期间工作区内容有变化，已按变化后的内容重新执行'] : []),
+        ...(content.scope === 'changed-files'
+          ? ['工作区无法整体核对（' + content.reason + '），内容核对只覆盖本次合并的文件'] : []),
+      ];
       results.push({
-        actionId, status: output.status, summary: output.summary,
+        actionId, status: output.status,
+        summary: output.summary + (notes.length ? '；' + notes.join('；') : ''),
         exitCode: output.exitCode ?? null,
         ...(output.commandPreview ? { commandPreview: output.commandPreview } : {}),
         ...(output.testStats ? { testStats: output.testStats } : {}),
-        ...(testedContentDigest ? { testedContentDigest } : {}),
+        ...(content.digest ? { testedContentDigest: content.digest } : {}),
+        ...(content.scope ? { contentScope: content.scope } : {}),
         executedAt: output.executedAt, recordedAt: now(),
       });
     }
-    const after = await captureChangedFileFingerprint(rootPath, uniqueFiles);
-    const finalContentDigest = after.fingerprint?.digest;
-    if (finalContentDigest) for (const result of results) result.finalContentDigest = finalContentDigest;
+    const finalContent = await captureContent();
+    // 收尾摘要只与同一范围的结果对应：范围不同的摘要无从比较，留空后由交付门禁按未记录处理。
+    if (finalContent.digest) {
+      for (const result of results) {
+        if (result.contentScope === finalContent.scope) result.finalContentDigest = finalContent.digest;
+      }
+    }
     // 合并候选上的结果才是交付依据：先移除本轮这些动作在单工作树里的旧结果，
     // 否则“工作树通过 + 合并失败”会被并列记录，无法明确交付判定。
     const revalidated = new Set(actions);
