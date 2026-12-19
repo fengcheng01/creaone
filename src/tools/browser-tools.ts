@@ -80,7 +80,8 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
         + '修正并重新观察后可以重试；dispatched：输入已交给页面，效果要重新观察确认；unknown：可能已经发出但无法确认'
         + '（超时、断线或页面跳转），不要重复该动作，先重新 browser_observe 确认结果，确认未生效后传 retry: true 显式重试，'
         + '无法确认时请人工检查。动作发出后原观察失效，必须先重新 browser_observe。上一个相同的点击、按键或输入已经发出'
-        + '或结果未知时，不传 retry 不会重放。click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY。',
+        + '或结果未知时，不传 retry 不会重放；中间做过滚动、观察或其它动作也不会解除。'
+        + 'click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY。',
       schema: browserActSchema,
       run: async (input: z.infer<typeof browserActSchema>): Promise<BrowserActResult> => {
         const result = (state: BrowserSessionState | undefined, receipt: BrowserActionReceipt): BrowserActResult => ({

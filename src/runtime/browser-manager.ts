@@ -5,12 +5,20 @@ import type {
 import { ApiError, replayBlockedAction, staleObservation } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
+/** 每个会话最多保留多少个未确认的提交类动作，避免长会话里无限增长；超出时最早的一条让位。 */
+const unreplayedLimit = 64;
+
 type SessionBrowser = {
   state: BrowserSessionState;
   queue: Promise<unknown>;
   pending?: Handoff;
-  /** 最近一次动作的回执；fingerprint 用来识别「同一个动作」。 */
-  tracked?: { receipt: BrowserActionReceipt; fingerprint?: string };
+  /** 最近一次动作的回执，不论动作类型；界面与工具结果展示的是它。 */
+  tracked?: BrowserActionReceipt;
+  /**
+   * 已经交给页面或结果未知的提交类动作，按动作指纹各自保留。滚动、返回、刷新、重新选择以及其它点击、
+   * 输入、按键都不会覆盖它们：同一个动作在调用方显式重试之前不会再次发出。
+   */
+  unreplayed?: Map<string, BrowserActionReceipt>;
 };
 
 /**
@@ -170,36 +178,44 @@ export class BrowserManager {
       const { mode, lastObservationId } = context.state;
       if (input.observationId !== lastObservationId) throw staleObservation();
       this.ensureAvailable(context);
-      // 上一个相同动作已经交给页面或结果未知：不替模型重放，先重新观察，再由调用方显式重试。
+      // 同一个提交类动作已经交给页面或结果未知：不替模型重放，先重新观察，再由调用方显式重试。
+      // 只看这个动作自己的回执：中间做过滚动、观察或别的动作，不代表这次提交已经有了结论。
       const fingerprint = actionFingerprint(context.state, input);
-      const previous = context.tracked;
-      if (fingerprint && previous?.fingerprint === fingerprint && previous.receipt.state !== 'not_dispatched' && input.retry !== true) {
-        throw replayBlockedAction();
-      }
+      const previous = fingerprint ? context.unreplayed?.get(fingerprint) : undefined;
+      if (previous && input.retry !== true) throw replayBlockedAction();
       this.update(context, withoutObservation(context.state), scope?.turnId);
       try {
         const next = await host.act(id, mode, input);
         // 宿主没有给出回执（旧桥接）时，返回即视为已经发出。
         const receipt = next.lastAction ?? { state: 'dispatched' as const, action: input.action, at: new Date().toISOString() };
-        context.tracked = { receipt, fingerprint };
+        context.tracked = receipt;
+        // 这次确实发出去了（含结果未知）：它的回执取代同一个动作之前的回执。这次没有发出时什么都不动，
+        // 同一个动作更早那次可能已经到达页面，仍然不能原样重放。
+        if (fingerprint && receipt.state !== 'not_dispatched') this.retainUnreplayed(context, fingerprint, receipt);
         return this.update(context, next, scope?.turnId);
       } catch (error) {
         // 宿主只在页面收到任何输入之前报错：这次动作没有发出，刷新目标后可以重试。
         context.tracked = {
-          receipt: {
-            state: 'not_dispatched', action: input.action,
-            error: error instanceof Error ? error.message : String(error), at: new Date().toISOString(),
-          },
-          fingerprint,
+          state: 'not_dispatched', action: input.action,
+          error: error instanceof Error ? error.message : String(error), at: new Date().toISOString(),
         };
         throw error;
       }
     });
   }
 
+  private retainUnreplayed(context: SessionBrowser, fingerprint: string, receipt: BrowserActionReceipt) {
+    context.unreplayed ??= new Map();
+    context.unreplayed.delete(fingerprint);
+    context.unreplayed.set(fingerprint, receipt);
+    while (context.unreplayed.size > unreplayedLimit) {
+      context.unreplayed.delete(context.unreplayed.keys().next().value!);
+    }
+  }
+
   /** 最近一次动作的回执；没有执行过动作时缺省。 */
   receipt(id: string) {
-    return this.context(id).tracked?.receipt;
+    return this.context(id).tracked;
   }
 
   setVisibility(id: string, visible: boolean) {

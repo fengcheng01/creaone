@@ -333,6 +333,13 @@ async function verifyBrowserHost() {
     await assert.rejects(manager.act('two', submitAgain()), error => /^action_replay_blocked:/u.test(error.message));
     assert.equal(manager.receipt('two').state, 'unknown');
     assert.equal(submissions, 1);
+    // 中间滚动一次再重新观察，也不代表这次提交有了结论：原样再点仍然被拦下。
+    await manager.act('two', { action: 'scroll', deltaY: 200, observationId: seen.lastObservationId });
+    seen = await manager.observe('two');
+    await assert.rejects(manager.act('two', submitAgain()),
+      error => error.code === 40902 && /^action_replay_blocked:/u.test(error.message));
+    assert.equal(manager.receipt('two').action, 'scroll');
+    assert.equal(submissions, 1);
     // 确认未生效后显式重试：才会发出第二次。
     const retried = await manager.act('two', submitAgain({ retry: true }));
     assert.equal(retried.lastAction.state, 'unknown');

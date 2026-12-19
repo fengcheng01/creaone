@@ -354,6 +354,102 @@ test('防重放只针对同一页面上的同一个提交类动作；换了页�
   assert.equal(reachedPage.length, 8);
 });
 
+test('提交回执未知后，重新观察并滚动再点同一按钮：未确认的回执不被无关动作覆盖，页面仍只收到一次提交', async t => {
+  let lost = true;
+  const { browser, reachedPage } = pageBridge(action => {
+    if (lost && action.action === 'click') {
+      lost = false;
+      return { state: 'unknown', error: '页面在动作执行途中跳转或变化，无法确认动作是否完整执行' };
+    }
+    return { state: 'dispatched' };
+  });
+  const manager = receiptManager(t, browser);
+  const scope = { sessionId: 'receipt', turnId: 'turn', signal: new AbortController().signal };
+  await manager.open('receipt', 'https://example.test/form');
+  let observed = await manager.observe('receipt');
+  const click = { action: 'click', targetId: 'button' };
+  const first = await manager.act('receipt', { ...click, observationId: observed.lastObservationId });
+  assert.equal(first.lastAction.state, 'unknown');
+  // 复现步骤：重新观察，滚动一次（动作滚动与正文滚动都做），再点同一个按钮。
+  observed = await manager.observe('receipt');
+  await manager.act('receipt', { observationId: observed.lastObservationId, action: 'scroll', deltaY: 300 });
+  await manager.read('receipt', scope);
+  await manager.scrollTo('receipt', scope, { snapshotId: 'read-snapshot', offset: 0 });
+  observed = await manager.observe('receipt');
+  await assert.rejects(manager.act('receipt', { ...click, observationId: observed.lastObservationId }),
+    error => error.code === 40902 && /^action_replay_blocked:/u.test(error.message));
+  assert.deepEqual(reachedPage.map(action => action.action), ['click', 'scroll'], '页面只能收到一次提交');
+  // 最近一次动作的回执照常是滚动；被拦下的重放不改变它。
+  assert.equal(manager.receipt('receipt').action, 'scroll');
+  // 确认未生效后显式重试，才会真正发出第二次。
+  const retry = await manager.act('receipt', { ...click, observationId: observed.lastObservationId, retry: true });
+  assert.equal(retry.lastAction.state, 'dispatched');
+  assert.equal(reachedPage.filter(action => action.action === 'click').length, 2);
+});
+
+test('未确认的提交回执按动作各自保留：其它点击、输入或按键不会把它顶掉，各自都要显式重试', async t => {
+  const { browser, reachedPage } = pageBridge(action => (action.action === 'click' && reachedPage.length === 0)
+    ? { state: 'unknown', error: '页面在动作执行途中跳转或变化，无法确认动作是否完整执行' }
+    : { state: 'dispatched' });
+  const manager = receiptManager(t, browser);
+  await manager.open('receipt', 'https://example.test/form');
+  const act = async input => {
+    const observed = await manager.observe('receipt');
+    return manager.act('receipt', { observationId: observed.lastObservationId, ...input });
+  };
+  assert.equal((await act({ action: 'click', targetId: 'button' })).lastAction.state, 'unknown');
+  // 中间做了别的提交类动作：输入两段不同的内容、按一次回车，都正常发出。
+  assert.equal((await act({ action: 'type', targetId: 'button', text: '第一条留言' })).lastAction.state, 'dispatched');
+  assert.equal((await act({ action: 'press', key: 'Enter' })).lastAction.state, 'dispatched');
+  assert.equal((await act({ action: 'type', targetId: 'button', text: '第二条留言' })).lastAction.state, 'dispatched');
+  // 最早的那次点击没有被顶掉；之后发出过的输入与按键也各自保留，原样重放都被拦下。
+  for (const input of [
+    { action: 'click', targetId: 'button' },
+    { action: 'type', targetId: 'button', text: '第一条留言' },
+    { action: 'press', key: 'Enter' },
+    { action: 'type', targetId: 'button', text: '第二条留言' },
+  ]) {
+    await assert.rejects(act(input),
+      error => error.code === 40902 && /^action_replay_blocked:/u.test(error.message), input.action);
+  }
+  assert.deepEqual(reachedPage.map(action => action.action), ['click', 'type', 'press', 'type']);
+  // 显式重试只放行被重试的那一个动作，别的动作照旧拦下。
+  assert.equal((await act({ action: 'click', targetId: 'button', retry: true })).lastAction.state, 'dispatched');
+  await assert.rejects(act({ action: 'press', key: 'Enter' }), error => /^action_replay_blocked:/u.test(error.message));
+  assert.equal(reachedPage.length, 5);
+});
+
+test('显式重试在发出前失败：更早那次可能已经到达页面，同一个动作仍然不能原样重放', async t => {
+  let failRetry = true;
+  const { browser, reachedPage } = pageBridge(action => {
+    if (action.action !== 'click') return { state: 'dispatched' };
+    if (reachedPage.length === 0) {
+      return { state: 'unknown', error: '页面在动作执行途中跳转或变化，无法确认动作是否完整执行' };
+    }
+    if (failRetry) {
+      failRetry = false;
+      return new ApiError(40001, '目标被遮挡，未执行点击');
+    }
+    return { state: 'dispatched' };
+  });
+  const manager = receiptManager(t, browser);
+  await manager.open('receipt', 'https://example.test/form');
+  const click = extra => ({ action: 'click', targetId: 'button', ...extra });
+  let observed = await manager.observe('receipt');
+  assert.equal((await manager.act('receipt', click({ observationId: observed.lastObservationId }))).lastAction.state, 'unknown');
+  observed = await manager.observe('receipt');
+  await assert.rejects(manager.act('receipt', click({ observationId: observed.lastObservationId, retry: true })),
+    error => error.code === 40001 && /目标被遮挡/u.test(error.message));
+  assert.equal(manager.receipt('receipt').state, 'not_dispatched');
+  observed = await manager.observe('receipt');
+  await assert.rejects(manager.act('receipt', click({ observationId: observed.lastObservationId })),
+    error => error.code === 40902 && /^action_replay_blocked:/u.test(error.message));
+  assert.equal(reachedPage.length, 1);
+  const retried = await manager.act('receipt', click({ observationId: observed.lastObservationId, retry: true }));
+  assert.equal(retried.lastAction.state, 'dispatched');
+  assert.equal(reachedPage.length, 2);
+});
+
 test('页面需要人工处理时动作没有发出：如实返回未发出，不冒充已经执行', async t => {
   const { browser, reachedPage } = pageBridge(() => ({
     state: 'not_dispatched', error: '页面需要人工处理后才能操作', page: { handoffReason: '页面需要人工登录' },
@@ -421,4 +517,42 @@ test('工具回执：回执丢失时模型的原样重试被拦下，页面只�
   assert.equal(state.lastAction.state, 'dispatched');
   const updates = (await api(route + '/events')).filter(event => event.type === 'browser_state_updated');
   assert.ok(updates.some(event => event.payload.lastAction?.state === 'unknown'));
+});
+
+test('工具回执：提交回执未知后模型重新观察并滚动，再点同一按钮仍被拦下，页面只收到一次提交', { timeout: 15_000 }, async t => {
+  const { browser, reachedPage } = pageBridge(action => (action.action === 'click' && reachedPage.length === 0)
+    ? { state: 'unknown', error: '页面在动作执行途中跳转或变化，无法确认动作是否完整执行' }
+    : { state: 'dispatched' });
+  const { api, session, connect } = await setup(t, ({ body, toolCount, write }) => {
+    const toolMessage = index => JSON.parse(body.messages.filter(message => message.role === 'tool')[index].content);
+    switch (toolCount) {
+      case 0: writeToolCalls(write, ['browser_open', { url: 'https://example.test/form' }]); break;
+      case 1: writeToolCalls(write, ['browser_observe', {}]); break;
+      case 2: writeToolCalls(write, ['browser_act', { observationId: toolMessage(1).output.observationId, action: 'click', targetId: 'button' }]); break;
+      case 3: writeToolCalls(write, ['browser_observe', {}]); break;
+      // 模型重新观察后滚动了一次。
+      case 4: writeToolCalls(write, ['browser_act', { observationId: toolMessage(3).output.observationId, action: 'scroll', deltaY: 300 }]); break;
+      case 5: writeToolCalls(write, ['browser_observe', {}]); break;
+      // 滚动之后把同一个提交又点了一次。
+      case 6: writeToolCalls(write, ['browser_act', { observationId: toolMessage(5).output.observationId, action: 'click', targetId: 'button' }]); break;
+      default: write({ content: '完成' }, 'stop');
+    }
+    return true;
+  }, browser);
+  const route = await session();
+  const live = await connect(route);
+  await api(route + '/messages', 'POST', { content: '提交表单' });
+  const events = await collect(live, async ({ type, data }) => {
+    if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+  });
+  const actions = events.filter(event => event.type === 'tool_result' && event.data.toolName === 'browser_act').map(event => event.data);
+  assert.equal(actions.length, 3);
+  assert.equal(actions[0].output.receipt.state, 'unknown');
+  assert.equal(actions[1].output.receipt.state, 'dispatched');
+  assert.equal(actions[1].output.receipt.action, 'scroll');
+  assert.equal(actions[2].ok, false);
+  assert.equal(actions[2].output.receipt.state, 'not_dispatched');
+  assert.match(actions[2].output.receipt.error, /^action_replay_blocked:/u);
+  assert.match(actions[2].output.receipt.error, /retry: true/u);
+  assert.deepEqual(reachedPage.map(action => action.action), ['click', 'scroll']);
 });
