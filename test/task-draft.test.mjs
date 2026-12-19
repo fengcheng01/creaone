@@ -103,7 +103,11 @@ test('候选树只在临时索引里排除试改文件，采纳只认冻结的�
   // 被 Git 忽略的文件本来就不在候选里。
   assert.deepEqual(preview.files.map(file => file.filePath), ['a.txt', 'b.txt', 'c.txt']);
   const overrides = [{ path: 'c.txt', entry: null }, { path: 'a.txt', entry: (await entries(repo, agentTree)).get('a.txt') }];
-  const candidate = await trees.candidateTree(worktreePath, baseTree, overrides);
+  const candidate = await trees.candidateTree(repo, preview.tree, overrides);
+  // 候选只取决于给定的树对象：之后写到磁盘上的内容不会让它变化。
+  writeFileSync(join(worktreePath, 'late.txt'), '读取之后才保存的内容');
+  assert.equal(await trees.candidateTree(repo, preview.tree, overrides), candidate);
+  rmSync(join(worktreePath, 'late.txt'));
   assert.equal(git('ls-tree', '-r', '--name-only', candidate), '.gitignore\na.txt\nb.txt');
   assert.equal(git('show', candidate + ':a.txt'), 'Agent 改动');
   // 计算候选不改动工作树、分支、主工作区和登记引用。
@@ -128,7 +132,7 @@ test('候选树只在临时索引里排除试改文件，采纳只认冻结的�
   writeFileSync(join(second.worktreePath, 'a.txt'), '第二份 Agent 改动');
   await trees.diffWorktree(second.worktreePath, second.baseTree);
   writeFileSync(join(second.worktreePath, 'a.txt'), '试改');
-  const frozen = await trees.candidateTree(second.worktreePath, second.baseTree, []);
+  const frozen = (await trees.previewWorktree(repo, second.worktreePath, second.baseTree)).tree;
   writeFileSync(join(second.worktreePath, 'a.txt'), '送审之后的改动');
   await assert.rejects(trees.mergeWorktree(repo, second.worktreePath, second.baseTree, false,
     { candidate: { tree: frozen, overrides: [] } }), { code: 40001, message: '试改在送审后又有变化，无法采纳：请重新预览并送审' });
@@ -289,11 +293,15 @@ test('受管工作树的试改经预览确认后冻结为候选，采纳只合�
   assert.equal(latest.code, 0, latest.message);
 
   // 重启后草稿仍在：同一份预览重复提交不生成新候选，之后照常采纳。
+  // 冻结的候选登记在独立引用上，Git 不会回收它；Agent 原候选的引用保持不变。
+  const refs = git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/creaone/worktrees/' + sessionId + '/draft-task');
+  assert.equal(refs, `refs/creaone/worktrees/${sessionId}/draft-task/candidate ${latest.data.candidateTree}\nrefs/creaone/worktrees/${sessionId}/draft-task/ready ${git('rev-parse', 'refs/creaone/worktrees/' + sessionId + '/draft-task/ready')}`);
   await runtime.close();
   runtime = null;
   await start();
   const restored = (await api(tasksPath)).data.find(task => task.id === 'draft-task');
   assert.deepEqual(restored.draft, latest.data.task.draft);
+  assert.equal(git('cat-file', '-e', restored.draft.candidateTree + '^{tree}'), '');
   assert.deepEqual(restored.files.map(file => file.filePath), ['agent.txt', 'note.txt', 'trial.txt']);
   const afterRestart = await api(draftPath, 'POST', { confirmed: true, previewDigest: fresh.previewDigest });
   assert.equal(afterRestart.data.reused, true);
@@ -316,6 +324,8 @@ test('受管工作树的试改经预览确认后冻结为候选，采纳只合�
   assert.ok(merged.data.checkpointId);
   assert.equal(existsSync(tree.worktreePath), false);
   assert.equal(git('rev-parse', 'HEAD'), movedHead);
+  // 工作树清理后，这个任务的两个登记引用一并删除。
+  assert.equal(git('for-each-ref', 'refs/creaone/worktrees/' + sessionId + '/draft-task'), '');
   // 已采纳的任务不能再送审：按不能送审的原因报错，而不是提示预览过期。
   assert.equal((await api(draftPath)).data.canSubmit, false);
   assert.equal((await api(draftPath, 'POST', { confirmed: true, previewDigest: fresh.previewDigest })).code, 40001);
@@ -561,4 +571,69 @@ test('送审后把工作树改回 Agent 原始内容时，再次送审把候选�
   assert.equal(merged.code, 0, merged.message);
   assert.deepEqual(merged.data.mergedFiles, ['note.txt']);
   assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), 'Agent 改动');
+});
+
+test('预览复核之后、冻结候选之前的自动保存不会进入候选', { timeout: 60_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-task-draft-race-')));
+  const root = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const tree = await completedTask(data, root, {
+    sessionId, taskId: 'race-task', store, agentFiles: { 'note.txt': 'Agent 改动' },
+  });
+  store.close();
+  let runtime;
+  t.after(async () => { await runtime?.close(); rmSync(home, { recursive: true, force: true }); });
+  runtime = await startRuntime({ host: createKeychain(), home: data });
+  const api = async (path, method = 'GET', body) => (await fetch(runtime.config.baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  })).json();
+  const draftPath = '/sessions/' + sessionId + '/tasks/race-task/draft';
+  const mergePath = '/sessions/' + sessionId + '/tasks/race-task/merge';
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  writeFileSync(join(tree.worktreePath, 'trial.txt'), '确认过的试改');
+
+  // 送审会在仓库锁内把工作树再读一遍做复核。复核刚读完就模拟 IDE 自动保存：
+  // 候选如果在这之后又读一次磁盘，就会收进这份用户没有确认过的内容。
+  const previewWorktree = GitWorktrees.prototype.previewWorktree;
+  let reads = 0;
+  t.mock.method(GitWorktrees.prototype, 'previewWorktree', async function (repoRoot, worktreePath, baseTree) {
+    const captured = await previewWorktree.call(this, repoRoot, worktreePath, baseTree);
+    // 第 1 次是预览，第 2 次是送审在锁外的预检，第 3 次才是锁内的复核。
+    if (++reads === 3) {
+      writeFileSync(join(worktreePath, 'late.txt'), '复核之后自动保存的新文件');
+      writeFileSync(join(worktreePath, 'note.txt'), 'Agent 改动\n复核之后自动保存的修改');
+    }
+    return captured;
+  });
+  const preview = (await api(draftPath)).data;
+  assert.equal(preview.canSubmit, true, JSON.stringify(preview.blockers));
+  const submitted = await api(draftPath, 'POST', { confirmed: true, previewDigest: preview.previewDigest });
+  assert.equal(submitted.code, 0, submitted.message);
+  assert.equal(reads, 3);
+  // 候选等于用户确认过的那份内容：没有后来保存的文件，note.txt 仍是预览时的版本。
+  const candidate = submitted.data.task.draft.candidateTree;
+  assert.equal(git('ls-tree', '-r', '--name-only', candidate), 'note.txt\ntrial.txt');
+  assert.equal(git('show', candidate + ':note.txt'), 'Agent 改动');
+  assert.deepEqual(submitted.data.task.files.map(file => file.filePath), ['note.txt', 'trial.txt']);
+  assert.equal(git('rev-parse', `refs/creaone/worktrees/${sessionId}/race-task/candidate`), candidate);
+  // 磁盘上后来的改动既没有被带进候选，也不会在采纳时被悄悄丢掉：先要求重新预览。
+  const stale = await api(mergePath, 'POST', {});
+  assert.equal(stale.code, 40001);
+  assert.match(stale.message, /试改在送审后又有变化/u);
+  assert.equal(readFileSync(join(tree.worktreePath, 'note.txt'), 'utf8'), 'Agent 改动\n复核之后自动保存的修改');
+  // 撤掉自动保存的内容后，采纳合入的正是确认过的内容。
+  writeFileSync(join(tree.worktreePath, 'note.txt'), 'Agent 改动');
+  rmSync(join(tree.worktreePath, 'late.txt'));
+  const merged = await api(mergePath, 'POST', {});
+  assert.equal(merged.code, 0, merged.message);
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), 'Agent 改动');
+  assert.equal(readFileSync(join(root, 'trial.txt'), 'utf8'), '确认过的试改');
+  assert.equal(existsSync(join(root, 'late.txt')), false);
 });

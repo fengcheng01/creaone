@@ -1153,7 +1153,8 @@ export class OrchestratorEngine {
       excluded: [], blockers, canSubmit: false, previewDigest: '', previewedAt: now(),
     };
     const state = {
-      preview, agentEntries: null as Map<string, TreeEntry> | null, overrides: [] as AgentTaskDraft['overrides'],
+      preview, tree: '', agentEntries: null as Map<string, TreeEntry> | null,
+      overrides: [] as AgentTaskDraft['overrides'],
     };
     if (blockers.length) return state;
     let current: Awaited<ReturnType<GitWorktrees['previewWorktree']>>;
@@ -1192,7 +1193,9 @@ export class OrchestratorEngine {
       state.overrides.push({ path: file.filePath, entry: agentEntries?.get(file.filePath) ?? null });
       preview.excluded.push({ filePath: file.filePath, reason: `含疑似密钥（${secret}），未带入候选` });
     }
-    const candidateTree = await this.worktrees.candidateTree(task.worktreePath!, task.baseTree!, state.overrides);
+    // 预览清单与摘要都出自同一次读取到的树，之后的磁盘变化不进入预览。
+    state.tree = current.tree;
+    const candidateTree = await this.worktrees.candidateTree(repo!, current.tree, state.overrides);
     const changes = await changedFiles(repo!, task.baseTree!, candidateTree, '二进制文件，可采纳工作树版本');
     const changeStats = new Map(changes.map(file => [file.filePath, { additions: file.additions, deletions: file.deletions }]));
     state.agentEntries = agentEntries;
@@ -1221,7 +1224,8 @@ export class OrchestratorEngine {
   }
 
   /**
-   * 用户确认预览后，把工作树当前内容冻结为候选并登记到任务：不移动工作树、不切分支、不提交、不推送。
+   * 用户确认预览后，把预览时核对过的那份内容冻结为候选并登记到任务：不移动工作树、不切分支、不提交、不推送。
+   * 候选只从核对过的树对象生成，确认之后写到工作树里的内容不会进入候选，采纳时会提示重新预览。
    * 同一份预览重复提交不会生成新的候选；预览后试改或目标分支有变化时要求重新预览。
    */
   async draftSubmit(sessionId: string, taskId: string, input: DraftSubmitInput): Promise<DraftSubmitResult> {
@@ -1269,9 +1273,11 @@ export class OrchestratorEngine {
         ...checked.overrides,
         ...exclude.map(path => ({ path, entry: checked.agentEntries?.get(path) ?? null })),
       ];
-      const candidateTree = await this.worktrees.candidateTree(latest.worktreePath!, latest.baseTree!, overrides);
+      // 候选直接出自刚才核对过的树对象：复核之后才写到磁盘上的内容没有经过确认，不能进入候选。
+      const candidateTree = await this.worktrees.candidateTree(repo, checked.tree, overrides);
       const files = await changedFiles(repo, latest.baseTree!, candidateTree, '二进制文件，可采纳工作树版本');
       if (!files.length) throw new ApiError(40001, '候选没有可送审的改动');
+      await this.worktrees.markCandidate(repo, latest.worktreePath!, candidateTree);
       const draft: AgentTaskDraft = {
         candidateTree, previewDigest: preview.previewDigest, submittedAt: now(), excludeFiles: exclude, overrides,
         trialFiles: Math.max(0, preview.trial.files - exclude.length),

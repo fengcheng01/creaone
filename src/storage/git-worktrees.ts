@@ -125,13 +125,20 @@ export class GitWorktrees {
     return 'refs/creaone/worktrees/' + segment(basename(dirname(path))) + '/' + segment(basename(path)) + '/ready';
   }
 
+  private candidateRef(path: string) {
+    return 'refs/creaone/worktrees/' + segment(basename(dirname(path))) + '/' + segment(basename(path)) + '/candidate';
+  }
+
   private async agentCandidateTree(repoRoot: string, worktreePath: string) {
     // 任务完成时由 diffWorktree 写入的引用，等于 Agent 收尾那一刻的工作树内容。
     this.pathInPool(worktreePath);
     return text(await git(repoRoot, ['rev-parse', '--verify', this.readyRef(worktreePath)], { allowFailure: true })) || null;
   }
 
-  /** 只读预览：工作树当前内容相对基线的改动，以及 Agent 原候选的树；不更新任何引用。 */
+  /**
+   * 只读预览：工作树当前内容相对基线的改动，以及 Agent 原候选的树；不更新任何引用。
+   * `tree` 是这一次读取到的内容，之后的预览与送审都以它为准，不再读第二次。
+   */
   async previewWorktree(repoRoot: string, worktreePath: string, baseTree: string) {
     const tree = await this.worktreeTree(worktreePath, baseTree);
     const agentTree = await this.agentCandidateTree(repoRoot, worktreePath);
@@ -139,25 +146,43 @@ export class GitWorktrees {
   }
 
   /**
-   * 候选树：工作树当前内容去掉被排除的试改文件、并把指定文件换回 Agent 原候选的版本。
-   * 只在临时索引里计算，不改动工作树、分支、登记引用或主工作区。
+   * 候选树：在给定的树对象上去掉被排除的试改文件、把指定文件换回 Agent 原候选的版本。
+   * 只在临时索引里基于树对象计算，不读取工作树，所以读取之后才写入磁盘的内容进不了候选。
    */
-  async candidateTree(worktreePath: string, baseTree: string, overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }>) {
-    const current = await this.worktreeTree(worktreePath, baseTree);
-    if (!overrides.length) return current;
+  async candidateTree(repoRoot: string, tree: string, overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }>) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(tree)) throw denied();
+    if (!overrides.length) return tree;
     const directory = mkdtempSync(join(tmpdir(), 'creaone-draft-'));
     const options = { index: join(directory, 'index') };
     try {
-      await git(worktreePath, ['read-tree', current], options);
+      await git(repoRoot, ['read-tree', tree], options);
       for (const { path, entry } of overrides) {
         const key = relativeKey(path);
-        if (entry) await git(worktreePath, ['update-index', '--add', '--cacheinfo', entry.mode + ',' + entry.hash + ',' + key], options);
-        else await git(worktreePath, ['update-index', '--force-remove', '--', key], options);
+        if (!entry) {
+          await git(repoRoot, ['update-index', '--force-remove', '--', key], options);
+          continue;
+        }
+        // 排除项来自已登记的候选，这里只接受普通文件对象，不接受其它模式或畸形标识。
+        if (!/^100(?:644|755)$/u.test(entry.mode) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(entry.hash)) throw denied();
+        await git(repoRoot, ['update-index', '--add', '--cacheinfo', entry.mode + ',' + entry.hash + ',' + key], options);
       }
-      return (await git(worktreePath, ['write-tree'], options)).toString('utf8').trim();
+      return (await git(repoRoot, ['write-tree'], options)).toString('utf8').trim();
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  }
+
+  /** 按送审时记录的排除项，用工作树此刻的内容重算候选；用来发现送审之后工作树又有变化。 */
+  private async currentCandidateTree(repoRoot: string, worktreePath: string, baseTree: string,
+    overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }>) {
+    return this.candidateTree(repoRoot, await this.worktreeTree(worktreePath, baseTree), overrides);
+  }
+
+  /** 把冻结的候选树登记到工作树的候选引用：Git 不会回收它，重启后仍能按原样采纳。 */
+  async markCandidate(repoRoot: string, worktreePath: string, candidateTree: string) {
+    this.pathInPool(worktreePath);
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(candidateTree)) throw denied();
+    await git(repoRoot, ['update-ref', this.candidateRef(worktreePath), candidateTree]);
   }
 
   async diffWorktree(worktreePath: string, baseTree: string) {
@@ -177,7 +202,11 @@ export class GitWorktrees {
     candidate?: { tree: string; overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }> };
   } = {}) {
     if (detectGitRepo(repoRoot) !== repoRoot) throw denied();
-    const after = await this.candidateTree(worktreePath, baseTree, options.candidate?.overrides ?? []);
+    // 试改送审后的候选只认冻结的树；这里用磁盘上的当前内容重算一遍只是为了发现送审之后的变化，
+    // 实际合入的内容始终取自冻结的树对象。
+    const after = options.candidate
+      ? await this.currentCandidateTree(repoRoot, worktreePath, baseTree, options.candidate.overrides)
+      : await this.worktreeTree(worktreePath, baseTree);
     if (options.candidate) {
       if (after !== options.candidate.tree) {
         throw new ApiError(40001, '试改在送审后又有变化，无法采纳：请重新预览并送审');
@@ -282,6 +311,7 @@ export class GitWorktrees {
     if (cwd) {
       if (prune) await git(cwd, [...gitDir, 'worktree', 'prune', '--expire', 'now'], { allowFailure: true });
       await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
+      await git(cwd, [...gitDir, 'update-ref', '-d', this.candidateRef(path)], { allowFailure: true });
       await git(cwd, [...gitDir, 'branch', '-D', '--', branch], { allowFailure: true });
     }
     try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
