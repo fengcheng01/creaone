@@ -47,6 +47,7 @@ async function fixture(t, write) {
   mkdirSync(repo);
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
   git('config', 'user.name', 'CreaOne');
   git('config', 'user.email', 'creaone@example.invalid');
   writeFileSync(join(repo, 'base.txt'), '基线\n');

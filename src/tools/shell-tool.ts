@@ -847,7 +847,8 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       ];
       for (const candidate of protectedCandidates) {
         if (worktreeRoot && candidate.target === protectedHome && within(worktreeRoot, path)) continue;
-        if (within(path, candidate.target) && globPathCouldHit(expandedAbsolute, candidate.target)) {
+        const candidateTarget = resolve(root, candidate.target);
+        if (within(path, candidateTarget) && globPathCouldHit(expandedAbsolute, candidateTarget)) {
           hard = candidate.reason;
           break;
         }

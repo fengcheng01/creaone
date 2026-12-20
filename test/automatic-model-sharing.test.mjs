@@ -556,6 +556,7 @@ test('会话不创建手工连接也能自动选择模型服务中的模型并�
     name: 'DeepSeek', apiType: 'openai-compatible', baseUrl: up.url,
     apiKey: 'sk-deepseek-real', models: ['deepseek-chat'],
   });
+  await api('/harnesses/claude-code/config', 'PATCH', { executablePath: process.execPath });
   const connections = await api('/agent-model-connections');
   const automatic = connections.find(connection =>
     connection.providerId === provider.id && connection.supportedHarnesses.includes('claude-code'));

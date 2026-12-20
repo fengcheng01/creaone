@@ -38,7 +38,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   mkdirSync(bin);
   mkdirSync(join(global, 'bin'), { recursive: true });
   fakeCli(bin, 'npm', {
-    batch: [`if "%1"=="prefix" (echo ${global} & exit /b 0)`, 'exit /b 0'],
+    batch: [`if "%~1"=="prefix" (echo ${global} & exit /b 0)`, 'exit /b 0'],
     posix: [`if [ "$1" = "prefix" ]; then echo "${global}"; exit 0; fi`, 'exit 0'],
   });
   const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');
@@ -49,7 +49,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   // 13 秒成功证明首次下载已经和 12 秒 ACP 握手超时分离。
   fakeCli(join(global, 'bin'), 'mimo', {
     batch: [
-      'if not "%1"=="--version" exit /b 1',
+      'if not "%~1"=="--version" exit /b 1',
       `if not exist "${marker}" ping -n 14 127.0.0.1 >nul`,
       `if not exist "${marker}" type nul > "${marker}"`,
       'echo mimo-cli 1.4.0',
@@ -68,7 +68,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   // 下载命令确实失败时在安装阶段直接报告，不允许继续运行 ACP。
   fakeCli(join(global, 'bin'), 'mimo', {
     batch: [
-      `if "%1"=="acp" (echo called > "${acpCalled}" & exit /b 0)`,
+      `if "%~1"=="acp" (echo called > "${acpCalled}" & exit /b 0)`,
       'echo download failed 1>&2',
       'exit /b 1',
     ],
@@ -84,7 +84,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   // 超时和外部取消都必须在首次下载命令处结束，不能落入后续 ACP 握手。
   fakeCli(join(global, 'bin'), 'mimo', {
     batch: [
-      `if "%1"=="acp" (echo called > "${acpCalled}" & exit /b 0)`,
+      `if "%~1"=="acp" (echo called > "${acpCalled}" & exit /b 0)`,
       'ping -n 30 127.0.0.1 >nul',
       'echo mimo-cli 1.4.0',
     ],
@@ -125,7 +125,7 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   const marker = join(bin, 'fail');
   fakeCli(bin, 'npm', {
     batch: [
-      `if "%1"=="prefix" (echo ${global} & exit /b 0)`,
+      `if "%~1"=="prefix" (echo ${global} & exit /b 0)`,
       'echo npm warn deprecated',
       `if exist "${marker}" (echo npm error 403 Forbidden & exit /b 1)`,
       'exit /b 0',

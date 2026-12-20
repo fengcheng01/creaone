@@ -79,6 +79,7 @@ test('候选树只在临时索引里排除试改文件，采纳只认冻结的�
   mkdirSync(root);
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
   writeFileSync(join(root, 'a.txt'), '基线');
   writeFileSync(join(root, '.gitignore'), 'ignored.txt\n');
   git('add', '.');
@@ -167,6 +168,7 @@ test('受管工作树的试改经预览确认后冻结为候选，采纳只合�
   const commit = message => git('-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'user.name=CreaOne',
     '-c', 'user.email=test@creaone.local', 'commit', '-q', '-m', message);
   git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
   writeFileSync(join(root, 'note.txt'), '基线');
   writeFileSync(join(root, '.gitignore'), 'ignored.txt\n');
   git('add', '.');
@@ -337,6 +339,7 @@ test('没有试改、没有受管工作树或所属运行未结束时不能送�
   const data = join(home, 'data');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
+  execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
   writeFileSync(join(root, 'note.txt'), '基线');
   const store = new Store(data);
   const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
@@ -374,6 +377,7 @@ test('所属自由编排尚未结束时预览和送审接口都拒绝单独换�
   const data = join(home, 'data');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
+  execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
   writeFileSync(join(root, 'note.txt'), '基线');
   const store = new Store(data);
   const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
@@ -419,6 +423,7 @@ test('试改送审把新候选登记到所属阶段并作废旧验证，手动�
   const data = join(home, 'data');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
+  execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
   writeFileSync(join(root, 'note.txt'), '基线');
   const store = new Store(data);
   const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
@@ -576,6 +581,7 @@ test('送审后把工作树改回 Agent 原始内容时，再次送审把候选�
   const data = join(home, 'data');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
+  execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
   writeFileSync(join(root, 'note.txt'), '基线');
   const store = new Store(data);
   const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
@@ -624,6 +630,7 @@ test('预览复核之后、冻结候选之前的自动保存不会进入候选',
   const data = join(home, 'data');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
+  execFileSync('git', ['-C', root, 'config', 'core.autocrlf', 'false']);
   writeFileSync(join(root, 'note.txt'), '基线');
   const store = new Store(data);
   const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
