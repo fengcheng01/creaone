@@ -33,10 +33,11 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const bin = join(temp, 'bin');
   const global = join(temp, 'global');
+  const globalBin = windows ? global : join(global, 'bin');
   const marker = join(temp, 'downloaded');
   const acpCalled = join(temp, 'acp-called');
   mkdirSync(bin);
-  mkdirSync(join(global, 'bin'), { recursive: true });
+  mkdirSync(globalBin, { recursive: true });
   fakeCli(bin, 'npm', {
     batch: [`if "%~1"=="prefix" (echo ${global} & exit /b 0)`, 'exit /b 0'],
     posix: [`if [ "$1" = "prefix" ]; then echo "${global}"; exit 0; fi`, 'exit 0'],
@@ -47,7 +48,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   t.after(() => { process.env[pathKey] = originalPath; });
 
   // 13 秒成功证明首次下载已经和 12 秒 ACP 握手超时分离。
-  fakeCli(join(global, 'bin'), 'mimo', {
+  fakeCli(globalBin, 'mimo', {
     batch: [
       'if not "%~1"=="--version" exit /b 1',
       `if not exist "${marker}" ping -n 14 127.0.0.1 >nul`,
@@ -66,7 +67,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   assert.match(installed.executablePath, /mimo(?:\.cmd)?$/u);
 
   // 下载命令确实失败时在安装阶段直接报告，不允许继续运行 ACP。
-  fakeCli(join(global, 'bin'), 'mimo', {
+  fakeCli(globalBin, 'mimo', {
     batch: [
       `if "%~1"=="acp" (echo called > "${acpCalled}" & exit /b 0)`,
       'echo download failed 1>&2',
@@ -82,7 +83,7 @@ test('MiMo 首次下载使用独立超时，失败不进入 ACP，且可被取�
   assert.equal(existsSync(acpCalled), false);
 
   // 超时和外部取消都必须在首次下载命令处结束，不能落入后续 ACP 握手。
-  fakeCli(join(global, 'bin'), 'mimo', {
+  fakeCli(globalBin, 'mimo', {
     batch: [
       `if "%~1"=="acp" (echo called > "${acpCalled}" & exit /b 0)`,
       'ping -n 30 127.0.0.1 >nul',
@@ -115,9 +116,10 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-harness-install-')));
   const bin = join(temp, 'bin');
   const global = join(temp, 'global');
+  const globalBin = windows ? global : join(global, 'bin');
   const empty = join(temp, 'empty');
   mkdirSync(bin);
-  mkdirSync(join(global, 'bin'), { recursive: true });
+  mkdirSync(globalBin, { recursive: true });
   mkdirSync(empty);
   const fallbackEnv = { ...process.env, PATH: '' };
   const finderNpm = process.platform === 'darwin' ? resolveCliExecutable('npm', '', fallbackEnv) : null;
@@ -187,12 +189,12 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   // 目标可执行文件就位即视为成功，同时返回可执行路径与重新探测出的引擎状态。
   // PATH 中的旧同名入口故意保留，安装器仍必须选择实际 npm 全局目录里的新版本。
   fakeCli(bin, 'codex', { batch: ['echo codex-cli 0.1.0'], posix: ['echo "codex-cli 0.1.0"'] });
-  fakeCli(join(global, 'bin'), 'codex', { batch: ['echo codex-cli 0.50.0'], posix: ['echo "codex-cli 0.50.0"'] });
+  fakeCli(globalBin, 'codex', { batch: ['echo codex-cli 0.50.0'], posix: ['echo "codex-cli 0.50.0"'] });
   const done = await install('codex');
   assert.equal(done.code, 0, done.message);
   assert.equal(done.data.result.installed, true);
   assert.equal(done.data.result.command, npmCommand);
-  assert.equal(done.data.result.executablePath, realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
+  assert.equal(done.data.result.executablePath, realpathSync.native(join(globalBin, windows ? 'codex.cmd' : 'codex')));
   assert.equal(done.data.harness.id, 'codex');
   assert.equal(done.data.harness.available, true);
   assert.equal(done.data.harness.version, '0.50.0');
@@ -205,7 +207,7 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
     const persisted = await api('/harnesses', undefined, 'GET');
     assert.equal(persisted.data.find(item => item.id === 'codex').version, '0.50.0');
     assert.equal(persisted.data.find(item => item.id === 'codex').executablePath,
-      realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
+      realpathSync.native(join(globalBin, windows ? 'codex.cmd' : 'codex')));
   } finally {
     process.env[pathKey] = originalPath;
   }
@@ -216,19 +218,19 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   assert.equal(manual.data.executablePath, manualPath);
   const reinstalled = await install('codex');
   assert.equal(reinstalled.data.result.executablePath,
-    realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
+    realpathSync.native(join(globalBin, windows ? 'codex.cmd' : 'codex')));
   assert.equal(reinstalled.data.harness.executablePath, manualPath);
   assert.equal(reinstalled.data.harness.version, '0.1.0');
 
   // Qoder 的 npm 兼容包依赖 postinstall，安装白名单单独放行脚本，其他引擎仍保持禁用。
-  fakeCli(join(global, 'bin'), 'qoder', { batch: ['echo qoder-cli 1.1.112'], posix: ['echo "qoder-cli 1.1.112"'] });
+  fakeCli(globalBin, 'qoder', { batch: ['echo qoder-cli 1.1.112'], posix: ['echo "qoder-cli 1.1.112"'] });
   const qoder = await install('qoder');
   assert.equal(qoder.code, 0, qoder.message);
   assert.equal(qoder.data.result.installed, true);
   assert.equal(qoder.data.result.command, 'npm install -g --force --no-audit --no-fund @qoder-ai/qodercli@latest');
-  assert.equal(qoder.data.result.executablePath, realpathSync.native(join(global, 'bin', windows ? 'qoder.cmd' : 'qoder')));
+  assert.equal(qoder.data.result.executablePath, realpathSync.native(join(globalBin, windows ? 'qoder.cmd' : 'qoder')));
 
-  fakeCli(join(global, 'bin'), 'qodercn', {
+  fakeCli(globalBin, 'qodercn', {
     batch: ['echo qoder-cn-cli 1.2.0'],
     posix: ['echo "qoder-cn-cli 1.2.0"'],
   });
@@ -237,13 +239,13 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   assert.equal(qoderCn.data.result.installed, true);
   assert.equal(qoderCn.data.result.command, 'npm install -g --force --no-audit --no-fund @qodercn-ai/qoderclicn@latest');
   assert.equal(qoderCn.data.result.executablePath,
-    realpathSync.native(join(global, 'bin', windows ? 'qodercn.cmd' : 'qodercn')));
+    realpathSync.native(join(globalBin, windows ? 'qodercn.cmd' : 'qodercn')));
   assert.equal(qoderCn.data.harness.id, 'qoder-cn');
 
   // 清除手动路径后，后续重装失败必须保留安装器上次验证成功的自动入口。
   const automatic = await api('/harnesses/codex/config', { executablePath: '' }, 'PATCH');
   assert.equal(automatic.code, 0, automatic.message);
-  assert.equal(automatic.data.executablePath, realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
+  assert.equal(automatic.data.executablePath, realpathSync.native(join(globalBin, windows ? 'codex.cmd' : 'codex')));
   writeFileSync(marker, 'failed');
   assert.equal((await install('codex')).code, 50001, '旧版本仍在时，安装失败不能报成功');
   process.env[pathKey] = empty;
@@ -253,7 +255,7 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
     assert.equal(preserved.available, true);
     assert.equal(preserved.version, '0.50.0');
     assert.equal(preserved.executablePath,
-      realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
+      realpathSync.native(join(globalBin, windows ? 'codex.cmd' : 'codex')));
   } finally {
     process.env[pathKey] = originalPath;
   }
