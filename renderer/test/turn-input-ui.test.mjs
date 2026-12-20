@@ -262,7 +262,7 @@ test("轮次能力与操作变化都有订阅，重连与回到窗口时重新�
   assert.match(workbench, /onTurnInputCapabilitiesChanged: \(\) => \{[\s\S]*?if \(activeSessionIdRef\.current !== sid\) return;[\s\S]*?void refreshTurnInput\(sid\)/u);
   assert.match(workbench, /onTurnInputChanged: \(\) => \{[\s\S]*?if \(activeSessionIdRef\.current !== sid\) return;[\s\S]*?void refreshTurnInput\(sid\)/u);
   assert.match(workbench, /onOpen: \(\) => \{\s*if \(activeSessionIdRef\.current !== sid\) return;\s*void refreshQueue\(sid\);\s*void refreshTurnInput\(sid\);/u);
-  assert.match(workbench, /const unsubscribe = window\.creaoneHost\?\.onActivityChanged[\s\S]{0,600}\[activeSessionId, runtimeStatus, syncPendingApprovals, refreshTurnInput\]/u);
+  assert.match(workbench, /const unsubscribe = window\.creaoneHost\?\.onActivityChanged[\s\S]{0,600}\[activeSessionId, runtimeStatus, refreshApprovalsFromSignal, refreshTurnInput\]/u);
   assert.match(chatStage, /priorityPending=\{Boolean\(pendingStopAndSend\(turnInput\)\)\}/u);
   assert.match(queueBar, /disabled=\{busy \|\| !!draft \|\| priorityPending/u);
   // 契约里的原因码要透传到界面，界面按原因码而不是文案处理。

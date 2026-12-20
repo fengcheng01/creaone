@@ -291,3 +291,69 @@ test("无更新成功时失败进入 error，手动重新检查推进代次并�
   assert.equal(coordinator.markLoadError("session-a", "session-a", first.request), false);
   assert.equal(coordinator.getLoadState("session-a"), "ready");
 });
+
+test("第二次审批查询途中触发窗口焦点回调后再失败，仅最新代次拿到 stale=false 接管有界重试", async () => {
+  const coordinator = new ApprovalSnapshotCoordinator();
+  const first = deferred();
+  const second = deferred();
+  let loads = 0;
+  const options = {
+    sessionId: "session-a",
+    activeSessionId: () => "session-a",
+    load: async () => {
+      const idx = loads;
+      loads += 1;
+      return idx === 0 ? first.promise : second.promise;
+    },
+    apply: () => {}
+  };
+
+  // 第 1 次查询失败前先排入一个合并刷新，使 flight 用尽内部一次重试并进入第 2 次查询。
+  const initialCall = coordinator.syncWithOutcome(options);
+  const retryTrigger = coordinator.syncWithOutcome(options);
+  first.reject(new Error("transient-1"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(loads, 2);
+
+  // 第 2 次查询途中触发窗口焦点回调，加入同一在途 flight 后第 2 次也失败。
+  const focusCall = coordinator.syncWithOutcome(options);
+  second.reject(new Error("transient-2"));
+  const [initialOutcome, retryOutcome, focusOutcome] = await Promise.all([initialCall, retryTrigger, focusCall]);
+
+  assert.equal(loads, 2);
+  assert.equal(initialOutcome.applied, false);
+  assert.equal(retryOutcome.applied, false);
+  assert.equal(focusOutcome.applied, false);
+  // 旧调用方全部标为过期，唯有最新焦点代次接管后续有界重试或收敛为 error。
+  assert.equal(initialOutcome.stale, true);
+  assert.equal(retryOutcome.stale, true);
+  assert.equal(focusOutcome.stale, false);
+  assert.equal(coordinator.markLoadError("session-a", "session-a", focusOutcome.request), true);
+  assert.equal(coordinator.getLoadState("session-a"), "error");
+});
+
+test("审批已 ready 后，窗口焦点静默刷新失败不会把 ready 倒退回 error", async () => {
+  const coordinator = new ApprovalSnapshotCoordinator();
+  const applied = [];
+  const ok = await coordinator.syncWithOutcome({
+    sessionId: "session-a",
+    activeSessionId: () => "session-a",
+    load: async () => ["A"],
+    apply: snapshot => applied.push(snapshot)
+  });
+  assert.equal(ok.applied, true);
+  assert.equal(coordinator.getLoadState("session-a"), "ready");
+
+  const focusFailed = await coordinator.syncWithOutcome({
+    sessionId: "session-a",
+    activeSessionId: () => "session-a",
+    load: async () => {
+      throw new Error("offline");
+    },
+    apply: () => {}
+  });
+  assert.equal(focusFailed.applied, false);
+  assert.equal(focusFailed.stale, true);
+  assert.equal(coordinator.markLoadError("session-a", "session-a", focusFailed.request), false);
+  assert.equal(coordinator.getLoadState("session-a"), "ready");
+});

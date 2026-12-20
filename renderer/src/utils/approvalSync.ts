@@ -26,6 +26,7 @@ export interface ApprovalSyncOutcome {
 
 interface SnapshotFlight {
   pending: boolean;
+  latestTicket: number;
   promise: Promise<ApprovalSyncOutcome>;
 }
 
@@ -94,7 +95,7 @@ export class ApprovalSnapshotCoordinator {
     const track = this.loadTracks.get(sessionId);
     if (!track) return false;
     // 更新的请求已经成功收敛到 ready，或已有更新的在途请求，则旧失败不得倒退状态。
-    if (track.state === "ready" && track.appliedRequest >= request) return false;
+    if (track.state === "ready") return false;
     if (request < track.latestRequest) return false;
     return true;
   }
@@ -120,20 +121,23 @@ export class ApprovalSnapshotCoordinator {
 
   /**
    * 同一会话只保留一个在途补拉，并返回精确的代次结果，供调用方判定是否允许进入 error。
+   * 当多个调用方合并进同一在途请求时，失败退出仅由最新代次拿到 stale: false 并接管有界重试。
    */
   syncWithOutcome<T>(options: ApprovalSnapshotSyncOptions<T>): Promise<ApprovalSyncOutcome> {
     const ticket = this.beginLoad(options.sessionId);
     const existing = this.flights.get(options.sessionId);
     if (existing) {
       existing.pending = true;
+      existing.latestTicket = Math.max(existing.latestTicket, ticket.request);
       return existing.promise.then((outcome) => ({
         ...outcome,
-        stale: outcome.stale || outcome.request < ticket.request,
+        stale: outcome.stale || outcome.request !== ticket.request,
       }));
     }
 
     const flight: SnapshotFlight = {
       pending: true,
+      latestTicket: ticket.request,
       promise: Promise.resolve({ applied: false, stale: false, request: ticket.request }),
     };
     this.flights.set(options.sessionId, flight);
@@ -144,7 +148,7 @@ export class ApprovalSnapshotCoordinator {
       try {
         while (flight.pending) {
           if (options.activeSessionId() !== options.sessionId) {
-            return { applied, stale: true, request: lastRequest };
+            return { applied, stale: true, request: Math.max(lastRequest, flight.latestTicket) };
           }
           flight.pending = false;
           const token = this.beginSnapshot(options.sessionId);
@@ -157,12 +161,13 @@ export class ApprovalSnapshotCoordinator {
               failureRetryUsed = true;
               continue;
             }
-            const stale = !this.canMarkError(options.sessionId, options.activeSessionId(), lastRequest);
-            return { applied, stale, request: lastRequest };
+            const settledRequest = Math.max(lastRequest, flight.latestTicket);
+            const stale = !this.canMarkError(options.sessionId, options.activeSessionId(), settledRequest);
+            return { applied, stale, request: settledRequest };
           }
           if (!this.accepts(token, options.activeSessionId())) {
             if (options.activeSessionId() !== options.sessionId) {
-              return { applied, stale: true, request: lastRequest };
+              return { applied, stale: true, request: Math.max(lastRequest, flight.latestTicket) };
             }
             flight.pending = true;
             continue;
@@ -171,14 +176,17 @@ export class ApprovalSnapshotCoordinator {
           options.apply(snapshot);
           applied = true;
         }
-        return { applied, stale: false, request: lastRequest };
+        return { applied, stale: false, request: Math.max(lastRequest, flight.latestTicket) };
       } finally {
         if (this.flights.get(options.sessionId) === flight) {
           this.flights.delete(options.sessionId);
         }
       }
     })();
-    return flight.promise;
+    return flight.promise.then((outcome) => ({
+      ...outcome,
+      stale: outcome.stale || outcome.request !== ticket.request,
+    }));
   }
 
   /**
