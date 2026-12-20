@@ -290,7 +290,8 @@ test("顶栏三段视图使用稳定 data-view 选择器、复用自由流程离
   assert.match(taskCenterSource, /const isCurrent = \(\) => queue\.isCurrent\(requestId\)/);
   assert.match(taskCenterSource, /navigationRequestId: requestId/);
   assert.doesNotMatch(taskCenterSource, /let cancelled = false;[\s\S]{0,120}confirmLeaveBeforeNavigation/);
-  assert.match(dagOverlaySource, /if \(busy \|\| pending\)[\s\S]*target\.afterCancel\?\.\(\)/);
+  assert.match(dagOverlaySource, /if \(pending\)[\s\S]*target\.afterCancel\?\.\(\)/);
+  assert.match(dagOverlaySource, /if \(busy\)[\s\S]*savingPromiseRef\.current/);
   assert.match(dagOverlaySource, /isCloseDestination\(pending\)[\s\S]*pending\.afterCancel\?\.\(\)/);
   assert.doesNotMatch(dagOverlaySource, /deferredCloseRef/);
   assert.match(dagOverlaySource, /onCancel=\{cancelPendingNavigation\}/);
@@ -300,4 +301,10 @@ test("顶栏三段视图使用稳定 data-view 选择器、复用自由流程离
   assert.match(verifyScript, /\[data-view="orchestrator"\]/);
   assert.match(verifyScript, /\[data-view="dag"\]/);
   assert.doesNotMatch(appCss, /\.titlebar-flow-entry/);
+});
+
+test("切换会话引擎不再弹右下角成功 Toast，但保留失败提示与真实生效说明", () => {
+  const workbench = read("../src/stores/workbench.tsx");
+  assert.doesNotMatch(workbench, /已切换会话引擎为/);
+  assert.match(workbench, /切换会话引擎失败/);
 });

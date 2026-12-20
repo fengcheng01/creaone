@@ -4811,10 +4811,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           }));
         }
-        const toLabel = resolveHarnessDisplayMeta(res.toHarness, harnesses).shortLabel;
-        if (res.switched) {
-          pushToast(`已切换会话引擎为「${toLabel}」`);
-        }
         return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "切换会话引擎失败";

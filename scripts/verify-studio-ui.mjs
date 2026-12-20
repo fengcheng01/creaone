@@ -44,6 +44,15 @@ async function checkUI(width) {
   await wait(() => innerWidth === width && $('.titlebar-view-tab'), '未进入工作台');
   if (width === 634) {
     const sidebar = $('[aria-label="切换侧栏"]');
+    // 634px 窄窗口下，右下角不应残留“已切换会话引擎为”成功 Toast 遮挡发送按钮。
+    const sendBtn = $('.send-btn');
+    if (sendBtn) {
+      const rect = sendBtn.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        check(Boolean(hit && sendBtn.contains(hit)), '634px 窄窗口下发送按钮被遮挡: ' + (hit?.className || 'null'));
+      }
+    }
     if (sidebar.getAttribute('aria-expanded') === 'false') {
       sidebar.click();
       await sleep(350);
