@@ -1,12 +1,80 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { Store } from '../src/storage/db.ts';
-import { captureTree, changedFiles, detectGitRepo, GitCheckpoints } from '../src/storage/git-checkpoints.ts';
+import { captureTree, changedFiles, detectGitRepo, detectGitRepoAsync, GitCheckpoints } from '../src/storage/git-checkpoints.ts';
+
+test('只读仓库定位在目录和 Git 标记变化后重新探测，失败结果不缓存', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-git-detect-cache-'));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const parent = join(home, 'repo');
+  const child = join(parent, 'sub');
+  const canonical = value => realpathSync.native(value);
+  mkdirSync(child, { recursive: true });
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git(parent, 'init', '-q');
+
+  assert.equal(await detectGitRepoAsync(child), canonical(parent));
+  renameSync(join(parent, '.git'), join(parent, '.git-disabled'));
+  git(child, 'init', '-q');
+  assert.equal(await detectGitRepoAsync(child), canonical(child));
+
+  renameSync(join(child, '.git'), join(child, '.git-disabled'));
+  assert.equal(await detectGitRepoAsync(child), null);
+  renameSync(join(child, '.git-disabled'), join(child, '.git'));
+  assert.equal(await detectGitRepoAsync(child), canonical(child));
+
+  const simple = join(home, 'simple');
+  const moved = join(home, 'moved');
+  mkdirSync(simple);
+  git(simple, 'init', '-q');
+  assert.equal(await detectGitRepoAsync(simple), canonical(simple));
+  renameSync(simple, moved);
+  assert.equal(await detectGitRepoAsync(simple), null);
+  assert.equal(await detectGitRepoAsync(moved), canonical(moved));
+});
+
+test('同一目录的并发只读仓库探测共用一次 Git 子进程', { skip: process.platform === 'win32' }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-git-detect-coalesce-'));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const root = join(home, 'repo');
+  const bin = join(home, 'bin');
+  const log = join(home, 'git.log');
+  mkdirSync(root);
+  mkdirSync(bin);
+  const canonicalRoot = realpathSync.native(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const wrapper = join(bin, 'git');
+  writeFileSync(wrapper, `#!/bin/sh\nprintf 'call\\n' >> "$CREAONE_TEST_GIT_LOG"\nexec '${realGit}' "$@"\n`);
+  chmodSync(wrapper, 0o755);
+  writeFileSync(log, '');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'src/storage/git-checkpoints.ts')).href;
+  const script = `
+    import { readFileSync } from "node:fs";
+    const { detectGitRepoAsync } = await import(${JSON.stringify(moduleUrl)});
+    const values = await Promise.all(Array.from({ length: 8 }, () => detectGitRepoAsync(process.env.TEST_REPO)));
+    const calls = readFileSync(process.env.CREAONE_TEST_GIT_LOG, "utf8").split("\\n").filter(Boolean).length;
+    process.stdout.write(JSON.stringify({ values, calls }));
+  `;
+  const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: bin + delimiter + (process.env.PATH ?? ''),
+      CREAONE_TEST_GIT_LOG: log,
+      TEST_REPO: root,
+    },
+  });
+  assert.deepEqual(JSON.parse(output), { values: Array(8).fill(canonicalRoot), calls: 1 });
+});
 
 test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复并清理 ref', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-'));

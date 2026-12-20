@@ -29,7 +29,7 @@ import { workflowRoleEvidence, workflowValidationBlockers } from '../../common/w
 import { workflowRecoveryHistoryMarkdown, workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
-import { detectGitRepo } from '../storage/git-checkpoints.ts';
+import { detectGitRepoAsync } from '../storage/git-checkpoints.ts';
 import { fileInfo, workspacePath } from '../platform/paths.ts';
 import { normalizeAttachments, pathAttachment } from './attachment-prompt.ts';
 import type { AttachmentStore } from './attachments.ts';
@@ -137,7 +137,7 @@ async function captureChangedFileFingerprint(
   rootPath: string | null,
   files: string[],
 ): Promise<WorkspaceFingerprintCapture> {
-  const normalized = workspaceRelativeFiles(rootPath, files);
+  const normalized = await workspaceRelativeFiles(rootPath, files);
   if (!normalized?.length) return { reason: '本次运行没有可核验的文件改动' };
   const values = await Promise.all(normalized.sort().map(async filePath => ({
     filePath,
@@ -185,12 +185,12 @@ async function captureReviewWorkspaceSnapshot(
   return { scope: 'none', reason: full.reason + '；' + scoped.reason };
 }
 
-function changedWorkspaceFiles(run: Pick<WorkflowRun, 'stages'>, rootPath: string | null) {
+async function changedWorkspaceFiles(run: Pick<WorkflowRun, 'stages'>, rootPath: string | null) {
   const files = [...run.stages]
     .reverse()
     .filter(stage => stage.status === 'completed' && (stage.phase === 'implementing' || stage.phase === 'fixing'))
     .flatMap(stage => (stage.files ?? []).map(file => file.filePath));
-  return workspaceRelativeFiles(rootPath, files) ?? [];
+  return await workspaceRelativeFiles(rootPath, files) ?? [];
 }
 
 const reviewScopeFileLimit = 40;
@@ -299,9 +299,9 @@ async function fingerprintWorkspaceFile(rootPath: string | null, filePath: strin
 }
 
 /** 编排任务返回的 Git 路径相对仓库根，而文件指纹始终相对当前工作区根。这里只转换一次并拒绝越界。 */
-function workspaceRelativeFiles(rootPath: string | null, files: string[]) {
+async function workspaceRelativeFiles(rootPath: string | null, files: string[]) {
   if (!rootPath) return files.length ? undefined : [];
-  const repo = detectGitRepo(rootPath);
+  const repo = await detectGitRepoAsync(rootPath);
   const normalized: string[] = [];
   for (const file of files.filter(Boolean)) {
     if (isAbsolute(file)) return undefined;
@@ -314,7 +314,7 @@ function workspaceRelativeFiles(rootPath: string | null, files: string[]) {
 }
 
 async function captureFileFingerprints(rootPath: string | null, files: string[]) {
-  const unique = workspaceRelativeFiles(rootPath, files) ?? [];
+  const unique = await workspaceRelativeFiles(rootPath, files) ?? [];
   const values = await Promise.all(unique.map(filePath => fingerprintWorkspaceFile(rootPath, filePath)));
   return values.filter((value): value is WorkflowFileFingerprint => value !== null);
 }
@@ -1243,7 +1243,7 @@ export class WorkflowPipelineEngine {
       }
     }
     const workspace = this.store.workspace(run.workspaceId);
-    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(await detectGitRepoAsync(workspace.rootPath));
     const phase: WorkflowStageRecord['phase'] = role === 'planner' ? 'planning' : role === 'reviewer' ? 'reviewing' : 'implementing';
     const controller = slot.controller;
     const context: OrchestratorContext = {
@@ -1423,7 +1423,7 @@ export class WorkflowPipelineEngine {
     let pendingIssues = lastReview?.issues.filter(unresolved) ?? [];
     const plannedRun = extra > 0 ? { ...run, maxRounds: raisedRounds } : run;
     const workspace = this.store.workspace(plannedRun.workspaceId);
-    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(await detectGitRepoAsync(workspace.rootPath));
     const controller = slot.controller;
     const context: OrchestratorContext = {
       sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
@@ -2145,7 +2145,7 @@ export class WorkflowPipelineEngine {
       if (stage.changeApplied === false || (isolated && stage.changeApplied !== true)) return false;
       const files = [...new Set((stage.files ?? []).map(file => file.filePath).filter(Boolean))];
       if (!files.length) return stage.changeApplied === true;
-      const workspaceFiles = workspaceRelativeFiles(rootPath, files);
+      const workspaceFiles = await workspaceRelativeFiles(rootPath, files);
       const expected = stage.fileFingerprints ?? [];
       const captured = new Set(expected.map(item => item.filePath));
       if (!workspaceFiles || !workspaceFiles.every(filePath => captured.has(filePath)) || !expected.length) return false;
@@ -2821,7 +2821,7 @@ export class WorkflowPipelineEngine {
     if (scope === 'none') return 'unverified';
     const current = await captureReviewWorkspaceSnapshot(
       rootPath,
-      changedWorkspaceFiles(execution.run, rootPath),
+      await changedWorkspaceFiles(execution.run, rootPath),
       scope,
     );
     if (!current.fingerprint) return 'unverified';
@@ -2904,7 +2904,7 @@ export class WorkflowPipelineEngine {
         this.reviewerEvidenceContext(execution.run) + '\n\n' +
         this.rolePlanContext(execution.run, 'reviewer');
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const changedFiles = changedWorkspaceFiles(execution.run, rootPath);
+      const changedFiles = await changedWorkspaceFiles(execution.run, rootPath);
       const attemptReviewInstructions = reviewInstructions + reviewScopeHint(changedFiles);
       const startingSnapshot = await captureReviewWorkspaceSnapshot(rootPath, changedFiles);
       const startingFingerprint = startingSnapshot.fingerprint;
@@ -3265,7 +3265,7 @@ export class WorkflowPipelineEngine {
   private async resumePhases(execution: Execution, interruptedPhase: string): Promise<RunEnd> {
     const { mode, profileSnapshot: profile, workspaceId } = execution.run;
     const workspace = this.store.workspace(workspaceId);
-    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(await detectGitRepoAsync(workspace.rootPath));
     execution.verifiedAppliedStages = await this.verifyAppliedStages(execution, isolated);
     if (mode !== 'review_only') {
       const hasPlan = await this.planReuseVerified(execution.run);
@@ -3407,7 +3407,7 @@ export class WorkflowPipelineEngine {
   private async runPhases(execution: Execution): Promise<RunEnd> {
     const { mode, profileSnapshot: profile, maxRounds, workspaceId } = execution.run;
     const workspace = this.store.workspace(workspaceId);
-    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(await detectGitRepoAsync(workspace.rootPath));
     if (mode !== 'review_only') {
       const planned = await this.planningPhase(execution, false);
       if (planned) return planned;

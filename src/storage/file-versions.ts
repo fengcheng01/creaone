@@ -11,7 +11,7 @@ import type {
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
 import { readFileState, hash } from './file-state.ts';
-import { detectGitRepo, git } from './git-checkpoints.ts';
+import { detectGitRepoAsync, git } from './git-checkpoints.ts';
 import { indexCheckpointPaths, indexFileSources, sourcePath } from './file-sources.ts';
 import { movedFrom, movesTo } from './file-moves.ts';
 import { hasContent, readContent } from './version-content.ts';
@@ -186,7 +186,7 @@ export async function readVersion(store: Store, home: string, sid: string, path:
   }
   if (!root || (type !== 'before' && type !== 'after')) throw unavailable();
   const record = store.checkpoint(id);
-  if (!record?.afterTree || record.sessionId !== sid || detectGitRepo(root) !== record.repoRoot) throw unavailable();
+  if (!record?.afterTree || record.sessionId !== sid || await detectGitRepoAsync(root) !== record.repoRoot) throw unavailable();
   const key = relative(record.repoRoot, target).split(sep).join('/');
   const entry = record.files.find(file => file.filePath === key);
   if (!entry || (type === 'before' ? entry.isNew : entry.isDeleted)) throw unavailable();

@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
@@ -21,6 +21,16 @@ const gitFailure = () => new ApiError(50001, 'Git 检查点操作失败，请检
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
 let gitExecutable: string | undefined;
 const findGit = () => gitExecutable ??= resolveCliExecutable('git') ?? undefined;
+const repositoryCacheLimit = 64;
+const repositoryCacheTtlMs = 15_000;
+type CachedRepository = {
+  root: string;
+  repo: string;
+  signature: string;
+  expiresAt: number;
+};
+const repositoryCache = new Map<string, CachedRepository>();
+const repositoryProbes = new Map<string, Promise<string | null>>();
 
 function gitArgs(args: string[]) {
   return ['--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false',
@@ -40,6 +50,133 @@ export function detectGitRepo(root: string | null): string | null {
   } catch {
     return null;
   }
+}
+
+function repositoryCacheKey(root: string) {
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return resolve(root);
+  }
+}
+
+function repositorySignature(root: string, repo: string) {
+  const rootInfo = lstatSync(root);
+  const marker = join(repo, '.git');
+  const markerInfo = lstatSync(marker);
+  const content = markerInfo.isFile() ? readFileSync(marker, 'utf8') : '';
+  return [
+    rootInfo.dev, rootInfo.ino, rootInfo.mtimeMs, rootInfo.ctimeMs,
+    markerInfo.dev, markerInfo.ino, markerInfo.mtimeMs, markerInfo.ctimeMs,
+    markerInfo.size, content,
+  ].join('\0');
+}
+
+function cachedGitRepo(key: string) {
+  const cached = repositoryCache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= Date.now()) {
+    repositoryCache.delete(key);
+    return undefined;
+  }
+  try {
+    if (cached.signature !== repositorySignature(key, cached.repo)) {
+      repositoryCache.delete(key);
+      return undefined;
+    }
+  } catch {
+    repositoryCache.delete(key);
+    return undefined;
+  }
+  repositoryCache.delete(key);
+  repositoryCache.set(key, cached);
+  return cached.repo;
+}
+
+function probeGitRepo(root: string): Promise<string | null> {
+  const executable = findGit();
+  if (!executable) return Promise.resolve(null);
+  return new Promise(resolveProbe => {
+    execFile(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+      cwd: root, env: gitEnv, encoding: 'utf8', timeout: 3000, windowsHide: true,
+    }, (error, stdout) => {
+      if (error) {
+        resolveProbe(null);
+        return;
+      }
+      try {
+        const repo = realpathSync.native(stdout.replace(/\r?\n$/u, ''));
+        resolveProbe(within(repo, root) ? repo : null);
+      } catch {
+        resolveProbe(null);
+      }
+    });
+  });
+}
+
+function waitForRepositoryProbe(promise: Promise<string | null>, signal?: AbortSignal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<string | null>((resolveWait, rejectWait) => {
+    const abort = () => rejectWait(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', abort);
+        resolveWait(value);
+      },
+      error => {
+        signal.removeEventListener('abort', abort);
+        rejectWait(error);
+      },
+    );
+  });
+}
+
+/**
+ * 只读路径使用的仓库定位：同一目录的并发探测共用一次 Git 调用，并只在
+ * 目录身份与 `.git` 标记均未变化时复用结果。写入、提交、合并和回滚前仍应
+ * 使用不缓存的 detectGitRepo() 重新核对。
+ */
+export async function detectGitRepoAsync(root: string | null, signal?: AbortSignal): Promise<string | null> {
+  if (!root) return null;
+  const key = repositoryCacheKey(root);
+  const cached = cachedGitRepo(key);
+  if (cached) return cached;
+  let probe = repositoryProbes.get(key);
+  if (!probe) {
+    probe = probeGitRepo(key).then(repo => {
+      if (!repo) return null;
+      try {
+        const signature = repositorySignature(key, repo);
+        repositoryCache.set(key, {
+          root: key, repo, signature, expiresAt: Date.now() + repositoryCacheTtlMs,
+        });
+        while (repositoryCache.size > repositoryCacheLimit) {
+          const oldest = repositoryCache.keys().next().value;
+          if (oldest === undefined) break;
+          repositoryCache.delete(oldest);
+        }
+      } catch {
+        return null;
+      }
+      return repo;
+    }).finally(() => {
+      if (repositoryProbes.get(key) === probe) repositoryProbes.delete(key);
+    });
+    repositoryProbes.set(key, probe);
+  }
+  return waitForRepositoryProbe(probe, signal);
+}
+
+export function invalidateGitRepoMetadata(root?: string | null) {
+  if (root === undefined) {
+    repositoryCache.clear();
+    return;
+  }
+  if (!root) return;
+  const key = repositoryCacheKey(root);
+  repositoryCache.delete(key);
 }
 
 export function git(cwd: string, args: string[], options: { index?: string; input?: Buffer; allowFailure?: boolean; preview?: boolean } = {}) {

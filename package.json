@@ -30,6 +30,7 @@
     "benchmark:artifacts": "npm run build && electron scripts/benchmark-history.mjs --artifacts",
     "benchmark:history": "npm run build && electron scripts/benchmark-history.mjs",
     "benchmark:task-history": "npm run build:main && node scripts/benchmark-task-history.mjs",
+    "benchmark:git": "node scripts/benchmark-git-processes.mjs",
     "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",
     "build": "npm run build:main && npm --prefix renderer run build",
     "generate:icons": "node scripts/generate-icons.mjs",
