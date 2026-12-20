@@ -8,7 +8,7 @@ CreaOne 将编码实现、问题排查、需求评审与办公自动化集中在
 
 [下载最新版本](https://github.com/fengcheng01/creaone/releases) · [快速上手](./docs/QUICKSTART.md) · [系统架构](./docs/DESIGN.md) · [开发路线图](./docs/ROADMAP.md)
 
-当前版本：`v1.3.2`
+当前版本：`v1.3.3`
 
 ---
 
