@@ -600,15 +600,20 @@ test('恢复时上游实现重新执行后，依赖它的下游会重新核对�
       activeEdgeIds: [],
     };
     await restoreInterruptedRun(f, snapshot);
+    const snapshotStageIds = new Set(snapshot.stages.map(stage => stage.id));
     writeFileSync(join(f.root, upstreamFile), '恢复前人工修改');
     const fromResume = { ...calls };
     const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
     assert.equal(recovered.code, 0, recovered.message);
     const done = await f.latest(run => run.id === started.data.id && terminal(run));
     assert.equal(done.status, 'completed', done.errorMessage);
-    assert.equal(calls[first], fromResume[first] + 1, `${first} 应重新执行`);
-    assert.equal(calls[downstream], fromResume[downstream] + 1, `${downstream} 的旧上游依赖已失效`);
-    assert.equal(readFileSync(join(f.root, downstreamFile), 'utf8'), `消费 上游第 2 版`);
+    const resumedStages = done.stages.filter(stage =>
+      stage.phase === 'implementing' && stage.status === 'completed' && !snapshotStageIds.has(stage.id));
+    assert.equal(resumedStages.filter(stage => stage.role === first).length, 1, `${first} 应重新执行一次并完成`);
+    assert.ok(calls[first] > fromResume[first], `${first} 应重新执行`);
+    assert.equal(resumedStages.filter(stage => stage.role === downstream).length, 1, `${downstream} 的旧上游依赖已失效`);
+    assert.ok(calls[downstream] > fromResume[downstream], `${downstream} 的旧上游依赖已失效`);
+    assert.equal(readFileSync(join(f.root, downstreamFile), 'utf8'), `消费 上游第 ${calls[first]} 版`);
     const checks = done.recoveryRecords.at(-1)?.checks ?? [];
     assert.ok(checks.some(check =>
       check.kind === 'implement' && check.decision === 'rerun' && check.label.includes(

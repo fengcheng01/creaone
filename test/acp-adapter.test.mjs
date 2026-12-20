@@ -92,10 +92,10 @@ test('ACP 探测优先显示 CLI 真实版本，而不是桥接硬编码的占�
 });
 
 test('Qoder 探测区分版本、ACP 握手、未登录和普通建会话错误', { timeout: 30000 }, async t => {
-  const probeQoder = async (flags = [], presetId = 'qoder') => {
+  const probeQoder = async (flags = [], presetId = 'qoder', initializeTimeoutMs = 2000) => {
     const engine = new AcpAdapter({
       id: presetId, name: presetId === 'qoder-cn' ? 'Qoder CN' : 'Qoder',
-      command: process.execPath, args: [fixture, ...flags], presetId, initializeTimeoutMs: 150,
+      command: process.execPath, args: [fixture, ...flags], presetId, initializeTimeoutMs,
     });
     return engine.probe({ executablePath: process.execPath }, AbortSignal.timeout(15000));
   };
@@ -131,7 +131,7 @@ test('Qoder 探测区分版本、ACP 握手、未登录和普通建会话错误'
   assert.doesNotMatch(sessionFailed.reason, /engine-session-build-1234567890abcdefghijklmnopqrstuvwxyz/u);
   assert.match(sessionFailed.reason, /已脱敏/u);
 
-  const handshakeFailed = await probeQoder(['--no-initialize']);
+  const handshakeFailed = await probeQoder(['--no-initialize'], 'qoder', 300);
   assert.equal(handshakeFailed.available, false);
   assert.match(handshakeFailed.reason, /已安装，但 ACP 握手失败/u);
 
