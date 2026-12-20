@@ -5,8 +5,8 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Brain, CircleCheck, CircleAlert, CirclePause, ListPlus, LoaderCircle,
-  ChevronDown, ChevronUp, Quote, RefreshCw, ShieldCheck, ShieldAlert
+  Brain, Check, CircleCheck, CircleAlert, CirclePause, Copy, ListPlus, LoaderCircle,
+  ChevronDown, ChevronUp, Quote, RefreshCw, RotateCcw, ShieldCheck, ShieldAlert
 } from "lucide-react";
 import { ToolDetail } from "../ArtifactDetail";
 import { UsageBadge } from "../UsageBadge";
@@ -39,6 +39,7 @@ import {
 } from "../../utils/permissions";
 import { formatCompactTokens, formatTokensPerSec } from "../../utils/telemetry";
 import {
+  copyTextToClipboard,
   splitAssistantOutput,
   formatCharCount,
   formatResolvedApprovalsSummary,
@@ -799,15 +800,25 @@ export const PendingApprovalCard: React.FC<{
   ) => Promise<void>;
 }> = ({ approval, badgeText, submitting, onResolveApproval }) => {
   const budget = approval.budget;
+  const isL3 = approval.riskLevel === "L3";
   const [rejectReason, setRejectReason] = useState("");
+  const [reasonOpen, setReasonOpen] = useState(false);
+  const [pendingDecision, setPendingDecision] = useState<"allow_once" | "allow_session" | "reject" | null>(null);
+  const reasonInputRef = React.useRef<HTMLInputElement>(null);
+  const decide = (decision: "allow_once" | "allow_session" | "reject", reason?: string) => {
+    setPendingDecision(decision);
+    void onResolveApproval(approval.approvalId, decision, reason).finally(() => {
+      setPendingDecision((prev) => (prev === decision ? null : prev));
+    });
+  };
   return (
-    <div className="approval-card" id={`approval-${approval.approvalId}`} tabIndex={-1}>
+    <div className={`approval-card ${isL3 && !budget ? "risk-l3" : ""}`} id={`approval-${approval.approvalId}`} tabIndex={-1}>
       <div className="approval-top">
         <span>
           {approval.title || "操作风险审批"}
           {!budget && <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}> · {approval.toolName}</code>}
         </span>
-        <span className="risk-pill">{budget ? "预算确认" : badgeText}</span>
+        <span className={`risk-pill ${isL3 && !budget ? "high" : ""}`}>{budget ? "预算确认" : badgeText}</span>
       </div>
 
       {approval.detail && (
@@ -825,23 +836,15 @@ export const PendingApprovalCard: React.FC<{
 
       {approval.commandOrPath && <div className="cmd-box">{approval.commandOrPath}</div>}
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        {!budget && <input
-          type="text"
-          className="form-input"
-          style={{ fontSize: 12, padding: "5px 8px" }}
-          placeholder="可选：拒绝时填写给 Agent 的调整说明..."
-          value={rejectReason}
-          onChange={(e) => setRejectReason(e.target.value)}
-          disabled={submitting}
-        />}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <div className="approval-actions">
           <button
             type="button"
             className="btn btn-accent"
             disabled={submitting}
-            onClick={() => void onResolveApproval(approval.approvalId, "allow_once")}
+            onClick={() => decide("allow_once")}
           >
+            {submitting && pendingDecision === "allow_once" && <LoaderCircle className="spin" size={13} />}
             {approvalButtonLabel("allow_once", approval.applicants, { budget })}
           </button>
           {canAllowSessionForApproval(approval) && (
@@ -849,8 +852,9 @@ export const PendingApprovalCard: React.FC<{
               type="button"
               className="btn btn-subtle"
               disabled={submitting}
-              onClick={() => void onResolveApproval(approval.approvalId, "allow_session")}
+              onClick={() => decide("allow_session")}
             >
+              {submitting && pendingDecision === "allow_session" && <LoaderCircle className="spin" size={13} />}
               {approvalButtonLabel("allow_session", approval.applicants, {
                 sessionGrantLabel: resolveSessionGrantLabel(approval),
               })}
@@ -860,17 +864,52 @@ export const PendingApprovalCard: React.FC<{
             type="button"
             className="btn btn-danger"
             disabled={submitting}
-            onClick={() =>
-              void onResolveApproval(
-                approval.approvalId,
-                "reject",
-                rejectReason.trim() || undefined
-              )
-            }
+            onClick={() => decide("reject", rejectReason.trim() || undefined)}
           >
+            {submitting && pendingDecision === "reject" && <LoaderCircle className="spin" size={13} />}
             {approvalButtonLabel("reject", approval.applicants, { budget })}
           </button>
+          {!budget && (
+            <button
+              type="button"
+              className="approval-reason-toggle"
+              aria-expanded={reasonOpen}
+              disabled={submitting}
+              onClick={() => {
+                setReasonOpen((prev) => {
+                  const next = !prev;
+                  if (next) window.setTimeout(() => reasonInputRef.current?.focus(), 160);
+                  return next;
+                });
+              }}
+            >
+              {reasonOpen ? "收起说明" : "附说明"}
+            </button>
+          )}
         </div>
+        {!budget && (
+          <div className={`approval-reason-drawer ${reasonOpen ? "open" : ""}`}>
+            <div>
+              <input
+                ref={reasonInputRef}
+                type="text"
+                className="form-input"
+                style={{ fontSize: 12, padding: "5px 8px", flex: 1 }}
+                placeholder="可选：填写给 Agent 的调整说明，Enter 直接拒绝…"
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !submitting) {
+                    e.preventDefault();
+                    decide("reject", rejectReason.trim() || undefined);
+                  }
+                }}
+                disabled={submitting || !reasonOpen}
+                tabIndex={reasonOpen ? 0 : -1}
+              />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -890,8 +929,11 @@ export const AssistantMessageCard: React.FC<{
   taskProgressMap: Record<string, AgentTaskProgressMeta>;
   streamingBusy: boolean;
   stopping: boolean;
+  isLatest?: boolean;
   onDraftRecovery?: (text: string) => void;
   onContinueSteps: () => void;
+  onCopyReply?: (text: string) => void;
+  onRetryReply?: (entryId: string) => void;
   onLinkError: (msg: string) => void;
   onQuoteReply: (text: string) => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
@@ -907,8 +949,11 @@ export const AssistantMessageCard: React.FC<{
   taskProgressMap,
   streamingBusy,
   stopping,
+  isLatest = false,
   onDraftRecovery,
   onContinueSteps,
+  onCopyReply,
+  onRetryReply,
   onLinkError,
   onQuoteReply,
   onResolveApproval,
@@ -918,6 +963,11 @@ export const AssistantMessageCard: React.FC<{
   const [panel, setPanel] = useState<"reasoning" | "trace" | "approvals" | "progress" | null>(sourceCall ? "trace" : null);
   const panelId = React.useId();
   const [detail, setDetail] = useState<{ callId: string; field: "args" | "output" } | null>(null);
+  const [copiedReply, setCopiedReply] = useState(false);
+  const copyTimerRef = React.useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   const harnessMeta = useMemo(
     () => resolveHarnessDisplayMeta(entry.harnessId, harnesses),
@@ -1210,8 +1260,69 @@ export const AssistantMessageCard: React.FC<{
 
         {/* 错误与中断反馈 */}
         {entry.errorMessage && <div className="error-banner">执行异常：{entry.errorMessage}</div>}
-        {entry.finishReason === "aborted" && (
-          <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>■ 当前回复已被用户手动中断</div>
+        {entry.finishReason === "aborted" && !entry.isStreaming && (
+          <div className="aborted-banner" role="status">
+            <span className="aborted-banner-copy">
+              <CirclePause size={14} aria-hidden="true" />
+              当前回复已中断，已保留以上内容
+            </span>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              style={{ padding: "4px 10px", fontSize: 11.5 }}
+              disabled={streamingBusy}
+              onClick={onContinueSteps}
+            >
+              继续生成
+            </button>
+          </div>
+        )}
+
+        {/* 助手消息底部轻操作条（显式水平单行不折行） */}
+        {!entry.isStreaming && !sourceCall && answer && (
+          <div className={`msg-assistant-actions ${isLatest ? "latest" : ""}`} role="group" aria-label="回复操作">
+            <button
+              type="button"
+              className={`msg-assistant-action-btn ${copiedReply ? "copied" : ""}`}
+              title="复制回复全文"
+              onClick={() => {
+                void copyTextToClipboard(answer).then((ok) => {
+                  if (!ok) {
+                    onLinkError("复制失败，请手动选中文本复制");
+                    return;
+                  }
+                  setCopiedReply(true);
+                  onCopyReply?.(answer);
+                  if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                  copyTimerRef.current = window.setTimeout(() => setCopiedReply(false), 1600);
+                });
+              }}
+            >
+              {copiedReply ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copiedReply ? "已复制" : "复制"}</span>
+            </button>
+            <button
+              type="button"
+              className="msg-assistant-action-btn"
+              title="引用此回复到输入框"
+              onClick={() => onQuoteReply(answer.slice(0, 500))}
+            >
+              <Quote size={13} />
+              <span>引用</span>
+            </button>
+            {onRetryReply && (
+              <button
+                type="button"
+                className="msg-assistant-action-btn"
+                title="使用上一条提问重新生成"
+                disabled={streamingBusy}
+                onClick={() => onRetryReply(entry.id)}
+              >
+                <RotateCcw size={13} />
+                <span>重试</span>
+              </button>
+            )}
+          </div>
         )}
 
         {/* 待确认的 L2 / L3 风险审批交互卡片（置于正文与提示下方，避免被历史审批遮挡） */}

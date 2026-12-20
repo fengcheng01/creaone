@@ -1597,6 +1597,31 @@ export const ChatStage: React.FC = () => {
   const handleContinueRemainingSteps = useCallback(() => {
     continueStepsRef.current();
   }, []);
+  const handleCopyReply = useCallback(() => {
+    pushToast("已复制回复内容");
+  }, [pushToast]);
+  const prevUserTextByAssistantId = useMemo(() => {
+    const map = new Map<string, string>();
+    let lastUserText = "";
+    for (const item of chatEntries) {
+      if (item.role === "user" && item.content.trim()) {
+        lastUserText = item.content;
+      } else if (item.role === "assistant" && lastUserText) {
+        map.set(item.id, lastUserText);
+      }
+    }
+    return map;
+  }, [chatEntries]);
+  const retryReplyRef = useRef<(entryId: string) => void>(() => {});
+  retryReplyRef.current = (entryId: string) => {
+    if (isStreaming || sending) return;
+    const prompt = prevUserTextByAssistantId.get(entryId);
+    if (!prompt) return;
+    void sendMessage(prompt);
+  };
+  const handleRetryReply = useCallback((entryId: string) => {
+    retryReplyRef.current(entryId);
+  }, []);
 
   const starters = activeWorkspace?.kind === "personal" ? personalStarters : projectStarters;
   const empty = !loadingSessionData && !timelineItems.length && !orphanTasks.length && !orphanApprovals.length && !isStreaming;
@@ -1712,9 +1737,12 @@ export const ChatStage: React.FC = () => {
           taskProgressMap={taskProgressMap}
           streamingBusy={isStreaming || sending}
           stopping={isStopping && entry.turnId === streamingTurnId}
+          isLatest={entry === latestMessage}
           onDraftRecovery={entry === latestMessage && !sourceCall && !isStreaming && !sending && !editingMessageMeta &&
             !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
           onContinueSteps={handleContinueRemainingSteps}
+          onCopyReply={handleCopyReply}
+          onRetryReply={!sourceCall && prevUserTextByAssistantId.has(entry.id) ? handleRetryReply : undefined}
           onLinkError={handleLinkError}
           onQuoteReply={quoteReplyToComposer}
           onResolveApproval={resolveApproval}
@@ -1757,8 +1785,18 @@ export const ChatStage: React.FC = () => {
       </section>}
       <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll} hidden={!!sourceTask}>
         {loadingSessionData ? (
-          <div className="empty-stage">
-            <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
+          <div className="chat-skeleton" role="status" aria-label="正在加载会话历史与快照">
+            <div className="chat-skeleton-bar chat-skeleton-user" />
+            <div className="chat-skeleton-assistant">
+              <div className="chat-skeleton-head">
+                <div className="chat-skeleton-bar" style={{ width: 20, height: 20, borderRadius: 6 }} />
+                <div className="chat-skeleton-bar" style={{ width: 96, height: 12 }} />
+              </div>
+              <div className="chat-skeleton-bar" style={{ width: "100%", height: 14 }} />
+              <div className="chat-skeleton-bar" style={{ width: "86%", height: 14 }} />
+              <div className="chat-skeleton-bar" style={{ width: "62%", height: 14 }} />
+            </div>
+            <div className="chat-skeleton-bar chat-skeleton-user" style={{ width: "min(190px, 42%)" }} />
           </div>
         ) : empty ? (
           welcome && (
@@ -3069,6 +3107,11 @@ export const ChatStage: React.FC = () => {
                 )}
               </div>
 
+              {isStreaming && !isStopping && hasComposerContent && !hasActiveWorkflow && (
+                <span className="composer-key-hint" aria-hidden="true">
+                  {steeringSupported ? "Enter 排队 · ⌥↵ 引导" : "Enter 排队"}
+                </span>
+              )}
               {isStreaming && !isStopping && steeringSupported && !hasActiveWorkflow && (
                 <button
                   type="button"

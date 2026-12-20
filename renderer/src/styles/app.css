@@ -484,6 +484,127 @@ html[data-os="win"] .win-controls {
   background: var(--accent-soft);
 }
 
+/* 助手消息底部轻操作条：显式水平单行防折行 */
+.msg-assistant-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  flex-wrap: nowrap;
+  opacity: 0.65;
+  transition: opacity 150ms var(--ease);
+}
+
+.msg-assistant:hover .msg-assistant-actions,
+.msg-assistant:focus-within .msg-assistant-actions,
+.msg-assistant-actions.latest {
+  opacity: 1;
+}
+
+.msg-assistant-action-btn {
+  width: auto;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 130ms var(--ease), background-color 130ms var(--ease), border-color 130ms var(--ease), transform 90ms var(--ease);
+}
+
+.msg-assistant-action-btn svg {
+  flex-shrink: 0;
+}
+
+.msg-assistant-action-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-muted);
+  border-color: var(--border-hairline);
+}
+
+.msg-assistant-action-btn.copied {
+  color: var(--green);
+  background: var(--green-soft);
+  border-color: color-mix(in srgb, var(--green) 35%, transparent);
+}
+
+.aborted-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid color-mix(in srgb, var(--amber) 32%, transparent);
+  color: var(--amber);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.aborted-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 会话切换骨架屏 */
+@keyframes chatShimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.chat-skeleton {
+  max-width: var(--conversation-width, 1120px);
+  width: 100%;
+  margin: 20px auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 0 4px;
+}
+
+.chat-skeleton-user {
+  align-self: flex-end;
+  width: min(260px, 55%);
+  height: 38px;
+  border-radius: 14px;
+}
+
+.chat-skeleton-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(640px, 88%);
+}
+
+.chat-skeleton-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-skeleton-bar {
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--bg-muted) 25%,
+    color-mix(in srgb, var(--border-strong) 42%, var(--bg-muted)) 50%,
+    var(--bg-muted) 75%
+  );
+  background-size: 200% 100%;
+  animation: chatShimmer 1.35s ease-in-out infinite;
+}
+
 .msg-user-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -1157,7 +1278,8 @@ html[data-os="win"] .win-controls {
 
 /* L2 / L3 风险审批卡 */
 .approval-card {
-  border: 1px solid rgba(194, 120, 18, 0.45);
+  border: 1px solid rgba(194, 120, 18, 0.4);
+  border-left: 3.5px solid var(--amber);
   background: var(--bg-elevated);
   border-radius: var(--radius-md);
   padding: 12px 14px;
@@ -1167,12 +1289,59 @@ html[data-os="win"] .win-controls {
   gap: 9px;
 }
 
+.approval-card.risk-l3 {
+  border-color: color-mix(in srgb, var(--red) 35%, var(--border-hairline));
+  border-left-color: var(--red);
+}
+
 .approval-card.done {
   border-color: rgba(29, 122, 86, 0.4);
+  border-left-color: var(--green);
 }
 
 .approval-card.rejected {
   border-color: rgba(201, 59, 48, 0.4);
+  border-left-color: var(--red);
+}
+
+.approval-reason-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.approval-reason-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.approval-reason-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 190ms var(--ease), opacity 160ms var(--ease), margin-top 190ms var(--ease);
+}
+
+.approval-reason-drawer.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-top: 2px;
+}
+
+.approval-reason-drawer > div {
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .approval-guardrail-note {
@@ -1213,7 +1382,8 @@ html[data-os="win"] .win-controls {
   color: var(--green);
 }
 
-.risk-pill.no {
+.risk-pill.no,
+.risk-pill.high {
   background: var(--red-soft);
   color: var(--red);
 }
@@ -1313,6 +1483,7 @@ html[data-os="win"] .win-controls {
   flex-direction: column;
   gap: 12px;
   position: relative;
+  transition: border-color 170ms var(--ease), box-shadow 190ms var(--ease);
 }
 
 .composer-box:focus-within {
@@ -2947,11 +3118,20 @@ html[data-theme="dark"] .model-source-badge.builtin {
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background-color 130ms var(--ease), color 130ms var(--ease), opacity 130ms var(--ease), transform 90ms var(--ease);
+}
+
+.right-tab.is-empty:not(.active) {
+  opacity: 0.56;
 }
 
 .right-tab:hover {
   color: var(--text-primary);
   background: var(--bg-hover);
+  opacity: 1;
 }
 
 .right-tab.active {
@@ -2960,6 +3140,23 @@ html[data-theme="dark"] .model-source-badge.builtin {
   font-weight: 600;
   box-shadow: var(--shadow-sm);
   border: 1px solid var(--border-hairline);
+}
+
+.right-tab-count {
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 99px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.right-tab.active .right-tab-count {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .right-content {
@@ -11522,12 +11719,61 @@ svg.studio-edge-layer {
 }
 .composer-bar .mode-full { color: var(--amber); border-color: var(--amber); }
 .mode-full .perm-trigger-warn { background: var(--amber); }
-.composer-bar .model-trigger-ctx, .composer-model-trigger :is(.model-dot, .harness-dot) { display: none; }
+.composer-bar .model-trigger-ctx,
+.composer-model-trigger .model-dot,
+.composer-model-trigger .harness-dot.ready {
+  display: none;
+}
+
+.composer-model-trigger .harness-dot.offline {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+  animation: pulseDot 1.6s ease-in-out infinite;
+}
+
+.composer-key-hint {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding-right: 4px;
+}
+
 .composer-bar .send-btn {
   height: 32px;
   min-width: 32px;
   border-radius: 20px;
-  padding: 0 8px;
+  padding: 0 11px;
+  justify-content: center;
+  transition: background-color 140ms var(--ease), box-shadow 160ms var(--ease), transform 90ms var(--ease);
+}
+
+.composer-bar .send-btn:hover:not(:disabled) {
+  box-shadow: 0 4px 12px -3px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.composer-bar .stop-btn {
+  height: 32px;
+  border-radius: 20px;
+  padding: 0 13px;
+  transition: filter 140ms var(--ease), box-shadow 160ms var(--ease), transform 90ms var(--ease);
+}
+
+.composer-bar .stop-btn:hover:not(:disabled) {
+  filter: brightness(0.94);
+  box-shadow: 0 4px 12px -3px color-mix(in srgb, var(--red) 45%, transparent);
+}
+
+.composer-bar .more-btn {
+  height: 32px;
+  width: 32px;
+  border-radius: 20px;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
 }
 .composer-bar .send-btn:disabled { background: var(--bg-muted); color: var(--text-secondary); opacity: 1; }
@@ -11544,6 +11790,7 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .welcome .slash-popover { max-height: min(310px, 30vh); }
 .composer-bar .scene-popover-list > button { flex-shrink: 0; }
 @container composer (max-width: 680px) {
+  .composer-key-hint { display: none; }
   .composer-perm-popover { left: auto; right: -70px; }
   .task-starters { gap: 6px; }
   .task-starters button { padding: 7px 9px; }
@@ -11583,14 +11830,30 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   border-radius: 50%;
   background: var(--accent);
   display: inline-block;
-  margin-left: 3px;
+  margin-left: 2px;
   vertical-align: middle;
+  flex-shrink: 0;
+}
+.tab-indicator.live {
+  background: var(--green);
+}
+.tab-indicator.waiting {
+  background: var(--amber);
+  animation: pulseDot 1.3s ease-in-out infinite;
 }
 .msg-head { flex-wrap: wrap; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) {
   .studio-drawer-tab, .run-trend-row, .history-jumps button,
-  .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger, .composer-model-trigger, .composer-perm-trigger) {
-    transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out;
+  .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger, .composer-model-trigger, .composer-perm-trigger, .more-btn) {
+    transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out, transform 90ms ease-out;
+  }
+  :is(.btn, .send-btn, .stop-btn, .guide-btn, .titlebar-view-tab, .right-tab, .msg-action-btn, .msg-assistant-action-btn):active:not(:disabled) {
+    transform: scale(0.965);
+    transition-duration: 75ms;
+  }
+  :is(.icon-btn, .more-btn):active:not(:disabled) {
+    transform: scale(0.91);
+    transition-duration: 70ms;
   }
 }
 @media (prefers-reduced-motion: reduce) {

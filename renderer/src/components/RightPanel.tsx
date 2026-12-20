@@ -685,23 +685,37 @@ export const RightPanel: React.FC = () => {
         <div className="right-tabs">
           {RIGHT_TABS.map((tab) => {
             let badge = "";
+            let countText = "";
+            let dotTone: "" | "live" | "waiting" = "";
+            let hasContent = tab.id === "files" || tab.id === "browser";
             if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
               badge = ` (${diffTimeline.totalFiles})`;
+              countText = String(diffTimeline.totalFiles);
+              hasContent = true;
             } else if (tab.id === "table" && tablePreviews.length > 0) {
               badge = ` (${tablePreviews.length})`;
+              countText = String(tablePreviews.length);
+              hasContent = true;
             } else if (tab.id === "review" && reviewStats.total > 0) {
               badge = ` (${reviewStats.done}/${reviewStats.total})`;
+              countText = `${reviewStats.done}/${reviewStats.total}`;
+              hasContent = true;
             } else if (tab.id === "browser") {
               if (browserState?.handoffRequired) {
                 badge = " · 待接管";
+                dotTone = "waiting";
               } else if (browserState?.isOpen) {
                 badge = " · 运行中";
+                dotTone = "live";
               }
             } else if (tab.id === "orchestration" && latestWorkflowRun) {
+              hasContent = true;
               if (workflowApprovalAttention.active) {
                 badge = ` · ${workflowApprovalAttention.label}`;
+                dotTone = "waiting";
               } else if (hasActiveWorkflow) {
                 badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
+                dotTone = "live";
               }
             }
             return (
@@ -709,6 +723,8 @@ export const RightPanel: React.FC = () => {
                 key={tab.id}
                 type="button"
                 className={`right-tab ${activeTab === tab.id ? "active" : ""} ${
+                  !hasContent ? "is-empty" : ""
+                } ${
                   tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
                 } ${
                   tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
@@ -717,8 +733,11 @@ export const RightPanel: React.FC = () => {
                 title={tab.label + badge}
                 onClick={() => { closeDeliverable(); setRightTab(tab.id); }}
               >
-                {tab.label}
-                {badge && <span className="tab-indicator" aria-label={badge} />}
+                <span>{tab.label}</span>
+                {countText && <span className="right-tab-count" aria-label={badge}>{countText}</span>}
+                {!countText && badge && (
+                  <span className={`tab-indicator ${dotTone}`} aria-label={badge} />
+                )}
               </button>
             );
           })}

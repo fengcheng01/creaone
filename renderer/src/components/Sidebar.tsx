@@ -346,19 +346,22 @@ export const Sidebar: React.FC = () => {
   return (
     <>
       <aside className="sidebar">
-        <button className="new-chat-btn" disabled={runtimeStatus !== "online"}
-          onClick={() => void startChat()} title="在当前空间新建对话">
-          <SquarePen size={16} /> 新建对话 <kbd>{modifier}N</kbd>
-        </button>
-        <button
-          type="button"
-          className="sidebar-import-btn"
-          disabled={runtimeStatus !== "online"}
-          onClick={() => setImportDialogOpen(true)}
-          title="导入 Claude Code 或 Codex 的本机会话"
-        >
-          <History size={15} /> 导入 Agent 会话
-        </button>
+        <div className="sidebar-primary-split">
+          <button className="new-chat-btn" disabled={runtimeStatus !== "online"}
+            onClick={() => void startChat()} title="在当前空间新建对话">
+            <SquarePen size={16} /> 新建对话 <kbd>{modifier}N</kbd>
+          </button>
+          <button
+            type="button"
+            className="sidebar-import-btn"
+            disabled={runtimeStatus !== "online"}
+            onClick={() => setImportDialogOpen(true)}
+            aria-label="导入 Agent 会话"
+            title="导入 Claude Code 或 Codex 的本机会话"
+          >
+            <History size={15} />
+          </button>
+        </div>
         <div className="search-box">
           <Search size={16} />
           <input id="session-search" type="text" value={searchQuery} maxLength={512}

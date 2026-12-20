@@ -180,14 +180,6 @@ export const TitleBar: React.FC<{
         </div>
 
         <div className="tb-right">
-          <button
-            type="button"
-            className={`titlebar-flow-entry ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
-            onClick={openDagStudio}
-            title="打开自由流程图：配置角色、连线、触发方式并查看运行"
-          >
-            <GitBranch size={14} /> 自由流程
-          </button>
           <nav className="titlebar-view-switcher" role="tablist" aria-label="主工作区视图">
             <button
               type="button"
@@ -201,8 +193,8 @@ export const TitleBar: React.FC<{
             <button
               type="button"
               role="tab"
-              aria-selected={mainView === "studio"}
-              className={`titlebar-view-tab ${mainView === "studio" ? "active" : ""}`}
+              aria-selected={mainView === "studio" && !dagStudioOpen}
+              className={`titlebar-view-tab ${mainView === "studio" && !dagStudioOpen ? "active" : ""}`}
               onClick={() => openOrchestratorStudio()}
             >
               {hasActiveWorkflow && (
@@ -213,6 +205,16 @@ export const TitleBar: React.FC<{
                 />
               )}
               <Workflow size={15} /> 编排
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainView === "studio" && dagStudioOpen}
+              className={`titlebar-view-tab ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
+              onClick={openDagStudio}
+              title="打开自由流程图：配置角色、连线、触发方式并查看运行"
+            >
+              <GitBranch size={14} /> 自由流程
             </button>
           </nav>
           {mainView === "chat" && (
@@ -225,9 +227,11 @@ export const TitleBar: React.FC<{
           <button className="icon-btn" onClick={toggleTheme} title="切换主题" aria-label="切换主题">
             {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
           </button>
-          <button className="icon-btn" title="设置" aria-label="设置" onClick={() => openSettings("models")}>
-            <Settings2 size={17} />
-          </button>
+          {(leftCollapsed || mainView === "studio") && (
+            <button className="icon-btn" title="设置" aria-label="设置" onClick={() => openSettings("models")}>
+              <Settings2 size={17} />
+            </button>
+          )}
 
           <div className="win-controls" title="Windows 窗口控件（关闭将最小化至系统托盘）">
             <button
