@@ -103,7 +103,7 @@ test("聊天骨架只看消息就绪，审批未知时仍门禁发送与排队�
   assert.match(chat, /const sessionInteractionBlocked = loadingSessionData[\s\S]*approvalLoadState !== "ready"/);
   assert.match(chat, /const handleSubmit = \(\) => \{\s*if \(runtimeStatus !== "online" \|\| sessionInteractionBlocked\) return;/);
   assert.match(chat, /disabled=\{[\s\S]*sessionInteractionBlocked/);
-  assert.match(store, /const approvalsTask = syncPendingApprovals\(sessionId\);/);
+  assert.match(store, /const approvalsTask = syncPendingApprovalsWithOutcome\(sessionId\);/);
 });
 
 test("消息快照只在审批列表已确认时收敛历史卡片，加载中不把未知当成空列表", () => {
@@ -303,8 +303,9 @@ test("审批快照拉取失败后有界退避自动重试，并提供手动重�
   const store = read("../src/stores/workbench.tsx");
   const chat = read("../src/components/ChatStage.tsx");
   // 首次详情加载失败即安排退避重试，而不是只等窗口重新聚焦。
-  assert.match(store, /const approvalsReady = approvals\?\.status === "fulfilled" && Boolean\(approvals\.value\);/u);
-  assert.match(store, /if \(!approvalsReady\) scheduleApprovalResync\(sessionId\);/u);
+  assert.match(store, /const approvalsReady = Boolean\(outcome\?\.applied\);/u);
+  assert.match(store, /approvalSnapshotRef\.current!\.markLoadError\(/u);
+  assert.match(store, /scheduleApprovalResync\(sessionId\);/u);
   // 重试有界且失败后收敛为 error，保留手动入口。
   assert.match(store, /const APPROVAL_RESYNC_DELAYS = \[500, 1000, 2000\] as const;/u);
   // 切换会话和重置都会取消待执行的重试。

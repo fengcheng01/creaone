@@ -237,3 +237,57 @@ test("排队后的补拉继续失败时停止，下一次外部触发仍可恢�
   assert.deepEqual(visible, ["A", "B"]);
   assert.deepEqual(applied, [["A", "B"]]);
 });
+
+test("先失败 → 新请求成功 → 旧请求及慢面板最后收尾，不能把 ready 改回 error", async () => {
+  const coordinator = new ApprovalSnapshotCoordinator();
+  const slowPanel = deferred();
+  const staleFailure = deferred();
+  const freshSuccess = deferred();
+
+  // 详情加载发起请求 1
+  const detailTicket = coordinator.beginLoad("session-a", { forceLoading: true });
+  assert.equal(coordinator.getLoadState("session-a"), "loading");
+
+  // 模拟：请求 1 先失败但延后收尾，同时并发发起新请求 2 并率先成功变为 ready
+  const detailOutcomePromise = (async () => {
+    await staleFailure.promise;
+    return {
+      applied: false,
+      stale: !coordinator.canMarkError("session-a", "session-a", detailTicket.request),
+      request: detailTicket.request
+    };
+  })();
+
+  const freshTicket = coordinator.beginLoad("session-a");
+  freshSuccess.resolve(["A"]);
+  await freshSuccess.promise;
+  coordinator.markLoadReady("session-a", freshTicket.request);
+  assert.equal(coordinator.getLoadState("session-a"), "ready");
+
+  // 请求 1 最后失败收尾，且慢面板最后完成：不得把 ready 倒退为 error
+  staleFailure.resolve();
+  slowPanel.resolve();
+  const [detailOutcome] = await Promise.all([detailOutcomePromise, slowPanel.promise]);
+  assert.equal(detailOutcome.stale, true);
+  assert.equal(coordinator.canMarkError("session-a", "session-a", detailOutcome.request), false);
+  assert.equal(coordinator.markLoadError("session-a", "session-a", detailOutcome.request), false);
+  assert.equal(coordinator.getLoadState("session-a"), "ready");
+});
+
+test("无更新成功时失败进入 error，手动重新检查推进代次并可恢复 ready", () => {
+  const coordinator = new ApprovalSnapshotCoordinator();
+  const first = coordinator.beginLoad("session-a", { forceLoading: true });
+  assert.equal(coordinator.markLoadError("session-a", "session-a", first.request), true);
+  assert.equal(coordinator.getLoadState("session-a"), "error");
+
+  // 手动“重新检查”推进代次进入 loading，成功后恢复 ready
+  const recheck = coordinator.beginLoad("session-a", { forceLoading: true });
+  assert.ok(recheck.request > first.request);
+  assert.equal(coordinator.getLoadState("session-a"), "loading");
+  coordinator.markLoadReady("session-a", recheck.request);
+  assert.equal(coordinator.getLoadState("session-a"), "ready");
+
+  // 旧的 first 请求哪怕此刻再来尝试标错也被拒绝
+  assert.equal(coordinator.markLoadError("session-a", "session-a", first.request), false);
+  assert.equal(coordinator.getLoadState("session-a"), "ready");
+});

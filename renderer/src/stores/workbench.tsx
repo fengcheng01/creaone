@@ -1050,6 +1050,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     // 缓存必须写到消息真正所属的会话；切换会话后再重置时，调用方需传入旧会话 ID，
     // 否则会把旧消息错写到新会话，导致导入/切换首屏短暂显示上一个会话的内容。
     const ownerSessionId = cacheSessionId === undefined ? activeSessionIdRef.current : cacheSessionId;
+    if (ownerSessionId) {
+      approvalSnapshotRef.current!.resetSessionLoad(ownerSessionId);
+    }
     if (ownerSessionId && !loadingSessionMessagesRef.current && hydratedSessionIdsRef.current.has(ownerSessionId)) {
       sessionMessageCacheRef.current!.set(ownerSessionId, {
         liveEntries: chatEntriesRef.current,
@@ -1087,8 +1090,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [clearApprovalResync, markPendingApprovalsChanged]);
 
   /** 以服务端当前挂起集合为准；同一会话只保留一个在途补拉，旧快照作废后合并重查。 */
-  const syncPendingApprovals = useCallback((sessionId: string) =>
-    approvalSnapshotRef.current!.sync({
+  const syncPendingApprovalsWithOutcome = useCallback((sessionId: string) =>
+    approvalSnapshotRef.current!.syncWithOutcome({
       sessionId,
       activeSessionId: () => activeSessionIdRef.current,
       load: id => apiClient.listPendingApprovals(id),
@@ -1102,11 +1105,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
         setChatEntries(prev => reconcileChatEntriesWithActiveApprovals(prev, next));
       }
-    }), []);
+    }), [setApprovalLoadState]);
+
+  const syncPendingApprovals = useCallback(
+    (sessionId: string) => syncPendingApprovalsWithOutcome(sessionId).then(outcome => outcome.applied),
+    [syncPendingApprovalsWithOutcome]
+  );
 
   /**
    * 审批快照拉取失败后按有界退避自动重试，避免接口瞬时故障后发送入口一直锁死到窗口重新聚焦。
-   * 仅在仍停留在目标会话时继续；成功后由 apply 把 approvalLoadState 收敛为 ready。
+   * 仅在仍停留在目标会话且无更新的 ready 结果时才写入 error 并继续退避。
    */
   const scheduleApprovalResync = useCallback((sessionId: string, options?: { immediate?: boolean }) => {
     if (approvalResyncTimerRef.current !== null) {
@@ -1117,12 +1125,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const run = () => {
       approvalResyncTimerRef.current = null;
       if (activeSessionIdRef.current !== sessionId) return;
-      void syncPendingApprovals(sessionId).then((applied) => {
+      void syncPendingApprovalsWithOutcome(sessionId).then((outcome) => {
         if (activeSessionIdRef.current !== sessionId) return;
-        // 已成功应用或被 SSE/聚焦等其它路径恢复到 ready 时不再继续，避免迟到的失败把 ready 覆盖回 error。
-        if (applied || approvalLoadStateRef.current === "ready") return;
+        // 已有更新的成功快照或过期失败不得把 ready 覆盖回 error。
+        if (outcome.applied || outcome.stale || approvalLoadStateRef.current === "ready") return;
+        if (!approvalSnapshotRef.current!.canMarkError(sessionId, activeSessionIdRef.current, outcome.request)) return;
         if (attempt >= APPROVAL_RESYNC_DELAYS.length) {
-          setApprovalLoadState("error");
+          if (approvalSnapshotRef.current!.markLoadError(sessionId, activeSessionIdRef.current, outcome.request)) {
+            setApprovalLoadState("error");
+          }
           return;
         }
         const delay = APPROVAL_RESYNC_DELAYS[attempt];
@@ -1136,12 +1147,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       attempt = 1;
       approvalResyncTimerRef.current = window.setTimeout(run, APPROVAL_RESYNC_DELAYS[0]);
     }
-  }, [setApprovalLoadState, syncPendingApprovals]);
+  }, [setApprovalLoadState, syncPendingApprovalsWithOutcome]);
 
-  /** “重新检查”入口：立即发起一次审批快照补拉，失败再按退避重试至用尽。 */
+  /** “重新检查”入口：推进请求代次并立即发起一次审批快照补拉，失败再按退避重试至用尽。 */
   const recheckApprovals = useCallback(() => {
     const sessionId = activeSessionIdRef.current;
     if (!sessionId) return;
+    approvalSnapshotRef.current!.beginLoad(sessionId, { forceLoading: true });
     setApprovalLoadState("loading");
     scheduleApprovalResync(sessionId, { immediate: true });
   }, [scheduleApprovalResync, setApprovalLoadState]);
@@ -1154,13 +1166,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (activeSessionIdRef.current !== sessionId) return;
     const state = approvalLoadStateRef.current;
     if (state !== "ready" && state !== "error") setApprovalLoadState("loading");
-    void syncPendingApprovals(sessionId).then((applied) => {
+    void syncPendingApprovalsWithOutcome(sessionId).then((outcome) => {
       if (activeSessionIdRef.current !== sessionId) return;
-      if (applied || approvalLoadStateRef.current === "ready") return;
+      if (outcome.applied || outcome.stale || approvalLoadStateRef.current === "ready") return;
+      if (!approvalSnapshotRef.current!.markLoadError(sessionId, activeSessionIdRef.current, outcome.request)) return;
       setApprovalLoadState("error");
       scheduleApprovalResync(sessionId);
     });
-  }, [scheduleApprovalResync, setApprovalLoadState, syncPendingApprovals]);
+  }, [scheduleApprovalResync, setApprovalLoadState, syncPendingApprovalsWithOutcome]);
 
   // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
   const loadEarlier = useCallback(async () => {
@@ -1393,7 +1406,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const browserTask = apiClient.getBrowserState(sessionId, signal)
         .then((next) => { if (current()) setBrowserState(next); })
         .catch(() => undefined);
-      const approvalsTask = syncPendingApprovals(sessionId);
+      const approvalsTicket = approvalSnapshotRef.current!.beginLoad(sessionId, { forceLoading: true });
+      const approvalsTask = syncPendingApprovalsWithOutcome(sessionId);
 
       const results = await Promise.allSettled([
         historyTask,
@@ -1406,10 +1420,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ]);
       if (current()) {
         const approvals = results.at(-1);
-        const approvalsReady = approvals?.status === "fulfilled" && Boolean(approvals.value);
-        setApprovalLoadState(approvalsReady ? "ready" : "error");
-        // 首次拉取失败即安排有界退避重试，接口恢复后无需等窗口重新聚焦即可放行发送。
-        if (!approvalsReady) scheduleApprovalResync(sessionId);
+        const outcome = approvals?.status === "fulfilled" ? approvals.value : null;
+        const approvalsReady = Boolean(outcome?.applied);
+        if (approvalsReady) {
+          approvalSnapshotRef.current!.markLoadReady(sessionId, outcome?.request ?? approvalsTicket.request);
+          setApprovalLoadState("ready");
+        } else if (
+          !outcome?.stale
+          && approvalLoadStateRef.current !== "ready"
+          && approvalSnapshotRef.current!.markLoadError(
+            sessionId,
+            activeSessionIdRef.current,
+            outcome?.request ?? approvalsTicket.request
+          )
+        ) {
+          // 首次拉取失败即安排有界退避重试，接口恢复后无需等窗口重新聚焦即可放行发送。
+          setApprovalLoadState("error");
+          scheduleApprovalResync(sessionId);
+        }
       }
     } catch (err) {
       if (!current()) return;
@@ -1421,7 +1449,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setLoadingSessionData(false);
       }
     }
-  }, [pushToast, scheduleApprovalResync, syncPendingApprovals, updateUsage]);
+  }, [pushToast, scheduleApprovalResync, setApprovalLoadState, syncPendingApprovalsWithOutcome, updateUsage]);
 
   /** 初始化 / 重连本地 Runtime */
   const reconnectRuntime = useCallback(
