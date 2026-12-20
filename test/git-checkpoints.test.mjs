@@ -80,10 +80,21 @@ test('同一目录的并发只读仓库探测共用一次 Git 子进程', { skip
   const moduleUrl = pathToFileURL(join(process.cwd(), 'src/storage/git-checkpoints.ts')).href;
   const script = `
     import { readFileSync } from "node:fs";
-    const { detectGitRepoAsync } = await import(${JSON.stringify(moduleUrl)});
+    const { detectGitRepoAsync, invalidateGitRepoMetadata } = await import(${JSON.stringify(moduleUrl)});
+    const count = () => readFileSync(process.env.CREAONE_TEST_GIT_LOG, "utf8").split("\\n").filter(Boolean).length;
+    // 同代次并发共用一次探测
     const values = await Promise.all(Array.from({ length: 8 }, () => detectGitRepoAsync(process.env.TEST_REPO)));
-    const calls = readFileSync(process.env.CREAONE_TEST_GIT_LOG, "utf8").split("\\n").filter(Boolean).length;
-    process.stdout.write(JSON.stringify({ values, calls }));
+    const afterCoalesce = count();
+    // 完成后不跨请求复用完成结果，下一次调用重新探测
+    const second = await detectGitRepoAsync(process.env.TEST_REPO);
+    const afterSecond = count();
+    // 失效后新调用不接上旧代次在途探测
+    const stale = detectGitRepoAsync(process.env.TEST_REPO);
+    invalidateGitRepoMetadata(process.env.TEST_REPO);
+    const fresh = detectGitRepoAsync(process.env.TEST_REPO);
+    await Promise.all([stale, fresh]);
+    const afterInvalidate = count();
+    process.stdout.write(JSON.stringify({ values, second, afterCoalesce, afterSecond, afterInvalidate }));
   `;
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: process.cwd(),
@@ -95,7 +106,13 @@ test('同一目录的并发只读仓库探测共用一次 Git 子进程', { skip
       TEST_REPO: root,
     },
   });
-  assert.deepEqual(JSON.parse(output), { values: Array(8).fill(canonicalRoot), calls: 1 });
+  assert.deepEqual(JSON.parse(output), {
+    values: Array(8).fill(canonicalRoot),
+    second: canonicalRoot,
+    afterCoalesce: 1,
+    afterSecond: 2,
+    afterInvalidate: 4,
+  });
 });
 
 test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复并清理 ref', async t => {

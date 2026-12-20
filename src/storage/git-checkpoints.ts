@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
@@ -21,20 +21,24 @@ const gitFailure = () => new ApiError(50001, 'Git 检查点操作失败，请检
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
 let gitExecutable: string | undefined;
 const findGit = () => gitExecutable ??= resolveCliExecutable('git') ?? undefined;
-const repositoryCacheLimit = 64;
-const repositoryCacheTtlMs = 15_000;
-type CachedRepository = {
-  root: string;
-  repo: string;
-  signature: string;
-  expiresAt: number;
+type InFlightRepositoryProbe = {
+  epoch: number;
+  promise: Promise<string | null>;
 };
-const repositoryCache = new Map<string, CachedRepository>();
-const repositoryProbes = new Map<string, Promise<string | null>>();
+let repositoryProbeEpoch = 0;
+const repositoryProbes = new Map<string, InFlightRepositoryProbe>();
 
 function gitArgs(args: string[]) {
   return ['--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false',
     '-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args];
+}
+
+function repositoryCacheKey(root: string) {
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return resolve(root);
+  }
 }
 
 export function detectGitRepo(root: string | null): string | null {
@@ -46,64 +50,10 @@ export function detectGitRepo(root: string | null): string | null {
   if (result.status !== 0) return null;
   try {
     const repo = realpathSync.native(result.stdout.replace(/\r?\n$/u, ''));
-    return within(repo, root) ? repo : null;
+    return within(repo, repositoryCacheKey(root)) ? repo : null;
   } catch {
     return null;
   }
-}
-
-function repositoryCacheKey(root: string) {
-  try {
-    return realpathSync.native(root);
-  } catch {
-    return resolve(root);
-  }
-}
-
-function repositorySignature(root: string, repo: string) {
-  // 逐层复核 root 到已识别仓库之间的整条父目录链：只要中间任一目录新增/移除或改写
-  // 了 `.git`，`git rev-parse` 就会解析到不同的最近仓库，缓存必须失效。
-  // 仅比较叶子目录与最外层 `.git` 会漏掉「中间目录里新建仓库」的情况。
-  const parts: (string | number)[] = [];
-  let dir = root;
-  for (let depth = 0; depth < 256; depth++) {
-    const info = lstatSync(dir);
-    parts.push(dir, info.dev, info.ino, info.mtimeMs, info.ctimeMs);
-    const marker = join(dir, '.git');
-    try {
-      const markerInfo = lstatSync(marker);
-      const content = markerInfo.isFile() ? readFileSync(marker, 'utf8') : '';
-      parts.push(markerInfo.dev, markerInfo.ino, markerInfo.mtimeMs, markerInfo.ctimeMs, markerInfo.size, content);
-    } catch {
-      parts.push('-');
-    }
-    if (resolve(dir) === resolve(repo)) break;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return parts.join('\0');
-}
-
-function cachedGitRepo(key: string) {
-  const cached = repositoryCache.get(key);
-  if (!cached) return undefined;
-  if (cached.expiresAt <= Date.now()) {
-    repositoryCache.delete(key);
-    return undefined;
-  }
-  try {
-    if (cached.signature !== repositorySignature(key, cached.repo)) {
-      repositoryCache.delete(key);
-      return undefined;
-    }
-  } catch {
-    repositoryCache.delete(key);
-    return undefined;
-  }
-  repositoryCache.delete(key);
-  repositoryCache.set(key, cached);
-  return cached.repo;
 }
 
 function probeGitRepo(root: string): Promise<string | null> {
@@ -147,49 +97,40 @@ function waitForRepositoryProbe(promise: Promise<string | null>, signal?: AbortS
 }
 
 /**
- * 只读路径使用的仓库定位：同一目录的并发探测共用一次 Git 调用，并只在
- * 目录身份与 `.git` 标记均未变化时复用结果。写入、提交、合并和回滚前仍应
- * 使用不缓存的 detectGitRepo() 重新核对。
+ * 只读路径使用的仓库定位：只保留同一代次内的并发探测合并，不跨请求复用完成结果；
+ * 失效后新调用不会接上旧代次的在途探测。写入、提交、合并和回滚前仍实时调用 detectGitRepo()。
  */
 export async function detectGitRepoAsync(root: string | null, signal?: AbortSignal): Promise<string | null> {
   if (!root) return null;
   const key = repositoryCacheKey(root);
-  const cached = cachedGitRepo(key);
-  if (cached) return cached;
-  let probe = repositoryProbes.get(key);
-  if (!probe) {
-    probe = probeGitRepo(key).then(repo => {
-      if (!repo) return null;
-      try {
-        const signature = repositorySignature(key, repo);
-        repositoryCache.set(key, {
-          root: key, repo, signature, expiresAt: Date.now() + repositoryCacheTtlMs,
-        });
-        while (repositoryCache.size > repositoryCacheLimit) {
-          const oldest = repositoryCache.keys().next().value;
-          if (oldest === undefined) break;
-          repositoryCache.delete(oldest);
-        }
-      } catch {
-        return null;
-      }
-      return repo;
-    }).finally(() => {
-      if (repositoryProbes.get(key) === probe) repositoryProbes.delete(key);
-    });
-    repositoryProbes.set(key, probe);
+  const epoch = repositoryProbeEpoch;
+  let entry = repositoryProbes.get(key);
+  if (!entry || entry.epoch !== epoch) {
+    const created: InFlightRepositoryProbe = {
+      epoch,
+      promise: probeGitRepo(key).finally(() => {
+        if (repositoryProbes.get(key) === created) repositoryProbes.delete(key);
+      }),
+    };
+    entry = created;
+    repositoryProbes.set(key, created);
   }
-  return waitForRepositoryProbe(probe, signal);
+  return waitForRepositoryProbe(entry.promise, signal);
 }
 
 export function invalidateGitRepoMetadata(root?: string | null) {
+  repositoryProbeEpoch += 1;
   if (root === undefined) {
-    repositoryCache.clear();
+    repositoryProbes.clear();
     return;
   }
   if (!root) return;
   const key = repositoryCacheKey(root);
-  repositoryCache.delete(key);
+  for (const probeKey of [...repositoryProbes.keys()]) {
+    if (probeKey === key || within(key, probeKey)) {
+      repositoryProbes.delete(probeKey);
+    }
+  }
 }
 
 export function git(cwd: string, args: string[], options: { index?: string; input?: Buffer; allowFailure?: boolean; preview?: boolean } = {}) {
