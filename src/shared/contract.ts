@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { DagWorkflowRun } from './workflow-dag.ts';
 
-export const VERSION = '1.3.1';
+export const VERSION = '1.3.2';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = 128000;
