@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  WINDOWS_BUILD_BATCH, runWindowsBuildBatch, windowsBuildBatch, windowsCompilerSetup,
+  WINDOWS_BUILD_BATCH, runWindowsBuildBatch, windowsBuildBatch, windowsCompilerArgs, windowsCompilerSetup,
 } from '../scripts/build-reader.mjs';
 
 const notWindows = process.platform !== 'win32';
@@ -25,6 +25,12 @@ test('Windows reader 在干净环境选择 vcvars 批处理，预加载 MSVC 时
   const clean = { CREAONE_WINDOWS_VCVARS64: vcvars };
   assert.deepEqual(windowsCompilerSetup(clean), { direct: false, vcvars });
   assert.deepEqual(windowsCompilerSetup({ ...clean, VCToolsInstallDir: 'C:\\VS\\', INCLUDE: 'C:\\SDK' }), { direct: true });
+});
+
+test('Windows reader 编译参数启用 MSVC 的 C11 原子支持', () => {
+  const args = windowsCompilerArgs('C:\\build', 'C:\\source\\artifact-reader.c', 'C:\\build\\artifact-reader.dll');
+  assert.ok(args.includes('/std:c11'));
+  assert.ok(args.includes('/experimental:c11atomics'));
 });
 
 test('Windows reader 在干净环境经 cmd.exe 初始化 MSVC 并传递编译参数', { skip: notWindows }, t => {

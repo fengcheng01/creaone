@@ -60,6 +60,11 @@ export function windowsCompilerSetup(env = process.env) {
   return { direct: false, vcvars: findVcvars64(env) };
 }
 
+export function windowsCompilerArgs(dir, sourceFile, candidate) {
+  return ['/nologo', '/LD', '/O2', '/std:c11', '/experimental:c11atomics', '/W4',
+    '/I', dir, sourceFile, '/link', '/OUT:' + candidate];
+}
+
 // Windows SDK 不提供 SQLite 扩展头文件。固定上游归档和摘要，只提取两个头文件。
 // 编译时通过 sqlite3_api_routines 使用宿主 SQLite，无需分发额外的数据库运行库。
 async function windowsHeaders(dir) {
@@ -99,7 +104,7 @@ async function main() {
     const candidate = join(dir, 'artifact-reader.dll');
     try {
       await windowsHeaders(dir);
-      const compilerArgs = ['/nologo', '/LD', '/O2', '/std:c11', '/W4', '/I', dir, source, '/link', '/OUT:' + candidate];
+      const compilerArgs = windowsCompilerArgs(dir, source, candidate);
       const setup = windowsCompilerSetup();
       if (setup.direct) {
         execFileSync('cl.exe', compilerArgs, { stdio: 'inherit', cwd: dir });
