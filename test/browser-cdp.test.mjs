@@ -826,3 +826,90 @@ test('按键、输入、滚动与选择按实际发出到哪一步给出回执',
     { state: 'dispatched' });
   assert.equal(reloaded, 1);
 });
+
+test('高 DPI 2x 下将 DOMSnapshot 设备像素换算为 CSS 像素，长列表滚到底可见底部操作且尺寸不翻倍', async () => {
+  const count = 2_000;
+  const scale = 2;
+  const cssHeight = 32;
+  const cssWidth = 220;
+  const cssViewportWidth = 785;
+  const cssViewportHeight = 568;
+  const cssPageY = count * cssHeight - cssViewportHeight;
+  const nodes = Array.from({ length: count }, (_, index) => ({
+    backendDOMNodeId: index + 1,
+    ignored: false,
+    role: { value: 'button' },
+    name: { value: index === count - 1 ? '底部操作' : `列表按钮 ${index}` },
+  }));
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') {
+      return {
+        cssVisualViewport: { clientWidth: cssViewportWidth, clientHeight: cssViewportHeight, pageX: 0, pageY: cssPageY },
+        visualViewport: { clientWidth: cssViewportWidth * scale, clientHeight: cssViewportHeight * scale, pageX: 0, pageY: cssPageY },
+      };
+    }
+    if (method === 'DOMSnapshot.captureSnapshot') {
+      return {
+        documents: [{
+          nodes: { backendNodeId: nodes.map(node => node.backendDOMNodeId) },
+          layout: {
+            nodeIndex: nodes.map((_, index) => index),
+            bounds: nodes.map((_, index) => [8 * scale, index * cssHeight * scale, cssWidth * scale, cssHeight * scale]),
+          },
+        }],
+      };
+    }
+    if (method === 'DOM.describeNode') return { node: { localName: 'button' } };
+    throw new Error('Unexpected CDP command ' + method + ' ' + JSON.stringify(params));
+  };
+
+  const targets = await collectTargets(send, 'hidpi-list');
+  const elements = [...targets.values()].map(target => target.element);
+  assert.equal(elements.length, 150);
+  const bottom = elements.find(element => element.name === '底部操作');
+  assert.ok(bottom, '2x 屏滚到底应返回底部操作控件');
+  assert.deepEqual(bottom.box, { x: 8, y: cssViewportHeight - cssHeight, width: cssWidth, height: cssHeight });
+});
+
+test('高 DPI 叠加 1.5x 缩放（3x 浮点视口）下长正文视口摘要仍精准命中末尾段落', async () => {
+  const count = 2_000;
+  const scale = 3;
+  const cssLineHeight = 24;
+  const cssViewportWidth = 523.3333740234375;
+  const cssViewportHeight = 378.66668701171875;
+  const cssPageY = count * cssLineHeight - cssViewportHeight;
+  const nodes = Array.from({ length: count }, (_, index) => ({
+    backendDOMNodeId: index + 1,
+    ignored: false,
+    role: { value: 'StaticText' },
+    name: { value: `长文第 ${index} 段` },
+  }));
+  const send = async (method) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') {
+      return {
+        cssVisualViewport: { clientWidth: cssViewportWidth, clientHeight: cssViewportHeight, pageX: 0, pageY: cssPageY },
+        visualViewport: { clientWidth: 1570, clientHeight: 1136, pageX: 0, pageY: cssPageY },
+        cssLayoutViewport: { clientWidth: 523, clientHeight: 378, pageX: 0, pageY: Math.round(cssPageY) },
+        layoutViewport: { clientWidth: 1570, clientHeight: 1136, pageX: 0, pageY: Math.round(cssPageY * scale) },
+      };
+    }
+    if (method === 'DOMSnapshot.captureSnapshot') {
+      return {
+        documents: [{
+          nodes: { backendNodeId: nodes.map(node => node.backendDOMNodeId) },
+          layout: {
+            nodeIndex: nodes.map((_, index) => index),
+            bounds: nodes.map((_, index) => [0, index * cssLineHeight * scale, 1570, cssLineHeight * scale]),
+          },
+        }],
+      };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/zoom', title: '缩放长文' });
+  assert.match(snapshot.viewportText, /长文第 1999 段/u);
+  assert.doesNotMatch(snapshot.viewportText, /长文第 0 段/u);
+});

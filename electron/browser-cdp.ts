@@ -22,6 +22,45 @@ export type BrowserTarget = { nodeId: number; element: BrowserElementInfo };
 export type SendCommand = <T>(method: string, params?: object) => Promise<T>;
 type Box = NonNullable<BrowserElementInfo['box']>;
 type Viewport = { clientWidth: number; clientHeight: number; pageX?: number; pageY?: number };
+type Size = { width?: number; height?: number };
+type LayoutMetrics = {
+  cssVisualViewport: Viewport;
+  visualViewport?: Viewport;
+  cssLayoutViewport?: Viewport;
+  layoutViewport?: Viewport;
+  cssContentSize?: Size;
+  contentSize?: Size;
+};
+
+/** 计算 DOMSnapshot 文档设备像素相对 CSS 像素的缩放比（优先使用浮点 visualViewport 避免缩放取整误差）。 */
+function snapshotDeviceScale(metrics: LayoutMetrics): number {
+  const pairs: Array<[number | undefined, number | undefined]> = [
+    [metrics.visualViewport?.clientWidth, metrics.cssVisualViewport?.clientWidth],
+    [metrics.visualViewport?.clientHeight, metrics.cssVisualViewport?.clientHeight],
+    [metrics.layoutViewport?.clientWidth, metrics.cssLayoutViewport?.clientWidth],
+    [metrics.layoutViewport?.clientHeight, metrics.cssLayoutViewport?.clientHeight],
+    [metrics.contentSize?.width, metrics.cssContentSize?.width],
+    [metrics.contentSize?.height, metrics.cssContentSize?.height],
+  ];
+  for (const [device, css] of pairs) {
+    if (typeof device === 'number' && Number.isFinite(device) && device > 0 &&
+      typeof css === 'number' && Number.isFinite(css) && css > 0) {
+      return device / css;
+    }
+  }
+  return 1;
+}
+
+/** 将 DOMSnapshot 的设备像素文档坐标统一换算为当前视口的 CSS 像素坐标。 */
+function snapshotBoxInViewport(absolute: Box, metrics: LayoutMetrics): Box {
+  const scale = snapshotDeviceScale(metrics);
+  return {
+    x: absolute.x / scale - (metrics.cssVisualViewport.pageX ?? 0),
+    y: absolute.y / scale - (metrics.cssVisualViewport.pageY ?? 0),
+    width: absolute.width / scale,
+    height: absolute.height / scale,
+  };
+}
 
 const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox',
   'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
@@ -115,16 +154,14 @@ export async function collectTargets(send: SendCommand, observationId: string) {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? ''));
   const [metrics, layoutBoxes] = await Promise.all([
-    send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined),
+    send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
     snapshotLayoutBoxes(send),
   ]);
   const measured = metrics && layoutBoxes
     ? candidates.map(ax => {
       const backendNodeId = ax.backendDOMNodeId!;
       const absolute = layoutBoxes.get(backendNodeId);
-      const box = absolute ? {
-        ...absolute, x: absolute.x - (metrics.cssVisualViewport.pageX ?? 0), y: absolute.y - (metrics.cssVisualViewport.pageY ?? 0),
-      } : undefined;
+      const box = absolute ? snapshotBoxInViewport(absolute, metrics) : undefined;
       return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
     })
     : metrics
@@ -376,21 +413,17 @@ export async function collectPageSnapshot(
   const redactions = includeValues ? [] : pageRedactions(orderedNodes, parents);
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
   const [layoutMetrics, layoutBoxes] = await Promise.all([
-    send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined),
+    send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
     snapshotLayoutBoxes(send),
   ]);
   const metrics = layoutMetrics?.cssVisualViewport;
   const boxes = new Map<number, Box>();
-  if (metrics) {
+  if (layoutMetrics && metrics) {
     if (layoutBoxes) {
       for (const backendNodeId of backendIds) {
         const absolute = layoutBoxes.get(backendNodeId);
         if (absolute) {
-          boxes.set(backendNodeId, {
-            ...absolute,
-            x: absolute.x - (metrics.pageX ?? 0),
-            y: absolute.y - (metrics.pageY ?? 0),
-          });
+          boxes.set(backendNodeId, snapshotBoxInViewport(absolute, layoutMetrics));
         }
       }
     } else {
