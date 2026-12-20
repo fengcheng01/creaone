@@ -76,7 +76,7 @@ async function checkUI(width) {
     $('.task-history-export').click();
     await wait(() => $('.task-export-result')?.textContent.includes('history.csv'), '未显示导出路径');
     $('[aria-label="关闭任务中心"]').click();
-    $('.titlebar-view-tab:last-child').click();
+    $('[data-view="orchestrator"]').click();
     await wait(() => $('.studio-node-card'), '未进入画布');
     $('.studio-mode-tab:first-child').click();
     await wait(() => $('.studio-preset-name'), '编排模板未加载');
@@ -203,8 +203,14 @@ async function verifyDagDraft(win) {
     const point = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
     for (const type of ['mouseDown', 'mouseUp']) web.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
   };
-  await click('.titlebar-flow-entry');
-  await wait('$(".dag-resource-row")');
+  await wait('$(\'[data-view="orchestrator"]\').getAttribute("aria-selected") === "true" && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "false"');
+  await click('[data-view="dag"]');
+  await wait('$(".dag-resource-row") && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "true" && $(\'[data-view="orchestrator"]\').getAttribute("aria-selected") === "false"');
+  // 干净状态下从「自由流程」点顶栏「编排」应直接切回，不弹未保存确认
+  await click('[data-view="orchestrator"]');
+  await wait('!$(".dag-studio") && !$(".confirm-dialog") && $(\'[data-view="orchestrator"]\').getAttribute("aria-selected") === "true" && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "false"');
+  await click('[data-view="dag"]');
+  await wait('$(".dag-resource-row") && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "true"');
   await click('.dag-toolbar-group button');
   await wait('$(".dag-dirty") && $(".dag-validation-pill.is-invalid")');
   const gap = await evaluate('$(".dag-node:last-child").offsetLeft - $(".dag-node:first-of-type").offsetLeft - $(".dag-node:first-of-type").offsetWidth');
@@ -262,10 +268,16 @@ async function verifyDagDraft(win) {
   await click('.dag-primary-row');
   await click('.confirm-dialog .btn-subtle');
   await wait('$(".dag-node:first-of-type strong")?.textContent === "未保存的修改"');
-  await click('[aria-label="关闭自由编排"]');
+  // 有未保存修改时从「自由流程」点顶栏「编排」应弹出确认：取消保留草稿，放弃后切回编排
+  await click('[data-view="orchestrator"]');
+  await wait('$(".confirm-dialog[open]") && Boolean($(".dag-studio")) && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "true"');
+  await click('.confirm-dialog .btn-subtle');
+  await wait('!$(".confirm-dialog") && Boolean($(".dag-dirty")) && $(".dag-node:first-of-type strong")?.textContent === "未保存的修改" && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "true"');
+  await click('[data-view="orchestrator"]');
+  await wait('$(".confirm-dialog[open]")');
   await click('.confirm-dialog .btn-danger');
-  await wait('!$(".dag-studio")');
-  await click('.titlebar-flow-entry');
+  await wait('!$(".dag-studio") && $(\'[data-view="orchestrator"]\').getAttribute("aria-selected") === "true" && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "false"');
+  await click('[data-view="dag"]');
   await loadTemplate('未命名自由流程');
   await wait('$(".dag-node:first-of-type strong")?.textContent === "执行节点" && $(".dag-edge")');
   await edit('.dag-inspector .dag-form-section input', '保存后退出');
@@ -274,7 +286,7 @@ async function verifyDagDraft(win) {
   await wait('$(".confirm-dialog[open]")');
   await click('.confirm-dialog .btn-accent');
   await wait('!$(".dag-studio")');
-  await click('.titlebar-flow-entry');
+  await click('[data-view="dag"]');
   await loadTemplate('未命名自由流程');
   await wait('$(".dag-node:first-of-type strong")?.textContent === "保存后退出"');
   await loadTemplate('产品研发团队');

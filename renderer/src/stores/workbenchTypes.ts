@@ -225,6 +225,8 @@ export interface WorkbenchContextValue {
       restoreText?: string;
       restoreQuotes?: readonly ComposerReplyQuote[];
       queue?: boolean;
+      /** 为 true 时作为独立快捷发送入口，不读取也不清空当前草稿的附件、已选技能与按需工具组，也不触发自由编排自动路由。 */
+      isolated?: boolean;
     }
   ) => Promise<boolean>;
   abortGeneration: () => Promise<void>;

@@ -1240,25 +1240,27 @@ export const AssistantMessageCard: React.FC<{
           <LiveActivity label={stopping ? "正在停止，等待当前操作收尾" : entry.content ? "正在生成回复" : "思考中"} />
         )}
 
-        {/* 兼容旧记录中的安全步数提示与一键继续 */}
+        {/* 兼容旧记录中的安全步数提示与一键继续（仅最新轮展示通用续跑入口） */}
         {entry.stepLimitReached && !entry.isStreaming && (
           <div className="step-limit-banner">
             <span>
               ⚡ 上一轮达到安全执行步数上限，以上为阶段性汇总结果。
             </span>
-            <button
-              type="button"
-              className="btn btn-subtle"
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
-              disabled={streamingBusy}
-              onClick={onContinueSteps}
-            >
-              ▶ 继续执行剩余步骤
-            </button>
+            {isLatest && (
+              <button
+                type="button"
+                className="btn btn-subtle"
+                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                disabled={streamingBusy}
+                onClick={onContinueSteps}
+              >
+                ▶ 继续执行剩余步骤
+              </button>
+            )}
           </div>
         )}
 
-        {/* 错误与中断反馈 */}
+        {/* 错误与中断反馈（旧中断轮无法精确续跑，仅最新中断轮展示继续生成按钮） */}
         {entry.errorMessage && <div className="error-banner">执行异常：{entry.errorMessage}</div>}
         {entry.finishReason === "aborted" && !entry.isStreaming && (
           <div className="aborted-banner" role="status">
@@ -1266,15 +1268,17 @@ export const AssistantMessageCard: React.FC<{
               <CirclePause size={14} aria-hidden="true" />
               当前回复已中断，已保留以上内容
             </span>
-            <button
-              type="button"
-              className="btn btn-subtle"
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
-              disabled={streamingBusy}
-              onClick={onContinueSteps}
-            >
-              继续生成
-            </button>
+            {isLatest && (
+              <button
+                type="button"
+                className="btn btn-subtle"
+                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                disabled={streamingBusy}
+                onClick={onContinueSteps}
+              >
+                继续生成
+              </button>
+            )}
           </div>
         )}
 

@@ -1592,7 +1592,7 @@ export const ChatStage: React.FC = () => {
   const continueStepsRef = useRef<() => void>(() => {});
   continueStepsRef.current = () => {
     if (isStreaming || sending) return;
-    void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。");
+    void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。", { isolated: true });
   };
   const handleContinueRemainingSteps = useCallback(() => {
     continueStepsRef.current();
@@ -1617,7 +1617,7 @@ export const ChatStage: React.FC = () => {
     if (isStreaming || sending) return;
     const prompt = prevUserTextByAssistantId.get(entryId);
     if (!prompt) return;
-    void sendMessage(prompt);
+    void sendMessage(prompt, { isolated: true });
   };
   const handleRetryReply = useCallback((entryId: string) => {
     retryReplyRef.current(entryId);

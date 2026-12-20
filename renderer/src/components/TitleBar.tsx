@@ -9,6 +9,7 @@ import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
 import { resolveWorkflowApprovalAttention } from "../utils/orchestration";
+import { requestLeaveDagStudio } from "../utils/dagStudioNavigation";
 
 export const TitleBar: React.FC<{
   leftCollapsed: boolean;
@@ -21,6 +22,7 @@ export const TitleBar: React.FC<{
     openOrchestratorStudio,
     dagStudioOpen,
     openDagStudio,
+    closeDagStudio,
     hasActiveWorkflow,
     sessionWorkflows,
     pendingApprovals,
@@ -184,18 +186,41 @@ export const TitleBar: React.FC<{
             <button
               type="button"
               role="tab"
+              data-view="chat"
               aria-selected={mainView === "chat"}
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
-              onClick={() => { void confirmLeaveStudio().then((ok) => { if (ok) setMainView("chat"); }); }}
+              onClick={() => {
+                const leaveToChat = () => {
+                  void confirmLeaveStudio().then((ok) => {
+                    if (ok) {
+                      closeDagStudio();
+                      setMainView("chat");
+                    }
+                  });
+                };
+                if (!dagStudioOpen || !requestLeaveDagStudio(leaveToChat)) {
+                  leaveToChat();
+                }
+              }}
             >
               <MessageSquare size={14} /> 对话
             </button>
             <button
               type="button"
               role="tab"
+              data-view="orchestrator"
               aria-selected={mainView === "studio" && !dagStudioOpen}
               className={`titlebar-view-tab ${mainView === "studio" && !dagStudioOpen ? "active" : ""}`}
-              onClick={() => openOrchestratorStudio()}
+              onClick={() => {
+                if (dagStudioOpen) {
+                  if (!requestLeaveDagStudio(() => openOrchestratorStudio())) {
+                    closeDagStudio();
+                    openOrchestratorStudio();
+                  }
+                  return;
+                }
+                openOrchestratorStudio();
+              }}
             >
               {hasActiveWorkflow && (
                 <span
@@ -209,9 +234,13 @@ export const TitleBar: React.FC<{
             <button
               type="button"
               role="tab"
+              data-view="dag"
               aria-selected={mainView === "studio" && dagStudioOpen}
               className={`titlebar-view-tab ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
-              onClick={openDagStudio}
+              onClick={() => {
+                if (mainView === "studio" && dagStudioOpen) return;
+                openDagStudio();
+              }}
               title="打开自由流程图：配置角色、连线、触发方式并查看运行"
             >
               <GitBranch size={14} /> 自由流程

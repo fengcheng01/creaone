@@ -13,6 +13,7 @@ import { apiClient } from "../../api/client";
 import { calculateDagFit, findDagNodePosition } from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { confirmAction, promptInput } from "../../utils/appDialog";
+import { registerDagStudioLeaveHandler } from "../../utils/dagStudioNavigation";
 import "../../styles/dag-studio.css";
 
 type Props = {
@@ -21,7 +22,10 @@ type Props = {
   onRunStarted?: () => void;
   onOpenSettings?: (tab: "models" | "harnesses") => void;
 };
-type Destination = "close" | "blank" | DagWorkflowRecord;
+type Destination = "close" | { kind: "close"; afterClose?: () => void } | "blank" | DagWorkflowRecord;
+
+const isCloseDestination = (target: Destination): target is "close" | { kind: "close"; afterClose?: () => void } =>
+  target === "close" || (typeof target === "object" && "kind" in target && target.kind === "close");
 
 const BUILTIN_TEMPLATE_IDS = new Set(["analysis", "cross-review", "product-team"]);
 const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -369,8 +373,14 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
 
   const navigate = (target: Destination) => {
     setPending(null);
-    if (target === "close") onClose();
-    else loadRecord(target === "blank" ? null : target);
+    if (target === "close") {
+      onClose();
+    } else if (typeof target === "object" && "kind" in target) {
+      onClose();
+      target.afterClose?.();
+    } else {
+      loadRecord(target === "blank" ? null : target);
+    }
   };
 
   const requestNavigation = (target: Destination) => {
@@ -378,6 +388,12 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     if (dirty) setPending(target);
     else navigate(target);
   };
+
+  const requestLeaveRef = useRef<(afterClose?: () => void) => void>(() => {});
+  requestLeaveRef.current = (afterClose?: () => void) => {
+    requestNavigation({ kind: "close", afterClose });
+  };
+  useEffect(() => registerDagStudioLeaveHandler((afterClose) => requestLeaveRef.current(afterClose)), []);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -569,7 +585,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
         : await apiClient.saveDagTemplate(workflow);
       setTemplates(current => [saved, ...current.filter(item => item.graphId !== saved.graphId)]);
       if (destination) {
-        navigate(typeof destination === "object" && destination.graphId === saved.graphId ? saved : destination);
+        navigate(typeof destination === "object" && "graphId" in destination && destination.graphId === saved.graphId ? saved : destination);
         return;
       }
       loadRecord(saved);
@@ -1367,7 +1383,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     {pending && <ConfirmDialog title="要保存当前流程的更改吗？"
       description={`「${workflow.name.trim() || "未命名流程"}」有未保存的更改。放弃后将无法恢复这些更改。`}
       detail={validation.ok ? undefined : `暂时无法保存。请取消并修复校验问题：${validation.issues[0]?.message}`}
-      confirmLabel={pending === "close" ? "保存并退出" : "保存并切换"}
+      confirmLabel={isCloseDestination(pending) ? "保存并退出" : "保存并切换"}
       confirmDisabled={!validation.ok} busy={busy}
       discard={{ label: "放弃更改", onClick: () => navigate(pending) }}
       onCancel={() => setPending(null)} onConfirm={() => void save(false, pending)} />}

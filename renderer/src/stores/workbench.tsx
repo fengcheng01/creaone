@@ -3488,8 +3488,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         restoreText?: string;
         restoreQuotes?: readonly ComposerReplyQuote[];
         queue?: boolean;
+        /** 为 true 时作为独立快捷发送入口，不读取也不清空当前草稿的附件、已选技能与按需工具组，也不触发自由编排自动路由。 */
+        isolated?: boolean;
       }
     ): Promise<boolean> => {
+      const isolated = Boolean(options?.isolated);
       const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
       const restoreTextIfNeeded = (targetKey: string) => {
         if (options?.restoreTextOnFailure) {
@@ -3500,7 +3503,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       };
 
-      const currentDrafts = [...(attachmentDraftsRef.current[initialDraftKey] ?? EMPTY_ATTACHMENTS)];
+      const currentDrafts = isolated
+        ? EMPTY_ATTACHMENTS
+        : [...(attachmentDraftsRef.current[initialDraftKey] ?? EMPTY_ATTACHMENTS)];
       const trimmedContent = rawContent.trim();
 
       if (currentDrafts.some((a) => a.status === "uploading")) {
@@ -3570,13 +3575,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         targetSessionId = created.id;
         effectiveDraftKey = created.id;
-        moveDraftsForNewSession(initialDraftKey, created.id);
+        if (!isolated) {
+          moveDraftsForNewSession(initialDraftKey, created.id);
+        }
       }
 
       const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
-      // 只在用户主动发送的纯文本任务上做本地规则初筛。附件、Worker 回复和运行报告不会触发另一次编排。
+      // 只在用户主动发送的纯文本任务上做本地规则初筛。附件、快捷重试/续跑、Worker 回复和运行报告不会触发另一次编排。
       // 普通消息未命中时继续原有发送流程，不增加模型分类调用。
-      if (trimmedContent && currentDrafts.length === 0) {
+      if (!isolated && trimmedContent && currentDrafts.length === 0) {
         const messageId = crypto.randomUUID();
         const trigger = await apiClient.checkDagTrigger(targetSessionId, messageId, content).catch(() => null);
         if (trigger && ["started", "already_claimed", "in_progress"].includes(trigger.action)) {
@@ -3644,10 +3651,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const optimisticAttachments: ChatAttachment[] = currentDrafts.map(
         ({ status: _status, error: _error, ...meta }) => meta
       );
-      const skillObj = skills.find((s) => s.id === selectedSkillId && s.enabled);
+      const skillObj = isolated ? undefined : skills.find((s) => s.id === selectedSkillId && s.enabled);
       const skillIds = skillObj ? [skillObj.id] : undefined;
-      // 全局已启用的插件本来就会加载，不重复带上门。
-      const toolGroups = requestedToolGroups(pendingToolGroups, onDemandToolGroupOptions(plugins));
+      // 全局已启用的插件本来就会加载，不重复带上门；独立发送不消耗当前草稿的按需工具组。
+      const toolGroups = isolated ? undefined : requestedToolGroups(pendingToolGroups, onDemandToolGroupOptions(plugins));
 
       // 乐观展示用户消息（发送成功前保留 previewUrl，失败时完整回滚草稿与预览）
       const optimisticId = `user-opt-${Date.now()}`;
@@ -3665,12 +3672,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           createdAt: new Date().toISOString()
         }
       ]);
-      commitAttachmentDrafts((prev) => {
-        if (!(effectiveDraftKey in prev)) return prev;
-        const next = { ...prev };
-        delete next[effectiveDraftKey];
-        return next;
-      });
+      if (!isolated) {
+        commitAttachmentDrafts((prev) => {
+          if (!(effectiveDraftKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[effectiveDraftKey];
+          return next;
+        });
+      }
 
       try {
         const input = {
@@ -3688,8 +3697,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
         const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
         if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));
-        // 已受理或已排队：按需工具组只对这一次发送生效。
-        setPendingToolGroups([]);
+        // 已受理或已排队：按需工具组只对这一次草稿发送生效，独立发送不清空草稿配置。
+        if (!isolated) {
+          setPendingToolGroups([]);
+        }
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (res && activeSessionIdRef.current === targetSessionId) {
           setStreamingTurnId(res.turnId);
@@ -3728,10 +3739,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ];
           });
         }
-        for (const item of currentDrafts) {
-          pendingAttachmentFilesRef.current.delete(item.id);
+        if (!isolated && currentDrafts.length > 0) {
+          for (const item of currentDrafts) {
+            pendingAttachmentFilesRef.current.delete(item.id);
+          }
+          revokeAttachmentPreviewUrls(currentDrafts);
         }
-        revokeAttachmentPreviewUrls(currentDrafts);
         return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "发送消息失败";
@@ -3742,8 +3755,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!accepted) {
           if (current) setChatEntries((prev) => prev.filter((e) => e.id !== optimisticId || e.turnId));
           restoreTextIfNeeded(effectiveDraftKey);
-          addAttachmentsForKey(effectiveDraftKey, currentDrafts);
-        } else {
+          if (!isolated && currentDrafts.length > 0) {
+            addAttachmentsForKey(effectiveDraftKey, currentDrafts);
+          }
+        } else if (!isolated && currentDrafts.length > 0) {
           revokeAttachmentPreviewUrls(currentDrafts);
         }
         return false;
