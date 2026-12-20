@@ -78,6 +78,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 24.14.0
@@ -92,7 +94,7 @@ jobs:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         shell: bash
         run: |
-          gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > release-notes.md
+          node scripts/release-notes.mjs > release-notes.md
           node scripts/release-manifest.mjs installers release-notes.md
           release_flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then release_flags+=(--prerelease); fi
