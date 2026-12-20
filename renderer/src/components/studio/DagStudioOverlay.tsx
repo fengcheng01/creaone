@@ -18,13 +18,20 @@ import "../../styles/dag-studio.css";
 
 type Props = {
   sessionId?: string;
+  initialRunId?: string;
+  initialNodeId?: string;
   onClose: () => void;
   onRunStarted?: () => void;
   onOpenSettings?: (tab: "models" | "harnesses") => void;
 };
-type Destination = "close" | { kind: "close"; afterClose?: () => void } | "blank" | DagWorkflowRecord;
+type CloseDestination = {
+  kind: "close";
+  afterClose?: () => void;
+  afterCancel?: () => void;
+};
+type Destination = "close" | CloseDestination | "blank" | DagWorkflowRecord;
 
-const isCloseDestination = (target: Destination): target is "close" | { kind: "close"; afterClose?: () => void } =>
+const isCloseDestination = (target: Destination): target is "close" | CloseDestination =>
   target === "close" || (typeof target === "object" && "kind" in target && target.kind === "close");
 
 const BUILTIN_TEMPLATE_IDS = new Set(["analysis", "cross-review", "product-team"]);
@@ -178,7 +185,9 @@ function remapModule(
   return { nodes, edges, rules };
 }
 
-export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunStarted, onOpenSettings }) => {
+export const DagStudioOverlay: React.FC<Props> = ({
+  sessionId, initialRunId, initialNodeId, onClose, onRunStarted, onOpenSettings,
+}) => {
   const [templates, setTemplates] = useState<DagWorkflowRecord[]>([]);
   const [roles, setRoles] = useState<DagRolePreset[]>([]);
   const [modules, setModules] = useState<DagModule[]>([]);
@@ -189,7 +198,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const [pending, setPending] = useState<Destination | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(workflow.nodes[0]?.id);
   const [runs, setRuns] = useState<DagWorkflowRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string>();
+  const [selectedRunId, setSelectedRunId] = useState<string | undefined>(initialRunId);
   const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof apiClient.getDagRecovery>>>();
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof apiClient.previewDagTemplate>>>();
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -198,7 +207,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const [task, setTask] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const [tab, setTab] = useState<"design" | "run">("design");
+  const [tab, setTab] = useState<"design" | "run">(initialRunId ? "run" : "design");
   const [editRole, setEditRole] = useState<DagRolePreset | null>(null);
   const [moduleName, setModuleName] = useState("");
   const [moduleDescription, setModuleDescription] = useState("");
@@ -270,10 +279,17 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       .then(([nextTemplates, nextRoles, nextModules, nextRuns]) => {
         if (cancelled) return;
         setTemplates(nextTemplates); setRoles(nextRoles); setModules(nextModules); setRuns(nextRuns);
-        setSelectedRunId(nextRuns[0]?.id);
+        setSelectedRunId(current =>
+          current && nextRuns.some(run => run.id === current) ? current : nextRuns[0]?.id);
       }).catch(error => setNotice(message(error)));
     return () => { cancelled = true; };
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!initialRunId) return;
+    setSelectedRunId(initialRunId);
+    setTab("run");
+  }, [initialRunId]);
 
   const hasActiveDagRun = useMemo(
     () => runs.some(run => run.status === "running" || run.status === "queued"),
@@ -317,13 +333,19 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     }
     setSelectedRunNodeId(current => {
       if (current && selectedRun.workflow.nodes.some(node => node.id === current)) return current;
+      if (initialNodeId && selectedRun.workflow.nodes.some(node => node.id === initialNodeId)) return initialNodeId;
       return selectedRun.workflow.nodes.find(node => selectedRun.state.nodes[node.id]?.status === "awaiting_approval")?.id
         ?? selectedRun.workflow.nodes.find(node => selectedRun.state.nodes[node.id]?.status === "running")?.id
         ?? selectedRun.workflow.nodes.find(node => selectedRun.state.nodes[node.id]?.status === "blocked")?.id
         ?? selectedRun.workflow.nodes[0]?.id;
     });
     setEvidence(undefined);
-  }, [selectedRun?.id]);
+  }, [selectedRun?.id, initialNodeId]);
+
+  useEffect(() => {
+    if (!initialNodeId || !selectedRun?.workflow.nodes.some(node => node.id === initialNodeId)) return;
+    setSelectedRunNodeId(initialNodeId);
+  }, [initialNodeId, selectedRun?.id]);
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 900px)");
@@ -373,27 +395,34 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
 
   const navigate = (target: Destination) => {
     setPending(null);
-    if (target === "close") {
+    if (target === "close" || (typeof target === "object" && "kind" in target)) {
       onClose();
-    } else if (typeof target === "object" && "kind" in target) {
-      onClose();
-      target.afterClose?.();
+      if (typeof target === "object") target.afterClose?.();
     } else {
       loadRecord(target === "blank" ? null : target);
     }
   };
 
+  const cancelPendingNavigation = () => {
+    if (pending && isCloseDestination(pending) && typeof pending === "object") pending.afterCancel?.();
+    setPending(null);
+  };
+
   const requestNavigation = (target: Destination) => {
-    if (busy || pending) return;
+    if (busy || pending) {
+      if (isCloseDestination(target) && typeof target === "object") target.afterCancel?.();
+      return;
+    }
     if (dirty) setPending(target);
     else navigate(target);
   };
 
-  const requestLeaveRef = useRef<(afterClose?: () => void) => void>(() => {});
-  requestLeaveRef.current = (afterClose?: () => void) => {
-    requestNavigation({ kind: "close", afterClose });
+  const requestLeaveRef = useRef<(afterClose?: () => void, afterCancel?: () => void) => void>(() => {});
+  requestLeaveRef.current = (afterClose?: () => void, afterCancel?: () => void) => {
+    requestNavigation({ kind: "close", afterClose, afterCancel });
   };
-  useEffect(() => registerDagStudioLeaveHandler((afterClose) => requestLeaveRef.current(afterClose)), []);
+  useEffect(() => registerDagStudioLeaveHandler((afterClose, afterCancel) =>
+    requestLeaveRef.current(afterClose, afterCancel)), []);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -591,7 +620,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       loadRecord(saved);
       setNotice(`已保存 ${saved.workflow.name} · v${saved.revision}`);
     } catch (error) {
-      setPending(null);
+      cancelPendingNavigation();
       setNotice("保存失败，草稿已保留。" + message(error));
     }
     finally { setBusy(false); }
@@ -1386,7 +1415,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       confirmLabel={isCloseDestination(pending) ? "保存并退出" : "保存并切换"}
       confirmDisabled={!validation.ok} busy={busy}
       discard={{ label: "放弃更改", onClick: () => navigate(pending) }}
-      onCancel={() => setPending(null)} onConfirm={() => void save(false, pending)} />}
+      onCancel={cancelPendingNavigation} onConfirm={() => void save(false, pending)} />}
     {notice && <div className={`dag-notice ${noticeIsError(notice) ? "is-error" : ""}`} role={noticeIsError(notice) ? "alert" : "status"}>
       {noticeIsError(notice) ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
       <span>{notice}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><X size={14} /></button>

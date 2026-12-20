@@ -111,6 +111,7 @@ export interface WorkbenchContextValue {
   studioSelectedNodeId: string | null;
   studioSelectedRunId: string | null;
   dagStudioOpen: boolean;
+  dagStudioTarget: { runId?: string; nodeId?: string } | null;
   rightCollapsed: boolean;
   rightTab: RightTabType;
   deliverable: DeliverableSelection | null;
@@ -126,7 +127,7 @@ export interface WorkbenchContextValue {
   setStudioSelectedRunId: (runId: string | null) => void;
   openOrchestratorStudio: (mode?: "design" | "runtime", nodeId?: string | null, runId?: string | null) => void;
   closeOrchestratorStudio: () => void;
-  openDagStudio: () => void;
+  openDagStudio: (target?: { runId?: string; nodeId?: string } | null) => void;
   closeDagStudio: () => void;
   toggleRightPanel: () => void;
   setRightTab: (tab: RightTabType) => void;

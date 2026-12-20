@@ -256,6 +256,27 @@ export interface DagWorkflowRun {
   updatedAt: string;
 }
 
+export const dagApprovalTargetId = (runId: string, nodeId: string, attemptId: string) =>
+  `dag:${runId}:${nodeId}:${attemptId}`;
+
+/** 只从已加载的运行中提取待人工确认节点，供状态变化判断和通知目标复用。 */
+export function pendingDagApprovalTargets(
+  run: Pick<DagWorkflowRun, 'id' | 'sessionId' | 'status' | 'state'>,
+) {
+  if (run.status !== 'awaiting_approval') return [];
+  return Object.entries(run.state.nodes)
+    .filter(([, state]) => state.status === 'awaiting_approval')
+    .flatMap(([nodeId, state]) => {
+      const attempt = state.attempts.at(-1);
+      return attempt ? [{
+        approvalId: dagApprovalTargetId(run.id, nodeId, attempt.id),
+        sessionId: run.sessionId,
+        dagRunId: run.id,
+        dagNodeId: nodeId,
+      }] : [];
+    });
+}
+
 export const startDagWorkflowSchema = z.strictObject({
   graphId: id,
   revision: z.number().int().min(1),

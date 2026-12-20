@@ -37,7 +37,7 @@ import {
 } from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
-import type { TaskNotificationSettings } from '../src/shared/contract.ts';
+import type { TaskNavigationTarget, TaskNotificationSettings } from '../src/shared/contract.ts';
 
 let window: BrowserWindow | undefined;
 let windowCreating: Promise<BrowserWindow> | undefined;
@@ -56,7 +56,7 @@ let approvalNotifyTimer: NodeJS.Timeout | undefined;
 let taskNotificationSettings: TaskNotificationSettings = { completed: false, failed: false };
 let taskReminders: TaskReminderState | undefined;
 let taskNotifyTimer: NodeJS.Timeout | undefined;
-let pendingApprovalSessions = new Map<string, string>();
+let pendingApprovalNavigation = new Map<string, TaskNavigationTarget>();
 let workbenchLoaded = false;
 const taskNavigation = new TaskNavigationState();
 let activityChangeTimer: NodeJS.Timeout | undefined;
@@ -417,11 +417,25 @@ function scheduleActivityChanged(approvalsChanged = false) {
   activityChangeTimer.unref();
 }
 
+function approvalNavigationTarget(item: {
+  approvalId: string;
+  sessionId: string;
+  dagRunId?: string;
+  dagNodeId?: string;
+}): TaskNavigationTarget {
+  return {
+    sessionId: item.sessionId,
+    approvalId: item.approvalId,
+    ...(item.dagRunId ? { dagRunId: item.dagRunId } : {}),
+    ...(item.dagNodeId ? { dagNodeId: item.dagNodeId } : {}),
+  };
+}
+
 function syncApprovalReminders() {
   if (!approvalReminders) return;
   const hidden = !window || window.isDestroyed() || !window.isVisible();
   const targets = runtime?.pendingApprovalTargets() ?? [];
-  pendingApprovalSessions = new Map(targets.map(item => [item.approvalId, item.sessionId]));
+  pendingApprovalNavigation = new Map(targets.map(item => [item.approvalId, approvalNavigationTarget(item)]));
   approvalReminders.sync(targets.map(item => item.approvalId), !hidden);
   if (!approvalReminders.shouldNotify(hidden, approvalNotificationsEnabled) || approvalNotifyTimer) return;
   approvalNotifyTimer = setTimeout(() => {
@@ -429,10 +443,10 @@ function syncApprovalReminders() {
     const stillHidden = !window || window.isDestroyed() || !window.isVisible();
     if (!approvalReminders?.shouldNotify(stillHidden, approvalNotificationsEnabled)) return;
     const approvalId = approvalReminders.notificationApprovalId();
-    const sessionId = approvalId ? pendingApprovalSessions.get(approvalId) : undefined;
+    const target = approvalId ? pendingApprovalNavigation.get(approvalId) : undefined;
     approvalReminders.acknowledge();
     showSystemNotification('CreaOne · 任务需要确认', '有任务等待你的确认，点击进入 CreaOne 处理。',
-      sessionId ? () => openTaskFromNotification({ sessionId, ...(approvalId ? { approvalId } : {}) }) : undefined);
+      target ? () => openTaskFromNotification(target) : undefined);
   }, 160);
   approvalNotifyTimer.unref();
 }
@@ -790,7 +804,7 @@ async function bootstrap() {
     }),
   });
   const pendingApprovals = runtime.pendingApprovalTargets();
-  pendingApprovalSessions = new Map(pendingApprovals.map(item => [item.approvalId, item.sessionId]));
+  pendingApprovalNavigation = new Map(pendingApprovals.map(item => [item.approvalId, approvalNavigationTarget(item)]));
   approvalReminders = new ApprovalReminderState(pendingApprovals.map(item => item.approvalId));
   taskReminders = new TaskReminderState();
   unsubscribeRuntimeActivity = runtime.subscribeActivity(change => {

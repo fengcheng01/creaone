@@ -13,6 +13,7 @@ import { dagEdgePath, validateDagStructure } from '../common/workflow-dag.ts';
 import { DagWorkflowEngine } from '../src/runtime/workflow-dag-engine.ts';
 import { Store } from '../src/storage/db.ts';
 import { createKeychain } from '../electron/keychain.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
 const node = (id, title, patch = {}) => ({
@@ -448,6 +449,44 @@ test('人工确认只能由用户放行，批准后继续下游', async t => {
   });
   await until(() => engine.run(waiting.id), run => run.status === 'completed');
   assert.equal(calls.length, 2);
+});
+
+test('自由流程待确认目标绑定运行、节点和尝试，处理后立即移除', async t => {
+  const { engine, store } = engineFixture(t);
+  const graph = workflow([
+    node('a', '分析'),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['a', 'gate']]);
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '通知目标',
+    triggerSource: 'manual', triggerReason: '测试',
+  });
+  const waiting = await until(() => engine.runs('session')[0], run => run.status === 'awaiting_approval');
+  const gate = waiting.state.nodes.gate;
+  const expected = [{
+    approvalId: `dag:${waiting.id}:gate:${gate.attempts.at(-1).id}`,
+    sessionId: 'session',
+    dagRunId: waiting.id,
+    dagNodeId: 'gate',
+  }];
+  let approvalQuery = '';
+  const originalAll = store.all;
+  store.all = function (sql, ...params) {
+    if (sql.includes('FROM dag_workflow_runs')) approvalQuery = sql;
+    return originalAll.call(this, sql, ...params);
+  };
+  assert.deepEqual(engine.pendingApprovalTargets(), expected);
+  assert.match(approvalQuery, /WHERE r\.status='awaiting_approval'/);
+  assert.doesNotMatch(approvalQuery, /workflow_json|SELECT \*/);
+  assert.deepEqual(engine.pendingApprovalTargets(), expected);
+
+  engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts.at(-1).id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision,
+  });
+  await until(() => engine.run(waiting.id), run => run.status === 'completed');
+  assert.deepEqual(engine.pendingApprovalTargets(), []);
 });
 
 test('平行的人工确认与实现同批登记，批准不会重复派发已经运行的 Worker', async t => {
@@ -928,6 +967,75 @@ test('HTTP 接口可管理角色、图版本，并对 B 模式返回待确认候
   assert.equal(trigger.data.action, 'confirm');
   assert.ok(trigger.data.candidates.some(candidate => candidate.graphId === saved.data.graphId));
   assert.equal((await request('/sessions/' + session.id + '/dags')).data.length, 0);
+});
+
+test('自由流程人工确认进入运行时通知目标并广播审批变化', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-dag-notify-')));
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() {
+      return { id: 'codex', name: 'Codex', available: true, authenticated: true, version: 'test',
+        executablePath: process.execPath, configuredPath: process.execPath, defaultModel: 'fake',
+        reason: null, models: [{ id: 'fake', label: 'fake', isDefault: true }], capabilities: {},
+        checkedAt: new Date().toISOString() };
+    },
+    async run(_request, callbacks) {
+      callbacks.delivered?.();
+      callbacks.usage({ inputTokens: 4, outputTokens: 2, contextTokens: 6, contextWindow: 1_000 });
+      callbacks.emit('text_delta', { delta: '分析完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  assert.equal((await request('/harnesses/codex/config', 'PATCH', {
+    executablePath: process.execPath, defaultModel: 'fake',
+  })).code, 0);
+  assert.equal((await request('/harnesses/codex/probe', 'POST', {})).code, 0);
+  const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const graph = workflow([
+    node('analysis', '分析', { harnessId: 'codex' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['analysis', 'gate']]);
+  const saved = await request('/orchestration/dags', 'POST', graph);
+  assert.equal(saved.code, 0, saved.message);
+  const activity = [];
+  runtime.subscribeActivity(change => activity.push(change));
+  const started = await request(`/sessions/${session.id}/dags`, 'POST', {
+    graphId: saved.data.graphId, revision: saved.data.revision, prompt: '等待确认',
+    triggerSource: 'manual', triggerReason: '通知回归',
+  });
+  assert.equal(started.code, 0, started.message);
+  const target = await until(() => runtime.pendingApprovalTargets().find(item =>
+    item.sessionId === session.id), Boolean);
+  let current;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    current = await request(`/dag-runs/${started.data.id}`);
+    if (current.data?.status === 'awaiting_approval') break;
+    await delay(20);
+  }
+  assert.equal(current.data?.status, 'awaiting_approval');
+  const gate = current.data.state.nodes.gate;
+  assert.deepEqual(target, {
+    approvalId: `dag:${started.data.id}:gate:${gate.attempts.at(-1).id}`,
+    sessionId: session.id, dagRunId: started.data.id, dagNodeId: 'gate',
+  });
+  assert.equal(runtime.pendingApprovalIds().filter(id => id === target.approvalId).length, 1);
+  assert.ok(activity.some(change => change.approvalsChanged));
+  assert.equal(activity.filter(change => change.approvalsChanged).length, 1);
+
+  activity.length = 0;
+  const decided = await request(`/dag-runs/${started.data.id}/decision`, 'POST', {
+    nodeId: 'gate', attemptId: gate.attempts.at(-1).id, decision: 'approve', feedback: '',
+    expectedRevision: current.data.revision,
+  });
+  assert.equal(decided.code, 0, decided.message);
+  await until(() => runtime.pendingApprovalTargets(), targets => targets.length === 0);
+  assert.equal(activity.filter(change => change.approvalsChanged).length, 1);
 });
 
 test('DAG 并行写入校验不漏检 z-serial 与 a-worktree 配对，且 editQueuedPrompt 持久化 prompt 与事件正文', t => {

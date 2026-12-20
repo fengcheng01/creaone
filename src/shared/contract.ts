@@ -2129,6 +2129,8 @@ export interface TaskNavigationTarget {
   sessionId: string;
   workflowId?: string;
   approvalId?: string;
+  dagRunId?: string;
+  dagNodeId?: string;
 }
 
 /** 后台任务结果通知的本地勿扰时段。 */

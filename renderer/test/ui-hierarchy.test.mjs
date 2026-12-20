@@ -9,6 +9,8 @@ const rightPanel = read("../src/components/RightPanel.tsx");
 const titleBar = read("../src/components/TitleBar.tsx");
 const chat = read("../src/components/ChatStage.tsx");
 const taskCenter = read("../src/components/TaskCenter.tsx");
+const dagStudio = read("../src/components/studio/DagStudioOverlay.tsx");
+const workbench = read("../src/stores/workbench.tsx");
 const modelsSecurity = read("../src/components/settings/ModelsSecurityTab.tsx");
 const aboutUpdate = read("../src/components/settings/AboutUpdateTab.tsx");
 const appCss = read("../src/styles/app.css");
@@ -45,6 +47,16 @@ test("任务中心通知设置默认折叠，避免占用任务列表和筛选�
   assert.doesNotMatch(taskCenter, /<details className="task-notification-disclosure" open/);
   assert.match(tasksCss, /\.task-notification-disclosure > summary/);
   assert.match(tasksCss, /\.task-notification-disclosure\[open\]/);
+});
+
+test("自由流程待确认通知会带入会话并定位到对应运行和节点", () => {
+  assert.match(taskCenter, /if \(target\.dagRunId\) \{\s*openDagStudio\(\{ runId: target\.dagRunId, nodeId: target\.dagNodeId \}\);/);
+  assert.match(taskCenter, /dagRunId: desired\.dagRunId,\s*dagNodeId: desired\.dagNodeId/);
+  assert.match(workbench, /const \[dagStudioTarget, setDagStudioTarget\]/);
+  assert.match(orchestrator, /initialRunId=\{dagStudioTarget\?\.runId\}/);
+  assert.match(orchestrator, /initialNodeId=\{dagStudioTarget\?\.nodeId\}/);
+  assert.match(dagStudio, /useState<string \| undefined>\(initialRunId\)/);
+  assert.match(dagStudio, /setTab\("run"\)/);
 });
 
 test("权限规则和首次安装放行指引收进按需展开区域", () => {

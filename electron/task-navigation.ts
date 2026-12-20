@@ -14,10 +14,16 @@ export function normalizeTaskNavigationTarget(value: unknown): TaskNavigationTar
   if (record.workflowId !== undefined && !workflowId) return undefined;
   const approvalId = record.approvalId === undefined ? undefined : id(record.approvalId);
   if (record.approvalId !== undefined && !approvalId) return undefined;
+  const dagRunId = record.dagRunId === undefined ? undefined : id(record.dagRunId);
+  if (record.dagRunId !== undefined && !dagRunId) return undefined;
+  const dagNodeId = record.dagNodeId === undefined ? undefined : id(record.dagNodeId);
+  if (record.dagNodeId !== undefined && !dagNodeId) return undefined;
   return {
     sessionId,
     ...(workflowId ? { workflowId } : {}),
     ...(approvalId ? { approvalId } : {}),
+    ...(dagRunId ? { dagRunId } : {}),
+    ...(dagNodeId ? { dagNodeId } : {}),
   };
 }
 

@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
-  composeDagPrompt, invalidatedByRework, matchDagTrigger, parseStructuredJson, validateAssignments, validateDag,
-  validateDagModule,
+  composeDagPrompt, dagApprovalTargetId, invalidatedByRework, matchDagTrigger, parseStructuredJson,
+  validateAssignments, validateDag, validateDagModule,
   type DagDecisionInput, type DagMergeCredential, type DagMergedFileState, type DagModule,
   type DagNode, type DagRolePreset, type DagRunState,
   type DagWorkflow, type DagWorkflowReadinessBlocker, type DagWorkflowRecord, type DagWorkflowRun,
@@ -430,6 +430,27 @@ export class DagWorkflowEngine {
       ? this.store.all<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs WHERE session_id=? ORDER BY created_at DESC`, sessionId)
       : this.store.all<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs ORDER BY created_at DESC`);
     return rows.map(row => this.rowToRun(row));
+  }
+
+  /** 返回当前可处理的人工确认目标，ID 绑定具体运行、节点和尝试。 */
+  pendingApprovalTargets() {
+    const rows = this.store.all<{
+      dagRunId: string;
+      sessionId: string;
+      dagNodeId: string;
+      attemptId: string | null;
+    }>(`SELECT r.id AS dagRunId, r.session_id AS sessionId, node.key AS dagNodeId,
+          json_extract(node.value, '$.attempts[#-1].id') AS attemptId
+        FROM dag_workflow_runs r, json_each(r.state_json, '$.nodes') node
+        WHERE r.status='awaiting_approval'
+          AND json_extract(node.value, '$.status')='awaiting_approval'
+        ORDER BY r.updated_at DESC`);
+    return rows.flatMap(row => row.attemptId ? [{
+      approvalId: dagApprovalTargetId(row.dagRunId, row.dagNodeId, row.attemptId),
+      sessionId: row.sessionId,
+      dagRunId: row.dagRunId,
+      dagNodeId: row.dagNodeId,
+    }] : []);
   }
 
   /** 仅查询仍处于活跃/排队状态的运行，避免全量反序列化历史终态记录。 */

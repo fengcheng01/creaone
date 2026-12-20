@@ -50,6 +50,8 @@ import {
   readTaskNotificationSettings,
   writeTaskNotificationSettings
 } from "../utils/taskNotifications";
+import { confirmLeaveDagStudio } from "../utils/dagStudioNavigation";
+import { TaskNavigationQueue } from "../utils/taskNavigation";
 import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
@@ -60,10 +62,14 @@ type TaskFocusTarget = {
   sessionId: string;
   approvalId?: string;
   workflowId?: string;
+  dagRunId?: string;
+  dagNodeId?: string;
+  navigationRequestId?: number;
   status?: Status;
   recoveryCount?: number;
   queueCount?: number;
 };
+type PendingTaskNavigation = { requestId: number; target: TaskNavigationTarget };
 
 const tokenExplanation = "按任务累计模型上报的输入和输出，输入可能包含系统提示和上下文。缓存按引擎上报口径计入，此处不单列。";
 
@@ -160,6 +166,11 @@ export async function confirmLeaveStudio(): Promise<boolean> {
   });
 }
 
+async function confirmLeaveBeforeNavigation(): Promise<boolean> {
+  if (!(await confirmLeaveDagStudio())) return false;
+  return confirmLeaveStudio();
+}
+
 export function useSessionActivity(sessionId: string) {
   return useContext(ActivityContext).bySession.get(sessionId);
 }
@@ -195,7 +206,8 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
 
 export function TaskCenter({ children }: { children: React.ReactNode }) {
   const { runtimeStatus, runtimeBaseUrl, sessions, activeSession, loadingSessionData,
-    selectSession, openOrchestratorStudio, setMainView, pushToast, rightCollapsed, setRightTab, toggleRightPanel } = useWorkbench();
+    selectSession, openOrchestratorStudio, openDagStudio, setMainView, pushToast, rightCollapsed, setRightTab,
+    toggleRightPanel } = useWorkbench();
   const [rows, setRows] = useState<SessionActivity[]>([]);
   const [stale, setStale] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -225,7 +237,9 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [testingNotification, setTestingNotification] = useState(false);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<TaskFocusTarget | null>(null);
-  const [navigationTarget, setNavigationTarget] = useState<TaskNavigationTarget | null>(null);
+  const [navigationTarget, setNavigationTarget] = useState<PendingTaskNavigation | null>(null);
+  const navigationQueue = useRef(new TaskNavigationQueue<TaskNavigationTarget>());
+  const navigationRequestId = useRef(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const expandedQueueRef = useRef<string | null>(null);
   const queueRequest = useRef(0);
@@ -606,46 +620,97 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   }, [visible]);
 
   useEffect(() => {
-    const unsubscribe = window.creaoneHost?.onTaskOpen?.((next) => setNavigationTarget(next));
-    return () => unsubscribe?.();
+    const unsubscribe = window.creaoneHost?.onTaskOpen?.((target) => {
+      const next = navigationQueue.current.enqueue(target);
+      if (next) {
+        navigationRequestId.current = next.requestId;
+        setNavigationTarget(next);
+      }
+    });
+    return () => {
+      navigationRequestId.current += 1;
+      navigationQueue.current.reset();
+      unsubscribe?.();
+    };
   }, []);
 
   useEffect(() => {
     if (!navigationTarget || runtimeStatus !== "online") return;
-    const next = navigationTarget;
-    setNavigationTarget(null);
+    const { requestId, target: next } = navigationTarget;
+    setNavigationTarget((current) => current?.requestId === requestId ? null : current);
+    const queue = navigationQueue.current;
+    const isCurrent = () => queue.isCurrent(requestId);
     if (!sessions.some((session) => session.id === next.sessionId)) {
+      queue.cancel(requestId);
       setSearch("");
       setVisible(true);
       pushToast("通知对应的会话已不存在，已打开任务中心", "info");
       return;
     }
-    let cancelled = false;
-    void confirmLeaveStudio().then((ok) => {
-      if (cancelled || !ok) return;
+    void (async () => {
+      const ok = await confirmLeaveBeforeNavigation();
+      if (!ok) {
+        queue.cancel(requestId);
+        return;
+      }
+      if (!isCurrent()) return;
       setVisible(false);
       setMainView("chat");
-      void selectSession(next.sessionId)
-        .then(() => {
-          setTarget({ sessionId: next.sessionId, approvalId: next.approvalId, workflowId: next.workflowId });
-        })
-        .catch((error) => {
+      let desired = next;
+      for (;;) {
+        const queued = queue.takeLatest();
+        if (queued) desired = queued;
+        if (!sessions.some((session) => session.id === desired.sessionId)) {
+          queue.cancel(requestId);
+          setSearch("");
+          setVisible(true);
+          pushToast("通知对应的会话已不存在，已打开任务中心", "info");
+          return;
+        }
+        try {
+          await selectSession(desired.sessionId);
+        } catch (error) {
+          if (!isCurrent()) return;
+          const replacement = queue.takeLatest();
+          if (replacement) {
+            desired = replacement;
+            continue;
+          }
+          queue.cancel(requestId);
           setSearch("");
           setVisible(true);
           pushToast(error instanceof Error ? error.message : "无法打开通知对应的会话", "error");
+          return;
+        }
+        if (!isCurrent()) return;
+        const replacement = queue.takeLatest();
+        if (replacement) {
+          desired = replacement;
+          continue;
+        }
+        setTarget({
+          sessionId: desired.sessionId,
+          approvalId: desired.approvalId,
+          workflowId: desired.workflowId,
+          dagRunId: desired.dagRunId,
+          dagNodeId: desired.dagNodeId,
+          navigationRequestId: requestId,
         });
-    });
-    return () => {
-      cancelled = true;
-    };
+        queue.complete(requestId);
+        return;
+      }
+    })();
   }, [navigationTarget, runtimeStatus, sessions, selectSession, setMainView, pushToast]);
 
   useEffect(() => {
     if (!target || loadingSessionData) return;
     setTarget(null);
     if (target.sessionId !== activeSession?.id) return;
+    if (target.navigationRequestId !== undefined && target.navigationRequestId !== navigationRequestId.current) return;
     const approvalId = target.approvalId;
-    if (approvalId) {
+    if (target.dagRunId) {
+      openDagStudio({ runId: target.dagRunId, nodeId: target.dagNodeId });
+    } else if (approvalId) {
       const card = document.getElementById("approval-" + approvalId);
       if (card) {
         card.focus({ preventScroll: true });
@@ -657,10 +722,11 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     } else if (target.workflowId && !target.queueCount) {
       openOrchestratorStudio("runtime", null, target.workflowId);
     }
-  }, [target, loadingSessionData, activeSession?.id, openOrchestratorStudio, pushToast, rightCollapsed, setRightTab, toggleRightPanel]);
+  }, [target, loadingSessionData, activeSession?.id, openDagStudio, openOrchestratorStudio, pushToast, rightCollapsed,
+    setRightTab, toggleRightPanel]);
 
   const jump = async (row: SessionActivity) => {
-    if (!(await confirmLeaveStudio())) return;
+    if (!(await confirmLeaveBeforeNavigation())) return;
     setVisible(false);
     setMainView("chat");
     await selectSession(row.sessionId);
@@ -675,7 +741,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   };
 
   const jumpHistory = async (row: TaskHistoryRecord) => {
-    if (!(await confirmLeaveStudio())) return;
+    if (!(await confirmLeaveBeforeNavigation())) return;
     setVisible(false);
     setMainView("chat");
     await selectSession(row.sessionId);

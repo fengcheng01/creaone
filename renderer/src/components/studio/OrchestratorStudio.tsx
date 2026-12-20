@@ -140,6 +140,7 @@ export const OrchestratorStudio: React.FC = () => {
     studioSelectedRunId,
     closeOrchestratorStudio,
     dagStudioOpen,
+    dagStudioTarget,
     openDagStudio,
     closeDagStudio,
     workflowGraphsState,
@@ -901,7 +902,7 @@ export const OrchestratorStudio: React.FC = () => {
 
         {/* 右侧上下文操作按钮组 */}
         <div className="studio-topbar-actions">
-          <button type="button" className="btn btn-subtle studio-btn-sm" onClick={openDagStudio}>
+          <button type="button" className="btn btn-subtle studio-btn-sm" onClick={() => openDagStudio()}>
             自由编排
           </button>
           {studioMode === "runtime" && observedRun && <UsageBadge turnId={observedRun.turnId} />}
@@ -1827,6 +1828,8 @@ export const OrchestratorStudio: React.FC = () => {
       {dagStudioOpen && (
         <DagStudioOverlay
           sessionId={activeSession?.id}
+          initialRunId={dagStudioTarget?.runId}
+          initialNodeId={dagStudioTarget?.nodeId}
           onClose={closeDagStudio}
           onOpenSettings={(tab) => {
             closeDagStudio();

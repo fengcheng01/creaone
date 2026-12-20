@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  confirmLeaveDagStudio,
   registerDagStudioLeaveHandler,
   requestLeaveDagStudio,
 } from "../src/utils/dagStudioNavigation.ts";
@@ -15,6 +16,7 @@ import {
   MAX_MESSAGE_QUOTE_CHARS,
   fitComposerReplyQuote,
 } from "../src/utils/messageQuote.ts";
+import { TaskNavigationQueue } from "../src/utils/taskNavigation.ts";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -42,6 +44,46 @@ test("自由流程离开守卫支持注册、触发回调、注销且兼容 Stri
 
   unregisterSecond();
   assert.equal(requestLeaveDagStudio(), false);
+});
+
+test("保存草稿期间只保留最新审批通知，取消时一并清空，完成后再接受新通知", () => {
+  const queue = new TaskNavigationQueue();
+  const first = queue.enqueue({ id: "A", sessionId: "session-a" });
+  assert.deepEqual(first, {
+    requestId: 1,
+    target: { id: "A", sessionId: "session-a" },
+  });
+  assert.equal(queue.enqueue({ id: "B", sessionId: "session-b" }), null);
+  assert.equal(queue.enqueue({ id: "C", sessionId: "session-c" }), null);
+  assert.equal(queue.isCurrent(first.requestId), true);
+  assert.deepEqual(queue.takeLatest(), { id: "C", sessionId: "session-c" });
+  assert.equal(queue.takeLatest(), null);
+  assert.equal(queue.complete(first.requestId), true);
+  assert.equal(queue.isCurrent(first.requestId), false);
+
+  const second = queue.enqueue({ id: "D", sessionId: "session-d" });
+  assert.equal(second.requestId, 2);
+  assert.equal(queue.enqueue({ id: "E", sessionId: "session-e" }), null);
+  queue.cancel(second.requestId);
+  assert.equal(queue.isCurrent(second.requestId), false);
+  assert.equal(queue.takeLatest(), null);
+  assert.equal(queue.enqueue({ id: "F", sessionId: "session-f" }).requestId, 3);
+});
+
+test("通知跳转等待自由流程保存或放弃，取消时明确留在原图", async () => {
+  let cancel;
+  const unregister = registerDagStudioLeaveHandler((_afterClose, afterCancel) => {
+    cancel = afterCancel;
+  });
+  const pending = confirmLeaveDagStudio();
+  cancel?.();
+  assert.equal(await pending, false);
+  unregister();
+
+  const close = registerDagStudioLeaveHandler((afterClose) => afterClose?.());
+  assert.equal(await confirmLeaveDagStudio(), true);
+  close();
+  assert.equal(await confirmLeaveDagStudio(), true);
 });
 
 test("重试与继续生成走独立发送入口，支持恢复原附件且不读取也不清空当前草稿", () => {
@@ -220,6 +262,7 @@ test("仅最新中断轮与步数上限轮展示通用继续按钮", () => {
 
 test("顶栏三段视图使用稳定 data-view 选择器、复用自由流程离开守卫并支持方向键切换", () => {
   const titleBarSource = read("../src/components/TitleBar.tsx");
+  const taskCenterSource = read("../src/components/TaskCenter.tsx");
   const dagOverlaySource = read("../src/components/studio/DagStudioOverlay.tsx");
   const verifyScript = read("../../scripts/verify-studio-ui.mjs");
   const appCss = read("../src/styles/app.css");
@@ -239,6 +282,18 @@ test("顶栏三段视图使用稳定 data-view 选择器、复用自由流程离
   assert.match(dagOverlaySource, /registerDagStudioLeaveHandler\(/);
   assert.match(dagOverlaySource, /isCloseDestination\(pending\)/);
   assert.match(dagOverlaySource, /"graphId" in destination/);
+  assert.match(taskCenterSource, /confirmLeaveBeforeNavigation\(\)[\s\S]*confirmLeaveDagStudio\(\)[\s\S]*confirmLeaveStudio\(\)/);
+  assert.match(taskCenterSource, /navigationRequestId = useRef\(0\)/);
+  assert.match(taskCenterSource, /navigationQueue\.current\.enqueue\(target\)/);
+  assert.match(taskCenterSource, /if \(next\) \{[\s\S]*navigationRequestId\.current = next\.requestId;[\s\S]*setNavigationTarget\(next\)/);
+  assert.match(taskCenterSource, /const queued = queue\.takeLatest\(\);[\s\S]*await selectSession\(desired\.sessionId\)/);
+  assert.match(taskCenterSource, /const isCurrent = \(\) => queue\.isCurrent\(requestId\)/);
+  assert.match(taskCenterSource, /navigationRequestId: requestId/);
+  assert.doesNotMatch(taskCenterSource, /let cancelled = false;[\s\S]{0,120}confirmLeaveBeforeNavigation/);
+  assert.match(dagOverlaySource, /if \(busy \|\| pending\)[\s\S]*target\.afterCancel\?\.\(\)/);
+  assert.match(dagOverlaySource, /isCloseDestination\(pending\)[\s\S]*pending\.afterCancel\?\.\(\)/);
+  assert.doesNotMatch(dagOverlaySource, /deferredCloseRef/);
+  assert.match(dagOverlaySource, /onCancel=\{cancelPendingNavigation\}/);
 
   assert.doesNotMatch(verifyScript, /\.titlebar-flow-entry/);
   assert.doesNotMatch(verifyScript, /\.titlebar-view-tab:last-child/);

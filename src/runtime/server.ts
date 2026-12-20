@@ -30,7 +30,7 @@ import type {
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import { startDagWorkflowSchema } from '../shared/workflow-dag.ts';
+import { pendingDagApprovalTargets, startDagWorkflowSchema, type DagWorkflowRun } from '../shared/workflow-dag.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs, LARGE_PREVIEW_BYTES } from '../storage/database-jobs.ts';
 import { Store } from '../storage/db.ts';
@@ -100,10 +100,15 @@ export interface Runtime {
   config: RuntimeConfig;
   /** 桌面宿主启动时据此注册全局唤起快捷键。 */
   desktopConfig(): DesktopConfig;
-  /** 轻量返回当前待审批 ID，供托盘隐藏期间去重提醒，不查询数据库。 */
+  /** 返回普通工具审批与自由流程人工确认的待审批 ID，供托盘隐藏期间去重提醒。 */
   pendingApprovalIds(): string[];
-  /** 返回待审批的会话目标，供桌面通知点击后直达原审批卡片。 */
-  pendingApprovalTargets(): Array<{ approvalId: string; sessionId: string }>;
+  /** 返回待审批的会话目标，供桌面通知点击后直达原审批或自由流程节点。 */
+  pendingApprovalTargets(): Array<{
+    approvalId: string;
+    sessionId: string;
+    dagRunId?: string;
+    dagNodeId?: string;
+  }>;
   /** 核对即将下载的更新包是否与最近一次已校验清单中的当前平台资产完全一致。 */
   verifyUpdateAsset(asset: { url: string; fileName: string; sha256?: string }): boolean;
   /** 任务状态或审批发生可观察变化时通知桌面宿主，不携带高频流式正文。 */
@@ -195,6 +200,16 @@ export async function startRuntime({
     'turn_started', 'turn_completed', 'turn_error', 'turn_metrics', 'approval_required', 'approval_resolved',
     'snapshot_created', 'session_title_updated', 'harness_switched',
   ]);
+  const dagPendingSignatures = new Map<string, string>();
+  const approvalSignature = (ids: readonly string[]) => [...ids].sort().join('\u0000');
+  const syncDagPendingSignature = (run: DagWorkflowRun) => {
+    const next = approvalSignature(pendingDagApprovalTargets(run).map(target => target.approvalId));
+    const previous = dagPendingSignatures.get(run.id) ?? '';
+    if (next === previous) return false;
+    if (next) dagPendingSignatures.set(run.id, next);
+    else dagPendingSignatures.delete(run.id);
+    return true;
+  };
   const emitActivity = (approvalsChanged = false, taskResult?: TaskResultSignal) => {
     for (const listener of activityListeners) {
       try { listener({ approvalsChanged, ...(taskResult ? { taskResult } : {}) }); } catch { /* 宿主订阅失败不影响运行时事件 */ }
@@ -203,7 +218,10 @@ export async function startRuntime({
   const publishAll: Publish = (type, data, replayTurnId, eventId) => {
     streams.publish(type, data, replayTurnId, eventId);
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
-      emitActivity(type === 'approval_required' || type === 'approval_resolved', taskResults.accept(type, data));
+      const approvalsChanged = type === 'dag_workflow_updated'
+        ? syncDagPendingSignature((data as StreamEvents['dag_workflow_updated']).run)
+        : type === 'approval_required' || type === 'approval_resolved';
+      emitActivity(approvalsChanged, taskResults.accept(type, data));
     }
   };
   const snapshots = new Snapshots(store, home);
@@ -457,6 +475,16 @@ export async function startRuntime({
       else queues.pause(id, '自由编排执行失败');
     },
   });
+  const seededDagApprovals = new Map<string, string[]>();
+  for (const target of dag.pendingApprovalTargets()) {
+    if (!target.dagRunId) continue;
+    const ids = seededDagApprovals.get(target.dagRunId) ?? [];
+    ids.push(target.approvalId);
+    seededDagApprovals.set(target.dagRunId, ids);
+  }
+  for (const [runId, ids] of seededDagApprovals) {
+    dagPendingSignatures.set(runId, approvalSignature(ids));
+  }
   const turnInputOperations = new TurnInputOperations(store);
   const guidance = new GuidanceTracker({
     operations: turnInputOperations, publish: publishAll, transaction: work => store.transaction(work),
@@ -909,11 +937,15 @@ export async function startRuntime({
   }
 
   let closing: Promise<void> | undefined;
+  const pendingApprovalTargets = () => [
+    ...gate.listPending().map(row => ({ approvalId: row.approvalId, sessionId: row.sessionId })),
+    ...(dag?.pendingApprovalTargets() ?? []),
+  ];
   return {
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     desktopConfig: () => store.desktopConfig(),
-    pendingApprovalIds: () => gate.listPending().map(row => row.approvalId),
-    pendingApprovalTargets: () => gate.listPending().map(row => ({ approvalId: row.approvalId, sessionId: row.sessionId })),
+    pendingApprovalIds: () => pendingApprovalTargets().map(row => row.approvalId),
+    pendingApprovalTargets,
     verifyUpdateAsset(asset) {
       if (!lastVerifiedUpdateAsset) return false;
       return asset.url === lastVerifiedUpdateAsset.url &&

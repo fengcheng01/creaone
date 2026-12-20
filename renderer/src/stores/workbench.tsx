@@ -269,6 +269,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
   const [dagStudioOpen, setDagStudioOpen] = useState(false);
+  const [dagStudioTarget, setDagStudioTarget] = useState<{ runId?: string; nodeId?: string } | null>(null);
   const [rightCollapsed, setRightCollapsed] = useState(
     () => localStorage.getItem("creaone.panelOpen") !== "true"
   );
@@ -4575,13 +4576,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   /** 从主工作区直接进入自由流程图，不必先打开传统编排指挥台。 */
-  const openDagStudio = useCallback(() => {
+  const openDagStudio = useCallback((target: { runId?: string; nodeId?: string } | null = null) => {
+    setDagStudioTarget(target);
     setMainView("studio");
     setDagStudioOpen(true);
   }, []);
 
   const closeDagStudio = useCallback(() => {
     setDagStudioOpen(false);
+    setDagStudioTarget(null);
   }, []);
 
   /** 拉取最新可视化编排图列表与激活图 ID */
@@ -5985,6 +5988,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     studioSelectedNodeId,
     studioSelectedRunId,
     dagStudioOpen,
+    dagStudioTarget,
     rightCollapsed,
     rightTab,
     settingsOpen,
