@@ -282,7 +282,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
   const [dagStudioOpen, setDagStudioOpen] = useState(false);
-  const [dagStudioTarget, setDagStudioTarget] = useState<{ runId?: string; nodeId?: string } | null>(null);
+  const dagStudioRequestIdRef = useRef(0);
+  const [dagStudioTarget, setDagStudioTarget] = useState<{ runId?: string; nodeId?: string; requestId: number } | null>(null);
   const [rightCollapsed, setRightCollapsed] = useState(
     () => localStorage.getItem("creaone.panelOpen") !== "true"
   );
@@ -4901,7 +4902,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 从主工作区直接进入自由流程图，不必先打开传统编排指挥台。 */
   const openDagStudio = useCallback((target: { runId?: string; nodeId?: string } | null = null) => {
-    setDagStudioTarget(target);
+    setDagStudioTarget(target ? { ...target, requestId: ++dagStudioRequestIdRef.current } : null);
     setMainView("studio");
     setDagStudioOpen(true);
   }, []);

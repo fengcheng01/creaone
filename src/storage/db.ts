@@ -10,7 +10,7 @@ import {
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
   ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
-  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
+  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
@@ -2221,12 +2221,35 @@ export class Store extends DatabaseConnection {
   }
 
   // 每个会话只投影最新轮次，避免为全局状态读取消息正文、工具输出或流水线轨迹。
-  sessionActivity(pending: PendingApprovalRecord[] = [], activeElapsed?: (sid: string, tid: string) => number | undefined): SessionActivity[] {
+  sessionActivity(
+    pending: PendingApprovalRecord[] = [],
+    activeElapsed?: (sid: string, tid: string) => number | undefined,
+    dagPending: PendingApprovalTarget[] = []
+  ): SessionActivity[] {
     const approvals = new Map<string, string[]>();
-    for (const { sessionId, approvalId } of pending) {
-      const ids = approvals.get(sessionId) ?? [];
-      ids.push(approvalId);
-      approvals.set(sessionId, ids);
+    const targetsBySession = new Map<string, PendingApprovalTarget[]>();
+    for (const item of pending) {
+      const ids = approvals.get(item.sessionId) ?? [];
+      ids.push(item.approvalId);
+      approvals.set(item.sessionId, ids);
+      const list = targetsBySession.get(item.sessionId) ?? [];
+      list.push({
+        approvalId: item.approvalId,
+        sessionId: item.sessionId,
+        ...(item.title ? { label: item.title } : {}),
+      });
+      targetsBySession.set(item.sessionId, list);
+    }
+    for (const item of dagPending) {
+      const list = targetsBySession.get(item.sessionId) ?? [];
+      list.push({
+        approvalId: item.approvalId,
+        sessionId: item.sessionId,
+        ...(item.dagRunId ? { dagRunId: item.dagRunId } : {}),
+        ...(item.dagNodeId ? { dagNodeId: item.dagNodeId } : {}),
+        ...(item.label ? { label: item.label } : {}),
+      });
+      targetsBySession.set(item.sessionId, list);
     }
     type Row = {
       sessionId: string; eventType: string | null; eventAt: string | null; turnId: string | null;
@@ -2304,7 +2327,8 @@ export class Store extends DatabaseConnection {
         : status !== 'failed' ? undefined : dag ? activityIssue(row.dagError, true)
           : !workflow && row.limited ? 'steps'
             : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow));
-      result.push({ sessionId, status, approvalIds, activeWorkers, recoveryCount: row.recoveryCount,
+      const approvalTargets = targetsBySession.get(sessionId) ?? [];
+      result.push({ sessionId, status, approvalIds, ...(approvalTargets.length ? { approvalTargets } : {}), activeWorkers, recoveryCount: row.recoveryCount,
         ...(issue ? { issue } : {}), ...(usage ? { usage } : {}),
         ...(row.queueCount ? {
           queueCount: row.queueCount,

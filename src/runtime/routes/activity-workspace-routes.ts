@@ -54,7 +54,7 @@ export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteC
 
   if (method === 'GET' && resource === 'activity' && count === 1) {
     send(res, store.sessionActivity(gate.listPending(), url.searchParams.get('metrics') === '1'
-      ? (sid, tid) => taskUsage.activeElapsed(sid, tid) : undefined));
+      ? (sid, tid) => taskUsage.activeElapsed(sid, tid) : undefined, dag?.pendingApprovalTargets()));
     return true;
   }
   if (method === 'GET' && resource === 'activity' && id === 'history' && action === 'export' && count === 3) {

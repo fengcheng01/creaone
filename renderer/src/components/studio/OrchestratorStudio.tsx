@@ -1830,6 +1830,7 @@ export const OrchestratorStudio: React.FC = () => {
           sessionId={activeSession?.id}
           initialRunId={dagStudioTarget?.runId}
           initialNodeId={dagStudioTarget?.nodeId}
+          initialRequestId={dagStudioTarget?.requestId}
           onClose={closeDagStudio}
           onOpenSettings={(tab) => {
             closeDagStudio();

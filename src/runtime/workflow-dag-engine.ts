@@ -439,8 +439,10 @@ export class DagWorkflowEngine {
       sessionId: string;
       dagNodeId: string;
       attemptId: string | null;
+      nodeTitle: string | null;
     }>(`SELECT r.id AS dagRunId, r.session_id AS sessionId, node.key AS dagNodeId,
-          json_extract(node.value, '$.attempts[#-1].id') AS attemptId
+          json_extract(node.value, '$.attempts[#-1].id') AS attemptId,
+          (SELECT json_extract(wn.value, '$.title') FROM json_each(r.graph_snapshot_json, '$.nodes') wn WHERE json_extract(wn.value, '$.id') = node.key LIMIT 1) AS nodeTitle
         FROM dag_workflow_runs r, json_each(r.state_json, '$.nodes') node
         WHERE r.status='awaiting_approval'
           AND json_extract(node.value, '$.status')='awaiting_approval'
@@ -450,6 +452,7 @@ export class DagWorkflowEngine {
       sessionId: row.sessionId,
       dagRunId: row.dagRunId,
       dagNodeId: row.dagNodeId,
+      ...(row.nodeTitle ? { label: row.nodeTitle } : {}),
     }] : []);
   }
 

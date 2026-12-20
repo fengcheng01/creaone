@@ -34,7 +34,7 @@ export type {
   ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,
-  PendingApprovalRecord, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
+  PendingApprovalRecord, PendingApprovalTarget, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
   PreviewResource, PreviewTicketResult,
   ProjectActionPresetSummary, ProjectActionResult, ProjectActionStatus, ProjectActionTestStats,
   ReasoningLevel, ResolveBrowserHandoffInput, RevertCheckpointInput, RevertCheckpointResult,

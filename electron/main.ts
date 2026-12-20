@@ -53,6 +53,7 @@ let lastWindowMaximized = false;
 let approvalNotificationsEnabled = false;
 let approvalReminders: ApprovalReminderState | undefined;
 let approvalNotifyTimer: NodeJS.Timeout | undefined;
+let approvalWorkbenchBackground = false;
 let taskNotificationSettings: TaskNotificationSettings = { completed: false, failed: false };
 let taskReminders: TaskReminderState | undefined;
 let taskNotifyTimer: NodeJS.Timeout | undefined;
@@ -263,7 +264,16 @@ async function createWorkbenchWindow() {
     window = target;
     workbenchLoaded = false;
     monitorWorkbench(target);
-    target.on('focus', () => markTaskWorkbenchActive());
+    target.on('focus', () => {
+      markApprovalWorkbenchForeground();
+      markTaskWorkbenchActive();
+    });
+    target.on('blur', () => {
+      markApprovalWorkbenchBackground();
+    });
+    target.on('minimize', () => {
+      markApprovalWorkbenchBackground();
+    });
     // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
     if (devTools && !dev) attachDevTools(target.webContents, process.platform);
     target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -325,7 +335,7 @@ function openTaskFromNotification(value: unknown) {
 
 function showWindow() {
   trayLowMemory?.resume();
-  approvalReminders?.markVisible();
+  markApprovalWorkbenchForeground();
   markTaskWorkbenchActive();
   if (quitting) return;
   const existing = window;
@@ -373,7 +383,7 @@ function scheduleLowMemoryRelease() {
 function hideWorkbench() {
   if (!window || window.isDestroyed()) return;
   window.hide();
-  approvalReminders?.markHidden();
+  markApprovalWorkbenchBackground();
   scheduleLowMemoryRelease();
 }
 
@@ -431,17 +441,37 @@ function approvalNavigationTarget(item: {
   };
 }
 
+function clearApprovalNotifyTimer() {
+  if (!approvalNotifyTimer) return;
+  clearTimeout(approvalNotifyTimer);
+  approvalNotifyTimer = undefined;
+}
+
+/** 仅在前后台边沿切换时标记，防止失焦后转最小化/隐藏误清后台期间已产生的待提醒审批。 */
+function markApprovalWorkbenchForeground() {
+  approvalWorkbenchBackground = false;
+  clearApprovalNotifyTimer();
+  approvalReminders?.markVisible();
+}
+
+function markApprovalWorkbenchBackground() {
+  if (approvalWorkbenchBackground) return;
+  approvalWorkbenchBackground = true;
+  approvalReminders?.markHidden();
+}
+
 function syncApprovalReminders() {
   if (!approvalReminders) return;
-  const hidden = !window || window.isDestroyed() || !window.isVisible();
+  // 失焦、最小化、隐藏统一走主进程唯一出口，按“运行 + 节点 + 审批尝试”/审批 ID 去重。
+  const background = taskWorkbenchBackground();
   const targets = runtime?.pendingApprovalTargets() ?? [];
   pendingApprovalNavigation = new Map(targets.map(item => [item.approvalId, approvalNavigationTarget(item)]));
-  approvalReminders.sync(targets.map(item => item.approvalId), !hidden);
-  if (!approvalReminders.shouldNotify(hidden, approvalNotificationsEnabled) || approvalNotifyTimer) return;
+  approvalReminders.sync(targets.map(item => item.approvalId), !background);
+  if (!approvalReminders.shouldNotify(background, approvalNotificationsEnabled) || approvalNotifyTimer) return;
   approvalNotifyTimer = setTimeout(() => {
     approvalNotifyTimer = undefined;
-    const stillHidden = !window || window.isDestroyed() || !window.isVisible();
-    if (!approvalReminders?.shouldNotify(stillHidden, approvalNotificationsEnabled)) return;
+    const stillBackground = taskWorkbenchBackground();
+    if (!approvalReminders?.shouldNotify(stillBackground, approvalNotificationsEnabled)) return;
     const approvalId = approvalReminders.notificationApprovalId();
     const target = approvalId ? pendingApprovalNavigation.get(approvalId) : undefined;
     approvalReminders.acknowledge();

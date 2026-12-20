@@ -96,3 +96,35 @@ test("等待审批使用明确中文状态、琥珀色入口并定位到待审�
   assert.match(css, /\.dag-approval-attention \{[\s\S]*background: var\(--amber-soft\);/);
   assert.match(css, /\.dag-run-item\.is-selected \{[^}]*var\(--accent\)/);
 });
+
+test("显式跳转优先于首个待审批自动选中，每次点击带新请求 ID 且保存中收到通知不丢弃", () => {
+  const taskCenter = read("../src/components/TaskCenter.tsx");
+  const workbench = read("../src/stores/workbench.tsx");
+  const main = read("../../electron/main.ts");
+
+  // 主进程统一作为系统审批通知唯一出口，覆盖失焦/最小化/隐藏且边沿追踪不误清。
+  assert.match(main, /const background = taskWorkbenchBackground\(\);/);
+  assert.match(main, /markApprovalWorkbenchBackground/);
+  assert.match(main, /target\.on\('blur'/);
+  assert.match(main, /target\.on\('minimize'/);
+  assert.doesNotMatch(taskCenter, /window\.creaoneHost\?\.notifyApproval/);
+
+  // 通知、任务中心、历史入口共用 navigationQueue 与 sessionsRef。
+  assert.match(taskCenter, /const enqueueNavigation = useCallback/);
+  assert.match(taskCenter, /onTaskOpen\?\.\(\(target\) => \{\s*enqueueNavigation\(target\);/);
+  assert.match(taskCenter, /const jump = \(row: SessionActivity, specific\?: PendingApprovalTarget\) => \{\s*const firstTarget = specific \?\? row\.approvalTargets\?\.\[0\];\s*enqueueNavigation\(/);
+  assert.match(taskCenter, /const jumpHistory = \(row: TaskHistoryRecord\) => \{\s*enqueueNavigation\(/);
+  assert.match(taskCenter, /sessionsRef\.current\.some/);
+  assert.match(taskCenter, /r\.approvalTargets && r\.approvalTargets\.length > 1/);
+
+  // 显式跳转带单调 requestId，并行待批点 B 不被 A 覆盖，保存中等待保存结果后跳最新目标。
+  assert.match(workbench, /requestId: \+\+dagStudioRequestIdRef\.current/);
+  assert.match(source, /\}, \[initialRunId, initialRequestId\]\);/);
+  assert.match(source, /\}, \[initialNodeId, initialRequestId, selectedRun\?\.id\]\);/);
+  assert.match(
+    source,
+    /if \(initialNodeId && awaitingApprovalNodes\.some\(node => node\.id === initialNodeId\)\) return initialNodeId;/
+  );
+  assert.match(source, /savingPromiseRef\.current/);
+  assert.match(source, /if \(savedOk && !dirtyRef\.current\)/);
+});

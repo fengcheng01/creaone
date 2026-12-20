@@ -20,6 +20,7 @@ type Props = {
   sessionId?: string;
   initialRunId?: string;
   initialNodeId?: string;
+  initialRequestId?: number;
   onClose: () => void;
   onRunStarted?: () => void;
   onOpenSettings?: (tab: "models" | "harnesses") => void;
@@ -186,7 +187,7 @@ function remapModule(
 }
 
 export const DagStudioOverlay: React.FC<Props> = ({
-  sessionId, initialRunId, initialNodeId, onClose, onRunStarted, onOpenSettings,
+  sessionId, initialRunId, initialNodeId, initialRequestId, onClose, onRunStarted, onOpenSettings,
 }) => {
   const [templates, setTemplates] = useState<DagWorkflowRecord[]>([]);
   const [roles, setRoles] = useState<DagRolePreset[]>([]);
@@ -289,7 +290,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
     if (!initialRunId) return;
     setSelectedRunId(initialRunId);
     setTab("run");
-  }, [initialRunId]);
+  }, [initialRunId, initialRequestId]);
 
   const hasActiveDagRun = useMemo(
     () => runs.some(run => run.status === "running" || run.status === "queued"),
@@ -345,7 +346,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
   useEffect(() => {
     if (!initialNodeId || !selectedRun?.workflow.nodes.some(node => node.id === initialNodeId)) return;
     setSelectedRunNodeId(initialNodeId);
-  }, [initialNodeId, selectedRun?.id]);
+  }, [initialNodeId, initialRequestId, selectedRun?.id]);
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 900px)");
@@ -366,8 +367,13 @@ export const DagStudioOverlay: React.FC<Props> = ({
     }
     if (lastApprovalAttentionRef.current === approvalAttentionKey) return;
     lastApprovalAttentionRef.current = approvalAttentionKey;
-    setSelectedRunNodeId(awaitingApprovalNodes[0].id);
-  }, [approvalAttentionKey, tab]);
+    // 显式跳转优先：目标节点或当前已选中节点仍在待审批列表内时，不得覆盖为首个待审批节点。
+    setSelectedRunNodeId(current => {
+      if (initialNodeId && awaitingApprovalNodes.some(node => node.id === initialNodeId)) return initialNodeId;
+      if (current && awaitingApprovalNodes.some(node => node.id === current)) return current;
+      return awaitingApprovalNodes[0].id;
+    });
+  }, [approvalAttentionKey, initialNodeId, tab]);
 
   useEffect(() => {
     if (tab !== "run" || !selectedRun || selectedRun.status !== "blocked") {
@@ -408,8 +414,28 @@ export const DagStudioOverlay: React.FC<Props> = ({
     setPending(null);
   };
 
+  const savingPromiseRef = useRef<Promise<boolean> | null>(null);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
   const requestNavigation = (target: Destination) => {
-    if (busy || pending) {
+    if (pending) {
+      if (isCloseDestination(target) && typeof target === "object") target.afterCancel?.();
+      return;
+    }
+    if (busy) {
+      // 保存过程中收到离开/跳转请求：等待本次保存结果，成功且已干净则继续跳往最新目标。
+      if (isCloseDestination(target) && typeof target === "object" && savingPromiseRef.current) {
+        const pendingSave = savingPromiseRef.current;
+        void pendingSave.then((savedOk) => {
+          if (savedOk && !dirtyRef.current) {
+            navigate(target);
+          } else {
+            target.afterCancel?.();
+          }
+        });
+        return;
+      }
       if (isCloseDestination(target) && typeof target === "object") target.afterCancel?.();
       return;
     }
@@ -604,26 +630,39 @@ export const DagStudioOverlay: React.FC<Props> = ({
       : `已插入 ${module.name}`);
   };
 
-  const save = async (copy: boolean, destination?: Destination) => {
-    if (busy) return;
-    if (!validation.ok) { setNotice("请先修复校验问题"); return; }
+  const save = async (copy: boolean, destination?: Destination): Promise<boolean> => {
+    if (busy) return false;
+    if (!validation.ok) { setNotice("请先修复校验问题"); return false; }
     setBusy(true);
+    let resolveSaving!: (ok: boolean) => void;
+    const savingPromise = new Promise<boolean>((resolve) => {
+      resolveSaving = resolve;
+    });
+    savingPromiseRef.current = savingPromise;
+    let savedOk = false;
     try {
       const saved = record && !copy
         ? await apiClient.updateDagTemplate(record.graphId, record.revision, workflow)
         : await apiClient.saveDagTemplate(workflow);
+      savedOk = true;
+      dirtyRef.current = false;
       setTemplates(current => [saved, ...current.filter(item => item.graphId !== saved.graphId)]);
       if (destination) {
         navigate(typeof destination === "object" && "graphId" in destination && destination.graphId === saved.graphId ? saved : destination);
-        return;
+        return true;
       }
       loadRecord(saved);
       setNotice(`已保存 ${saved.workflow.name} · v${saved.revision}`);
+      return true;
     } catch (error) {
       cancelPendingNavigation();
       setNotice("保存失败，草稿已保留。" + message(error));
+      return false;
+    } finally {
+      if (savingPromiseRef.current === savingPromise) savingPromiseRef.current = null;
+      resolveSaving(savedOk);
+      setBusy(false);
     }
-    finally { setBusy(false); }
   };
 
   const deleteSavedTemplate = async () => {

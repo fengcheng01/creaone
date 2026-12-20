@@ -5,8 +5,8 @@ import {
   Pause, Pencil, Play, Search, X
 } from "lucide-react";
 import type {
-  Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
-  TaskHistoryIssue, TaskHistoryStatus, TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
+  Input, MessageQueue, MessageQueueItem, PendingApprovalTarget, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
+  TaskHistoryIssue, TaskHistoryStatus, TaskNotificationQuietHours, TaskNotificationSettings
 } from "../types/contract";
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES,
@@ -69,7 +69,7 @@ type TaskFocusTarget = {
   recoveryCount?: number;
   queueCount?: number;
 };
-type PendingTaskNavigation = { requestId: number; target: TaskNavigationTarget };
+type PendingTaskNavigation = { requestId: number; target: TaskFocusTarget };
 
 const tokenExplanation = "按任务累计模型上报的输入和输出，输入可能包含系统提示和上下文。缓存按引擎上报口径计入，此处不单列。";
 
@@ -238,14 +238,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<TaskFocusTarget | null>(null);
   const [navigationTarget, setNavigationTarget] = useState<PendingTaskNavigation | null>(null);
-  const navigationQueue = useRef(new TaskNavigationQueue<TaskNavigationTarget>());
+  const navigationQueue = useRef(new TaskNavigationQueue<TaskFocusTarget>());
   const navigationRequestId = useRef(0);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const dialog = useRef<HTMLDialogElement>(null);
   const expandedQueueRef = useRef<string | null>(null);
   const queueRequest = useRef(0);
   const historyMoreRequest = useRef(0);
   const queueBusyRef = useRef(false);
-  const lastPending = useRef(new Set<string>());
   const historySessionIds = useMemo(() => new Set(sessions.map(session => session.id)), [sessions]);
   const historySessionIdsRef = useRef<ReadonlySet<string>>(historySessionIds);
   historySessionIdsRef.current = historySessionIds;
@@ -326,23 +327,6 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         if (disposed) return;
         setStale(false);
         setRows((prev) => JSON.stringify(next) === JSON.stringify(prev) ? prev : next);
-        const pending = next.filter((r) => r.status === "pending").flatMap((r) => {
-          const ids = r.approvalIds.length ? r.approvalIds : [r.workflowId ?? r.sessionId];
-          return ids.map((id) => {
-            const target: TaskNavigationTarget = {
-              sessionId: r.sessionId,
-              ...(r.workflowId ? { workflowId: r.workflowId } : {}),
-              ...(r.approvalIds.length ? { approvalId: id } : {}),
-            };
-            return { id, target };
-          });
-        });
-        const fresh = pending.find((item) => !lastPending.current.has(item.id));
-        lastPending.current = new Set(pending.map((item) => item.id));
-        if (fresh && notify && !document.hasFocus() && document.visibilityState !== "hidden") {
-          const sent = await window.creaoneHost?.notifyApproval?.(fresh.target).catch(() => false);
-          if (!sent && !disposed) pushToast("未能发送桌面通知，请检查系统通知设置", "error");
-        }
       } catch {
         if (!disposed) setStale(true);
       } finally {
@@ -364,7 +348,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       unsubscribeActivity?.();
       window.removeEventListener("focus", refresh);
     };
-  }, [online, runtimeBaseUrl, visible, pageVisible, notify, pushToast]);
+  }, [online, runtimeBaseUrl, visible, pageVisible]);
 
   useEffect(() => {
     if (!visible || view !== "history" || !online || !pageVisible) return;
@@ -619,20 +603,25 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     }
   }, [visible]);
 
+  /** 统一导航协调入口：系统通知、任务中心列表项、具体审批目标和历史记录共用同一队列与请求 ID。 */
+  const enqueueNavigation = useCallback((target: TaskFocusTarget) => {
+    const next = navigationQueue.current.enqueue(target);
+    if (next) {
+      navigationRequestId.current = next.requestId;
+      setNavigationTarget(next);
+    }
+  }, []);
+
   useEffect(() => {
     const unsubscribe = window.creaoneHost?.onTaskOpen?.((target) => {
-      const next = navigationQueue.current.enqueue(target);
-      if (next) {
-        navigationRequestId.current = next.requestId;
-        setNavigationTarget(next);
-      }
+      enqueueNavigation(target);
     });
     return () => {
       navigationRequestId.current += 1;
       navigationQueue.current.reset();
       unsubscribe?.();
     };
-  }, []);
+  }, [enqueueNavigation]);
 
   useEffect(() => {
     if (!navigationTarget || runtimeStatus !== "online") return;
@@ -640,7 +629,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     setNavigationTarget((current) => current?.requestId === requestId ? null : current);
     const queue = navigationQueue.current;
     const isCurrent = () => queue.isCurrent(requestId);
-    if (!sessions.some((session) => session.id === next.sessionId)) {
+    if (!sessionsRef.current.some((session) => session.id === next.sessionId)) {
       queue.cancel(requestId);
       setSearch("");
       setVisible(true);
@@ -660,7 +649,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       for (;;) {
         const queued = queue.takeLatest();
         if (queued) desired = queued;
-        if (!sessions.some((session) => session.id === desired.sessionId)) {
+        if (!sessionsRef.current.some((session) => session.id === desired.sessionId)) {
           queue.cancel(requestId);
           setSearch("");
           setVisible(true);
@@ -689,18 +678,14 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           continue;
         }
         setTarget({
-          sessionId: desired.sessionId,
-          approvalId: desired.approvalId,
-          workflowId: desired.workflowId,
-          dagRunId: desired.dagRunId,
-          dagNodeId: desired.dagNodeId,
+          ...desired,
           navigationRequestId: requestId,
         });
         queue.complete(requestId);
         return;
       }
     })();
-  }, [navigationTarget, runtimeStatus, sessions, selectSession, setMainView, pushToast]);
+  }, [navigationTarget, runtimeStatus, selectSession, setMainView, pushToast]);
 
   useEffect(() => {
     if (!target || loadingSessionData) return;
@@ -725,27 +710,25 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   }, [target, loadingSessionData, activeSession?.id, openDagStudio, openOrchestratorStudio, pushToast, rightCollapsed,
     setRightTab, toggleRightPanel]);
 
-  const jump = async (row: SessionActivity) => {
-    if (!(await confirmLeaveBeforeNavigation())) return;
-    setVisible(false);
-    setMainView("chat");
-    await selectSession(row.sessionId);
-    setTarget({
+  const jump = (row: SessionActivity, specific?: PendingApprovalTarget) => {
+    const firstTarget = specific ?? row.approvalTargets?.[0];
+    enqueueNavigation({
       sessionId: row.sessionId,
-      approvalId: row.approvalIds[0],
-      workflowId: row.workflowId,
+      approvalId: firstTarget?.approvalId ?? row.approvalIds[0],
+      workflowId: firstTarget?.workflowId ?? row.workflowId,
+      dagRunId: firstTarget?.dagRunId,
+      dagNodeId: firstTarget?.dagNodeId,
       status: row.status,
       recoveryCount: row.recoveryCount,
       queueCount: row.queueCount,
     });
   };
 
-  const jumpHistory = async (row: TaskHistoryRecord) => {
-    if (!(await confirmLeaveBeforeNavigation())) return;
-    setVisible(false);
-    setMainView("chat");
-    await selectSession(row.sessionId);
-    if (row.workflowId) openOrchestratorStudio("runtime", null, row.workflowId);
+  const jumpHistory = (row: TaskHistoryRecord) => {
+    enqueueNavigation({
+      sessionId: row.sessionId,
+      workflowId: row.workflowId,
+    });
   };
 
   const refreshAfterQueueError = async (sessionId: string) => {
@@ -1035,11 +1018,12 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   return (
                     <div key={r.sessionId} className="task-row-card">
                       <div className="task-row-shell">
-                        <button className="task-row" onClick={() => void jump(r)}>
+                        <button className="task-row" onClick={() => jump(r)}>
                           <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
                           <span>
                             <strong>{r.session.title}</strong>
-                            <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
+                            <small>{r.session.workspaceName} · {(r.approvalTargets?.length ?? r.approvalIds.length)
+                              ? `${r.approvalTargets?.length ?? r.approvalIds.length} 项操作待确认`
                               : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
                               : r.workflowId ? resolveWorkflowCurrentPhaseLabel(r.workflowStatus) + (r.round ? ` · 第 ${r.round} 轮` : "")
                               : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
@@ -1081,6 +1065,21 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                           <span>{queueBusy?.sessionId === r.sessionId && queueBusy.action === "toggle" ? "更新中…" : action.label}</span>
                         </button>}
                       </div>
+                      {r.approvalTargets && r.approvalTargets.length > 1 && (
+                        <div className="task-approval-targets" role="group" aria-label="待确认目标列表">
+                          {r.approvalTargets.map((item) => (
+                            <button
+                              key={item.approvalId}
+                              type="button"
+                              className="task-approval-target-btn"
+                              onClick={() => jump(r, item)}
+                            >
+                              <span>{item.label ?? (item.dagNodeId ? `节点 ${item.dagNodeId}` : item.approvalId)}</span>
+                              <ArrowUpRight size={13} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       {expanded && (
                         <section className="task-queue-panel" id={`task-queue-${r.sessionId}`}
                           aria-label={`${r.session.title} 的待发队列`}>
@@ -1190,7 +1189,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     : r.workflowStatus === "cancelled" ? "编排已取消" : "编排任务"
                   : "对话";
                 return (
-                  <button key={r.id} className="task-row" onClick={() => void jumpHistory(r)}>
+                  <button key={r.id} className="task-row" onClick={() => jumpHistory(r)}>
                     <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
                     <span>
                       <strong>{title}</strong>

@@ -2038,6 +2038,15 @@ export interface MessageQueue {
   items: MessageQueueItem[];
 }
 
+export interface PendingApprovalTarget {
+  approvalId: string;
+  sessionId: string;
+  workflowId?: string;
+  dagRunId?: string;
+  dagNodeId?: string;
+  label?: string;
+}
+
 export interface SessionActivity {
   usage?: Pick<TaskUsage, 'elapsedMs' | 'calls' | 'inputTokens' | 'outputTokens' | 'partialCalls' | 'timeLimitMs' | 'tokenLimit'>;
   workflowStatus?: WorkflowRunStatus;
@@ -2054,6 +2063,8 @@ export interface SessionActivity {
   updatedAt: string;
   workflowId?: string;
   approvalIds: string[];
+  /** 精确的待审批目标列表（含普通权限审批与所有并发 DAG 人工确认节点），避免用一个 sessionId 代表全部。 */
+  approvalTargets?: PendingApprovalTarget[];
   activeWorkers: number;
 }
 

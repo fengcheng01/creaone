@@ -111,7 +111,7 @@ export interface WorkbenchContextValue {
   studioSelectedNodeId: string | null;
   studioSelectedRunId: string | null;
   dagStudioOpen: boolean;
-  dagStudioTarget: { runId?: string; nodeId?: string } | null;
+  dagStudioTarget: { runId?: string; nodeId?: string; requestId: number } | null;
   rightCollapsed: boolean;
   rightTab: RightTabType;
   deliverable: DeliverableSelection | null;
