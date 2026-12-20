@@ -31,6 +31,8 @@
     "benchmark:history": "npm run build && electron scripts/benchmark-history.mjs",
     "benchmark:task-history": "npm run build:main && node scripts/benchmark-task-history.mjs",
     "benchmark:git": "node scripts/benchmark-git-processes.mjs",
+    "benchmark:diff-resources": "node scripts/benchmark-diff-resource-release.mjs",
+    "benchmark:session-cache": "npm run build && electron scripts/benchmark-session-cache-memory.mjs",
     "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",
     "build": "npm run build:main && npm --prefix renderer run build",
     "generate:icons": "node scripts/generate-icons.mjs",
