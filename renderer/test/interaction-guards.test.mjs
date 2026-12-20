@@ -5,6 +5,16 @@ import {
   registerDagStudioLeaveHandler,
   requestLeaveDagStudio,
 } from "../src/utils/dagStudioNavigation.ts";
+import { buildRetrySourceMap } from "../src/utils/chatUi.ts";
+import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  attachmentInputKey,
+  extractRetryAttachments,
+} from "../src/utils/attachments.ts";
+import {
+  MAX_MESSAGE_QUOTE_CHARS,
+  fitComposerReplyQuote,
+} from "../src/utils/messageQuote.ts";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -34,16 +44,16 @@ test("自由流程离开守卫支持注册、触发回调、注销且兼容 Stri
   assert.equal(requestLeaveDagStudio(), false);
 });
 
-test("重试与继续生成走独立发送入口，不读取也不清空当前草稿", () => {
+test("重试与继续生成走独立发送入口，支持恢复原附件且不读取也不清空当前草稿", () => {
   const typesSource = read("../src/stores/workbenchTypes.ts");
   const workbenchSource = read("../src/stores/workbench.tsx");
   const chatStageSource = read("../src/components/ChatStage.tsx");
 
-  assert.match(typesSource, /sendMessage:[\s\S]*isolated\?: boolean;/);
+  assert.match(typesSource, /sendMessage:[\s\S]*isolated\?: boolean;[\s\S]*attachments\?: readonly DraftAttachment\[\];/);
   assert.match(workbenchSource, /const isolated = Boolean\(options\?\.isolated\);/);
   assert.match(
     workbenchSource,
-    /const currentDrafts = isolated\s*\?\s*EMPTY_ATTACHMENTS\s*:\s*\[\.\.\.\(attachmentDraftsRef\.current\[initialDraftKey\] \?\? EMPTY_ATTACHMENTS\)\];/
+    /const currentDrafts = isolated\s*\?\s*\[\.\.\.\(options\?\.attachments \?\? EMPTY_ATTACHMENTS\)\]\s*:\s*\[\.\.\.\(attachmentDraftsRef\.current\[initialDraftKey\] \?\? EMPTY_ATTACHMENTS\)\];/
   );
   assert.match(workbenchSource, /if \(!isolated && trimmedContent && currentDrafts\.length === 0\)/);
   assert.match(workbenchSource, /const skillObj = isolated \? undefined : skills\.find/);
@@ -56,10 +66,145 @@ test("重试与继续生成走独立发送入口，不读取也不清空当前�
     chatStageSource,
     /continueStepsRef\.current = \(\) => \{[\s\S]*sendMessage\("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。", \{ isolated: true \}\);/
   );
-  assert.match(
-    chatStageSource,
-    /retryReplyRef\.current = \(entryId: string\) => \{[\s\S]*sendMessage\(prompt, \{ isolated: true \}\);/
+  assert.match(chatStageSource, /apiClient\.checkAttachments\(/);
+  assert.match(chatStageSource, /visibleSession\.current !== sessionId \|\| isStreamingRef\.current/);
+  assert.match(chatStageSource, /sendMessage\(source\.content, \{ isolated: true, attachments: availableDrafts \}\);/);
+});
+
+test("buildRetrySourceMap 按 turnId 精确匹配并兼容跨系统卡片、无 turnId 兜底及纯附件消息", () => {
+  const imgId = "a".repeat(24);
+  const entries = [
+    {
+      id: "u1",
+      role: "user",
+      turnId: "t1",
+      content: "第一轮提问",
+      toolCalls: [],
+      approvals: [],
+    },
+    {
+      id: "sys1",
+      role: "system",
+      content: "引擎切换",
+      toolCalls: [],
+      approvals: [],
+    },
+    {
+      id: "u2",
+      role: "user",
+      turnId: "t2",
+      content: "",
+      attachments: [{ id: imgId, kind: "image", name: "a.png", mime: "image/png", size: 10 }],
+      toolCalls: [],
+      approvals: [],
+    },
+    {
+      id: "a1",
+      role: "assistant",
+      turnId: "t1",
+      content: "第一轮回复",
+      toolCalls: [],
+      approvals: [],
+    },
+    {
+      id: "a2",
+      role: "assistant",
+      turnId: "t2",
+      content: "第二轮回复",
+      toolCalls: [],
+      approvals: [],
+    },
+    {
+      id: "a-no-turn",
+      role: "assistant",
+      content: "无 turnId 回复",
+      toolCalls: [],
+      approvals: [],
+    },
+  ];
+
+  const map = buildRetrySourceMap(entries);
+  assert.equal(map.get("a1")?.id, "u1");
+  assert.equal(map.get("a2")?.id, "u2");
+  assert.equal(map.get("a-no-turn")?.id, "u2");
+});
+
+test("extractRetryAttachments 区分图片、上传文件、工作区文件、旧 attachedFiles、导入消息并去重限流", () => {
+  const imgId = "a".repeat(24);
+  const fileId = "b".repeat(24);
+  const extracted = extractRetryAttachments(
+    {
+      id: "u1",
+      role: "user",
+      content: "核对附件",
+      attachments: [
+        { id: imgId, kind: "image", name: "pic.png", mime: "image/png", size: 20 },
+        { id: imgId, kind: "image", name: "pic.png", mime: "image/png", size: 20 },
+        { id: fileId, kind: "file", name: "spec.txt", mime: "text/plain", size: 30 },
+        { id: "local-ws-1", kind: "file", name: "README.md", path: "README.md", mime: "text/markdown", size: 40 },
+        { id: "local-only", kind: "image", name: "lost.png", mime: "image/png", size: 10 },
+      ],
+      toolCalls: [],
+      approvals: [],
+    },
+    (id) => (id === imgId ? "http://localhost/preview.png" : undefined)
   );
+  assert.equal(extracted.candidates.length, 3);
+  assert.equal(extracted.candidates[0].draft.previewUrl, "http://localhost/preview.png");
+  assert.equal(extracted.candidates[0].key, attachmentInputKey({ kind: "image", id: imgId }));
+  assert.deepEqual(extracted.candidates[1].input, { kind: "file", id: fileId });
+  assert.deepEqual(extracted.candidates[2].input, { kind: "file", path: "README.md" });
+  assert.deepEqual(extracted.unavailableNames, ["lost.png"]);
+
+  // 旧 attachedFiles 兼容
+  const legacy = extractRetryAttachments({
+    id: "u-legacy",
+    role: "user",
+    content: "旧消息",
+    attachedFiles: ["docs/a.md", "docs/a.md", "docs/b.md"],
+    toolCalls: [],
+    approvals: [],
+  });
+  assert.equal(legacy.candidates.length, 2);
+  assert.deepEqual(legacy.unavailableNames, []);
+
+  // 超过 12 个上限自动截断
+  const overflow = extractRetryAttachments({
+    id: "u-many",
+    role: "user",
+    content: "很多附件",
+    attachedFiles: Array.from({ length: 16 }, (_, idx) => `file-${idx}.txt`),
+    toolCalls: [],
+    approvals: [],
+  });
+  assert.equal(overflow.candidates.length, MAX_ATTACHMENTS_PER_MESSAGE);
+
+  // 导入历史消息全部标记不可用
+  const imported = extractRetryAttachments({
+    id: "u-imp",
+    role: "user",
+    imported: true,
+    content: "外部历史",
+    attachments: [{ id: imgId, kind: "image", name: "ext.png", mime: "image/png", size: 10 }],
+    toolCalls: [],
+    approvals: [],
+  });
+  assert.equal(imported.candidates.length, 0);
+  assert.deepEqual(imported.unavailableNames, ["ext.png"]);
+});
+
+test("长回复点引用直接传原文并由统一引用逻辑安全截断（不切坏边界 emoji）", () => {
+  const cardsSource = read("../src/components/chat/ChatMessageCards.tsx");
+  assert.match(cardsSource, /onClick=\{\(\) => onQuoteReply\(answer\)\}/);
+  assert.doesNotMatch(cardsSource, /answer\.slice\(0, 500\)/);
+
+  const longWithBoundaryEmoji = "a".repeat(MAX_MESSAGE_QUOTE_CHARS - 1) + "😀" + "b".repeat(50);
+  const fit = fitComposerReplyQuote("", [], longWithBoundaryEmoji);
+  assert.equal(fit.inserted, true);
+  assert.equal(fit.truncated, true);
+  const lastCode = fit.text.charCodeAt(fit.text.length - 1);
+  assert.equal(lastCode >= 0xd800 && lastCode <= 0xdbff, false, "截断末尾不得留下孤立 UTF-16 高位代理码元");
+  assert.ok(fit.text.length <= MAX_MESSAGE_QUOTE_CHARS);
 });
 
 test("仅最新中断轮与步数上限轮展示通用继续按钮", () => {
@@ -73,7 +218,7 @@ test("仅最新中断轮与步数上限轮展示通用继续按钮", () => {
   assert.match(abortedBlock[0], /\{isLatest && \([\s\S]*继续生成/);
 });
 
-test("顶栏三段视图使用稳定 data-view 选择器并复用自由流程离开守卫", () => {
+test("顶栏三段视图使用稳定 data-view 选择器、复用自由流程离开守卫并支持方向键切换", () => {
   const titleBarSource = read("../src/components/TitleBar.tsx");
   const dagOverlaySource = read("../src/components/studio/DagStudioOverlay.tsx");
   const verifyScript = read("../../scripts/verify-studio-ui.mjs");
@@ -85,6 +230,11 @@ test("顶栏三段视图使用稳定 data-view 选择器并复用自由流程离
   assert.doesNotMatch(titleBarSource, /DagStudioOverlay/);
   assert.match(titleBarSource, /requestLeaveDagStudio\(leaveToChat\)/);
   assert.match(titleBarSource, /requestLeaveDagStudio\(\(\) => openOrchestratorStudio\(\)\)/);
+  assert.match(titleBarSource, /ArrowLeft/);
+  assert.match(titleBarSource, /ArrowRight/);
+  assert.match(titleBarSource, /Home/);
+  assert.match(titleBarSource, /End/);
+  assert.match(titleBarSource, /onKeyDown=\{handleViewTabKeyDown\}/);
 
   assert.match(dagOverlaySource, /registerDagStudioLeaveHandler\(/);
   assert.match(dagOverlaySource, /isCloseDestination\(pending\)/);

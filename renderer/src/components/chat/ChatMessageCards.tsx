@@ -1309,7 +1309,7 @@ export const AssistantMessageCard: React.FC<{
               type="button"
               className="msg-assistant-action-btn"
               title="引用此回复到输入框"
-              onClick={() => onQuoteReply(answer.slice(0, 500))}
+              onClick={() => onQuoteReply(answer)}
             >
               <Quote size={13} />
               <span>引用</span>

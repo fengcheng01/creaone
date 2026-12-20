@@ -114,6 +114,60 @@ export const TitleBar: React.FC<{
     await reconnectRuntime({ baseUrl: devUrl.trim(), token: devToken.trim() });
   };
 
+  const selectMainView = (view: "chat" | "orchestrator" | "dag") => {
+    if (view === "chat") {
+      const leaveToChat = () => {
+        void confirmLeaveStudio().then((ok) => {
+          if (ok) {
+            closeDagStudio();
+            setMainView("chat");
+          }
+        });
+      };
+      if (!dagStudioOpen || !requestLeaveDagStudio(leaveToChat)) {
+        leaveToChat();
+      }
+      return;
+    }
+    if (view === "orchestrator") {
+      if (dagStudioOpen) {
+        if (!requestLeaveDagStudio(() => openOrchestratorStudio())) {
+          closeDagStudio();
+          openOrchestratorStudio();
+        }
+        return;
+      }
+      openOrchestratorStudio();
+      return;
+    }
+    if (mainView === "studio" && dagStudioOpen) return;
+    openDagStudio();
+  };
+
+  /** 支持使用左右方向键与 Home/End 在顶栏主视图标签间切换（保留 Tab 顺序焦点）。 */
+  const handleViewTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    const previousKey = event.key === "ArrowLeft" || event.key === "Left";
+    const nextKey = event.key === "ArrowRight" || event.key === "Right";
+    if (!previousKey && !nextKey && event.key !== "Home" && event.key !== "End") return;
+    const tabs = Array.from(
+      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]:not(:disabled)') ?? []
+    );
+    const current = tabs.indexOf(event.currentTarget);
+    if (current < 0 || tabs.length === 0) return;
+    event.preventDefault();
+    const nextIndex = event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? tabs.length - 1
+        : (current + (nextKey ? 1 : -1) + tabs.length) % tabs.length;
+    const nextTab = tabs[nextIndex];
+    nextTab.focus();
+    const targetView = nextTab.dataset.view;
+    if (targetView === "chat" || targetView === "orchestrator" || targetView === "dag") {
+      selectMainView(targetView);
+    }
+  };
+
   return (
     <>
       <header className="titlebar">
@@ -189,19 +243,8 @@ export const TitleBar: React.FC<{
               data-view="chat"
               aria-selected={mainView === "chat"}
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
-              onClick={() => {
-                const leaveToChat = () => {
-                  void confirmLeaveStudio().then((ok) => {
-                    if (ok) {
-                      closeDagStudio();
-                      setMainView("chat");
-                    }
-                  });
-                };
-                if (!dagStudioOpen || !requestLeaveDagStudio(leaveToChat)) {
-                  leaveToChat();
-                }
-              }}
+              onClick={() => selectMainView("chat")}
+              onKeyDown={handleViewTabKeyDown}
             >
               <MessageSquare size={14} /> 对话
             </button>
@@ -211,16 +254,8 @@ export const TitleBar: React.FC<{
               data-view="orchestrator"
               aria-selected={mainView === "studio" && !dagStudioOpen}
               className={`titlebar-view-tab ${mainView === "studio" && !dagStudioOpen ? "active" : ""}`}
-              onClick={() => {
-                if (dagStudioOpen) {
-                  if (!requestLeaveDagStudio(() => openOrchestratorStudio())) {
-                    closeDagStudio();
-                    openOrchestratorStudio();
-                  }
-                  return;
-                }
-                openOrchestratorStudio();
-              }}
+              onClick={() => selectMainView("orchestrator")}
+              onKeyDown={handleViewTabKeyDown}
             >
               {hasActiveWorkflow && (
                 <span
@@ -237,10 +272,8 @@ export const TitleBar: React.FC<{
               data-view="dag"
               aria-selected={mainView === "studio" && dagStudioOpen}
               className={`titlebar-view-tab ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
-              onClick={() => {
-                if (mainView === "studio" && dagStudioOpen) return;
-                openDagStudio();
-              }}
+              onClick={() => selectMainView("dag")}
+              onKeyDown={handleViewTabKeyDown}
               title="打开自由流程图：配置角色、连线、触发方式并查看运行"
             >
               <GitBranch size={14} /> 自由流程

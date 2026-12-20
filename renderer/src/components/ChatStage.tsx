@@ -53,9 +53,11 @@ import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
+  attachmentInputKey,
   classifyClipboard,
   createLocalAttachmentId,
   draftsToAttachmentInputs,
+  extractRetryAttachments,
   isServerAttachmentId
 } from "../utils/attachments";
 import {
@@ -98,6 +100,7 @@ import {
   restoreChatScroll
 } from "../utils/traySnapshot";
 import {
+  buildRetrySourceMap,
   timelineTimestamps,
   copyTextToClipboard,
   summarizeEditTargetPreview
@@ -1600,27 +1603,68 @@ export const ChatStage: React.FC = () => {
   const handleCopyReply = useCallback(() => {
     pushToast("已复制回复内容");
   }, [pushToast]);
-  const prevUserTextByAssistantId = useMemo(() => {
-    const map = new Map<string, string>();
-    let lastUserText = "";
-    for (const item of chatEntries) {
-      if (item.role === "user" && item.content.trim()) {
-        lastUserText = item.content;
-      } else if (item.role === "assistant" && lastUserText) {
-        map.set(item.id, lastUserText);
-      }
+  const retrySourceByAssistantId = useMemo(() => buildRetrySourceMap(chatEntries), [chatEntries]);
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+  const retryingRef = useRef(false);
+  const retryReplyRef = useRef<(entryId: string) => Promise<void>>(async () => {});
+  retryReplyRef.current = async (entryId: string) => {
+    if (isStreamingRef.current || sending || retryingRef.current) return;
+    const source = retrySourceByAssistantId.get(entryId);
+    if (!source) return;
+    const { candidates, unavailableNames } = extractRetryAttachments(
+      source,
+      (id) => attachmentImageUrls[id]
+    );
+    if (candidates.length === 0 && unavailableNames.length === 0) {
+      await sendMessage(source.content, { isolated: true });
+      return;
     }
-    return map;
-  }, [chatEntries]);
-  const retryReplyRef = useRef<(entryId: string) => void>(() => {});
-  retryReplyRef.current = (entryId: string) => {
-    if (isStreaming || sending) return;
-    const prompt = prevUserTextByAssistantId.get(entryId);
-    if (!prompt) return;
-    void sendMessage(prompt, { isolated: true });
+    const sessionId = activeSession?.id;
+    if (candidates.length > 0 && !sessionId) {
+      pushToast("当前会话未就绪，无法校验原附件", "error");
+      return;
+    }
+    retryingRef.current = true;
+    try {
+      let availableDrafts: DraftAttachment[] = [];
+      const missingNames = [...unavailableNames];
+      if (candidates.length > 0 && sessionId) {
+        let checked;
+        try {
+          checked = await apiClient.checkAttachments(
+            sessionId,
+            candidates.map((item) => item.input)
+          );
+        } catch {
+          if (visibleSession.current === sessionId) {
+            pushToast("校验原附件状态失败，请稍后重试", "error");
+          }
+          return;
+        }
+        if (visibleSession.current !== sessionId || isStreamingRef.current) return;
+        const availableKeys = new Set(checked.available.map(attachmentInputKey));
+        availableDrafts = candidates
+          .filter((item) => availableKeys.has(item.key))
+          .map((item) => item.draft);
+        for (const item of candidates) {
+          if (!availableKeys.has(item.key)) missingNames.push(item.draft.name);
+        }
+      }
+      if (availableDrafts.length === 0) {
+        pushToast(`原提问的附件已不可用（${missingNames.join("、")}），请重新添加附件后再发送`, "error");
+        return;
+      }
+      if (missingNames.length > 0) {
+        pushToast(`部分原附件已不可用，已跳过：${missingNames.join("、")}`, "info");
+      }
+      await sendMessage(source.content, { isolated: true, attachments: availableDrafts });
+    } finally {
+      retryingRef.current = false;
+    }
   };
   const handleRetryReply = useCallback((entryId: string) => {
-    retryReplyRef.current(entryId);
+    void retryReplyRef.current(entryId);
   }, []);
 
   const starters = activeWorkspace?.kind === "personal" ? personalStarters : projectStarters;
@@ -1742,7 +1786,7 @@ export const ChatStage: React.FC = () => {
             !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
           onContinueSteps={handleContinueRemainingSteps}
           onCopyReply={handleCopyReply}
-          onRetryReply={!sourceCall && prevUserTextByAssistantId.has(entry.id) ? handleRetryReply : undefined}
+          onRetryReply={!sourceCall && retrySourceByAssistantId.has(entry.id) ? handleRetryReply : undefined}
           onLinkError={handleLinkError}
           onQuoteReply={quoteReplyToComposer}
           onResolveApproval={resolveApproval}

@@ -350,6 +350,41 @@ export function splitAssistantOutput(entry: ChatEntry) {
   return { progress, answer };
 }
 
+function hasRetryablePayload(entry: ChatEntry): boolean {
+  return (
+    entry.role === "user" &&
+    (Boolean(entry.content.trim()) ||
+      Boolean(entry.attachments?.length) ||
+      Boolean(entry.attachedFiles?.length))
+  );
+}
+
+/**
+ * 为每个助手回复匹配可重试的原始用户消息：
+ * 优先按 turnId 精确匹配同轮用户消息；未命中时回退到时间线上前一条有效用户消息。
+ */
+export function buildRetrySourceMap(entries: readonly ChatEntry[]): Map<string, ChatEntry> {
+  const userByTurnId = new Map<string, ChatEntry>();
+  for (const item of entries) {
+    if (hasRetryablePayload(item) && item.turnId && !userByTurnId.has(item.turnId)) {
+      userByTurnId.set(item.turnId, item);
+    }
+  }
+  const map = new Map<string, ChatEntry>();
+  let lastUser: ChatEntry | undefined;
+  for (const item of entries) {
+    if (hasRetryablePayload(item)) {
+      lastUser = item;
+    } else if (item.role === "assistant") {
+      const source = (item.turnId ? userByTurnId.get(item.turnId) : undefined) ?? lastUser;
+      if (source) {
+        map.set(item.id, source);
+      }
+    }
+  }
+  return map;
+}
+
 export function findChatMessages(entries: readonly ChatEntry[], query: string, limit = 40) {
   const keyword = query.trim().toLowerCase();
   const matches = [];

@@ -1,17 +1,19 @@
+import { accessSync, constants } from 'node:fs';
 import { deliverableVideoMime } from '../../../common/deliverable.ts';
-import { hostHomeDirectory } from '../../platform/paths.ts';
+import { fileInfo, hostHomeDirectory, resolveHostPath } from '../../platform/paths.ts';
 import {
-  browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
+  attachmentCheckSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   draftSubmitSchema, emptyBodySchema, mergeTaskSchema, NATIVE_HARNESS, previewTicketsSchema,
   schemas, switchSessionHarnessSchema, workflowStartSchema,
 } from '../../shared/contract.ts';
-import type { ArtifactPreview, PreviewResource, Publish } from '../../shared/contract.ts';
+import type { ArtifactPreview, AttachmentInput, PreviewResource, Publish } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
 import { startDagWorkflowSchema } from '../../shared/workflow-dag.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../../storage/artifact-view.ts';
 import type { DatabaseJobs } from '../../storage/database-jobs.ts';
 import { publicAgentTask } from '../../storage/db.ts';
 import type { TurnInputOperations } from '../../storage/turn-input-operations.ts';
+import { normalizeAttachments } from '../attachment-prompt.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { resolveDeliverableWithJobs } from '../deliverables.ts';
@@ -151,6 +153,37 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff',
     });
     res.end(bytes);
+    return true;
+  }
+  if (count === 4 && id && method === 'POST' && action === 'attachments' && nested === 'check') {
+    const session = store.session(id);
+    const input = await readBody(req, attachmentCheckSchema);
+    const refs = normalizeAttachments({ attachments: input.attachments });
+    const root = store.workspace(session.workspaceId).rootPath;
+    const available: AttachmentInput[] = [];
+    const unavailable: AttachmentInput[] = [];
+    for (const ref of refs) {
+      if ('path' in ref) {
+        let ok = false;
+        if (root) {
+          try {
+            const { target } = resolveHostPath(root, ref.path, { protectedHome: snapshots.home });
+            const info = fileInfo(target);
+            if (info?.isFile()) {
+              accessSync(target, constants.R_OK);
+              ok = true;
+            }
+          } catch {
+            ok = false;
+          }
+        }
+        (ok ? available : unavailable).push(ref);
+      } else {
+        const ok = attachments.isAvailable(id, ref.id, ref.kind);
+        (ok ? available : unavailable).push(ref);
+      }
+    }
+    send(res, { available, unavailable });
     return true;
   }
   if (deliverablePreview && id) {

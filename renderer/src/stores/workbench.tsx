@@ -3490,6 +3490,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         queue?: boolean;
         /** 为 true 时作为独立快捷发送入口，不读取也不清空当前草稿的附件、已选技能与按需工具组，也不触发自由编排自动路由。 */
         isolated?: boolean;
+        /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
+        attachments?: readonly DraftAttachment[];
       }
     ): Promise<boolean> => {
       const isolated = Boolean(options?.isolated);
@@ -3504,7 +3506,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
 
       const currentDrafts = isolated
-        ? EMPTY_ATTACHMENTS
+        ? [...(options?.attachments ?? EMPTY_ATTACHMENTS)]
         : [...(attachmentDraftsRef.current[initialDraftKey] ?? EMPTY_ATTACHMENTS)];
       const trimmedContent = rawContent.trim();
 

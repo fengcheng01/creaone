@@ -3,7 +3,7 @@
  * 供前端组件与 Node 单元测试共用（纯函数无强 DOM 耦合，图片压缩在浏览器态按需调用 Canvas）
  */
 
-import type { AttachmentInput, DraftAttachment } from "../types/contract.ts";
+import type { AttachmentInput, ChatEntry, DraftAttachment } from "../types/contract.ts";
 
 /** 单条消息最多允许附带的附件数 */
 export const MAX_ATTACHMENTS_PER_MESSAGE = 12;
@@ -519,6 +519,96 @@ export function revokeAttachmentPreviewUrl(url?: string): void {
       // 忽略已释放或环境异常
     }
   }
+}
+
+/** 为附件发送入参生成稳定去重键 */
+export function attachmentInputKey(input: AttachmentInput): string {
+  if ("path" in input) {
+    return `path:${input.path.replaceAll("\\", "/").replace(/\/+$/u, "")}`;
+  }
+  return `${input.kind}:${input.id}`;
+}
+
+export interface RetryAttachmentCandidate {
+  key: string;
+  draft: DraftAttachment;
+  input: AttachmentInput;
+}
+
+export interface RetryAttachmentsExtraction {
+  candidates: RetryAttachmentCandidate[];
+  unavailableNames: string[];
+}
+
+/** 从历史用户消息提取可重新提交的附件候选（去重并受单条消息 12 个附件上限约束） */
+export function extractRetryAttachments(
+  source: ChatEntry,
+  resolveImageUrl?: (id: string) => string | undefined
+): RetryAttachmentsExtraction {
+  const unavailableNames: string[] = [];
+  if (source.imported) {
+    if (source.attachments?.length) {
+      for (const att of source.attachments) {
+        unavailableNames.push(att.name);
+      }
+    } else if (source.attachedFiles?.length) {
+      for (const filePath of source.attachedFiles) {
+        unavailableNames.push(filePath);
+      }
+    }
+    return { candidates: [], unavailableNames };
+  }
+
+  const candidates: RetryAttachmentCandidate[] = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (draft: DraftAttachment, input: AttachmentInput) => {
+    const key = attachmentInputKey(input);
+    if (seenKeys.has(key) || candidates.length >= MAX_ATTACHMENTS_PER_MESSAGE) return;
+    seenKeys.add(key);
+    candidates.push({ key, draft, input });
+  };
+
+  if (source.attachments && source.attachments.length > 0) {
+    for (const att of source.attachments) {
+      if (att.kind === "image") {
+        if (isServerAttachmentId(att.id)) {
+          pushCandidate(
+            {
+              ...att,
+              previewUrl: att.previewUrl || resolveImageUrl?.(att.id),
+              status: "ready"
+            },
+            { kind: "image", id: att.id }
+          );
+        } else {
+          unavailableNames.push(att.name);
+        }
+      } else if (att.path) {
+        pushCandidate({ ...att, status: "ready" }, { kind: "file", path: att.path });
+      } else if (isServerAttachmentId(att.id)) {
+        pushCandidate({ ...att, status: "ready" }, { kind: "file", id: att.id });
+      } else {
+        unavailableNames.push(att.name);
+      }
+    }
+  } else if (source.attachedFiles && source.attachedFiles.length > 0) {
+    for (const filePath of source.attachedFiles) {
+      pushCandidate(
+        {
+          id: createLocalAttachmentId("wsfile"),
+          kind: "file",
+          name: filePath,
+          path: filePath,
+          mime: "",
+          size: 0,
+          status: "ready"
+        },
+        { kind: "file", path: filePath }
+      );
+    }
+  }
+
+  return { candidates, unavailableNames };
 }
 
 /** 批量释放附件列表中的所有 blob: objectURL */

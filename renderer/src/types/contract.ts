@@ -8,7 +8,7 @@ export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
   AgentRuntimeConfig, AgentTaskDraft, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
   ApprovalApplicant,
-  AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionReceipt, BrowserActionType, BrowserElementInfo, BrowserMode,
+  AttachmentCheckResult, AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionReceipt, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
   VersionStorage, VersionStorageFile, VersionStorageSession, VersionCleanupRecord, VersionStorageSelection,
   VersionStorageSchedule, VersionScheduleRun, VersionScheduleMode, VersionScheduleHistoryEntry,

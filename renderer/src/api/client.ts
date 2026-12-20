@@ -21,6 +21,8 @@ import type {
   PublicAgentModelConnection,
   ApiResponse,
   ApproveWorkflowInput,
+  AttachmentCheckResult,
+  AttachmentInput,
   AttachmentMeta,
   BrowserSessionState,
   CancelTaskResult,
@@ -579,6 +581,16 @@ class CreaOneApiClient {
     return this.request<AttachmentMeta>(`/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  }
+
+  public checkAttachments(
+    sessionId: string,
+    attachments: AttachmentInput[]
+  ): Promise<AttachmentCheckResult> {
+    return this.request<AttachmentCheckResult>(`/sessions/${encodeURIComponent(sessionId)}/attachments/check`, {
+      method: "POST",
+      body: JSON.stringify({ attachments })
     });
   }
 

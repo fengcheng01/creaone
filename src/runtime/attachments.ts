@@ -4,7 +4,7 @@ import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { attachmentIdPattern, maxAttachmentFileBytes } from '../shared/contract.ts';
-import type { AttachmentMeta, Input } from '../shared/contract.ts';
+import type { AttachmentKind, AttachmentMeta, Input } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 export type SaveAttachmentInput = Input<'attachmentUpload'>;
@@ -188,6 +188,18 @@ export class AttachmentStore {
       throw new ApiError(40301, '附件元数据无效');
     }
     return meta;
+  }
+
+  /** 只读校验已上传附件是否存在且元数据、类型、文件大小均完整（不读取大文件内容）。 */
+  isAvailable(sessionId: string, id: string, expectedKind?: AttachmentKind): boolean {
+    try {
+      const meta = this.readMeta(sessionId, id);
+      if (expectedKind && meta.kind !== expectedKind) return false;
+      const info = lstatSync(this.file(sessionId, id), { throwIfNoEntry: false });
+      return Boolean(info && info.isFile() && !info.isSymbolicLink() && info.size === meta.size);
+    } catch {
+      return false;
+    }
   }
 
   readBytes(sessionId: string, id: string, meta = this.readMeta(sessionId, id)): Buffer {
