@@ -91,6 +91,45 @@ async function validateMimoFirstRun(executablePath: string, signal: AbortSignal,
   return output;
 }
 
+const npmOfficialRegistry = 'https://registry.npmjs.org';
+const npmMirrorRegistry = 'https://registry.npmmirror.com';
+const npmNetworkFailurePattern =
+  /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ESOCKETTIMEDOUT|ETIMEOUT)\b|network request to .* failed|socket hang up/iu;
+
+function npmOutput(result: { stdout: string; stderr: string; combinedOutput?: string }) {
+  return (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim();
+}
+
+function isNpmNetworkFailure(output: string) {
+  return npmNetworkFailurePattern.test(output);
+}
+
+function normaliseNpmRegistry(value: string) {
+  const trimmed = value.trim().replace(/^"(.*)"$/u, '$1').replace(/\/+$/u, '');
+  return /^https?:\/\//iu.test(trimmed) ? trimmed : '';
+}
+
+function npmFallbackRegistry(configured: string) {
+  const current = normaliseNpmRegistry(configured);
+  let host = '';
+  try {
+    host = current ? new URL(current).hostname.toLowerCase() : '';
+  } catch {
+    host = '';
+  }
+  return host === 'registry.npmjs.org' ? npmMirrorRegistry : npmOfficialRegistry;
+}
+
+async function configuredNpmRegistry(npm: string, signal: AbortSignal, env: NodeJS.ProcessEnv) {
+  const result = await runProcess(npm, ['config', 'get', 'registry'], homedir(), signal, 10_000, env);
+  if (result.timedOut || result.exitCode !== 0) return '';
+  for (const line of npmOutput(result).split(/\r?\n/u).reverse()) {
+    const registry = normaliseNpmRegistry(line);
+    if (registry) return registry;
+  }
+  return '';
+}
+
 export async function installHarness(
   id: string,
   signal: AbortSignal,
@@ -104,13 +143,33 @@ export async function installHarness(
   // --force 覆盖历史残留的同名 bin shim（如旧 @brokkai/zcode-acp 遗留导致的 EEXIST）。
   // 默认跳过 postinstall 以规避部分包在 Windows 上不兼容的脚本；需要 postinstall 的白名单包单独启用。
   const scripts = spec.ignoreScripts === false ? [] : ['--ignore-scripts'];
-  const args = ['install', '-g', '--force', ...scripts, '--no-audit', '--no-fund', ...spec.packages.map(pkg => pkg + '@latest')];
+  const env = agentCliEnvironment(process.env);
+  const baseArgs = ['install', '-g', '--force', ...scripts, '--no-audit', '--no-fund', ...spec.packages.map(pkg => pkg + '@latest')];
+  let args = baseArgs;
+  let result = await runProcess(npm, args, homedir(), signal, 5 * 60_000, env, { outputPolicy: 'head_tail' });
+  let output = npmOutput(result);
+  const attemptedRegistries: string[] = [];
+  if (!result.timedOut && result.exitCode !== 0 && isNpmNetworkFailure(output)) {
+    const configured = await configuredNpmRegistry(npm, signal, env);
+    const reported = /network request to (https?:\/\/[^\s/]+)/iu.exec(output)?.[1] ?? '';
+    const currentRegistry = configured || normaliseNpmRegistry(reported);
+    if (currentRegistry) attemptedRegistries.push(currentRegistry);
+    const fallback = normaliseNpmRegistry(npmFallbackRegistry(currentRegistry));
+    args = [...baseArgs, '--registry=' + fallback];
+    result = await runProcess(npm, args, homedir(), signal, 5 * 60_000, env, { outputPolicy: 'head_tail' });
+    output = npmOutput(result);
+    attemptedRegistries.push(fallback);
+  }
   const command = 'npm ' + args.join(' ');
-  const result = await runProcess(npm, args, homedir(), signal, 5 * 60_000,
-    agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
-  const output = (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim();
   if (result.timedOut || result.exitCode !== 0) {
     const detail = output.slice(-800) || ('npm 退出码 ' + result.exitCode);
+    if (!result.timedOut && isNpmNetworkFailure(output)) {
+      const code = /\b(ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ESOCKETTIMEDOUT|ETIMEOUT)\b/u.exec(output)?.[1];
+      const tried = attemptedRegistries.length ? `（已尝试 ${attemptedRegistries.join('、')}）` : '';
+      const reason = code && /ETIMEDOUT|ESOCKETTIMEDOUT|ETIMEOUT/u.test(code) ? '超时' : '失败';
+      throw new ApiError(50001,
+        `安装失败：访问 npm 源${reason}${code ? '（' + code + '）' : ''}${tried}。请检查网络、代理或 npm registry 配置后重试。\n${detail}`);
+    }
     throw new ApiError(50001, (result.timedOut ? '安装超时：' : '安装失败：') + detail);
   }
   // 必须继续使用执行安装的同一个 npm；安装后的 PATH 没有刷新，也不能拿 PATH 中同名旧版本代替。

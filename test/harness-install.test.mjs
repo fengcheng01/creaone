@@ -262,3 +262,99 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   assert.equal((await api('/harnesses/codex/upgrade', { command: 'anything' })).code, 40001);
   assert.equal(process.env[pathKey], originalPath);
 });
+
+test('npm 网络超时后自动换源重试，全部失败时给出可读的网络提示', { timeout: 60_000 }, async t => {
+  const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-npm-fallback-')));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const bin = join(temp, 'bin');
+  const global = join(temp, 'global');
+  const globalBin = windows ? global : join(global, 'bin');
+  mkdirSync(bin);
+  mkdirSync(globalBin, { recursive: true });
+  fakeCli(globalBin, 'pi', { batch: ['echo pi 1.10.0'], posix: ['echo "pi 1.10.0"'] });
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');
+  const originalPath = process.env[pathKey];
+  process.env[pathKey] = [bin, originalPath].filter(Boolean).join(delimiter);
+  t.after(() => { process.env[pathKey] = originalPath; });
+
+  // 默认源连接超时后换到国内镜像重试，命令记录实际使用的源。
+  fakeCli(bin, 'npm', {
+    batch: [
+      'if "%~1"=="config" (echo https://registry.npmjs.org/ & exit /b 0)',
+      `if "%~1"=="prefix" (echo ${global} & exit /b 0)`,
+      'if "%~1"=="install" (',
+      '  echo %* | findstr /C:"--registry=https://registry.npmmirror.com" >nul',
+      '  if not errorlevel 1 exit /b 0',
+      '  echo npm error code ETIMEDOUT 1>&2',
+      '  exit /b 1',
+      ')',
+      'exit /b 0',
+    ],
+    posix: [
+      'if [ "$1" = "config" ]; then echo "https://registry.npmjs.org/"; exit 0; fi',
+      `if [ "$1" = "prefix" ]; then echo "${global}"; exit 0; fi`,
+      'if [ "$1" = "install" ]; then',
+      '  case " $* " in *" --registry=https://registry.npmmirror.com "*) exit 0;; esac',
+      '  echo "npm error code ETIMEDOUT" >&2',
+      '  exit 1',
+      'fi',
+      'exit 0',
+    ],
+  });
+  const installed = await installHarness('pi', AbortSignal.timeout(30_000));
+  assert.equal(installed.installed, true);
+  assert.equal(installed.command,
+    'npm install -g --force --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@latest ' +
+    '--registry=https://registry.npmmirror.com');
+  assert.match(installed.executablePath, /pi(?:\.cmd)?$/u);
+
+  // 用户已配置镜像源时，超时后改回官方源，不把请求重复打到同一地址。
+  fakeCli(bin, 'npm', {
+    batch: [
+      'if "%~1"=="config" (echo https://registry.npmmirror.com/ & exit /b 0)',
+      `if "%~1"=="prefix" (echo ${global} & exit /b 0)`,
+      'if "%~1"=="install" (',
+      '  echo %* | findstr /C:"--registry=https://registry.npmjs.org" >nul',
+      '  if not errorlevel 1 exit /b 0',
+      '  echo npm error code ETIMEDOUT 1>&2',
+      '  exit /b 1',
+      ')',
+      'exit /b 0',
+    ],
+    posix: [
+      'if [ "$1" = "config" ]; then echo "https://registry.npmmirror.com/"; exit 0; fi',
+      `if [ "$1" = "prefix" ]; then echo "${global}"; exit 0; fi`,
+      'if [ "$1" = "install" ]; then',
+      '  case " $* " in *" --registry=https://registry.npmjs.org "*) exit 0;; esac',
+      '  echo "npm error code ETIMEDOUT" >&2',
+      '  exit 1',
+      'fi',
+      'exit 0',
+    ],
+  });
+  const official = await installHarness('pi', AbortSignal.timeout(30_000));
+  assert.equal(official.installed, true);
+  assert.match(official.command, /--registry=https:\/\/registry\.npmjs\.org$/u);
+
+  // 两个源都超时时，错误开头直接说明网络原因和已尝试的源，而不是只丢一整段 npm 警告。
+  fakeCli(bin, 'npm', {
+    batch: [
+      'if "%~1"=="config" (echo https://registry.npmjs.org/ & exit /b 0)',
+      'echo npm warn using --force Recommended protections disabled. 1>&2',
+      'echo npm error code ETIMEDOUT 1>&2',
+      'exit /b 1',
+    ],
+    posix: [
+      'if [ "$1" = "config" ]; then echo "https://registry.npmjs.org/"; exit 0; fi',
+      'echo "npm warn using --force Recommended protections disabled." >&2',
+      'echo "npm error code ETIMEDOUT" >&2',
+      'exit 1',
+    ],
+  });
+  await assert.rejects(installHarness('pi', AbortSignal.timeout(30_000)), error => {
+    assert.equal(error.code, 50001);
+    assert.match(error.message,
+      /^安装失败：访问 npm 源超时（ETIMEDOUT）（已尝试 https:\/\/registry\.npmjs\.org、https:\/\/registry\.npmmirror\.com）/u);
+    return true;
+  });
+});
