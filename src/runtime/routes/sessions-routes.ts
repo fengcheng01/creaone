@@ -1,6 +1,5 @@
-import { accessSync, constants } from 'node:fs';
 import { deliverableVideoMime } from '../../../common/deliverable.ts';
-import { fileInfo, hostHomeDirectory, resolveHostPath } from '../../platform/paths.ts';
+import { hostHomeDirectory } from '../../platform/paths.ts';
 import {
   attachmentCheckSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   draftSubmitSchema, emptyBodySchema, mergeTaskSchema, NATIVE_HARNESS, previewTicketsSchema,
@@ -13,7 +12,7 @@ import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../../storag
 import type { DatabaseJobs } from '../../storage/database-jobs.ts';
 import { publicAgentTask } from '../../storage/db.ts';
 import type { TurnInputOperations } from '../../storage/turn-input-operations.ts';
-import { normalizeAttachments } from '../attachment-prompt.ts';
+import { isPathAttachmentAvailableForHarness, normalizeAttachments } from '../attachment-prompt.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { resolveDeliverableWithJobs } from '../deliverables.ts';
@@ -160,23 +159,17 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     const input = await readBody(req, attachmentCheckSchema);
     const refs = normalizeAttachments({ attachments: input.attachments });
     const root = store.workspace(session.workspaceId).rootPath;
+    const effectiveHarness = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     const available: AttachmentInput[] = [];
     const unavailable: AttachmentInput[] = [];
     for (const ref of refs) {
       if ('path' in ref) {
-        let ok = false;
-        if (root) {
-          try {
-            const { target } = resolveHostPath(root, ref.path, { protectedHome: snapshots.home });
-            const info = fileInfo(target);
-            if (info?.isFile()) {
-              accessSync(target, constants.R_OK);
-              ok = true;
-            }
-          } catch {
-            ok = false;
-          }
-        }
+        const ok = isPathAttachmentAvailableForHarness({
+          root,
+          path: ref.path,
+          harnessId: effectiveHarness,
+          protectedHome: snapshots.home,
+        });
         (ok ? available : unavailable).push(ref);
       } else {
         const ok = attachments.isAvailable(id, ref.id, ref.kind);

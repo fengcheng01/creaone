@@ -1,9 +1,13 @@
+import { accessSync, closeSync, constants, openSync, readSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { ImagePart } from 'ai';
-import { attachmentInputSchema, maxMessageAttachments } from '../shared/contract.ts';
-import type { AttachmentInput, AttachmentMeta, Input } from '../shared/contract.ts';
+import { fileInfo, resolveHostPath, workspacePath } from '../platform/paths.ts';
+import { attachmentInputSchema, maxMessageAttachments, NATIVE_HARNESS } from '../shared/contract.ts';
+import type { AttachmentInput, AttachmentMeta, HarnessId, Input } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { maxFileBytes } from '../storage/file-state.ts';
+import { isOfficeFile } from '../tools/office-tools.ts';
 import { workspaceAttachmentMime } from './attachments.ts';
 
 export const defaultAttachmentPrompt = '请查看并分析附件内容。';
@@ -48,6 +52,68 @@ export function buildPromptText(content: string, text: TextAttachment[], images:
     ' (' + meta.mime + (meta.width && meta.height ? ', ' + meta.width + '×' + meta.height : '') + ')' +
     (bytes ? '' : '（图片附件无法提供）'));
   return content + files + (manifest.length ? '\n\n' + manifest.join('\n') : '');
+}
+
+const previewUtf8ChunkBytes = 64 * 1024;
+
+/** 限制读入量地分块核对文本文件（无 NUL 字节且合法 UTF-8），超限直接拒绝且零读取。 */
+function isReadableUtf8TextFile(target: string, size: number, limit = maxFileBytes): boolean {
+  if (size > limit) return false;
+  let fd: number | undefined;
+  try {
+    fd = openSync(target, 'r');
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const chunk = Buffer.allocUnsafe(Math.min(previewUtf8ChunkBytes, Math.max(1, limit)));
+    let totalRead = 0;
+    for (;;) {
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      totalRead += read;
+      if (totalRead > limit) return false;
+      const view = chunk.subarray(0, read);
+      if (view.includes(0)) return false;
+      decoder.decode(view, { stream: true });
+    }
+    decoder.decode(new Uint8Array(0), { stream: false });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* 忽略关闭错误 */ }
+    }
+  }
+}
+
+/**
+ * 与正式发送保持一致的路径附件预检：
+ * - 内置引擎走 resolveHostPath，并对非 Office 及 .csv 核对 2 MiB 容量、无 NUL 及合法 UTF-8；
+ * - 外部引擎走 workspacePath（不展开 ~），仅核对常规文件与可读性。
+ * 正式发送时仍会在 AgentLoop / SessionRouter 内强制重验。
+ */
+export function isPathAttachmentAvailableForHarness(options: {
+  root: string | null;
+  path: string;
+  harnessId: HarnessId;
+  protectedHome?: string;
+}): boolean {
+  const { root, path: rawPath, harnessId, protectedHome } = options;
+  if (!root) return false;
+  try {
+    const isNative = harnessId === NATIVE_HARNESS;
+    const target = isNative
+      ? resolveHostPath(root, rawPath, { protectedHome }).target
+      : workspacePath(root, rawPath, false, protectedHome);
+    const info = fileInfo(target);
+    if (!info?.isFile()) return false;
+    accessSync(target, constants.R_OK);
+    if (isNative && (!isOfficeFile(rawPath) || rawPath.toLowerCase().endsWith('.csv'))) {
+      return isReadableUtf8TextFile(target, info.size, maxFileBytes);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function buildImageParts(images: ImageAttachment[]): ImagePart[] {

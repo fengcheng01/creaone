@@ -1678,7 +1678,8 @@ export const ChatStage: React.FC = () => {
         try {
           checked = await apiClient.checkAttachments(
             sessionId,
-            candidates.map((item) => item.input)
+            candidates.map((item) => item.input),
+            activeHarness
           );
         } catch {
           if (visibleSession.current === sessionId) {

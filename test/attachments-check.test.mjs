@@ -122,3 +122,106 @@ test('附件可用性校验接口区分可用、类型不匹配、已删除及�
   });
   assert.equal(badIdRes.json.code, 40001);
 });
+
+test('附件预检复用最终执行引擎规则：覆盖 CSV、过大文件、非 UTF-8、NUL、硬链接与 ~ 路径差异', async t => {
+  const { linkSync } = await import('node:fs');
+  const { homedir } = await import('node:os');
+  const { isPathAttachmentAvailableForHarness } = await import('../src/runtime/attachment-prompt.ts');
+  const { maxFileBytes } = await import('../src/storage/file-state.ts');
+
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-attach-rules-home-')));
+  const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-attach-rules-ws-')));
+  const runtime = await startRuntime({
+    host: createKeychain(),
+    home,
+    externalHarnesses: [],
+    islandBridgePath: null,
+  });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(workspaceDir, { recursive: true, force: true });
+  });
+
+  const wsRes = await post(runtime, '/workspaces', { name: '引擎规则空间', kind: 'coding', rootPath: workspaceDir });
+  const workspaceId = wsRes.json.data.id;
+  const sessionRes = await post(runtime, '/sessions', { workspaceId, title: '规则测试' });
+  const sessionId = sessionRes.json.data.id;
+
+  // 正常 CSV、超 2 MiB CSV、含 NUL 二进制、非法 UTF-8
+  writeFileSync(join(workspaceDir, 'ok.csv'), 'a,b\n1,2\n');
+  writeFileSync(join(workspaceDir, 'big.csv'), Buffer.alloc(maxFileBytes + 1, 0x61));
+  writeFileSync(join(workspaceDir, 'bin.dat'), Buffer.from([0x61, 0x00, 0x62]));
+  writeFileSync(join(workspaceDir, 'gbk.txt'), Buffer.from([0xc4, 0xe3, 0xba, 0xc3]));
+
+  const refs = [
+    { kind: 'file', path: 'ok.csv' },
+    { kind: 'file', path: 'big.csv' },
+    { kind: 'file', path: 'bin.dat' },
+    { kind: 'file', path: 'gbk.txt' },
+  ];
+
+  // 内置引擎严格校验 UTF-8 / NUL / 2 MiB 容量（含 .csv）
+  const nativeCheck = await post(runtime, `/sessions/${sessionId}/attachments/check`, {
+    harnessId: 'creaone-native',
+    attachments: refs,
+  });
+  assert.equal(nativeCheck.status, 200);
+  assert.deepEqual(nativeCheck.json.data.available, [{ kind: 'file', path: 'ok.csv' }]);
+  assert.deepEqual(nativeCheck.json.data.unavailable, [
+    { kind: 'file', path: 'big.csv' },
+    { kind: 'file', path: 'bin.dat' },
+    { kind: 'file', path: 'gbk.txt' },
+  ]);
+
+  // 切换为外部引擎：只校验路径合法与常规可读文件
+  const extCheck = await post(runtime, `/sessions/${sessionId}/attachments/check`, {
+    harnessId: 'claude-code',
+    attachments: refs,
+  });
+  assert.equal(extCheck.status, 200);
+  assert.deepEqual(extCheck.json.data.available, refs);
+  assert.deepEqual(extCheck.json.data.unavailable, []);
+
+  // 非 Windows：硬链接的已上传附件会被 readRegularFile 拒绝，预检必须同样返回 unavailable
+  if (process.platform !== 'win32') {
+    const content = 'hardlink-check';
+    const upRes = await post(runtime, `/sessions/${sessionId}/attachments`, {
+      fileName: 'hl.txt',
+      mime: 'text/plain',
+      size: Buffer.byteLength(content),
+      base64Data: Buffer.from(content).toString('base64'),
+    });
+    const hlId = upRes.json.data.id;
+    linkSync(join(home, 'attachments', sessionId, hlId), join(home, 'hl-copy.txt'));
+    const hlCheck = await post(runtime, `/sessions/${sessionId}/attachments/check`, {
+      attachments: [{ kind: 'file', id: hlId }],
+    });
+    assert.deepEqual(hlCheck.json.data.available, []);
+    assert.deepEqual(hlCheck.json.data.unavailable, [{ kind: 'file', id: hlId }]);
+  }
+
+  // ~/... 路径口径差异：内置引擎展开 ~，外部引擎 workspacePath 不展开 ~
+  const homeRoot = realpathSync(homedir());
+  const homeWs = realpathSync(mkdtempSync(join(homeRoot, '.creaone-tilde-test-')));
+  t.after(() => rmSync(homeWs, { recursive: true, force: true }));
+  const sampleFile = join(homeWs, 'note.txt');
+  writeFileSync(sampleFile, 'hello');
+  const relFromHome = sampleFile.slice(homeRoot.length + 1);
+  const tildePath = '~/' + relFromHome;
+  assert.equal(
+    isPathAttachmentAvailableForHarness({ root: homeWs, path: tildePath, harnessId: 'creaone-native', protectedHome: home }),
+    true
+  );
+  assert.equal(
+    isPathAttachmentAvailableForHarness({ root: homeWs, path: tildePath, harnessId: 'claude-code', protectedHome: home }),
+    false
+  );
+
+  // 正式发送仍会强制重验（直接发越界路径给会话应被拒绝）
+  const sendRes = await post(runtime, `/sessions/${sessionId}/messages`, {
+    content: '检查越界',
+    attachments: [{ kind: 'file', path: '../escape.txt' }],
+  });
+  assert.notEqual(sendRes.json.code, 0);
+});

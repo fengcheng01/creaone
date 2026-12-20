@@ -819,6 +819,7 @@ export type AttachmentKind = 'image' | 'file';
 export type AttachmentInput = z.infer<typeof attachmentInputSchema>;
 export const attachmentCheckSchema = z.strictObject({
   attachments: z.array(attachmentInputSchema).max(maxMessageAttachments),
+  harnessId: z.string().trim().min(1).max(128).optional(),
 });
 export interface AttachmentCheckResult {
   available: AttachmentInput[];

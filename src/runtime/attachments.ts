@@ -1,6 +1,6 @@
 import { documentMime, invalidFile, officeZipMime } from '../shared/office-format.ts';
 import { randomBytes } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { attachmentIdPattern, maxAttachmentFileBytes } from '../shared/contract.ts';
@@ -190,13 +190,18 @@ export class AttachmentStore {
     return meta;
   }
 
-  /** 只读校验已上传附件是否存在且元数据、类型、文件大小均完整（不读取大文件内容）。 */
+  /** 只读校验已上传附件是否存在且元数据、类型、单链接、可读性与文件大小均完整（不读取大文件内容）。 */
   isAvailable(sessionId: string, id: string, expectedKind?: AttachmentKind): boolean {
     try {
       const meta = this.readMeta(sessionId, id);
       if (expectedKind && meta.kind !== expectedKind) return false;
-      const info = lstatSync(this.file(sessionId, id), { throwIfNoEntry: false });
-      return Boolean(info && info.isFile() && !info.isSymbolicLink() && info.size === meta.size);
+      const target = this.file(sessionId, id);
+      const info = lstatSync(target, { throwIfNoEntry: false });
+      if (!info || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size !== meta.size) {
+        return false;
+      }
+      accessSync(target, constants.R_OK);
+      return true;
     } catch {
       return false;
     }

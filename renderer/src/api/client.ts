@@ -586,11 +586,12 @@ class CreaOneApiClient {
 
   public checkAttachments(
     sessionId: string,
-    attachments: AttachmentInput[]
+    attachments: AttachmentInput[],
+    harnessId?: string
   ): Promise<AttachmentCheckResult> {
     return this.request<AttachmentCheckResult>(`/sessions/${encodeURIComponent(sessionId)}/attachments/check`, {
       method: "POST",
-      body: JSON.stringify({ attachments })
+      body: JSON.stringify({ attachments, ...(harnessId ? { harnessId } : {}) })
     });
   }
 
