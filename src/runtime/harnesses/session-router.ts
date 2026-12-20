@@ -30,7 +30,7 @@ import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttach
 import type { WorkflowReportOrigin } from './handoff-card.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
-import { resolveHarnessExecutable } from './registry.ts';
+import { resolveHarnessExecutable, resolveVerifiedPiExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
 import type {
@@ -469,7 +469,9 @@ export class SessionRouter {
     const executablePath = external
       ? (typeof this.registry.resolveExecutable === 'function'
           ? this.registry.resolveExecutable(target, config, { excludedRoots: rootPath ? [rootPath] : [] })
-          : resolveHarnessExecutable(target, config, { excludedRoots: rootPath ? [rootPath] : [] }))
+          : target === 'pi'
+            ? resolveVerifiedPiExecutable(config, { excludedRoots: rootPath ? [rootPath] : [] })
+            : resolveHarnessExecutable(target, config, { excludedRoots: rootPath ? [rootPath] : [] }))
       : null;
     if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
     if (external && providerId && !this.sharedModels?.canUse(target, providerId, modelId)) {

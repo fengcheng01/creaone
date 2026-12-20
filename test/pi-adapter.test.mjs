@@ -10,14 +10,18 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AcpAdapter } from '../src/runtime/harnesses/acp-adapter.ts';
 import { PI_RPC_ARGS, PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
+import { HarnessRegistry, resolveVerifiedPiExecutable } from '../src/runtime/harnesses/registry.ts';
 import { agentPackage } from '../src/runtime/harnesses/install.ts';
 import { OMP_ACP_ARGS, ompForeignPiEntryMessage, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { Models } from '../src/runtime/models.ts';
+import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
+import { PermissionGate } from '../src/runtime/permission-gate.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 
 const acpFixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
 
@@ -543,6 +547,7 @@ test('OMP 别名排在 PATH 前面时各走各的协议：Pi 用官方入口的 
 
 test('手动把 OMP 路径填给 Pi 时明确报选错，不静默换路径也不发 RPC', { timeout: 20000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-wrong-entry-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   const bin = join(home, 'bin');
   mkdirSync(bin);
   const shim = writeCli(bin, 'pi', ompAliasBody(JSON.stringify(join(bin, 'rpc-started'))));
@@ -551,5 +556,123 @@ test('手动把 OMP 路径填给 Pi 时明确报选错，不静默换路径也�
   assert.equal(info.reason, ompMessages.piEntryIsOmp);
   assert.equal(info.configuredPath, shim);
   assert.equal(existsSync(join(bin, 'rpc-started')), false);
+});
+
+test('Pi 冷启动（无 probe 缓存）在 OMP 别名排前时仍选官方 Pi，覆盖普通会话、Worker 与兜底解析', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-cold-start-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const aliasDir = join(home, 'alias');
+  const officialDir = join(home, 'official');
+  mkdirSync(aliasDir);
+  mkdirSync(officialDir);
+  const ompMarker = join(aliasDir, 'rpc-started');
+  const ompShim = writeCli(aliasDir, 'pi', ompAliasBody(JSON.stringify(ompMarker)));
+  const officialPi = writeCli(officialDir, 'pi', fixture);
+  isolateCliEnv(t, { path: aliasDir + ':' + officialDir, home });
+
+  // 1) 新建 HarnessRegistry（无 probe、无 probeCache）：resolveExecutable('pi') 直接核验并选官方 Pi。
+  const freshRegistry = new HarnessRegistry([new PiAdapter(home)], () => ({}));
+  assert.equal(freshRegistry.resolveExecutable('pi'), officialPi);
+  assert.equal(existsSync(ompMarker), false);
+
+  // 2) 手动把 executablePath 指向 OMP 别名：冷启动直接拒绝，不静默回退到 PATH 里的官方 Pi。
+  assert.throws(
+    () => freshRegistry.resolveExecutable('pi', { executablePath: ompShim }),
+    error => error?.code === 40001 && error.message === ompMessages.piEntryIsOmp,
+  );
+  assert.equal(existsSync(ompMarker), false);
+
+  // 3) 通过 OrchestratorEngine 冷启动派发只读 Pi Worker（且验证无 resolveExecutable 的兜底分支）。
+  const store = new Store(home);
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'pi' });
+  const controller = new AbortController();
+  let seenWorkerExecutable = '';
+  const stubAdapter = {
+    id: 'pi',
+    name: 'Pi Agent',
+    capabilities: {},
+    async run(request) {
+      seenWorkerExecutable = request.executablePath ?? '';
+      return { text: 'worker-ok', externalSessionId: null };
+    },
+  };
+  const orchestrator = new OrchestratorEngine({
+    store,
+    home,
+    registry: { get: id => { if (id !== 'pi') throw new Error(id); return stubAdapter; } },
+    gate: new PermissionGate(),
+    publish: () => {},
+    isMasterActive: () => true,
+  });
+  const ctx = { sessionId: session.id, turnId: 'turn-cold', masterHarness: 'native', depth: 0, signal: controller.signal };
+  const task = orchestrator.dispatchTask(
+    ctx,
+    { workerHarness: 'pi', role: 'explorer', taskPrompt: '冷启动核验', mode: 'read_only' },
+  );
+  await orchestrator.waitTasks(ctx, { taskIds: [task.id], timeoutMs: 5000 });
+  await orchestrator.close();
+  store.close();
+  assert.equal(seenWorkerExecutable, officialPi);
+  assert.equal(existsSync(ompMarker), false);
+
+  // 4) 通过 startRuntime 冷启动创建 Pi 会话并发送消息（完全不调 /harnesses/pi/probe）。
+  const runtime = await startRuntime({ host: createKeychain(), home });
+  t.after(() => runtime.close());
+  const headers = { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' };
+  const created = await fetch(runtime.config.baseUrl + '/sessions', {
+    method: 'POST', headers, body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'pi' }),
+  }).then(r => r.json());
+  assert.equal(created.code, 0, created.message);
+  const streamRes = await fetch(runtime.config.baseUrl + `/sessions/${created.data.id}/stream`, {
+    headers: { Authorization: 'Bearer ' + runtime.config.token },
+  });
+  const msgRes = await fetch(runtime.config.baseUrl + `/sessions/${created.data.id}/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ content: '冷启动普通会话' }),
+  }).then(r => r.json());
+  assert.equal(msgRes.code, 0, msgRes.message);
+  let completed = false;
+  let buffer = '';
+  for await (const chunk of streamRes.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    if (buffer.includes('event: turn_completed')) { completed = true; break; }
+    if (buffer.includes('event: turn_error')) assert.fail('冷启动 Pi 会话报错：' + buffer);
+  }
+  assert.equal(completed, true);
+  assert.equal(existsSync(ompMarker), false);
+});
+
+test('Pi 冷启动在 PATH 仅含 OMP 别名时明确报错，不启动 OMP', { timeout: 20000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-cold-omp-only-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const aliasDir = join(home, 'alias');
+  mkdirSync(aliasDir);
+  const ompMarker = join(aliasDir, 'rpc-started');
+  writeCli(aliasDir, 'pi', ompAliasBody(JSON.stringify(ompMarker)));
+  isolateCliEnv(t, { path: aliasDir, home });
+
+  assert.throws(
+    () => resolveVerifiedPiExecutable({}),
+    error => error?.code === 40001 && /Oh My Pi/u.test(error.message),
+  );
+  const freshRegistry = new HarnessRegistry([new PiAdapter(home)], () => ({}));
+  assert.throws(
+    () => freshRegistry.resolveExecutable('pi'),
+    error => error?.code === 40001 && /Oh My Pi/u.test(error.message),
+  );
+  assert.equal(existsSync(ompMarker), false);
+
+  const runtime = await startRuntime({ host: createKeychain(), home });
+  t.after(() => runtime.close());
+  const headers = { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' };
+  const created = await fetch(runtime.config.baseUrl + '/sessions', {
+    method: 'POST', headers, body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'pi' }),
+  }).then(r => r.json());
+  assert.equal(created.code, 0, created.message);
+  const sent = await fetch(runtime.config.baseUrl + `/sessions/${created.data.id}/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ content: '不应启动 OMP' }),
+  }).then(r => r.json());
+  assert.equal(sent.code, 40001);
+  assert.match(sent.message, /Oh My Pi/u);
+  assert.equal(existsSync(ompMarker), false);
 });
 

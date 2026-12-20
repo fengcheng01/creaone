@@ -146,6 +146,9 @@ export interface SystemRouteContext {
   action: string | undefined;
   count: number;
   version: string;
+  appPath?: string;
+  requireUpdateSignature?: boolean;
+  updatePublicKeyPem?: string;
   store: Store;
   agent: {
     gate: { resolve: AgentLoop['gate']['resolve'] };
@@ -161,7 +164,8 @@ export interface SystemRouteContext {
 export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boolean> {
   const {
     req, res, method, resource, id, action, count,
-    version, store, agent, browser, updateFetch, shutdownSignal, setLastVerifiedUpdateAsset,
+    version, appPath, requireUpdateSignature, updatePublicKeyPem,
+    store, agent, browser, updateFetch, shutdownSignal, setLastVerifiedUpdateAsset,
   } = ctx;
 
   if (resource === 'scenes') {
@@ -189,7 +193,12 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
     if (action === 'check' && method === 'POST') {
       const { feedUrl } = await readBody(req, updateCheckSchema);
       const url = feedUrl ?? process.env.CREAONE_UPDATE_FEED_URL ?? store.updateConfig().feedUrl;
-      const checked = await checkUpdate(url, version, shutdownSignal, updateFetch);
+      const checked = await checkUpdate(url, version, shutdownSignal, updateFetch, {
+        appPath,
+        requireSignature: requireUpdateSignature,
+        publicKeyPem: updatePublicKeyPem,
+        allowEnvKeyOverride: !requireUpdateSignature,
+      });
       setLastVerifiedUpdateAsset(checked.download
         ? {
             url: checked.download.url,

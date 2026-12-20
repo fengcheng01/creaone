@@ -181,10 +181,12 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(pkg.scripts['build:main'], /build-reader\.mjs/u);
   assert.ok(pkg.devDependencies['electron-builder']);
   for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);
-  const macBuild = 'npm run build && electron-builder --mac dmg';
+  const macBuild = 'npm run build && node scripts/embed-update-key.mjs --require && electron-builder --mac dmg';
   assert.equal(pkg.scripts['dist:mac'], macBuild + ' --arm64 --x64 --publish never');
   assert.equal(pkg.scripts['dist:mac:arm64'], macBuild + ' --arm64 --publish never');
   assert.equal(pkg.scripts['dist:mac:x64'], macBuild + ' --x64 --publish never');
+  assert.match(pkg.scripts['dist:dir'], /embed-update-key\.mjs --require/u);
+  assert.match(pkg.scripts['dist:win'], /embed-update-key\.mjs --require/u);
   const png = read('build/icon.png');
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);
@@ -250,12 +252,20 @@ test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 
   writeFileSync(notesPath, '发布说明\n');
   const tag = 'v' + version;
   const repository = 'example/creaone';
+  const { privateKey } = generateKeyPairSync('ed25519');
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   execFileSync(process.execPath, ['scripts/release-manifest.mjs', directory, notesPath], {
-    env: { ...process.env, GITHUB_REF_NAME: tag, GITHUB_REPOSITORY: repository },
+    env: {
+      ...process.env,
+      GITHUB_REF_NAME: tag,
+      GITHUB_REPOSITORY: repository,
+      CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privateKeyPem,
+    },
   });
   const manifest = JSON.parse(readFileSync(join(directory, 'latest.json'), 'utf8'));
   assert.equal(manifest.version, version);
   assert.equal(manifest.notes, '发布说明');
+  assert.equal(typeof manifest.signature, 'string');
   assert.deepEqual(manifest.downloads, {
     ...Object.fromEntries(Object.entries(assets).map(([key, fileName]) => [key, {
       fileName, url: `https://github.com/${repository}/releases/download/${tag}/${fileName}`,
@@ -263,6 +273,133 @@ test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 
     }])),
     darwin: manifest.downloads['darwin-arm64'],
   });
+});
+
+test('发布清单缺少签名私钥或公私钥不匹配时直接失败，不生成未签名 latest.json', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-release-missing-key-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { version } = JSON.parse(read('package.json'));
+  for (const [key, fileName] of Object.entries({
+    win32: `CreaOne-${version}-win-x64.exe`,
+    'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
+    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
+  })) writeFileSync(join(directory, fileName), key);
+  const notesPath = join(directory, 'notes.md');
+  writeFileSync(notesPath, '缺密钥测试\n');
+  const cleanEnv = { ...process.env, GITHUB_REF_NAME: 'v' + version, GITHUB_REPOSITORY: 'example/creaone' };
+  delete cleanEnv.CREAONE_UPDATE_SIGNING_PRIVATE_KEY;
+  delete cleanEnv.CREAONE_UPDATE_PUBLIC_KEY;
+  assert.throws(
+    () => execFileSync(process.execPath, ['scripts/release-manifest.mjs', directory, notesPath], { env: cleanEnv, stdio: 'pipe' }),
+    /CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u,
+  );
+  assert.equal(existsSync(join(directory, 'latest.json')), false);
+
+  const pairA = generateKeyPairSync('ed25519');
+  const pairB = generateKeyPairSync('ed25519');
+  assert.throws(
+    () => execFileSync(process.execPath, ['scripts/release-manifest.mjs', directory, notesPath], {
+      env: {
+        ...cleanEnv,
+        CREAONE_UPDATE_SIGNING_PRIVATE_KEY: pairA.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        CREAONE_UPDATE_PUBLIC_KEY: pairB.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      },
+      stdio: 'pipe',
+    }),
+    /不匹配/u,
+  );
+  assert.equal(existsSync(join(directory, 'latest.json')), false);
+});
+
+test('embed-update-key 强校验公钥来源并只写入公钥；正式模式缺内置公钥 Fail-Closed 且拒绝环境变量覆盖', async t => {
+  const embeddedPath = new URL('../electron/dist/update-public-key.pem', import.meta.url);
+  const hadEmbedded = existsSync(embeddedPath);
+  const previousEmbedded = hadEmbedded ? readFileSync(embeddedPath) : null;
+  t.after(() => {
+    if (hadEmbedded && previousEmbedded) writeFileSync(embeddedPath, previousEmbedded);
+    else rmSync(embeddedPath, { force: true });
+  });
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.CREAONE_UPDATE_SIGNING_PRIVATE_KEY;
+  delete cleanEnv.CREAONE_UPDATE_PUBLIC_KEY;
+  assert.throws(
+    () => execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], { env: cleanEnv, stdio: 'pipe' }),
+    /必须内置 Ed25519 更新验签公钥/u,
+  );
+
+  const pairA = generateKeyPairSync('ed25519');
+  const pairB = generateKeyPairSync('ed25519');
+  const privA = pairA.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const pubA = pairA.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const pubB = pairB.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  assert.throws(
+    () => execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], {
+      env: { ...cleanEnv, CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA, CREAONE_UPDATE_PUBLIC_KEY: pubB },
+      stdio: 'pipe',
+    }),
+    /不一致/u,
+  );
+
+  execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], {
+    env: { ...cleanEnv, CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA },
+    stdio: 'pipe',
+  });
+  const written = readFileSync(embeddedPath, 'utf8');
+  assert.equal(written, pubA);
+  assert.equal(written.includes('PRIVATE KEY'), false);
+
+  const emptyApp = mkdtempSync(join(tmpdir(), 'creaone-empty-app-'));
+  const keyedApp = mkdtempSync(join(tmpdir(), 'creaone-keyed-app-'));
+  t.after(() => {
+    rmSync(emptyApp, { recursive: true, force: true });
+    rmSync(keyedApp, { recursive: true, force: true });
+  });
+  const signal = AbortSignal.timeout(5000);
+  const makeFetcher = body => async url => ({ ok: true, status: 200, url, text: async () => JSON.stringify(body) });
+  // 临时删掉源码旁相对路径的公钥，验证 emptyApp + requireSignature:true 一定 Fail-Closed。
+  rmSync(embeddedPath, { force: true });
+  const prevEnvPub = process.env.CREAONE_UPDATE_PUBLIC_KEY;
+  process.env.CREAONE_UPDATE_PUBLIC_KEY = pubB;
+  t.after(() => {
+    if (prevEnvPub === undefined) delete process.env.CREAONE_UPDATE_PUBLIC_KEY;
+    else process.env.CREAONE_UPDATE_PUBLIC_KEY = prevEnvPub;
+  });
+  await assert.rejects(
+    checkUpdate('https://example.test/latest.json', '1.0.0', signal,
+      makeFetcher({ version: '2.0.0', notes: 'test' }),
+      { appPath: emptyApp, requireSignature: true, allowEnvKeyOverride: false }),
+    /未内置受信更新公钥/u,
+  );
+
+  // keyedApp 内置 pubA，环境变量注入 pubB 仍只按内置 pubA 验签。
+  const distDir = join(keyedApp, 'electron', 'dist');
+  execFileSync(process.execPath, ['-e', `require('node:fs').mkdirSync(${JSON.stringify(distDir)}, { recursive: true })`]);
+  writeFileSync(join(distDir, 'update-public-key.pem'), pubA, 'utf8');
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-manifest-keyed-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { version } = JSON.parse(read('package.json'));
+  for (const [key, fileName] of Object.entries({
+    win32: `CreaOne-${version}-win-x64.exe`,
+    'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
+    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
+  })) writeFileSync(join(directory, fileName), key);
+  const notesPath = join(directory, 'notes.md');
+  writeFileSync(notesPath, '内置公钥实测\n');
+  execFileSync(process.execPath, ['scripts/release-manifest.mjs', directory, notesPath], {
+    env: { ...cleanEnv, GITHUB_REF_NAME: 'v' + version, GITHUB_REPOSITORY: 'example/creaone', CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA },
+  });
+  const signedManifest = JSON.parse(readFileSync(join(directory, 'latest.json'), 'utf8'));
+  const verified = await checkUpdate('https://example.test/latest.json', '1.0.0', signal,
+    makeFetcher(signedManifest), { appPath: keyedApp, requireSignature: true, allowEnvKeyOverride: false });
+  assert.equal(verified.latestVersion, version);
+  const unsigned = { ...signedManifest };
+  delete unsigned.signature;
+  await assert.rejects(
+    checkUpdate('https://example.test/latest.json', '1.0.0', signal,
+      makeFetcher(unsigned), { appPath: keyedApp, requireSignature: true, allowEnvKeyOverride: false }),
+    /签名校验失败/u,
+  );
 });
 
 test('发布清单支持 Ed25519 离线签名，配置公钥后拦截缺失签名与篡改清单', async t => {

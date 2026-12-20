@@ -775,6 +775,7 @@ async function bootstrap() {
   runtime = await startRuntime({
     host: { ...createKeychain(safeStorage), browser }, appPath: app.getAppPath(), version: app.getVersion(),
     updateFetch: createUpdateFetcher(),
+    requireUpdateSignature: app.isPackaged,
   });
   const health = await fetch(runtime.config.baseUrl + '/health', { signal: AbortSignal.timeout(5000) });
   if (!health.ok || (await health.json() as { code?: number }).code !== 0) throw new Error('本机运行时未就绪');

@@ -1,4 +1,7 @@
-import { verify } from 'node:crypto';
+import { createPublicKey, verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { canonicalUpdateManifestPayload } from '../../common/update-signature.ts';
 import { httpUrl } from '../shared/contract.ts';
@@ -141,7 +144,39 @@ function describeFeedFailure(error: unknown): string {
   return '无法拉取或解析更新清单';
 }
 
-async function readManifest(response: UpdateManifestResponse, publicKeyPem?: string) {
+/** 正式包内置 Ed25519 更新验签公钥在应用根目录下的相对路径。 */
+export const EMBEDDED_UPDATE_PUBLIC_KEY_REL = 'electron/dist/update-public-key.pem';
+
+/** 从应用内置公钥文件读取并校验 Ed25519 SPKI PEM；缺失或损坏时返回 null（交由调用方 Fail-Closed）。 */
+export function loadEmbeddedUpdatePublicKey(appPath?: string): string | null {
+  const candidates = [
+    ...(appPath ? [join(appPath, 'electron', 'dist', 'update-public-key.pem')] : []),
+    fileURLToPath(new URL('../../update-public-key.pem', import.meta.url)),
+  ];
+  for (const file of candidates) {
+    try {
+      const pem = readFileSync(file, 'utf8').trim();
+      if (!pem) continue;
+      const key = createPublicKey(pem);
+      if (key.asymmetricKeyType !== 'ed25519') continue;
+      return key.export({ type: 'spki', format: 'pem' }).toString();
+    } catch {
+      // 文件不存在或格式非法，继续检查下一个内置路径；正式模式最终由 requireSignature 拦截。
+    }
+  }
+  return null;
+}
+
+export interface CheckUpdateOptions {
+  publicKeyPem?: string;
+  /** 正式打包态强制要求客户端内置受信公钥并验签，缺失公钥或签名一律拒绝。 */
+  requireSignature?: boolean;
+  appPath?: string;
+  /** 是否允许环境变量 CREAONE_UPDATE_PUBLIC_KEY 覆盖内置公钥（正式打包态固定为 false）。 */
+  allowEnvKeyOverride?: boolean;
+}
+
+async function readManifest(response: UpdateManifestResponse, options?: CheckUpdateOptions) {
   if (!response.ok) throw new ApiError(50201, `更新源返回 HTTP ${response.status}`);
   const text = await response.text();
   if (Buffer.byteLength(text, 'utf8') > maxManifestBytes) throw new ApiError(50201, '更新清单过大');
@@ -153,7 +188,13 @@ async function readManifest(response: UpdateManifestResponse, publicKeyPem?: str
   }
   const parsed = manifestSchema.safeParse(payload);
   if (!parsed.success) throw new ApiError(50201, '更新源清单字段不符合约定');
-  const expectedKey = publicKeyPem?.trim() || process.env.CREAONE_UPDATE_PUBLIC_KEY?.trim();
+  const embeddedKey = loadEmbeddedUpdatePublicKey(options?.appPath);
+  const envKey = options?.allowEnvKeyOverride === false ? undefined : process.env.CREAONE_UPDATE_PUBLIC_KEY?.trim();
+  const expectedKey = options?.publicKeyPem?.trim()
+    || (options?.requireSignature ? embeddedKey : (envKey || embeddedKey));
+  if (options?.requireSignature && !expectedKey) {
+    throw new ApiError(50201, '客户端未内置受信更新公钥，已拒绝未验签更新');
+  }
   if (expectedKey) {
     const signature = parsed.data.signature;
     if (!signature) throw new ApiError(50201, '更新源清单签名校验失败，已拒绝更新');
@@ -179,7 +220,7 @@ export async function checkUpdate(
   currentVersion: string,
   shutdown: AbortSignal,
   fetcher: UpdateFetcher = defaultFetcher,
-  options?: { publicKeyPem?: string },
+  options?: CheckUpdateOptions,
 ): Promise<UpdateCheckResult> {
   const allowed = httpUrl.safeParse(inputUrl);
   if (!allowed.success) throw new ApiError(40001, '更新清单地址必须是有效的 HTTPS 地址');
@@ -199,7 +240,7 @@ export async function checkUpdate(
   if (response.url && !secureUpdateUrl(response.url)) {
     throw new ApiError(50201, '更新清单最终地址必须使用 HTTPS');
   }
-  const { version, notes, publishedAt, downloads } = await readManifest(response, options?.publicKeyPem);
+  const { version, notes, publishedAt, downloads } = await readManifest(response, options);
   let latest: ReturnType<typeof parseVersion>;
   let current: ReturnType<typeof parseVersion>;
   try {

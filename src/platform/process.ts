@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
@@ -519,6 +519,33 @@ export function runProcess(
       }
     });
   });
+}
+
+/** 同步执行轻量的 CLI 身份校验命令（如 `pi --version`），复用与异步路径一致的 Windows shim 安全引号逻辑。 */
+export function runProcessSync(
+  executable: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+): { exitCode: number | null; stdout: string; stderr: string; errorCode?: string } {
+  const command = cliCommand(executable, args);
+  const result = spawnSync(command.executable, command.args, {
+    cwd,
+    env,
+    windowsHide: true,
+    windowsVerbatimArguments: command.windowsVerbatimArguments,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: MAX_OUTPUT_BYTES,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return {
+    exitCode: result.status,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+    errorCode: (result.error as NodeJS.ErrnoException | undefined)?.code,
+  };
 }
 
 /** 初始化 UTF-8 后运行调用方已校验的 PowerShell 脚本。 */

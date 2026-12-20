@@ -1,9 +1,9 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { extname, isAbsolute, join, resolve } from 'node:path';
 import { within } from '../../platform/paths.ts';
 import {
-  agentCliEnvironment, refreshAgentCliEnvironment, resolveCliExecutable, runProcess,
+  agentCliEnvironment, cliCandidateEntries, refreshAgentCliEnvironment, resolveCliExecutable, runProcess, runProcessSync,
   type AgentCliEnvironmentOptions,
 } from '../../platform/process.ts';
 import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
@@ -13,7 +13,7 @@ import type {
 import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
-import { ompVersionFromOutput } from './omp-acp.ts';
+import { ompForeignPiEntryMessage, ompMessages, ompVersionFromOutput } from './omp-acp.ts';
 import type { HarnessAdapter } from './types.ts';
 
 export interface HarnessProbeCacheRecord {
@@ -164,7 +164,11 @@ export class HarnessRegistry {
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
     const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
       this.options.sharedModelReady?.(id, config));
-    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady]);
+    // Pi 自动解析会在 PATH 中跳过 OMP 别名；把候选顺序纳入指纹，避免 PATH 变更后沿用旧缓存。
+    const piCandidates = id === 'pi' && !config.executablePath?.trim() && !config.installedExecutablePath?.trim()
+      ? cliCandidateEntries('pi')
+      : null;
+    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady, piCandidates]);
   }
 
   private persisted(id: HarnessId, config = this.configFor(id)): HarnessInfo | undefined {
@@ -239,7 +243,27 @@ export class HarnessRegistry {
     options: AgentCliEnvironmentOptions = {},
   ): string | null {
     const effective = config ?? this.configFor(id);
-    if (effective?.executablePath?.trim() || effective?.installedExecutablePath?.trim()) {
+    const hasPinnedPath = Boolean(effective?.executablePath?.trim() || effective?.installedExecutablePath?.trim());
+    if (id === 'pi') {
+      if (hasPinnedPath) return resolveVerifiedPiExecutable(effective, options);
+      const fingerprint = this.cacheFingerprint(id, effective);
+      const inMemory = this.verifiedExecutables.get(id);
+      const persisted = this.options.probeCache?.get(id);
+      const candidate = inMemory?.fingerprint === fingerprint
+        ? inMemory.path
+        : persisted?.fingerprint === fingerprint && persisted.info.available
+          ? persisted.info.executablePath ?? null
+          : null;
+      if (candidate && !isExcludedPath(candidate, options.excludedRoots)) {
+        const verifiedCached = canonicalExistingExecutable(candidate);
+        if (verifiedCached) return verifiedCached;
+      }
+      // 冷启动无缓存或缓存失效时同步核对 CLI 身份，绝不回退到未经核验的 PATH 首项。
+      const verified = resolveVerifiedPiExecutable(effective, options);
+      if (verified) this.verifiedExecutables.set(id, { fingerprint, path: verified });
+      return verified;
+    }
+    if (hasPinnedPath) {
       return resolveHarnessExecutable(id, effective, options);
     }
     const fingerprint = this.cacheFingerprint(id, effective);
@@ -250,21 +274,12 @@ export class HarnessRegistry {
       : persisted?.fingerprint === fingerprint && persisted.info.available
         ? persisted.info.executablePath ?? null
         : null;
-    if (candidate) {
-      const excluded = (options.excludedRoots ?? []).some(root => {
-        try {
-          return within(realpathSync.native(root), realpathSync.native(candidate));
-        } catch {
-          return within(resolve(root), resolve(candidate));
-        }
-      });
-      if (!excluded) {
-        try {
-          const resolved = realpathSync.native(candidate);
-          if (statSync(resolved).isFile()) return resolved;
-        } catch {
-          // 缓存路径已失效时回退常规解析。
-        }
+    if (candidate && !isExcludedPath(candidate, options.excludedRoots)) {
+      try {
+        const resolved = realpathSync.native(candidate);
+        if (statSync(resolved).isFile()) return resolved;
+      } catch {
+        // 缓存路径已失效时回退常规解析。
       }
     }
     return resolveHarnessExecutable(id, effective, options);
@@ -523,6 +538,88 @@ function ompInstallDirEntry(env: NodeJS.ProcessEnv = process.env): string | null
         // 下一个候选。
       }
     }
+  }
+  return null;
+}
+
+function isExcludedPath(candidate: string, excludedRoots?: readonly string[]): boolean {
+  return (excludedRoots ?? []).some(root => {
+    try {
+      return within(realpathSync.native(root), realpathSync.native(candidate));
+    } catch {
+      return within(resolve(root), resolve(candidate));
+    }
+  });
+}
+
+function canonicalExistingExecutable(candidate: string): string | null {
+  if (!isAbsolute(candidate)) return null;
+  const isWindows = process.platform === 'win32';
+  try {
+    const file = realpathSync.native(candidate);
+    if (isWindows && !/^(?:\.exe|\.cmd|\.bat)$/iu.test(extname(file))) return null;
+    if (!statSync(file).isFile()) return null;
+    accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 同步解析并核验官方 Pi 可执行文件身份，确保冷启动（无 probe 缓存）与手动路径场景都绝不误启 Oh My Pi 别名。
+ * 手动路径或安装器路径只校验该单一路径，不静默换路径；自动解析按 PATH 顺序跳过 OMP 别名。
+ */
+export function resolveVerifiedPiExecutable(
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+): string | null {
+  const manualPath = config?.executablePath?.trim() || config?.installedExecutablePath?.trim() || '';
+  const manual = Boolean(manualPath);
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (raw: string | null) => {
+    if (!raw) return;
+    const file = canonicalExistingExecutable(raw);
+    if (!file || isExcludedPath(file, options.excludedRoots) || seen.has(file)) return;
+    seen.add(file);
+    candidates.push(file);
+  };
+  if (manual) {
+    addCandidate(resolveCliExecutable('pi', manualPath, process.env, options));
+  } else {
+    for (const entry of cliCandidateEntries('pi', process.env, options)) addCandidate(entry);
+  }
+  if (!candidates.length) return null;
+
+  const env = agentCliEnvironment(process.env, options);
+  let foreignVersion: string | null = null;
+  let unverifiedCandidate: string | null = null;
+  for (const candidate of candidates) {
+    let output = '';
+    try {
+      const result = runProcessSync(candidate, ['--version'], homedir(), 3500, env);
+      if (result.exitCode === 0) output = result.stdout.trim() || result.stderr.trim();
+    } catch {
+      output = '';
+    }
+    if (!output) {
+      unverifiedCandidate ??= candidate;
+      continue;
+    }
+    const ompVersion = ompVersionFromOutput(output);
+    if (ompVersion) {
+      foreignVersion ??= ompVersion;
+      if (manual) throw new ApiError(40001, ompMessages.piEntryIsOmp);
+      continue;
+    }
+    return candidate;
+  }
+  if (foreignVersion) {
+    throw new ApiError(40001, manual ? ompMessages.piEntryIsOmp : ompForeignPiEntryMessage(foreignVersion));
+  }
+  if (unverifiedCandidate) {
+    throw new ApiError(40001, '已找到 Pi 可执行文件但无法确认 CLI 身份，请检查运行环境或重新安装官方 Pi');
   }
   return null;
 }

@@ -21,7 +21,7 @@ import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import { assessShellCommand } from '../tools/shell-tool.ts';
-import { resolveHarnessExecutable } from './harnesses/registry.ts';
+import { resolveHarnessExecutable, resolveVerifiedPiExecutable } from './harnesses/registry.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
@@ -335,7 +335,9 @@ export class OrchestratorEngine {
     const executablePath = workerHarness !== NATIVE_HARNESS
       ? (typeof this.options.registry.resolveExecutable === 'function'
           ? this.options.registry.resolveExecutable(workerHarness, config, { excludedRoots: rootPath ? [rootPath] : [] })
-          : resolveHarnessExecutable(workerHarness, config, { excludedRoots: rootPath ? [rootPath] : [] }))
+          : workerHarness === 'pi'
+            ? resolveVerifiedPiExecutable(config, { excludedRoots: rootPath ? [rootPath] : [] })
+            : resolveHarnessExecutable(workerHarness, config, { excludedRoots: rootPath ? [rootPath] : [] }))
       : undefined;
     if (workerHarness !== NATIVE_HARNESS && !executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
     const task = this.store.transaction(() => {
