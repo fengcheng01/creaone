@@ -251,6 +251,8 @@ export interface WorkbenchContextValue {
   pendingApprovals: PendingApprovalRecord[];
   resolvingApprovalIds: Record<string, boolean>;
   resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
+  /** 手动重新拉取当前会话的待审批快照（审批接口短暂故障后可主动恢复）。 */
+  recheckApprovals: () => void;
 
   // Prompt Cache 延迟生效提示
   cacheDirty: boolean;

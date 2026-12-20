@@ -109,3 +109,32 @@ test("消息快照只在审批列表已确认时收敛历史卡片，加载中�
     /setPendingApprovals\(next\);\s*setApprovalLoadState\("ready"\);\s*setResolvingApprovalIds/u
   );
 });
+
+test("导入会话在切换前记录旧会话 ID，避免把旧消息错写进新会话缓存", () => {
+  const store = read("../src/stores/workbench.tsx");
+  // resetActiveSessionData 用显式归属会话写缓存，未传入时回退到当前活跃会话。
+  assert.match(
+    store,
+    /const ownerSessionId = cacheSessionId === undefined \? activeSessionIdRef\.current : cacheSessionId;/u
+  );
+  // 导入流程必须在 switchActiveSessionId 之前保存旧会话 ID，并把它传给重置。
+  assert.match(
+    store,
+    /const previousSessionId = activeSessionIdRef\.current;\s*switchActiveSessionId\(session\.id\);[\s\S]*?resetActiveSessionData\(previousSessionId\);/u
+  );
+});
+
+test("审批快照拉取失败后有界退避自动重试，并提供手动重新检查入口", () => {
+  const store = read("../src/stores/workbench.tsx");
+  const chat = read("../src/components/ChatStage.tsx");
+  // 首次详情加载失败即安排退避重试，而不是只等窗口重新聚焦。
+  assert.match(store, /const approvalsReady = approvals\?\.status === "fulfilled" && Boolean\(approvals\.value\);/u);
+  assert.match(store, /if \(!approvalsReady\) scheduleApprovalResync\(sessionId\);/u);
+  // 重试有界且失败后收敛为 error，保留手动入口。
+  assert.match(store, /const APPROVAL_RESYNC_DELAYS = \[500, 1000, 2000\] as const;/u);
+  // 切换会话和重置都会取消待执行的重试。
+  assert.match(store, /const switchActiveSessionId = useCallback\(\(nextId: string \| null\) => \{\s*clearApprovalResync\(\);/u);
+  // 发送门禁保持不变：审批未 ready 时仍禁止发送。
+  assert.match(chat, /approvalLoadState !== "ready"/u);
+  assert.match(chat, /className="approval-sync-retry" onClick=\{recheckApprovals\}/u);
+});

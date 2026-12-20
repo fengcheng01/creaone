@@ -307,6 +307,7 @@ export const ChatStage: React.FC = () => {
     pendingApprovals,
     resolvingApprovalIds,
     resolveApproval,
+    recheckApprovals,
     sessionTasks,
     taskProgressMap,
     cancelAgentTask,
@@ -1948,8 +1949,13 @@ export const ChatStage: React.FC = () => {
         {activeSession?.id && !loadingSessionMessages && approvalLoadState !== "idle" && approvalLoadState !== "ready" && (
           <div className="approval-sync-state" role="status" aria-live="polite">
             {approvalLoadState === "error"
-              ? "审批状态暂时无法确认，发送、排队和审批操作仍受限，稍后会自动重试。"
+              ? "审批状态暂时无法确认，发送、排队和处置审批仍受限。正在自动重试，也可手动重新检查。"
               : "正在核对待审批操作，确认完成前不会放行发送或排队。"}
+            {approvalLoadState === "error" && (
+              <button type="button" className="approval-sync-retry" onClick={recheckApprovals}>
+                重新检查
+              </button>
+            )}
           </div>
         )}
 

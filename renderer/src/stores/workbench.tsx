@@ -263,6 +263,9 @@ export type { AppUpdateDownloadState, HistoryState, WorkbenchContextValue };
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
 
+/** 审批快照拉取失败后的有界退避重试（毫秒）；用尽后停止，保留“重新检查”入口。 */
+const APPROVAL_RESYNC_DELAYS = [500, 1000, 2000] as const;
+
 
 export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 1. 界面外观状态
@@ -487,6 +490,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const markPendingApprovalsChanged = useCallback(() => {
     approvalSnapshotRef.current!.markChanged();
   }, []);
+  const approvalResyncTimerRef = useRef<number | null>(null);
+  /** 取消待执行的审批自动重试（切换会话、重置当前会话或组件卸载时调用）。 */
+  const clearApprovalResync = useCallback(() => {
+    if (approvalResyncTimerRef.current !== null) {
+      window.clearTimeout(approvalResyncTimerRef.current);
+      approvalResyncTimerRef.current = null;
+    }
+  }, []);
   const resolvePendingDraftHarness = useCallback(() => {
     const preferred = draftHarnessManualRef.current
       ? draftHarnessIdRef.current
@@ -527,13 +538,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const sessionDetailAbortRef = useRef<AbortController | null>(null);
   /** 同步更新活跃会话 Ref 并立即中断旧会话详情请求与待应用的流式增量，消除切换竞态。 */
   const switchActiveSessionId = useCallback((nextId: string | null) => {
+    clearApprovalResync();
     activeSessionIdRef.current = nextId;
     streamBatchRef.current?.clear();
     sessionLoadEpochRef.current!.activate(nextId);
     sessionDetailAbortRef.current?.abort();
     sessionDetailAbortRef.current = null;
     setActiveSessionId(nextId);
-  }, []);
+  }, [clearApprovalResync]);
 
   useEffect(() => {
     if (!activeSessionId || loadingSessionMessages) return;
@@ -542,6 +554,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       history
     });
   }, [activeSessionId, chatEntries, history, loadingSessionMessages]);
+
+  /** 卸载时取消未执行的审批自动重试，避免定时器在 Provider 销毁后触发 setState。 */
+  useEffect(() => () => clearApprovalResync(), [clearApprovalResync]);
 
   useEffect(() => {
     return window.creaoneHost?.onTraySleepPrepare?.(() => {
@@ -1024,10 +1039,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
-  const resetActiveSessionData = useCallback(() => {
-    const currentSessionId = activeSessionIdRef.current;
-    if (currentSessionId && !loadingSessionMessagesRef.current) {
-      sessionMessageCacheRef.current!.set(currentSessionId, {
+  const resetActiveSessionData = useCallback((cacheSessionId?: string | null) => {
+    clearApprovalResync();
+    // 缓存必须写到消息真正所属的会话；切换会话后再重置时，调用方需传入旧会话 ID，
+    // 否则会把旧消息错写到新会话，导致导入/切换首屏短暂显示上一个会话的内容。
+    const ownerSessionId = cacheSessionId === undefined ? activeSessionIdRef.current : cacheSessionId;
+    if (ownerSessionId && !loadingSessionMessagesRef.current) {
+      sessionMessageCacheRef.current!.set(ownerSessionId, {
         liveEntries: chatEntriesRef.current,
         history: historyRef.current
       });
@@ -1060,7 +1078,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setStudioSelectedNodeId(null);
     setStudioSelectedRunId(null);
     workflowCheckpointSyncRef.current = {};
-  }, [markPendingApprovalsChanged]);
+  }, [clearApprovalResync, markPendingApprovalsChanged]);
 
   /** 以服务端当前挂起集合为准；同一会话只保留一个在途补拉，旧快照作废后合并重查。 */
   const syncPendingApprovals = useCallback((sessionId: string) =>
@@ -1079,6 +1097,48 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setChatEntries(prev => reconcileChatEntriesWithActiveApprovals(prev, next));
       }
     }), []);
+
+  /**
+   * 审批快照拉取失败后按有界退避自动重试，避免接口瞬时故障后发送入口一直锁死到窗口重新聚焦。
+   * 仅在仍停留在目标会话时继续；成功后由 apply 把 approvalLoadState 收敛为 ready。
+   */
+  const scheduleApprovalResync = useCallback((sessionId: string, options?: { immediate?: boolean }) => {
+    if (approvalResyncTimerRef.current !== null) {
+      window.clearTimeout(approvalResyncTimerRef.current);
+      approvalResyncTimerRef.current = null;
+    }
+    let attempt = 0;
+    const run = () => {
+      approvalResyncTimerRef.current = null;
+      if (activeSessionIdRef.current !== sessionId) return;
+      void syncPendingApprovals(sessionId).then((applied) => {
+        if (activeSessionIdRef.current !== sessionId) return;
+        // 已成功应用或被 SSE/聚焦等其它路径恢复到 ready 时不再继续，避免迟到的失败把 ready 覆盖回 error。
+        if (applied || approvalLoadStateRef.current === "ready") return;
+        if (attempt >= APPROVAL_RESYNC_DELAYS.length) {
+          setApprovalLoadState("error");
+          return;
+        }
+        const delay = APPROVAL_RESYNC_DELAYS[attempt];
+        attempt += 1;
+        approvalResyncTimerRef.current = window.setTimeout(run, delay);
+      });
+    };
+    if (options?.immediate) {
+      run();
+    } else {
+      attempt = 1;
+      approvalResyncTimerRef.current = window.setTimeout(run, APPROVAL_RESYNC_DELAYS[0]);
+    }
+  }, [setApprovalLoadState, syncPendingApprovals]);
+
+  /** “重新检查”入口：立即发起一次审批快照补拉，失败再按退避重试至用尽。 */
+  const recheckApprovals = useCallback(() => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId) return;
+    setApprovalLoadState("loading");
+    scheduleApprovalResync(sessionId, { immediate: true });
+  }, [scheduleApprovalResync, setApprovalLoadState]);
 
   // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
   const loadEarlier = useCallback(async () => {
@@ -1293,11 +1353,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ]);
       if (current()) {
         const approvals = results.at(-1);
-        if (approvals?.status === "fulfilled") {
-          setApprovalLoadState(approvals.value ? "ready" : "error");
-        } else {
-          setApprovalLoadState("error");
-        }
+        const approvalsReady = approvals?.status === "fulfilled" && Boolean(approvals.value);
+        setApprovalLoadState(approvalsReady ? "ready" : "error");
+        // 首次拉取失败即安排有界退避重试，接口恢复后无需等窗口重新聚焦即可放行发送。
+        if (!approvalsReady) scheduleApprovalResync(sessionId);
       }
     } catch (err) {
       if (!current()) return;
@@ -1309,7 +1368,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setLoadingSessionData(false);
       }
     }
-  }, [pushToast, syncPendingApprovals, updateUsage]);
+  }, [pushToast, scheduleApprovalResync, syncPendingApprovals, updateUsage]);
 
   /** 初始化 / 重连本地 Runtime */
   const reconnectRuntime = useCallback(
@@ -2725,6 +2784,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSearchQuery("");
         setSessions((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.workspaceId);
+        const previousSessionId = activeSessionIdRef.current;
         switchActiveSessionId(created.id);
         setActiveScene(created.scene);
         setActivePermissionMode(normalizePermissionMode(created.permissionMode));
@@ -2733,7 +2793,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setDraftHarnessId(targetHarness);
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
-        resetActiveSessionData();
+        resetActiveSessionData(previousSessionId);
         setSessionStatsMap((prev) => ({
           ...prev,
           [created.id]: created.stats ?? createEmptySessionStats(currentModelContextWindow)
@@ -2778,6 +2838,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
         setSessions((prev) => [session, ...prev.filter((item) => item.id !== session.id)]);
         setActiveWorkspaceId(workspace.id);
+        // 切换前记住旧会话 ID：resetActiveSessionData 会用它将旧消息写回旧缓存，
+        // 避免把上一个会话的消息错写到刚导入的新会话，导致首屏闪出旧内容。
+        const previousSessionId = activeSessionIdRef.current;
         switchActiveSessionId(session.id);
         setActiveScene(session.scene);
         setActivePermissionMode(normalizePermissionMode(session.permissionMode));
@@ -2785,7 +2848,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         draftHarnessManualRef.current = false;
         setCollapsedSpaces((prev) => ({ ...prev, [workspace.id]: false }));
         setRightTab(resolveSceneMeta(session.scene, scenesRef.current).defaultRightTab);
-        resetActiveSessionData();
+        resetActiveSessionData(previousSessionId);
         setCacheDirty(false);
         setStudioSelectedNodeId(null);
         setStudioSelectedRunId(null);
@@ -6249,6 +6312,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     pendingApprovals,
     resolvingApprovalIds,
     resolveApproval,
+    recheckApprovals,
 
     cacheDirty,
     refreshContextCache,
