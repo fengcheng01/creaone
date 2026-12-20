@@ -201,7 +201,7 @@ test("处理记录时撤回或放回输入框都把原文回到草稿，输入�
 });
 
 test("只停止带上正在展示的轮次，轮次已变化时按已收尾处理而不是报错", () => {
-  assert.match(workbench, /apiClient\.abortSession\(activeSessionId, targetTurnId\)/u);
+  assert.match(workbench, /const targetSessionId = activeSessionId;[\s\S]{0,400}apiClient\.abortSession\(targetSessionId, targetTurnId\)/u);
   assert.match(client, /public abortSession\(sessionId: string, turnId\?: string\)/u);
   assert.match(client, /body: JSON\.stringify\(\{ turnId \}\)/u);
   assert.match(workbench, /err\.reason === "TURN_CHANGED"[\s\S]{0,200}当前任务已收尾，无需重复停止/u);

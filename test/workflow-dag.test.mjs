@@ -469,6 +469,7 @@ test('自由流程待确认目标绑定运行、节点和尝试，处理后立�
     sessionId: 'session',
     dagRunId: waiting.id,
     dagNodeId: 'gate',
+    label: '确认',
   }];
   let approvalQuery = '';
   const originalAll = store.all;
@@ -1022,7 +1023,7 @@ test('自由流程人工确认进入运行时通知目标并广播审批变化',
   const gate = current.data.state.nodes.gate;
   assert.deepEqual(target, {
     approvalId: `dag:${started.data.id}:gate:${gate.attempts.at(-1).id}`,
-    sessionId: session.id, dagRunId: started.data.id, dagNodeId: 'gate',
+    sessionId: session.id, dagRunId: started.data.id, dagNodeId: 'gate', label: '确认',
   });
   assert.equal(runtime.pendingApprovalIds().filter(id => id === target.approvalId).length, 1);
   assert.ok(activity.some(change => change.approvalsChanged));

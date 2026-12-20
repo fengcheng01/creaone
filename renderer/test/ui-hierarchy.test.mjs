@@ -51,7 +51,8 @@ test("任务中心通知设置默认折叠，避免占用任务列表和筛选�
 
 test("自由流程待确认通知会带入会话并定位到对应运行和节点", () => {
   assert.match(taskCenter, /if \(target\.dagRunId\) \{\s*openDagStudio\(\{ runId: target\.dagRunId, nodeId: target\.dagNodeId \}\);/);
-  assert.match(taskCenter, /dagRunId: desired\.dagRunId,\s*dagNodeId: desired\.dagNodeId/);
+  assert.match(taskCenter, /setTarget\(\{\s*\.\.\.desired,\s*navigationRequestId: requestId,?\s*\}\);/);
+  assert.match(taskCenter, /dagRunId: firstTarget\?\.dagRunId,\s*dagNodeId: firstTarget\?\.dagNodeId,/);
   assert.match(workbench, /const \[dagStudioTarget, setDagStudioTarget\]/);
   assert.match(orchestrator, /initialRunId=\{dagStudioTarget\?\.runId\}/);
   assert.match(orchestrator, /initialNodeId=\{dagStudioTarget\?\.nodeId\}/);
