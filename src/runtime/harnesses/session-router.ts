@@ -10,7 +10,7 @@ import type {
 } from '../../shared/contract.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
-import { detectGitRepo, detectGitRepoAsync, gitStatus } from '../../storage/git-checkpoints.ts';
+import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
 import { payloadDigest } from '../../storage/turn-input-operations.ts';
@@ -450,7 +450,8 @@ export class SessionRouter {
     };
     verifyRoute?.();
     const { rootPath } = this.store.workspace(session.workspaceId);
-    let repo: string | null = null;
+    const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
+    const workspaceKey = rootPath ? repo ?? canonicalDirectory(rootPath) : null;
     const pendingWorkspaceWrites = this.store.agentTasks(id).filter(task =>
       (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write');
     if (pendingWorkspaceWrites.length) {
@@ -761,119 +762,104 @@ export class SessionRouter {
       committed = true;
       return next;
     };
-    const launch = async () => {
-      try {
-        repo = session.workspaceKind === 'coding' && rootPath
-          ? await detectGitRepoAsync(rootPath, controller.signal) : null;
-        controller.signal.throwIfAborted();
-        const workspaceKey = rootPath ? repo ?? canonicalDirectory(rootPath) : null;
-        releaseWorkspace = workspaceKey
-          ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
-        if (importedSource) {
-          releaseExternalTurn = this.externalSessionContinuity?.beginTurn(id);
+    try {
+      releaseWorkspace = workspaceKey
+        ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
+      if (importedSource) {
+        releaseExternalTurn = this.externalSessionContinuity?.beginTurn(id);
+      }
+      if (external) {
+        // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
+        if (tempAttachmentIds.length) {
+          if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
+          materializedTemps = this.attachments.materializeTemps(id, tempAttachmentIds);
         }
-        if (external) {
-          // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
-          if (tempAttachmentIds.length) {
-            if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
-            materializedTemps = this.attachments.materializeTemps(id, tempAttachmentIds);
-          }
-          request.systemAppend = planningSystem;
-          if (adapter.kind === 'acp') release = this.registry.retain(adapter);
-          const importedSessionId = request.externalSessionId;
-          const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness);
-          if (asyncReady) {
-            task = Promise.resolve().then(async () => {
-              try {
-                if (needsAsyncExecutable) {
-                  const resolved = typeof this.registry.resolveExecutableAsync === 'function'
-                    ? await this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
-                    : await resolveVerifiedPiExecutable(config, execOptions, controller.signal);
-                  if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
-                  executablePath = resolved;
-                  request.executablePath = resolved;
-                }
-                if (importedSessionId && importedHarness) {
-                  // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
-                  await this.externalSessionContinuity?.verifyResume(
-                    id, importedHarness, importedSessionId, cwd, controller.signal);
-                }
-                const next = commitUserMessage();
-                readiness.resolve();
-                if (queuedMessage) this.publish('user_message', queuedMessage);
-                if (event) this.publish('harness_switched', event, turnId);
-                return await runExternalTurn(next, localTurn());
-              } catch (error) {
-                if (!committed) {
-                  readiness.reject(error);
-                  try {
-                    rejectQueued?.(error);
-                  } catch {
-                    // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
-                  }
-                  materializedTemps?.cleanup();
-                }
-                throw error;
+        request.systemAppend = planningSystem;
+        if (adapter.kind === 'acp') release = this.registry.retain(adapter);
+        const importedSessionId = request.externalSessionId;
+        const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness);
+        if (asyncReady) {
+          task = Promise.resolve().then(async () => {
+            try {
+              if (needsAsyncExecutable) {
+                const resolved = typeof this.registry.resolveExecutableAsync === 'function'
+                  ? await this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
+                  : await resolveVerifiedPiExecutable(config, execOptions, controller.signal);
+                if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+                executablePath = resolved;
+                request.executablePath = resolved;
               }
-            });
-          } else {
-            // 普通外部轮次落消息前仍需等待只读 Git 定位，但不再阻塞主线程或启动入口。
-            const next = commitUserMessage();
-            readiness.resolve();
-            task = Promise.resolve().then(() => runExternalTurn(next, localTurn()));
-          }
+              if (importedSessionId && importedHarness) {
+                // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
+                await this.externalSessionContinuity?.verifyResume(
+                  id, importedHarness, importedSessionId, cwd, controller.signal);
+              }
+              const next = commitUserMessage();
+              readiness.resolve();
+              if (queuedMessage) this.publish('user_message', queuedMessage);
+              if (event) this.publish('harness_switched', event, turnId);
+              return await runExternalTurn(next, localTurn());
+            } catch (error) {
+              if (!committed) {
+                readiness.reject(error);
+                try {
+                  rejectQueued?.(error);
+                } catch {
+                  // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
+                }
+                materializedTemps?.cleanup();
+              }
+              throw error;
+            }
+          });
         } else {
-          task = this.native.run(request, {
-            bind: synchronize,
-            delivered: () => {
-              active.delivered = true;
-              if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
-            },
-            approve: () => false,
-            emit: () => {},
-          },
-            { controller, onAccept, beforeTurn, afterTurn, history,
-              orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+          // 普通外部轮次继续保持原有同步提交，异步身份核验与导入来源核对放入启动任务。
+          const next = commitUserMessage();
           readiness.resolve();
+          task = Promise.resolve().then(() => runExternalTurn(next, localTurn()));
         }
-      } catch (error) {
-        if (!committed) {
-          readiness.reject(error);
-          try {
-            rejectQueued?.(error);
-          } catch {
-            // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
-          }
-          materializedTemps?.cleanup();
-        }
-        releaseExternalTurn?.();
-        release?.();
-        releaseWorkspace?.();
-        this.active.delete(id);
-        return;
+      } else {
+        task = this.native.run(request, {
+          bind: synchronize,
+          delivered: () => {
+            active.delivered = true;
+            if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+          },
+          approve: () => false,
+          emit: () => {},
+        },
+          { controller, onAccept, beforeTurn, afterTurn, history,
+            orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+        readiness.resolve();
       }
-      if (!task) return;
-      const completion = task.catch(error => {
-        const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
-        this.publish('turn_error', failure);
-      }).finally(() => {
-        if (selectedIds.length && !active.delivered) {
-          this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
-        }
-        release?.();
-        releaseExternalTurn?.();
-        releaseWorkspace?.();
-        this.active.delete(id);
-        this.onSettled?.(id);
-      });
-      active.task = completion;
-      if (queuedMessage) this.publish('user_message', queuedMessage);
-      if (event && !(external && (needsAsyncExecutable || Boolean(request.externalSessionId && importedHarness)))) {
-        this.publish('harness_switched', event, turnId);
+    } catch (error) {
+      // 仅回收本次预检后新建且尚未交给适配器的副本；已有副本与会话附件保持不动。
+      readiness.reject(error);
+      materializedTemps?.cleanup();
+      releaseExternalTurn?.();
+      release?.();
+      releaseWorkspace?.();
+      throw error;
+    }
+    const completion = task.catch(error => {
+      const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
+      this.publish('turn_error', failure);
+    }).finally(() => {
+      if (selectedIds.length && !active.delivered) {
+        this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
       }
-    };
+      release?.();
+      releaseExternalTurn?.();
+      releaseWorkspace?.();
+      this.active.delete(id);
+      this.onSettled?.(id);
+    });
+    active.task = completion;
     this.active.set(id, active);
-    void launch();
+    if (queuedMessage) this.publish('user_message', queuedMessage);
+    if (event && !(external && (needsAsyncExecutable || Boolean(request.externalSessionId && importedHarness)))) {
+      this.publish('harness_switched', event, turnId);
+    }
     return { turnId, accepted: true as const, ready: readiness.promise };
   }
 
