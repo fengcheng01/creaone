@@ -5385,18 +5385,10 @@ html[data-theme="dark"] .model-source-badge.builtin {
   overflow-y: auto;
 }
 
-.about-release-link {
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--accent);
+.about-release-title {
   font-size: 12px;
-  cursor: pointer;
-}
-
-.about-release-link:disabled {
-  color: var(--text-muted);
-  cursor: default;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .about-checkbox-row {

@@ -157,12 +157,9 @@ test("ISS-001: normalizeUpdateFeedPatch 自动补全协议并回传规范化 URL
   assert.equal(normalizeUpdateFeedPatch({ feedUrl: "javascript:alert(1)" }).ok, false);
 });
 
-test("formatReleaseNotes 拆出发布说明条目与完整变更链接，不再露出 Markdown 源码", () => {
+test("formatReleaseNotes 只输出可读的更新日志条目，不再返回外部链接", () => {
   const auto = formatReleaseNotes("**Full Changelog**: https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1");
-  assert.deepEqual(auto, {
-    items: [],
-    link: { label: "查看完整变更记录", url: "https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1" }
-  });
+  assert.deepEqual(auto, { items: [] });
 
   const listed = formatReleaseNotes([
     "## 本次更新",
@@ -170,14 +167,14 @@ test("formatReleaseNotes 拆出发布说明条目与完整变更链接，不再�
     "- 新增 `formatReleaseNotes` 工具",
     "**Full Changelog**: https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1"
   ].join("\n"));
-  assert.deepEqual(listed.items, ["本次更新", "修复 检查更新失败的问题", "新增 formatReleaseNotes 工具"]);
-  assert.equal(listed.link?.url, "https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1");
+  assert.deepEqual(listed, { items: ["本次更新", "修复 检查更新失败的问题", "新增 formatReleaseNotes 工具"] });
 
   const markdownLink = formatReleaseNotes("[查看完整变更](https://example.test/changelog)");
-  assert.deepEqual(markdownLink, { items: [], link: { label: "查看完整变更", url: "https://example.test/changelog" } });
+  assert.deepEqual(markdownLink, { items: ["查看完整变更"] });
+  assert.deepEqual(formatReleaseNotes("https://example.test/changelog"), { items: [] });
 
-  assert.deepEqual(formatReleaseNotes(""), { items: [], link: null });
-  assert.deepEqual(formatReleaseNotes(null), { items: [], link: null });
+  assert.deepEqual(formatReleaseNotes(""), { items: [] });
+  assert.deepEqual(formatReleaseNotes(null), { items: [] });
 });
 
 test("formatAssetPlatformLabel 准确区分 darwin-arm64、darwin-x64 与 win32 下载项", () => {
@@ -194,6 +191,7 @@ test("桌面更新页只提供当前平台下载更新，不平铺全部平台�
   );
   assert.doesNotMatch(source, /全部安装包/u);
   assert.doesNotMatch(source, /downloadEntries/u);
+  assert.doesNotMatch(source, /查看完整变更记录|about-release-link|releaseNotes\.link/u);
   assert.match(source, /下载更新/u);
   assert.match(source, /updateCheckResult\?\.download\b/u);
 });

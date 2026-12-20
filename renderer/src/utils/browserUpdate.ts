@@ -224,10 +224,9 @@ export function formatAssetPlatformLabel(key: string): string {
   return key;
 }
 
-/** 发布说明解析结果：可读条目与完整变更链接。 */
+/** 发布说明解析结果：可直接展示的纯文本条目。 */
 export interface ReleaseNotesView {
   items: string[];
-  link: { label: string; url: string } | null;
 }
 
 /** 去掉 Markdown 强调、代码标记与列表符号，得到可直接展示的纯文本。 */
@@ -244,34 +243,28 @@ function stripMarkdownMarks(text: string): string {
 
 /**
  * 解析发布说明：GitHub 自动生成的说明常常只有一行「**Full Changelog**: 链接」，
- * 直接展示会露出 Markdown 源码，这里拆成条目列表与可点击的完整变更链接。
+ * 这类没有正文的链接行直接忽略；其余内容去掉 Markdown 标记后作为日志条目展示。
  */
 export function formatReleaseNotes(notes: string | null | undefined): ReleaseNotesView {
   const items: string[] = [];
-  let link: { label: string; url: string } | null = null;
   for (const raw of String(notes ?? "").split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     const changelog = /^[*_\s]*full changelog[*_\s]*[:：]\s*(\S+)/iu.exec(line);
-    if (changelog) {
-      link = { label: "查看完整变更记录", url: changelog[1] };
-      continue;
-    }
+    if (changelog) continue;
     const markdownLink = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/u.exec(line);
     if (markdownLink) {
-      link = { label: markdownLink[1], url: markdownLink[2] };
+      const label = stripMarkdownMarks(markdownLink[1]);
+      if (label) items.push(label);
       continue;
     }
     const bareUrl = /^(https?:\/\/\S+)$/u.exec(line);
-    if (bareUrl) {
-      link = { label: "查看完整变更记录", url: bareUrl[1] };
-      continue;
-    }
+    if (bareUrl) continue;
     const text = stripMarkdownMarks(line);
     if (!text) continue;
     items.push(text);
   }
-  return { items, link };
+  return { items };
 }
 
 /**

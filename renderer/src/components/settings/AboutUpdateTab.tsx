@@ -162,25 +162,14 @@ export const AboutUpdateTab: React.FC = () => {
             </div>
           )}
 
-          {updateCheckResult.hasUpdate && (releaseNotes.items.length > 0 || releaseNotes.link) && (
+          {updateCheckResult.hasUpdate && releaseNotes.items.length > 0 && (
             <div className="about-release-block">
-              {releaseNotes.items.length > 0 && (
-                <ul className="about-release-notes">
-                  {releaseNotes.items.map((item, index) => (
-                    <li key={`${index}-${item}`}>{item}</li>
-                  ))}
-                </ul>
-              )}
-              {releaseNotes.link && (
-                <button
-                  type="button"
-                  className="about-release-link"
-                  disabled={openingExternal}
-                  onClick={() => void handleOpenExternalUrl(releaseNotes.link!.url)}
-                >
-                  {releaseNotes.link.label} →
-                </button>
-              )}
+              <div className="about-release-title">更新日志</div>
+              <ul className="about-release-notes">
+                {releaseNotes.items.map((item, index) => (
+                  <li key={`${index}-${item}`}>{item}</li>
+                ))}
+              </ul>
             </div>
           )}
 
