@@ -39,7 +39,7 @@
     "build": "npm run build:main && npm --prefix renderer run build",
     "generate:icons": "node scripts/generate-icons.mjs",
     "dist:dir": "npm run build && node scripts/embed-update-key.mjs --require && electron-builder --dir --publish never",
-    "dist:win": "npm run build && node scripts/embed-update-key.mjs --require && electron-builder --win nsis --x64 --publish never",
+    "dist:win": "npm run build && node scripts/embed-update-key.mjs --require && node scripts/package-windows.mjs --win nsis --x64 --publish never",
     "dist:mac": "npm run build && node scripts/embed-update-key.mjs --require && electron-builder --mac dmg --arm64 --x64 --publish never",
     "dist:mac:arm64": "npm run build && node scripts/embed-update-key.mjs --require && electron-builder --mac dmg --arm64 --publish never",
     "dist:mac:x64": "npm run build && node scripts/embed-update-key.mjs --require && electron-builder --mac dmg --x64 --publish never"
