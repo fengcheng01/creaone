@@ -266,6 +266,10 @@ export class SessionTurnRuntimeState {
     return typeof turnEpoch === "number" && turnEpoch > snap.epoch;
   }
 
+  hasTrackedTurn(sessionId: string, turnId: string): boolean {
+    return this.sessions.get(sessionId)?.turnEpochs.has(turnId) ?? false;
+  }
+
   /**
    * 标记轮次开始。终态优先：已结束轮次拒绝被迟到的 turn_started 或 HTTP 发送回执复活为运行中。
    */
@@ -335,6 +339,8 @@ export interface ReconcileHistoryTurnInput {
   reloadedEntries: ChatEntry[];
   requestSnapshot: SessionTurnSnapshot;
   runtimeState: SessionTurnRuntimeState;
+  /** 实时补拉（replayGap / 结束兜底）时保留本进程已收到但尚未出现在快照中的近期轮次。 */
+  preserveRecentTurns?: boolean;
 }
 
 export interface ReconcileHistoryTurnResult {
@@ -360,6 +366,7 @@ export function reconcileHistoryWithLiveTurnState({
   reloadedEntries,
   requestSnapshot,
   runtimeState,
+  preserveRecentTurns = false,
 }: ReconcileHistoryTurnInput): ReconcileHistoryTurnResult {
   const stale = !runtimeState.matches(sessionId, requestSnapshot);
   const currentByTurnAssistant = new Map<string, ChatEntry>();
@@ -445,8 +452,9 @@ export function reconcileHistoryWithLiveTurnState({
     if (entry.role === "assistant" && seenAssistantTurns.has(entry.turnId)) continue;
 
     const afterSnapshot = runtimeState.isTurnAfterSnapshot(sessionId, entry.turnId, requestSnapshot);
+    const trackedRecent = preserveRecentTurns && runtimeState.hasTrackedTurn(sessionId, entry.turnId);
     let fallbackStreamingNew = false;
-    if (!afterSnapshot && !hasNewerSeq && liveStreamingAssistants.has(entry.turnId)) {
+    if (!afterSnapshot && !trackedRecent && !hasNewerSeq && liveStreamingAssistants.has(entry.turnId)) {
       const live = liveStreamingAssistants.get(entry.turnId)!;
       const liveAt = live.createdAt ? Date.parse(live.createdAt) : Number.NaN;
       fallbackStreamingNew = stale
@@ -454,7 +462,7 @@ export function reconcileHistoryWithLiveTurnState({
         || !Number.isFinite(liveAt)
         || liveAt >= newestReloadedAt;
     }
-    if (!afterSnapshot && !hasNewerSeq && !fallbackStreamingNew) continue;
+    if (!afterSnapshot && !trackedRecent && !hasNewerSeq && !fallbackStreamingNew) continue;
 
     const retained = entry.role === "assistant"
       && entry.isStreaming

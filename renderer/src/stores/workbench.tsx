@@ -1307,7 +1307,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         currentEntries: liveBase,
         reloadedEntries: entries,
         requestSnapshot: turnSnapshot,
-        runtimeState
+        runtimeState,
+        preserveRecentTurns: preserveHistory
       });
       // 用同一会话与轮次代次原子同步消息、运行态与停止态，避免旧历史晚到清空“停止”或复活已结束轮。
       setChatEntries((prev) => {
@@ -1316,7 +1317,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           currentEntries: prev,
           reloadedEntries: entries,
           requestSnapshot: turnSnapshot,
-          runtimeState
+          runtimeState,
+          preserveRecentTurns: preserveHistory
         });
         return approvalLoadStateRef.current === "ready"
           ? reconcileChatEntriesWithActiveApprovals(reconciled.entries, pendingApprovalsRef.current)

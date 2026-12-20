@@ -355,6 +355,23 @@ test("旧历史响应晚到且完全不含刚完成的实时轮次时，保留�
   assert.equal(merged.entries[3].content, "完整回答");
   assert.equal(merged.entries[3].isStreaming, false);
   assert.equal(merged.entries[3].finishReason, "stop");
+
+  // replayGap / turn_completed 立即触发的 preserveHistory 补拉可能拍到结束后的 epoch，
+  // 此时若返回不含刚完成轮次的滞后快照，仍不得抹除本进程已收到的实时轮次。
+  const snapAfterEnd = runtimeState.snapshot("s1");
+  const laggyReload = reconcileHistoryWithLiveTurnState({
+    sessionId: "s1",
+    requestSnapshot: snapAfterEnd,
+    runtimeState,
+    preserveRecentTurns: true,
+    currentEntries: merged.entries,
+    reloadedEntries: [
+      { id: "ev-u-old", role: "user", turnId: "t-old", content: "旧提问", eventSeq: 1, toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:00.000Z" },
+      { id: "turn-t-old", role: "assistant", turnId: "t-old", content: "旧回答", eventSeq: 2, isStreaming: false, finishReason: "stop", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:01.000Z" }
+    ]
+  });
+  assert.deepEqual(laggyReload.entries.map(item => item.id), ["ev-u-old", "turn-t-old", "user-t-done", "turn-t-done"]);
+  assert.equal(laggyReload.streamingTurnId, null);
 });
 
 test("旧历史晚到期间先完成一轮再开始新流式轮并停止，两轮消息与停止态均按顺序保留", () => {
