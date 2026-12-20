@@ -87,7 +87,12 @@ async function fixture(t, write) {
 }
 
 test('两路真实 Git Worktree 并行写入后只由合并节点落盘', async t => {
-  const f = await fixture(t, (request, callbacks) => {
+  const workersStarted = Promise.withResolvers();
+  let started = 0;
+  const f = await fixture(t, async (request, callbacks) => {
+    started++;
+    if (started === 2) workersStarted.resolve();
+    await workersStarted.promise;
     const prompt = request.input.content;
     if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'a-only.txt'), '来自 A\n');
     if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'b-only.txt'), '来自 B\n');
