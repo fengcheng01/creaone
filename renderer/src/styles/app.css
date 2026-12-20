@@ -42,6 +42,11 @@ textarea {
   outline: none;
 }
 
+select option {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
 button {
   cursor: pointer;
   background: none;
@@ -13858,6 +13863,16 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .agent-model-connection > div:nth-child(2) { display: flex; gap: 6px; flex-shrink: 0; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .agent-model-connection select { max-width: 180px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-elevated); color: var(--text-primary); }
 .agent-model-test-fail { color: var(--danger) !important; }
+.model-test-select {
+  min-width: 0;
+  max-width: 220px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+}
 /* 模型测试结果：三个阶段分别显示，客户端只标「未验证」，不跟着上游一起算通过。 */
 .model-check-hint { margin-top: 6px; font-size: 11px; color: var(--text-muted); }
 .model-check-panel { display: grid; gap: 6px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-elevated); }

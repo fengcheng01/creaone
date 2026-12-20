@@ -1,6 +1,8 @@
 /* 对话工作台与编排共用的界面令牌 */
 
 :root {
+  color-scheme: light;
+
   /* 背景层级令牌（浅色主题） */
   --bg-shell: #f6f7f9;
   --bg-panel: #ffffff;
@@ -47,6 +49,8 @@
 
 /* 石墨暗色主题令牌 */
 html[data-theme="dark"] {
+  color-scheme: dark;
+
   --bg-shell: #17191e;
   --bg-panel: #1c1e24;
   --bg-elevated: #242730;

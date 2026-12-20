@@ -1467,10 +1467,10 @@ export const ModelsSecurityTab: React.FC = () => {
               <div style={{ display: "flex", gap: 8, marginTop: 2, flexWrap: "wrap", alignItems: "center" }}>
                 {m.models.length > 0 && (
                   <select
+                    className="model-test-select"
                     aria-label={`${m.name} 待测试模型`}
                     value={testModelId}
                     onChange={(event) => setTestModels((prev) => ({ ...prev, [m.id]: event.target.value }))}
-                    style={{ fontSize: 11.5, maxWidth: 220 }}
                   >
                     {m.models.map((modelId) => (
                       <option key={modelId} value={modelId}>{modelId}</option>
