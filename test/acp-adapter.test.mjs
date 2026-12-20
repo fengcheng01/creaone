@@ -3,11 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { writeNodeCli as ompWriteCli } from './fixtures/node-cli.mjs';
 import { createKeychain } from '../electron/keychain.ts';
 import { resolveCliExecutable, spawnCliProcess } from '../src/platform/process.ts';
 import {
@@ -1101,12 +1102,6 @@ test('续接后提示被拒为会话不存在时重发一次；新会话上的�
 
 // ---- OMP 独立引擎入口：测试夹具与工具（与 pi-adapter.test.mjs 同一套假设） ----
 
-function ompWriteCli(directory, name, body) {
-  const file = join(directory, name);
-  writeFileSync(file, '#!/usr/bin/env node\n' + body, { mode: 0o700 });
-  return file;
-}
-
 const ompOfficialPiBody = `
 const args = process.argv.slice(2);
 if (args.includes('--version')) { process.stdout.write('1.10.0'); process.exit(0); }
@@ -1224,7 +1219,8 @@ test('内置 omp 与旧 acp-* 实例并存：无 CLI 时 OMP 卡片仍在，配�
   const home = mkdtempSync(join(tmpdir(), 'creaone-omp-legacy-'));
   // 只给运行时看到本仓库的 node/npm：这台机器真实的 omp、官方 Pi 与其它 CLI 一律不可见。
   const saved = { PATH: process.env.PATH, HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
-  process.env.PATH = join(dirname(process.execPath), 'node') + ':/usr/bin:/bin';
+  process.env.PATH = [dirname(process.execPath), ...(process.platform === 'win32' ? [] : ['/usr/bin', '/bin'])]
+    .join(delimiter);
   process.env.HOME = join(home, 'home');
   mkdirSync(process.env.HOME, { recursive: true });
   delete process.env.LOCALAPPDATA;

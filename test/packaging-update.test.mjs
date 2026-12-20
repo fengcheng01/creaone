@@ -12,6 +12,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { checkUpdate } from '../src/runtime/updater.ts';
+import { compactArgs, describeTool, displayUrl } from '../scripts/packaging-stages.mjs';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
 
@@ -187,6 +188,7 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.equal(pkg.scripts['dist:mac:x64'], macBuild + ' --x64 --publish never');
   assert.match(pkg.scripts['dist:dir'], /embed-update-key\.mjs --require/u);
   assert.match(pkg.scripts['dist:win'], /embed-update-key\.mjs --require/u);
+  assert.match(pkg.scripts['dist:win'], /package-windows\.mjs --win nsis --x64 --publish never/u);
   const png = read('build/icon.png');
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);
@@ -633,4 +635,14 @@ test('已验证安装包在安装前发生变化时拒绝执行', async t => {
   assert.equal(installed.ok, false);
   assert.match(installed.error, /下载后发生变化/u);
   assert.equal(spawned, 0);
+});
+
+test('Windows 打包阶段能区分解压、压缩、makensis，并隐藏下载签名参数', () => {
+  assert.equal(describeTool('7za.exe', ['x', '-bd', 'archive.7z']).stage, 'extract');
+  assert.equal(describeTool('7za.exe', ['a', '-mx=9', 'archive.7z']).stage, 'compress');
+  assert.equal(describeTool('makensis.exe', ['installer.nsi']).stage, 'makensis');
+  assert.equal(describeTool('node.exe', ['script.mjs']), null);
+  assert.equal(displayUrl('https://example.test/tool.7z?signature=secret#fragment'),
+    'https://example.test/tool.7z');
+  assert.doesNotMatch(compactArgs(['token=secret', 'password=hidden', 'visible']), /secret|hidden/u);
 });

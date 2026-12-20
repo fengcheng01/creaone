@@ -1,14 +1,35 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 
 const path = name => fileURLToPath(new URL('../' + name, import.meta.url));
 const source = path('native/artifact-reader.c');
 const output = path('electron/dist/src/storage/artifact-reader');
+
+function quoteBatch(value) {
+  return '"' + value.replaceAll('%', '%%').replaceAll('"', '""') + '"';
+}
+
+function findVcvars64() {
+  if (process.env.CREAONE_WINDOWS_VCVARS64) {
+    const explicit = process.env.CREAONE_WINDOWS_VCVARS64;
+    if (!existsSync(explicit)) throw new Error('CREAONE_WINDOWS_VCVARS64 指向的文件不存在：' + explicit);
+    return explicit;
+  }
+  const vswhere = join(process.env['ProgramFiles(x86)'] ?? '', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+  if (existsSync(vswhere)) {
+    const found = execFileSync(vswhere, ['-latest', '-products', '*',
+      '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+      '-find', 'VC\\Auxiliary\\Build\\vcvars64.bat'], { encoding: 'utf8' })
+      .trim().split(/\r?\n/u).find(Boolean);
+    if (found) return found;
+  }
+  throw new Error('未找到 MSVC x64 工具链。请安装 Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK，' +
+    '或在 Developer Command Prompt 中运行，或用 CREAONE_WINDOWS_VCVARS64 指定 vcvars64.bat。');
+}
 
 // Windows SDK 不提供 SQLite 扩展头文件。固定上游归档和摘要，只提取两个头文件。
 // 编译时通过 sqlite3_api_routines 使用宿主 SQLite，无需分发额外的数据库运行库。
@@ -43,10 +64,27 @@ if (process.platform === 'darwin') {
     if (!existsSync(target) || !readFileSync(candidate).equals(readFileSync(target))) renameSync(candidate, target);
   } finally { rmSync(dir, { force: true, recursive: true }); }
 } else if (process.platform === 'win32') {
-  const dir = mkdtempSync(join(tmpdir(), 'creaone-reader-'));
+  const dir = mkdtempSync(output + '-');
+  const target = output + '.dll';
+  const candidate = join(dir, 'artifact-reader.dll');
   try {
     await windowsHeaders(dir);
-    execFileSync('clang.exe', ['--target=x86_64-pc-windows-msvc', '-std=c11', '-O2', '-Wall', '-Wextra',
-      '-shared', '-I', dir, source, '-o', output + '.dll'], { stdio: 'inherit', cwd: dir });
+    const compilerArgs = ['/nologo', '/LD', '/O2', '/std:c11', '/W4', '/I', dir, source, '/link', '/OUT:' + candidate];
+    if (process.env.VCToolsInstallDir && process.env.INCLUDE) {
+      execFileSync('cl.exe', compilerArgs, { stdio: 'inherit', cwd: dir });
+    } else {
+      const vcvars = findVcvars64();
+      console.log('Windows reader 使用 MSVC x64：' + vcvars);
+      const batch = join(dir, 'build-msvc.cmd');
+      const command = ['@echo off', 'call ' + quoteBatch(vcvars) + ' >nul',
+        'if errorlevel 1 exit /b %errorlevel%',
+        'cl.exe ' + compilerArgs.map(quoteBatch).join(' ')].join('\r\n') + '\r\n';
+      writeFileSync(batch, command);
+      execFileSync(batch, [], { stdio: 'inherit', cwd: dir });
+    }
+    if (!existsSync(candidate)) throw new Error('MSVC 未生成 reader DLL：' + candidate);
+    mkdirSync(dirname(target), { recursive: true });
+    rmSync(target, { force: true });
+    renameSync(candidate, target);
   } finally { rmSync(dir, { force: true, recursive: true }); }
 }
