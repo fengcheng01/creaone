@@ -1340,11 +1340,27 @@ export function preserveStreamingTurns(current: ChatEntry[], reloaded: ChatEntry
     current.flatMap((entry) => entry.role === "assistant" && entry.isStreaming && entry.turnId ? [[entry.turnId, entry] as const] : [])
   );
   if (streaming.size === 0) return reloaded;
-  return reloaded.map((entry) => {
+  const retained = new Set<string>();
+  const merged = reloaded.map((entry) => {
     const live = entry.turnId ? streaming.get(entry.turnId) : undefined;
+    if (live) retained.add(live.turnId!);
     // 重载后仍是流式状态才沿用；回合已在断线期间结束时，以落库的完整内容为准。
-    return live && entry.role === "assistant" && entry.isStreaming
-      ? { ...entry, content: live.content, reasoning: live.reasoning }
-      : entry;
+    if (live && entry.role === "assistant" && entry.isStreaming) {
+      return live;
+    }
+    return entry;
   });
+  // 首轮增量尚未落库时，历史页里甚至还没有对应占位条目，不能把它丢掉或与下一条重复。
+  const newestReloadedAt = reloaded.reduce((latest, entry) => {
+    const timestamp = entry.createdAt ? Date.parse(entry.createdAt) : Number.NaN;
+    return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
+  }, Number.NEGATIVE_INFINITY);
+  for (const [turnId, live] of streaming) {
+    const liveAt = live.createdAt ? Date.parse(live.createdAt) : Number.NaN;
+    const stillNewest = !Number.isFinite(newestReloadedAt)
+      || !Number.isFinite(liveAt)
+      || liveAt >= newestReloadedAt;
+    if (!retained.has(turnId) && stillNewest) merged.push(live);
+  }
+  return merged;
 }

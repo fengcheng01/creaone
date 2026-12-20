@@ -97,7 +97,8 @@ import {
   clearTraySnapshot,
   patchTraySnapshot,
   readTraySnapshot,
-  restoreChatScroll
+  restoreChatScroll,
+  type StoredChatScroll
 } from "../utils/traySnapshot";
 import {
   buildRetrySourceMap,
@@ -259,6 +260,8 @@ export const ChatStage: React.FC = () => {
     setSourceTask,
     loadEarlier,
     loadingSessionData,
+    loadingSessionMessages,
+    approvalLoadState,
     isStreaming,
     isStopping,
     streamingTurnId,
@@ -331,6 +334,8 @@ export const ChatStage: React.FC = () => {
     openDagStudio,
     pushToast
   } = useWorkbench();
+  const sessionInteractionBlocked = loadingSessionData
+    || (Boolean(activeSession?.id) && approvalLoadState !== "ready");
 
   const chatEntries = useMemo(() => history.pages.length
     ? history.pages.flat().concat(liveEntries) : liveEntries, [history.pages, liveEntries]);
@@ -684,6 +689,7 @@ export const ChatStage: React.FC = () => {
   /** 仅当用户停留在底部附近时才自动跟随新消息；用户上滚查看历史时不被强制拉回底部 */
   const chatStickToBottomRef = useRef(true);
   const chatPrevSessionRef = useRef<string | undefined>(undefined);
+  const chatScrollBySessionRef = useRef(new Map<string, StoredChatScroll>());
   const trayRestoreAttemptedRef = useRef<string | null>(null);
   const [historyJumps, setHistoryJumps] = useState<"hidden" | "latest" | "both">("hidden");
   const [jumpId, setJumpId] = useState<string | null>(null);
@@ -722,6 +728,9 @@ export const ChatStage: React.FC = () => {
     if (!el) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
     chatStickToBottomRef.current = gap < 120;
+    if (activeSession?.id) {
+      chatScrollBySessionRef.current.set(activeSession.id, captureChatScroll(activeSession.id, el));
+    }
     setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
   };
   const jumpInHistory = (toLatest: boolean) => {
@@ -746,7 +755,17 @@ export const ChatStage: React.FC = () => {
     if (!el) return;
     const sessionChanged = chatPrevSessionRef.current !== activeSession?.id;
     chatPrevSessionRef.current = activeSession?.id;
-    if (!loadingSessionData && activeSession?.id && trayRestoreAttemptedRef.current !== activeSession.id) {
+    if (sessionChanged && activeSession?.id && !loadingSessionMessages) {
+      const saved = chatScrollBySessionRef.current.get(activeSession.id);
+      if (saved) {
+        restoreChatScroll(el, saved);
+        chatStickToBottomRef.current = saved.atBottom;
+        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+        return;
+      }
+    }
+    if (!loadingSessionMessages && activeSession?.id && trayRestoreAttemptedRef.current !== activeSession.id) {
       const snapshot = readTraySnapshot();
       trayRestoreAttemptedRef.current = activeSession.id;
       if (snapshot?.scroll?.sessionId === activeSession.id) {
@@ -758,12 +777,16 @@ export const ChatStage: React.FC = () => {
         return;
       }
     }
-    if (sessionChanged || loadingSessionData) {
+    if (!sessionChanged && !loadingSessionMessages && activeSession?.id && !chatStickToBottomRef.current) {
+      const saved = chatScrollBySessionRef.current.get(activeSession.id);
+      if (saved && !saved.atBottom) restoreChatScroll(el, saved);
+    }
+    if (sessionChanged || loadingSessionMessages) {
       chatStickToBottomRef.current = true;
       setHistoryJumps("hidden");
     }
     if (chatStickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionData]);
+  }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionMessages]);
 
   /** 点击外部关闭场景、引擎、权限与模型选择气泡 */
   useEffect(() => {
@@ -1177,7 +1200,7 @@ export const ChatStage: React.FC = () => {
   const steeringSupported = activeHarnessInfo.capabilities.supportsSteering === true;
   const guidanceReady =
     runtimeStatus === "online" &&
-    !loadingSessionData &&
+    !sessionInteractionBlocked &&
     isStreaming &&
     !isStopping &&
     Boolean(streamingTurnId) &&
@@ -1246,7 +1269,7 @@ export const ChatStage: React.FC = () => {
     contentReady: Boolean(inputText.trim() || hasReplyQuotes),
     plainText: !hasAttachments && !selectedSkillId,
     orchestrationFree: !hasActiveWorkflow && !orchestrateBarOpen && !orchestrating,
-    interactive: runtimeStatus === "online" && !loadingSessionData && !sending && !guiding && !editingMessageMeta
+    interactive: runtimeStatus === "online" && !sessionInteractionBlocked && !sending && !guiding && !editingMessageMeta
   });
   const stopAndSendHint = stopAndSendGate.reason ?? "旧轮完全收尾后发送这条消息，原有队列保持暂停";
 
@@ -1672,7 +1695,7 @@ export const ChatStage: React.FC = () => {
   const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments && !hasReplyQuotes;
   const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
   const handleSubmit = () => {
-    if (runtimeStatus !== "online" || loadingSessionData) return;
+    if (runtimeStatus !== "online" || sessionInteractionBlocked) return;
     if (needsModel && !orchestrateBarOpen && !parseOrchestrateCommand(inputText).matched) {
       openSettings("models");
       return;
@@ -1828,8 +1851,8 @@ export const ChatStage: React.FC = () => {
         </div>
       </section>}
       <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll} hidden={!!sourceTask}>
-        {loadingSessionData ? (
-          <div className="chat-skeleton" role="status" aria-label="正在加载会话历史与快照">
+        {loadingSessionMessages ? (
+          <div className="chat-skeleton" role="status" aria-label="正在加载会话消息">
             <div className="chat-skeleton-bar chat-skeleton-user" />
             <div className="chat-skeleton-assistant">
               <div className="chat-skeleton-head">
@@ -1920,6 +1943,13 @@ export const ChatStage: React.FC = () => {
                 />
               ))}
             </div>
+          </div>
+        )}
+        {activeSession?.id && !loadingSessionMessages && approvalLoadState !== "idle" && approvalLoadState !== "ready" && (
+          <div className="approval-sync-state" role="status" aria-live="polite">
+            {approvalLoadState === "error"
+              ? "审批状态暂时无法确认，发送、排队和审批操作仍受限，稍后会自动重试。"
+              : "正在核对待审批操作，确认完成前不会放行发送或排队。"}
           </div>
         )}
 
@@ -3231,7 +3261,7 @@ export const ChatStage: React.FC = () => {
                   title={shouldQueue ? "加入队列 (Enter)" : preservePausedQueue ? "仅发送这条，原暂停队列保持不变 (Enter)" : orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
                   disabled={
                     runtimeStatus !== "online" ||
-                    loadingSessionData ||
+                    sessionInteractionBlocked ||
                     sending ||
                     orchestrating ||
                     hasUploadingAttachments ||

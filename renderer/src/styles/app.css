@@ -11682,6 +11682,17 @@ svg.studio-edge-layer {
   gap: 6px;
   border-radius: 7px;
 }
+.approval-sync-state {
+  margin: 10px auto 18px;
+  max-width: 560px;
+  padding: 8px 12px;
+  color: var(--text-secondary);
+  background: var(--bg-muted);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  font-size: 12px;
+  text-align: center;
+}
 .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger,
   .composer-perm-trigger.mode-standard, .composer-model-trigger, .orch-composer-trigger:not(.active)) {
   border: none;

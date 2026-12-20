@@ -82,6 +82,42 @@ test("历史补拉保留进行中的增量，结束后以已保存的输出为�
   assert.deepEqual(preserveStreamingTurns([live], [finished]), [finished]);
 });
 
+test("历史补拉尚未包含首轮占位时补回流式消息，且不会与已结束回复重复", () => {
+  const live = { role: "assistant", turnId: "live", isStreaming: true, content: "首字" };
+  const earlier = { id: "turn-earlier", role: "assistant", turnId: "earlier", content: "旧回复" };
+  assert.deepEqual(
+    preserveStreamingTurns([earlier, live], [earlier]).map(entry => entry.turnId),
+    ["earlier", "live"]
+  );
+  assert.deepEqual(
+    preserveStreamingTurns([live], [{
+      role: "assistant",
+      turnId: "live",
+      isStreaming: false,
+      content: "权威完整回复"
+    }]).map(entry => [entry.turnId, entry.isStreaming]),
+    [["live", false]]
+  );
+});
+
+test("离开会话很久后遗留的旧流式缓存不会追加到更新的权威历史末尾", () => {
+  const stale = {
+    role: "assistant",
+    turnId: "old-live",
+    isStreaming: true,
+    content: "旧缓存",
+    createdAt: "2026-12-18T00:00:00.000Z"
+  };
+  const newer = {
+    role: "assistant",
+    turnId: "new-finished",
+    isStreaming: false,
+    content: "新回复",
+    createdAt: "2026-12-19T00:00:00.000Z"
+  };
+  assert.deepEqual(preserveStreamingTurns([stale], [newer]), [newer]);
+});
+
 test("非增量事件派发前先通知订阅方应用攒下的增量，增量事件之间不打断攒批", async (t) => {
   const connections = installStreamFetch(t);
   globalThis.window = globalThis;

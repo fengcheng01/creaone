@@ -217,6 +217,13 @@ import {
   upsertPendingApproval
 } from "../utils/approvals";
 import { ApprovalSnapshotCoordinator } from "../utils/approvalSync";
+import {
+  reconcileCachedTimeline,
+  SessionLoadEpoch,
+  SessionMessageCache,
+  type FetchedHistoryEntries,
+  type SessionMessageSnapshot
+} from "../utils/sessionMessages";
 import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
@@ -304,14 +311,34 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [sourceTask, setSourceTask] = useState<WorkbenchContextValue["sourceTask"]>(null);
   const [history, setHistory] = useState(initialHistory);
+  const historyRef = useRef(history);
+  historyRef.current = history;
   const pageRequest = useRef(0);
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
   // chatEntries 的同步引用，供 SSE 回调在 setState 之外判断“某回合是否有内容”
   const chatEntriesRef = useRef<ChatEntry[]>(chatEntries);
   useEffect(() => { chatEntriesRef.current = chatEntries; }, [chatEntries]);
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalRecord[]>([]);
+  const [pendingApprovals, setPendingApprovalsState] = useState<PendingApprovalRecord[]>([]);
+  const pendingApprovalsRef = useRef<PendingApprovalRecord[]>([]);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
   const [loadingSessionData, setLoadingSessionData] = useState(false);
+  const loadingSessionDataRef = useRef(loadingSessionData);
+  loadingSessionDataRef.current = loadingSessionData;
+  const [loadingSessionMessages, setLoadingSessionMessages] = useState(false);
+  const loadingSessionMessagesRef = useRef(loadingSessionMessages);
+  loadingSessionMessagesRef.current = loadingSessionMessages;
+  const [approvalLoadState, setApprovalLoadStateState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const approvalLoadStateRef = useRef(approvalLoadState);
+  const setPendingApprovals = useCallback((action: React.SetStateAction<PendingApprovalRecord[]>) => {
+    const current = pendingApprovalsRef.current;
+    const next = typeof action === "function" ? action(current) : action;
+    pendingApprovalsRef.current = next;
+    setPendingApprovalsState(next);
+  }, []);
+  const setApprovalLoadState = useCallback((next: "idle" | "loading" | "ready" | "error") => {
+    approvalLoadStateRef.current = next;
+    setApprovalLoadStateState(next);
+  }, []);
   const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null);
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   const [sessionStatsMap, setSessionStatsMap] = useState<Record<string, SessionStats>>({});
@@ -493,16 +520,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
   const workflowResyncRef = useRef<Set<string>>(new Set());
-  const sessionDetailRequestRef = useRef(0);
+  const sessionLoadEpochRef = useRef<SessionLoadEpoch | null>(null);
+  sessionLoadEpochRef.current ??= new SessionLoadEpoch();
+  const sessionMessageCacheRef = useRef<SessionMessageCache | null>(null);
+  sessionMessageCacheRef.current ??= new SessionMessageCache(12);
   const sessionDetailAbortRef = useRef<AbortController | null>(null);
   /** 同步更新活跃会话 Ref 并立即中断旧会话详情请求与待应用的流式增量，消除切换竞态。 */
   const switchActiveSessionId = useCallback((nextId: string | null) => {
     activeSessionIdRef.current = nextId;
     streamBatchRef.current?.clear();
+    sessionLoadEpochRef.current!.activate(nextId);
     sessionDetailAbortRef.current?.abort();
     sessionDetailAbortRef.current = null;
     setActiveSessionId(nextId);
   }, []);
+
+  useEffect(() => {
+    if (!activeSessionId || loadingSessionMessages) return;
+    sessionMessageCacheRef.current!.set(activeSessionId, {
+      liveEntries: chatEntries,
+      history
+    });
+  }, [activeSessionId, chatEntries, history, loadingSessionMessages]);
 
   useEffect(() => {
     return window.creaoneHost?.onTraySleepPrepare?.(() => {
@@ -986,11 +1025,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
+    const currentSessionId = activeSessionIdRef.current;
+    if (currentSessionId && !loadingSessionMessagesRef.current) {
+      sessionMessageCacheRef.current!.set(currentSessionId, {
+        liveEntries: chatEntriesRef.current,
+        history: historyRef.current
+      });
+    }
     markPendingApprovalsChanged();
     setDeliverable(null);
     setSourceTask(null);
-    sessionDetailRequestRef.current++;
+    sessionLoadEpochRef.current!.invalidate();
     setLoadingSessionData(false);
+    setLoadingSessionMessages(false);
+    setApprovalLoadState("idle");
     clearLocalStreamRate();
     setChatEntries([]);
     pageRequest.current++;
@@ -1022,6 +1070,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       load: id => apiClient.listPendingApprovals(id),
       apply: next => {
         setPendingApprovals(next);
+        setApprovalLoadState("ready");
         setResolvingApprovalIds(prev => {
           const activeIds = new Set(next.map(item => item.approvalId));
           const entries = Object.entries(prev).filter(([id, submitting]) => submitting && activeIds.has(id));
@@ -1034,7 +1083,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
   const loadEarlier = useCallback(async () => {
     const sid = activeSessionIdRef.current;
-    if (!sid || history.before === null || history.loading || loadingSessionData) return;
+    if (!sid || history.before === null || history.loading || loadingSessionMessages) return;
     const request = ++pageRequest.current;
     const current = () => sid === activeSessionIdRef.current && request === pageRequest.current;
     setHistory(old => ({ ...old, loading: true }));
@@ -1042,49 +1091,56 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const page = await apiClient.historyPage(sid, history.before);
       if (!current()) return;
       updateUsage(sid, page.usage);
-      const entries = reconcileChatEntriesWithActiveApprovals(
-        projectEventsToChatEntries(page.events, harnessesRef.current), pendingApprovals
-      );
+      const projected = projectEventsToChatEntries(page.events, harnessesRef.current);
+      const entries = approvalLoadStateRef.current === "ready"
+        ? reconcileChatEntriesWithActiveApprovals(projected, pendingApprovalsRef.current)
+        : projected;
       setHistory(old => ({ before: page.before, loading: false, pages: [entries, ...old.pages] }));
     } catch (err) {
       if (!current()) return;
       setHistory(old => ({ ...old, loading: false }));
       pushToast(err instanceof Error ? err.message : "加载更早的消息失败", "error");
     }
-  }, [history.before, history.loading, loadingSessionData, pendingApprovals, pushToast, updateUsage]);
+  }, [history.before, history.loading, loadingSessionMessages, pushToast, updateUsage]);
 
   /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string, options?: { preserveHistory?: boolean }) => {
     const preserveHistory = Boolean(options?.preserveHistory);
-    const request = ++sessionDetailRequestRef.current;
+    const ticket = sessionLoadEpochRef.current!.begin(sessionId);
     sessionDetailAbortRef.current?.abort();
     const controller = new AbortController();
     sessionDetailAbortRef.current = controller;
     const { signal } = controller;
+    const current = () => !signal.aborted
+      && activeSessionIdRef.current === sessionId
+      && sessionLoadEpochRef.current!.isCurrent(ticket);
+    const cached = preserveHistory ? undefined : sessionMessageCacheRef.current!.get(sessionId);
+
+    setLoadingSessionData(true);
+    setApprovalLoadState("loading");
     if (!preserveHistory) {
       pageRequest.current++;
-      setHistory(initialHistory);
+      if (cached) {
+        setChatEntries(cached.liveEntries);
+        setHistory({ ...cached.history, loading: false });
+        setLoadingSessionMessages(false);
+      } else {
+        setChatEntries([]);
+        setHistory(initialHistory);
+        setLoadingSessionMessages(true);
+      }
+    } else {
+      setLoadingSessionMessages(false);
     }
-    setLoadingSessionData(true);
-    try {
-      if (pendingReview.current) await pendingReview.current.catch(() => null);
-      if (signal.aborted || activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
-      const approvalSnapshot = approvalSnapshotRef.current!.beginSnapshot(sessionId);
-      const [page, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
-        apiClient.historyPage(sessionId, undefined, signal),
-        apiClient.listSnapshots(sessionId, signal),
-        apiClient.listCheckpoints(sessionId, signal).catch(() => [] as GitCheckpoint[]),
-        apiClient.listSessionTasks(sessionId, signal).catch(() => [] as AgentTaskRecord[]),
-        apiClient.listSessionWorkflows(sessionId, signal).catch(() => [] as WorkflowRun[]),
-        apiClient.getBrowserState(sessionId, signal).catch(() => null),
-        apiClient.listPendingApprovals(sessionId, signal).catch(() => null as PendingApprovalRecord[] | null)
-      ]);
-      if (signal.aborted || activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
-      updateUsage(sessionId, page.usage);
+
+    const applyMessageSnapshot = (
+      snapshot: SessionMessageSnapshot,
+      page: Awaited<ReturnType<typeof apiClient.historyPage>>,
+      nextHistory: Pick<HistoryState, "before" | "pages"> | null
+    ) => {
+      if (!current()) return;
       const events = page.context.concat(page.events);
-      const entries = projectEventsToChatEntries(page.events, harnessesRef.current);
-      if (!preserveHistory) setHistory({ before: page.before, loading: false, pages: [] });
-      const previews = extractArtifactPreviewsFromEvents(events);
+      const entries = [...snapshot.liveEntries];
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
       // 若会话已压缩但历史事件流未记录 session_compacted 事件，兜底补一条摘要条幅
       if (
@@ -1115,57 +1171,145 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const mId = targetSession.activeModel;
         setHarnessModelsMap((prev) => ({ ...prev, [hId]: { sessionId, modelId: mId } }));
       }
-      const currentApprovals = activeApprovals !== null
-        && approvalSnapshotRef.current!.accepts(approvalSnapshot, activeSessionIdRef.current)
-        ? activeApprovals
-        : null;
-      const reconciledEntries =
-        currentApprovals !== null
-          ? reconcileChatEntriesWithActiveApprovals(entries, currentApprovals)
-          : entries;
-      const syncMap: Record<string, WorkflowCheckpointSyncState> = {};
-      for (const wf of workflows) {
-        syncMap[wf.id] = buildWorkflowCheckpointSyncState(wf);
-      }
-      workflowCheckpointSyncRef.current = syncMap;
-      // 断线重连触发的重载不得清空仍在流式输出回合已收到的内容（事件表此时还没有这段文本）。
-      setChatEntries((prev) => preserveStreamingTurns(prev, reconciledEntries));
-      if (currentApprovals !== null) {
-        setPendingApprovals(currentApprovals);
-        setResolvingApprovalIds({});
-      }
+      if (nextHistory) setHistory({ ...nextHistory, loading: false });
+      // 断线重连或缓存补齐都不得清空仍在流式输出回合已收到的内容。
+      setChatEntries((prev) => {
+        const preserved = preserveStreamingTurns(prev, entries);
+        return approvalLoadStateRef.current === "ready"
+          ? reconcileChatEntriesWithActiveApprovals(preserved, pendingApprovalsRef.current)
+          : preserved;
+      });
+      const previews = extractArtifactPreviewsFromEvents(events);
       setSessionEvents(
         events
           .map(compactSessionEventForState)
           .filter((ev): ev is SessionEventRecord => ev !== null)
           .slice(-MAX_SESSION_EVENTS)
       );
-      setSnapshots(snaps);
-      setCheckpoints(cps);
-      setSessionTasks(tasks);
-      setSessionWorkflows((prev) => {
-        const next = mergeWorkflowRunLists(prev, workflows, sessionId);
-        sessionWorkflowsRef.current = next;
-        return next;
-      });
-      setTaskProgressMap({});
       setTablePreviews(previews.tables);
       setReviewChecklists(previews.reviews);
-      setBrowserState(bState);
       const runningEntry = entries.find((e) => e.isStreaming && e.turnId);
       setStreamingTurnId(runningEntry?.turnId ?? null);
       if (!runningEntry) setStoppingTurnId(null);
+      setLoadingSessionMessages(false);
+    };
+
+    try {
+      if (pendingReview.current) await pendingReview.current.catch(() => null);
+      if (!current()) return;
+
+      const historyTask = (async () => {
+        try {
+          const firstPage = await apiClient.historyPage(sessionId, undefined, signal);
+          if (!current()) return;
+          updateUsage(sessionId, firstPage.usage);
+          const firstEntries = projectEventsToChatEntries(firstPage.events, harnessesRef.current);
+          if (preserveHistory) {
+            applyMessageSnapshot(
+              { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } },
+              firstPage,
+              null
+            );
+            return;
+          }
+          if (!cached) {
+            applyMessageSnapshot(
+              { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } },
+              firstPage,
+              { before: firstPage.before, pages: [] }
+            );
+            return;
+          }
+
+          const fetched: FetchedHistoryEntries[] = [{
+            entries: firstEntries,
+            before: firstPage.before
+          }];
+          let cursor = firstPage.before;
+          let connected = reconcileCachedTimeline(cached, fetched, cursor === null);
+          while (!connected && cursor !== null) {
+            const olderPage = await apiClient.historyPage(sessionId, cursor, signal);
+            if (!current()) return;
+            fetched.push({
+              entries: projectEventsToChatEntries(olderPage.events, harnessesRef.current),
+              before: olderPage.before
+            });
+            const previousCursor = cursor;
+            cursor = olderPage.before;
+            connected = reconcileCachedTimeline(cached, fetched, cursor === null);
+            if (cursor === previousCursor) break;
+          }
+          const timeline = connected
+            ?? reconcileCachedTimeline(cached, fetched, true)
+            ?? { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } };
+          applyMessageSnapshot(timeline, firstPage, timeline.history);
+        } catch (err) {
+          if (signal.aborted || !current()) return;
+          pushToast(err instanceof Error ? err.message : "加载会话详情失败", "error");
+        } finally {
+          if (current()) setLoadingSessionMessages(false);
+        }
+      })();
+
+      const snapshotsTask = apiClient.listSnapshots(sessionId, signal)
+        .then((next) => { if (current()) setSnapshots(next); })
+        .catch(() => undefined);
+      const checkpointsTask = apiClient.listCheckpoints(sessionId, signal)
+        .then((next) => { if (current()) setCheckpoints(next); })
+        .catch(() => undefined);
+      const tasksTask = apiClient.listSessionTasks(sessionId, signal)
+        .then((next) => {
+          if (!current()) return;
+          setSessionTasks(next);
+          setTaskProgressMap({});
+        })
+        .catch(() => undefined);
+      const workflowsTask = apiClient.listSessionWorkflows(sessionId, signal)
+        .then((next) => {
+          if (!current()) return;
+          const syncMap: Record<string, WorkflowCheckpointSyncState> = {};
+          for (const wf of next) syncMap[wf.id] = buildWorkflowCheckpointSyncState(wf);
+          workflowCheckpointSyncRef.current = syncMap;
+          setSessionWorkflows((prev) => {
+            const merged = mergeWorkflowRunLists(prev, next, sessionId);
+            sessionWorkflowsRef.current = merged;
+            return merged;
+          });
+        })
+        .catch(() => undefined);
+      const browserTask = apiClient.getBrowserState(sessionId, signal)
+        .then((next) => { if (current()) setBrowserState(next); })
+        .catch(() => undefined);
+      const approvalsTask = syncPendingApprovals(sessionId);
+
+      const results = await Promise.allSettled([
+        historyTask,
+        snapshotsTask,
+        checkpointsTask,
+        tasksTask,
+        workflowsTask,
+        browserTask,
+        approvalsTask
+      ]);
+      if (current()) {
+        const approvals = results.at(-1);
+        if (approvals?.status === "fulfilled") {
+          setApprovalLoadState(approvals.value ? "ready" : "error");
+        } else {
+          setApprovalLoadState("error");
+        }
+      }
     } catch (err) {
-      if (controller.signal.aborted || activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
+      if (!current()) return;
       const msg = err instanceof Error ? err.message : "加载会话详情失败";
       pushToast(msg, "error");
     } finally {
       if (sessionDetailAbortRef.current === controller) sessionDetailAbortRef.current = null;
-      if (activeSessionIdRef.current === sessionId && sessionDetailRequestRef.current === request) {
+      if (current()) {
         setLoadingSessionData(false);
       }
     }
-  }, [pushToast, updateUsage]);
+  }, [pushToast, syncPendingApprovals, updateUsage]);
 
   /** 初始化 / 重连本地 Runtime */
   const reconnectRuntime = useCallback(
@@ -2712,6 +2856,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (sessionId: string) => {
       try {
         await apiClient.deleteSession(sessionId);
+        sessionMessageCacheRef.current!.delete(sessionId);
         dropSessionDrafts(sessionId);
         setSessions((prev) => prev.filter((s) => s.id !== sessionId));
         if (activeSessionIdRef.current === sessionId) {
@@ -3385,6 +3530,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           });
         }
       };
+      if (loadingSessionDataRef.current
+          || (activeSessionIdRef.current && approvalLoadStateRef.current !== "ready")) {
+        restoreTextIfNeeded();
+        pushToast("正在核对会话与审批状态，请稍候再发送", "info");
+        return false;
+      }
       const snapshot = turnInput?.sessionId === targetSessionId ? turnInput : null;
       if (!targetSessionId || !targetTurnId || !content || !snapshot) {
         restoreTextIfNeeded();
@@ -3510,6 +3661,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ? [...(options?.attachments ?? EMPTY_ATTACHMENTS)]
         : [...(attachmentDraftsRef.current[initialDraftKey] ?? EMPTY_ATTACHMENTS)];
       const trimmedContent = rawContent.trim();
+      if (loadingSessionDataRef.current
+          || (activeSessionIdRef.current && approvalLoadStateRef.current !== "ready")) {
+        pushToast("正在核对会话与审批状态，请稍候再发送", "info");
+        restoreTextIfNeeded(initialDraftKey);
+        return false;
+      }
 
       if (currentDrafts.some((a) => a.status === "uploading")) {
         pushToast("附件正在上传，请稍候再发送", "info");
@@ -3827,6 +3984,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const resolveApproval = useCallback(
     async (approvalId: string, decision: ApprovalDecision, reason?: string) => {
       const originSessionId = activeSessionIdRef.current;
+      if (approvalLoadState !== "ready") {
+        pushToast("正在核对最新审批状态，请稍候再处理", "info");
+        return;
+      }
       setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
       setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, true));
       try {
@@ -3871,7 +4032,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
     },
-    [markPendingApprovalsChanged, pushToast]
+    [approvalLoadState, markPendingApprovalsChanged, pushToast]
   );
 
   /** 调用后端辅助模型压缩当前会话历史并更新统计 */
@@ -6056,6 +6217,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     history,
     loadEarlier,
     loadingSessionData,
+    loadingSessionMessages,
+    approvalLoadState,
     isStreaming: streamingTurnId !== null,
     isStopping: streamingTurnId !== null && stoppingTurnId === streamingTurnId,
     streamingTurnId,

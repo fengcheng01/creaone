@@ -189,6 +189,8 @@ export interface WorkbenchContextValue {
   history: HistoryState;
   loadEarlier: () => Promise<void>;
   loadingSessionData: boolean;
+  loadingSessionMessages: boolean;
+  approvalLoadState: "idle" | "loading" | "ready" | "error";
   isStreaming: boolean;
   isStopping: boolean;
   streamingTurnId: string | null;
