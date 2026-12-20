@@ -39,6 +39,11 @@ if (!globalThis[marker]) {
         killer.unref();
         return;
       } catch { /* Fall through to the direct child kill. */ }
+    } else {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+        return;
+      } catch { /* 若未启用独立进程组，则回退直接终止子进程。 */ }
     }
     try { child.kill('SIGKILL'); } catch { /* The process may already have exited. */ }
   }
