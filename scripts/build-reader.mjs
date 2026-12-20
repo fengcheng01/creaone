@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
@@ -99,7 +100,7 @@ async function main() {
       if (!existsSync(target) || !readFileSync(candidate).equals(readFileSync(target))) renameSync(candidate, target);
     } finally { rmSync(dir, { force: true, recursive: true }); }
   } else if (process.platform === 'win32') {
-    const dir = mkdtempSync(output + '-');
+    const dir = mkdtempSync(join(tmpdir(), 'creaone-reader-'));
     const target = output + '.dll';
     const candidate = join(dir, 'artifact-reader.dll');
     try {
@@ -114,9 +115,23 @@ async function main() {
       }
       if (!existsSync(candidate)) throw new Error('MSVC 未生成 reader DLL：' + candidate);
       mkdirSync(dirname(target), { recursive: true });
-      rmSync(target, { force: true });
-      renameSync(candidate, target);
-    } finally { rmSync(dir, { force: true, recursive: true }); }
+      if (!existsSync(target) || !readFileSync(candidate).equals(readFileSync(target))) {
+        const staged = target + '.' + process.pid + '.tmp';
+        try {
+          copyFileSync(candidate, staged);
+          rmSync(target, { force: true });
+          renameSync(staged, target);
+        } finally {
+          rmSync(staged, { force: true });
+        }
+      }
+    } finally {
+      try {
+        rmSync(dir, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
+      } catch (error) {
+        console.warn(`无法清理 reader 临时编译目录 ${dir}: ${error.code ?? error.message}`);
+      }
+    }
   }
 }
 
