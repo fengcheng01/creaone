@@ -8,9 +8,12 @@ import {
   formatReleaseNotes,
   formatPlatformLabel,
   formatUpdateProgress,
+  formatUpdateStageText,
   formatVersionTag,
   openExternalSafe
 } from "../../utils/browserUpdate";
+
+const UPDATE_STEPS = ["下载", "校验", "安装", "重启"];
 
 /** 格式化检查时间或发布时间 */
 function formatDateTime(iso: string | null | undefined): string {
@@ -89,8 +92,44 @@ export const AboutUpdateTab: React.FC = () => {
     appUpdateDownload && updateCheckResult && appUpdateDownload.version === updateCheckResult.latestVersion
       ? appUpdateDownload
       : null;
+  const flowPhase = downloadState && downloadState.phase !== "idle" ? downloadState.phase : null;
   const progressView = formatUpdateProgress(downloadState?.received ?? 0, downloadState?.total ?? null);
-  const downloading = downloadState?.phase === "downloading" || downloadState?.phase === "verifying";
+  const downloading = flowPhase === "downloading" || flowPhase === "verifying";
+  const installing =
+    flowPhase === "preparing" || flowPhase === "staging" || flowPhase === "restarting";
+  const flowBusy = downloading || installing;
+  // 只有下载与解压阶段拥有可靠百分比；校验与重启阶段显示不确定进度动画。
+  const determinate =
+    (flowPhase === "downloading" || flowPhase === "staging") && progressView.percent !== null;
+  const flowPercent = determinate ? progressView.percent : null;
+  const activeStep =
+    flowPhase === "downloading"
+      ? 0
+      : flowPhase === "verifying"
+        ? 1
+        : flowPhase === "preparing" || flowPhase === "staging"
+          ? 2
+          : flowPhase === "restarting"
+            ? 3
+            : -1;
+  const doneSteps =
+    flowPhase === "verifying"
+      ? 1
+      : flowPhase === "preparing" || flowPhase === "staging"
+        ? 2
+        : flowPhase === "restarting"
+          ? 3
+          : flowPhase === "ready"
+            ? 2
+            : 0;
+  const stageText = flowPhase
+    ? formatUpdateStageText(
+        flowPhase,
+        downloadState?.received ?? 0,
+        downloadState?.total ?? null,
+        downloadState?.bytesPerSecond ?? null
+      )
+    : "";
 
   return (
     <>
@@ -119,7 +158,7 @@ export const AboutUpdateTab: React.FC = () => {
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
           {inAppUpdateSupported
-            ? "检测到新版本后可在应用内下载并校验安装包，下载完成后由你点击「重启并安装」，不做后台静默替换。"
+            ? "检测到新版本后可在应用内下载并校验安装包，下载、校验与安装全程显示进度，重启前会由你确认，不做后台静默替换。"
             : "当前运行方式不支持应用内下载，将引导到浏览器下载安装包；桌面端可在应用内完成下载与重启安装。"}
         </div>
       </div>
@@ -176,72 +215,91 @@ export const AboutUpdateTab: React.FC = () => {
           {updateCheckResult.hasUpdate && (
             <div className="about-update-actions">
               {inAppUpdateSupported && downloadAsset ? (
-                downloadState?.phase === "ready" ? (
-                  <>
-                    <button type="button" className="btn btn-accent" onClick={() => void installAppUpdate()}>
-                      ⟳ 重启并安装
-                    </button>
-                    <span className="about-update-hint">
-                      安装包已就绪，点击后 CreaOne 会退出并自动完成安装
-                    </span>
-                  </>
-                ) : downloadState?.phase === "installing" ? (
-                  <span className="about-update-hint">正在退出并安装新版本…</span>
-                ) : downloading ? (
-                  <>
-                    <div
-                      className="about-update-progress"
-                      role="progressbar"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={progressView.percent ?? undefined}
-                      aria-label="更新包下载进度"
-                    >
-                      <div
-                        className="about-update-progress-fill"
-                        style={{ width: `${progressView.percent ?? 5}%` }}
-                      />
+                <>
+                  {flowPhase && (
+                    <div className="about-update-steps" aria-label="更新进度步骤">
+                      {UPDATE_STEPS.map((label, index) => (
+                        <span
+                          key={label}
+                          className={`about-update-step${index === activeStep ? " is-active" : ""}${
+                            index < doneSteps ? " is-done" : ""
+                          }`}
+                          aria-current={index === activeStep ? "step" : undefined}
+                        >
+                          {index < doneSteps ? "✓" : index + 1} {label}
+                        </span>
+                      ))}
                     </div>
-                    <span className="about-update-hint">
-                      {downloadState?.phase === "verifying"
-                        ? "正在校验安装包完整性…"
-                        : `正在下载 ${progressView.percent ?? 0}%（${progressView.text}）`}
+                  )}
+
+                  {flowBusy ? (
+                    <>
+                      <div
+                        className={`about-update-progress${determinate ? "" : " is-indeterminate"}`}
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={flowPercent ?? undefined}
+                        aria-label="更新进度"
+                      >
+                        <div
+                          className="about-update-progress-fill"
+                          style={{ width: `${flowPercent ?? 40}%` }}
+                        />
+                      </div>
+                      <div className="about-update-progress-row">
+                        <span className="about-update-hint">{stageText}</span>
+                        {downloading && (
+                          <button
+                            type="button"
+                            className="btn btn-subtle"
+                            onClick={() => void cancelAppUpdateDownload()}
+                          >
+                            取消下载
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  ) : downloadState?.phase === "ready" ? (
+                    <div className="about-update-progress-row">
+                      <button type="button" className="btn btn-accent" onClick={() => void installAppUpdate()}>
+                        ⟳ 重启并安装
+                      </button>
+                      <span className="about-update-hint">{stageText}</span>
+                    </div>
+                  ) : (
+                    <div className="about-update-progress-row">
+                      <button type="button" className="btn btn-accent" onClick={() => void downloadAppUpdate()}>
+                        ⬇ 下载更新
+                      </button>
+                      <span className="about-update-hint">
+                        全程显示下载、校验与安装进度，完成后由你确认重启，不做后台静默替换
+                      </span>
+                    </div>
+                  )}
+
+                  {downloadState?.error && (
+                    <span className="about-update-hint" style={{ color: "var(--red)" }}>
+                      {downloadState.error}
                     </span>
+                  )}
+                </>
+              ) : (
+                updateCheckResult.downloadUrl && (
+                  <>
                     <button
                       type="button"
-                      className="btn btn-subtle"
-                      onClick={() => void cancelAppUpdateDownload()}
+                      className="btn btn-accent"
+                      disabled={openingExternal}
+                      onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
                     >
-                      取消
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button type="button" className="btn btn-accent" onClick={() => void downloadAppUpdate()}>
                       ⬇ 下载更新
                     </button>
                     <span className="about-update-hint">
-                      下载当前平台/架构对应的安装包，校验完成后点击「重启并安装」即可完成升级
+                      当前运行方式不支持应用内安装，将打开浏览器下载安装包
                     </span>
                   </>
                 )
-              ) : (
-                updateCheckResult.downloadUrl && (
-                  <button
-                    type="button"
-                    className="btn btn-accent"
-                    disabled={openingExternal}
-                    onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
-                  >
-                    ⬇ 下载更新
-                  </button>
-                )
-              )}
-
-              {downloadState?.error && (
-                <span className="about-update-hint" style={{ color: "var(--red)" }}>
-                  {downloadState.error}
-                </span>
               )}
             </div>
           )}

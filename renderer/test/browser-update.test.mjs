@@ -16,7 +16,10 @@ import {
   normalizeBrowserUrl,
   normalizeUpdateFeedPatch,
   openExternalSafe,
+  formatUpdateEta,
   formatUpdateProgress,
+  formatUpdateSpeed,
+  formatUpdateStageText,
   shouldShowUpdateBanner
 } from "../src/utils/browserUpdate.ts";
 import { resolveSceneMeta } from "../src/types/contract.ts";
@@ -243,6 +246,56 @@ test("formatUpdateProgress 在总长度未知时只报到已下载量", () => {
   // 服务端返回的 Content-Length 与实际字节数不一致时，百分比不越界。
   assert.deepEqual(formatUpdateProgress(4096, 2048).percent, 100);
   assert.deepEqual(formatUpdateProgress(-1, 2048).percent, 0);
+});
+
+test("更新进度文案包含阶段、百分比、速率与剩余时间", () => {
+  assert.equal(formatUpdateSpeed(0), "");
+  assert.equal(formatUpdateSpeed(null), "");
+  assert.equal(formatUpdateSpeed(2048), "2 KB/s");
+  assert.equal(formatUpdateSpeed(2 * 1024 * 1024), "2.0 MB/s");
+  assert.equal(formatUpdateEta(0, 10 * 1024 * 1024, 1024 * 1024), "10 秒");
+  assert.equal(formatUpdateEta(8 * 1024 * 1024, 10 * 1024 * 1024, 1024 * 1024), "2 秒");
+  assert.equal(formatUpdateEta(10 * 1024 * 1024, 10 * 1024 * 1024, 1024 * 1024), "");
+  assert.equal(formatUpdateEta(0, null, 1024 * 1024), "");
+
+  assert.equal(
+    formatUpdateStageText("downloading", 512, 2048, 1024),
+    "正在下载 25%（1 KB / 2 KB） · 1 KB/s · 剩余约 2 秒"
+  );
+  assert.equal(formatUpdateStageText("downloading", 1024, null, null), "已下载 1 KB");
+  assert.equal(formatUpdateStageText("verifying", 0, null), "正在校验安装包完整性…");
+  assert.equal(formatUpdateStageText("ready", 0, null), "安装包已下载并校验完成，点击「重启并安装」即可完成升级");
+  assert.equal(formatUpdateStageText("preparing", 0, null), "正在准备安装更新，请稍候…");
+  assert.equal(formatUpdateStageText("staging", 1024, 2048), "正在解压并准备新版本 50%（1 KB / 2 KB）…");
+  assert.equal(formatUpdateStageText("staging", 0, null), "正在解压并准备新版本…");
+  assert.equal(
+    formatUpdateStageText("restarting", 0, null),
+    "正在重启并完成安装，CreaOne 会自动重新打开…"
+  );
+});
+
+test("设置页与侧栏都展示更新进度步骤和进度条样式", () => {
+  const tab = readFileSync(
+    new URL("../src/components/settings/AboutUpdateTab.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(tab, /about-update-steps/u);
+  assert.match(tab, /about-update-progress/u);
+  assert.match(tab, /role="progressbar"/u);
+  assert.match(tab, /formatUpdateStageText/u);
+  assert.match(tab, /重启并安装/u);
+
+  const sidebar = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
+  assert.match(sidebar, /update-banner-progress/u);
+  assert.match(sidebar, /正在更新/u);
+  assert.match(sidebar, /重启并安装 →/u);
+
+  const css = readFileSync(new URL("../src/styles/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.about-update-progress\s*\{[^}]*height:\s*8px/su);
+  assert.match(css, /\.about-update-progress-fill\s*\{/u);
+  assert.match(css, /\.about-update-steps\s*\{/u);
+  assert.match(css, /\.update-banner-progress\s*\{/u);
+  assert.match(css, /\.update-banner-progress-fill\s*\{/u);
 });
 
 test("动作回执在面板上区分已发出、未发出与结果未知，不把未知说成失败或成功", () => {

@@ -1,5 +1,6 @@
 type Host = import('../src/shared/contract.ts').CreaOneHostBridge;
 type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
+type InstallProgress = import('../src/shared/contract.ts').UpdateInstallProgress;
 type TaskTarget = import('../src/shared/contract.ts').TaskNavigationTarget;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
@@ -109,7 +110,13 @@ const bridge: Host = {
     return pending.finally(() => ipcRenderer.removeListener('creaone:update-progress', listener));
   },
   cancelUpdateDownload: () => ipcRenderer.invoke('creaone:update-cancel'),
-  installUpdate: filePath => ipcRenderer.invoke('creaone:update-install', filePath),
+  installUpdate: (filePath, onProgress) => {
+    const pending = ipcRenderer.invoke('creaone:update-install', filePath);
+    if (!onProgress) return pending;
+    const listener = (...args: unknown[]) => onProgress(args[1] as InstallProgress);
+    ipcRenderer.on('creaone:update-install-progress', listener);
+    return pending.finally(() => ipcRenderer.removeListener('creaone:update-install-progress', listener));
+  },
 };
 
 contextBridge.exposeInMainWorld('creaoneHost', bridge);

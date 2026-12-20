@@ -785,6 +785,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, []);
 
+  /** 应用内更新重启后确认新版本已生效，给出一次完成提示。 */
+  useEffect(() => {
+    const version = platformInfo?.version ?? health?.version;
+    if (!version) return;
+    try {
+      const pending = localStorage.getItem("creaone.update.pendingVersion");
+      if (!pending) return;
+      localStorage.removeItem("creaone.update.pendingVersion");
+      if (pending === version.replace(/^v/i, "")) {
+        pushToast(`CreaOne 已更新到 v${version.replace(/^v/i, "")}`);
+      }
+    } catch {
+      // 本地存储不可用时跳过完成提示。
+    }
+  }, [platformInfo?.version, health?.version, pushToast]);
+
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   }, []);
@@ -6274,31 +6290,77 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     const asset = result.download;
     const version = result.latestVersion;
-    setAppUpdateDownload({ phase: "downloading", version, received: 0, total: null, error: null, filePath: null });
+    setAppUpdateDownload({
+      phase: "downloading",
+      version,
+      received: 0,
+      total: null,
+      bytesPerSecond: null,
+      error: null,
+      filePath: null
+    });
+    let sampleAt = Date.now();
+    let sampleBytes = 0;
+    let speed: number | null = null;
     try {
       const res = await download(asset, progress => {
         // 「就绪」以返回值为准，进度回调只刷新下载与校验阶段。
         if (progress.phase === "ready") return;
+        if (progress.phase === "downloading") {
+          const now = Date.now();
+          const elapsed = (now - sampleAt) / 1000;
+          if (elapsed >= 0.5) {
+            const instant = Math.max(0, progress.received - sampleBytes) / elapsed;
+            speed = speed === null ? instant : speed * 0.6 + instant * 0.4;
+            sampleAt = now;
+            sampleBytes = progress.received;
+          }
+        }
         setAppUpdateDownload(prev => ({
           phase: progress.phase,
           version,
           received: progress.received,
           total: progress.total,
+          bytesPerSecond: progress.phase === "downloading" ? speed ?? prev?.bytesPerSecond ?? null : null,
           error: null,
           filePath: prev?.filePath ?? null
         }));
       });
       if (!res.ok) {
-        setAppUpdateDownload({ phase: "idle", version, received: 0, total: null, error: res.error ?? "下载更新失败", filePath: null });
+        setAppUpdateDownload({
+          phase: "idle",
+          version,
+          received: 0,
+          total: null,
+          bytesPerSecond: null,
+          error: res.error ?? "下载更新失败",
+          filePath: null
+        });
         // 用户主动取消不弹错误提示。
         if (res.error !== "已取消下载") pushToast(res.error ?? "下载更新失败", "error");
         return;
       }
-      setAppUpdateDownload({ phase: "ready", version, received: 0, total: null, error: null, filePath: res.filePath ?? null });
+      setAppUpdateDownload({
+        phase: "ready",
+        version,
+        received: 0,
+        total: null,
+        bytesPerSecond: null,
+        error: null,
+        filePath: res.filePath ?? null
+      });
       pushToast("更新包已下载完成，点击「重启并安装」完成升级");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "下载更新失败";
-      setAppUpdateDownload({ phase: "idle", version, received: 0, total: null, error: msg, filePath: null });
+      setAppUpdateDownload({
+        phase: "idle",
+        version,
+        received: 0,
+        total: null,
+        bytesPerSecond: null,
+        error: msg,
+        filePath: null
+      });
       pushToast(msg, "error");
     }
   }, [pushToast, updateCheckResult]);
@@ -6319,15 +6381,47 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast("更新包已过期，请重新下载", "error");
       return;
     }
-    setAppUpdateDownload(prev => (prev ? { ...prev, phase: "installing", error: null } : prev));
+    setAppUpdateDownload(prev =>
+      prev ? { ...prev, phase: "preparing", received: 0, total: null, bytesPerSecond: null, error: null } : prev
+    );
     try {
-      const res = await install(download.filePath);
+      localStorage.setItem("creaone.update.pendingVersion", download.version.replace(/^v/i, ""));
+    } catch {
+      // 本地存储不可用时仍继续安装。
+    }
+    try {
+      const res = await install(download.filePath, progress => {
+        setAppUpdateDownload(prev =>
+          prev
+            ? {
+                ...prev,
+                phase: progress.phase,
+                received: progress.received,
+                total: progress.total,
+                bytesPerSecond: null,
+                error: null
+              }
+            : prev
+        );
+      });
       if (res.ok) return;
-      setAppUpdateDownload(prev => (prev ? { ...prev, phase: "ready", error: res.error ?? "无法自动安装" } : prev));
+      try {
+        localStorage.removeItem("creaone.update.pendingVersion");
+      } catch { /* 忽略清理异常 */ }
+      setAppUpdateDownload(prev =>
+        prev
+          ? { ...prev, phase: "ready", received: 0, total: null, bytesPerSecond: null, error: res.error ?? "无法自动安装" }
+          : prev
+      );
       pushToast(res.error ?? "无法自动安装更新，请手动打开安装包", "error");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "无法自动安装更新";
-      setAppUpdateDownload(prev => (prev ? { ...prev, phase: "ready", error: msg } : prev));
+      try {
+        localStorage.removeItem("creaone.update.pendingVersion");
+      } catch { /* 忽略清理异常 */ }
+      setAppUpdateDownload(prev =>
+        prev ? { ...prev, phase: "ready", received: 0, total: null, bytesPerSecond: null, error: msg } : prev
+      );
       pushToast(msg, "error");
     }
   }, [appUpdateDownload, pushToast, updateCheckResult]);

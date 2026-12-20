@@ -8,11 +8,13 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { ClientRequest } from 'electron';
 import type {
-  UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult, UpdateInstallResult,
+  UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
+  UpdateInstallPhase, UpdateInstallProgress, UpdateInstallResult,
 } from '../src/shared/contract.ts';
 import { MAX_UPDATE_REDIRECTS, secureUpdateUrl } from '../src/shared/update-url.ts';
 import { safeRedirectTarget } from './update-url.ts';
@@ -23,26 +25,16 @@ const maxPackageBytes = 1024 * 1024 * 1024;
 /** 进度回调的最小间隔，避免大文件下载时刷爆 IPC。 */
 const progressIntervalMs = 200;
 
-/** macOS 替换应用包并重新启动的脚本：等旧进程退出后再换，失败时自动回滚保留原安装。 */
+/** macOS 替换应用包并重新启动的脚本：新版本已由应用内解压到暂存目录，等旧进程退出后再换，失败时自动回滚保留原安装。 */
 const macInstallScript = `#!/bin/sh
-# 由 CreaOne 应用内更新写入：等待旧进程退出，用 DMG 里的应用包替换安装目录后重新启动。
-pid="$1"; dmg="$2"; target="$3"; staged="$3.new"; backup="$3.old"
+# 由 CreaOne 应用内更新写入：等待旧进程退出，用已暂存的新应用包替换安装目录后重新启动。
+pid="$1"; staged="$2"; target="$3"; backup="$3.old"
 waited=0
 while kill -0 "$pid" 2>/dev/null; do
   waited=$((waited + 1))
   [ "$waited" -le 120 ] || exit 1
   sleep 0.5
 done
-rm -rf "$staged"
-mount="$(mktemp -d "\${TMPDIR:-/tmp}/creaone-update.XXXXXX")" || exit 1
-cleanup() {
-  hdiutil detach -quiet "$mount" 2>/dev/null || true
-  rmdir "$mount" 2>/dev/null || true
-}
-trap cleanup EXIT
-hdiutil attach -nobrowse -quiet -mountpoint "$mount" "$dmg" || exit 1
-ditto "$mount/CreaOne.app" "$staged" || { rm -rf "$staged"; exit 1; }
-hdiutil detach -quiet "$mount" 2>/dev/null || true
 [ -x "$staged/Contents/MacOS/CreaOne" ] || { rm -rf "$staged"; exit 1; }
 rm -rf "$backup"
 if [ -e "$target" ]; then
@@ -56,6 +48,55 @@ fi
 rm -rf "$backup"
 open "$target"
 `;
+
+/** 执行一次系统命令并收集结果；不抛异常，调用方按退出码判断成败。 */
+export type RunUpdateCommand = (file: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+function runUpdateCommand(file: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise(resolve => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (result: { code: number; stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      finish({ code: -1, stdout, stderr: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    child.stdout?.on('data', chunk => { stdout += String(chunk); });
+    child.stderr?.on('data', chunk => { stderr += String(chunk); });
+    child.once('error', error => {
+      finish({ code: -1, stdout, stderr: stderr || (error instanceof Error ? error.message : String(error)) });
+    });
+    child.once('close', code => finish({ code: code ?? -1, stdout, stderr }));
+  });
+}
+
+/** 递归统计目录内普通文件的字节数，用于估算 macOS 解压进度。 */
+async function measureDirectoryBytes(root: string): Promise<number> {
+  let total = 0;
+  const pending = [root];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) total += await lstat(full).then(info => info.size, () => 0);
+    }
+  }
+  return total;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 /** 只保留文件名本身：清单里的名字可能带路径分隔符或非法字符，绝不允许跳出下载目录。 */
 export function safeUpdateFileName(raw: unknown): string {
@@ -89,12 +130,15 @@ export interface UpdateInstallerDeps {
   /** 测试可覆盖当前平台与安装器启动，避免在 CI 宿主上执行真实安装包。 */
   platform?: NodeJS.Platform;
   spawnInstaller?: (file: string, args: string[]) => void;
+  /** 测试可覆盖 macOS 安装目录与系统命令，避免在 CI 宿主上替换真实应用包。 */
+  macBundlePath?: string;
+  runCommand?: RunUpdateCommand;
 }
 
 export interface UpdateInstaller {
   download(asset: UpdateDownloadAsset, onProgress: (progress: UpdateDownloadProgress) => void): Promise<UpdateDownloadResult>;
   cancel(): void;
-  install(filePath: string): Promise<UpdateInstallResult>;
+  install(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void): Promise<UpdateInstallResult>;
 }
 
 export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstaller {
@@ -102,6 +146,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
   const verifiedPackages = new Map<string, string>();
   const platform = deps.platform ?? process.platform;
   const launchInstaller = deps.spawnInstaller ?? ((file: string, args: string[]) => spawnDetached(file, args));
+  const runCommand = deps.runCommand ?? runUpdateCommand;
 
   async function discard(path: string) {
     await rm(path, { force: true }).catch(() => {});
@@ -234,7 +279,59 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
     });
   }
 
-  async function install(filePath: string): Promise<UpdateInstallResult> {
+  /**
+   * macOS 安装准备：在不退出应用的前提下挂载 DMG，把新版本解压到应用旁的暂存目录，
+   * 持续回报解压进度。真正的替换留给退出后的替换脚本，切换几乎是瞬时的。
+   */
+  async function stageMacApp(
+    dmg: string,
+    staged: string,
+    report: (received: number, total: number | null) => void,
+  ): Promise<string | null> {
+    const mount = await mkdtemp(join(tmpdir(), 'creaone-update-'));
+    let attached = false;
+    try {
+      const attach = await runCommand('/usr/bin/hdiutil', [
+        'attach', '-nobrowse', '-readonly', '-quiet', '-mountpoint', mount, dmg,
+      ]);
+      if (attach.code !== 0) return '无法挂载更新盘映像，请手动打开已下载的 DMG';
+      attached = true;
+      const sourceApp = join(mount, 'CreaOne.app');
+      if (!(await access(sourceApp, constants.R_OK).then(() => true, () => false))) {
+        return '更新包中未找到 CreaOne.app，请重新下载';
+      }
+      const total = await measureDirectoryBytes(sourceApp);
+      await rm(staged, { recursive: true, force: true }).catch(() => {});
+      let copying = true;
+      const copy = runCommand('/usr/bin/ditto', [sourceApp, staged]);
+      void copy.then(() => { copying = false; }, () => { copying = false; });
+      while (copying) {
+        await delay(300);
+        if (!copying) break;
+        const received = await measureDirectoryBytes(staged);
+        report(total > 0 ? Math.min(received, total) : received, total > 0 ? total : null);
+      }
+      const copied = await copy;
+      if (copied.code !== 0) return '无法解压更新包中的应用，请手动打开已下载的 DMG';
+      const executable = join(staged, 'Contents', 'MacOS', 'CreaOne');
+      if (!(await access(executable, constants.X_OK).then(() => true, () => false))) {
+        return '更新包中的应用不完整，请重新下载';
+      }
+      report(total, total > 0 ? total : null);
+      return null;
+    } finally {
+      if (attached) await runCommand('/usr/bin/hdiutil', ['detach', '-quiet', mount]);
+      await rmdir(mount).catch(() => {});
+    }
+  }
+
+  async function install(
+    filePath: string,
+    onProgress?: (progress: UpdateInstallProgress) => void,
+  ): Promise<UpdateInstallResult> {
+    const report = (phase: UpdateInstallPhase, received = 0, total: number | null = null) => {
+      try { onProgress?.({ phase, received, total }); } catch { /* 进度订阅失败不影响安装。 */ }
+    };
     const resolved = resolve(String(filePath ?? ''));
     if (!resolved.startsWith(resolve(deps.directory) + sep)) return { ok: false, error: '安装包路径无效' };
     const expectedSha256 = verifiedPackages.get(resolved);
@@ -245,6 +342,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       verifiedPackages.delete(resolved);
       return { ok: false, error: '安装包不存在，请重新下载' };
     }
+    report('preparing');
     const currentSha256 = await sha256File(resolved).catch(() => null);
     if (!currentSha256 || currentSha256.toLowerCase() !== expectedSha256) {
       verifiedPackages.delete(resolved);
@@ -265,17 +363,18 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
     };
 
     if (platform === 'win32') {
-      // NSIS：/S 静默安装覆盖原目录，--updated 让安装器按「更新」处理（含等待旧进程退出）。
-      // 安装完成后的自动启动由 build/installer.nsh 的 customInstall 直接拉起新版本。
+      // NSIS：不传 /S，安装器跳过选项页直接显示安装进度页；--updated 让安装器按「更新」处理。
+      // 安装完成后的自动启动与退出由 build/installer.nsh 的 customInstall 处理。
       if (!/\.exe$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
       await cleanupOldPackages(resolved);
-      launchInstaller(resolved, ['/S', '--updated']);
+      launchInstaller(resolved, ['--updated']);
+      report('restarting');
       deps.quit();
       return { ok: true };
     }
 
     if (platform === 'darwin') {
-      const bundle = resolve(process.execPath, '../../..');
+      const bundle = deps.macBundlePath ? resolve(deps.macBundlePath) : resolve(process.execPath, '../../..');
       if (!/\.dmg$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
       if (!bundle.endsWith('.app')) {
         return { ok: false, requiresManualInstall: true, error: '当前运行方式不支持自动安装，请手动打开已下载的 DMG' };
@@ -284,15 +383,28 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       if (!(await access(dirname(bundle), constants.W_OK).then(() => true, () => false))) {
         return { ok: false, requiresManualInstall: true, error: '没有安装目录的写入权限，请手动打开已下载的 DMG' };
       }
+      const staged = bundle + '.new';
+      let stagingError: string | null = null;
+      try {
+        stagingError = await stageMacApp(resolved, staged, (received, total) => report('staging', received, total));
+      } catch (error) {
+        stagingError = error instanceof Error ? error.message : '解压更新包失败，请重试';
+      }
+      if (stagingError) {
+        await rm(staged, { recursive: true, force: true }).catch(() => {});
+        return { ok: false, error: stagingError };
+      }
       const script = join(deps.directory, 'install-update.sh');
       try {
         await writeFile(script, macInstallScript, 'utf8');
         await chmod(script, 0o755);
       } catch {
+        await rm(staged, { recursive: true, force: true }).catch(() => {});
         return { ok: false, requiresManualInstall: true, error: '无法准备安装脚本，请手动打开已下载的 DMG' };
       }
       await cleanupOldPackages(resolved);
-      launchInstaller('/bin/sh', [script, String(process.pid), resolved, bundle]);
+      launchInstaller('/bin/sh', [script, String(process.pid), staged, bundle]);
+      report('restarting');
       deps.quit();
       return { ok: true };
     }

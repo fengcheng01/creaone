@@ -788,7 +788,10 @@ function setupIpc() {
   ipcMain.handle('creaone:update-install', async (event, filePath: unknown) => {
     trusted(event);
     if (!installer || typeof filePath !== 'string') return { ok: false, error: '安装包路径无效' };
-    return installer.install(filePath);
+    return installer.install(filePath, progress => {
+      if (!window || window.isDestroyed()) return;
+      window.webContents.send('creaone:update-install-progress', progress);
+    });
   });
 }
 

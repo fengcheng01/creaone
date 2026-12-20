@@ -440,10 +440,11 @@ export const initialHistory: HistoryState = { before: null, pages: [], loading: 
 
 /** 应用内更新下载与安装的界面状态；version 用于丢弃过期安装包。 */
 export interface AppUpdateDownloadState {
-  phase: "idle" | "downloading" | "verifying" | "ready" | "installing";
+  phase: "idle" | "downloading" | "verifying" | "ready" | "preparing" | "staging" | "restarting";
   version: string;
   received: number;
   total: number | null;
+  bytesPerSecond: number | null;
   error: string | null;
   filePath: string | null;
 }

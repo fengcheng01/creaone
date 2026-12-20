@@ -147,6 +147,13 @@ export function mergeBrowserStateOnHandoffResolved(
   };
 }
 
+/** 字节数的简短展示（KB / MB / GB）。 */
+function formatUpdateSize(value: number): string {
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.max(0, Math.round(value / 1024))} KB`;
+}
+
 /**
  * 应用内更新下载进度的展示数据：总长度未知时 percent 为 null，text 用于进度行说明。
  */
@@ -154,17 +161,82 @@ export function formatUpdateProgress(
   received: number,
   total: number | null
 ): { percent: number | null; text: string } {
-  const size = (value: number): string => {
-    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
-    if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
-    return `${Math.max(0, Math.round(value / 1024))} KB`;
-  };
   const downloaded = Number.isFinite(received) && received > 0 ? received : 0;
   if (!total || !Number.isFinite(total) || total <= 0) {
-    return { percent: null, text: `已下载 ${size(downloaded)}` };
+    return { percent: null, text: `已下载 ${formatUpdateSize(downloaded)}` };
   }
   const percent = Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)));
-  return { percent, text: `${size(downloaded)} / ${size(total)}` };
+  return { percent, text: `${formatUpdateSize(downloaded)} / ${formatUpdateSize(total)}` };
+}
+
+/** 下载速率文案；无有效速率时返回空字符串，由调用方决定是否隐藏。 */
+export function formatUpdateSpeed(bytesPerSecond: number | null | undefined): string {
+  const speed = Number(bytesPerSecond);
+  if (!Number.isFinite(speed) || speed <= 0) return "";
+  if (speed >= 1024 ** 2) return `${(speed / 1024 ** 2).toFixed(1)} MB/s`;
+  return `${Math.max(1, Math.round(speed / 1024))} KB/s`;
+}
+
+/** 预计剩余下载时间；已下载完或缺少总量/速率时返回空字符串。 */
+export function formatUpdateEta(
+  received: number,
+  total: number | null | undefined,
+  bytesPerSecond: number | null | undefined
+): string {
+  const rate = Number(bytesPerSecond);
+  if (!total || !Number.isFinite(total) || total <= 0 || !Number.isFinite(rate) || rate <= 0) return "";
+  const downloaded = Number.isFinite(received) && received > 0 ? received : 0;
+  const remaining = total - downloaded;
+  if (remaining <= 0) return "";
+  const seconds = Math.ceil(remaining / rate);
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
+}
+
+/** 更新流程阶段：下载、校验、安装准备、解压暂存与重启。 */
+export type UpdateFlowPhase =
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "preparing"
+  | "staging"
+  | "restarting";
+
+/** 把更新阶段与字节进度转成完整可读的进度说明，设置页与侧栏提示共用。 */
+export function formatUpdateStageText(
+  phase: UpdateFlowPhase,
+  received: number,
+  total: number | null,
+  bytesPerSecond?: number | null
+): string {
+  if (phase === "downloading") {
+    const progress = formatUpdateProgress(received, total);
+    const parts = [
+      progress.percent === null
+        ? progress.text
+        : `正在下载 ${progress.percent}%（${progress.text}）`
+    ];
+    const speed = formatUpdateSpeed(bytesPerSecond);
+    if (speed) parts.push(speed);
+    const eta = formatUpdateEta(received, total, bytesPerSecond);
+    if (eta) parts.push(`剩余约 ${eta}`);
+    return parts.join(" · ");
+  }
+  if (phase === "verifying") return "正在校验安装包完整性…";
+  if (phase === "preparing") return "正在准备安装更新，请稍候…";
+  if (phase === "staging") {
+    const downloaded = Number.isFinite(received) && received > 0 ? received : 0;
+    if (!total || !Number.isFinite(total) || total <= 0) {
+      return downloaded > 0
+        ? `正在解压并准备新版本（已处理 ${formatUpdateSize(downloaded)}）…`
+        : "正在解压并准备新版本…";
+    }
+    const percent = Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)));
+    return `正在解压并准备新版本 ${percent}%（${formatUpdateSize(downloaded)} / ${formatUpdateSize(total)}）…`;
+  }
+  if (phase === "restarting") return "正在重启并完成安装，CreaOne 会自动重新打开…";
+  return "安装包已下载并校验完成，点击「重启并安装」即可完成升级";
 }
 
 /**

@@ -13,7 +13,12 @@ import { TaskButton, SessionStatus } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
-import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
+import {
+  formatUpdateProgress,
+  formatUpdateStageText,
+  formatVersionTag,
+  shouldShowUpdateBanner
+} from "../utils/browserUpdate";
 import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
 
 /** 格式化相对时间展示 */
@@ -217,8 +222,35 @@ export const Sidebar: React.FC = () => {
     pushToast,
     updateCheckResult,
     updateBannerDismissed,
-    dismissUpdateBanner
+    dismissUpdateBanner,
+    appUpdateDownload,
+    installAppUpdate
   } = useWorkbench();
+
+  const activeUpdate =
+    appUpdateDownload && updateCheckResult && appUpdateDownload.version === updateCheckResult.latestVersion
+      ? appUpdateDownload
+      : null;
+  const updateFlowPhase =
+    activeUpdate && activeUpdate.phase !== "idle" && activeUpdate.phase !== "ready"
+      ? activeUpdate.phase
+      : null;
+  const updateProgress = formatUpdateProgress(activeUpdate?.received ?? 0, activeUpdate?.total ?? null);
+  const updateFlowText = updateFlowPhase
+    ? formatUpdateStageText(
+        updateFlowPhase,
+        activeUpdate?.received ?? 0,
+        activeUpdate?.total ?? null,
+        activeUpdate?.bytesPerSecond ?? null
+      )
+    : "";
+  const updateFlowPercent =
+    updateFlowPhase === "downloading" || updateFlowPhase === "staging"
+      ? updateProgress.percent
+      : null;
+  const showUpdateBanner = Boolean(updateCheckResult) && (
+    updateFlowPhase !== null || shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed)
+  );
 
   // 新建工作空间弹窗状态
   const [spaceModalOpen, setSpaceModalOpen] = useState(false);
@@ -429,32 +461,78 @@ export const Sidebar: React.FC = () => {
 
         {/* 底部温和更新提示条与插件状态卡 */}
         <div className="sidebar-footer">
-          {shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed) && updateCheckResult && (
+          {showUpdateBanner && updateCheckResult && (
             <div className="update-banner" role="status">
               <div className="update-banner-head">
                 <span className="update-banner-title">
-                  ✨ 发现新版本 {formatVersionTag(updateCheckResult.latestVersion)}
+                  {updateFlowPhase
+                    ? `正在更新 ${formatVersionTag(updateCheckResult.latestVersion)}`
+                    : activeUpdate?.phase === "ready"
+                      ? `新版本 ${formatVersionTag(updateCheckResult.latestVersion)} 已就绪`
+                      : `✨ 发现新版本 ${formatVersionTag(updateCheckResult.latestVersion)}`}
                 </span>
-                <button
-                  type="button"
-                  className="update-banner-close"
-                  title="本轮不再提醒"
-                  aria-label="关闭更新提醒"
-                  onClick={dismissUpdateBanner}
-                >
-                  ×
-                </button>
+                {!updateFlowPhase && (
+                  <button
+                    type="button"
+                    className="update-banner-close"
+                    title="本轮不再提醒"
+                    aria-label="关闭更新提醒"
+                    onClick={dismissUpdateBanner}
+                  >
+                    ×
+                  </button>
+                )}
               </div>
-              <div className="update-banner-sub">
-                当前 {formatVersionTag(updateCheckResult.currentVersion)}，点击查看更新说明与下载
-              </div>
-              <button
-                type="button"
-                className="update-banner-action"
-                onClick={() => openSettings("about")}
-              >
-                查看详情 →
-              </button>
+
+              {updateFlowPhase ? (
+                <>
+                  <div
+                    className={`update-banner-progress${updateFlowPercent === null ? " is-indeterminate" : ""}`}
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={updateFlowPercent ?? undefined}
+                    aria-label="更新进度"
+                  >
+                    <div
+                      className="update-banner-progress-fill"
+                      style={{ width: `${updateFlowPercent ?? 40}%` }}
+                    />
+                  </div>
+                  <div className="update-banner-sub">{updateFlowText}</div>
+                  <button
+                    type="button"
+                    className="update-banner-action"
+                    onClick={() => openSettings("about")}
+                  >
+                    查看进度 →
+                  </button>
+                </>
+              ) : activeUpdate?.phase === "ready" ? (
+                <>
+                  <div className="update-banner-sub">安装包已下载并校验完成，重启后完成升级</div>
+                  <button
+                    type="button"
+                    className="update-banner-action"
+                    onClick={() => void installAppUpdate()}
+                  >
+                    重启并安装 →
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="update-banner-sub">
+                    当前 {formatVersionTag(updateCheckResult.currentVersion)}，点击查看更新说明与下载
+                  </div>
+                  <button
+                    type="button"
+                    className="update-banner-action"
+                    onClick={() => openSettings("about")}
+                  >
+                    查看详情 →
+                  </button>
+                </>
+              )}
             </div>
           )}
 

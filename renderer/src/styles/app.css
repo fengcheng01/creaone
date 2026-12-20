@@ -5344,6 +5344,21 @@ html[data-theme="dark"] .model-source-badge.builtin {
   text-decoration: underline;
 }
 
+.update-banner-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.update-banner-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover));
+  transition: width 0.25s var(--ease);
+}
+
 /* 设置中心「版本与更新」Tab */
 .about-hero-card {
   border-color: var(--border-strong);
@@ -5389,6 +5404,95 @@ html[data-theme="dark"] .model-source-badge.builtin {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.about-update-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+  width: 100%;
+}
+
+.about-update-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.about-update-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-muted);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.about-update-step.is-done {
+  color: var(--green);
+  background: var(--green-soft);
+  border-color: color-mix(in srgb, var(--green) 32%, transparent);
+}
+
+.about-update-step.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 600;
+}
+
+.about-update-progress {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.about-update-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 35%, transparent);
+  transition: width 0.25s var(--ease);
+}
+
+.about-update-progress-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.about-update-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+@keyframes updateProgressIndeterminate {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(280%);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .about-update-progress.is-indeterminate .about-update-progress-fill,
+  .update-banner-progress.is-indeterminate .update-banner-progress-fill {
+    animation: updateProgressIndeterminate 1.25s ease-in-out infinite;
+  }
 }
 
 .about-checkbox-row {

@@ -1971,6 +1971,16 @@ export interface UpdateDownloadResult {
   error?: string;
 }
 
+/** 应用内安装阶段：准备安装、解压暂存新版本、重启替换。 */
+export type UpdateInstallPhase = 'preparing' | 'staging' | 'restarting';
+
+/** 应用内安装进度；staging 阶段给出已解压字节数与总量，其余阶段为 0 与未知。 */
+export interface UpdateInstallProgress {
+  phase: UpdateInstallPhase;
+  received: number;
+  total: number | null;
+}
+
 export interface UpdateInstallResult {
   ok: boolean;
   /** 宿主无法自动完成安装（如 macOS 无写入权限），需要用户手动打开安装包。 */
@@ -2879,8 +2889,8 @@ export interface CreaOneHostBridge {
   /** 在工作台内下载当前平台的更新安装包；未提供时界面回退为浏览器下载。 */
   downloadUpdate?(asset: UpdateDownloadAsset, onProgress?: (progress: UpdateDownloadProgress) => void): Promise<UpdateDownloadResult>;
   cancelUpdateDownload?(): Promise<void>;
-  /** 退出工作台并启动已下载的安装包完成升级。 */
-  installUpdate?(filePath: string): Promise<UpdateInstallResult>;
+  /** 退出工作台并启动已下载的安装包完成升级；安装准备进度通过回调回报。 */
+  installUpdate?(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void): Promise<UpdateInstallResult>;
   pathForFile?(file: File): Promise<string>;
 }
 

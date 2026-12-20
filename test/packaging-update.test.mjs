@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -172,9 +172,13 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.equal(config.nsis.include, 'build/installer.nsh');
   const installerScript = read('build/installer.nsh').toString();
   assert.match(installerScript, /!macro customInstall/u);
+  assert.match(installerScript, /!macro customInstallMode/u);
+  assert.match(installerScript, /!insertmacro quitSuccess/u);
   assert.match(installerScript, /\$\{if\} \$\{isUpdated\}/u);
   assert.match(installerScript, /StdUtils\.ExecShellAsUser/u);
   assert.match(installerScript, /\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}/u);
+  // 更新安装器以可见界面运行，不再用 /S 静默安装。
+  assert.doesNotMatch(installerScript, /\/S\b/u);
   for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
   // Claude Code SDK 的平台运行时约 360 MB，适配器只用本机安装的 claude 命令，安装包必须排除它。
   assert.ok(config.files.includes('!node_modules/@anthropic-ai/claude-agent-sdk-*/**'));
@@ -587,7 +591,7 @@ test('安装只接受下载目录内的安装包', async t => {
   assert.match(missing.error, /未完成本次完整性校验/u);
 });
 
-test('Windows 更新静默安装后由安装器钩子拉起新版本', async t => {
+test('Windows 更新显示安装进度，完成后由安装器钩子拉起新版本', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-update-win-install-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const payload = Buffer.from('verified installer');
@@ -606,11 +610,121 @@ test('Windows 更新静默安装后由安装器钩子拉起新版本', async t =
   );
   assert.equal(downloaded.ok, true, downloaded.error);
   const filePath = downloaded.filePath;
-  assert.deepEqual(await installer.install(filePath), { ok: true });
+  const phases = [];
+  assert.deepEqual(await installer.install(filePath, progress => phases.push(progress.phase)), { ok: true });
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].file, filePath);
-  assert.deepEqual(spawned[0].args, ['/S', '--updated']);
+  // 不再传 /S：安装器以可见界面显示安装进度页，并由 customInstall 钩子拉起新版本后退出。
+  assert.deepEqual(spawned[0].args, ['--updated']);
   assert.equal(quit, 1);
+  assert.deepEqual(phases, ['preparing', 'restarting']);
+});
+
+/** 用假命令模拟 macOS 挂载 DMG 与解压应用包，不触碰真实安装目录。 */
+function createMacInstallFixture(t, runCommand) {
+  const workspace = mkdtempSync(join(tmpdir(), 'creaone-update-mac-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const directory = join(workspace, 'updates');
+  mkdirSync(directory, { recursive: true });
+  const bundle = join(workspace, 'CreaOne.app');
+  mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true });
+  writeFileSync(join(bundle, 'Contents', 'MacOS', 'CreaOne'), 'old version', { mode: 0o755 });
+  const payload = Buffer.from('mac dmg payload');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  const spawned = [];
+  let quit = 0;
+  const installer = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'darwin',
+    macBundlePath: bundle,
+    spawnInstaller: (file, args) => spawned.push({ file, args }),
+    quit: () => { quit += 1; },
+    runCommand,
+  });
+  return { directory, bundle, digest, spawned, installer, quitCount: () => quit };
+}
+
+function fakeMacCommands(runDitto) {
+  return async (file, args) => {
+    if (file === '/usr/bin/hdiutil' && args[0] === 'attach') {
+      const mount = args[args.indexOf('-mountpoint') + 1];
+      const appDir = join(mount, 'CreaOne.app', 'Contents', 'MacOS');
+      mkdirSync(appDir, { recursive: true });
+      writeFileSync(join(appDir, 'CreaOne'), 'new version', { mode: 0o755 });
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (file === '/usr/bin/hdiutil' && args[0] === 'detach') {
+      rmSync(args[2], { recursive: true, force: true });
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (file === '/usr/bin/ditto') return runDitto(args);
+    return { code: 1, stdout: '', stderr: 'unexpected command' };
+  };
+}
+
+test('macOS 更新先在应用内解压并回报进度，再交由替换脚本重启', async t => {
+  const runDitto = async args => {
+    const [source, target] = args;
+    const contents = readFileSync(join(source, 'Contents', 'MacOS', 'CreaOne'), 'utf8');
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'), contents, { mode: 0o755 });
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto));
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  const events = [];
+  const installed = await fixture.installer.install(downloaded.filePath, progress => events.push(progress));
+  assert.deepEqual(installed, { ok: true });
+  assert.equal(fixture.quitCount(), 1);
+  // 退出前只是把新版本暂存到应用旁边，原安装保持不变。
+  assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
+  const staged = fixture.bundle + '.new';
+  assert.equal(readFileSync(join(staged, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'new version');
+  assert.equal(fixture.spawned.length, 1);
+  assert.equal(fixture.spawned[0].file, '/bin/sh');
+  assert.equal(fixture.spawned[0].args[0], join(fixture.directory, 'install-update.sh'));
+  assert.equal(fixture.spawned[0].args[1], String(process.pid));
+  assert.equal(fixture.spawned[0].args[2], staged);
+  assert.equal(fixture.spawned[0].args[3], fixture.bundle);
+  const script = readFileSync(fixture.spawned[0].args[0], 'utf8');
+  // 替换脚本只负责等旧进程退出后瞬时切换，不再挂载或解压 DMG。
+  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"/u);
+  assert.doesNotMatch(script, /hdiutil|ditto/u);
+  assert.match(script, /mv "\$target" "\$backup"/u);
+  assert.match(script, /open "\$target"/u);
+  const phases = events.map(event => event.phase);
+  assert.equal(phases[0], 'preparing');
+  assert.ok(phases.includes('staging'));
+  assert.equal(phases.at(-1), 'restarting');
+  const staging = events.filter(event => event.phase === 'staging');
+  assert.ok(staging.some(event => event.received > 0 && event.total > 0));
+});
+
+test('macOS 解压失败时不退出应用、不残留暂存目录', async t => {
+  const runDitto = async args => {
+    const target = args[1];
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'), 'partial', { mode: 0o755 });
+    return { code: 1, stdout: '', stderr: 'simulated ditto failure' };
+  };
+  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto));
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-x64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  const installed = await fixture.installer.install(downloaded.filePath);
+  assert.equal(installed.ok, false);
+  assert.match(installed.error, /无法解压/u);
+  assert.equal(fixture.quitCount(), 0);
+  assert.equal(fixture.spawned.length, 0);
+  assert.equal(existsSync(fixture.bundle + '.new'), false);
+  assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
 });
 
 test('已验证安装包在安装前发生变化时拒绝执行', async t => {
