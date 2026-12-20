@@ -40,6 +40,28 @@ test('只读仓库定位在目录和 Git 标记变化后重新探测，失败结
   assert.equal(await detectGitRepoAsync(moved), canonical(moved));
 });
 
+test('中间目录新建仓库后只读探针不再命中已缓存的外层仓库', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-git-nested-'));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const canonical = value => realpathSync.native(value);
+  const gitAt = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const outer = join(home, 'outer');
+  const mid = join(outer, 'mid');
+  const leaf = join(mid, 'leaf');
+  mkdirSync(leaf, { recursive: true });
+  gitAt(outer, 'init', '-q');
+
+  // 首次探测命中外层仓库并写入缓存。
+  assert.equal(await detectGitRepoAsync(leaf), canonical(outer));
+  // 在中间目录新建独立仓库：外层 `.git` 未动，但最近仓库已变为 mid。
+  gitAt(mid, 'init', '-q');
+  assert.equal(await detectGitRepoAsync(leaf), canonical(mid));
+  // 移除中间仓库后应重新回到外层仓库。
+  renameSync(join(mid, '.git'), join(mid, '.git-disabled'));
+  assert.equal(await detectGitRepoAsync(leaf), canonical(outer));
+});
+
 test('同一目录的并发只读仓库探测共用一次 Git 子进程', { skip: process.platform === 'win32' }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-detect-coalesce-'));
   t.after(() => rmSync(home, { force: true, recursive: true }));

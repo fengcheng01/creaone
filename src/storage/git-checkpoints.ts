@@ -61,15 +61,28 @@ function repositoryCacheKey(root: string) {
 }
 
 function repositorySignature(root: string, repo: string) {
-  const rootInfo = lstatSync(root);
-  const marker = join(repo, '.git');
-  const markerInfo = lstatSync(marker);
-  const content = markerInfo.isFile() ? readFileSync(marker, 'utf8') : '';
-  return [
-    rootInfo.dev, rootInfo.ino, rootInfo.mtimeMs, rootInfo.ctimeMs,
-    markerInfo.dev, markerInfo.ino, markerInfo.mtimeMs, markerInfo.ctimeMs,
-    markerInfo.size, content,
-  ].join('\0');
+  // 逐层复核 root 到已识别仓库之间的整条父目录链：只要中间任一目录新增/移除或改写
+  // 了 `.git`，`git rev-parse` 就会解析到不同的最近仓库，缓存必须失效。
+  // 仅比较叶子目录与最外层 `.git` 会漏掉「中间目录里新建仓库」的情况。
+  const parts: (string | number)[] = [];
+  let dir = root;
+  for (let depth = 0; depth < 256; depth++) {
+    const info = lstatSync(dir);
+    parts.push(dir, info.dev, info.ino, info.mtimeMs, info.ctimeMs);
+    const marker = join(dir, '.git');
+    try {
+      const markerInfo = lstatSync(marker);
+      const content = markerInfo.isFile() ? readFileSync(marker, 'utf8') : '';
+      parts.push(markerInfo.dev, markerInfo.ino, markerInfo.mtimeMs, markerInfo.ctimeMs, markerInfo.size, content);
+    } catch {
+      parts.push('-');
+    }
+    if (resolve(dir) === resolve(repo)) break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return parts.join('\0');
 }
 
 function cachedGitRepo(key: string) {

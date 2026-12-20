@@ -25,6 +25,8 @@ export interface BackgroundSummaryStats {
   scheduled: number;
   completed: number;
   failed: number;
+  /** 前台压缩接管后被主动取消的后台请求数。 */
+  cancelled: number;
   discarded: number;
   consumed: number;
   inputTokens: number;
@@ -55,7 +57,7 @@ export class BackgroundSummarizer {
   // 每个会话至多一条摘要；总量设上限，长期不用的会话摘要按最早生成淘汰，避免无界增长。
   private readonly maxCacheEntries = 64;
   private readonly counters: BackgroundSummaryStats = {
-    scheduled: 0, completed: 0, failed: 0, discarded: 0, consumed: 0,
+    scheduled: 0, completed: 0, failed: 0, cancelled: 0, discarded: 0, consumed: 0,
     inputTokens: 0, outputTokens: 0, totalMs: 0,
   };
 
@@ -103,6 +105,18 @@ export class BackgroundSummarizer {
     const promise = this.compute(sessionId, base, controller).finally(() => { this.inFlight.delete(sessionId); });
     this.inFlight.set(sessionId, { controller, promise });
     await promise;
+  }
+
+  /**
+   * 前台即将对同一段历史执行同步压缩时调用：取消仍在后台生成的请求，
+   * 避免同一游标的历史被前台与后台各摘要一次、白花一次额度。
+   * 已生成并缓存的摘要不在此列（会被 take() 命中直接复用）。
+   */
+  cancelInFlight(sessionId: string): void {
+    const entry = this.inFlight.get(sessionId);
+    if (!entry) return;
+    entry.controller.abort();
+    this.counters.cancelled++;
   }
 
   /**

@@ -138,3 +138,13 @@ test("审批快照拉取失败后有界退避自动重试，并提供手动重�
   assert.match(chat, /approvalLoadState !== "ready"/u);
   assert.match(chat, /className="approval-sync-retry" onClick=\{recheckApprovals\}/u);
 });
+
+test("新建会话复用审批重试与提示，不再只查一次就卡住发送", () => {
+  const store = read("../src/stores/workbench.tsx");
+  // 集中式首次审批拉取：失败进入 error 并安排有界重试。
+  assert.match(store, /const primeSessionApprovals = useCallback\(\(sessionId: string\) => \{/u);
+  assert.match(store, /setApprovalLoadState\("error"\);\s*scheduleApprovalResync\(sessionId\);/u);
+  // SSE 建连与新建会话都复用同一条路径。
+  assert.match(store, /primeSessionApprovals\(sid\);/u);
+  assert.match(store, /primeSessionApprovals\(created\.id\);/u);
+});

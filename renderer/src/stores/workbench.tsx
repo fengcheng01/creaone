@@ -1140,6 +1140,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     scheduleApprovalResync(sessionId, { immediate: true });
   }, [scheduleApprovalResync, setApprovalLoadState]);
 
+  /**
+   * 首次进入某会话时的审批快照拉取：成功放行；失败进入可“重新检查”的 error 态并安排有界重试。
+   * 新建会话、SSE 建连、详情加载共用同一条路径，避免某个入口只查一次后把发送卡死。
+   */
+  const primeSessionApprovals = useCallback((sessionId: string) => {
+    if (activeSessionIdRef.current !== sessionId) return;
+    const state = approvalLoadStateRef.current;
+    if (state !== "ready" && state !== "error") setApprovalLoadState("loading");
+    void syncPendingApprovals(sessionId).then((applied) => {
+      if (activeSessionIdRef.current !== sessionId) return;
+      if (applied || approvalLoadStateRef.current === "ready") return;
+      setApprovalLoadState("error");
+      scheduleApprovalResync(sessionId);
+    });
+  }, [scheduleApprovalResync, setApprovalLoadState, syncPendingApprovals]);
+
   // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
   const loadEarlier = useCallback(async () => {
     const sid = activeSessionIdRef.current;
@@ -1486,8 +1502,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== sid) return;
         void refreshQueue(sid);
         void refreshTurnInput(sid);
-        // REST 详情与 SSE 建连之间可能恰好产生审批；建连后立即以服务端挂起集合补齐。
-        void syncPendingApprovals(sid);
+        // REST 详情与 SSE 建连之间可能恰好产生审批；建连后立即以服务端挂起集合补齐，
+        // 失败也会走同一套退避重试（新建会话没有详情加载，靠这里兜底）。
+        primeSessionApprovals(sid);
         if (connected) void loadUsage(sid);
         connected = true;
       },
@@ -2344,7 +2361,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
-  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, refreshTurnInput, syncPendingApprovals, loadUsage, updateUsage,
+  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, refreshTurnInput, primeSessionApprovals, loadUsage, updateUsage,
     commitWorkflowRuns,
     pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction, markPendingApprovalsChanged]);
 
@@ -2794,6 +2811,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         resetActiveSessionData(previousSessionId);
+        // 新建会话没有详情加载，必须主动拉起审批快照并复用同一套重试，否则接口抖动后发送会一直卡在 idle。
+        primeSessionApprovals(created.id);
         setSessionStatsMap((prev) => ({
           ...prev,
           [created.id]: created.stats ?? createEmptySessionStats(currentModelContextWindow)
@@ -2813,6 +2832,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activePermissionMode,
       currentModelContextWindow,
       moveDraftsForNewSession,
+      primeSessionApprovals,
       pushToast,
       resetActiveSessionData,
       resolvePendingDraftHarness

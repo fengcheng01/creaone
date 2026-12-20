@@ -22,6 +22,15 @@ function textResponse() {
   ] }) };
 }
 
+/** 让本轮上报给定 prompt token 数，用于模拟“轮次结束后上下文接近压缩阈值”。 */
+function textResponseWithPrompt(promptTokens) {
+  return { stream: simulateReadableStream({ chunks: [
+    { type: 'text-start', id: 'answer' }, { type: 'text-delta', id: 'answer', delta: '已完成' },
+    { type: 'text-end', id: 'answer' },
+    { type: 'finish', finishReason: { unified: 'stop' }, usage: { inputTokens: { total: promptTokens }, outputTokens: { total: 5 } } },
+  ] }) };
+}
+
 function summaryResponse(text = '预生成摘要') {
   return {
     content: [{ type: 'text', text }],
@@ -165,4 +174,74 @@ test('未开启时不调度任何后台摘要', { timeout: 10_000 }, async t => 
   await agent.backgroundSummaries.whenIdle();
   assert.equal(agent.backgroundSummaries.getStats().scheduled, 0);
   assert.equal(model.doGenerateCalls.length, 0);
+});
+
+test('上下文远低于压缩阈值时不预生成后台摘要，避免白花额度', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse()], doStream: [textResponse()] });
+  const { agent, store, session, emitter } = setup(t, model, { enabled: true });
+  // 历史条数够（≥4），但本轮上下文占用很低：不应触发后台摘要。
+  seedHistory(store, session, 6);
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '你好' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  await agent.backgroundSummaries.whenIdle();
+  assert.equal(agent.backgroundSummaries.getStats().scheduled, 0);
+  assert.equal(model.doGenerateCalls.length, 0);
+});
+
+test('轮次结束后上下文接近压缩阈值才预生成后台摘要', { timeout: 10_000 }, async t => {
+  // 起始上下文很低（不在开轮时压缩），但本轮回传约 100k prompt token，结束后占用越过 75%。
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('阈值摘要')], doStream: [textResponseWithPrompt(100_000)] });
+  const { agent, store, session, emitter } = setup(t, model, { enabled: true });
+  seedHistory(store, session, 6);
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  await agent.backgroundSummaries.whenIdle();
+  const stats = agent.backgroundSummaries.getStats();
+  assert.equal(stats.scheduled, 1);
+  assert.equal(stats.completed, 1);
+  assert.equal(model.doGenerateCalls.length, 1);
+});
+
+test('前台压缩接管同一游标时取消后台摘要，避免重复花费额度', { timeout: 15_000 }, async t => {
+  let releaseSummary;
+  const summaryGate = new Promise(resolve => { releaseSummary = resolve; });
+  let generateCalls = 0;
+  const model = new MockLanguageModelV3({
+    doGenerate: async () => {
+      generateCalls++;
+      if (generateCalls === 1) return summaryGate; // 后台请求：先挂起在途
+      return summaryResponse('前台同步摘要');
+    },
+    doStream: [textResponse()],
+  });
+  const { agent, store, session, emitter, events, models } = setup(t, model, { enabled: true });
+  seedHistory(store, session, 6);
+  setHighContext(store, session);
+
+  // 触发后台预生成并确认已进入在途状态。
+  agent.backgroundSummaries.maybeSchedule(session.id, models.select());
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(generateCalls, 1);
+  assert.equal(agent.backgroundSummaries.getStats().cancelled, 0);
+
+  // 紧接着发起需要压缩的下一轮：前台接管同一游标。
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+
+  // 后台请求被取消，前台同步压缩完成，未重复采用后台结果。
+  assert.equal(agent.backgroundSummaries.getStats().cancelled, 1);
+  assert.equal(generateCalls, 2);
+  assert.ok(store.session(session.id).compactedBeforeSeq > 0);
+  assert.ok(events.some(event => event.type === 'session_compacted' && event.data.summaryText === '前台同步摘要'));
+
+  releaseSummary(summaryResponse('后台残留摘要应被丢弃'));
+  await agent.backgroundSummaries.whenIdle();
+  assert.ok(agent.backgroundSummaries.take(session.id, store.session(session.id).compactedBeforeSeq,
+    agent.backgroundSummaries.versionFor(models.select())) === undefined);
 });

@@ -658,11 +658,18 @@ export class AgentLoop {
           ? this.backgroundSummaries.take(session.id, compactedBeforeSeq, this.backgroundSummaries.versionFor(selection))
           : undefined;
         if (cached) {
+          // 复用后台摘要时把其真实消耗记入本轮压缩用量，避免这段额度被隐藏、
           const applied = this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId);
+          if (cached.inputTokens + cached.outputTokens > 0 && this.usage) {
+            this.usage.before(scope, 'compaction');
+            this.usage.record(scope, 'compaction', { inputTokens: cached.inputTokens, outputTokens: cached.outputTokens });
+          }
           cursor = applied.compactedBeforeSeq;
           summary = applied.summaryText ? redactSensitiveText(applied.summaryText) : null;
           stats = { ...applied.stats, contextWindow: stats.contextWindow };
         } else {
+          // 前台接管这段历史：取消仍在后台生成的同会话摘要，避免同一游标被摘要两次。
+          if (this.backgroundSummaries.isEnabled()) this.backgroundSummaries.cancelInFlight(session.id);
           try {
             const compacted = await this.compact(session, retainedHistory, compactedBeforeSeq, selection, signal, turnId);
             cursor = compacted.compactedBeforeSeq;
@@ -986,8 +993,11 @@ export class AgentLoop {
       await afterTurn();
       signal.throwIfAborted();
       this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
-      // 轮次已成功收尾，后台按需预生成摘要；不阻塞本轮返回，也不影响正在进行的任务。
-      this.backgroundSummaries.maybeSchedule(sessionId, selection);
+      // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
+      // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
+      if (stats.contextWindow > 0 && stats.lastContextTokens / stats.contextWindow >= 0.75) {
+        this.backgroundSummaries.maybeSchedule(sessionId, selection);
+      }
       if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
         // 首个成功轮次自动总结会话标题（模型优先，失败降级提炼），用户手动改名后不再覆盖。
         this.titles.schedule(sessionId, {
