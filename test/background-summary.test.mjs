@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
+import { AgentLoop } from '../src/runtime/agent-loop.ts';
+import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { Store } from '../src/storage/db.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
+
+function finish(unified) {
+  return { type: 'finish', finishReason: { unified }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } } };
+}
+
+function textResponse() {
+  return { stream: simulateReadableStream({ chunks: [
+    { type: 'text-start', id: 'answer' }, { type: 'text-delta', id: 'answer', delta: '已完成' },
+    { type: 'text-end', id: 'answer' }, finish('stop'),
+  ] }) };
+}
+
+function summaryResponse(text = '预生成摘要') {
+  return {
+    content: [{ type: 'text', text }],
+    finishReason: { unified: 'stop' },
+    usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
+    warnings: [],
+  };
+}
+
+function setup(t, model, { enabled = false } = {}) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bg-summary-')));
+  const store = new Store(home);
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '后台摘要测试', permissionMode: 'standard' });
+  if (enabled) store.patchAgentConfig({ backgroundSummaryEnabled: true });
+  const events = [];
+  const emitter = new EventEmitter();
+  const models = {
+    select: () => ({ id: model.modelId, provider: { id: 'provider-a', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', keyCipher: 'cipher-a' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    utility: selection => selection,
+    connect: () => model,
+    acquireRequestSlot: async () => () => {},
+  };
+  const agent = new AgentLoop(store, new Snapshots(store, home), models, (type, data) => {
+    events.push({ type, data });
+    emitter.emit(type, data);
+    if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', { type, data });
+  });
+  t.after(async () => {
+    await agent.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  return { agent, store, session, events, emitter, models };
+}
+
+function seedHistory(store, session, count = 4) {
+  for (let index = 0; index < count; index++) {
+    const user = index % 2 === 0;
+    store.append(session.id, user ? 'user' : 'assistant', user ? 'user_message' : 'assistant_message',
+      { turnId: 'h' + index, content: '历史消息 ' + index });
+  }
+}
+
+function setHighContext(store, session) {
+  store.updateSessionStats(session.id,
+    { ...store.session(session.id).stats, contextWindow: 128_000, lastContextTokens: 120_000, rounds: 2 });
+}
+
+test('后台摘要命中时直接落库，跳过本轮开头的摘要模型往返', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('预生成摘要A')], doStream: [textResponse()] });
+  const { agent, store, session, emitter, events, models } = setup(t, model, { enabled: true });
+  seedHistory(store, session, 4);
+  setHighContext(store, session);
+
+  await agent.backgroundSummaries.runNow(session.id, models.select());
+  assert.equal(model.doGenerateCalls.length, 1);
+  const cursor = store.conversationEvents(session.id).at(-1).seq;
+
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  // 命中缓存后不再额外调用摘要模型。
+  assert.equal(model.doGenerateCalls.length, 1);
+  assert.equal(store.session(session.id).compactedBeforeSeq, cursor);
+  assert.ok(events.some(event => event.type === 'session_compacted' && event.data.summaryText === '预生成摘要A'));
+});
+
+test('历史游标变化时作废后台摘要并回退同步压缩', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({
+    doGenerate: [summaryResponse('预生成摘要B'), summaryResponse('同步压缩摘要B')], doStream: [textResponse()],
+  });
+  const { agent, store, session, emitter, events, models } = setup(t, model, { enabled: true });
+  seedHistory(store, session, 4);
+  setHighContext(store, session);
+  await agent.backgroundSummaries.runNow(session.id, models.select());
+  assert.equal(model.doGenerateCalls.length, 1);
+
+  // 预生成之后又有新历史落库，游标随之变化，缓存不能再用于本轮。
+  store.append(session.id, 'user', 'user_message', { turnId: 'late-u', content: '晚到的新消息' });
+  store.append(session.id, 'assistant', 'assistant_message', { turnId: 'late-a', content: '晚到的回复' });
+  const newCursor = store.conversationEvents(session.id).at(-1).seq;
+
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  // 回退到同步压缩，会再次调用摘要模型。
+  assert.equal(model.doGenerateCalls.length, 2);
+  assert.equal(store.session(session.id).compactedBeforeSeq, newCursor);
+  assert.ok(events.some(event => event.type === 'session_compacted' && event.data.summaryText === '同步压缩摘要B'));
+});
+
+test('后台摘要同时校验会话游标与模型连接，任一变化即作废', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({
+    doGenerate: [summaryResponse('摘要X'), summaryResponse('摘要Y'), summaryResponse('摘要Z')],
+  });
+  const { agent, store, session, models } = setup(t, model, { enabled: true });
+  seedHistory(store, session, 4);
+  const summarizer = agent.backgroundSummaries;
+
+  await summarizer.runNow(session.id, models.select());
+  const cursor = store.conversationEvents(session.id).at(-1).seq;
+  const version = summarizer.versionFor(models.select());
+
+  // 连接指纹不同 -> 丢弃并回退。
+  assert.equal(summarizer.take(session.id, cursor, 'deadbeefdeadbeef'), undefined);
+  assert.equal(summarizer.getStats().discarded, 1);
+  // 游标不同同样丢弃。
+  await summarizer.runNow(session.id, models.select());
+  assert.equal(summarizer.take(session.id, cursor + 1, version), undefined);
+  // 完全一致时命中，且被一次性消费。
+  await summarizer.runNow(session.id, models.select());
+  const hit = summarizer.take(session.id, cursor, version);
+  assert.equal(hit?.summaryText, '摘要Z');
+  assert.equal(summarizer.take(session.id, cursor, version), undefined);
+});
+
+test('连接指纹随供应商与密钥变化', { timeout: 5_000 }, async t => {
+  const model = new MockLanguageModelV3({ doGenerate: [], doStream: [] });
+  const { agent } = setup(t, model, { enabled: true });
+  const summarizer = agent.backgroundSummaries;
+  const base = { id: 'm', provider: { id: 'p', apiType: 'openai-compatible', baseUrl: 'http://x', keyCipher: 'k1' } };
+  assert.equal(summarizer.connectionVersion(base), summarizer.connectionVersion(base));
+  assert.notEqual(summarizer.connectionVersion(base),
+    summarizer.connectionVersion({ ...base, provider: { ...base.provider, keyCipher: 'k2' } }));
+  assert.notEqual(summarizer.connectionVersion(base),
+    summarizer.connectionVersion({ ...base, provider: { ...base.provider, id: 'p2' } }));
+});
+
+test('未开启时不调度任何后台摘要', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse()], doStream: [textResponse()] });
+  const { agent, store, session, emitter } = setup(t, model, { enabled: false });
+  seedHistory(store, session, 2);
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '你好' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  await agent.backgroundSummaries.whenIdle();
+  assert.equal(agent.backgroundSummaries.getStats().scheduled, 0);
+  assert.equal(model.doGenerateCalls.length, 0);
+});

@@ -174,18 +174,21 @@ export const defaultHarnessIdSchema = z.string().trim().max(128)
 const agentConfigFields = {
   defaultPermissionMode: defaultPermissionModeSchema,
   defaultHarnessId: defaultHarnessIdSchema,
+  backgroundSummaryEnabled: z.boolean(),
 };
 // 保留普通对象读取，旧版本写入的预算与步数字段会被忽略，不再影响执行。
 export const agentConfigSchema = z.object({
   ...agentConfigFields,
   defaultPermissionMode: defaultPermissionModeSchema.default('standard'),
   defaultHarnessId: defaultHarnessIdSchema.default(''),
+  backgroundSummaryEnabled: z.boolean().default(false),
 });
 export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
   .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
 export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = {
   defaultPermissionMode: 'standard',
   defaultHarnessId: '',
+  backgroundSummaryEnabled: false,
 };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class', 'npm_ci', 'npm_build', 'npm_test']);

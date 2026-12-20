@@ -229,6 +229,8 @@ export const ModelsSecurityTab: React.FC = () => {
   const currentDefaultHarness = normalizeDefaultHarnessId(agentConfig.defaultHarnessId);
   const resolvedDefaultHarness = resolveDefaultHarnessId(currentDefaultHarness, harnesses);
   const resolvedDefaultHarnessLabel = resolveHarnessDisplayMeta(resolvedDefaultHarness, harnesses).shortLabel;
+  const [savingBackgroundSummary, setSavingBackgroundSummary] = useState(false);
+  const backgroundSummaryEnabled = agentConfig.backgroundSummaryEnabled === true;
 
   const handleSelectDefaultPermission = async (mode: DefaultPermissionMode) => {
     if (savingDefaultPerm || mode === currentDefaultPermission) return;
@@ -770,6 +772,16 @@ export const ModelsSecurityTab: React.FC = () => {
     }
   };
 
+  const handleToggleBackgroundSummary = async (enabled: boolean) => {
+    if (savingBackgroundSummary || enabled === backgroundSummaryEnabled) return;
+    setSavingBackgroundSummary(true);
+    try {
+      await saveAgentConfig({ backgroundSummaryEnabled: enabled });
+    } finally {
+      setSavingBackgroundSummary(false);
+    }
+  };
+
   if (settingsTab === "preferences") return (
     <>
       <div className="ext-card">
@@ -875,6 +887,34 @@ export const ModelsSecurityTab: React.FC = () => {
             </div>
           </div>
         </details>
+      </div>
+
+      {/* 后台摘要预生成（实验，默认关闭） */}
+      <div className="ext-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>后台预生成会话摘要（实验）</strong>
+            <span className="source-tag builtin">
+              {backgroundSummaryEnabled ? "已开启" : "默认关闭"}
+            </span>
+          </div>
+          <span className="source-tag">{savingBackgroundSummary ? "保存中…" : "仅内置引擎"}</span>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          仅在 CreaOne 内置引擎生效：轮次结束后用后台模型名额预先整理已结束的旧对话，真正需要压缩上下文时可直接复用，
+          从而不把摘要模型的往返时间算进本轮首个字的等待。外部 Agent（Claude Code、Codex、Pi、OMP）的原生压缩行为不受影响。
+          摘要绑定会话、历史游标与模型连接，任一项变化即作废；生成失败或取消时回退到原有同步压缩。
+        </div>
+        <label className="about-checkbox-row" style={{ marginTop: 10 }}>
+          <input
+            type="checkbox"
+            checked={backgroundSummaryEnabled}
+            disabled={savingBackgroundSummary}
+            onChange={(event) => void handleToggleBackgroundSummary(event.target.checked)}
+            style={{ accentColor: "var(--accent)" }}
+          />
+          <span>开启后台摘要预生成</span>
+        </label>
       </div>
 
       {/* 全局唤起快捷键 */}
