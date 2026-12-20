@@ -4,6 +4,7 @@ import type { ChatEntry } from "../types/contract";
 export const MAX_CACHE_RECONCILE_PAGES = 5;
 
 const MAX_ENDED_TURN_IDS = 64;
+const MAX_TRACKED_TURN_EPOCHS = 128;
 
 export interface SessionMessageHistory {
   before: number | null;
@@ -195,10 +196,12 @@ interface SessionTurnEntry {
   activeTurnId: string | null;
   stoppingTurnId: string | null;
   endedTurnIds: Set<string>;
+  turnEpochs: Map<string, number>;
 }
 
 /**
- * 跟踪各会话实时轮次代次与活跃/停止状态，防止旧历史 REST 响应晚到时覆盖新轮停止态或复活已结束轮次。
+ * 跟踪各会话实时轮次代次与活跃/停止状态，防止旧历史 REST 响应晚到时覆盖新轮停止态、
+ * 丢弃请求发出后已完成的实时轮次，或让迟到启动回执复活已结束轮次。
  */
 export class SessionTurnRuntimeState {
   private readonly sessions = new Map<string, SessionTurnEntry>();
@@ -206,10 +209,27 @@ export class SessionTurnRuntimeState {
   private ensure(sessionId: string): SessionTurnEntry {
     let entry = this.sessions.get(sessionId);
     if (!entry) {
-      entry = { epoch: 0, activeTurnId: null, stoppingTurnId: null, endedTurnIds: new Set() };
+      entry = {
+        epoch: 0,
+        activeTurnId: null,
+        stoppingTurnId: null,
+        endedTurnIds: new Set(),
+        turnEpochs: new Map(),
+      };
       this.sessions.set(sessionId, entry);
     }
     return entry;
+  }
+
+  private recordTurnEpoch(entry: SessionTurnEntry, turnId: string): void {
+    entry.epoch += 1;
+    entry.turnEpochs.delete(turnId);
+    entry.turnEpochs.set(turnId, entry.epoch);
+    while (entry.turnEpochs.size > MAX_TRACKED_TURN_EPOCHS) {
+      const oldest = entry.turnEpochs.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      entry.turnEpochs.delete(oldest);
+    }
   }
 
   snapshot(sessionId: string): SessionTurnSnapshot {
@@ -234,21 +254,37 @@ export class SessionTurnRuntimeState {
     return this.sessions.get(sessionId)?.endedTurnIds.has(turnId) ?? false;
   }
 
-  markTurnStarted(sessionId: string, turnId: string): void {
+  /** 记录实时轮次活动，用于判断旧历史快照晚到时是否应保留该轮消息。 */
+  noteTurnActivity(sessionId: string, turnId: string): void {
     const entry = this.ensure(sessionId);
-    entry.endedTurnIds.delete(turnId);
+    this.recordTurnEpoch(entry, turnId);
+  }
+
+  isTurnAfterSnapshot(sessionId: string, turnId: string, snap: SessionTurnSnapshot): boolean {
+    if (snap.sessionId !== sessionId) return false;
+    const turnEpoch = this.sessions.get(sessionId)?.turnEpochs.get(turnId);
+    return typeof turnEpoch === "number" && turnEpoch > snap.epoch;
+  }
+
+  /**
+   * 标记轮次开始。终态优先：已结束轮次拒绝被迟到的 turn_started 或 HTTP 发送回执复活为运行中。
+   */
+  markTurnStarted(sessionId: string, turnId: string): boolean {
+    const entry = this.ensure(sessionId);
+    if (entry.endedTurnIds.has(turnId)) return false;
     if (entry.activeTurnId !== turnId) {
       entry.activeTurnId = turnId;
       if (entry.stoppingTurnId !== turnId) entry.stoppingTurnId = null;
     }
-    entry.epoch += 1;
+    this.recordTurnEpoch(entry, turnId);
+    return true;
   }
 
   markTurnStopping(sessionId: string, turnId: string): void {
     const entry = this.ensure(sessionId);
     if (entry.endedTurnIds.has(turnId)) return;
     entry.stoppingTurnId = turnId;
-    entry.epoch += 1;
+    this.recordTurnEpoch(entry, turnId);
   }
 
   clearStopping(sessionId: string, turnId: string): void {
@@ -269,7 +305,7 @@ export class SessionTurnRuntimeState {
     }
     if (entry.activeTurnId === turnId) entry.activeTurnId = null;
     if (entry.stoppingTurnId === turnId) entry.stoppingTurnId = null;
-    entry.epoch += 1;
+    this.recordTurnEpoch(entry, turnId);
   }
 
   hydrateFromSnapshot(sessionId: string, activeTurnId: string | null): void {
@@ -308,10 +344,15 @@ export interface ReconcileHistoryTurnResult {
   stale: boolean;
 }
 
+function isTerminalAssistantEntry(entry: ChatEntry): boolean {
+  return entry.role === "assistant" && !entry.isStreaming && Boolean(entry.finishReason || entry.errorMessage);
+}
+
 /**
  * 以同一份会话轮次代次原子合并历史快照与实时流式态：
  * - 旧快照不能把已结束的新轮复活为 isStreaming / active；
- * - 旧快照在途期间新开始的流式轮次及其停止态必须保留，确保“停止”按钮不消失。
+ * - 旧快照在途期间新收到但旧快照尚未收录的轮次（含已完成终态轮次与流式轮次）必须按原顺序保留；
+ * - 终态优先，且确保“停止”按钮不因旧历史晚到而消失。
  */
 export function reconcileHistoryWithLiveTurnState({
   sessionId,
@@ -323,33 +364,48 @@ export function reconcileHistoryWithLiveTurnState({
   const stale = !runtimeState.matches(sessionId, requestSnapshot);
   const currentByTurnAssistant = new Map<string, ChatEntry>();
   const liveStreamingAssistants = new Map<string, ChatEntry>();
-  const liveUserByTurn = new Map<string, ChatEntry>();
 
   for (const entry of currentEntries) {
-    if (!entry.turnId) continue;
-    if (entry.role === "assistant") {
-      currentByTurnAssistant.set(entry.turnId, entry);
-      if (entry.isStreaming && !runtimeState.isTurnEnded(sessionId, entry.turnId)) {
-        liveStreamingAssistants.set(entry.turnId, entry);
-      }
-    } else if (entry.role === "user") {
-      liveUserByTurn.set(entry.turnId, entry);
+    if (!entry.turnId || entry.role !== "assistant") continue;
+    currentByTurnAssistant.set(entry.turnId, entry);
+    if (entry.isStreaming && !runtimeState.isTurnEnded(sessionId, entry.turnId)) {
+      liveStreamingAssistants.set(entry.turnId, entry);
     }
   }
 
+  let reloadedMaxSeq: number | null = null;
+  let newestReloadedAt = Number.NEGATIVE_INFINITY;
+  for (const entry of reloadedEntries) {
+    if (typeof entry.eventSeq === "number" && Number.isFinite(entry.eventSeq)) {
+      reloadedMaxSeq = reloadedMaxSeq === null ? entry.eventSeq : Math.max(reloadedMaxSeq, entry.eventSeq);
+    }
+    const timestamp = entry.createdAt ? Date.parse(entry.createdAt) : Number.NaN;
+    if (Number.isFinite(timestamp)) newestReloadedAt = Math.max(newestReloadedAt, timestamp);
+  }
+
+  const seenIds = new Set<string>();
   const seenAssistantTurns = new Set<string>();
   const seenUserTurns = new Set<string>();
   const merged: ChatEntry[] = reloadedEntries.map(entry => {
+    seenIds.add(entry.id);
     if (entry.role === "user" && !entry.imported && entry.turnId) {
       seenUserTurns.add(entry.turnId);
     }
     if (entry.role === "assistant" && entry.turnId) {
       seenAssistantTurns.add(entry.turnId);
       const local = currentByTurnAssistant.get(entry.turnId);
-      if (entry.isStreaming && runtimeState.isTurnEnded(sessionId, entry.turnId)) {
-        // 新轮结束后旧历史响应晚到：优先保留本地已结束条目，否则剥离运行态。
-        if (local && !local.isStreaming) return local;
-        return { ...entry, isStreaming: false };
+      const localEnded = runtimeState.isTurnEnded(sessionId, entry.turnId)
+        || Boolean(local && isTerminalAssistantEntry(local));
+      const reloadedTerminal = isTerminalAssistantEntry(entry);
+      if (localEnded) {
+        // 终态优先：本地已结束时，优先保留本地终态条目（尤其旧快照仍为流式或尚未带终态标记）。
+        if (local && (entry.isStreaming || !reloadedTerminal)) {
+          return local.isStreaming ? { ...local, isStreaming: false } : local;
+        }
+        return entry.isStreaming ? { ...entry, isStreaming: false } : entry;
+      }
+      if (reloadedTerminal) {
+        return entry;
       }
       const live = liveStreamingAssistants.get(entry.turnId);
       if (live && entry.isStreaming) {
@@ -359,25 +415,59 @@ export function reconcileHistoryWithLiveTurnState({
     return entry;
   });
 
-  // 保留请求在途期间新启动且旧快照尚未收录的流式回合（含其用户消息）。
-  const newestReloadedAt = reloadedEntries.reduce((latest, entry) => {
-    const timestamp = entry.createdAt ? Date.parse(entry.createdAt) : Number.NaN;
-    return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
-  }, Number.NEGATIVE_INFINITY);
-  for (const [turnId, live] of liveStreamingAssistants) {
-    if (seenAssistantTurns.has(turnId)) continue;
-    const liveAt = live.createdAt ? Date.parse(live.createdAt) : Number.NaN;
-    const stillNewest = stale
-      || !Number.isFinite(newestReloadedAt)
-      || !Number.isFinite(liveAt)
-      || liveAt >= newestReloadedAt;
-    if (!stillNewest) continue;
-    const liveUser = liveUserByTurn.get(turnId);
-    if (liveUser && !seenUserTurns.has(turnId)) {
-      merged.push(liveUser);
-      seenUserTurns.add(turnId);
+  // 按原始顺序补回请求发出后新收到、且旧快照完全未收录的消息（包括已完成轮次与运行中轮次）。
+  for (const entry of currentEntries) {
+    if (seenIds.has(entry.id)) continue;
+    const isUnconfirmedOptimistic = entry.role === "user"
+      && !entry.imported
+      && !entry.turnId
+      && entry.id.startsWith("user-opt-");
+    if (isUnconfirmedOptimistic) {
+      merged.push(entry);
+      seenIds.add(entry.id);
+      continue;
     }
-    merged.push(live);
+
+    const hasNewerSeq = reloadedMaxSeq !== null
+      && typeof entry.eventSeq === "number"
+      && Number.isFinite(entry.eventSeq)
+      && entry.eventSeq > reloadedMaxSeq;
+
+    if (!entry.turnId) {
+      if (hasNewerSeq) {
+        merged.push(entry);
+        seenIds.add(entry.id);
+      }
+      continue;
+    }
+
+    if (entry.role === "user" && !entry.imported && seenUserTurns.has(entry.turnId)) continue;
+    if (entry.role === "assistant" && seenAssistantTurns.has(entry.turnId)) continue;
+
+    const afterSnapshot = runtimeState.isTurnAfterSnapshot(sessionId, entry.turnId, requestSnapshot);
+    let fallbackStreamingNew = false;
+    if (!afterSnapshot && !hasNewerSeq && liveStreamingAssistants.has(entry.turnId)) {
+      const live = liveStreamingAssistants.get(entry.turnId)!;
+      const liveAt = live.createdAt ? Date.parse(live.createdAt) : Number.NaN;
+      fallbackStreamingNew = stale
+        || !Number.isFinite(newestReloadedAt)
+        || !Number.isFinite(liveAt)
+        || liveAt >= newestReloadedAt;
+    }
+    if (!afterSnapshot && !hasNewerSeq && !fallbackStreamingNew) continue;
+
+    const retained = entry.role === "assistant"
+      && entry.isStreaming
+      && runtimeState.isTurnEnded(sessionId, entry.turnId)
+      ? { ...entry, isStreaming: false }
+      : entry;
+    merged.push(retained);
+    seenIds.add(retained.id);
+    if (retained.role === "user" && !retained.imported && retained.turnId) {
+      seenUserTurns.add(retained.turnId);
+    } else if (retained.role === "assistant" && retained.turnId) {
+      seenAssistantTurns.add(retained.turnId);
+    }
   }
 
   if (stale) {
@@ -391,7 +481,12 @@ export function reconcileHistoryWithLiveTurnState({
     };
   }
 
-  const runningEntry = merged.find(entry => entry.role === "assistant" && entry.isStreaming && entry.turnId);
+  const runningEntry = merged.find(
+    entry => entry.role === "assistant"
+      && entry.isStreaming
+      && entry.turnId
+      && !runtimeState.isTurnEnded(sessionId, entry.turnId)
+  );
   const nextStreamingTurnId = runningEntry?.turnId ?? null;
   const currentStopping = runtimeState.getStoppingTurnId(sessionId);
   const nextStoppingTurnId = currentStopping && currentStopping === nextStreamingTurnId ? currentStopping : null;

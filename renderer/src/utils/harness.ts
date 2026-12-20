@@ -946,12 +946,15 @@ export function projectEventsToChatEntries(
   const endedEntries = new Set<ChatEntry>();
 
   /** 获取或创建与 turnId 关联的助手条目 */
-  const ensureAssistantEntry = (turnId: string | undefined, createdAt: string): ChatEntry => {
+  const ensureAssistantEntry = (turnId: string | undefined, createdAt: string, eventSeq?: number): ChatEntry => {
     if (turnId && turnEntryMap.has(turnId)) {
-      return turnEntryMap.get(turnId)!;
+      const existing = turnEntryMap.get(turnId)!;
+      if (typeof eventSeq === "number") existing.eventSeq = Math.max(existing.eventSeq ?? eventSeq, eventSeq);
+      return existing;
     }
     const last = entries[entries.length - 1];
     if (!turnId && last && last.role === "assistant" && !last.finishReason) {
+      if (typeof eventSeq === "number") last.eventSeq = Math.max(last.eventSeq ?? eventSeq, eventSeq);
       return last;
     }
     const entry: ChatEntry = {
@@ -962,7 +965,8 @@ export function projectEventsToChatEntries(
       toolCalls: [],
       subagents: [],
       approvals: [],
-      createdAt
+      createdAt,
+      ...(typeof eventSeq === "number" ? { eventSeq } : {})
     };
     entries.push(entry);
     if (turnId) turnEntryMap.set(turnId, entry);
@@ -975,7 +979,7 @@ export function projectEventsToChatEntries(
 
     if (ev.type === "turn_instruction") {
       if (turnId && typeof p.id === "string" && typeof p.content === "string") {
-        const entry = ensureAssistantEntry(turnId, ev.createdAt);
+        const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
         (entry.instructions ??= []).push({ id: p.id, content: p.content });
       }
       continue;
@@ -1006,6 +1010,7 @@ export function projectEventsToChatEntries(
         ...(importSource ? { importSource } : {}),
         toolCalls: [],
         approvals: [],
+        eventSeq: ev.seq,
         createdAt: ev.createdAt
       });
       continue;
@@ -1039,13 +1044,14 @@ export function projectEventsToChatEntries(
         },
         toolCalls: [],
         approvals: [],
+        eventSeq: ev.seq,
         createdAt: ev.createdAt
       });
       continue;
     }
 
     if (ev.type === "harness_resume_fallback" && turnId) {
-      const entry = harnessResumeFallbackEntry(turnId, ev.createdAt);
+      const entry = { ...harnessResumeFallbackEntry(turnId, ev.createdAt), eventSeq: ev.seq };
       const turnIndex = entries.findIndex((item) => item.role === "assistant" && item.turnId === turnId);
       if (turnIndex < 0) entries.push(entry);
       else entries.splice(turnIndex, 0, entry);
@@ -1053,7 +1059,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "turn_started") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       if (typeof p.modelId === "string") entry.modelId = p.modelId;
       if (typeof p.scene === "string") entry.scene = p.scene as SceneType;
       if (typeof p.harnessId === "string" && p.harnessId.trim()) {
@@ -1077,6 +1083,7 @@ export function projectEventsToChatEntries(
           ...(importSource ? { harnessId: importSource.harnessId, importSource } : {}),
           toolCalls: [],
           approvals: [],
+          eventSeq: ev.seq,
           createdAt: ev.createdAt
         } as ChatEntry;
         // 旧版补救逻辑可能给已有本地轮次事件补了 imported 标记。
@@ -1093,7 +1100,7 @@ export function projectEventsToChatEntries(
         }
         continue;
       }
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const chunk =
         typeof p.delta === "string"
           ? p.delta
@@ -1110,7 +1117,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "reasoning_delta" || ev.type === "reasoning") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const chunk =
         typeof p.delta === "string"
           ? p.delta
@@ -1122,7 +1129,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "tool_call") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : ev.id;
       if (!entry.toolCalls.some((t) => t.callId === callId)) {
         entry.toolCalls.push({
@@ -1138,7 +1145,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "tool_result") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : "";
       const target = entry.toolCalls.find((t) => t.callId === callId);
       const ok = Boolean(p.ok);
@@ -1167,7 +1174,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "subagent_started") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const subagentId = typeof p.subagentId === "string" ? p.subagentId : ev.id;
       const list = entry.subagents ?? (entry.subagents = []);
       if (!list.some((s) => s.subagentId === subagentId)) {
@@ -1183,7 +1190,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "subagent_completed") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const subagentId = typeof p.subagentId === "string" ? p.subagentId : "";
       const ok = Boolean(p.ok);
       const list = entry.subagents ?? (entry.subagents = []);
@@ -1209,7 +1216,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "approval_required") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const approvalId = typeof p.approvalId === "string" ? p.approvalId : ev.id;
       const applicants = Array.isArray(p.applicants)
         ? p.applicants.flatMap((item): ApprovalApplicant[] => {
@@ -1245,7 +1252,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "approval_resolved") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const approvalId = typeof p.approvalId === "string" ? p.approvalId : "";
       const card = entry.approvals.find((a) => a.approvalId === approvalId);
       if (card && (p.decision === "allow_once" || p.decision === "allow_session" || p.decision === "reject")) {
@@ -1258,7 +1265,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "turn_error") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
       entry.isStreaming = false;
       endedEntries.add(entry);
@@ -1266,7 +1273,7 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "turn_completed") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       if (typeof p.answerStart === "number") entry.answerStart = p.answerStart;
       entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
       if (p.stepLimitReached === true) entry.stepLimitReached = true;
@@ -1302,6 +1309,7 @@ export function projectEventsToChatEntries(
         compactAuto: Boolean(p.auto),
         toolCalls: [],
         approvals: [],
+        eventSeq: ev.seq,
         createdAt: ev.createdAt
       });
       continue;
@@ -1314,7 +1322,7 @@ export function projectEventsToChatEntries(
 
     // 兜底处理纯 assistant 文本事件
     if (ev.role === "assistant") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const text = typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "";
       if (text) entry.content += text;
     }

@@ -324,3 +324,79 @@ test("新建会话复用审批重试与提示，不再只查一次就卡住发�
   assert.match(store, /primeSessionApprovals\(sid\);/u);
   assert.match(store, /primeSessionApprovals\(created\.id\);/u);
 });
+
+test("旧历史响应晚到且完全不含刚完成的实时轮次时，保留新提问与完整回答且保持终态", () => {
+  const runtimeState = new SessionTurnRuntimeState();
+  const snapBefore = runtimeState.snapshot("s1");
+  runtimeState.noteTurnActivity("s1", "t-done");
+  runtimeState.markTurnStarted("s1", "t-done");
+  runtimeState.markTurnEnded("s1", "t-done");
+
+  const merged = reconcileHistoryWithLiveTurnState({
+    sessionId: "s1",
+    requestSnapshot: snapBefore,
+    runtimeState,
+    currentEntries: [
+      { id: "ev-u-old", role: "user", turnId: "t-old", content: "旧提问", eventSeq: 1, toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:00.000Z" },
+      { id: "turn-t-old", role: "assistant", turnId: "t-old", content: "旧回答", eventSeq: 2, isStreaming: false, finishReason: "stop", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:01.000Z" },
+      { id: "user-t-done", role: "user", turnId: "t-done", content: "新提问", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:01:00.000Z" },
+      { id: "turn-t-done", role: "assistant", turnId: "t-done", content: "完整回答", isStreaming: false, finishReason: "stop", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:01:01.000Z" }
+    ],
+    reloadedEntries: [
+      { id: "ev-u-old", role: "user", turnId: "t-old", content: "旧提问", eventSeq: 1, toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:00.000Z" },
+      { id: "turn-t-old", role: "assistant", turnId: "t-old", content: "旧回答", eventSeq: 2, isStreaming: false, finishReason: "stop", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:01.000Z" }
+    ]
+  });
+
+  assert.equal(merged.stale, true);
+  assert.equal(merged.streamingTurnId, null);
+  assert.equal(merged.stoppingTurnId, null);
+  assert.deepEqual(merged.entries.map(item => item.id), ["ev-u-old", "turn-t-old", "user-t-done", "turn-t-done"]);
+  assert.equal(merged.entries[3].content, "完整回答");
+  assert.equal(merged.entries[3].isStreaming, false);
+  assert.equal(merged.entries[3].finishReason, "stop");
+});
+
+test("旧历史晚到期间先完成一轮再开始新流式轮并停止，两轮消息与停止态均按顺序保留", () => {
+  const runtimeState = new SessionTurnRuntimeState();
+  const snapBefore = runtimeState.snapshot("s1");
+  runtimeState.noteTurnActivity("s1", "t1");
+  runtimeState.markTurnStarted("s1", "t1");
+  runtimeState.markTurnEnded("s1", "t1");
+  runtimeState.noteTurnActivity("s1", "t2");
+  runtimeState.markTurnStarted("s1", "t2");
+  runtimeState.markTurnStopping("s1", "t2");
+
+  const merged = reconcileHistoryWithLiveTurnState({
+    sessionId: "s1",
+    requestSnapshot: snapBefore,
+    runtimeState,
+    currentEntries: [
+      { id: "user-t1", role: "user", turnId: "t1", content: "提问1", toolCalls: [], approvals: [] },
+      { id: "turn-t1", role: "assistant", turnId: "t1", content: "回答1", isStreaming: false, finishReason: "stop", toolCalls: [], approvals: [] },
+      { id: "user-t2", role: "user", turnId: "t2", content: "提问2", toolCalls: [], approvals: [] },
+      { id: "turn-t2", role: "assistant", turnId: "t2", content: "回答2流式中", isStreaming: true, toolCalls: [], approvals: [] }
+    ],
+    reloadedEntries: []
+  });
+
+  assert.equal(merged.stale, true);
+  assert.equal(merged.streamingTurnId, "t2");
+  assert.equal(merged.stoppingTurnId, "t2");
+  assert.deepEqual(merged.entries.map(item => item.id), ["user-t1", "turn-t1", "user-t2", "turn-t2"]);
+  assert.equal(merged.entries[1].isStreaming, false);
+  assert.equal(merged.entries[3].isStreaming, true);
+});
+
+test("终态优先：发送回执或 turn_started 晚于结束事件时不能把旧轮重新标成运行中", () => {
+  const runtimeState = new SessionTurnRuntimeState();
+  runtimeState.markTurnEnded("s1", "t-fast");
+  assert.equal(runtimeState.markTurnStarted("s1", "t-fast"), false);
+  assert.equal(runtimeState.isTurnEnded("s1", "t-fast"), true);
+  assert.equal(runtimeState.getActiveTurnId("s1"), null);
+
+  const store = read("../src/stores/workbench.tsx");
+  assert.match(store, /if \(!sessionTurnRuntimeRef\.current!\.markTurnStarted\(sid, p\.turnId\)\) return;/u);
+  assert.match(store, /const alreadyEnded = turnRuntime\.isTurnEnded\(targetSessionId, res\.turnId\);[\s\S]{0,200}if \(!alreadyEnded && turnRuntime\.markTurnStarted\(targetSessionId, res\.turnId\)\)/u);
+  assert.match(store, /if \(alreadyEnded \|\| updated\.some\(\(e\) => e\.turnId === res\.turnId && e\.role === "assistant"\)\)/u);
+});

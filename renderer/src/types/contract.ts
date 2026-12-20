@@ -358,6 +358,8 @@ export interface ChatEntry {
   /** true 表示当前轮次达到步数上限并生成阶段性总结 */
   stepLimitReached?: boolean;
   isStreaming?: boolean;
+  /** 落库事件序号（用于历史快照与实时流顺序兜底判断） */
+  eventSeq?: number;
   createdAt?: string;
   compactedBeforeSeq?: number;
   compactedCount?: number;

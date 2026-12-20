@@ -1272,6 +1272,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (nextHistory) setHistory({ ...nextHistory, loading: false });
       const runtimeState = sessionTurnRuntimeRef.current!;
       const liveBase = streamBatchRef.current ? streamBatchRef.current.peek(chatEntriesRef.current) : chatEntriesRef.current;
+      // 合并前先刷盘尚未应用的流式正文，确保旧历史快照不会覆盖刚到达的实时增量。
+      streamBatchRef.current?.flush();
       const previewMerged = reconcileHistoryWithLiveTurnState({
         sessionId,
         currentEntries: liveBase,
@@ -1603,6 +1605,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onUserMessage: (p) => {
         if (activeSessionIdRef.current !== sid) return;
+        if (p.turnId) sessionTurnRuntimeRef.current!.noteTurnActivity(sid, p.turnId);
         const normalizedAttachments = normalizeEventAttachments(p.attachments, p.attachedFiles);
         setChatEntries((prev) => {
           // 按 turnId 去重，避免乐观消息与 SSE user_message 重复出现
@@ -1677,7 +1680,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
         clearLocalStreamRate(p.sessionId);
-        sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId);
+        // 终态优先：已结束轮次忽略迟到的 turn_started，避免重新标记为运行中。
+        if (!sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId)) return;
         setStreamingTurnId(p.turnId);
         const turnHarness = p.harnessId ? normalizeHarnessId(p.harnessId) : undefined;
         setChatEntries((prev) => {
@@ -4022,24 +4026,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (res && activeSessionIdRef.current === targetSessionId) {
-          sessionTurnRuntimeRef.current!.markTurnStarted(targetSessionId, res.turnId);
-          setStreamingTurnId(res.turnId);
+          const turnRuntime = sessionTurnRuntimeRef.current!;
+          const alreadyEnded = turnRuntime.isTurnEnded(targetSessionId, res.turnId);
+          // 终态优先：HTTP 发送回执晚于结束事件时，不得把已结束轮次重新标回运行中。
+          if (!alreadyEnded && turnRuntime.markTurnStarted(targetSessionId, res.turnId)) {
+            setStreamingTurnId(res.turnId);
+          }
           // 绑定 turnId 并切换为服务端附件 URL，随后释放草稿期本地 objectURL
           setChatEntries((prev) => {
-            const updated = prev.map((e) => {
-              if (e.id !== optimisticId) return e;
-              const settledAttachments = e.attachments?.map((att) =>
-                att.kind === "image" && isServerAttachmentId(att.id)
-                  ? { ...att, previewUrl: undefined }
-                  : att
-              );
-              return {
-                ...e,
-                turnId: res.turnId,
-                ...(settledAttachments ? { attachments: settledAttachments } : {})
-              };
-            });
-            if (updated.some((e) => e.turnId === res.turnId && e.role === "assistant")) {
+            const hasConfirmedUserForTurn = prev.some(
+              (e) => e.id !== optimisticId && e.role === "user" && e.turnId === res.turnId
+            );
+            const updated = hasConfirmedUserForTurn
+              ? prev.filter((e) => e.id !== optimisticId)
+              : prev.map((e) => {
+                  if (e.id !== optimisticId) return e;
+                  const settledAttachments = e.attachments?.map((att) =>
+                    att.kind === "image" && isServerAttachmentId(att.id)
+                      ? { ...att, previewUrl: undefined }
+                      : att
+                  );
+                  return {
+                    ...e,
+                    turnId: res.turnId,
+                    ...(settledAttachments ? { attachments: settledAttachments } : {})
+                  };
+                });
+            if (alreadyEnded || updated.some((e) => e.turnId === res.turnId && e.role === "assistant")) {
               return updated;
             }
             return [
