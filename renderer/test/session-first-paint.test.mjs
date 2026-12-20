@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  MAX_CACHE_RECONCILE_PAGES,
   reconcileCachedTimeline,
+  reconcileHistoryWithLiveTurnState,
   SessionLoadEpoch,
-  SessionMessageCache
+  SessionMessageCache,
+  SessionTurnRuntimeState
 } from "../src/utils/sessionMessages.ts";
+import {
+  resolveFollowOnNewContent,
+  shouldCaptureChatScroll,
+  shouldFollowChatBottom
+} from "../src/utils/chatScroll.ts";
 
 function entry(id) {
   return { id, role: "user", content: id, createdAt: "2026-12-20T00:00:00.000Z" };
@@ -102,12 +110,179 @@ test("消息快照只在审批列表已确认时收敛历史卡片，加载中�
   const store = read("../src/stores/workbench.tsx");
   assert.match(
     store,
-    /approvalLoadStateRef\.current === "ready"\s*\? reconcileChatEntriesWithActiveApprovals\(preserved, pendingApprovalsRef\.current\)\s*: preserved/u
+    /approvalLoadStateRef\.current === "ready"\s*\? reconcileChatEntriesWithActiveApprovals\(reconciled\.entries, pendingApprovalsRef\.current\)\s*: reconciled\.entries/u
   );
   assert.match(
     store,
     /setPendingApprovals\(next\);\s*setApprovalLoadState\("ready"\);\s*setResolvingApprovalIds/u
   );
+});
+
+test("发送后 A→B→A 按会话+类型+turnId 仅去重本地临时用户消息，不误合并导入/引导/未确认草稿", () => {
+  const cached = {
+    liveEntries: [
+      { id: "user-opt-1", role: "user", turnId: "t1", content: "提问1", toolCalls: [], approvals: [] },
+      { id: "turn-t1", role: "assistant", turnId: "t1", content: "回复1", toolCalls: [], approvals: [] }
+    ],
+    history: { before: null, pages: [] }
+  };
+  const reconciled = reconcileCachedTimeline(cached, [
+    {
+      entries: [
+        { id: "ev-uuid-1", role: "user", turnId: "t1", content: "提问1", toolCalls: [], approvals: [] },
+        { id: "turn-t1", role: "assistant", turnId: "t1", content: "回复1", toolCalls: [], approvals: [] }
+      ],
+      before: null
+    }
+  ], true, "session-a");
+  assert.ok(reconciled);
+  assert.deepEqual(reconciled.history.pages, []);
+  assert.deepEqual(reconciled.liveEntries.map(item => item.id), ["ev-uuid-1", "turn-t1"]);
+
+  // 导入历史与未确认草稿（无 turnId）不得被 turnId 兜底误合并
+  const withImportedAndDraft = {
+    liveEntries: [
+      { id: "imp-1", role: "user", turnId: "t1", imported: true, content: "导入1", toolCalls: [], approvals: [] },
+      { id: "user-opt-draft", role: "user", content: "未确认草稿", toolCalls: [], approvals: [] },
+      { id: "user-opt-2", role: "user", turnId: "t2", content: "已确认2", toolCalls: [], approvals: [] }
+    ],
+    history: { before: null, pages: [] }
+  };
+  const preserved = reconcileCachedTimeline(withImportedAndDraft, [
+    {
+      entries: [
+        { id: "ev-uuid-2", role: "user", turnId: "t2", content: "已确认2", toolCalls: [], approvals: [] },
+        { id: "turn-t2", role: "assistant", turnId: "t2", content: "回复2", toolCalls: [], approvals: [] }
+      ],
+      before: 10
+    }
+  ], false, "session-a");
+  assert.ok(preserved);
+  assert.deepEqual(
+    preserved.history.pages.flat().map(item => item.id),
+    ["imp-1", "user-opt-draft"]
+  );
+  assert.deepEqual(preserved.liveEntries.map(item => item.id), ["ev-uuid-2", "turn-t2"]);
+
+  // 同一轮的多条引导（服务端不同 event ID）不会被误合并
+  const guideCache = {
+    liveEntries: [
+      { id: "ev-guide-1", role: "user", turnId: "t3", content: "引导1", toolCalls: [], approvals: [] },
+      { id: "ev-guide-2", role: "user", turnId: "t3", content: "引导2", toolCalls: [], approvals: [] }
+    ],
+    history: { before: null, pages: [] }
+  };
+  const guideMerged = reconcileCachedTimeline(guideCache, [
+    {
+      entries: [
+        { id: "ev-guide-2", role: "user", turnId: "t3", content: "引导2", toolCalls: [], approvals: [] },
+        { id: "ev-guide-3", role: "user", turnId: "t3", content: "引导3", toolCalls: [], approvals: [] }
+      ],
+      before: 20
+    }
+  ], false, "session-a");
+  assert.ok(guideMerged);
+  assert.deepEqual(guideMerged.history.pages.flat().map(item => item.id), ["ev-guide-1"]);
+  assert.deepEqual(guideMerged.liveEntries.map(item => item.id), ["ev-guide-2", "ev-guide-3"]);
+});
+
+test("后台新增超过追赶上限 5 页时仅展示权威新页并保留向上翻页游标，不拼不连续区段", () => {
+  assert.equal(MAX_CACHE_RECONCILE_PAGES, 5);
+  const cached = {
+    liveEntries: [entry("old-1")],
+    history: { before: 0, pages: [] }
+  };
+  const fetchedFivePages = Array.from({ length: 5 }, (_, idx) => ({
+    entries: [entry(`new-${5 - idx}`)],
+    before: (5 - idx) * 10
+  }));
+  assert.equal(reconcileCachedTimeline(cached, fetchedFivePages, false, "s1"), null);
+  const fallback = reconcileCachedTimeline(cached, fetchedFivePages, true, "s1");
+  assert.ok(fallback);
+  assert.equal(fallback.history.before, 10);
+  const ids = fallback.history.pages.flat().concat(fallback.liveEntries).map(item => item.id);
+  assert.deepEqual(ids, ["new-1", "new-2", "new-3", "new-4", "new-5"]);
+  assert.equal(ids.includes("old-1"), false);
+});
+
+test("旧历史响应晚到时序 1：新轮开始并进入停止态后，旧响应不能清空 active/stopping 或流式正文", () => {
+  const runtimeState = new SessionTurnRuntimeState();
+  const snapBefore = runtimeState.snapshot("s1");
+  runtimeState.markTurnStarted("s1", "t-new");
+  runtimeState.markTurnStopping("s1", "t-new");
+
+  const merged = reconcileHistoryWithLiveTurnState({
+    sessionId: "s1",
+    requestSnapshot: snapBefore,
+    runtimeState,
+    currentEntries: [
+      { id: "ev-u-new", role: "user", turnId: "t-new", content: "新提问", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:01:00.000Z" },
+      { id: "turn-t-new", role: "assistant", turnId: "t-new", content: "流式内容...", isStreaming: true, toolCalls: [], approvals: [], createdAt: "2026-12-20T00:01:01.000Z" }
+    ],
+    reloadedEntries: [
+      { id: "ev-u-old", role: "user", turnId: "t-old", content: "旧提问", toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:00.000Z" },
+      { id: "turn-t-old", role: "assistant", turnId: "t-old", content: "旧回复", isStreaming: false, toolCalls: [], approvals: [], createdAt: "2026-12-20T00:00:01.000Z" }
+    ]
+  });
+
+  assert.equal(merged.stale, true);
+  assert.equal(merged.streamingTurnId, "t-new");
+  assert.equal(merged.stoppingTurnId, "t-new");
+  assert.ok(merged.entries.some(item => item.id === "turn-t-new" && item.content === "流式内容..." && item.isStreaming));
+  assert.ok(merged.entries.some(item => item.id === "ev-u-new"));
+});
+
+test("旧历史响应晚到时序 2：新轮结束后，旧运行中快照不能恢复为运行态", () => {
+  const runtimeState = new SessionTurnRuntimeState();
+  runtimeState.markTurnStarted("s1", "t-run");
+  const snapWhileRunning = runtimeState.snapshot("s1");
+  runtimeState.markTurnEnded("s1", "t-run");
+
+  const merged = reconcileHistoryWithLiveTurnState({
+    sessionId: "s1",
+    requestSnapshot: snapWhileRunning,
+    runtimeState,
+    currentEntries: [
+      { id: "turn-t-run", role: "assistant", turnId: "t-run", content: "已完成正文", isStreaming: false, finishReason: "stop", toolCalls: [], approvals: [] }
+    ],
+    reloadedEntries: [
+      { id: "turn-t-run", role: "assistant", turnId: "t-run", content: "旧半截正文", isStreaming: true, toolCalls: [], approvals: [] }
+    ]
+  });
+
+  assert.equal(merged.stale, true);
+  assert.equal(merged.streamingTurnId, null);
+  assert.equal(merged.stoppingTurnId, null);
+  assert.equal(merged.entries[0].isStreaming, false);
+  assert.equal(merged.entries[0].content, "已完成正文");
+});
+
+test("上滚阅读时不跳底，原本贴底时才跟随新输出，且加载骨架期间不覆写滚动位置", () => {
+  assert.equal(shouldCaptureChatScroll(true), false);
+  assert.equal(shouldCaptureChatScroll(false), true);
+  assert.equal(shouldFollowChatBottom(40), true);
+  assert.equal(shouldFollowChatBottom(240), false);
+  assert.equal(
+    resolveFollowOnNewContent({ sessionChanged: false, loadingSessionMessages: false, stickToBottom: false }),
+    "preserve-position"
+  );
+  assert.equal(
+    resolveFollowOnNewContent({ sessionChanged: false, loadingSessionMessages: false, stickToBottom: true }),
+    "follow-bottom"
+  );
+  assert.equal(
+    resolveFollowOnNewContent({ sessionChanged: true, loadingSessionMessages: true, stickToBottom: false }),
+    "skip"
+  );
+});
+
+test("加载失败不写空快照覆盖有效缓存，删除会话和工作空间清理缓存与代次", () => {
+  const store = read("../src/stores/workbench.tsx");
+  assert.match(store, /if \(!activeSessionId \|\| loadingSessionMessages \|\| !hydratedSessionIdsRef\.current\.has\(activeSessionId\)\) return;/u);
+  assert.match(store, /hydratedSessionIdsRef\.current\.add\(sessionId\);/u);
+  assert.match(store, /hydratedSessionIdsRef\.current\.add\(created\.id\);/u);
+  assert.match(store, /sessionMessageCacheRef\.current!\.delete\(sid\);\s*hydratedSessionIdsRef\.current\.delete\(sid\);\s*sessionTurnRuntimeRef\.current!\.deleteSession\(sid\);/u);
+  assert.match(store, /pagesFetched < MAX_CACHE_RECONCILE_PAGES/u);
 });
 
 test("导入会话在切换前记录旧会话 ID，避免把旧消息错写进新会话缓存", () => {

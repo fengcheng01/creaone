@@ -169,7 +169,6 @@ import {
   normalizeDefaultHarnessId,
   normalizeEventAttachments,
   normalizeHarnessId,
-  preserveStreamingTurns,
   projectEventsToChatEntries,
   resolveDefaultHarnessId,
   resolveHarnessDisplayMeta,
@@ -218,11 +217,15 @@ import {
 } from "../utils/approvals";
 import { ApprovalSnapshotCoordinator } from "../utils/approvalSync";
 import {
+  MAX_CACHE_RECONCILE_PAGES,
   reconcileCachedTimeline,
+  reconcileHistoryWithLiveTurnState,
   SessionLoadEpoch,
   SessionMessageCache,
+  SessionTurnRuntimeState,
   type FetchedHistoryEntries,
-  type SessionMessageSnapshot
+  type SessionMessageSnapshot,
+  type SessionTurnSnapshot
 } from "../utils/sessionMessages";
 import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
@@ -535,6 +538,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionLoadEpochRef.current ??= new SessionLoadEpoch();
   const sessionMessageCacheRef = useRef<SessionMessageCache | null>(null);
   sessionMessageCacheRef.current ??= new SessionMessageCache(12);
+  const hydratedSessionIdsRef = useRef<Set<string>>(new Set());
+  const sessionTurnRuntimeRef = useRef<SessionTurnRuntimeState | null>(null);
+  sessionTurnRuntimeRef.current ??= new SessionTurnRuntimeState();
   const sessionDetailAbortRef = useRef<AbortController | null>(null);
   /** 同步更新活跃会话 Ref 并立即中断旧会话详情请求与待应用的流式增量，消除切换竞态。 */
   const switchActiveSessionId = useCallback((nextId: string | null) => {
@@ -548,7 +554,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [clearApprovalResync]);
 
   useEffect(() => {
-    if (!activeSessionId || loadingSessionMessages) return;
+    if (!activeSessionId || loadingSessionMessages || !hydratedSessionIdsRef.current.has(activeSessionId)) return;
     sessionMessageCacheRef.current!.set(activeSessionId, {
       liveEntries: chatEntries,
       history
@@ -1044,7 +1050,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     // 缓存必须写到消息真正所属的会话；切换会话后再重置时，调用方需传入旧会话 ID，
     // 否则会把旧消息错写到新会话，导致导入/切换首屏短暂显示上一个会话的内容。
     const ownerSessionId = cacheSessionId === undefined ? activeSessionIdRef.current : cacheSessionId;
-    if (ownerSessionId && !loadingSessionMessagesRef.current) {
+    if (ownerSessionId && !loadingSessionMessagesRef.current && hydratedSessionIdsRef.current.has(ownerSessionId)) {
       sessionMessageCacheRef.current!.set(ownerSessionId, {
         liveEntries: chatEntriesRef.current,
         history: historyRef.current
@@ -1212,9 +1218,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const applyMessageSnapshot = (
       snapshot: SessionMessageSnapshot,
       page: Awaited<ReturnType<typeof apiClient.historyPage>>,
-      nextHistory: Pick<HistoryState, "before" | "pages"> | null
+      nextHistory: Pick<HistoryState, "before" | "pages"> | null,
+      turnSnapshot: SessionTurnSnapshot
     ) => {
       if (!current()) return;
+      hydratedSessionIdsRef.current.add(sessionId);
       const events = page.context.concat(page.events);
       const entries = [...snapshot.liveEntries];
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
@@ -1248,12 +1256,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setHarnessModelsMap((prev) => ({ ...prev, [hId]: { sessionId, modelId: mId } }));
       }
       if (nextHistory) setHistory({ ...nextHistory, loading: false });
-      // 断线重连或缓存补齐都不得清空仍在流式输出回合已收到的内容。
+      const runtimeState = sessionTurnRuntimeRef.current!;
+      const liveBase = streamBatchRef.current ? streamBatchRef.current.peek(chatEntriesRef.current) : chatEntriesRef.current;
+      const previewMerged = reconcileHistoryWithLiveTurnState({
+        sessionId,
+        currentEntries: liveBase,
+        reloadedEntries: entries,
+        requestSnapshot: turnSnapshot,
+        runtimeState
+      });
+      // 用同一会话与轮次代次原子同步消息、运行态与停止态，避免旧历史晚到清空“停止”或复活已结束轮。
       setChatEntries((prev) => {
-        const preserved = preserveStreamingTurns(prev, entries);
+        const reconciled = reconcileHistoryWithLiveTurnState({
+          sessionId,
+          currentEntries: prev,
+          reloadedEntries: entries,
+          requestSnapshot: turnSnapshot,
+          runtimeState
+        });
         return approvalLoadStateRef.current === "ready"
-          ? reconcileChatEntriesWithActiveApprovals(preserved, pendingApprovalsRef.current)
-          : preserved;
+          ? reconcileChatEntriesWithActiveApprovals(reconciled.entries, pendingApprovalsRef.current)
+          : reconciled.entries;
       });
       const previews = extractArtifactPreviewsFromEvents(events);
       setSessionEvents(
@@ -1264,9 +1287,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       );
       setTablePreviews(previews.tables);
       setReviewChecklists(previews.reviews);
-      const runningEntry = entries.find((e) => e.isStreaming && e.turnId);
-      setStreamingTurnId(runningEntry?.turnId ?? null);
-      if (!runningEntry) setStoppingTurnId(null);
+      setStreamingTurnId(previewMerged.streamingTurnId);
+      setStoppingTurnId(previewMerged.stoppingTurnId);
       setLoadingSessionMessages(false);
     };
 
@@ -1276,6 +1298,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const historyTask = (async () => {
         try {
+          const turnSnapshot = sessionTurnRuntimeRef.current!.snapshot(sessionId);
           const firstPage = await apiClient.historyPage(sessionId, undefined, signal);
           if (!current()) return;
           updateUsage(sessionId, firstPage.usage);
@@ -1284,7 +1307,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             applyMessageSnapshot(
               { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } },
               firstPage,
-              null
+              null,
+              turnSnapshot
             );
             return;
           }
@@ -1292,7 +1316,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             applyMessageSnapshot(
               { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } },
               firstPage,
-              { before: firstPage.before, pages: [] }
+              { before: firstPage.before, pages: [] },
+              turnSnapshot
             );
             return;
           }
@@ -1302,8 +1327,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             before: firstPage.before
           }];
           let cursor = firstPage.before;
-          let connected = reconcileCachedTimeline(cached, fetched, cursor === null);
-          while (!connected && cursor !== null) {
+          let pagesFetched = 1;
+          let connected = reconcileCachedTimeline(
+            cached,
+            fetched,
+            cursor === null || pagesFetched >= MAX_CACHE_RECONCILE_PAGES,
+            sessionId
+          );
+          while (!connected && cursor !== null && pagesFetched < MAX_CACHE_RECONCILE_PAGES) {
             const olderPage = await apiClient.historyPage(sessionId, cursor, signal);
             if (!current()) return;
             fetched.push({
@@ -1312,13 +1343,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             });
             const previousCursor = cursor;
             cursor = olderPage.before;
-            connected = reconcileCachedTimeline(cached, fetched, cursor === null);
+            pagesFetched += 1;
+            connected = reconcileCachedTimeline(
+              cached,
+              fetched,
+              cursor === null || pagesFetched >= MAX_CACHE_RECONCILE_PAGES,
+              sessionId
+            );
             if (cursor === previousCursor) break;
           }
           const timeline = connected
-            ?? reconcileCachedTimeline(cached, fetched, true)
+            ?? reconcileCachedTimeline(cached, fetched, true, sessionId)
             ?? { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } };
-          applyMessageSnapshot(timeline, firstPage, timeline.history);
+          applyMessageSnapshot(timeline, firstPage, timeline.history, turnSnapshot);
         } catch (err) {
           if (signal.aborted || !current()) return;
           pushToast(err instanceof Error ? err.message : "加载会话详情失败", "error");
@@ -1611,6 +1648,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
         clearLocalStreamRate(p.sessionId);
+        sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId);
         setStreamingTurnId(p.turnId);
         const turnHarness = p.harnessId ? normalizeHarnessId(p.harnessId) : undefined;
         setChatEntries((prev) => {
@@ -2126,6 +2164,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onTurnCompleted: (p) => {
+        sessionTurnRuntimeRef.current!.markTurnEnded(sid, p.turnId);
         if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
@@ -2188,6 +2227,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       },
       onTurnError: (p) => {
+        sessionTurnRuntimeRef.current!.markTurnEnded(sid, p.turnId);
         if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
@@ -2742,6 +2782,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           .map((s) => s.id);
         await apiClient.deleteWorkspace(id);
         for (const sid of affectedSessionIds) {
+          sessionMessageCacheRef.current!.delete(sid);
+          hydratedSessionIdsRef.current.delete(sid);
+          sessionTurnRuntimeRef.current!.deleteSession(sid);
           dropSessionDrafts(sid);
         }
         const remaining = workspaces.filter((w) => w.id !== id);
@@ -2811,6 +2854,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         resetActiveSessionData(previousSessionId);
+        hydratedSessionIdsRef.current.add(created.id);
         // 新建会话没有详情加载，必须主动拉起审批快照并复用同一套重试，否则接口抖动后发送会一直卡在 idle。
         primeSessionApprovals(created.id);
         setSessionStatsMap((prev) => ({
@@ -2940,6 +2984,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         await apiClient.deleteSession(sessionId);
         sessionMessageCacheRef.current!.delete(sessionId);
+        hydratedSessionIdsRef.current.delete(sessionId);
+        sessionTurnRuntimeRef.current!.deleteSession(sessionId);
         dropSessionDrafts(sessionId);
         setSessions((prev) => prev.filter((s) => s.id !== sessionId));
         if (activeSessionIdRef.current === sessionId) {
@@ -3660,6 +3706,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         confirmRequest("stop");
         // 停止请求已发出：界面按「正在停止」展示，直到旧轮收尾。
         if (activeSessionIdRef.current === targetSessionId && operation.state !== "blocked") {
+          sessionTurnRuntimeRef.current!.markTurnStopping(targetSessionId, targetTurnId);
           setStoppingTurnId(targetTurnId);
         }
         void refreshTurnInput(targetSessionId);
@@ -3946,6 +3993,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (res && activeSessionIdRef.current === targetSessionId) {
+          sessionTurnRuntimeRef.current!.markTurnStarted(targetSessionId, res.turnId);
           setStreamingTurnId(res.turnId);
           // 绑定 turnId 并切换为服务端附件 URL，随后释放草稿期本地 objectURL
           setChatEntries((prev) => {
@@ -4039,20 +4087,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 中断当前流式执行 */
   const abortGeneration = useCallback(async () => {
     if (!activeSessionId || !streamingTurnId || stoppingTurnId === streamingTurnId) return;
+    const targetSessionId = activeSessionId;
     const targetTurnId = streamingTurnId;
+    sessionTurnRuntimeRef.current!.markTurnStopping(targetSessionId, targetTurnId);
     setStoppingTurnId(targetTurnId);
     // 先写入已收到但还没应用到的增量，正在停止时继续保留流式态，直到后端确认旧轮收尾。
     streamBatchRef.current?.flush();
     try {
       // 带上正在展示的轮次：迟到的停止请求不会波及后来启动的轮次。
-      const result = await apiClient.abortSession(activeSessionId, targetTurnId);
+      const result = await apiClient.abortSession(targetSessionId, targetTurnId);
       if (!result.aborted) {
+        sessionTurnRuntimeRef.current!.clearStopping(targetSessionId, targetTurnId);
         setStoppingTurnId((current) => current === targetTurnId ? null : current);
         pushToast("当前任务已收尾，无需重复停止");
         return;
       }
       pushToast("正在停止当前生成与工具执行，收尾完成后即可继续发送");
     } catch (err) {
+      sessionTurnRuntimeRef.current!.clearStopping(targetSessionId, targetTurnId);
       setStoppingTurnId((current) => current === targetTurnId ? null : current);
       if (err instanceof ApiError && err.reason === "TURN_CHANGED") {
         pushToast("当前任务已收尾，无需重复停止");

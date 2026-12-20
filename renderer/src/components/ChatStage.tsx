@@ -93,6 +93,11 @@ import {
   useComposerText
 } from "../stores/composerDrafts";
 import {
+  resolveFollowOnNewContent,
+  shouldCaptureChatScroll,
+  shouldFollowChatBottom
+} from "../utils/chatScroll";
+import {
   captureChatScroll,
   clearTraySnapshot,
   patchTraySnapshot,
@@ -703,6 +708,9 @@ export const ChatStage: React.FC = () => {
       target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
       target.focus({ preventScroll: true });
       target.scrollIntoView({ block: "start" });
+      if (activeSession?.id) {
+        chatScrollBySessionRef.current.set(activeSession.id, captureChatScroll(activeSession.id, chatScrollRef.current!));
+      }
     }
     setJumpId(null);
   }, [jumpId]);
@@ -726,13 +734,13 @@ export const ChatStage: React.FC = () => {
 
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
-    if (!el) return;
+    if (!el || !shouldCaptureChatScroll(loadingSessionMessages)) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    chatStickToBottomRef.current = gap < 120;
+    chatStickToBottomRef.current = shouldFollowChatBottom(gap);
     if (activeSession?.id) {
       chatScrollBySessionRef.current.set(activeSession.id, captureChatScroll(activeSession.id, el));
     }
-    setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+    setHistoryJumps(shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
   };
   const jumpInHistory = (toLatest: boolean) => {
     const el = chatScrollRef.current;
@@ -740,7 +748,15 @@ export const ChatStage: React.FC = () => {
     const top = toLatest ? el.scrollHeight - el.clientHeight : 0;
     const smooth = !isStreaming && Math.abs(top - el.scrollTop) <= el.clientHeight * 4 &&
       !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    chatStickToBottomRef.current = toLatest && !smooth;
+    chatStickToBottomRef.current = toLatest;
+    if (activeSession?.id) {
+      chatScrollBySessionRef.current.set(activeSession.id, {
+        sessionId: activeSession.id,
+        atBottom: toLatest,
+        offset: 0,
+        scrollTop: top
+      });
+    }
     el.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
   };
   useEffect(() => {
@@ -755,38 +771,42 @@ export const ChatStage: React.FC = () => {
     const el = chatScrollRef.current;
     if (!el) return;
     const sessionChanged = chatPrevSessionRef.current !== activeSession?.id;
+    const action = resolveFollowOnNewContent({
+      sessionChanged,
+      loadingSessionMessages,
+      stickToBottom: chatStickToBottomRef.current
+    });
+    if (action === "skip") return;
     chatPrevSessionRef.current = activeSession?.id;
-    if (sessionChanged && activeSession?.id && !loadingSessionMessages) {
+    if (sessionChanged && activeSession?.id) {
       const saved = chatScrollBySessionRef.current.get(activeSession.id);
       if (saved) {
         restoreChatScroll(el, saved);
         chatStickToBottomRef.current = saved.atBottom;
         const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+        setHistoryJumps(shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
         return;
       }
     }
-    if (!loadingSessionMessages && activeSession?.id && trayRestoreAttemptedRef.current !== activeSession.id) {
+    if (activeSession?.id && trayRestoreAttemptedRef.current !== activeSession.id) {
       const snapshot = readTraySnapshot();
       trayRestoreAttemptedRef.current = activeSession.id;
       if (snapshot?.scroll?.sessionId === activeSession.id) {
         restoreChatScroll(el, snapshot.scroll);
         chatStickToBottomRef.current = snapshot.scroll.atBottom;
         const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+        setHistoryJumps(shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
         clearTraySnapshot();
         return;
       }
     }
-    if (!sessionChanged && !loadingSessionMessages && activeSession?.id && !chatStickToBottomRef.current) {
-      const saved = chatScrollBySessionRef.current.get(activeSession.id);
-      if (saved && !saved.atBottom) restoreChatScroll(el, saved);
-    }
-    if (sessionChanged || loadingSessionMessages) {
+    if (action === "reset-bottom") {
       chatStickToBottomRef.current = true;
       setHistoryJumps("hidden");
     }
-    if (chatStickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    if (action === "follow-bottom" || action === "reset-bottom") {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionMessages]);
 
   /** 点击外部关闭场景、引擎、权限与模型选择气泡 */
