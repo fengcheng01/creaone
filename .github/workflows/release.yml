@@ -50,15 +50,11 @@ jobs:
       - run: npm run generate:icons
       - run: npm run dist:${{ matrix.target }}
         env:
-          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
+          # 最小权限：打包阶段仅消费公钥，签名私钥严格限定在 publish 签名环节。
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
       - if: matrix.target == 'win'
-        env:
-          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
         run: node scripts/verify-package.mjs "${{ matrix.resources }}"
       - if: matrix.target == 'mac'
-        env:
-          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
         shell: bash
         run: |
           node scripts/verify-package.mjs build/release/mac-arm64/CreaOne.app/Contents/Resources
@@ -93,6 +89,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         shell: bash
         run: |
           gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > release-notes.md

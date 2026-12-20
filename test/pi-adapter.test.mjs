@@ -570,14 +570,17 @@ test('Pi 冷启动（无 probe 缓存）在 OMP 别名排前时仍选官方 Pi�
   const officialPi = writeCli(officialDir, 'pi', fixture);
   isolateCliEnv(t, { path: aliasDir + ':' + officialDir, home });
 
-  // 1) 新建 HarnessRegistry（无 probe、无 probeCache）：resolveExecutable('pi') 直接核验并选官方 Pi。
+  // 1) 新建 HarnessRegistry（无 probe、无 probeCache）：同步 resolveExecutable('pi') 返回 null 不阻塞；异步 resolveExecutableAsync 核验并选官方 Pi。
   const freshRegistry = new HarnessRegistry([new PiAdapter(home)], () => ({}));
+  assert.equal(freshRegistry.resolveExecutable('pi'), null);
+  assert.equal(await freshRegistry.resolveExecutableAsync('pi'), officialPi);
   assert.equal(freshRegistry.resolveExecutable('pi'), officialPi);
   assert.equal(existsSync(ompMarker), false);
 
-  // 2) 手动把 executablePath 指向 OMP 别名：冷启动直接拒绝，不静默回退到 PATH 里的官方 Pi。
-  assert.throws(
-    () => freshRegistry.resolveExecutable('pi', { executablePath: ompShim }),
+  // 2) 手动把 executablePath 指向 OMP 别名：冷启动同步返回 null，异步核验直接拒绝，不静默回退到 PATH 里的官方 Pi。
+  assert.equal(freshRegistry.resolveExecutable('pi', { executablePath: ompShim }), null);
+  await assert.rejects(
+    freshRegistry.resolveExecutableAsync('pi', { executablePath: ompShim }),
     error => error?.code === 40001 && error.message === ompMessages.piEntryIsOmp,
   );
   assert.equal(existsSync(ompMarker), false);
@@ -650,15 +653,48 @@ test('Pi 冷启动在 PATH 仅含 OMP 别名时明确报错，不启动 OMP', { 
   writeCli(aliasDir, 'pi', ompAliasBody(JSON.stringify(ompMarker)));
   isolateCliEnv(t, { path: aliasDir, home });
 
-  assert.throws(
-    () => resolveVerifiedPiExecutable({}),
+  await assert.rejects(
+    resolveVerifiedPiExecutable({}),
     error => error?.code === 40001 && /Oh My Pi/u.test(error.message),
   );
   const freshRegistry = new HarnessRegistry([new PiAdapter(home)], () => ({}));
-  assert.throws(
-    () => freshRegistry.resolveExecutable('pi'),
+  assert.equal(freshRegistry.resolveExecutable('pi'), null);
+  await assert.rejects(
+    freshRegistry.resolveExecutableAsync('pi'),
     error => error?.code === 40001 && /Oh My Pi/u.test(error.message),
   );
+  assert.equal(existsSync(ompMarker), false);
+
+  // Worker 冷启动同样只通过异步身份核验并如实失败，不误启动 OMP。
+  const store = new Store(home);
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'pi' });
+  const controller = new AbortController();
+  let workerRan = false;
+  const stubAdapter = {
+    id: 'pi',
+    name: 'Pi Agent',
+    capabilities: {},
+    async run() { workerRan = true; return { text: 'unexpected', externalSessionId: null }; },
+  };
+  const orchestrator = new OrchestratorEngine({
+    store,
+    home,
+    registry: { get: id => { if (id !== 'pi') throw new Error(id); return stubAdapter; } },
+    gate: new PermissionGate(),
+    publish: () => {},
+    isMasterActive: () => true,
+  });
+  const ctx = { sessionId: session.id, turnId: 'turn-cold-omp', masterHarness: 'native', depth: 0, signal: controller.signal };
+  const workerTask = orchestrator.dispatchTask(
+    ctx,
+    { workerHarness: 'pi', role: 'explorer', taskPrompt: '不应启动 OMP Worker', mode: 'read_only' },
+  );
+  const [finished] = await orchestrator.waitTasks(ctx, { taskIds: [workerTask.id], timeoutMs: 5000 });
+  await orchestrator.close();
+  store.close();
+  assert.equal(workerRan, false);
+  assert.equal(finished.status, 'failed');
+  assert.match(finished.errorMessage ?? '', /Oh My Pi/u);
   assert.equal(existsSync(ompMarker), false);
 
   const runtime = await startRuntime({ host: createKeychain(), home });
@@ -673,6 +709,56 @@ test('Pi 冷启动在 PATH 仅含 OMP 别名时明确报错，不启动 OMP', { 
   }).then(r => r.json());
   assert.equal(sent.code, 40001);
   assert.match(sent.message, /Oh My Pi/u);
+  assert.equal(existsSync(ompMarker), false);
+});
+
+test('Pi 冷启动遇到慢 CLI 查版本时不阻塞运行时事件循环，且身份核验依然准确', { timeout: 20000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-slow-version-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const aliasDir = join(home, 'alias');
+  const officialDir = join(home, 'official');
+  mkdirSync(aliasDir);
+  mkdirSync(officialDir);
+  const ompMarker = join(aliasDir, 'rpc-started');
+  writeCli(aliasDir, 'pi', `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  setTimeout(() => { process.stdout.write('omp/18.20.3'); process.exit(0); }, 450);
+  return;
+}
+fs.writeFileSync(${JSON.stringify(ompMarker)}, 'rpc');
+process.exit(1);
+`);
+  const officialPi = writeCli(officialDir, 'pi', `
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  setTimeout(() => { process.stdout.write('1.10.0'); process.exit(0); }, 450);
+  return;
+}
+process.exit(0);
+`);
+  isolateCliEnv(t, { path: aliasDir + ':' + officialDir, home });
+
+  const registry = new HarnessRegistry([new PiAdapter(home)], () => ({}));
+  const startedAt = performance.now();
+  let timerFiredAt = 0;
+  const timerDone = new Promise(resolve => {
+    setTimeout(() => {
+      timerFiredAt = performance.now() - startedAt;
+      resolve();
+    }, 10);
+  });
+  const [resolvedA, resolvedB] = await Promise.all([
+    registry.resolveExecutableAsync('pi'),
+    registry.resolveExecutableAsync('pi'),
+    timerDone,
+  ]).then(values => values.slice(0, 2));
+  const totalElapsed = performance.now() - startedAt;
+  assert.equal(resolvedA, officialPi);
+  assert.equal(resolvedB, officialPi);
+  assert.ok(totalElapsed >= 800, `应真实等待慢 CLI 完成两次版本核验，实际 ${totalElapsed}ms`);
+  assert.ok(timerFiredAt < 300, `慢 CLI 核验期间 10ms 定时器不应被阻塞，实际 ${timerFiredAt}ms`);
   assert.equal(existsSync(ompMarker), false);
 });
 

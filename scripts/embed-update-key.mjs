@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { createPublicKey } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,28 +22,8 @@ function normalizeEd25519PublicPem(pem, source) {
   return key.export({ type: 'spki', format: 'pem' }).toString();
 }
 
-/** 从 Ed25519 私钥推导规范化公钥 PEM（绝不将私钥写入磁盘）。 */
-function derivePublicPemFromPrivate(pem, source) {
-  let key;
-  try {
-    key = createPrivateKey(pem);
-  } catch {
-    throw new Error(`${source} 不是合法的私钥 PEM`);
-  }
-  if (key.asymmetricKeyType !== 'ed25519') {
-    throw new Error(`${source} 必须是 Ed25519 私钥`);
-  }
-  return createPublicKey(key).export({ type: 'spki', format: 'pem' }).toString();
-}
-
+// 打包阶段严格遵循最小权限，仅消费公钥，绝不读取或依赖签名私钥。
 const sources = [];
-const envPrivateKey = process.env.CREAONE_UPDATE_SIGNING_PRIVATE_KEY?.trim();
-if (envPrivateKey) {
-  sources.push({
-    name: 'CREAONE_UPDATE_SIGNING_PRIVATE_KEY',
-    pem: derivePublicPemFromPrivate(envPrivateKey, 'CREAONE_UPDATE_SIGNING_PRIVATE_KEY'),
-  });
-}
 const envPublicKey = process.env.CREAONE_UPDATE_PUBLIC_KEY?.trim();
 if (envPublicKey) {
   sources.push({
@@ -64,7 +44,7 @@ if (existsSync(defaultPublicKeyFile)) {
 if (!sources.length) {
   if (requireKey) {
     throw new Error(
-      '正式打包必须内置 Ed25519 更新验签公钥：请提供 build/update-public-key.pem，或设置 CREAONE_UPDATE_PUBLIC_KEY / CREAONE_UPDATE_SIGNING_PRIVATE_KEY',
+      '正式打包必须内置 Ed25519 更新验签公钥（打包阶段不使用签名私钥）：请提供 build/update-public-key.pem 或设置 CREAONE_UPDATE_PUBLIC_KEY',
     );
   }
   if (existsSync(outputPath)) rmSync(outputPath, { force: true });

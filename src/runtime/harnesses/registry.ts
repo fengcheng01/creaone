@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { extname, isAbsolute, join, resolve } from 'node:path';
 import { within } from '../../platform/paths.ts';
 import {
-  agentCliEnvironment, cliCandidateEntries, refreshAgentCliEnvironment, resolveCliExecutable, runProcess, runProcessSync,
+  agentCliEnvironment, cliCandidateEntries, refreshAgentCliEnvironment, resolveCliExecutable, runProcess,
   type AgentCliEnvironmentOptions,
 } from '../../platform/process.ts';
 import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
@@ -64,6 +64,7 @@ export class HarnessRegistry {
     reported: Map<string, number>;
   }>();
   private readonly verifiedExecutables = new Map<HarnessId, { fingerprint: string; path: string }>();
+  private readonly pendingPiResolutions = new Map<string, Promise<string | null>>();
   private readonly configFor: (id: HarnessId) => HarnessRuntimeConfig;
   private readonly options: HarnessRegistryOptions;
   private readonly shutdown = new AbortController();
@@ -237,6 +238,10 @@ export class HarnessRegistry {
    * 优先复用探测阶段已通过 CLI 身份核对的可执行入口（例如 Pi 跳过 PATH 前置 OMP 别名后采纳的官方 Pi），
    * 手动路径或安装器路径仍严格按指定位置解析，并尊重 excludedRoots 工作区排除约束。
    */
+  /**
+   * 同步获取已完成 CLI 身份核对的可执行入口。
+   * 对 Pi 仅命中热缓存时返回，冷启动无缓存或手动/安装器路径返回 null（交由 resolveExecutableAsync 异步核验），绝不同步阻塞事件循环。
+   */
   resolveExecutable(
     id: HarnessId,
     config?: HarnessRuntimeConfig,
@@ -245,7 +250,7 @@ export class HarnessRegistry {
     const effective = config ?? this.configFor(id);
     const hasPinnedPath = Boolean(effective?.executablePath?.trim() || effective?.installedExecutablePath?.trim());
     if (id === 'pi') {
-      if (hasPinnedPath) return resolveVerifiedPiExecutable(effective, options);
+      if (hasPinnedPath) return null;
       const fingerprint = this.cacheFingerprint(id, effective);
       const inMemory = this.verifiedExecutables.get(id);
       const persisted = this.options.probeCache?.get(id);
@@ -255,13 +260,9 @@ export class HarnessRegistry {
           ? persisted.info.executablePath ?? null
           : null;
       if (candidate && !isExcludedPath(candidate, options.excludedRoots)) {
-        const verifiedCached = canonicalExistingExecutable(candidate);
-        if (verifiedCached) return verifiedCached;
+        return canonicalExistingExecutable(candidate);
       }
-      // 冷启动无缓存或缓存失效时同步核对 CLI 身份，绝不回退到未经核验的 PATH 首项。
-      const verified = resolveVerifiedPiExecutable(effective, options);
-      if (verified) this.verifiedExecutables.set(id, { fingerprint, path: verified });
-      return verified;
+      return null;
     }
     if (hasPinnedPath) {
       return resolveHarnessExecutable(id, effective, options);
@@ -283,6 +284,62 @@ export class HarnessRegistry {
       }
     }
     return resolveHarnessExecutable(id, effective, options);
+  }
+
+  /**
+   * 异步解析可执行入口；对 Pi 在未命中热缓存或指定手动/安装器路径时通过异步子进程核验 CLI 身份，
+   * 并按指纹与 excludedRoots 合并并发请求，避免阻塞事件循环且不放松身份检查。
+   */
+  async resolveExecutableAsync(
+    id: HarnessId,
+    config?: HarnessRuntimeConfig,
+    options: AgentCliEnvironmentOptions = {},
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (id !== 'pi') return this.resolveExecutable(id, config, options);
+    signal?.throwIfAborted();
+    const effective = config ?? this.configFor(id);
+    const hasPinnedPath = Boolean(effective?.executablePath?.trim() || effective?.installedExecutablePath?.trim());
+    if (!hasPinnedPath) {
+      const cached = this.resolveExecutable(id, effective, options);
+      if (cached) return cached;
+    }
+    const fingerprint = this.cacheFingerprint(id, effective);
+    const excludedKey = JSON.stringify((options.excludedRoots ?? []).map(root => {
+      try { return realpathSync.native(root); } catch { return resolve(root); }
+    }).sort());
+    const key = `${fingerprint}::${excludedKey}`;
+    let pending = this.pendingPiResolutions.get(key);
+    if (!pending) {
+      pending = resolveVerifiedPiExecutable(effective, options, this.shutdown.signal)
+        .then(verified => {
+          if (verified && !hasPinnedPath) {
+            this.verifiedExecutables.set(id, { fingerprint, path: verified });
+          }
+          return verified;
+        })
+        .finally(() => {
+          if (this.pendingPiResolutions.get(key) === pending) {
+            this.pendingPiResolutions.delete(key);
+          }
+        });
+      this.pendingPiResolutions.set(key, pending);
+    }
+    if (!signal) return pending;
+    return await new Promise<string | null>((resolvePromise, rejectPromise) => {
+      const onAbort = () => rejectPromise(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      pending.then(
+        value => {
+          signal.removeEventListener('abort', onAbort);
+          resolvePromise(value);
+        },
+        error => {
+          signal.removeEventListener('abort', onAbort);
+          rejectPromise(error);
+        },
+      );
+    });
   }
 
   /** 用户显式重新检测：先强制刷新 macOS 的 npm 前缀，再绕过探测缓存。 */
@@ -566,14 +623,10 @@ function canonicalExistingExecutable(candidate: string): string | null {
   }
 }
 
-/**
- * 同步解析并核验官方 Pi 可执行文件身份，确保冷启动（无 probe 缓存）与手动路径场景都绝不误启 Oh My Pi 别名。
- * 手动路径或安装器路径只校验该单一路径，不静默换路径；自动解析按 PATH 顺序跳过 OMP 别名。
- */
-export function resolveVerifiedPiExecutable(
+function collectPiCandidates(
   config?: HarnessRuntimeConfig,
   options: AgentCliEnvironmentOptions = {},
-): string | null {
+): { manual: boolean; candidates: string[] } {
   const manualPath = config?.executablePath?.trim() || config?.installedExecutablePath?.trim() || '';
   const manual = Boolean(manualPath);
   const candidates: string[] = [];
@@ -590,17 +643,42 @@ export function resolveVerifiedPiExecutable(
   } else {
     for (const entry of cliCandidateEntries('pi', process.env, options)) addCandidate(entry);
   }
+  return { manual, candidates };
+}
+
+/** 仅检查磁盘上是否存在可用的 Pi 候选文件（零子进程），用于同步派单快速判定未安装。 */
+export function hasPiExecutableCandidate(
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+): boolean {
+  return collectPiCandidates(config, options).candidates.length > 0;
+}
+
+/**
+ * 异步解析并核验官方 Pi 可执行文件身份，确保冷启动（无 probe 缓存）与手动路径场景都绝不误启 Oh My Pi 别名，且不阻塞事件循环。
+ * 手动路径或安装器路径只校验该单一路径，不静默换路径；自动解析按 PATH 顺序跳过 OMP 别名。
+ */
+export async function resolveVerifiedPiExecutable(
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+  signal?: AbortSignal,
+): Promise<string | null> {
+  signal?.throwIfAborted();
+  const { manual, candidates } = collectPiCandidates(config, options);
   if (!candidates.length) return null;
 
   const env = agentCliEnvironment(process.env, options);
+  const stepSignal = signal ?? AbortSignal.timeout(3500);
   let foreignVersion: string | null = null;
   let unverifiedCandidate: string | null = null;
   for (const candidate of candidates) {
+    signal?.throwIfAborted();
     let output = '';
     try {
-      const result = runProcessSync(candidate, ['--version'], homedir(), 3500, env);
+      const result = await runProcess(candidate, ['--version'], homedir(), stepSignal, 3500, env);
       if (result.exitCode === 0) output = result.stdout.trim() || result.stderr.trim();
     } catch {
+      signal?.throwIfAborted();
       output = '';
     }
     if (!output) {

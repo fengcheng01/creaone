@@ -21,7 +21,7 @@ import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import { assessShellCommand } from '../tools/shell-tool.ts';
-import { resolveHarnessExecutable, resolveVerifiedPiExecutable } from './harnesses/registry.ts';
+import { hasPiExecutableCandidate, resolveHarnessExecutable, resolveVerifiedPiExecutable } from './harnesses/registry.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
@@ -86,6 +86,7 @@ type Work = {
   repo: string | null;
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
+  resolveExecutable?: (signal: AbortSignal) => Promise<string | null>;
   providerId?: string;
   modelBinding?: WorkflowModelBinding;
   controller: AbortController;
@@ -332,14 +333,29 @@ export class OrchestratorEngine {
         : authorization?.modelConnectionId ?? sharedConfig?.sharedConnectionId;
       if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
     }
-    const executablePath = workerHarness !== NATIVE_HARNESS
-      ? (typeof this.options.registry.resolveExecutable === 'function'
-          ? this.options.registry.resolveExecutable(workerHarness, config, { excludedRoots: rootPath ? [rootPath] : [] })
-          : workerHarness === 'pi'
-            ? resolveVerifiedPiExecutable(config, { excludedRoots: rootPath ? [rootPath] : [] })
-            : resolveHarnessExecutable(workerHarness, config, { excludedRoots: rootPath ? [rootPath] : [] }))
-      : undefined;
-    if (workerHarness !== NATIVE_HARNESS && !executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
+    const execOptions = { excludedRoots: rootPath ? [rootPath] : [] };
+    let executablePath: string | null | undefined;
+    let resolveExecutable: Work['resolveExecutable'];
+    if (workerHarness !== NATIVE_HARNESS) {
+      if (workerHarness === 'pi') {
+        executablePath = typeof this.options.registry.resolveExecutable === 'function'
+          ? this.options.registry.resolveExecutable(workerHarness, config, execOptions)
+          : null;
+        if (!executablePath) {
+          if (!hasPiExecutableCandidate(config, execOptions)) {
+            throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
+          }
+          resolveExecutable = signal => typeof this.options.registry.resolveExecutableAsync === 'function'
+            ? this.options.registry.resolveExecutableAsync(workerHarness, config, execOptions, signal)
+            : resolveVerifiedPiExecutable(config, execOptions, signal);
+        }
+      } else {
+        executablePath = typeof this.options.registry.resolveExecutable === 'function'
+          ? this.options.registry.resolveExecutable(workerHarness, config, execOptions)
+          : resolveHarnessExecutable(workerHarness, config, execOptions);
+        if (!executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
+      }
+    }
     const task = this.store.transaction(() => {
       const record = this.store.createAgentTask({
         id: randomUUID(), sessionId: session.id, parentTurnId: ctx.turnId, masterHarness: ctx.masterHarness,
@@ -350,6 +366,7 @@ export class OrchestratorEngine {
     });
     const controller = new AbortController();
     const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, executablePath: executablePath ?? undefined,
+      resolveExecutable,
       providerId, modelBinding: frozenBinding,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
@@ -509,6 +526,12 @@ export class OrchestratorEngine {
     let adapterRun: Promise<void> | undefined;
     let unconfirmedAdapter = false;
     try {
+      if (!work.executablePath && work.resolveExecutable) {
+        const verified = await work.resolveExecutable(signal);
+        if (!verified) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
+        work.executablePath = verified;
+        signal.throwIfAborted();
+      }
       const preset = workerHarness.startsWith('acp-') ? this.store.customAcpHarnesses()[workerHarness]?.presetId : undefined;
       island?.upsertTask(id, workerHarness, role, work.cwd, preset);
       report('Worker 开始执行', '正在准备任务');

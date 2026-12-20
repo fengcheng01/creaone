@@ -235,6 +235,13 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(workflowText, /mac\/CreaOne\.app\/Contents\/Resources/u);
   assert.match(workflowText, /installers\/\*\.exe installers\/\*\.dmg/u);
   assert.match(workflowText, /npm run generate:icons[\s\S]*npm run dist:/u);
+  // 最小权限：build 打包阶段只能消费公钥，签名私钥必须严格限定在 publish 环节。
+  const buildSection = JSON.stringify(workflow.jobs.build);
+  const publishSection = JSON.stringify(workflow.jobs.publish);
+  assert.equal(buildSection.includes('CREAONE_UPDATE_SIGNING_PRIVATE_KEY'), false);
+  assert.equal(buildSection.includes('CREAONE_UPDATE_PUBLIC_KEY'), true);
+  assert.equal(publishSection.includes('CREAONE_UPDATE_SIGNING_PRIVATE_KEY'), true);
+  assert.equal(publishSection.includes('CREAONE_UPDATE_PUBLIC_KEY'), true);
   assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
 });
 
@@ -311,7 +318,7 @@ test('发布清单缺少签名私钥或公私钥不匹配时直接失败，不�
   assert.equal(existsSync(join(directory, 'latest.json')), false);
 });
 
-test('embed-update-key 强校验公钥来源并只写入公钥；正式模式缺内置公钥 Fail-Closed 且拒绝环境变量覆盖', async t => {
+test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公钥 Fail-Closed 且拒绝环境变量覆盖', async t => {
   const embeddedPath = new URL('../electron/dist/update-public-key.pem', import.meta.url);
   const hadEmbedded = existsSync(embeddedPath);
   const previousEmbedded = hadEmbedded ? readFileSync(embeddedPath) : null;
@@ -333,16 +340,17 @@ test('embed-update-key 强校验公钥来源并只写入公钥；正式模式缺
   const privA = pairA.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   const pubA = pairA.publicKey.export({ type: 'spki', format: 'pem' }).toString();
   const pubB = pairB.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  // 最小权限：仅提供签名私钥而未提供公钥时，打包脚本必须拒绝执行。
   assert.throws(
     () => execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], {
-      env: { ...cleanEnv, CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA, CREAONE_UPDATE_PUBLIC_KEY: pubB },
+      env: { ...cleanEnv, CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA },
       stdio: 'pipe',
     }),
-    /不一致/u,
+    /不使用签名私钥/u,
   );
 
   execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], {
-    env: { ...cleanEnv, CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA },
+    env: { ...cleanEnv, CREAONE_UPDATE_PUBLIC_KEY: pubA },
     stdio: 'pipe',
   });
   const written = readFileSync(embeddedPath, 'utf8');

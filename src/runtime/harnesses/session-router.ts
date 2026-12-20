@@ -466,14 +466,18 @@ export class SessionRouter {
     const controller = new AbortController();
     const turnId = randomUUID();
     const cwd = rootPath ?? hostHomeDirectory();
-    const executablePath = external
+    const execOptions = { excludedRoots: rootPath ? [rootPath] : [] };
+    let executablePath = external
       ? (typeof this.registry.resolveExecutable === 'function'
-          ? this.registry.resolveExecutable(target, config, { excludedRoots: rootPath ? [rootPath] : [] })
+          ? this.registry.resolveExecutable(target, config, execOptions)
           : target === 'pi'
-            ? resolveVerifiedPiExecutable(config, { excludedRoots: rootPath ? [rootPath] : [] })
-            : resolveHarnessExecutable(target, config, { excludedRoots: rootPath ? [rootPath] : [] }))
+            ? null
+            : resolveHarnessExecutable(target, config, execOptions))
       : null;
-    if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+    const needsAsyncExecutable = external && target === 'pi' && !executablePath;
+    if (external && !executablePath && !needsAsyncExecutable) {
+      throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+    }
     if (external && providerId && !this.sharedModels?.canUse(target, providerId, modelId)) {
       throw new ApiError(40901, '当前 CreaOne 模型连接已失效或与引擎协议不兼容，请重新选择模型来源');
     }
@@ -773,15 +777,27 @@ export class SessionRouter {
         request.systemAppend = planningSystem;
         if (adapter.kind === 'acp') release = this.registry.retain(adapter);
         const importedSessionId = request.externalSessionId;
-        if (importedSessionId && importedHarness) {
+        const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness);
+        if (asyncReady) {
           task = Promise.resolve().then(async () => {
             try {
-              // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
-              await this.externalSessionContinuity?.verifyResume(
-                id, importedHarness, importedSessionId, cwd, controller.signal);
+              if (needsAsyncExecutable) {
+                const resolved = typeof this.registry.resolveExecutableAsync === 'function'
+                  ? await this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
+                  : await resolveVerifiedPiExecutable(config, execOptions, controller.signal);
+                if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+                executablePath = resolved;
+                request.executablePath = resolved;
+              }
+              if (importedSessionId && importedHarness) {
+                // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
+                await this.externalSessionContinuity?.verifyResume(
+                  id, importedHarness, importedSessionId, cwd, controller.signal);
+              }
               const next = commitUserMessage();
               readiness.resolve();
               if (queuedMessage) this.publish('user_message', queuedMessage);
+              if (event) this.publish('harness_switched', event, turnId);
               return await runExternalTurn(next, localTurn());
             } catch (error) {
               if (!committed) {
@@ -797,7 +813,7 @@ export class SessionRouter {
             }
           });
         } else {
-          // 普通外部轮次继续保持原有同步提交，只把导入来源的额外核对放入启动任务。
+          // 普通外部轮次继续保持原有同步提交，异步身份核验与导入来源核对放入启动任务。
           const next = commitUserMessage();
           readiness.resolve();
           task = Promise.resolve().then(() => runExternalTurn(next, localTurn()));
@@ -841,7 +857,9 @@ export class SessionRouter {
     active.task = completion;
     this.active.set(id, active);
     if (queuedMessage) this.publish('user_message', queuedMessage);
-    if (event) this.publish('harness_switched', event, turnId);
+    if (event && !(external && (needsAsyncExecutable || Boolean(request.externalSessionId && importedHarness)))) {
+      this.publish('harness_switched', event, turnId);
+    }
     return { turnId, accepted: true as const, ready: readiness.promise };
   }
 
