@@ -48,7 +48,7 @@ async function verifyScenesAndAgent({ api, raw, fake, workspace }) {
   const updated = await api('/scenes/' + scene.id, 'PATCH', { instruction: '自定义场景冒烟指令', defaultRightTab: 'review' });
   assert.deepEqual((await api('/scenes')).find(item => item.id === scene.id), updated);
   const config = '/app/agent/config';
-  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '' });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false });
   const invalid = await raw(config, 'PATCH', { maxModelSteps: 8 });
   assert.equal(invalid.status, 400);
   assert.equal((await invalid.json()).code, 40001);
