@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { cpus, tmpdir, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -73,6 +83,7 @@ function parseArgs(argv) {
     traySeconds: 300,
     chunks: 200,
     chunkIntervalMs: 20,
+    fixtureDir: null,
     output: null
   };
   for (let index = 0; index < argv.length; index++) {
@@ -90,6 +101,7 @@ function parseArgs(argv) {
     else if (key === "tray-seconds") options.traySeconds = Number(value);
     else if (key === "chunks") options.chunks = Number(value);
     else if (key === "chunk-interval-ms") options.chunkIntervalMs = Number(value);
+    else if (key === "fixture-dir") options.fixtureDir = resolve(value);
     else if (key === "output") options.output = resolve(value);
     else throw new Error("未知参数：--" + key);
   }
@@ -104,6 +116,39 @@ function parseArgs(argv) {
   options.cachedSamples = Math.max(1, Math.floor(options.cachedSamples));
   options.raceSamples = Math.max(1, Math.floor(options.raceSamples));
   return options;
+}
+
+function writeFixtureSnapshot(directory, manifest) {
+  mkdirSync(directory, { recursive: true });
+  for (const name of readdirSync(home)) {
+    if (name.startsWith("creaone.sqlite")) {
+      copyFileSync(join(home, name), join(directory, name));
+    }
+  }
+  writeFileSync(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+}
+
+function readFixtureSnapshot(directory) {
+  const manifestPath = join(directory, "manifest.json");
+  const databasePath = join(directory, "creaone.sqlite");
+  if (!existsSync(manifestPath) || !existsSync(databasePath)) return null;
+  for (const name of readdirSync(directory)) {
+    if (name.startsWith("creaone.sqlite")) {
+      copyFileSync(join(directory, name), join(home, name));
+    }
+  }
+  return JSON.parse(readFileSync(manifestPath, "utf8"));
+}
+
+function fixtureDigest() {
+  const hash = createHash("sha256");
+  for (const name of readdirSync(home).filter(item => item.startsWith("creaone.sqlite")).sort()) {
+    hash.update(name);
+    hash.update("\0");
+    hash.update(readFileSync(join(home, name)));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
 }
 
 function gitValue(root, args) {
@@ -553,7 +598,14 @@ let runtime;
 let win;
 let fake;
 void app.whenReady().then(async () => {
-  const fixture = seed();
+  const restoredFixture = options.fixtureDir
+    ? readFixtureSnapshot(options.fixtureDir)
+    : null;
+  const fixture = restoredFixture ?? seed();
+  if (options.fixtureDir && !restoredFixture) {
+    writeFixtureSnapshot(options.fixtureDir, fixture);
+  }
+  const databaseFixtureDigest = fixtureDigest();
   fake = createStreamingHarness();
   runtime = await startRuntime({
     host: createKeychain(),
@@ -786,7 +838,8 @@ void app.whenReady().then(async () => {
       raceSamples: options.raceSamples,
       streamedChunksPerAgent: options.chunks,
       chunkIntervalMs: options.chunkIntervalMs,
-      traySeconds: options.traySeconds
+      traySeconds: options.traySeconds,
+      fixtureDigest: databaseFixtureDigest
     },
     scenarios: {
       coldOpen: cold,
