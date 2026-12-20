@@ -16,8 +16,8 @@ export interface BackgroundSummary {
   /** 生成摘要所用的模型连接指纹，供应商/模型/密钥任一变化都会重算。 */
   connectionVersion: string;
   summaryText: string;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
   createdAt: number;
 }
 
@@ -25,7 +25,7 @@ export interface BackgroundSummaryStats {
   scheduled: number;
   completed: number;
   failed: number;
-  /** 前台压缩接管后被主动取消的后台请求数。 */
+  /** 前台压缩接管、手动压缩、删会话或关闭开关后被主动取消的后台请求数。 */
   cancelled: number;
   discarded: number;
   consumed: number;
@@ -42,10 +42,15 @@ type Deps = {
   minHistory?: number;
 };
 
+type InFlightEntry = {
+  controller: AbortController;
+  promise: Promise<void>;
+};
+
 /**
- * 后台摘要预生成（实验）：在轮次结束后用「后台模型名额」预先整理已结束的旧轮，
+ * 后台摘要预生成（默认关闭，实验）：在轮次结束后用「后台模型名额」预先整理已结束的旧轮，
  * 当主对话真正需要压缩时直接复用，从而不把摘要模型的往返时间算进本轮首字延迟。
- * 任何失败、取消、游标或模型连接变化都会作废缓存并回退到同步压缩路径。
+ * 任何失败、取消、关闭开关、删会话、游标或模型连接变化都会推进代次、作废缓存并防止迟到结果回写。
  */
 export class BackgroundSummarizer {
   private readonly store: Store;
@@ -53,7 +58,9 @@ export class BackgroundSummarizer {
   private readonly signal: AbortSignal;
   private readonly minHistory: number;
   private readonly cache = new Map<string, BackgroundSummary>();
-  private readonly inFlight = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
+  private readonly sessionGenerations = new Map<string, number>();
+  private globalGeneration = 0;
   // 每个会话至多一条摘要；总量设上限，长期不用的会话摘要按最早生成淘汰，避免无界增长。
   private readonly maxCacheEntries = 64;
   private readonly counters: BackgroundSummaryStats = {
@@ -66,6 +73,20 @@ export class BackgroundSummarizer {
     this.models = models;
     this.signal = signal;
     this.minHistory = minHistory;
+  }
+
+  private currentGeneration(sessionId: string): number {
+    return this.sessionGenerations.get(sessionId) ?? 0;
+  }
+
+  private bumpGeneration(sessionId: string): number {
+    const next = this.currentGeneration(sessionId) + 1;
+    this.sessionGenerations.set(sessionId, next);
+    return next;
+  }
+
+  private matchesGeneration(sessionId: string, gen: number, globalGen: number): boolean {
+    return this.globalGeneration === globalGen && this.currentGeneration(sessionId) === gen;
   }
 
   /** 手动开启后才生效；未开启时完全不消耗后台模型预算。 */
@@ -90,11 +111,16 @@ export class BackgroundSummarizer {
     if (!this.isEnabled() || this.inFlight.has(sessionId)) return;
     this.counters.scheduled++;
     const controller = new AbortController();
-    const promise = Promise.resolve()
-      .then(() => this.compute(sessionId, base, controller))
+    const gen = this.currentGeneration(sessionId);
+    const globalGen = this.globalGeneration;
+    const entry: InFlightEntry = { controller, promise: Promise.resolve() };
+    entry.promise = Promise.resolve()
+      .then(() => this.compute(sessionId, base, controller, true, gen, globalGen))
       .catch(() => {})
-      .finally(() => { this.inFlight.delete(sessionId); });
-    this.inFlight.set(sessionId, { controller, promise });
+      .finally(() => {
+        if (this.inFlight.get(sessionId) === entry) this.inFlight.delete(sessionId);
+      });
+    this.inFlight.set(sessionId, entry);
   }
 
   /** 测试与基准使用的显式触发，立即计算并等待完成（不做 isEnabled 判断）。 */
@@ -102,21 +128,46 @@ export class BackgroundSummarizer {
     const existing = this.inFlight.get(sessionId);
     if (existing) { await existing.promise; return; }
     const controller = new AbortController();
-    const promise = this.compute(sessionId, base, controller).finally(() => { this.inFlight.delete(sessionId); });
-    this.inFlight.set(sessionId, { controller, promise });
-    await promise;
+    const gen = this.currentGeneration(sessionId);
+    const globalGen = this.globalGeneration;
+    const entry: InFlightEntry = { controller, promise: Promise.resolve() };
+    entry.promise = this.compute(sessionId, base, controller, false, gen, globalGen)
+      .finally(() => {
+        if (this.inFlight.get(sessionId) === entry) this.inFlight.delete(sessionId);
+      });
+    this.inFlight.set(sessionId, entry);
+    await entry.promise;
   }
 
   /**
-   * 前台即将对同一段历史执行同步压缩时调用：取消仍在后台生成的请求，
-   * 避免同一游标的历史被前台与后台各摘要一次、白花一次额度。
-   * 已生成并缓存的摘要不在此列（会被 take() 命中直接复用）。
+   * 取消指定会话仍在后台生成的摘要并推进代次：
+   * - 防重复计数；
+   * - 立即移出 inFlight，避免中止收尾较慢时拦截新一轮调度；
+   * - 迟到任务因代次不匹配绝不回写缓存，也不会在 finally 误清新任务。
    */
   cancelInFlight(sessionId: string): void {
+    this.bumpGeneration(sessionId);
     const entry = this.inFlight.get(sessionId);
     if (!entry) return;
-    entry.controller.abort();
-    this.counters.cancelled++;
+    this.inFlight.delete(sessionId);
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort();
+      this.counters.cancelled++;
+    }
+  }
+
+  /** 动态关闭后台摘要开关时调用：取消全部在途任务、推进全局代次并清空缓存。 */
+  disableAll(): void {
+    this.globalGeneration += 1;
+    this.cache.clear();
+    const entries = [...this.inFlight.values()];
+    this.inFlight.clear();
+    for (const entry of entries) {
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort();
+        this.counters.cancelled++;
+      }
+    }
   }
 
   /**
@@ -136,8 +187,9 @@ export class BackgroundSummarizer {
     return entry;
   }
 
-  /** 会话发生真实压缩、切换模型或删除时立即作废缓存。 */
+  /** 会话发生真实压缩、切换模型或删除时立即作废缓存并推进代次。 */
   invalidate(sessionId: string) {
+    this.bumpGeneration(sessionId);
     this.cache.delete(sessionId);
   }
 
@@ -150,14 +202,31 @@ export class BackgroundSummarizer {
   }
 
   async close(): Promise<void> {
-    for (const { controller } of this.inFlight.values()) controller.abort();
-    await this.whenIdle();
+    this.globalGeneration += 1;
+    const entries = [...this.inFlight.values()];
+    this.inFlight.clear();
+    for (const { controller } of entries) controller.abort();
+    await Promise.allSettled(entries.map(item => item.promise));
   }
 
-  private async compute(sessionId: string, base: Selection, controller: AbortController) {
+  private isStale(sessionId: string, controller: AbortController, enforceEnabled: boolean, gen: number, globalGen: number): boolean {
+    return this.signal.aborted
+      || controller.signal.aborted
+      || (enforceEnabled && !this.isEnabled())
+      || !this.matchesGeneration(sessionId, gen, globalGen);
+  }
+
+  private async compute(
+    sessionId: string,
+    base: Selection,
+    controller: AbortController,
+    enforceEnabled: boolean,
+    gen: number,
+    globalGen: number,
+  ) {
     const startedAt = performance.now();
     try {
-      if (this.signal.aborted || controller.signal.aborted) return;
+      if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
       const session = this.store.session(sessionId);
       const projected = filterCurrentWorkflowReports(
         this.store.conversationEvents(sessionId), this.store.workflowReportOrigins(sessionId));
@@ -179,9 +248,11 @@ export class BackgroundSummarizer {
           AbortSignal.any([this.signal, controller.signal]));
       }
       let text = '';
-      let inputTokens = 0;
-      let outputTokens = 0;
+      let inputTokens: number | undefined;
+      let outputTokens: number | undefined;
       try {
+        // 取得模型名额后再次核对开关、取消信号与代次，避免排队期间失效后仍发起请求。
+        if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
         const result = await generateText({
           model: this.models.connect(selection), maxOutputTokens: 2048, maxRetries: 0,
           abortSignal: AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(60_000)]),
@@ -192,12 +263,13 @@ export class BackgroundSummarizer {
           }),
         });
         text = result.text;
-        inputTokens = result.usage?.inputTokens ?? 0;
-        outputTokens = result.usage?.outputTokens ?? 0;
+        inputTokens = result.usage?.inputTokens;
+        outputTokens = result.usage?.outputTokens;
       } finally {
         release();
       }
-      if (this.signal.aborted || controller.signal.aborted) return;
+      // 写回缓存前再次核对，迟到结果绝不回写。
+      if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
       const summaryText = text.trim();
       if (!summaryText) { this.counters.failed++; return; }
       this.evictIfNeeded();
@@ -205,8 +277,8 @@ export class BackgroundSummarizer {
         sessionId, cursor: latestSeq, connectionVersion: version, summaryText, inputTokens, outputTokens, createdAt: Date.now(),
       });
       this.counters.completed++;
-      this.counters.inputTokens += inputTokens;
-      this.counters.outputTokens += outputTokens;
+      this.counters.inputTokens += inputTokens ?? 0;
+      this.counters.outputTokens += outputTokens ?? 0;
     } catch {
       if (!this.signal.aborted && !controller.signal.aborted) this.counters.failed++;
     } finally {

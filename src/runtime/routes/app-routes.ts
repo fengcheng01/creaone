@@ -158,6 +158,7 @@ export interface SystemRouteContext {
   updateFetch: UpdateFetcher | undefined;
   shutdownSignal: AbortSignal;
   setLastVerifiedUpdateAsset: (asset: VerifiedUpdateAsset) => void;
+  disableBackgroundSummaries?: () => void;
 }
 
 /** 处理场景、应用配置、更新检查、审批裁决与快照撤销路由。 */
@@ -165,7 +166,7 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
   const {
     req, res, method, resource, id, action, count,
     version, appPath, requireUpdateSignature, updatePublicKeyPem,
-    store, agent, browser, updateFetch, shutdownSignal, setLastVerifiedUpdateAsset,
+    store, agent, browser, updateFetch, shutdownSignal, setLastVerifiedUpdateAsset, disableBackgroundSummaries,
   } = ctx;
 
   if (resource === 'scenes') {
@@ -180,7 +181,14 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
   }
   if (resource === 'app' && count === 3 && id === 'agent' && action === 'config') {
     if (method === 'GET') { send(res, store.agentConfig()); return true; }
-    if (method === 'PATCH') { send(res, store.patchAgentConfig(await readBody(req, agentConfigPatchSchema))); return true; }
+    if (method === 'PATCH') {
+      const updated = store.patchAgentConfig(await readBody(req, agentConfigPatchSchema));
+      if (updated.backgroundSummaryEnabled !== true) {
+        disableBackgroundSummaries?.();
+      }
+      send(res, updated);
+      return true;
+    }
   }
   if (resource === 'browser' && count === 3 && id === 'work' && action === 'clear' && method === 'POST') {
     await readBody(req, emptyBodySchema);

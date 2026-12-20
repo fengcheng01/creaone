@@ -524,6 +524,9 @@ export class AgentLoop {
     const history = uncompressedMessages(events, session.compactedBeforeSeq ?? 0);
     if (history.length < 2) throw new ApiError(40001, '当前暂无足够的可压缩历史对话');
     const selection = this.models.select(input.providerId, input.modelId);
+    // 手动压缩启动前先取消同会话在途后台摘要并作废旧缓存，防止迟到结果回写。
+    this.backgroundSummaries.cancelInFlight(sessionId);
+    this.backgroundSummaries.invalidate(sessionId);
     const task = this.compact(session, history, this.store.latestEventSeq(sessionId), selection, this.shutdown.signal)
       .finally(() => this.compactions.delete(sessionId));
     this.compactions.set(sessionId, task);
@@ -576,7 +579,8 @@ export class AgentLoop {
     });
     this.publish('session_compacted', event, autoTurnId);
     this.publish('turn_metrics', { sessionId, turnId: autoTurnId ?? history.at(-1)!.turnId, stats });
-    // 游标已经前移，任何其它同会话的后台摘要缓存都不再对应当前历史。
+    // 游标已经前移：取消仍在途的旧后台摘要并清空缓存，防止旧游标结果迟到回写。
+    this.backgroundSummaries.cancelInFlight(sessionId);
     this.backgroundSummaries.invalidate(sessionId);
     this.publishCompactionStatus(sessionId, autoTurnId, 'completed',
       { stats, detail: `归档 ${history.length} 条历史消息，上下文约 ${stats.lastContextTokens.toLocaleString()} tok` });
@@ -606,7 +610,13 @@ export class AgentLoop {
   }
 
   forget(sessionId: string) {
+    this.backgroundSummaries.cancelInFlight(sessionId);
+    this.backgroundSummaries.invalidate(sessionId);
     this.gate.forget(sessionId);
+  }
+
+  disableBackgroundSummaries() {
+    this.backgroundSummaries.disableAll();
   }
 
   async close() {
@@ -658,18 +668,21 @@ export class AgentLoop {
           ? this.backgroundSummaries.take(session.id, compactedBeforeSeq, this.backgroundSummaries.versionFor(selection))
           : undefined;
         if (cached) {
-          // 复用后台摘要时把其真实消耗记入本轮压缩用量，避免这段额度被隐藏、
+          // 复用后台摘要时按实际请求无条件记账，不用非零 Token 推断调用次数。
           const applied = this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId);
-          if (cached.inputTokens + cached.outputTokens > 0 && this.usage) {
+          if (this.usage) {
             this.usage.before(scope, 'compaction');
-            this.usage.record(scope, 'compaction', { inputTokens: cached.inputTokens, outputTokens: cached.outputTokens });
+            this.usage.record(scope, 'compaction', {
+              inputTokens: cached.inputTokens,
+              outputTokens: cached.outputTokens,
+            });
           }
           cursor = applied.compactedBeforeSeq;
           summary = applied.summaryText ? redactSensitiveText(applied.summaryText) : null;
           stats = { ...applied.stats, contextWindow: stats.contextWindow };
         } else {
-          // 前台接管这段历史：取消仍在后台生成的同会话摘要，避免同一游标被摘要两次。
-          if (this.backgroundSummaries.isEnabled()) this.backgroundSummaries.cancelInFlight(session.id);
+          // 前台接管这段历史：无论当前开关状态，均无条件取消仍在后台生成的同会话摘要，避免重复摘要。
+          this.backgroundSummaries.cancelInFlight(session.id);
           try {
             const compacted = await this.compact(session, retainedHistory, compactedBeforeSeq, selection, signal, turnId);
             cursor = compacted.compactedBeforeSeq;

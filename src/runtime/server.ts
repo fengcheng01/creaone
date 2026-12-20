@@ -879,6 +879,7 @@ export async function startRuntime({
       store, agent, browser, updateFetch,
       shutdownSignal: shutdown.signal,
       setLastVerifiedUpdateAsset: asset => { lastVerifiedUpdateAsset = asset; },
+      disableBackgroundSummaries: () => loop.disableBackgroundSummaries(),
     })) return;
 
     if (await handleModelsRoutes({

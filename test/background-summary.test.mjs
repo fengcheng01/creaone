@@ -245,3 +245,91 @@ test('前台压缩接管同一游标时取消后台摘要，避免重复花费�
   assert.ok(agent.backgroundSummaries.take(session.id, store.session(session.id).compactedBeforeSeq,
     agent.backgroundSummaries.versionFor(models.select())) === undefined);
 });
+
+test('动态关闭开关、取得名额后关开关及删除会话均取消后台摘要且不回写', { timeout: 15_000 }, async t => {
+  let releaseSlot;
+  let slotReleased = false;
+  let generateCalls = 0;
+  const slotGate = new Promise(resolve => { releaseSlot = resolve; });
+  const model = new MockLanguageModelV3({
+    doGenerate: async () => {
+      generateCalls++;
+      return summaryResponse('不应写入的摘要');
+    },
+    doStream: [textResponse()],
+  });
+  const { agent, store, session, models } = setup(t, model, { enabled: true });
+  models.acquireRequestSlot = async () => {
+    await slotGate;
+    return () => { slotReleased = true; };
+  };
+  seedHistory(store, session, 6);
+  setHighContext(store, session);
+
+  // 启动后台任务并阻塞在等待模型名额阶段
+  agent.backgroundSummaries.maybeSchedule(session.id, models.select());
+  await new Promise(resolve => setTimeout(resolve, 20));
+  // 动态关闭开关：取消在途任务并清空缓存
+  store.patchAgentConfig({ backgroundSummaryEnabled: false });
+  agent.disableBackgroundSummaries();
+  assert.equal(agent.backgroundSummaries.getStats().cancelled, 1);
+
+  // 释放名额后，compute 复查开关/代次必须直接释放名额且零模型请求
+  releaseSlot();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(slotReleased, true);
+  assert.equal(generateCalls, 0);
+
+  // 重复 cancelInFlight 不虚增 cancelled，forget 清理缓存与在途
+  agent.backgroundSummaries.cancelInFlight(session.id);
+  assert.equal(agent.backgroundSummaries.getStats().cancelled, 1);
+  agent.forget(session.id);
+  assert.equal(agent.backgroundSummaries.take(session.id, 0, agent.backgroundSummaries.versionFor(models.select())), undefined);
+});
+
+test('供应商未返回 Token usage 时复用后台摘要仍按实际请求记账', { timeout: 10_000 }, async t => {
+  const { TaskUsageTracker } = await import('../src/runtime/task-usage.ts');
+  const model = new MockLanguageModelV3({
+    doGenerate: [{
+      content: [{ type: 'text', text: '无 usage 摘要' }],
+      finishReason: { unified: 'stop' },
+      usage: { inputTokens: { total: undefined }, outputTokens: { total: undefined } },
+      warnings: [],
+    }],
+    doStream: [textResponse()],
+  });
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bg-usage-')));
+  const store = new Store(home);
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '无 usage 记账', permissionMode: 'standard' });
+  store.patchAgentConfig({ backgroundSummaryEnabled: true });
+  const usage = new TaskUsageTracker({ store, publish: () => {} });
+  const emitter = new EventEmitter();
+  const models = {
+    select: () => ({ id: model.modelId, provider: { id: 'provider-a', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', keyCipher: 'cipher-a' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    utility: selection => selection,
+    connect: () => model,
+    acquireRequestSlot: async () => () => {},
+  };
+  const agent = new AgentLoop(store, new Snapshots(store, home), models, type => {
+    if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', type);
+  }, undefined, undefined, undefined, undefined, undefined, usage);
+  t.after(async () => {
+    await agent.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  seedHistory(store, session, 4);
+  setHighContext(store, session);
+  await agent.backgroundSummaries.runNow(session.id, models.select());
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  await done;
+  const rows = usage.list(session.id);
+  assert.ok(rows.length >= 1);
+  // 即使后台摘要没有返回 Token 数，也计入了 1 次压缩请求 + 1 次主生成请求
+  assert.equal(rows[0].calls, 2);
+  assert.ok(rows[0].partialCalls >= 1);
+});
