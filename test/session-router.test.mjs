@@ -1092,6 +1092,7 @@ test('支持实时引导的外部引擎在送达后通过 turn/steer 插入当�
       });
       steerReady.resolve();
       const content = await steerReceived.promise;
+      callbacks.setSteer(undefined);
       callbacks.emit('text_delta', { delta: '已按引导继续' });
       assert.equal(content, '必须使用 Java 8');
       await finishTurn.promise;
@@ -1112,16 +1113,24 @@ test('支持实时引导的外部引擎在送达后通过 turn/steer 插入当�
   const { turnId } = accepted.data;
   await adapterReady.promise;
 
+  const initial = (await api(path + '/turn-input')).data;
+  assert.equal(initial.turn.guidanceReady, false);
   const early = await api(path + '/guidance', 'POST', { turnId, content: '必须使用 Java 8', harnessId: 'codex' });
   assert.equal(early.code, 40901);
 
   allowDelivered.resolve();
   await steerReady.promise;
+  const ready = (await api(path + '/turn-input')).data;
+  assert.equal(ready.turn.guidanceReady, true);
+  assert.ok(ready.revision > initial.revision);
   const guided = await api(path + '/guidance', 'POST', { turnId, content: '必须使用 Java 8', harnessId: 'codex' });
   assert.equal(guided.code, 0, guided.message);
   assert.equal(guided.data.mode, 'live');
   assert.equal(guided.data.instruction.content, '必须使用 Java 8');
   assert.equal(await steerReceived.promise, '必须使用 Java 8');
+  const disabled = (await api(path + '/turn-input')).data;
+  assert.equal(disabled.turn.guidanceReady, false);
+  assert.ok(disabled.revision > ready.revision);
   finishTurn.resolve();
 
   for (let attempt = 0; attempt < 100; attempt++) {

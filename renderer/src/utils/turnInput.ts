@@ -28,6 +28,8 @@ export function visibleTurnInputOperations(
     if (operation.channel === "step") return false;
     if (operation.state === "pending" || operation.state === "accepted") return true;
     if (operation.kind === "stop_and_send" && unresolvedStates.includes(operation.state)) return true;
+    // 未送达或结果待核对的引导必须保留到用户确认，不能因切走会话或停留时间而消失。
+    if (operation.state === "missed" || operation.state === "uncertain") return true;
     const updatedAt = Date.parse(operation.updatedAt);
     return Number.isFinite(updatedAt) && now - updatedAt < SETTLED_NOTICE_MS;
   });
@@ -99,14 +101,13 @@ export function turnInputStatus(operation: TurnInputOperation, snapshot: TurnInp
  * 重试命中原记录时，原请求的正文是否已无处可取：内置引导看队列里是否还留着那条指令，
  * 实时引导看记录是否还保留原文（用户确认结果后正文会清除）。取不到时把原文放回输入框。
  */
-export function replayedGuidanceOriginalLost(result: GuidanceResult, requestId: string, now = Date.now()): boolean {
+export function replayedGuidanceOriginalLost(result: GuidanceResult, requestId: string, _now = Date.now()): boolean {
   const operation = result.operation;
   if (!result.replayed || !operation) return false;
   if (operation.state !== "missed" && operation.state !== "uncertain") return false;
   if (operation.channel === "step") return !result.queue?.items.some((item) => item.id === requestId);
-  // 实时引导的原文靠状态条的「放回输入框」取回：用户确认后正文清除，或提示已过展示时限，状态条都不再提供。
-  const settledAt = Date.parse(operation.updatedAt);
-  return !operation.content || !Number.isFinite(settledAt) || now - settledAt >= SETTLED_NOTICE_MS;
+  // 实时引导的原文靠状态条的「放回输入框」取回：未确认时一直可见，只有用户确认后正文才会被清除。
+  return !operation.content;
 }
 
 /** 重试命中原记录时的提示：如实说明原结果，并说明本次没有重复发送。 */

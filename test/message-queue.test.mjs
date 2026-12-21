@@ -7,8 +7,10 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
+import { GuidanceTracker } from '../src/runtime/turn-input.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
+import { TurnInputOperations } from '../src/storage/turn-input-operations.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 async function until(check) {
@@ -59,7 +61,7 @@ async function fixture(t) {
   const path = await session('指令队列');
   const queue = path + '/queue';
   return {
-    api, path, seen, requests, session, release: hold.resolve, databasePath: join(dir, 'data', 'creaone.sqlite'),
+    api, path, seen, requests, session, workspaceId: ws.id, release: hold.resolve, databasePath: join(dir, 'data', 'creaone.sqlite'),
     restart: async () => { await runtime.close(); runtime = await start(); },
     get: () => api(queue), add: (content, extra) => api(queue, { content, ...extra }),
     edit: (q, op, extra, code) => api(queue, { revision: q.revision, op, ...extra }, 'PATCH', code),
@@ -204,6 +206,10 @@ test('内置引导在队列中被撤回或转为排队时，对应记录按未�
   const requeued = await api(path + '/turn-input/operations/guide-requeued');
   assert.equal(requeued.state, 'missed');
   assert.match(requeued.message, /转为排队/u);
+  assert.equal(withdrawn.content, undefined);
+  assert.equal(requeued.content, undefined);
+  assert.deepEqual((await api(path + '/turn-input')).operations, []);
+  assert.equal(edited.items[0].input.content, '转排队的引导');
   release();
 });
 
@@ -216,11 +222,8 @@ test('撤回并确认结果后，迟到的同一请求只查到结果：不会�
   assert.equal(q.items.length, 0);
   const missed = await api(path + '/turn-input/operations/guide-late');
   assert.equal(missed.state, 'missed');
-  // 确认结果后记录不再展示，但同一请求标识仍能查到结果。
-  const resolved = await api(path + '/turn-input/operations/guide-late/resolve',
-    { revision: missed.revision, action: 'acknowledge' });
-  assert.equal(resolved.state, 'missed');
-  assert.equal(resolved.content, undefined);
+  // 撤回已包含确认，内置引导没有独立的状态栏入口。
+  assert.equal(missed.content, undefined);
   assert.deepEqual((await api(path + '/turn-input')).operations, []);
   // 原轮仍在运行：迟到的重试不会再入队。
   const replay = await api(path + '/guidance', body);
@@ -647,4 +650,329 @@ test('不支持实时引导时转为队列仍保留显式模型来源', async ()
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('自由编排队列编辑超出容量时先失败，不改运行也不广播', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-queue-dag-limit-')));
+  const store = new Store(dir);
+  try {
+    const session = store.createSession({
+      workspaceId: 'personal', title: '队列容量', permissionMode: 'workspace',
+    });
+    const published = [];
+    let dagEdits = 0;
+    const queues = new MessageQueues({
+      store,
+      publish(type, payload) { published.push({ type, payload }); },
+      agent: {},
+      hasPending: () => false,
+      acceptsInstruction: () => false,
+      checkAvailable() {},
+      isBusy: () => true,
+      async startWorkflow() {},
+      async startDag() {},
+      editDagPrompt() { dagEdits += 1; },
+    });
+    const added = queues.addDag(session.id, 'dag-run-limit', {
+      title: '自由流程', prompt: '旧需求', attachmentCount: 0,
+    });
+    for (let i = 0; i < 4; i += 1) queues.add(session.id, { content: 'a'.repeat(995_000) });
+    queues.add(session.id, { content: 'b'.repeat(200_000) });
+    const before = queues.get(session.id);
+    const publishBefore = published.length;
+    assert.throws(() => queues.edit(session.id, {
+      revision: before.revision, op: 'edit', id: added.items[0].id, content: '需'.repeat(10_000),
+    }), /最多排队 20 条/u);
+    assert.equal(dagEdits, 0, '容量预检失败时不应提前写入 DAG');
+    assert.equal(queues.get(session.id).revision, before.revision);
+    assert.equal(queues.get(session.id).items[0].prompt, '旧需求');
+    assert.equal(published.length, publishBefore, '失败的编辑不应广播队列或运行变化');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('自由编排队列编辑在 DAG 写入失败时回滚队列且不广播', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-queue-dag-fail-')));
+  const store = new Store(dir);
+  try {
+    const session = store.createSession({
+      workspaceId: 'personal', title: '队列回滚', permissionMode: 'workspace',
+    });
+    const published = [];
+    const queues = new MessageQueues({
+      store,
+      publish(type, payload) { published.push({ type, payload }); },
+      agent: {},
+      hasPending: () => false,
+      acceptsInstruction: () => false,
+      checkAvailable() {},
+      isBusy: () => true,
+      async startWorkflow() {},
+      async startDag() {},
+      editDagPrompt() { throw new Error('数据库写入失败'); },
+    });
+    const added = queues.addDag(session.id, 'dag-run-fail', {
+      title: '自由流程', prompt: '旧需求', attachmentCount: 0,
+    });
+    const before = queues.get(session.id);
+    const publishBefore = published.length;
+    assert.throws(() => queues.edit(session.id, {
+      revision: before.revision, op: 'edit', id: added.items[0].id, content: '新需求',
+    }), /数据库写入失败/u);
+    assert.equal(queues.get(session.id).revision, before.revision);
+    assert.equal(queues.get(session.id).items[0].prompt, '旧需求');
+    assert.equal(published.length, publishBefore);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** 真实 MessageQueues + GuidanceTracker + 模拟外部引擎回执，验证引导与普通队列的收尾顺序。 */
+function guidanceQueueFixture(t, { receipt = 'accepted' } = {}) {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-guide-queue-')));
+  const store = new Store(dir);
+  const session = store.createSession({
+    workspaceId: 'personal', title: '引导收尾', permissionMode: 'workspace',
+  });
+  const operations = new TurnInputOperations(store);
+  const started = [];
+  let busy = true;
+  let activeTurnId = 'turn-1';
+  let resolveSettled;
+  let queues;
+  const guidance = new GuidanceTracker({
+    operations,
+    publish() {},
+    transaction: work => store.transaction(work),
+    onSettled: sessionId => { if (sessionId === session.id) queues.advance(sessionId); },
+  });
+  const agent = {
+    activeTurnId: () => activeTurnId,
+    supportsSteering: () => true,
+    acceptsInstruction: () => true,
+    canSteer: () => Boolean(activeTurnId),
+    usesStepSteering: () => false,
+    async steer() {
+      if (receipt === 'reject') {
+        await new Promise(resolve => { resolveSettled = resolve; });
+        throw new Error('明确拒绝');
+      }
+      if (receipt === 'unknown') return { receipt: 'unknown', settled: Promise.resolve('uncertain') };
+      return { receipt: 'accepted', settled: new Promise(resolve => { resolveSettled = resolve; }) };
+    },
+    start(_id, input, accept) {
+      started.push(input);
+      accept('turn-new');
+      return { ready: Promise.resolve() };
+    },
+  };
+  queues = new MessageQueues({
+    store,
+    publish() {},
+    agent,
+    hasPending: () => false,
+    acceptsInstruction: () => true,
+    checkAvailable() {},
+    isBusy: () => busy,
+    async startWorkflow() {},
+    async startDag() {},
+    guidance,
+  });
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    store, session, queues, operations, started,
+    setBusy(value) { busy = value; },
+    endTurn() { activeTurnId = undefined; busy = false; },
+    settle(outcome) { resolveSettled?.(outcome); },
+  };
+}
+
+test('外部引导 missed 时旧队列不自动启动，手动继续后恰好启动一次', async t => {
+  const fixture = guidanceQueueFixture(t);
+  fixture.queues.add(fixture.session.id, { content: '按原方案继续' });
+  const guided = await fixture.queues.guide(fixture.session.id, {
+    requestId: 'guide-missed', turnId: 'turn-1', content: '先暂停', fallback: 'reject',
+  });
+  assert.equal(guided.operation.state, 'accepted');
+  fixture.settle('missed');
+  await delay(0);
+  fixture.endTurn();
+  fixture.queues.advance(fixture.session.id);
+  assert.equal(fixture.started.length, 0, '未送达的引导不能放行旧队列');
+  const paused = fixture.queues.get(fixture.session.id);
+  assert.ok(paused.paused, '队列应暂停并说明原因');
+  assert.match(paused.paused, /未送达|核对/u);
+  assert.equal(fixture.operations.get(fixture.session.id, 'guide-missed').state, 'missed');
+  // 用户明确继续：只启动一次。
+  fixture.queues.edit(fixture.session.id, { revision: paused.revision, op: 'resume' });
+  assert.equal(fixture.started.length, 1);
+  assert.equal(fixture.queues.get(fixture.session.id).items.length, 0);
+});
+
+test('先收尾后回执：待核对引导阻止自动派发，送达后正常继续', async t => {
+  const fixture = guidanceQueueFixture(t);
+  fixture.queues.add(fixture.session.id, { content: '继续队列' });
+  await fixture.queues.guide(fixture.session.id, {
+    requestId: 'guide-late', turnId: 'turn-1', content: '补充要求', fallback: 'reject',
+  });
+  // 轮次先结束，回执尚未到达：队列暂停但等待结果，不能启动。
+  fixture.endTurn();
+  fixture.queues.advance(fixture.session.id);
+  assert.equal(fixture.started.length, 0);
+  const pending = fixture.queues.get(fixture.session.id);
+  assert.match(pending.paused, /尚未确认/u);
+  assert.throws(() => fixture.queues.edit(fixture.session.id, {
+    revision: pending.revision, op: 'resume',
+  }), /仍在确认/u);
+  // 回执确认送达：自动解除等待暂停并推进队列。
+  fixture.settle('delivered');
+  await delay(0);
+  assert.equal(fixture.started.length, 1);
+  assert.equal(fixture.queues.get(fixture.session.id).items.length, 0);
+});
+
+test('引导回执 unknown 转为待核对，暂停队列并等待用户手动继续', async t => {
+  const fixture = guidanceQueueFixture(t, { receipt: 'unknown' });
+  fixture.queues.add(fixture.session.id, { content: '继续原任务' });
+  const guided = await fixture.queues.guide(fixture.session.id, {
+    requestId: 'guide-unknown', turnId: 'turn-1', content: '另存一份', fallback: 'reject',
+  });
+  assert.equal(guided.operation.state, 'uncertain');
+  fixture.endTurn();
+  fixture.queues.advance(fixture.session.id);
+  assert.equal(fixture.started.length, 0);
+  const paused = fixture.queues.get(fixture.session.id);
+  assert.match(paused.paused, /未送达|核对/u);
+  fixture.queues.edit(fixture.session.id, { revision: paused.revision, op: 'resume' });
+  assert.equal(fixture.started.length, 1);
+});
+
+test('重启后未确认引导转为 uncertain，仍阻止旧队列自动启动', async t => {
+  const fixture = guidanceQueueFixture(t);
+  fixture.queues.add(fixture.session.id, { content: '重启后继续' });
+  await fixture.queues.guide(fixture.session.id, {
+    requestId: 'guide-restart', turnId: 'turn-1', content: '重启前引导', fallback: 'reject',
+  });
+  const recovered = fixture.operations.recoverInterrupted();
+  assert.equal(recovered, 1);
+  fixture.endTurn();
+  fixture.queues.advance(fixture.session.id);
+  assert.equal(fixture.started.length, 0);
+  assert.equal(fixture.operations.get(fixture.session.id, 'guide-restart').state, 'uncertain');
+  const paused = fixture.queues.get(fixture.session.id);
+  fixture.queues.edit(fixture.session.id, { revision: paused.revision, op: 'resume' });
+  assert.equal(fixture.started.length, 1);
+});
+
+for (const outcome of ['missed', 'uncertain', 'reject']) {
+  test(`外部引导迟到的 ${outcome} 结果即使被确认，下一次收尾仍须等待手动继续`, async t => {
+    const f = guidanceQueueFixture(t, { receipt: outcome });
+    const id = f.session.id;
+    f.queues.add(id, { content: '旧任务' });
+    const request = f.queues.guide(id, { requestId: 'late', turnId: 'turn-1', content: '改方向' });
+    if (outcome !== 'reject') await request;
+    f.endTurn();
+    f.queues.advance(id);
+    assert.match(f.queues.get(id).paused, /尚未确认/u);
+    f.settle(outcome);
+    if (outcome === 'reject') assert.equal((await request).operation.state, 'missed');
+    await delay(0);
+    assert.match(f.queues.get(id).paused, /未送达/u);
+    const op = f.operations.get(id, 'late');
+    assert.equal(op.state, outcome === 'reject' ? 'missed' : outcome);
+    assert.ok(f.operations.acknowledge(id, 'late', op.revision));
+    f.queues.advance(id);
+    assert.equal(f.started.length, 0);
+    const paused = f.queues.get(id);
+    assert.ok(paused.paused);
+    f.queues.edit(id, { revision: paused.revision, op: 'resume' });
+    assert.deepEqual(f.started.map(input => input.content), ['旧任务']);
+  });
+}
+
+test('旧库清理只移除已脱离队列的内置引导，仍在队列中的正文和外部引导保留', t => {
+  const { operations, session, queues, store } = guidanceQueueFixture(t);
+  const q = queues.add(session.id, { content: '保留' });
+  q.items[0].targetTurnId = 'turn-1';
+  store.run('UPDATE session_queues SET items_json=? WHERE session_id=?', JSON.stringify(q.items), session.id);
+  const now = new Date().toISOString();
+  for (const requestId of ['removed', 'external', q.items[0].id]) {
+    operations.insert({
+      sessionId: session.id, requestId, kind: 'guidance', targetTurnId: 'turn-1', state: 'missed',
+      revision: 1, input: { content: '保留' }, payloadHash: '', queueRevision: 0, routeRevision: '',
+      channel: requestId === 'external' ? 'steer' : 'step', createdAt: now, updatedAt: now,
+    });
+  }
+  operations.prune();
+  assert.equal(operations.get(session.id, 'removed').input.content, '');
+  assert.equal(operations.prune(Date.now() + 30 * 86400000), 1);
+  assert.deepEqual(operations.list(session.id).map(op => op.requestId), ['external', q.items[0].id]);
+});
+
+test('真实 HTTP 入口将手动、自动和确认推荐的自由编排各入队一次，满队列回滚触发记录', async t => {
+  const { api, path, get, add, edit, release, workspaceId } = await fixture(t);
+  const sessionId = path.split('/').at(-1);
+  await api(path + '/messages', { content: '等待' });
+  const create = mode => api('/orchestration/dags', {
+    engine: 'dag-v1', name: mode, description: '', globalPrompt: '全局要求',
+    trigger: { mode, useWhen: '', examples: [], workspaceIds: [workspaceId], includeGroups: [['match-' + mode]], excludePhrases: [] },
+    nodes: [{
+      id: 'agent', kind: 'agent', title: '检查', modulePrompt: '', prompt: '检查需求',
+      harnessId: 'creaone-native', modelId: '', modelSource: 'inherit', access: 'read_only', outputMode: 'text',
+      outputFormat: '', assignmentTargets: [], approvalMessage: '', x: 0, y: 0,
+    }],
+    edges: [], reworkRules: [], execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true },
+  });
+  const template = await create('manual');
+  const manual = await api(path + '/queue/dags', {
+    graphId: template.graphId, revision: template.revision, prompt: '旧需求', triggerSource: 'manual', triggerReason: '手动',
+  });
+  const runIds = [manual.dagRunId];
+  const trigger = '/orchestration/dags/trigger';
+  for (const mode of ['auto', 'recommend']) {
+    const saved = await create(mode);
+    const body = { sessionId, messageId: mode, text: 'match-' + mode };
+    if (mode === 'recommend') Object.assign(body, { confirmedGraphId: saved.graphId, confirmedRevision: saved.revision });
+    const result = await api(trigger, body);
+    assert.equal(result.action, 'started');
+    runIds.push(result.run.id);
+    assert.equal((await api(trigger, body)).action, 'already_claimed');
+  }
+  const queue = await get();
+  assert.deepEqual(queue.items.map(item => item.runId), runIds);
+  assert.deepEqual(queue.items.map(item => item.title), ['manual', 'auto', 'recommend']);
+  await edit(queue, 'edit', { id: queue.items[0].id, content: '新需求' });
+  assert.equal((await api('/dag-runs/' + manual.dagRunId)).prompt, '新需求');
+  for (let i = 3; i < 20; i++) await add('占位');
+  const retry = { sessionId, messageId: 'full', text: 'match-auto' };
+  await api(trigger, retry, 'POST', 40001);
+  assert.equal((await api(path + '/dags')).length, 3);
+  const history = (await api(path + '/events')).filter(event => event.type === 'user_message');
+  assert.deepEqual(history.map(event => event.payload.content), ['等待', '新需求', 'match-auto', 'match-recommend']);
+  const full = await get();
+  await edit(full, 'remove', { id: full.items.at(-1).id });
+  assert.equal((await api(trigger, retry)).action, 'started');
+  await edit(await get(), 'pause');
+  release();
+});
+
+test('等待外部引导时另有暂停原因，确认送达也不能恢复旧队列', async t => {
+  const f = guidanceQueueFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '旧任务' });
+  await f.queues.guide(id, { requestId: 'late', turnId: 'turn-1', content: '补充' });
+  f.queues.advance(id);
+  assert.match(f.queues.get(id).paused, /尚未确认/u);
+  f.queues.pause(id, '已登记停止并发送');
+  f.endTurn();
+  f.settle('delivered');
+  await delay(0);
+  assert.equal(f.queues.get(id).paused, '已登记停止并发送');
+  assert.equal(f.started.length, 0);
 });

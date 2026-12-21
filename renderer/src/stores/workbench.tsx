@@ -103,6 +103,7 @@ import {
   type TestMcpServerResult,
   type ToastMessage,
   type UpdateCheckResult,
+  type UpdateTaskState,
   type UpdateConfig,
   type UpdateConfigPatch,
   type UpdateHarnessConfigInput,
@@ -121,6 +122,8 @@ import {
   normalizeBrowserUrl,
   mergeBrowserStateOnHandoffRequired,
   mergeBrowserStateOnHandoffResolved,
+  observeUpdateTask,
+  updateTaskView,
   normalizeUpdateFeedPatch
 } from "../utils/browserUpdate";
 import { deriveDeliveryCardState } from "../utils/deliveryCard";
@@ -785,6 +788,62 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       void detectInitialOsStyle().then(setOsStyle);
     }
   }, []);
+
+  /**
+   * 托盘释放窗口后，下载与安装仍由主进程继续。新窗口先订阅再查询主进程快照，
+   * 恢复进度、就绪安装包与手动安装入口，避免重下或丢失取消操作。
+   */
+  useEffect(() => {
+    const host = window.creaoneHost;
+    if (!host?.getUpdateState) return;
+    const applyTask = (state: UpdateTaskState | null) => {
+      if (!state) {
+        setAppUpdateDownload(null);
+        return;
+      }
+      setAppUpdateDownload((prev) => ({
+        taskId: state.taskId,
+        phase: state.phase,
+        version: state.version,
+        received: state.received,
+        total: state.total,
+        bytesPerSecond:
+          state.phase === "downloading" && prev?.taskId === state.taskId ? prev.bytesPerSecond : null,
+        error: state.error,
+        filePath: state.filePath,
+        requiresManualInstall: state.requiresManualInstall === true
+      }));
+    };
+    return observeUpdateTask(host, applyTask);
+  }, []);
+
+  /**
+   * 新窗口恢复主进程更新任务时，本窗口可能还没有对应的检查结果（如关闭了启动自动检查），
+   * 静默补查一次清单，让侧栏与更新页能展示恢复后的进度、就绪或手动安装入口。
+   */
+  const restoredUpdateVersion =
+    appUpdateDownload && appUpdateDownload.phase !== "idle" ? appUpdateDownload.version : null;
+  useEffect(() => {
+    if (!restoredUpdateVersion) return;
+    if (updateCheckResult || checkingUpdate || updateError) return;
+    // 开启启动自动检查时由启动检查负责填充结果，这里只补关闭自动检查的场景。
+    if (!updateConfig || updateConfig.autoCheckOnStartup) return;
+    let cancelled = false;
+    void apiClient
+      .checkAppUpdate()
+      .then((res) => {
+        if (cancelled) return;
+        setUpdateCheckResult(res);
+        setUpdateError(null);
+        if (res.hasUpdate) setUpdateBannerDismissed(false);
+      })
+      .catch(() => {
+        // 补查失败不打断主进程继续下载或安装。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [restoredUpdateVersion, updateCheckResult, updateConfig, checkingUpdate, updateError]);
 
   /** 应用内更新重启后确认新版本已生效，给出一次完成提示。 */
   useEffect(() => {
@@ -3761,11 +3820,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         currentHarness === "creaone-native" ? modelParsed?.providerId : selectedHarnessProviderId || undefined;
       // 目标轮次与队列版本取自用户看到的那一份：期间有任何变化都不登记，原文留在输入框。
       const requestId = requestIdFor("stop", `${targetSessionId}\n${targetTurnId}\n${content}`);
+      // 队列事件（如刚加入一条待发送）可能已推进 revision，但 turnInput 快照还没刷新；
+      // 同一会话以本窗口已展示的最新队列版本为准，避免首次「停止当前轮并发送」被误判为 QUEUE_CHANGED。
+      const expectedQueueRevision =
+        queue?.sessionId === targetSessionId ? queue.revision : snapshot.queueRevision;
       try {
         const operation = await apiClient.stopAndSend(targetSessionId, {
           requestId,
           expectedTurnId: targetTurnId,
-          expectedQueueRevision: snapshot.queueRevision,
+          expectedQueueRevision,
           input: {
             content,
             scene: activeScene,
@@ -3802,6 +3865,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     },
     [
       activeHarness, activePermissionMode, activeScene, activeSessionId, pushToast, reasoningLevel,
+      queue,
       selectedHarnessModelId, selectedHarnessModelSource, selectedHarnessProviderId, selectedModelKey,
       streamingTurnId, turnInput, refreshTurnInput, requestIdFor, confirmRequest
     ]
@@ -6285,6 +6349,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const downloadAppUpdate = useCallback(async () => {
     const download = window.creaoneHost?.downloadUpdate;
     const result = updateCheckResult;
+    if (updateTaskView(appUpdateDownload, result).busy) return;
     if (!download || !result?.download) {
       pushToast("当前环境不支持应用内下载，请在浏览器中下载安装包", "error");
       return;
@@ -6298,7 +6363,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       total: null,
       bytesPerSecond: null,
       error: null,
-      filePath: null
+      filePath: null,
+      requiresManualInstall: false
     });
     let sampleAt = Date.now();
     let sampleBytes = 0;
@@ -6318,15 +6384,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
         }
         setAppUpdateDownload(prev => ({
+          taskId: prev?.taskId,
           phase: progress.phase,
           version,
           received: progress.received,
           total: progress.total,
           bytesPerSecond: progress.phase === "downloading" ? speed ?? prev?.bytesPerSecond ?? null : null,
           error: null,
-          filePath: prev?.filePath ?? null
+          filePath: prev?.filePath ?? null,
+          requiresManualInstall: false
         }));
-      });
+      }, version);
       if (!res.ok) {
         setAppUpdateDownload({
           phase: "idle",
@@ -6348,7 +6416,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         total: null,
         bytesPerSecond: null,
         error: null,
-        filePath: res.filePath ?? null
+        filePath: res.filePath ?? null,
+        requiresManualInstall: false
       });
       pushToast("更新包已下载完成，点击「重启并安装」完成升级");
     } catch (err) {
@@ -6364,12 +6433,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
       pushToast(msg, "error");
     }
-  }, [pushToast, updateCheckResult]);
+  }, [appUpdateDownload, pushToast, updateCheckResult]);
 
   /** 取消正在进行的应用内更新下载 */
   const cancelAppUpdateDownload = useCallback(async () => {
-    await window.creaoneHost?.cancelUpdateDownload?.().catch(() => {});
-  }, []);
+    await window.creaoneHost?.cancelUpdateDownload?.(appUpdateDownload?.taskId).catch(() => {});
+  }, [appUpdateDownload?.taskId]);
 
   /** 退出工作台并安装已下载的更新包；安装成功时应用会自行退出重启 */
   const installAppUpdate = useCallback(async () => {
@@ -6377,13 +6446,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const download = appUpdateDownload;
     if (!install || !download?.filePath) return;
     // 下载后又检测到别的版本时，旧安装包不能再装。
-    if (download.version !== updateCheckResult?.latestVersion) {
-      setAppUpdateDownload(null);
-      pushToast("更新包已过期，请重新下载", "error");
+    if (!updateTaskView(download, updateCheckResult).ready) {
+      pushToast("请重新检查更新以核验安装包版本", "error");
       return;
     }
     setAppUpdateDownload(prev =>
-      prev ? { ...prev, phase: "preparing", received: 0, total: null, bytesPerSecond: null, error: null } : prev
+      prev ? { ...prev, phase: "preparing", received: 0, total: null, bytesPerSecond: null, error: null,
+        requiresManualInstall: false } : prev
     );
     try {
       localStorage.setItem("creaone.update.pendingVersion", download.version.replace(/^v/i, ""));
@@ -6400,18 +6469,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 received: progress.received,
                 total: progress.total,
                 bytesPerSecond: null,
-                error: null
+                error: null,
+                requiresManualInstall: false
               }
             : prev
         );
-      });
+      }, download.version);
       if (res.ok) return;
       try {
         localStorage.removeItem("creaone.update.pendingVersion");
       } catch { /* 忽略清理异常 */ }
+      if (res.downloadRequired) {
+        // 安装包丢失或被改动：整份作废，回到可重新下载的状态。
+        setAppUpdateDownload(null);
+        pushToast(res.error ?? "更新包已失效，请重新下载", "error");
+        return;
+      }
       setAppUpdateDownload(prev =>
         prev
-          ? { ...prev, phase: "ready", received: 0, total: null, bytesPerSecond: null, error: res.error ?? "无法自动安装" }
+          ? {
+              ...prev,
+              phase: "ready",
+              received: 0,
+              total: null,
+              bytesPerSecond: null,
+              error: res.error ?? "无法自动安装",
+              requiresManualInstall: res.requiresManualInstall === true
+            }
           : prev
       );
       pushToast(res.error ?? "无法自动安装更新，请手动打开安装包", "error");
@@ -6424,6 +6508,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         prev ? { ...prev, phase: "ready", received: 0, total: null, bytesPerSecond: null, error: msg } : prev
       );
       pushToast(msg, "error");
+    }
+  }, [appUpdateDownload, pushToast, updateCheckResult]);
+
+  /** 自动安装失败时，打开仍通过校验的安装包让用户手动完成升级。 */
+  const openUpdatePackage = useCallback(async () => {
+    const filePath = appUpdateDownload?.filePath;
+    if (!filePath || !updateTaskView(appUpdateDownload, updateCheckResult).ready) return;
+    const open = window.creaoneHost?.openUpdatePackage;
+    if (!open) {
+      pushToast("当前环境不支持打开安装包，请在下载目录中手动运行", "error");
+      return;
+    }
+    try {
+      const result = await open(filePath);
+      if (!result.ok) {
+        pushToast(result.error ?? "无法打开安装包", "error");
+        if (/失效|重新下载/u.test(result.error ?? "")) setAppUpdateDownload(null);
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "无法打开安装包", "error");
     }
   }, [appUpdateDownload, pushToast, updateCheckResult]);
 
@@ -6686,6 +6790,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     downloadAppUpdate,
     cancelAppUpdateDownload,
     installAppUpdate,
+    openUpdatePackage,
 
     desktopConfig,
     savingGlobalShortcut,

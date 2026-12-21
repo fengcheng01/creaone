@@ -407,3 +407,39 @@ export function browserReceiptText(receipt: BrowserActionReceipt): string {
   const reason = receipt.error ? `（${receipt.error}）` : "";
   return `${browserActionLabels[receipt.action] ?? receipt.action}${target}：${browserReceiptLabels[receipt.state]}${reason}`;
 }
+
+/** 主进程任务独立于版本清单。清单只决定就绪包是否仍可安装。 */
+export function updateTaskView(
+  task: { version: string; phase: string } | null,
+  result: UpdateCheckResult | null
+) {
+  const busy = Boolean(task && task.phase !== "idle" && task.phase !== "ready");
+  const matching = Boolean(result?.hasUpdate && result.latestVersion === task?.version);
+  const ready = task?.phase === "ready" && matching;
+  const notice = task?.phase === "ready" && !matching
+    ? result
+      ? "此安装包已不在当前更新清单中，请按最新检查结果操作"
+      : "安装包已下载，等待联网核验版本，请重新检查更新"
+    : null;
+  return { busy, ready, notice };
+}
+
+/** 订阅后的实时事件（包括取消时的 null）优先于可能迟到的初始快照。 */
+export function observeUpdateTask(
+  host: Pick<CreaOneHostBridge, "getUpdateState" | "onUpdateState">,
+  apply: Parameters<NonNullable<CreaOneHostBridge["onUpdateState"]>>[0]
+) {
+  let current = true;
+  let receivedEvent = false;
+  const stop = host.onUpdateState?.(state => {
+    receivedEvent = true;
+    if (current) apply(state);
+  });
+  void host.getUpdateState?.().then(state => {
+    if (current && !receivedEvent) apply(state);
+  }).catch(() => undefined);
+  return () => {
+    current = false;
+    stop?.();
+  };
+}

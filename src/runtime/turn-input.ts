@@ -57,9 +57,14 @@ export function turnInputView(operation: StoredTurnInputOperation): TurnInputOpe
 export class GuidanceTracker {
   private readonly options: {
     operations: TurnInputOperations; publish: Publish; transaction?: <T>(work: () => T) => T;
+    /** 引导有了最终结果（送达、未送达或待核对）后通知队列调度重新检查。 */
+    onSettled?: (sessionId: string) => void;
   };
 
-  constructor(options: { operations: TurnInputOperations; publish: Publish; transaction?: <T>(work: () => T) => T }) {
+  constructor(options: {
+    operations: TurnInputOperations; publish: Publish; transaction?: <T>(work: () => T) => T;
+    onSettled?: (sessionId: string) => void;
+  }) {
     this.options = options;
   }
 
@@ -69,6 +74,30 @@ export class GuidanceTracker {
       revision: operation.revision, state: operation.state,
       ...(operation.reasonCode ? { reasonCode: operation.reasonCode } : {}),
     });
+  }
+
+  private notifySettled(operation: StoredTurnInputOperation) {
+    if (operation.channel !== 'steer') return;
+    if (operation.state !== 'delivered' && operation.state !== 'missed' && operation.state !== 'uncertain') return;
+    try {
+      this.options.onSettled?.(operation.sessionId);
+    } catch {
+      // 调度通知失败不能影响已经落库的引导结果。
+    }
+  }
+
+  /** 当前会话里仍可能阻止普通队列自动推进的外部引导。 */
+  queueBlock(sessionId: string) {
+    return this.options.operations.blockingGuidance(sessionId);
+  }
+
+  retireStep(sessionId: string, requestId: string, message: string) {
+    const retired = this.options.operations.retireStep(sessionId, requestId, message);
+    return retired && (() => this.changed(retired));
+  }
+
+  receiptState(sessionId: string, requestId: string) {
+    return this.options.operations.get(sessionId, requestId)?.state;
   }
 
   /** 同一请求标识已有记录：内容一致时返回当前进度（轮次可能已结束），内容不同则拒绝。 */
@@ -123,14 +152,20 @@ export class GuidanceTracker {
   settle(sessionId: string, requestId: string, revision: number, states: TurnInputOperationState[],
     patch: TurnInputOperationPatch) {
     const next = this.options.operations.transition(sessionId, requestId, revision, states, patch);
-    if (next) this.changed(next);
+    if (next) {
+      this.changed(next);
+      this.notifySettled(next);
+    }
     return next && turnInputView(next);
   }
 
   /** 引擎事件驱动的了结（已注入、本轮已结束）：不要求版本号，只要求记录仍在给定的来源状态。 */
   report(sessionId: string, requestId: string, states: TurnInputOperationState[], patch: TurnInputOperationPatch) {
     const next = this.options.operations.settle(sessionId, requestId, states, patch);
-    if (next) this.changed(next);
+    if (next) {
+      this.changed(next);
+      this.notifySettled(next);
+    }
     return next && turnInputView(next);
   }
 

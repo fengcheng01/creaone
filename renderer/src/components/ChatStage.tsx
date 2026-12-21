@@ -1268,6 +1268,8 @@ export const ChatStage: React.FC = () => {
         pushToast("引擎已受理这条引导，本轮下个步骤送达；送达后才显示在对话里", "info");
       } else if (steered?.state === "delivered") {
         pushToast("引导已送达当前轮次", "info");
+      } else if (steered?.state === "missed") {
+        pushToast("这条引导未送达本轮，可从状态条取回原文", "info");
       } else if (steered?.state === "uncertain") {
         pushToast("无法确认这条引导是否已送达，请查看本轮回复；需要时从状态条取回原文", "info");
       } else if (result.mode === "queued") {

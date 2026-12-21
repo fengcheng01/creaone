@@ -3,7 +3,7 @@ import type {
   GuidanceResult, Input, MessageQueue, MessageQueueDagItem, MessageQueueItem, MessageQueueMessageItem, MessageQueueWorkflowItem,
   Publish, WorkflowStartInput,
 } from '../shared/contract.ts';
-import { ApiError, apiError } from '../shared/errors.ts';
+import { ApiError, apiError, rpcDeliveryUnknown } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { TurnInputOperationPatch } from '../storage/turn-input-operations.ts';
 import type { SessionRouter } from './harnesses/session-router.ts';
@@ -20,7 +20,8 @@ interface Options {
   isBusy: (id: string) => boolean;
   startWorkflow: (id: string, input: WorkflowStartInput, consumeQueueItem: () => void) => Promise<void>;
   startDag: (runId: string, consumeQueueItem: () => void) => Promise<void>;
-  editDagPrompt?: (runId: string, prompt: string) => void;
+  /** 在当前事务内同步 DAG 需求与历史正文；返回的函数在事务提交后广播运行变更。 */
+  editDagPrompt?: (runId: string, prompt: string) => (() => void) | void;
   cancelQueuedDag?: (runId: string) => void;
   /** 已登记未了结的「停止当前轮并发送」时由优先操作接管推进，普通队列保持暂停。 */
   priority?: { pending(id: string): boolean; settle(id: string): void };
@@ -29,15 +30,11 @@ interface Options {
 }
 
 const approval = '需要审批，处理后请手动继续';
+const guidancePendingPause = '外部引导尚未确认送达，队列暂时保持暂停';
+const guidanceUnconfirmedPause = '外部引导未送达或结果待核对，请核对后继续队列';
 const missed = '本轮补充未送达，请转为排队或撤回';
 const missedRecord: TurnInputOperationPatch = {
   state: 'missed', reasonCode: null, message: '本轮已结束，这条引导没有送达；可在队列中转为排队或撤回',
-};
-const withdrawnRecord: TurnInputOperationPatch = {
-  state: 'missed', reasonCode: null, message: '这条引导已在队列中撤回，没有送达',
-};
-const requeuedRecord: TurnInputOperationPatch = {
-  state: 'missed', reasonCode: null, message: '这条引导没有送达本轮，已转为排队',
 };
 const unknownRecord: TurnInputOperationPatch = {
   state: 'uncertain', reasonCode: 'DELIVERY_UNKNOWN',
@@ -51,9 +48,15 @@ const settledUnknown: TurnInputOperationPatch = {
 export class MessageQueues {
   private readonly options: Options;
   private readonly starting = new Set<string>();
+  // 只有本进程正在等待的那条回执能自动解除暂停，重启后必须由用户确认。
+  private readonly waitingGuidance = new Map<string, string>();
+  /** 用户已明确选择继续队列时放行的未确认引导；之后的自动推进不再被同一条历史结果反复拦下。 */
+  private readonly allowedGuidance = new Set<string>();
 
   constructor(options: Options) {
     this.options = options;
+    options.store.run('UPDATE session_queues SET paused=?, revision=revision+1 WHERE paused=?',
+      guidanceUnconfirmedPause, guidancePendingPause);
     options.store.run('UPDATE session_queues SET paused=?, revision=revision+1 WHERE item_count>0 AND paused IS NULL',
       '应用已重启，请确认后继续');
   }
@@ -77,19 +80,26 @@ export class MessageQueues {
 
   private save(q: MessageQueue, notify = true) {
     if (!q.items.length) q.paused = null;
-    const json = JSON.stringify(q.items);
+    const json = this.checkCapacity(q);
     const workflowCount = q.items.reduce((count, item) => count + (item.kind === 'workflow' || item.kind === 'dag' ? 1 : 0), 0);
-    if (q.items.length > 20 || Buffer.byteLength(json) > 4 * 1024 * 1024) {
-      throw new ApiError(40001, '每个会话最多排队 20 条，总大小不超过 4 MB');
-    }
     this.options.store.run(`INSERT INTO session_queues(
         session_id,revision,paused,item_count,workflow_count,items_json
       ) VALUES(?,?,?,?,?,?)
       ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision,paused=excluded.paused,
       item_count=excluded.item_count,workflow_count=excluded.workflow_count,items_json=excluded.items_json`,
     q.sessionId, ++q.revision, q.paused, q.items.length, workflowCount, json);
+    if (q.paused !== guidancePendingPause) this.waitingGuidance.delete(q.sessionId);
     if (notify) this.notify(q);
     return q;
+  }
+
+  /** 在写入任何外部记录之前按最终队列校验容量。 */
+  private checkCapacity(q: MessageQueue) {
+    const json = JSON.stringify(q.items);
+    if (q.items.length > 20 || Buffer.byteLength(json) > 4 * 1024 * 1024) {
+      throw new ApiError(40001, '每个会话最多排队 20 条，总大小不超过 4 MB');
+    }
+    return json;
   }
 
   private notify({ sessionId, revision }: MessageQueue) {
@@ -202,6 +212,19 @@ export class MessageQueues {
         })).catch(() => {});
         return live({ operation: accepted });
       } catch (error) {
+        // 请求已经写出、但没有收到回执（超时/断线）：可能已送达，保留原文与请求标识等待核对，
+        // 不能按明确拒绝丢弃登记，也不能自动重发。
+        if (rpcDeliveryUnknown(error)) {
+          return live({ operation: guidance.settle(id, requestId, revision, ['pending'], unknownRecord) ??
+            guidance.find(id, input)! });
+        }
+        if (this.waitingGuidance.get(id) === requestId || agent.activeTurnId(id) !== input.turnId) {
+          // 轮次已经结束，明确拒绝也是最终结果。保留原文供用户核对并结束临时等待。
+          const operation = guidance.settle(id, requestId, revision, ['pending'], {
+            state: 'missed', reasonCode: null, message: '引擎拒绝了这条引导，没有送达本轮',
+          });
+          if (operation) return live({ operation });
+        }
         guidance.discard(id, requestId, revision);
         throw error;
       }
@@ -234,7 +257,8 @@ export class MessageQueues {
 
   pause(id: string, reason: string) {
     const q = this.get(id);
-    if (!q.items.length || q.paused) return;
+    // 停止并发送、审批等持久暂停优先于临时等待，后到的 delivered 不得覆盖它们。
+    if (!q.items.length || (q.paused && q.paused !== guidancePendingPause)) return;
     q.paused = reason;
     this.save(q);
   }
@@ -293,14 +317,24 @@ export class MessageQueues {
       if (!q.paused) throw new ApiError(40301, '队列正在运行');
       if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) throw new ApiError(40301, missed);
       if (this.options.hasPending(id)) throw new ApiError(40301, '请先处理待审批操作');
+      const blocking = this.options.guidance?.queueBlock(id);
+      if (blocking && (blocking.state === 'pending' || blocking.state === 'accepted')) {
+        throw new ApiError(40301, '外部引导仍在确认是否送达，请稍候再继续队列');
+      }
       if (this.options.priority?.pending(id)) {
         throw new ApiError(40901, '请先处理「停止当前轮并发送」，再继续原有队列', 'OPERATION_ACTIVE');
       }
       q.paused = null;
       this.save(q);
+      if (blocking) {
+        // 用户明确选择继续：这条未确认的历史引导不再反复拦下后续自动推进。
+        this.allowedGuidance.add(`${id}:${blocking.requestId}:${blocking.revision}`);
+      }
       if (!this.isBusy(id)) this.advance(id, true);
       return this.get(id);
     }
+    let retiredStep: { id: string; message: string } | undefined;
+    let dagEdit: { runId: string; content: string } | null = null;
     if (change.op === 'pause') q.paused = '已手动暂停';
     else {
       const i = q.items.findIndex(item => item.id === change.id);
@@ -322,7 +356,8 @@ export class MessageQueues {
         if (item.kind === 'message' && item.targetTurnId) {
           if (q.paused === missed) q.paused = '请确认后继续队列';
           // 对应的引导记录按未送达了结；之后到达的相同请求只返回这个结果，不会再入队。
-          this.options.guidance?.report(id, item.id, ['pending', 'accepted'], change.op === 'remove' ? withdrawnRecord : requeuedRecord);
+          retiredStep = { id: item.id, message: change.op === 'remove'
+            ? '这条引导已在队列中撤回，没有送达' : '这条引导没有送达本轮，已转为排队' };
         }
         if (item.kind === 'message') delete item.targetTurnId;
       }
@@ -332,8 +367,8 @@ export class MessageQueues {
           item.workflow.prompt = change.content;
         } else if (item.kind === 'dag') {
           if (change.content.length > 24_000) throw new ApiError(40001, '编排需求最多 24,000 字符');
-          this.options.editDagPrompt?.(item.runId, change.content);
           item.prompt = change.content;
+          dagEdit = { runId: item.runId, content: change.content };
         } else {
           item.input.content = change.content;
         }
@@ -348,6 +383,20 @@ export class MessageQueues {
         [q.items[i], q.items[j]] = [q.items[j], q.items[i]];
       }
     }
+    // 先完成容量预检，再让队列、DAG 需求与入队历史在同一事务里一起生效。
+    this.checkCapacity(q);
+    if (dagEdit || retiredStep) {
+      const notifyChange = this.options.store.transaction(() => {
+        const notify = dagEdit
+          ? this.options.editDagPrompt?.(dagEdit.runId, dagEdit.content)
+          : this.options.guidance?.retireStep(id, retiredStep!.id, retiredStep!.message);
+        this.save(q, false);
+        return notify;
+      });
+      notifyChange?.();
+      this.notify(q);
+      return q;
+    }
     return this.save(q);
   }
 
@@ -356,7 +405,29 @@ export class MessageQueues {
     if (this.options.priority?.pending(id)) return void this.options.priority.settle(id);
     const q = this.get(id);
     this.missInstructions(id, q);
+    const guidance = this.options.guidance?.queueBlock(id);
+    const waiting = this.waitingGuidance.get(id);
+    if (waiting && q.paused === guidancePendingPause) {
+      const result = this.options.guidance?.receiptState(id, waiting);
+      if (result === 'pending' || result === 'accepted') return;
+      // 确认提示、撤销登记或记录消失都不代表送达，继续保留手动暂停。
+      q.paused = result === 'delivered' ? null : guidanceUnconfirmedPause;
+      this.save(q);
+    }
     if (q.paused || !q.items.length) return;
+    if (guidance) {
+      const key = `${id}:${guidance.requestId}:${guidance.revision}`;
+      if (guidance.state === 'pending' || guidance.state === 'accepted') {
+        this.waitingGuidance.set(id, guidance.requestId);
+        this.pause(id, guidancePendingPause);
+        return;
+      }
+      // 未送达或结果待核对：未经用户明确继续，不自动派发后续任务。
+      if (!manual && !this.allowedGuidance.has(key)) {
+        this.pause(id, guidanceUnconfirmedPause);
+        return;
+      }
+    }
     if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) return this.pause(id, missed);
     if (this.isBusy(id)) return;
     const head = q.items[0];
@@ -397,18 +468,25 @@ export class MessageQueues {
     }
   }
 
+  /** 在创建编排运行的事务里复核队首。异步预检期间允许追加队尾，但暂停必须生效。 */
+  private consumeWorkflowHead(id: string, item: MessageQueueWorkflowItem | MessageQueueDagItem) {
+    const current = this.get(id);
+    if (current.paused || current.items[0]?.id !== item.id) {
+      throw new ApiError(40301, '队列已暂停或队首已变化，请核对后继续');
+    }
+    this.options.checkAvailable(id);
+    if (this.options.hasPending(id)) throw new ApiError(40301, approval);
+    current.items.shift();
+    this.save(current, false);
+  }
+
   private async advanceWorkflow(id: string, item: MessageQueueWorkflowItem) {
     this.starting.add(id);
     let failed: unknown;
     try {
       this.options.checkAvailable(id);
       if (this.options.hasPending(id)) throw new ApiError(40301, approval);
-      await this.options.startWorkflow(id, item.workflow, () => {
-        const current = this.get(id);
-        if (current.items[0]?.id !== item.id) throw new ApiError(40301, '队列项已变化，请稍候重试');
-        current.items.shift();
-        this.save(current, false);
-      });
+      await this.options.startWorkflow(id, item.workflow, () => this.consumeWorkflowHead(id, item));
     } catch (error) {
       failed = error;
     } finally {
@@ -440,12 +518,7 @@ export class MessageQueues {
     try {
       this.options.checkAvailable(id);
       if (this.options.hasPending(id)) throw new ApiError(40301, approval);
-      await this.options.startDag(item.runId, () => {
-        const current = this.get(id);
-        if (current.items[0]?.id !== item.id) throw new ApiError(40301, '队列项已变化，请稍候重试');
-        current.items.shift();
-        this.save(current, false);
-      });
+      await this.options.startDag(item.runId, () => this.consumeWorkflowHead(id, item));
     } catch (error) {
       failed = error;
     } finally {

@@ -1,12 +1,14 @@
 type Host = import('../src/shared/contract.ts').CreaOneHostBridge;
 type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
 type InstallProgress = import('../src/shared/contract.ts').UpdateInstallProgress;
+type UpdateTaskState = import('../src/shared/contract.ts').UpdateTaskState;
 type TaskTarget = import('../src/shared/contract.ts').TaskNavigationTarget;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
 const activityListeners = new Set<(change: { approvalsChanged: boolean }) => void>();
 const traySleepListeners = new Set<() => void | Promise<void>>();
 const taskOpenListeners = new Set<(target: TaskTarget) => void>();
+const updateStateListeners = new Set<(state: UpdateTaskState | null) => void>();
 let pendingTaskOpen: TaskTarget | undefined;
 
 function normalizeTaskTarget(value: unknown): TaskTarget | undefined {
@@ -61,6 +63,13 @@ ipcRenderer.on('creaone:prepare-tray-sleep', (_event, requestId: unknown) => {
   });
 });
 
+ipcRenderer.on('creaone:update-state', (_event, raw: unknown) => {
+  const state = raw && typeof raw === 'object' ? raw as UpdateTaskState : null;
+  for (const listener of updateStateListeners) {
+    try { listener(state); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
+  }
+});
+
 const bridge: Host = {
   saveVersionAs: (...args) => ipcRenderer.invoke('creaone:save-version-as', ...args),
   saveDiffAs: (...args) => ipcRenderer.invoke('creaone:save-diff-as', ...args),
@@ -103,21 +112,33 @@ const bridge: Host = {
   getPlatformInfo: () => ipcRenderer.invoke('creaone:platform'),
   openExternal: url => ipcRenderer.invoke('creaone:open-external', url),
   setGlobalShortcut: accelerator => ipcRenderer.invoke('creaone:shortcut', accelerator),
-  downloadUpdate: (asset, onProgress) => {
-    const pending = ipcRenderer.invoke('creaone:update-download', asset);
+  downloadUpdate: (asset, onProgress, version) => {
+    const pending = version === undefined
+      ? ipcRenderer.invoke('creaone:update-download', asset)
+      : ipcRenderer.invoke('creaone:update-download', asset, version);
     if (!onProgress) return pending;
     const listener = (...args: unknown[]) => onProgress(args[1] as Progress);
     ipcRenderer.on('creaone:update-progress', listener);
     return pending.finally(() => ipcRenderer.removeListener('creaone:update-progress', listener));
   },
-  cancelUpdateDownload: () => ipcRenderer.invoke('creaone:update-cancel'),
-  installUpdate: (filePath, onProgress) => {
-    const pending = ipcRenderer.invoke('creaone:update-install', filePath);
+  cancelUpdateDownload: (taskId?: string) => taskId
+    ? ipcRenderer.invoke('creaone:update-cancel', taskId)
+    : ipcRenderer.invoke('creaone:update-cancel'),
+  installUpdate: (filePath, onProgress, version) => {
+    const pending = version === undefined
+      ? ipcRenderer.invoke('creaone:update-install', filePath)
+      : ipcRenderer.invoke('creaone:update-install', filePath, version);
     if (!onProgress) return pending;
     const listener = (...args: unknown[]) => onProgress(args[1] as InstallProgress);
     ipcRenderer.on('creaone:update-install-progress', listener);
     return pending.finally(() => ipcRenderer.removeListener('creaone:update-install-progress', listener));
   },
+  getUpdateState: () => ipcRenderer.invoke('creaone:update-state'),
+  onUpdateState: listener => {
+    updateStateListeners.add(listener);
+    return () => updateStateListeners.delete(listener);
+  },
+  openUpdatePackage: filePath => ipcRenderer.invoke('creaone:update-open-package', filePath),
 };
 
 contextBridge.exposeInMainWorld('creaoneHost', bridge);

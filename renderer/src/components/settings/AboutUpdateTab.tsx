@@ -10,7 +10,8 @@ import {
   formatUpdateProgress,
   formatUpdateStageText,
   formatVersionTag,
-  openExternalSafe
+  openExternalSafe,
+  updateTaskView
 } from "../../utils/browserUpdate";
 
 const UPDATE_STEPS = ["下载", "校验", "安装", "重启"];
@@ -44,6 +45,7 @@ export const AboutUpdateTab: React.FC = () => {
     downloadAppUpdate,
     cancelAppUpdateDownload,
     installAppUpdate,
+    openUpdatePackage,
     pushToast
   } = useWorkbench();
 
@@ -88,16 +90,12 @@ export const AboutUpdateTab: React.FC = () => {
     window.creaoneHost?.downloadUpdate && window.creaoneHost?.installUpdate
   );
   const downloadAsset = updateCheckResult?.download ?? null;
-  const downloadState =
-    appUpdateDownload && updateCheckResult && appUpdateDownload.version === updateCheckResult.latestVersion
-      ? appUpdateDownload
-      : null;
+  const task = updateTaskView(appUpdateDownload, updateCheckResult);
+  const downloadState = appUpdateDownload;
   const flowPhase = downloadState && downloadState.phase !== "idle" ? downloadState.phase : null;
   const progressView = formatUpdateProgress(downloadState?.received ?? 0, downloadState?.total ?? null);
   const downloading = flowPhase === "downloading" || flowPhase === "verifying";
-  const installing =
-    flowPhase === "preparing" || flowPhase === "staging" || flowPhase === "restarting";
-  const flowBusy = downloading || installing;
+  const flowBusy = task.busy;
   // 只有下载与解压阶段拥有可靠百分比；校验与重启阶段显示不确定进度动画。
   const determinate =
     (flowPhase === "downloading" || flowPhase === "staging") && progressView.percent !== null;
@@ -173,6 +171,12 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
       )}
 
+      {task.notice && downloadState && (
+        <div className="ext-card about-update-hint" role="status">
+          {formatVersionTag(downloadState.version)} · {task.notice}
+        </div>
+      )}
+
       {updateCheckResult && (
         <div
           className={`ext-card ${
@@ -211,98 +215,114 @@ export const AboutUpdateTab: React.FC = () => {
               </ul>
             </div>
           )}
+        </div>
+      )}
 
-          {updateCheckResult.hasUpdate && (
-            <div className="about-update-actions">
-              {inAppUpdateSupported && downloadAsset ? (
-                <>
-                  {flowPhase && (
-                    <div className="about-update-steps" aria-label="更新进度步骤">
-                      {UPDATE_STEPS.map((label, index) => (
-                        <span
-                          key={label}
-                          className={`about-update-step${index === activeStep ? " is-active" : ""}${
-                            index < doneSteps ? " is-done" : ""
-                          }`}
-                          aria-current={index === activeStep ? "step" : undefined}
-                        >
-                          {index < doneSteps ? "✓" : index + 1} {label}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {flowBusy ? (
-                    <>
-                      <div
-                        className={`about-update-progress${determinate ? "" : " is-indeterminate"}`}
-                        role="progressbar"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={flowPercent ?? undefined}
-                        aria-label="更新进度"
+      {(flowBusy || task.ready || updateCheckResult?.hasUpdate) && (
+        <div className="ext-card about-result-card has-update">
+          {(flowBusy || task.ready) && downloadState && (
+            <strong>更新任务 {formatVersionTag(downloadState.version)}</strong>
+          )}
+          <div className="about-update-actions">
+            {flowBusy || task.ready || (inAppUpdateSupported && downloadAsset) ? (
+              <>
+                {(flowBusy || task.ready) && (
+                  <div className="about-update-steps" aria-label="更新进度步骤">
+                    {UPDATE_STEPS.map((label, index) => (
+                      <span
+                        key={label}
+                        className={`about-update-step${index === activeStep ? " is-active" : ""}${
+                          index < doneSteps ? " is-done" : ""
+                        }`}
+                        aria-current={index === activeStep ? "step" : undefined}
                       >
-                        <div
-                          className="about-update-progress-fill"
-                          style={{ width: `${flowPercent ?? 40}%` }}
-                        />
-                      </div>
-                      <div className="about-update-progress-row">
-                        <span className="about-update-hint">{stageText}</span>
-                        {downloading && (
-                          <button
-                            type="button"
-                            className="btn btn-subtle"
-                            onClick={() => void cancelAppUpdateDownload()}
-                          >
-                            取消下载
-                          </button>
-                        )}
-                      </div>
-                    </>
-                  ) : downloadState?.phase === "ready" ? (
-                    <div className="about-update-progress-row">
-                      <button type="button" className="btn btn-accent" onClick={() => void installAppUpdate()}>
-                        ⟳ 重启并安装
-                      </button>
-                      <span className="about-update-hint">{stageText}</span>
-                    </div>
-                  ) : (
-                    <div className="about-update-progress-row">
-                      <button type="button" className="btn btn-accent" onClick={() => void downloadAppUpdate()}>
-                        ⬇ 下载更新
-                      </button>
-                      <span className="about-update-hint">
-                        全程显示下载、校验与安装进度，完成后由你确认重启，不做后台静默替换
+                        {index < doneSteps ? "✓" : index + 1} {label}
                       </span>
-                    </div>
-                  )}
+                    ))}
+                  </div>
+                )}
 
-                  {downloadState?.error && (
-                    <span className="about-update-hint" style={{ color: "var(--red)" }}>
-                      {downloadState.error}
-                    </span>
-                  )}
-                </>
-              ) : (
-                updateCheckResult.downloadUrl && (
+                {flowBusy ? (
                   <>
-                    <button
-                      type="button"
-                      className="btn btn-accent"
-                      disabled={openingExternal}
-                      onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
+                    <div
+                      className={`about-update-progress${determinate ? "" : " is-indeterminate"}`}
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={flowPercent ?? undefined}
+                      aria-label="更新进度"
                     >
+                      <div
+                        className="about-update-progress-fill"
+                        style={{ width: `${flowPercent ?? 40}%` }}
+                      />
+                    </div>
+                    <div className="about-update-progress-row">
+                      <span className="about-update-hint">{stageText}</span>
+                      {downloading && (
+                        <button
+                          type="button"
+                          className="btn btn-subtle"
+                          onClick={() => void cancelAppUpdateDownload()}
+                        >
+                          取消下载
+                        </button>
+                      )}
+                    </div>
+                  </>
+                ) : task.ready && downloadState ? (
+                  <div className="about-update-progress-row">
+                    {downloadState.requiresManualInstall ? (
+                      <>
+                        <button type="button" className="btn btn-accent" onClick={() => void openUpdatePackage()}>
+                          📦 打开安装包
+                        </button>
+                        <span className="about-update-hint">自动安装没有完成，请手动运行已下载的安装包</span>
+                      </>
+                    ) : (
+                      <>
+                        <button type="button" className="btn btn-accent" onClick={() => void installAppUpdate()}>
+                          ⟳ 重启并安装
+                        </button>
+                        <span className="about-update-hint">{stageText}</span>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="about-update-progress-row">
+                    <button type="button" className="btn btn-accent" onClick={() => void downloadAppUpdate()}>
                       ⬇ 下载更新
                     </button>
                     <span className="about-update-hint">
-                      当前运行方式不支持应用内安装，将打开浏览器下载安装包
+                      全程显示下载、校验与安装进度，完成后由你确认重启，不做后台静默替换
                     </span>
-                  </>
-                )
-              )}
-            </div>
-          )}
+                  </div>
+                )}
+
+                {downloadState?.error && (
+                  <span className="about-update-hint" style={{ color: "var(--red)" }}>
+                    {downloadState.error}
+                  </span>
+                )}
+              </>
+            ) : (
+              updateCheckResult?.downloadUrl && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-accent"
+                    disabled={openingExternal}
+                    onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
+                  >
+                    ⬇ 下载更新
+                  </button>
+                  <span className="about-update-hint">
+                    当前运行方式不支持应用内安装，将打开浏览器下载安装包
+                  </span>
+                </>
+              )
+            )}
+          </div>
         </div>
       )}
 

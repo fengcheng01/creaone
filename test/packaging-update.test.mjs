@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { APP_USER_MODEL_ID } from '../electron/app-identity.ts';
@@ -621,7 +622,7 @@ test('Windows 更新显示安装进度，完成后由安装器钩子拉起新版
 });
 
 /** 用假命令模拟 macOS 挂载 DMG 与解压应用包，不触碰真实安装目录。 */
-function createMacInstallFixture(t, runCommand) {
+function createMacInstallFixture(t, runCommand, options = {}) {
   const workspace = mkdtempSync(join(tmpdir(), 'creaone-update-mac-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   const directory = join(workspace, 'updates');
@@ -638,7 +639,7 @@ function createMacInstallFixture(t, runCommand) {
     directory,
     platform: 'darwin',
     macBundlePath: bundle,
-    spawnInstaller: (file, args) => spawned.push({ file, args }),
+    spawnInstaller: options.spawnInstaller ?? ((file, args) => spawned.push({ file, args })),
     quit: () => { quit += 1; },
     runCommand,
   });
@@ -683,19 +684,23 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   assert.equal(fixture.quitCount(), 1);
   // 退出前只是把新版本暂存到应用旁边，原安装保持不变。
   assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
-  const staged = fixture.bundle + '.new';
-  assert.equal(readFileSync(join(staged, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'new version');
   assert.equal(fixture.spawned.length, 1);
   assert.equal(fixture.spawned[0].file, '/bin/sh');
-  assert.equal(fixture.spawned[0].args[0], join(fixture.directory, 'install-update.sh'));
-  assert.equal(fixture.spawned[0].args[1], String(process.pid));
-  assert.equal(fixture.spawned[0].args[2], staged);
-  assert.equal(fixture.spawned[0].args[3], fixture.bundle);
-  const script = readFileSync(fixture.spawned[0].args[0], 'utf8');
+  const [scriptPath, pidArg, staged, targetArg, backup, sessionDirectory] = fixture.spawned[0].args;
+  assert.equal(scriptPath.startsWith(join(fixture.directory, '.creaone-install-')), true);
+  assert.equal(scriptPath.endsWith('.sh'), true);
+  assert.equal(pidArg, String(process.pid));
+  assert.equal(targetArg, fixture.bundle);
+  assert.equal(staged, join(sessionDirectory, 'CreaOne.app'));
+  assert.equal(backup, join(sessionDirectory, 'CreaOne.app.backup'));
+  assert.equal(basename(sessionDirectory).startsWith('.creaone-update-'), true);
+  assert.equal(readFileSync(join(staged, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'new version');
+  const script = readFileSync(scriptPath, 'utf8');
   // 替换脚本只负责等旧进程退出后瞬时切换，不再挂载或解压 DMG。
-  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"/u);
+  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"; backup="\$4"; session="\$5"/u);
   assert.doesNotMatch(script, /hdiutil|ditto/u);
   assert.match(script, /mv "\$target" "\$backup"/u);
+  assert.match(script, /rm -rf "\$session"/u);
   assert.match(script, /open "\$target"/u);
   const phases = events.map(event => event.phase);
   assert.equal(phases[0], 'preparing');
@@ -721,9 +726,10 @@ test('macOS 解压失败时不退出应用、不残留暂存目录', async t => 
   const installed = await fixture.installer.install(downloaded.filePath);
   assert.equal(installed.ok, false);
   assert.match(installed.error, /无法解压/u);
+  assert.equal(installed.requiresManualInstall, true);
   assert.equal(fixture.quitCount(), 0);
   assert.equal(fixture.spawned.length, 0);
-  assert.equal(existsSync(fixture.bundle + '.new'), false);
+  assert.deepEqual(readdirSync(dirname(fixture.bundle)).filter(name => name.startsWith('.creaone-update-')), []);
   assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
 });
 
@@ -759,4 +765,383 @@ test('Windows 打包阶段能区分解压、压缩、makensis，并隐藏下载�
   assert.equal(displayUrl('https://example.test/tool.7z?signature=secret#fragment'),
     'https://example.test/tool.7z');
   assert.doesNotMatch(compactArgs(['token=secret', 'password=hidden', 'visible']), /secret|hidden/u);
+});
+
+test('macOS 更新失败不会清理预先存在的固定 .new / .old 目录', async t => {
+  const fixture = createMacInstallFixture(t, async () => ({ code: 1, stdout: '', stderr: 'attach failed' }));
+  const preexisting = [fixture.bundle + '.new', fixture.bundle + '.old'];
+  for (const directory of preexisting) {
+    mkdirSync(join(directory, 'retain'), { recursive: true });
+    writeFileSync(join(directory, 'retain', 'keep.txt'), 'must stay');
+  }
+  writeFileSync(join(fixture.directory, 'install-update.sh'), 'legacy script');
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  assert.equal(downloaded.ok, true);
+  const installed = await fixture.installer.install(downloaded.filePath);
+  assert.equal(installed.ok, false);
+  assert.match(installed.error, /无法挂载/u);
+  assert.equal(fixture.quitCount(), 0);
+  for (const directory of preexisting) {
+    assert.equal(readFileSync(join(directory, 'retain', 'keep.txt'), 'utf8'), 'must stay');
+  }
+  // 固定脚本名也不再由新安装器写入或删除。
+  assert.equal(readFileSync(join(fixture.directory, 'install-update.sh'), 'utf8'), 'legacy script');
+});
+
+test('macOS 安装器启动失败时保留工作台并清理本次暂存目录', async t => {
+  const runDitto = async args => {
+    const [source, target] = args;
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'),
+      readFileSync(join(source, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), { mode: 0o755 });
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto), {
+    spawnInstaller: async () => { throw new Error('spawn EACCES'); },
+  });
+  mkdirSync(join(fixture.bundle + '.new', 'retain'), { recursive: true });
+  writeFileSync(join(fixture.bundle + '.new', 'retain', 'keep.txt'), 'must stay');
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  const installed = await fixture.installer.install(downloaded.filePath);
+  assert.equal(installed.ok, false);
+  assert.equal(installed.requiresManualInstall, true);
+  assert.equal(fixture.quitCount(), 0);
+  assert.deepEqual(readdirSync(dirname(fixture.bundle)).filter(name => name.startsWith('.creaone-update-')), []);
+  assert.equal(readFileSync(join(fixture.bundle + '.new', 'retain', 'keep.txt'), 'utf8'), 'must stay');
+});
+
+test('并发安装只有一次启动，启动失败不退出应用', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-concurrent-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('verified installer for concurrency');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  let spawned = 0;
+  let quit = 0;
+  const installer = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'win32',
+    spawnInstaller: async () => {
+      spawned += 1;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    },
+    quit: () => { quit += 1; },
+  });
+  const downloaded = await installer.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(downloaded.ok, true);
+  const [first, second] = await Promise.all([
+    installer.install(downloaded.filePath),
+    installer.install(downloaded.filePath),
+  ]);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, false);
+  assert.match(second.error, /已有更新正在下载或安装/u);
+  assert.equal(spawned, 1);
+  assert.equal(quit, 1);
+
+  // 子进程启动失败：返回手动安装入口，不触发退出。
+  const failing = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'win32',
+    spawnInstaller: async () => { throw new Error('spawn EACCES'); },
+    quit: () => { quit += 1; },
+  });
+  const again = await failing.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  const failed = await failing.install(again.filePath);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.requiresManualInstall, true);
+  assert.equal(quit, 1);
+});
+
+test('安装包丢失或被改动时返回需要重新下载', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-invalid-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('installer to invalidate');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  const installer = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'win32',
+    spawnInstaller: async () => {},
+    quit: () => {},
+  });
+  const downloaded = await installer.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  writeFileSync(downloaded.filePath, 'changed after download');
+  const tampered = await installer.install(downloaded.filePath);
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.downloadRequired, true);
+  const missing = await installer.install(downloaded.filePath);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.downloadRequired, true);
+});
+
+test('手动打开安装包前重新核对摘要，文件被替换或丢失时作废', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-manual-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('installer for manual open');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  const installer = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'win32',
+    spawnInstaller: async () => {},
+    quit: () => {},
+  });
+  const downloaded = await installer.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(downloaded.ok, true);
+  assert.equal(await installer.manualPackage(downloaded.filePath), downloaded.filePath);
+
+  // 校验通过后被替换：拒绝打开并删除验证记录，之后恢复原内容也不能再打开。
+  writeFileSync(downloaded.filePath, 'swapped after verification');
+  assert.equal(await installer.manualPackage(downloaded.filePath), null);
+  writeFileSync(downloaded.filePath, payload);
+  assert.equal(await installer.manualPackage(downloaded.filePath), null);
+  const reopen = await installer.install(downloaded.filePath);
+  assert.equal(reopen.ok, false);
+  assert.equal(reopen.downloadRequired, true);
+
+  // 文件丢失同样作废。
+  const second = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'win32',
+    spawnInstaller: async () => {},
+    quit: () => {},
+  });
+  const again = await second.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  rmSync(again.filePath, { force: true });
+  assert.equal(await second.manualPackage(again.filePath), null);
+});
+
+/** 收到响应头并写出部分数据后挂起的假请求；abort 不保证触发 error/finish。 */
+function stalledRequest(chunks = [Buffer.from('partial')]) {
+  const request = new EventEmitter();
+  request.abort = () => { request.emit('abort'); };
+  request.setHeader = () => {};
+  request.end = () => queueMicrotask(() => {
+    const response = new EventEmitter();
+    response.statusCode = 200;
+    response.headers = { 'content-length': ['1000'] };
+    response.pause = () => {};
+    response.resume = () => {};
+    request.emit('response', response);
+    for (const chunk of chunks) response.emit('data', chunk);
+  });
+  return request;
+}
+
+test('下载取消立即结算并释放占用，旧任务不会删除重试的新安装包', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-cancel-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const firstPayload = Buffer.from('first payload that hangs');
+  const secondPayload = Buffer.from('second payload completed');
+  const secondDigest = createHash('sha256').update(secondPayload).digest('hex');
+  let requests = 0;
+  const installer = createUpdateInstaller({
+    request: () => (++requests === 1 ? stalledRequest() : fakeRequest(secondPayload)),
+    directory,
+    quit: () => {},
+  });
+  const first = installer.download(
+    { fileName: 'CreaOne-9.9.9.exe', url: 'https://example.test/CreaOne.exe', sha256: 'a'.repeat(64) },
+    () => {},
+  );
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await installer.cancel();
+  const firstResult = await first;
+  assert.equal(firstResult.ok, false);
+  assert.match(firstResult.error, /已取消下载/u);
+  // 先取消响应头之前的请求。
+  const stalledBeforeHeaders = new EventEmitter();
+  stalledBeforeHeaders.abort = () => {};
+  stalledBeforeHeaders.setHeader = () => {};
+  stalledBeforeHeaders.end = () => {};
+  const beforeHeaders = createUpdateInstaller({
+    request: () => stalledBeforeHeaders,
+    directory,
+    quit: () => {},
+  });
+  const pending = beforeHeaders.download(
+    { fileName: 'CreaOne-before.exe', url: 'https://example.test/CreaOne.exe', sha256: 'b'.repeat(64) }, () => {},
+  );
+  await beforeHeaders.cancel();
+  assert.match((await pending).error, /已取消下载/u);
+
+  const retry = await installer.download(
+    { fileName: 'CreaOne-9.9.9.exe', url: 'https://example.test/CreaOne.exe', sha256: secondDigest }, () => {},
+  );
+  assert.equal(retry.ok, true, retry.error);
+  assert.equal(readFileSync(retry.filePath, 'utf8'), secondPayload.toString());
+  assert.deepEqual(readdirSync(directory).filter(name => name.includes('.part')), []);
+});
+
+test('下载无进度超时后释放占用，可继续重试', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-timeout-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('retry after timeout');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  let requests = 0;
+  const installer = createUpdateInstaller({
+    request: () => (++requests === 1 ? stalledRequest() : fakeRequest(payload)),
+    directory,
+    quit: () => {},
+    downloadIdleTimeoutMs: 40,
+  });
+  const timedOut = await installer.download(
+    { fileName: 'CreaOne-timeout.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.error, /长时间没有响应/u);
+  const retry = await installer.download(
+    { fileName: 'CreaOne-timeout.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(retry.ok, true, retry.error);
+});
+
+test('下载前按 Content-Length 提前拒绝超限响应并清理临时文件', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-toolarge-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const request = new EventEmitter();
+  request.abort = () => { request.emit('abort'); };
+  request.setHeader = () => {};
+  request.end = () => queueMicrotask(() => {
+    const response = new EventEmitter();
+    response.statusCode = 200;
+    response.headers = { 'content-length': [String(2 * 1024 * 1024 * 1024)] };
+    response.pause = () => {};
+    response.resume = () => {};
+    request.emit('response', response);
+  });
+  const installer = createUpdateInstaller({ request: () => request, directory, quit: () => {} });
+  const result = await installer.download(
+    { fileName: 'CreaOne-huge.exe', url: 'https://example.test/CreaOne.exe', sha256: 'c'.repeat(64) }, () => {},
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /体积超过上限/u);
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test('安装进行中拒绝新的下载请求', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const runDitto = async args => {
+    const [source, target] = args;
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'),
+      readFileSync(join(source, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), { mode: 0o755 });
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const commands = fakeMacCommands(runDitto);
+  const fixture = createMacInstallFixture(t, async (file, args) => {
+    if (file === '/usr/bin/hdiutil' && args[0] === 'attach') await gate;
+    return commands(file, args);
+  });
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  const installing = fixture.installer.install(downloaded.filePath);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const blocked = await fixture.installer.download(
+    { fileName: 'other.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest }, () => {},
+  );
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /已有更新正在下载或安装/u);
+  release();
+  assert.equal((await installing).ok, true);
+});
+
+for (const step of ['backup', 'publish']) {
+  test(`同名安装包替换在 ${step} 改名时取消，旧包仍可校验且不残留临时文件`, { timeout: 10000 }, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'creaone-replace-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let payload = Buffer.from('旧包');
+    let replacing = false;
+    const installer = createUpdateInstaller({
+      directory, request: () => fakeRequest(payload), quit: () => assert.fail('不应退出'),
+      async renamePackage(from, to) {
+        if (replacing && (step === 'backup' ? to.endsWith('.tmp') : from.endsWith('.part'))) {
+          entered.resolve();
+          await resume.promise;
+        }
+        await rename(from, to);
+      },
+    });
+    const download = () => installer.download({
+      fileName: 'update.dmg', url: 'https://example.test/update.dmg',
+      sha256: createHash('sha256').update(payload).digest('hex'),
+    }, () => {});
+    const old = await download();
+    assert.ok(old.ok);
+    payload = Buffer.from('新包');
+    replacing = true;
+    const next = download();
+    await entered.promise;
+    const cancelled = installer.cancel();
+    resume.resolve();
+    await cancelled;
+    assert.equal((await next).error, '已取消下载');
+    assert.deepEqual(readdirSync(directory), ['update.dmg']);
+    assert.equal(readFileSync(old.filePath, 'utf8'), '旧包');
+    assert.equal(await installer.manualPackage(old.filePath), old.filePath);
+    assert.ok((await download()).ok);
+    assert.equal(readFileSync(old.filePath, 'utf8'), '新包');
+  });
+}
+
+for (const failure of ['mount', 'missing-app', 'missing-executable']) {
+  test(`macOS 暂存失败 ${failure} 按原因提供手动安装或重新下载`, async t => {
+    const command = failure === 'missing-executable'
+      ? fakeMacCommands(async () => ({ code: 0 }))
+      : async () => ({ code: failure === 'mount' ? 1 : 0 });
+    const { installer, digest, quitCount } = createMacInstallFixture(t, command);
+    const { filePath } = await installer.download({
+      fileName: 'test.dmg', url: 'https://example.test/test.dmg', sha256: digest,
+    }, () => {});
+    const result = await installer.install(filePath);
+    assert.equal(result.ok, false);
+    assert.equal(quitCount(), 0);
+    if (failure === 'mount') {
+      assert.equal(result.requiresManualInstall, true);
+      assert.equal(await installer.manualPackage(filePath), filePath);
+    } else {
+      assert.equal(result.downloadRequired, true);
+      assert.equal(await installer.manualPackage(filePath), null);
+    }
+  });
+}
+
+test('下载目标为同名目录时保留原目录及内容', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-dir-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('installer');
+  const path = join(directory, 'test.dmg');
+  mkdirSync(path);
+  writeFileSync(join(path, 'keep'), '保留');
+  const installer = createUpdateInstaller({ directory, request: () => fakeRequest(payload), quit() {} });
+  const result = await installer.download({
+    fileName: 'test.dmg', url: 'https://example.test/test.dmg', sha256: createHash('sha256').update(payload).digest('hex'),
+  }, () => {});
+  assert.equal(result.ok, false);
+  assert.equal(readFileSync(join(path, 'keep'), 'utf8'), '保留');
+  assert.deepEqual(readdirSync(directory), ['test.dmg']);
 });

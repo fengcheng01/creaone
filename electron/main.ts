@@ -39,7 +39,7 @@ import {
 } from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
-import type { TaskNavigationTarget, TaskNotificationSettings } from '../src/shared/contract.ts';
+import type { TaskNavigationTarget, TaskNotificationSettings, UpdateTaskState } from '../src/shared/contract.ts';
 
 let window: BrowserWindow | undefined;
 let windowCreating: Promise<BrowserWindow> | undefined;
@@ -68,6 +68,8 @@ let activityApprovalsChanged = false;
 let metricsTraceTimer: NodeJS.Timeout | undefined;
 let unsubscribeRuntimeActivity: (() => void) | undefined;
 let traySleepRequestId = 0;
+let updateTaskState: UpdateTaskState | null = null;
+let updateTaskSequence = 0;
 let pendingTraySleep: {
   id: number;
   sender: WebContents;
@@ -81,6 +83,18 @@ const crashCodes = new Set(['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'ERR_STREAM_DEST
 
 function writeCrashLog(event: string, detail: object) {
   appendCrashLog(join(app.getPath('userData'), 'logs'), { timestamp: new Date().toISOString(), event, ...detail });
+}
+
+/** 主进程持有的更新快照：托盘释放窗口后新窗口仍能恢复下载/安装进度与入口。 */
+function publishUpdateTaskState(next: UpdateTaskState | null) {
+  updateTaskState = next;
+  if (!window || window.isDestroyed()) return;
+  window.webContents.send('creaone:update-state', next);
+}
+
+function updateTaskBusy(state: UpdateTaskState | null) {
+  return Boolean(state && (state.phase === 'downloading' || state.phase === 'verifying' ||
+    state.phase === 'preparing' || state.phase === 'staging' || state.phase === 'restarting'));
 }
 
 function logMainError(event: 'uncaughtException' | 'unhandledRejection' | 'bootstrap', error: unknown) {
@@ -781,7 +795,7 @@ function setupIpc() {
     trusted(event);
     return { ok: shortcutBinding!.apply(accelerator) };
   });
-  ipcMain.handle('creaone:update-download', async (event, asset: unknown) => {
+  ipcMain.handle('creaone:update-download', async (event, asset: unknown, version: unknown) => {
     trusted(event);
     const { url, fileName, sha256 } = (asset ?? {}) as { url?: unknown; fileName?: unknown; sha256?: unknown };
     if (!installer || !isSecureUpdateUrl(url) || typeof fileName !== 'string'
@@ -792,23 +806,87 @@ function setupIpc() {
     if (!runtime?.verifyUpdateAsset(candidate)) {
       return { ok: false, error: '更新包未通过最新清单校验，请重新检查更新' };
     }
-    // 下载进度只能单向从主进程推出：渲染层通过 preload 订阅同名事件。
-    return installer.download(candidate, progress => {
+    if (updateTaskBusy(updateTaskState)) return { ok: false, error: '已有更新正在下载或安装' };
+    const safeVersion = typeof version === 'string' ? version.trim().slice(0, 64) : '';
+    const taskId = `download-${++updateTaskSequence}`;
+    publishUpdateTaskState({
+      taskId, kind: 'download', version: safeVersion, phase: 'downloading',
+      received: 0, total: null, filePath: null, error: null,
+    });
+    // 下载进度只能单向从主进程推出：渲染层通过 preload 订阅同名事件，快照同时供新窗口恢复。
+    const result = await installer.download(candidate, progress => {
+      if (updateTaskState?.taskId === taskId) {
+        publishUpdateTaskState({
+          ...updateTaskState, phase: progress.phase, received: progress.received, total: progress.total,
+        });
+      }
       if (!window || window.isDestroyed()) return;
       window.webContents.send('creaone:update-progress', progress);
     });
+    if (updateTaskState?.taskId === taskId) {
+      if (result.ok) {
+        publishUpdateTaskState({ ...updateTaskState, phase: 'ready', filePath: result.filePath ?? null, error: null });
+      } else if (result.error === '已取消下载') {
+        publishUpdateTaskState(null);
+      } else {
+        publishUpdateTaskState({ ...updateTaskState, phase: 'idle', error: result.error ?? '下载更新失败' });
+      }
+    }
+    return result;
   });
-  ipcMain.handle('creaone:update-cancel', event => {
+  ipcMain.handle('creaone:update-cancel', (event, taskId?: unknown) => {
     trusted(event);
-    installer?.cancel();
+    if (taskId !== undefined && taskId !== updateTaskState?.taskId) return;
+    return installer?.cancel() ?? Promise.resolve();
   });
-  ipcMain.handle('creaone:update-install', async (event, filePath: unknown) => {
+  ipcMain.handle('creaone:update-install', async (event, filePath: unknown, version: unknown) => {
     trusted(event);
     if (!installer || typeof filePath !== 'string') return { ok: false, error: '安装包路径无效' };
-    return installer.install(filePath, progress => {
+    if (updateTaskBusy(updateTaskState)) return { ok: false, error: '已有更新正在下载或安装' };
+    const safeVersion = typeof version === 'string' ? version.trim().slice(0, 64) : '';
+    const taskId = `install-${++updateTaskSequence}`;
+    publishUpdateTaskState({
+      taskId, kind: 'install', version: safeVersion, phase: 'preparing',
+      received: 0, total: null, filePath, error: null,
+    });
+    const result = await installer.install(filePath, progress => {
+      if (updateTaskState?.taskId === taskId) {
+        publishUpdateTaskState({
+          ...updateTaskState, phase: progress.phase, received: progress.received, total: progress.total,
+        });
+      }
       if (!window || window.isDestroyed()) return;
       window.webContents.send('creaone:update-install-progress', progress);
     });
+    if (updateTaskState?.taskId === taskId) {
+      if (result.ok) {
+        publishUpdateTaskState({ ...updateTaskState, phase: 'restarting', error: null });
+      } else if (result.downloadRequired) {
+        publishUpdateTaskState(null);
+      } else {
+        publishUpdateTaskState({
+          ...updateTaskState, phase: 'ready', error: result.error ?? '无法自动安装更新',
+          ...(result.requiresManualInstall ? { requiresManualInstall: true } : {}),
+        });
+      }
+    }
+    return result;
+  });
+  ipcMain.handle('creaone:update-state', event => {
+    trusted(event);
+    return updateTaskState;
+  });
+  ipcMain.handle('creaone:update-open-package', async (event, filePath: unknown) => {
+    trusted(event);
+    if (!installer || typeof filePath !== 'string') return { ok: false, error: '安装包路径无效' };
+    const verified = await installer.manualPackage(filePath);
+    if (!verified) {
+      // 安装包已被替换或删除：同步清掉主进程快照，新窗口也不会再恢复失效的就绪入口。
+      if (updateTaskState?.filePath === filePath) publishUpdateTaskState(null);
+      return { ok: false, error: '安装包已失效，请重新下载' };
+    }
+    const error = await shell.openPath(verified);
+    return error ? { ok: false, error: '无法打开安装包，请手动运行已下载的安装包' } : { ok: true };
   });
 }
 

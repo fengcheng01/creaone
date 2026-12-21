@@ -4,7 +4,7 @@ import { spawnCliProcess } from '../../platform/process.ts';
 import type {
   ExternalSessionMessage, ExternalSessionSummary, HarnessModelOption, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
-import { ApiError, providerFailure } from '../../shared/errors.ts';
+import { ApiError, providerFailure, rpcDeliveryUnknown } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
@@ -436,15 +436,26 @@ class CodexConnection {
           if (!expectedTurnId || !this.alive) {
             throw new ApiError(50001, 'Codex 当前轮次已结束，无法继续接收引导');
           }
-          const response = object(await this.rpc.request('turn/steer', {
-            threadId,
-            expectedTurnId,
-            input: [{ type: 'text', text: content, text_elements: [] }],
-          }, signal));
-          const acceptedTurnId = string(response.turnId);
-          if (acceptedTurnId && acceptedTurnId !== expectedTurnId) {
-            throw new ApiError(40901, 'Codex 返回的引导轮次与当前轮次不一致');
+          let response: Item;
+          try {
+            response = object(await this.rpc.request('turn/steer', {
+              threadId,
+              expectedTurnId,
+              input: [{ type: 'text', text: content, text_elements: [] }],
+            }, signal));
+          } catch (error) {
+            // 已写出请求却超时或断线：引擎可能已经处理，不能按明确拒绝丢弃登记。
+            if (rpcDeliveryUnknown(error)) {
+              return { receipt: 'unknown' as const, settled: Promise.resolve('uncertain' as const) };
+            }
+            throw error;
           }
+          const acceptedTurnId = string(response.turnId);
+          // 只有回执轮次存在且匹配才能确认送达；缺失或不匹配都进入待核对，避免自动重试到错误轮次。
+          if (!acceptedTurnId || acceptedTurnId !== expectedTurnId) {
+            return { receipt: 'unknown' as const, settled: Promise.resolve('uncertain' as const) };
+          }
+          return { receipt: 'delivered' as const, settled: Promise.resolve('delivered' as const) };
         });
       });
       const [outcome] = await Promise.all([completed.promise, start]);

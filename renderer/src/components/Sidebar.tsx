@@ -17,7 +17,8 @@ import {
   formatUpdateProgress,
   formatUpdateStageText,
   formatVersionTag,
-  shouldShowUpdateBanner
+  shouldShowUpdateBanner,
+  updateTaskView
 } from "../utils/browserUpdate";
 import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
 
@@ -224,13 +225,12 @@ export const Sidebar: React.FC = () => {
     updateBannerDismissed,
     dismissUpdateBanner,
     appUpdateDownload,
-    installAppUpdate
+    installAppUpdate,
+    openUpdatePackage
   } = useWorkbench();
 
-  const activeUpdate =
-    appUpdateDownload && updateCheckResult && appUpdateDownload.version === updateCheckResult.latestVersion
-      ? appUpdateDownload
-      : null;
+  const activeUpdate = appUpdateDownload;
+  const updateTask = updateTaskView(activeUpdate, updateCheckResult);
   const updateFlowPhase =
     activeUpdate && activeUpdate.phase !== "idle" && activeUpdate.phase !== "ready"
       ? activeUpdate.phase
@@ -248,9 +248,8 @@ export const Sidebar: React.FC = () => {
     updateFlowPhase === "downloading" || updateFlowPhase === "staging"
       ? updateProgress.percent
       : null;
-  const showUpdateBanner = Boolean(updateCheckResult) && (
-    updateFlowPhase !== null || shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed)
-  );
+  const showUpdateBanner = updateTask.busy || Boolean(updateTask.notice && !updateBannerDismissed)
+    || shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed);
 
   // 新建工作空间弹窗状态
   const [spaceModalOpen, setSpaceModalOpen] = useState(false);
@@ -461,15 +460,15 @@ export const Sidebar: React.FC = () => {
 
         {/* 底部温和更新提示条与插件状态卡 */}
         <div className="sidebar-footer">
-          {showUpdateBanner && updateCheckResult && (
+          {showUpdateBanner && (
             <div className="update-banner" role="status">
               <div className="update-banner-head">
                 <span className="update-banner-title">
                   {updateFlowPhase
-                    ? `正在更新 ${formatVersionTag(updateCheckResult.latestVersion)}`
+                    ? `正在更新 ${formatVersionTag(activeUpdate?.version)}`
                     : activeUpdate?.phase === "ready"
-                      ? `新版本 ${formatVersionTag(updateCheckResult.latestVersion)} 已就绪`
-                      : `✨ 发现新版本 ${formatVersionTag(updateCheckResult.latestVersion)}`}
+                      ? `新版本 ${formatVersionTag(activeUpdate.version)} ${updateTask.ready ? "已就绪" : "已下载"}`
+                      : `✨ 发现新版本 ${formatVersionTag(updateCheckResult?.latestVersion)}`}
                 </span>
                 {!updateFlowPhase && (
                   <button
@@ -508,21 +507,32 @@ export const Sidebar: React.FC = () => {
                     查看进度 →
                   </button>
                 </>
+              ) : updateTask.notice ? (
+                <>
+                  <div className="update-banner-sub">{updateTask.notice}</div>
+                  <button type="button" className="update-banner-action" onClick={() => openSettings("about")}>
+                    查看更新 →
+                  </button>
+                </>
               ) : activeUpdate?.phase === "ready" ? (
                 <>
-                  <div className="update-banner-sub">安装包已下载并校验完成，重启后完成升级</div>
+                  <div className="update-banner-sub">
+                    {activeUpdate.requiresManualInstall
+                      ? "自动安装没有完成，请手动运行已下载的安装包"
+                      : "安装包已下载并校验完成，重启后完成升级"}
+                  </div>
                   <button
                     type="button"
                     className="update-banner-action"
-                    onClick={() => void installAppUpdate()}
+                    onClick={() => void (activeUpdate.requiresManualInstall ? openUpdatePackage() : installAppUpdate())}
                   >
-                    重启并安装 →
+                    {activeUpdate.requiresManualInstall ? "打开安装包 →" : "重启并安装 →"}
                   </button>
                 </>
               ) : (
                 <>
                   <div className="update-banner-sub">
-                    当前 {formatVersionTag(updateCheckResult.currentVersion)}，点击查看更新说明与下载
+                    当前 {formatVersionTag(updateCheckResult?.currentVersion)}，点击查看更新说明与下载
                   </div>
                   <button
                     type="button"

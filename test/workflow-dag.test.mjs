@@ -11,6 +11,7 @@ import {
 } from '../src/shared/workflow-dag.ts';
 import { dagEdgePath, validateDagStructure } from '../common/workflow-dag.ts';
 import { DagWorkflowEngine } from '../src/runtime/workflow-dag-engine.ts';
+import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { Store } from '../src/storage/db.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
@@ -1112,4 +1113,50 @@ test('DAG assignmentTargets 拒绝非 agent 节点，sessionActivity 聚合活�
     new Date().toISOString(), queued.id);
   const runningActivity = store.sessionActivity().find(item => item.sessionId === 'session');
   assert.equal(runningActivity?.status, 'running');
+});
+
+test('自由编排队列编辑在历史正文损坏时整体回滚且不广播运行变更', t => {
+  const publishes = [];
+  const { engine, store } = engineFixture(t, undefined, {
+    publish: (type, payload) => publishes.push({ type, payload }),
+  });
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  const queued = engine.queue('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '旧需求',
+    triggerSource: 'manual', triggerReason: '历史回滚测试',
+  });
+  const queues = new MessageQueues({
+    store,
+    publish: (type, payload) => publishes.push({ type, payload }),
+    agent: {},
+    hasPending: () => false,
+    acceptsInstruction: () => false,
+    checkAvailable() {},
+    isBusy: () => true,
+    async startWorkflow() {},
+    async startDag() {},
+    editDagPrompt: (runId, prompt) => engine.editQueuedPrompt(runId, prompt),
+  });
+  const added = queues.addDag('session', queued.id, {
+    title: saved.graphId, prompt: '旧需求', attachmentCount: 0,
+  }, true);
+  const event = store.get(
+    `SELECT id FROM events WHERE session_id='session' AND type='user_message'
+       AND json_valid(payload_json) AND json_extract(payload_json, '$.turnId')=? ORDER BY seq DESC LIMIT 1`,
+    queued.turnId,
+  );
+  assert.ok(event, '入队时应写入用户消息事件');
+  store.run('UPDATE events SET payload_json=? WHERE id=?', '[]', event.id);
+  const beforeQueue = queues.get('session');
+  const beforeRun = engine.run(queued.id);
+  publishes.length = 0;
+  assert.throws(() => queues.edit('session', {
+    revision: beforeQueue.revision, op: 'edit', id: added.items[0].id, content: '新需求',
+  }), /入队时的用户消息/u);
+  assert.equal(queues.get('session').revision, beforeQueue.revision);
+  assert.equal(queues.get('session').items[0].prompt, '旧需求');
+  assert.equal(engine.run(queued.id).prompt, '旧需求');
+  assert.equal(engine.run(queued.id).revision, beforeRun.revision);
+  assert.equal(publishes.some(entry => entry.type === 'dag_workflow_updated'), false);
+  assert.equal(publishes.some(entry => entry.type === 'queue_changed'), false);
 });

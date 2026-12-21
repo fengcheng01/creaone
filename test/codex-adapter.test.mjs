@@ -574,7 +574,10 @@ test('Codex turn/start 送达后注册 turn/steer，实时插入引导并校验�
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     assert.equal(typeof handler, 'function');
-    await assert.rejects(handler('必须使用 Java 8'), { code: 40901 });
+    // 回执轮次与当前轮次不一致：不能声称已送达，也不能按明确拒绝删除登记。
+    const receipt = await handler('必须使用 Java 8');
+    assert.equal(receipt.receipt, 'unknown');
+    assert.equal(await receipt.settled, 'uncertain');
     await running;
   } finally {
     await mismatch.close();
@@ -821,4 +824,73 @@ rl.on('line', line => {
   } finally {
     await adapter.close();
   }
+});
+
+const steerMissingReceiptProcess = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start') return send({ id, result: { thread: { id: 'steer-thread' } } });
+  if (method === 'turn/start') return send({ id, result: { turn: { id: 'turn-steer' } } });
+  if (method === 'turn/steer') {
+    // 回执缺少轮次标识：无法确认是否进入本轮。
+    send({ id, result: {} });
+    return send({ method: 'turn/completed', params: { threadId: 'steer-thread', turn: { id: 'turn-steer', status: 'completed' } } });
+  }
+});
+`;
+
+const steerDisconnectProcess = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start') return send({ id, result: { thread: { id: 'steer-thread' } } });
+  if (method === 'turn/start') return send({ id, result: { turn: { id: 'turn-steer' } } });
+  if (method === 'turn/steer') process.exit(0);
+});
+`;
+
+async function steerReceiptFromProcess(script) {
+  let handler;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', script, 'turn-steer'], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  let running;
+  try {
+    running = adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '先做任务' }, cwd: process.cwd(),
+    }, {
+      bind: () => {},
+      delivered: () => {},
+      setSteer: value => { if (value) handler = value; },
+      emit: () => {},
+      approve: () => true,
+    });
+    running.catch(() => {});
+    for (let attempt = 0; attempt < 100 && !handler; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(typeof handler, 'function');
+    return await handler('必须使用 Java 8');
+  } finally {
+    await running?.catch(() => {});
+    await adapter.close();
+  }
+}
+
+test('Codex turn/steer 缺少回执轮次时进入待核对而不是按送达', { timeout: 30000 }, async () => {
+  const receipt = await steerReceiptFromProcess(steerMissingReceiptProcess);
+  assert.equal(receipt.receipt, 'unknown');
+  assert.equal(await receipt.settled, 'uncertain');
+});
+
+test('Codex turn/steer 写出后断线进入待核对，不能按明确拒绝丢弃', { timeout: 30000 }, async () => {
+  const receipt = await steerReceiptFromProcess(steerDisconnectProcess);
+  assert.equal(receipt.receipt, 'unknown');
+  assert.equal(await receipt.settled, 'uncertain');
 });

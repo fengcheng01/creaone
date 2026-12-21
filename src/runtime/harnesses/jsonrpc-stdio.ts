@@ -122,6 +122,10 @@ export class JsonRpcStdio {
           }
           const kind = classifyProviderError(error);
           if (kind) Object.defineProperty(failure, 'providerErrorKind', { value: kind, enumerable: false });
+          // JSON-RPC 明确返回错误响应：可以确认请求已被引擎处理并拒绝，不能按「写出后结果未知」处理。
+          try {
+            Object.defineProperty(failure, 'rpcResponse', { value: true, enumerable: false, configurable: true });
+          } catch { /* 冻结的错误对象无法标记。 */ }
         }
         this.pending.get(requestId)?.(failure, result);
       }
@@ -151,6 +155,8 @@ export class JsonRpcStdio {
       const id = ++this.nextId;
       const timed = timeoutMs > 0;
       let timer: NodeJS.Timeout | undefined;
+      /** 请求是否已成功写入子进程；写入失败与写出后超时/断线的语义不同。 */
+      let written = false;
       const timeoutMessage = idle
         ? `等待引擎响应超时：引擎已连续 ${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟没有任何输出`
         : '等待引擎响应超时';
@@ -166,7 +172,16 @@ export class JsonRpcStdio {
         clearTimeout(timer);
         this.activity.delete(arm);
         signal?.removeEventListener('abort', abort);
-        if (error) reject(error);
+        if (error) {
+          if (error && typeof error === 'object') {
+            try {
+              if (!Object.hasOwn(error, 'rpcWritten')) {
+                Object.defineProperty(error, 'rpcWritten', { value: written, enumerable: false, configurable: true });
+              }
+            } catch { /* 冻结的错误对象无法标记。 */ }
+          }
+          reject(error);
+        }
         else resolve(value);
       };
       const abort = () => settle(signal?.reason ?? disconnected());
@@ -176,6 +191,7 @@ export class JsonRpcStdio {
       this.pending.set(id, settle);
       try {
         this.write({ id, method, params });
+        written = true;
       } catch (error) {
         settle(error);
       }

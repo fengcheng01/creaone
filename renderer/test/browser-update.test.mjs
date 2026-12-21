@@ -20,7 +20,9 @@ import {
   formatUpdateProgress,
   formatUpdateSpeed,
   formatUpdateStageText,
-  shouldShowUpdateBanner
+  shouldShowUpdateBanner,
+  observeUpdateTask,
+  updateTaskView
 } from "../src/utils/browserUpdate.ts";
 import { resolveSceneMeta } from "../src/types/contract.ts";
 
@@ -298,6 +300,33 @@ test("设置页与侧栏都展示更新进度步骤和进度条样式", () => {
   assert.match(css, /\.update-banner-progress-fill\s*\{/u);
 });
 
+test("安装包失效可重新下载、无法自动安装可手动打开，窗口释放后能恢复更新状态", () => {
+  const tab = readFileSync(
+    new URL("../src/components/settings/AboutUpdateTab.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(tab, /requiresManualInstall/u);
+  assert.match(tab, /打开安装包/u);
+  assert.match(tab, /openUpdatePackage/u);
+
+  const sidebar = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
+  assert.match(sidebar, /requiresManualInstall/u);
+  assert.match(sidebar, /打开安装包 →/u);
+
+  const workbench = readFileSync(
+    new URL("../src/stores/workbench.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(workbench, /getUpdateState/u);
+  assert.match(workbench, /observeUpdateTask\(host, applyTask\)/u);
+  assert.match(workbench, /res\.downloadRequired/u);
+  assert.match(workbench, /requiresManualInstall/u);
+  assert.match(workbench, /openUpdatePackage/u);
+  // 关闭启动自动检查时，恢复的主进程更新任务仍需补查清单以确认安装资格。
+  assert.match(workbench, /autoCheckOnStartup/u);
+  assert.match(workbench, /restoredUpdateVersion/u);
+});
+
 test("动作回执在面板上区分已发出、未发出与结果未知，不把未知说成失败或成功", () => {
   const at = "2026-12-19T00:00:00.000Z";
   assert.equal(
@@ -323,5 +352,43 @@ test("动作回执在面板上区分已发出、未发出与结果未知，不�
   const styles = readFileSync(new URL("../src/styles/app.css", import.meta.url), "utf8");
   for (const state of ["dispatched", "not_dispatched", "unknown"]) {
     assert.match(styles, new RegExp(`\\.browser-receipt-box\\.${state} \\{`, "u"));
+  }
+});
+
+test("主进程任务不依赖清单，只有当前版本可安装", () => {
+  const current = { latestVersion: "1.3.5", hasUpdate: true };
+  const newer = { latestVersion: "1.3.6", hasUpdate: true };
+  for (const result of [current, newer, null]) {
+    for (const phase of ["downloading", "verifying", "preparing", "staging", "restarting"]) {
+      const task = updateTaskView({ phase, version: "1.3.5" }, result);
+      assert.equal(task.busy, true);
+      assert.equal(task.ready, false);
+    }
+    const ready = updateTaskView({ phase: "ready", version: "1.3.5" }, result);
+    assert.equal(ready.ready, result === current);
+    assert.equal(Boolean(ready.notice), result !== current);
+  }
+});
+
+test("迟到的主进程快照不会覆盖新任务或复活已取消的任务", async () => {
+  for (const next of [null, { taskId: "new", received: 100 }]) {
+    const pending = Promise.withResolvers();
+    const seen = [];
+    let notify;
+    let stopped = false;
+    const stop = observeUpdateTask({
+      getUpdateState: () => pending.promise,
+      onUpdateState(callback) {
+        notify = callback;
+        return () => { stopped = true; };
+      }
+    }, state => seen.push(state));
+    notify(next);
+    pending.resolve({ taskId: "old", received: 30 });
+    await pending.promise;
+    stop();
+    notify(null);
+    assert.equal(stopped, true);
+    assert.deepEqual(seen, [next]);
   }
 });

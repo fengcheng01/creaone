@@ -66,8 +66,14 @@ test("状态条展示未了结的、等待送达的与刚有结果的记录，�
     updatedAt: at(60) });
   const oldDelivered = operation({ requestId: "req-6", kind: "guidance", state: "delivered", content: undefined,
     updatedAt: at(3600) });
-  assert.deepEqual(visibleTurnInputOperations(snapshot([waiting, committed, stale, accepted, delivered, oldDelivered]), NOW)
-    .map((item) => item.requestId), ["req-1", "req-2", "req-4", "req-5"]);
+  // 未送达/待核对的引导即使已过 10 分钟，也要保留到用户确认，避免在后台错过时找不到原文。
+  const oldMissed = operation({ requestId: "req-7", kind: "guidance", state: "missed", content: "原文",
+    updatedAt: at(3600) });
+  const oldUncertain = operation({ requestId: "req-8", kind: "guidance", state: "uncertain", content: "原文",
+    updatedAt: at(7200) });
+  assert.deepEqual(visibleTurnInputOperations(
+    snapshot([waiting, committed, stale, accepted, delivered, oldDelivered, oldMissed, oldUncertain]), NOW)
+    .map((item) => item.requestId), ["req-1", "req-2", "req-4", "req-5", "req-7", "req-8"]);
   assert.deepEqual(visibleTurnInputOperations(null), []);
   // 内置引擎的引导在队列栏展示与处理，状态条不重复一份，也不提供「放回输入框」。
   const stepped = ["accepted", "delivered", "missed", "uncertain"].map((state) =>
@@ -178,7 +184,9 @@ test("受理后才清空草稿：被拒绝时原文回到输入框，目标轮�
   const body = workbench.slice(start, end);
   assert.ok(start > 0 && end > start);
   assert.match(body, /expectedTurnId: targetTurnId/u);
-  assert.match(body, /expectedQueueRevision: snapshot\.queueRevision/u);
+  // 同会话优先使用本窗口已展示的最新队列版本，避免刚加入队列后首次「停止当前轮并发送」误报版本冲突。
+  assert.match(body, /queue\?\.sessionId === targetSessionId \? queue\.revision : snapshot\.queueRevision/u);
+  assert.match(body, /expectedQueueRevision,/u);
   // 被拒绝与前置条件不满足都恢复草稿；受理路径上不出现恢复。
   assert.match(body, /if \(!targetSessionId \|\| !targetTurnId \|\| !content \|\| !snapshot\) \{\s*restoreTextIfNeeded\(\);/u);
   assert.match(body, /catch \(error\) \{\s*confirmRequest\("stop", error\);[\s\S]{0,200}restoreTextIfNeeded\(\);/u);
@@ -245,7 +253,8 @@ test("重试命中原记录：原文已无处可取时放回输入框，否则�
   assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: "只列名称" })), "req-1", NOW), false);
   // 确认后正文清除，或提示已过展示时限（状态条不再显示）时，同样放回输入框。
   assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: undefined, state: "uncertain" })), "req-1", NOW), true);
-  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: "只列名称", updatedAt: at(3600) })), "req-1", NOW), true);
+  // 未确认的实时引导即使提示超过旧时限，仍能取回原文，不算丢失。
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: "只列名称", updatedAt: at(3600) })), "req-1", NOW), false);
   // 已送达或不是重试：没有需要取回的原文。
   assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", state: "delivered", content: undefined })), "req-1", NOW), false);
   assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer" }), [], false), "req-1", NOW), false);

@@ -412,6 +412,7 @@ export async function startRuntime({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     sharedModels,
     externalSessionContinuity: externalSessions,
+    onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
     onSettled: id => advanceSession(id),
   });
   const pipeline = new WorkflowPipelineEngine({
@@ -488,6 +489,7 @@ export async function startRuntime({
   const turnInputOperations = new TurnInputOperations(store);
   const guidance = new GuidanceTracker({
     operations: turnInputOperations, publish: publishAll, transaction: work => store.transaction(work),
+    onSettled: sessionId => { advanceSession(sessionId); },
   });
   const queues: MessageQueues = new MessageQueues({
     store, agent, publish: publishAll, hasPending: id => gate.hasPending(id),
@@ -505,7 +507,7 @@ export async function startRuntime({
     startDag: async (runId, consumeQueueItem) => {
       dag?.startQueued(runId, consumeQueueItem);
     },
-    editDagPrompt: (runId, prompt) => { dag?.editQueuedPrompt(runId, prompt); },
+    editDagPrompt: (runId, prompt) => dag?.editQueuedPrompt(runId, prompt),
     cancelQueuedDag: runId => { dag?.cancelQueued(runId); },
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,
@@ -515,11 +517,11 @@ export async function startRuntime({
     input: ReturnType<typeof startDagWorkflowSchema.parse>,
     beforeCommit?: (runId: string) => void,
   ) => {
-    await dag!.assertRunnable(sessionId, input);
+    const template = await dag!.assertRunnable(sessionId, input);
     const run = dag!.queue(sessionId, input, runId => {
       beforeCommit?.(runId);
       queues.addDag(sessionId, runId, {
-        title: run.workflow.name, prompt: run.prompt, attachmentCount: 0,
+        title: template.workflow.name, prompt: input.prompt, attachmentCount: 0,
       }, true);
     });
     queues.advance(sessionId);

@@ -62,7 +62,7 @@ async function fixture(t, options = {}) {
     home: dataHome,
     host: createKeychain(),
     islandBridgePath: null,
-    externalHarnesses: options.reviewerUnavailable ? [unavailableCodex] : [],
+    externalHarnesses: options.reviewerUnavailable ? [options.reviewer ?? unavailableCodex] : [],
   });
   runtime = await start();
   t.after(async () => {
@@ -403,4 +403,39 @@ test('编排创建运行记录与消费队首同事务，提交失败不会留�
   assert.deepEqual(queues.get(session.id).items, []);
   assert.equal(pipeline.hasActiveRun(session.id), true);
   await pipeline.abort(run.id);
+});
+
+test('异步探测期间暂停流水线，显式继续前不创建运行或消费队首', { timeout: 20000 }, async t => {
+  const hold = Promise.withResolvers();
+  const probing = Promise.withResolvers();
+  let armed = false;
+  const reviewer = {
+    ...unavailableCodex,
+    async probe() {
+      if (armed) {
+        probing.resolve();
+        await hold.promise;
+      }
+      return unavailableCodex.probe();
+    },
+  };
+  const f = await fixture(t, { reviewerUnavailable: true, reviewer });
+  armed = true;
+  try {
+    const queued = await f.enqueueWorkflow('暂停探测', { fallbackUnavailableToNative: true });
+    await probing.promise;
+    const paused = await f.editQueue(await f.queue(), 'pause');
+    assert.equal(paused.paused, '已手动暂停');
+    hold.resolve();
+    await delay(100);
+    assert.deepEqual(await f.workflows(), []);
+    assert.equal(f.seen.length, 0);
+    assert.equal((await f.queue()).items[0].id, queued.items[0].id);
+    await f.editQueue(paused, 'resume');
+    await until(async () => (await f.workflows())[0]?.status === 'completed');
+    assert.equal(f.seen.length, 1);
+    assert.equal((await f.queue()).items.length, 0);
+  } finally {
+    hold.resolve();
+  }
 });

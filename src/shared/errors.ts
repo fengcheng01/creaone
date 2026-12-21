@@ -29,6 +29,16 @@ export function routeChanged(message = '等待期间执行配置、模型连接�
   return new ApiError(40901, message, 'ROUTE_CHANGED');
 }
 
+/**
+ * 判断一次 RPC 失败是否发生在请求已经写出之后、且没有收到明确的错误响应。
+ * 这种结果无法确认对端是否执行，调用方必须保留原文并进入待核对，不能按明确拒绝删除记录。
+ */
+export function rpcDeliveryUnknown(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { rpcWritten?: unknown; rpcResponse?: unknown };
+  return record.rpcWritten === true && record.rpcResponse !== true;
+}
+
 const timeoutCodes = new Set(['ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT']);
 const interruptedCodes = new Set(['UND_ERR_SOCKET', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'ECONNABORTED']);
 const networkCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'EAI_AGAIN', 'EHOSTUNREACH']);

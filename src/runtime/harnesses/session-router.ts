@@ -118,6 +118,7 @@ export class SessionRouter {
   private readonly titles: SessionTitleService;
   private readonly sharedModels?: SharedModelRouter;
   private readonly externalSessionContinuity?: ExternalSessionContinuity;
+  private readonly onCapabilitiesChanged?: (id: string, turnId: string) => void;
   private readonly onSettled?: (id: string) => void;
   readonly gate: PermissionGate;
 
@@ -125,11 +126,13 @@ export class SessionRouter {
     store: Store; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
+    onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
   }) {
     this.onSettled = options.onSettled;
+    this.onCapabilitiesChanged = options.onCapabilitiesChanged;
     this.store = options.store;
     this.native = options.native;
     this.registry = options.registry;
@@ -182,7 +185,7 @@ export class SessionRouter {
 
   canSteer(id: string, turnId: string) {
     const active = this.active.get(id);
-    return active?.turnId === turnId && active.delivered && Boolean(active.steer);
+    return active?.turnId === turnId && !active.controller.signal.aborted && active.delivered && Boolean(active.steer);
   }
 
   usesStepSteering(id: string, turnId: string) {
@@ -198,7 +201,7 @@ export class SessionRouter {
     HarnessSteerReceipt & { instruction?: { id: string; content: string } }> {
     const active = this.active.get(id);
     if (!active || active.turnId !== turnId) throw new ApiError(40301, '当前轮次已结束，请改为发送下一轮');
-    if (!active.delivered || !active.steer) {
+    if (active.controller.signal.aborted || !active.delivered || !active.steer) {
       if (!active.supportsSteering) throw new ApiError(40301, '当前引擎不支持实时引导，请加入下一轮队列');
       throw new ApiError(40901, '目标引擎尚未准备好接收引导，请稍后重试');
     }
@@ -856,6 +859,9 @@ export class SessionRouter {
     });
     active.task = completion;
     this.active.set(id, active);
+    controller.signal.addEventListener('abort', () => {
+      if (this.active.get(id) === active) this.onCapabilitiesChanged?.(id, turnId);
+    }, { once: true });
     if (queuedMessage) this.publish('user_message', queuedMessage);
     if (event && !(external && (needsAsyncExecutable || Boolean(request.externalSessionId && importedHarness)))) {
       this.publish('harness_switched', event, turnId);
@@ -980,6 +986,15 @@ export class SessionRouter {
         });
       }
     };
+    // delivered 与 setSteer 的先后顺序由适配器决定，仅在通道实际启停时广播。
+    const updateSteering = (handler: Active['steer']) => {
+      const ready = this.canSteer(sessionId, active.turnId);
+      active.delivered = delivered;
+      active.steer = handler;
+      if (this.active.get(sessionId) === active && ready !== this.canSteer(sessionId, active.turnId)) {
+        this.onCapabilitiesChanged?.(sessionId, active.turnId);
+      }
+    };
     const callbacks: HarnessTurnCallbacks = {
       emit,
       startAnswer: () => { textGap = true; },
@@ -1004,7 +1019,7 @@ export class SessionRouter {
       delivered: () => {
         if (delivered) return;
         delivered = true;
-        active.delivered = true;
+        updateSteering(active.steer);
         deliveredExternalId ||= externalId || request.externalSessionId || '';
         emitFallback();
         emitContextStatus();
@@ -1013,9 +1028,7 @@ export class SessionRouter {
       sourceEvidence: evidence => {
         sourceEvidence = evidence;
       },
-      setSteer: steer => {
-        active.steer = steer;
-      },
+      setSteer: updateSteering,
       approve: async (tool, toolSignal) => {
         const approvalSignal = AbortSignal.any([signal, approvals.signal, ...(toolSignal ? [toolSignal] : [])]);
         if (!await this.approve(session, scope.turnId, request.cwd, tool, approvalSignal)) return false;
@@ -1086,7 +1099,7 @@ export class SessionRouter {
     } finally {
       if (token) this.orchestratorMcp?.revokeSessionToken(token);
       approvals.abort();
-      active.steer = undefined;
+      updateSteering(undefined);
       try {
         await after();
       } catch (error) {

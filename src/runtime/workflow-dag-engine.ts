@@ -697,16 +697,19 @@ export class DagWorkflowEngine {
     return run;
   }
 
+  /**
+   * 改写尚未出队的自由编排需求。队列编辑器会在自身事务里调用，提交成功后再执行返回的广播函数；
+   * 需求、历史正文或写入任一步失败都整体回滚，避免实际执行内容与用户看到的不一致。
+   */
   editQueuedPrompt(runId: string, prompt: string) {
     const run = this.run(runId);
     if (run.status !== 'queued') throw new ApiError(40901, '该运行已出队，不能再修改需求');
-    run.prompt = prompt;
-    run.revision++;
-    run.updatedAt = now();
+    const nextRevision = run.revision + 1;
+    const updatedAt = now();
     this.store.transaction(() => {
       const updated = this.store.run(
         `UPDATE dag_workflow_runs SET prompt=?,revision=?,updated_at=? WHERE id=? AND status='queued'`,
-        run.prompt, run.revision, run.updatedAt, run.id,
+        prompt, nextRevision, updatedAt, run.id,
       );
       if (updated.changes === 0) throw new ApiError(40901, '该运行已出队，不能再修改需求');
       // 同步更新入队时写入的用户消息事件正文，避免重新加载历史与执行内容不一致。
@@ -717,18 +720,24 @@ export class DagWorkflowEngine {
          ORDER BY seq DESC LIMIT 1`,
         run.sessionId, run.turnId,
       );
-      if (row) {
-        try {
-          const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
-          payload.content = prompt;
-          this.store.run(`UPDATE events SET payload_json=? WHERE id=?`, JSON.stringify(payload), row.id);
-        } catch {
-          // 历史事件损坏时不阻塞队列更新。
-        }
+      if (!row) throw new ApiError(40901, '找不到入队时的用户消息，无法同步修改需求，请撤回后重新入队');
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        throw new ApiError(40901, '入队时的用户消息已损坏，无法同步修改需求');
       }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new ApiError(40901, '入队时的用户消息已损坏，无法同步修改需求');
+      }
+      const changed = this.store.run(`UPDATE events SET payload_json=? WHERE id=?`,
+        JSON.stringify({ ...(payload as Record<string, unknown>), content: prompt }), row.id);
+      if (Number(changed.changes) !== 1) throw new ApiError(40901, '更新入队时的用户消息失败，请重试');
     });
-    this.publishRun(run);
-    return run;
+    run.prompt = prompt;
+    run.revision = nextRevision;
+    run.updatedAt = updatedAt;
+    return () => this.publishRun(run);
   }
 
   private cleanupRunResources(runId: string) {

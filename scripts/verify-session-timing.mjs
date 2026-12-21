@@ -326,7 +326,9 @@ void app.whenReady().then(async () => {
   const proxyBaseUrl = await proxy.start();
 
   ipcMain.handle('creaone:runtime', () => ({ ...runtime.config, baseUrl: proxyBaseUrl }));
+  ipcMain.handle('creaone:window-theme', () => undefined);
   ipcMain.handle('creaone:platform', () => ({ platform: process.platform, version: app.getVersion() }));
+  ipcMain.handle('creaone:update-state', () => null);
   for (const key of ['approval-notifications', 'task-notifications', 'notification-status']) {
     ipcMain.handle('creaone:' + key, () => ({ enabled: false }));
   }

@@ -67,7 +67,15 @@ export class TurnInputOperations {
 
   /** 仍需展示给用户的记录；用户已确认结果的不在其中，但可以按请求标识单独查到。 */
   list(sessionId: string) {
-    return this.store.all<Row>(`SELECT ${columns} FROM turn_input_operations
+    // 已了结且视图不再展示正文的状态（送达、已提交、已转排队）只读空正文，
+    // 避免为了展示状态条把大量历史长文本一并读出和解析；待核对/未送达仍保留原文。
+    return this.store.all<Row>(`SELECT session_id AS sessionId,request_id AS requestId,kind,
+        target_turn_id AS targetTurnId,state,revision,
+        CASE WHEN state IN ('delivered','committed','requeued') THEN '{"content":""}' ELSE input_json END AS inputJson,
+        payload_hash AS payloadHash,queue_revision AS queueRevision,route_revision AS routeRevision,
+        new_turn_id AS newTurnId,reason_code AS reasonCode,message,channel,
+        created_at AS createdAt,updated_at AS updatedAt,acknowledged_at AS acknowledgedAt
+      FROM turn_input_operations
       WHERE session_id=? AND acknowledged_at IS NULL ORDER BY rowid`, sessionId).map(row => this.decode(row)!);
   }
 
@@ -92,6 +100,28 @@ export class TurnInputOperations {
     const filter = sessionIds?.length ? ` AND session_id IN (${placeholders(sessionIds.length)})` : '';
     return Boolean(this.store.get(`SELECT 1 FROM turn_input_operations WHERE state IN (${placeholders(unresolvedStates.length)})${filter} LIMIT 1`,
       ...unresolvedStates, ...(sessionIds ?? [])));
+  }
+
+  /**
+   * 仍可能阻断普通队列自动推进的外部实时引导：引擎尚未确认送达，或明确未送达/结果未知且用户还没有确认。
+   * 已确认的历史记录只在同一请求标识去重时可见，不再阻塞新任务。
+   */
+  blockingGuidance(sessionId: string) {
+    return this.decode(this.store.get<Row>(`SELECT ${columns} FROM turn_input_operations
+      WHERE session_id=? AND kind='guidance' AND channel='steer' AND acknowledged_at IS NULL
+        AND state IN ('pending','accepted','missed','uncertain')
+      ORDER BY state IN ('pending','accepted') DESC, updated_at DESC, rowid DESC LIMIT 1`, sessionId));
+  }
+
+  /** 队列条已撤回或转为普通消息。只保留去重信息，既有未送达记录也一并收尾。 */
+  retireStep(sessionId: string, requestId: string, message: string) {
+    const now = new Date().toISOString();
+    const result = this.store.run(`UPDATE turn_input_operations SET state='missed', reason_code=NULL,
+        message=?, input_json='{"content":""}', acknowledged_at=?, updated_at=?, revision=revision+1
+      WHERE session_id=? AND request_id=? AND kind='guidance' AND channel='step'
+        AND acknowledged_at IS NULL AND state IN ('pending','accepted','missed','uncertain')`,
+    message, now, now, sessionId, requestId);
+    return Number(result.changes) === 1 ? this.get(sessionId, requestId) : undefined;
   }
 
   insert(operation: StoredTurnInputOperation) {
@@ -193,10 +223,23 @@ export class TurnInputOperations {
     return interrupted + guidance;
   }
 
-  /** 终态记录（含用户已确认、只剩去重信息的记录）只保留最近 7 天；未决记录不参与清理。 */
+  /**
+   * 终态记录（含用户已确认、只剩去重信息的记录）只保留最近 7 天；未决记录不参与清理。
+   * 未送达/待核对的引导只有在用户确认后才允许过期清理，否则提示与原文会被静默丢弃。
+   */
   prune(now = Date.now()) {
+    // 升级旧库时，仅清理已经没有对应本轮队列条的内置引导。外部引导仍由用户确认。
+    this.store.run(`UPDATE turn_input_operations AS op
+      SET input_json='{"content":""}', acknowledged_at=?, revision=revision+1
+      WHERE channel='step' AND kind='guidance' AND state IN ('missed','uncertain') AND acknowledged_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM session_queues q, json_each(q.items_json) item WHERE q.session_id=op.session_id
+            AND json_extract(item.value,'$.id')=op.request_id
+            AND json_extract(item.value,'$.targetTurnId')=op.target_turn_id
+        )`, new Date(now).toISOString());
     return Number(this.store.run(`DELETE FROM turn_input_operations
-      WHERE state IN (${placeholders(settledStates.length)}) AND updated_at<?`, ...settledStates,
-    new Date(now - 7 * 24 * 60 * 60_000).toISOString()).changes);
+      WHERE state IN (${placeholders(settledStates.length)}) AND updated_at<?
+        AND (state NOT IN ('missed','uncertain') OR acknowledged_at IS NOT NULL)`,
+    ...settledStates, new Date(now - 7 * 24 * 60 * 60_000).toISOString()).changes);
   }
 }

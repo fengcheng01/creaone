@@ -1985,7 +1985,22 @@ export interface UpdateInstallResult {
   ok: boolean;
   /** 宿主无法自动完成安装（如 macOS 无写入权限），需要用户手动打开安装包。 */
   requiresManualInstall?: boolean;
+  /** 已校验的安装包丢失或被改动：不能再次安装，需要重新下载。 */
+  downloadRequired?: boolean;
   error?: string;
+}
+
+/** 主进程持有的更新任务状态：窗口被托盘释放后，新窗口据此恢复进度与安装入口。 */
+export interface UpdateTaskState {
+  taskId: string;
+  kind: 'download' | 'install';
+  version: string;
+  phase: UpdateDownloadPhase | UpdateInstallPhase | 'idle';
+  received: number;
+  total: number | null;
+  filePath: string | null;
+  error: string | null;
+  requiresManualInstall?: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -2889,10 +2904,15 @@ export interface CreaOneHostBridge {
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */
   setGlobalShortcut(accelerator: string): Promise<{ ok: boolean }>;
   /** 在工作台内下载当前平台的更新安装包；未提供时界面回退为浏览器下载。 */
-  downloadUpdate?(asset: UpdateDownloadAsset, onProgress?: (progress: UpdateDownloadProgress) => void): Promise<UpdateDownloadResult>;
-  cancelUpdateDownload?(): Promise<void>;
+  downloadUpdate?(asset: UpdateDownloadAsset, onProgress?: (progress: UpdateDownloadProgress) => void, version?: string): Promise<UpdateDownloadResult>;
+  cancelUpdateDownload?(taskId?: string): Promise<void>;
   /** 退出工作台并启动已下载的安装包完成升级；安装准备进度通过回调回报。 */
-  installUpdate?(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void): Promise<UpdateInstallResult>;
+  installUpdate?(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void, version?: string): Promise<UpdateInstallResult>;
+  /** 主进程当前持有的下载/安装状态；新窗口在重新订阅前先查询一次。 */
+  getUpdateState?(): Promise<UpdateTaskState | null>;
+  onUpdateState?(listener: (state: UpdateTaskState | null) => void): () => void;
+  /** 打开已校验的安装包，供无法自动安装时手动完成升级。 */
+  openUpdatePackage?(filePath: string): Promise<{ ok: boolean; error?: string }>;
   pathForFile?(file: File): Promise<string>;
 }
 

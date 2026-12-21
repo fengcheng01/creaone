@@ -374,12 +374,26 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
   // 只清理 7 天前的终态记录；未决记录不参与清理。
   const stale = seed('committed', 'stop_and_send', new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString());
   const staleGuidance = seed('missed', 'guidance', new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString());
+  const staleUncertain = seed('uncertain', 'guidance', new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString());
   const waitingGuidance = seed('accepted', 'guidance', new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString());
-  assert.equal(operations.prune(), 2);
-  for (const { sessionId, requestId } of [stale, staleGuidance]) assert.equal(operations.get(sessionId, requestId), undefined);
+  // 未送达/待核对的引导未确认时保留原文与提示，不随 7 天过期清理。
+  assert.equal(operations.prune(), 1);
+  assert.equal(operations.get(stale.sessionId, stale.requestId), undefined);
+  for (const record of [staleGuidance, staleUncertain]) {
+    assert.ok(operations.get(record.sessionId, record.requestId));
+  }
   for (const { sessionId, requestId } of [...interrupted, ...untouched, waitingGuidance]) {
     assert.ok(operations.get(sessionId, requestId));
   }
+  // 用户确认后才允许过期清理，且确认不改变终态。
+  for (const record of [staleGuidance, staleUncertain]) {
+    assert.equal(operations.acknowledge(record.sessionId, record.requestId, 1), true);
+  }
+  store.run(`UPDATE turn_input_operations SET updated_at=? WHERE session_id IN (?,?)`,
+    new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString(), staleGuidance.sessionId, staleUncertain.sessionId);
+  assert.equal(operations.prune(), 2);
+  assert.equal(operations.get(staleGuidance.sessionId, staleGuidance.requestId), undefined);
+  assert.equal(operations.get(staleUncertain.sessionId, staleUncertain.requestId), undefined);
   // 终态记录在用户确认后只隐藏并清掉正文：请求标识、摘要与终态保留，迟到的同一请求仍能查到结果。
   const settled = untouched[1];
   assert.equal(operations.acknowledge(settled.sessionId, settled.requestId, 2), false);

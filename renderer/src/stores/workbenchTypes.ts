@@ -421,6 +421,7 @@ export interface WorkbenchContextValue {
   downloadAppUpdate: () => Promise<void>;
   cancelAppUpdateDownload: () => Promise<void>;
   installAppUpdate: () => Promise<void>;
+  openUpdatePackage: () => Promise<void>;
 
   // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
   desktopConfig: DesktopConfig | null;
@@ -440,6 +441,7 @@ export const initialHistory: HistoryState = { before: null, pages: [], loading: 
 
 /** 应用内更新下载与安装的界面状态；version 用于丢弃过期安装包。 */
 export interface AppUpdateDownloadState {
+  taskId?: string;
   phase: "idle" | "downloading" | "verifying" | "ready" | "preparing" | "staging" | "restarting";
   version: string;
   received: number;
@@ -447,4 +449,6 @@ export interface AppUpdateDownloadState {
   bytesPerSecond: number | null;
   error: string | null;
   filePath: string | null;
+  /** 自动安装无法继续，需要手动打开已下载的安装包。 */
+  requiresManualInstall?: boolean;
 }
