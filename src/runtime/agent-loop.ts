@@ -1313,9 +1313,11 @@ export class AgentLoop {
               summary = ok ? '操作完成' : '命令执行失败或超时';
             } else if (name === 'browser_act') {
               // 动作回执：已发出才算完成；结果未知不算成功，也不能让模型当成失败去重试。
-              const receipt = (output as { receipt: BrowserActionReceipt }).receipt;
+              const actOutput = output as { receipt: BrowserActionReceipt; observation?: unknown };
+              const receipt = actOutput.receipt;
               ok = receipt.state === 'dispatched';
-              summary = receipt.state === 'dispatched' ? '动作已发出，待重新观察确认结果'
+              summary = receipt.state === 'dispatched'
+                ? actOutput.observation ? '动作已发出并已刷新页面观察' : '动作已发出，待重新观察确认结果'
                 : receipt.state === 'unknown' ? '动作可能已发出，结果未知；先重新观察，不要重复'
                   : `动作未发出：${receipt.error ?? '原因未知'}`;
             } else {

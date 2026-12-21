@@ -102,6 +102,26 @@ const server = createServer((req, res) => {
     const lines = Array.from({ length: 45 }, (_, index) => `<p>匹配词 ${index}</p>`).join('');
     return res.end(`<title>Many Matches</title>${lines}`);
   }
+  if (req.url === '/batch-form') {
+    return res.end(`<title>Batch Form</title><form id="batch" action="/next">
+      <input name="name" aria-label="Name" value="OldName">
+      <input type="number" name="qty" aria-label="Qty" value="1">
+      <select name="pick" aria-label="Pick"><option value="Uno">Uno</option><option value="Dos">Second</option></select>
+      <label><input type="checkbox" name="agree" aria-label="Agree">Agree</label>
+      <label><input type="checkbox" name="keep" aria-label="Keep" checked>Keep</label>
+      <button type="button" id="submit-btn" onclick="setTimeout(() => {
+        const params = new URLSearchParams(new FormData(document.getElementById('batch')));
+        location.href = '/next?' + params.toString();
+      }, 150)">Submit</button>
+    </form>`);
+  }
+  if (req.url === '/tamper-form') {
+    return res.end(`<title>Tamper Form</title><form>
+      <input id="tamper" aria-label="Tamper" oninput="if (this.value.length > 2) this.value = 'BAD';">
+      <input id="second" aria-label="Second">
+      <input id="locked" aria-label="Locked" disabled>
+    </form>`);
+  }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
     '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
 });
@@ -387,6 +407,67 @@ async function verifyBrowserHost() {
   assert.equal((await reclaimHost.observe('handoff', 'work')).isOpen, false);
   await reclaimHost.close();
   idleHost = undefined;
+
+  stage = '批量填表、回读校验与等待联带观察';
+  await host.open('one', 'work', base + '/batch-form');
+  observed = await host.observe('one', 'work');
+  const findEl = name => observed.elements.find(element => element.name === name);
+  const filled = await host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Name').targetId, kind: 'type', text: 'CreaOne' },
+      { targetId: findEl('Qty').targetId, kind: 'type', text: '42' },
+      { targetId: findEl('Pick').targetId, kind: 'select', text: 'Second' },
+      { targetId: findEl('Agree').targetId, kind: 'check' },
+      { targetId: findEl('Keep').targetId, kind: 'check' },
+    ],
+    observeAfter: true,
+  });
+  assert.equal(filled.lastAction.state, 'dispatched', JSON.stringify(filled.lastAction));
+  assert.equal(filled.lastAction.fields?.length, 5);
+  assert.ok(filled.lastAction.fields.every(field => field.status === 'verified'), JSON.stringify(filled.lastAction.fields));
+  assert.ok(filled.lastObservationId, 'observeAfter 应直接返回新 observationId');
+  const submitBtn = filled.elements.find(element => element.name === 'Submit');
+  assert.ok(submitBtn, JSON.stringify(filled.elements));
+  const submitted = await host.act('one', 'work', {
+    observationId: filled.lastObservationId,
+    action: 'click',
+    targetId: submitBtn.targetId,
+    waitFor: { urlContains: '/next', text: 'Back', timeoutMs: 3000 },
+    observeAfter: true,
+  });
+  assert.equal(submitted.lastAction.state, 'dispatched');
+  assert.equal(submitted.lastAction.waitMatched, true, JSON.stringify(submitted.lastAction));
+  assert.equal(submitted.url, base + '/next?name=CreaOne&qty=42&pick=Dos&agree=on&keep=on');
+  assert.ok(submitted.lastObservationId, '跳转等待命中后应直接附带新页面 observationId');
+
+  stage = '批量填表回读不符立即中止且禁用控件预检拒绝';
+  await host.open('one', 'work', base + '/tamper-form');
+  observed = await host.observe('one', 'work');
+  const tamperResult = await host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Tamper').targetId, kind: 'type', text: 'ValidValue' },
+      { targetId: findEl('Second').targetId, kind: 'type', text: 'ShouldNotWrite' },
+    ],
+    observeAfter: true,
+  });
+  assert.equal(tamperResult.lastAction.state, 'unknown', JSON.stringify(tamperResult.lastAction));
+  assert.deepEqual(tamperResult.lastAction.fields.map(field => field.status), ['mismatch', 'skipped']);
+  assert.equal(tamperResult.lastObservationId, null, '回读不符时不附带新观察');
+  const readTamper = await host.read('one', 'work', { includeValues: true });
+  assert.doesNotMatch(readTamper.text, /ShouldNotWrite/u);
+  observed = await host.observe('one', 'work');
+  await assert.rejects(host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Second').targetId, kind: 'type', text: 'NoSideEffect' },
+      { targetId: findEl('Locked').targetId, kind: 'type', text: 'Blocked' },
+    ],
+  }), error => error.code === 40001 && /禁用/u.test(error.message));
 
   stage = '人工接管和清理临时分区';
   const ephemeral = await host.open('one', 'ephemeral', base + '/login');

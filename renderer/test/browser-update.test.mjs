@@ -377,6 +377,7 @@ test("动作回执在面板上区分已发出、未发出与结果未知，不�
       + "（stale_observation: 页面观察已过期，动作没有发出，请先重新执行 browser_observe 定位目标）"
   );
   assert.match(browserReceiptText({ state: "dispatched", action: "press", at }), /^按键：输入已交给页面/u);
+  assert.match(browserReceiptText({ state: "dispatched", action: "fill_form", at }), /^批量填表：输入已交给页面/u);
   assert.match(browserReceiptText({ state: "dispatched", action: "some-new-action", at }), /^some-new-action：/u);
 
   const panel = readFileSync(new URL("../src/components/RightPanel.tsx", import.meta.url), "utf8");

@@ -392,7 +392,7 @@ export async function openExternalSafe(
 }
 
 const browserActionLabels: Record<string, string> = {
-  click: "点击", type: "输入", press: "按键", select: "选择", scroll: "滚动", back: "返回", reload: "刷新"
+  click: "点击", type: "输入", press: "按键", select: "选择", scroll: "滚动", back: "返回", reload: "刷新", fill_form: "批量填表"
 };
 
 const browserReceiptLabels: Record<BrowserActionReceipt["state"], string> = {

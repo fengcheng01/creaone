@@ -913,3 +913,249 @@ test('高 DPI 叠加 1.5x 缩放（3x 浮点视口）下长正文视口摘要仍
   assert.match(snapshot.viewportText, /长文第 1999 段/u);
   assert.doesNotMatch(snapshot.viewportText, /长文第 0 段/u);
 });
+
+test('DOMSnapshot 携带 nodeName 与 strings 时 collectTargets 不再逐项调用 DOM.describeNode', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'textbox' }, name: { value: '用户名' } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'button' }, name: { value: '提交' } },
+    { backendDOMNodeId: 3, ignored: false, role: { value: 'combobox' }, name: { value: '分类' } },
+  ];
+  let describeCalls = 0;
+  const send = async method => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOMSnapshot.captureSnapshot') {
+      return {
+        strings: ['INPUT', 'BUTTON', 'SELECT'],
+        documents: [{
+          nodes: { backendNodeId: [1, 2, 3], nodeName: [0, 1, 2] },
+          layout: {
+            nodeIndex: [0, 1, 2],
+            bounds: [[10, 10, 120, 30], [10, 50, 80, 30], [10, 90, 120, 30]],
+          },
+        }],
+      };
+    }
+    if (method === 'DOM.describeNode') {
+      describeCalls++;
+      throw new Error('快照已包含 nodeName，不应再调用 DOM.describeNode');
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const targets = await collectTargets(send, 'obs-fast');
+  const elements = [...targets.values()].map(target => target.element);
+  assert.equal(describeCalls, 0);
+  assert.deepEqual(elements.map(item => item.tag), ['input', 'button', 'select']);
+});
+
+function createMockFormEnvironment(initial) {
+  const state = new Map(Object.entries(initial).map(([id, item]) => [Number(id), { ...item }]));
+  const events = [];
+  let selectedId = null;
+  let focusedId = null;
+  const targets = new Map();
+  for (const [idStr, item] of Object.entries(initial)) {
+    const nodeId = Number(idStr);
+    const targetId = `obs:${nodeId}`;
+    targets.set(targetId, {
+      nodeId,
+      element: {
+        targetId,
+        role: item.role,
+        name: item.name,
+        tag: item.localName,
+        ...(item.disabled ? { disabled: true } : {}),
+      },
+    });
+  }
+  const send = async (method, params) => {
+    if (method === 'DOM.describeNode') {
+      const item = state.get(params.backendNodeId);
+      const attributes = [];
+      if (item.inputType) attributes.push('type', item.inputType);
+      if (item.autocomplete) attributes.push('autocomplete', item.autocomplete);
+      return { node: { localName: item.localName, attributes } };
+    }
+    if (method === 'DOM.scrollIntoViewIfNeeded') return {};
+    if (method === 'DOM.focus') { focusedId = params.backendNodeId; return {}; }
+    if (method === 'DOM.getBoxModel') {
+      const y = 20 + params.backendNodeId * 40;
+      return { model: { border: border(20, y, 160, 28) } };
+    }
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-' + params.backendNodeId } };
+    if (method === 'Runtime.releaseObject') return {};
+    if (method === 'Runtime.callFunctionOn') {
+      const nodeId = Number(params.objectId.slice(4));
+      const item = state.get(nodeId);
+      const fn = params.functionDeclaration;
+      if (fn.includes('hadValue')) {
+        const hadValue = typeof item.value === 'string' && item.value.length > 0;
+        if (hadValue) selectedId = nodeId;
+        return { result: { value: { connected: true, hadValue } } };
+      }
+      if (fn.includes('function (expected, exact)')) {
+        const [expected, exact] = params.arguments.map(arg => arg.value);
+        const actual = item.value ?? '';
+        const matched = exact ? actual === expected : actual.endsWith(expected);
+        return { result: { value: { connected: true, matched } } };
+      }
+      if (fn.includes('this.checked')) {
+        const supported = item.localName === 'input' && (item.inputType === 'checkbox' || item.inputType === 'radio');
+        return { result: { value: { supported, checked: Boolean(item.checked) } } };
+      }
+      if (fn.includes('this.selectedIndex')) {
+        const text = params.arguments[0].value;
+        const ok = item.options?.includes(text) === true;
+        if (ok) item.value = text;
+        events.push({ method: 'select', nodeId, text });
+        return { result: { value: ok } };
+      }
+      if (fn.includes('elementFromPoint')) {
+        return { result: { value: true } };
+      }
+      throw new Error('Unexpected Runtime.callFunctionOn: ' + fn);
+    }
+    if (method === 'Input.dispatchKeyEvent') {
+      events.push({ method, params, nodeId: focusedId });
+      if (params.key === 'Backspace' && params.type === 'rawKeyDown' && selectedId === focusedId) {
+        const item = state.get(focusedId);
+        item.value = '';
+        selectedId = null;
+      }
+      return {};
+    }
+    if (method === 'Input.insertText') {
+      events.push({ method, params, nodeId: focusedId });
+      const item = state.get(focusedId);
+      item.value = item.tamper !== undefined ? item.tamper : (item.value ?? '') + params.text;
+      return {};
+    }
+    if (method === 'Input.dispatchMouseEvent') {
+      events.push({ method, params });
+      if (params.type === 'mouseReleased') {
+        const nodeId = Math.round((params.y - 34) / 40);
+        const item = state.get(nodeId);
+        if (item && (item.inputType === 'checkbox' || item.inputType === 'radio')) {
+          item.checked = item.inputType === 'radio' ? true : !item.checked;
+        }
+      }
+      return {};
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  return { state, events, targets, send };
+}
+
+test('fill_form 批量执行清空覆盖、追加、下拉、幂等勾选与取消勾选并全部回读通过', async () => {
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '标题', value: '旧标题' },
+    2: { localName: 'input', role: 'textbox', name: '备注', value: '前缀-' },
+    3: { localName: 'select', role: 'combobox', name: '状态', options: ['草稿', '发布'], value: '草稿' },
+    4: { localName: 'input', inputType: 'checkbox', role: 'checkbox', name: '同意', checked: false },
+    5: { localName: 'input', inputType: 'checkbox', role: 'checkbox', name: '已勾选保持', checked: true },
+    6: { localName: 'input', inputType: 'checkbox', role: 'checkbox', name: '取消订阅', checked: true },
+  });
+  const receipt = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '新标题' },
+      { targetId: 'obs:2', kind: 'type', text: '追加内容', clear: false },
+      { targetId: 'obs:3', kind: 'select', text: '发布' },
+      { targetId: 'obs:4', kind: 'check' },
+      { targetId: 'obs:5', kind: 'check' },
+      { targetId: 'obs:6', kind: 'uncheck' },
+    ],
+  }, undefined, env.targets);
+  assert.equal(receipt.state, 'dispatched');
+  assert.equal(receipt.fields?.length, 6);
+  assert.ok(receipt.fields.every(item => item.status === 'verified'));
+  assert.equal(env.state.get(1).value, '新标题');
+  assert.equal(env.state.get(2).value, '前缀-追加内容');
+  assert.equal(env.state.get(3).value, '发布');
+  assert.equal(env.state.get(4).checked, true);
+  assert.equal(env.state.get(5).checked, true);
+  assert.equal(env.state.get(6).checked, false);
+  // 幂等已勾选的 obs:5 不应触发点击（只点了 obs:4 和 obs:6 两次鼠标按下/松开）。
+  assert.equal(env.events.filter(event => event.method === 'Input.dispatchMouseEvent').length, 4);
+  // 回执中绝不包含任何表单实际值。
+  const serialized = JSON.stringify(receipt);
+  assert.doesNotMatch(serialized, /新标题|追加内容|前缀|发布/u);
+});
+
+test('fill_form 预检拦截密码框、禁用控件与 radio 上执行 uncheck 且发出 0 个输入事件', async () => {
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '普通框', value: '' },
+    2: { localName: 'input', inputType: 'password', role: 'textbox', name: '密码', value: '' },
+    3: { localName: 'input', role: 'textbox', name: '禁用框', value: '', disabled: true },
+    4: { localName: 'input', inputType: 'radio', role: 'radio', name: '单选', checked: true },
+  });
+  await assert.rejects(
+    dispatchBrowserAction(contents(), env.send, {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [{ targetId: 'obs:1', kind: 'type', text: 'abc' }, { targetId: 'obs:2', kind: 'type', text: 'secret' }],
+    }, undefined, env.targets),
+    error => error.code === 40001 && /密码框/u.test(error.message),
+  );
+  await assert.rejects(
+    dispatchBrowserAction(contents(), env.send, {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [{ targetId: 'obs:1', kind: 'type', text: 'abc' }, { targetId: 'obs:3', kind: 'type', text: 'x' }],
+    }, undefined, env.targets),
+    error => error.code === 40001 && /禁用/u.test(error.message),
+  );
+  await assert.rejects(
+    dispatchBrowserAction(contents(), env.send, {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [{ targetId: 'obs:4', kind: 'uncheck' }],
+    }, undefined, env.targets),
+    error => error.code === 40001 && /uncheck/u.test(error.message),
+  );
+  assert.equal(env.events.length, 0);
+});
+
+test('fill_form 回读不符或中途页面变化时立即中止剩余字段并返回 unknown', async () => {
+  const tamperEnv = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '被改写框', value: '', tamper: '被截断' },
+    2: { localName: 'input', role: 'textbox', name: '后续框', value: '' },
+  });
+  const mismatch = await dispatchBrowserAction(contents(), tamperEnv.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '完整输入' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, tamperEnv.targets);
+  assert.equal(mismatch.state, 'unknown');
+  assert.deepEqual(mismatch.fields.map(item => item.status), ['mismatch', 'skipped']);
+  assert.equal(tamperEnv.state.get(2).value, '');
+
+  const navEnv = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '第一项', value: '' },
+    2: { localName: 'input', role: 'textbox', name: '第二项', value: '' },
+  });
+  const stopped = await dispatchBrowserAction(
+    contents(),
+    navEnv.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'type', text: '值1' },
+        { targetId: 'obs:2', kind: 'type', text: '值2' },
+      ],
+    },
+    undefined,
+    navEnv.targets,
+    () => '页面已跳转',
+  );
+  assert.equal(stopped.state, 'unknown');
+  assert.equal(stopped.error, '页面已跳转');
+  assert.deepEqual(stopped.fields.map(item => item.status), ['verified', 'skipped']);
+  assert.equal(navEnv.state.get(2).value, '');
+});

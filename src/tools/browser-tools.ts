@@ -5,7 +5,7 @@ import {
   browserActSchema, browserHandoffSchema, browserObserveSchema, browserOpenSchema, browserReadSchema,
   browserScrollToSchema,
 } from '../shared/contract.ts';
-import type { BrowserActionReceipt, BrowserSessionState, Risk } from '../shared/contract.ts';
+import type { BrowserActionReceipt, BrowserElementInfo, BrowserSessionState, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 type DefineTool = <I extends object, O>(
@@ -33,6 +33,10 @@ export interface BrowserActResult {
   url: string;
   title: string;
   receipt: BrowserActionReceipt;
+  /** 传 observeAfter: true 且动作已发出无异常时附带的最新观察。 */
+  observation?: { observationId: string; elements: BrowserElementInfo[] };
+  /** 传 waitFor 时的等待结果。 */
+  wait?: { matched: boolean; timedOut: boolean; elapsedMs: number };
   /** 下一步说明。 */
   next: string;
   /** 页面当前的提示（例如点击打开的新窗口已被拦截）。 */
@@ -79,15 +83,35 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
       description: '用最新 observationId 执行一个网页动作，并返回回执 receipt.state。not_dispatched：页面没有收到输入，'
         + '修正并重新观察后可以重试；dispatched：输入已交给页面，效果要重新观察确认；unknown：可能已经发出但无法确认'
         + '（超时、断线或页面跳转），不要重复该动作，先重新 browser_observe 确认结果，确认未生效后传 retry: true 显式重试，'
-        + '无法确认时请人工检查。动作发出后原观察失效，必须先重新 browser_observe。上一个相同的点击、按键或输入已经发出'
-        + '或结果未知时，不传 retry 不会重放；中间做过滚动、观察或其它动作也不会解除。'
-        + 'click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY。',
+        + '无法确认时请人工检查。动作发出后原观察失效，必须先重新 browser_observe；如需在动作后自动等待或直接获取最新观察，'
+        + '可传 waitFor（支持 text / urlContains / urlChanged，上限 5 秒）和 observeAfter: true。'
+        + '上一个相同的点击、按键、输入或批量填表已经发出或结果未知时，不传 retry 不会重放；中间做过滚动、观察或其它动作也不会解除。'
+        + 'click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY；'
+        + '批量填表使用 action: "fill_form" 与 fields（每项 kind 为 type/select/check/uncheck，最多 20 项），'
+        + '会先全量预检并在每项写入后经浏览器回读校验，遇到页面变化或值不符立即中止剩余字段。',
       schema: browserActSchema,
       run: async (input: z.infer<typeof browserActSchema>): Promise<BrowserActResult> => {
-        const result = (state: BrowserSessionState | undefined, receipt: BrowserActionReceipt): BrowserActResult => ({
-          url: state?.url ?? '', title: state?.title ?? '', receipt, next: browserActGuidance[receipt.state],
-          ...(state?.error ? { error: state.error } : {}),
-        });
+        const result = (state: BrowserSessionState | undefined, receipt: BrowserActionReceipt): BrowserActResult => {
+          const observation = receipt.state === 'dispatched' && state?.lastObservationId
+            ? { observationId: state.lastObservationId, elements: state.elements }
+            : undefined;
+          const wait = receipt.waitMatched !== undefined
+            ? { matched: receipt.waitMatched, timedOut: !receipt.waitMatched, elapsedMs: receipt.waitElapsedMs ?? 0 }
+            : undefined;
+          const next = observation
+            ? wait?.timedOut
+              ? '动作已发出，但等待条件超时；已附带当前页面观察，请结合最新 elements 确认结果后继续。'
+              : '动作已发出，已附带最新页面观察，可直接使用 observation.observationId 继续操作。'
+            : wait?.timedOut
+              ? '动作已发出，但等待条件超时；请重新 browser_observe 确认页面当前状态。'
+              : browserActGuidance[receipt.state];
+          return {
+            url: state?.url ?? '', title: state?.title ?? '', receipt, next,
+            ...(observation ? { observation } : {}),
+            ...(wait ? { wait } : {}),
+            ...(state?.error ? { error: state.error } : {}),
+          };
+        };
         try {
           let state = await manager.act(sessionId, input, scope);
           // 宿主没有给出回执（旧桥接）时，返回即视为已经发出。
@@ -108,8 +132,11 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
           });
         }
       },
-      assess: ({ action }: z.infer<typeof browserActSchema>) => ({
-        riskLevel: 'L2' as const, commandOrPath: '工作浏览器 · ' + action,
+      assess: ({ action, fields }: z.infer<typeof browserActSchema>) => ({
+        riskLevel: 'L2' as const,
+        commandOrPath: action === 'fill_form'
+          ? `工作浏览器 · 批量填表（${fields?.length ?? 0} 项）`
+          : '工作浏览器 · ' + action,
       }),
     },
     browser_request_human_handoff: {

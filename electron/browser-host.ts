@@ -3,12 +3,12 @@ import { BrowserWindow, session } from 'electron';
 import type { Session } from 'electron';
 import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/contract.ts';
 import type {
-  BrowserActionReceipt, BrowserHostBridge, BrowserMode, BrowserSessionState,
+  BrowserActionReceipt, BrowserHostBridge, BrowserMode, BrowserSessionState, BrowserWaitCondition,
 } from '../src/shared/contract.ts';
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
 import {
   captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction, markDispatch,
-  pageContentFromSnapshot, scrollSnapshotIntoView, urlChallenge,
+  pageContainsText, pageContentFromSnapshot, scrollSnapshotIntoView, urlChallenge,
 } from './browser-cdp.ts';
 import type { BrowserDispatchReceipt, BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 import {
@@ -313,6 +313,61 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
     }
   }
 
+  async function collectFreshObservation(entry: BrowserEntry) {
+    invalidate(entry);
+    entry.error = null;
+    const revision = entry.revision;
+    const send = command(entry, revision);
+    await challenge(entry, send);
+    if (entry.reason) return false;
+    const observationId = randomUUID();
+    const [targets, screenshotDataUrl] = await Promise.all([collectTargets(send, observationId), screenshot(entry, send)]);
+    if (entry.revision !== revision) throw staleObservation();
+    const lateBlocked = takeBlockedWindow(entry);
+    if (lateBlocked) throw lateBlocked;
+    entry.observation = { id: observationId, targets, screenshotDataUrl };
+    return true;
+  }
+
+  async function waitForCondition(
+    entry: BrowserEntry,
+    condition: BrowserWaitCondition,
+    initialUrl: string,
+  ): Promise<{ matched: boolean; elapsedMs: number }> {
+    const timeoutMs = Math.min(5_000, Math.max(100, condition.timeoutMs ?? 2_000));
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    for (;;) {
+      if (entry.window.isDestroyed() || entry.reason) {
+        return { matched: false, elapsedMs: Date.now() - startedAt };
+      }
+      if (takeBlockedWindow(entry)) {
+        entry.error = blockedWindowMessage;
+        return { matched: false, elapsedMs: Date.now() - startedAt };
+      }
+      const currentUrl = pageUrl(entry);
+      const urlChallengeReason = urlChallenge(currentUrl);
+      if (urlChallengeReason) {
+        entry.reason = urlChallengeReason;
+        return { matched: false, elapsedMs: Date.now() - startedAt };
+      }
+      const urlChangedOk = !condition.urlChanged || (Boolean(currentUrl) && currentUrl !== initialUrl);
+      const urlContainsOk = !condition.urlContains || currentUrl.includes(condition.urlContains);
+      let textOk = !condition.text;
+      if (urlChangedOk && urlContainsOk && condition.text) {
+        textOk = await pageContainsText(command(entry), condition.text).catch(() => false);
+      }
+      if (urlChangedOk && urlContainsOk && textOk) {
+        return { matched: true, elapsedMs: Date.now() - startedAt };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { matched: false, elapsedMs: Date.now() - startedAt };
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(80, remaining)));
+    }
+  }
+
   const bridge: BrowserHostBridge & { close(): Promise<void> } = {
     async open(id, mode, url) {
       if (!isHttpUrl(url)) throw new ApiError(40001, '工作浏览器仅允许 HTTP 或 HTTPS 地址');
@@ -347,19 +402,8 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
       return operate(entry, async () => {
         const blocked = takeBlockedWindow(entry);
         if (blocked) throw blocked;
-        invalidate(entry);
-        entry.error = null;
-        const revision = entry.revision;
-        const send = command(entry, revision);
         try {
-          await challenge(entry, send);
-          if (entry.reason) return state(id, mode, entry);
-          const observationId = randomUUID();
-          const [targets, screenshotDataUrl] = await Promise.all([collectTargets(send, observationId), screenshot(entry, send)]);
-          if (entry.revision !== revision) throw staleObservation();
-          const lateBlocked = takeBlockedWindow(entry);
-          if (lateBlocked) throw lateBlocked;
-          entry.observation = { id: observationId, targets, screenshotDataUrl };
+          await collectFreshObservation(entry);
           return state(id, mode, entry);
         } catch (error) {
           emit(entry);
@@ -440,20 +484,44 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
       if (!entry || entry.observation?.id !== input.observationId) throw staleObservation();
       const action = browserActSchema.safeParse(input);
       if (!action.success) throw new ApiError(40001, '工作浏览器动作参数无效');
-      const target = input.targetId ? entry.observation.targets.get(input.targetId) : undefined;
+      const observationTargets = entry.observation.targets;
+      const target = input.targetId ? observationTargets.get(input.targetId) : undefined;
+      const initialUrl = pageUrl(entry);
       invalidate(entry);
+      const actRevision = entry.revision;
       return operate(entry, async () => {
         const priorBlocked = takeBlockedWindow(entry);
         if (priorBlocked) throw priorBlocked;
-        const send = command(entry, entry.revision);
+        const send = command(entry, actRevision);
         clearBlockedWindow(entry);
+        const checkContinue = () => {
+          if (entry.window.isDestroyed()) return '工作浏览器窗口已关闭，已停止后续字段';
+          if (entry.revision !== actRevision) return '页面在批量填表途中跳转或变化，已停止后续字段';
+          if (takeBlockedWindow(entry)) {
+            entry.error = blockedWindowMessage;
+            return blockedWindowMessage;
+          }
+          const nextReason = urlChallenge(pageUrl(entry));
+          if (nextReason) {
+            entry.reason = nextReason;
+            return nextReason;
+          }
+          return undefined;
+        };
         let receipt: BrowserDispatchReceipt;
         try {
           await challenge(entry, send);
           if (entry.reason) receipt = { state: 'not_dispatched', error: '页面需要人工处理后才能操作' };
           else {
             if (action.data.action !== 'scroll') clearReadSnapshot(entry);
-            receipt = await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
+            receipt = await dispatchBrowserAction(
+              entry.window.webContents,
+              send,
+              action.data,
+              target,
+              observationTargets,
+              checkContinue,
+            );
           }
         } catch (error) {
           // 输入事件开始发出之前就失败：页面没有收到任何输入，照原样报错，由上层记为「未发出」。
@@ -471,6 +539,26 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
           await new Promise<void>(resolve => setImmediate(resolve));
           // 点击打开的新窗口被拦截：动作已经发出，只附带提示，不回滚成失败。
           if (takeBlockedWindow(entry)) entry.error = blockedWindowMessage;
+        }
+        if (receipt.state === 'dispatched' && !entry.error && !entry.reason) {
+          if (action.data.waitFor) {
+            const waitResult = await waitForCondition(entry, action.data.waitFor, initialUrl);
+            entry.lastAction = {
+              ...entry.lastAction,
+              waitMatched: waitResult.matched,
+              waitElapsedMs: waitResult.elapsedMs,
+            };
+          }
+          if (action.data.observeAfter === true && !entry.error && !entry.reason) {
+            try {
+              await collectFreshObservation(entry);
+            } catch (error) {
+              if (error instanceof ApiError && error.message === blockedWindowMessage) {
+                entry.error = blockedWindowMessage;
+              }
+              // 后置观察遇到瞬时导航或失败时不破坏已发出的动作回执。
+            }
+          }
         }
         return state(id, mode, entry);
       });

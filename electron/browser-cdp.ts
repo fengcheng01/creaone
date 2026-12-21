@@ -1,8 +1,8 @@
 import type { WebContents } from 'electron';
 import { isHttpUrl } from '../src/shared/contract.ts';
 import type {
-  BrowserAction, BrowserElementInfo, BrowserPageContent, BrowserPageHeading, BrowserPageLink, BrowserPageMatch,
-  BrowserPageRedaction,
+  BrowserAction, BrowserElementInfo, BrowserFormField, BrowserFormFieldReceipt, BrowserPageContent,
+  BrowserPageHeading, BrowserPageLink, BrowserPageMatch, BrowserPageRedaction,
 } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 
@@ -124,17 +124,30 @@ function inViewport(box: Box | undefined, viewport: Viewport) {
     box.y < viewport.clientHeight && box.y + box.height > 0);
 }
 
-async function snapshotLayoutBoxes(send: SendCommand) {
+async function snapshotLayoutData(send: SendCommand) {
   try {
-    const { documents = [] } = await send<{
+    const { documents = [], strings = [] } = await send<{
+      strings?: string[];
       documents?: {
-        nodes?: { backendNodeId?: number[] };
+        nodes?: { backendNodeId?: number[]; nodeName?: number[] };
         layout?: { nodeIndex?: number[]; bounds?: number[][] };
       }[];
     }>('DOMSnapshot.captureSnapshot', { computedStyles: [] });
     const boxes = new Map<number, Box>();
+    const tags = new Map<number, string>();
     for (const document of documents) {
       const backendNodeIds = document.nodes?.backendNodeId ?? [];
+      const nodeNames = document.nodes?.nodeName;
+      if (nodeNames && strings.length) {
+        const limit = Math.min(backendNodeIds.length, nodeNames.length);
+        for (let index = 0; index < limit; index++) {
+          const backendNodeId = backendNodeIds[index];
+          const rawName = strings[nodeNames[index]];
+          if (!backendNodeId || typeof rawName !== 'string') continue;
+          const tag = rawName.toLowerCase();
+          if (/^[a-z][a-z0-9-]*$/u.test(tag)) tags.set(backendNodeId, tag);
+        }
+      }
       const nodeIndexes = document.layout?.nodeIndex ?? [];
       const boundsList = document.layout?.bounds ?? [];
       for (let index = 0; index < nodeIndexes.length; index++) {
@@ -144,7 +157,7 @@ async function snapshotLayoutBoxes(send: SendCommand) {
         boxes.set(backendNodeId, { x, y, width, height });
       }
     }
-    return boxes;
+    return { boxes, tags };
   } catch {
     return undefined;
   }
@@ -153,10 +166,12 @@ async function snapshotLayoutBoxes(send: SendCommand) {
 export async function collectTargets(send: SendCommand, observationId: string) {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? ''));
-  const [metrics, layoutBoxes] = await Promise.all([
+  const [metrics, snapshotData] = await Promise.all([
     send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
-    snapshotLayoutBoxes(send),
+    snapshotLayoutData(send),
   ]);
+  const layoutBoxes = snapshotData?.boxes;
+  const snapshotTags = snapshotData?.tags;
   const measured = metrics && layoutBoxes
     ? candidates.map(ax => {
       const backendNodeId = ax.backendDOMNodeId!;
@@ -174,12 +189,15 @@ export async function collectTargets(send: SendCommand, observationId: string) {
   const ordered = [...measured.filter(item => item.visible), ...measured.filter(item => !item.visible)].slice(0, 150);
   const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box }, index) => {
     try {
-      const [{ node }, finalBox] = await Promise.all([
-        send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }),
+      const cachedTag = snapshotTags?.get(backendNodeId);
+      const [localName, finalBox] = await Promise.all([
+        cachedTag !== undefined
+          ? Promise.resolve(cachedTag)
+          : send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }).then(({ node }) => node.localName),
         box ? Promise.resolve(box) : bounds(send, backendNodeId).catch(() => undefined),
       ]);
       const targetId = observationId + ':' + (index + 1);
-      const element: BrowserElementInfo = { targetId, role: ax.role!.value!, name: (ax.name?.value ?? '').slice(0, 256), tag: node.localName };
+      const element: BrowserElementInfo = { targetId, role: ax.role!.value!, name: (ax.name?.value ?? '').slice(0, 256), tag: localName };
       if (ax.properties?.some(property => property.name === 'disabled' && property.value.value === true)) element.disabled = true;
       if (finalBox) element.box = finalBox;
       return { nodeId: backendNodeId, element };
@@ -412,10 +430,11 @@ export async function collectPageSnapshot(
     .filter((block): block is ContentBlock => Boolean(block));
   const redactions = includeValues ? [] : pageRedactions(orderedNodes, parents);
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
-  const [layoutMetrics, layoutBoxes] = await Promise.all([
+  const [layoutMetrics, snapshotData] = await Promise.all([
     send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
-    snapshotLayoutBoxes(send),
+    snapshotLayoutData(send),
   ]);
+  const layoutBoxes = snapshotData?.boxes;
   const metrics = layoutMetrics?.cssVisualViewport;
   const boxes = new Map<number, Box>();
   if (layoutMetrics && metrics) {
@@ -609,8 +628,8 @@ function keyEvents(key: string): Array<[string, object]> {
  * 发出前的检查失败仍然抛错（页面没有收到任何输入）；一旦开始发送输入事件，就只返回回执，不再抛“动作失败”。
  */
 export type BrowserDispatchReceipt =
-  | { state: 'dispatched' }
-  | { state: 'not_dispatched' | 'unknown'; error: string };
+  | { state: 'dispatched'; fields?: BrowserFormFieldReceipt[] }
+  | { state: 'not_dispatched' | 'unknown'; error: string; fields?: BrowserFormFieldReceipt[] };
 
 const dispatchOutcome = 'browserDispatchOutcome';
 
@@ -748,9 +767,428 @@ async function pointHitsTarget(send: SendCommand, backendNodeId: number, point: 
   }
 }
 
-export async function dispatchBrowserAction(
-  contents: WebContents, send: SendCommand, action: BrowserAction, target?: BrowserTarget,
+async function clickElement(send: SendCommand, backendNodeId: number): Promise<BrowserDispatchReceipt> {
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
+  const { x, y, width, height } = await bounds(send, backendNodeId);
+  if (width <= 0 || height <= 0) throw new ApiError(40001, '目标元素不可见');
+  const { cssVisualViewport } = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics');
+  let clickPoint: { x: number; y: number } | undefined;
+  for (const point of clickPoints({ x, y, width, height }, cssVisualViewport)) {
+    if (await pointHitsTarget(send, backendNodeId, point)) {
+      clickPoint = point;
+      break;
+    }
+  }
+  if (!clickPoint) throw new ApiError(40001, '目标被遮挡，未执行点击');
+  const mouse = { x: clickPoint.x, y: clickPoint.y, button: 'left', clickCount: 1 };
+  // 按下后页面可能立刻跳转（例如提交），松开事件发不出去：这时点击已经到达页面，按结果未知返回。
+  return sendInput(send, [
+    ['Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed', buttons: 1 }],
+    ['Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased', buttons: 0 }],
+  ]);
+}
+
+/** 固定静态函数：聚焦并按需全选控件原有内容，仅返回是否存在旧值，绝不回传表单文本。 */
+async function prepareFieldForType(
+  send: SendCommand,
+  backendNodeId: number,
+  clear: boolean,
+): Promise<{ connected: boolean; hadValue: boolean }> {
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId }).catch(() => {});
+  await send('DOM.focus', { backendNodeId });
+  if (!clear) return { connected: true, hadValue: false };
+  const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+  const objectId = object.objectId;
+  if (!objectId) return { connected: false, hadValue: false };
+  try {
+    const { result } = await send<{ result: { value?: { connected?: boolean; hadValue?: boolean } } }>('Runtime.callFunctionOn', {
+      objectId,
+      returnByValue: true,
+      functionDeclaration: `function () {
+        if (!this.isConnected) return { connected: false, hadValue: false };
+        if (typeof this.value === 'string') {
+          const hadValue = this.value.length > 0;
+          if (hadValue && typeof this.select === 'function') this.select();
+          return { connected: true, hadValue };
+        }
+        if (this.isContentEditable) {
+          const text = this.textContent ?? '';
+          const hadValue = text.length > 0;
+          if (hadValue && this.ownerDocument && typeof this.ownerDocument.createRange === 'function') {
+            const range = this.ownerDocument.createRange();
+            range.selectNodeContents(this);
+            const sel = this.ownerDocument.defaultView && this.ownerDocument.defaultView.getSelection();
+            if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+          }
+          return { connected: true, hadValue };
+        }
+        return { connected: true, hadValue: false };
+      }`,
+    });
+    return {
+      connected: result?.value?.connected === true,
+      hadValue: result?.value?.hadValue === true,
+    };
+  } finally {
+    await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
+/** 固定静态函数：回读输入控件值并核对是否与预期匹配，仅返回布尔结果，绝不回传实际值。 */
+async function verifyTypedValue(
+  send: SendCommand,
+  backendNodeId: number,
+  expected: string,
+  exact: boolean,
+): Promise<{ connected: boolean; matched: boolean }> {
+  const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+  const objectId = object.objectId;
+  if (!objectId) return { connected: false, matched: false };
+  try {
+    const { result } = await send<{ result: { value?: { connected?: boolean; matched?: boolean } } }>('Runtime.callFunctionOn', {
+      objectId,
+      arguments: [{ value: expected }, { value: exact }],
+      returnByValue: true,
+      functionDeclaration: `function (expected, exact) {
+        if (!this.isConnected) return { connected: false, matched: false };
+        const actual = typeof this.value === 'string'
+          ? this.value
+          : this.isContentEditable
+            ? (this.textContent ?? '').replace(/\\u00a0/gu, ' ')
+            : '';
+        if (exact) {
+          if (actual === expected) return { connected: true, matched: true };
+          const tag = typeof this.tagName === 'string' ? this.tagName.toLowerCase() : '';
+          const type = typeof this.type === 'string' ? this.type.toLowerCase() : '';
+          if (tag === 'input' && type === 'number' && actual !== '' && expected !== '') {
+            const actualNum = Number(actual);
+            const expectedNum = Number(expected);
+            if (Number.isFinite(actualNum) && Number.isFinite(expectedNum) && actualNum === expectedNum) {
+              return { connected: true, matched: true };
+            }
+          }
+          return { connected: true, matched: false };
+        }
+        return { connected: true, matched: actual.endsWith(expected) };
+      }`,
+    });
+    return {
+      connected: result?.value?.connected === true,
+      matched: result?.value?.matched === true,
+    };
+  } finally {
+    await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
+/** 固定静态函数：读取复选框、单选框或开关的选中状态。 */
+async function readElementChecked(
+  send: SendCommand,
+  backendNodeId: number,
+): Promise<{ supported: boolean; checked: boolean }> {
+  const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+  const objectId = object.objectId;
+  if (!objectId) return { supported: false, checked: false };
+  try {
+    const { result } = await send<{ result: { value?: { supported?: boolean; checked?: boolean } } }>('Runtime.callFunctionOn', {
+      objectId,
+      returnByValue: true,
+      functionDeclaration: `function () {
+        if (!this.isConnected) return { supported: false, checked: false };
+        const tag = typeof this.tagName === 'string' ? this.tagName.toLowerCase() : '';
+        const type = typeof this.type === 'string' ? this.type.toLowerCase() : '';
+        if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+          return { supported: true, checked: Boolean(this.checked) };
+        }
+        if (typeof this.getAttribute === 'function' && this.hasAttribute('aria-checked')) {
+          return { supported: true, checked: this.getAttribute('aria-checked') === 'true' };
+        }
+        return { supported: false, checked: false };
+      }`,
+    });
+    return {
+      supported: result?.value?.supported === true,
+      checked: result?.value?.checked === true,
+    };
+  } finally {
+    await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
+/** 检查当前页面可见正文是否包含指定文本，目标文本仅作为 CDP 参数传递。 */
+export async function pageContainsText(send: SendCommand, needle: string): Promise<boolean> {
+  if (!needle) return false;
+  const { root } = await send<{ root: { nodeId: number } }>('DOM.getDocument', { depth: 0 });
+  const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { nodeId: root.nodeId });
+  const objectId = object.objectId;
+  if (!objectId) return false;
+  try {
+    const { result } = await send<{ result: { value?: boolean } }>('Runtime.callFunctionOn', {
+      objectId,
+      arguments: [{ value: needle }],
+      returnByValue: true,
+      functionDeclaration: `function (needle) {
+        const text = (this.ownerDocument?.body?.innerText ?? this.body?.innerText ?? this.textContent ?? '');
+        return text.includes(needle);
+      }`,
+    });
+    return result?.value === true;
+  } catch {
+    return false;
+  } finally {
+    await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
+function isTypeableTarget(element: BrowserElementInfo, node: DomNode): boolean {
+  return ['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(element.role)
+    && attribute(node, 'type')?.toLowerCase() !== 'password'
+    && attribute(node, 'autocomplete')?.toLowerCase() !== 'one-time-code';
+}
+
+function skipRemainingFields(
+  fields: BrowserFormField[],
+  targets: Map<string, BrowserTarget>,
+  results: BrowserFormFieldReceipt[],
+  startIndex: number,
+  reason?: string,
+) {
+  for (let index = startIndex; index < fields.length; index++) {
+    const field = fields[index];
+    const targetName = targets.get(field.targetId)?.element.name;
+    results.push({
+      targetId: field.targetId,
+      ...(targetName ? { targetName } : {}),
+      kind: field.kind,
+      status: 'skipped',
+      ...(index === startIndex && reason ? { error: reason } : {}),
+    });
+  }
+}
+
+/**
+ * 批量填写同一观察中的多个表单控件：
+ * - 先完成全量预检，任一字段非法（密码框/禁用/类型不符）则整批 0 副作用拒绝；
+ * - 逐项写入后经 CDP 回读校验，遇到页面跳转、挑战或值不匹配立即停止剩余字段；
+ * - 回执绝不包含任何实际表单值。
+ */
+async function dispatchFormFill(
+  send: SendCommand,
+  fields: BrowserFormField[],
+  targets: Map<string, BrowserTarget>,
+  shouldContinue?: () => Promise<string | undefined> | string | undefined,
 ): Promise<BrowserDispatchReceipt> {
+  const prepared: Array<{ field: BrowserFormField; target: BrowserTarget }> = [];
+  for (const field of fields) {
+    const target = targets.get(field.targetId);
+    if (!target || target.element.disabled) {
+      throw new ApiError(40001, '批量填表目标无效或已禁用，未执行任何输入');
+    }
+    const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: target.nodeId });
+    const inputType = attribute(node, 'type')?.toLowerCase();
+    if (field.kind === 'type') {
+      if (!isTypeableTarget(target.element, node)) {
+        throw new ApiError(40001, '批量填表包含不支持自动输入的控件（如密码框），未执行任何输入');
+      }
+    } else if (field.kind === 'select') {
+      if (node.localName !== 'select') {
+        throw new ApiError(40001, '批量填表 select 项需要原生下拉选择元素，未执行任何输入');
+      }
+    } else if (field.kind === 'check') {
+      const validRole = ['checkbox', 'switch', 'radio'].includes(target.element.role);
+      const validInput = node.localName === 'input' && (inputType === 'checkbox' || inputType === 'radio');
+      if (!validRole && !validInput) {
+        throw new ApiError(40001, '批量填表 check 项需要复选框、单选框或开关控件，未执行任何输入');
+      }
+    } else {
+      const isRadio = target.element.role === 'radio' || (node.localName === 'input' && inputType === 'radio');
+      const validRole = ['checkbox', 'switch'].includes(target.element.role);
+      const validInput = node.localName === 'input' && inputType === 'checkbox';
+      if (isRadio || (!validRole && !validInput)) {
+        throw new ApiError(40001, '批量填表 uncheck 项仅支持复选框或开关控件，未执行任何输入');
+      }
+    }
+    prepared.push({ field, target });
+  }
+
+  let dispatchedAny = false;
+  const results: BrowserFormFieldReceipt[] = [];
+  for (let index = 0; index < prepared.length; index++) {
+    const { field, target } = prepared[index];
+    const targetName = target.element.name;
+    const base = {
+      targetId: field.targetId,
+      ...(targetName ? { targetName } : {}),
+      kind: field.kind,
+    };
+    if (index > 0) {
+      const stopReason = await shouldContinue?.();
+      if (stopReason) {
+        skipRemainingFields(fields, targets, results, index, stopReason);
+        return { state: 'unknown', error: stopReason, fields: results };
+      }
+    }
+
+    if (field.kind === 'type') {
+      const clear = field.clear !== false;
+      const expected = field.text ?? '';
+      let prep: { connected: boolean; hadValue: boolean };
+      try {
+        prep = await prepareFieldForType(send, target.nodeId, clear);
+      } catch (error) {
+        const message = failureText(error);
+        if (!dispatchedAny && dispatchOutcomeOf(error) === 'not_dispatched') {
+          results.push({ ...base, status: 'not_dispatched', error: message });
+          skipRemainingFields(fields, targets, results, index + 1);
+          return { state: 'not_dispatched', error: message, fields: results };
+        }
+        results.push({ ...base, status: 'unknown', error: message });
+        skipRemainingFields(fields, targets, results, index + 1);
+        return { state: 'unknown', error: message, fields: results };
+      }
+      if (!prep.connected) {
+        const message = '目标输入控件已失效或脱离页面';
+        results.push({ ...base, status: dispatchedAny ? 'unknown' : 'not_dispatched', error: message });
+        skipRemainingFields(fields, targets, results, index + 1);
+        return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: message, fields: results };
+      }
+      const steps: Array<[method: string, params: object]> = [];
+      if (clear && prep.hadValue) {
+        steps.push(...keyEvents('Backspace'));
+      }
+      if (expected.length > 0) {
+        steps.push(['Input.insertText', { text: expected }]);
+      }
+      if (steps.length > 0) {
+        const receipt = await sendInput(send, steps);
+        if (receipt.state !== 'dispatched') {
+          const finalState = receipt.state === 'not_dispatched' && !dispatchedAny ? 'not_dispatched' : 'unknown';
+          results.push({ ...base, status: finalState === 'not_dispatched' ? 'not_dispatched' : 'unknown', error: receipt.error });
+          skipRemainingFields(fields, targets, results, index + 1);
+          return { state: finalState, error: receipt.error, fields: results };
+        }
+        dispatchedAny = true;
+      }
+      let check: { connected: boolean; matched: boolean };
+      try {
+        check = await verifyTypedValue(send, target.nodeId, expected, clear);
+      } catch (error) {
+        const message = failureText(error);
+        results.push({ ...base, status: 'unknown', error: message });
+        skipRemainingFields(fields, targets, results, index + 1);
+        return { state: 'unknown', error: message, fields: results };
+      }
+      if (!check.connected || !check.matched) {
+        const errorText = check.connected ? '字段写入后回读值与预期不一致' : '目标输入控件已脱离页面，无法核对写入结果';
+        results.push({ ...base, status: 'mismatch', error: errorText });
+        skipRemainingFields(fields, targets, results, index + 1);
+        return {
+          state: 'unknown',
+          error: `批量填表在第 ${index + 1} 项回读校验未通过，已停止后续字段`,
+          fields: results,
+        };
+      }
+      results.push({ ...base, status: 'verified' });
+      continue;
+    }
+
+    if (field.kind === 'select') {
+      const receipt = await selectOption(send, target.nodeId, field.text!);
+      if (receipt.state === 'dispatched') {
+        dispatchedAny = true;
+        results.push({ ...base, status: 'verified' });
+        continue;
+      }
+      if (receipt.state === 'not_dispatched') {
+        if (!dispatchedAny) {
+          results.push({ ...base, status: 'not_dispatched', error: receipt.error });
+          skipRemainingFields(fields, targets, results, index + 1);
+          return { state: 'not_dispatched', error: receipt.error, fields: results };
+        }
+        results.push({ ...base, status: 'mismatch', error: receipt.error });
+        skipRemainingFields(fields, targets, results, index + 1);
+        return {
+          state: 'unknown',
+          error: `批量填表在第 ${index + 1} 项选择未生效，已停止后续字段`,
+          fields: results,
+        };
+      }
+      results.push({ ...base, status: 'unknown', error: receipt.error });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return { state: 'unknown', error: receipt.error, fields: results };
+    }
+
+    const desiredChecked = field.kind === 'check';
+    let before: { supported: boolean; checked: boolean };
+    try {
+      before = await readElementChecked(send, target.nodeId);
+    } catch (error) {
+      const message = failureText(error);
+      results.push({ ...base, status: dispatchedAny ? 'unknown' : 'not_dispatched', error: message });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: message, fields: results };
+    }
+    if (!before.supported) {
+      const errorText = '无法读取勾选控件的当前状态';
+      results.push({ ...base, status: dispatchedAny ? 'mismatch' : 'not_dispatched', error: errorText });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: errorText, fields: results };
+    }
+    if (before.checked === desiredChecked) {
+      results.push({ ...base, status: 'verified' });
+      continue;
+    }
+    let clicked: BrowserDispatchReceipt;
+    try {
+      clicked = await clickElement(send, target.nodeId);
+    } catch (error) {
+      const message = failureText(error);
+      const status = !dispatchedAny ? 'not_dispatched' : 'unknown';
+      results.push({ ...base, status, error: message });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return { state: status, error: message, fields: results };
+    }
+    if (clicked.state !== 'dispatched') {
+      const finalState = clicked.state === 'not_dispatched' && !dispatchedAny ? 'not_dispatched' : 'unknown';
+      results.push({ ...base, status: finalState === 'not_dispatched' ? 'not_dispatched' : 'unknown', error: clicked.error });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return { state: finalState, error: clicked.error, fields: results };
+    }
+    dispatchedAny = true;
+    let after: { supported: boolean; checked: boolean };
+    try {
+      after = await readElementChecked(send, target.nodeId);
+    } catch (error) {
+      const message = failureText(error);
+      results.push({ ...base, status: 'unknown', error: message });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return { state: 'unknown', error: message, fields: results };
+    }
+    if (!after.supported || after.checked !== desiredChecked) {
+      results.push({ ...base, status: 'mismatch', error: '点击后勾选状态未达到预期' });
+      skipRemainingFields(fields, targets, results, index + 1);
+      return {
+        state: 'unknown',
+        error: `批量填表在第 ${index + 1} 项勾选状态校验未通过，已停止后续字段`,
+        fields: results,
+      };
+    }
+    results.push({ ...base, status: 'verified' });
+  }
+  return { state: 'dispatched', fields: results };
+}
+
+export async function dispatchBrowserAction(
+  contents: WebContents,
+  send: SendCommand,
+  action: BrowserAction,
+  target?: BrowserTarget,
+  targets?: Map<string, BrowserTarget>,
+  shouldContinue?: () => Promise<string | undefined> | string | undefined,
+): Promise<BrowserDispatchReceipt> {
+  if (action.action === 'fill_form') {
+    return dispatchFormFill(send, action.fields ?? [], targets ?? new Map(), shouldContinue);
+  }
   const { nodeId: backendNodeId, element } = target ?? {};
   if (action.targetId && (!backendNodeId || element?.disabled)) throw new ApiError(40001, '观察中没有可操作的目标元素');
   if (action.action === 'back') {
@@ -778,29 +1216,11 @@ export async function dispatchBrowserAction(
       const href = await resolvedHref(send, backendNodeId);
       if (!href || !isHttpUrl(href)) throw new ApiError(40001, '目标链接必须使用 HTTP 或 HTTPS');
     }
-    await send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
-    const { x, y, width, height } = await bounds(send, backendNodeId);
-    if (width <= 0 || height <= 0) throw new ApiError(40001, '目标元素不可见');
-    const { cssVisualViewport } = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics');
-    let clickPoint: { x: number; y: number } | undefined;
-    for (const point of clickPoints({ x, y, width, height }, cssVisualViewport)) {
-      if (await pointHitsTarget(send, backendNodeId, point)) {
-        clickPoint = point;
-        break;
-      }
-    }
-    if (!clickPoint) throw new ApiError(40001, '目标被遮挡，未执行点击');
-    const mouse = { x: clickPoint.x, y: clickPoint.y, button: 'left', clickCount: 1 };
-    // 按下后页面可能立刻跳转（例如提交），松开事件发不出去：这时点击已经到达页面，按结果未知返回。
-    return sendInput(send, [
-      ['Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed', buttons: 1 }],
-      ['Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased', buttons: 0 }],
-    ]);
+    return clickElement(send, backendNodeId);
   }
   const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
   if (action.action === 'type') {
-    if (!['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(element!.role) ||
-      attribute(node, 'type')?.toLowerCase() === 'password' || attribute(node, 'autocomplete')?.toLowerCase() === 'one-time-code') {
+    if (!isTypeableTarget(element!, node)) {
       throw new ApiError(40001, '目标元素不支持自动输入，请使用人工接管');
     }
     await send('DOM.focus', { backendNodeId });

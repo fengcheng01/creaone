@@ -111,7 +111,26 @@ export function isHttpUrl(value: unknown): value is string {
 
 export const httpUrl = z.string().trim().max(8192).refine(isHttpUrl, '请输入 HTTP 或 HTTPS 地址');
 const browserMode = z.enum(['work', 'ephemeral']);
-const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload']);
+const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload', 'fill_form']);
+const browserFormFieldKind = z.enum(['type', 'select', 'check', 'uncheck']);
+export const browserFormFieldSchema = z.object({
+  targetId: id,
+  kind: browserFormFieldKind,
+  text: z.string().max(32_768).optional(),
+  clear: z.boolean().optional(),
+}).strict().refine(input => {
+  if (input.kind === 'type' || input.kind === 'select') return input.text !== undefined;
+  return input.text === undefined && input.clear === undefined;
+}, '批量表单字段参数与操作类型不匹配');
+export const browserWaitSchema = z.object({
+  text: z.string().trim().min(1).max(200).optional(),
+  urlContains: z.string().trim().min(1).max(512).optional(),
+  urlChanged: z.boolean().optional(),
+  timeoutMs: z.number().int().min(100).max(5_000).optional(),
+}).strict().refine(
+  input => input.text !== undefined || input.urlContains !== undefined || input.urlChanged === true,
+  '等待条件至少需要指定 text、urlContains 或 urlChanged',
+);
 const handoffAction = z.enum(['resume', 'cancel']);
 export const browserOpenSchema = z.object({ mode: browserMode.optional(), url: httpUrl }).strict();
 export const browserObserveSchema = z.object({ mode: browserMode.optional() }).strict();
@@ -134,9 +153,24 @@ export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
   deltaY: z.number().min(-100_000).max(100_000).optional(),
+  /** 批量填表字段列表（仅 action='fill_form' 使用），逐项写入并回读校验。 */
+  fields: z.array(browserFormFieldSchema).min(1).max(20).optional(),
+  /** 动作发出后可选的短时等待条件（上限 5 秒）。 */
+  waitFor: browserWaitSchema.optional(),
+  /** 动作发出且无异常后顺带采集一次最新观察，减少工具往返。 */
+  observeAfter: z.boolean().optional(),
   /** 显式重试：上一个相同动作已发出或结果未知时，重新观察并确认未生效后才能带上。 */
   retry: z.boolean().optional(),
 }).strict().refine(input => {
+  if (input.action === 'fill_form') {
+    if (!input.fields?.length) return false;
+    if (input.targetId !== undefined || input.text !== undefined || input.key !== undefined || input.deltaY !== undefined) {
+      return false;
+    }
+    const seen = new Set(input.fields.map(field => field.targetId));
+    return seen.size === input.fields.length;
+  }
+  if (input.fields !== undefined) return false;
   if (input.action === 'click') return input.targetId !== undefined;
   if (input.action === 'type' || input.action === 'select') return input.targetId !== undefined && input.text !== undefined;
   if (input.action === 'press') return input.key !== undefined;
@@ -1809,6 +1843,8 @@ export interface TeamBundleSyncResult {
 
 export type BrowserMode = z.infer<typeof browserMode>;
 export type BrowserActionType = z.infer<typeof browserAction>;
+export type BrowserFormField = z.infer<typeof browserFormFieldSchema>;
+export type BrowserWaitCondition = z.infer<typeof browserWaitSchema>;
 export type BrowserAction = z.infer<typeof browserActSchema>;
 export type BrowserHandoffAction = z.infer<typeof handoffAction>;
 export type OpenBrowserInput = z.input<typeof browserOpenSchema>;
@@ -1835,11 +1871,25 @@ export interface BrowserElementInfo {
  * - unknown：可能已经发出（超时、断线或页面跳转打断了确认），不能直接算失败也不能算成功。
  */
 export type BrowserActionReceiptState = 'not_dispatched' | 'dispatched' | 'unknown';
+export interface BrowserFormFieldReceipt {
+  targetId: string;
+  targetName?: string;
+  kind: BrowserFormField['kind'];
+  status: 'verified' | 'mismatch' | 'not_dispatched' | 'skipped' | 'unknown';
+  /** 固定文案错误原因，不含任何表单实际内容。 */
+  error?: string;
+}
+
 export interface BrowserActionReceipt {
   state: BrowserActionReceiptState;
   action: BrowserActionType;
   /** 目标元素的名称（点击、输入、选择时）。 */
   targetName?: string;
+  /** 批量填表时逐项回读校验结果，不含任何表单实际值。 */
+  fields?: BrowserFormFieldReceipt[];
+  /** 动作后等待条件是否命中及耗时（毫秒）。 */
+  waitMatched?: boolean;
+  waitElapsedMs?: number;
   /** 未发出或结果未知时的原因；是固定文案，不含页面内容。 */
   error?: string;
   at: string;

@@ -556,3 +556,94 @@ test('工具回执：提交回执未知后模型重新观察并滚动，再点�
   assert.match(actions[2].output.receipt.error, /retry: true/u);
   assert.deepEqual(reachedPage.map(action => action.action), ['click', 'scroll']);
 });
+
+test('fill_form 参与防重放指纹：原样重复被拦下，修改值或显式 retry 放行', async t => {
+  const { browser, reachedPage } = pageBridge(() => ({ state: 'dispatched' }));
+  const manager = receiptManager(t, browser);
+  await manager.open('batch', 'https://example.test/form');
+  let observed = await manager.observe('batch');
+  const first = {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [{ targetId: 'button', kind: 'type', text: '甲' }],
+  };
+  assert.equal((await manager.act('batch', first)).lastAction.state, 'dispatched');
+
+  observed = await manager.observe('batch');
+  await assert.rejects(
+    manager.act('batch', { ...first, observationId: observed.lastObservationId }),
+    error => error.code === 40902 && /^action_replay_blocked:/u.test(error.message),
+  );
+  assert.equal(reachedPage.length, 1);
+
+  // 修改字段值后允许直接执行。
+  const changed = await manager.act('batch', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [{ targetId: 'button', kind: 'type', text: '乙' }],
+  });
+  assert.equal(changed.lastAction.state, 'dispatched');
+  assert.equal(reachedPage.length, 2);
+
+  // 显式 retry: true 允许重放之前的相同表单。
+  observed = await manager.observe('batch');
+  const retried = await manager.act('batch', {
+    ...first,
+    observationId: observed.lastObservationId,
+    retry: true,
+  });
+  assert.equal(retried.lastAction.state, 'dispatched');
+  assert.equal(reachedPage.length, 3);
+});
+
+test('browser_act 支持 observeAfter 链式执行；unknown 或人工接管时不附带观察', async t => {
+  let mode = 'normal';
+  const { browser } = pageBridge(() => {
+    if (mode === 'unknown') return { state: 'unknown', error: '超时' };
+    if (mode === 'handoff') {
+      return { state: 'not_dispatched', error: '页面需要人工处理后才能操作', page: { handoffReason: '页面需要人工登录' } };
+    }
+    return { state: 'dispatched' };
+  });
+  const manager = receiptManager(t, browser);
+  const tools = browserToolSpecs(manager, {
+    sessionId: 'chain', turnId: 'turn-1', signal: new AbortController().signal,
+  });
+  await manager.open('chain', 'https://example.test/form');
+  const initial = await manager.observe('chain');
+  const step1 = await tools.browser_act.run({
+    observationId: initial.lastObservationId,
+    action: 'scroll',
+    deltaY: 200,
+    observeAfter: true,
+  });
+  assert.equal(step1.receipt.state, 'dispatched');
+  assert.ok(step1.observation?.observationId);
+  assert.match(step1.next, /observation\.observationId/u);
+
+  // 直接复用上一步返回的 observationId，不再单独调用 browser_observe。
+  mode = 'unknown';
+  const step2 = await tools.browser_act.run({
+    observationId: step1.observation.observationId,
+    action: 'click',
+    targetId: 'button',
+    observeAfter: true,
+  });
+  assert.equal(step2.receipt.state, 'unknown');
+  assert.equal(step2.observation, undefined);
+
+  // 需要人工接管时也不附带观察。
+  mode = 'handoff';
+  const refreshed = await manager.observe('chain');
+  const pending = tools.browser_act.run({
+    observationId: refreshed.lastObservationId,
+    action: 'click',
+    targetId: 'button',
+    observeAfter: true,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await manager.resolve('chain', 'resume');
+  const step3 = await pending;
+  assert.equal(step3.receipt.state, 'not_dispatched');
+  assert.equal(step3.observation, undefined);
+});

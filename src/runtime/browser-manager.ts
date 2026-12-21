@@ -28,6 +28,13 @@ type SessionBrowser = {
 function actionFingerprint(state: BrowserSessionState, input: BrowserAction): string | undefined {
   const page = state.url.split('#')[0];
   if (input.action === 'press') return JSON.stringify(['press', page, input.key]);
+  if (input.action === 'fill_form') {
+    const items = (input.fields ?? []).map(field => {
+      const element = state.elements.find(item => item.targetId === field.targetId);
+      return [field.kind, element?.tag, element?.role, element?.name, field.text ?? null, field.clear !== false];
+    });
+    return JSON.stringify(['fill_form', page, items]);
+  }
   if (input.action !== 'click' && input.action !== 'type') return undefined;
   const element = state.elements.find(item => item.targetId === input.targetId);
   return JSON.stringify([input.action, page, element?.tag, element?.role, element?.name, input.action === 'type' ? input.text : null]);
@@ -185,13 +192,24 @@ export class BrowserManager {
       if (previous && input.retry !== true) throw replayBlockedAction();
       this.update(context, withoutObservation(context.state), scope?.turnId);
       try {
-        const next = await host.act(id, mode, input);
+        let next = await host.act(id, mode, input);
         // 宿主没有给出回执（旧桥接）时，返回即视为已经发出。
         const receipt = next.lastAction ?? { state: 'dispatched' as const, action: input.action, at: new Date().toISOString() };
         context.tracked = receipt;
         // 这次确实发出去了（含结果未知）：它的回执取代同一个动作之前的回执。这次没有发出时什么都不动，
         // 同一个动作更早那次可能已经到达页面，仍然不能原样重放。
         if (fingerprint && receipt.state !== 'not_dispatched') this.retainUnreplayed(context, fingerprint, receipt);
+        // 兼容未内置后置观察的桥接实现：仅在动作已发出且无拦截/接管时补充一次观察。
+        if (input.observeAfter === true && receipt.state === 'dispatched' && !next.lastObservationId && !next.handoffReason && !next.error) {
+          try {
+            const refreshed = await host.observe(id, mode);
+            if (!refreshed.handoffReason && !refreshed.error && refreshed.lastObservationId) {
+              next = { ...refreshed, lastAction: receipt };
+            }
+          } catch {
+            // 后置观察失败不影响已发出的动作回执。
+          }
+        }
         return this.update(context, next, scope?.turnId);
       } catch (error) {
         // 宿主只在页面收到任何输入之前报错：这次动作没有发出，刷新目标后可以重试。
