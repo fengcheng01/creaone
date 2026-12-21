@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { ClientRequest } from 'electron';
 import type {
+  MacUpdateRollbackReason, MacUpdateRollbackResult,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
   UpdateInstallPhase, UpdateInstallProgress, UpdateInstallResult,
 } from '../src/shared/contract.ts';
@@ -40,6 +41,13 @@ interface UpdateIncomingResponse {
 
 /** macOS 应用内更新的移交记录：新版本成功启动后据此通知替换脚本清理旧版备份。 */
 const macUpdateHandoffFile = 'pending-mac-update.json';
+/** macOS 更新自动回滚后留下的一次性结果：旧版启动后读取一次并删除。 */
+const macUpdateResultFile = 'mac-update-result.json';
+const macRollbackResultTemplates: Record<MacUpdateRollbackReason, string> = {
+  install_failed: 'rollback-install-failed.json',
+  launch_failed: 'rollback-launch-failed.json',
+  ready_timeout: 'rollback-ready-timeout.json',
+};
 
 /**
  * macOS 替换应用包并重新启动的脚本：新版本已由应用内解压到暂存目录，等旧进程退出后再换。
@@ -47,8 +55,9 @@ const macUpdateHandoffFile = 'pending-mac-update.json';
  */
 const macInstallScript = `#!/bin/sh
 # 由 CreaOne 应用内更新写入：等待旧进程退出，用已暂存的新应用包替换安装目录后重新启动。
-pid="$1"; staged="$2"; target="$3"; backup="$4"; session="$5"; record="$6"; checks="$7"
+pid="$1"; staged="$2"; target="$3"; backup="$4"; session="$5"; record="$6"; checks="$7"; result="$8"; fallback_checks="$9"
 case "$checks" in ''|*[!0-9]*) checks=120;; esac
+case "$fallback_checks" in ''|*[!0-9]*) fallback_checks=20;; esac
 trap 'rm -f "$0"' 0
 waited=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -80,20 +89,44 @@ restore_old() {
   fi
   return 0
 }
+publish_result() {
+  if [ -n "$result" ] && [ -f "$session/$1" ]; then
+    cp "$session/$1" "$result" 2>/dev/null || rm -f "$result"
+  fi
+}
+fallback_notice() {
+  # 恢复后的旧版若不读取结果，脚本兜底提示一次并清理，避免每次启动重复提示。
+  waited=0
+  while [ -n "$result" ] && [ -f "$result" ] && [ "$waited" -lt "$fallback_checks" ]; do
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+  if [ -n "$result" ] && [ -f "$result" ]; then
+    if command -v osascript >/dev/null 2>&1; then
+      osascript -e 'display notification "更新失败，已恢复旧版，请打开已下载的安装包重试。" with title "CreaOne 更新失败"' >/dev/null 2>&1 || true
+    fi
+    rm -f "$result"
+  fi
+}
 if [ -e "$target" ]; then
   mv "$target" "$backup" || { rm -f "$record"; rm -rf "$session"; exit 1; }
 fi
 if ! mv "$staged" "$target"; then
   restore_old || exit 2
+  publish_result rollback-install-failed.json
   rm -f "$record"
   rm -rf "$session"
+  open "$target" >/dev/null 2>&1 || true
+  fallback_notice
   exit 1
 fi
 if ! open "$target"; then
   restore_old || exit 2
+  publish_result rollback-launch-failed.json
   rm -f "$record"
-  open "$target" >/dev/null 2>&1 || true
   rm -rf "$session"
+  open "$target" >/dev/null 2>&1 || true
+  fallback_notice
   exit 1
 fi
 waited=0
@@ -101,14 +134,17 @@ while [ ! -f "$session/ready" ]; do
   waited=$((waited + 1))
   if [ "$waited" -gt "$checks" ]; then
     restore_old || exit 2
+    publish_result rollback-ready-timeout.json
     rm -f "$record"
-    open "$target" >/dev/null 2>&1 || true
     rm -rf "$session"
+    open "$target" >/dev/null 2>&1 || true
+    fallback_notice
     exit 1
   fi
   sleep 0.5
 done
 rm -f "$record"
+rm -f "$result"
 rm -rf "$session"
 exit 0
 `;
@@ -141,6 +177,60 @@ export async function acknowledgeMacUpdateReady(updatesDirectory: string, bundle
     return false;
   }
   return writeFile(join(sessionDirectory, 'ready'), new Date().toISOString(), 'utf8').then(() => true, () => false);
+}
+
+export interface MacUpdateRollbackRecord extends MacUpdateRollbackResult {
+  /** 已下载安装包的 SHA-256，用于重启后手动安装入口重新核验。 */
+  packageSha256?: string;
+}
+
+/**
+ * 读取并消费 macOS 更新自动回滚结果。
+ * 无论记录是否有效都会删除结果文件，确保失败提示只触发一次；只接受与本应用匹配且在更新目录内的安装包。
+ */
+export async function consumeMacUpdateRollbackResult(
+  updatesDirectory: string,
+  bundlePath: string,
+): Promise<MacUpdateRollbackRecord | null> {
+  const resultPath = join(updatesDirectory, macUpdateResultFile);
+  const claimedPath = join(updatesDirectory, `.mac-update-result-${randomUUID()}.json`);
+  try {
+    await rename(resultPath, claimedPath);
+  } catch {
+    return null;
+  }
+  const raw = await readFile(claimedPath, 'utf8').catch(() => null);
+  await rm(claimedPath, { force: true }).catch(() => {});
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const record = parsed as Record<string, unknown>;
+  const reason = record.reason;
+  if (record.status !== 'rolled_back'
+    || (reason !== 'launch_failed' && reason !== 'ready_timeout' && reason !== 'install_failed')) return null;
+  if (typeof record.target !== 'string' || resolve(record.target) !== resolve(bundlePath)) return null;
+  const version = typeof record.version === 'string' ? record.version.trim().slice(0, 64) : '';
+  const at = typeof record.at === 'string' && record.at.length <= 64 ? record.at : new Date().toISOString();
+  const updatesRoot = resolve(updatesDirectory);
+  const packagePath = typeof record.packagePath === 'string' && record.packagePath
+    ? resolve(record.packagePath) : null;
+  const allowedPackage = Boolean(packagePath && packagePath.startsWith(updatesRoot + sep));
+  const packageSha256 = typeof record.packageSha256 === 'string' && /^[a-f0-9]{64}$/iu.test(record.packageSha256)
+    ? record.packageSha256.toLowerCase() : undefined;
+  const trustedPackagePath = allowedPackage && packageSha256 ? packagePath : null;
+  return {
+    status: 'rolled_back',
+    reason: reason as MacUpdateRollbackReason,
+    version,
+    packagePath: trustedPackagePath,
+    at,
+    ...(trustedPackagePath ? { packageSha256 } : {}),
+  };
 }
 
 /** 执行一次系统命令并收集结果；不抛异常，调用方按退出码判断成败。 */
@@ -248,6 +338,8 @@ export interface UpdateInstallerDeps {
   downloadIdleTimeoutMs?: number;
   /** macOS 新版本就绪等待次数（0.5 秒一次）；测试可缩短以覆盖回滚路径。 */
   macReadyChecks?: number;
+  /** macOS 回滚后等待旧版读取结果文件的次数（0.5 秒一次），超时由脚本兜底提示。 */
+  macRollbackFallbackChecks?: number;
   /** 可在测试中挂起文件替换，验证取消与提交的先后顺序。 */
   renamePackage?: typeof rename;
 }
@@ -255,8 +347,8 @@ export interface UpdateInstallerDeps {
 export interface UpdateInstaller {
   download(asset: UpdateDownloadAsset, onProgress: (progress: UpdateDownloadProgress) => void): Promise<UpdateDownloadResult>;
   cancel(): Promise<void>;
-  install(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void): Promise<UpdateInstallResult>;
-  manualPackage(filePath: string): Promise<string | null>;
+  install(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void, version?: string): Promise<UpdateInstallResult>;
+  manualPackage(filePath: string, expectedSha256?: string): Promise<string | null>;
 }
 
 export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstaller {
@@ -269,6 +361,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
   const movePackage = deps.renamePackage ?? rename;
   const idleTimeoutMs = deps.downloadIdleTimeoutMs ?? downloadIdleTimeoutMs;
   const macReadyChecks = Math.max(1, Math.floor(deps.macReadyChecks ?? 120));
+  const macRollbackFallbackChecks = Math.max(1, Math.floor(deps.macRollbackFallbackChecks ?? 20));
 
   async function discard(path: string) {
     await rm(path, { force: true }).catch(() => {});
@@ -558,13 +651,14 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
   async function install(
     filePath: string,
     onProgress?: (progress: UpdateInstallProgress) => void,
+    version?: string,
   ): Promise<UpdateInstallResult> {
     if (installActive || activeDownload) {
       return { ok: false, error: '已有更新正在下载或安装' };
     }
     installActive = true;
     try {
-      return await installPackage(filePath, onProgress);
+      return await installPackage(filePath, onProgress, version);
     } finally {
       installActive = false;
     }
@@ -573,10 +667,12 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
   async function installPackage(
     filePath: string,
     onProgress?: (progress: UpdateInstallProgress) => void,
+    rawVersion?: string,
   ): Promise<UpdateInstallResult> {
     const report = (phase: UpdateInstallPhase, received = 0, total: number | null = null) => {
       try { onProgress?.({ phase, received, total }); } catch { /* 进度订阅失败不影响安装。 */ }
     };
+    const safeVersion = typeof rawVersion === 'string' ? rawVersion.trim().slice(0, 64) : '';
     const resolved = resolve(String(filePath ?? ''));
     if (!resolved.startsWith(resolve(deps.directory) + sep)) return { ok: false, error: '安装包路径无效' };
     const expectedSha256 = verifiedPackages.get(resolved);
@@ -659,10 +755,27 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       await cleanupOldPackages(resolved);
       const script = join(deps.directory, `.creaone-install-${randomUUID()}.sh`);
       const handoffRecord = join(deps.directory, macUpdateHandoffFile);
+      const resultFile = join(deps.directory, macUpdateResultFile);
+      const rollbackBase = {
+        status: 'rolled_back',
+        target: bundle,
+        version: safeVersion,
+        packagePath: resolved,
+        packageSha256: expectedSha256,
+        at: new Date().toISOString(),
+      };
       try {
         await writeFile(script, macInstallScript, 'utf8');
         await chmod(script, 0o755);
         await writeFile(handoffRecord, JSON.stringify({ session: sessionDirectory, target: bundle }), 'utf8');
+        await discard(resultFile);
+        for (const reason of Object.keys(macRollbackResultTemplates) as MacUpdateRollbackReason[]) {
+          await writeFile(
+            join(sessionDirectory, macRollbackResultTemplates[reason]),
+            JSON.stringify({ ...rollbackBase, reason }),
+            'utf8',
+          );
+        }
       } catch {
         await discardTree(sessionDirectory);
         await discard(script);
@@ -671,7 +784,10 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       }
       try {
         await launchInstaller('/bin/sh',
-          [script, String(process.pid), staged, bundle, backup, sessionDirectory, handoffRecord, String(macReadyChecks)]);
+          [
+            script, String(process.pid), staged, bundle, backup, sessionDirectory, handoffRecord,
+            String(macReadyChecks), resultFile, String(macRollbackFallbackChecks),
+          ]);
       } catch {
         await discardTree(sessionDirectory);
         await discard(script);
@@ -686,9 +802,11 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
     return { ok: false, requiresManualInstall: true, error: '当前平台暂不支持应用内安装，请手动打开已下载的安装包' };
   }
 
-  async function manualPackage(filePath: string): Promise<string | null> {
+  async function manualPackage(filePath: string, rawExpectedSha256?: string): Promise<string | null> {
     const resolved = resolve(String(filePath ?? ''));
-    const expectedSha256 = verifiedPackages.get(resolved);
+    const fallbackSha256 = typeof rawExpectedSha256 === 'string' && /^[a-f0-9]{64}$/iu.test(rawExpectedSha256)
+      ? rawExpectedSha256.toLowerCase() : undefined;
+    const expectedSha256 = verifiedPackages.get(resolved) ?? fallbackSha256;
     if (!resolved.startsWith(resolve(deps.directory) + sep) || !expectedSha256) return null;
     const info = await lstat(resolved).catch(() => null);
     if (!info?.isFile()) {

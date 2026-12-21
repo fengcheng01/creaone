@@ -225,6 +225,9 @@ export const Sidebar: React.FC = () => {
     updateBannerDismissed,
     dismissUpdateBanner,
     appUpdateDownload,
+    updateRollback,
+    updateRollbackBannerDismissed,
+    dismissUpdateRollback,
     installAppUpdate,
     openUpdatePackage
   } = useWorkbench();
@@ -248,7 +251,8 @@ export const Sidebar: React.FC = () => {
     updateFlowPhase === "downloading" || updateFlowPhase === "staging"
       ? updateProgress.percent
       : null;
-  const showUpdateBanner = updateTask.busy || Boolean(updateTask.notice && !updateBannerDismissed)
+  const showUpdateBanner = Boolean(updateRollback && !updateRollbackBannerDismissed)
+    || updateTask.busy || Boolean(updateTask.notice && !updateBannerDismissed)
     || shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed);
 
   // 新建工作空间弹窗状态
@@ -464,13 +468,25 @@ export const Sidebar: React.FC = () => {
             <div className="update-banner" role="status">
               <div className="update-banner-head">
                 <span className="update-banner-title">
-                  {updateFlowPhase
-                    ? `正在更新 ${formatVersionTag(activeUpdate?.version)}`
-                    : activeUpdate?.phase === "ready"
-                      ? `新版本 ${formatVersionTag(activeUpdate.version)} ${updateTask.ready ? "已就绪" : "已下载"}`
-                      : `✨ 发现新版本 ${formatVersionTag(updateCheckResult?.latestVersion)}`}
+                  {updateRollback
+                    ? "更新失败，已恢复旧版"
+                    : updateFlowPhase
+                      ? `正在更新 ${formatVersionTag(activeUpdate?.version)}`
+                      : activeUpdate?.phase === "ready"
+                        ? `新版本 ${formatVersionTag(activeUpdate.version)} ${updateTask.ready ? "已就绪" : "已下载"}`
+                        : `✨ 发现新版本 ${formatVersionTag(updateCheckResult?.latestVersion)}`}
                 </span>
-                {!updateFlowPhase && (
+                {updateRollback ? (
+                  <button
+                    type="button"
+                    className="update-banner-close"
+                    title="关闭提示"
+                    aria-label="关闭更新失败提示"
+                    onClick={dismissUpdateRollback}
+                  >
+                    ×
+                  </button>
+                ) : !updateFlowPhase && (
                   <button
                     type="button"
                     className="update-banner-close"
@@ -483,7 +499,24 @@ export const Sidebar: React.FC = () => {
                 )}
               </div>
 
-              {updateFlowPhase ? (
+              {updateRollback ? (
+                <>
+                  <div className="update-banner-sub">
+                    {updateRollback.version
+                      ? `v${updateRollback.version.replace(/^v/i, "")} 未能完成启动确认，已自动恢复旧版`
+                      : "新版本未能完成启动确认，已自动恢复旧版"}
+                  </div>
+                  <button
+                    type="button"
+                    className="update-banner-action"
+                    onClick={() => updateRollback.packagePath
+                      ? void openUpdatePackage(updateRollback.packagePath)
+                      : openSettings("about")}
+                  >
+                    {updateRollback.packagePath ? "打开安装包 →" : "查看详情 →"}
+                  </button>
+                </>
+              ) : updateFlowPhase ? (
                 <>
                   <div
                     className={`update-banner-progress${updateFlowPercent === null ? " is-indeterminate" : ""}`}

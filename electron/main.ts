@@ -25,7 +25,7 @@ import { saveTaskHistoryCsv } from './task-history-export.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
 import { createUpdateFetcher } from './update-fetcher.ts';
 import { createBackgroundUpdateScheduler } from './background-update-scheduler.ts';
-import { acknowledgeMacUpdateReady, createUpdateInstaller } from './update-installer.ts';
+import { acknowledgeMacUpdateReady, consumeMacUpdateRollbackResult, createUpdateInstaller } from './update-installer.ts';
 import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
@@ -79,6 +79,7 @@ let metricsTraceTimer: NodeJS.Timeout | undefined;
 let unsubscribeRuntimeActivity: (() => void) | undefined;
 let traySleepRequestId = 0;
 let updateTaskState: UpdateTaskState | null = null;
+let macRollbackPackage: { filePath: string; sha256: string } | null = null;
 let latestUpdateCheck: UpdateCheckResult | null = null;
 let backgroundUpdateScheduler: ReturnType<typeof createBackgroundUpdateScheduler> | undefined;
 
@@ -1000,7 +1001,7 @@ function setupIpc() {
       }
       if (!window || window.isDestroyed()) return;
       window.webContents.send('creaone:update-install-progress', progress);
-    });
+    }, safeVersion);
     if (updateTaskState?.taskId === taskId) {
       if (result.ok) {
         publishUpdateTaskState({ ...updateTaskState, phase: 'restarting', error: null });
@@ -1023,11 +1024,33 @@ function setupIpc() {
     trusted(event);
     return updateTaskState;
   });
+  ipcMain.handle('creaone:update-rollback', async event => {
+    trusted(event);
+    if (process.platform !== 'darwin' || !app.isPackaged) return null;
+    const result = await consumeMacUpdateRollbackResult(
+      join(app.getPath('userData'), 'updates'),
+      resolve(process.execPath, '../../..'),
+    );
+    if (!result) return null;
+    if (result.packagePath && result.packageSha256) {
+      macRollbackPackage = { filePath: result.packagePath, sha256: result.packageSha256 };
+    }
+    return {
+      status: result.status,
+      reason: result.reason,
+      version: result.version,
+      packagePath: result.packagePath,
+      at: result.at,
+    };
+  });
   ipcMain.handle('creaone:update-open-package', async (event, filePath: unknown) => {
     trusted(event);
     if (!installer || typeof filePath !== 'string') return { ok: false, error: '安装包路径无效' };
-    const verified = await installer.manualPackage(filePath);
+    const rollbackSha256 = macRollbackPackage && resolve(macRollbackPackage.filePath) === resolve(filePath)
+      ? macRollbackPackage.sha256 : undefined;
+    const verified = await installer.manualPackage(filePath, rollbackSha256);
     if (!verified) {
+      if (rollbackSha256) macRollbackPackage = null;
       // 安装包已被替换或删除：同步清掉主进程快照，新窗口也不会再恢复失效的就绪入口。
       if (updateTaskState?.filePath === filePath) publishUpdateTaskState(null);
       return { ok: false, error: '安装包已失效，请重新下载' };

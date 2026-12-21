@@ -102,6 +102,7 @@ import {
   type TeamBundleSyncResult,
   type TestMcpServerResult,
   type ToastMessage,
+  type MacUpdateRollbackResult,
   type UpdateCheckResult,
   type UpdateTaskState,
   type UpdateConfig,
@@ -122,6 +123,7 @@ import {
   normalizeBrowserUrl,
   mergeBrowserStateOnHandoffRequired,
   mergeBrowserStateOnHandoffResolved,
+  createOneTimeLoader,
   observeUpdateTask,
   updateTaskView,
   normalizeUpdateFeedPatch
@@ -468,6 +470,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [savingUpdateConfig, setSavingUpdateConfig] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [appUpdateDownload, setAppUpdateDownload] = useState<AppUpdateDownloadState | null>(null);
+  const [updateRollback, setUpdateRollback] = useState<MacUpdateRollbackResult | null>(null);
+  const [updateRollbackBannerDismissed, setUpdateRollbackBannerDismissed] = useState(false);
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
   const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false);
   const [savingTrayLowMemory, setSavingTrayLowMemory] = useState(false);
@@ -475,6 +479,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const startupUpdateCheckedRef = useRef(false);
   const updateReadyAcknowledgedRef = useRef(false);
+  const updateRollbackLoaderRef = useRef<(() => Promise<MacUpdateRollbackResult | null>) | null>(null);
+  const updateRollbackShownRef = useRef(false);
 
   const skillsRef = useRef<ExtensionSkill[]>(skills);
   skillsRef.current = skills;
@@ -829,6 +835,29 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
     return observeUpdateTask(host, applyTask);
   }, []);
+
+  /**
+   * macOS 自动回滚结果只在恢复旧版后的首次读取时消费一次：提示失败并保留手动安装入口。
+   * 旧版不读取该结果时，替换脚本会在等待超时后给出系统通知并清理结果文件。
+   */
+  useEffect(() => {
+    const consume = window.creaoneHost?.consumeUpdateRollback;
+    if (!consume) return;
+    if (!updateRollbackLoaderRef.current) {
+      updateRollbackLoaderRef.current = createOneTimeLoader(() => consume());
+    }
+    let cancelled = false;
+    void updateRollbackLoaderRef.current().then((result) => {
+      if (cancelled || !result || updateRollbackShownRef.current) return;
+      updateRollbackShownRef.current = true;
+      setUpdateRollback(result);
+      setUpdateRollbackBannerDismissed(false);
+      pushToast("更新失败，已恢复旧版", "error");
+    }).catch(() => {
+      // 读取回滚结果失败不影响旧版正常使用。
+    });
+    return () => { cancelled = true; };
+  }, [pushToast]);
 
   /**
    * 新窗口恢复主进程更新任务时，本窗口可能还没有对应的检查结果（如关闭了启动自动检查），
@@ -6291,6 +6320,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setDismissedUpdateVersion(version);
     try { localStorage.setItem("creaone.update.dismissedVersion", version); } catch { /* 无本地存储时本窗口仍生效。 */ }
   }, [updateCheckResult?.latestVersion]);
+  const dismissUpdateRollback = useCallback(() => setUpdateRollbackBannerDismissed(true), []);
 
   /** 保存更新源与启动检查配置 */
   const saveUpdateConfig = useCallback(
@@ -6601,9 +6631,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [appUpdateDownload, pushToast, updateCheckResult]);
 
   /** 自动安装失败时，打开仍通过校验的安装包让用户手动完成升级。 */
-  const openUpdatePackage = useCallback(async () => {
-    const filePath = appUpdateDownload?.filePath;
-    if (!filePath || !updateTaskView(appUpdateDownload, updateCheckResult).ready) return;
+  const openUpdatePackage = useCallback(async (filePathOverride?: string) => {
+    const filePath = filePathOverride ?? appUpdateDownload?.filePath;
+    if (!filePath) return;
+    if (!filePathOverride && !updateTaskView(appUpdateDownload, updateCheckResult).ready) return;
     const open = window.creaoneHost?.openUpdatePackage;
     if (!open) {
       pushToast("当前环境不支持打开安装包，请在下载目录中手动运行", "error");
@@ -6613,7 +6644,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const result = await open(filePath);
       if (!result.ok) {
         pushToast(result.error ?? "无法打开安装包", "error");
-        if (/失效|重新下载/u.test(result.error ?? "")) setAppUpdateDownload(null);
+        if (/失效|重新下载/u.test(result.error ?? "")) {
+          setAppUpdateDownload(null);
+          if (filePathOverride) {
+            setUpdateRollback((prev) =>
+              prev && prev.packagePath === filePath ? { ...prev, packagePath: null } : prev);
+          }
+        }
       }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "无法打开安装包", "error");
@@ -6873,6 +6910,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     savingUpdateConfig,
     updateError,
     appUpdateDownload,
+    updateRollback,
+    updateRollbackBannerDismissed,
+    dismissUpdateRollback,
     dismissUpdateBanner,
     saveUpdateConfig,
     checkAppUpdate,

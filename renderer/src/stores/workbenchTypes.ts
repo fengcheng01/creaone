@@ -38,6 +38,7 @@ import type {
   ExternalSessionRef,
   FileSnapshot,
   GitCheckpoint,
+  MacUpdateRollbackResult,
   GuidanceResult,
   HarnessId,
   HarnessInfo,
@@ -416,13 +417,17 @@ export interface WorkbenchContextValue {
   savingUpdateConfig: boolean;
   updateError: string | null;
   appUpdateDownload: AppUpdateDownloadState | null;
+  /** macOS 自动回滚后的一次性结果；用于恢复后的失败提示与手动安装入口。 */
+  updateRollback: MacUpdateRollbackResult | null;
+  updateRollbackBannerDismissed: boolean;
+  dismissUpdateRollback: () => void;
   dismissUpdateBanner: () => void;
   saveUpdateConfig: (patch: UpdateConfigPatch) => Promise<UpdateConfig | null>;
   checkAppUpdate: (options?: { feedUrl?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
   downloadAppUpdate: () => Promise<void>;
   cancelAppUpdateDownload: () => Promise<void>;
   installAppUpdate: () => Promise<void>;
-  openUpdatePackage: () => Promise<void>;
+  openUpdatePackage: (filePathOverride?: string) => Promise<void>;
 
   // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
   desktopConfig: DesktopConfig | null;

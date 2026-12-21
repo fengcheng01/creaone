@@ -21,6 +21,7 @@ import {
   formatUpdateSpeed,
   formatUpdateStageText,
   shouldShowUpdateBanner,
+  createOneTimeLoader,
   observeUpdateTask,
   updateTaskView
 } from "../src/utils/browserUpdate.ts";
@@ -423,4 +424,39 @@ test("迟到的主进程快照不会覆盖新任务或复活已取消的任务",
     assert.equal(stopped, true);
     assert.deepEqual(seen, [next]);
   }
+});
+
+test("一次性异步结果可被 StrictMode 重复订阅且只读取一次", async () => {
+  let loads = 0;
+  const pending = Promise.withResolvers();
+  const loadOnce = createOneTimeLoader(() => {
+    loads += 1;
+    return pending.promise;
+  });
+  const first = loadOnce();
+  const second = loadOnce();
+  pending.resolve({ status: "rolled_back" });
+  assert.deepEqual(await Promise.all([first, second]), [
+    { status: "rolled_back" },
+    { status: "rolled_back" }
+  ]);
+  assert.equal(loads, 1);
+});
+
+test("macOS 自动回滚后在侧栏与更新页提示失败并保留手动安装入口", () => {
+  const workbench = readFileSync(
+    new URL("../src/stores/workbench.tsx", import.meta.url),
+    "utf8"
+  );
+  const sidebar = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
+  const tab = readFileSync(
+    new URL("../src/components/settings/AboutUpdateTab.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(workbench, /creaoneHost\?\.consumeUpdateRollback/u);
+  assert.match(workbench, /createOneTimeLoader\(\(\) => consume\(\)\)/u);
+  assert.match(workbench, /更新失败，已恢复旧版/u);
+  assert.match(sidebar, /打开安装包 →/u);
+  assert.match(tab, /更新失败，已恢复旧版/u);
+  assert.match(tab, /📦 打开安装包/u);
 });

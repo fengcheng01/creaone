@@ -1992,6 +1992,21 @@ export interface UpdateInstallResult {
   error?: string;
 }
 
+/** macOS 自动回滚对外的原因分类。 */
+export type MacUpdateRollbackReason = 'launch_failed' | 'ready_timeout' | 'install_failed';
+
+/** macOS 应用内更新自动回滚后留下的一次性结果；读取后即消费，不跨重启重复提示。 */
+export interface MacUpdateRollbackResult {
+  status: 'rolled_back';
+  reason: MacUpdateRollbackReason;
+  /** 尝试升级到的版本；旧版未提供时为空字符串。 */
+  version: string;
+  /** 已下载并校验过的安装包路径，供用户手动重试。 */
+  packagePath: string | null;
+  /** 回滚发生时间（ISO 8601）。 */
+  at: string;
+}
+
 /** 主进程持有的更新任务状态：窗口被托盘释放后，新窗口据此恢复进度与安装入口。 */
 export interface UpdateTaskState {
   taskId: string;
@@ -2975,6 +2990,8 @@ export interface CreaOneHostBridge {
   onUpdateCheckResult?(listener: (result: UpdateCheckResult | null) => void): () => void;
   getUpdateState?(): Promise<UpdateTaskState | null>;
   onUpdateState?(listener: (state: UpdateTaskState | null) => void): () => void;
+  /** 读取并消费一次 macOS 更新自动回滚结果；没有回滚时返回 null。 */
+  consumeUpdateRollback?(): Promise<MacUpdateRollbackResult | null>;
   /** 打开已校验的安装包，供无法自动安装时手动完成升级。 */
   openUpdatePackage?(filePath: string): Promise<{ ok: boolean; error?: string }>;
   /** 工作台首屏与本地 Runtime 就绪后的回执：macOS 应用内更新据此确认新版本可用并清理旧版备份。 */

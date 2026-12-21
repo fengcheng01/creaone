@@ -40,6 +40,7 @@ export const AboutUpdateTab: React.FC = () => {
     savingUpdateConfig,
     updateError,
     appUpdateDownload,
+    updateRollback,
     saveUpdateConfig,
     checkAppUpdate,
     downloadAppUpdate,
@@ -160,6 +161,48 @@ export const AboutUpdateTab: React.FC = () => {
             : "当前运行方式不支持应用内下载，将引导到浏览器下载安装包；桌面端可在应用内完成下载与重启安装。"}
         </div>
       </div>
+
+      {/* macOS 自动回滚结果：只提示一次，并保留手动安装入口 */}
+      {updateRollback && (
+        <div className="ext-card about-result-card has-update" role="alert">
+          <div className="ext-top">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="source-tag team">更新失败</span>
+              <strong>更新失败，已恢复旧版</strong>
+            </div>
+            <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+              {formatDateTime(updateRollback.at)}
+            </span>
+          </div>
+          <p style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>
+            {updateRollback.version
+              ? `${formatVersionTag(updateRollback.version)} `
+              : ""}
+            {updateRollback.reason === "ready_timeout"
+              ? "启动后未能确认工作台就绪，CreaOne 已自动恢复旧版。"
+              : updateRollback.reason === "install_failed"
+                ? "替换应用包时失败，CreaOne 已自动恢复旧版。"
+                : "新版本未能正常启动，CreaOne 已自动恢复旧版。"}
+            {updateRollback.packagePath
+              ? "可打开已下载的安装包手动重试。"
+              : "请重新检查更新后再试。"}
+          </p>
+          <div className="about-update-actions">
+            {updateRollback.packagePath && (
+              <button
+                type="button"
+                className="btn btn-accent"
+                onClick={() => void openUpdatePackage(updateRollback.packagePath ?? undefined)}
+              >
+                📦 打开安装包
+              </button>
+            )}
+            <button type="button" className="btn btn-subtle" onClick={() => void checkAppUpdate()}>
+              重新检查更新
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 2. 更新检查结果或错误提示 */}
       {updateError && (

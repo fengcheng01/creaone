@@ -169,6 +169,7 @@ const bridge: Host = {
     return () => ipcRenderer.removeListener('creaone:update-check-result', receive);
   },
   getUpdateState: () => ipcRenderer.invoke('creaone:update-state'),
+  consumeUpdateRollback: () => ipcRenderer.invoke('creaone:update-rollback'),
   onUpdateState: listener => {
     updateStateListeners.add(listener);
     return () => updateStateListeners.delete(listener);

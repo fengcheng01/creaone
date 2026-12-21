@@ -443,3 +443,12 @@ export function observeUpdateTask(
     stop?.();
   };
 }
+
+/** 让同一份一次性异步结果可被重复订阅，避免 React StrictMode 双重挂载时丢掉结果。 */
+export function createOneTimeLoader<T>(load: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | null = null;
+  return () => {
+    if (!pending) pending = Promise.resolve().then(load);
+    return pending;
+  };
+}

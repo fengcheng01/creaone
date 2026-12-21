@@ -10,7 +10,9 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { APP_USER_MODEL_ID } from '../electron/app-identity.ts';
 import { createKeychain } from '../electron/keychain.ts';
-import { acknowledgeMacUpdateReady, createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
+import {
+  acknowledgeMacUpdateReady, consumeMacUpdateRollbackResult, createUpdateInstaller, safeUpdateFileName, sha256File,
+} from '../electron/update-installer.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { checkUpdate } from '../src/runtime/updater.ts';
 import { compactArgs, describeTool, displayUrl } from '../scripts/packaging-stages.mjs';
@@ -643,6 +645,7 @@ function createMacInstallFixture(t, runCommand, options = {}) {
     quit: () => { quit += 1; },
     runCommand,
     macReadyChecks: options.macReadyChecks,
+    macRollbackFallbackChecks: options.macRollbackFallbackChecks,
   });
   return { directory, bundle, digest, spawned, installer, quitCount: () => quit };
 }
@@ -687,7 +690,7 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
   assert.equal(fixture.spawned.length, 1);
   assert.equal(fixture.spawned[0].file, '/bin/sh');
-  const [scriptPath, pidArg, staged, targetArg, backup, sessionDirectory, recordPath, readyChecks] =
+  const [scriptPath, pidArg, staged, targetArg, backup, sessionDirectory, recordPath, readyChecks, resultPath, fallbackChecks] =
     fixture.spawned[0].args;
   assert.equal(scriptPath.startsWith(join(fixture.directory, '.creaone-install-')), true);
   assert.equal(scriptPath.endsWith('.sh'), true);
@@ -697,12 +700,22 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   assert.equal(backup, join(sessionDirectory, 'CreaOne.app.backup'));
   assert.equal(recordPath, join(fixture.directory, 'pending-mac-update.json'));
   assert.equal(readyChecks, '120');
+  assert.equal(resultPath, join(fixture.directory, 'mac-update-result.json'));
+  assert.equal(fallbackChecks, '20');
   assert.equal(basename(sessionDirectory).startsWith('.creaone-update-'), true);
   assert.deepEqual(JSON.parse(readFileSync(recordPath, 'utf8')), { session: sessionDirectory, target: fixture.bundle });
+  const launchRollback = JSON.parse(readFileSync(join(sessionDirectory, 'rollback-launch-failed.json'), 'utf8'));
+  assert.equal(launchRollback.status, 'rolled_back');
+  assert.equal(launchRollback.reason, 'launch_failed');
+  assert.equal(launchRollback.target, fixture.bundle);
+  assert.equal(launchRollback.packagePath, downloaded.filePath);
+  assert.equal(launchRollback.packageSha256, fixture.digest);
+  const timeoutRollback = JSON.parse(readFileSync(join(sessionDirectory, 'rollback-ready-timeout.json'), 'utf8'));
+  assert.equal(timeoutRollback.reason, 'ready_timeout');
   assert.equal(readFileSync(join(staged, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'new version');
   const script = readFileSync(scriptPath, 'utf8');
   // 替换脚本只负责等旧进程退出后瞬时切换，不再挂载或解压 DMG。
-  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"; backup="\$4"; session="\$5"; record="\$6"; checks="\$7"/u);
+  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"; backup="\$4"; session="\$5"; record="\$6"; checks="\$7"; result="\$8"; fallback_checks="\$9"/u);
   assert.doesNotMatch(script, /hdiutil|ditto/u);
   assert.match(script, /mv "\$target" "\$backup"/u);
   assert.match(script, /rm -rf "\$session"/u);
@@ -710,6 +723,9 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   // 旧版备份必须保留到新版本写出就绪标记后才清理，open 失败要恢复旧版本。
   assert.match(script, /if ! open "\$target"; then/u);
   assert.match(script, /while \[ ! -f "\$session\/ready" \]/u);
+  assert.match(script, /publish_result rollback-launch-failed\.json/u);
+  assert.match(script, /publish_result rollback-ready-timeout\.json/u);
+  assert.match(script, /fallback_notice/u);
   const cleanupIndex = script.indexOf('rm -rf "$session"', script.indexOf('while [ ! -f'));
   const readyIndex = script.indexOf('while [ ! -f "$session/ready" ]');
   assert.ok(readyIndex >= 0 && cleanupIndex > readyIndex);
@@ -722,7 +738,7 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
 });
 
 /** 用假 open 命令实际执行替换脚本，模拟新版启动失败、未确认就绪与正常就绪。 */
-async function prepareMacSwapExecution(t, openMode) {
+async function prepareMacSwapExecution(t, openMode, options = {}) {
   const runDitto = async args => {
     const [source, target] = args;
     const contents = readFileSync(join(source, 'Contents', 'MacOS', 'CreaOne'), 'utf8');
@@ -730,40 +746,77 @@ async function prepareMacSwapExecution(t, openMode) {
     writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'), contents, { mode: 0o755 });
     return { code: 0, stdout: '', stderr: '' };
   };
-  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto), { macReadyChecks: 2 });
+  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto), {
+    macReadyChecks: 2,
+    macRollbackFallbackChecks: options.macRollbackFallbackChecks ?? 1,
+  });
   const downloaded = await fixture.installer.download(
     { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
     () => {},
   );
   assert.equal(downloaded.ok, true, downloaded.error);
-  const installed = await fixture.installer.install(downloaded.filePath);
+  const installed = await fixture.installer.install(downloaded.filePath, undefined, '9.9.9');
   assert.equal(installed.ok, true, installed.error);
-  const [scriptPath, , staged, target, backup, session, record, checks] = fixture.spawned[0].args;
+  const [scriptPath, , staged, target, backup, session, record, checks, resultFile, fallbackChecks] =
+    fixture.spawned[0].args;
   assert.equal(checks, '2');
+  assert.equal(resultFile, join(fixture.directory, 'mac-update-result.json'));
+  assert.equal(fallbackChecks, String(options.macRollbackFallbackChecks ?? 1));
   const workspace = dirname(fixture.bundle);
   const bin = join(workspace, 'fake-bin');
   mkdirSync(bin, { recursive: true });
   const openLog = join(workspace, 'open.log');
+  const openCount = join(workspace, 'open.count');
+  const resultLog = join(workspace, 'result-consumed.log');
+  const osascriptLog = join(workspace, 'osascript.log');
+  const fallbackResultLog = join(workspace, 'result-fallback.log');
   writeFileSync(join(bin, 'open'), `#!/bin/sh
 printf '%s\\n' "$1" >> "$FAKE_OPEN_LOG"
-if [ "$FAKE_OPEN_MODE" = "fail" ]; then exit 1; fi
-if [ "$FAKE_OPEN_MODE" = "ready" ]; then printf ready > "$FAKE_READY_FILE"; fi
+n=0
+if [ -f "$FAKE_OPEN_COUNT" ]; then n=$(cat "$FAKE_OPEN_COUNT"); fi
+n=$((n + 1))
+printf '%s' "$n" > "$FAKE_OPEN_COUNT"
+if [ "$n" -eq 1 ]; then
+  if [ "$FAKE_OPEN_MODE" = "fail" ]; then exit 1; fi
+  if [ "$FAKE_OPEN_MODE" = "ready" ]; then printf ready > "$FAKE_READY_FILE"; fi
+  exit 0
+fi
+if [ "$FAKE_CONSUME_RESULT" = "yes" ] && [ -f "$FAKE_RESULT_FILE" ]; then
+  cp "$FAKE_RESULT_FILE" "$FAKE_RESULT_LOG" 2>/dev/null || true
+  rm -f "$FAKE_RESULT_FILE"
+fi
+exit 0
+`, { mode: 0o755 });
+  writeFileSync(join(bin, 'osascript'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_OSASCRIPT_LOG"
+if [ -f "$FAKE_RESULT_FILE" ]; then
+  cp "$FAKE_RESULT_FILE" "$FAKE_FALLBACK_RESULT_LOG" 2>/dev/null || true
+fi
 exit 0
 `, { mode: 0o755 });
   // 用不存在的旧进程号直接跑脚本；PATH 前置假 open，其余命令沿用系统工具。
-  const result = spawnSync('/bin/sh', [scriptPath, '999999999', staged, target, backup, session, record, checks], {
+  const result = spawnSync('/bin/sh', [
+    scriptPath, '999999999', staged, target, backup, session, record, checks, resultFile, fallbackChecks,
+  ], {
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH ?? ''}`,
       FAKE_OPEN_LOG: openLog,
+      FAKE_OPEN_COUNT: openCount,
       FAKE_OPEN_MODE: openMode,
       FAKE_READY_FILE: join(session, 'ready'),
+      FAKE_CONSUME_RESULT: options.consumeResult === false ? 'no' : 'yes',
+      FAKE_RESULT_FILE: resultFile,
+      FAKE_RESULT_LOG: resultLog,
+      FAKE_OSASCRIPT_LOG: osascriptLog,
+      FAKE_FALLBACK_RESULT_LOG: fallbackResultLog,
     },
     encoding: 'utf8',
   });
   return {
-    result, fixture, openLog, scriptPath, session, record,
+    result, fixture, openLog, scriptPath, session, record, resultFile, resultLog, osascriptLog, fallbackResultLog,
     openCalls: () => (existsSync(openLog) ? readFileSync(openLog, 'utf8').trim().split('\n').filter(Boolean) : []),
+    osascriptCalls: () => (existsSync(osascriptLog) ? readFileSync(osascriptLog, 'utf8').trim().split('\n').filter(Boolean) : []),
   };
 }
 
@@ -778,6 +831,25 @@ test('macOS 新版启动失败或超时未就绪时回滚旧版，确认就绪�
       assert.equal(existsSync(run.scriptPath), false);
       // 先尝试启动新版，回滚后重新打开旧版。
       assert.equal(run.openCalls().length, 2, `${mode} 的 open 调用次数`);
+      // 恢复后的旧版读取并消费回滚结果：失败提示只触发一次，不再走脚本兜底。
+      assert.equal(existsSync(run.resultFile), false);
+      const consumed = JSON.parse(readFileSync(run.resultLog, 'utf8'));
+      assert.equal(consumed.status, 'rolled_back');
+      assert.equal(consumed.reason, mode === 'fail' ? 'launch_failed' : 'ready_timeout');
+      assert.equal(consumed.version, '9.9.9');
+      assert.equal(consumed.target, run.fixture.bundle);
+      assert.equal(consumed.packagePath, join(run.fixture.directory, 'CreaOne-9.9.9-mac-arm64.dmg'));
+      assert.equal(run.osascriptCalls().length, 0);
+    }
+    // 旧版不读取结果时，脚本兜底提示一次并清理结果，避免每次启动重复提示。
+    for (const mode of ['fail', 'silent']) {
+      const fallback = await prepareMacSwapExecution(t, mode, { consumeResult: false });
+      assert.notEqual(fallback.result.status, 0);
+      assert.equal(existsSync(fallback.resultFile), false);
+      assert.equal(fallback.osascriptCalls().length, 1);
+      assert.match(fallback.osascriptCalls()[0], /更新失败，已恢复旧版/u);
+      const fallbackResult = JSON.parse(readFileSync(fallback.fallbackResultLog, 'utf8'));
+      assert.equal(fallbackResult.reason, mode === 'fail' ? 'launch_failed' : 'ready_timeout');
     }
     const ready = await prepareMacSwapExecution(t, 'ready');
     assert.equal(ready.result.status, 0);
@@ -786,7 +858,61 @@ test('macOS 新版启动失败或超时未就绪时回滚旧版，确认就绪�
     assert.equal(existsSync(ready.record), false);
     assert.equal(existsSync(ready.scriptPath), false);
     assert.equal(ready.openCalls().length, 1);
+    assert.equal(existsSync(ready.resultFile), false);
+    assert.equal(ready.osascriptCalls().length, 0);
   });
+
+test('macOS 回滚结果只消费一次，只接受本应用与更新目录内的安装包', async t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'creaone-mac-rollback-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const updates = join(workspace, 'updates');
+  const bundle = join(workspace, 'CreaOne.app');
+  const packagePath = join(updates, 'CreaOne-9.9.9-mac-arm64.dmg');
+  mkdirSync(updates, { recursive: true });
+  writeFileSync(packagePath, 'dmg payload');
+  const packageSha256 = createHash('sha256').update('dmg payload').digest('hex');
+  const resultPath = join(updates, 'mac-update-result.json');
+  const base = {
+    status: 'rolled_back', reason: 'launch_failed', target: bundle, version: '9.9.9',
+    packagePath, packageSha256, at: '2026-12-21T10:00:00.000Z',
+  };
+  writeFileSync(resultPath, JSON.stringify(base));
+  const concurrent = await Promise.all([
+    consumeMacUpdateRollbackResult(updates, bundle),
+    consumeMacUpdateRollbackResult(updates, bundle),
+  ]);
+  const consumed = concurrent.filter(Boolean);
+  assert.equal(consumed.length, 1);
+  assert.deepEqual(consumed[0], {
+    status: 'rolled_back', reason: 'launch_failed', version: '9.9.9',
+    packagePath, at: '2026-12-21T10:00:00.000Z', packageSha256,
+  });
+  assert.equal(existsSync(resultPath), false);
+  assert.equal(await consumeMacUpdateRollbackResult(updates, bundle), null);
+  // 目标应用不匹配时拒绝并清理文件。
+  writeFileSync(resultPath, JSON.stringify({ ...base, target: join(workspace, 'Other.app') }));
+  assert.equal(await consumeMacUpdateRollbackResult(updates, bundle), null);
+  assert.equal(existsSync(resultPath), false);
+  // 安装包不在更新目录内时不提供手动入口，也不保留摘要。
+  writeFileSync(resultPath, JSON.stringify({ ...base, packagePath: join(workspace, 'outside.dmg') }));
+  const outside = await consumeMacUpdateRollbackResult(updates, bundle);
+  assert.equal(outside?.packagePath, null);
+  assert.equal(outside?.packageSha256, undefined);
+  // 缺少摘要时无法在重启后重新核验安装包，不提供不可用的手动入口。
+  writeFileSync(resultPath, JSON.stringify({ ...base, packageSha256: undefined }));
+  const unsigned = await consumeMacUpdateRollbackResult(updates, bundle);
+  assert.equal(unsigned?.packagePath, null);
+  assert.equal(unsigned?.packageSha256, undefined);
+  // 重启后仅凭回滚结果记录的摘要，仍能重新核验同一安装包后手动安装。
+  const installer = createUpdateInstaller({
+    directory: updates, platform: 'darwin',
+    request: () => assert.fail('不应请求网络'),
+    quit: () => assert.fail('不应退出'),
+  });
+  assert.equal(await installer.manualPackage(packagePath, packageSha256), packagePath);
+  writeFileSync(packagePath, 'tampered payload');
+  assert.equal(await installer.manualPackage(packagePath, packageSha256), null);
+});
 
 test('macOS 新版就绪确认只接受与本应用和本次会话匹配的移交记录', async t => {
   const workspace = mkdtempSync(join(tmpdir(), 'creaone-mac-handoff-'));
