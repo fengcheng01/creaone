@@ -741,7 +741,7 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
   writeFileSync(outsideAmpFile, 'outside-amp-video');
   const outsideAmpMsg = store.append(id, 'assistant', 'assistant_message', {
     turnId: 'turn-amp-outside',
-    content: `外部视频：[打开](\n<${outsideAmpDir.replaceAll('&', '&amp;')}/demo.mp4>\n)，简称 \`demo.mp4\`。`,
+    content: `外部视频：[打开](\n<${outsideAmpFile.replaceAll('&', '&amp;')}>\n)，简称 \`demo.mp4\`。`,
   });
   await assert.rejects(
     resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: outsideAmpMsg.id, turnId: 'turn-amp-outside' }),

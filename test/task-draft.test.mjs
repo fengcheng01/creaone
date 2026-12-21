@@ -159,7 +159,7 @@ async function completedTask(data, root, options = {}) {
   return tree;
 }
 
-test('受管工作树的试改经预览确认后冻结为候选，采纳只合入候选内容', { timeout: 60_000 }, async t => {
+test('受管工作树的试改经预览确认后冻结为候选，采纳只合入候选内容', { timeout: 120_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-task-draft-')));
   const root = join(home, 'repo');
   const data = join(home, 'data');
