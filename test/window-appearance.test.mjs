@@ -28,16 +28,19 @@ test('Windows 恢复最小化窗口时按对照模式管理节流与重绘，并
   assert.match(main, /windowRestoreController\?\.onHideToTray\(\)/u);
   assert.match(main, /windowRestoreController\?\.onBeforeShowFromTray\(\)/u);
   assert.match(main, /ipcMain\.handle\('creaone:window-theme'[\s\S]*window!\.setBackgroundColor\(workbenchBackgroundColor\(workbenchTheme\)\)/u);
-  assert.equal(normalizeWinRestoreMode(undefined), 'a1');
+  assert.equal(normalizeWinRestoreMode(undefined), 'a0');
   assert.equal(normalizeWinRestoreMode('a0'), 'a0');
+  assert.equal(normalizeWinRestoreMode('a1'), 'a1');
   assert.equal(normalizeWinRestoreMode('a2'), 'a2');
   assert.equal(normalizeWinRestoreMode('a3'), 'a3');
-  assert.equal(normalizeWinRestoreMode('invalid'), 'a1');
+  assert.equal(normalizeWinRestoreMode('invalid'), 'a0');
 });
 
-test('A1 模式仅在托盘隐藏时恢复后台节流，普通最小化保持不节流且同步重绘一次', () => {
+test('A1 模式仅在托盘隐藏时恢复后台节流，普通最小化保持不节流并保留延后重绘（严格单变量）', () => {
   const throttlingChanges = [];
   const states = [];
+  const scheduled = [];
+  let canceled = 0;
   let invalidates = 0;
   const controller = createWorkbenchRestoreController({
     platform: 'win32',
@@ -47,6 +50,11 @@ test('A1 模式仅在托盘隐藏时恢复后台节流，普通最小化保持�
     invalidate: () => { invalidates += 1; },
     isDestroyed: () => false,
     onStateChange: snapshot => states.push(snapshot),
+    scheduleImmediate: fn => {
+      scheduled.push(fn);
+      return scheduled.length;
+    },
+    cancelImmediate: () => { canceled += 1; },
   });
   assert.equal(controller.initialBackgroundThrottling(), false);
 
@@ -57,6 +65,10 @@ test('A1 模式仅在托盘隐藏时恢复后台节流，普通最小化保持�
   controller.onRestore();
   assert.equal(controller.snapshot().state, 'visible');
   assert.equal(controller.snapshot().restoreSeq, 1);
+  // 单变量：a1 与 a0 一致，仍走延后重绘，不混入同步 invalidate 改动。
+  assert.equal(invalidates, 0);
+  assert.equal(scheduled.length, 1);
+  scheduled.shift()();
   assert.equal(invalidates, 1);
 
   controller.onHideToTray();
@@ -68,11 +80,38 @@ test('A1 模式仅在托盘隐藏时恢复后台节流，普通最小化保持�
   assert.equal(controller.snapshot().state, 'visible');
   assert.deepEqual(throttlingChanges, [true, false]);
 
-  // 重复还原每次都递增 restoreSeq，保证恢复信号可追踪。
+  // 重复还原每次都递增 restoreSeq，进托盘时会取消未执行的延后重绘。
   controller.onRestore();
   assert.equal(controller.snapshot().restoreSeq, 2);
-  assert.equal(invalidates, 2);
+  assert.equal(scheduled.length, 1);
+  controller.onHideToTray();
+  assert.equal(canceled, 1);
+  assert.equal(invalidates, 1);
   assert.ok(states.every((item, idx) => idx === 0 || item.seq > states[idx - 1].seq));
+});
+
+test('A2 模式保持默认后台节流，仅在 restore 时同步请求重绘一次', () => {
+  const scheduled = [];
+  let invalidates = 0;
+  const controller = createWorkbenchRestoreController({
+    platform: 'win32',
+    mode: 'a2',
+    windowId: 8,
+    setBackgroundThrottling: () => { throw new Error('a2 不应切换后台节流'); },
+    invalidate: () => { invalidates += 1; },
+    isDestroyed: () => false,
+    onStateChange: () => {},
+    scheduleImmediate: fn => {
+      scheduled.push(fn);
+      return scheduled.length;
+    },
+    cancelImmediate: () => {},
+  });
+  assert.equal(controller.initialBackgroundThrottling(), true);
+  controller.onMinimize();
+  controller.onRestore();
+  assert.equal(scheduled.length, 0);
+  assert.equal(invalidates, 1);
 });
 
 test('A0 延后重绘在销毁或进托盘时被取消，迟到回调与销毁后事件均不触发操作', () => {

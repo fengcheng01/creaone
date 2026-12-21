@@ -17,9 +17,17 @@ export interface WorkbenchRestoreDiagEvent {
   throttling: boolean;
 }
 
+/**
+ * 解析 Windows 最小化恢复实验模式；在未完成 Windows 实机对照采样前默认回退至安全基线 a0。
+ * 实验组严格遵循“一组只改一项”：
+ * - a0（默认）：默认后台节流 + setImmediate 延后重绘；
+ * - a1：仅关闭 Windows 工作台后台节流（托盘隐藏时恢复），保留 setImmediate 延后重绘；
+ * - a2：默认后台节流 + restore 同步请求重绘一次；
+ * - a3：默认后台节流 + 不额外强制重绘。
+ */
 export function normalizeWinRestoreMode(value: unknown): WinRestoreMode {
   if (value === 'a0' || value === 'a1' || value === 'a2' || value === 'a3') return value;
-  return 'a1';
+  return 'a0';
 }
 
 export interface WorkbenchRestoreControllerOptions {
@@ -115,19 +123,20 @@ export function createWorkbenchRestoreController(
   const requestInvalidate = () => {
     if (!isWin || !isAlive()) return;
     if (options.mode === 'a3') return;
-    if (options.mode === 'a0') {
-      clearPendingInvalidate();
-      pendingImmediate = schedule(() => {
-        pendingImmediate = undefined;
-        if (!isAlive()) return;
-        options.invalidate();
-        emitDiag('invalidate');
-      });
+    if (options.mode === 'a2') {
+      // a2：保持默认节流，仅把重绘时机改为 restore 同步请求一次。
+      options.invalidate();
+      emitDiag('invalidate');
       return;
     }
-    // a1 / a2：恢复时同步请求一次重绘，避免延后调度错过展开动画窗口。
-    options.invalidate();
-    emitDiag('invalidate');
+    // a0 / a1：保留原 setImmediate 延后重绘，确保 a1 只改变后台节流这一项变量。
+    clearPendingInvalidate();
+    pendingImmediate = schedule(() => {
+      pendingImmediate = undefined;
+      if (!isAlive()) return;
+      options.invalidate();
+      emitDiag('invalidate');
+    });
   };
 
   emitDiag('create');
