@@ -33,13 +33,14 @@ export function FileVersionPanel(props: Props) {
   if (error) return <div role="alert">{error}<button type="button" onClick={() => setRetry(n => n + 1)}>重试</button></div>;
   if (!list) return <small role="status">正在查找版本…</small>;
   if (!list.items.length && !list.movedTo && !list.origins?.length) return <small>未找到此文件的历史记录。只有能还原完整内容的版本可以比较和恢复。</small>;
+  const mentionOnlyMissing = Boolean(list.missing && !list.movedTo && list.items.length > 0 && list.items.every(item => item.source === "mention"));
   const choices = list.items.filter(item => item.version);
   const number = (item: FileVersion) => "V" + (choices.length - choices.indexOf(item));
   const base = choices.find(item => item.id === baseId);
   const toggle = (id: string, mode: Mode) => setSelected(old => old?.id === id && old.mode === mode ? undefined : { id, mode });
   return <div className="file-versions">
     <MovePanel sessionId={sessionId} path={path} list={list} refresh={() => { setSelected(undefined); setBaseId(""); setRetry(n => n + 1); }} />
-    {list.missing && !list.movedTo && <p>{choices.length ? "可找回到原路径，也可另存副本。" : "没有可找回的完整版本。"}</p>}
+    {list.missing && !list.movedTo && <p>{choices.length ? "可找回到原路径，也可另存副本。" : mentionOnlyMissing ? "仅在回复中提及，未保存可恢复的历史版本。" : "没有可找回的完整版本。"}</p>}
     {choices.length >= 2 && <label className="version-base">比较基准
       <select aria-label="比较基准" value={base?.id ?? ""} onChange={event => { setBaseId(event.target.value); setSelected(undefined); }}>
         <option value="">{list.missing ? "选择一个历史版本" : "当前文件"}</option>

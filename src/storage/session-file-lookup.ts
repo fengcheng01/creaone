@@ -1,9 +1,18 @@
 import type { FileCatalog } from '../shared/contract.ts';
 
+const MAX_LOOKUP_CANDIDATES = 20;
+
 export type SessionFileLookup =
   | { status: 'found'; path: string }
   | { status: 'ambiguous' }
   | { status: 'incomplete' }
+  | { status: 'missing' }
+  | { status: 'invalid' };
+
+export type SessionFileLookupDetailed =
+  | { status: 'found'; path: string }
+  | { status: 'ambiguous'; candidates: string[] }
+  | { status: 'incomplete'; candidates?: string[] }
   | { status: 'missing' }
   | { status: 'invalid' };
 
@@ -28,11 +37,11 @@ export function isSessionFileLookupInput(input: string): boolean {
  * 带目录的引用只能匹配唯一目录后缀，不能退回任意同名文件。
  * 清单被截断时仍可接受精确路径命中，但不能用“只看到一个候选”猜测。
  */
-export function lookupSessionFile(
+export function lookupSessionFileDetailed(
   catalog: Pick<FileCatalog, 'files' | 'limited'>,
   input: string,
   caseInsensitive = process.platform === 'win32',
-): SessionFileLookup {
+): SessionFileLookupDetailed {
   const normalized = normalizeReferencePath(input);
   if (!normalized) return { status: 'invalid' };
   const key = (value: string) => {
@@ -41,7 +50,9 @@ export function lookupSessionFile(
   };
   const targetKey = key(normalized);
   const exact = catalog.files.filter(file => key(file.path) === targetKey);
-  if (exact.length > 1) return { status: 'ambiguous' };
+  if (exact.length > 1) {
+    return { status: 'ambiguous', candidates: exact.slice(0, MAX_LOOKUP_CANDIDATES).map(file => file.path) };
+  }
   if (exact[0]) return { status: 'found', path: exact[0].path };
 
   const segments = normalized.split('/');
@@ -54,9 +65,21 @@ export function lookupSessionFile(
       const suffix = candidate.slice(candidate.length - segments.length);
       return suffix.every((segment, index) => segment === key(segments[index]));
     });
-  if (matches.length > 1) return { status: 'ambiguous' };
-  if (catalog.limited) return { status: 'incomplete' };
+  const candidates = matches.slice(0, MAX_LOOKUP_CANDIDATES).map(file => file.path);
+  if (matches.length > 1) return { status: 'ambiguous', candidates };
+  if (catalog.limited) return candidates.length ? { status: 'incomplete', candidates } : { status: 'incomplete' };
   return matches[0] ? { status: 'found', path: matches[0].path } : { status: 'missing' };
+}
+
+export function lookupSessionFile(
+  catalog: Pick<FileCatalog, 'files' | 'limited'>,
+  input: string,
+  caseInsensitive = process.platform === 'win32',
+): SessionFileLookup {
+  const result = lookupSessionFileDetailed(catalog, input, caseInsensitive);
+  if (result.status === 'ambiguous') return { status: 'ambiguous' };
+  if (result.status === 'incomplete') return { status: 'incomplete' };
+  return result;
 }
 
 /** @deprecated 优先使用 lookupSessionFile；保留别名供旧调用方平滑迁移。 */

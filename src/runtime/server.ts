@@ -24,7 +24,7 @@ import {
 } from '../shared/contract.ts';
 import { VERSION } from '../shared/contract.ts';
 import type {
-  ArtifactPreview, DesktopConfig, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
+  ArtifactPreview, DeliverableContext, DesktopConfig, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
@@ -122,7 +122,7 @@ export interface Runtime {
   saveWorkbookFilters(destination: string, presets: unknown): Promise<{ count: number }>;
   readWorkbookFilters(source: string): Promise<WorkbookFilterPortable[]>;
   resolveStorageEntry(area: 'attachments' | 'exports', path: string): string;
-  deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverableWithJobs>;
+  deliverable(sessionId: string, path: string, context?: DeliverableContext): ReturnType<typeof resolveDeliverableWithJobs>;
   close(): Promise<void>;
 }
 
@@ -1062,7 +1062,7 @@ export async function startRuntime({
       }
       return target;
     },
-    deliverable: (sessionId, path) => resolveDeliverableWithJobs(store, home, sessionId, path, jobs),
+    deliverable: (sessionId, path, context) => resolveDeliverableWithJobs(store, home, sessionId, path, jobs, context),
     close() {
       closing ??= (async () => {
         island.close();

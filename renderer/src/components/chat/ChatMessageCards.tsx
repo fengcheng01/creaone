@@ -1066,7 +1066,7 @@ export const AssistantMessageCard: React.FC<{
               )}
             </div>
             {panel === "progress" && progress && <div id={panelId} className="msg-prose progress-prose">
-              <MarkdownRenderer files content={progress} onLinkError={onLinkError} />
+              <MarkdownRenderer files fileContext={{ messageId: entry.messageEventId, turnId: entry.turnId }} content={progress} onLinkError={onLinkError} />
             </div>}
             {/* 执行中把最新一段思考实时露出来：DeepSeek 等外部引擎把叙述写在 reasoning 通道，
                 否则整轮只剩「正在执行命令」，看不到任何流式文字。 */}
@@ -1233,7 +1233,7 @@ export const AssistantMessageCard: React.FC<{
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {answer && (
-          <AnswerProse content={answer} streaming={entry.isStreaming && !stopping} onLinkError={onLinkError} onQuote={onQuoteReply} />
+          <AnswerProse content={answer} fileContext={{ messageId: entry.messageEventId, turnId: entry.turnId }} streaming={entry.isStreaming && !stopping} onLinkError={onLinkError} onQuote={onQuoteReply} />
         )}
 
         {showActivity && (

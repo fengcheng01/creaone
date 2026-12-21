@@ -2,11 +2,11 @@ import { execFile, spawn } from 'node:child_process';
 import { closeSync, constants as fsConstants, openSync, writeSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
-import type { DeliverableResult, ProcessMemoryDiagnostic, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
+import type { DeliverableContext, DeliverableResult, ProcessMemoryDiagnostic, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
 import { buildProcessMemoryDiagnostic, parsePsProcesses, parseWindowsProcesses } from '../src/shared/desktop-processes.ts';
 import type { SystemProcess } from '../src/shared/desktop-processes.ts';
 import { dataHome, hostPathProtection, realHostPath, registerProtectedRuntimeDir } from '../src/platform/paths.ts';
-import { inspectDeliverable } from '../src/runtime/deliverables.ts';
+import { inspectDeliverable, serializeDeliverableError } from '../src/runtime/deliverables.ts';
 import { basename, extname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -561,6 +561,23 @@ function trusted(event: IpcMainInvokeEvent) {
   }
 }
 
+function normalizeDeliverableContext(value: unknown): DeliverableContext | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  const safeStr = (item: unknown, max = 4096) => typeof item === 'string' && item.length > 0 && item.length <= max ? item : undefined;
+  const messageId = safeStr(record.messageId, 256);
+  const turnId = safeStr(record.turnId, 256);
+  const rawReference = safeStr(record.rawReference, 4096);
+  const grantId = safeStr(record.grantId, 256);
+  if (!messageId && !turnId && !rawReference && !grantId) return undefined;
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(rawReference ? { rawReference } : {}),
+    ...(grantId ? { grantId } : {}),
+  };
+}
+
 function setupIpc() {
   ipcMain.handle('creaone:runtime', event => {
     trusted(event);
@@ -760,12 +777,15 @@ function setupIpc() {
       return { ok: false, message: error instanceof ApiError ? error.message : '无法定位存储文件' };
     }
   });
-  ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown, sheet?: unknown): Promise<DeliverableResult> => {
+  ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown, sheet?: unknown, rawContext?: unknown): Promise<DeliverableResult> => {
     trusted(event);
     if (typeof sessionId !== 'string' || typeof path !== 'string' ||
-        (sheet !== undefined && (typeof sheet !== 'string' || sheet.length > 128))) return { ok: false, message: '无效的文件参数' };
+        (sheet !== undefined && (typeof sheet !== 'string' || sheet.length > 128))) {
+      return { ok: false, reason: 'read_failed', message: '无效的文件参数' };
+    }
+    const context = normalizeDeliverableContext(rawContext);
     try {
-      const file = await runtime!.deliverable(sessionId, path);
+      const file = await runtime!.deliverable(sessionId, path, context);
       if (action === 'preview') return { ok: true, info: await inspectDeliverable(file, sheet) };
       if (action === 'reveal') shell.showItemInFolder(file.target);
       else if (action === 'openWith') {
@@ -780,15 +800,15 @@ function setupIpc() {
           });
           if (pick.canceled) return { ok: true };
           // 选择应用期间文件和会话可能已变化，重新验证后才交给系统。
-          const { target } = await runtime!.deliverable(sessionId, path);
+          const { target } = await runtime!.deliverable(sessionId, path, context);
           const application = pick.filePaths[0];
           if (mac) await promisify(execFile)('/usr/bin/open', ['-a', application, '--', target]);
           else spawn(application, [target], { detached: true, stdio: 'ignore' }).unref();
         }
-      } else return { ok: false, message: '未知的文件操作' };
+      } else return { ok: false, reason: 'read_failed', message: '未知的文件操作' };
       return { ok: true };
     } catch (error) {
-      return { ok: false, message: error instanceof ApiError ? error.message : '文件操作失败，请检查文件或应用是否可用' };
+      return serializeDeliverableError(error);
     }
   });
   ipcMain.handle('creaone:shortcut', (event, accelerator: unknown) => {

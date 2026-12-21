@@ -19,7 +19,7 @@ export type {
   StorageRetentionReason, StorageRetentionFile, StorageRetentionAreaState, StorageRetentionState,
   StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
-  WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
+  WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   DraftPreview, DraftPreviewFile, DraftSubmitInput, DraftSubmitResult,
@@ -360,6 +360,8 @@ export interface ChatEntry {
   isStreaming?: boolean;
   /** 落库事件序号（用于历史快照与实时流顺序兜底判断） */
   eventSeq?: number;
+  /** 落库助手消息事件 ID（用于在同一条回复内绑定裸文件名引用）。 */
+  messageEventId?: string;
   createdAt?: string;
   compactedBeforeSeq?: number;
   compactedCount?: number;

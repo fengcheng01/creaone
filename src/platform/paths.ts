@@ -211,6 +211,71 @@ export function sessionFileTarget(rootPath: string | null, home: string, session
   return target;
 }
 
+/** 判断是否为明确绝对文件路径（排除 UNC 网络路径与设备路径）。 */
+export function isAbsoluteDeliverablePath(input: string): boolean {
+  if (!input || input.includes('\0')) return false;
+  const normalized = input.replaceAll('\\', '/');
+  if (normalized.startsWith('//')) return false;
+  return normalized.startsWith('/') || /^[A-Za-z]:\//u.test(normalized);
+}
+
+/**
+ * 纯字符串级外部路径安全分类：绝不调用任何 stat/lstat/exists/realpath 探测外部磁盘文件是否存在。
+ * 命中受保护目录、设备路径、UNC、穿越或非法段时直接返回 denied；仅合法绝对普通文件路径返回 selectable。
+ */
+export function classifyExternalFilePath(input: string, protectedHome: string): 'selectable' | 'denied' {
+  if (!input || input.length > 4096 || /[\x00-\x1f]/u.test(input)) return 'denied';
+  const normalized = input.replaceAll('\\', '/');
+  if (normalized.startsWith('//') || /^[\\/]{2}[?.][\\/]/u.test(input)) return 'denied';
+  if (!isAbsoluteDeliverablePath(input)) return 'denied';
+  const segments = normalized.split('/');
+  if (segments.includes('..')) return 'denied';
+  const isWindowsDrive = /^[A-Za-z]:\//u.test(normalized);
+  const withoutDrive = isWindowsDrive ? normalized.slice(3) : normalized;
+  if (withoutDrive.includes(':')) return 'denied';
+  if (isWindowsDrive) {
+    const parts = withoutDrive.split('/').filter(part => part && part !== '.');
+    if (parts.some(part => !isPortablePathSegment(part))) return 'denied';
+    const lower = normalized.toLowerCase();
+    const winRoot = (process.env.SystemRoot ?? 'C:\\Windows').replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase();
+    if (lower === `${winRoot}/system32/config` || lower.startsWith(`${winRoot}/system32/config/`)) return 'denied';
+  }
+  const lowerSegments = segments.map(part => part.toLowerCase()).filter(Boolean);
+  const fileName = lowerSegments.at(-1) ?? '';
+  if (lowerSegments.some(part => part === '.creaone' || part === '.ssh' || part === '.aws' || part === '.kube' || part === '.gnupg')) {
+    return 'denied';
+  }
+  if (fileName === '.npmrc' || fileName === '.netrc' || fileName === '.git-credentials') return 'denied';
+  if (lowerSegments.length >= 2 && lowerSegments.at(-2) === '.docker' && fileName === 'config.json') return 'denied';
+  if (normalized === '/etc/shadow' || normalized === '/etc/gshadow' || normalized === '/etc/sudoers'
+    || normalized.startsWith('/etc/sudoers.d/')) {
+    return 'denied';
+  }
+  // 跨平台检查受保护运行时目录前缀（纯字符串比较，不触发磁盘探测）。
+  const normBase = (value: string) => value.replaceAll('\\', '/').replace(/\/+$/u, '');
+  const cmp = (a: string, b: string) => (isWindowsDrive || process.platform === 'win32')
+    ? a.toLowerCase() === b.toLowerCase() || a.toLowerCase().startsWith(b.toLowerCase() + '/')
+    : a === b || a.startsWith(b + '/');
+  const protectedRoots = [protectedHome, join(homedir(), '.creaone'), ...extraRuntimeDirs]
+    .filter(Boolean)
+    .map(normBase);
+  if (protectedRoots.some(root => cmp(normalized, root))) return 'denied';
+  // 本机路径格式再复用现有前缀检查（仍跳过任何磁盘存在性泄露）。
+  if ((process.platform === 'win32' ? isWindowsDrive : normalized.startsWith('/')) && !isWindowsDrive === (process.platform !== 'win32')) {
+    const resolvedInput = resolve(input);
+    const credentialBases = [
+      ...['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name)),
+      join(homedir(), '.docker', 'config.json'),
+      join(homedir(), '.npmrc'),
+      join(homedir(), '.netrc'),
+      join(homedir(), '.git-credentials'),
+      ...protectedRoots,
+    ];
+    if (credentialBases.some(base => within(base, resolvedInput))) return 'denied';
+  }
+  return 'selectable';
+}
+
 export function resolveSessionFile(rootPath: string | null, home: string, sessionId: string, input: string) {
   const target = sessionFileTarget(rootPath, home, sessionId, input);
   const stat = fileInfo(target);

@@ -478,9 +478,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   activeSessionIdRef.current = activeSessionId;
   const activeWorkspaceIdRef = useRef<string | null>(null);
   activeWorkspaceIdRef.current = activeWorkspaceId;
-  const openDeliverable = useCallback((sessionId: string, path: string, location?: CodeLocation) => {
+  const openDeliverable = useCallback((sessionId: string, path: string, location?: CodeLocation, context?: import("../types/contract").DeliverableContext) => {
     if (activeSessionIdRef.current !== sessionId) return;
-    setDeliverable(nextDeliverableSelection(sessionId, path, location, ++deliverableOpenIdRef.current));
+    setDeliverable(nextDeliverableSelection(sessionId, path, location, ++deliverableOpenIdRef.current, context));
     setRightCollapsed(false);
   }, []);
   const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);

@@ -12,10 +12,12 @@ import { CodeQuoteLink, FileLink } from "./Deliverable";
 import { deliverablePath } from "../../../common/deliverable";
 import { openExternalSafe } from "../utils/browserUpdate";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
+import type { DeliverableContext } from "../types/contract";
 
 interface MarkdownRendererProps {
   content: string;
   files?: boolean;
+  fileContext?: DeliverableContext;
   localPreview?: boolean;
   onLinkError?: (message: string) => void;
 }
@@ -212,6 +214,7 @@ const remarkPlugins = [remarkGfm];
 export function AnswerProse({
   content,
   streaming,
+  fileContext,
   onLinkError,
   onQuote,
 }: MarkdownRendererProps & { streaming?: boolean; onQuote?: (text: string) => void }) {
@@ -286,7 +289,7 @@ export function AnswerProse({
           </nav>
         </details>
       )}
-      <MarkdownRenderer files content={content} onLinkError={onLinkError} />
+      <MarkdownRenderer files fileContext={fileContext} content={content} onLinkError={onLinkError} />
       {quoteTarget && onQuote && (
         <ReplyQuoteMenu target={quoteTarget} onQuote={onQuote} close={closeQuoteMenu} />
       )}
@@ -309,7 +312,7 @@ function isSafeLocalImageSrc(src: string | undefined): boolean {
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
  * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
  */
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, localPreview, onLinkError }) {
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, fileContext, localPreview, onLinkError }) {
   const components = useMemo<Components>(
     () => ({
       img: ({ alt, src, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) => {
@@ -349,7 +352,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         const reference = files && inline && !nested ? parseCodeQuoteReference(text) : null;
         if (reference) return <CodeQuoteLink reference={reference} />;
         const path = files && !nested && deliverablePath(text);
-        if (path) return <FileLink path={path} />;
+        if (path) return <FileLink path={path} context={fileContext} />;
         return (
           <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
             {children}
@@ -359,7 +362,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
       td({ children, node: _node, ...props }) {
         const path = files && typeof children === "string" && deliverablePath(children);
         return <td {...props}><InlineCodeContext.Provider value={Boolean(files)}>
-          {path ? <FileLink path={path} /> : children}
+          {path ? <FileLink path={path} context={fileContext} /> : children}
         </InlineCodeContext.Provider></td>;
       },
       th({ children, node: _node, ...props }) {
@@ -374,7 +377,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
       },
       a({ href, children }) {
         const path = files && href && deliverablePath(href, true);
-        if (path) return <FileLink path={path}>{extractPlainText(children)}</FileLink>;
+        if (path) return <FileLink path={path} context={fileContext}>{extractPlainText(children)}</FileLink>;
         return (
           <a
             href={href ?? "#"}
@@ -394,7 +397,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       }
     }),
-    [files, localPreview, onLinkError]
+    [files, fileContext, localPreview, onLinkError]
   );
 
   return (

@@ -2837,6 +2837,25 @@ export interface FileCatalog {
   limited: boolean;
 }
 
+export interface DeliverableContext {
+  messageId?: string;
+  turnId?: string;
+  rawReference?: string;
+  /** 外部单文件只读授权标识。 */
+  grantId?: string;
+}
+
+export type DeliverableErrorReason =
+  | 'needs_selection'
+  | 'unresolved'
+  | 'ambiguous'
+  | 'incomplete'
+  | 'denied'
+  | 'missing'
+  | 'changed'
+  | 'expired'
+  | 'read_failed';
+
 export interface DeliverableInfo {
   name: string;
   path: string;
@@ -2846,6 +2865,10 @@ export interface DeliverableInfo {
   modified: number;
   /** 当前文件状态与身份的版本标识，用于拒绝旧地址读取被覆盖后的同名文件。 */
   revision: string;
+  /** 外部单文件只读授权标识（仅工作区外已授权文件返回）。 */
+  externalGrantId?: string;
+  /** true 表示当前预览来自本会话单文件只读授权，不支持版本恢复与编辑。 */
+  externalReadOnly?: boolean;
   text?: string;
   truncated?: boolean;
   image?: string;
@@ -2857,7 +2880,18 @@ export interface DeliverableInfo {
 }
 
 export type DeliverableAction = 'preview' | 'reveal' | 'openWith';
-export type DeliverableResult = { ok: true; info?: DeliverableInfo } | { ok: false; message: string };
+export type DeliverableResult =
+  | { ok: true; info?: DeliverableInfo }
+  | {
+      ok: false;
+      message: string;
+      code?: number;
+      reason?: DeliverableErrorReason;
+      resolvedPath?: string;
+      candidates?: string[];
+      canSelectFile?: boolean;
+      hasHistoryHint?: boolean;
+    };
 
 export interface CreaOneHostBridge {
   saveVersionAs(sessionId: string, path: string, version: string, versionHash: string): Promise<{
@@ -2875,7 +2909,7 @@ export interface CreaOneHostBridge {
     opened: boolean; presets?: WorkbookFilterPortable[]; message?: string;
   }>;
   revealStorageEntry?(area: 'attachments' | 'exports', path: string): Promise<{ ok: boolean; message?: string }>;
-  deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
+  deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string, context?: DeliverableContext): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;

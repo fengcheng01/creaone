@@ -20,6 +20,7 @@ import type {
   CreateSceneInput,
   CreateWorkflowGraphInput,
   CreateWorkspaceInput,
+  DeliverableContext,
   DesktopConfig,
   DiscoverModelsInput,
   DiscoverModelsResult,
@@ -115,7 +116,7 @@ export interface WorkbenchContextValue {
   rightCollapsed: boolean;
   rightTab: RightTabType;
   deliverable: DeliverableSelection | null;
-  openDeliverable: (sessionId: string, path: string, location?: CodeLocation) => void;
+  openDeliverable: (sessionId: string, path: string, location?: CodeLocation, context?: DeliverableContext) => void;
   closeDeliverable: () => void;
   settingsOpen: boolean;
   settingsTab: SettingsTabType;

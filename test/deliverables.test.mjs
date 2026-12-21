@@ -541,3 +541,81 @@ test('侧栏预览保留第 1 行留空、表头缺列与空工作表语义', as
   assert.equal(empty.table.totalRows, 0);
   assert.deepEqual(empty.table.rows, []);
 });
+
+test('同一条回复中的裸文件名优先绑定同回复唯一完整路径，不被根目录同名副本抢先打开', async t => {
+  const { root, home, store, id } = fixture(t);
+  const { DeliverableError } = await import('../src/runtime/deliverables.ts');
+  const { extractMessageFileTargets } = await import('../src/storage/message-file-lookup.ts');
+  const { classifyExternalFilePath } = await import('../src/platform/paths.ts');
+
+  const outsideDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-outside-')));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  const originalVideo = join(outsideDir, 'CreaOne-Team.mp4');
+  const outputVideo = join(outsideDir, 'CreaOne-Team_18mb.mp4');
+  writeFileSync(originalVideo, 'orig');
+  writeFileSync(outputVideo, 'out');
+  // 即使工作区根目录恰有同名文件，也不能抢先替代同条回复已明确的完整目标。
+  writeFileSync(join(root, 'CreaOne-Team_18mb.mp4'), 'wrong-root-copy');
+
+  const msg = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-video',
+    content: [
+      `原文件：\`${originalVideo}\``,
+      `压缩输出：\`${outputVideo}\``,
+      '已输出 `CreaOne-Team_18mb.mp4` 供查看。',
+    ].join('\n'),
+  });
+
+  // 输出完整路径与短名应指向同一工作区外目标，返回 needs_selection 且保留原文件独立。
+  assert.throws(
+    () => resolveDeliverable(store, home, id, outputVideo, { messageId: msg.id, turnId: 'turn-video' }),
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outputVideo && error.canSelectFile === true,
+  );
+  assert.throws(
+    () => resolveDeliverable(store, home, id, 'CreaOne-Team_18mb.mp4', { messageId: msg.id, turnId: 'turn-video' }),
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outputVideo && error.canSelectFile === true,
+  );
+  assert.throws(
+    () => resolveDeliverable(store, home, id, originalVideo, { messageId: msg.id, turnId: 'turn-video' }),
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === originalVideo,
+  );
+
+  // 同条回复出现两个同名不同目录的完整路径时，返回 ambiguous 并列出候选。
+  const dup = extractMessageFileTargets(
+    '比较 `E:\\dirA\\CreaOne-Team_18mb.mp4` 与 `E:\\dirB\\CreaOne-Team_18mb.mp4`，检查 `creaone-team_18mb.mp4`',
+    'CreaOne-Team_18mb.mp4',
+    true,
+  );
+  assert.deepEqual(dup, {
+    status: 'ambiguous',
+    candidates: ['E:\\dirA\\CreaOne-Team_18mb.mp4', 'E:\\dirB\\CreaOne-Team_18mb.mp4'],
+  });
+
+  // 裸文件名在同回复与清单均无匹配时返回 unresolved；仅回复提及不标记 hasHistoryHint。
+  assert.throws(
+    () => resolveDeliverable(store, home, id, 'unknown-clip.mp4', { messageId: msg.id, turnId: 'turn-video' }),
+    error => error instanceof DeliverableError && error.deliverableReason === 'unresolved' && error.canSelectFile === true,
+  );
+  assert.throws(
+    () => resolveDeliverable(store, home, id, 'missing/not-exist.mp4'),
+    error => error instanceof DeliverableError && error.deliverableReason === 'missing' && error.hasHistoryHint === false,
+  );
+
+  // 硬性拒绝路径（凭证/运行时/设备/UNC/穿越）绝不提供选择外部文件授权。
+  assert.equal(classifyExternalFilePath('\\\\server\\share\\video.mp4', home), 'denied');
+  assert.equal(classifyExternalFilePath('\\\\?\\C:\\video.mp4', home), 'denied');
+  assert.equal(classifyExternalFilePath('C:\\Users\\demo\\.ssh\\id_rsa', home), 'denied');
+  assert.equal(classifyExternalFilePath(join(home, 'creaone.sqlite'), home), 'denied');
+  assert.equal(classifyExternalFilePath('E:\\个人文件\\CreaOne-Team_18mb.mp4', home), 'selectable');
+  assert.throws(
+    () => resolveDeliverable(store, home, id, join(home, 'creaone.sqlite')),
+    error => error instanceof DeliverableError && error.deliverableReason === 'denied' && error.canSelectFile === false,
+  );
+
+  // 跨会话不能借用其他会话的回复线索。
+  const other = store.createSession({ workspaceId: store.session(id).workspaceId });
+  assert.equal(
+    resolveDeliverable(store, home, other.id, 'CreaOne-Team_18mb.mp4', { messageId: msg.id, turnId: 'turn-video' }).target,
+    join(root, 'CreaOne-Team_18mb.mp4'),
+  );
+});

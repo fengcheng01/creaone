@@ -1101,6 +1101,7 @@ export function projectEventsToChatEntries(
         continue;
       }
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
+      if (ev.type === "assistant_message") entry.messageEventId = ev.id;
       const chunk =
         typeof p.delta === "string"
           ? p.delta

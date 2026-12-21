@@ -83,3 +83,18 @@ test('视频重试保留位置并适配新版本时长', () => {
   assert.match(source, /onTimeUpdate=\{event => \{ videoPosition\.current = event\.currentTarget\.currentTime; \}\}/u);
   assert.match(source, /videoPosition\.current = 0; \}, \[file\.sessionId, file\.path, sheet\]/u);
 });
+
+test('消息引用透传上下文，失败状态不再无条件挂载版本面板', () => {
+  const md = readFileSync(new URL('../src/components/MarkdownRenderer.tsx', import.meta.url), 'utf8');
+  const cards = readFileSync(new URL('../src/components/chat/ChatMessageCards.tsx', import.meta.url), 'utf8');
+  const deliverable = readFileSync(new URL('../src/components/Deliverable.tsx', import.meta.url), 'utf8');
+  const versions = readFileSync(new URL('../src/components/FileVersionPanel.tsx', import.meta.url), 'utf8');
+
+  assert.match(md, /fileContext\?: DeliverableContext/u);
+  assert.match(md, /<FileLink path=\{path\} context=\{fileContext\}/u);
+  assert.match(cards, /fileContext=\{\{ messageId: entry\.messageEventId, turnId: entry\.turnId \}\}/u);
+  assert.match(deliverable, /failure\?\.reason === "missing" && failure\.hasHistoryHint/u);
+  assert.match(deliverable, /info\?\.referencePath \?\? failure\?\.resolvedPath \?\? file\.path/u);
+  assert.doesNotMatch(deliverable, /\(history && info\) \|\| error/u);
+  assert.match(versions, /仅在回复中提及，未保存可恢复的历史版本。/u);
+});
