@@ -763,6 +763,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("creaone.theme", theme);
+    void window.creaoneHost?.setWindowTheme?.(theme).catch(() => undefined);
   }, [theme]);
 
   useEffect(() => {

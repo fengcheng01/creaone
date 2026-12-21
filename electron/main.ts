@@ -30,6 +30,8 @@ import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
 import { APP_USER_MODEL_ID } from './app-identity.ts';
+import { normalizeWorkbenchTheme, workbenchBackgroundColor } from './window-appearance.ts';
+import type { WorkbenchTheme } from './window-appearance.ts';
 import {
   isTaskNotificationQuiet,
   normalizeTaskNotificationSettings,
@@ -49,6 +51,7 @@ let installer: UpdateInstaller | undefined;
 let trayLowMemory: TrayLowMemoryController | undefined;
 let lastWindowBounds: { x: number; y: number; width: number; height: number } | undefined;
 let lastWindowMaximized = false;
+let workbenchTheme: WorkbenchTheme = 'light';
 // 启动时等工作台读取并同步本地偏好，避免抢在用户已关闭的设置之前发送。
 let approvalNotificationsEnabled = false;
 let approvalReminders: ApprovalReminderState | undefined;
@@ -255,6 +258,7 @@ async function createWorkbenchWindow() {
     const devTools = devToolsEnabled(dev, process.env.CREAONE_DEVTOOLS);
     const target = new BrowserWindow({
       ...workbenchBounds(), minWidth: 840, minHeight: 600, show: false, frame: false,
+      backgroundColor: workbenchBackgroundColor(workbenchTheme),
       webPreferences: {
         preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
         contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
@@ -274,6 +278,14 @@ async function createWorkbenchWindow() {
     target.on('minimize', () => {
       markApprovalWorkbenchBackground();
     });
+    if (process.platform === 'win32') {
+      target.on('restore', () => {
+        setImmediate(() => {
+          if (target.isDestroyed() || target.webContents.isDestroyed()) return;
+          target.webContents.invalidate();
+        });
+      });
+    }
     // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
     if (devTools && !dev) attachDevTools(target.webContents, process.platform);
     target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -553,6 +565,11 @@ function setupIpc() {
       else window!.maximize();
     } else if (action === 'close-to-tray') hideWorkbench();
     else throw new Error('不支持此窗口操作');
+  });
+  ipcMain.handle('creaone:window-theme', (event, rawTheme: unknown) => {
+    trusted(event);
+    workbenchTheme = normalizeWorkbenchTheme(rawTheme);
+    window!.setBackgroundColor(workbenchBackgroundColor(workbenchTheme));
   });
   ipcMain.on('creaone:tray-sleep-ready', (event, requestId: unknown, ready: unknown) => {
     if (!pendingTraySleep || event.sender !== pendingTraySleep.sender) return;

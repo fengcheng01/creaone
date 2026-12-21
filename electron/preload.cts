@@ -72,6 +72,7 @@ const bridge: Host = {
   getRuntimeConfig: () => ipcRenderer.invoke('creaone:runtime'),
   pickDirectory: () => ipcRenderer.invoke('creaone:directory'),
   windowControl: action => ipcRenderer.invoke('creaone:window', action),
+  setWindowTheme: theme => ipcRenderer.invoke('creaone:window-theme', theme),
   onTraySleepPrepare: listener => {
     traySleepListeners.add(listener);
     return () => traySleepListeners.delete(listener);

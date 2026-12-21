@@ -2864,6 +2864,8 @@ export interface CreaOneHostBridge {
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
+  /** 同步当前主题，避免 Windows 恢复最小化窗口时先露出默认白底。 */
+  setWindowTheme?(theme: 'light' | 'dark'): Promise<void>;
   /** 主进程在销毁工作台前请求保存草稿、当前会话和滚动位置。 */
   onTraySleepPrepare?(listener: () => void | Promise<void>): () => void;
   /** 后台任务状态或审批列表变化时触发轻量补全，替代未打开任务中心时的定时请求。 */
