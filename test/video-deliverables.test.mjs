@@ -6,6 +6,7 @@ import test from 'node:test';
 import { deliverableFileRevision } from '../common/deliverable.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { Store } from '../src/storage/db.ts';
 
 test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其他会话', { timeout: 20_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-video-')));
@@ -247,5 +248,63 @@ test('工作区外单文件只读授权支持视频 Range 播放，撤销/替换
   await assert.rejects(
     runtime.deliverable(sessionA, output, { grantId: reauthorized.externalGrantId }),
     error => error?.deliverableReason === 'changed',
+  );
+});
+
+test('会话助手回复引用的工作区外文件点击后自动只读授权，未引用或受保护路径仍拦截', { timeout: 20_000 }, async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-ext-auto-')));
+  const home = join(root, 'data');
+  const project = join(root, 'project');
+  const outside = join(root, 'outside');
+  mkdirSync(project);
+  mkdirSync(outside);
+  const output = join(outside, 'CreaOne-Team_18mb.mp4');
+  const unreferenced = join(outside, 'unreferenced.mp4');
+  writeFileSync(output, Buffer.from('OUTPUT0123456789'));
+  writeFileSync(unreferenced, Buffer.from('SECRET0123456789'));
+
+  const db = new Store(home);
+  const { id: workspaceId } = db.createWorkspace({ name: '项目', kind: 'coding', rootPath: project });
+  const session = db.createSession({ workspaceId });
+  const other = db.createSession({ workspaceId });
+  const protectedPath = join(home, 'private.mp4');
+  writeFileSync(protectedPath, Buffer.from('PRIVATE0123456789'));
+  const message = db.append(session.id, 'assistant', 'assistant_message', {
+    turnId: 'turn-video',
+    content: [
+      `输出文件：\`${output}\``,
+      '简称 `CreaOne-Team_18mb.mp4` 可直接查看。',
+      `受保护路径：\`${protectedPath}\``,
+    ].join('\n'),
+  });
+  db.close();
+
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [] });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const context = { messageId: message.id, turnId: 'turn-video' };
+  const opened = await runtime.deliverable(session.id, output, context);
+  assert.equal(opened.target, output);
+  assert.equal(opened.externalReadOnly, true);
+  assert.ok(opened.externalGrantId);
+
+  const byShortName = await runtime.deliverable(session.id, 'CreaOne-Team_18mb.mp4', context);
+  assert.equal(byShortName.target, output);
+  assert.equal(byShortName.externalGrantId, opened.externalGrantId);
+
+  await assert.rejects(
+    runtime.deliverable(session.id, unreferenced, context),
+    error => error?.deliverableReason === 'needs_selection' && error?.canSelectFile === true,
+  );
+  await assert.rejects(
+    runtime.deliverable(other.id, output, context),
+    error => error?.deliverableReason === 'needs_selection' && error?.canSelectFile === true,
+  );
+  await assert.rejects(
+    runtime.deliverable(session.id, protectedPath, context),
+    error => error?.deliverableReason === 'denied' && error?.canSelectFile === false,
   );
 });

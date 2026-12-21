@@ -75,18 +75,13 @@ function collectMessageFileTargets(
   return { status: 'ambiguous', candidates: candidates.slice(0, MAX_MESSAGE_CANDIDATES) };
 }
 
-/**
- * 严格按本会话校验助手消息来源，查找同条回复中与裸文件名匹配的带目录路径。
- */
-export function lookupMessageFileReference(
+/** 读取与点击上下文绑定的本会话助手回复正文。 */
+export function linkedAssistantContents(
   store: Store,
   sessionId: string,
   context: DeliverableContext | undefined,
-  rawReference: string,
-  caseInsensitive = process.platform === 'win32',
-): MessageFileLookup {
-  if (!isBareFileName(rawReference.trim())) return { status: 'not_bare' };
-  if (!context || (!context.messageId && !context.turnId)) return { status: 'none' };
+): string[] {
+  if (!context || (!context.messageId && !context.turnId)) return [];
   const rows: Array<{ payload_json: string }> = [];
   if (context.messageId) {
     const exact = store.get<{ payload_json: string }>(
@@ -102,7 +97,7 @@ export function lookupMessageFileReference(
     ).all(sessionId, context.turnId) as Array<{ payload_json: string }>;
     rows.push(...matched);
   }
-  if (!rows.length) return { status: 'none' };
+  if (!rows.length) return [];
   const contents: string[] = [];
   for (const row of rows) {
     try {
@@ -112,5 +107,19 @@ export function lookupMessageFileReference(
       // 损坏事件直接跳过，不影响其余有效记录。
     }
   }
-  return collectMessageFileTargets(contents, rawReference, caseInsensitive);
+  return contents;
+}
+
+/**
+ * 严格按本会话校验助手消息来源，查找同条回复中与裸文件名匹配的带目录路径。
+ */
+export function lookupMessageFileReference(
+  store: Store,
+  sessionId: string,
+  context: DeliverableContext | undefined,
+  rawReference: string,
+  caseInsensitive = process.platform === 'win32',
+): MessageFileLookup {
+  if (!isBareFileName(rawReference.trim())) return { status: 'not_bare' };
+  return collectMessageFileTargets(linkedAssistantContents(store, sessionId, context), rawReference, caseInsensitive);
 }

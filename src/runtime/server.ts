@@ -16,7 +16,7 @@ export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
 import type { TaskResultSignal } from './activity-results.ts';
-import { DeliverableError, resolveDeliverableWithJobs } from './deliverables.ts';
+import { DeliverableError, isSessionReferencedExternalFile, resolveDeliverableWithJobs } from './deliverables.ts';
 import { ExternalFileGrantStore } from './external-file-grants.ts';
 import { isLoopbackHostHeader, listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
@@ -1094,6 +1094,14 @@ export async function startRuntime({
         if (error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath) {
           const granted = externalFileGrants.resolveByPath(store, home, sessionId, error.resolvedPath);
           if (granted) return granted;
+          if (isSessionReferencedExternalFile(store, sessionId, error.resolvedPath, context)) {
+            return externalFileGrants.authorize(store, home, {
+              sessionId,
+              expectedWorkspaceId: store.session(sessionId).workspaceId,
+              selectedPath: error.resolvedPath,
+              expectedPath: error.resolvedPath,
+            });
+          }
         }
         throw error;
       }

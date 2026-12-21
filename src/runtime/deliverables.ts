@@ -15,8 +15,9 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
-import { isBareFileName, lookupMessageFileReference } from '../storage/message-file-lookup.ts';
+import { isBareFileName, linkedAssistantContents, lookupMessageFileReference } from '../storage/message-file-lookup.ts';
 import { sessionFiles } from '../storage/session-files.ts';
+import { mentionedFiles } from '../storage/file-sources.ts';
 import {
   isSessionFileLookupInput,
   lookupSessionFileDetailed,
@@ -116,6 +117,37 @@ export function hasTrustedFileHistory(
       && normalizeHistoryKey(rootPath, home, sessionId, join(row.repo, row.path)) === key) {
       return true;
     }
+  }
+  return false;
+}
+
+function comparableFilePath(value: string): string {
+  const normalized = resolve(value.replaceAll('\\', '/')).replaceAll('\\', '/');
+  return process.platform === 'win32' ? normalized.normalize('NFC').toLowerCase() : normalized;
+}
+
+/**
+ * 判断工作区外目标是否明确出现在当前会话的助手回复或已索引产物中。
+ * 仅用于把用户点击会话内文件引用视为一次显式只读预览授权，不放宽路径安全分类。
+ */
+export function isSessionReferencedExternalFile(
+  store: Store,
+  sessionId: string,
+  targetPath: string,
+  context?: DeliverableContext,
+): boolean {
+  const targetKey = comparableFilePath(targetPath);
+  for (const content of linkedAssistantContents(store, sessionId, context)) {
+    for (const candidate of mentionedFiles(content)) {
+      if (isAbsoluteDeliverablePath(candidate) && comparableFilePath(candidate) === targetKey) return true;
+    }
+  }
+  const rows = store.db.prepare(
+    "SELECT path FROM file_sources WHERE session_id=? AND kind IN ('mention','export')",
+  ).iterate(sessionId) as Iterable<{ path?: unknown }>;
+  for (const row of rows) {
+    if (typeof row.path === 'string' && isAbsoluteDeliverablePath(row.path)
+        && comparableFilePath(row.path) === targetKey) return true;
   }
   return false;
 }
