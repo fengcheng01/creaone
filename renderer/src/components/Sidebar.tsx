@@ -251,7 +251,8 @@ export const Sidebar: React.FC = () => {
     updateFlowPhase === "downloading" || updateFlowPhase === "staging"
       ? updateProgress.percent
       : null;
-  const showUpdateBanner = Boolean(updateRollback && !updateRollbackBannerDismissed)
+  const rollbackBanner = updateRollback && !updateRollbackBannerDismissed ? updateRollback : null;
+  const showUpdateBanner = Boolean(rollbackBanner)
     || updateTask.busy || Boolean(updateTask.notice && !updateBannerDismissed)
     || shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed);
 
@@ -468,7 +469,7 @@ export const Sidebar: React.FC = () => {
             <div className="update-banner" role="status">
               <div className="update-banner-head">
                 <span className="update-banner-title">
-                  {updateRollback
+                  {rollbackBanner
                     ? "更新失败，已恢复旧版"
                     : updateFlowPhase
                       ? `正在更新 ${formatVersionTag(activeUpdate?.version)}`
@@ -476,7 +477,7 @@ export const Sidebar: React.FC = () => {
                         ? `新版本 ${formatVersionTag(activeUpdate.version)} ${updateTask.ready ? "已就绪" : "已下载"}`
                         : `✨ 发现新版本 ${formatVersionTag(updateCheckResult?.latestVersion)}`}
                 </span>
-                {updateRollback ? (
+                {rollbackBanner ? (
                   <button
                     type="button"
                     className="update-banner-close"
@@ -499,21 +500,21 @@ export const Sidebar: React.FC = () => {
                 )}
               </div>
 
-              {updateRollback ? (
+              {rollbackBanner ? (
                 <>
                   <div className="update-banner-sub">
-                    {updateRollback.version
-                      ? `v${updateRollback.version.replace(/^v/i, "")} 未能完成启动确认，已自动恢复旧版`
+                    {rollbackBanner.version
+                      ? `v${rollbackBanner.version.replace(/^v/i, "")} 未能完成启动确认，已自动恢复旧版`
                       : "新版本未能完成启动确认，已自动恢复旧版"}
                   </div>
                   <button
                     type="button"
                     className="update-banner-action"
-                    onClick={() => updateRollback.packagePath
-                      ? void openUpdatePackage(updateRollback.packagePath)
+                    onClick={() => rollbackBanner.packagePath
+                      ? void openUpdatePackage(rollbackBanner.packagePath)
                       : openSettings("about")}
                   >
-                    {updateRollback.packagePath ? "打开安装包 →" : "查看详情 →"}
+                    {rollbackBanner.packagePath ? "打开安装包 →" : "查看详情 →"}
                   </button>
                 </>
               ) : updateFlowPhase ? (

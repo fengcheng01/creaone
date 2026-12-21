@@ -726,6 +726,7 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   assert.match(script, /publish_result rollback-launch-failed\.json/u);
   assert.match(script, /publish_result rollback-ready-timeout\.json/u);
   assert.match(script, /fallback_notice/u);
+  assert.match(script, /mv "\$result" "\$claimed"/u);
   const cleanupIndex = script.indexOf('rm -rf "$session"', script.indexOf('while [ ! -f'));
   const readyIndex = script.indexOf('while [ ! -f "$session/ready" ]');
   assert.ok(readyIndex >= 0 && cleanupIndex > readyIndex);
@@ -770,6 +771,9 @@ async function prepareMacSwapExecution(t, openMode, options = {}) {
   const resultLog = join(workspace, 'result-consumed.log');
   const osascriptLog = join(workspace, 'osascript.log');
   const fallbackResultLog = join(workspace, 'result-fallback.log');
+  const appRaceReady = join(workspace, 'app-race-ready');
+  const appClaimNow = join(workspace, 'app-claim-now');
+  const appClaimDone = join(workspace, 'app-claim-done');
   writeFileSync(join(bin, 'open'), `#!/bin/sh
 printf '%s\\n' "$1" >> "$FAKE_OPEN_LOG"
 n=0
@@ -779,6 +783,22 @@ printf '%s' "$n" > "$FAKE_OPEN_COUNT"
 if [ "$n" -eq 1 ]; then
   if [ "$FAKE_OPEN_MODE" = "fail" ]; then exit 1; fi
   if [ "$FAKE_OPEN_MODE" = "ready" ]; then printf ready > "$FAKE_READY_FILE"; fi
+  exit 0
+fi
+if [ "$FAKE_CONSUME_RESULT" = "race" ]; then
+  (
+    printf ready > "$FAKE_APP_RACE_READY"
+    n=0
+    while [ ! -f "$FAKE_APP_CLAIM_NOW" ] && [ "$n" -lt 200 ]; do sleep 0.01; n=$((n + 1)); done
+    if [ -f "$FAKE_APP_CLAIM_NOW" ] && [ -f "$FAKE_RESULT_FILE" ]; then
+      claimed="$FAKE_RESULT_FILE.app-claimed"
+      if mv "$FAKE_RESULT_FILE" "$claimed" 2>/dev/null; then
+        cp "$claimed" "$FAKE_RESULT_LOG" 2>/dev/null || true
+        rm -f "$claimed"
+      fi
+    fi
+    printf done > "$FAKE_APP_CLAIM_DONE"
+  ) &
   exit 0
 fi
 if [ "$FAKE_CONSUME_RESULT" = "yes" ] && [ -f "$FAKE_RESULT_FILE" ]; then
@@ -791,8 +811,29 @@ exit 0
 printf '%s\\n' "$*" >> "$FAKE_OSASCRIPT_LOG"
 if [ -f "$FAKE_RESULT_FILE" ]; then
   cp "$FAKE_RESULT_FILE" "$FAKE_FALLBACK_RESULT_LOG" 2>/dev/null || true
+else
+  for claimed in "$FAKE_RESULT_FILE".fallback-claimed.*; do
+    if [ -f "$claimed" ]; then
+      cp "$claimed" "$FAKE_FALLBACK_RESULT_LOG" 2>/dev/null || true
+      break
+    fi
+  done
 fi
 exit 0
+`, { mode: 0o755 });
+  writeFileSync(join(bin, 'mv'), `#!/bin/sh
+if [ "$FAKE_RACE_CONSUME" = "yes" ] && [ "$1" = "$FAKE_RESULT_FILE" ]; then
+  case "$2" in
+    *fallback-claimed*)
+      n=0
+      while [ ! -f "$FAKE_APP_RACE_READY" ] && [ "$n" -lt 200 ]; do sleep 0.01; n=$((n + 1)); done
+      printf now > "$FAKE_APP_CLAIM_NOW"
+      n=0
+      while [ ! -f "$FAKE_APP_CLAIM_DONE" ] && [ "$n" -lt 200 ]; do sleep 0.01; n=$((n + 1)); done
+      ;;
+  esac
+fi
+exec /bin/mv "$@"
 `, { mode: 0o755 });
   // 用不存在的旧进程号直接跑脚本；PATH 前置假 open，其余命令沿用系统工具。
   const result = spawnSync('/bin/sh', [
@@ -805,16 +846,21 @@ exit 0
       FAKE_OPEN_COUNT: openCount,
       FAKE_OPEN_MODE: openMode,
       FAKE_READY_FILE: join(session, 'ready'),
-      FAKE_CONSUME_RESULT: options.consumeResult === false ? 'no' : 'yes',
+      FAKE_CONSUME_RESULT: options.raceConsumeResult ? 'race' : options.consumeResult === false ? 'no' : 'yes',
       FAKE_RESULT_FILE: resultFile,
       FAKE_RESULT_LOG: resultLog,
       FAKE_OSASCRIPT_LOG: osascriptLog,
       FAKE_FALLBACK_RESULT_LOG: fallbackResultLog,
+      FAKE_RACE_CONSUME: options.raceConsumeResult ? 'yes' : 'no',
+      FAKE_APP_RACE_READY: appRaceReady,
+      FAKE_APP_CLAIM_NOW: appClaimNow,
+      FAKE_APP_CLAIM_DONE: appClaimDone,
     },
     encoding: 'utf8',
   });
   return {
     result, fixture, openLog, scriptPath, session, record, resultFile, resultLog, osascriptLog, fallbackResultLog,
+    appClaimDone,
     openCalls: () => (existsSync(openLog) ? readFileSync(openLog, 'utf8').trim().split('\n').filter(Boolean) : []),
     osascriptCalls: () => (existsSync(osascriptLog) ? readFileSync(osascriptLog, 'utf8').trim().split('\n').filter(Boolean) : []),
   };
@@ -860,6 +906,17 @@ test('macOS 新版启动失败或超时未就绪时回滚旧版，确认就绪�
     assert.equal(ready.openCalls().length, 1);
     assert.equal(existsSync(ready.resultFile), false);
     assert.equal(ready.osascriptCalls().length, 0);
+  });
+
+test('macOS 回滚兜底通知与旧版读取竞态时只由抢到结果的一方提示',
+  { skip: process.platform === 'win32' }, async t => {
+    const run = await prepareMacSwapExecution(t, 'fail', { raceConsumeResult: true });
+    assert.notEqual(run.result.status, 0);
+    assert.equal(existsSync(run.appClaimDone), true);
+    assert.equal(existsSync(run.resultFile), false);
+    assert.equal(run.osascriptCalls().length, 0);
+    const consumed = JSON.parse(readFileSync(run.resultLog, 'utf8'));
+    assert.equal(consumed.reason, 'launch_failed');
   });
 
 test('macOS 回滚结果只消费一次，只接受本应用与更新目录内的安装包', async t => {

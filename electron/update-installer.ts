@@ -102,10 +102,14 @@ fallback_notice() {
     waited=$((waited + 1))
   done
   if [ -n "$result" ] && [ -f "$result" ]; then
-    if command -v osascript >/dev/null 2>&1; then
-      osascript -e 'display notification "更新失败，已恢复旧版，请打开已下载的安装包重试。" with title "CreaOne 更新失败"' >/dev/null 2>&1 || true
+    # 与恢复后的旧版原子认领同一结果文件，只有抢到的一方负责提示。
+    claimed="$result.fallback-claimed.$$"
+    if mv "$result" "$claimed" 2>/dev/null; then
+      if command -v osascript >/dev/null 2>&1; then
+        osascript -e 'display notification "更新失败，已恢复旧版，请打开已下载的安装包重试。" with title "CreaOne 更新失败"' >/dev/null 2>&1 || true
+      fi
+      rm -f "$claimed"
     fi
-    rm -f "$result"
   fi
 }
 if [ -e "$target" ]; then

@@ -457,6 +457,11 @@ test("macOS 自动回滚后在侧栏与更新页提示失败并保留手动安�
   assert.match(workbench, /createOneTimeLoader\(\(\) => consume\(\)\)/u);
   assert.match(workbench, /更新失败，已恢复旧版/u);
   assert.match(sidebar, /打开安装包 →/u);
+  assert.match(sidebar, /const rollbackBanner = updateRollback && !updateRollbackBannerDismissed \? updateRollback : null/u);
+  assert.match(sidebar, /const showUpdateBanner = Boolean\(rollbackBanner\)\s*\|\|/u);
+  const footer = sidebar.slice(sidebar.indexOf('<div className="sidebar-footer">'));
+  assert.equal((footer.match(/\{rollbackBanner\s*\?/gu) ?? []).length, 3);
+  assert.doesNotMatch(footer, /\{updateRollback\s*\?/u);
   assert.match(tab, /更新失败，已恢复旧版/u);
   assert.match(tab, /📦 打开安装包/u);
 });
