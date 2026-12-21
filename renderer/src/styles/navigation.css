@@ -187,8 +187,13 @@
   min-width: 0;
   border: none;
   background: transparent;
+  padding: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  box-shadow: none;
 }
 .search-box input::placeholder { color: var(--text-secondary); }
+.search-box input:focus-visible { outline: none; }
 .search-box:focus-within { background: var(--bg-elevated); box-shadow: inset 0 0 0 1px var(--accent); }
 .nav-group-title {
   display: flex;
