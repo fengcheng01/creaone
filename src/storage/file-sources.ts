@@ -1,34 +1,10 @@
 import { resolve } from 'node:path';
-import { deliverablePath } from '../../common/deliverable.ts';
+import { extractMarkdownFileRefs } from '../../common/markdown-file-refs.ts';
 import type { Store } from './db.ts';
 
-// 只提取回复里独立的行内代码、链接目标和表格单元格。命令示例不代表实际文件。
+// 复用公共 CommonMark 线性提取器，避免含括号/空格的链接路径被截断。
 export function* mentionedFiles(content: string) {
-  let fence = '';
-  for (const line of content.split('\n')) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
-    if (marker) {
-      if (!fence) fence = marker;
-      else if (marker.startsWith(fence)) fence = '';
-      continue;
-    }
-    if (fence || line.length > 16384) continue;
-    const rest = line.replace(/\[[^\[\]\n]*\]\(([^)\n]*)\)/gu, '');
-    for (const match of line.matchAll(/\[[^\[\]\n]*\]\(([^)\n]*)\)/gu)) {
-      const path = deliverablePath(match[1].replace(/^<|>$/gu, ''), true);
-      if (path) yield path;
-    }
-    for (const match of rest.matchAll(/`([^`]+)`/gu)) {
-      const path = deliverablePath(match[1]);
-      if (path) yield path;
-    }
-    if (rest.includes('|')) {
-      for (const cell of rest.split('|')) {
-        const path = deliverablePath(cell);
-        if (path) yield path;
-      }
-    }
-  }
+  yield* extractMarkdownFileRefs(content);
 }
 
 export function sourcePath(root: string | null, input: string) {

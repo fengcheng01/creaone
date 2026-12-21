@@ -619,3 +619,62 @@ test('同一条回复中的裸文件名优先绑定同回复唯一完整路径�
     join(root, 'CreaOne-Team_18mb.mp4'),
   );
 });
+
+test('中文、空格、括号路径 + 根目录同名文件：短文件名不得被截断误开根目录副本', async t => {
+  const { root, home, store, id } = fixture(t);
+  const { DeliverableError } = await import('../src/runtime/deliverables.ts');
+  const { extractMessageFileTargets } = await import('../src/storage/message-file-lookup.ts');
+  const jobs = new DatabaseJobs(home);
+  t.after(() => jobs.close());
+
+  // 根目录放置同名干扰副本。
+  writeFileSync(join(root, 'demo.mp4'), 'root-wrong-copy');
+  const nestedDir = join(root, '个人文件 (归档)');
+  mkdirSync(nestedDir, { recursive: true });
+  const nestedFile = join(nestedDir, 'demo.mp4');
+  writeFileSync(nestedFile, 'nested-real-video');
+
+  // 覆盖尖括号、编码空格、嵌套行内代码链接与引用式链接四种常见写法。
+  const samples = [
+    '见 [查看](<个人文件 (归档)/demo.mp4>)，也可点击 `demo.mp4`。',
+    '见 [查看](个人文件%20(归档)/demo.mp4)，也可点击 `demo.mp4`。',
+    '见 [`demo.mp4`](<个人文件 (归档)/demo.mp4>)，也可点击 `demo.mp4`。',
+    '见 [查看][ref]，也可点击 `demo.mp4`。\n\n[ref]: <个人文件 (归档)/demo.mp4>',
+  ];
+  for (let index = 0; index < samples.length; index++) {
+    const turnId = `turn-paren-${index}`;
+    const msg = store.append(id, 'assistant', 'assistant_message', { turnId, content: samples[index] });
+    assert.equal(
+      resolveDeliverable(store, home, id, 'demo.mp4', { messageId: msg.id, turnId }).target,
+      nestedFile,
+      `同步解析样本 ${index} 误开了其他文件`,
+    );
+    assert.equal(
+      (await resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: msg.id, turnId })).target,
+      nestedFile,
+      `异步解析样本 ${index} 误开了其他文件`,
+    );
+  }
+
+  // 工作区外含中文、空格、括号的路径：短名必须返回 needs_selection 指向外部完整路径，不得静默打开根目录副本。
+  const outsideParent = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-out-')));
+  t.after(() => rmSync(outsideParent, { recursive: true, force: true }));
+  const outsideDir = join(outsideParent, '个人文件 (归档)');
+  mkdirSync(outsideDir, { recursive: true });
+  const outsideFile = join(outsideDir, 'demo.mp4');
+  writeFileSync(outsideFile, 'outside-real-video');
+  const outsideMsg = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-paren-outside',
+    content: `外部视频：[打开](<${outsideFile}> "预览")，简称 \`demo.mp4\`。`,
+  });
+  await assert.rejects(
+    resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: outsideMsg.id, turnId: 'turn-paren-outside' }),
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outsideFile,
+  );
+
+  // Windows 盘符 + 中文 + 空格 + 括号 + 反斜线 + 标题：提取结果不得丢失反斜线或截断括号。
+  assert.deepEqual(
+    extractMessageFileTargets('[查看](<E:\\个人文件 (归档)\\demo.mp4> "预览")，简称 `demo.mp4`', 'demo.mp4', true),
+    { status: 'found', path: 'E:\\个人文件 (归档)\\demo.mp4' },
+  );
+});

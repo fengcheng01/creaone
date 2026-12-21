@@ -108,3 +108,49 @@ test('外部只读文件接入选择授权、外部视频票据与移除授权',
   assert.match(source, /!info\.externalReadOnly/u);
   assert.match(tickets, /external_deliverable/u);
 });
+
+test('前后台 Markdown 链接解析一致（含中文、空格、括号、引用式与代码内嵌链接）', async () => {
+  const { unified } = await import('unified');
+  const { default: remarkParse } = await import('remark-parse');
+  const { default: remarkGfm } = await import('remark-gfm');
+  const { extractMarkdownFileRefs } = await import('../../common/markdown-file-refs.ts');
+
+  const markdown = [
+    '[查看](<个人文件 (归档)/demo.mp4>)',
+    '[查看](个人文件%20(归档)/demo.mp4)',
+    '[查看](个人文件(归档)/demo.mp4)',
+    '[查看](<E:\\个人文件 (归档)\\demo.mp4> "预览")',
+    '[`demo.mp4`](<个人文件 (归档)/demo.mp4>)',
+    '[demo.mp4][ref]',
+    '',
+    '[ref]: <个人文件 (归档)/ref-demo.mp4>',
+    '',
+    '| [表格链接](<个人文件 (归档)/table.mp4>) | `demo.mp4` |',
+    '| --- | --- |',
+    '| 个人文件 (归档)/cell.mp4 | plain.mp4 |',
+    '',
+    '```md',
+    '[忽略代码块](<个人文件 (归档)/ignored.mp4>)',
+    '```',
+  ].join('\n');
+
+  const processor = unified().use(remarkParse).use(remarkGfm);
+  const tree = processor.parse(markdown);
+  const frontendUrls = [];
+  const walk = node => {
+    if (node.type === 'link') {
+      const parsed = deliverablePath(node.url, true);
+      if (parsed) frontendUrls.push(parsed);
+    }
+    if (node.children) node.children.forEach(walk);
+  };
+  walk(tree);
+
+  const backendRefs = [...extractMarkdownFileRefs(markdown)];
+  for (const url of frontendUrls) {
+    assert.ok(backendRefs.includes(url), `后台提取结果缺少前端解析出的完整路径: ${url}`);
+  }
+  assert.ok(!backendRefs.some(item => item.includes('ignored.mp4')), '围栏代码块内链接不应被提取');
+  assert.ok(!backendRefs.some(item => item.endsWith('(归档')), '路径不应在第一个右括号处截断');
+  assert.ok(backendRefs.includes('E:\\个人文件 (归档)\\demo.mp4'), 'Windows 反斜线路径应完整保留');
+});
