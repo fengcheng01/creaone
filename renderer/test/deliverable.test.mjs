@@ -109,7 +109,7 @@ test('外部只读文件接入选择授权、外部视频票据与移除授权',
   assert.match(tickets, /external_deliverable/u);
 });
 
-test('前后台 Markdown 链接解析一致（含中文、空格、括号、引用式与代码内嵌链接）', async () => {
+test('前后台 Markdown 链接解析一致（含中文、空格、括号、换行目标、HTML 实体、引用式与代码内嵌链接）', async () => {
   const { unified } = await import('unified');
   const { default: remarkParse } = await import('remark-parse');
   const { default: remarkGfm } = await import('remark-gfm');
@@ -119,15 +119,24 @@ test('前后台 Markdown 链接解析一致（含中文、空格、括号、引�
     '[查看](<个人文件 (归档)/demo.mp4>)',
     '[查看](个人文件%20(归档)/demo.mp4)',
     '[查看](个人文件(归档)/demo.mp4)',
+    '[查看](\n个人文件/multiline.mp4\n)',
+    '[查看](\n<个人文件 (归档)/multiline-space.mp4>\n)',
+    '[查看](<A &amp; B/demo.mp4>)',
+    '[查看](A&amp;B/demo.mp4)',
+    '[查看](\n<E:\\A &amp; B\\demo.mp4>\n)',
     '[查看](<E:\\个人文件 (归档)\\demo.mp4> "预览")',
-    '[`demo.mp4`](<个人文件 (归档)/demo.mp4>)',
+    '[查看](<dir/100% real/demo.mp4>)',
+    '[`nested-ignored.mp4`](<个人文件 (归档)/outer.mp4>)',
     '[demo.mp4][ref]',
+    '[跨行引用][ref-ml]',
     '',
     '[ref]: <个人文件 (归档)/ref-demo.mp4>',
+    '[ref-ml]:',
+    '  <A &amp; B/ref-multiline.mp4>',
     '',
-    '| [表格链接](<个人文件 (归档)/table.mp4>) | `demo.mp4` |',
+    '| [表格链接](<个人文件 (归档)/table.mp4>) | `cell-code.mp4` |',
     '| --- | --- |',
-    '| 个人文件 (归档)/cell.mp4 | plain.mp4 |',
+    '| A &amp; B/table-cell.mp4 | plain.mp4 |',
     '',
     '```md',
     '[忽略代码块](<个人文件 (归档)/ignored.mp4>)',
@@ -136,11 +145,31 @@ test('前后台 Markdown 链接解析一致（含中文、空格、括号、引�
 
   const processor = unified().use(remarkParse).use(remarkGfm);
   const tree = processor.parse(markdown);
+  const definitions = new Map();
+  const collectDefs = node => {
+    if (node.type === 'definition' && !definitions.has(node.identifier)) {
+      definitions.set(node.identifier, node.url);
+    }
+    if (node.children) node.children.forEach(collectDefs);
+  };
+  collectDefs(tree);
+
   const frontendUrls = [];
+  const normalizeUrl = url => url.replace(/%(?![0-9A-Fa-f]{2})/gu, '%25');
   const walk = node => {
+    if (node.type === 'code' || node.type === 'definition') return;
     if (node.type === 'link') {
-      const parsed = deliverablePath(node.url, true);
+      const parsed = deliverablePath(normalizeUrl(node.url), true);
       if (parsed) frontendUrls.push(parsed);
+      return;
+    }
+    if (node.type === 'linkReference') {
+      const url = definitions.get(node.identifier);
+      if (url !== undefined) {
+        const parsed = deliverablePath(normalizeUrl(url), true);
+        if (parsed) frontendUrls.push(parsed);
+        return;
+      }
     }
     if (node.children) node.children.forEach(walk);
   };
@@ -150,7 +179,16 @@ test('前后台 Markdown 链接解析一致（含中文、空格、括号、引�
   for (const url of frontendUrls) {
     assert.ok(backendRefs.includes(url), `后台提取结果缺少前端解析出的完整路径: ${url}`);
   }
+  assert.ok(backendRefs.includes('个人文件/multiline.mp4'), '换行无尖括号链接目标应完整提取');
+  assert.ok(backendRefs.includes('个人文件 (归档)/multiline-space.mp4'), '换行尖括号链接目标应完整提取');
+  assert.ok(backendRefs.includes('A & B/demo.mp4'), '尖括号内 &amp; 应解码为 &');
+  assert.ok(backendRefs.includes('A&B/demo.mp4'), '普通链接内 &amp; 应解码为 &');
+  assert.ok(backendRefs.includes('A & B/ref-multiline.mp4'), '跨行引用定义内 &amp; 应解码为 &');
+  assert.ok(backendRefs.includes('A & B/table-cell.mp4'), '表格纯文本单元格内 &amp; 应解码为 &');
+  assert.ok(backendRefs.includes('dir/100% real/demo.mp4'), '含孤立 % 的路径应保留且完整提取');
+  assert.ok(backendRefs.includes('E:\\A & B\\demo.mp4'), 'Windows 换行尖括号路径及 &amp; 应准确提取');
+  assert.ok(backendRefs.includes('E:\\个人文件 (归档)\\demo.mp4'), 'Windows 反斜线路径应完整保留');
+  assert.ok(!backendRefs.includes('nested-ignored.mp4'), '已解析链接标签内的行内代码不应独立提取');
   assert.ok(!backendRefs.some(item => item.includes('ignored.mp4')), '围栏代码块内链接不应被提取');
   assert.ok(!backendRefs.some(item => item.endsWith('(归档')), '路径不应在第一个右括号处截断');
-  assert.ok(backendRefs.includes('E:\\个人文件 (归档)\\demo.mp4'), 'Windows 反斜线路径应完整保留');
 });

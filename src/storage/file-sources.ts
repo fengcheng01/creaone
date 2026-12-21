@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { extractMarkdownFileRefs } from '../../common/markdown-file-refs.ts';
 import type { Store } from './db.ts';
 
-// 复用公共 CommonMark 线性提取器，避免含括号/空格的链接路径被截断。
+// 复用公共 remark 语法树提取器，与前端 MarkdownRenderer 保持解析一致。
 export function* mentionedFiles(content: string) {
   yield* extractMarkdownFileRefs(content);
 }

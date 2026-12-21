@@ -634,12 +634,14 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
   const nestedFile = join(nestedDir, 'demo.mp4');
   writeFileSync(nestedFile, 'nested-real-video');
 
-  // 覆盖尖括号、编码空格、嵌套行内代码链接与引用式链接四种常见写法。
+  // 覆盖尖括号、编码空格、嵌套行内代码链接、引用式链接以及链接目标另起一行等常见写法。
   const samples = [
     '见 [查看](<个人文件 (归档)/demo.mp4>)，也可点击 `demo.mp4`。',
     '见 [查看](个人文件%20(归档)/demo.mp4)，也可点击 `demo.mp4`。',
     '见 [`demo.mp4`](<个人文件 (归档)/demo.mp4>)，也可点击 `demo.mp4`。',
     '见 [查看][ref]，也可点击 `demo.mp4`。\n\n[ref]: <个人文件 (归档)/demo.mp4>',
+    '见 [查看](\n<个人文件 (归档)/demo.mp4>\n)，也可点击 `demo.mp4`。',
+    '见 [查看][ref]，也可点击 `demo.mp4`。\n\n[ref]:\n  <个人文件 (归档)/demo.mp4>',
   ];
   for (let index = 0; index < samples.length; index++) {
     const turnId = `turn-paren-${index}`;
@@ -655,6 +657,66 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
       `异步解析样本 ${index} 误开了其他文件`,
     );
   }
+
+  // 无空格路径且链接目标另起一行。
+  const plainDir = join(root, '个人文件');
+  mkdirSync(plainDir, { recursive: true });
+  const plainNestedFile = join(plainDir, 'demo.mp4');
+  writeFileSync(plainNestedFile, 'plain-nested-video');
+  const multilinePlainMsg = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-multiline-plain',
+    content: '见 [查看](\n个人文件/demo.mp4\n)，也可点击 `demo.mp4`。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, 'demo.mp4', { messageId: multilinePlainMsg.id, turnId: 'turn-multiline-plain' }).target,
+    plainNestedFile,
+  );
+  assert.equal(
+    (await resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: multilinePlainMsg.id, turnId: 'turn-multiline-plain' })).target,
+    plainNestedFile,
+  );
+
+  // 目录名中的 `&` 写成 HTML 实体 `&amp;`：必须准确解码并绑定真实子目录，不得误开根目录副本。
+  const ampSpaceDir = join(root, 'A & B');
+  mkdirSync(ampSpaceDir, { recursive: true });
+  const ampSpaceFile = join(ampSpaceDir, 'demo.mp4');
+  writeFileSync(ampSpaceFile, 'amp-space-video');
+  const ampSpaceSamples = [
+    '见 [查看](<A &amp; B/demo.mp4>)，也可点击 `demo.mp4`。',
+    '见 [查看](\n<A &amp; B/demo.mp4>\n)，也可点击 `demo.mp4`。',
+    '见 [查看][ref]，也可点击 `demo.mp4`。\n\n[ref]:\n  <A &amp; B/demo.mp4>',
+  ];
+  for (let index = 0; index < ampSpaceSamples.length; index++) {
+    const turnId = `turn-amp-space-${index}`;
+    const msg = store.append(id, 'assistant', 'assistant_message', { turnId, content: ampSpaceSamples[index] });
+    assert.equal(
+      resolveDeliverable(store, home, id, 'demo.mp4', { messageId: msg.id, turnId }).target,
+      ampSpaceFile,
+      `含空格 &amp; 同步解析样本 ${index} 误开了其他文件`,
+    );
+    assert.equal(
+      (await resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: msg.id, turnId })).target,
+      ampSpaceFile,
+      `含空格 &amp; 异步解析样本 ${index} 误开了其他文件`,
+    );
+  }
+
+  const ampTightDir = join(root, 'A&B');
+  mkdirSync(ampTightDir, { recursive: true });
+  const ampTightFile = join(ampTightDir, 'demo.mp4');
+  writeFileSync(ampTightFile, 'amp-tight-video');
+  const ampTightMsg = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-amp-tight',
+    content: '见 [查看](A&amp;B/demo.mp4)，也可点击 `demo.mp4`。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, 'demo.mp4', { messageId: ampTightMsg.id, turnId: 'turn-amp-tight' }).target,
+    ampTightFile,
+  );
+  assert.equal(
+    (await resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: ampTightMsg.id, turnId: 'turn-amp-tight' })).target,
+    ampTightFile,
+  );
 
   // 工作区外含中文、空格、括号的路径：短名必须返回 needs_selection 指向外部完整路径，不得静默打开根目录副本。
   const outsideParent = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-out-')));
@@ -672,9 +734,27 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
     error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outsideFile,
   );
 
-  // Windows 盘符 + 中文 + 空格 + 括号 + 反斜线 + 标题：提取结果不得丢失反斜线或截断括号。
+  // 工作区外含 `&` 的目录且回复中使用换行与 `&amp;` 实体：短名必须指向外部文件而非根目录副本。
+  const outsideAmpDir = join(outsideParent, 'A & B');
+  mkdirSync(outsideAmpDir, { recursive: true });
+  const outsideAmpFile = join(outsideAmpDir, 'demo.mp4');
+  writeFileSync(outsideAmpFile, 'outside-amp-video');
+  const outsideAmpMsg = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-amp-outside',
+    content: `外部视频：[打开](\n<${outsideAmpDir.replaceAll('&', '&amp;')}/demo.mp4>\n)，简称 \`demo.mp4\`。`,
+  });
+  await assert.rejects(
+    resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: outsideAmpMsg.id, turnId: 'turn-amp-outside' }),
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outsideAmpFile,
+  );
+
+  // Windows 盘符 + 中文 + 空格 + 括号/实体 `&amp;` + 换行 + 反斜线 + 标题：提取结果不得丢失反斜线或截断。
   assert.deepEqual(
     extractMessageFileTargets('[查看](<E:\\个人文件 (归档)\\demo.mp4> "预览")，简称 `demo.mp4`', 'demo.mp4', true),
     { status: 'found', path: 'E:\\个人文件 (归档)\\demo.mp4' },
+  );
+  assert.deepEqual(
+    extractMessageFileTargets('[查看](\n<E:\\A &amp; B\\demo.mp4>\n)，简称 `demo.mp4`', 'demo.mp4', true),
+    { status: 'found', path: 'E:\\A & B\\demo.mp4' },
   );
 });
