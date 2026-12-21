@@ -14,6 +14,7 @@ import { calculateDagFit, findDagNodePosition } from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { confirmAction, promptInput } from "../../utils/appDialog";
 import { registerDagStudioLeaveHandler } from "../../utils/dagStudioNavigation";
+import { isWorkbenchVisible } from "../../stores/workbenchVisibility";
 import "../../styles/dag-studio.css";
 
 type Props = {
@@ -301,7 +302,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
     let inFlight = false;
     let cancelled = false;
     const tick = () => {
-      if (cancelled || inFlight || document.hidden) return;
+      if (cancelled || inFlight || !isWorkbenchVisible()) return;
       inFlight = true;
       void refreshRuns().catch(() => {}).finally(() => { inFlight = false; });
     };

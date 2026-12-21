@@ -3,12 +3,14 @@ type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
 type InstallProgress = import('../src/shared/contract.ts').UpdateInstallProgress;
 type UpdateTaskState = import('../src/shared/contract.ts').UpdateTaskState;
 type TaskTarget = import('../src/shared/contract.ts').TaskNavigationTarget;
+type WorkbenchVisibilitySnapshot = import('../src/shared/contract.ts').WorkbenchVisibilitySnapshot;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
 const activityListeners = new Set<(change: { approvalsChanged: boolean }) => void>();
 const traySleepListeners = new Set<() => void | Promise<void>>();
 const taskOpenListeners = new Set<(target: TaskTarget) => void>();
 const updateStateListeners = new Set<(state: UpdateTaskState | null) => void>();
+const windowStateListeners = new Set<(snapshot: WorkbenchVisibilitySnapshot) => void>();
 let pendingTaskOpen: TaskTarget | undefined;
 
 function normalizeTaskTarget(value: unknown): TaskTarget | undefined {
@@ -70,6 +72,22 @@ ipcRenderer.on('creaone:update-state', (_event, raw: unknown) => {
   }
 });
 
+ipcRenderer.on('creaone:workbench-window-state', (_event, raw: unknown) => {
+  if (!raw || typeof raw !== 'object') return;
+  const candidate = raw as Partial<WorkbenchVisibilitySnapshot>;
+  if (typeof candidate.windowId !== 'number' || typeof candidate.seq !== 'number' || typeof candidate.restoreSeq !== 'number') return;
+  if (candidate.state !== 'visible' && candidate.state !== 'minimized' && candidate.state !== 'tray') return;
+  const snapshot: WorkbenchVisibilitySnapshot = {
+    windowId: candidate.windowId,
+    state: candidate.state,
+    seq: candidate.seq,
+    restoreSeq: candidate.restoreSeq,
+  };
+  for (const listener of windowStateListeners) {
+    try { listener(snapshot); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
+  }
+});
+
 const bridge: Host = {
   saveVersionAs: (...args) => ipcRenderer.invoke('creaone:save-version-as', ...args),
   saveDiffAs: (...args) => ipcRenderer.invoke('creaone:save-diff-as', ...args),
@@ -84,6 +102,14 @@ const bridge: Host = {
   pickDirectory: () => ipcRenderer.invoke('creaone:directory'),
   windowControl: action => ipcRenderer.invoke('creaone:window', action),
   setWindowTheme: theme => ipcRenderer.invoke('creaone:window-theme', theme),
+  getWorkbenchWindowState: () => ipcRenderer.invoke('creaone:workbench-window-state'),
+  onWorkbenchWindowState: listener => {
+    windowStateListeners.add(listener);
+    return () => windowStateListeners.delete(listener);
+  },
+  reportRestoreDiag: sample => {
+    ipcRenderer.send('creaone:restore-diag', sample);
+  },
   onTraySleepPrepare: listener => {
     traySleepListeners.add(listener);
     return () => traySleepListeners.delete(listener);

@@ -18,6 +18,7 @@ import {
 } from "../../../common/task-history";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
+import { useWorkbenchWindowState } from "../stores/workbenchVisibility";
 import { formatStepTime } from "../utils/chatUi";
 import {
   queueItemEditText,
@@ -235,7 +236,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [notificationSupported, setNotificationSupported] = useState<boolean | null>(() =>
     window.creaoneHost?.notificationStatus ? null : window.creaoneHost?.notifyTest ? true : null);
   const [testingNotification, setTestingNotification] = useState(false);
-  const [pageVisible, setPageVisible] = useState(() => !document.hidden);
+  const windowState = useWorkbenchWindowState();
+  const pageVisible = windowState === "visible";
   const [target, setTarget] = useState<TaskFocusTarget | null>(null);
   const [navigationTarget, setNavigationTarget] = useState<PendingTaskNavigation | null>(null);
   const navigationQueue = useRef(new TaskNavigationQueue<TaskFocusTarget>());
@@ -279,12 +281,6 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       return records.length === current.records.length ? current : { ...current, records };
     });
   }, [online, historySessionKey]);
-
-  useEffect(() => {
-    const syncVisibility = () => setPageVisible(!document.hidden);
-    document.addEventListener("visibilitychange", syncVisibility);
-    return () => document.removeEventListener("visibilitychange", syncVisibility);
-  }, []);
 
   useEffect(() => {
     void window.creaoneHost?.setApprovalNotifications?.(notify).catch(() => false);

@@ -237,6 +237,12 @@ import { sharedConnectionModelError } from "../utils/modelConnection";
 import { modelCheckPhaseLabels, modelCheckSummary } from "../utils/modelCheck";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
+import { createResumeRefreshCoalescer } from "../utils/resumeCoalescer";
+import {
+  getWorkbenchVisibilitySnapshot,
+  isWorkbenchVisible,
+  subscribeWorkbenchWindowState
+} from "./workbenchVisibility";
 
 export { projectEventsToChatEntries };
 import {
@@ -2577,43 +2583,70 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     commitWorkflowRuns,
     pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction, markPendingApprovalsChanged]);
 
-  /** 页面恢复焦点或主进程报告审批变化时补拉权威列表，覆盖后台事件遗漏。 */
+  const syncHarnessListRef = useRef<() => Promise<unknown>>(syncHarnessList);
+  syncHarnessListRef.current = syncHarnessList;
+
+  /** 页面恢复焦点、可见性或宿主窗口还原时合并补拉，优先审批与轮次输入，延后引擎列表。 */
   useEffect(() => {
     if (runtimeStatus !== "online" || !activeSessionId) return;
     const sessionId = activeSessionId;
-    const refreshOnResume = () => {
-      if (!document.hidden) {
-        void refreshApprovalsFromSignal(sessionId);
+    const reportDiag = (phase: "raf1" | "raf2" | "resume-refresh", elapsedMs: number, refreshCount?: number) => {
+      const snap = getWorkbenchVisibilitySnapshot();
+      if (!snap || !window.creaoneHost?.reportRestoreDiag) return;
+      window.creaoneHost.reportRestoreDiag({
+        windowId: snap.windowId,
+        seq: snap.seq,
+        restoreSeq: snap.restoreSeq,
+        phase,
+        elapsedMs,
+        ...(refreshCount !== undefined ? { refreshCount } : {}),
+      });
+    };
+    const coalescer = createResumeRefreshCoalescer({
+      onImmediate: (sid) => {
+        if (activeSessionIdRef.current !== sid) return;
+        const started = performance.now();
+        void refreshApprovalsFromSignal(sid);
         // 另一个窗口可能已登记或处理了「停止当前轮并发送」，回到窗口时重新读取。
-        void refreshTurnInput(sessionId);
+        void refreshTurnInput(sid);
+        reportDiag("resume-refresh", performance.now() - started, 2);
+      },
+      onDeferred: (sid) => {
+        if (activeSessionIdRef.current !== sid) return;
+        void syncHarnessListRef.current();
+      },
+    });
+    const triggerResume = (source: "focus" | "visibility" | "host") => {
+      if (!isWorkbenchVisible()) return;
+      const snap = getWorkbenchVisibilitySnapshot();
+      const triggered = coalescer.trigger(sessionId, source, snap?.seq);
+      if (triggered && source === "host" && snap && window.creaoneHost?.reportRestoreDiag) {
+        const started = performance.now();
+        window.requestAnimationFrame(() => {
+          reportDiag("raf1", performance.now() - started);
+          window.requestAnimationFrame(() => {
+            reportDiag("raf2", performance.now() - started);
+          });
+        });
       }
     };
-    window.addEventListener("focus", refreshOnResume);
-    document.addEventListener("visibilitychange", refreshOnResume);
+    const onFocus = () => triggerResume("focus");
+    const onVisibility = () => triggerResume("visibility");
+    const unsubscribeHost = subscribeWorkbenchWindowState(() => triggerResume("host"));
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
     const unsubscribe = window.creaoneHost?.onActivityChanged?.((change) => {
       if (change && !change.approvalsChanged) return;
       void refreshApprovalsFromSignal(sessionId);
     });
     return () => {
-      window.removeEventListener("focus", refreshOnResume);
-      document.removeEventListener("visibilitychange", refreshOnResume);
+      coalescer.dispose();
+      unsubscribeHost();
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
       unsubscribe?.();
     };
   }, [activeSessionId, runtimeStatus, refreshApprovalsFromSignal, refreshTurnInput]);
-
-  /** CC Switch 等外部工具切完模型后，回到窗口即可刷新对应引擎，无需手动重新检测。 */
-  useEffect(() => {
-    if (runtimeStatus !== "online") return;
-    const refreshOnResume = () => {
-      if (!document.hidden) void syncHarnessList();
-    };
-    window.addEventListener("focus", refreshOnResume);
-    document.addEventListener("visibilitychange", refreshOnResume);
-    return () => {
-      window.removeEventListener("focus", refreshOnResume);
-      document.removeEventListener("visibilitychange", refreshOnResume);
-    };
-  }, [runtimeStatus, syncHarnessList]);
 
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {

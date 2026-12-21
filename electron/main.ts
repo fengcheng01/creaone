@@ -33,15 +33,24 @@ import { APP_USER_MODEL_ID } from './app-identity.ts';
 import { normalizeWorkbenchTheme, workbenchBackgroundColor } from './window-appearance.ts';
 import type { WorkbenchTheme } from './window-appearance.ts';
 import {
+  createWorkbenchRestoreController,
+  normalizeWinRestoreMode,
+} from './window-restore.ts';
+import type { WorkbenchRestoreController, WorkbenchVisibilitySnapshot } from './window-restore.ts';
+import {
   isTaskNotificationQuiet,
   normalizeTaskNotificationSettings,
   TaskReminderState
 } from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
-import type { TaskNavigationTarget, TaskNotificationSettings, UpdateTaskState } from '../src/shared/contract.ts';
+import type { TaskNavigationTarget, TaskNotificationSettings, UpdateTaskState, WorkbenchRestoreDiagSample } from '../src/shared/contract.ts';
 
 let window: BrowserWindow | undefined;
+let windowRestoreController: WorkbenchRestoreController | undefined;
+let latestWindowState: WorkbenchVisibilitySnapshot | null = null;
+const winRestoreMode = normalizeWinRestoreMode(process.env.CREAONE_WIN_RESTORE_MODE);
+const winRestoreDiagEnabled = process.env.CREAONE_WIN_RESTORE_DIAG === '1';
 let windowCreating: Promise<BrowserWindow> | undefined;
 let tray: Tray | undefined;
 let runtime: Runtime | undefined;
@@ -276,30 +285,56 @@ async function createWorkbenchWindow() {
       webPreferences: {
         preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
         contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
+        backgroundThrottling: !(process.platform === 'win32' && winRestoreMode === 'a1'),
         devTools,
       },
     });
     window = target;
     workbenchLoaded = false;
+    const restoreController = createWorkbenchRestoreController({
+      platform: process.platform,
+      mode: winRestoreMode,
+      windowId: target.id,
+      setBackgroundThrottling: allowed => {
+        if (!target.isDestroyed() && !target.webContents.isDestroyed()) {
+          target.webContents.setBackgroundThrottling(allowed);
+        }
+      },
+      invalidate: () => {
+        if (!target.isDestroyed() && !target.webContents.isDestroyed()) {
+          target.webContents.invalidate();
+        }
+      },
+      isDestroyed: () => target.isDestroyed() || target.webContents.isDestroyed(),
+      onStateChange: snapshot => {
+        if (window !== target) return;
+        latestWindowState = snapshot;
+        if (!target.isDestroyed() && !target.webContents.isDestroyed()) {
+          target.webContents.send('creaone:workbench-window-state', snapshot);
+        }
+      },
+      onDiag: winRestoreDiagEnabled
+        ? entry => writeCrashLog('win-restore-diag', entry)
+        : undefined,
+    });
+    windowRestoreController = restoreController;
+    latestWindowState = restoreController.snapshot();
     monitorWorkbench(target);
     target.on('focus', () => {
       markApprovalWorkbenchForeground();
       markTaskWorkbenchActive();
+      restoreController.onFocus();
     });
     target.on('blur', () => {
       markApprovalWorkbenchBackground();
     });
     target.on('minimize', () => {
       markApprovalWorkbenchBackground();
+      restoreController.onMinimize();
     });
-    if (process.platform === 'win32') {
-      target.on('restore', () => {
-        setImmediate(() => {
-          if (target.isDestroyed() || target.webContents.isDestroyed()) return;
-          target.webContents.invalidate();
-        });
-      });
-    }
+    target.on('restore', () => {
+      restoreController.onRestore();
+    });
     // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
     if (devTools && !dev) attachDevTools(target.webContents, process.platform);
     target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -320,13 +355,19 @@ async function createWorkbenchWindow() {
       hideWorkbench();
     });
     target.on('closed', () => {
+      restoreController.onDestroy();
       if (window === target) {
         window = undefined;
+        windowRestoreController = undefined;
+        latestWindowState = null;
         workbenchLoaded = false;
       }
     });
     target.on('show', () => {
-      if (window === target) deliverTaskNavigation();
+      if (window === target) {
+        restoreController.onShow();
+        deliverTaskNavigation();
+      }
     });
     target.once('ready-to-show', () => {
       if (!quitting && !target.isDestroyed()) showWindow();
@@ -366,6 +407,7 @@ function showWindow() {
   if (quitting) return;
   const existing = window;
   if (existing && !existing.isDestroyed()) {
+    windowRestoreController?.onBeforeShowFromTray();
     if (existing.isMinimized()) existing.restore();
     existing.show();
     existing.focus();
@@ -408,6 +450,7 @@ function scheduleLowMemoryRelease() {
 
 function hideWorkbench() {
   if (!window || window.isDestroyed()) return;
+  windowRestoreController?.onHideToTray();
   window.hide();
   markApprovalWorkbenchBackground();
   scheduleLowMemoryRelease();
@@ -601,6 +644,26 @@ function setupIpc() {
     trusted(event);
     workbenchTheme = normalizeWorkbenchTheme(rawTheme);
     window!.setBackgroundColor(workbenchBackgroundColor(workbenchTheme));
+  });
+  ipcMain.handle('creaone:workbench-window-state', event => {
+    trusted(event);
+    return windowRestoreController?.snapshot() ?? latestWindowState;
+  });
+  ipcMain.on('creaone:restore-diag', (event, raw: unknown) => {
+    if (!winRestoreDiagEnabled || !window || event.sender !== window.webContents) return;
+    if (!raw || typeof raw !== 'object') return;
+    const sample = raw as Partial<WorkbenchRestoreDiagSample>;
+    if (typeof sample.windowId !== 'number' || typeof sample.seq !== 'number' || typeof sample.restoreSeq !== 'number') return;
+    if (sample.phase !== 'raf1' && sample.phase !== 'raf2' && sample.phase !== 'resume-refresh') return;
+    if (typeof sample.elapsedMs !== 'number' || !Number.isFinite(sample.elapsedMs)) return;
+    writeCrashLog('win-restore-renderer-diag', {
+      windowId: sample.windowId,
+      seq: sample.seq,
+      restoreSeq: sample.restoreSeq,
+      phase: sample.phase,
+      elapsedMs: Math.round(sample.elapsedMs * 10) / 10,
+      ...(typeof sample.refreshCount === 'number' ? { refreshCount: sample.refreshCount } : {}),
+    });
   });
   ipcMain.on('creaone:tray-sleep-ready', (event, requestId: unknown, ready: unknown) => {
     if (!pendingTraySleep || event.sender !== pendingTraySleep.sender) return;

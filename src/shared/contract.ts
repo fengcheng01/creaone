@@ -2895,6 +2895,24 @@ export type DeliverableResult =
       hasHistoryHint?: boolean;
     };
 
+export type WorkbenchWindowState = 'visible' | 'minimized' | 'tray';
+
+export interface WorkbenchVisibilitySnapshot {
+  windowId: number;
+  state: WorkbenchWindowState;
+  seq: number;
+  restoreSeq: number;
+}
+
+export interface WorkbenchRestoreDiagSample {
+  windowId: number;
+  seq: number;
+  restoreSeq: number;
+  phase: 'raf1' | 'raf2' | 'resume-refresh';
+  elapsedMs: number;
+  refreshCount?: number;
+}
+
 export interface CreaOneHostBridge {
   saveVersionAs(sessionId: string, path: string, version: string, versionHash: string): Promise<{
     saved: boolean; message?: string;
@@ -2919,6 +2937,12 @@ export interface CreaOneHostBridge {
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   /** 同步当前主题，避免 Windows 恢复最小化窗口时先露出默认白底。 */
   setWindowTheme?(theme: 'light' | 'dark'): Promise<void>;
+  /** 查询当前工作台真实窗口状态（用于关闭后台节流后仍准确暂停最小化/托盘轮询）。 */
+  getWorkbenchWindowState?(): Promise<WorkbenchVisibilitySnapshot | null>;
+  /** 订阅主进程推送的工作台真实窗口状态。 */
+  onWorkbenchWindowState?(listener: (snapshot: WorkbenchVisibilitySnapshot) => void): () => void;
+  /** 诊断开关开启时上报脱敏的恢复帧耗时与补查计数，不包含消息正文或路径。 */
+  reportRestoreDiag?(sample: WorkbenchRestoreDiagSample): void;
   /** 主进程在销毁工作台前请求保存草稿、当前会话和滚动位置。 */
   onTraySleepPrepare?(listener: () => void | Promise<void>): () => void;
   /** 后台任务状态或审批列表变化时触发轻量补全，替代未打开任务中心时的定时请求。 */
