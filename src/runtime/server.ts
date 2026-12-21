@@ -26,7 +26,7 @@ import {
 import { VERSION } from '../shared/contract.ts';
 import type {
   ArtifactPreview, DeliverableContext, DesktopConfig, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
-  SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
+  SessionStats, StreamEvents, UpdateCheckResult, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
@@ -73,6 +73,7 @@ import { SessionHostTools } from './session-host-tools.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
+import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
 import { WorkflowPipelineEngine } from './workflow-pipeline.ts';
 
@@ -95,12 +96,16 @@ export interface RuntimeOptions {
   requireUpdateSignature?: boolean;
   /** 可选显式注入的 Ed25519 更新验签公钥 PEM（仅测试或定制宿主使用）。 */
   updatePublicKeyPem?: string;
+  onUpdateChecked?: (result: UpdateCheckResult | null) => void;
+  onUpdateConfigChanged?: () => void;
 }
 
 export interface Runtime {
   config: RuntimeConfig;
   /** 桌面宿主启动时据此注册全局唤起快捷键。 */
   desktopConfig(): DesktopConfig;
+  updateCheckPreferences(): { enabled: boolean; lastCheckedAt: number | null };
+  checkAppUpdate(feedUrl?: string): Promise<UpdateCheckResult>;
   /** 返回普通工具审批与自由流程人工确认的待审批 ID，供托盘隐藏期间去重提醒。 */
   pendingApprovalIds(): string[];
   /** 返回待审批的会话目标，供桌面通知点击后直达原审批或自由流程节点。 */
@@ -146,7 +151,7 @@ function subdirectories(path: string): string[] {
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
-  updateFetch, requireUpdateSignature, updatePublicKeyPem,
+  updateFetch, requireUpdateSignature, updatePublicKeyPem, onUpdateChecked, onUpdateConfigChanged,
   externalHarnesses,
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -769,6 +774,33 @@ export async function startRuntime({
 
   let listeningPort = 0;
   let lastVerifiedUpdateAsset: { url: string; fileName: string; sha256?: string } | null = null;
+  const configuredUpdateFeed = () => process.env.CREAONE_UPDATE_FEED_URL ?? store.updateConfig().feedUrl;
+  const pendingUpdateChecks = new Map<string, Promise<UpdateCheckResult>>();
+  let updateFeedGeneration = 0;
+  const checkAppUpdate = (override?: string): Promise<UpdateCheckResult> => {
+    const url = override ?? configuredUpdateFeed();
+    const generation = updateFeedGeneration;
+    const key = JSON.stringify([generation, url]);
+    const existing = pendingUpdateChecks.get(key);
+    if (existing) return existing;
+    const pending = checkUpdate(url, version, shutdown.signal, updateFetch, {
+      appPath, requireSignature: requireUpdateSignature, publicKeyPem: updatePublicKeyPem,
+      allowEnvKeyOverride: !requireUpdateSignature,
+    }).then(result => {
+      if (shutdown.signal.aborted || generation !== updateFeedGeneration) {
+        throw new ApiError(40901, '更新源已变更，请重新检查');
+      }
+      lastVerifiedUpdateAsset = result.download;
+      if (url === configuredUpdateFeed()) {
+        store.saveUpdateCheckTime(url, Date.parse(result.checkedAt));
+        onUpdateChecked?.(result);
+      }
+      return result;
+    }).finally(() => pendingUpdateChecks.delete(key));
+    pendingUpdateChecks.set(key, pending);
+    return pending;
+  };
+
 
   async function route(req: IncomingMessage, res: ServerResponse) {
     if (!isLoopbackHostHeader(req.headers.host, listeningPort)) {
@@ -899,10 +931,16 @@ export async function startRuntime({
 
     if (await handleSystemRoutes({
       req, res, method, resource, id, action, count,
-      version, appPath, requireUpdateSignature, updatePublicKeyPem,
-      store, agent, browser, updateFetch,
-      shutdownSignal: shutdown.signal,
-      setLastVerifiedUpdateAsset: asset => { lastVerifiedUpdateAsset = asset; },
+      store, agent, browser, checkAppUpdate,
+      onUpdateConfigChanged: feedChanged => {
+        if (feedChanged) {
+          updateFeedGeneration++;
+          lastVerifiedUpdateAsset = null;
+          store.clearUpdateCheckTime();
+          onUpdateChecked?.(null);
+        }
+        onUpdateConfigChanged?.();
+      },
       disableBackgroundSummaries: () => loop.disableBackgroundSummaries(),
     })) return;
 
@@ -969,6 +1007,11 @@ export async function startRuntime({
   return {
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     desktopConfig: () => store.desktopConfig(),
+    updateCheckPreferences: () => ({
+      enabled: store.updateConfig().autoCheckOnStartup,
+      lastCheckedAt: store.updateCheckTime(configuredUpdateFeed()),
+    }),
+    checkAppUpdate,
     pendingApprovalIds: () => pendingApprovalTargets().map(row => row.approvalId),
     pendingApprovalTargets,
     verifyUpdateAsset(asset) {

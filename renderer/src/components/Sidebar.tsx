@@ -474,7 +474,7 @@ export const Sidebar: React.FC = () => {
                   <button
                     type="button"
                     className="update-banner-close"
-                    title="本轮不再提醒"
+                    title="此版本不再提醒"
                     aria-label="关闭更新提醒"
                     onClick={dismissUpdateBanner}
                   >

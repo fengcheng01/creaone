@@ -10,12 +10,9 @@ import type { AgentLoop } from '../agent-loop.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { readBody, send } from '../http-helpers.ts';
 import type { OrchestratorEngine } from '../orchestrator.ts';
-import { checkUpdate } from '../updater.ts';
-import type { UpdateFetcher } from '../updater.ts';
+import type { UpdateCheckResult } from '../../shared/contract.ts';
 import type { DagWorkflowEngine } from '../workflow-dag-engine.ts';
 import type { WorkflowPipelineEngine } from '../workflow-pipeline.ts';
-
-export type VerifiedUpdateAsset = { url: string; fileName: string; sha256?: string } | null;
 
 export interface StorageRouteContext {
   req: IncomingMessage;
@@ -145,19 +142,14 @@ export interface SystemRouteContext {
   id: string | undefined;
   action: string | undefined;
   count: number;
-  version: string;
-  appPath?: string;
-  requireUpdateSignature?: boolean;
-  updatePublicKeyPem?: string;
   store: Store;
   agent: {
     gate: { resolve: AgentLoop['gate']['resolve'] };
     revertSnapshot: (snapshotId: string, force: boolean) => Promise<unknown>;
   };
   browser: BrowserManager;
-  updateFetch: UpdateFetcher | undefined;
-  shutdownSignal: AbortSignal;
-  setLastVerifiedUpdateAsset: (asset: VerifiedUpdateAsset) => void;
+  checkAppUpdate: (feedUrl?: string) => Promise<UpdateCheckResult>;
+  onUpdateConfigChanged: (feedChanged: boolean) => void;
   disableBackgroundSummaries?: () => void;
 }
 
@@ -165,8 +157,7 @@ export interface SystemRouteContext {
 export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boolean> {
   const {
     req, res, method, resource, id, action, count,
-    version, appPath, requireUpdateSignature, updatePublicKeyPem,
-    store, agent, browser, updateFetch, shutdownSignal, setLastVerifiedUpdateAsset, disableBackgroundSummaries,
+    store, agent, browser, checkAppUpdate, onUpdateConfigChanged, disableBackgroundSummaries,
   } = ctx;
 
   if (resource === 'scenes') {
@@ -197,24 +188,17 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
   }
   if (resource === 'app' && count === 3 && id === 'update') {
     if (action === 'config' && method === 'GET') { send(res, store.updateConfig()); return true; }
-    if (action === 'config' && method === 'PATCH') { send(res, store.patchUpdateConfig(await readBody(req, updatePatchSchema))); return true; }
+    if (action === 'config' && method === 'PATCH') {
+      const patch = await readBody(req, updatePatchSchema);
+      const previous = store.updateConfig();
+      const config = store.patchUpdateConfig(patch);
+      onUpdateConfigChanged(previous.feedUrl !== config.feedUrl);
+      send(res, config);
+      return true;
+    }
     if (action === 'check' && method === 'POST') {
       const { feedUrl } = await readBody(req, updateCheckSchema);
-      const url = feedUrl ?? process.env.CREAONE_UPDATE_FEED_URL ?? store.updateConfig().feedUrl;
-      const checked = await checkUpdate(url, version, shutdownSignal, updateFetch, {
-        appPath,
-        requireSignature: requireUpdateSignature,
-        publicKeyPem: updatePublicKeyPem,
-        allowEnvKeyOverride: !requireUpdateSignature,
-      });
-      setLastVerifiedUpdateAsset(checked.download
-        ? {
-            url: checked.download.url,
-            fileName: checked.download.fileName,
-            ...(checked.download.sha256 ? { sha256: checked.download.sha256 } : {}),
-          }
-        : null);
-      send(res, checked);
+      send(res, await checkAppUpdate(feedUrl));
       return true;
     }
   }

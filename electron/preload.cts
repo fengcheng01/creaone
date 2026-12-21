@@ -1,6 +1,7 @@
 type Host = import('../src/shared/contract.ts').CreaOneHostBridge;
 type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
 type InstallProgress = import('../src/shared/contract.ts').UpdateInstallProgress;
+type UpdateCheckResult = import('../src/shared/contract.ts').UpdateCheckResult;
 type UpdateTaskState = import('../src/shared/contract.ts').UpdateTaskState;
 type TaskTarget = import('../src/shared/contract.ts').TaskNavigationTarget;
 type WorkbenchVisibilitySnapshot = import('../src/shared/contract.ts').WorkbenchVisibilitySnapshot;
@@ -160,6 +161,12 @@ const bridge: Host = {
     const listener = (...args: unknown[]) => onProgress(args[1] as InstallProgress);
     ipcRenderer.on('creaone:update-install-progress', listener);
     return pending.finally(() => ipcRenderer.removeListener('creaone:update-install-progress', listener));
+  },
+  getUpdateCheckResult: () => ipcRenderer.invoke('creaone:update-check-result'),
+  onUpdateCheckResult: listener => {
+    const receive = (_event: unknown, result: UpdateCheckResult | null) => listener(result);
+    ipcRenderer.on('creaone:update-check-result', receive);
+    return () => ipcRenderer.removeListener('creaone:update-check-result', receive);
   },
   getUpdateState: () => ipcRenderer.invoke('creaone:update-state'),
   onUpdateState: listener => {

@@ -3395,6 +3395,22 @@ export class Store extends DatabaseConnection {
     return config;
   }
 
+  updateCheckTime(feedUrl: string): number | null {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='update_last_check'");
+    if (!row) return null;
+    const stamp = JSON.parse(row.value) as { feedUrl: string; checkedAt: number };
+    return stamp.feedUrl === feedUrl && Number.isFinite(stamp.checkedAt) ? stamp.checkedAt : null;
+  }
+
+  saveUpdateCheckTime(feedUrl: string, checkedAt: number): void {
+    this.run("INSERT INTO app_settings VALUES ('update_last_check',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify({ feedUrl, checkedAt }));
+  }
+
+  clearUpdateCheckTime(): void {
+    this.run("DELETE FROM app_settings WHERE key='update_last_check'");
+  }
+
   desktopConfig(): DesktopConfig {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='desktop_config'");
     return row ? desktopConfigSchema.parse(JSON.parse(row.value)) : { ...DEFAULT_DESKTOP_CONFIG };

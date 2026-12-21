@@ -77,7 +77,7 @@ export const AboutUpdateTab: React.FC = () => {
     }
   };
 
-  /** 保存启动自检配置（更新源由部署方配置，界面不展示） */
+  /** 保存自动检查配置（更新源由部署方配置，界面不展示） */
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     await saveUpdateConfig({ autoCheckOnStartup: autoCheckInput });
@@ -326,7 +326,7 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
       )}
 
-      {/* 3. 更新源与启动检查配置 */}
+      {/* 3. 更新源与自动检查配置 */}
       <form className="ext-card" onSubmit={handleSaveConfig}>
         <div className="ext-top">
           <strong>更新源与自动检测配置</strong>
@@ -345,7 +345,7 @@ export const AboutUpdateTab: React.FC = () => {
               onChange={(e) => setAutoCheckInput(e.target.checked)}
               style={{ accentColor: "var(--accent)" }}
             />
-            <span>启动桌面端并连接本地 Runtime 后自动静默检查一次更新</span>
+            <span>桌面端自动检查更新（默认每 4 小时，只提醒，不自动下载）</span>
           </label>
         </div>
 

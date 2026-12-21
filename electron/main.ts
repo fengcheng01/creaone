@@ -10,7 +10,7 @@ import { inspectDeliverable, serializeDeliverableError } from '../src/runtime/de
 import { basename, extname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, safeStorage, screen, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, safeStorage, screen, shell, Tray } from 'electron';
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
@@ -24,6 +24,7 @@ import { createKeychain } from './keychain.ts';
 import { saveTaskHistoryCsv } from './task-history-export.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
 import { createUpdateFetcher } from './update-fetcher.ts';
+import { createBackgroundUpdateScheduler } from './background-update-scheduler.ts';
 import { acknowledgeMacUpdateReady, createUpdateInstaller } from './update-installer.ts';
 import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
@@ -44,7 +45,7 @@ import {
 } from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
-import type { TaskNavigationTarget, TaskNotificationSettings, UpdateTaskState, WorkbenchRestoreDiagSample } from '../src/shared/contract.ts';
+import type { TaskNavigationTarget, TaskNotificationSettings, UpdateCheckResult, UpdateTaskState, WorkbenchRestoreDiagSample } from '../src/shared/contract.ts';
 
 let window: BrowserWindow | undefined;
 let windowRestoreController: WorkbenchRestoreController | undefined;
@@ -78,6 +79,12 @@ let metricsTraceTimer: NodeJS.Timeout | undefined;
 let unsubscribeRuntimeActivity: (() => void) | undefined;
 let traySleepRequestId = 0;
 let updateTaskState: UpdateTaskState | null = null;
+let latestUpdateCheck: UpdateCheckResult | null = null;
+let backgroundUpdateScheduler: ReturnType<typeof createBackgroundUpdateScheduler> | undefined;
+
+function wakeUpdateChecks() {
+  backgroundUpdateScheduler?.wake();
+}
 let updateTaskSequence = 0;
 let pendingTraySleep: {
   id: number;
@@ -96,7 +103,9 @@ function writeCrashLog(event: string, detail: object) {
 
 /** 主进程持有的更新快照：托盘释放窗口后新窗口仍能恢复下载/安装进度与入口。 */
 function publishUpdateTaskState(next: UpdateTaskState | null) {
+  const changedBusy = updateTaskBusy(updateTaskState) !== updateTaskBusy(next);
   updateTaskState = next;
+  if (changedBusy) backgroundUpdateScheduler?.refresh();
   if (!window || window.isDestroyed()) return;
   window.webContents.send('creaone:update-state', next);
 }
@@ -334,6 +343,7 @@ async function createWorkbenchWindow() {
     });
     target.on('restore', () => {
       restoreController.onRestore();
+      wakeUpdateChecks();
     });
     // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
     if (devTools && !dev) attachDevTools(target.webContents, process.platform);
@@ -405,6 +415,7 @@ function showWindow() {
   markApprovalWorkbenchForeground();
   markTaskWorkbenchActive();
   if (quitting) return;
+  wakeUpdateChecks();
   const existing = window;
   if (existing && !existing.isDestroyed()) {
     windowRestoreController?.onBeforeShowFromTray();
@@ -1004,6 +1015,10 @@ function setupIpc() {
     }
     return result;
   });
+  ipcMain.handle('creaone:update-check-result', event => {
+    trusted(event);
+    return latestUpdateCheck;
+  });
   ipcMain.handle('creaone:update-state', event => {
     trusted(event);
     return updateTaskState;
@@ -1058,6 +1073,14 @@ async function bootstrap() {
     host: { ...createKeychain(safeStorage), browser }, appPath: app.getAppPath(), version: app.getVersion(),
     updateFetch: createUpdateFetcher(),
     requireUpdateSignature: app.isPackaged,
+    onUpdateChecked(result) {
+      latestUpdateCheck = result;
+      if (result) backgroundUpdateScheduler?.refresh();
+      if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send('creaone:update-check-result', result);
+      }
+    },
+    onUpdateConfigChanged: () => backgroundUpdateScheduler?.refresh(),
   });
   const health = await fetch(runtime.config.baseUrl + '/health', { signal: AbortSignal.timeout(5000) });
   if (!health.ok || (await health.json() as { code?: number }).code !== 0) throw new Error('本机运行时未就绪');
@@ -1093,6 +1116,15 @@ async function bootstrap() {
     writeCrashLog('global-shortcut-register-failed', { accelerator });
   });
   shortcutBinding.apply(runtime.desktopConfig().globalShortcut);
+  backgroundUpdateScheduler = createBackgroundUpdateScheduler({
+    readPreferences: () => {
+      const prefs = runtime!.updateCheckPreferences();
+      return { ...prefs, enabled: prefs.enabled && !quitting && !updateTaskBusy(updateTaskState) };
+    },
+    check: async () => { await runtime!.checkAppUpdate(); },
+  });
+  powerMonitor.on('resume', wakeUpdateChecks);
+  backgroundUpdateScheduler.start();
   await createWorkbenchWindow();
 }
 
@@ -1111,6 +1143,8 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    backgroundUpdateScheduler?.dispose();
+    if (backgroundUpdateScheduler) powerMonitor.off('resume', wakeUpdateChecks);
     trayLowMemory?.dispose();
     unsubscribeRuntimeActivity?.();
     if (activityChangeTimer) clearTimeout(activityChangeTimer);

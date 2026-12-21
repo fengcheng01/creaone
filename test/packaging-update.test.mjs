@@ -1308,3 +1308,61 @@ test('下载目标为同名目录时保留原目录及内容', async t => {
   assert.equal(readFileSync(join(path, 'keep'), 'utf8'), '保留');
   assert.deepEqual(readdirSync(directory), ['test.dmg']);
 });
+
+test('后台和手动检查共用取数，成功时间重启后可用，改源则丢弃旧结果', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-update-schedule-')));
+  let runtime;
+  let requests = 0;
+  let changed = 0;
+  const published = [];
+  const url = 'https://updates.example.test/check.json';
+  const options = {
+    home, host: createKeychain(), externalHarnesses: [], islandBridgePath: null,
+    updateFetch: async candidate => {
+      requests++;
+      return { ok: true, status: 200, url: candidate,
+        text: async () => JSON.stringify({ version: '9.9.9', notes: '更新提醒测试' }) };
+    },
+    onUpdateChecked: result => published.push(result),
+    onUpdateConfigChanged: () => changed++,
+  };
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  runtime = await startRuntime(options);
+  const config = body => fetch(runtime.config.baseUrl + '/app/update/config', {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(5_000),
+  }).then(response => response.json());
+  assert.equal((await config({ feedUrl: url })).code, 0);
+  assert.deepEqual(runtime.updateCheckPreferences(), { enabled: true, lastCheckedAt: null });
+  const background = runtime.checkAppUpdate();
+  const manual = runtime.checkAppUpdate();
+  assert.equal(background, manual);
+  const result = await background;
+  assert.equal(requests, 1);
+  assert.equal(result.hasUpdate, true);
+  assert.equal(published.at(-1), result);
+  const time = Date.parse(result.checkedAt);
+  assert.equal(runtime.updateCheckPreferences().lastCheckedAt, time);
+
+  await runtime.close();
+  runtime = await startRuntime(options);
+  assert.deepEqual(runtime.updateCheckPreferences(), { enabled: true, lastCheckedAt: time });
+  assert.equal((await config({ autoCheckOnStartup: false })).code, 0);
+  assert.deepEqual(runtime.updateCheckPreferences(), { enabled: false, lastCheckedAt: time });
+  const explicit = await fetch(runtime.config.baseUrl + '/app/update/check', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+    body: '{}', signal: AbortSignal.timeout(5_000),
+  }).then(response => response.json());
+  assert.equal(explicit.data.hasUpdate, true);
+  assert.equal(requests, 2, '关闭自动检查不影响手动检查');
+
+  assert.equal((await config({ feedUrl: url + '?other' })).code, 0);
+  assert.equal(changed, 3);
+  assert.equal(published.at(-1), null);
+  assert.deepEqual(runtime.updateCheckPreferences(), { enabled: false, lastCheckedAt: null });
+});

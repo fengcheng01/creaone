@@ -2971,6 +2971,8 @@ export interface CreaOneHostBridge {
   /** 退出工作台并启动已下载的安装包完成升级；安装准备进度通过回调回报。 */
   installUpdate?(filePath: string, onProgress?: (progress: UpdateInstallProgress) => void, version?: string): Promise<UpdateInstallResult>;
   /** 主进程当前持有的下载/安装状态；新窗口在重新订阅前先查询一次。 */
+  getUpdateCheckResult?(): Promise<UpdateCheckResult | null>;
+  onUpdateCheckResult?(listener: (result: UpdateCheckResult | null) => void): () => void;
   getUpdateState?(): Promise<UpdateTaskState | null>;
   onUpdateState?(listener: (state: UpdateTaskState | null) => void): () => void;
   /** 打开已校验的安装包，供无法自动安装时手动完成升级。 */

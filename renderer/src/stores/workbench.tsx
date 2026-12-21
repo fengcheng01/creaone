@@ -459,7 +459,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [browserBusy, setBrowserBusy] = useState(false);
   const [updateConfig, setUpdateConfig] = useState<UpdateConfig | null>(null);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
-  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
+    try { return localStorage.getItem("creaone.update.dismissedVersion"); } catch { return null; }
+  });
+  const updateBannerDismissed = Boolean(updateCheckResult?.hasUpdate
+    && dismissedUpdateVersion === updateCheckResult.latestVersion);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [savingUpdateConfig, setSavingUpdateConfig] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -833,7 +837,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const restoredUpdateVersion =
     appUpdateDownload && appUpdateDownload.phase !== "idle" ? appUpdateDownload.version : null;
   useEffect(() => {
-    if (!restoredUpdateVersion) return;
+    if (!restoredUpdateVersion || window.creaoneHost?.getUpdateCheckResult) return;
     if (updateCheckResult || checkingUpdate || updateError) return;
     // 开启启动自动检查时由启动检查负责填充结果，这里只补关闭自动检查的场景。
     if (!updateConfig || updateConfig.autoCheckOnStartup) return;
@@ -844,7 +848,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (cancelled) return;
         setUpdateCheckResult(res);
         setUpdateError(null);
-        if (res.hasUpdate) setUpdateBannerDismissed(false);
+
       })
       .catch(() => {
         // 补查失败不打断主进程继续下载或安装。
@@ -2648,8 +2652,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, [activeSessionId, runtimeStatus, refreshApprovalsFromSignal, refreshTurnInput]);
 
+  /** 桌面检查由主进程负责；先订阅，再取快照，托盘重建后也不会漏掉已完成的检查。 */
+  useEffect(() => {
+    const host = window.creaoneHost;
+    if (!host?.getUpdateCheckResult || !host.onUpdateCheckResult) return;
+    let active = true;
+    let receivedEvent = false;
+    const stop = host.onUpdateCheckResult(result => {
+      receivedEvent = true;
+      if (!active) return;
+      setUpdateCheckResult(result);
+      setUpdateError(null);
+    });
+    void host.getUpdateCheckResult().then(result => {
+      if (active && !receivedEvent && result) setUpdateCheckResult(result);
+    }).catch(() => {});
+    return () => { active = false; stop(); };
+  }, []);
+
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {
+    if (window.creaoneHost?.getUpdateCheckResult && window.creaoneHost.onUpdateCheckResult) return;
     if (runtimeStatus !== "online" || !updateConfig || startupUpdateCheckedRef.current) return;
     startupUpdateCheckedRef.current = true;
     if (!updateConfig.autoCheckOnStartup) return;
@@ -2661,9 +2684,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (cancelled) return;
         setUpdateCheckResult(res);
         setUpdateError(null);
-        if (res.hasUpdate) {
-          setUpdateBannerDismissed(false);
-        }
+
       })
       .catch(() => {
         // 启动静默检查失败时不弹窗、不打扰用户
@@ -6265,8 +6286,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /* -------------------- Wave 2：轻量检查更新动作 -------------------- */
 
   const dismissUpdateBanner = useCallback(() => {
-    setUpdateBannerDismissed(true);
-  }, []);
+    const version = updateCheckResult?.latestVersion;
+    if (!version) return;
+    setDismissedUpdateVersion(version);
+    try { localStorage.setItem("creaone.update.dismissedVersion", version); } catch { /* 无本地存储时本窗口仍生效。 */ }
+  }, [updateCheckResult?.latestVersion]);
 
   /** 保存更新源与启动检查配置 */
   const saveUpdateConfig = useCallback(
@@ -6385,7 +6409,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setUpdateCheckResult(res);
         setUpdateError(null);
         if (res.hasUpdate) {
-          setUpdateBannerDismissed(false);
           if (!silent) {
             pushToast(`发现新版本 v${res.latestVersion.replace(/^v/i, "")}`);
           }
