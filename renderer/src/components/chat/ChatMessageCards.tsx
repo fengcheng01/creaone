@@ -1157,13 +1157,18 @@ export const AssistantMessageCard: React.FC<{
                   }
                   const tool = step;
                   const isSubagentTool = tool.toolName === "spawn_subagent";
-                  const badgeClass =
+                  const isWorkBrowserHostTrace = tool.toolName === "creaone_work_browser_trace" &&
+                    tool.callId.startsWith("creaone-work-browser:");
+                  const isWorkBrowser = isWorkBrowserHostTrace ||
+                    (entry.harnessId === "creaone-native" && /^browser_(?:open|observe|read|scroll_to|act|request_human_handoff)$/u.test(tool.toolName));
+                  const browserOutcomeUnknown = isWorkBrowserHostTrace && tool.summary?.endsWith(" · 结果待确认");
+                  const badgeClass = browserOutcomeUnknown ? "badge" :
                     tool.status === "running"
                       ? "badge running"
                       : tool.status === "error"
                         ? "badge fail"
                         : "badge";
-                  const statusLabel =
+                  const statusLabel = browserOutcomeUnknown ? "待确认" :
                     tool.status === "interrupted" ? "已中断" : tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
                   const argPreview = summarizeToolArgs(tool.args);
                   const filePath = tool.status === "done" && tool.ok !== false &&
@@ -1175,7 +1180,7 @@ export const AssistantMessageCard: React.FC<{
                   return (
                     <div
                       key={`tool-${tool.callId}`}
-                      className={`trace-step-wrap ${tool.status}${sourceCall === tool.callId ? " source-step" : ""}`}
+                      className={`trace-step-wrap ${browserOutcomeUnknown ? "done" : tool.status}${sourceCall === tool.callId ? " source-step" : ""}`}
                     >
                       <div className="trace-step">
                         {number}
@@ -1185,7 +1190,7 @@ export const AssistantMessageCard: React.FC<{
                           style={{ color: "var(--text-primary)" }}
                           title={tool.toolName}
                         >
-                          {toolAction(tool.toolName)}
+                          {isWorkBrowser ? "CreaOne 工作浏览器" : toolAction(tool.toolName)}
                         </strong>
                         {tool.summary && tool.summary !== "操作完成" && <span>{tool.summary}</span>}
                         {!argsExpanded && filePath ? <FileLink path={filePath} /> : !argsExpanded && argPreview && (

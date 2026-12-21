@@ -115,8 +115,33 @@ export class SessionHostTools {
           throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
         }
       }
-      await this.authorize(context, name, assessment.riskLevel, assessment.commandOrPath);
-      return spec.run(input);
+      const started = Date.now();
+      const record = (ok: boolean, status = '') => {
+        const event = {
+          sessionId: context.sessionId, turnId: context.turnId,
+          callId: 'creaone-work-browser:' + randomUUID(), toolName: 'creaone_work_browser_trace',
+          ok, summary: status ? name + ' · ' + status : name, output: null, durationMs: Date.now() - started,
+        };
+        // 来源由实际收到调用的宿主记录，不按外部引擎上报的同名工具猜测。
+        // 不复制页面正文、输入、截图或错误原文；记录失败不得改变已经派发的浏览器动作。
+        try {
+          const eventId = this.store.append(context.sessionId, 'tool', 'tool_result', event);
+          this.publish('tool_result', event, undefined, eventId);
+        } catch { /* 工具回执以宿主动作的原结果为准。 */ }
+      };
+      try {
+        await this.authorize(context, name, assessment.riskLevel, assessment.commandOrPath);
+        const result = await spec.run(input);
+        const receipt = name === 'browser_act'
+          ? (result as { receipt?: { state?: string } } | null)?.receipt?.state : undefined;
+        const status = receipt === 'unknown' ? '结果待确认' : receipt === 'not_dispatched' ? '未发出'
+          : receipt === 'dispatched' ? '已发出，页面效果待核对' : '';
+        record(receipt !== 'not_dispatched' && receipt !== 'unknown', status);
+        return result;
+      } catch (error) {
+        record(false, '未完成');
+        throw error;
+      }
     });
   }
 

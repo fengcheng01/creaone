@@ -32,6 +32,8 @@ test('外部引擎通过会话 MCP 直接导出 Word 并使用工作浏览器', 
     },
     async probe() { return { id: 'codex' }; },
     async run(request, callbacks) {
+      assert.match(request.systemAppend, /优先使用 CreaOne 工作浏览器/u);
+      assert.equal(request.input.content, '导出报告并查看网页');
       const server = request.mcpServers?.[ORCHESTRATOR_MCP_NAME];
       assert.ok(server, '外部 Master 应收到 CreaOne 会话 MCP');
       let sequence = 0;
@@ -113,6 +115,8 @@ test('外部引擎通过会话 MCP 直接导出 Word 并使用工作浏览器', 
     workspaceId: 'personal', scene: 'office', permissionMode: 'full', title: '外部引擎办公',
   });
   const route = '/sessions/' + session.id;
+  const updated = await api(route, 'PATCH', { preferWorkBrowser: true });
+  assert.equal(updated.preferWorkBrowser, true);
   const started = await api(route + '/messages', 'POST', { harnessId: 'codex', content: '导出报告并查看网页' });
   let terminal;
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -131,6 +135,10 @@ test('外部引擎通过会话 MCP 直接导出 Word 并使用工作浏览器', 
   assert.ok(events.some(event => event.type === 'snapshot_created' &&
     event.payload.turnId === started.turnId && event.payload.snapshot.filePath === exported.filePath));
   assert.ok(events.some(event => event.type === 'browser_state_updated' && event.payload.url === 'https://example.test/project'));
+  const source = events.filter(event => event.type === 'tool_result' && event.payload.toolName === 'creaone_work_browser_trace');
+  assert.deepEqual(source.map(event => event.payload.summary), ['browser_open', 'browser_observe']);
+  assert.ok(source.every(event => event.payload.turnId === started.turnId &&
+    event.payload.callId.startsWith('creaone-work-browser:') && event.payload.output === null));
 });
 
 test('外部引擎的办公与浏览器工具遵守审批和插件开关', { timeout: 10000 }, async t => {

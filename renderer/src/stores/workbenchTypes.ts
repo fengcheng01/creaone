@@ -183,6 +183,8 @@ export interface WorkbenchContextValue {
   deleteSession: (sessionId: string) => Promise<void>;
   switchScene: (scene: SceneType) => Promise<void>;
   switchPermissionMode: (mode: PermissionMode) => Promise<void>;
+  savingWorkBrowserPreference: boolean;
+  setWorkBrowserPreference: (prefer: boolean) => Promise<void>;
 
   // 对话消息、输入与流式控制
   chatEntries: ChatEntry[];

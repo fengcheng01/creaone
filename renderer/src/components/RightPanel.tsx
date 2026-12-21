@@ -119,6 +119,9 @@ export const RightPanel: React.FC = () => {
     browserState,
     browserBusy,
     refreshBrowserState,
+    savingWorkBrowserPreference,
+    setWorkBrowserPreference,
+    activeHarnessInfo,
     openBrowserUrl,
     observeBrowser,
     actBrowser,
@@ -1452,6 +1455,22 @@ export const RightPanel: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                <label className="browser-preference-toggle">
+                  <input
+                    type="checkbox"
+                    checked={activeSession?.preferWorkBrowser === true}
+                    disabled={!activeSession || savingWorkBrowserPreference}
+                    onChange={(event) => void setWorkBrowserPreference(event.currentTarget.checked)}
+                  />
+                  <span>优先使用 CreaOne 工作浏览器</span>
+                </label>
+                <p className="browser-preference-note">
+                  按会话保存，从下一条普通消息起生效。不限制其它工具，也不改变审批。
+                  {activeSession && browserState?.supported === false ? " 当前运行环境不提供工作浏览器。"
+                    : activeSession && !activeHarnessInfo.capabilities.supportsOfficeAndBrowser
+                      ? " 当前 Agent 未报告工作浏览器工具支持。" : ""}
+                </p>
 
                 {/* 双会话模式切换分段开关 */}
                 <div className="browser-mode-switch" role="tablist" aria-label="浏览器会话隔离模式">

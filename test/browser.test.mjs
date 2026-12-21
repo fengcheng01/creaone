@@ -121,6 +121,42 @@ test('浏览器 REST 隔离两个会话并拒绝过期观察及危险协议', as
   assert.equal((await raw(path)).status, 404);
 });
 
+test('工作浏览器偏好按会话生效，并可关闭且不改工作浏览器权限', { timeout: 15000 }, async t => {
+  const prompts = new Map();
+  const { api, session } = await setup(t, ({ body, task, write }) => {
+    prompts.set(task, body.messages[0].content);
+    write({ content: '完成' }, 'stop');
+    return true;
+  });
+  const a = await session();
+  const b = await session();
+  const updated = await api(a, 'PATCH', { preferWorkBrowser: true });
+  assert.equal(updated.preferWorkBrowser, true);
+  const send = async (path, content) => {
+    const accepted = await api(path + '/messages', 'POST', { content });
+    for (let i = 0; i < 120; i++) {
+      const events = await api(path + '/events');
+      const terminal = events.find(event => event.payload.turnId === accepted.turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) {
+        assert.equal(terminal.type, 'turn_completed', JSON.stringify(terminal));
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('没有收到轮次完成事件：' + content);
+  };
+  await send(a, '首选工作浏览器');
+  await send(b, '另一会话不继承');
+  assert.match(prompts.get('首选工作浏览器'), /优先使用 CreaOne 工作浏览器/u);
+  assert.doesNotMatch(prompts.get('另一会话不继承'), /优先使用 CreaOne 工作浏览器/u);
+  const disabled = await api(a, 'PATCH', { preferWorkBrowser: false });
+  assert.equal(Boolean(disabled.preferWorkBrowser), false);
+  assert.equal(disabled.permissionMode, updated.permissionMode);
+  await send(a, '关闭本会话偏好');
+  assert.doesNotMatch(prompts.get('关闭本会话偏好'), /优先使用 CreaOne 工作浏览器/u);
+});
+
 test('人工接管开始后拒绝关闭网页并保留接管状态', async () => {
   const browser = memoryBrowser();
   const manager = new BrowserManager({

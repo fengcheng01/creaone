@@ -30,6 +30,7 @@ import {
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
+import { workBrowserPreference } from './browser-preference.ts';
 import type { AttachmentStore } from './attachments.ts';
 import {
   buildImageParts, buildPromptText, defaultAttachmentPrompt, normalizeAttachments, pathAttachment, unsupportedImagePrompt,
@@ -1078,6 +1079,7 @@ export class AgentLoop {
         : '';
     return [
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
+      depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',

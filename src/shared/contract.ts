@@ -1343,8 +1343,10 @@ export const schemas = {
     createWorkspace: z.boolean().optional(),
     mode: z.enum(['resume', 'history']),
   }),
-  sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(), permissionMode: permissionModeSchema.optional() })
-    .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined, '至少提供一个待更新字段'),
+  sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(),
+    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional() })
+    .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined ||
+      input.preferWorkBrowser !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('supplement'), id, turnId: id }),
@@ -1520,6 +1522,8 @@ export interface Session {
   updatedAt: string;
   stats: SessionStats;
   summaryText?: string | null;
+  /** 用户选择的提示偏好，不是工具权限。 */
+  preferWorkBrowser?: boolean;
   compactedBeforeSeq?: number;
   activeHarness?: HarnessId;
   activeModel?: string;

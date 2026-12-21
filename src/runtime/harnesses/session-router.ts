@@ -38,6 +38,7 @@ import type {
   HarnessTurnSourceEvidence, TurnSignal,
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
+import { workBrowserPreference } from '../browser-preference.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 
@@ -883,6 +884,7 @@ export class SessionRouter {
       .map(skill => skill.name + '\n' + (skill.description || skill.contentMd)).join('\n\n').slice(0, 2000);
     return [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
+      depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       buildMemoryContext(this.store, session.workspaceId),
       selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
       attached.length && '用户附加文件：\n' + attached.join('\n'),

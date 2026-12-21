@@ -4979,6 +4979,20 @@ html[data-theme="dark"] .model-source-badge.builtin {
   flex-wrap: wrap;
 }
 
+.browser-preference-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 0 3px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.browser-preference-toggle input { margin: 0; }
+.browser-preference-note {
+  margin: 0 0 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
 .browser-mode-switch {
   display: grid;
   grid-template-columns: 1fr 1fr;

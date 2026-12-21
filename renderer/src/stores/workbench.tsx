@@ -3284,6 +3284,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, pushToast]
   );
 
+  const browserPreferenceInFlight = useRef(new Set<string>());
+  const [browserPreferenceSaves, setBrowserPreferenceSaves] = useState<string[]>([]);
+  const setWorkBrowserPreference = useCallback(async (prefer: boolean) => {
+    const id = activeSessionId;
+    if (!id || browserPreferenceInFlight.current.has(id)) return;
+    browserPreferenceInFlight.current.add(id);
+    setBrowserPreferenceSaves((prev) => [...prev, id]);
+    try {
+      const updated = await apiClient.updateSession(id, { preferWorkBrowser: prefer });
+      setSessions((prev) => prev.map((s) => s.id === id
+        ? { ...s, preferWorkBrowser: updated.preferWorkBrowser === true } : s));
+    } catch (error) {
+      if (activeSessionIdRef.current === id) {
+        pushToast(error instanceof Error ? error.message : "保存工作浏览器偏好失败", "error");
+      }
+    } finally {
+      browserPreferenceInFlight.current.delete(id);
+      setBrowserPreferenceSaves((prev) => prev.filter((item) => item !== id));
+    }
+  }, [activeSessionId, pushToast]);
+
   /** 切换当前会话权限模式并持久化（按会话生效，绝不污染全局默认） */
   const switchPermissionMode = useCallback(
     async (mode: PermissionMode) => {
@@ -6738,6 +6759,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteSession,
     switchScene,
     switchPermissionMode,
+    savingWorkBrowserPreference: activeSessionId !== null && browserPreferenceSaves.includes(activeSessionId),
+    setWorkBrowserPreference,
 
     chatEntries,
     sourceTask: sourceTask?.sessionId === activeSessionId ? sourceTask : null,
