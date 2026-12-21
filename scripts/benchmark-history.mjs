@@ -146,6 +146,7 @@ void app.whenReady().then(async () => {
   runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [], islandBridgePath: null });
   ipcMain.handle('creaone:runtime', () => runtime.config);
   ipcMain.handle('creaone:platform', () => ({ platform: process.platform, version: app.getVersion() }));
+  ipcMain.handle('creaone:update-workbench-ready', () => false);
   win = new BrowserWindow({ width: 1280, height: 800, useContentSize: true, webPreferences: {
     preload: resolve('electron/dist/electron/preload.cjs'), backgroundThrottling: false, contextIsolation: true, sandbox: true,
   } });

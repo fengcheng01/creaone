@@ -302,6 +302,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // 2. Runtime 连接状态
   const [runtimeStatus, setRuntimeStatus] = useState<"connecting" | "online" | "offline">("connecting");
+  /** 首屏会话与全局配置加载完成、界面已可交互；macOS 更新就绪回执以此为准。 */
+  const [workbenchReady, setWorkbenchReady] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [runtimeBaseUrl, setRuntimeBaseUrl] = useState("");
   const [health, setHealth] = useState<HealthData | null>(null);
@@ -462,6 +464,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const startupUpdateCheckedRef = useRef(false);
+  const updateReadyAcknowledgedRef = useRef(false);
 
   const skillsRef = useRef<ExtensionSkill[]>(skills);
   skillsRef.current = skills;
@@ -1303,9 +1306,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [history.before, history.loading, loadingSessionMessages, pushToast, updateUsage]);
 
-  /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
-  const loadSessionDetail = useCallback(async (sessionId: string, options?: { preserveHistory?: boolean }) => {
+  /**
+   * 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态。
+   * 返回首屏历史是否加载成功：历史请求失败返回 false，被更新的会话切换取代时不算失败。
+   */
+  const loadSessionDetail = useCallback(async (sessionId: string, options?: { preserveHistory?: boolean }): Promise<boolean> => {
     const preserveHistory = Boolean(options?.preserveHistory);
+    let historyFailed = false;
+    let historyLoadedCurrent = false;
     const ticket = sessionLoadEpochRef.current!.begin(sessionId);
     sessionDetailAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1416,7 +1424,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     try {
       if (pendingReview.current) await pendingReview.current.catch(() => null);
-      if (!current()) return;
+      // 已被新的会话加载取代：不算首屏历史失败，后续加载会接管界面。
+      if (!current()) return true;
 
       const historyTask = (async () => {
         try {
@@ -1432,6 +1441,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               null,
               turnSnapshot
             );
+            historyLoadedCurrent = current();
             return;
           }
           if (!cached) {
@@ -1441,6 +1451,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               { before: firstPage.before, pages: [] },
               turnSnapshot
             );
+            historyLoadedCurrent = current();
             return;
           }
 
@@ -1478,8 +1489,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ?? reconcileCachedTimeline(cached, fetched, true, sessionId)
             ?? { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } };
           applyMessageSnapshot(timeline, firstPage, timeline.history, turnSnapshot);
+          historyLoadedCurrent = current();
         } catch (err) {
           if (signal.aborted || !current()) return;
+          historyFailed = true;
           pushToast(err instanceof Error ? err.message : "加载会话详情失败", "error");
         } finally {
           if (current()) setLoadingSessionMessages(false);
@@ -1549,21 +1562,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
     } catch (err) {
-      if (!current()) return;
-      const msg = err instanceof Error ? err.message : "加载会话详情失败";
-      pushToast(msg, "error");
+      if (current()) {
+        const msg = err instanceof Error ? err.message : "加载会话详情失败";
+        pushToast(msg, "error");
+      }
     } finally {
       if (sessionDetailAbortRef.current === controller) sessionDetailAbortRef.current = null;
       if (current()) {
         setLoadingSessionData(false);
       }
     }
+    // 任一次当前会话的历史加载成功都补发就绪：启动时首屏失败后，用户切换或重试成功仍可确认新版本可用。
+    if (historyLoadedCurrent) setWorkbenchReady(true);
+    return !historyFailed;
   }, [pushToast, scheduleApprovalResync, setApprovalLoadState, syncPendingApprovalsWithOutcome, updateUsage]);
 
   /** 初始化 / 重连本地 Runtime */
   const reconnectRuntime = useCallback(
     async (overrideConfig?: RuntimeConfig | null) => {
       setRuntimeStatus("connecting");
+      setWorkbenchReady(false);
       setRuntimeError(null);
       try {
         if (overrideConfig !== undefined) {
@@ -1603,12 +1621,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const targetWorkspaceId = firstSession?.workspaceId ?? restoredWorkspace?.id ?? wsList[0]?.id ?? null;
         setActiveWorkspaceId(targetWorkspaceId);
 
+        let firstHistoryLoaded = true;
         if (firstSession) {
           switchActiveSessionId(firstSession.id);
           setActiveScene(firstSession.scene);
           setActivePermissionMode(normalizePermissionMode(firstSession.permissionMode));
           setRightTab(resolveSceneMeta(firstSession.scene, scenesRef.current).defaultRightTab);
-          await loadSessionDetail(firstSession.id);
+          firstHistoryLoaded = await loadSessionDetail(firstSession.id);
         } else {
           switchActiveSessionId(null);
           const ws = wsList.find((w) => w.id === targetWorkspaceId);
@@ -1619,6 +1638,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
 
         await loadGlobalConfigs(targetWorkspaceId);
+        // 空工作区直接放行；有会话时必须等当前会话历史真正加载成功，失败则不回执更新就绪。
+        if (firstHistoryLoaded) setWorkbenchReady(true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "无法连接到本地 Runtime";
         setRuntimeStatus("offline");
@@ -1632,6 +1653,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     void reconnectRuntime();
   }, [reconnectRuntime]);
+
+  /**
+   * macOS 应用内更新的就绪回执：只有本地 Runtime 在线、首屏会话与全局配置加载完成
+   * 且 React 已渲染出可用工作台后才通知主进程，替换脚本据此清理旧版备份；
+   * 页面能打开但工作台启动失败时不会回执，脚本超时后回滚旧版本。
+   */
+  useEffect(() => {
+    if (runtimeStatus !== "online" || !workbenchReady) return;
+    if (updateReadyAcknowledgedRef.current) return;
+    updateReadyAcknowledgedRef.current = true;
+    void window.creaoneHost?.acknowledgeUpdateReady?.().catch(() => undefined);
+  }, [runtimeStatus, workbenchReady]);
 
   /** 在流式增量到达时本地平滑刷新 Token 生成速度（服务端推送 turn_metrics 后即以服务端为准） */
   const bumpLocalStreamRate = useCallback((sessionId: string, deltaLength: number) => {

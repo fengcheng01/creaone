@@ -327,6 +327,38 @@ test("安装包失效可重新下载、无法自动安装可手动打开，窗�
   assert.match(workbench, /restoredUpdateVersion/u);
 });
 
+test("macOS 更新就绪回执由渲染层在工作台与运行时都就绪后发出", () => {
+  const workbench = readFileSync(
+    new URL("../src/stores/workbench.tsx", import.meta.url),
+    "utf8"
+  );
+  // 只有 Runtime 在线且首屏会话/配置加载完成（workbenchReady）后才回执，并且只回执一次。
+  assert.match(workbench, /if \(runtimeStatus !== "online" \|\| !workbenchReady\) return;/u);
+  assert.match(workbench, /setWorkbenchReady\(false\)/u);
+  assert.match(workbench, /setWorkbenchReady\(true\)/u);
+  assert.match(workbench, /acknowledgeUpdateReady/u);
+  assert.match(workbench, /updateReadyAcknowledgedRef/u);
+  // 首屏历史加载失败时不算就绪；空工作区（无会话）直接放行。
+  assert.match(workbench, /firstHistoryLoaded = await loadSessionDetail\(firstSession\.id\)/u);
+  assert.match(workbench, /if \(firstHistoryLoaded\) setWorkbenchReady\(true\)/u);
+  assert.match(workbench, /historyFailed = true/u);
+  assert.match(workbench, /return !historyFailed/u);
+  // 启动失败后，任一次当前会话历史加载成功（如切换会话）都要补发就绪。
+  assert.match(workbench, /historyLoadedCurrent = current\(\)/u);
+  assert.match(workbench, /if \(historyLoadedCurrent\) setWorkbenchReady\(true\)/u);
+
+  const main = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
+  // 主进程只响应渲染层回执，不再在 createWorkbenchWindow 后自行写就绪标记。
+  assert.match(main, /ipcMain\.handle\('creaone:update-workbench-ready'/u);
+  assert.equal((main.match(/acknowledgeMacUpdateReady\(/gu) ?? []).length, 1);
+
+  const preload = readFileSync(new URL("../../electron/preload.cts", import.meta.url), "utf8");
+  assert.match(preload, /acknowledgeUpdateReady: \(\) => ipcRenderer\.invoke\('creaone:update-workbench-ready'\)/u);
+
+  const contract = readFileSync(new URL("../../src/shared/contract.ts", import.meta.url), "utf8");
+  assert.match(contract, /acknowledgeUpdateReady\?\(\): Promise<boolean>;/u);
+});
+
 test("动作回执在面板上区分已发出、未发出与结果未知，不把未知说成失败或成功", () => {
   const at = "2026-12-19T00:00:00.000Z";
   assert.equal(

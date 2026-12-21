@@ -7,7 +7,7 @@ import { buildProcessMemoryDiagnostic, parsePsProcesses, parseWindowsProcesses }
 import type { SystemProcess } from '../src/shared/desktop-processes.ts';
 import { dataHome, hostPathProtection, realHostPath, registerProtectedRuntimeDir } from '../src/platform/paths.ts';
 import { inspectDeliverable } from '../src/runtime/deliverables.ts';
-import { basename, extname, join } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, safeStorage, screen, shell, Tray } from 'electron';
@@ -24,7 +24,7 @@ import { createKeychain } from './keychain.ts';
 import { saveTaskHistoryCsv } from './task-history-export.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
 import { createUpdateFetcher } from './update-fetcher.ts';
-import { createUpdateInstaller } from './update-installer.ts';
+import { acknowledgeMacUpdateReady, createUpdateInstaller } from './update-installer.ts';
 import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
@@ -887,6 +887,14 @@ function setupIpc() {
     }
     const error = await shell.openPath(verified);
     return error ? { ok: false, error: '无法打开安装包，请手动运行已下载的安装包' } : { ok: true };
+  });
+  ipcMain.handle('creaone:update-workbench-ready', async event => {
+    trusted(event);
+    if (process.platform !== 'darwin' || !app.isPackaged) return false;
+    return acknowledgeMacUpdateReady(
+      join(app.getPath('userData'), 'updates'),
+      resolve(process.execPath, '../../..'),
+    );
   });
 }
 

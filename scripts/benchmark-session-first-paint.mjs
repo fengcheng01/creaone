@@ -618,6 +618,7 @@ void app.whenReady().then(async () => {
     platform: process.platform,
     version: app.getVersion()
   }));
+  ipcMain.handle("creaone:update-workbench-ready", () => false);
   ipcMain.handle("creaone:approval-notifications", () => true);
   ipcMain.handle("creaone:task-notifications", () => true);
   ipcMain.handle("creaone:notification-status", () => ({ supported: false }));

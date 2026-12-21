@@ -20,6 +20,7 @@
     "verify:smoke": "node scripts/verify-smoke.mjs",
     "verify:studio-ui": "npm run build && electron scripts/verify-studio-ui.mjs",
     "verify:session-timing": "npm run build && electron scripts/verify-session-timing.mjs",
+    "verify:update-ready": "npm run build && electron scripts/verify-update-ready.mjs",
     "benchmark:preview-memory": "npm run build:main && electron scripts/benchmark-preview-memory.mjs",
     "benchmark:export": "npm run build:main && electron scripts/benchmark-export.mjs",
     "benchmark:structured": "npm run build:main && electron scripts/benchmark-structured.mjs && electron scripts/benchmark-structured.mjs --table && electron scripts/benchmark-structured.mjs --deep && electron scripts/benchmark-structured.mjs --middle && electron scripts/benchmark-structured.mjs --last",

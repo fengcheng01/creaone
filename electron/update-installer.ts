@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { ClientRequest } from 'electron';
@@ -38,33 +38,110 @@ interface UpdateIncomingResponse {
   on(event: 'close', listener: () => void): void;
 }
 
-/** macOS 替换应用包并重新启动的脚本：新版本已由应用内解压到暂存目录，等旧进程退出后再换，失败时自动回滚保留原安装。 */
+/** macOS 应用内更新的移交记录：新版本成功启动后据此通知替换脚本清理旧版备份。 */
+const macUpdateHandoffFile = 'pending-mac-update.json';
+
+/**
+ * macOS 替换应用包并重新启动的脚本：新版本已由应用内解压到暂存目录，等旧进程退出后再换。
+ * 旧版本备份保留到新版本写出就绪标记后才清理；启动请求失败或超时未就绪时自动回滚旧版本。
+ */
 const macInstallScript = `#!/bin/sh
 # 由 CreaOne 应用内更新写入：等待旧进程退出，用已暂存的新应用包替换安装目录后重新启动。
-pid="$1"; staged="$2"; target="$3"; backup="$4"; session="$5"
+pid="$1"; staged="$2"; target="$3"; backup="$4"; session="$5"; record="$6"; checks="$7"
+case "$checks" in ''|*[!0-9]*) checks=120;; esac
+trap 'rm -f "$0"' 0
 waited=0
 while kill -0 "$pid" 2>/dev/null; do
   waited=$((waited + 1))
-  [ "$waited" -le 120 ] || exit 1
+  if [ "$waited" -gt 120 ]; then
+    rm -f "$record"
+    rm -rf "$session"
+    exit 1
+  fi
   sleep 0.5
 done
-[ -x "$staged/Contents/MacOS/CreaOne" ] || { rm -rf "$session"; exit 1; }
-if [ -e "$target" ]; then
-  mv "$target" "$backup" || { rm -rf "$session"; exit 1; }
-fi
-if ! mv "$staged" "$target"; then
+[ -x "$staged/Contents/MacOS/CreaOne" ] || { rm -f "$record"; rm -rf "$session"; exit 1; }
+restore_old() {
+  # 新版本可能仍在运行（如停在启动失败弹窗）并持有单实例锁：先结束它，再换回旧版本。
+  pkill -f "$target/Contents/MacOS/CreaOne" >/dev/null 2>&1 || true
+  waited=0
+  while pgrep -f "$target/Contents/MacOS/CreaOne" >/dev/null 2>&1; do
+    waited=$((waited + 1))
+    [ "$waited" -le 10 ] || break
+    sleep 0.5
+  done
+  if [ -e "$target" ]; then
+    mv "$target" "$session/failed.app" 2>/dev/null || rm -rf "$target"
+  fi
   if [ -e "$backup" ] && ! mv "$backup" "$target"; then
     printf 'CreaOne 自动恢复失败。\\n原应用备份位于：%s\\n请把该备份移回：%s\\n' "$backup" "$target" > "$session/RECOVERY.txt"
-    /usr/bin/open "$session" >/dev/null 2>&1 || true
-    exit 2
+    open "$session" >/dev/null 2>&1 || true
+    return 1
   fi
+  return 0
+}
+if [ -e "$target" ]; then
+  mv "$target" "$backup" || { rm -f "$record"; rm -rf "$session"; exit 1; }
+fi
+if ! mv "$staged" "$target"; then
+  restore_old || exit 2
+  rm -f "$record"
   rm -rf "$session"
   exit 1
 fi
+if ! open "$target"; then
+  restore_old || exit 2
+  rm -f "$record"
+  open "$target" >/dev/null 2>&1 || true
+  rm -rf "$session"
+  exit 1
+fi
+waited=0
+while [ ! -f "$session/ready" ]; do
+  waited=$((waited + 1))
+  if [ "$waited" -gt "$checks" ]; then
+    restore_old || exit 2
+    rm -f "$record"
+    open "$target" >/dev/null 2>&1 || true
+    rm -rf "$session"
+    exit 1
+  fi
+  sleep 0.5
+done
+rm -f "$record"
 rm -rf "$session"
-open "$target"
-rm -f "$0"
+exit 0
 `;
+
+/**
+ * 新版本成功加载工作台后写出就绪标记，替换脚本看到标记才清理旧版备份。
+ * 记录与路径都需通过归属校验，避免异常记录让新版本触碰无关目录。
+ */
+export async function acknowledgeMacUpdateReady(updatesDirectory: string, bundlePath: string): Promise<boolean> {
+  const recordPath = join(updatesDirectory, macUpdateHandoffFile);
+  const raw = await readFile(recordPath, 'utf8').catch(() => null);
+  if (!raw) return false;
+  let record: unknown;
+  try {
+    record = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!record || typeof record !== 'object') return false;
+  const { session, target } = record as { session?: unknown; target?: unknown };
+  if (typeof session !== 'string' || typeof target !== 'string') return false;
+  const resolvedTarget = resolve(target);
+  if (resolvedTarget !== resolve(bundlePath)) return false;
+  const sessionDirectory = resolve(session);
+  if (dirname(sessionDirectory) !== dirname(resolvedTarget) ||
+    !basename(sessionDirectory).startsWith('.creaone-update-')) return false;
+  const exists = await lstat(sessionDirectory).then(info => info.isDirectory(), () => false);
+  if (!exists) {
+    await rm(recordPath, { force: true }).catch(() => {});
+    return false;
+  }
+  return writeFile(join(sessionDirectory, 'ready'), new Date().toISOString(), 'utf8').then(() => true, () => false);
+}
 
 /** 执行一次系统命令并收集结果；不抛异常，调用方按退出码判断成败。 */
 export type RunUpdateCommand = (file: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -169,6 +246,8 @@ export interface UpdateInstallerDeps {
   runCommand?: RunUpdateCommand;
   /** 连续无响应的下载超时；测试可缩短以覆盖自动失败路径。 */
   downloadIdleTimeoutMs?: number;
+  /** macOS 新版本就绪等待次数（0.5 秒一次）；测试可缩短以覆盖回滚路径。 */
+  macReadyChecks?: number;
   /** 可在测试中挂起文件替换，验证取消与提交的先后顺序。 */
   renamePackage?: typeof rename;
 }
@@ -189,6 +268,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
   const runCommand = deps.runCommand ?? runUpdateCommand;
   const movePackage = deps.renamePackage ?? rename;
   const idleTimeoutMs = deps.downloadIdleTimeoutMs ?? downloadIdleTimeoutMs;
+  const macReadyChecks = Math.max(1, Math.floor(deps.macReadyChecks ?? 120));
 
   async function discard(path: string) {
     await rm(path, { force: true }).catch(() => {});
@@ -356,6 +436,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
         request = req;
         armIdleTimer();
         req.on('redirect', (_status, _method, redirectUrl) => {
+          if (settled) return;
           armIdleTimer();
           hops += 1;
           const target = safeRedirectTarget(redirectUrl, currentUrl);
@@ -366,6 +447,12 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
         });
         req.on('response', response => {
           const incoming = response as unknown as UpdateIncomingResponse;
+          if (settled || cancelled) {
+            // 任务已取消或结束后才到的响应：直接丢弃并释放连接，不能再打开写入流创建临时文件。
+            incoming.on('error', () => {});
+            incoming.resume();
+            return;
+          }
           armIdleTimer();
           if (incoming.statusCode < 200 || incoming.statusCode >= 300) {
             return fail(`更新包下载失败（HTTP ${incoming.statusCode}）`);
@@ -571,19 +658,24 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       }
       await cleanupOldPackages(resolved);
       const script = join(deps.directory, `.creaone-install-${randomUUID()}.sh`);
+      const handoffRecord = join(deps.directory, macUpdateHandoffFile);
       try {
         await writeFile(script, macInstallScript, 'utf8');
         await chmod(script, 0o755);
+        await writeFile(handoffRecord, JSON.stringify({ session: sessionDirectory, target: bundle }), 'utf8');
       } catch {
         await discardTree(sessionDirectory);
         await discard(script);
+        await discard(handoffRecord);
         return { ok: false, requiresManualInstall: true, error: '无法准备安装脚本，请手动打开已下载的 DMG' };
       }
       try {
-        await launchInstaller('/bin/sh', [script, String(process.pid), staged, bundle, backup, sessionDirectory]);
+        await launchInstaller('/bin/sh',
+          [script, String(process.pid), staged, bundle, backup, sessionDirectory, handoffRecord, String(macReadyChecks)]);
       } catch {
         await discardTree(sessionDirectory);
         await discard(script);
+        await discard(handoffRecord);
         return { ok: false, requiresManualInstall: true, error: '无法启动更新安装器，请重试或手动打开已下载的 DMG' };
       }
       report('restarting');

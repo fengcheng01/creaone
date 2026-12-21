@@ -333,7 +333,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer,
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'getUpdateState', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'notifyTest', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'onUpdateState', 'openExternal', 'openUpdatePackage', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveTaskHistory', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'setWindowTheme', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['acknowledgeUpdateReady', 'cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'getUpdateState', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'notifyTest', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'onUpdateState', 'openExternal', 'openUpdatePackage', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveTaskHistory', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'setWindowTheme', 'windowControl']);
   assert.deepEqual(bridge.diagnoseProcesses(), ['creaone:diagnose-processes']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
@@ -368,6 +368,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
     ['creaone:update-install', 'C:/updates/CreaOne.exe', '1.3.5']);
   assert.deepEqual(bridge.getUpdateState(), ['creaone:update-state']);
   assert.deepEqual(bridge.openUpdatePackage('C:/updates/CreaOne.exe'), ['creaone:update-open-package', 'C:/updates/CreaOne.exe']);
+  assert.deepEqual(bridge.acknowledgeUpdateReady(), ['creaone:update-workbench-ready']);
 
   let activityEvents = 0;
   const stopActivity = bridge.onActivityChanged(() => { activityEvents += 1; });

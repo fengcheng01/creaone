@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { APP_USER_MODEL_ID } from '../electron/app-identity.ts';
 import { createKeychain } from '../electron/keychain.ts';
-import { createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
+import { acknowledgeMacUpdateReady, createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { checkUpdate } from '../src/runtime/updater.ts';
 import { compactArgs, describeTool, displayUrl } from '../scripts/packaging-stages.mjs';
@@ -642,6 +642,7 @@ function createMacInstallFixture(t, runCommand, options = {}) {
     spawnInstaller: options.spawnInstaller ?? ((file, args) => spawned.push({ file, args })),
     quit: () => { quit += 1; },
     runCommand,
+    macReadyChecks: options.macReadyChecks,
   });
   return { directory, bundle, digest, spawned, installer, quitCount: () => quit };
 }
@@ -686,28 +687,143 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
   assert.equal(fixture.spawned.length, 1);
   assert.equal(fixture.spawned[0].file, '/bin/sh');
-  const [scriptPath, pidArg, staged, targetArg, backup, sessionDirectory] = fixture.spawned[0].args;
+  const [scriptPath, pidArg, staged, targetArg, backup, sessionDirectory, recordPath, readyChecks] =
+    fixture.spawned[0].args;
   assert.equal(scriptPath.startsWith(join(fixture.directory, '.creaone-install-')), true);
   assert.equal(scriptPath.endsWith('.sh'), true);
   assert.equal(pidArg, String(process.pid));
   assert.equal(targetArg, fixture.bundle);
   assert.equal(staged, join(sessionDirectory, 'CreaOne.app'));
   assert.equal(backup, join(sessionDirectory, 'CreaOne.app.backup'));
+  assert.equal(recordPath, join(fixture.directory, 'pending-mac-update.json'));
+  assert.equal(readyChecks, '120');
   assert.equal(basename(sessionDirectory).startsWith('.creaone-update-'), true);
+  assert.deepEqual(JSON.parse(readFileSync(recordPath, 'utf8')), { session: sessionDirectory, target: fixture.bundle });
   assert.equal(readFileSync(join(staged, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'new version');
   const script = readFileSync(scriptPath, 'utf8');
   // 替换脚本只负责等旧进程退出后瞬时切换，不再挂载或解压 DMG。
-  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"; backup="\$4"; session="\$5"/u);
+  assert.match(script, /pid="\$1"; staged="\$2"; target="\$3"; backup="\$4"; session="\$5"; record="\$6"; checks="\$7"/u);
   assert.doesNotMatch(script, /hdiutil|ditto/u);
   assert.match(script, /mv "\$target" "\$backup"/u);
   assert.match(script, /rm -rf "\$session"/u);
   assert.match(script, /open "\$target"/u);
+  // 旧版备份必须保留到新版本写出就绪标记后才清理，open 失败要恢复旧版本。
+  assert.match(script, /if ! open "\$target"; then/u);
+  assert.match(script, /while \[ ! -f "\$session\/ready" \]/u);
+  const cleanupIndex = script.indexOf('rm -rf "$session"', script.indexOf('while [ ! -f'));
+  const readyIndex = script.indexOf('while [ ! -f "$session/ready" ]');
+  assert.ok(readyIndex >= 0 && cleanupIndex > readyIndex);
   const phases = events.map(event => event.phase);
   assert.equal(phases[0], 'preparing');
   assert.ok(phases.includes('staging'));
   assert.equal(phases.at(-1), 'restarting');
   const staging = events.filter(event => event.phase === 'staging');
   assert.ok(staging.some(event => event.received > 0 && event.total > 0));
+});
+
+/** 用假 open 命令实际执行替换脚本，模拟新版启动失败、未确认就绪与正常就绪。 */
+async function prepareMacSwapExecution(t, openMode) {
+  const runDitto = async args => {
+    const [source, target] = args;
+    const contents = readFileSync(join(source, 'Contents', 'MacOS', 'CreaOne'), 'utf8');
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'), contents, { mode: 0o755 });
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto), { macReadyChecks: 2 });
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  const installed = await fixture.installer.install(downloaded.filePath);
+  assert.equal(installed.ok, true, installed.error);
+  const [scriptPath, , staged, target, backup, session, record, checks] = fixture.spawned[0].args;
+  assert.equal(checks, '2');
+  const workspace = dirname(fixture.bundle);
+  const bin = join(workspace, 'fake-bin');
+  mkdirSync(bin, { recursive: true });
+  const openLog = join(workspace, 'open.log');
+  writeFileSync(join(bin, 'open'), `#!/bin/sh
+printf '%s\\n' "$1" >> "$FAKE_OPEN_LOG"
+if [ "$FAKE_OPEN_MODE" = "fail" ]; then exit 1; fi
+if [ "$FAKE_OPEN_MODE" = "ready" ]; then printf ready > "$FAKE_READY_FILE"; fi
+exit 0
+`, { mode: 0o755 });
+  // 用不存在的旧进程号直接跑脚本；PATH 前置假 open，其余命令沿用系统工具。
+  const result = spawnSync('/bin/sh', [scriptPath, '999999999', staged, target, backup, session, record, checks], {
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH ?? ''}`,
+      FAKE_OPEN_LOG: openLog,
+      FAKE_OPEN_MODE: openMode,
+      FAKE_READY_FILE: join(session, 'ready'),
+    },
+    encoding: 'utf8',
+  });
+  return {
+    result, fixture, openLog, scriptPath, session, record,
+    openCalls: () => (existsSync(openLog) ? readFileSync(openLog, 'utf8').trim().split('\n').filter(Boolean) : []),
+  };
+}
+
+test('macOS 新版启动失败或超时未就绪时回滚旧版，确认就绪后才清理备份',
+  { skip: process.platform === 'win32' }, async t => {
+    for (const mode of ['fail', 'silent']) {
+      const run = await prepareMacSwapExecution(t, mode);
+      assert.notEqual(run.result.status, 0, `${mode} 应返回失败退出码`);
+      assert.equal(readFileSync(join(run.fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
+      assert.equal(existsSync(run.session), false);
+      assert.equal(existsSync(run.record), false);
+      assert.equal(existsSync(run.scriptPath), false);
+      // 先尝试启动新版，回滚后重新打开旧版。
+      assert.equal(run.openCalls().length, 2, `${mode} 的 open 调用次数`);
+    }
+    const ready = await prepareMacSwapExecution(t, 'ready');
+    assert.equal(ready.result.status, 0);
+    assert.equal(readFileSync(join(ready.fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'new version');
+    assert.equal(existsSync(ready.session), false);
+    assert.equal(existsSync(ready.record), false);
+    assert.equal(existsSync(ready.scriptPath), false);
+    assert.equal(ready.openCalls().length, 1);
+  });
+
+test('macOS 新版就绪确认只接受与本应用和本次会话匹配的移交记录', async t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'creaone-mac-handoff-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const updates = join(workspace, 'updates');
+  const bundle = join(workspace, 'CreaOne.app');
+  const session = join(workspace, '.creaone-update-abc123');
+  mkdirSync(updates, { recursive: true });
+  mkdirSync(session, { recursive: true });
+  const record = join(updates, 'pending-mac-update.json');
+  // 记录损坏：忽略且不写就绪标记。
+  writeFileSync(record, '{broken');
+  assert.equal(await acknowledgeMacUpdateReady(updates, bundle), false);
+  // 目标应用不匹配：不写就绪标记。
+  writeFileSync(record, JSON.stringify({ session, target: join(workspace, 'Other.app') }));
+  assert.equal(await acknowledgeMacUpdateReady(updates, bundle), false);
+  assert.equal(existsSync(join(session, 'ready')), false);
+  // 会话目录不在应用旁边：拒绝。
+  const outside = mkdtempSync(join(tmpdir(), '.creaone-update-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(record, JSON.stringify({ session: outside, target: bundle }));
+  assert.equal(await acknowledgeMacUpdateReady(updates, bundle), false);
+  assert.equal(existsSync(join(outside, 'ready')), false);
+  // 会话目录前缀不符：拒绝。
+  const wrongName = join(workspace, 'changed');
+  mkdirSync(wrongName, { recursive: true });
+  writeFileSync(record, JSON.stringify({ session: wrongName, target: bundle }));
+  assert.equal(await acknowledgeMacUpdateReady(updates, bundle), false);
+  assert.equal(existsSync(join(wrongName, 'ready')), false);
+  // 匹配时写出就绪标记，替换脚本看到后才会清理备份。
+  writeFileSync(record, JSON.stringify({ session, target: bundle }));
+  assert.equal(await acknowledgeMacUpdateReady(updates, bundle), true);
+  assert.equal(existsSync(join(session, 'ready')), true);
+  // 会话目录已不存在（脚本已清理）：移除过期的移交记录。
+  rmSync(session, { recursive: true, force: true });
+  assert.equal(await acknowledgeMacUpdateReady(updates, bundle), false);
+  assert.equal(existsSync(record), false);
 });
 
 test('macOS 解压失败时不退出应用、不残留暂存目录', async t => {
@@ -990,6 +1106,53 @@ test('下载取消立即结算并释放占用，旧任务不会删除重试的�
   assert.equal(retry.ok, true, retry.error);
   assert.equal(readFileSync(retry.filePath, 'utf8'), secondPayload.toString());
   assert.deepEqual(readdirSync(directory).filter(name => name.includes('.part')), []);
+});
+
+test('取消下载后迟到的旧响应不会创建临时文件，也不影响同名重试', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-late-response-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('retry payload after cancelled response');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  const lateRequest = new EventEmitter();
+  lateRequest.abort = () => {};
+  lateRequest.setHeader = () => {};
+  lateRequest.end = () => {};
+  let requests = 0;
+  const installer = createUpdateInstaller({
+    request: () => (++requests === 1 ? lateRequest : fakeRequest(payload)),
+    directory,
+    quit: () => {},
+  });
+  const first = installer.download(
+    { fileName: 'CreaOne-late.exe', url: 'https://example.test/CreaOne.exe', sha256: 'a'.repeat(64) }, () => {},
+  );
+  // 等 mkdir 完成、请求真正建立后再取消，模拟响应头之前取消。
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(typeof lateRequest.listenerCount, 'function');
+  assert.ok(lateRequest.listenerCount('response') > 0);
+  const cancelled = await installer.cancel();
+  assert.match((await first).error, /已取消下载/u);
+  assert.deepEqual(readdirSync(directory).filter(name => name.includes('.part')), []);
+
+  const retry = await installer.download(
+    { fileName: 'CreaOne-late.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(retry.ok, true, retry.error);
+  // 旧请求的响应在取消并完成同名重试之后才到：不能打开写入流或留下 .part。
+  const lateResponse = new EventEmitter();
+  lateResponse.statusCode = 200;
+  lateResponse.headers = { 'content-length': ['5'] };
+  let resumed = 0;
+  lateResponse.pause = () => {};
+  lateResponse.resume = () => { resumed += 1; };
+  lateRequest.emit('response', lateResponse);
+  lateResponse.emit('data', Buffer.from('late!'));
+  lateResponse.emit('end');
+  lateResponse.emit('error', new Error('late socket reset'));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(readdirSync(directory).filter(name => name.includes('.part')), []);
+  assert.equal(readFileSync(retry.filePath, 'utf8'), payload.toString());
+  assert.equal(resumed, 1, '迟到响应应立即被丢弃并释放连接');
 });
 
 test('下载无进度超时后释放占用，可继续重试', async t => {

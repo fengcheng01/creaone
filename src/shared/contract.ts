@@ -2913,6 +2913,8 @@ export interface CreaOneHostBridge {
   onUpdateState?(listener: (state: UpdateTaskState | null) => void): () => void;
   /** 打开已校验的安装包，供无法自动安装时手动完成升级。 */
   openUpdatePackage?(filePath: string): Promise<{ ok: boolean; error?: string }>;
+  /** 工作台首屏与本地 Runtime 就绪后的回执：macOS 应用内更新据此确认新版本可用并清理旧版备份。 */
+  acknowledgeUpdateReady?(): Promise<boolean>;
   pathForFile?(file: File): Promise<string>;
 }
 

@@ -329,6 +329,7 @@ void app.whenReady().then(async () => {
   ipcMain.handle('creaone:window-theme', () => undefined);
   ipcMain.handle('creaone:update-state', () => null);
   ipcMain.handle('creaone:platform', () => ({ platform: process.platform, version: app.getVersion() }));
+  ipcMain.handle('creaone:update-workbench-ready', () => false);
   for (const key of ['approval-notifications', 'task-notifications', 'notification-status']) {
     ipcMain.handle('creaone:' + key, () => ({ enabled: false }));
   }

@@ -139,6 +139,7 @@ const bridge: Host = {
     return () => updateStateListeners.delete(listener);
   },
   openUpdatePackage: filePath => ipcRenderer.invoke('creaone:update-open-package', filePath),
+  acknowledgeUpdateReady: () => ipcRenderer.invoke('creaone:update-workbench-ready'),
 };
 
 contextBridge.exposeInMainWorld('creaoneHost', bridge);

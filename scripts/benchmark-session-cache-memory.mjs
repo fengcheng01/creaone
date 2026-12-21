@@ -165,6 +165,7 @@ void app.whenReady().then(async () => {
   const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [], islandBridgePath: null });
   ipcMain.handle("creaone:runtime", () => runtime.config);
   ipcMain.handle("creaone:platform", () => ({ platform: process.platform, version: app.getVersion() }));
+  ipcMain.handle("creaone:update-workbench-ready", () => false);
   ipcMain.handle("creaone:approval-notifications", () => false);
   ipcMain.handle("creaone:task-notifications", () => false);
   ipcMain.handle("creaone:notification-status", () => ({ supported: false }));
