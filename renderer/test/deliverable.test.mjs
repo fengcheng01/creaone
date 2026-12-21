@@ -98,3 +98,13 @@ test('消息引用透传上下文，失败状态不再无条件挂载版本面�
   assert.doesNotMatch(deliverable, /\(history && info\) \|\| error/u);
   assert.match(versions, /仅在回复中提及，未保存可恢复的历史版本。/u);
 });
+
+test('外部只读文件接入选择授权、外部视频票据与移除授权', () => {
+  const source = readFileSync(new URL('../src/components/Deliverable.tsx', import.meta.url), 'utf8');
+  const tickets = readFileSync(new URL('../src/hooks/usePreviewTickets.ts', import.meta.url), 'utf8');
+  assert.match(source, /selectExternalDeliverable/u);
+  assert.match(source, /revokeExternalDeliverable/u);
+  assert.match(source, /移除授权/u);
+  assert.match(source, /!info\.externalReadOnly/u);
+  assert.match(tickets, /external_deliverable/u);
+});

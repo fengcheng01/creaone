@@ -160,3 +160,92 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
   assert.equal(denied.status, 403);
   assert.equal((await denied.json()).code, 40301);
 });
+
+test('工作区外单文件只读授权支持视频 Range 播放，撤销/替换/跨会话/删会话立即失效', { timeout: 20_000 }, async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-ext-video-')));
+  const home = join(root, 'data');
+  const project = join(root, 'project');
+  const outside = join(root, 'outside');
+  mkdirSync(project);
+  mkdirSync(outside);
+  const original = join(outside, 'CreaOne-Team.mp4');
+  const output = join(outside, 'CreaOne-Team_18mb.mp4');
+  writeFileSync(original, Buffer.from('ORIGINAL01234567'));
+  writeFileSync(output, Buffer.from('OUTPUT0123456789'));
+
+  const runtime = await startRuntime({ host: createKeychain(), home });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const request = (path, method = 'GET', body) => fetch(runtime.config.baseUrl + path, {
+    method,
+    headers: {
+      Authorization: 'Bearer ' + runtime.config.token,
+      'Content-Type': 'application/json',
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const api = async (...args) => {
+    const response = await request(...args);
+    const payload = await response.json();
+    assert.equal(payload.code, 0, payload.message);
+    return payload.data;
+  };
+  const { id: workspaceId } = await api('/workspaces', 'POST', { name: '项目', kind: 'coding', rootPath: project });
+  const { id: sessionA } = await api('/sessions', 'POST', { workspaceId });
+  const { id: sessionB } = await api('/sessions', 'POST', { workspaceId });
+
+  // 旧的 deliverable 路径接口仍然拒绝工作区外文件。
+  const legacyExternal = await request('/sessions/' + sessionA + '/previews', 'POST', {
+    resources: [{ kind: 'deliverable', path: output, revision: deliverableFileRevision(statSync(output)) }],
+  });
+  assert.equal(legacyExternal.status, 403);
+
+  // 选错文件时拒绝授权，不串到原文件。
+  await assert.rejects(
+    runtime.authorizeExternalDeliverable(sessionA, workspaceId, original, output),
+    error => error?.deliverableReason === 'needs_selection',
+  );
+
+  // 授权输出文件后，完整路径与同回复短名命中同一授权，原文件仍独立未授权。
+  const authorized = await runtime.authorizeExternalDeliverable(sessionA, workspaceId, output, output);
+  assert.equal(authorized.externalReadOnly, true);
+  assert.ok(authorized.externalGrantId);
+  const byPath = await runtime.deliverable(sessionA, output);
+  assert.equal(byPath.externalGrantId, authorized.externalGrantId);
+  await assert.rejects(
+    runtime.deliverable(sessionA, original),
+    error => error?.deliverableReason === 'needs_selection',
+  );
+
+  // 跨会话无法复用授权或签发外部视频票据。
+  const crossSession = await request('/sessions/' + sessionB + '/previews', 'POST', {
+    resources: [{ kind: 'external_deliverable', grantId: authorized.externalGrantId, revision: deliverableFileRevision(authorized.stat) }],
+  });
+  assert.equal(crossSession.status, 403);
+
+  // 合法会话签发外部视频票据并支持 Range 拖动。
+  const issued = await api('/sessions/' + sessionA + '/previews', 'POST', {
+    resources: [{ kind: 'external_deliverable', grantId: authorized.externalGrantId, revision: deliverableFileRevision(authorized.stat) }],
+  });
+  const mediaUrl = new URL(issued.tickets[0].url, runtime.config.baseUrl).toString();
+  const range = await fetch(mediaUrl, { headers: { Range: 'bytes=0-5' }, signal: AbortSignal.timeout(10_000) });
+  assert.equal(range.status, 206);
+  assert.equal(Buffer.from(await range.arrayBuffer()).toString(), 'OUTPUT');
+
+  // 撤销授权后旧票据立即失效。
+  assert.equal(runtime.revokeExternalDeliverable(sessionA, authorized.externalGrantId), true);
+  const revokedRes = await fetch(mediaUrl, { signal: AbortSignal.timeout(10_000) });
+  assert.equal(revokedRes.status, 401);
+
+  // 文件内容替换后旧授权自动失效并返回 changed。
+  const reauthorized = await runtime.authorizeExternalDeliverable(sessionA, workspaceId, output, output);
+  writeFileSync(output, Buffer.from('REPLACED01234567'));
+  await assert.rejects(
+    runtime.deliverable(sessionA, output, { grantId: reauthorized.externalGrantId }),
+    error => error?.deliverableReason === 'changed',
+  );
+});

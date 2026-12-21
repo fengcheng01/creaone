@@ -811,6 +811,55 @@ function setupIpc() {
       return serializeDeliverableError(error);
     }
   });
+  ipcMain.handle('creaone:deliverable-select-external', async (
+    event,
+    sessionId: unknown,
+    expectedWorkspaceId: unknown,
+    expectedPath?: unknown,
+    rawReference?: unknown,
+  ): Promise<DeliverableResult & { canceled?: boolean }> => {
+    trusted(event);
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
+      || typeof expectedWorkspaceId !== 'string' || !expectedWorkspaceId || expectedWorkspaceId.length > 256
+      || (expectedPath !== undefined && (typeof expectedPath !== 'string' || expectedPath.length > 4096))
+      || (rawReference !== undefined && (typeof rawReference !== 'string' || rawReference.length > 4096))) {
+      return { ok: false, reason: 'read_failed', message: '无效的文件参数' };
+    }
+    const currentWindow = window;
+    if (!currentWindow || currentWindow.isDestroyed()) {
+      return { ok: false, reason: 'expired', message: '工作台窗口已关闭，请重试' };
+    }
+    try {
+      const pick = await dialog.showOpenDialog(currentWindow, {
+        title: '选择要预览的文件',
+        buttonLabel: '选择并预览',
+        properties: ['openFile'],
+        ...(expectedPath ? { defaultPath: expectedPath } : {}),
+      });
+      if (pick.canceled || !pick.filePaths[0]) {
+        return { ok: false, canceled: true, message: '' };
+      }
+      if (window !== currentWindow || currentWindow.isDestroyed()) {
+        return { ok: false, reason: 'expired', message: '工作台窗口已变化，请重新选择' };
+      }
+      const authorized = await runtime!.authorizeExternalDeliverable(
+        sessionId,
+        expectedWorkspaceId,
+        pick.filePaths[0],
+        expectedPath,
+      );
+      return { ok: true, info: await inspectDeliverable(authorized) };
+    } catch (error) {
+      return serializeDeliverableError(error, '无法授权所选文件，请检查文件权限或路径');
+    }
+  });
+  ipcMain.handle('creaone:deliverable-revoke-external', (event, sessionId: unknown, grantId: unknown) => {
+    trusted(event);
+    if (typeof sessionId !== 'string' || !sessionId || typeof grantId !== 'string' || !grantId) {
+      return { ok: false };
+    }
+    return { ok: runtime!.revokeExternalDeliverable(sessionId, grantId) };
+  });
   ipcMain.handle('creaone:shortcut', (event, accelerator: unknown) => {
     trusted(event);
     return { ok: shortcutBinding!.apply(accelerator) };

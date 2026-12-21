@@ -16,7 +16,8 @@ export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
 import type { TaskResultSignal } from './activity-results.ts';
-import { resolveDeliverableWithJobs } from './deliverables.ts';
+import { DeliverableError, resolveDeliverableWithJobs } from './deliverables.ts';
+import { ExternalFileGrantStore } from './external-file-grants.ts';
 import { isLoopbackHostHeader, listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
@@ -123,6 +124,8 @@ export interface Runtime {
   readWorkbookFilters(source: string): Promise<WorkbookFilterPortable[]>;
   resolveStorageEntry(area: 'attachments' | 'exports', path: string): string;
   deliverable(sessionId: string, path: string, context?: DeliverableContext): ReturnType<typeof resolveDeliverableWithJobs>;
+  authorizeExternalDeliverable(sessionId: string, expectedWorkspaceId: string, selectedPath: string, expectedPath?: string): ReturnType<typeof resolveDeliverableWithJobs>;
+  revokeExternalDeliverable(sessionId: string, grantId: string): boolean;
   close(): Promise<void>;
 }
 
@@ -173,6 +176,13 @@ export async function startRuntime({
   const attachments = new AttachmentStore(home);
   const previewTickets = new Map<string, { sessionId: string; resource: PreviewResource; expiresAt: number }>();
   const previewTicketTtlMs = 10 * 60_000;
+  const externalFileGrants = new ExternalFileGrantStore(grantId => {
+    for (const [token, ticket] of previewTickets) {
+      if (ticket.resource.kind === 'external_deliverable' && ticket.resource.grantId === grantId) {
+        previewTickets.delete(token);
+      }
+    }
+  });
   const issuePreviewTicket = async (sessionId: string, resource: PreviewResource) => {
     const now = Date.now();
     for (const [token, ticket] of previewTickets) if (ticket.expiresAt <= now) previewTickets.delete(token);
@@ -180,6 +190,12 @@ export async function startRuntime({
     if (resource.kind === 'attachment') {
       const meta = attachments.readMeta(sessionId, resource.attachmentId);
       if (meta.kind !== 'image') throw new ApiError(40001, '仅支持为图片附件签发预览票据');
+    } else if (resource.kind === 'external_deliverable') {
+      const file = externalFileGrants.resolveByGrantId(store, home, sessionId, resource.grantId);
+      if (!deliverableVideoMime(file.target)) throw new ApiError(40001, '仅支持在应用内预览视频文件');
+      if (resource.revision !== deliverableFileRevision(file.stat)) {
+        throw new ApiError(40901, '视频文件已变动，请重新获取预览');
+      }
     } else {
       const file = await resolveDeliverableWithJobs(store, home, sessionId, resource.path, jobs);
       if (!deliverableVideoMime(file.target)) throw new ApiError(40001, '仅支持在应用内预览视频文件');
@@ -713,6 +729,10 @@ export async function startRuntime({
 
   async function forgetSession(id: string) {
     streams.forget(id);
+    externalFileGrants.revokeSession(id);
+    for (const [token, ticket] of previewTickets) {
+      if (ticket.sessionId === id) previewTickets.delete(token);
+    }
     // 数据库删除成功后，仅清理运行时目录下属于该会话的文件。
     removeSessionFiles(id);
     try {
@@ -819,7 +839,9 @@ export async function startRuntime({
         res.end(method === 'HEAD' ? undefined : bytes);
         return;
       }
-      const file = await resolveDeliverableWithJobs(store, home, sessionId, target.path, jobs);
+      const file = target.kind === 'external_deliverable'
+        ? externalFileGrants.resolveByGrantId(store, home, sessionId, target.grantId)
+        : await resolveDeliverableWithJobs(store, home, sessionId, target.path, jobs);
       const mime = deliverableVideoMime(file.target);
       if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
       return serveDeliverableVideo(req, res, file, mime, target.revision);
@@ -1062,7 +1084,23 @@ export async function startRuntime({
       }
       return target;
     },
-    deliverable: (sessionId, path, context) => resolveDeliverableWithJobs(store, home, sessionId, path, jobs, context),
+    deliverable: async (sessionId, path, context) => {
+      if (context?.grantId) {
+        return externalFileGrants.resolveByGrantId(store, home, sessionId, context.grantId);
+      }
+      try {
+        return await resolveDeliverableWithJobs(store, home, sessionId, path, jobs, context);
+      } catch (error) {
+        if (error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath) {
+          const granted = externalFileGrants.resolveByPath(store, home, sessionId, error.resolvedPath);
+          if (granted) return granted;
+        }
+        throw error;
+      }
+    },
+    authorizeExternalDeliverable: async (sessionId, expectedWorkspaceId, selectedPath, expectedPath) =>
+      externalFileGrants.authorize(store, home, { sessionId, expectedWorkspaceId, selectedPath, expectedPath }),
+    revokeExternalDeliverable: (sessionId, grantId) => externalFileGrants.revoke(sessionId, grantId),
     close() {
       closing ??= (async () => {
         island.close();
@@ -1072,6 +1110,7 @@ export async function startRuntime({
         clearTimeout(retentionTimer);
         sourceWarmup?.abort();
         streams.close();
+        externalFileGrants.revokeAll();
         previewTickets.clear();
         activityListeners.clear();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

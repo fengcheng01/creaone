@@ -1150,7 +1150,8 @@ export interface WorkflowPlanApproval {
 
 export type PreviewResource =
   | { kind: 'attachment'; attachmentId: string }
-  | { kind: 'deliverable'; path: string; revision: string };
+  | { kind: 'deliverable'; path: string; revision: string }
+  | { kind: 'external_deliverable'; grantId: string; revision: string };
 
 export interface PreviewTicketResult {
   url: string;
@@ -1161,6 +1162,7 @@ export const previewTicketsSchema = z.strictObject({
   resources: z.array(z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('attachment'), attachmentId: z.string().min(1).max(128) }),
     z.strictObject({ kind: z.literal('deliverable'), path: z.string().min(1).max(4096), revision: z.string().min(1).max(512) }),
+    z.strictObject({ kind: z.literal('external_deliverable'), grantId: z.string().min(1).max(256), revision: z.string().min(1).max(512) }),
   ])).min(1).max(64),
 });
 
@@ -2910,6 +2912,8 @@ export interface CreaOneHostBridge {
   }>;
   revealStorageEntry?(area: 'attachments' | 'exports', path: string): Promise<{ ok: boolean; message?: string }>;
   deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string, context?: DeliverableContext): Promise<DeliverableResult>;
+  selectExternalDeliverable?(sessionId: string, expectedWorkspaceId: string, expectedPath?: string, rawReference?: string): Promise<DeliverableResult & { canceled?: boolean }>;
+  revokeExternalDeliverable?(sessionId: string, grantId: string): Promise<{ ok: boolean }>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;

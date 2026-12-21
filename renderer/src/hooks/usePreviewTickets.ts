@@ -36,14 +36,18 @@ export function useDeliverablePreviewUrl(
   sessionId: string,
   path: string | undefined,
   revision: string | undefined,
-  refreshKey: number
+  refreshKey: number,
+  externalGrantId?: string
 ) {
   const [url, setUrl] = useState("");
   useEffect(() => {
     setUrl("");
-    if (!path || !revision) return;
+    if ((!path && !externalGrantId) || !revision) return;
     let active = true;
-    void apiClient.previewTickets(sessionId, [{ kind: "deliverable", path, revision }])
+    const resource = externalGrantId
+      ? { kind: "external_deliverable" as const, grantId: externalGrantId, revision }
+      : { kind: "deliverable" as const, path: path!, revision };
+    void apiClient.previewTickets(sessionId, [resource])
       .then(([ticket]) => {
         if (active) setUrl(ticket?.url ?? "");
       })
@@ -51,6 +55,6 @@ export function useDeliverablePreviewUrl(
         if (active) setUrl("");
       });
     return () => { active = false; };
-  }, [sessionId, path, revision, refreshKey]);
+  }, [sessionId, path, revision, refreshKey, externalGrantId]);
   return url;
 }

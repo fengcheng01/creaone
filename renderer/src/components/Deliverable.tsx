@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, ArrowLeft, Copy, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, X } from "lucide-react";
+import { AppWindow, ArrowLeft, Copy, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, ShieldOff, X } from "lucide-react";
 import type { DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult } from "../types/contract";
 import { deliverableVideoMime, resumeVideoTime } from "../../../common/deliverable";
 import { useDeliverablePreviewUrl } from "../hooks/usePreviewTickets";
@@ -203,16 +203,24 @@ class PreviewBoundary extends React.Component<{ children: React.ReactNode }> {
 
 export function DeliverablePanel({ file, close }: { file: Selection; close(): void }) {
   const actions = useContext(FileActions);
-  const { rightTab, setRightTab, openDeliverable, pushToast } = useWorkbench();
+  const { activeSession, rightTab, setRightTab, openDeliverable, pushToast } = useWorkbench();
   const run = useExternalAction();
   const [info, setInfo] = useState<DeliverableInfo>();
   const [failure, setFailure] = useState<DeliverableFailure>();
   const [history, setHistory] = useState(false);
   const [sheet, setSheet] = useState<string>();
   const [retry, setRetry] = useState(0);
+  const [selecting, setSelecting] = useState(false);
   const [videoError, setVideoError] = useState(false);
   const [videoAttempt, setVideoAttempt] = useState(0);
   const [videoExpanded, setVideoExpanded] = useState(false);
+  const mountedRef = useRef(true);
+  const currentOpenIdRef = useRef(file.openId);
+  currentOpenIdRef.current = file.openId;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const videoPosition = useRef(0);
   const videoPreviewRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -251,7 +259,8 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     file.sessionId,
     info?.video ? info.path : undefined,
     info?.video ? info.revision : undefined,
-    retry + videoAttempt
+    retry + videoAttempt,
+    info?.video ? info.externalGrantId : undefined
   );
 
   const expandVideo = () => {
@@ -401,11 +410,71 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     setSheet(undefined);
     setRetry(n => n + 1);
   };
+  const canSelectExternal = Boolean(
+    window.creaoneHost?.selectExternalDeliverable
+    && activeSession?.id === file.sessionId
+    && activeSession.workspaceId
+  );
+  const handleSelectExternal = async (expectedPath?: string) => {
+    const select = window.creaoneHost?.selectExternalDeliverable;
+    if (!select || !activeSession || activeSession.id !== file.sessionId || selecting) return;
+    const requestOpenId = currentOpenIdRef.current;
+    setSelecting(true);
+    try {
+      const result = await select(file.sessionId, activeSession.workspaceId, expectedPath, file.path);
+      if (!mountedRef.current || currentOpenIdRef.current !== requestOpenId) return;
+      if (result.ok && result.info) {
+        setFailure(undefined);
+        setVideoError(false);
+        setInfo(result.info);
+        return;
+      }
+      if ("canceled" in result && result.canceled) return;
+      if (!result.ok) {
+        setFailure({
+          message: result.message,
+          code: result.code,
+          reason: result.reason ?? "read_failed",
+          resolvedPath: result.resolvedPath,
+          candidates: result.candidates,
+          canSelectFile: result.canSelectFile,
+          hasHistoryHint: result.hasHistoryHint,
+        });
+      }
+    } catch (err) {
+      if (!mountedRef.current || currentOpenIdRef.current !== requestOpenId) return;
+      setFailure({ reason: "read_failed", message: err instanceof Error ? err.message : "暂时无法读取文件" });
+    } finally {
+      if (mountedRef.current) setSelecting(false);
+    }
+  };
+  const handleRevokeGrant = async () => {
+    const grantId = info?.externalGrantId;
+    if (!grantId || !window.creaoneHost?.revokeExternalDeliverable) return;
+    const revokedPath = info?.path ?? file.path;
+    const res = await window.creaoneHost.revokeExternalDeliverable(file.sessionId, grantId);
+    if (!res.ok || !mountedRef.current) return;
+    setInfo(undefined);
+    setVideoError(false);
+    setVideoExpanded(false);
+    setFailure({
+      reason: "needs_selection",
+      message: "已移除此文件的预览授权",
+      resolvedPath: revokedPath,
+      canSelectFile: true,
+    });
+    pushToast("已移除此文件的预览授权");
+  };
   const renderFailureState = (item: DeliverableFailure) => {
     if (item.reason === "needs_selection") {
       return <div className="file-status" role="status">
         <p>文件在当前工作区之外，请选择此文件以预览。</p>
         <div className="file-buttons">
+          {canSelectExternal && (
+            <button type="button" disabled={selecting} onClick={() => void handleSelectExternal(item.resolvedPath)}>
+              <FolderOpen size={14} />{selecting ? "正在选择…" : "选择此文件并预览"}
+            </button>
+          )}
           <button type="button" onClick={copyKnownPath}><Copy size={14} />复制已知路径</button>
         </div>
       </div>;
@@ -414,6 +483,11 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       return <div className="file-status" role="status">
         <p>未能确定文件位置。</p>
         <div className="file-buttons">
+          {canSelectExternal && (
+            <button type="button" disabled={selecting} onClick={() => void handleSelectExternal(undefined)}>
+              <FolderOpen size={14} />{selecting ? "正在选择…" : "选择文件"}
+            </button>
+          )}
           <button type="button" onClick={openFilesCatalog}><FolderOpen size={14} />查看产物</button>
         </div>
       </div>;
@@ -449,6 +523,11 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
         <p>文件已变化或预览授权已失效。</p>
         <div className="file-buttons">
           <button type="button" onClick={triggerRetry}><RefreshCw size={13} />重新核验</button>
+          {canSelectExternal && (
+            <button type="button" disabled={selecting} onClick={() => void handleSelectExternal(item.resolvedPath)}>
+              <FolderOpen size={14} />重新选择
+            </button>
+          )}
         </div>
       </div>;
     }
@@ -469,6 +548,9 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       {info && <div className="file-buttons">
         <button type="button" onClick={() => run(file, "reveal", info.externalGrantId)}><FolderOpen size={15} />打开文件所在位置</button>
         <button type="button" onClick={() => run(file, "openWith", info.externalGrantId)}><AppWindow size={15} />使用其他应用打开…</button>
+        {info.externalReadOnly && info.externalGrantId && window.creaoneHost?.revokeExternalDeliverable && (
+          <button type="button" onClick={() => void handleRevokeGrant()}><ShieldOff size={15} />移除授权</button>
+        )}
       </div>}
       {!info && (failure ? renderFailureState(failure) : <div role="status">正在读取文件信息…</div>)}
     </div>
@@ -498,7 +580,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
             setVideoAttempt(value => value + 1);
             setRetry(value => value + 1);
           }}><RefreshCw size={13} />重试播放</button>
-          <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={13} />使用其他应用打开</button>
+          <button type="button" onClick={() => run(file, "openWith", info?.externalGrantId)}><AppWindow size={13} />使用其他应用打开</button>
         </div>
       </div> : <>
         <div className="u061-bar">
