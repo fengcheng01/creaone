@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -139,7 +139,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -150,10 +150,12 @@ jobs:
             package-lock.json
             renderer/package-lock.json
       - name: 安装依赖
+        timeout-minutes: 10
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage install --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-install-${{ runner.os }}.json" -- npm ci
       - name: Windows/macOS 专项测试
+        timeout-minutes: 15
         shell: bash
         run: |
           tests="test/pi-adapter.test.mjs test/acp-adapter.test.mjs test/database-writer.test.mjs test/package-cancel-cleanup.test.mjs test/window-appearance.test.mjs test/windows-stability.test.mjs test/packaging-update.test.mjs"
