@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../src/shared/reasoning-capabilities.ts';
+import { generateText } from 'ai';
+import {
+  normalizeReasoningForTarget,
+  resolveSupportedReasoningLevels,
+  supportedOpenAiReasoningLevels,
+} from '../src/shared/reasoning-capabilities.ts';
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
-import { reasoningProviderOptions } from '../src/runtime/models.ts';
+import { Models, reasoningProviderOptions } from '../src/runtime/models.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
@@ -17,11 +23,44 @@ import { Store } from '../src/storage/db.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 
 test('思考等级能力矩阵严格按 Agent + 模型来源 + 模型 + 协议决定', () => {
-  // 内置引擎
+  // 内置引擎：OpenAI 严格按模型能力开放，非推理模型与未知模型默认隐藏
   assert.deepEqual(
     resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai', modelId: 'gpt-5' }),
     ['low', 'medium', 'high'],
   );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai', modelId: 'o3-mini' }),
+    ['low', 'medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai', modelId: 'o1-2024-12-17' }),
+    ['low', 'medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai', modelId: 'gpt-5.4' }),
+    ['low', 'medium', 'high'],
+  );
+  for (const unsupported of [
+    'gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-4-turbo',
+    'o1-mini', 'o1-preview', 'gpt-5-chat-latest', 'o3-deep-research',
+    'gpt-5-pro', 'gpt-5.2-pro', 'gpt-5-codex', 'custom-unknown-model',
+    'vendor/o3-mini',
+  ]) {
+    assert.deepEqual(
+      resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai', modelId: unsupported }),
+      [],
+      `内置 OpenAI 不应开放 ${unsupported}`,
+    );
+  }
+  // 协议差异：pro 与 codex 仅在 Responses API 开放，且受限于 OpenAI 对应档位
+  assert.deepEqual(supportedOpenAiReasoningLevels('gpt-5-pro', 'openai-responses'), ['high']);
+  assert.deepEqual(supportedOpenAiReasoningLevels('gpt-5-pro', 'openai-chat-completions'), []);
+  assert.deepEqual(supportedOpenAiReasoningLevels('gpt-5.2-pro', 'openai-responses'), ['medium', 'high']);
+  assert.deepEqual(supportedOpenAiReasoningLevels('gpt-5-codex', 'openai-responses'), ['low', 'medium', 'high']);
+  assert.deepEqual(supportedOpenAiReasoningLevels('gpt-5-codex', 'openai-chat-completions'), []);
+  assert.deepEqual(supportedOpenAiReasoningLevels('o1-pro', 'openai-responses'), ['low', 'medium', 'high']);
+  assert.deepEqual(supportedOpenAiReasoningLevels('o3-pro', 'openai-responses'), ['low', 'medium', 'high']);
+  assert.deepEqual(supportedOpenAiReasoningLevels('openai/o3-mini', 'openai-chat-completions'), ['low', 'medium', 'high']);
   assert.deepEqual(
     resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'anthropic', modelId: 'claude-sonnet-4-6' }),
     ['low', 'medium', 'high'],
@@ -67,7 +106,7 @@ test('思考等级能力矩阵严格按 Agent + 模型来源 + 模型 + 协议�
     [],
   );
 
-  // Codex：Responses 共享开放
+  // Codex：Responses 共享按具体模型能力开放
   assert.deepEqual(
     resolveSupportedReasoningLevels({
       harnessId: 'codex', modelSource: 'creaone', modelId: 'gpt-5.4',
@@ -75,6 +114,37 @@ test('思考等级能力矩阵严格按 Agent + 模型来源 + 模型 + 协议�
     }),
     ['low', 'medium', 'high'],
   );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'codex', modelSource: 'creaone', modelId: 'gpt-5-pro',
+      sharedProtocol: 'openai-responses', sharedUpstreamProtocol: 'openai-responses',
+    }),
+    ['high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'codex', modelSource: 'creaone', modelId: 'gpt-5.2-pro',
+      sharedProtocol: 'openai-responses', sharedUpstreamProtocol: 'openai-responses',
+    }),
+    ['medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'codex', modelSource: 'creaone', modelId: 'gpt-5-codex',
+      sharedProtocol: 'openai-responses', sharedUpstreamProtocol: 'openai-responses',
+    }),
+    ['low', 'medium', 'high'],
+  );
+  for (const unsupported of ['gpt-4o', 'gpt-4.1', 'o1-mini', 'o1-preview', 'gpt-5-chat-latest', 'o3-deep-research', 'unknown-model']) {
+    assert.deepEqual(
+      resolveSupportedReasoningLevels({
+        harnessId: 'codex', modelSource: 'creaone', modelId: unsupported,
+        sharedProtocol: 'openai-responses', sharedUpstreamProtocol: 'openai-responses',
+      }),
+      [],
+      `Codex Responses 共享不应开放 ${unsupported}`,
+    );
+  }
 
   // MiMo Code / OpenCode 一律隐藏
   assert.deepEqual(
@@ -99,10 +169,18 @@ test('思考等级能力矩阵严格按 Agent + 模型来源 + 模型 + 协议�
   assert.equal(normalizeReasoningForTarget('auto', ['low', 'medium', 'high']), 'auto');
 });
 
-test('内置引擎 reasoningProviderOptions：auto 不发覆盖，openai-compatible 忽略', () => {
+test('内置引擎 reasoningProviderOptions：auto 与非推理/未知模型不发覆盖，openai-compatible 忽略', () => {
   const openai = { id: 'gpt-5', provider: { apiType: 'openai' } };
   assert.equal(reasoningProviderOptions(openai, 'auto'), undefined);
   assert.deepEqual(reasoningProviderOptions(openai, 'high'), { openai: { reasoningEffort: 'high' } });
+
+  for (const id of ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o1-mini', 'o1-preview', 'gpt-5-chat-latest', 'gpt-5-pro', 'custom-x']) {
+    assert.equal(
+      reasoningProviderOptions({ id, provider: { apiType: 'openai' } }, 'high'),
+      undefined,
+      `${id} 不应发送 reasoningEffort`,
+    );
+  }
 
   const anthropic = { id: 'claude-sonnet-4-6', provider: { apiType: 'anthropic' } };
   assert.equal(reasoningProviderOptions(anthropic, 'auto'), undefined);
@@ -110,6 +188,72 @@ test('内置引擎 reasoningProviderOptions：auto 不发覆盖，openai-compati
 
   const compatible = { id: 'deepseek-r1', provider: { apiType: 'openai-compatible' } };
   assert.equal(reasoningProviderOptions(compatible, 'high'), undefined);
+});
+
+test('内置引擎实际 HTTP 请求：gpt-4o 请求 high 不发 reasoning_effort，o3-mini 按需发送', async t => {
+  const capturedBodies = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-1',
+      object: 'chat.completion',
+      created: 0,
+      model: 'mock',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const home = mkdtempSync(join(tmpdir(), 'creaone-openai-http-reasoning-'));
+  const store = new Store(home);
+  const host = {
+    decrypt: value => Buffer.from(value, 'base64').toString('utf8'),
+    encrypt: value => Buffer.from(value, 'utf8').toString('base64'),
+  };
+  const models = new Models(store, host);
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const provider = store.saveProvider({
+    name: 'OpenAI Mock',
+    apiType: 'openai',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: 'sk-mock',
+    models: ['gpt-4o', 'o3-mini'],
+  }, host);
+
+  const gpt4o = models.select(provider.id, 'gpt-4o');
+  await generateText({
+    model: models.connect(gpt4o),
+    prompt: 'hi',
+    providerOptions: reasoningProviderOptions(gpt4o, 'high'),
+  });
+
+  const o3Mini = models.select(provider.id, 'o3-mini');
+  await generateText({
+    model: models.connect(o3Mini),
+    prompt: 'hi',
+    providerOptions: reasoningProviderOptions(o3Mini, 'auto'),
+  });
+  await generateText({
+    model: models.connect(o3Mini),
+    prompt: 'hi',
+    providerOptions: reasoningProviderOptions(o3Mini, 'high'),
+  });
+
+  assert.equal(capturedBodies.length, 3);
+  assert.equal(capturedBodies[0].model, 'gpt-4o');
+  assert.equal(Object.hasOwn(capturedBodies[0], 'reasoning_effort'), false);
+  assert.equal(capturedBodies[1].model, 'o3-mini');
+  assert.equal(Object.hasOwn(capturedBodies[1], 'reasoning_effort'), false);
+  assert.equal(capturedBodies[2].model, 'o3-mini');
+  assert.equal(capturedBodies[2].reasoning_effort, 'high');
 });
 
 test('Claude Code Adapter：auto 不传 effort，low/high 精确传递 effort', async () => {

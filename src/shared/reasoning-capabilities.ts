@@ -3,6 +3,7 @@ export {
   normalizeExplicitReasoningLevels,
   normalizeReasoningForTarget,
   resolveSupportedReasoningLevels,
+  supportedOpenAiReasoningLevels,
   supportsAnthropicThinkingModel,
   supportsClaudeEffortModel,
   type ReasoningCapabilityInput,

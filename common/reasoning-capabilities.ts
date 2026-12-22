@@ -31,6 +31,54 @@ export function supportsClaudeEffortModel(modelId?: string): boolean {
   return Boolean(modelId && /claude-(?:opus-4|sonnet-4|haiku-4|4)/iu.test(modelId));
 }
 
+/**
+ * 按具体模型 ID 与协议返回 OpenAI 确认支持的思考等级（low / medium / high）。
+ * 非推理模型（如 gpt-4o、gpt-4.1、o1-mini、o1-preview、gpt-5*-chat*）、深度研究专用模型
+ * 及一切未知/自定义模型一律返回空数组，避免向不支持的上游发送 reasoning_effort / reasoning.effort。
+ */
+export function supportedOpenAiReasoningLevels(
+  modelId?: string,
+  protocol: 'openai-chat-completions' | 'openai-responses' = 'openai-chat-completions',
+): ExplicitReasoningLevelValue[] {
+  const raw = modelId?.trim().toLowerCase() ?? '';
+  if (!raw) return [];
+  const id = raw.startsWith('openai/') ? raw.slice('openai/'.length) : raw;
+  // 剥离可选 openai/ 前缀后仍含斜杠，说明并非 OpenAI 原生模型 ID，保持自动。
+  if (!id || id.includes('/')) return [];
+
+  // 明确不支持常规低/中/高档位切换的模型。
+  if (/^o1-(?:mini|preview)(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)) return [];
+  if (/^gpt-5(?:\.\d+)?-chat(?:[-.].*)?$/u.test(id)) return [];
+  if (/^(?:o3|o4-mini)-deep-research(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)) return [];
+
+  // Chat Completions 与 Responses 均确认支持 low / medium / high 的推理模型。
+  if (
+    /^o1(?:-\d{4}-\d{2}-\d{2})?$/u.test(id) ||
+    /^o3(?:-\d{4}-\d{2}-\d{2})?$/u.test(id) ||
+    /^o3-mini(?:-\d{4}-\d{2}-\d{2})?$/u.test(id) ||
+    /^o4-mini(?:-\d{4}-\d{2}-\d{2})?$/u.test(id) ||
+    /^gpt-5(?:-(?:mini|nano))?(?:-\d{4}-\d{2}-\d{2})?$/u.test(id) ||
+    /^gpt-5\.\d+(?:-(?:mini|nano))?(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)
+  ) {
+    return [...EXPLICIT_REASONING_LEVELS];
+  }
+
+  // 仅 OpenAI Responses API 确认支持的模型及其受限档位。
+  if (protocol === 'openai-responses') {
+    if (/^gpt-5-pro(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)) return ['high'];
+    if (/^gpt-5\.\d+-pro(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)) return ['medium', 'high'];
+    if (/^o[13]-pro(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)) return [...EXPLICIT_REASONING_LEVELS];
+    if (
+      /^codex-mini-latest$/u.test(id) ||
+      /^gpt-5(?:\.\d+)?-codex(?:-(?:mini|max))?(?:-\d{4}-\d{2}-\d{2})?$/u.test(id)
+    ) {
+      return [...EXPLICIT_REASONING_LEVELS];
+    }
+  }
+
+  return [];
+}
+
 export interface ReasoningCapabilityInput {
   harnessId: string;
   modelSource?: 'default' | 'native' | 'creaone';
@@ -86,7 +134,9 @@ export function resolveSupportedReasoningLevels(input: ReasoningCapabilityInput)
   } = input;
 
   if (harnessId === 'creaone-native') {
-    if (providerApiType === 'openai') return [...EXPLICIT_REASONING_LEVELS];
+    if (providerApiType === 'openai') {
+      return supportedOpenAiReasoningLevels(modelId, 'openai-chat-completions');
+    }
     if (providerApiType === 'anthropic' && supportsAnthropicThinkingModel(modelId)) {
       return [...EXPLICIT_REASONING_LEVELS];
     }
@@ -112,7 +162,7 @@ export function resolveSupportedReasoningLevels(input: ReasoningCapabilityInput)
     if (modelSource === 'creaone') {
       const upstream = sharedUpstreamProtocol ?? sharedProtocol;
       if (sharedProtocol === 'openai-responses' && upstream === 'openai-responses') {
-        return [...EXPLICIT_REASONING_LEVELS];
+        return supportedOpenAiReasoningLevels(modelId, 'openai-responses');
       }
       return [];
     }

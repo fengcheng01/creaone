@@ -55,10 +55,10 @@ Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Comp
 
 | 引擎 / 线路 | 思考等级支持情况 |
 | :--- | :--- |
-| CreaOne 内置（OpenAI） | 支持 `low / medium / high`（映射为 `reasoningEffort`） |
+| CreaOne 内置（OpenAI） | 按具体模型能力开放（如 `o1 / o3 / o3-mini / o4-mini / gpt-5 / gpt-5.4` 开放 `low / medium / high`；映射为 `reasoningEffort`）；非推理模型（如 `gpt-4o / gpt-4.1 / gpt-5-chat-latest`）与未知模型默认自动且不发送覆盖参数 |
 | CreaOne 内置（Anthropic 思考型模型） | 支持 `low / medium / high`（映射为 `thinking.budgetTokens`） |
 | CreaOne 内置（OpenAI Compatible） | 默认不开放，不向兼容上游强行发送推理参数 |
-| Codex（原生 / Responses 共享） | 原生按 `model/list` 上报能力开放；Responses 共享开放 `low / medium / high` |
+| Codex（原生 / Responses 共享） | 原生按 `model/list` 上报能力开放；Responses 共享按具体模型能力开放（如 `o1 / o3 / o3-mini / o4-mini / gpt-5 / gpt-5.4 / gpt-5-codex / o1-pro / o3-pro` 开放 `low / medium / high`，`gpt-5.2-pro` 开放 `medium / high`，`gpt-5-pro` 仅开放 `high`）；非推理模型与未知模型默认自动 |
 | Claude Code（原生 / Anthropic 直连共享） | 原生按 `supportedEffortLevels` 开放；直连 Anthropic 的 Claude 4+ 模型开放 `low / medium / high`；Chat Completions 桥接不开放 |
 | Pi Agent（原生 / Anthropic 直连共享） | 原生按 `reasoning` / `thinkingLevelMap` 开放；直连 Anthropic 思考型模型开放 `low / medium / high`（仅显式选择时写入 `reasoning: true` 并传 `--thinking`）；Chat Completions 桥接不开放 |
 | MiMo Code / OpenCode / 其他 ACP | 当前版本不开放 |

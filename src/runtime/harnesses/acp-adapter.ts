@@ -190,6 +190,20 @@ function acpSessionModelValues(session: Record<string, unknown>): {
   return { currentModelId: string(modelsObj.currentModelId), values };
 }
 
+/** 从 ACP 响应或 session/update 通知负载中提取当前实际选中的模型 ID。 */
+function extractConfirmedAcpModel(payload: Record<string, unknown>): string {
+  const selection = records(payload.configOptions).find(option => option.category === 'model' && option.type === 'select');
+  if (selection) {
+    const value = string(selection.currentValue);
+    if (value) return value;
+  }
+  const fromModels = string(object(payload.models).currentModelId);
+  if (fromModels) return fromModels;
+  const fromDirect = string(payload.currentModelId) || string(payload.modelId);
+  if (fromDirect) return fromDirect;
+  return string(object(object(payload._meta).opencode).modelId);
+}
+
 function isQoderCredentialFailure(error: unknown) {
   const rpcDetail = error && typeof error === 'object' ? (error as { rpcDetail?: unknown }).rpcDetail : undefined;
   const message = `${typeof rpcDetail === 'string' ? rpcDetail : ''} ${error instanceof Error ? error.message : String(error ?? '')}`;
@@ -752,6 +766,7 @@ export class AcpAdapter implements HarnessAdapter {
     let localMcp = false;
     let hasText = false;
     let sawTool = false;
+    let observedAcpModelId = '';
     let promptIdleTimeout: PausableTimeout | undefined;
     const markDelivered = () => {
       if (delivered) return;
@@ -777,10 +792,16 @@ export class AcpAdapter implements HarnessAdapter {
     };
     const handlers: RpcHandlers = {
       notify: (method, params) => {
-        if (prompting && method === 'session/update' && params.sessionId === sessionId && !approvalSignal.aborted) {
-          promptIdleTimeout?.reset();
-          markDelivered();
-          this.update(calls, trackedCallbacks, object(params.update), cwd, workerAssessmentRoot, depth > 0);
+        if (method === 'session/update' && sessionId && params.sessionId === sessionId) {
+          const update = object(params.update);
+          // 切换模型期间允许记录引擎上报的实际模型，但绝不提前触发送达标记或转发业务事件。
+          const updatedModelId = extractConfirmedAcpModel(update);
+          if (updatedModelId) observedAcpModelId = updatedModelId;
+          if (prompting && !approvalSignal.aborted) {
+            promptIdleTimeout?.reset();
+            markDelivered();
+            this.update(calls, trackedCallbacks, update, cwd, workerAssessmentRoot, depth > 0);
+          }
         }
       },
       request: async (method, params) => {
@@ -899,11 +920,32 @@ export class AcpAdapter implements HarnessAdapter {
             `${this.name} 未加载 CreaOne 共享模型「${route.modelId}」，已阻止回退到原生模型，请检查 CLI 版本或重试`,
           );
         }
-        if (normalize(currentModelId) !== normalize(matched)) {
-          if (selection && selection.id) {
-            await rpc.request('session/set_config_option', { sessionId, configId: selection.id, value: matched }, signal, sessionCreateTimeout);
-          } else {
-            await rpc.request('session/set_model', { sessionId, modelId: matched }, signal, sessionCreateTimeout);
+        const initialCurrentModelId = currentModelId || extractConfirmedAcpModel(session);
+        if (normalize(initialCurrentModelId) !== normalize(matched)) {
+          observedAcpModelId = '';
+          const setResult = selection && selection.id
+            ? object(await rpc.request(
+              'session/set_config_option',
+              { sessionId, configId: selection.id, value: matched },
+              signal,
+              sessionCreateTimeout,
+            ))
+            : object(await rpc.request(
+              'session/set_model',
+              { sessionId, modelId: matched },
+              signal,
+              sessionCreateTimeout,
+            ));
+          // 切勿使用 session/load 复核（OpenCode 1.2.15 会把内存会话重置回默认模型），仅采信切换响应或切换期间通知。
+          const confirmedModelId = extractConfirmedAcpModel(setResult) || observedAcpModelId;
+          if (!confirmedModelId || normalize(confirmedModelId) !== normalize(matched)) {
+            const actualDetail = confirmedModelId
+              ? `实际仍选中「${confirmedModelId}」`
+              : '未返回可核验的实际生效模型';
+            throw new ApiError(
+              40901,
+              `${this.name} 切换到 CreaOne 共享模型「${route.modelId}」失败：${actualDetail}，已停止发送以避免发送到非预期供应商（未回退到原生模型）`,
+            );
           }
         }
       } else if (request.modelId && request.modelId !== 'default') {

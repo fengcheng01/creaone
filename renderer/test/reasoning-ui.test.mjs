@@ -58,7 +58,7 @@ test("切换不兼容模型或 Agent 时隐藏或回落 auto，切回原 Agent �
   assert.deepEqual(codexState.supportedLevels, ["low", "medium", "high"]);
   assert.equal(codexState.effectiveLevel, "high");
 
-  // 同一 Agent 切到不支持的模型（如内置 openai-compatible）：立即重置为 auto
+  // 同一 Agent 切到不支持的模型（如内置 openai-compatible 或 gpt-4o）：立即重置为 auto 并隐藏
   map = writeStoredSessionReasoning(map, "s-1", "creaone-native", "high");
   const incompatible = resolveComposerReasoningState({
     harnessId: "creaone-native",
@@ -69,4 +69,28 @@ test("切换不兼容模型或 Agent 时隐藏或回落 auto，切回原 Agent �
   });
   assert.equal(incompatible.visible, false);
   assert.equal(incompatible.effectiveLevel, "auto");
+
+  const gpt4oState = resolveComposerReasoningState({
+    harnessId: "creaone-native",
+    modelSource: "native",
+    modelId: "gpt-4o",
+    providerApiType: "openai",
+    requestedLevel: readStoredSessionReasoning(map, "s-1", "creaone-native")
+  });
+  assert.equal(gpt4oState.visible, false);
+  assert.deepEqual(gpt4oState.supportedLevels, []);
+  assert.equal(gpt4oState.effectiveLevel, "auto");
+
+  // Codex Responses 共享下 gpt-5-pro 仅开放 high；gpt-4o 隐藏
+  const codexPro = resolveComposerReasoningState({
+    harnessId: "codex",
+    modelSource: "creaone",
+    modelId: "gpt-5-pro",
+    sharedProtocol: "openai-responses",
+    sharedUpstreamProtocol: "openai-responses",
+    requestedLevel: "medium"
+  });
+  assert.equal(codexPro.visible, true);
+  assert.deepEqual(codexPro.supportedLevels, ["high"]);
+  assert.equal(codexPro.effectiveLevel, "auto");
 });

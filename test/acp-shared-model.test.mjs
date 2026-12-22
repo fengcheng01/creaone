@@ -278,6 +278,189 @@ rl.on('line', line => {
   assert.equal(lastEnv[CREAONE_SHARED_TOKEN_ENV], undefined);
 });
 
+test('模拟 ACP 进程：共享模型切换后强制核对实际选中模型，不一致或无法确认时绝不发送消息', async () => {
+  const route = {
+    baseUrl: 'http://127.0.0.1:45678/creaone-model/g1',
+    token: 'ticket-abc',
+    protocol: 'openai-chat-completions',
+    modelId: 'my-model',
+    identity: 'route-1',
+    expiresAt: Date.now() + 60_000,
+  };
+  const sharedModel = `${CREAONE_SHARED_PROVIDER_ID}/my-model`;
+
+  const runSwitchCase = async ({
+    presetId = 'opencode',
+    useConfigOption = false,
+    setResult = {},
+    notifyUpdate = null,
+    initialModel = 'native/default',
+    availableModels = ['native/default', sharedModel],
+  }) => {
+    let promptCount = 0;
+    let deliveredCount = 0;
+    const stub = `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+const useConfigOption = ${JSON.stringify(useConfigOption)};
+const initialModel = ${JSON.stringify(initialModel)};
+const availableModels = ${JSON.stringify(availableModels)};
+const setResult = ${JSON.stringify(setResult)};
+const notifyUpdate = ${JSON.stringify(notifyUpdate)};
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: '${presetId}', version: '${presetId === 'opencode' ? '1.2.15' : '0.1.18'}' },
+      agentCapabilities: { loadSession: true },
+    }});
+  } else if (msg.method === 'session/new') {
+    const result = useConfigOption
+      ? {
+          sessionId: 'sess-switch',
+          configOptions: [{
+            id: 'model',
+            category: 'model',
+            type: 'select',
+            currentValue: initialModel,
+            options: availableModels.map(value => ({ value, name: value })),
+          }],
+        }
+      : {
+          sessionId: 'sess-switch',
+          models: {
+            currentModelId: initialModel,
+            availableModels: availableModels.map(modelId => ({ modelId, name: modelId })),
+          },
+        };
+    send({ jsonrpc: '2.0', id: msg.id, result });
+  } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    if (notifyUpdate) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-switch', update: notifyUpdate } });
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: setResult });
+  } else if (msg.method === 'session/prompt') {
+    process.stderr.write('CREAONE_TEST_PROMPT_SENT\\n');
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-switch', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});`;
+    const adapter = new AcpAdapter({
+      id: presetId, name: presetId === 'mimo-code' ? 'MiMo Code' : 'OpenCode',
+      command: process.execPath, args: [], presetId,
+    }, (_exe, _args, options) => {
+      const child = spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' });
+      child.stderr.on('data', chunk => {
+        if (String(chunk).includes('CREAONE_TEST_PROMPT_SENT')) promptCount += 1;
+      });
+      return child;
+    });
+    let error = null;
+    try {
+      await adapter.run({
+        sessionId: 's', turnId: 't', cwd: tmpdir(), executablePath: process.execPath,
+        signal: new AbortController().signal, input: { content: 'hi' }, modelRoute: route,
+      }, {
+        emit: () => {},
+        bind: () => {},
+        approve: () => false,
+        delivered: () => { deliveredCount += 1; },
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    return { error, promptCount, deliveredCount };
+  };
+
+  // 1. session/set_model 返回成功但实际仍选中原生模型（models.currentModelId）→ 拒绝发送且未标记送达
+  const staleModels = await runSwitchCase({
+    setResult: { models: { currentModelId: 'native/default' } },
+  });
+  assert.equal(staleModels.error?.code, 40901);
+  assert.match(staleModels.error?.message ?? '', /native\/default/u);
+  assert.equal(staleModels.promptCount, 0);
+  assert.equal(staleModels.deliveredCount, 0);
+
+  // 2. session/set_model 返回 _meta.opencode.modelId 仍为原生模型 → 拒绝发送且未标记送达
+  const staleMeta = await runSwitchCase({
+    setResult: { _meta: { opencode: { modelId: 'native/default' } } },
+  });
+  assert.equal(staleMeta.error?.code, 40901);
+  assert.equal(staleMeta.promptCount, 0);
+  assert.equal(staleMeta.deliveredCount, 0);
+
+  // 3. session/set_config_option 返回成功但 currentValue 仍为原生模型 → 拒绝发送且未标记送达
+  const staleOption = await runSwitchCase({
+    presetId: 'mimo-code',
+    useConfigOption: true,
+    setResult: {
+      configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: 'native/default' }],
+    },
+  });
+  assert.equal(staleOption.error?.code, 40901);
+  assert.equal(staleOption.promptCount, 0);
+  assert.equal(staleOption.deliveredCount, 0);
+
+  // 4. session/set_config_option 与 session/set_model 返回空 {} 无法确认当前模型 → 拒绝发送且未标记送达
+  const emptyOption = await runSwitchCase({ useConfigOption: true, setResult: {} });
+  assert.equal(emptyOption.error?.code, 40901);
+  assert.match(emptyOption.error?.message ?? '', /未返回可核验的实际生效模型/u);
+  assert.equal(emptyOption.promptCount, 0);
+  assert.equal(emptyOption.deliveredCount, 0);
+
+  const emptyModel = await runSwitchCase({ setResult: {} });
+  assert.equal(emptyModel.error?.code, 40901);
+  assert.equal(emptyModel.promptCount, 0);
+  assert.equal(emptyModel.deliveredCount, 0);
+
+  // 5. session/set_model 通过 _meta.opencode.modelId 确认切换成功 → 放行发送
+  const okMeta = await runSwitchCase({
+    setResult: { _meta: { opencode: { modelId: sharedModel } } },
+  });
+  assert.equal(okMeta.error, null);
+  assert.equal(okMeta.promptCount, 1);
+  assert.equal(okMeta.deliveredCount, 1);
+
+  // 6. session/set_config_option 通过响应 configOptions 确认切换成功 → 放行发送
+  const okOption = await runSwitchCase({
+    presetId: 'mimo-code',
+    useConfigOption: true,
+    setResult: {
+      configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: sharedModel }],
+    },
+  });
+  assert.equal(okOption.error, null);
+  assert.equal(okOption.promptCount, 1);
+  assert.equal(okOption.deliveredCount, 1);
+
+  // 7. 切换期间通过 session/update config_option_update 确认切换成功（且未提前触发 delivered）→ 放行发送
+  const okNotify = await runSwitchCase({
+    useConfigOption: true,
+    setResult: {},
+    notifyUpdate: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: sharedModel }],
+    },
+  });
+  assert.equal(okNotify.error, null);
+  assert.equal(okNotify.promptCount, 1);
+  assert.equal(okNotify.deliveredCount, 1);
+
+  // 8. 切换期间通知为原生模型（即使之后无响应）→ 拒绝发送且未提前触发 delivered
+  const staleNotify = await runSwitchCase({
+    useConfigOption: true,
+    setResult: {},
+    notifyUpdate: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: 'native/default' }],
+    },
+  });
+  assert.equal(staleNotify.error?.code, 40901);
+  assert.equal(staleNotify.promptCount, 0);
+  assert.equal(staleNotify.deliveredCount, 0);
+});
+
 test('checkSharedModel 验证 OpenAI Chat Completions 流式回复与工具调用往返', async t => {
   const received = [];
   const up = await createUpstream(async (request, response) => {
