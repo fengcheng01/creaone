@@ -1,6 +1,7 @@
 import type { LanguageModelUsage } from 'ai';
 import type { Publish, TaskUsage, UsageSource, UsageTotals } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
 
 type Scope = Pick<TaskUsage, 'sessionId' | 'turnId'>;
@@ -12,6 +13,8 @@ type Active = {
 type Options = {
   store: Store;
   publish: Publish;
+  /** 可选专用 SQLite 写入 Worker：统计落库异步串行执行，避免写锁阻塞主进程事件循环。 */
+  writer?: DatabaseWriter;
 };
 
 function empty(): UsageTotals {
@@ -27,6 +30,9 @@ export class TaskUsageTracker {
   private readonly options: Options;
   private readonly active = new Map<string, Active>();
   private readonly deferred = new Map<string, TaskUsage>();
+  /** 内存中最新快照，保证异步落库在途期间读取与下次 open 不会回退 revision。 */
+  private readonly latest = new Map<string, TaskUsage>();
+  private readonly retryingDeferred = new Set<string>();
 
   constructor(options: Options) {
     this.options = options;
@@ -37,9 +43,20 @@ export class TaskUsageTracker {
   }
 
   private open({ sessionId, turnId }: Scope): Active {
+    const key = this.key({ sessionId, turnId });
     const { store } = this.options;
     const row = store.get<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, turnId);
-    const usage: TaskUsage = row ? JSON.parse(row.json) : {
+    const candidates: TaskUsage[] = [];
+    if (row) candidates.push(JSON.parse(row.json) as TaskUsage);
+    const latest = this.latest.get(key);
+    if (latest) candidates.push(latest);
+    const deferred = this.deferred.get(key);
+    if (deferred) candidates.push(deferred);
+    const highest = candidates.reduce<TaskUsage | undefined>(
+      (best, item) => (!best || item.revision > best.revision ? item : best),
+      undefined,
+    );
+    const usage: TaskUsage = highest ? structuredClone(highest) : {
       sessionId, turnId, ...empty(), sources: {}, elapsedMs: 0, running: false, waiting: false, revision: 0,
       tokenIncrement: 0, timeIncrementMs: 0, tokenLimit: 0, timeLimitMs: 0,
     };
@@ -66,57 +83,138 @@ export class TaskUsageTracker {
     const filter = turnIds ? ` AND turn_id IN (SELECT value FROM json_each(?)
       UNION SELECT turn_id FROM workflow_runs WHERE session_id=?)` : '';
     const params = turnIds ? [JSON.stringify(turnIds), sessionId] : [];
-    const stored = this.options.store.all<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=?' + filter,
-      sessionId, ...params)
-      .map(({ json }) => {
-        const usage: TaskUsage = JSON.parse(json);
-        const deferred = this.deferred.get(this.key(usage));
-        if (deferred && deferred.sessionId === sessionId) return { ...deferred };
-        const state = this.active.get(this.key(usage));
-        return state
-          ? { ...state.usage, elapsedMs: this.elapsed(state) }
-          : { ...usage, running: false, stopping: false, waiting: false };
-      });
-    const present = new Set(stored.map(usage => this.key(usage)));
-    for (const usage of this.deferred.values()) {
-      if (usage.sessionId !== sessionId || present.has(this.key(usage))) continue;
-      if (turnIds && !turnIds.includes(usage.turnId) &&
-          !this.options.store.get('SELECT 1 AS present FROM workflow_runs WHERE session_id=? AND turn_id=?',
-            sessionId, usage.turnId)) continue;
-      stored.push({ ...usage });
+    const byKey = new Map<string, TaskUsage>();
+    const consider = (candidate: TaskUsage, fromDb = false) => {
+      const key = this.key(candidate);
+      const state = this.active.get(key);
+      if (state) {
+        byKey.set(key, { ...state.usage, elapsedMs: this.elapsed(state) });
+        return;
+      }
+      const existing = byKey.get(key);
+      if (existing && existing.revision > candidate.revision) return;
+      byKey.set(key, fromDb ? { ...candidate, running: false, stopping: false, waiting: false } : { ...candidate });
+    };
+
+    const storedRows = this.options.store.all<{ json: string }>(
+      'SELECT usage_json AS json FROM task_usage WHERE session_id=?' + filter,
+      sessionId, ...params,
+    );
+    for (const { json } of storedRows) {
+      consider(JSON.parse(json) as TaskUsage, true);
     }
-    return stored;
+    const matchesTurn = (usage: TaskUsage) =>
+      !turnIds || turnIds.includes(usage.turnId) ||
+      Boolean(this.options.store.get('SELECT 1 AS present FROM workflow_runs WHERE session_id=? AND turn_id=?',
+        sessionId, usage.turnId));
+    for (const usage of this.deferred.values()) {
+      if (usage.sessionId === sessionId && matchesTurn(usage)) consider(usage);
+    }
+    for (const usage of this.latest.values()) {
+      if (usage.sessionId === sessionId && matchesTurn(usage)) consider(usage);
+    }
+    return [...byKey.values()];
+  }
+
+  private commitSnapshot(snapshot: TaskUsage, suppressPublishError: boolean) {
+    const key = this.key(snapshot);
+    this.latest.set(key, snapshot);
+    if (this.options.writer) {
+      this.options.writer.run({ type: 'saveTaskUsage', usage: snapshot }).then(
+        () => {
+          const deferred = this.deferred.get(key);
+          if (deferred && deferred.revision <= snapshot.revision) {
+            this.deferred.delete(key);
+          }
+          const latest = this.latest.get(key);
+          if (!this.active.has(key) && latest && latest.revision === snapshot.revision) {
+            this.latest.delete(key);
+          }
+        },
+        () => {
+          const existing = this.deferred.get(key);
+          if (!existing || existing.revision <= snapshot.revision) {
+            this.deferred.set(key, snapshot);
+          }
+        },
+      );
+      try {
+        this.options.publish('task_usage', snapshot);
+      } catch (error) {
+        if (!suppressPublishError) throw error;
+        const existing = this.deferred.get(key);
+        if (!existing || existing.revision <= snapshot.revision) {
+          this.deferred.set(key, snapshot);
+        }
+      }
+      return;
+    }
+    this.options.store.saveTaskUsage(snapshot);
+    this.deferred.delete(key);
+    if (!this.active.has(key)) this.latest.delete(key);
+    this.options.publish('task_usage', snapshot);
   }
 
   private persist(state: Active) {
     const { usage } = state;
     usage.revision++;
-    this.options.store.run(`INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES(?,?,?)
-      ON CONFLICT(session_id,turn_id) DO UPDATE SET usage_json=excluded.usage_json`,
-    usage.sessionId, usage.turnId, JSON.stringify(usage));
-    this.options.publish('task_usage', usage);
+    const snapshot = structuredClone(usage);
+    this.commitSnapshot(snapshot, false);
   }
 
   private persistStopping(state: Active) {
+    const { usage } = state;
+    usage.revision++;
+    const snapshot = structuredClone(usage);
     try {
-      this.persist(state);
-      this.deferred.delete(this.key(state.usage));
+      this.commitSnapshot(snapshot, true);
     } catch {
       // 停止动作优先于遥测。内存已冻结耗时；数据库或事件通道恢复后再由后续写入校正，
       // 不能因为统计故障让主轮或子任务继续运行。
-      this.deferred.set(this.key(state.usage), structuredClone(state.usage));
+      const key = this.key(snapshot);
+      this.latest.set(key, snapshot);
+      const existing = this.deferred.get(key);
+      if (!existing || existing.revision <= snapshot.revision) {
+        this.deferred.set(key, snapshot);
+      }
     }
   }
 
   private retryDeferred() {
+    if (this.options.writer) {
+      for (const [key, current] of this.deferred) {
+        if (this.retryingDeferred.has(key)) continue;
+        this.retryingDeferred.add(key);
+        const latestMem = this.latest.get(key);
+        const base = latestMem && latestMem.revision > current.revision ? latestMem : current;
+        const next: TaskUsage = { ...structuredClone(base), revision: base.revision + 1 };
+        this.latest.set(key, next);
+        this.options.writer.run({ type: 'saveTaskUsage', usage: next }).then(
+          () => {
+            const deferred = this.deferred.get(key);
+            if (deferred && deferred.revision <= next.revision) this.deferred.delete(key);
+            const latest = this.latest.get(key);
+            if (!this.active.has(key) && latest && latest.revision === next.revision) this.latest.delete(key);
+            try { this.options.publish('task_usage', next); } catch { /* 推送失败不影响已落盘统计 */ }
+          },
+          () => {
+            const existing = this.deferred.get(key);
+            if (!existing || existing.revision <= next.revision) this.deferred.set(key, next);
+          },
+        ).finally(() => {
+          this.retryingDeferred.delete(key);
+        });
+      }
+      return;
+    }
     for (const [key, current] of this.deferred) {
       const next = { ...current, revision: current.revision + 1 };
       try {
-        this.options.store.run(`INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES(?,?,?)
-          ON CONFLICT(session_id,turn_id) DO UPDATE SET usage_json=excluded.usage_json`,
-        next.sessionId, next.turnId, JSON.stringify(next));
+        this.options.store.saveTaskUsage(next);
+        this.latest.set(key, next);
         this.options.publish('task_usage', next);
         this.deferred.delete(key);
+        if (!this.active.has(key)) this.latest.delete(key);
       } catch {
         // 保留最后一次终态，下一次读取或正常统计写入继续尝试；界面仍从内存读正确状态。
         this.deferred.set(key, next);

@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import type { ArtifactPreviewPayload, Publish, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserToolSpecs } from '../tools/browser-tools.ts';
@@ -43,6 +44,7 @@ function hostTool<I extends object>(
  */
 export class SessionHostTools {
   private readonly store: Store;
+  private readonly writer?: DatabaseWriter;
   private readonly snapshots: Snapshots;
   private readonly browser: BrowserManager;
   private readonly gate: PermissionGate;
@@ -50,16 +52,23 @@ export class SessionHostTools {
 
   constructor(options: {
     store: Store;
+    writer?: DatabaseWriter;
     snapshots: Snapshots;
     browser: BrowserManager;
     gate: PermissionGate;
     publish: Publish;
   }) {
     this.store = options.store;
+    this.writer = options.writer;
     this.snapshots = options.snapshots;
     this.browser = options.browser;
     this.gate = options.gate;
     this.publish = options.publish;
+  }
+
+  private appendToolEvent(sessionId: string, type: string, payload: object, turnId?: string): string {
+    if (this.writer) return this.writer.enqueueAppend(sessionId, 'tool', type, payload, undefined, undefined, turnId).eventId;
+    return this.store.append(sessionId, 'tool', type, payload);
   }
 
   private readyPlugins() {
@@ -89,13 +98,13 @@ export class SessionHostTools {
         additions: snapshot.additions, deletions: snapshot.deletions, diffText: snapshot.diffText,
       },
     };
-    this.store.append(context.sessionId, 'tool', 'snapshot_created', event);
-    this.publish('snapshot_created', event);
+    const eventId = this.appendToolEvent(context.sessionId, 'snapshot_created', event, context.turnId);
+    this.publish('snapshot_created', event, undefined, eventId);
   }
 
   private preview(event: ArtifactPreviewPayload) {
-    const eventId = this.store.append(event.sessionId, 'tool', 'artifact_preview', event);
-    this.publish('artifact_preview', { ...event, eventId });
+    const eventId = this.appendToolEvent(event.sessionId, 'artifact_preview', event, event.turnId);
+    this.publish('artifact_preview', { ...event, eventId }, undefined, eventId);
     return { title: event.payload.title, kind: event.kind };
   }
 
@@ -125,7 +134,7 @@ export class SessionHostTools {
         // 来源由实际收到调用的宿主记录，不按外部引擎上报的同名工具猜测。
         // 不复制页面正文、输入、截图或错误原文；记录失败不得改变已经派发的浏览器动作。
         try {
-          const eventId = this.store.append(context.sessionId, 'tool', 'tool_result', event);
+          const eventId = this.appendToolEvent(context.sessionId, 'tool_result', event, context.turnId);
           this.publish('tool_result', event, undefined, eventId);
         } catch { /* 工具回执以宿主动作的原结果为准。 */ }
       };

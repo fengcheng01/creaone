@@ -161,6 +161,8 @@ export interface NativeTurnOptions {
   controller?: AbortController;
   /** 路由层已投影的轻量历史，避免内置轮次再次读取完整工具日志。 */
   history?: HistoryEvent[];
+  /** 路由层已通过写入 Worker 原子提交的会话与用户消息，跳过重复同步事务。 */
+  precommitted?: { session: Session; userEventId: string };
   onAccept?: (message: Omit<StreamEvents['user_message'], 'sessionId'>) => void;
   handoffPrefix?: string;
   beforeTurn?: () => Promise<string | undefined>;
@@ -300,7 +302,7 @@ export class AgentLoop {
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
-    this.titles = new SessionTitleService({ store, models, publish, signal: this.shutdown.signal });
+    this.titles = new SessionTitleService({ store, writer, models, publish, signal: this.shutdown.signal });
     this.backgroundSummaries = new BackgroundSummarizer({ store, models, signal: this.shutdown.signal });
   }
 
@@ -415,14 +417,18 @@ export class AgentLoop {
       }
     }
     const message = { turnId, content, attachedFiles, attachments: attachmentMetas };
-    this.store.transaction(() => {
-      options.onAccept?.(message);
-      if (session.activeHarness !== NATIVE_HARNESS) session = this.store.session(sessionId);
-      if ((input.scene && input.scene !== session.scene) || (input.permissionMode && input.permissionMode !== session.permissionMode)) {
-        session = this.store.updateSession(sessionId, { scene: input.scene, permissionMode: input.permissionMode });
-      }
-      this.store.append(sessionId, 'user', 'user_message', message);
-    });
+    if (options.precommitted) {
+      session = options.precommitted.session;
+    } else {
+      this.store.transaction(() => {
+        options.onAccept?.(message);
+        if (session.activeHarness !== NATIVE_HARNESS) session = this.store.session(sessionId);
+        if ((input.scene && input.scene !== session.scene) || (input.permissionMode && input.permissionMode !== session.permissionMode)) {
+          session = this.store.updateSession(sessionId, { scene: input.scene, permissionMode: input.permissionMode });
+        }
+        this.store.append(sessionId, 'user', 'user_message', message);
+      });
+    }
     const executionController = new AbortController();
     const turn: Turn = {
       session, turnId, controller, executionController,
@@ -1061,8 +1067,10 @@ export class AgentLoop {
       } else {
         const { code, message } = apiError(error);
         const event = { ...scope, code, message };
-        let terminalEventId: string;
+        let terminalEventId: string | undefined;
         if (this.writer) {
+          // 尽力补写可恢复的中间事件后再提交 turn_error。
+          await this.writer.verifyTurnWrites(sessionId, turnId).catch(() => {});
           const events = this.outputEvents(turn, text, reasoning);
           terminalEventId = randomUUID();
           events.push({
@@ -1072,7 +1080,13 @@ export class AgentLoop {
             eventId: terminalEventId,
             createdAt: new Date().toISOString(),
           });
-          await this.writer.run({ type: 'commitTurnEvents', sessionId, events, stats });
+          try {
+            await this.writer.run({ type: 'commitTurnEvents', sessionId, events, stats });
+          } catch {
+            terminalEventId = undefined;
+          } finally {
+            this.writer.clearTurnWrites(sessionId, turnId);
+          }
         } else {
           terminalEventId = this.store.transaction(() => {
             this.persistOutput(turn, text, reasoning);
@@ -1111,18 +1125,56 @@ export class AgentLoop {
   private async finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
     const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}) };
-    let terminalEventId: string;
+    let terminalEventId: string | undefined;
     if (this.writer) {
-      const events = this.outputEvents(turn, text, reasoning, stepLimitReached);
-      terminalEventId = randomUUID();
-      events.push({
-        role: 'system',
-        eventType: 'turn_completed',
-        payload: event,
-        eventId: terminalEventId,
-        createdAt: new Date().toISOString(),
-      });
-      await this.writer.run({ type: 'commitTurnEvents', sessionId: turn.session.id, events, stats });
+      let persistenceError: Error | undefined;
+      try {
+        try {
+          await this.writer.verifyTurnWrites(turn.session.id, turn.turnId);
+        } catch (error) {
+          persistenceError = error as Error;
+        }
+        const events = this.outputEvents(turn, text, reasoning, stepLimitReached);
+        if (persistenceError) {
+          const { code, message } = apiError(persistenceError);
+          const errorEvent = { sessionId: turn.session.id, turnId: turn.turnId, code, message };
+          terminalEventId = randomUUID();
+          events.push({
+            role: 'system',
+            eventType: 'turn_error',
+            payload: errorEvent,
+            eventId: terminalEventId,
+            createdAt: new Date().toISOString(),
+          });
+          try {
+            await this.writer.run({ type: 'commitTurnEvents', sessionId: turn.session.id, events, stats });
+          } catch {
+            terminalEventId = undefined;
+          }
+          this.publish('turn_metrics', metrics);
+          this.publish('turn_error', errorEvent, undefined, terminalEventId);
+          return;
+        }
+        terminalEventId = randomUUID();
+        events.push({
+          role: 'system',
+          eventType: 'turn_completed',
+          payload: event,
+          eventId: terminalEventId,
+          createdAt: new Date().toISOString(),
+        });
+        try {
+          await this.writer.run({ type: 'commitTurnEvents', sessionId: turn.session.id, events, stats });
+        } catch (commitError) {
+          const { code, message } = apiError(commitError);
+          const errorEvent = { sessionId: turn.session.id, turnId: turn.turnId, code, message };
+          this.publish('turn_metrics', metrics);
+          this.publish('turn_error', errorEvent);
+          return;
+        }
+      } finally {
+        this.writer.clearTurnWrites(turn.session.id, turn.turnId);
+      }
     } else {
       terminalEventId = this.store.transaction(() => {
         this.persistOutput(turn, text, reasoning, stepLimitReached);

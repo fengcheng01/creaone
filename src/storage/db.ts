@@ -13,7 +13,7 @@ import type {
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, TurnActivityPage, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
-  TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
+  TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint, TaskUsage,
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -3608,6 +3608,15 @@ export class Store extends DatabaseConnection {
     return new Set(rows.map(row => row.id));
   }
 
+  /** 保存任务用量快照；带 revision 守卫避免乱序或延迟重试的旧快照覆盖停止/完成终态。 */
+  saveTaskUsage(usage: TaskUsage) {
+    this.run(`INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES(?,?,?)
+      ON CONFLICT(session_id,turn_id) DO UPDATE SET usage_json = excluded.usage_json
+      WHERE COALESCE(CAST(json_extract(task_usage.usage_json, '$.revision') AS INTEGER), 0)
+            <= COALESCE(CAST(json_extract(excluded.usage_json, '$.revision') AS INTEGER), 0)`,
+    usage.sessionId, usage.turnId, JSON.stringify(usage));
+  }
+
   private eventInsert?: StatementSync;
   private touchSession?: StatementSync;
 
@@ -3616,6 +3625,10 @@ export class Store extends DatabaseConnection {
     const eventId = fixedEventId ?? randomUUID();
     const json = JSON.stringify(payload);
     this.transaction(() => {
+      // 幂等保护：携带固定 eventId 安全重试时，若该事件已落库则直接跳过，避免重复写入或主键冲突。
+      if (fixedEventId && this.get('SELECT 1 FROM events WHERE id=?', fixedEventId)) {
+        return;
+      }
       // 仅在子查询里读取序号，避免同表 INSERT ... SELECT 将大段正文写入临时表。
       const sql = 'INSERT INTO events VALUES(?,?,(SELECT coalesce(max(seq),0)+1 FROM events WHERE session_id=?),?,?,?,?)';
       // 高频追加复用带触发器的语句。大正文单独准备，避免常驻语句保留上次绑定的超大参数。

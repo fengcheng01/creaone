@@ -150,7 +150,9 @@ export class SessionRouter {
     this.orchestrator = options.orchestrator;
     this.orchestratorMcp = options.orchestratorMcp;
     this.attachments = options.attachments;
-    this.titles = options.titles ?? new SessionTitleService({ store: options.store, publish: options.publish, signal: this.shutdown.signal });
+    this.titles = options.titles ?? new SessionTitleService({
+      store: options.store, writer: options.writer, publish: options.publish, signal: this.shutdown.signal,
+    });
     this.sharedModels = options.sharedModels;
     this.externalSessionContinuity = options.externalSessionContinuity;
   }
@@ -867,6 +869,47 @@ export class SessionRouter {
       committed = true;
       return next;
     };
+    const commitUserMessageAsync = async () => {
+      const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
+      const userEventId = randomUUID();
+      const createdAt = new Date().toISOString();
+      const shouldSaveSelection = !(!external && same && (!input.harnessId || (!input.modelId && !input.providerId)));
+      const from = session.activeHarness ?? NATIVE_HARNESS;
+      const switchedEventIdCandidate = shouldSaveSelection && event ? randomUUID() : undefined;
+      const result = await this.writer!.run<{ session: Session; userEventId: string; switchedEventId?: string }>({
+        type: 'commitUserMessage',
+        sessionId: id,
+        turnId,
+        message,
+        eventId: userEventId,
+        createdAt,
+        ...(input.scene ? { scene: input.scene } : {}),
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        ...(selectedIds.length ? { claimHandoff: { target, selectedIds } } : {}),
+        ...(shouldSaveSelection ? {
+          selection: {
+            target,
+            modelId,
+            ...(providerId !== undefined ? { providerId } : {}),
+            modelSource,
+            ...(from !== target ? { stats: switchStats(session.stats, from, target) } : {}),
+            ...(event && switchedEventIdCandidate ? {
+              switchedEvent: { payload: event, eventId: switchedEventIdCandidate, createdAt },
+            } : {}),
+          },
+        } : {}),
+      });
+      localUserEventId = result.userEventId;
+      if (event && result.switchedEventId) {
+        selectedEvent = event;
+        selectedEventId = result.switchedEventId;
+      }
+      committed = true;
+      return result.session;
+    };
+    // 外部引擎附件元数据已在路由层解析完成，直发路径走写入 Worker；内置引擎仍由 AgentLoop.start 解析附件后提交。
+    const useAsyncUserCommit = Boolean(external && this.writer && !acceptQueued);
+    let publishedSwitchInTask = false;
     try {
       releaseWorkspace = workspaceKey
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
@@ -882,8 +925,9 @@ export class SessionRouter {
         request.systemAppend = planningSystem;
         if (adapter.kind === 'acp') release = this.registry.retain(adapter);
         const importedSessionId = request.externalSessionId;
-        const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness);
+        const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness) || useAsyncUserCommit;
         if (asyncReady) {
+          publishedSwitchInTask = true;
           task = Promise.resolve().then(async () => {
             try {
               if (needsAsyncExecutable) {
@@ -899,10 +943,10 @@ export class SessionRouter {
                 await this.externalSessionContinuity?.verifyResume(
                   id, importedHarness, importedSessionId, cwd, controller.signal);
               }
-              const next = commitUserMessage();
+              const next = useAsyncUserCommit ? await commitUserMessageAsync() : commitUserMessage();
               readiness.resolve();
               if (queuedMessage) this.publish('user_message', queuedMessage);
-              if (event) this.publish('harness_switched', event, turnId);
+              if (event) this.publish('harness_switched', event, turnId, selectedEventId);
               return await runExternalTurn(next, localTurn());
             } catch (error) {
               if (!committed) {
@@ -918,11 +962,46 @@ export class SessionRouter {
             }
           });
         } else {
-          // 普通外部轮次继续保持原有同步提交，异步身份核验与导入来源核对放入启动任务。
+          // 队列/停止并发送需要与 user_message 同事务回滚，或无 writer 时保留同步提交。
           const next = commitUserMessage();
           readiness.resolve();
           task = Promise.resolve().then(() => runExternalTurn(next, localTurn()));
         }
+      } else if (useAsyncUserCommit) {
+        publishedSwitchInTask = true;
+        task = Promise.resolve().then(async () => {
+          let next: Session;
+          try {
+            next = await commitUserMessageAsync();
+          } catch (error) {
+            readiness.reject(error);
+            throw error;
+          }
+          if (event) this.publish('harness_switched', event, turnId, selectedEventId);
+          try {
+            const running = this.native.run(request, {
+              bind: synchronize,
+              delivered: () => {
+                active.delivered = true;
+                if (selectedIds.length) {
+                  this.writer!.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
+                }
+                emitHandoffResult();
+              },
+              approve: () => false,
+              emit: () => {},
+            }, {
+              controller, beforeTurn, afterTurn, history,
+              precommitted: { session: next, userEventId: localUserEventId },
+              orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined,
+            });
+            readiness.resolve();
+            return await running;
+          } catch (error) {
+            readiness.reject(error);
+            throw error;
+          }
+        });
       } else {
         task = this.native.run(request, {
           bind: synchronize,
@@ -958,7 +1037,11 @@ export class SessionRouter {
       this.publish('turn_error', failure);
     }).finally(() => {
       if (selectedIds.length && !active.delivered) {
-        this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
+        if (this.writer) {
+          this.writer.enqueue({ type: 'releaseHandoffSelections', sessionId: id, selectedIds, turnId });
+        } else {
+          this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
+        }
       }
       release?.();
       releaseExternalTurn?.();
@@ -972,7 +1055,7 @@ export class SessionRouter {
       if (this.active.get(id) === active) this.onCapabilitiesChanged?.(id, turnId);
     }, { once: true });
     if (queuedMessage) this.publish('user_message', queuedMessage);
-    if (event && !(external && (needsAsyncExecutable || Boolean(request.externalSessionId && importedHarness)))) {
+    if (event && !publishedSwitchInTask) {
       this.publish('harness_switched', event, turnId);
     }
     return { turnId, accepted: true as const, ready: readiness.promise };
@@ -1274,79 +1357,94 @@ export class SessionRouter {
     }
     let terminalEventId: string | undefined;
     if (this.writer) {
-      const events: CommitTurnEventItem[] = [];
-      if (reasoning) {
-        events.push({
-          role: 'assistant',
-          eventType: 'reasoning_delta',
-          payload: { turnId: scope.turnId, delta: reasoning },
-        });
-      }
-      if (text.trim() || shouldCheckImportedTurn) {
-        events.push({
-          role: 'assistant',
-          eventType: 'assistant_message',
-          payload: { turnId: scope.turnId, content: text },
-          isAssistantMessage: true,
-        });
-      }
-      terminalEventId = randomUUID();
-      if (failure) {
-        events.push({
-          role: 'system',
-          eventType: 'turn_error',
-          payload: { ...scope, ...failure },
-          eventId: terminalEventId,
-          createdAt: new Date().toISOString(),
-        });
-      } else {
-        events.push({
-          role: 'system',
-          eventType: 'turn_completed',
-          payload: terminal,
-          eventId: terminalEventId,
-          createdAt: new Date().toISOString(),
-        });
-      }
-      const boundId = delivered ? (externalId || deliveredExternalId || request.externalSessionId) : undefined;
-      const externalSync: CommitTurnExternalSync | undefined = shouldCheckImportedTurn
-        ? {
-            turnId: scope.turnId,
-            harnessId: trackedHarness!,
-            externalId: trackedExternalId!,
-            evidence: trackedEvidence,
-            local: options.localTurn,
-            assistantContent: text,
-            ...(completedSource && !sourceCheckDeferred ? {
-              completedSource: {
-                messages: completedSource.messages,
-                ...(completedSource.userMessageId ? { userMessageId: completedSource.userMessageId } : {}),
-                ...(completedSource.sourceRevision ? { sourceRevision: completedSource.sourceRevision } : {}),
-                ...(completedSource.sourceCwd ? { sourceCwd: completedSource.sourceCwd } : {}),
+      try {
+        // 发布终态前核验本轮全部异步写入并安全重试；若有缺失，绝不写入或发布 turn_completed。
+        try {
+          await this.writer.verifyTurnWrites(sessionId, scope.turnId);
+        } catch (writeError) {
+          failure ??= this.errorPayload(writeError);
+        }
+        const events: CommitTurnEventItem[] = [];
+        if (reasoning) {
+          events.push({
+            role: 'assistant',
+            eventType: 'reasoning_delta',
+            payload: { turnId: scope.turnId, delta: reasoning },
+          });
+        }
+        if (text.trim() || shouldCheckImportedTurn) {
+          events.push({
+            role: 'assistant',
+            eventType: 'assistant_message',
+            payload: { turnId: scope.turnId, content: text },
+            isAssistantMessage: true,
+          });
+        }
+        terminalEventId = randomUUID();
+        if (failure) {
+          events.push({
+            role: 'system',
+            eventType: 'turn_error',
+            payload: { ...scope, ...failure },
+            eventId: terminalEventId,
+            createdAt: new Date().toISOString(),
+          });
+        } else {
+          events.push({
+            role: 'system',
+            eventType: 'turn_completed',
+            payload: terminal,
+            eventId: terminalEventId,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        const boundId = delivered ? (externalId || deliveredExternalId || request.externalSessionId) : undefined;
+        const externalSync: CommitTurnExternalSync | undefined = shouldCheckImportedTurn
+          ? {
+              turnId: scope.turnId,
+              harnessId: trackedHarness!,
+              externalId: trackedExternalId!,
+              evidence: trackedEvidence,
+              local: options.localTurn,
+              assistantContent: text,
+              ...(completedSource && !sourceCheckDeferred ? {
+                completedSource: {
+                  messages: completedSource.messages,
+                  ...(completedSource.userMessageId ? { userMessageId: completedSource.userMessageId } : {}),
+                  ...(completedSource.sourceRevision ? { sourceRevision: completedSource.sourceRevision } : {}),
+                  ...(completedSource.sourceCwd ? { sourceCwd: completedSource.sourceCwd } : {}),
+                },
+              } : {}),
+              sourceCheckDeferred,
+            }
+          : undefined;
+        try {
+          await this.writer.run({
+            type: 'commitTurnEvents',
+            sessionId,
+            events,
+            ...(delivered ? { stats } : {}),
+            ...(delivered && options.selectedIds.length ? {
+              markHandoffDelivered: { selectedIds: options.selectedIds, turnId: scope.turnId },
+            } : {}),
+            ...(boundId ? {
+              harnessBinding: {
+                harnessId: adapter.id,
+                externalSessionId: boundId,
+                syncedSeq: failure || signal.aborted ? options.turnStartSeq : undefined,
+                receiverVersion: this.store.harnessReceiverVersion(adapter.id),
+                routeId: request.modelRoute?.identity ?? options.routeId ?? '',
               },
             } : {}),
-            sourceCheckDeferred,
-          }
-        : undefined;
-      await this.writer.run({
-        type: 'commitTurnEvents',
-        sessionId,
-        events,
-        ...(delivered ? { stats } : {}),
-        ...(delivered && options.selectedIds.length ? {
-          markHandoffDelivered: { selectedIds: options.selectedIds, turnId: scope.turnId },
-        } : {}),
-        ...(boundId ? {
-          harnessBinding: {
-            harnessId: adapter.id,
-            externalSessionId: boundId,
-            syncedSeq: failure || signal.aborted ? options.turnStartSeq : undefined,
-            receiverVersion: this.store.harnessReceiverVersion(adapter.id),
-            routeId: request.modelRoute?.identity ?? options.routeId ?? '',
-          },
-        } : {}),
-        ...(externalSync ? { externalSync } : {}),
-      });
+            ...(externalSync ? { externalSync } : {}),
+          });
+        } catch (commitError) {
+          failure ??= this.errorPayload(commitError);
+          terminalEventId = undefined;
+        }
+      } finally {
+        this.writer.clearTurnWrites(sessionId, scope.turnId);
+      }
     } else {
       this.store.transaction(() => {
         if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });

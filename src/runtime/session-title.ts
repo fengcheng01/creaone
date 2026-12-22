@@ -6,8 +6,10 @@
  * 生成成功后写入 events 表并广播 session_title_updated SSE 实时更新。
  */
 
+import { randomUUID } from 'node:crypto';
 import { generateText } from 'ai';
 import type { ModelProvider, Publish } from '../shared/contract.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
 import type { Models } from './models.ts';
 
@@ -37,6 +39,8 @@ export interface SessionTitleRequest {
 
 export interface SessionTitleServiceOptions {
   store: Store;
+  /** 可选专用 SQLite 写入 Worker：标题分配与事件落库异步串行执行。 */
+  writer?: DatabaseWriter;
   /** 内置模型供应商注册表；缺省（仅外部引擎）时直接降级提炼 */
   models?: Pick<Models, 'select' | 'utility' | 'connect'>;
   publish: Publish;
@@ -115,12 +119,25 @@ export class SessionTitleService {
     }
     if (!title) return;
     const event = { sessionId, title };
-    const saved = store.transaction(() => {
-      if (!store.assignTitle(sessionId, title)) return false;
-      store.append(sessionId, 'system', 'session_title_updated', event);
-      return true;
-    });
-    if (saved) publish('session_title_updated', event);
+    let saved: boolean;
+    let eventId: string | undefined;
+    if (this.options.writer) {
+      eventId = randomUUID();
+      saved = await this.options.writer.run<boolean>({
+        type: 'assignSessionTitle',
+        sessionId,
+        title,
+        eventId,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      saved = store.transaction(() => {
+        if (!store.assignTitle(sessionId, title)) return false;
+        eventId = store.append(sessionId, 'system', 'session_title_updated', event);
+        return true;
+      });
+    }
+    if (saved) publish('session_title_updated', event, undefined, eventId);
   }
 
   private async generate(selection: SessionTitleSelection | undefined, prompt: string, answer: string) {

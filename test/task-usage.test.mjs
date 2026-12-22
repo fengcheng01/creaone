@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
+import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { Store } from '../src/storage/db.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
@@ -337,4 +339,98 @@ test('停止遥测写入或发布失败不会阻断取消与最终收尾', async
       sessionId, scope.turnId);
     assert.equal(JSON.parse(persisted.json).running, false);
   }
+});
+
+test('1.5 秒外部写锁期间 TaskUsageTracker 异步落库不阻塞主进程且释放后终态完整保存', { timeout: 20_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-writer-lock-'));
+  const store = new Store(dir);
+  const locker = new DatabaseSync(join(dir, 'creaone.sqlite'));
+  const writer = new DatabaseWriter(dir, { busyTimeoutMs: 50, maxWaitMs: 10_000 });
+  t.after(async () => {
+    await writer.close().catch(() => {});
+    try { locker.close(); } catch { /* 已关闭 */ }
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+  const scope = { sessionId, turnId: 'usage-lock-turn' };
+  const published = [];
+  const tracker = new TaskUsageTracker({ store, writer, publish: (_type, data) => published.push(structuredClone(data)) });
+
+  let maxLagMs = 0;
+  let lastTick = performance.now();
+  const monitor = setInterval(() => {
+    const now = performance.now();
+    const lag = now - lastTick - 20;
+    if (lag > maxLagMs) maxLagMs = lag;
+    lastTick = now;
+  }, 20);
+
+  locker.exec('BEGIN EXCLUSIVE');
+  locker.prepare("INSERT INTO app_settings(key, value_json) VALUES('usage_lock', '1')").run();
+
+  const running = tracker.track(scope, true, async () => {
+    tracker.record(scope, 'external', { inputTokens: 120, outputTokens: 45 });
+    tracker.markStopping(sessionId, scope.turnId);
+    await delay(100);
+  });
+
+  // 立即从内存读取，必须已反映 stopping 与 token 累计
+  const memSnapshot = tracker.list(sessionId).find(item => item.turnId === scope.turnId);
+  assert.ok(memSnapshot);
+  assert.equal(memSnapshot.stopping, true);
+  assert.equal(memSnapshot.inputTokens, 120);
+  assert.equal(memSnapshot.outputTokens, 45);
+
+  await delay(1500);
+  locker.exec('COMMIT');
+  await running;
+  await writer.flush(sessionId, { throwOnError: true });
+  clearInterval(monitor);
+
+  assert.ok(maxLagMs < 80, `主进程事件循环最大停顿应 < 80ms，实测 ${maxLagMs.toFixed(1)}ms`);
+  console.log(`TASK_USAGE_LOCK_BENCH: maxLagMs=${maxLagMs.toFixed(1)}`);
+
+  const row = store.get('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, scope.turnId);
+  assert.ok(row, '锁释放后 task_usage 必须落盘');
+  const persisted = JSON.parse(row.json);
+  assert.equal(persisted.running, false);
+  assert.equal(persisted.stopping, false);
+  assert.equal(persisted.inputTokens, 120);
+  assert.equal(persisted.outputTokens, 45);
+  assert.ok(published.some(item => item.stopping === true));
+  assert.equal(published.at(-1).running, false);
+});
+
+test('saveTaskUsage 带 revision 守卫，低版本旧快照不得覆盖已保存的停止/完成终态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-revision-guard-'));
+  const store = new Store(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+  const turnId = 'rev-guard-turn';
+  const base = {
+    sessionId, turnId, calls: 1, inputTokens: 100, outputTokens: 50, partialCalls: 0,
+    sources: {}, elapsedMs: 1200, waiting: false, tokenIncrement: 0, timeIncrementMs: 0,
+    tokenLimit: 0, timeLimitMs: 0,
+  };
+
+  store.saveTaskUsage({ ...base, running: false, stopping: false, revision: 5 });
+  // 迟到的旧快照（revision: 3, running: true）必须被忽略
+  store.saveTaskUsage({ ...base, running: true, stopping: true, revision: 3, elapsedMs: 300 });
+  const afterStale = JSON.parse(
+    store.get('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, turnId).json,
+  );
+  assert.equal(afterStale.revision, 5);
+  assert.equal(afterStale.running, false);
+  assert.equal(afterStale.stopping, false);
+  assert.equal(afterStale.elapsedMs, 1200);
+
+  // 更高版本快照（revision: 6）可以正常更新
+  store.saveTaskUsage({ ...base, running: false, stopping: false, revision: 6, elapsedMs: 1500 });
+  const afterNewer = JSON.parse(
+    store.get('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, turnId).json,
+  );
+  assert.equal(afterNewer.revision, 6);
+  assert.equal(afterNewer.elapsedMs, 1500);
 });

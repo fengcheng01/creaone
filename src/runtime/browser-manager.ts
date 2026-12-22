@@ -3,6 +3,7 @@ import type {
   BrowserAction, BrowserActionReceipt, BrowserHandoffAction, BrowserHostBridge, BrowserMode, BrowserSessionState, Publish,
 } from '../shared/contract.ts';
 import { ApiError, replayBlockedAction, staleObservation } from '../shared/errors.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
 
 /** 每个会话最多保留多少个未确认的提交类动作，避免长会话里无限增长；超出时最早的一条让位。 */
@@ -52,12 +53,14 @@ export class BrowserManager {
   private readonly sessions = new Map<string, SessionBrowser>();
   private readonly bridge?: BrowserHostBridge;
   private readonly store: Store;
+  private readonly writer?: DatabaseWriter;
   private readonly publish: Publish;
   private readonly unsubscribe?: () => void;
   private closing = false;
 
-  constructor(store: Store, publish: Publish, bridge?: BrowserHostBridge) {
+  constructor(store: Store, publish: Publish, bridge?: BrowserHostBridge, writer?: DatabaseWriter) {
     this.store = store;
+    this.writer = writer;
     this.publish = publish;
     this.bridge = bridge;
     this.unsubscribe = bridge?.onStateChanged?.(state => {
@@ -66,6 +69,11 @@ export class BrowserManager {
       this.update(context, state);
       if (context.pending && !state.isOpen) void this.resolve(state.sessionId, 'cancel').catch(() => {});
     });
+  }
+
+  private appendEvent(sessionId: string, type: string, payload: object, turnId?: string): string {
+    if (this.writer) return this.writer.enqueueAppend(sessionId, 'system', type, payload, undefined, undefined, turnId).eventId;
+    return this.store.append(sessionId, 'system', type, payload);
   }
 
   private context(id: string) {
@@ -108,8 +116,8 @@ export class BrowserManager {
     if (this.sessions.get(state.sessionId) !== context) return context.state;
     const owner = turnId ?? pending?.turnId;
     const event = { ...context.state, ...(owner && { turnId: owner }) };
-    this.store.append(state.sessionId, 'system', 'browser_state_updated', { ...event, screenshotDataUrl: null });
-    this.publish('browser_state_updated', event);
+    const eventId = this.appendEvent(state.sessionId, 'browser_state_updated', { ...event, screenshotDataUrl: null }, owner);
+    this.publish('browser_state_updated', event, undefined, eventId);
     return context.state;
   }
 
@@ -273,8 +281,8 @@ export class BrowserManager {
       context.pending = handoff;
       this.update(context, state, turnId);
       const event = { sessionId, turnId, mode, reason, url: state.url };
-      this.store.append(sessionId, 'system', 'browser_handoff_required', event);
-      this.publish('browser_handoff_required', event);
+      const eventId = this.appendEvent(sessionId, 'browser_handoff_required', event, turnId);
+      this.publish('browser_handoff_required', event, undefined, eventId);
       return handoff;
     });
     let onAbort: (() => void) | undefined;
@@ -315,8 +323,8 @@ export class BrowserManager {
           state = this.update(context, current, pending.turnId);
           if (this.sessions.get(id) === context) {
             const event = { sessionId: id, action: outcome, url: state.url };
-            this.store.append(id, 'system', 'browser_handoff_resolved', event);
-            this.publish('browser_handoff_resolved', event, pending.turnId);
+            const eventId = this.appendEvent(id, 'browser_handoff_resolved', event, pending.turnId);
+            this.publish('browser_handoff_resolved', event, pending.turnId, eventId);
           }
         } finally {
           pending.finish(outcome, state);

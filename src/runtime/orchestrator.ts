@@ -15,6 +15,7 @@ import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import { classifyWorkflowToolOperation } from '../../common/workflow-review.ts';
 import { publicAgentTask } from '../storage/db.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store, StoredAgentTask } from '../storage/db.ts';
 import { captureTree, changedFiles, detectGitRepo, entries, git } from '../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
@@ -113,6 +114,8 @@ class TaskPersistenceError extends Error {
 interface Options {
   usage?: import('./task-usage.ts').TaskUsageTracker;
   store: Store;
+  /** 可选专用 SQLite 写入 Worker：任务终态与事件落库异步串行执行。 */
+  writer?: DatabaseWriter;
   registry: HarnessRegistry;
   checkpoints: GitCheckpoints;
   gate: PermissionGate;
@@ -421,13 +424,27 @@ export class OrchestratorEngine {
     if (!this.hasActiveTasks(work.task.sessionId)) this.options.onSettled?.(work.task.sessionId);
   }
 
-  private complete(work: Work, patch: Pick<StoredAgentTask, 'status' | 'summary' | 'errorMessage' | 'files'> &
+  private async complete(work: Work, patch: Pick<StoredAgentTask, 'status' | 'summary' | 'errorMessage' | 'files'> &
     Partial<typeof clearedWorktree>) {
-    work.task = this.store.transaction(() => {
-      const record = this.store.updateAgentTask(work.task.id, { ...patch, finishedAt: now() });
-      this.store.append(record.sessionId, 'tool', 'task_completed', this.turnEvent(record));
-      return record;
-    });
+    const finishedAt = now();
+    const eventId = randomUUID();
+    if (this.options.writer) {
+      work.task = await this.options.writer.run<StoredAgentTask>({
+        type: 'completeAgentTask',
+        taskId: work.task.id,
+        sessionId: work.task.sessionId,
+        patch: patch as Record<string, unknown>,
+        finishedAt,
+        eventId,
+        createdAt: finishedAt,
+      });
+    } else {
+      work.task = this.store.transaction(() => {
+        const record = this.store.updateAgentTask(work.task.id, { ...patch, finishedAt });
+        this.store.append(record.sessionId, 'tool', 'task_completed', this.turnEvent(record), eventId, finishedAt);
+        return record;
+      });
+    }
     const { sessionId, parentTurnId: turnId, id: taskId, workerHarness, role, worktreeBranch, files } = work.task;
     this.options.island?.finishTask(taskId, work.task.status === 'completed' ? 'completed'
       : work.task.status === 'cancelled' ? 'cancelled' : 'failed');
@@ -436,7 +453,7 @@ export class OrchestratorEngine {
         additions: files.reduce((sum, file) => sum + file.additions, 0),
         deletions: files.reduce((sum, file) => sum + file.deletions, 0) });
     }
-    this.options.publish('task_completed', this.turnEvent(work.task));
+    this.options.publish('task_completed', this.turnEvent(work.task), undefined, eventId);
   }
 
   private async run(work: Work) {
@@ -863,7 +880,7 @@ export class OrchestratorEngine {
       if (isolated && !files.length) await this.remove(work.task, work.repo);
       signal.throwIfAborted();
       try {
-        this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
+        await this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
           ...(!files.length && clearedWorktree) });
       } catch (error) {
         throw new TaskPersistenceError(error);
@@ -895,7 +912,7 @@ export class OrchestratorEngine {
       }
       const timedOut = Boolean(timeoutReason);
       try {
-        this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
+        await this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
           summary: outputOverflow ? null : text.trim() || null,
           errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
           files: [], ...(!deferredWorktreeCleanup && !cleanupError && clearedWorktree) });
@@ -1134,10 +1151,10 @@ export class OrchestratorEngine {
     return { cancelled: current.status === 'cancelled', task: publicAgentTask(current) };
   }
 
-  private cancel(work: Work) {
+  private async cancel(work: Work) {
     work.controller.abort();
     if (work.task.status === 'queued') {
-      this.complete(work, { status: 'cancelled', summary: null, errorMessage: null, files: [] });
+      await this.complete(work, { status: 'cancelled', summary: null, errorMessage: null, files: [] });
       this.finishWork(work);
     }
     return work.done.promise;

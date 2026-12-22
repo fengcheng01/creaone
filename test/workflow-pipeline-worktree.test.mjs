@@ -456,6 +456,11 @@ test('整轮回滚只恢复已归属的工具写入，执行期间人工另存�
     await delay(20);
   }
   assert.ok(checkpoint, '普通对话没有生成检查点');
+  while (Date.now() < deadline) {
+    const snap = await f.api(f.path + '/turn-input');
+    if (snap.code === 0 && snap.data?.turn === null) break;
+    await delay(20);
+  }
 
   const reverted = await f.api(f.path + '/turns/' + sent.data.turnId + '/revert', 'POST', {});
   assert.equal(reverted.code, 0, reverted.message);

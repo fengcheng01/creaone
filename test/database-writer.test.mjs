@@ -242,3 +242,189 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('单条 tool_result 持久写入失败时禁止写入或发布 turn_completed，必须如实标记 turn_error', { timeout: 20_000 }, async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-fail-')));
+  const wsDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-fail-ws-')));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home, { busyTimeoutMs: 50, maxWaitMs: 5_000 });
+  try {
+    const ws = store.createWorkspace({ name: 'fail-ws', kind: 'coding', rootPath: wsDir });
+    const session = store.createSession({ workspaceId: ws.id, scene: 'coding', title: 'tool-result-fail' });
+
+    // 注入永久触发器：仅拦截 tool_result 写入，模拟单条工具结果落盘失败
+    store.run(`CREATE TRIGGER fail_tool_result BEFORE INSERT ON events
+      WHEN NEW.type = 'tool_result'
+      BEGIN SELECT RAISE(ABORT, 'simulated tool_result failure'); END`);
+
+    const sseEvents = [];
+    const gate = persistentPermissionGate(store, (type, data, _r, eventId) => {
+      sseEvents.push({ type, data, eventId });
+    }, undefined, writer);
+
+    const adapter = {
+      id: 'pi',
+      name: 'Pi Test',
+      kind: 'builtin',
+      capabilities: {
+        supportsResume: true, supportsStreaming: true, supportsTools: true,
+        supportsImages: false, supportsWriteWorker: false,
+      },
+      probe: async () => { throw new Error('unused'); },
+      run: async (_req, callbacks) => {
+        callbacks.bind('ext-fail-1');
+        callbacks.delivered();
+        callbacks.emit('tool_call', { callId: 'c1', toolName: 'read_file', args: { path: 'a.txt' }, riskLevel: 'L1' });
+        callbacks.emit('tool_result', { callId: 'c1', toolName: 'read_file', ok: true, summary: 'ok', output: 'hello', durationMs: 5 });
+        callbacks.emit('text_delta', { delta: '尝试完成' });
+      },
+    };
+
+    const router = new SessionRouter({
+      store, writer,
+      native: {
+        id: 'creaone-native',
+        loop: { isActive: () => false, close: async () => {}, forget: () => {}, recordSnapshot: () => {} },
+        select: () => { throw new Error('unused'); },
+      },
+      registry: {
+        get: () => adapter, retain: () => () => {},
+        resolveExecutable: () => process.execPath, resolveExecutableAsync: async () => process.execPath,
+        cachedInfo: () => undefined, modelContextWindow: () => undefined, rememberContextWindow: () => {},
+      },
+      checkpoints: { captureBefore: async () => null, captureAfter: async () => null, coversPath: () => false },
+      snapshots: { home, watchExternal: () => () => null, settleCheckpoint: () => {} },
+      gate,
+      publish: (type, data, _r, eventId) => sseEvents.push({ type, data, eventId }),
+      titles: { schedule() {} },
+    });
+
+    const started = router.start(session.id, { content: '测试持久化失败拦截', harnessId: 'pi' });
+    await started.ready;
+    for (let i = 0; i < 250 && !sseEvents.some(e => e.type === 'turn_error' || e.type === 'turn_completed'); i++) {
+      await delay(20);
+    }
+
+    assert.equal(sseEvents.some(e => e.type === 'turn_completed'), false, 'tool_result 失败时严禁发布 turn_completed');
+    const errEvent = sseEvents.find(e => e.type === 'turn_error');
+    assert.ok(errEvent, '必须发布 turn_error');
+    assert.match(errEvent.data.message, /持久化失败/u);
+    assert.match(errEvent.data.message, /tool_result/u);
+
+    const dbEvents = store.events(session.id);
+    assert.equal(dbEvents.some(ev => ev.type === 'turn_completed'), false, '数据库严禁写入 turn_completed');
+    assert.equal(dbEvents.some(ev => ev.type === 'turn_error'), true, '数据库必须如实记录 turn_error');
+  } finally {
+    await writer.close().catch(() => {});
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('单条 tool_result 瞬时写入失败经安全重试自愈后正常完成且事件幂等不重复', { timeout: 20_000 }, async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-retry-')));
+  const wsDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-retry-ws-')));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home, { busyTimeoutMs: 50, maxWaitMs: 5_000 });
+  try {
+    const ws = store.createWorkspace({ name: 'retry-ws', kind: 'coding', rootPath: wsDir });
+    const session = store.createSession({ workspaceId: ws.id, scene: 'coding', title: 'tool-result-retry' });
+
+    // 仅拦截第一次 tool_result 插入，模拟可恢复的瞬时写失败
+    store.run(`CREATE TABLE test_fail_once(flag INTEGER PRIMARY KEY);
+      CREATE TRIGGER fail_tool_result_once BEFORE INSERT ON events
+      WHEN NEW.type = 'tool_result' AND NOT EXISTS (SELECT 1 FROM test_fail_once WHERE flag = 1)
+      BEGIN SELECT RAISE(ABORT, 'transient tool_result error'); END`);
+
+    const sseEvents = [];
+    const gate = persistentPermissionGate(store, (type, data, _r, eventId) => {
+      sseEvents.push({ type, data, eventId });
+    }, undefined, writer);
+
+    const adapter = {
+      id: 'pi',
+      name: 'Pi Test',
+      kind: 'builtin',
+      capabilities: {
+        supportsResume: true, supportsStreaming: true, supportsTools: true,
+        supportsImages: false, supportsWriteWorker: false,
+      },
+      probe: async () => { throw new Error('unused'); },
+      run: async (_req, callbacks) => {
+        callbacks.bind('ext-retry-1');
+        callbacks.delivered();
+        callbacks.emit('tool_call', { callId: 'c1', toolName: 'read_file', args: { path: 'a.txt' }, riskLevel: 'L1' });
+        callbacks.emit('tool_result', { callId: 'c1', toolName: 'read_file', ok: true, summary: 'ok', output: 'hello', durationMs: 5 });
+        // 首次写入失败进入后台后，放行重试
+        await delay(120);
+        store.run('INSERT INTO test_fail_once(flag) VALUES(1)');
+        callbacks.emit('text_delta', { delta: '重试自愈完成' });
+      },
+    };
+
+    const router = new SessionRouter({
+      store, writer,
+      native: {
+        id: 'creaone-native',
+        loop: { isActive: () => false, close: async () => {}, forget: () => {}, recordSnapshot: () => {} },
+        select: () => { throw new Error('unused'); },
+      },
+      registry: {
+        get: () => adapter, retain: () => () => {},
+        resolveExecutable: () => process.execPath, resolveExecutableAsync: async () => process.execPath,
+        cachedInfo: () => undefined, modelContextWindow: () => undefined, rememberContextWindow: () => {},
+      },
+      checkpoints: { captureBefore: async () => null, captureAfter: async () => null, coversPath: () => false },
+      snapshots: { home, watchExternal: () => () => null, settleCheckpoint: () => {} },
+      gate,
+      publish: (type, data, _r, eventId) => sseEvents.push({ type, data, eventId }),
+      titles: { schedule() {} },
+    });
+
+    const started = router.start(session.id, { content: '测试重试自愈', harnessId: 'pi' });
+    await started.ready;
+    for (let i = 0; i < 250 && !sseEvents.some(e => e.type === 'turn_error' || e.type === 'turn_completed'); i++) {
+      await delay(20);
+    }
+
+    assert.equal(sseEvents.some(e => e.type === 'turn_error'), false, '瞬时失败重试成功后不应误报 turn_error');
+    assert.equal(sseEvents.some(e => e.type === 'turn_completed'), true, '瞬时失败自愈后应正常完成');
+
+    const dbEvents = store.events(session.id);
+    const toolResults = dbEvents.filter(ev => ev.type === 'tool_result');
+    assert.equal(toolResults.length, 1, '幂等重试后数据库必须恰好只有 1 条 tool_result');
+    const sseToolResult = sseEvents.find(ev => ev.type === 'tool_result');
+    assert.equal(toolResults[0].id, sseToolResult.eventId, '重试落库的 eventId 必须与 SSE 一致');
+    assert.equal(dbEvents.some(ev => ev.type === 'turn_completed'), true);
+  } finally {
+    await writer.close().catch(() => {});
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('DatabaseWriter.flush 支持 throwOnError 向上传播后台写入失败', { timeout: 15_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-flush-throw-'));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home, { busyTimeoutMs: 50, maxWaitMs: 5_000 });
+  try {
+    const ws = store.createWorkspace({ name: 'flush-ws', kind: 'personal' });
+    const session = store.createSession({ workspaceId: ws.id, title: 'flush-error' });
+    store.run(`CREATE TRIGGER fail_append BEFORE INSERT ON events
+      WHEN NEW.type = 'custom_fail'
+      BEGIN SELECT RAISE(ABORT, 'flush boom'); END`);
+    writer.enqueueAppend(session.id, 'system', 'custom_fail', { turnId: 't-flush' });
+    await assert.rejects(
+      () => writer.flush(session.id, { throwOnError: true }),
+      error => error?.code === 50001,
+    );
+    // 错误消费后再次 flush 不再重复抛出
+    await writer.flush(session.id, { throwOnError: true });
+  } finally {
+    await writer.close().catch(() => {});
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

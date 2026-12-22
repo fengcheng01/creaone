@@ -8,11 +8,17 @@ function sessionIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
   switch (op.type) {
     case 'appendEvent':
     case 'commitTurnEvents':
+    case 'commitUserMessage':
+    case 'releaseHandoffSelections':
+    case 'assignSessionTitle':
+    case 'completeAgentTask':
     case 'markHandoffDelivered':
     case 'saveHarnessBinding':
     case 'saveSessionCompaction':
     case 'editReview':
       return op.sessionId;
+    case 'saveTaskUsage':
+      return op.usage.sessionId;
     case 'updateSession':
     case 'deleteSession':
       return op.id;
@@ -20,6 +26,26 @@ function sessionIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
       return undefined;
   }
 }
+
+function turnIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
+  if (op.type === 'appendEvent') {
+    if (typeof op.turnId === 'string' && op.turnId) return op.turnId;
+    const payload = op.payload as { turnId?: unknown };
+    return typeof payload?.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
+  }
+  if (op.type === 'markHandoffDelivered') return op.turnId;
+  // saveTaskUsage 遥测有独立 deferred 重试；commitTurnEvents 由终态调用方直接 await。
+  return undefined;
+}
+
+type TurnWriteRecord = {
+  op: DatabaseWriteOp;
+  eventType: string;
+  eventId?: string;
+  promise: Promise<unknown>;
+  settled: boolean;
+  error?: Error;
+};
 
 export interface DatabaseWriterOptions {
   /** Worker 连接内部忙等待超时（毫秒），默认 50ms，配合异步指数退避避免锁阻塞。 */
@@ -53,6 +79,7 @@ export class DatabaseWriter {
   private current?: PendingWrite;
   private readonly queue: PendingWrite[] = [];
   private readonly pendingBySession = new Map<string, Set<Promise<unknown>>>();
+  private readonly turnWrites = new Map<string, TurnWriteRecord[]>();
   private readonly sessionErrors = new Map<string, Error>();
   private nextId = 1;
   private closed = false;
@@ -115,8 +142,11 @@ export class DatabaseWriter {
     }
   }
 
-  /** 将写操作加入 FIFO 串行队列并异步等待落盘结果。 */
-  run<T = unknown>(op: DatabaseWriteOp, signal?: AbortSignal): Promise<T> {
+  private turnKey(sessionId: string, turnId: string): string {
+    return `${sessionId}\0${turnId}`;
+  }
+
+  private runInternal<T = unknown>(op: DatabaseWriteOp, signal?: AbortSignal): Promise<T> {
     if (this.closed) return Promise.reject(new Error('数据库写入线程已关闭'));
     signal?.throwIfAborted();
     const sessionId = sessionIdOfWriteOp(op);
@@ -168,11 +198,42 @@ export class DatabaseWriter {
     return promise;
   }
 
+  /** 将写操作加入 FIFO 串行队列并异步等待落盘结果。 */
+  run<T = unknown>(op: DatabaseWriteOp, signal?: AbortSignal): Promise<T> {
+    const promise = this.runInternal<T>(op, signal);
+    const sessionId = sessionIdOfWriteOp(op);
+    const turnId = turnIdOfWriteOp(op);
+    if (sessionId && turnId) {
+      const key = this.turnKey(sessionId, turnId);
+      let list = this.turnWrites.get(key);
+      if (!list) {
+        list = [];
+        this.turnWrites.set(key, list);
+      }
+      const record: TurnWriteRecord = {
+        op,
+        eventType: op.type === 'appendEvent' ? op.eventType : op.type,
+        eventId: op.type === 'appendEvent' ? op.eventId : undefined,
+        promise,
+        settled: false,
+      };
+      list.push(record);
+      promise.then(
+        () => { record.settled = true; },
+        error => {
+          record.settled = true;
+          record.error = error as Error;
+        },
+      );
+    }
+    return promise;
+  }
+
   /** 将写操作异步入队而不阻塞当前调用栈（保留 FIFO 顺序）。 */
   enqueue(op: DatabaseWriteOp): Promise<unknown> {
     const persisted = this.run(op);
     persisted.catch(() => {
-      // 后台入队错误会在 flush 或后续终态事务中被感知，这里防止未处理的拒绝警告。
+      // 后台入队错误会在 flush 或 verifyTurnWrites 中被感知，这里防止未处理的拒绝警告。
     });
     return persisted;
   }
@@ -188,9 +249,15 @@ export class DatabaseWriter {
     payload: object,
     fixedEventId?: string,
     fixedCreatedAt?: string,
+    turnId?: string,
   ): { eventId: string; createdAt: string; persisted: Promise<string> } {
     const eventId = fixedEventId ?? randomUUID();
     const createdAt = fixedCreatedAt ?? new Date().toISOString();
+    const inferredTurnId = turnId ?? (
+      typeof (payload as { turnId?: unknown }).turnId === 'string'
+        ? (payload as { turnId: string }).turnId
+        : undefined
+    );
     const persisted = this.run<string>({
       type: 'appendEvent',
       sessionId,
@@ -199,25 +266,85 @@ export class DatabaseWriter {
       payload,
       eventId,
       createdAt,
+      ...(inferredTurnId ? { turnId: inferredTurnId } : {}),
     });
     persisted.catch(() => {
-      // 防未处理拒绝；调用方如需感知落盘失败可 await persisted 或 flush(sessionId)。
+      // 防未处理拒绝；轮次结束前会由 verifyTurnWrites 汇总并安全重试或上报失败。
     });
     return { eventId, createdAt, persisted };
   }
 
-  /** 等待指定会话（或全部）已在途/排队的写入任务落盘完成，保证读写一致性。 */
-  async flush(sessionId?: string): Promise<void> {
+  /**
+   * 汇总指定轮次的全部异步写入结果：等待在途写入完成，对失败项按原顺序做有限次幂等安全重试
+   *（依赖 append 的 fixedEventId 去重）。若重试后仍有任何失败，抛出 50001 错误以阻断误报成功终态。
+   */
+  async verifyTurnWrites(
+    sessionId: string,
+    turnId: string,
+    options: { maxRetries?: number } = {},
+  ): Promise<void> {
+    const key = this.turnKey(sessionId, turnId);
+    const maxRetries = Math.max(0, options.maxRetries ?? 1);
+    const records = this.turnWrites.get(key);
+    if (!records || records.length === 0) return;
+
+    // 等待全部在途写入（含等待期间新追加的同轮写入）落盘或报错。
+    while (true) {
+      const pending = records.filter(record => !record.settled).map(record => record.promise);
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+
+    let failed = records.filter(record => record.error !== undefined);
+    for (let attempt = 0; attempt < maxRetries && failed.length > 0; attempt++) {
+      const stillFailed: TurnWriteRecord[] = [];
+      for (const record of failed) {
+        try {
+          await this.runInternal(record.op);
+          record.error = undefined;
+        } catch (error) {
+          record.error = error as Error;
+          stillFailed.push(record);
+        }
+      }
+      failed = stillFailed;
+    }
+
+    this.turnWrites.delete(key);
+    if (failed.length > 0) {
+      const types = [...new Set(failed.map(item => item.eventType))].join('、');
+      const reason = failed[0].error?.message ?? '未知数据库错误';
+      throw new ApiError(50001, `本轮部分事件持久化失败，未能完整保存执行记录（${types}）：${reason}`);
+    }
+    this.sessionErrors.delete(sessionId);
+  }
+
+  /** 清理指定轮次的写入跟踪记录，防止长时间运行内存积累。 */
+  clearTurnWrites(sessionId: string, turnId: string): void {
+    this.turnWrites.delete(this.turnKey(sessionId, turnId));
+  }
+
+  /** 等待指定会话（或全部）已在途/排队的写入任务落盘完成，保证读写一致性；可选向上传播失败。 */
+  async flush(sessionId?: string, options?: { throwOnError?: boolean }): Promise<void> {
     if (sessionId) {
       while (true) {
         const set = this.pendingBySession.get(sessionId);
         if (!set || set.size === 0) break;
         await Promise.allSettled([...set]);
       }
+      if (options?.throwOnError) {
+        const error = this.takeSessionError(sessionId);
+        if (error) throw error;
+      }
       return;
     }
     while (this.current || this.queue.length > 0) {
       await new Promise<void>(resolve => setTimeout(resolve, 5));
+    }
+    if (options?.throwOnError && this.sessionErrors.size > 0) {
+      const [firstKey, firstError] = this.sessionErrors.entries().next().value as [string, Error];
+      this.sessionErrors.delete(firstKey);
+      throw firstError;
     }
   }
 

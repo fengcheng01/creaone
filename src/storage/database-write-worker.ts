@@ -2,13 +2,13 @@ import { parentPort, workerData } from 'node:worker_threads';
 import type { SQLInputValue } from 'node:sqlite';
 import { apiError } from '../shared/errors.ts';
 import type {
-  CreateWorkflowGraphInput, ExternalSessionCapturedMessage, ExternalSessionHarness, HarnessId, Input, MemoryPatch, Role,
-  SaveWorkspaceProjectActionsInput, SceneCreateInput, SceneUpdateInput, SessionStats,
-  UpdateHarnessConfigInput, UpdateWorkflowGraphInput,
+  CreateWorkflowGraphInput, ExternalSessionCapturedMessage, ExternalSessionHarness, HarnessId, Input, MemoryPatch,
+  PermissionMode, Role, SaveWorkspaceProjectActionsInput, Scene, SceneCreateInput, SceneUpdateInput, Session,
+  SessionStats, TaskUsage, UpdateHarnessConfigInput, UpdateWorkflowGraphInput,
 } from '../shared/contract.ts';
 import { runWithBusyRetry } from './database-connection.ts';
-import type { ExternalSessionLocalTurn, StoredHarnessProbe } from './db.ts';
-import { Store } from './db.ts';
+import type { ExternalSessionLocalTurn, StoredAgentTask, StoredHarnessProbe } from './db.ts';
+import { publicAgentTask, Store } from './db.ts';
 
 export type CommitTurnEventItem = {
   role: Role;
@@ -41,7 +41,30 @@ export type DatabaseWriteOp =
   | { type: 'createSession'; input: Input<'session'> }
   | { type: 'updateSession'; id: string; input: Input<'sessionUpdate'> }
   | { type: 'deleteSession'; id: string }
-  | { type: 'appendEvent'; sessionId: string; role: Role; eventType: string; payload: object; eventId?: string; createdAt?: string }
+  | { type: 'appendEvent'; sessionId: string; role: Role; eventType: string; payload: object; eventId?: string; createdAt?: string; turnId?: string }
+  | { type: 'saveTaskUsage'; usage: TaskUsage }
+  | {
+      type: 'commitUserMessage';
+      sessionId: string;
+      turnId: string;
+      message: object;
+      eventId: string;
+      createdAt: string;
+      scene?: Scene;
+      permissionMode?: PermissionMode;
+      claimHandoff?: { target: HarnessId; selectedIds: string[] };
+      selection?: {
+        target: HarnessId;
+        modelId: string;
+        providerId?: string;
+        modelSource?: Session['activeModelSource'];
+        stats?: SessionStats;
+        switchedEvent?: { payload: object; eventId: string; createdAt: string };
+      };
+    }
+  | { type: 'releaseHandoffSelections'; sessionId: string; selectedIds: string[]; turnId: string }
+  | { type: 'assignSessionTitle'; sessionId: string; title: string; eventId?: string; createdAt?: string }
+  | { type: 'completeAgentTask'; taskId: string; sessionId: string; patch: Record<string, unknown>; finishedAt: string; eventId?: string; createdAt?: string }
   | { type: 'markHandoffDelivered'; sessionId: string; selectedIds: string[]; turnId: string }
   | {
       type: 'saveHarnessBinding';
@@ -123,6 +146,61 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       return true;
     case 'appendEvent':
       return db.append(op.sessionId, op.role, op.eventType, op.payload, op.eventId, op.createdAt);
+    case 'saveTaskUsage':
+      db.saveTaskUsage(op.usage);
+      return true;
+    case 'commitUserMessage':
+      return db.transaction(() => {
+        let switchedEventId: string | undefined;
+        if (op.selection) {
+          const current = db.session(op.sessionId);
+          const currentProvider = db.sessionProvider(op.sessionId);
+          const nextModelSource = op.selection.modelSource ?? (op.selection.target === current.activeHarness ? current.activeModelSource : undefined);
+          if (current.activeHarness !== op.selection.target || current.activeModel !== op.selection.modelId ||
+              currentProvider !== op.selection.providerId || current.activeModelSource !== nextModelSource) {
+            db.setSessionHarness(op.sessionId, op.selection.target, op.selection.modelId, op.selection.providerId, nextModelSource);
+            if (op.selection.stats) db.updateSessionStats(op.sessionId, op.selection.stats);
+          }
+          if (op.selection.switchedEvent) {
+            switchedEventId = db.append(
+              op.sessionId, 'system', 'harness_switched',
+              op.selection.switchedEvent.payload,
+              op.selection.switchedEvent.eventId,
+              op.selection.switchedEvent.createdAt,
+            );
+          }
+        }
+        if (op.claimHandoff?.selectedIds.length) {
+          db.claimPendingHandoffSelections(op.sessionId, op.claimHandoff.target, op.claimHandoff.selectedIds, op.turnId);
+        }
+        const session = op.scene || op.permissionMode
+          ? db.updateSession(op.sessionId, { scene: op.scene, permissionMode: op.permissionMode })
+          : db.session(op.sessionId);
+        const userEventId = db.append(op.sessionId, 'user', 'user_message', op.message, op.eventId, op.createdAt);
+        return { session, userEventId, switchedEventId };
+      });
+    case 'releaseHandoffSelections':
+      db.releaseSendingHandoffSelections(op.sessionId, op.selectedIds, op.turnId);
+      return true;
+    case 'assignSessionTitle':
+      return db.transaction(() => {
+        if (!db.assignTitle(op.sessionId, op.title)) return false;
+        db.append(op.sessionId, 'system', 'session_title_updated', { sessionId: op.sessionId, title: op.title }, op.eventId, op.createdAt);
+        return true;
+      });
+    case 'completeAgentTask':
+      return db.transaction(() => {
+        const record = db.updateAgentTask(op.taskId, {
+          ...(op.patch as Partial<StoredAgentTask>),
+          finishedAt: op.finishedAt,
+        });
+        db.append(record.sessionId, 'tool', 'task_completed', {
+          sessionId: record.sessionId,
+          turnId: record.parentTurnId,
+          task: publicAgentTask(record),
+        }, op.eventId, op.createdAt);
+        return record;
+      });
     case 'markHandoffDelivered':
       db.markHandoffSelectionsDelivered(op.sessionId, op.selectedIds, op.turnId);
       return true;

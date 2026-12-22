@@ -274,7 +274,7 @@ export async function startRuntime({
   } catch {
     // 会话删除后的附件残留可在下次启动时继续清理。
   }
-  const browser = new BrowserManager(store, streams.publish, host.browser);
+  const browser = new BrowserManager(store, streams.publish, host.browser, writer);
   const island = new IslandBridge(islandBridgePath);
   const gate = persistentPermissionGate(store, (type, data, replayTurnId, eventId) => {
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
@@ -318,7 +318,7 @@ export async function startRuntime({
       turnInput.capabilitiesChanged(data.sessionId, 'turnId' in data ? data.turnId : undefined);
     }
   };
-  const taskUsage = new TaskUsageTracker({ store, publish: publishAll });
+  const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
     (id, turnId) => queues.takeInstruction(id, turnId), writer);
   const native = new NativeAdapter(loop, store, models);
@@ -427,11 +427,11 @@ export async function startRuntime({
   const deletingSessions = new Set<string>();
   const updatingVersions = new Set<string>();
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
-  const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
+  const titles = new SessionTitleService({ store, writer, models, publish: publishTurn, signal: shutdown.signal });
   let dag: DagWorkflowEngine | undefined;
   const dagTriggersInFlight = new Set<string>();
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
-    store, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
+    store, writer, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
     sharedModels,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
@@ -448,7 +448,7 @@ export async function startRuntime({
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
-  const sessionHostTools = new SessionHostTools({ store, snapshots, browser, gate, publish: publishAll });
+  const sessionHostTools = new SessionHostTools({ store, writer, snapshots, browser, gate, publish: publishAll });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
