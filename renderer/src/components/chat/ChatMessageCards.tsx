@@ -370,7 +370,7 @@ export const AssistantMessageCard: React.FC<{
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
-  /** 主 Agent 提前退出后，对指定轮次发起收口汇总。 */
+  /** 主 Agent 提前退出后，对指定轮次发起收口汇总；引用保持稳定。 */
   onSummarize?: (turnId: string) => Promise<boolean>;
 }> = memo(function AssistantMessageCard({
   sourceCall,
@@ -462,7 +462,8 @@ export const AssistantMessageCard: React.FC<{
             onCancelTask={onCancelTask}
             onViewDiff={onViewDiff}
             onResolveApproval={onResolveApproval}
-            onSummarize={onSummarize && entry.turnId ? () => onSummarize(entry.turnId!) : undefined}
+            summarizeTurnId={entry.turnId}
+            onSummarize={onSummarize}
           />
         )}
 

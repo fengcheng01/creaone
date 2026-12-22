@@ -38,10 +38,12 @@ interface Props {
   turnEnded?: boolean;
   /** 主 Agent 结束时仍有未完成子 Agent：全部落定后提供「让主 Agent 汇总结果」。 */
   masterExitedEarly?: boolean;
+  /** 汇总入口所属轮次；回调必须保持引用稳定，历史消息卡片才能跳过重渲染。 */
+  summarizeTurnId?: string;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
   onResolveApproval?: ResolveTaskApproval;
-  onSummarize?: () => void;
+  onSummarize?: (turnId: string) => Promise<boolean>;
 }
 
 type DetailTab = "log" | "usage" | "approvals" | "diff";
@@ -58,7 +60,8 @@ function useTicker(active: boolean): number {
 }
 
 export const AgentTaskCardsBlock = memo(function AgentTaskCardsBlock({
-  tasks, title, approvals, turnEnded = false, masterExitedEarly = false, onResolveApproval, onSummarize, ...props
+  tasks, title, approvals, turnEnded = false, masterExitedEarly = false, summarizeTurnId,
+  onResolveApproval, onSummarize, ...props
 }: Props) {
   const context = useContext(TaskContext);
   const { summary, expandedByDefault, awaitingWorkers, showSummarize: summarizeReady } = useMemo(
@@ -75,8 +78,10 @@ export const AgentTaskCardsBlock = memo(function AgentTaskCardsBlock({
   const [collapsed, setCollapsed] = useHistoryState<boolean>(stateKey, !expandedByDefault);
   const touched = useRef(false);
   useEffect(() => { if (!touched.current) setCollapsed(!expandedByDefault); }, [expandedByDefault, setCollapsed]);
+  const summarize = useMemo(() => onSummarize && summarizeTurnId ? () => onSummarize(summarizeTurnId) : undefined,
+    [onSummarize, summarizeTurnId]);
   if (!tasks.length || !context) return null;
-  const showSummarize = summarizeReady && Boolean(onSummarize);
+  const showSummarize = summarizeReady && Boolean(summarize);
   return (
     <section className={`agent-tasks-section${expandedByDefault ? " needs-attention" : ""}`} data-testid="agent-tasks-group">
       <button type="button" className="agent-tasks-header" aria-expanded={!collapsed}
@@ -99,7 +104,7 @@ export const AgentTaskCardsBlock = memo(function AgentTaskCardsBlock({
       </div>}
       {showSummarize && <div className="agent-tasks-footer">
         <span>主 Agent 提前结束，{summary.total} 个子 Agent 的结果尚未汇总。</span>
-        <button type="button" className="btn btn-accent" data-testid="agent-tasks-summarize" onClick={onSummarize}>让主 Agent 汇总结果</button>
+        <button type="button" className="btn btn-accent" data-testid="agent-tasks-summarize" onClick={summarize}>让主 Agent 汇总结果</button>
       </div>}
     </section>
   );
