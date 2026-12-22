@@ -10,9 +10,11 @@ import type {
   RiskLevel,
   TeamBundleSyncResult
 } from "../../types/contract";
+import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import { Switch } from "../ui/Switch";
 import {
+  parseArgsText,
   validateMcpServerForm,
   type McpFormErrors,
   type McpFormErrorField
@@ -29,17 +31,6 @@ const RISK_LABELS: Record<RiskLevel, string> = {
   L2: "L2 写审批",
   L3: "L3 每次确认"
 };
-
-/** 解析启动参数文本为 string[]（含换行按行拆，单行按空白拆） */
-function parseArgsText(raw: string): string[] | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const parts = trimmed.includes("\n")
-    ? trimmed.split(/\r?\n/)
-    : trimmed.split(/\s+/);
-  const cleaned = parts.map((s) => s.trim()).filter(Boolean);
-  return cleaned.length > 0 ? cleaned : undefined;
-}
 
 /** 解析 KEY=VALUE 或 Header: Value 键值对文本 */
 function parseKeyValueLines(raw: string, separator: "=" | ":"): Record<string, string> | undefined {
@@ -61,6 +52,9 @@ function parseKeyValueLines(raw: string, separator: "=" | ":"): Record<string, s
 export const McpServersTab: React.FC = () => {
   const {
     mcpServers,
+    activeHarnessInfo,
+    selectedHarnessModelSource,
+    syncMcpServersList,
     upsertMcpServer,
     toggleMcpServer,
     deleteMcpServer,
@@ -70,6 +64,24 @@ export const McpServersTab: React.FC = () => {
     syncTeamBundle,
     pushToast
   } = useWorkbench();
+
+  useEffect(() => {
+    let timer: number | undefined;
+    const refresh = () => {
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void syncMcpServersList();
+      }, 80);
+    };
+    // 设置可在尚无会话时打开，断线重连后也需要补齐最新状态。
+    void syncMcpServersList();
+    const unsubscribe = apiClient.subscribeSessionStream(null, { onOpen: refresh, onMcpServersUpdated: refresh });
+    return () => {
+      window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [syncMcpServersList]);
 
   // 团队配置包（导入 / URL 订阅）状态
   const bundleFileRef = useRef<HTMLInputElement | null>(null);
@@ -144,7 +156,7 @@ export const McpServersTab: React.FC = () => {
     setName(srv.name);
     setTransport(srv.transport);
     setCommand(srv.command ?? "");
-    setArgsText((srv.args ?? []).join("\n"));
+    setArgsText(srv.args?.length === 1 && /\s/u.test(srv.args[0]) ? `"${srv.args[0]}"` : (srv.args ?? []).join("\n"));
     setEnvText("");
     setUrl(srv.url ?? "");
     setHeadersText("");
@@ -177,7 +189,7 @@ export const McpServersTab: React.FC = () => {
         id: editingId,
         name: trimmedName,
         transport,
-        command: transport === "stdio" ? command.trim() : undefined,
+        command: transport === "stdio" ? command.trim().replace(/^"(.+)"$/u, "$1") : undefined,
         args: transport === "stdio" ? parseArgsText(argsText) : undefined,
         env: transport === "stdio" ? parseKeyValueLines(envText, "=") : undefined,
         url: transport !== "stdio" ? url.trim() : undefined,
@@ -284,6 +296,13 @@ export const McpServersTab: React.FC = () => {
         </button>
       </div>
 
+      <div className="skill-path-line" role="status">
+        {activeHarnessInfo.name} · {activeHarnessInfo.id !== "creaone-native" && !activeHarnessInfo.available
+          ? "引擎不可用，无法验证 MCP 共享"
+          : !activeHarnessInfo.capabilities.canInjectMcp ? "暂不支持 CreaOne MCP 共享"
+          : activeHarnessInfo.id !== "creaone-native" && !activeHarnessInfo.authenticated && selectedHarnessModelSource !== "creaone"
+            ? "支持 MCP 接入，需先确认模型凭据或登录状态" : "支持 CreaOne MCP 共享"}
+      </div>
       {savedNotice && <div className="mcp-inline-notice" role="status">
         <span>{savedNotice}</span>
         <button
@@ -485,7 +504,7 @@ export const McpServersTab: React.FC = () => {
           <strong style={{ color: "var(--text-primary)" }}>尚未配置外部 MCP 服务</strong>
           <span>
             点击右上角「+ 添加 MCP 服务」即可接入标准 MCP 服务器（支持本地 <code>stdio</code> 进程、
-            <code>Streamable HTTP</code> 与 <code>SSE</code>），测试通过后可直接在对话中调用远端工具。
+            <code>Streamable HTTP</code> 与 <code>SSE</code>），启用后自动发现工具。
           </span>
         </div>
       ) : (
@@ -493,14 +512,11 @@ export const McpServersTab: React.FC = () => {
           const toolsOpen = Boolean(expandedToolsMap[srv.id]);
           const statusClass =
             srv.status === "connected" ? "ok" : srv.status === "error" ? "no" : "";
-          const statusText =
-            srv.status === "connected"
-              ? "● 已连接"
-              : srv.status === "error"
-                ? "✕ 连接异常"
-                : srv.enabled
-                  ? "○ 待连接"
-                  : "○ 未启用";
+          const statusText = !srv.enabled ? "未启用"
+            : srv.status === "connected" ? "已连接"
+            : srv.status === "error" ? "连接失败"
+            : srv.status === "stale" ? "工具缓存待刷新"
+            : srv.status === "connecting" ? "连接中" : "等待连接";
 
           return (
             <div key={srv.id} className={`ext-card ${srv.status === "error" ? "error" : ""}`}>
@@ -525,6 +541,11 @@ export const McpServersTab: React.FC = () => {
                 {srv.transport === "stdio"
                   ? `命令：${srv.command || ""}${srv.args?.length ? ` ${srv.args.join(" ")}` : ""}`
                   : `地址：${srv.url || ""}`}
+              </div>
+
+              <div className="skill-path-line">
+                {srv.status !== "connected" && srv.lastSuccessAt ? "缓存" : "发现"} {srv.tools.length} 个工具 · 最近成功刷新 {srv.lastSuccessAt
+                  ? new Date(srv.lastSuccessAt).toLocaleString("zh-CN") : "暂无记录"}
               </div>
 
               {srv.lastError && (
@@ -565,7 +586,7 @@ export const McpServersTab: React.FC = () => {
                   style={{ padding: "4px 10px", fontSize: 11.5 }}
                   onClick={() => toggleToolsExpanded(srv.id)}
                 >
-                  发现的工具 ({srv.tools.length}) {toolsOpen ? "▾" : "▸"}
+                  工具列表 ({srv.tools.length}) {toolsOpen ? "▾" : "▸"}
                 </button>
                 <button
                   type="button"
@@ -581,7 +602,7 @@ export const McpServersTab: React.FC = () => {
                 <div className="mcp-tools-list">
                   {srv.tools.length === 0 ? (
                     <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      暂未拉取到远端工具，请点击「⚡ 测试并拉取工具」完成握手。
+                      暂无工具。启用服务后将自动刷新。
                     </div>
                   ) : (
                     srv.tools.map((tool) => (

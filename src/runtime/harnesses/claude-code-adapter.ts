@@ -583,7 +583,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       streamedReasoning = '';
     };
     const calls = new Map<string, { name: string; started: number }>();
-    const worker = (request.depth ?? 0) > 0;
+    const worker = Boolean(request.worker) || (request.depth ?? 0) > 0;
     const mcpServers = worker ? undefined : request.mcpServers;
     const tools = worker ? (request.worker?.mode === 'workspace_write' ? [...readTools, ...writeTools, ...shellTools] : readTools) : undefined;
     const explicitEffort = request.reasoning && request.reasoning !== 'auto' ? request.reasoning : undefined;

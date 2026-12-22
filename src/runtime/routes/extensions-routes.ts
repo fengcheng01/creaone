@@ -32,23 +32,23 @@ export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promi
   const { req, res, url, method, resource, id, action, count, store, writer, host, mcp, plugins, maxPluginBodyBytes, shutdownSignal } = ctx;
 
   if (resource === 'mcp') {
-    if (count === 1 && method === 'GET') { send(res, store.mcpServers().map(server => mcp.publicServer(server))); return true; }
+    if (count === 1 && method === 'GET') { send(res, mcp.listPublicServers()); mcp.scheduleDiscovery(); return true; }
     if (count === 1 && method === 'POST') {
       const saved = store.saveMcpServer(await readBody(req, schemas.mcp), host);
-      await mcp.disconnect(saved.id);
+      mcp.configurationChanged(saved.id);
       send(res, mcp.publicServer(saved));
       return true;
     }
     if (count === 2 && id && method === 'PATCH') {
       const { enabled } = await readBody(req, schemas.mcpToggle);
       const updated = store.toggleMcpServer(id, enabled);
-      await mcp.disconnect(id);
+      mcp.configurationChanged(id);
       send(res, mcp.publicServer(updated));
       return true;
     }
     if (count === 2 && id && method === 'DELETE') {
       store.deleteMcpServer(id);
-      await mcp.disconnect(id);
+      mcp.configurationChanged(id);
       send(res, { deleted: true });
       return true;
     }

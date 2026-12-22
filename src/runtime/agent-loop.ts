@@ -1,3 +1,4 @@
+import { assessRemoteMcp } from './mcp-risk.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
@@ -67,7 +68,6 @@ const metricsIntervalMs = 300;
 const agentSafetyStepLimit = 256;
 const stepLimitPrompt = '已达到本轮安全执行步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
 const maxLengthContinuations = 3;
-const mcpCommandToolName = /(?:^|[_-])(terminal|shell|exec|execute|command|cmd|bash|powershell)(?:$|[_-])/iu;
 const readableTextExtensions = new Set([
   '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.xml', '.yaml', '.yml', '.log',
   '.java', '.kt', '.kts', '.groovy', '.gradle', '.properties', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
@@ -94,35 +94,6 @@ export async function extractReadableAttachmentText(
   if (isReadableTextAttachment(name, mime)) return { text: bytes.toString('utf8'), extractedTruncated: false };
   throw new ApiError(40001,
     '该附件格式不能按文本读取。read_workflow_attachment 仅支持纯文本、.docx 和 .pdf；其他格式请使用对应专用工具或工作区程序');
-}
-
-function mcpCommandText(input: unknown) {
-  if (!input || typeof input !== 'object') return '';
-  const record = input as Record<string, unknown>;
-  for (const key of ['command', 'cmd', 'script']) {
-    if (typeof record[key] === 'string' && record[key].trim()) return record[key].trim();
-  }
-  return '';
-}
-
-function assessRemoteMcp(rawName: string, riskLevel: Risk, commandOrPath: string, input: unknown,
-  shellRoot: string, protectedHome: string): ToolAssessment {
-  if (mcpCommandToolName.test(rawName)) {
-    const command = mcpCommandText(input);
-    if (command) {
-      const shell = assessShellCommand(command, shellRoot, protectedHome);
-      if (shell.guardrail === 'hard_deny' || shell.guardrail === 'force_confirm') {
-        return {
-          riskLevel: 'L3',
-          commandOrPath: `${commandOrPath}: ${command}`,
-          guardrail: shell.guardrail,
-          guardrailReason: shell.guardrailReason,
-          allowSession: false,
-        };
-      }
-    }
-  }
-  return { riskLevel, commandOrPath };
 }
 
 interface Turn {
@@ -1212,7 +1183,7 @@ export class AgentLoop {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
         const remoteMcp = name.startsWith('mcp__');
-        // 完整访问模式下放行工作浏览器与已启用 MCP 工具，其余模式维持隔离。
+        // MCP 与工作浏览器不继承工作区放行。L3 MCP 的逐次审批由 PermissionGate 统一处理。
         const currentMode = () => {
           const mode = this.store.session(session.id).permissionMode;
           return remoteMcp || name.startsWith('browser_') ? (mode === 'full' ? 'full' : 'standard') : mode;

@@ -125,7 +125,7 @@ const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...ro
 const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
 const pluginColumns = 'id, name, version, source, description, enabled, status, last_error AS lastError';
 const providerColumns = 'id, name, api_type AS apiType, base_url AS baseUrl, models_json AS modelsJson, key_cipher AS keyCipher, is_default AS isDefault, is_utility AS isUtility';
-const mcpColumns = 'id, name, transport, config_json AS configJson, enabled, status, last_error AS lastError, updated_at AS updatedAt';
+const mcpColumns = 'id, plugin_id AS pluginId, name, transport, config_json AS configJson, enabled, status, last_error AS lastError, updated_at AS updatedAt';
 
 type ProviderRow = Omit<ModelProvider, 'models' | 'isDefault' | 'isUtility'> & {
   modelsJson: string; isDefault: number; isUtility: number;
@@ -133,7 +133,7 @@ type ProviderRow = Omit<ModelProvider, 'models' | 'isDefault' | 'isUtility'> & {
 type PluginRow = Omit<Plugin, 'enabled'> & { enabled: number };
 type SkillRow = Omit<Skill, 'enabled'> & { enabled: number };
 type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trusted: number };
-type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools'>;
+type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools' | 'lastSuccessAt'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
 type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser'> & { statsJson: string; preferWorkBrowser: number };
@@ -365,7 +365,7 @@ function skillValue({ enabled, ...row }: SkillRow): Skill {
 function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
   const config = JSON.parse(configJson) as Partial<McpConfig>;
   return { ...row, enabled: Boolean(enabled), connectionCipher: config.connectionCipher,
-    riskLevel: config.riskLevel ?? 'L3', tools: config.tools ?? [] };
+    riskLevel: config.riskLevel ?? 'L3', tools: config.tools ?? [], lastSuccessAt: config.lastSuccessAt };
 }
 
 export class Store extends DatabaseConnection {
@@ -4146,9 +4146,12 @@ export class Store extends DatabaseConnection {
   }
 
   updateMcpDiscovery(id: string, status: McpServer['status'], tools: McpServer['tools'], lastError: string | null) {
-    const { connectionCipher, riskLevel } = this.mcpServer(id);
+    const current = this.mcpServer(id);
+    const { connectionCipher, riskLevel } = current;
+    const lastSuccessAt = status === 'connected' ? now() : current.lastSuccessAt;
+    if (status !== 'connected') tools = current.tools;
     this.run('UPDATE mcp_servers SET config_json=?,status=?,last_error=?,updated_at=? WHERE id=?',
-      JSON.stringify({ connectionCipher, riskLevel, tools }), status, lastError, now(), id);
+      JSON.stringify({ connectionCipher, riskLevel, tools, lastSuccessAt }), status, lastError, now(), id);
   }
 
   memories(workspaceId?: string) {
