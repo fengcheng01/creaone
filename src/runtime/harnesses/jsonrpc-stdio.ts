@@ -12,6 +12,25 @@ const disconnected = () => new ApiError(50001, '引擎进程连接已中断，�
 
 export async function stopCli(child: ChildProcessWithoutNullStreams) {
   child.stdin.destroy();
+  const pipesClosed = new Promise<void>(resolve => {
+    if (child.stdout.readableEnded && child.stderr.readableEnded) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    child.stdout.once('end', () => {
+      if (child.stderr.readableEnded) finish();
+    });
+    child.stderr.once('end', () => {
+      if (child.stdout.readableEnded) finish();
+    });
+    child.once('close', finish);
+  });
   try {
     // 父进程可能先退出，仍需回收它启动的后代进程。
     if (child.pid) await terminateTree(child.pid);
@@ -21,9 +40,21 @@ export async function stopCli(child: ChildProcessWithoutNullStreams) {
     if (child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch { /* 兜底确保直属子进程退出。 */ }
     }
-    child.stdout.destroy();
-    child.stderr.destroy();
   }
+  // 进程树退出后，stdout/stderr 会自然触发 end/close；先让缓冲数据完整送达。
+  // 只有异常情况下孙进程仍占用管道时才进入这个有界兜底，不再用短延时代替输出结束事件。
+  let fallback: NodeJS.Timeout | undefined;
+  await Promise.race([
+    pipesClosed,
+    new Promise<void>(resolve => {
+      fallback = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolve();
+      }, 5_000);
+    }),
+  ]);
+  if (fallback) clearTimeout(fallback);
 }
 
 export class JsonRpcStdio {
@@ -46,15 +77,21 @@ export class JsonRpcStdio {
     this.versionField = jsonrpc ? { jsonrpc: '2.0' } : {};
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     const stderrDecoder = new StringDecoder('utf8');
-    let exitTimer: NodeJS.Timeout | undefined;
+    let stderrFlushed = false;
+    const flushStderr = () => {
+      if (stderrFlushed) return;
+      stderrFlushed = true;
+      this.stderrTail = (this.stderrTail + stderrDecoder.end()).slice(-2000);
+    };
+    let cleanupFallback: NodeJS.Timeout | undefined;
     const closed = () => {
-      if (exitTimer) {
-        clearTimeout(exitTimer);
-        exitTimer = undefined;
+      if (cleanupFallback) {
+        clearTimeout(cleanupFallback);
+        cleanupFallback = undefined;
       }
       if (this.stopped) return;
       this.stopped = true;
-      this.stderrTail = (this.stderrTail + stderrDecoder.end()).slice(-2000);
+      flushStderr();
       lines.close();
       const error = disconnected();
       for (const settle of this.pending.values()) settle(error);
@@ -68,11 +105,21 @@ export class JsonRpcStdio {
       this.stderrTail = (this.stderrTail + text).slice(-2000);
     });
     child.on('error', closed);
-    // 监听 close 以排空退出前的尾帧与 stderr；exit 仅挂短兜底定时器防孙进程占用管道拖死。
+    // close 在 stdout/stderr 都结束后才触发，是生成诊断的权威事件。exit 时先回收仍占用
+    // 管道的后代；只有异常清理失败才在 5 秒后强制关闭管道，不再依赖很短的固定延时。
     child.on('exit', () => {
-      if (this.stopped || exitTimer) return;
-      exitTimer = setTimeout(closed, 150);
-      exitTimer.unref();
+      if (this.stopped || cleanupFallback || !child.pid) return;
+      void terminateTree(child.pid).catch(() => {
+        try { child.kill('SIGKILL'); } catch { /* 进程可能已经退出。 */ }
+      }).finally(() => {
+        if (this.stopped) return;
+        cleanupFallback = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          closed();
+        }, 5_000);
+        cleanupFallback.unref?.();
+      });
     });
     child.on('close', closed);
     child.stdin.on('error', closed);
@@ -139,12 +186,9 @@ export class JsonRpcStdio {
     return this.stderrTail.slice(-Math.max(0, limit));
   }
 
-  /** 错误响应与 stderr 来自独立管道；仅诊断路径短暂等待尾部数据到达。 */
-  async recentStderrAfterSettle(limit = 400, settleMs = 100) {
-    const deadline = Date.now() + settleMs;
-    while (!this.stderrTail && !this.stopped && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
+  /** 关闭并回收整棵进程树，等待 stdout/stderr 结束后再读取完整诊断尾部。 */
+  async closeAndCollectStderr(limit = 400) {
+    await this.close();
     return this.recentStderr(limit);
   }
 

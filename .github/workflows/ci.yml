@@ -2,51 +2,220 @@ name: CreaOne CI
 
 on:
   push:
-    branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '30 16 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: full 或 nightly-stability
+        type: choice
+        options: [full, nightly-stability]
+        default: full
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NODE_VERSION: 24.14.0
+
 jobs:
-  verify:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.plan.outputs.docs_only }}
+      full: ${{ steps.plan.outputs.full }}
+      platform: ${{ steps.plan.outputs.platform }}
+      node_tests: ${{ steps.plan.outputs.node_tests }}
+      renderer_tests: ${{ steps.plan.outputs.renderer_tests }}
+      changed_files: ${{ steps.plan.outputs.changed_files }}
+      scheduled: ${{ steps.plan.outputs.scheduled }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "schedule" ]] || [[ "${{ inputs.scope || '' }}" == "nightly-stability" ]]; then
+            {
+              echo "scheduled=true"
+              echo "docs_only=false"
+              echo "full=true"
+              echo "platform=true"
+              echo "node_tests=[]"
+              echo "renderer_tests=[]"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "scheduled=false" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            : > changed.txt
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > changed.txt
+          elif [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+            git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" > changed.txt
+          else
+            git diff-tree --no-commit-id --name-only -r "${{ github.sha }}" > changed.txt
+          fi
+          node scripts/ci-plan.mjs changed.txt
+          cat changed.txt
+
+  quick:
+    needs: plan
+    if: needs.plan.outputs.scheduled != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: 文档检查
+        if: needs.plan.outputs.docs_only == 'true'
+        env:
+          CREAONE_DOC_PATHS_JSON: ${{ needs.plan.outputs.changed_files }}
+        run: node scripts/verify-docs.mjs
+      - if: needs.plan.outputs.docs_only != 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            renderer/package-lock.json
+      - name: 安装依赖
+        if: needs.plan.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage install --platform linux-x64 --report qa-tmp/reports/stage-install-linux-x64.json -- npm ci
+          node scripts/run-stage.mjs --stage install --platform linux-renderer --report qa-tmp/reports/stage-install-renderer.json -- npm ci --prefix renderer
+      - name: Lint
+        if: needs.plan.outputs.docs_only != 'true'
+        run: node scripts/run-stage.mjs --stage lint --platform linux-x64 --report qa-tmp/reports/stage-lint-linux-x64.json -- npm run lint
+      - name: TypeScript
+        if: needs.plan.outputs.docs_only != 'true'
+        run: node scripts/run-stage.mjs --stage typecheck --platform linux-x64 --report qa-tmp/reports/stage-typecheck-linux-x64.json -- npm run typecheck
+      - name: 全量单元测试
+        if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.full == 'true'
+        run: node scripts/run-stage.mjs --stage test --platform linux-x64 --report qa-tmp/reports/stage-test-linux-x64.json -- npm test
+      - name: 受影响模块单元测试
+        if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.full != 'true'
+        shell: bash
+        run: |
+          node_tests='${{ join(fromJSON(needs.plan.outputs.node_tests), ' ') }}'
+          if [[ -n "$node_tests" ]]; then
+            node scripts/run-stage.mjs --stage test --platform linux-x64 --report qa-tmp/reports/stage-test-linux-x64.json -- \
+              node --test $node_tests
+          fi
+          renderer_tests='${{ join(fromJSON(needs.plan.outputs.renderer_tests), ' ') }}'
+          if [[ -n "$renderer_tests" ]]; then
+            node scripts/run-stage.mjs --stage test --platform linux-renderer --report qa-tmp/reports/stage-test-renderer.json -- \
+              node --test $renderer_tests
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.plan.outputs.docs_only != 'true'
+        with:
+          name: ci-reports-linux-${{ github.run_attempt }}
+          path: qa-tmp/reports/*.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  platform:
+    needs: plan
+    if: needs.plan.outputs.scheduled != 'true' && needs.plan.outputs.platform == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 24.14.0
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            renderer/package-lock.json
+      - name: 安装依赖
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage install --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-install-${{ runner.os }}.json" -- npm ci
+      - name: Windows/macOS 专项测试
+        shell: bash
+        run: |
+          tests="test/pi-adapter.test.mjs test/acp-adapter.test.mjs test/database-writer.test.mjs test/package-cancel-cleanup.test.mjs test/window-appearance.test.mjs test/windows-stability.test.mjs test/packaging-update.test.mjs"
+          node scripts/run-stage.mjs --stage test --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-test-${{ runner.os }}.json" -- node --test $tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-reports-${{ matrix.os }}-${{ github.run_attempt }}
+          path: qa-tmp/reports/*.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  stability:
+    needs: plan
+    if: needs.plan.outputs.scheduled == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: |
             package-lock.json
             renderer/package-lock.json
       - run: npm ci
       - run: npm ci --prefix renderer
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm run verify:reader
-      - name: Verify uncached last pages in Electron
-        if: runner.os == 'Windows'
-        timeout-minutes: 3
-        run: node node_modules/electron/cli.js scripts/benchmark-preview-memory.mjs --last
-      - name: Verify nested JSON tail and backward paging
-        if: runner.os == 'Windows'
-        timeout-minutes: 3
-        run: node node_modules/electron/cli.js scripts/benchmark-structured.mjs --last
-      - run: npm test
-      - run: npm run verify:smoke
-      - name: Verify Electron browser host
-        if: runner.os == 'Windows'
-        timeout-minutes: 3
-        run: npm run verify:browser-host
+      - name: 高风险用例连续 10 次
+        run: node scripts/run-stage.mjs --stage stability --platform "${{ matrix.os }}" --report "qa-tmp/reports/stage-stability-${{ matrix.os }}.json" -- npm run test:stability
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stability-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            qa-tmp/reports/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  timing:
+    if: always()
+    needs: [plan, quick, platform, stability]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 汇总实际耗时
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          node scripts/release-timing.mjs --run jobs.json --output qa-tmp/reports/ci-timing.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-timing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qa-tmp/reports/ci-timing.json
+          if-no-files-found: ignore
+          retention-days: 14

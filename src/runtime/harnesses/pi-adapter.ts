@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
-import { cliCandidateEntriesAsync, spawnCliProcess } from '../../platform/process.ts';
+import { cliCandidateEntriesAsync, removePathWhenReleased, spawnCliProcess } from '../../platform/process.ts';
 import type { ExplicitReasoningLevel, HarnessModelOption, ReasoningLevel, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { EXPLICIT_REASONING_LEVELS, normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
@@ -445,7 +445,7 @@ export class PiAdapter implements HarnessAdapter {
       callbacks.setSteer?.(undefined);
       steerSender = undefined;
       finishSteers('uncertain');
-      rmSync(directory, { recursive: true, force: true });
+      await removePathWhenReleased(directory);
     }
   }
 }

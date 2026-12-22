@@ -230,6 +230,24 @@ test('JSON-RPC 忽略 stderr 管道错误并立即拒绝已关闭 stdin 上的�
   await assert.rejects(rpc.request('session/prompt'), /引擎进程连接已中断/u);
 });
 
+test('JSON-RPC 以进程 close 与输出结束生成 stderr 诊断，不截断超过 150ms 才到达的尾部', { timeout: 15_000 }, async () => {
+  const child = spawn(process.execPath, ['-e', `
+    setTimeout(() => {
+      process.stderr.write('延迟到达的 MiMo 401 诊断');
+      process.exit(7);
+    }, 260);
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const closed = Promise.withResolvers();
+  const rpc = new JsonRpcStdio(child, {
+    notify: () => {},
+    request: async () => {},
+    closed: error => closed.resolve(error),
+  });
+  await closed.promise;
+  assert.match(rpc.recentStderr(600), /MiMo 401 诊断/u);
+  await rpc.close();
+});
+
 test('JSON-RPC 在 readline 转发 stdout 错误时结束待响应请求', { timeout: 15000 }, async t => {
   const child = spawnCliProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
   const rpc = new JsonRpcStdio(child, { notify: () => {}, request: async () => {}, closed: () => {} });

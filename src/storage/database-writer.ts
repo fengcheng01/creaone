@@ -58,6 +58,8 @@ export interface DatabaseWriterOptions {
   busyTimeoutMs?: number;
   /** 单次写操作在遇到 SQLITE_BUSY 时的最长异步等待上限（毫秒），默认 10_000ms。 */
   maxWaitMs?: number;
+  /** Worker 明确报告正在等待外部 SQLite 写锁时触发；不是固定延迟猜测。 */
+  onBusy?: (event: { id: number; op: string; attempt: number; delayMs: number }) => void;
 }
 
 type PendingWrite = {
@@ -68,7 +70,11 @@ type PendingWrite = {
 };
 
 type WriteReply = {
+  kind?: 'reply' | 'busy';
   id: number;
+  op?: string;
+  attempt?: number;
+  delayMs?: number;
   result?: unknown;
   error?: Pick<ApiError, 'code' | 'message'>;
 };
@@ -88,6 +94,7 @@ export class DatabaseWriter {
   private readonly turnWrites = new Map<string, TurnWriteRecord[]>();
   private readonly sessionErrors = new Map<string, Error>();
   private readonly retries = new Map<NodeJS.Timeout, () => void>();
+  private readonly idleWaiters = new Set<() => void>();
   private nextId = 1;
   private closed = false;
   private closing?: Promise<void>;
@@ -116,27 +123,42 @@ export class DatabaseWriter {
       const inFlight = this.current;
       this.current = undefined;
       inFlight?.reject(error);
+      if (!this.current && this.queue.length === 0 && this.worker === undefined) this.notifyIdle();
       if (!this.closed) {
         this.pump();
       } else {
         while (this.queue.length > 0) this.queue.shift()?.reject(error);
+        this.notifyIdle();
       }
     };
     worker.on('error', failed);
     worker.on('exit', () => failed(new Error('数据库写入线程已停止')));
     worker.on('message', (reply: WriteReply) => {
+      if (reply.kind === 'busy') {
+        if (this.current?.id === reply.id) {
+          this.options.onBusy?.({
+            id: reply.id, op: reply.op || this.current.op.type,
+            attempt: reply.attempt || 0, delayMs: reply.delayMs || 0,
+          });
+        }
+        return;
+      }
       if (this.worker !== worker || !this.current || reply.id !== this.current.id) return;
       const done = this.current;
       this.current = undefined;
       if (reply.error) done.reject(new ApiError(reply.error.code, reply.error.message));
       else done.resolve(reply.result);
       this.pump();
+      if (!this.current && this.queue.length === 0) this.notifyIdle();
     });
     return worker;
   }
 
   private pump(): void {
-    if (this.current || this.queue.length === 0) return;
+    if (this.current || this.queue.length === 0) {
+      if (!this.current) this.notifyIdle();
+      return;
+    }
     const next = this.queue.shift()!;
     this.current = next;
     try {
@@ -147,6 +169,17 @@ export class DatabaseWriter {
       next.reject(error as Error);
       this.pump();
     }
+  }
+
+  private notifyIdle() {
+    if (this.current || this.queue.length > 0) return;
+    for (const resolve of this.idleWaiters) resolve();
+    this.idleWaiters.clear();
+  }
+
+  private waitForIdle(): Promise<void> {
+    if (!this.current && this.queue.length === 0) return Promise.resolve();
+    return new Promise(resolve => this.idleWaiters.add(resolve));
   }
 
   private turnKey(sessionId: string, turnId: string): string {
@@ -390,9 +423,7 @@ export class DatabaseWriter {
       }
       return;
     }
-    while (this.current || this.queue.length > 0) {
-      await new Promise<void>(resolve => setTimeout(resolve, 5));
-    }
+    await this.waitForIdle();
     if (options?.throwOnError && this.sessionErrors.size > 0) {
       const [firstKey, firstError] = this.sessionErrors.entries().next().value as [string, Error];
       this.sessionErrors.delete(firstKey);
@@ -416,9 +447,7 @@ export class DatabaseWriter {
         retry();
       }
       this.closed = true;
-      while (this.current || this.queue.length > 0) {
-        await new Promise<void>(resolve => setTimeout(resolve, 10));
-      }
+      await this.waitForIdle();
       const worker = this.worker;
       if (!worker) return;
       this.worker = undefined;

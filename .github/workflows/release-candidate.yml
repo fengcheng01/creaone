@@ -1,0 +1,354 @@
+name: CreaOne Release Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 候选版本号（不带 v）
+        required: true
+        type: string
+      sha:
+        description: 冻结后的完整 main commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-candidate-${{ inputs.version }}-${{ inputs.sha }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: 24.14.0
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      previous_tag: ${{ steps.release.outputs.previous_tag }}
+      previous_version: ${{ steps.release.outputs.previous_version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 验证版本、main 可追溯性与精确 SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          node scripts/release-policy.mjs candidate \
+            --version "${{ inputs.version }}" --sha "${{ inputs.sha }}" --main-ref origin/main
+      - name: 确定上一正式版
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --exclude-drafts --exclude-pre-releases --json tagName,publishedAt --limit 30 > releases.json
+          previous=$(jq -r 'sort_by(.publishedAt) | reverse | .[0].tagName' releases.json)
+          if [[ -z "$previous" || "$previous" == "null" || "$previous" == "v${{ inputs.version }}" ]]; then
+            echo "候选必须存在可安装的上一正式版，且不能与上一正式版同版本" >&2
+            exit 1
+          fi
+          version=${previous#v}
+          node scripts/release-policy.mjs newer --previous "$version" --candidate "${{ inputs.version }}"
+          echo "previous_tag=$previous" >> "$GITHUB_OUTPUT"
+          echo "previous_version=$version" >> "$GITHUB_OUTPUT"
+          echo "上一正式版：$previous"
+
+  candidate:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: win32-x64
+            os: windows-latest
+            platform: win32
+            arch: x64
+            target: win
+          - key: darwin-arm64
+            os: macos-15
+            platform: darwin
+            arch: arm64
+            target: mac
+          - key: darwin-x64
+            os: macos-15-intel
+            platform: darwin
+            arch: x64
+            target: mac
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            renderer/package-lock.json
+      - name: 安装依赖
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-install-${{ matrix.key }}.json" -- npm ci
+          node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-install-renderer-${{ matrix.key }}.json" -- npm ci --prefix renderer
+      - name: TypeScript
+        shell: bash
+        run: node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-typecheck-${{ matrix.key }}.json" -- npm run typecheck
+      - name: Lint
+        shell: bash
+        run: node scripts/run-stage.mjs --stage lint --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-lint-${{ matrix.key }}.json" -- npm run lint
+      - name: 全量单元测试
+        shell: bash
+        run: node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- npm test
+      - name: 高风险用例连续 10 次
+        shell: bash
+        run: node scripts/run-stage.mjs --stage stability --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-stability-${{ matrix.key }}.json" -- npm run test:stability
+      - name: 生成打包图标
+        shell: bash
+        run: node scripts/run-stage.mjs --stage icons --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-icons-${{ matrix.key }}.json" -- npm run generate:icons
+      - name: 构建
+        shell: bash
+        run: node scripts/run-stage.mjs --stage build --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-build-${{ matrix.key }}.json" -- npm run build
+      - name: Reader 验证
+        shell: bash
+        run: node scripts/run-stage.mjs --stage reader --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-reader-${{ matrix.key }}.json" -- npm run verify:reader
+      - name: Smoke 验证
+        shell: bash
+        run: node scripts/run-stage.mjs --stage smoke --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-smoke-${{ matrix.key }}.json" -- npm run verify:smoke
+      - name: 打包候选
+        shell: bash
+        env:
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          node scripts/embed-update-key.mjs --require
+          if [[ "${{ matrix.target }}" == "win" ]]; then
+            command=(node scripts/package-windows.mjs --win nsis --x64 --publish never)
+          else
+            command=(node node_modules/electron-builder/cli.js --mac dmg --${{ matrix.arch }} --publish never)
+          fi
+          node scripts/run-stage.mjs --stage package --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-package-${{ matrix.key }}.json" -- "${command[@]}"
+      - name: 校验 ASAR、Worker、原生库和内置更新公钥
+        shell: bash
+        env:
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+        run: |
+          if [[ "${{ matrix.target }}" == "win" ]]; then
+            resources="build/release/win-unpacked/resources"
+          else
+            resources="build/release/mac-${{ matrix.arch }}/CreaOne.app/Contents/Resources"
+          fi
+          node scripts/run-stage.mjs --stage package-verify --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-package-verify-${{ matrix.key }}.json" -- \
+            node scripts/verify-package.mjs "$resources"
+      - name: 下载上一正式版用于迁移与升级验收
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p previous
+          if [[ "${{ matrix.target }}" == "win" ]]; then
+            pattern="CreaOne-${{ needs.preflight.outputs.previous_version }}-win-x64.exe"
+          else
+            pattern="CreaOne-${{ needs.preflight.outputs.previous_version }}-mac-${{ matrix.arch }}.dmg"
+          fi
+          gh release download "${{ needs.preflight.outputs.previous_tag }}" --pattern "$pattern" --dir previous
+      - name: 安装上一正式版并生成旧版数据
+        if: matrix.target == 'win'
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $installer = Get-ChildItem previous -Filter '*.exe' | Select-Object -First 1
+          Start-Process -Wait -FilePath $installer.FullName -ArgumentList '/S',("/D=" + $installDir)
+          $oldExe = Join-Path $installDir 'CreaOne.exe'
+          if (-not (Test-Path $oldExe)) { throw '上一正式版静默安装后未找到 CreaOne.exe' }
+          node scripts/verify-packaged-app.mjs --executable $oldExe --version '${{ needs.preflight.outputs.previous_version }}' --data-dir '${{ runner.temp }}\creaone-legacy-data' --seed-only --report qa-tmp/reports/seed-old-win32-x64.json
+      - name: 提取应用并生成旧版数据
+        if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p previous-app candidate-app
+          old_dmg=$(find previous -name '*.dmg' -print -quit)
+          mount_old="$RUNNER_TEMP/creaone-old-${{ matrix.arch }}"
+          mkdir -p "$mount_old"
+          hdiutil attach "$old_dmg" -nobrowse -readonly -mountpoint "$mount_old"
+          ditto "$mount_old/CreaOne.app" "$GITHUB_WORKSPACE/previous-app/CreaOne.app"
+          hdiutil detach "$mount_old"
+          dmg=$(find build/release -maxdepth 1 -name "CreaOne-${{ inputs.version }}-mac-${{ matrix.arch }}.dmg" -print -quit)
+          mount_new="$RUNNER_TEMP/creaone-new-${{ matrix.arch }}"
+          mkdir -p "$mount_new"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_new"
+          ditto "$mount_new/CreaOne.app" "$GITHUB_WORKSPACE/candidate-app/CreaOne.app"
+          hdiutil detach "$mount_new"
+          node scripts/verify-packaged-app.mjs --executable "$GITHUB_WORKSPACE/previous-app/CreaOne.app/Contents/MacOS/CreaOne" \
+            --version '${{ needs.preflight.outputs.previous_version }}' --data-dir "$RUNNER_TEMP/creaone-legacy-data" \
+            --seed-only --report qa-tmp/reports/seed-old-${{ matrix.key }}.json
+      - name: Windows 原位升级候选版
+        if: matrix.target == 'win'
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
+          $installer = Get-ChildItem build/release -Filter '*.exe' | Select-Object -First 1
+          Start-Process -Wait -FilePath $installer.FullName -ArgumentList '/S',("/D=" + $installDir)
+          $exe = Join-Path $installDir 'CreaOne.exe'
+          if (-not (Test-Path $exe)) { throw '候选升级安装后未找到 CreaOne.exe' }
+          $fresh = Join-Path $env:RUNNER_TEMP 'creaone-first-start'
+          node scripts/verify-packaged-app.mjs --executable $exe --version '${{ inputs.version }}' --data-dir $fresh \
+            --seed-only --report qa-tmp/reports/first-start-win32-x64.json
+          node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 \
+            --report qa-tmp/reports/stage-acceptance-win32-x64.json -- \
+            node scripts/verify-packaged-app.mjs --executable $exe --version '${{ inputs.version }}' \
+            --data-dir '${{ runner.temp }}\creaone-legacy-data' --expect-legacy '${{ needs.preflight.outputs.previous_version }}' \
+            --upgrade-from-version '${{ needs.preflight.outputs.previous_version }}' \
+            --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
+      - name: macOS 真实启动候选包
+        if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$GITHUB_WORKSPACE/candidate-app/CreaOne.app/Contents/MacOS/CreaOne"
+          fresh="$RUNNER_TEMP/creaone-first-start-${{ matrix.arch }}"
+          node scripts/verify-packaged-app.mjs --executable "$exe" --version '${{ inputs.version }}' \
+            --data-dir "$fresh" --seed-only --report "qa-tmp/reports/first-start-${{ matrix.key }}.json"
+          node scripts/run-stage.mjs --stage packaged-acceptance --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-acceptance-${{ matrix.key }}.json" -- \
+            node scripts/verify-packaged-app.mjs --executable "$exe" --version '${{ inputs.version }}' \
+            --data-dir "$RUNNER_TEMP/creaone-legacy-data" --expect-legacy '${{ needs.preflight.outputs.previous_version }}' \
+            --first-start-report "qa-tmp/reports/first-start-${{ matrix.key }}.json" \
+            --report "qa-tmp/reports/acceptance-${{ matrix.arch == 'arm64' && 'mac-arm64' || 'mac-x64' }}.json"
+      - name: 统一验收报告文件名
+        if: matrix.target == 'win'
+        shell: bash
+        run: test -s qa-tmp/reports/acceptance-win-x64.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candidate-input-${{ matrix.key }}
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            build/release/*.exe
+            build/release/*.dmg
+            qa-tmp/reports/*.json
+
+  sign-candidate-manifest:
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-input-*
+          path: installers
+          merge-multiple: true
+      - name: 由受保护作业签发候选更新清单
+        shell: bash
+        env:
+          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          printf 'CreaOne %s release candidate validation bundle\n' "${{ inputs.version }}" > candidate-notes.txt
+          CREAONE_RELEASE_VERSION='${{ inputs.version }}' CREAONE_RELEASE_TAG='v${{ inputs.version }}' \
+            node scripts/release-manifest.mjs installers candidate-notes.txt
+          node scripts/verify-release-manifest.mjs --manifest installers/latest.json \
+            --directory installers --version '${{ inputs.version }}' --repository '${{ github.repository }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-manifest
+          overwrite: true
+          retention-days: 3
+          path: installers/latest.json
+          if-no-files-found: error
+
+  assemble:
+    needs: sign-candidate-manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: inputs
+      - name: 读取本次运行的实际耗时
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+      - name: 冻结不可变候选证据并自校验
+        env:
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+        run: |
+          node scripts/build-candidate-report.mjs \
+            --input inputs --output candidate \
+            --version '${{ inputs.version }}' --sha '${{ inputs.sha }}' \
+            --run-id '${{ github.run_id }}' --repository '${{ github.repository }}' --jobs jobs.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: creaone-candidate-${{ inputs.version }}-${{ inputs.sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: candidate/
+
+  timing:
+    if: always()
+    needs: [preflight, candidate, sign-candidate-manifest, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 记录排队、安装、测试、打包、签名和上传耗时
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          node scripts/release-timing.mjs --run jobs.json --output candidate-timing.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-timing-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: candidate-timing.json
+          if-no-files-found: error

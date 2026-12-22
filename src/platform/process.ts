@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
+import { access, realpath, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { expandHostPath, within } from './paths.ts';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -566,6 +567,25 @@ export function spawnCliProcess(executable: string, args: string[], options: {
     ...processOptions, env, detached: !windows, windowsHide: true,
     windowsVerbatimArguments: command.windowsVerbatimArguments, stdio: 'pipe',
   });
+}
+
+/**
+ * Windows 子进程树退出与目录句柄释放不是同一个内核事件。仅对 EPERM/EBUSY 做有界等待，
+ * 到达上限仍失败则保留原错误，绝不把真实目录句柄泄漏重试成“清理成功”。
+ */
+export async function removePathWhenReleased(path: string, options: { attempts?: number; delayMs?: number } = {}) {
+  const attempts = Math.max(1, Math.trunc(options.attempts ?? 30));
+  const waitMs = Math.max(10, Math.trunc(options.delayMs ?? 100));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rm(path, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(code || '') || attempt >= attempts) throw error;
+      await delay(waitMs);
+    }
+  }
 }
 
 export function runProcess(

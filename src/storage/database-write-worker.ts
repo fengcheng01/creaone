@@ -356,10 +356,15 @@ port.on('message', async (request: { id: number; op: DatabaseWriteOp } | null) =
   try {
     const db = getStore();
     const recovery = request.op.type === 'recoverTurnError';
-    const result = await runWithBusyRetry(() => executeWrite(db, request.op), { maxWaitMs: recovery ? 0 : maxWaitMs });
-    port.postMessage({ id: request.id, result });
+    const result = await runWithBusyRetry(() => executeWrite(db, request.op), {
+      maxWaitMs: recovery ? 0 : maxWaitMs,
+      onBusy: event => port.postMessage({
+        kind: 'busy', id: request.id, op: request.op.type, attempt: event.attempt, delayMs: event.delayMs,
+      }),
+    });
+    port.postMessage({ kind: 'reply', id: request.id, result });
   } catch (cause) {
     const { code, message } = apiError(cause);
-    port.postMessage({ id: request.id, error: { code, message } });
+    port.postMessage({ kind: 'reply', id: request.id, error: { code, message } });
   }
 });

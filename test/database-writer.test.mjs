@@ -10,6 +10,80 @@ import { Store } from '../src/storage/db.ts';
 import { persistentPermissionGate } from '../src/runtime/permission-gate.ts';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 
+test('DatabaseWriter 只在真实 busy 通知后释放锁，并返回持久化回执后完成关闭', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-writer-receipt-'));
+  const store = new Store(home);
+  const locker = new DatabaseSync(join(home, 'creaone.sqlite'));
+  const busy = Promise.withResolvers();
+  const writer = new DatabaseWriter(home, {
+    busyTimeoutMs: 1,
+    maxWaitMs: 5_000,
+    onBusy: event => {
+      if (event.op === 'execTransaction' && event.attempt === 1) busy.resolve(event);
+    },
+  });
+  t.after(async () => {
+    await writer.close().catch(() => {});
+    try { locker.close(); } catch { /* 已关闭。 */ }
+    store.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const workspace = store.createWorkspace({ name: 'receipt', kind: 'personal' });
+  locker.exec('BEGIN EXCLUSIVE');
+  locker.prepare("INSERT INTO app_settings(key, value_json) VALUES('held', '1')").run();
+  const receipt = writer.run({
+    type: 'execTransaction',
+    statements: [{ sql: "INSERT INTO app_settings(key, value_json) VALUES('receipt', 'committed')" }],
+  });
+  const observed = await busy.promise;
+  assert.equal(observed.delayMs > 0, true);
+  assert.equal(store.get("SELECT value_json AS value FROM app_settings WHERE key='receipt'"), undefined,
+    '拿到写锁前不得把写入当成完成');
+  locker.exec('COMMIT');
+  await receipt;
+  assert.equal(store.get("SELECT value_json AS value FROM app_settings WHERE key='receipt'")?.value, 'committed');
+  await writer.close();
+  assert.equal(workspace.id.length > 0, true);
+});
+
+test('DatabaseWriter 在关闭等待中遇到 Worker 退出会拒绝在途与排队写入并释放等待者', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-writer-close-failure-'));
+  const store = new Store(home);
+  const locker = new DatabaseSync(join(home, 'creaone.sqlite'));
+  const busy = Promise.withResolvers();
+  const writer = new DatabaseWriter(home, {
+    busyTimeoutMs: 1,
+    maxWaitMs: 5_000,
+    onBusy: event => {
+      if (event.attempt === 1) busy.resolve();
+    },
+  });
+  t.after(async () => {
+    await writer.close().catch(() => {});
+    try { locker.close(); } catch { /* 已关闭。 */ }
+    store.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  locker.exec('BEGIN EXCLUSIVE');
+  locker.prepare("INSERT INTO app_settings(key, value_json) VALUES('close-held', '1')").run();
+  const operation = {
+    type: 'execTransaction',
+    statements: [{ sql: "INSERT INTO app_settings(key, value_json) VALUES('close-test', '1')" }],
+  };
+  const inFlight = writer.run(operation).catch(error => error);
+  const queued = writer.run(operation).catch(error => error);
+  await busy.promise;
+  const closing = writer.close();
+  await writer.worker.terminate();
+  await Promise.race([
+    closing,
+    delay(5_000).then(() => assert.fail('关闭等待在 Worker 退出后未释放')),
+  ]);
+  assert.ok((await inFlight) instanceof Error);
+  assert.ok((await queued) instanceof Error);
+  locker.exec('ROLLBACK');
+});
+
 test('DatabaseWriter 在 1.5 秒外部写锁竞争期间不阻塞主进程事件循环且零丢写', { timeout: 20_000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-db-writer-'));
   const store = new Store(home);

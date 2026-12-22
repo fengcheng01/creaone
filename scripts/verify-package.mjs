@@ -30,6 +30,16 @@ const embeddedPublicPem = extractFile(archive, embeddedKeyNative).toString('utf8
 const embeddedPublicKey = createPublicKey(embeddedPublicPem);
 assert.equal(embeddedPublicKey.asymmetricKeyType, 'ed25519', '内置更新验签公钥必须是 Ed25519');
 const normalizedEmbeddedPem = embeddedPublicKey.export({ type: 'spki', format: 'pem' }).toString();
+const configuredPublicKey = process.env.CREAONE_UPDATE_PUBLIC_KEY?.trim();
+if (configuredPublicKey) {
+  const configured = createPublicKey(configuredPublicKey);
+  assert.equal(configured.asymmetricKeyType, 'ed25519', '配置的更新验签公钥必须是 Ed25519');
+  assert.equal(
+    configured.export({ type: 'spki', format: 'pem' }).toString(),
+    normalizedEmbeddedPem,
+    '打包内置公钥与 CI 配置的更新验签公钥不匹配',
+  );
+}
 
 const pdfEntry = paths.find(path => /^\/node_modules\/unpdf\/dist\/.*\.(?:mjs|cjs)$/u.test(path));
 assert.ok(pdfEntry, '打包缺少 unpdf 运行文件');

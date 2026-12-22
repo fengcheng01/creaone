@@ -2,108 +2,236 @@ name: CreaOne Release
 
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
+    inputs:
+      version:
+        description: 已通过预检的版本号（不带 v）
+        required: true
+        type: string
+      candidate_run_id:
+        description: 成功的 release-candidate run ID
+        required: true
+        type: string
+      sha:
+        description: 候选与正式标签必须完全一致的完整 SHA
+        required: true
+        type: string
+      dry_run:
+        description: 只核验到签名与资产检查，不创建或公开 Release
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # 重发同一标签时取消上一次运行：旧运行若卡住会独占并发组，导致新构建排队数小时。
-  cancel-in-progress: true
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: 24.14.0
+  CANDIDATE_ARTIFACT: creaone-candidate-${{ inputs.version }}-${{ inputs.sha }}
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: win
-            extension: exe
-            resources: build/release/win-unpacked/resources
-          - os: macos-15
-            target: mac
-            extension: dmg
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24.14.0
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            renderer/package-lock.json
-      - run: npm ci
-      - run: npm ci --prefix renderer
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run build:main
-      - run: npm test
-      - run: npm run verify:reader
-      - run: npm run verify:smoke
-      - run: npm run generate:icons
-      - run: npm run dist:${{ matrix.target }}
-        env:
-          # 最小权限：打包阶段仅消费公钥，签名私钥严格限定在 publish 签名环节。
-          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
-      - if: matrix.target == 'win'
-        run: node scripts/verify-package.mjs "${{ matrix.resources }}"
-      - if: matrix.target == 'mac'
-        shell: bash
-        run: |
-          node scripts/verify-package.mjs build/release/mac-arm64/CreaOne.app/Contents/Resources
-          x64_resources=build/release/mac-x64/CreaOne.app/Contents/Resources
-          if [[ ! -d "$x64_resources" ]]; then
-            x64_resources=build/release/mac/CreaOne.app/Contents/Resources
-          fi
-          node scripts/verify-package.mjs "$x64_resources"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: build/release/*.${{ matrix.extension }}
-          if-no-files-found: error
-
-  publish:
-    if: github.ref_type == 'tag'
-    needs: build
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
-          node-version: 24.14.0
-      - uses: actions/download-artifact@v4
-        with:
-          path: installers
-          merge-multiple: true
-      - name: 生成更新清单并发布
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 验证标签精确指向候选 SHA
         env:
           GH_TOKEN: ${{ github.token }}
-          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
-          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         shell: bash
         run: |
-          node scripts/release-notes.mjs > release-notes.md
-          node scripts/release-manifest.mjs installers release-notes.md
-          release_flags=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then release_flags+=(--prerelease); fi
-          # 先上传完整资产再正式发布或覆盖既有 Release，避免删除旧版本造成的 404 空窗。
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg installers/latest.json --clobber
-            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md "${release_flags[@]}"
-          else
-            gh release create "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg installers/latest.json \
-              --draft --verify-tag --notes-file release-notes.md "${release_flags[@]}"
-            gh release edit "$GITHUB_REF_NAME" --draft=false
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/v${{ inputs.version }}:refs/tags/v${{ inputs.version }}"
+          node scripts/release-policy.mjs tag --tag "v${{ inputs.version }}" --sha '${{ inputs.sha }}'
+      - name: 验证候选工作流成功、产物未过期且 SHA 完全一致
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.candidate_run_id }}" > candidate-run.json
+          gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.candidate_run_id }}/artifacts?per_page=100" > candidate-artifacts.json
+          node scripts/release-gate.mjs candidate-run \
+            --run candidate-run.json --artifacts candidate-artifacts.json \
+            --version '${{ inputs.version }}' --sha '${{ inputs.sha }}' \
+            --run-id '${{ inputs.candidate_run_id }}' --repository '${{ github.repository }}'
+          mkdir -p candidate
+          gh run download '${{ inputs.candidate_run_id }}' --name "$CANDIDATE_ARTIFACT" --dir candidate
+      - name: 拒绝覆盖已有 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(curl -sS -o existing-release.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/v${{ inputs.version }}")
+          if [[ "$status" != "200" && "$status" != "404" ]]; then
+            cat existing-release.json >&2
+            echo "查询已有 Release 失败：HTTP $status；不能把权限或网络错误当作不存在" >&2
+            exit 1
           fi
+          if [[ "$status" == "404" ]]; then rm existing-release.json; fi
+          node scripts/release-gate.mjs release-target \
+            --release existing-release.json --http-status "$status" --tag "v${{ inputs.version }}" \
+            --version '${{ inputs.version }}' --sha '${{ inputs.sha }}'
+      - name: 验证原候选清单签名、SHA256、版本和三个平台安装包
+        env:
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+        run: |
+          node scripts/release-gate.mjs candidate-bundle \
+            --directory candidate --version '${{ inputs.version }}' --sha '${{ inputs.sha }}' \
+            --run-id '${{ inputs.candidate_run_id }}' --repository '${{ github.repository }}'
+
+  sign:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-signing
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 下载原候选安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-assets
+          gh run download '${{ inputs.candidate_run_id }}' --name "$CANDIDATE_ARTIFACT" --dir release-assets
+      - name: 生成发布说明
+        run: |
+          git fetch --no-tags origin "refs/tags/v${{ inputs.version }}:refs/tags/v${{ inputs.version }}"
+          node scripts/release-policy.mjs tag --tag "v${{ inputs.version }}" --sha '${{ inputs.sha }}'
+          node scripts/release-notes.mjs "v${{ inputs.version }}" > release-notes.md
+      - name: 在受保护作业中生成并验证正式签名清单
+        env:
+          CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/release-gate.mjs candidate-bundle \
+            --directory release-assets --version '${{ inputs.version }}' --sha '${{ inputs.sha }}' \
+            --run-id '${{ inputs.candidate_run_id }}' --repository '${{ github.repository }}'
+          CREAONE_RELEASE_VERSION='${{ inputs.version }}' CREAONE_RELEASE_TAG='v${{ inputs.version }}' \
+            node scripts/release-manifest.mjs release-assets release-notes.md
+          node scripts/verify-release-manifest.mjs --manifest release-assets/latest.json \
+            --directory release-assets --version '${{ inputs.version }}' \
+            --repository '${{ github.repository }}' --tag "v${{ inputs.version }}"
+          cp release-notes.md release-assets/release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-release
+          overwrite: true
+          retention-days: 1
+          if-no-files-found: error
+          path: release-assets/
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-release
+          path: release-assets
+      - name: 再次核对最终清单与候选安装包
+        env:
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+        run: |
+          node scripts/verify-release-manifest.mjs --manifest release-assets/latest.json \
+            --directory release-assets --version '${{ inputs.version }}' \
+            --repository '${{ github.repository }}' --tag "v${{ inputs.version }}"
+      - name: 先上传完整资产到 Draft Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/v${{ inputs.version }}:refs/tags/v${{ inputs.version }}"
+          node scripts/release-policy.mjs tag --tag "v${{ inputs.version }}" --sha '${{ inputs.sha }}'
+          release_flags=()
+          if [[ "${{ inputs.version }}" == *-* ]]; then release_flags+=(--prerelease); fi
+          gh release create "v${{ inputs.version }}" \
+            "release-assets/CreaOne-${{ inputs.version }}-win-x64.exe" \
+            "release-assets/CreaOne-${{ inputs.version }}-mac-arm64.dmg" \
+            "release-assets/CreaOne-${{ inputs.version }}-mac-x64.dmg" \
+            release-assets/latest.json \
+            --draft --verify-tag --title "CreaOne ${{ inputs.version }}" \
+            --notes-file release-assets/release-notes.md "${release_flags[@]}"
+      - name: 下载 Draft 实际资产并逐项核验
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/releases/tags/v${{ inputs.version }}" > draft.json
+          gh release download "v${{ inputs.version }}" --dir downloaded-draft
+          node scripts/verify-release-assets.mjs --release draft.json --directory downloaded-draft \
+            --version '${{ inputs.version }}' --expect-draft true
+      - name: 资产齐全且摘要一致后才公开
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release edit "v${{ inputs.version }}" --draft=false
+          gh api "repos/${{ github.repository }}/releases/tags/v${{ inputs.version }}" > published.json
+          node scripts/verify-release-assets.mjs --release published.json --directory release-assets \
+            --version '${{ inputs.version }}' --expect-draft false
+  timing:
+    if: always()
+    needs: [verify, sign, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 记录排队、核验、签名、上传和公开耗时
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          node scripts/release-timing.mjs --run jobs.json --output release-timing.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-timing-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: release-timing.json
+          if-no-files-found: error

@@ -234,23 +234,31 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(mainSource, /new Notification\(\{ title, body, icon: appIcon\(\) \}\)/u);
   assert.match(read('electron/main.ts').toString(), /process\.platform === 'win32' \? 'tray-win\.ico'/u);
   assert.ok(statSync(new URL('../assets/builtin/plugins/.keep', import.meta.url)).isFile());
-  const workflowText = read('.github/workflows/release.yml').toString();
-  const workflow = parse(workflowText);
-  assert.deepEqual(workflow.jobs.build.strategy.matrix.include.map(item => item.os).sort(), ['macos-15', 'windows-latest']);
-  assert.match(workflowText, /latest\.json/u);
-  assert.match(workflowText, /verify:smoke/u);
-  assert.match(workflowText, /mac-arm64\/CreaOne\.app\/Contents\/Resources/u);
-  assert.match(workflowText, /mac-x64\/CreaOne\.app\/Contents\/Resources/u);
-  assert.match(workflowText, /mac\/CreaOne\.app\/Contents\/Resources/u);
-  assert.match(workflowText, /installers\/\*\.exe installers\/\*\.dmg/u);
-  assert.match(workflowText, /npm run generate:icons[\s\S]*npm run dist:/u);
-  // 最小权限：build 打包阶段只能消费公钥，签名私钥必须严格限定在 publish 环节。
-  const buildSection = JSON.stringify(workflow.jobs.build);
-  const publishSection = JSON.stringify(workflow.jobs.publish);
-  assert.equal(buildSection.includes('CREAONE_UPDATE_SIGNING_PRIVATE_KEY'), false);
-  assert.equal(buildSection.includes('CREAONE_UPDATE_PUBLIC_KEY'), true);
-  assert.equal(publishSection.includes('CREAONE_UPDATE_SIGNING_PRIVATE_KEY'), true);
-  assert.equal(publishSection.includes('CREAONE_UPDATE_PUBLIC_KEY'), true);
+  const candidateText = read('.github/workflows/release-candidate.yml').toString();
+  const candidate = parse(candidateText);
+  assert.deepEqual(
+    candidate.jobs.candidate.strategy.matrix.include.map(item => item.key).sort(),
+    ['darwin-arm64', 'darwin-x64', 'win32-x64'],
+  );
+  assert.match(candidateText, /npm run verify:reader/u);
+  assert.match(candidateText, /npm run verify:smoke/u);
+  assert.match(candidateText, /npm run generate:icons/u);
+  assert.match(candidateText, /verify-package\.mjs/u);
+  assert.match(candidateText, /mac-\$\{\{ matrix\.arch \}\}\/CreaOne\.app\/Contents\/Resources/u);
+  // 最小权限：构建矩阵永不接收签名私钥，候选与正式签名使用独立受保护作业。
+  const candidateJob = JSON.stringify(candidate.jobs.candidate);
+  const candidateSign = JSON.stringify(candidate.jobs['sign-candidate-manifest']);
+  assert.equal(candidateJob.includes('CREAONE_UPDATE_SIGNING_PRIVATE_KEY'), false);
+  assert.equal(candidateJob.includes('CREAONE_UPDATE_PUBLIC_KEY'), true);
+  assert.equal(candidateSign.includes('CREAONE_UPDATE_SIGNING_PRIVATE_KEY'), true);
+  assert.equal(candidateSign.includes('CREAONE_UPDATE_PUBLIC_KEY'), true);
+  const releaseText = read('.github/workflows/release.yml').toString();
+  const release = parse(releaseText);
+  assert.equal(release.jobs.build, undefined);
+  assert.equal(release.jobs.sign.environment, 'release-signing');
+  assert.equal(release.jobs.publish.environment, 'production-release');
+  assert.match(releaseText, /gh release create[\s\S]*--draft[\s\S]*gh release edit[^\n]+--draft=false/u);
+  assert.match(releaseText, /release_flags\+=\(--prerelease\)/u);
   assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
 });
 

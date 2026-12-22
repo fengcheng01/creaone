@@ -18,6 +18,8 @@ export interface BusyRetryOptions {
   /** 单次退避上限毫秒数，默认 200ms。 */
   maxDelayMs?: number;
   signal?: AbortSignal;
+  /** 每次确认遇到写锁并准备异步退避时通知调用方，供可观测性与确定性测试等待。 */
+  onBusy?: (event: { attempt: number; delayMs: number; error: unknown }) => void;
 }
 
 /** 识别 SQLite 写锁忙错误，便于在 Worker 线程内异步指数退避重试。 */
@@ -38,6 +40,7 @@ export async function runWithBusyRetry<T>(work: () => T | Promise<T>, options: B
   const maxDelayMs = Math.max(initialDelayMs, options.maxDelayMs ?? 200);
   const deadline = Date.now() + maxWaitMs;
   let delayMs = initialDelayMs;
+  let attempt = 0;
   for (;;) {
     options.signal?.throwIfAborted();
     try {
@@ -47,6 +50,8 @@ export async function runWithBusyRetry<T>(work: () => T | Promise<T>, options: B
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw error;
       const waitMs = Math.min(delayMs, remaining);
+      attempt++;
+      options.onBusy?.({ attempt, delayMs: waitMs, error });
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
           options.signal?.removeEventListener('abort', onAbort);

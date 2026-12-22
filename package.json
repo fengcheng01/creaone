@@ -16,6 +16,7 @@
     "build:main": "tsc && node scripts/build-reader.mjs",
     "test:renderer": "npm --prefix renderer test",
     "test": "node --test --test-concurrency=4 test/*.test.mjs && npm run test:renderer",
+    "test:stability": "node scripts/run-stability.mjs qa-tmp/reports/stability.json",
     "verify:reader": "node scripts/verify-reader.mjs",
     "verify:smoke": "node scripts/verify-smoke.mjs",
     "verify:studio-ui": "npm run build && electron scripts/verify-studio-ui.mjs",
