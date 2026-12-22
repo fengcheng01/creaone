@@ -23,7 +23,7 @@ jobs:
             target: win
             extension: exe
             resources: build/release/win-unpacked/resources
-          - os: macos-latest
+          - os: macos-15
             target: mac
             extension: dmg
     runs-on: ${{ matrix.os }}
