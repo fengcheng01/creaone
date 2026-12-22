@@ -15,7 +15,7 @@ import {
 import { macAppDirectory, stageCandidateInput } from '../scripts/release-package-layout.mjs';
 import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
 import { firstFailure, parseArgs } from '../scripts/run-stage.mjs';
-import { stabilityTargets } from '../scripts/stability-evidence.mjs';
+import { stabilityTargets, verifyStabilityEvidence } from '../scripts/stability-evidence.mjs';
 import { verifyManifest } from '../scripts/verify-release-manifest.mjs';
 
 const VERSION = '1.3.7-test.1';
@@ -121,7 +121,7 @@ async function candidateFixture(t) {
     'notification', 'windows-taskbar-restore', 'previous-release-upgrade', 'artifact-reader-preview',
   ].map(name => ({ name, status: 'passed', executed: true, skipped: false, simulated: false }));
   const acceptance = [
-    ['win32', 'x64'], ['darwin', 'arm64'], ['darwin', 'x64'],
+    ['win32', 'x64'], ['darwin', 'arm64'],
   ].map(([platform, arch]) => ({
     platform, arch, status: 'passed', executed: true, skipped: false,
     checks: platform === 'win32'
@@ -135,24 +135,14 @@ async function candidateFixture(t) {
       macos: {
         minimumSystemVersion: '15.0',
         executableArchitectures: ['arm64'],
-        readerArchitectures: ['arm64', 'x86_64'],
-        readerBuildVersions: { arm64: '15.0', x86_64: '15.0' },
-      },
-    },
-    {
-      platform: 'darwin', expectedArch: 'x64', status: 'passed',
-      macos: {
-        minimumSystemVersion: '15.0',
-        executableArchitectures: ['x86_64'],
-        readerArchitectures: ['arm64', 'x86_64'],
-        readerBuildVersions: { arm64: '15.0', x86_64: '15.0' },
+        readerArchitectures: ['arm64'],
+        readerBuildVersions: { arm64: '15.0' },
       },
     },
   ];
   const stabilityFixtures = [
     ['win32', 'x64'],
     ['darwin', 'arm64'],
-    ['darwin', 'x64'],
   ].map(([platform, arch]) => stabilityFixture(platform, arch));
   const stabilityReports = stabilityFixtures.map(item => item.report);
   const stabilityEvidence = join(value.assets, 'evidence', 'stability');
@@ -213,21 +203,20 @@ test('工作流输入在进入 Shell 前校验并通过环境变量传递', () =
   }
 });
 
-test('Mac Intel 输出兼容 mac-x64 与 mac，候选 artifact 合并后根目录可签名', async t => {
+test('仅 macOS ARM64 输出目录可进入候选，合并后根目录可签名', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-candidate-layout-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const release = join(directory, 'release');
-  mkdirSync(join(release, 'mac', 'CreaOne.app', 'Contents', 'Resources'), { recursive: true });
-  assert.equal(macAppDirectory(release, 'x64'), join(release, 'mac', 'CreaOne.app'));
-  mkdirSync(join(release, 'mac-x64', 'CreaOne.app', 'Contents', 'Resources'), { recursive: true });
-  assert.equal(macAppDirectory(release, 'x64'), join(release, 'mac-x64', 'CreaOne.app'));
+  mkdirSync(join(release, 'mac-arm64', 'CreaOne.app', 'Contents', 'Resources'), { recursive: true });
+  assert.equal(macAppDirectory(release, 'arm64'), join(release, 'mac-arm64', 'CreaOne.app'));
+  assert.throws(() => macAppDirectory(release, 'x64'), /只支持 macOS arm64/u);
 
   const names = assetNames(VERSION);
   for (const name of Object.values(names)) writeFileSync(join(release, name), `candidate ${name}\n`);
   const reports = join(directory, 'reports');
   mkdirSync(reports);
   writeFileSync(join(reports, 'acceptance-win-x64.json'), '{"status":"passed"}\n');
-  for (const [target, arch, key] of [['win', 'x64', 'win32-x64'], ['mac', 'arm64', 'darwin-arm64'], ['mac', 'x64', 'darwin-x64']]) {
+  for (const [target, arch, key] of [['win', 'x64', 'win32-x64'], ['mac', 'arm64', 'darwin-arm64']]) {
     stageCandidateInput({
       releaseDirectory: release,
       reportsDirectory: reports,
@@ -238,12 +227,12 @@ test('Mac Intel 输出兼容 mac-x64 与 mac，候选 artifact 合并后根目�
     });
   }
   const merged = join(directory, 'installers');
-  for (const key of ['win32-x64', 'darwin-arm64', 'darwin-x64']) {
+  for (const key of ['win32-x64', 'darwin-arm64']) {
     cpSync(join(directory, 'artifacts', key, 'assets'), join(merged, 'assets'), { recursive: true });
     cpSync(join(directory, 'artifacts', key, 'reports'), join(merged, 'reports'), { recursive: true });
   }
   assert.ok(existsSync(join(merged, 'assets', names.win32)));
-  assert.ok(existsSync(join(merged, 'assets', names['darwin-x64'])));
+  assert.ok(existsSync(join(merged, 'assets', names['darwin-arm64'])));
   assert.ok(existsSync(join(merged, 'reports', 'acceptance-win-x64.json')));
   assert.equal(existsSync(join(merged, 'assets', 'build')), false);
   const keys = generateKeyPairSync('ed25519');
@@ -284,7 +273,68 @@ test('专用测试密钥与隔离清单源：签名通过，篡改哈希或签�
   }), /签名无效/u);
 });
 
-test('候选包只有三个平台安装包、签名清单、真实验收和逐文件哈希齐全时通过', async t => {
+test('签名清单只允许 Windows 与 macOS ARM64，额外通用 darwin 或 darwin-x64 键会被拒绝', async t => {
+  const value = await signedFixture(t, { localSource: true });
+  const manifestPath = join(value.assets, 'latest.json');
+  const original = readFileSync(manifestPath, 'utf8');
+  const manifest = JSON.parse(original);
+  assert.deepEqual(Object.keys(manifest.downloads).sort(), ['darwin-arm64', 'win32']);
+  for (const key of ['darwin', 'darwin-x64']) {
+    const changed = structuredClone(manifest);
+    changed.downloads[key] = { ...changed.downloads['darwin-arm64'] };
+    changed.signature = sign(
+      null,
+      Buffer.from(canonicalUpdateManifestPayload(changed), 'utf8'),
+      value.privateKeyPem,
+    ).toString('base64');
+    writeFileSync(manifestPath, JSON.stringify(changed, null, 2) + '\n');
+    await assert.rejects(verifyManifest({
+      manifestPath,
+      directory: value.assets,
+      version: VERSION,
+      repository: REPOSITORY,
+      publicKeyPem: value.publicKeyPem,
+      allowLocalSource: true,
+    }), /更新清单平台集合不完整/u);
+  }
+  writeFileSync(manifestPath, original);
+});
+
+test('Release 资产核验只接受 Windows x64、macOS ARM64 与 latest.json', async t => {
+  const value = await signedFixture(t);
+  const names = [...Object.values(assetNames(VERSION)), 'latest.json'];
+  const assets = [];
+  for (const name of names) {
+    assets.push({
+      name,
+      size: readFileSync(join(value.assets, name)).length,
+      digest: `sha256:${await sha256File(join(value.assets, name))}`,
+    });
+  }
+  const releasePath = join(value.directory, 'draft.json');
+  const release = { draft: true, tag_name: 'v' + VERSION, prerelease: true, assets };
+  writeFileSync(releasePath, JSON.stringify(release));
+  const args = [
+    'scripts/verify-release-assets.mjs',
+    '--release', releasePath,
+    '--directory', value.assets,
+    '--version', VERSION,
+    '--expect-draft', 'true',
+  ];
+  execFileSync(process.execPath, args, { stdio: 'pipe' });
+
+  const intelName = `CreaOne-${VERSION}-mac-x64.dmg`;
+  writeFileSync(join(value.assets, intelName), 'intel package');
+  assets.push({
+    name: intelName,
+    size: readFileSync(join(value.assets, intelName)).length,
+    digest: `sha256:${await sha256File(join(value.assets, intelName))}`,
+  });
+  writeFileSync(releasePath, JSON.stringify(release));
+  assert.throws(() => execFileSync(process.execPath, args, { stdio: 'pipe' }), /资产集合/u);
+});
+
+test('候选包只有 Windows 与 macOS ARM64 安装包、签名清单、真实验收和逐文件哈希齐全时通过', async t => {
   const value = await candidateFixture(t);
   const result = await verifyCandidateBundle({
     directory: value.assets, version: VERSION, sha: SHA, runId: RUN_ID,
@@ -293,10 +343,10 @@ test('候选包只有三个平台安装包、签名清单、真实验收和逐�
   assert.equal(result.report.status, 'accepted');
 });
 
-test('候选汇总从三个平台的真实验收记录冻结不可变报告，不丢失实际执行标记', async t => {
+test('候选汇总从两个平台的真实验收记录冻结不可变报告，不丢失实际执行标记', async t => {
   const value = await candidateFixture(t);
-  const acceptanceNames = ['acceptance-win-x64.json', 'acceptance-mac-arm64.json', 'acceptance-mac-x64.json'];
-  const expected = [['win32', 'x64'], ['darwin', 'arm64'], ['darwin', 'x64']];
+  const acceptanceNames = ['acceptance-win-x64.json', 'acceptance-mac-arm64.json'];
+  const expected = [['win32', 'x64'], ['darwin', 'arm64']];
   const checks = [
     'first-start', 'legacy-migration', 'core-session', 'stop', 'approval', 'window-restore', 'notification',
   ].map(name => ({ name, status: 'passed', executed: true, skipped: false, simulated: false }));
@@ -316,19 +366,17 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
             ],
     }));
   }
-  for (const arch of ['arm64', 'x64']) {
-    writeFileSync(join(value.assets, `package-verify-${arch}.json`), JSON.stringify({
-      platform: 'darwin',
-      expectedArch: arch,
-      status: 'passed',
-      macos: {
-        minimumSystemVersion: '15.0',
-        executableArchitectures: [arch === 'x64' ? 'x86_64' : 'arm64'],
-        readerArchitectures: ['arm64', 'x86_64'],
-        readerBuildVersions: { arm64: '15.0', x86_64: '15.0' },
-      },
-    }));
-  }
+  writeFileSync(join(value.assets, 'package-verify-arm64.json'), JSON.stringify({
+    platform: 'darwin',
+    expectedArch: 'arm64',
+    status: 'passed',
+    macos: {
+      minimumSystemVersion: '15.0',
+      executableArchitectures: ['arm64'],
+      readerArchitectures: ['arm64'],
+      readerBuildVersions: { arm64: '15.0' },
+    },
+  }));
   const stages = [
     'install', 'typecheck', 'lint', 'test', 'stability', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify',
   ];
@@ -361,13 +409,12 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
   const report = JSON.parse(readFileSync(join(output, 'candidate.json'), 'utf8'));
   assert.equal(report.status, 'accepted');
   assert.ok(report.acceptance.every(item => item.executed === true && item.skipped === false));
-  assert.equal(report.packageVerification.length, 2);
+  assert.equal(report.packageVerification.length, 1);
   assert.deepEqual(
     report.stabilityReports.map(item => [item.platform, item.arch]).sort(),
-    [['darwin', 'arm64'], ['darwin', 'x64'], ['win32', 'x64']].sort(),
+    [['darwin', 'arm64'], ['win32', 'x64']].sort(),
   );
-  for (const [name] of [['stability-win32-x64.json'], ['stability-darwin-arm64.json'],
-    ['stability-darwin-x64.json']]) {
+  for (const name of ['stability-win32-x64.json', 'stability-darwin-arm64.json']) {
     assert.ok(existsSync(join(output, 'evidence', 'stability', name)));
   }
   assert.equal(report.stabilityReports.every(item => item.results.length === 50), true);
@@ -384,7 +431,7 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
 
 test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已存在 Release', async t => {
   const missing = await candidateFixture(t);
-  unlinkSync(join(missing.assets, assetNames(VERSION)['darwin-x64']));
+  unlinkSync(join(missing.assets, assetNames(VERSION)['darwin-arm64']));
   await assert.rejects(verifyCandidateBundle({
     directory: missing.assets, version: VERSION, sha: SHA, runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: missing.publicKeyPem,
@@ -415,7 +462,7 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
   }), /windows-taskbar-restore/u);
 
   const wrongMinimum = await candidateFixture(t);
-  wrongMinimum.report.packageVerification.find(item => item.expectedArch === 'x64').macos.minimumSystemVersion = '14.7';
+  wrongMinimum.report.packageVerification[0].macos.minimumSystemVersion = '14.7';
   writeFileSync(join(wrongMinimum.assets, 'candidate.json'), JSON.stringify(wrongMinimum.report));
   await assert.rejects(verifyCandidateBundle({
     directory: wrongMinimum.assets, version: VERSION, sha: SHA, runId: RUN_ID,
@@ -473,7 +520,7 @@ test('稳定性门禁逐目标要求 10 次唯一且一致的执行记录', asyn
 
   const inconsistentEvidence = await candidateFixture(t);
   const inconsistentReport = inconsistentEvidence.report.stabilityReports
-    .find(item => item.platform === 'darwin' && item.arch === 'x64');
+    .find(item => item.platform === 'darwin' && item.arch === 'arm64');
   const [firstResult, secondResult] = inconsistentReport.results;
   writeFileSync(
     join(inconsistentEvidence.assets, 'evidence', 'stability', secondResult.reportFile),
@@ -483,12 +530,21 @@ test('稳定性门禁逐目标要求 10 次唯一且一致的执行记录', asyn
     directory: inconsistentEvidence.assets, version: VERSION, sha: SHA, runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: inconsistentEvidence.publicKeyPem,
   }), /轮次不一致|报告名不一致/u);
+
+  const intel = stabilityFixture('darwin', 'x64');
+  await assert.rejects(verifyStabilityEvidence({
+    report: intel.report,
+    platform: 'darwin',
+    arch: 'x64',
+    loadIteration: async name => intel.iterations
+      .find(item => item.result.reportFile === name).document,
+  }), /仅支持 Windows x64 与 macOS ARM64/u);
 });
 
 test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳定性失败', () => {
   const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
-  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15', 'macos-15-intel']);
-  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15', 'macos-15-intel']);
+  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15']);
+  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15']);
 
   const candidateText = readFileSync(
     new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8');

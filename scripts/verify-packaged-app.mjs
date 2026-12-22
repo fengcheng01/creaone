@@ -39,8 +39,7 @@ function packagedArchitecture(path) {
   const architectures = execFileSync('/usr/bin/lipo', ['-archs', path], { encoding: 'utf8' }).trim().split(/\s+/u);
   if (architectures.length !== 1) throw new Error(`候选应用架构不唯一：${architectures.join(', ')}`);
   if (architectures[0] === 'arm64') return 'arm64';
-  if (architectures[0] === 'x86_64') return 'x64';
-  throw new Error(`不支持的候选应用架构：${architectures[0]}`);
+  throw new Error(`后续版本只支持 macOS arm64，不再支持 ${architectures[0]}`);
 }
 
 const arch = packagedArchitecture(executable);

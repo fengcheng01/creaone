@@ -9,7 +9,6 @@ export function assetNames(version) {
   return {
     win32: `CreaOne-${version}-win-x64.exe`,
     'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
-    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
   };
 }
 
@@ -79,7 +78,6 @@ export async function createManifest({
       sha256: await sha256File(path),
     };
   }
-  downloads.darwin = downloads['darwin-arm64'];
   const manifest = { version, publishedAt, notes: notes.trim(), downloads };
   manifest.signature = sign(
     null,

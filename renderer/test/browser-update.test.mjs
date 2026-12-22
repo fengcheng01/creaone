@@ -183,9 +183,9 @@ test("formatReleaseNotes 只输出可读的更新日志条目，不再返回外�
   assert.deepEqual(formatReleaseNotes(null), { items: [] });
 });
 
-test("formatAssetPlatformLabel 准确区分 darwin-arm64、darwin-x64 与 win32 下载项", () => {
+test("formatAssetPlatformLabel 准确区分 ARM64、已停止提供的 Intel 与 Windows 下载项", () => {
   assert.equal(formatAssetPlatformLabel("darwin-arm64"), "macOS 安装包（Apple 芯片 arm64）");
-  assert.equal(formatAssetPlatformLabel("darwin-x64"), "macOS 安装包（Intel 芯片 x64）");
+  assert.equal(formatAssetPlatformLabel("darwin-x64"), "macOS 安装包（不再提供 Intel 版本）");
   assert.equal(formatAssetPlatformLabel("darwin"), "macOS 安装包");
   assert.equal(formatAssetPlatformLabel("win32"), "Windows 安装包（x64）");
 });

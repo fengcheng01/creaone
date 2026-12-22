@@ -86,6 +86,7 @@ export const AboutUpdateTab: React.FC = () => {
 
   const releaseNotes = useMemo(() => formatReleaseNotes(updateCheckResult?.notes), [updateCheckResult?.notes]);
   const updateBlockedReason = updateCheckResult?.updateBlockedReason ?? null;
+  const updateBlockedCode = updateCheckResult?.updateBlockedCode ?? null;
 
   /** 桌面宿主支持在应用内完成下载与安装时，用进度条替代跳转浏览器下载 */
   const inAppUpdateSupported = Boolean(
@@ -237,7 +238,9 @@ export const AboutUpdateTab: React.FC = () => {
                 {updateCheckResult.hasUpdate
                   ? "发现可用新版本"
                   : updateBlockedReason
-                    ? "需要更高版本的 macOS"
+                    ? updateBlockedCode === "macos-architecture"
+                      ? "不再提供 Intel Mac 安装包"
+                      : "需要更高版本的 macOS"
                     : "已是最新版本"}
               </span>
               <strong>
@@ -438,11 +441,11 @@ export const AboutUpdateTab: React.FC = () => {
               </ol>
             </div>
             <div className="about-guide-box">
-              <strong>🍎 macOS（Apple 芯片 arm64 / Intel x64）</strong>
+              <strong>🍎 macOS（Apple 芯片 arm64，macOS 15.0 及以上）</strong>
               <ol>
                 <li>
-                  分别下载对应芯片包：<code>CreaOne-&lt;版本&gt;-mac-arm64.dmg</code> 或{" "}
-                  <code>CreaOne-&lt;版本&gt;-mac-x64.dmg</code>；将 <code>CreaOne.app</code> 拖入「应用程序」后首次双击若提示无法验证开发者，先点「完成/取消」。
+                  下载 <code>CreaOne-&lt;版本&gt;-mac-arm64.dmg</code>；后续版本不再提供 Intel Mac 安装包。
+                  将 <code>CreaOne.app</code> 拖入「应用程序」后首次双击若提示无法验证开发者，先点「完成/取消」。
                 </li>
                 <li>
                   打开 <b>系统设置 → 隐私与安全性</b>，在下方点击 <b>仍要打开（Open Anyway）</b> 并输入开机密码确认。

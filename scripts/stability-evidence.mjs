@@ -43,6 +43,8 @@ export async function verifyStabilityEvidence({
 }) {
   const label = `${platform}/${arch}`;
   assert.ok(platform === 'win32' || platform === 'darwin', `${label} 不是候选平台`);
+  assert.equal(arch, platform === 'win32' ? 'x64' : 'arm64',
+    `${label} 不是后续版本的候选架构，仅支持 Windows x64 与 macOS ARM64`);
   assert.equal(report.schemaVersion, 1, `${label} 稳定性报告版本不符`);
   assert.equal(report.platform, platform, `${label} 稳定性报告平台不符`);
   assert.equal(report.arch, arch, `${label} 稳定性报告架构不符`);

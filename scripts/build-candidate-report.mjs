@@ -44,7 +44,6 @@ const requiredFiles = [...Object.values(names), 'latest.json'];
 const acceptanceFiles = [
   'acceptance-win-x64.json',
   'acceptance-mac-arm64.json',
-  'acceptance-mac-x64.json',
 ];
 await mkdir(join(output, 'evidence', 'stages'), { recursive: true });
 await mkdir(join(output, 'evidence', 'stability'), { recursive: true });
@@ -73,7 +72,7 @@ for (const name of acceptanceFiles) {
   });
   await copyFile(source, join(output, 'evidence', name));
 }
-const expectedAcceptance = [['win32', 'x64'], ['darwin', 'arm64'], ['darwin', 'x64']];
+const expectedAcceptance = [['win32', 'x64'], ['darwin', 'arm64']];
 for (const [platform, arch] of expectedAcceptance) {
   assert.ok(acceptance.some(item => item.platform === platform && item.arch === arch),
     `候选验收平台不完整：${platform}/${arch}`);
@@ -102,7 +101,6 @@ const stabilityReports = [];
 const expectedStability = [
   ['stability-win32-x64.json', 'win32', 'x64'],
   ['stability-darwin-arm64.json', 'darwin', 'arm64'],
-  ['stability-darwin-x64.json', 'darwin', 'x64'],
 ];
 for (const [name, platform, arch] of expectedStability) {
   const source = files.get(name);

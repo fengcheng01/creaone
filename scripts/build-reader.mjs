@@ -14,7 +14,7 @@ export const WINDOWS_BUILD_BATCH = 'build-msvc.cmd';
 export const MACOS_MINIMUM_SYSTEM_VERSION = compatibility.macOS.minimumSystemVersion;
 
 export function macosReaderCompilerArgs(sourceFile, candidate, minimumSystemVersion = MACOS_MINIMUM_SYSTEM_VERSION) {
-  return ['-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64', '-arch', 'x86_64',
+  return ['-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64',
     '-mmacosx-version-min=' + minimumSystemVersion,
     sourceFile, '-install_name', '@loader_path/artifact-reader.dylib', '-o', candidate];
 }

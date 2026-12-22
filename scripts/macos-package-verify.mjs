@@ -7,7 +7,7 @@ import {
 } from '../common/macos-compatibility.ts';
 
 export const MACOS_MINIMUM_SYSTEM_VERSION = compatibility.macOS.minimumSystemVersion;
-export const MACOS_READER_ARCHITECTURES = ['arm64', 'x86_64'];
+export const MACOS_READER_ARCHITECTURES = ['arm64'];
 
 function commandOutput(file, args) {
   return execFileSync(file, args, { encoding: 'utf8' }).trim();
@@ -39,8 +39,8 @@ export function verifyMacPackageLayout({
   run = commandOutput,
 } = {}) {
   assert.ok(resources, '需要打包后的 Resources 目录');
-  const expectedMachine = expectedArch === 'arm64' ? 'arm64' : expectedArch === 'x64' ? 'x86_64' : null;
-  assert.ok(expectedMachine, `不支持的 macOS 候选架构：${expectedArch}`);
+  assert.equal(expectedArch, 'arm64', `后续版本只支持 macOS arm64，不再支持 ${expectedArch}`);
+  const expectedMachine = 'arm64';
   const contents = join(resources, '..');
   const plist = join(contents, 'Info.plist');
   const executable = join(contents, 'MacOS', 'CreaOne');
@@ -62,7 +62,7 @@ export function verifyMacPackageLayout({
 
   const readerArchitectures = parseLipoArchitectures(run('/usr/bin/lipo', ['-archs', reader])).sort();
   assert.deepEqual(readerArchitectures, MACOS_READER_ARCHITECTURES,
-    `artifact-reader.dylib 必须同时包含 arm64 与 x86_64，实际为 ${readerArchitectures.join(', ')}`);
+    `artifact-reader.dylib 必须仅包含 arm64，实际为 ${readerArchitectures.join(', ')}`);
 
   const readerBuildVersions = {};
   for (const architecture of MACOS_READER_ARCHITECTURES) {

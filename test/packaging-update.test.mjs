@@ -31,11 +31,11 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
   const digest = createHash('sha256').update('fixture').digest('hex');
   const downloads = {
     win32: { fileName: 'CreaOne.exe', url: 'https://example.test/win.exe', sha256: digest },
-    darwin: { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg', sha256: digest },
-    [process.platform]: { fileName: 'platform', url: 'https://example.test/platform', sha256: digest },
+    'darwin-arm64': { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg', sha256: digest },
   };
   const arch = process.platform + '-' + process.arch;
   const archAsset = { fileName: 'architecture', url: 'https://example.test/architecture', sha256: digest };
+  const currentAsset = downloads[arch] ?? (process.platform === 'win32' ? downloads.win32 : null);
   const base = 'https://updates.example.test';
   const updateFetch = async url => {
     const parsed = new URL(url);
@@ -100,9 +100,9 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
   assert.equal(newer.hasUpdate, true);
   assert.equal(newer.latestVersion, '9.0.0');
   assert.equal(newer.notes, '修复记录');
-  assert.equal(newer.downloadUrl, downloads[process.platform]?.url ?? null);
+  assert.equal(newer.downloadUrl, currentAsset?.url ?? null);
   assert.deepEqual(newer.downloads, downloads);
-  assert.deepEqual(newer.download, downloads[process.platform] ?? null);
+  assert.deepEqual(newer.download, currentAsset);
   const archCheck = await api(check, 'POST', { feedUrl: base + '/arch' });
   assert.equal(archCheck.downloadUrl, archAsset.url);
   assert.deepEqual(archCheck.download, archAsset);
@@ -190,9 +190,9 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.ok(pkg.devDependencies['electron-builder']);
   for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);
   const macBuild = 'npm run build && node scripts/embed-update-key.mjs --require && electron-builder --mac dmg';
-  assert.equal(pkg.scripts['dist:mac'], macBuild + ' --arm64 --x64 --publish never');
+  assert.equal(pkg.scripts['dist:mac'], macBuild + ' --arm64 --publish never');
   assert.equal(pkg.scripts['dist:mac:arm64'], macBuild + ' --arm64 --publish never');
-  assert.equal(pkg.scripts['dist:mac:x64'], macBuild + ' --x64 --publish never');
+  assert.equal(pkg.scripts['dist:mac:x64'], undefined);
   assert.match(pkg.scripts['dist:dir'], /embed-update-key\.mjs --require/u);
   assert.match(pkg.scripts['dist:win'], /embed-update-key\.mjs --require/u);
   assert.match(pkg.scripts['dist:win'], /package-windows\.mjs --win nsis --x64 --publish never/u);
@@ -238,7 +238,7 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   const candidate = parse(candidateText);
   assert.deepEqual(
     candidate.jobs.candidate.strategy.matrix.include.map(item => item.key).sort(),
-    ['darwin-arm64', 'darwin-x64', 'win32-x64'],
+    ['darwin-arm64', 'win32-x64'],
   );
   assert.match(candidateText, /npm run verify:reader/u);
   assert.match(candidateText, /npm run verify:smoke/u);
@@ -263,14 +263,13 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
 });
 
-test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 下载键', t => {
+test('发布清单只包含 Windows x64 与 macOS ARM64 安装包，不生成通用 darwin 回退键', t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-release-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { version } = JSON.parse(read('package.json'));
   const assets = {
     win32: `CreaOne-${version}-win-x64.exe`,
     'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
-    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
   };
   for (const [key, fileName] of Object.entries(assets)) writeFileSync(join(directory, fileName), key);
   const notesPath = join(directory, 'notes.md');
@@ -291,13 +290,15 @@ test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 
   assert.equal(manifest.version, version);
   assert.equal(manifest.notes, '发布说明');
   assert.equal(typeof manifest.signature, 'string');
-  assert.deepEqual(manifest.downloads, {
-    ...Object.fromEntries(Object.entries(assets).map(([key, fileName]) => [key, {
+  assert.deepEqual(manifest.downloads, Object.fromEntries(
+    Object.entries(assets).map(([key, fileName]) => [key, {
       fileName, url: `https://github.com/${repository}/releases/download/${tag}/${fileName}`,
       sha256: createHash('sha256').update(key).digest('hex'),
-    }])),
-    darwin: manifest.downloads['darwin-arm64'],
-  });
+    }]),
+  ));
+  assert.deepEqual(Object.keys(manifest.downloads).sort(), ['darwin-arm64', 'win32']);
+  assert.equal('darwin' in manifest.downloads, false);
+  assert.equal('darwin-x64' in manifest.downloads, false);
 });
 
 test('发布清单缺少签名私钥或公私钥不匹配时直接失败，不生成未签名 latest.json', t => {
@@ -307,7 +308,6 @@ test('发布清单缺少签名私钥或公私钥不匹配时直接失败，不�
   for (const [key, fileName] of Object.entries({
     win32: `CreaOne-${version}-win-x64.exe`,
     'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
-    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
   })) writeFileSync(join(directory, fileName), key);
   const notesPath = join(directory, 'notes.md');
   writeFileSync(notesPath, '缺密钥测试\n');
@@ -408,7 +408,6 @@ test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公
   for (const [key, fileName] of Object.entries({
     win32: `CreaOne-${version}-win-x64.exe`,
     'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
-    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
   })) writeFileSync(join(directory, fileName), key);
   const notesPath = join(directory, 'notes.md');
   writeFileSync(notesPath, '内置公钥实测\n');
@@ -438,7 +437,6 @@ test('发布清单支持 Ed25519 离线签名，配置公钥后拦截缺失签�
   const assets = {
     win32: `CreaOne-${version}-win-x64.exe`,
     'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
-    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
   };
   for (const [key, fileName] of Object.entries(assets)) writeFileSync(join(directory, fileName), key);
   const notesPath = join(directory, 'notes.md');
@@ -460,6 +458,27 @@ test('发布清单支持 Ed25519 离线签名，配置公钥后拦截缺失签�
   const verified = await checkUpdate('https://example.test/latest.json', version, signal,
     makeFetcher(manifest), { publicKeyPem });
   assert.equal(verified.latestVersion, version);
+  const arm64 = await checkUpdate('https://example.test/latest.json', '1.0.0', signal,
+    makeFetcher(manifest), { publicKeyPem, platform: 'darwin', arch: 'arm64', systemVersion: '15.0' });
+  assert.equal(arm64.hasUpdate, true);
+  assert.equal(arm64.download?.fileName, assets['darwin-arm64']);
+  const windows = await checkUpdate('https://example.test/latest.json', '1.0.0', signal,
+    makeFetcher(manifest), { publicKeyPem, platform: 'win32', arch: 'x64' });
+  assert.equal(windows.hasUpdate, true);
+  assert.equal(windows.download?.fileName, assets.win32);
+  const intel = await checkUpdate('https://example.test/latest.json', '1.0.0', signal,
+    makeFetcher(manifest), { publicKeyPem, platform: 'darwin', arch: 'x64', systemVersion: '15.0' });
+  assert.equal(intel.hasUpdate, false);
+  assert.equal(intel.download, null);
+  assert.equal(intel.updateBlockedCode, 'macos-architecture');
+
+  // 已安装的旧 Intel 客户端不认识新提示，只能按旧逻辑尝试 darwin-x64 或通用 darwin 键。
+  const legacyIntelDownload = manifest.downloads?.['darwin-x64'] ?? manifest.downloads?.darwin ?? null;
+  assert.equal(legacyIntelDownload, null);
+  assert.deepEqual(manifest.downloads?.['darwin-arm64'] ?? manifest.downloads?.darwin ?? null,
+    manifest.downloads['darwin-arm64']);
+  assert.deepEqual(manifest.downloads?.['win32-x64'] ?? manifest.downloads?.win32 ?? null,
+    manifest.downloads.win32);
 
   const unsigned = { ...manifest };
   delete unsigned.signature;
@@ -804,7 +823,7 @@ test('macOS 更新包最低版本元数据缺失或损坏时失败关闭', async
     ? { code: 1, stdout: '', stderr: 'metadata missing' }
     : commands(file, args));
   const downloaded = await fixture.installer.download(
-    { fileName: 'CreaOne-9.9.9-mac-x64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
     () => {},
   );
   assert.equal(downloaded.ok, true, downloaded.error);
@@ -1096,7 +1115,7 @@ test('macOS 解压失败时不退出应用、不残留暂存目录', async t => 
   };
   const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto));
   const downloaded = await fixture.installer.download(
-    { fileName: 'CreaOne-9.9.9-mac-x64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
     () => {},
   );
   assert.equal(downloaded.ok, true, downloaded.error);

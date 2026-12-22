@@ -10,7 +10,8 @@ const values = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, in
 const release = JSON.parse(await readFile(values.release, 'utf8'));
 const expected = [...Object.values(assetNames(values.version)), 'latest.json'].sort();
 const assets = release.assets || [];
-assert.deepEqual(assets.map(asset => asset.name).sort(), expected, 'Release 资产集合不是三个安装包加 latest.json');
+assert.deepEqual(assets.map(asset => asset.name).sort(), expected,
+  'Release 资产集合不是 Windows、macOS ARM64 安装包加 latest.json');
 for (const asset of assets) {
   const local = join(resolve(values.directory), asset.name);
   const hash = await sha256File(local);

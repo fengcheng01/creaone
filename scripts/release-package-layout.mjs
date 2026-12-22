@@ -4,15 +4,10 @@ import { pathToFileURL } from 'node:url';
 import { assetNames } from './release-manifest.mjs';
 
 export function macAppDirectory(releaseDirectory, arch, { exists = existsSync } = {}) {
-  const candidates = arch === 'x64'
-    ? ['mac-x64', 'mac']
-    : [`mac-${arch}`];
-  for (const directory of candidates) {
-    const app = join(releaseDirectory, directory, 'CreaOne.app');
-    if (exists(join(app, 'Contents', 'Resources'))) return app;
-  }
-  throw new Error(`未找到 macOS ${arch} 打包应用；已检查：${candidates
-    .map(directory => join(releaseDirectory, directory, 'CreaOne.app')).join('、')}`);
+  if (arch !== 'arm64') throw new Error(`后续版本只支持 macOS arm64，不再支持 ${arch}`);
+  const app = join(releaseDirectory, 'mac-arm64', 'CreaOne.app');
+  if (exists(join(app, 'Contents', 'Resources'))) return app;
+  throw new Error(`未找到 macOS arm64 打包应用：${app}`);
 }
 
 export function packagedResourcesDirectory({ releaseDirectory, target, arch, exists = existsSync }) {

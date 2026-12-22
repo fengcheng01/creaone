@@ -500,8 +500,8 @@ Worker 的审批默认不限时。审批挂起期间不计入 `CREAONE_WORKER_TI
 
 * **打包工具**：使用 `electron-builder` 输出：
   * Windows：`NSIS 安装包 (.exe)` + 绿色免安装版（自动兼容 x64）。
-  * macOS：`DMG 安装包 (.dmg)`（同时支持 Apple Silicon `arm64` 与 Intel `x64` 或 Universal 构建）。
-* **自动化构建**：配置 GitHub Actions 双端流水线（`windows-latest` + `macos-latest`），打 Tag 即自动生成双端安装包到 Release（或内网下载页）。
+  * macOS：`DMG 安装包 (.dmg)`（下一版本起仅支持 macOS 15+ Apple Silicon `arm64`，不再提供 Intel 安装包）。
+* **自动化构建**：GitHub Actions 只覆盖 Windows x64 与固定 `macos-15` ARM64；正式发布消费已验收候选，标签不能触发打包。
 * **无签名放行指引**：早期内部内测不购买商业代码签名证书，安装包分发时随附两步图文指引（Windows SmartScreen 点“更多信息 → 仍要运行”；macOS 在“系统设置 → 隐私与安全性”点击“仍要打开”）。
 * **打包版加固**：
   * **内容安全策略**：仅生产构建注入（`renderer/vite.config.ts`）。脚本只从自身加载，不允许内联脚本与 `eval`；数据、图片附件与事件流只允许回环地址上的运行时；`connect-src` 不含 `'self'`，页面脚本不能用 `fetch` 读取本地文件。开发服务器依赖内联脚本与热更新，不套用该策略。

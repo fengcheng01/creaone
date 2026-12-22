@@ -282,7 +282,7 @@ export function formatAssetPlatformLabel(key: string): string {
     return "macOS 安装包（Apple 芯片 arm64）";
   }
   if (lower === "darwin-x64" || (lower.includes("darwin") && lower.includes("x64"))) {
-    return "macOS 安装包（Intel 芯片 x64）";
+    return "macOS 安装包（不再提供 Intel 版本）";
   }
   if (lower.includes("mac") || lower.includes("darwin")) {
     return "macOS 安装包";

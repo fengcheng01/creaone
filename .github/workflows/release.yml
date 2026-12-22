@@ -113,7 +113,7 @@ jobs:
           node scripts/release-gate.mjs release-target \
             --release existing-release.json --http-status "$status" --tag "v$TARGET_VERSION" \
             --version "$TARGET_VERSION" --sha "$TARGET_SHA"
-      - name: 验证原候选清单签名、SHA256、版本和三个平台安装包
+      - name: 验证原候选清单签名、SHA256、版本和两个平台安装包
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         run: |
@@ -225,7 +225,6 @@ jobs:
           gh release create "v$TARGET_VERSION" \
             "release-assets/CreaOne-$TARGET_VERSION-win-x64.exe" \
             "release-assets/CreaOne-$TARGET_VERSION-mac-arm64.dmg" \
-            "release-assets/CreaOne-$TARGET_VERSION-mac-x64.dmg" \
             release-assets/latest.json \
             --draft --verify-tag --title "CreaOne $TARGET_VERSION" \
             --notes-file release-assets/release-notes.md "${release_flags[@]}"

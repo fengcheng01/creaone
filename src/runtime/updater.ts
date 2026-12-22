@@ -182,6 +182,8 @@ export interface CheckUpdateOptions {
   systemVersion?: string;
   /** 当前平台；测试可模拟 Windows 与 macOS，正式调用保持宿主机平台。 */
   platform?: NodeJS.Platform;
+  /** 当前 CPU 架构；测试可模拟 Intel Mac，正式调用保持宿主机架构。 */
+  arch?: NodeJS.Architecture;
 }
 
 async function readManifest(response: UpdateManifestResponse, options?: CheckUpdateOptions) {
@@ -259,15 +261,31 @@ export async function checkUpdate(
   }
   // 应用内下载需要与当前平台、芯片架构完全对应的安装包，才谈得上校验 SHA-256。
   const platform = options?.platform ?? process.platform;
+  const arch = options?.arch ?? process.arch;
   const hasNewerVersion = compareVersion(latest, current) > 0;
-  const download = downloads?.[`${platform}-${process.arch}`] ?? downloads?.[platform] ?? null;
+  const download = downloads?.[`${platform}-${arch}`]
+    ?? (platform === 'win32' ? downloads?.[platform] : null)
+    ?? null;
   if (platform === 'darwin' && hasNewerVersion) {
     const compatibility = evaluateMacOSCompatibility(options?.systemVersion ?? hostMacOSVersion());
     if (!compatibility.supported) {
       return {
         currentVersion, latestVersion: latest.normalized, hasUpdate: false,
+        updateBlockedCode: 'macos-version',
         updateBlockedReason: compatibility.reason,
         minimumSystemVersion: MACOS_MINIMUM_SYSTEM_VERSION,
+        notes, publishedAt: publishedAt ?? null,
+        downloadUrl: null,
+        download: null,
+        feedUrl, checkedAt: new Date().toISOString(),
+      };
+    }
+    if (arch !== 'arm64') {
+      return {
+        currentVersion, latestVersion: latest.normalized, hasUpdate: false,
+        updateBlockedCode: 'macos-architecture',
+        updateBlockedReason: '后续版本不再提供 Intel Mac 安装包；当前已安装版本可继续使用，或请迁移到 Apple Silicon Mac。',
+        minimumSystemVersion: null,
         notes, publishedAt: publishedAt ?? null,
         downloadUrl: null,
         download: null,

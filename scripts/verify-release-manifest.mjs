@@ -29,7 +29,7 @@ export async function verifyManifest({
     '更新清单签名无效',
   );
 
-  const expected = { ...assetNames(version), darwin: assetNames(version)['darwin-arm64'] };
+  const expected = assetNames(version);
   assert.deepEqual(Object.keys(manifest.downloads || {}).sort(), Object.keys(expected).sort(), '更新清单平台集合不完整');
   const hashes = {};
   for (const [platform, fileName] of Object.entries(expected)) {

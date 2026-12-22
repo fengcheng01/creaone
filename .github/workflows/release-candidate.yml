@@ -100,12 +100,6 @@ jobs:
             arch: arm64
             target: mac
             report_key: mac-arm64
-          - key: darwin-x64
-            os: macos-15-intel
-            platform: darwin
-            arch: x64
-            target: mac
-            report_key: mac-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:

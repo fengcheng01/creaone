@@ -13,16 +13,18 @@
 
 Windows 支持范围保持不变。
 
-### macOS（Apple 芯片和 Intel）
+### macOS（Apple Silicon ARM64）
 
-下一版本仅支持 **macOS 15.0 及以上**，继续提供 Apple 芯片 `arm64` 与 Intel `x64` 两种安装包。macOS 14 及更早系统不能安装或升级到后续版本。
+下一版本仅支持 **macOS 15.0 及以上 Apple Silicon（`arm64`）**，不再提供 Intel Mac 安装包。macOS 14 及更早系统不能安装或升级到后续版本。
 
-Apple 芯片 Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`，Intel 芯片 Mac 下载 `CreaOne-<版本>-mac-x64.dmg`。打开映像后将 CreaOne 拖入「应用程序」。如果首次启动被 Gatekeeper 拦截，在确认来源后按以下步骤操作。[Apple Gatekeeper 说明](https://support.apple.com/en-us/102445)
+Apple Silicon Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`。打开映像后将 CreaOne 拖入「应用程序」。如果首次启动被 Gatekeeper 拦截，在确认来源后按以下步骤操作。[Apple Gatekeeper 说明](https://support.apple.com/en-us/102445)
 
 1. 尝试打开 CreaOne，关闭拦截提示后进入「系统设置 → 隐私与安全性」。
 2. 在「安全性」中找到 CreaOne，选择「仍要打开」，并按提示确认。
 
-新版客户端检查到 macOS 低于 15.0 或无法解析系统版本时，会显示“需要更高版本的 macOS”，保留更新日志但不提供安装入口。新客户端在退出旧进程前还会核对 DMG 内 `LSMinimumSystemVersion`；不兼容或元数据损坏时拒绝替换并保留现有应用和数据。已经安装的旧客户端没有这两项校验，不能保证它们不会下载后续版本；旧系统用户应保留原版本或先升级 macOS，不要依赖旧客户端自行拦截。
+新版客户端检查到 macOS 低于 15.0 或无法解析系统版本时，会显示“需要更高版本的 macOS”，保留更新日志但不提供安装入口。Intel Mac 不会提供后续安装包。新客户端在退出旧进程前还会核对 DMG 内 `LSMinimumSystemVersion`；不兼容或元数据损坏时拒绝替换并保留现有应用和数据。
+
+新签名清单只包含 Windows 与 `darwin-arm64`，不包含 `darwin-x64` 或通用的 `darwin` 回退项。已经安装的旧 Intel 客户端可能仍会看到新版本号，但找不到适用安装包，因而不能下载或进入自动安装。旧客户端没有新版架构提示，当前流程也不能回追修改它们；旧 Intel Mac 可继续使用已安装的原版本，或迁移到 Apple Silicon Mac。
 
 ## 开始工作
 

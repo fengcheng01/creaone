@@ -41,9 +41,13 @@ export async function verifyCandidateBundle({
   const required = [
     ['win32', 'x64'],
     ['darwin', 'arm64'],
-    ['darwin', 'x64'],
   ];
+  assert.equal(report.acceptance.length, required.length, '候选验收记录必须恰好覆盖 Windows x64 与 macOS ARM64');
+  const seenAcceptance = new Set();
   for (const [platform, arch] of required) {
+    const acceptanceKey = `${platform}/${arch}`;
+    assert.equal(seenAcceptance.has(acceptanceKey), false, `候选验收记录重复：${acceptanceKey}`);
+    seenAcceptance.add(acceptanceKey);
     const record = report.acceptance.find(item => item.platform === platform && item.arch === arch);
     assert.ok(record, `候选缺少 ${platform}/${arch} 验收记录`);
     assert.equal(record.status, 'passed', `${platform}/${arch} 验收未通过`);
@@ -66,22 +70,17 @@ export async function verifyCandidateBundle({
     }
   }
   assert.equal(Array.isArray(report.packageVerification), true, '候选缺少 macOS 产物验证记录');
-  for (const arch of ['arm64', 'x64']) {
-    const record = report.packageVerification.find(item => item.expectedArch === arch);
-    assert.ok(record, `候选缺少 macOS ${arch} 产物验证记录`);
-    assert.equal(record.status, 'passed', `macOS ${arch} 产物验证未通过`);
-    assert.equal(record.platform, 'darwin', `macOS ${arch} 产物验证平台不符`);
-    assert.deepEqual(record.macos?.executableArchitectures, [arch === 'x64' ? 'x86_64' : 'arm64'],
-      `macOS ${arch} 安装包应用架构不符`);
-    assert.deepEqual(record.macos?.readerArchitectures, ['arm64', 'x86_64'],
-      `macOS ${arch} 包内 reader 架构不符`);
-    assert.equal(record.macos?.minimumSystemVersion, compatibility.macOS.minimumSystemVersion,
-      `macOS ${arch} Info.plist 最低系统版本不符`);
-    for (const readerArch of ['arm64', 'x86_64']) {
-      assert.equal(record.macos?.readerBuildVersions?.[readerArch], compatibility.macOS.minimumSystemVersion,
-        `macOS ${arch} 包内 reader ${readerArch} minos 不符`);
-    }
-  }
+  assert.equal(report.packageVerification.length, 1, '候选 macOS 产物验证必须恰好包含 ARM64 一份');
+  const packageRecord = report.packageVerification[0];
+  assert.equal(packageRecord.expectedArch, 'arm64', '候选 macOS 产物验证架构必须为 arm64');
+  assert.equal(packageRecord.status, 'passed', 'macOS ARM64 产物验证未通过');
+  assert.equal(packageRecord.platform, 'darwin', 'macOS ARM64 产物验证平台不符');
+  assert.deepEqual(packageRecord.macos?.executableArchitectures, ['arm64'], 'macOS ARM64 安装包应用架构不符');
+  assert.deepEqual(packageRecord.macos?.readerArchitectures, ['arm64'], 'macOS ARM64 包内 reader 架构不符');
+  assert.equal(packageRecord.macos?.minimumSystemVersion, compatibility.macOS.minimumSystemVersion,
+    'macOS ARM64 Info.plist 最低系统版本不符');
+  assert.equal(packageRecord.macos?.readerBuildVersions?.arm64, compatibility.macOS.minimumSystemVersion,
+    'macOS ARM64 包内 reader arm64 minos 不符');
   assert.equal(Array.isArray(report.stabilityReports), true, '候选缺少平台稳定性报告');
   assert.equal(report.stabilityReports.length, required.length, '候选稳定性报告平台集合不完整或重复');
   const seenStabilityPlatforms = new Set();
@@ -100,7 +99,9 @@ export async function verifyCandidateBundle({
     });
   }
 
-  const assetRecords = Object.fromEntries((report.assets || []).map(item => [item.fileName, item]));
+  assert.ok(Array.isArray(report.assets), '候选缺少资产记录');
+  const assetRecords = Object.fromEntries(report.assets.map(item => [item.fileName, item]));
+  assert.equal(Object.keys(assetRecords).length, report.assets.length, '候选资产记录包含重复文件名');
   const names = assetNames(version);
   const files = [...Object.values(names), 'latest.json'];
   for (const fileName of files) {
@@ -111,11 +112,8 @@ export async function verifyCandidateBundle({
     assert.equal(assetRecords[fileName].sha256, hash, `${fileName} 与候选报告 SHA256 不一致`);
     assert.equal(assetRecords[fileName].size, info.size, `${fileName} 与候选报告大小不一致`);
   }
-  assert.deepEqual(
-    Object.keys(assetRecords).filter(name => Object.values(names).includes(name)).sort(),
-    Object.values(names).sort(),
-    '候选资产集合必须恰好包含三个平台安装包',
-  );
+  assert.deepEqual(Object.keys(assetRecords).sort(), [...files].sort(),
+    '候选资产集合必须恰好包含 Windows x64、macOS ARM64 安装包与 latest.json');
   const manifestResult = await verifyManifest({
     manifestPath: join(directory, 'latest.json'),
     directory,
