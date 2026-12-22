@@ -63,46 +63,78 @@ function eventTime(value: unknown) {
   return raw ? clipContextText(redactSensitiveText(raw), 40, false) : '时间未知';
 }
 
-function splitSentences(value: string) {
-  const sentences: string[] = [];
-  for (const line of value.replace(/\r\n?/gu, '\n').split('\n')) {
+type SentenceOccurrence = { sentenceIndex: number; text: string; start: number; end: number };
+
+function sentenceOccurrences(value: string) {
+  const sentences: SentenceOccurrence[] = [];
+  const processLine = (line: string, lineStart: number) => {
+    let partStart = 0;
     for (const part of line.split(/(?<=[。！？；])|(?<=[.!?;])(?=\s+)/u)) {
       const sentence = part.trim();
-      if (sentence) sentences.push(sentence);
+      if (sentence) {
+        const leading = part.length - part.trimStart().length;
+        const start = lineStart + partStart + leading;
+        sentences.push({ sentenceIndex: sentences.length, text: sentence, start, end: start + sentence.length });
+      }
+      partStart += part.length;
     }
+  };
+  let lineStart = 0;
+  for (const lineBreak of value.matchAll(/\r\n?|\n/gu)) {
+    processLine(value.slice(lineStart, lineBreak.index), lineStart);
+    lineStart = lineBreak.index + lineBreak[0].length;
   }
+  processLine(value.slice(lineStart), lineStart);
   return sentences;
+}
+
+function splitSentences(value: string) {
+  return sentenceOccurrences(value).map(item => item.text);
 }
 
 function excerptKey(value: string) {
   return value.replace(/\s+/gu, ' ').trim().replace(/^[-*+]\s+/u, '').replace(/[。.!！？?；;]+$/u, '').toLowerCase();
 }
 
-function writtenSentenceKeys(content: string, visible: string) {
-  const keys: string[] = [];
-  for (const sentence of splitSentences(content)) {
-    const key = excerptKey(sentence);
-    if (key && visible.includes(sentence)) keys.push(key);
-  }
-  return keys;
+function sentenceRef(eventSeq: number, sentenceIndex: number) {
+  return eventSeq + ':' + sentenceIndex;
 }
 
-function stripWrittenSentences(value: string, written: ReadonlySet<string>) {
-  if (!written.size) return value;
-  let changed = false;
-  const lines = value.split('\n').map(line => {
-    const kept: string[] = [];
-    for (const segment of line.split(/(?<=[。！？；])|(?<=[.!?;])(?=\s+)/u)) {
-      const key = excerptKey(segment);
-      if (key && written.has(key)) {
-        changed = true;
-        continue;
-      }
-      kept.push(segment);
-    }
-    return kept.join('');
-  });
-  return changed ? lines.join('\n').trim() : value;
+function sentenceRefs(eventSeq: number, content: string) {
+  return sentenceOccurrences(content).map(item => sentenceRef(eventSeq, item.sentenceIndex));
+}
+
+function prepareUserSentenceContent(value: string, eventSeq: number, written: ReadonlySet<string>) {
+  const occurrences = sentenceOccurrences(value);
+  const removed = occurrences.filter(item => written.has(sentenceRef(eventSeq, item.sentenceIndex)));
+  if (!removed.length) return { content: value, refs: sentenceRefs(eventSeq, value) };
+  let content = '';
+  let cursor = 0;
+  for (const occurrence of removed) {
+    content += value.slice(cursor, occurrence.start);
+    cursor = occurrence.end;
+  }
+  content = (content + value.slice(cursor)).trim();
+  return {
+    content,
+    refs: occurrences
+      .filter(item => !written.has(sentenceRef(eventSeq, item.sentenceIndex)))
+      .map(item => sentenceRef(eventSeq, item.sentenceIndex)),
+  };
+}
+
+function visibleSentenceRefs(content: string, remainingRefs: readonly string[], visible: string) {
+  if (visible === content) return [...remainingRefs];
+  let prefix = 0;
+  while (prefix < content.length && prefix < visible.length && content[prefix] === visible[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < content.length - prefix && suffix < visible.length - prefix &&
+    content[content.length - 1 - suffix] === visible[visible.length - 1 - suffix]) suffix++;
+  const suffixStart = content.length - suffix;
+  return sentenceOccurrences(content)
+    .filter(item => item.end <= prefix || (suffix > 0 && item.start >= suffixStart))
+    .map(item => remainingRefs[item.sentenceIndex])
+    .filter(Boolean);
 }
 
 function sanitizeInline(value: string, maxBytes: number, keepTail = true) {
@@ -327,9 +359,9 @@ function selectUserExcerpts(
     for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
       const text = sentences[sentenceIndex];
       if (!predicate(text)) continue;
-      const key = excerptKey(text);
-      if (!key || hidden.has(key)) continue;
-      hidden.add(key);
+      const ref = sentenceRef(event.seq, sentenceIndex);
+      if (hidden.has(ref)) continue;
+      hidden.add(ref);
       selected.push({ event, sentenceIndex, text, source });
     }
   }
@@ -345,13 +377,8 @@ function collectUserContext(events: readonly HistoryEvent[], delta: boolean) {
     ? undefined
     : ordered.find(event => event.type === 'user_message' && string(event.payload.content).trim());
   const originalContent = originalEvent ? redactSensitiveText(string(originalEvent.payload.content)).trim() : '';
-  const hidden = new Set(constraints.map(item => excerptKey(item.text)).filter(Boolean));
-  if (!delta) {
-    for (const sentence of splitSentences(originalContent)) {
-      const key = excerptKey(sentence);
-      if (key) hidden.add(key);
-    }
-  }
+  const hidden = new Set(constraints.map(item => sentenceRef(item.event.seq, item.sentenceIndex)));
+  if (originalEvent) for (const ref of sentenceRefs(originalEvent.seq, originalContent)) hidden.add(ref);
   const decisions = selectUserExcerpts(
     ordered,
     text => decisionPattern.test(text),
@@ -383,9 +410,9 @@ function selectLaterUserExcerpts(
     const sentences = splitSentences(redactSensitiveText(content));
     for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
       const text = sentences[sentenceIndex];
-      const key = excerptKey(text);
-      if (!key || hidden.has(key)) continue;
-      hidden.add(key);
+      const ref = sentenceRef(event.seq, sentenceIndex);
+      if (hidden.has(ref)) continue;
+      hidden.add(ref);
       selected.push({ event, sentenceIndex, text, source });
     }
   }
@@ -396,7 +423,7 @@ function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bod
   if (!excerpts.length || maxBytes <= 0) return { text: '', bytes: 0, keys: [] };
   const ordered = [...excerpts].sort((left, right) =>
     left.event.seq - right.event.seq || left.sentenceIndex - right.sentenceIndex);
-  const selected: Array<{ seq: number; sentenceIndex: number; line: string; key: string; complete: boolean }> = [];
+  const selected: Array<{ seq: number; sentenceIndex: number; line: string; ref: string; complete: boolean }> = [];
   let used = 0;
   for (let index = ordered.length - 1; index >= 0; index--) {
     const excerpt = ordered[index];
@@ -415,7 +442,7 @@ function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bod
       seq: excerpt.event.seq,
       sentenceIndex: excerpt.sentenceIndex,
       line,
-      key: excerptKey(excerpt.text),
+      ref: sentenceRef(excerpt.event.seq, excerpt.sentenceIndex),
       complete: body === excerpt.text,
     });
     used += byteLength(line);
@@ -424,7 +451,7 @@ function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bod
   return {
     text: selected.map(item => item.line).join(''),
     bytes: used,
-    keys: selected.filter(item => item.complete).map(item => item.key),
+    keys: selected.filter(item => item.complete).map(item => item.ref),
   };
 }
 
@@ -451,6 +478,7 @@ function renderTargetLayer(
   original: { event: HistoryEvent; content: string } | undefined,
   decisions: readonly UserExcerpt[],
   maxBytes: number,
+  written: ReadonlySet<string>,
 ) {
   if ((!original && !decisions.length) || maxBytes <= 0) return { text: '', originalIncluded: false, keys: [] };
   const header = '\n\n目标与最新决定：';
@@ -461,19 +489,26 @@ function renderTargetLayer(
   let originalIncluded = false;
   let originalKeys: string[] = [];
   if (original) {
+    const allOriginalRefs = sentenceRefs(original.event.seq, original.content);
+    const prepared = prepareUserSentenceContent(original.content, original.event.seq, written);
     const prefix = '\n- 首轮需求 [用户消息 #' + original.event.seq + ' · ' + eventTime(original.event.createdAt) + ']：';
     const room = remainingAfterHeader - decisionFit.bytes - byteLength(prefix);
-    if (room > 0) {
-      const visible = clipContextText(original.content, room, true);
+    if (prepared.content && room > 0) {
+      const visible = clipContextText(prepared.content, room, true);
       if (visible) {
         originalLine = prefix + visible;
-        originalIncluded = visible === original.content;
-        originalKeys = writtenSentenceKeys(original.content, visible);
+        originalKeys = visibleSentenceRefs(prepared.content, prepared.refs, visible);
+        originalIncluded = allOriginalRefs.length > 0 &&
+          allOriginalRefs.every(ref => written.has(ref) || originalKeys.includes(ref));
       }
     }
+    if (!originalIncluded) {
+      originalIncluded = allOriginalRefs.length > 0 && allOriginalRefs.every(ref => written.has(ref));
+    }
   }
+  const text = originalLine || decisionFit.text ? header + originalLine + decisionFit.text : '';
   return {
-    text: header + originalLine + decisionFit.text,
+    text,
     originalIncluded,
     keys: [...decisionFit.keys, ...originalKeys],
   };
@@ -906,7 +941,7 @@ export class HandoffBuilder {
     let remaining = totalAvailable;
     const lookupReserve = Math.min(totalAvailable, delta ? 180 : 260);
     const sections: string[] = [];
-    const writtenUserKeys = new Set<string>();
+    const writtenUserRefs = new Set<string>();
     const layerBudget = (share: number, cap: number) => Math.min(
       cap,
       Math.floor(totalAvailable * share),
@@ -933,16 +968,16 @@ export class HandoffBuilder {
     const constraintBudget = layerBudget(0.16, 3_200);
     const constraint = renderConstraintLayer(userContext.constraints, constraintBudget);
     if (append(constraint.text, constraintBudget)) {
-      for (const key of constraint.keys) writtenUserKeys.add(key);
+      for (const ref of constraint.keys) writtenUserRefs.add(ref);
     }
 
     const targetBudget = layerBudget(0.18, 3_600);
-    const target = renderTargetLayer(original, userContext.decisions, targetBudget);
+    const target = renderTargetLayer(original, userContext.decisions, targetBudget, writtenUserRefs);
     if (append(target.text, targetBudget)) {
-      for (const key of target.keys) writtenUserKeys.add(key);
+      for (const ref of target.keys) writtenUserRefs.add(ref);
     }
 
-    const recentUsers = selectLaterUserExcerpts(messages, new Set(), writtenUserKeys, maxLaterUserExcerpts);
+    const recentUsers = selectLaterUserExcerpts(messages, new Set(), writtenUserRefs, maxLaterUserExcerpts);
     const recentUserBudget = recentUsers.length
       ? Math.min(
         1_800,
@@ -960,12 +995,12 @@ export class HandoffBuilder {
       : '';
     if (recentUserSection) {
       remaining -= byteLength(recentUserSection);
-      for (const key of recentUserLayer.keys) writtenUserKeys.add(key);
+      for (const ref of recentUserLayer.keys) writtenUserRefs.add(ref);
     }
 
     const laterUsers = delta
       ? []
-      : selectLaterUserExcerpts(relevant, recentUserSeqs, writtenUserKeys, maxLaterUserExcerpts);
+      : selectLaterUserExcerpts(relevant, recentUserSeqs, writtenUserRefs, maxLaterUserExcerpts);
     const laterUserBudget = laterUsers.length
       ? Math.min(
         2_400,
@@ -979,7 +1014,7 @@ export class HandoffBuilder {
       '\n\n后续用户原话（未进入近期对话；较新发言优先保留）：',
     );
     if (append(laterUserLayer.text, laterUserBudget)) {
-      for (const key of laterUserLayer.keys) writtenUserKeys.add(key);
+      for (const ref of laterUserLayer.keys) writtenUserRefs.add(ref);
     }
 
     const executionBudget = layerBudget(delta ? 0.14 : 0.18, 3_200);
@@ -1009,8 +1044,9 @@ export class HandoffBuilder {
         ? (explicitWorkflow || legacyWorkflow ? '编排报告' : '助手') : '用户';
       const label = '\n' + roleLabel + ' #' + event.seq + '：';
       const safeContent = redactSensitiveText(string(event.payload.content)).trim();
-      const content = event.type === 'user_message' || event.type === 'turn_instruction'
-        ? stripWrittenSentences(safeContent, writtenUserKeys)
+      const userEvent = event.type === 'user_message' || event.type === 'turn_instruction';
+      const content = userEvent
+        ? prepareUserSentenceContent(safeContent, event.seq, writtenUserRefs).content
         : safeContent;
       if (!content) continue;
       const latest = !sawLatest;
@@ -1023,9 +1059,6 @@ export class HandoffBuilder {
       const visible = clipContextText(content, contentBudget, true);
       if (!visible) break;
       if (visible === content) included.add(event.seq);
-      if (event.type === 'user_message' || event.type === 'turn_instruction') {
-        for (const key of writtenSentenceKeys(content, visible)) writtenUserKeys.add(key);
-      }
       const line = label + visible;
       lines.push({ index, line });
       dialogueBudget -= byteLength(line);
@@ -1038,10 +1071,8 @@ export class HandoffBuilder {
     }
     for (const event of allMessages) {
       if (event.type !== 'user_message' && event.type !== 'turn_instruction') continue;
-      const keys = splitSentences(redactSensitiveText(string(event.payload.content)))
-        .map(excerptKey)
-        .filter(Boolean);
-      if (keys.length && keys.every(key => writtenUserKeys.has(key))) included.add(event.seq);
+      const refs = sentenceRefs(event.seq, redactSensitiveText(string(event.payload.content)));
+      if (refs.length && refs.every(ref => writtenUserRefs.has(ref))) included.add(event.seq);
     }
     const omitted = allMessages
       .filter(event => !included.has(event.seq) && string(event.payload.content).trim())

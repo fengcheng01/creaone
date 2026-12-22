@@ -461,6 +461,25 @@ test('近期用户原话只按实际写入内容去重，不改写或重复其�
   }
 });
 
+test('同一原话在不同用户消息中再次出现时保留最新改口，只去重同一句位置', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { turnId: 'first', content: '后端也一起改。' } },
+    { seq: 2, type: 'user_message', payload: { turnId: 'frontend', content: '只改前端。' } },
+    { seq: 3, type: 'user_message', payload: { turnId: 'restore', content: '后端也一起改。' } },
+  ];
+  const full = handoff.build(session, undefined, events);
+  assert.equal(full.mode, 'full_handoff');
+  assert.equal(full.prefix.match(/后端也一起改/g)?.length, 2);
+  assert.match(full.prefix, /用户消息 #2[^\n]*：只改前端。[\s\S]*用户消息 #3[^\n]*：后端也一起改。/u);
+
+  const delta = handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 1 }, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.equal(delta.prefix.match(/后端也一起改/g)?.length, 1);
+  assert.match(delta.prefix, /用户消息 #2[^\n]*：只改前端。[\s\S]*用户消息 #3[^\n]*：后端也一起改。/u);
+});
+
 test('用户引导中的约束进入增量摘录并保留来源时间', () => {
   const handoff = new HandoffBuilder();
   const session = { summaryText: null, compactedBeforeSeq: 0 };
