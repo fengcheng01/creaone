@@ -311,7 +311,7 @@ rl.on('line', line => {
 });
 
 test('Pi Adapter 共享模式：auto 不写 reasoning:true 且不传 --thinking，high 才写入并传递', async () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-pi-reasoning-')));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-reasoning-')));
   const logFile = join(home, 'pi-obs.jsonl');
   const fakePi = join(home, 'fake-pi');
   const script = `#!/usr/bin/env node
