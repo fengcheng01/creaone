@@ -39,6 +39,7 @@
     "benchmark:diff-resources": "node scripts/benchmark-diff-resource-release.mjs",
     "benchmark:session-cache": "npm run build && electron scripts/benchmark-session-cache-memory.mjs",
     "benchmark:background-summary": "node scripts/benchmark-background-summary.mjs",
+    "benchmark:autonomous": "node scripts/benchmark-autonomous-collab.mjs",
     "benchmark:guidance-snapshot": "node scripts/benchmark-guidance-snapshot.mjs",
     "verify:background-summary": "node scripts/verify-background-summary.mjs",
     "verify:update-cancel": "node_modules/.bin/electron scripts/verify-update-cancel.mjs",
