@@ -1564,15 +1564,17 @@ const outcomes = [];
 const reqs = [
   // 1. call-1 首次请求 workspace-write 写入
   { id: 101, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write' } },
-  // 2. call-1 完全等价的二次请求（应合并）
-  { id: 102, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write' } },
-  // 3. call-1 升级为 danger-full-access（指纹不同，必须重新审批）
-  { id: 103, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'danger-full-access' } },
-  // 4. 不同 call-2 执行相同写入（不得跨 callId 复用）
-  { id: 104, callId: 'call-2', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write' } },
-  // 5. call-3 首次拒绝后二次重试（不得复用）
-  { id: 105, callId: 'call-3', rawInput: { file_path: 'b.txt', content: 'y', sandbox_permissions: 'workspace-write' } },
+  // 2. call-1 键序不同但参数完全等价的二次请求（应合并）
+  { id: 102, callId: 'call-1', rawInput: { sandbox_permissions: 'workspace-write', content: 'x', file_path: 'a.txt' } },
+  // 3. call-1 同路径同权限但修改写入内容（payloadHash 不同，必须重新审批）
+  { id: 103, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'tampered', sandbox_permissions: 'workspace-write' } },
+  // 4. call-1 升级为 danger-full-access（指纹不同，必须重新审批）
+  { id: 104, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'tampered', sandbox_permissions: 'danger-full-access' } },
+  // 5. 不同 call-2 执行相同写入（不得跨 callId 复用）
+  { id: 105, callId: 'call-2', rawInput: { file_path: 'a.txt', content: 'tampered', sandbox_permissions: 'workspace-write' } },
+  // 6. call-3 首次拒绝后二次重试（不得复用）
   { id: 106, callId: 'call-3', rawInput: { file_path: 'b.txt', content: 'y', sandbox_permissions: 'workspace-write' } },
+  { id: 107, callId: 'call-3', rawInput: { file_path: 'b.txt', content: 'y', sandbox_permissions: 'workspace-write' } },
 ];
 let idx = 0;
 const nextReq = () => {
@@ -1605,7 +1607,7 @@ rl.on('line', line => {
   } else if (msg.method === 'session/prompt') {
     promptId = msg.id;
     nextReq();
-  } else if (msg.id >= 101 && msg.id <= 106) {
+  } else if (msg.id >= 101 && msg.id <= 107) {
     outcomes.push(msg.result?.outcome?.optionId ?? '');
     nextReq();
   }
@@ -1627,8 +1629,8 @@ rl.on('line', line => {
       },
     },
   );
-  // 期望仅触发 5 次：call-1(首次), call-1(danger-full-access), call-2(新callId), call-3(首次拒绝), call-3(重试)
-  assert.equal(approvals.length, 5);
-  assert.equal(text, 'allow-once,allow-once,allow-once,allow-once,reject-once,reject-once');
+  // 期望仅触发 6 次：call-1(首次), call-1(内容篡改), call-1(danger-full-access), call-2(新callId), call-3(首次拒绝), call-3(重试)
+  assert.equal(approvals.length, 6);
+  assert.equal(text, 'allow-once,allow-once,allow-once,allow-once,allow-once,reject-once,reject-once');
 });
 

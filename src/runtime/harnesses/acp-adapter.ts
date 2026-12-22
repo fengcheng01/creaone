@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -329,6 +330,31 @@ function safeRealPath(path: string): string | null {
   } catch {
     return null;
   }
+}
+
+function canonicalizeForHash(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) sorted[key] = canonicalizeForHash(entry);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function hashToolPayload(tool: Record<string, unknown>): string {
+  const payload = canonicalizeForHash({
+    name: string(tool.name),
+    title: string(tool.title),
+    kind: string(tool.kind),
+    rawInput: tool.rawInput ?? null,
+    locations: records(tool.locations),
+    content: records(tool.content),
+  });
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 function resolveNormalizedDirectory(
@@ -829,6 +855,7 @@ export class AcpAdapter implements HarnessAdapter {
       writePaths: approval.writePaths ?? [],
       guardrail: approval.guardrail ?? '',
       sandbox: requestedSandboxPermission,
+      payloadHash: hashToolPayload(tool),
     });
     const isReadOnlyWorker = (request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only';
     const cwdOutsideForReadOnly = Boolean(isReadOnlyWorker && approval.cwd && (() => {

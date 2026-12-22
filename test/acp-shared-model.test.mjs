@@ -803,6 +803,24 @@ test('DSH 权限策略映射、审批闸门插件、有界异步 zstd 会话核�
   writeFileSync(join(plainDir, 'session.v5.jsonl'), [
     '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
     '{"type":"approval/policy","data":{"policy":"ask"}}',
+    '{"type":"permission/preset","data":{"preset":"unknown-preset"}}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"permission/preset","data":{"preset":"read-only"}}',
+    '{"type":"sandbox/mode","data":{"mode":"workspace-write"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"permission/preset","data":{"preset":"workspace-write"}}',
+    '{"type":"sandbox/mode","data":{"mode":"workspace-write"}}',
+    '{"type":"approval/policy","data":{"policy":"never"}}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
     '[1,2,3]',
   ].join('\n') + '\n');
   assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);

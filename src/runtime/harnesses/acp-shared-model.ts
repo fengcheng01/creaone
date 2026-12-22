@@ -46,6 +46,15 @@ const DEFAULT_DSH_POLICY: DshPermissionPolicy = {
 
 const VALID_DSH_SANDBOX_MODES = new Set<string>(['read-only', 'workspace-write', 'danger-full-access']);
 const VALID_DSH_APPROVAL_POLICIES = new Set<string>(['ask', 'never']);
+const KNOWN_DSH_PERMISSION_PRESETS: Record<
+  DshPermissionPresetKey,
+  { sandboxMode: DshSandboxMode; approvalPolicies: readonly DshApprovalPolicy[] }
+> = {
+  'read-only': { sandboxMode: 'read-only', approvalPolicies: ['ask'] },
+  'read-only-locked': { sandboxMode: 'read-only', approvalPolicies: ['ask', 'never'] },
+  'workspace-write': { sandboxMode: 'workspace-write', approvalPolicies: ['ask'] },
+  'danger-full-access': { sandboxMode: 'danger-full-access', approvalPolicies: ['ask', 'never'] },
+};
 const ZSTD_MAGIC = 0xfd2fb528;
 
 /** DSH 审批闸门插件文件名（写入临时目录并与 --patch 同级，轮次结束后自动清理）。 */
@@ -374,7 +383,7 @@ async function probeZstdFrameEnd(
 
 function applyPolicyLine(
   rawLine: string,
-  state: { sandboxMode?: DshSandboxMode; approvalPolicy?: DshApprovalPolicy },
+  state: { sandboxMode?: DshSandboxMode; approvalPolicy?: DshApprovalPolicy; preset?: DshPermissionPresetKey },
 ): boolean {
   const trimmed = rawLine.trim();
   if (!trimmed) return true;
@@ -399,9 +408,10 @@ function applyPolicyLine(
     }
     state.approvalPolicy = event.data.policy as DshApprovalPolicy;
   } else if (event.type === 'permission/preset') {
-    if (typeof event.data?.preset !== 'string' || !event.data.preset.trim() || event.data.preset === 'custom') {
+    if (typeof event.data?.preset !== 'string' || !Object.hasOwn(KNOWN_DSH_PERMISSION_PRESETS, event.data.preset)) {
       return false;
     }
+    state.preset = event.data.preset as DshPermissionPresetKey;
   }
   return true;
 }
@@ -460,7 +470,7 @@ export async function inspectDshPersistedSessionPolicy(
     const info = await stat(filePath);
     if (!info.isFile() || info.size <= 0 || info.size > limits.maxFileBytes) return null;
     handle = await open(filePath, 'r');
-    const state: { sandboxMode?: DshSandboxMode; approvalPolicy?: DshApprovalPolicy } = {};
+    const state: { sandboxMode?: DshSandboxMode; approvalPolicy?: DshApprovalPolicy; preset?: DshPermissionPresetKey } = {};
     let remainder = '';
     const consumeText = (chunk: string): boolean => {
       const combined = remainder + chunk;
@@ -514,6 +524,12 @@ export async function inspectDshPersistedSessionPolicy(
 
     if (remainder && !applyPolicyLine(remainder, state)) return null;
     if (!state.sandboxMode || !state.approvalPolicy) return null;
+    if (state.preset) {
+      const expected = KNOWN_DSH_PERMISSION_PRESETS[state.preset];
+      if (expected.sandboxMode !== state.sandboxMode || !expected.approvalPolicies.includes(state.approvalPolicy)) {
+        return null;
+      }
+    }
     return { sandboxMode: state.sandboxMode, approvalPolicy: state.approvalPolicy };
   } catch {
     return null;
