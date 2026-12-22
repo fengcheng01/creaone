@@ -361,6 +361,7 @@ const record = value => fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.strin
 rl.on('line', line => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'model/list') return send({ id, result: { data: [{ id: 'gpt-test', isDefault: true }] } });
   if (method === 'thread/resume') {
     record({ method, params });
     return send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + params.threadId } });
@@ -441,6 +442,7 @@ const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 rl.on('line', line => {
   const { id, method } = JSON.parse(line);
   if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'model/list') return send({ id, result: { data: [{ id: 'gpt-test', isDefault: true }] } });
   if (method === 'thread/resume') {
     return send({ id, error: { code: -32000, message: 'already has an active writer' } });
   }
