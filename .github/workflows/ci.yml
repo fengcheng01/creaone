@@ -46,9 +46,11 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - id: plan
         shell: bash
+        env:
+          CI_SCOPE: ${{ inputs.scope || '' }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "schedule" ]] || [[ "${{ inputs.scope || '' }}" == "nightly-stability" ]]; then
+          if [[ "${{ github.event_name }}" == "schedule" ]] || [[ "$CI_SCOPE" == "nightly-stability" ]]; then
             {
               echo "scheduled=true"
               echo "docs_only=false"

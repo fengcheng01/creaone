@@ -126,14 +126,16 @@ test('工作流输入在进入 Shell 前校验并通过环境变量传递', () =
     version: VERSION, sha: SHA, runId: RUN_ID,
   });
   assert.throws(() => validateWorkflowInputs({ version: VERSION, sha: SHA, runId: '1; echo bad' }), /正整数/u);
-  for (const file of ['release-candidate.yml', 'release.yml']) {
+  for (const file of ['ci.yml', 'release-candidate.yml', 'release.yml']) {
     const workflow = parse(readFileSync(new URL('../.github/workflows/' + file, import.meta.url), 'utf8'));
     for (const script of collectRunScripts(workflow.jobs)) {
       assert.doesNotMatch(script, /\$\{\{\s*inputs\./u, `${file} 的 Shell 脚本不得直接插值工作流输入`);
     }
-    const verifyJob = file === 'release-candidate.yml' ? workflow.jobs.preflight : workflow.jobs.verify;
-    assert.match(verifyJob.steps[0].run, /SHA 必须是 40 位小写十六进制/u);
-    assert.equal(verifyJob.steps[1].uses, 'actions/checkout@v5');
+    if (file !== 'ci.yml') {
+      const verifyJob = file === 'release-candidate.yml' ? workflow.jobs.preflight : workflow.jobs.verify;
+      assert.match(verifyJob.steps[0].run, /SHA 必须是 40 位小写十六进制/u);
+      assert.equal(verifyJob.steps[1].uses, 'actions/checkout@v5');
+    }
   }
 });
 
