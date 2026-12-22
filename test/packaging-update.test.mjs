@@ -236,7 +236,7 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.ok(statSync(new URL('../assets/builtin/plugins/.keep', import.meta.url)).isFile());
   const workflowText = read('.github/workflows/release.yml').toString();
   const workflow = parse(workflowText);
-  assert.deepEqual(workflow.jobs.build.strategy.matrix.include.map(item => item.os).sort(), ['macos-latest', 'windows-latest']);
+  assert.deepEqual(workflow.jobs.build.strategy.matrix.include.map(item => item.os).sort(), ['macos-15', 'windows-latest']);
   assert.match(workflowText, /latest\.json/u);
   assert.match(workflowText, /verify:smoke/u);
   assert.match(workflowText, /mac-arm64\/CreaOne\.app\/Contents\/Resources/u);
