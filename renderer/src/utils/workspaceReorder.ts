@@ -58,6 +58,17 @@ export function reorderWorkspaceIds(
   ];
 }
 
+export function workspaceRollbackOrder<T extends { id: string }>(
+  current: readonly T[],
+  confirmed: readonly T[]
+): T[] {
+  const sameMembers = confirmed.length === current.length
+    && confirmed.every((workspace) => (
+      current.some((item) => item.id === workspace.id)
+    ));
+  return [...(sameMembers ? confirmed : current)];
+}
+
 export function moveWorkspaceByOffset(
   ids: readonly string[],
   workspaceId: string,

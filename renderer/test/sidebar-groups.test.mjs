@@ -11,6 +11,7 @@ import {
   hasWorkspaceDragMoved,
   moveWorkspaceByOffset,
   reorderWorkspaceIds,
+  workspaceRollbackOrder,
   workspaceDropTarget
 } from "../src/utils/workspaceReorder.ts";
 
@@ -108,6 +109,30 @@ test("项目拖拽排序纯逻辑处理前后插入、边界与键盘移动", ()
   assert.equal(hasWorkspaceDragMoved(10, 10, 16.1, 10), true);
 });
 
+test("连续排序保存失败时始终恢复最后一次服务端确认顺序", () => {
+  const confirmed = ["a", "b", "c"].map((id) => ({ id }));
+  const firstOptimistic = ["b", "a", "c"].map((id) => ({ id }));
+  assert.deepEqual(
+    workspaceRollbackOrder(firstOptimistic, confirmed).map((item) => item.id),
+    ["a", "b", "c"]
+  );
+
+  const secondOptimistic = ["c", "b", "a"].map((id) => ({ id }));
+  assert.deepEqual(
+    workspaceRollbackOrder(secondOptimistic, confirmed).map((item) => item.id),
+    ["a", "b", "c"]
+  );
+  const firstConfirmed = ["b", "a", "c"].map((id) => ({ id }));
+  assert.deepEqual(
+    workspaceRollbackOrder(secondOptimistic, firstConfirmed).map((item) => item.id),
+    ["b", "a", "c"]
+  );
+  assert.deepEqual(
+    workspaceRollbackOrder([{ id: "a" }, { id: "new" }], confirmed).map((item) => item.id),
+    ["a", "new"]
+  );
+});
+
 test("侧栏接入会话收缩、即时拖拽、FLIP 让位、键盘排序与可访问反馈", () => {
   const source = read("../src/components/Sidebar.tsx");
   const css = read("../src/styles/navigation.css");
@@ -156,13 +181,18 @@ test("侧栏接入会话收缩、即时拖拽、FLIP 让位、键盘排序与可
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*workspace-drag-overlay/);
 });
 
-test("工作空间重排先乐观更新、串行提交并在失败时恢复服务端顺序", () => {
+test("工作空间重排先乐观更新、串行提交并在连续失败时恢复确认顺序", () => {
   const source = read("../src/stores/workbench.tsx");
+  assert.match(source, /workspaceConfirmedOrderRef/);
   assert.match(source, /workspaceReorderChainRef/);
   assert.match(source, /workspaceListRevisionRef/);
   assert.match(source, /prev\.some\(\(item\) => item\.id === created\.id\)/);
   assert.match(source, /workspacesRef\.current = nextWorkspaces/);
   assert.match(source, /apiClient\.reorderWorkspaces\(ids\)/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = persisted/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = latest/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = fresh/);
+  assert.match(source, /workspaceRollbackOrder\(/);
   assert.match(source, /apiClient\.listWorkspaces\(\)/);
   assert.match(source, /调整工作空间顺序失败/);
 });
