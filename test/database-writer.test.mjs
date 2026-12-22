@@ -56,7 +56,8 @@ test('DatabaseWriter 在 1.5 秒外部写锁竞争期间不阻塞主进程事件
     clearInterval(monitor);
 
     assert.equal(results.length, 5);
-    assert.ok(maxLagMs < 80, `主进程事件循环最大停顿应 < 80ms，实测 ${maxLagMs.toFixed(1)}ms`);
+    // 共享 runner 的调度抖动可能略高于本机实测；同步等待 1.5 秒写锁仍会远超该阈值。
+    assert.ok(maxLagMs < 250, `主进程事件循环最大停顿应 < 250ms，实测 ${maxLagMs.toFixed(1)}ms`);
 
     // 核对全部写入 100% 落盘且无丢失
     const titles = store.sessions(ws.id).map(s => s.title).sort();

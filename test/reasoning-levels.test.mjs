@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { generateText } from 'ai';
+import { writeNodeCli as writeTestCli } from './fixtures/node-cli.mjs';
 import {
   normalizeReasoningForTarget,
   resolveSupportedReasoningLevels,
@@ -313,9 +314,7 @@ rl.on('line', line => {
 test('Pi Adapter 共享模式：auto 不写 reasoning:true 且不传 --thinking，high 才写入并传递', async () => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-reasoning-')));
   const logFile = join(home, 'pi-obs.jsonl');
-  const fakePi = join(home, 'fake-pi');
-  const script = `#!/usr/bin/env node
-const fs = require('node:fs');
+  const script = `const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 const args = process.argv.slice(2);
@@ -343,7 +342,7 @@ rl.on('line', line => {
     send({ type: 'agent_settled', aborted: false });
   }
 });`;
-  writeFileSync(fakePi, script, { mode: 0o755 });
+  const fakePi = writeTestCli(home, 'fake-pi', script);
   const adapter = new PiAdapter(home);
   const route = {
     baseUrl: 'http://127.0.0.1:45678/creaone-model/pi-1',

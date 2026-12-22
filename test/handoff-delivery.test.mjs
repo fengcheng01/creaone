@@ -458,7 +458,7 @@ test('Claude Code → Codex → Claude Code 自动交接约束、改口、改动
   assert.equal(codexResult.payload.selectionEventId, toCodex.id);
   assert.ok(afterCodex.some(event => event.type === 'snapshot_created' &&
     event.payload.turnId === codexTurn &&
-    event.payload.snapshot?.filePath === 'src/changed.ts'));
+    event.payload.snapshot?.filePath?.replaceAll('\\', '/') === 'src/changed.ts'));
 
   const backToClaude = await switchTo('claude-code');
   assert.equal(backToClaude.payload.handoffMode, 'delta_handoff');

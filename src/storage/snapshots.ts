@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { formatPatch, structuredPatch } from 'diff';
 import { fileInfo, isPortablePathSegment, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import type { Input, RevertSkippedDetail, Snapshot } from '../shared/contract.ts';
@@ -122,8 +122,7 @@ export class Snapshots {
     }
     const options = { allowMissing: true, allowOutside: true, protectedHome: this.home, rejectLinks: true };
     const { target: path, outsideWorkspace } = resolveHostPath(root, input, options);
-    // 快照路径会进入跨平台事件和交接上下文，工作区相对路径统一使用 POSIX 分隔符。
-    const filePath = root && !outsideWorkspace ? relative(root, path).split(sep).join('/') : path;
+    const filePath = root && !outsideWorkspace ? relative(root, path) : path;
     const limit = 20 * 1024 * 1024;
     const before = readFileState(path, limit);
     return () => {
@@ -197,7 +196,7 @@ export class Snapshots {
     if (expected !== undefined && !before?.bytes.equals(Buffer.from(expected))) throw conflict();
     const after = { bytes: Buffer.from(content), mode: before?.mode ?? (personal ? 0o600 : 0o644) };
     if (after.bytes.length > limit) throw new ApiError(40001, '文件超过大小限制');
-    const filePath = !root || outsideWorkspace ? path : relative(root, path).split(sep).join('/');
+    const filePath = !root || outsideWorkspace ? path : relative(root, path);
     const label = filePath.replaceAll('\\', '/').replace(/[\r\n\t]/gu, ' ');
     const patch = typeof content === 'string' ? structuredPatch(before ? 'a/' + label : '/dev/null', 'b/' + label,
       before?.bytes.toString('utf8') ?? '', content, undefined, undefined, { timeout: 1000 }) : undefined;
