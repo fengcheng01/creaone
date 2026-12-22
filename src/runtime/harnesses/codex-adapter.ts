@@ -41,6 +41,31 @@ type ActiveTurn = {
   fail: (error: Error) => void;
 };
 
+function codexThreadUnavailable(error: unknown) {
+  if (!error || typeof error !== 'object') return false;
+  const failure = error as { rpcResponse?: unknown; rpcDetail?: unknown; message?: unknown };
+  if (failure.rpcResponse !== true) return false;
+  const detail = [failure.rpcDetail, failure.message].filter((value): value is string => typeof value === 'string').join('\n');
+  return /no (?:archived )?rollout found for (?:thread|conversation) id|thread not found\b|conversation not found\b|thread .+ does not exist|线程不存在|会话不存在/iu.test(detail);
+}
+
+function codexCommandExitCode(item: Item) {
+  return typeof item.exitCode === 'number' && Number.isInteger(item.exitCode) ? item.exitCode : undefined;
+}
+
+function codexToolOutput(kind: string, item: Item) {
+  if (kind !== 'commandExecution') return item.result ?? item.aggregatedOutput ?? item;
+  const output: Item = {};
+  if (typeof item.command === 'string' || Array.isArray(item.command)) output.command = item.command;
+  if (typeof item.status === 'string') output.status = item.status;
+  if (typeof item.aggregatedOutput === 'string') output.aggregatedOutput = item.aggregatedOutput;
+  const exitCode = codexCommandExitCode(item);
+  if (exitCode !== undefined) output.exitCode = exitCode;
+  if (typeof item.timedOut === 'boolean') output.timedOut = item.timedOut;
+  if (item.result !== undefined && item.result !== null) output.result = item.result;
+  return Object.keys(output).length ? output : item;
+}
+
 function codexStatus(value: unknown): boolean | null {
   const status = object(value);
   const type = string(status.type);
@@ -353,7 +378,7 @@ class CodexConnection {
     const { cwd, modelId, externalSessionId, signal } = request;
     await this.waitForReady(signal);
     signal.throwIfAborted();
-    const method = externalSessionId ? 'thread/resume' : 'thread/start';
+    let method: 'thread/resume' | 'thread/start' = externalSessionId ? 'thread/resume' : 'thread/start';
     const worker = (request.depth ?? 0) > 0 ? request.worker ?? { mode: 'read_only' as const, hasWorkspace: true } : undefined;
     const mcp = !worker ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
     const route = request.modelRoute;
@@ -375,26 +400,48 @@ class CodexConnection {
     const baseMcp = mcp ? { mcp_servers: { [ORCHESTRATOR_MCP_NAME]: {
       url: mcp.url, http_headers: mcp.headers, default_tools_approval_mode: 'approve', required: false, tool_timeout_sec: 130,
     } } } : worker ? await this.workerConfig(cwd, signal) : undefined;
-    const config = { ...(baseMcp ?? {}), ...routeConfig };
-    const parameters = {
-      cwd, model: (route?.modelId ?? modelId) || undefined, threadId: externalSessionId, sandbox: 'read-only',
+    const threadParameters = (threadId?: string) => ({
+      cwd, model: (route?.modelId ?? modelId) || undefined, ...(threadId ? { threadId } : {}), sandbox: 'read-only',
       approvalPolicy: worker?.mode === 'read_only' ? 'never' : 'on-request',
       ...(worker && { approvalsReviewer: 'user', ephemeral: true }),
-    };
+    });
     let response: unknown;
     let orchestratorMcp = Boolean(mcp);
+    let resumeFallbackUsed = false;
+    const requestThread = async (threadMethod: 'thread/resume' | 'thread/start', threadId?: string) => {
+      const parameters = threadParameters(threadId);
+      const config = {
+        ...(baseMcp && (!mcp || orchestratorMcp) ? baseMcp : {}),
+        ...routeConfig,
+      };
+      try {
+        return await this.rpc.request(threadMethod, {
+          ...parameters, ...(Object.keys(config).length ? { config } : {}),
+        }, signal);
+      } catch (error) {
+        if (!mcp || signal.aborted || !this.alive || codexThreadUnavailable(error)) throw error;
+        orchestratorMcp = false;
+        return await this.rpc.request(threadMethod, {
+          ...parameters, ...(route ? { config: routeConfig } : {}),
+        }, signal);
+      }
+    };
     try {
-      response = await this.rpc.request(method, { ...parameters, ...(Object.keys(config).length ? { config } : {}) }, signal);
+      response = await requestThread(method, externalSessionId);
     } catch (error) {
-      if (!mcp || signal.aborted || !this.alive) throw error;
-      orchestratorMcp = false;
-      response = await this.rpc.request(method, {
-        ...parameters, ...(route ? { config: routeConfig } : {}),
-      }, signal);
+      if (!externalSessionId || method !== 'thread/resume' || signal.aborted || !this.alive ||
+          !codexThreadUnavailable(error)) throw error;
+      if (request.fallbackRequiresHandoff && !request.resumeFallbackPrefix?.trim()) {
+        throw new ApiError(40901, 'Codex 原线程已失效，且目标模型上下文不足以建立带历史的新线程');
+      }
+      method = 'thread/start';
+      response = await requestThread(method);
+      resumeFallbackUsed = true;
     }
     const thread = object(object(response).thread);
     const threadId = string(thread.id);
     if (!threadId) throw new ApiError(50001, 'Codex 未返回有效的会话标识');
+    if (resumeFallbackUsed) callbacks.resumeFallback?.();
     callbacks.bind(threadId);
     signal.throwIfAborted();
 
@@ -431,9 +478,13 @@ class CodexConnection {
     };
     signal.addEventListener('abort', abort, { once: true });
     try {
+      const handoffPrefix = resumeFallbackUsed
+        ? request.resumeFallbackPrefix ?? request.handoffPrefix
+        : request.handoffPrefix;
       const start = this.rpc.request('turn/start', {
-        threadId, input: [{ type: 'text', text: turnPrompt(request), text_elements: [] }],
-        model: (route?.modelId ?? modelId) || undefined,
+        threadId, input: [{
+          type: 'text', text: turnPrompt({ ...request, handoffPrefix }), text_elements: [],
+        }], model: (route?.modelId ?? modelId) || undefined,
         ...(request.reasoning && request.reasoning !== 'auto' ? { effort: request.reasoning as ExplicitReasoningLevel } : {}),
       }).then(value => {
         const remote = object(object(value).turn);
@@ -588,9 +639,11 @@ class CodexConnection {
           callbacks.emit('tool_call', { callId, toolName, args: item, riskLevel: 'L3' });
         }
         if (method === 'item/completed') {
-          const ok = item.status === 'completed' || item.status === undefined;
+          const exitCode = kind === 'commandExecution' ? codexCommandExitCode(item) : undefined;
+          const ok = (item.status === 'completed' || item.status === undefined) &&
+            (exitCode === undefined || exitCode === 0);
           callbacks.emit('tool_result', { callId, toolName, ok, summary: ok ? '工具执行完成' : '工具执行未完成',
-            output: item.result ?? item.aggregatedOutput ?? item, durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0 });
+            output: codexToolOutput(kind, item), durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0 });
         }
       }
     } catch (error) {
@@ -609,6 +662,7 @@ class CodexConnection {
 export class CodexAdapter implements HarnessAdapter {
   readonly id = 'codex';
   readonly name = 'Codex';
+  readonly resumeFallbackHandoff = true;
   readonly capabilities = {
     ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
   };

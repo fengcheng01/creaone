@@ -303,7 +303,8 @@ test('conversationEvents 补齐交接所需的轻量终止、任务、工具参�
     store.append(sessionId, 'tool', 'tool_result', {
       sessionId, turnId: 't-tools', callId: 'call-1', toolName: 'run_shell', ok: false, code: 42,
       summary: '命令执行失败', output: {
-        exitCode: 2, exit_code: 2, status: 'failed', timedOut: false, summary: '测试未通过', stdout: huge,
+        exitCode: 2, exit_code: 2, status: 'failed', timedOut: false, summary: '测试未通过',
+        aggregatedOutput: '测试失败输出', stdout: huge,
       },
     });
     store.append(sessionId, 'tool', 'tool_result', {
@@ -382,7 +383,10 @@ test('conversationEvents 补齐交接所需的轻量终止、任务、工具参�
     assert.deepEqual(shellResult?.payload, {
       turnId: 't-tools', callId: 'call-1', toolName: 'run_shell', ok: false, code: 42,
       summary: '命令执行失败',
-      output: { exitCode: 2, exit_code: 2, status: 'failed', timedOut: false, summary: '测试未通过' },
+      output: {
+        exitCode: 2, exit_code: 2, status: 'failed', timedOut: false,
+        summary: '测试未通过', aggregatedOutput: '测试失败输出',
+      },
     });
     const projectResult = projected.find(event => event.type === 'tool_result' && event.payload.callId === 'call-2');
     assert.equal(projectResult?.payload.ok, true);

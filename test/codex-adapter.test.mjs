@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CODEX_APP_SERVER_ARGS, CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { externalProfileIdentity } from '../src/runtime/harnesses/external-sessions-util.ts';
+import { HandoffBuilder } from '../src/runtime/harnesses/handoff.ts';
 
 test('Codex 托管进程关闭 hooks 和外部 notify 命令，由 CreaOne 统一发送通知', () => {
   assert.deepEqual([...CODEX_APP_SERVER_ARGS], ['app-server', '--disable', 'hooks', '-c', 'notify=[]']);
@@ -343,6 +344,190 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
     assert.deepEqual(events, [['text_delta', { delta: '答复' }]]);
     assert.deepEqual(evidence, { externalSessionId: 'saved', nativeTurnId: 'turn-2' });
     assert.deepEqual(sourceEvidence, [{ externalSessionId: 'saved', nativeTurnId: 'turn-2' }]);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Codex 明确原线程失效时在首次送达前新开线程并带完整交接上下文', { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-resume-fallback-'));
+  const log = join(directory, 'calls.jsonl');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const stub = String.raw`
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const record = value => fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/resume') {
+    record({ method, params });
+    return send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + params.threadId } });
+  }
+  if (method === 'thread/start') {
+    record({ method, params });
+    return send({ id, result: { thread: { id: 'fresh-thread' } } });
+  }
+  if (method === 'turn/start') {
+    record({ method, params });
+    send({ id, result: { turn: { id: 'fresh-turn' } } });
+    return send({
+      method: 'turn/completed',
+      params: { threadId: params.threadId, turn: { id: 'fresh-turn', status: 'completed' } },
+    });
+  }
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+    env: { ...process.env, CODEX_TEST_LOG: log },
+  }));
+  const lifecycle = [];
+  const sourceEvidence = [];
+  try {
+    assert.equal(adapter.resumeFallbackHandoff, true);
+    const evidence = await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      externalSessionId: 'missing-thread', input: { content: '继续实现' }, cwd: process.cwd(),
+      handoffPrefix: '旧线程增量', resumeFallbackPrefix: '完整交接上下文', fallbackRequiresHandoff: true,
+      mcpServers: {
+        'creaone-orchestrator': { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' } },
+      },
+    }, {
+      emit: () => {},
+      resumeFallback: () => lifecycle.push('resumeFallback'),
+      bind: id => lifecycle.push('bind:' + id),
+      delivered: () => lifecycle.push('delivered'),
+      sourceEvidence: value => sourceEvidence.push(value),
+      approve: () => true,
+    });
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(call => call.method), ['thread/resume', 'thread/start', 'turn/start']);
+    assert.equal(Object.hasOwn(calls[1].params, 'threadId'), false);
+    assert.equal(calls[2].params.threadId, 'fresh-thread');
+    assert.equal(calls[1].params.config.mcp_servers['creaone-orchestrator'].url, 'http://127.0.0.1:1/mcp');
+    assert.match(calls[2].params.input[0].text, /完整交接上下文/u);
+    assert.doesNotMatch(calls[2].params.input[0].text, /旧线程增量/u);
+    assert.deepEqual(lifecycle, ['resumeFallback', 'bind:fresh-thread', 'delivered']);
+    assert.deepEqual(sourceEvidence, [{ externalSessionId: 'fresh-thread', nativeTurnId: 'fresh-turn' }]);
+    assert.deepEqual(evidence, { externalSessionId: 'fresh-thread', nativeTurnId: 'fresh-turn' });
+
+    let blockedFallback = 0;
+    await assert.rejects(adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      externalSessionId: 'missing-without-context', input: { content: '不带历史的回退' }, cwd: process.cwd(),
+      handoffPrefix: '旧线程增量', fallbackRequiresHandoff: true,
+    }, {
+      emit: () => {},
+      resumeFallback: () => { blockedFallback++; },
+      bind: () => assert.fail('上下文不足时不应绑定新线程'),
+      approve: () => true,
+    }), error => error.code === 40901 && /上下文不足/u.test(error.message));
+    assert.equal(blockedFallback, 0);
+    assert.deepEqual(
+      readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line).method),
+      ['thread/resume', 'thread/start', 'turn/start', 'thread/resume'],
+    );
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Codex 不把占用错误当作原线程失效，不自动新开线程', { timeout: 30000 }, async () => {
+  const stub = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/resume') {
+    return send({ id, error: { code: -32000, message: 'already has an active writer' } });
+  }
+  if (method === 'thread/start') throw new Error('原线程占用错误不应触发新线程');
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  let fallback = 0;
+  let bound = 0;
+  try {
+    await assert.rejects(adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      externalSessionId: 'busy-thread', input: { content: '继续' }, cwd: process.cwd(),
+      handoffPrefix: '增量', resumeFallbackPrefix: '完整上下文',
+    }, {
+      emit: () => {},
+      resumeFallback: () => { fallback++; },
+      bind: () => { bound++; },
+      approve: () => true,
+    }), { code: 50001 });
+    assert.equal(fallback, 0);
+    assert.equal(bound, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Codex 命令完成事件分开保留退出码、命令和输出，并供正式交接识别失败', { timeout: 30000 }, async () => {
+  const stub = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start') return send({ id, result: { thread: { id: 'command-thread' } } });
+  if (method === 'turn/start') {
+    send({ id, result: { turn: { id: 'command-turn' } } });
+    const context = { threadId: 'command-thread', turnId: 'command-turn' };
+    send({ method: 'item/started', params: { ...context, item: {
+      id: 'command-1', type: 'commandExecution', command: ['npm', 'test'], status: 'inProgress',
+    } } });
+    send({ method: 'item/completed', params: { ...context, item: {
+      id: 'command-1', type: 'commandExecution', command: ['npm', 'test'],
+      status: 'failed', aggregatedOutput: '测试输出', exitCode: 1, durationMs: 7,
+    } } });
+    return send({ method: 'turn/completed', params: { threadId: 'command-thread', turn: { id: 'command-turn', status: 'completed' } } });
+  }
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  const events = [];
+  try {
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '运行测试' }, cwd: process.cwd(),
+    }, {
+      emit: (type, payload) => events.push({ type, payload }),
+      bind: () => {}, delivered: () => {}, approve: () => true,
+    });
+    const call = events.find(event => event.type === 'tool_call');
+    const result = events.find(event => event.type === 'tool_result');
+    assert.equal(call?.payload.toolName, 'run_shell');
+    assert.equal(result?.payload.toolName, 'run_shell');
+    assert.equal(result?.payload.ok, false);
+    assert.deepEqual(result?.payload.output, {
+      command: ['npm', 'test'], status: 'failed', aggregatedOutput: '测试输出', exitCode: 1,
+    });
+
+    const history = [
+      {
+        seq: 1, role: 'user', type: 'user_message', createdAt: '2026-12-16T01:00:00.000Z',
+        payload: { turnId: 'command-turn', content: '运行测试' },
+      },
+      ...events.map((event, index) => ({
+        seq: index + 2, role: 'tool', type: event.type,
+        createdAt: '2026-12-16T01:00:01.000Z', payload: event.payload,
+      })),
+    ];
+    const handoff = new HandoffBuilder().build(
+      { summaryText: null, compactedBeforeSeq: 0 }, undefined, history,
+    );
+    assert.match(handoff.prefix, /run_shell · npm test · 失败（退出码 1） · 测试输出/u);
   } finally {
     await adapter.close();
   }

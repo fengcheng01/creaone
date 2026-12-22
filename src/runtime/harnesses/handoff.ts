@@ -17,6 +17,7 @@ const maxAttachmentEntries = 8;
 const maxConstraintExcerpts = 8;
 const maxDecisionExcerpts = 4;
 const maxDeltaDecisionExcerpts = 3;
+const maxLaterUserExcerpts = 8;
 const maxExcerptBytes = 260;
 const maxVerificationEntries = 3;
 const maxTaskResultEntries = 3;
@@ -62,19 +63,78 @@ function eventTime(value: unknown) {
   return raw ? clipContextText(redactSensitiveText(raw), 40, false) : '时间未知';
 }
 
-function splitSentences(value: string) {
-  const sentences: string[] = [];
-  for (const line of value.replace(/\r\n?/gu, '\n').split('\n')) {
+type SentenceOccurrence = { sentenceIndex: number; text: string; start: number; end: number };
+
+function sentenceOccurrences(value: string) {
+  const sentences: SentenceOccurrence[] = [];
+  const processLine = (line: string, lineStart: number) => {
+    let partStart = 0;
     for (const part of line.split(/(?<=[。！？；])|(?<=[.!?;])(?=\s+)/u)) {
       const sentence = part.trim();
-      if (sentence) sentences.push(sentence);
+      if (sentence) {
+        const leading = part.length - part.trimStart().length;
+        const start = lineStart + partStart + leading;
+        sentences.push({ sentenceIndex: sentences.length, text: sentence, start, end: start + sentence.length });
+      }
+      partStart += part.length;
     }
+  };
+  let lineStart = 0;
+  for (const lineBreak of value.matchAll(/\r\n?|\n/gu)) {
+    processLine(value.slice(lineStart, lineBreak.index), lineStart);
+    lineStart = lineBreak.index + lineBreak[0].length;
   }
+  processLine(value.slice(lineStart), lineStart);
   return sentences;
+}
+
+function splitSentences(value: string) {
+  return sentenceOccurrences(value).map(item => item.text);
 }
 
 function excerptKey(value: string) {
   return value.replace(/\s+/gu, ' ').trim().replace(/^[-*+]\s+/u, '').replace(/[。.!！？?；;]+$/u, '').toLowerCase();
+}
+
+function sentenceRef(eventSeq: number, sentenceIndex: number) {
+  return eventSeq + ':' + sentenceIndex;
+}
+
+function sentenceRefs(eventSeq: number, content: string) {
+  return sentenceOccurrences(content).map(item => sentenceRef(eventSeq, item.sentenceIndex));
+}
+
+function prepareUserSentenceContent(value: string, eventSeq: number, written: ReadonlySet<string>) {
+  const occurrences = sentenceOccurrences(value);
+  const removed = occurrences.filter(item => written.has(sentenceRef(eventSeq, item.sentenceIndex)));
+  if (!removed.length) return { content: value, refs: sentenceRefs(eventSeq, value) };
+  let content = '';
+  let cursor = 0;
+  for (const occurrence of removed) {
+    content += value.slice(cursor, occurrence.start);
+    cursor = occurrence.end;
+  }
+  content = (content + value.slice(cursor)).trim();
+  return {
+    content,
+    refs: occurrences
+      .filter(item => !written.has(sentenceRef(eventSeq, item.sentenceIndex)))
+      .map(item => sentenceRef(eventSeq, item.sentenceIndex)),
+  };
+}
+
+function visibleSentenceRefs(content: string, remainingRefs: readonly string[], visible: string) {
+  if (visible === content) return [...remainingRefs];
+  let prefix = 0;
+  while (prefix < content.length && prefix < visible.length && content[prefix] === visible[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < content.length - prefix && suffix < visible.length - prefix &&
+    content[content.length - 1 - suffix] === visible[visible.length - 1 - suffix]) suffix++;
+  const suffixStart = content.length - suffix;
+  return sentenceOccurrences(content)
+    .filter(item => item.end <= prefix || (suffix > 0 && item.start >= suffixStart))
+    .map(item => remainingRefs[item.sentenceIndex])
+    .filter(Boolean);
 }
 
 function sanitizeInline(value: string, maxBytes: number, keepTail = true) {
@@ -212,8 +272,10 @@ function evaluateVerification(event: HistoryEvent, toolName: string, output: Rec
   }
 
   if (failStatus || ok === false) {
+    if (exitCode !== undefined && exitCode !== 0) {
+      return { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
+    }
     if (failStatus) return { outcome: 'failed' as const, detail: '失败（状态 ' + displayStatus + '）' };
-    if (exitCode !== undefined) return { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
     return { outcome: 'failed' as const, detail: '失败（工具明确报告失败）' };
   }
   if (exitCode !== undefined) {
@@ -297,9 +359,9 @@ function selectUserExcerpts(
     for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
       const text = sentences[sentenceIndex];
       if (!predicate(text)) continue;
-      const key = excerptKey(text);
-      if (!key || hidden.has(key)) continue;
-      hidden.add(key);
+      const ref = sentenceRef(event.seq, sentenceIndex);
+      if (hidden.has(ref)) continue;
+      hidden.add(ref);
       selected.push({ event, sentenceIndex, text, source });
     }
   }
@@ -315,13 +377,8 @@ function collectUserContext(events: readonly HistoryEvent[], delta: boolean) {
     ? undefined
     : ordered.find(event => event.type === 'user_message' && string(event.payload.content).trim());
   const originalContent = originalEvent ? redactSensitiveText(string(originalEvent.payload.content)).trim() : '';
-  const hidden = new Set(constraints.map(item => excerptKey(item.text)).filter(Boolean));
-  if (!delta) {
-    for (const sentence of splitSentences(originalContent)) {
-      const key = excerptKey(sentence);
-      if (key) hidden.add(key);
-    }
-  }
+  const hidden = new Set(constraints.map(item => sentenceRef(item.event.seq, item.sentenceIndex)));
+  if (originalEvent) for (const ref of sentenceRefs(originalEvent.seq, originalContent)) hidden.add(ref);
   const decisions = selectUserExcerpts(
     ordered,
     text => decisionPattern.test(text),
@@ -335,11 +392,38 @@ function collectUserContext(events: readonly HistoryEvent[], delta: boolean) {
   };
 }
 
+function selectLaterUserExcerpts(
+  events: readonly HistoryEvent[],
+  excludedEvents: ReadonlySet<number>,
+  excluded: ReadonlySet<string>,
+  limit: number,
+) {
+  const hidden = new Set(excluded);
+  const selected: UserExcerpt[] = [];
+  for (let eventIndex = events.length - 1; eventIndex >= 0 && selected.length < limit; eventIndex--) {
+    const event = events[eventIndex];
+    if (excludedEvents.has(event.seq)) continue;
+    const source = event.type === 'user_message' ? '用户消息' : event.type === 'turn_instruction' ? '用户引导' : undefined;
+    if (!source) continue;
+    const content = string(event.payload.content);
+    if (!content.trim()) continue;
+    const sentences = splitSentences(redactSensitiveText(content));
+    for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
+      const text = sentences[sentenceIndex];
+      const ref = sentenceRef(event.seq, sentenceIndex);
+      if (hidden.has(ref)) continue;
+      hidden.add(ref);
+      selected.push({ event, sentenceIndex, text, source });
+    }
+  }
+  return selected.reverse();
+}
+
 function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bodyLimit: number) {
-  if (!excerpts.length || maxBytes <= 0) return { text: '', bytes: 0 };
+  if (!excerpts.length || maxBytes <= 0) return { text: '', bytes: 0, keys: [] };
   const ordered = [...excerpts].sort((left, right) =>
     left.event.seq - right.event.seq || left.sentenceIndex - right.sentenceIndex);
-  const selected: Array<{ seq: number; sentenceIndex: number; line: string }> = [];
+  const selected: Array<{ seq: number; sentenceIndex: number; line: string; ref: string; complete: boolean }> = [];
   let used = 0;
   for (let index = ordered.length - 1; index >= 0; index--) {
     const excerpt = ordered[index];
@@ -354,45 +438,80 @@ function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bod
       line = prefix + body;
     }
     if (!body || used + byteLength(line) > maxBytes) continue;
-    selected.push({ seq: excerpt.event.seq, sentenceIndex: excerpt.sentenceIndex, line });
+    selected.push({
+      seq: excerpt.event.seq,
+      sentenceIndex: excerpt.sentenceIndex,
+      line,
+      ref: sentenceRef(excerpt.event.seq, excerpt.sentenceIndex),
+      complete: body === excerpt.text,
+    });
     used += byteLength(line);
   }
   selected.sort((left, right) => left.seq - right.seq || left.sentenceIndex - right.sentenceIndex);
-  return { text: selected.map(item => item.line).join(''), bytes: used };
+  return {
+    text: selected.map(item => item.line).join(''),
+    bytes: used,
+    keys: selected.filter(item => item.complete).map(item => item.ref),
+  };
 }
 
 function renderConstraintLayer(excerpts: readonly UserExcerpt[], maxBytes: number) {
-  if (!excerpts.length || maxBytes <= 0) return '';
+  if (!excerpts.length || maxBytes <= 0) return { text: '', keys: [] };
   const header = '\n\n用户约束与更正摘录（原话，按时间顺序；后续用户消息优先）：';
-  if (byteLength(header) >= maxBytes) return clipContextText(header, maxBytes, true);
+  if (byteLength(header) >= maxBytes) return { text: clipContextText(header, maxBytes, true), keys: [] };
   const fitted = fitExcerptLines(excerpts, maxBytes - byteLength(header), maxExcerptBytes);
-  return fitted.text ? header + fitted.text : '';
+  return fitted.text ? { text: header + fitted.text, keys: fitted.keys } : { text: '', keys: [] };
+}
+
+function renderUserExcerptLayer(
+  excerpts: readonly UserExcerpt[],
+  maxBytes: number,
+  header: string,
+) {
+  if (!excerpts.length || maxBytes <= 0) return { text: '', keys: [] };
+  if (byteLength(header) >= maxBytes) return { text: clipContextText(header, maxBytes, true), keys: [] };
+  const fitted = fitExcerptLines(excerpts, maxBytes - byteLength(header), maxExcerptBytes);
+  return fitted.text ? { text: header + fitted.text, keys: fitted.keys } : { text: '', keys: [] };
 }
 
 function renderTargetLayer(
   original: { event: HistoryEvent; content: string } | undefined,
   decisions: readonly UserExcerpt[],
   maxBytes: number,
+  written: ReadonlySet<string>,
 ) {
-  if ((!original && !decisions.length) || maxBytes <= 0) return { text: '', originalIncluded: false };
+  if ((!original && !decisions.length) || maxBytes <= 0) return { text: '', originalIncluded: false, keys: [] };
   const header = '\n\n目标与最新决定：';
-  if (byteLength(header) >= maxBytes) return { text: clipContextText(header, maxBytes, true), originalIncluded: false };
+  if (byteLength(header) >= maxBytes) return { text: clipContextText(header, maxBytes, true), originalIncluded: false, keys: [] };
   const remainingAfterHeader = maxBytes - byteLength(header);
   const decisionFit = fitExcerptLines(decisions, remainingAfterHeader, maxExcerptBytes);
   let originalLine = '';
   let originalIncluded = false;
+  let originalKeys: string[] = [];
   if (original) {
+    const allOriginalRefs = sentenceRefs(original.event.seq, original.content);
+    const prepared = prepareUserSentenceContent(original.content, original.event.seq, written);
     const prefix = '\n- 首轮需求 [用户消息 #' + original.event.seq + ' · ' + eventTime(original.event.createdAt) + ']：';
     const room = remainingAfterHeader - decisionFit.bytes - byteLength(prefix);
-    if (room > 0) {
-      const visible = clipContextText(original.content, room, true);
+    if (prepared.content && room > 0) {
+      const visible = clipContextText(prepared.content, room, true);
       if (visible) {
         originalLine = prefix + visible;
-        originalIncluded = visible === original.content;
+        originalKeys = visibleSentenceRefs(prepared.content, prepared.refs, visible);
+        originalIncluded = allOriginalRefs.length > 0 &&
+          allOriginalRefs.every(ref => written.has(ref) || originalKeys.includes(ref));
       }
     }
+    if (!originalIncluded) {
+      originalIncluded = allOriginalRefs.length > 0 && allOriginalRefs.every(ref => written.has(ref));
+    }
   }
-  return { text: header + originalLine + decisionFit.text, originalIncluded };
+  const text = originalLine || decisionFit.text ? header + originalLine + decisionFit.text : '';
+  return {
+    text,
+    originalIncluded,
+    keys: [...decisionFit.keys, ...originalKeys],
+  };
 }
 
 function collectChangedFiles(events: readonly HistoryEvent[]) {
@@ -463,7 +582,7 @@ function collectVerificationResults(events: readonly HistoryEvent[], calls: Read
         !(shellToolNames.has(normalizedTool) && command && verificationCommandPattern.test(command))) continue;
     const output = objectValue(event.payload.output);
     const evaluated = evaluateVerification(event, toolName, output);
-    const rawSummary = string(output.summary) || string(event.payload.summary);
+    const rawSummary = string(output.summary) || string(output.aggregatedOutput) || string(event.payload.summary);
     results.push({
       toolName,
       command,
@@ -811,6 +930,7 @@ export class HandoffBuilder {
       const recent = new Set([...new Set(messages.map(turn).reverse())].slice(0, maxFullTurns));
       messages = messages.filter(event => recent.has(turn(event)));
     }
+    const recentUserSeqs = new Set(messages.filter(dialogue).map(event => event.seq));
 
     const heading = delta ? '[引擎交接：上次运行后新增的对话]' : '[引擎交接：会话历史]';
     const budget = Math.max(0, Math.min(this.maxBytes, maxBytes));
@@ -821,17 +941,19 @@ export class HandoffBuilder {
     let remaining = totalAvailable;
     const lookupReserve = Math.min(totalAvailable, delta ? 180 : 260);
     const sections: string[] = [];
+    const writtenUserRefs = new Set<string>();
     const layerBudget = (share: number, cap: number) => Math.min(
       cap,
       Math.floor(totalAvailable * share),
       Math.max(0, remaining - lookupReserve),
     );
     const append = (section: string, allocated: number) => {
-      if (!section || allocated <= 0) return;
+      if (!section || allocated <= 0) return false;
       const safe = clipContextText(redactSensitiveText(section), allocated, true);
-      if (!safe) return;
+      if (!safe) return false;
       sections.push(safe);
       remaining -= byteLength(safe);
+      return true;
     };
     const take = (value: string, share: number, cap: number) => {
       if (!value) return '';
@@ -844,17 +966,63 @@ export class HandoffBuilder {
     };
 
     const constraintBudget = layerBudget(0.16, 3_200);
-    append(renderConstraintLayer(userContext.constraints, constraintBudget), constraintBudget);
+    const constraint = renderConstraintLayer(userContext.constraints, constraintBudget);
+    if (append(constraint.text, constraintBudget)) {
+      for (const ref of constraint.keys) writtenUserRefs.add(ref);
+    }
 
     const targetBudget = layerBudget(0.18, 3_600);
-    const target = renderTargetLayer(original, userContext.decisions, targetBudget);
-    append(target.text, targetBudget);
+    const target = renderTargetLayer(original, userContext.decisions, targetBudget, writtenUserRefs);
+    if (append(target.text, targetBudget)) {
+      for (const ref of target.keys) writtenUserRefs.add(ref);
+    }
+
+    const recentUsers = selectLaterUserExcerpts(messages, new Set(), writtenUserRefs, maxLaterUserExcerpts);
+    const recentUserBudget = recentUsers.length
+      ? Math.min(
+        1_800,
+        Math.max(480, Math.floor(totalAvailable * 0.08)),
+        Math.max(0, remaining - lookupReserve),
+      )
+      : 0;
+    const recentUserLayer = renderUserExcerptLayer(
+      recentUsers,
+      recentUserBudget,
+      '\n\n近期用户原话（优先于助手回复保留；较新发言优先）：',
+    );
+    const recentUserSection = recentUserBudget > 0
+      ? clipContextText(redactSensitiveText(recentUserLayer.text), recentUserBudget, true)
+      : '';
+    if (recentUserSection) {
+      remaining -= byteLength(recentUserSection);
+      for (const ref of recentUserLayer.keys) writtenUserRefs.add(ref);
+    }
+
+    const laterUsers = delta
+      ? []
+      : selectLaterUserExcerpts(relevant, recentUserSeqs, writtenUserRefs, maxLaterUserExcerpts);
+    const laterUserBudget = laterUsers.length
+      ? Math.min(
+        2_400,
+        Math.max(480, Math.floor(totalAvailable * 0.10)),
+        Math.max(0, remaining - lookupReserve),
+      )
+      : 0;
+    const laterUserLayer = renderUserExcerptLayer(
+      laterUsers,
+      laterUserBudget,
+      '\n\n后续用户原话（未进入近期对话；较新发言优先保留）：',
+    );
+    if (append(laterUserLayer.text, laterUserBudget)) {
+      for (const ref of laterUserLayer.keys) writtenUserRefs.add(ref);
+    }
 
     const executionBudget = layerBudget(delta ? 0.14 : 0.18, 3_200);
     append(renderExecutionLayer(relevant, calls, gitStatus, executionBudget), executionBudget);
 
     const statusBudget = layerBudget(0.12, 2_200);
     append(renderStatusLayer(relevant, activeTasks, statusBudget), statusBudget);
+    if (recentUserSection) sections.push(recentUserSection);
 
     const summary = take(!delta && session.summaryText ? '\n\n历史摘要：\n' + session.summaryText : '', 0.10, 2_800);
     if (summary) sections.push(summary);
@@ -875,7 +1043,11 @@ export class HandoffBuilder {
       const roleLabel = event.type === 'assistant_message'
         ? (explicitWorkflow || legacyWorkflow ? '编排报告' : '助手') : '用户';
       const label = '\n' + roleLabel + ' #' + event.seq + '：';
-      const content = redactSensitiveText(string(event.payload.content)).trim();
+      const safeContent = redactSensitiveText(string(event.payload.content)).trim();
+      const userEvent = event.type === 'user_message' || event.type === 'turn_instruction';
+      const content = userEvent
+        ? prepareUserSentenceContent(safeContent, event.seq, writtenUserRefs).content
+        : safeContent;
       if (!content) continue;
       const latest = !sawLatest;
       sawLatest = true;
@@ -896,6 +1068,11 @@ export class HandoffBuilder {
     if (dialogueText) {
       sections.push(dialogueText);
       remaining -= byteLength(dialogueText);
+    }
+    for (const event of allMessages) {
+      if (event.type !== 'user_message' && event.type !== 'turn_instruction') continue;
+      const refs = sentenceRefs(event.seq, redactSensitiveText(string(event.payload.content)));
+      if (refs.length && refs.every(ref => writtenUserRefs.has(ref))) included.add(event.seq);
     }
     const omitted = allMessages
       .filter(event => !included.has(event.seq) && string(event.payload.content).trim())
