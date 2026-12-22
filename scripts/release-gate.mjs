@@ -50,7 +50,7 @@ export async function verifyCandidateBundle({
     assert.ok(Array.isArray(record.checks) && record.checks.length >= 6, `${platform}/${arch} 验收项不完整`);
     const requiredChecks = [
       'first-start', 'legacy-migration', 'core-session', 'stop', 'approval', 'window-restore', 'notification',
-      ...(platform === 'win32' ? ['previous-release-upgrade'] : []),
+      ...(platform === 'win32' ? ['windows-taskbar-restore', 'previous-release-upgrade'] : []),
     ];
     for (const name of requiredChecks) {
       assert.ok(record.checks.some(check => check.name === name), `${platform}/${arch} 缺少验收项 ${name}`);

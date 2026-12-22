@@ -244,7 +244,8 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(candidateText, /npm run verify:smoke/u);
   assert.match(candidateText, /npm run generate:icons/u);
   assert.match(candidateText, /verify-package\.mjs/u);
-  assert.match(candidateText, /mac-\$\{\{ matrix\.arch \}\}\/CreaOne\.app\/Contents\/Resources/u);
+  assert.match(candidateText, /release-package-layout\.mjs resources/u);
+  assert.match(candidateText, /release-package-layout\.mjs stage/u);
   // 最小权限：构建矩阵永不接收签名私钥，候选与正式签名使用独立受保护作业。
   const candidateJob = JSON.stringify(candidate.jobs.candidate);
   const candidateSign = JSON.stringify(candidate.jobs['sign-candidate-manifest']);

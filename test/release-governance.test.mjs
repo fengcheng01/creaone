@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { parse } from 'yaml';
 import { canonicalUpdateManifestPayload } from '../common/update-signature.ts';
 import { planCi } from '../scripts/ci-plan.mjs';
 import { assetNames, createManifest, sha256File } from '../scripts/release-manifest.mjs';
 import {
   expectedCandidateArtifactName, parseReleaseLookup, verifyCandidateBundle, verifyCandidateRun, verifyReleaseTarget,
 } from '../scripts/release-gate.mjs';
-import { validateVersionFiles } from '../scripts/release-policy.mjs';
+import { macAppDirectory, stageCandidateInput } from '../scripts/release-package-layout.mjs';
+import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
 import { firstFailure, parseArgs } from '../scripts/run-stage.mjs';
 import { verifyManifest } from '../scripts/verify-release-manifest.mjs';
 
@@ -19,6 +21,15 @@ const VERSION = '1.3.7-test.1';
 const SHA = 'a'.repeat(40);
 const RUN_ID = 123456;
 const REPOSITORY = 'owner/creaone';
+
+function collectRunScripts(value, scripts = []) {
+  if (!value || typeof value !== 'object') return scripts;
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'run' && typeof child === 'string') scripts.push(child);
+    else collectRunScripts(child, scripts);
+  }
+  return scripts;
+}
 
 function fixture(t, { localSource = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-release-governance-'));
@@ -69,13 +80,16 @@ async function candidateFixture(t) {
   }
   const checks = [
     'first-start', 'legacy-migration', 'core-session', 'approval', 'stop', 'window-restore',
-    'notification', 'previous-release-upgrade',
+    'notification', 'windows-taskbar-restore', 'previous-release-upgrade',
   ].map(name => ({ name, status: 'passed', executed: true, skipped: false, simulated: false }));
   const acceptance = [
     ['win32', 'x64'], ['darwin', 'arm64'], ['darwin', 'x64'],
   ].map(([platform, arch]) => ({
     platform, arch, status: 'passed', executed: true, skipped: false,
-    checks: platform === 'win32' ? checks : checks.filter(check => check.name !== 'previous-release-upgrade'),
+    checks: platform === 'win32'
+      ? checks
+      : checks.filter(check =>
+          check.name !== 'previous-release-upgrade' && check.name !== 'windows-taskbar-restore'),
   }));
   const report = {
     schemaVersion: 1,
@@ -105,6 +119,67 @@ test('版本号必须在 package.json 与两份根锁文件标识中完全一致
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('工作流输入在进入 Shell 前校验并通过环境变量传递', () => {
+  assert.deepEqual(validateWorkflowInputs({ version: VERSION, sha: SHA, runId: String(RUN_ID) }), {
+    version: VERSION, sha: SHA, runId: RUN_ID,
+  });
+  assert.throws(() => validateWorkflowInputs({ version: VERSION, sha: SHA, runId: '1; echo bad' }), /正整数/u);
+  for (const file of ['release-candidate.yml', 'release.yml']) {
+    const workflow = parse(readFileSync(new URL('../.github/workflows/' + file, import.meta.url), 'utf8'));
+    for (const script of collectRunScripts(workflow.jobs)) {
+      assert.doesNotMatch(script, /\$\{\{\s*inputs\./u, `${file} 的 Shell 脚本不得直接插值工作流输入`);
+    }
+  }
+});
+
+test('Mac Intel 输出兼容 mac-x64 与 mac，候选 artifact 合并后根目录可签名', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-candidate-layout-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const release = join(directory, 'release');
+  mkdirSync(join(release, 'mac', 'CreaOne.app', 'Contents', 'Resources'), { recursive: true });
+  assert.equal(macAppDirectory(release, 'x64'), join(release, 'mac', 'CreaOne.app'));
+  mkdirSync(join(release, 'mac-x64', 'CreaOne.app', 'Contents', 'Resources'), { recursive: true });
+  assert.equal(macAppDirectory(release, 'x64'), join(release, 'mac-x64', 'CreaOne.app'));
+
+  const names = assetNames(VERSION);
+  for (const name of Object.values(names)) writeFileSync(join(release, name), `candidate ${name}\n`);
+  const reports = join(directory, 'reports');
+  mkdirSync(reports);
+  writeFileSync(join(reports, 'acceptance-win-x64.json'), '{"status":"passed"}\n');
+  for (const [target, arch, key] of [['win', 'x64', 'win32-x64'], ['mac', 'arm64', 'darwin-arm64'], ['mac', 'x64', 'darwin-x64']]) {
+    stageCandidateInput({
+      releaseDirectory: release,
+      reportsDirectory: reports,
+      outputDirectory: join(directory, 'artifacts', key),
+      target,
+      arch,
+      version: VERSION,
+    });
+  }
+  const merged = join(directory, 'installers');
+  for (const key of ['win32-x64', 'darwin-arm64', 'darwin-x64']) {
+    cpSync(join(directory, 'artifacts', key, 'assets'), join(merged, 'assets'), { recursive: true });
+    cpSync(join(directory, 'artifacts', key, 'reports'), join(merged, 'reports'), { recursive: true });
+  }
+  assert.ok(existsSync(join(merged, 'assets', names.win32)));
+  assert.ok(existsSync(join(merged, 'assets', names['darwin-x64'])));
+  assert.ok(existsSync(join(merged, 'reports', 'acceptance-win-x64.json')));
+  assert.equal(existsSync(join(merged, 'assets', 'build')), false);
+  const keys = generateKeyPairSync('ed25519');
+  const notes = join(directory, 'notes.md');
+  writeFileSync(notes, '候选签名测试\n');
+  await createManifest({
+    directory: join(merged, 'assets'),
+    version: VERSION,
+    repository: REPOSITORY,
+    notes,
+    privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    publishedAt: '2026-12-22T00:00:00.000Z',
+  });
+  assert.ok(existsSync(join(merged, 'assets', 'latest.json')));
 });
 
 test('专用测试密钥与隔离清单源：签名通过，篡改哈希或签名即拒绝', async t => {
@@ -150,7 +225,13 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
     const [platform, arch] = expected[index];
     writeFileSync(join(value.assets, name), JSON.stringify({
       platform, arch, status: 'passed', checks:
-        platform === 'win32' ? [...checks, { name: 'previous-release-upgrade', status: 'passed', executed: true, skipped: false }] : checks,
+        platform === 'win32'
+          ? [
+              ...checks,
+              { name: 'windows-taskbar-restore', status: 'passed', executed: true, skipped: false },
+              { name: 'previous-release-upgrade', status: 'passed', executed: true, skipped: false },
+            ]
+          : checks,
     }));
   }
   const stages = [
@@ -205,6 +286,15 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
     repository: REPOSITORY, publicKeyPem: fake.publicKeyPem,
   }), /不得以模拟替代/u);
 
+  const windowsAcceptance = await candidateFixture(t);
+  const windows = windowsAcceptance.report.acceptance.find(item => item.platform === 'win32');
+  windows.checks = windows.checks.filter(check => check.name !== 'windows-taskbar-restore');
+  writeFileSync(join(windowsAcceptance.assets, 'candidate.json'), JSON.stringify(windowsAcceptance.report));
+  await assert.rejects(verifyCandidateBundle({
+    directory: windowsAcceptance.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: windowsAcceptance.publicKeyPem,
+  }), /windows-taskbar-restore/u);
+
   await assert.rejects(verifyCandidateBundle({
     directory: changed.assets, version: VERSION, sha: 'b'.repeat(40), runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: changed.publicKeyPem,
@@ -212,6 +302,31 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
   assert.throws(() => verifyReleaseTarget({
     release: { id: 1 }, tag: 'v' + VERSION, version: VERSION, sha: SHA,
   }), /禁止覆盖/u);
+});
+
+test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳定性失败', () => {
+  const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
+  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15']);
+  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15']);
+
+  const candidateText = readFileSync(
+    new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8');
+  assert.match(candidateText, /release-package-layout\.mjs resources/u);
+  assert.match(candidateText, /release-package-layout\.mjs stage/u);
+  assert.match(candidateText, /path: candidate-stage\//u);
+  assert.match(candidateText, /release-manifest\.mjs installers\/assets/u);
+  assert.match(candidateText, /path: installers\/assets\/latest\.json/u);
+  assert.match(candidateText, /security create-keychain/u);
+  assert.match(candidateText, /security default-keychain -d user -s "\$keychain"/u);
+  assert.match(candidateText, /security delete-keychain/u);
+
+  const stabilityText = readFileSync(new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8');
+  assert.match(stabilityText, /Pi 等待模型时响应停止请求/u);
+  assert.match(stabilityText, /creaone-stability-iteration/u);
+
+  const packagedText = readFileSync(new URL('../scripts/verify-packaged-app.mjs', import.meta.url), 'utf8');
+  assert.match(packagedText, /windows-taskbar-restore/u);
+  assert.match(packagedText, /restore-windows-taskbar\.ps1/u);
 });
 
 test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 run', () => {

@@ -7,8 +7,10 @@
 以下保护必须由仓库管理员在启用发布前完成，三项缺一不可：
 
 1. 创建 `release-signing` 和 `production-release` 两个 GitHub Environment。
-2. 两个环境都只允许 `main` 部署，配置至少一名 required reviewer，并开启“阻止批准人自审”。签名任务和最终公开任务分别需要人工批准。
+2. 两个环境都只允许 `main` 部署，配置至少一名与触发发布者不同的 required reviewer，并开启“阻止批准人自审”。签名任务和最终公开任务分别需要人工批准；只有一名操作员时，必须先加一名可审批的协作者，不能让唯一审批人批准自己的部署。
 3. 把 `CREAONE_UPDATE_SIGNING_PRIVATE_KEY` **只放在 `release-signing` 环境 secret** 中，然后删除同名仓库级 secret。`CREAONE_UPDATE_PUBLIC_KEY` 是公开验签值，可以保存在仓库 variable 中；构建、测试、PR 和普通 artifact 永远不接收私钥。
+
+GitHub secret 只能写入、不能通过 API 回读。迁移必须由管理员从原安全保管位置直接写入 `release-signing`，确认环境 secret 出现后再删除仓库级 secret；不要把私钥贴进 issue、聊天、日志或临时文件。当前仓库若只有一名协作者，`prevent_self_review` 会按设计阻止其批准自己触发的候选签名和最终公开。
 
 配置完成后，由有仓库管理权限且已登录 `gh` 的操作员执行：
 
@@ -22,10 +24,12 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 1. 在 `main` 完成版本提交。`package.json`、`package-lock.json` 的 `version` 和 `packages[""].version` 必须一致。
 2. 记录该提交的完整 40 位 SHA。之后任何代码、依赖、构建配置或版本变化都会产生新 SHA，不能沿用旧候选。
-3. 在 Actions 手动运行 **CreaOne Release Candidate**，输入版本号和完整 SHA。工作流派生 `v<版本>` 供清单校验，但不会创建标签、正式更新源、Draft 或正式 Release。
+3. 在 Actions 手动运行 **CreaOne Release Candidate**，输入版本号和完整 SHA。所有输入先传入环境变量并校验为严格 SemVer、40 位小写 SHA 和正整数 run ID，绝不直接拼进 Shell。工作流派生 `v<版本>` 供清单校验，但不会创建标签、正式更新源、Draft 或正式 Release。
 4. 检查预检 run 是否成功，并等待 `release-signing` 审批。候选产物名固定为 `creaone-candidate-<版本>-<完整SHA>`，保留 14 天，包含三个安装包、签名 `latest.json`、`candidate.json`、逐项验收与阶段报告。
 
-候选任务会在 Windows x64、macOS arm64、macOS x64 原生环境并行执行全量测试、类型检查、构建、Reader、Smoke、10 次稳定性门禁、打包、`verify-package.mjs` 和真实安装包启动。Windows 还会安装上一正式版、写入真实数据、原位升级并核验迁移；macOS 也会由上一正式版写入数据后由候选读取。任一必选检查失败，候选报告不会被生成。
+候选任务会在 Windows x64、macOS arm64、macOS x64 原生环境并行执行全量测试、类型检查、构建、Reader、Smoke、10 次稳定性门禁、打包、`verify-package.mjs` 和真实安装包启动。Windows 还会安装上一正式版、写入真实数据、原位升级并核验迁移；macOS 也会由上一正式版写入数据后由候选读取。macOS 验收使用本次 job 临时创建、解锁并在结束时删除的独立系统钥匙串，真实通过 `safeStorage` 写入模型密钥，不启用明文回退；macOS Intel 同时兼容 electron-builder 的 `mac-x64/` 与 `mac/` 输出目录。
+
+每个平台的安装包和 JSON 报告会先整理为 `candidate-stage/assets/`、`candidate-stage/reports/` 再上传。签名作业按固定目录合并 artifact，不会保留 `build/release/` 多路径前缀；合并后的安装包必须直接位于 `installers/assets/` 后才能签发清单。
 
 每个平台的验收阶段会先完成 Lint、全量测试和稳定性门禁，再生成图标、构建并打包。`verify-package.mjs` 同时核对包内 ASAR、Worker、原生库、更新验签能力和 CI 配置的 Ed25519 公钥；构建和测试步骤始终只拿公钥。
 
@@ -37,7 +41,7 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 - 候选 run 的结论是 `success`，head SHA 等于冻结 SHA，输入 SHA 完全一致；
 - `candidate.json` 状态是 `accepted`，平台为 `win32/x64`、`darwin/arm64`、`darwin/x64`；
-- 每个平台都实际执行并通过首次启动、旧数据迁移、核心会话、审批、停止、窗口恢复、通知；Windows 另有上一正式版安装升级；
+- 每个平台都实际执行并通过首次启动、旧数据迁移、核心会话、审批、停止、托盘窗口恢复、通知；Windows 另有独立的任务栏最小化恢复和上一正式版安装升级；
 - 三个安装包和 `latest.json` 的 SHA256 与清单、候选报告一致，Ed25519 签名可由内置公钥验证；
 - 候选产物尚未过期。过期后必须重新生成候选，不能手工延期或复用。
 
@@ -60,6 +64,6 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 每个阶段通过 `scripts/run-stage.mjs` 保存平台、命令、开始/结束时间、耗时、退出码、具体测试名和首个错误。`release-timing.mjs` 在全部作业结束后从 Actions API 补记 runner 排队时间，因此 CI、候选和正式发布各自都有独立的最终 timing artifact，可查看排队、安装、测试、稳定性、打包、校验、签名和上传耗时；失败运行也会保留 timing job 的证据。候选 `candidate.json` 中的 timing 是冻结候选时的快照，最终上传和 assemble 耗时以同一 run 的 `candidate-timing-<run ID>-<run attempt>` 为准。
 
-普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。夜间 stability 任务和候选预检会把进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；任何一次失败都会保留在 `stability-report.json` 并让门禁失败。
+普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。Windows 与 macOS 专项都固定使用 `macos-15`，不跟随浮动的 `macos-latest`。夜间 stability 任务和候选预检会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告和失败输出尾部一起归档，任何一次失败都会让门禁失败。
 
 SQLite 锁竞争测试等待 Worker 发出的真实 `busy` 事件，不再睡固定秒数猜进度；Writer 的完成回执来自提交后的 Worker 回复。ACP/MiMo 诊断等待进程退出、stdout/stderr 自然结束或进程树清理后的管道关闭事件，短暂定时器只作为清理失败的最终兜底。

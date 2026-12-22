@@ -57,6 +57,13 @@ export async function validateVersionFiles(root, expected) {
   return { version: expected, tag: `v${expected}`, sources: values.map(([name]) => name) };
 }
 
+export function validateWorkflowInputs({ version, sha, runId }) {
+  validateVersionFormat(version);
+  if (!fullCommit.test(sha)) throw new Error('候选 SHA 必须是 40 位小写十六进制完整提交 ID');
+  if (runId !== undefined && !/^[1-9]\d*$/u.test(runId)) throw new Error('候选 run ID 必须为正整数');
+  return { version, sha, runId: runId === undefined ? undefined : Number(runId) };
+}
+
 function git(root, args) {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
@@ -109,6 +116,14 @@ async function main() {
     console.log(JSON.stringify({ ok: true, ...(await validateVersionFiles(values.root || process.cwd(), values.version)) }));
     return;
   }
+  if (command === 'inputs') {
+    console.log(JSON.stringify({ ok: true, ...validateWorkflowInputs({
+      version: values.version,
+      sha: values.sha,
+      ...(values['run-id'] === undefined ? {} : { runId: values['run-id'] }),
+    }) }));
+    return;
+  }
   if (command === 'tag') {
     console.log(JSON.stringify({ ok: true, tag: values.tag, sha: verifyExactTag({
       root: values.root || process.cwd(), tag: values.tag, sha: values.sha,
@@ -122,7 +137,7 @@ async function main() {
     console.log(JSON.stringify({ ok: true, previous: values.previous, candidate: values.candidate }));
     return;
   }
-  throw new Error('用法：release-policy.mjs <version|candidate|tag> ...');
+  throw new Error('用法：release-policy.mjs <version|candidate|tag|inputs> ...');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -6,7 +6,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { terminateTree } from '../src/platform/process.ts';
 import { startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
 
@@ -270,10 +270,18 @@ async function fullAcceptance(session, client) {
   const workspace = await client.api('/workspaces', 'POST', {
     name: 'packaged-acceptance', kind: 'coding', rootPath: workspaceRoot,
   });
-  const model = await client.api('/models', 'POST', {
-    name: 'packaged-acceptance', apiType: 'openai-compatible', baseUrl: fake.baseUrl,
-    apiKey: 'smoke-secret', models: ['primary'], isDefault: true,
-  });
+  activeCheck = 'model-configuration';
+  let model;
+  try {
+    model = await client.api('/models', 'POST', {
+      name: 'packaged-acceptance', apiType: 'openai-compatible', baseUrl: fake.baseUrl,
+      apiKey: 'smoke-secret', models: ['primary'], isDefault: true,
+    });
+  } catch (error) {
+    throw new Error(`模型配置写入失败；打包应用必须能使用系统钥匙串保存密钥：${
+      error instanceof Error ? error.message : String(error)
+    }`, { cause: error });
+  }
   await client.api('/models/discover', 'POST', { providerId: model.id });
   await client.api('/app/agent/config', 'PATCH', { defaultPermissionMode: 'standard', defaultHarnessId: '' });
   const target = await client.api('/sessions', 'POST', {
@@ -331,6 +339,26 @@ async function fullAcceptance(session, client) {
   ]);
   if (second.exitCode === null) await terminateTree(second.pid).catch(() => second.kill('SIGKILL'));
   record('window-restore', '关闭到托盘后由第二实例恢复可见窗口');
+
+  if (process.platform === 'win32') {
+    activeCheck = 'windows-taskbar-restore';
+    const before = await cdp.evaluate(`window.creaoneHost.getWorkbenchWindowState()`);
+    await cdp.evaluate(`window.creaoneHost.windowControl('minimize')`);
+    await waitFor('窗口进入 Windows 最小化状态', async () =>
+      (await cdp.evaluate(`window.creaoneHost.getWorkbenchWindowState()`))?.state === 'minimized');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', fileURLToPath(new URL('./restore-windows-taskbar.ps1', import.meta.url)),
+      '-ProcessId', String(child.pid),
+    ], { stdio: 'pipe', windowsHide: true });
+    await waitFor('Windows 任务栏动作恢复窗口', async () => {
+      const state = await cdp.evaluate(`window.creaoneHost.getWorkbenchWindowState()`);
+      return state?.state === 'visible' && state.restoreSeq > before.restoreSeq;
+    });
+    const after = await cdp.evaluate(`window.creaoneHost.getWorkbenchWindowState()`);
+    assert.ok(after.restoreSeq > before.restoreSeq, '任务栏恢复没有产生新的恢复事件');
+    record('windows-taskbar-restore', '系统最小化后由 Win32 SW_RESTORE 恢复可见并触发重绘');
+  }
 
   activeCheck = 'notification';
   const notified = await cdp.evaluate(`window.creaoneHost.notifyTest()`);
