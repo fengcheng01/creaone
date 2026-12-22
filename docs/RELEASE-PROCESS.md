@@ -31,6 +31,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 后续版本的最低 macOS 版本集中定义在 `release-compatibility.json`，当前为 15.0，Windows 支持范围不变。两种 Mac 候选包都会分别验证：主应用架构与候选 arm64/x64 一致；`Info.plist` 的 `LSMinimumSystemVersion` 为 15.0；通用 `artifact-reader.dylib` 同时包含 arm64 与 x86_64；两个架构的 `LC_BUILD_VERSION.minos` 均为 15.0。真实启动验收还会让打包应用通过审批写入大型合成文件，再经文件快照分页接口读取首页和末页，确认 SQLite 读取扩展被实际加载并完成预览。配置、架构或最低版本不一致会在签名和上传前阻断候选。
 
+打包应用验收的调试页面请求、WebSocket 握手、每次 CDP 调用和状态探测都只能使用启动期限的剩余时间；任一步超时会立即写失败报告并结束本次应用、第二实例和临时模型进程。失败报告保留平台、失败阶段、具体检查名与首个错误，不会留下仍在运行的验收进程。
+
 每个平台的安装包和 JSON 报告会先整理为 `candidate-stage/assets/`、`candidate-stage/reports/` 再上传。签名作业按固定目录合并 artifact，不会保留 `build/release/` 多路径前缀；合并后的安装包必须直接位于 `installers/assets/` 后才能签发清单。
 
 每个平台的验收阶段会先完成 Lint、全量测试和稳定性门禁，再生成图标、构建并打包。`verify-package.mjs` 同时核对包内 ASAR、Worker、原生库、更新验签能力和 CI 配置的 Ed25519 公钥；构建和测试步骤始终只拿公钥。
@@ -73,6 +75,6 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 每个阶段通过 `scripts/run-stage.mjs` 保存平台、命令、开始/结束时间、耗时、退出码、具体测试名和首个错误。`release-timing.mjs` 在全部作业结束后从 Actions API 补记 runner 排队时间，因此 CI、候选和正式发布各自都有独立的最终 timing artifact，可查看排队、安装、测试、稳定性、打包、校验、签名和上传耗时；失败运行也会保留 timing job 的证据。候选 `candidate.json` 中的 timing 是冻结候选时的快照，最终上传和 assemble 耗时以同一 run 的 `candidate-timing-<run ID>-<run attempt>` 为准。
 
-普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。macOS 专项和夜间 stability 固定使用 `macos-15`（arm64）与 `macos-15-intel`（x64），不跟随浮动的 `macos-latest`。夜间 stability 任务和候选预检会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告和失败输出尾部一起归档，任何一次失败都会让门禁失败。
+普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。macOS 专项和夜间 stability 固定使用 `macos-15`（arm64）与 `macos-15-intel`（x64），不跟随浮动的 `macos-latest`。夜间 stability 任务和候选预检会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告按平台和架构使用独立文件名、冻结进候选证据，失败输出尾部一并保留，任何一次失败或偶发失败记录都会让门禁失败。
 
 SQLite 锁竞争测试等待 Worker 发出的真实 `busy` 事件，不再睡固定秒数猜进度；Writer 的完成回执来自提交后的 Worker 回复。ACP/MiMo 诊断等待进程退出、stdout/stderr 自然结束或进程树清理后的管道关闭事件，短暂定时器只作为清理失败的最终兜底。

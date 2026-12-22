@@ -77,6 +77,7 @@ for (const [targetIndex, [file, pattern]] of targets.entries()) {
       schemaVersion: 1,
       kind: 'creaone-stability-iteration',
       platform: process.platform,
+      arch: process.arch,
       iterations,
       ...result,
     }, null, 2) + '\n');
@@ -94,6 +95,7 @@ const failed = results.filter(result => result.status === 'failed');
 const report = {
   schemaVersion: 1,
   platform: process.platform,
+  arch: process.arch,
   startedAt: startedAt.toISOString(),
   completedAt: new Date().toISOString(),
   iterations,

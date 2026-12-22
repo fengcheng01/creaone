@@ -187,7 +187,7 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix renderer
       - name: 高风险用例连续 10 次
-        run: node scripts/run-stage.mjs --stage stability --platform "${{ matrix.os }}" --report "qa-tmp/reports/stage-stability-${{ matrix.os }}.json" -- npm run test:stability
+        run: node scripts/run-stage.mjs --stage stability --platform "${{ matrix.os }}" --report "qa-tmp/reports/stage-stability-${{ matrix.os }}.json" -- node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.os }}-${{ github.run_attempt }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

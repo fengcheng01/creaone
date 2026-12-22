@@ -81,6 +81,32 @@ export async function verifyCandidateBundle({
         `macOS ${arch} 包内 reader ${readerArch} minos 不符`);
     }
   }
+  assert.equal(Array.isArray(report.stabilityReports), true, '候选缺少平台稳定性报告');
+  for (const [platform, arch] of required) {
+    const record = report.stabilityReports.find(item => item.platform === platform && item.arch === arch);
+    assert.ok(record, `候选缺少 ${platform}/${arch} 稳定性报告`);
+    assert.equal(record.status, 'passed', `${platform}/${arch} 稳定性报告未通过`);
+    assert.ok(record.iterations >= 10, `${platform}/${arch} 稳定性报告执行轮次不足`);
+    assert.ok(Array.isArray(record.results) && record.results.length > 0,
+      `${platform}/${arch} 稳定性报告缺少逐次结果`);
+    assert.ok(record.results.every(item => item.status === 'passed'),
+      `${platform}/${arch} 稳定性报告包含失败轮次`);
+    assert.deepEqual(record.flakyFailures, [], `${platform}/${arch} 稳定性报告记录了偶发失败`);
+    assert.equal(record.iterationReports?.length, record.results.length,
+      `${platform}/${arch} 稳定性报告与逐次报告数量不一致`);
+    for (const iterationName of record.iterationReports) {
+      assert.equal(typeof iterationName, 'string', `${platform}/${arch} 逐次稳定性报告名无效`);
+      assert.equal(iterationName.includes('/') || iterationName.includes('\\'), false,
+        `${platform}/${arch} 逐次稳定性报告不得越界`);
+      const iteration = JSON.parse(await readFile(
+        join(directory, 'evidence', 'stability', iterationName), 'utf8'));
+      assert.equal(iteration.kind, 'creaone-stability-iteration',
+        `${platform}/${arch} ${iterationName} 报告类型不符`);
+      assert.equal(iteration.status, 'passed', `${platform}/${arch} ${iterationName} 未通过`);
+      assert.equal(iteration.platform, platform, `${platform}/${arch} ${iterationName} 平台不符`);
+      assert.equal(iteration.arch, arch, `${platform}/${arch} ${iterationName} 架构不符`);
+    }
+  }
 
   const assetRecords = Object.fromEntries((report.assets || []).map(item => [item.fileName, item]));
   const names = assetNames(version);

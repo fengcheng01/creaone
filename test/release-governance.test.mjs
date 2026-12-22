@@ -111,6 +111,36 @@ async function candidateFixture(t) {
       },
     },
   ];
+  const stabilityReports = [
+    ['win32', 'x64'],
+    ['darwin', 'arm64'],
+    ['darwin', 'x64'],
+  ].map(([platform, arch]) => {
+    const iterationReports = Array.from({ length: 10 }, (_, index) =>
+      `stability-${platform}-${arch}-${index + 1}.json`);
+    return {
+      platform, arch, status: 'passed', iterations: 10, flakyFailures: [],
+      results: iterationReports.map((reportFile, index) => ({
+        status: 'passed', iteration: index + 1, reportFile,
+      })),
+      iterationReports,
+    };
+  });
+  const stabilityEvidence = join(value.assets, 'evidence', 'stability');
+  mkdirSync(stabilityEvidence, { recursive: true });
+  for (const report of stabilityReports) {
+    for (const [index, name] of report.iterationReports.entries()) {
+      writeFileSync(join(stabilityEvidence, name), JSON.stringify({
+        schemaVersion: 1,
+        kind: 'creaone-stability-iteration',
+        platform: report.platform,
+        arch: report.arch,
+        iterations: report.iterations,
+        iteration: index + 1,
+        status: 'passed',
+      }));
+    }
+  }
   const report = {
     schemaVersion: 1,
     kind: 'creaone-release-candidate',
@@ -124,6 +154,7 @@ async function candidateFixture(t) {
     assets,
     acceptance,
     packageVerification,
+    stabilityReports,
   };
   writeFileSync(join(value.assets, 'candidate.json'), JSON.stringify(report, null, 2) + '\n');
   return { ...value, report };
@@ -285,7 +316,24 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
         platform: `${platform}-${arch}`, stage, status: 'passed',
       }));
     }
+    writeFileSync(join(value.assets, `stability-${platform}-${arch}.json`),
+      JSON.stringify(value.report.stabilityReports.find(item =>
+        item.platform === platform && item.arch === arch)));
+    for (const [index, name] of value.report.stabilityReports
+      .find(item => item.platform === platform && item.arch === arch)
+      .iterationReports.entries()) {
+      writeFileSync(join(value.assets, name), JSON.stringify({
+        schemaVersion: 1,
+        kind: 'creaone-stability-iteration',
+        platform,
+        arch,
+        iterations: 10,
+        iteration: index + 1,
+        status: 'passed',
+      }));
+    }
   }
+  rmSync(join(value.assets, 'evidence'), { recursive: true, force: true });
   const output = join(value.directory, 'candidate');
   execFileSync(process.execPath, [
     'scripts/build-candidate-report.mjs',
@@ -300,6 +348,16 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
   assert.equal(report.status, 'accepted');
   assert.ok(report.acceptance.every(item => item.executed === true && item.skipped === false));
   assert.equal(report.packageVerification.length, 2);
+  assert.deepEqual(
+    report.stabilityReports.map(item => [item.platform, item.arch]).sort(),
+    [['darwin', 'arm64'], ['darwin', 'x64'], ['win32', 'x64']].sort(),
+  );
+  for (const [name] of [['stability-win32-x64.json'], ['stability-darwin-arm64.json'],
+    ['stability-darwin-x64.json']]) {
+    assert.ok(existsSync(join(output, 'evidence', 'stability', name)));
+  }
+  assert.ok(existsSync(join(output, 'evidence', 'stability', 'stability-win32-x64-1.json')));
+  assert.ok(existsSync(join(output, 'evidence', 'stability', 'stability-darwin-x64-10.json')));
   await verifyCandidateBundle({
     directory: output, version: VERSION, sha: SHA, runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: value.publicKeyPem,
@@ -346,6 +404,23 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
     repository: REPOSITORY, publicKeyPem: wrongMinimum.publicKeyPem,
   }), /最低系统版本不符/u);
 
+  const flaky = await candidateFixture(t);
+  flaky.report.stabilityReports.find(item => item.platform === 'darwin' && item.arch === 'arm64')
+    .flakyFailures.push({ testName: '偶发失败' });
+  writeFileSync(join(flaky.assets, 'candidate.json'), JSON.stringify(flaky.report));
+  await assert.rejects(verifyCandidateBundle({
+    directory: flaky.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: flaky.publicKeyPem,
+  }), /记录了偶发失败/u);
+
+  const missingStability = await candidateFixture(t);
+  const missingIteration = missingStability.report.stabilityReports[0].iterationReports[0];
+  unlinkSync(join(missingStability.assets, 'evidence', 'stability', missingIteration));
+  await assert.rejects(verifyCandidateBundle({
+    directory: missingStability.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: missingStability.publicKeyPem,
+  }), /ENOENT/u);
+
   await assert.rejects(verifyCandidateBundle({
     directory: changed.assets, version: VERSION, sha: 'b'.repeat(40), runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: changed.publicKeyPem,
@@ -370,6 +445,8 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   assert.match(candidateText, /security create-keychain/u);
   assert.match(candidateText, /security default-keychain -d user -s "\$keychain"/u);
   assert.match(candidateText, /security delete-keychain/u);
+  assert.match(candidateText, /run-stability\.mjs "qa-tmp\/reports\/stability-\$PLATFORM_KEY\.json"/u);
+  assert.doesNotMatch(candidateText, /-- npm run test:stability/u);
 
   const stabilityText = readFileSync(new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8');
   assert.match(stabilityText, /Pi 等待模型时响应停止请求/u);
