@@ -184,8 +184,18 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
 
 function setup(t) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-test-')));
-  // Windows 会在停止请求返回后短暂保留子进程工作目录句柄，等待句柄释放再清理。
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  t.after(async () => {
+    // Windows 的 .cmd 测试桩退出后可能短暂保留工作目录句柄；有限重试，真实泄漏仍让用例失败。
+    for (let attempt = 0; ; attempt++) {
+      try {
+        rmSync(home, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        if (process.platform !== 'win32' || attempt >= 50 || !['EPERM', 'EBUSY'].includes(error.code)) throw error;
+        await delay(100);
+      }
+    }
+  });
   const executablePath = writeCli(home, 'pi', fixture);
   const signal = AbortSignal.timeout(10000);
   const request = { sessionId: 'session', turnId: 'turn', cwd: home, executablePath, signal,
