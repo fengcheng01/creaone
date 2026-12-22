@@ -45,26 +45,49 @@ export const AgentTaskCardsBlock = memo(function AgentTaskCardsBlock({ tasks, ti
   );
 });
 
-// 在 React 写入新文本前测量旧视口，即使滚动事件还未派发，也能识别用户是否贴底。
-class TaskLog extends React.PureComponent<{ text: string }> {
-  private readonly log = React.createRef<HTMLPreElement>();
+type LogProps = { text: string; offset?: number };
+type LogSnapshot = "follow" | "start" | number | null;
 
-  getSnapshotBeforeUpdate() {
+// 在 React 写入新文本前测量旧视口，即使滚动事件还未派发，也能识别用户是否贴底。
+class TaskLog extends React.PureComponent<LogProps> {
+  private readonly log = React.createRef<HTMLPreElement>();
+  private remainder = 0;
+
+  getSnapshotBeforeUpdate(previous: LogProps): LogSnapshot {
     const node = this.log.current!;
-    return shouldFollowChatBottom(node.scrollHeight - node.clientHeight - node.scrollTop);
+    if (shouldFollowChatBottom(node.scrollHeight - node.clientHeight - node.scrollTop)) return "follow";
+    if (previous.offset == null || this.props.offset == null) return null;
+    const removed = this.props.offset - previous.offset;
+    if (removed <= 0) return null;
+    // 首个保留字符与后续可见文本移动相同的距离，直接测量可覆盖换行和不同字号。
+    return removed < previous.text.length ? this.charTop(removed) : "start";
+  }
+
+  private charTop(offset: number) {
+    const node = this.log.current!;
+    const range = document.createRange();
+    range.setStart(node.firstChild!, offset);
+    range.setEnd(node.firstChild!, offset + 1);
+    return range.getBoundingClientRect().top - node.getBoundingClientRect().top;
   }
 
   componentDidMount() {
-    this.follow();
-  }
-
-  componentDidUpdate(_previous: Readonly<{ text: string }>, _state: unknown, atBottom: boolean) {
-    if (atBottom) this.follow();
-  }
-
-  private follow() {
     const node = this.log.current!;
     node.scrollTop = node.scrollHeight;
+  }
+
+  componentDidUpdate(_previous: LogProps, _state: unknown, snapshot: LogSnapshot) {
+    if (snapshot === null) return;
+    const node = this.log.current!;
+    if (typeof snapshot === "number") {
+      // Chromium 的 scrollTop 可能取整，保留余数避免连续淘汰时累积偏移。
+      const target = Math.max(0, node.scrollTop + this.charTop(0) - snapshot + this.remainder);
+      node.scrollTop = target;
+      this.remainder = target - node.scrollTop;
+    } else {
+      this.remainder = 0;
+      node.scrollTop = snapshot === "follow" ? node.scrollHeight : 0;
+    }
   }
 
   render() {
@@ -106,7 +129,7 @@ const TaskRow = memo(function TaskRow({ task, stage, waiting, requestedAt, progr
         {task.summary && <p>{task.summary}</p>}
         {stage?.output || current?.log.length ? <>
           <strong>最近输出</strong>
-          <TaskLog text={stage?.output || current?.log.join("\n") || ""} />
+          <TaskLog text={stage?.output || current?.log.join("\n") || ""} offset={stage?.output ? undefined : current?.logOffset} />
         </> : <span>暂无输出日志</span>}
         {diffs.map(item => <div key={item.key}>
           <button type="button" className="trace-args-toggle" aria-expanded={file === item.filePath}

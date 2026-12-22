@@ -138,7 +138,14 @@ window.verifyLiveActivity = async () => {
   const appendReasoning = text => flushSync(() => feed.append(new Map([["t", { reasoning: text }]])));
   appendReasoning("\n更多思考".repeat(12));
   check(gap(panel) <= 1, "追加思考时未跟随");
-  await scroll(panel, 0);
+  // 同一帧内提交增量，故意不等 scroll 事件。
+  panel.scrollTop = 0;
+  appendReasoning("\n同帧增量".repeat(10));
+  check(panel.scrollTop <= 1, "同帧上滚后被拉回 " + panel.scrollTop + "px");
+  panel.scrollTop = panel.scrollHeight;
+  appendReasoning("\n重新贴底");
+  check(gap(panel) <= 1, "同帧贴底后没有跟随");
+  panel.scrollTop = 0;
   const previous = panel.querySelector(".trace-step-wrap");
   const relativeTop = () => previous.getBoundingClientRect().top - panel.getBoundingClientRect().top;
   const top = relativeTop();
@@ -183,10 +190,45 @@ window.verifyWorkerLog = async () => {
   if (gap() > 1) throw Error("追加输出后日志落后 " + gap() + "px");
   log.scrollTop = 100;
   await frame();
-  const before = log.scrollTop;
+  const markerTop = (marker = "检查第 28 组文件") => {
+    const nodes = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
+    for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+      const start = node.data.indexOf(marker);
+      if (start < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + 1);
+      return range.getBoundingClientRect().top - log.getBoundingClientRect().top;
+    }
+    throw Error("日志标记丢失");
+  };
+  const before = markerTop();
+  if (before < 0 || before >= log.clientHeight) throw Error("日志标记不在视口内");
   append("第二批输出\n");
-  if (Math.abs(log.scrollTop - before) > 1) throw Error("阅读旧日志时发生跳动");
+  if (Math.abs(markerTop() - before) > 1) throw Error("淘汰旧日志后阅读位置偏移 " + (markerTop() - before) + "px");
+  for (let i = 0; i < 4; i++) append("连续输出 " + i + "\n");
+  if (Math.abs(markerTop() - before) > 1) throw Error("连续淘汰旧日志后阅读位置偏移 " + (markerTop() - before) + "px");
   log.scrollTop = log.scrollHeight;
   append("第三批输出\n");
   if (gap() > 1) throw Error("日志回到底部后没有恢复跟随");
+
+  // 两条多行记录同时离开窗口，新的增量快照只应替换末条。
+  const push = message => progress.push({ taskId: tasks[0].id, status: "running", message });
+  flushSync(() => {
+    push("第一条\n续行");
+    push("第二条\n续行\n续行");
+    for (let i = 2; i < 80; i++) push("记录 " + i + " 行");
+  });
+  log.scrollTop = 180;
+  const marker = "记录 10 行";
+  const top = markerTop(marker);
+  flushSync(() => { push("下一条"); push("末条"); push("末条增量"); });
+  if (Math.abs(markerTop(marker) - top) > 1) throw Error("批量淘汰多行日志后阅读位置偏移");
+  const scrollTop = log.scrollTop;
+  flushSync(() => push("末条增量\n继续输出"));
+  if (Math.abs(log.scrollTop - scrollTop) > 1) throw Error("仅更新末条日志时发生跳动");
+  flushSync(() => {
+    for (let i = 0; i < 80; i++) push("新日志 " + i + " 行");
+  });
+  if (log.scrollTop > 1) throw Error("旧日志全部淘汰后应从最早保留的日志开始阅读");
 };

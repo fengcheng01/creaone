@@ -1,4 +1,4 @@
-import React, { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useMemo } from "react";
 import { CircleCheck, CircleAlert, CirclePause, LoaderCircle, ChevronDown, ShieldAlert } from "lucide-react";
 import { ToolDetail } from "../ArtifactDetail";
 import { FileLink } from "../Deliverable";
@@ -36,45 +36,89 @@ interface Props {
 
 const pageSize = 40;
 
-// 跟随时仅挂载最新一页。上滚后锁定起点，追加活动也不会把正在阅读的记录移出窗口。
-function useLiveWindow(enabled: boolean, rows: ReturnType<typeof activityRows>) {
-  const panel = useRef<HTMLDivElement>(null);
-  const anchor = useRef<{ node: Element; top: number } | null>(null);
-  const [count, setCount] = useState(pageSize);
-  const [pausedAt, setPausedAt] = useState<number | null>(null);
-  const first = Math.min(pausedAt ?? Infinity, Math.max(0, rows.length - count));
+interface PanelProps {
+  id: string;
+  recent: boolean;
+  rows: ReturnType<typeof activityRows>;
+  historyLimit: number;
+  setLimit: (limit: number) => void;
+  header: React.ReactNode;
+  children: (row: PanelProps["rows"][number]) => React.ReactNode;
+}
 
-  useLayoutEffect(() => {
-    const previous = anchor.current;
-    anchor.current = null;
-    const node = panel.current;
-    if (!enabled || !node) return;
-    if (previous && node.contains(previous.node)) {
-      node.scrollTop += previous.node.getBoundingClientRect().top - node.getBoundingClientRect().top - previous.top;
-    } else if (pausedAt === null) {
-      node.scrollTop = node.scrollHeight;
-    }
-  }, [enabled, rows, pausedAt, count]);
+// 先保留当前页，在 DOM 更新前确认仍贴底才移动窗口。上滚和增量同帧时，scroll 事件可能尚未派发。
+class ActivityPanel extends React.Component<PanelProps, { first: number; count: number }, boolean> {
+  private readonly panel = React.createRef<HTMLDivElement>();
+  state = { first: Math.max(0, this.props.rows.length - pageSize), count: pageSize };
 
-  const onScroll = (event: React.UIEvent<HTMLDivElement>) => {
-    const node = event.currentTarget;
-    const bottom = shouldFollowChatBottom(node.scrollHeight - node.scrollTop - node.clientHeight);
-    setPausedAt(bottom ? null : first);
+  private get first() {
+    if (!this.props.recent) return 0;
+    return Math.min(this.state.first, Math.max(0, this.props.rows.length - this.state.count));
+  }
+
+  private atBottom() {
+    const node = this.panel.current!;
+    return shouldFollowChatBottom(node.scrollHeight - node.scrollTop - node.clientHeight);
+  }
+
+  getSnapshotBeforeUpdate(previous: PanelProps) {
+    return this.props.recent && previous.rows !== this.props.rows && this.atBottom();
+  }
+
+  componentDidMount() {
+    if (this.props.recent) this.follow();
+  }
+
+  componentDidUpdate(_previous: PanelProps, _state: unknown, atBottom: boolean) {
+    if (atBottom) this.latest();
+  }
+
+  private follow = () => {
+    const node = this.panel.current!;
+    node.scrollTop = node.scrollHeight;
   };
-  const earlier = (event: React.MouseEvent<HTMLButtonElement>) => {
+
+  private latest(count = this.state.count) {
+    const first = Math.max(0, this.props.rows.length - count);
+    if (first === this.state.first && count === this.state.count) this.follow();
+    else this.setState({ first, count }, this.follow);
+  }
+
+  private onScroll = () => {
+    if (this.first + this.state.count < this.props.rows.length && this.atBottom()) this.latest();
+  };
+
+  private earlier = (event: React.MouseEvent<HTMLButtonElement>) => {
     const node = event.currentTarget.nextElementSibling;
-    if (node && panel.current) {
-      anchor.current = { node, top: node.getBoundingClientRect().top - panel.current.getBoundingClientRect().top };
-    }
-    const added = Math.min(pageSize, first);
-    setPausedAt(first - added);
-    setCount(count + added);
+    const panel = this.panel.current!;
+    if (!node) return;
+    const relativeTop = () => node.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+    const top = relativeTop();
+    const added = Math.min(pageSize, this.first);
+    this.setState({ first: this.first - added, count: this.state.count + added }, () => {
+      if (panel.contains(node)) panel.scrollTop += relativeTop() - top;
+    });
   };
-  const reset = () => {
-    setPausedAt(null);
-    setCount(pageSize);
-  };
-  return { panel, first, count, onScroll, earlier, reset };
+
+  render() {
+    const { id, recent, rows, historyLimit, setLimit, header, children: renderRow } = this.props;
+    const first = this.first;
+    const endIndex = recent ? first + this.state.count : historyLimit;
+    const remaining = rows.length - endIndex;
+    return (
+      <div className="trace-body" id={id} ref={this.panel} onScroll={recent ? this.onScroll : undefined}>
+        {header}
+        {first > 0 && <button type="button" className="trace-args-toggle trace-earlier"
+          onClick={this.earlier}>显示更早的 {Math.min(pageSize, first)} 条 · 共 {first} 条未显示</button>}
+        {rows.slice(first, endIndex).map(renderRow)}
+        {remaining > 0 && (recent
+          ? <button type="button" className="trace-args-toggle" onClick={() => this.latest(pageSize)}>回到最新活动</button>
+          : <button type="button" className="trace-args-toggle"
+              onClick={() => setLimit(endIndex + pageSize)}>再显示 {Math.min(pageSize, remaining)} 条 · 剩余 {remaining} 条</button>
+        )}
+      </div>
+    );
+  }
 }
 
 export const TurnActivity = memo(function TurnActivity({
@@ -109,19 +153,13 @@ export const TurnActivity = memo(function TurnActivity({
   const rows = useMemo(() => expanded
     ? activityRows(trace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering)
     : [], [expanded, trace, points, reasoning, progress, approvals.resolved, filtering, grouped]);
-  const viewport = useLiveWindow(recent && expanded, rows);
   const sourceIndex = sourceCall ? rows.findIndex(row =>
     row.kind === "step" && "callId" in row.step && row.step.callId === sourceCall) : -1;
-  const first = recent ? viewport.first : 0;
-  const endIndex = recent ? first + viewport.count : Math.max(limit, sourceIndex + 1);
   return (
     <div className="activity-group">
       <div className="activity-buttons">
         <button type="button" className={`trace-summary ${state}`} aria-expanded={expanded}
-          aria-controls={expanded ? panelId : undefined} onClick={() => {
-            viewport.reset();
-            setExpanded(!expanded);
-          }}>
+          aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
           <StateIcon className="activity-icon" size={15} />
           <span className="activity-title" title={label}>{label}</span>
           {!!counts?.done && <span className="activity-meta">{counts.done} 步完成</span>}
@@ -134,17 +172,14 @@ export const TurnActivity = memo(function TurnActivity({
           <ChevronDown className="activity-chevron" size={14} />
         </button>
       </div>
-      {expanded && <div className="trace-body" id={panelId} ref={viewport.panel}
-        onScroll={recent ? viewport.onScroll : undefined}>
+      {expanded && <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
+        recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1)} setLimit={setLimit} header={<>
         {trace && <>
           <div className="trace-heading">
             <strong>执行时间线 · {trace.steps.length} 步</strong>
             {trace.issues > 0 && (
               <button type="button" aria-pressed={issuesOnly}
-                onClick={() => {
-                  viewport.reset();
-                  setIssuesOnly(!issuesOnly);
-                }}>只看异常 · {trace.issues}</button>
+                onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {trace.issues}</button>
             )}
           </div>
           {(trace.timing || (trace.issues > 0 && onDraftRecovery)) && (
@@ -173,9 +208,8 @@ export const TurnActivity = memo(function TurnActivity({
             <MarkdownRenderer files fileContext={fileContext} stateKey={id + ":progress"} content={progress} onLinkError={onLinkError} />
           </div>}
         </section>}
-        {first > 0 && <button type="button" className="trace-args-toggle trace-earlier"
-          onClick={viewport.earlier}>显示更早的 {Math.min(pageSize, first)} 条 · 共 {first} 条未显示</button>}
-        {rows.slice(first, endIndex).map(row => {
+      </>}>
+        {row => {
           if (row.kind === "approval") {
             const appr = row.approval;
             const isAllowed = appr.status === "allow_once" || appr.status === "allow_session";
@@ -298,13 +332,8 @@ export const TurnActivity = memo(function TurnActivity({
               )}
             </div>
           );
-        })}
-        {endIndex < rows.length && (recent
-          ? <button type="button" className="trace-args-toggle" onClick={viewport.reset}>回到最新活动</button>
-          : <button type="button" className="trace-args-toggle"
-              onClick={() => setLimit(endIndex + pageSize)}>再显示 {Math.min(pageSize, rows.length - endIndex)} 条 · 剩余 {rows.length - endIndex} 条</button>
-        )}
-      </div>}
+        }}
+      </ActivityPanel>}
     </div>
   );
 });
