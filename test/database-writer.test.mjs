@@ -243,6 +243,27 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
   }
 });
 
+function testRouter(store, writer, home, adapter, gate, sseEvents) {
+  return new SessionRouter({
+    store, writer,
+    native: {
+      id: 'creaone-native',
+      loop: { isActive: () => false, close: async () => {}, forget: () => {}, recordSnapshot: () => {} },
+      select: () => { throw new Error('unused'); },
+    },
+    registry: {
+      get: () => adapter, retain: () => () => {},
+      resolveExecutable: () => process.execPath, resolveExecutableAsync: async () => process.execPath,
+      cachedInfo: () => undefined, modelContextWindow: () => undefined, rememberContextWindow: () => {},
+    },
+    checkpoints: { captureBefore: async () => null, captureAfter: async () => null, coversPath: () => false },
+    snapshots: { home, watchExternal: () => () => null, settleCheckpoint: () => {} },
+    gate,
+    publish: (type, data, _r, eventId) => sseEvents.push({ type, data, eventId }),
+    titles: { schedule() {} },
+  });
+}
+
 test('单条 tool_result 持久写入失败时禁止写入或发布 turn_completed，必须如实标记 turn_error', { timeout: 20_000 }, async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-fail-')));
   const wsDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-fail-ws-')));
@@ -280,25 +301,7 @@ test('单条 tool_result 持久写入失败时禁止写入或发布 turn_complet
       },
     };
 
-    const router = new SessionRouter({
-      store, writer,
-      native: {
-        id: 'creaone-native',
-        loop: { isActive: () => false, close: async () => {}, forget: () => {}, recordSnapshot: () => {} },
-        select: () => { throw new Error('unused'); },
-      },
-      registry: {
-        get: () => adapter, retain: () => () => {},
-        resolveExecutable: () => process.execPath, resolveExecutableAsync: async () => process.execPath,
-        cachedInfo: () => undefined, modelContextWindow: () => undefined, rememberContextWindow: () => {},
-      },
-      checkpoints: { captureBefore: async () => null, captureAfter: async () => null, coversPath: () => false },
-      snapshots: { home, watchExternal: () => () => null, settleCheckpoint: () => {} },
-      gate,
-      publish: (type, data, _r, eventId) => sseEvents.push({ type, data, eventId }),
-      titles: { schedule() {} },
-    });
-
+    const router = testRouter(store, writer, home, adapter, gate, sseEvents);
     const started = router.start(session.id, { content: '测试持久化失败拦截', harnessId: 'pi' });
     await started.ready;
     for (let i = 0; i < 250 && !sseEvents.some(e => e.type === 'turn_error' || e.type === 'turn_completed'); i++) {
@@ -427,4 +430,99 @@ test('DatabaseWriter.flush 支持 throwOnError 向上传播后台写入失败', 
     store.close();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+for (const [name, blocked, newer, missingStart] of [
+  ['外部引擎 turn_completed 回滚后补写正文和失败终态', false, false],
+  ['终态持续不可写时任务中心立即显示失败，恢复后自动补写一次', true, false],
+  ['旧轮次延迟补写不覆盖新轮次的任务状态与中断恢复', true, true],
+  ['本轮开始与终态均写入失败时不沿用上一轮成功状态', true, false, true],
+]) {
+  test(name, { timeout: 10_000 }, async t => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-terminal-')));
+    const store = new Store(home);
+    const writer = new DatabaseWriter(home);
+    t.after(async () => {
+      await writer.close();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    const ws = store.createWorkspace({ name: 'terminal', kind: 'personal' });
+    const { id } = store.createSession({ workspaceId: ws.id, title: 'terminal' });
+    if (missingStart) {
+      store.append(id, 'system', 'turn_completed', { sessionId: id, turnId: 'previous', finishReason: 'stop' });
+      store.run(`CREATE TRIGGER fail_start BEFORE INSERT ON events WHEN NEW.type = 'turn_started'
+        BEGIN SELECT RAISE(ABORT, 'start failure'); END`);
+    }
+    store.run(`CREATE TRIGGER fail_terminal BEFORE INSERT ON events
+      WHEN NEW.type = 'turn_completed' ${blocked ? "OR NEW.type = 'turn_error'" : ""}
+      BEGIN SELECT RAISE(ABORT, 'terminal failure'); END`);
+    const events = [];
+    const adapter = {
+      id: 'pi', name: 'PI', kind: 'builtin',
+      capabilities: { supportsResume: true, supportsStreaming: true, supportsTools: true },
+      run: async (_req, callbacks) => {
+        callbacks.bind('terminal-ext');
+        callbacks.delivered();
+        callbacks.emit('reasoning_delta', { delta: '检查' });
+        callbacks.emit('text_delta', { delta: '保留这段回复' });
+      },
+    };
+    const router = testRouter(store, writer, home, adapter, persistentPermissionGate(store, () => {}, undefined, writer), events);
+    const { turnId, ready } = router.start(id, { content: '测试终态', harnessId: 'pi' });
+    await ready;
+    for (let i = 0; i < 200 && router.isActive(id); i++) await delay(10);
+    const terminal = () => events.filter(e => ['turn_completed', 'turn_error'].includes(e.type));
+    assert.deepEqual(terminal().map(e => e.type), ['turn_error']);
+    const activity = () => store.sessionActivity().find(row => row.sessionId === id).status;
+    assert.equal(activity(), 'failed');
+    if (blocked) {
+      assert.equal(store.events(id).some(e => e.payload.turnId === turnId &&
+        ['turn_error', 'turn_completed', 'assistant_message'].includes(e.type)), false);
+      if (newer) {
+        store.append(id, 'system', 'turn_started', { sessionId: id, turnId: 'next' });
+        assert.equal(activity(), 'running');
+      }
+      store.run('DROP TRIGGER fail_terminal');
+      for (let i = 0; i < 200 && store.pendingTurnErrors.has(id); i++) await delay(10);
+    }
+    const saved = store.events(id).filter(e => e.payload.turnId === turnId);
+    assert.deepEqual(saved.slice(-3).map(e => e.type), ['reasoning_delta', 'assistant_message', 'turn_error']);
+    assert.equal(saved.filter(e => e.type === 'assistant_message').length, 1);
+    assert.equal(saved.at(-2).payload.content, '保留这段回复');
+    assert.equal(saved.at(-1).id, terminal()[0].eventId);
+    assert.equal(saved.some(e => e.type === 'turn_completed'), false);
+    assert.equal(terminal().length, 1);
+    assert.equal(store.pendingTurnErrors.size, 0);
+    assert.equal(activity(), newer ? 'running' : 'failed');
+    assert.deepEqual(store.unfinishedTurns().map(row => row.turnId), newer ? ['next'] : []);
+  });
+}
+
+test('提交已落库但 Worker 丢失回执时，原位纠正终态且不重复正文', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-terminal-reply-'));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  t.after(async () => {
+    await writer.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { id } = store.createWorkspace({ name: 'lost-reply', kind: 'personal' });
+  const session = store.createSession({ workspaceId: id, title: 'lost-reply' });
+  const scope = { sessionId: session.id, turnId: 'lost-reply' };
+  store.append(session.id, 'system', 'turn_started', scope);
+  const run = writer.run.bind(writer);
+  writer.run = async op => {
+    const result = await run(op);
+    if (op.type === 'commitTurnEvents') throw Error('lost reply');
+    return result;
+  };
+  const result = await writer.commitTurn(store, { ...scope, finishReason: 'stop', stats: session.stats }, {
+    events: [{ role: 'assistant', eventType: 'assistant_message', payload: { ...scope, content: '仅此一条' } }],
+  });
+  assert.ok(result.failure);
+  const events = store.events(session.id);
+  assert.deepEqual(events.map(e => e.type), ['turn_started', 'assistant_message', 'turn_error']);
+  assert.equal(events.at(-1).id, result.eventId);
 });

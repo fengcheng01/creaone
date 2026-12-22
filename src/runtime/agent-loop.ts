@@ -1038,7 +1038,7 @@ export class AgentLoop {
       stats = { ...stats, rounds: stats.rounds + 1 };
       await afterTurn();
       signal.throwIfAborted();
-      await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
+      if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
       if (stats.contextWindow > 0 && stats.lastContextTokens / stats.contextWindow >= 0.75) {
@@ -1071,19 +1071,11 @@ export class AgentLoop {
         if (this.writer) {
           // 尽力补写可恢复的中间事件后再提交 turn_error。
           await this.writer.verifyTurnWrites(sessionId, turnId).catch(() => {});
-          const events = this.outputEvents(turn, text, reasoning);
-          terminalEventId = randomUUID();
-          events.push({
-            role: 'system',
-            eventType: 'turn_error',
-            payload: event,
-            eventId: terminalEventId,
-            createdAt: new Date().toISOString(),
-          });
           try {
-            await this.writer.run({ type: 'commitTurnEvents', sessionId, events, stats });
-          } catch {
-            terminalEventId = undefined;
+            const result = await this.writer.commitTurn(this.store, event, {
+              events: this.outputEvents(turn, text, reasoning), stats,
+            });
+            terminalEventId = result.eventId;
           } finally {
             this.writer.clearTurnWrites(sessionId, turnId);
           }
@@ -1127,50 +1119,22 @@ export class AgentLoop {
     const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}) };
     let terminalEventId: string | undefined;
     if (this.writer) {
-      let persistenceError: Error | undefined;
       try {
+        let failure: StreamEvents['turn_error'] | undefined;
         try {
           await this.writer.verifyTurnWrites(turn.session.id, turn.turnId);
         } catch (error) {
-          persistenceError = error as Error;
+          const { code, message } = apiError(error);
+          failure = { sessionId: turn.session.id, turnId: turn.turnId, code, message };
         }
-        const events = this.outputEvents(turn, text, reasoning, stepLimitReached);
-        if (persistenceError) {
-          const { code, message } = apiError(persistenceError);
-          const errorEvent = { sessionId: turn.session.id, turnId: turn.turnId, code, message };
-          terminalEventId = randomUUID();
-          events.push({
-            role: 'system',
-            eventType: 'turn_error',
-            payload: errorEvent,
-            eventId: terminalEventId,
-            createdAt: new Date().toISOString(),
-          });
-          try {
-            await this.writer.run({ type: 'commitTurnEvents', sessionId: turn.session.id, events, stats });
-          } catch {
-            terminalEventId = undefined;
-          }
-          this.publish('turn_metrics', metrics);
-          this.publish('turn_error', errorEvent, undefined, terminalEventId);
-          return;
-        }
-        terminalEventId = randomUUID();
-        events.push({
-          role: 'system',
-          eventType: 'turn_completed',
-          payload: event,
-          eventId: terminalEventId,
-          createdAt: new Date().toISOString(),
+        const result = await this.writer.commitTurn(this.store, failure ?? event, {
+          events: this.outputEvents(turn, text, reasoning, stepLimitReached), stats,
         });
-        try {
-          await this.writer.run({ type: 'commitTurnEvents', sessionId: turn.session.id, events, stats });
-        } catch (commitError) {
-          const { code, message } = apiError(commitError);
-          const errorEvent = { sessionId: turn.session.id, turnId: turn.turnId, code, message };
+        terminalEventId = result.eventId;
+        if (result.failure) {
           this.publish('turn_metrics', metrics);
-          this.publish('turn_error', errorEvent);
-          return;
+          this.publish('turn_error', result.failure, undefined, terminalEventId);
+          return false;
         }
       } finally {
         this.writer.clearTurnWrites(turn.session.id, turn.turnId);
@@ -1184,6 +1148,7 @@ export class AgentLoop {
     }
     this.publish('turn_metrics', metrics);
     this.publish('turn_completed', event, undefined, terminalEventId);
+    return true;
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],

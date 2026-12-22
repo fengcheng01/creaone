@@ -4,7 +4,7 @@ import { apiError } from '../shared/errors.ts';
 import type {
   CreateWorkflowGraphInput, ExternalSessionCapturedMessage, ExternalSessionHarness, HarnessId, Input, MemoryPatch,
   PermissionMode, Role, SaveWorkspaceProjectActionsInput, Scene, SceneCreateInput, SceneUpdateInput, Session,
-  SessionStats, TaskUsage, UpdateHarnessConfigInput, UpdateWorkflowGraphInput,
+  SessionStats, StreamEvents, TaskUsage, UpdateHarnessConfigInput, UpdateWorkflowGraphInput,
 } from '../shared/contract.ts';
 import { runWithBusyRetry } from './database-connection.ts';
 import type { ExternalSessionLocalTurn, StoredAgentTask, StoredHarnessProbe } from './db.ts';
@@ -99,6 +99,14 @@ export type DatabaseWriteOp =
         routeId?: string;
       };
       externalSync?: CommitTurnExternalSync;
+    }
+  | {
+      type: 'recoverTurnError';
+      sessionId: string;
+      output: CommitTurnEventItem[];
+      failure: StreamEvents['turn_error'];
+      eventId: string;
+      createdAt: string;
     }
   | { type: 'editReview'; sessionId: string; input: Input<'reviewEdit'> }
   | { type: 'createWorkspace'; input: Input<'workspace'> }
@@ -217,6 +225,21 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
         db.saveSessionCompaction(op.sessionId, op.summaryText, op.compactedBeforeSeq, op.stats);
         return db.append(op.sessionId, 'system', 'session_compacted', op.eventPayload, op.eventId, op.createdAt);
       });
+    case 'recoverTurnError':
+      return db.transaction(() => {
+        const session = db.get<{ updatedAt: string }>('SELECT updated_at AS updatedAt FROM sessions WHERE id=?', op.sessionId);
+        if (!session) return;
+        const historical = db.isSupersededTurn(op.sessionId, op.failure.turnId);
+        const payload = historical ? { ...op.failure, historical: true } : op.failure;
+        for (const item of op.output) {
+          db.append(op.sessionId, item.role, item.eventType, item.payload, item.eventId, item.createdAt);
+        }
+        // Worker 在 COMMIT 后丢失回执时，沿用原 ID 纠正终态，正文由 append 幂等去重。
+        db.run("UPDATE events SET type='turn_error', payload_json=? WHERE id=? AND session_id=? AND type='turn_completed'",
+          JSON.stringify(payload), op.eventId, op.sessionId);
+        db.append(op.sessionId, 'system', 'turn_error', payload, op.eventId, op.createdAt);
+        if (historical) db.run('UPDATE sessions SET updated_at=? WHERE id=?', session.updatedAt, op.sessionId);
+      });
     case 'commitTurnEvents':
       return db.transaction(() => {
         const eventIds: string[] = [];
@@ -332,7 +355,8 @@ port.on('message', async (request: { id: number; op: DatabaseWriteOp } | null) =
   }
   try {
     const db = getStore();
-    const result = await runWithBusyRetry(() => executeWrite(db, request.op), { maxWaitMs });
+    const recovery = request.op.type === 'recoverTurnError';
+    const result = await runWithBusyRetry(() => executeWrite(db, request.op), { maxWaitMs: recovery ? 0 : maxWaitMs });
     port.postMessage({ id: request.id, result });
   } catch (cause) {
     const { code, message } = apiError(cause);

@@ -10,12 +10,14 @@ import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
 import { summarizeToolAction } from '../src/runtime/orchestrator.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
+import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 
-function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false, contextWindow = 128_000) {
+function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false, contextWindow = 128_000, asyncWrites = false) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-tool-errors-')));
   const data = codingWorkspace ? join(home, 'data') : home;
   const store = new Store(data);
+  const writer = asyncWrites ? new DatabaseWriter(data) : undefined;
   const root = join(home, 'workspace');
   let workspaceId = PERSONAL_WORKSPACE_ID;
   if (codingWorkspace) {
@@ -35,7 +37,7 @@ function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = f
     events.push({ type, data });
     emitter.emit(type, data);
     if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', { type, data });
-  }, mcp);
+  }, mcp, undefined, undefined, undefined, undefined, undefined, undefined, writer);
   t.after(async () => {
     for (const { type, data } of events.slice()) {
       if (type === 'approval_required' && !events.some(event =>
@@ -44,6 +46,7 @@ function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = f
       }
     }
     await agent.close();
+    await writer?.close();
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
@@ -542,4 +545,24 @@ test('压缩按真实进度报告上下文状态，失败如实标记', { timeou
   assert.deepEqual(failures.map(status => status.state), ['running', 'failed']);
   assert.ok(failures[1].detail);
   assert.equal(failed.events.some(event => event.type === 'session_compacted'), false);
+});
+
+test('内置轮次完成事务回滚后保留正文并只发布失败，下一轮仍可完成', async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse(), textResponse()] });
+  const { agent, store, session, events } = setup(t, model, undefined, undefined, false, 128_000, true);
+  const { id } = session;
+  store.run(`CREATE TRIGGER reject_completed BEFORE INSERT ON events WHEN NEW.type='turn_completed'
+    BEGIN SELECT RAISE(ABORT, 'terminal failure'); END`);
+  agent.start(id, { content: '第一轮' });
+  await agent.waitForTurn(id);
+  assert.deepEqual(events.filter(e => ['turn_error', 'turn_completed'].includes(e.type)).map(e => e.type), ['turn_error']);
+  const saved = store.events(id);
+  assert.equal(saved.at(-2).payload.content, '已完成');
+  assert.equal(saved.at(-1).type, 'turn_error');
+  assert.equal(store.sessionActivity()[0].status, 'failed');
+  store.run('DROP TRIGGER reject_completed');
+  agent.start(id, { content: '第二轮' });
+  await agent.waitForTurn(id);
+  assert.equal(store.events(id).at(-1).type, 'turn_completed');
+  assert.equal(store.sessionActivity()[0].status, 'completed');
 });

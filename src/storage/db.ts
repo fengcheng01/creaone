@@ -39,6 +39,10 @@ import { migrate } from './schema.ts';
 
 const interruptedWorkflow = WORKFLOW_INTERRUPTED_MESSAGE;
 
+// 已有新轮次时，延迟补写的旧错误只用于回放和任务历史。
+const currentTurnState = `type IN ('turn_started','turn_completed','turn_error')
+  AND (type != 'turn_error' OR payload_json ->> 'historical' IS NOT 1)`;
+
 export interface StoredHarnessProbe {
   fingerprint: string;
   info: HarnessInfo;
@@ -2290,6 +2294,16 @@ export class Store extends DatabaseConnection {
       "WHERE run_id=? AND attempt_id=? AND status<>'delivered'", errorCode, now(), runId, attemptId);
   }
 
+  // turn_started 也可能写入失败，此时以已提交的用户消息确定当前轮次。
+  isSupersededTurn(sessionId: string, turnId: string) {
+    const latest = this.get<{ turnId: string }>(`SELECT payload_json ->> 'turnId' AS turnId FROM events
+      WHERE session_id=? AND (type='user_message' OR (${currentTurnState})) ORDER BY seq DESC LIMIT 1`, sessionId);
+    return !!latest && latest.turnId !== turnId;
+  }
+
+  // 仅供终态补写期间的实时投影，正文由写入队列保留。
+  readonly pendingTurnErrors = new Map<string, { turnId: string; createdAt: string; message: string }>();
+
   // 每个会话只投影最新轮次，避免为全局状态读取消息正文、工具输出或流水线轨迹。
   sessionActivity(
     pending: PendingApprovalRecord[] = [],
@@ -2346,7 +2360,7 @@ export class Store extends DatabaseConnection {
       FROM sessions s
       LEFT JOIN session_queues q ON q.session_id=s.id
       LEFT JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
-        AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
+        AND ${currentTurnState} ORDER BY seq DESC LIMIT 1)
       LEFT JOIN workflow_runs w ON w.id=(SELECT id FROM workflow_runs WHERE session_id=s.id
         ORDER BY updated_at DESC,rowid DESC LIMIT 1)
       LEFT JOIN dag_workflow_runs d ON d.id=(SELECT id FROM dag_workflow_runs WHERE session_id=s.id
@@ -2356,6 +2370,14 @@ export class Store extends DatabaseConnection {
       ORDER BY s.updated_at DESC`, interruptedWorkflow);
     const result: SessionActivity[] = [];
     for (const row of rows) {
+      const pendingError = this.pendingTurnErrors.get(row.sessionId);
+      if (pendingError && (pendingError.turnId === row.turnId || !this.isSupersededTurn(row.sessionId, pendingError.turnId))) {
+        row.interrupted = row.limited = 0;
+        row.turnId = pendingError.turnId;
+        row.eventType = 'turn_error';
+        row.message = pendingError.message;
+        row.eventAt = pendingError.createdAt;
+      }
       const { sessionId, activeWorkers, eventType, workflowStatus, dagStatus } = row;
       const approvalIds = approvals.get(sessionId) ?? [];
       const workflowActive = activeWorkflowStatuses.some(status => status === workflowStatus);
@@ -2891,7 +2913,7 @@ export class Store extends DatabaseConnection {
     return this.all<{ sessionId: string; turnId: string }>(`
         SELECT s.id AS sessionId, e.payload_json ->> 'turnId' AS turnId
         FROM sessions s JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
-          AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
+          AND ${currentTurnState} ORDER BY seq DESC LIMIT 1)
         WHERE e.type='turn_started' AND typeof(e.payload_json ->> 'turnId')='text'`);
   }
 

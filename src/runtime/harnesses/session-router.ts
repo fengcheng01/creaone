@@ -1256,7 +1256,7 @@ export class SessionRouter {
         return true;
       },
     };
-    let failure: ReturnType<SessionRouter['errorPayload']> | undefined;
+    let failure: Pick<StreamEvents['turn_error'], 'code' | 'message'> | undefined;
     let token: string | undefined;
     const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
     this.publish('turn_started', started, undefined, startedEventId);
@@ -1380,24 +1380,6 @@ export class SessionRouter {
             isAssistantMessage: true,
           });
         }
-        terminalEventId = randomUUID();
-        if (failure) {
-          events.push({
-            role: 'system',
-            eventType: 'turn_error',
-            payload: { ...scope, ...failure },
-            eventId: terminalEventId,
-            createdAt: new Date().toISOString(),
-          });
-        } else {
-          events.push({
-            role: 'system',
-            eventType: 'turn_completed',
-            payload: terminal,
-            eventId: terminalEventId,
-            createdAt: new Date().toISOString(),
-          });
-        }
         const boundId = delivered ? (externalId || deliveredExternalId || request.externalSessionId) : undefined;
         const externalSync: CommitTurnExternalSync | undefined = shouldCheckImportedTurn
           ? {
@@ -1418,30 +1400,25 @@ export class SessionRouter {
               sourceCheckDeferred,
             }
           : undefined;
-        try {
-          await this.writer.run({
-            type: 'commitTurnEvents',
-            sessionId,
-            events,
-            ...(delivered ? { stats } : {}),
-            ...(delivered && options.selectedIds.length ? {
-              markHandoffDelivered: { selectedIds: options.selectedIds, turnId: scope.turnId },
-            } : {}),
-            ...(boundId ? {
-              harnessBinding: {
-                harnessId: adapter.id,
-                externalSessionId: boundId,
-                syncedSeq: failure || signal.aborted ? options.turnStartSeq : undefined,
-                receiverVersion: this.store.harnessReceiverVersion(adapter.id),
-                routeId: request.modelRoute?.identity ?? options.routeId ?? '',
-              },
-            } : {}),
-            ...(externalSync ? { externalSync } : {}),
-          });
-        } catch (commitError) {
-          failure ??= this.errorPayload(commitError);
-          terminalEventId = undefined;
-        }
+        const result = await this.writer.commitTurn(this.store, failure ? { ...scope, ...failure } : terminal, {
+          events,
+          ...(delivered ? { stats } : {}),
+          ...(delivered && options.selectedIds.length ? {
+            markHandoffDelivered: { selectedIds: options.selectedIds, turnId: scope.turnId },
+          } : {}),
+          ...(boundId ? {
+            harnessBinding: {
+              harnessId: adapter.id,
+              externalSessionId: boundId,
+              syncedSeq: failure || signal.aborted ? options.turnStartSeq : undefined,
+              receiverVersion: this.store.harnessReceiverVersion(adapter.id),
+              routeId: request.modelRoute?.identity ?? options.routeId ?? '',
+            },
+          } : {}),
+          ...(externalSync ? { externalSync } : {}),
+        });
+        failure = result.failure;
+        terminalEventId = result.eventId;
       } finally {
         this.writer.clearTurnWrites(sessionId, scope.turnId);
       }

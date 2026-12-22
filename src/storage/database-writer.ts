@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
-import type { Role } from '../shared/contract.ts';
+import type { Role, StreamEvents } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import type { Store } from './db.ts';
 import type { DatabaseWriteOp } from './database-write-worker.ts';
 
 function sessionIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
   switch (op.type) {
     case 'appendEvent':
     case 'commitTurnEvents':
+    case 'recoverTurnError':
     case 'commitUserMessage':
     case 'releaseHandoffSelections':
     case 'assignSessionTitle':
@@ -37,6 +39,10 @@ function turnIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
   // saveTaskUsage 遥测有独立 deferred 重试；commitTurnEvents 由终态调用方直接 await。
   return undefined;
 }
+
+type TurnCommit = Extract<DatabaseWriteOp, { type: 'commitTurnEvents' }>;
+type TurnFailure = StreamEvents['turn_error'];
+type TurnRecovery = Extract<DatabaseWriteOp, { type: 'recoverTurnError' }>;
 
 type TurnWriteRecord = {
   op: DatabaseWriteOp;
@@ -81,6 +87,7 @@ export class DatabaseWriter {
   private readonly pendingBySession = new Map<string, Set<Promise<unknown>>>();
   private readonly turnWrites = new Map<string, TurnWriteRecord[]>();
   private readonly sessionErrors = new Map<string, Error>();
+  private readonly retries = new Map<NodeJS.Timeout, () => void>();
   private nextId = 1;
   private closed = false;
   private closing?: Promise<void>;
@@ -319,6 +326,51 @@ export class DatabaseWriter {
     this.sessionErrors.delete(sessionId);
   }
 
+  /** 正文与终态一起提交。失败后只补写正文和错误，不重放成功状态、用量及外部同步游标。 */
+  async commitTurn(
+    store: Store, terminal: StreamEvents['turn_completed'] | TurnFailure,
+    batch: Omit<TurnCommit, 'type' | 'sessionId'>,
+  ): Promise<{ eventId: string; failure?: TurnFailure }> {
+    const { sessionId, turnId } = terminal;
+    const createdAt = new Date().toISOString();
+    const eventId = randomUUID();
+    const output = batch.events.map(item => ({ ...item, eventId: randomUUID(), createdAt }));
+    const end = { role: 'system' as const, createdAt, eventId };
+    let failure = 'code' in terminal ? terminal : undefined;
+    try {
+      await this.run({
+        ...batch, type: 'commitTurnEvents', sessionId,
+        events: [...output, { ...end, eventType: failure ? 'turn_error' : 'turn_completed', payload: terminal }],
+      });
+    } catch {
+      failure ??= { sessionId, turnId, code: 50001, message: '本轮最终记录提交失败，请核对执行结果后再继续。' };
+      const pending = { turnId, createdAt, message: failure.message };
+      store.pendingTurnErrors.set(sessionId, pending);
+      await this.saveTurnError({
+        type: 'recoverTurnError', sessionId, output, failure, eventId, createdAt,
+      }, () => {
+        if (store.pendingTurnErrors.get(sessionId) === pending) store.pendingTurnErrors.delete(sessionId);
+      });
+    }
+    return { eventId, failure };
+  }
+
+  private async saveTurnError(op: TurnRecovery, saved: () => void, delay = 250): Promise<void> {
+    try {
+      await this.run(op);
+      saved();
+    } catch {
+      if (this.closed) return;
+      // 整笔事务仍不可写时退避重试，沿用固定 ID，且不再次广播终态。
+      const retry = () => {
+        this.retries.delete(timer);
+        void this.saveTurnError(op, saved, Math.min(delay * 2, 10_000));
+      };
+      const timer = setTimeout(retry, delay).unref();
+      this.retries.set(timer, retry);
+    }
+  }
+
   /** 清理指定轮次的写入跟踪记录，防止长时间运行内存积累。 */
   clearTurnWrites(sessionId: string, turnId: string): void {
     this.turnWrites.delete(this.turnKey(sessionId, turnId));
@@ -358,6 +410,11 @@ export class DatabaseWriter {
   /** 等待所有在途与排队写入完成后关闭 Worker，确保不丢数据。 */
   close(): Promise<void> {
     this.closing ??= (async () => {
+      // 退出前将尚在退避的补写立即入队一次。
+      for (const [timer, retry] of this.retries) {
+        clearTimeout(timer);
+        retry();
+      }
       this.closed = true;
       while (this.current || this.queue.length > 0) {
         await new Promise<void>(resolve => setTimeout(resolve, 10));
