@@ -62,8 +62,10 @@ test('模型测试按连接、协议与模型分别报告三个阶段，回复�
     endpoint: 'http://127.0.0.1:' + echo.address().port + '/v1',
   });
   // 结果只属于被测的那一个模型：上游链路通过也不代表各客户端已通过。
-  assert.deepEqual(ok.data.clients.map(item => item.harness + ':' + item.status),
-    ['claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'mimo-code:unverified', 'opencode:unverified', 'omp:unavailable']);
+  assert.deepEqual(ok.data.clients.map(item => item.harness + ':' + item.status), [
+    'claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'mimo-code:unverified',
+    'opencode:unverified', 'omp:unverified', 'deepseek-harness:unverified',
+  ]);
   // 未传 modelId 时测第一个模型，同样抹除密钥，且整段响应里不出现明文。
   const first = await api('/models/' + provider.id + '/test', 'POST', {});
   assert.deepEqual(verdicts(first.data), { reachable: 'passed', streaming: 'passed', toolCalling: 'passed' });

@@ -23,6 +23,8 @@ const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
   pi: 'anthropic-messages',
   'mimo-code': 'openai-chat-completions',
   opencode: 'openai-chat-completions',
+  omp: 'openai-chat-completions',
+  'deepseek-harness': 'openai-chat-completions',
 };
 
 function compatibleHarnesses(protocol: AgentModelProtocol): HarnessId[] {
@@ -121,8 +123,8 @@ export class SharedModelRouter {
           automatic: true,
         });
       }
-      // MiMo Code 和 OpenCode（1.x）直接复用 OpenAI Chat Completions 供应商，不做协议伪装。
-      if (harnesses.includes('mimo-code') || harnesses.includes('opencode')) {
+      // MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 直接复用 OpenAI Chat Completions 供应商，不做协议伪装。
+      if (['mimo-code', 'opencode', 'omp', 'deepseek-harness'].some(id => harnesses.includes(id))) {
         connections.push({
           id: `automatic:openai-chat-completions:${provider.id}`,
           providerId: provider.id,

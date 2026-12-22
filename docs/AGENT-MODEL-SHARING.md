@@ -1,11 +1,11 @@
 # 外部 Agent 模型共享
 
-Claude Code、Codex、Pi Agent、MiMo Code 和 OpenCode（1.x）默认继续读取各自的原生配置。用户在 **设置 → 模型服务** 中保存的供应商也会自动出现在会话模型菜单的「CreaOne」分组中，不需要再为同一供应商重复填写协议地址。
+Claude Code、Codex、Pi Agent、MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 默认继续读取各自的原生配置。用户在 **设置 → 模型服务** 中保存的供应商也会自动出现在会话模型菜单的「CreaOne」分组中，不需要再为同一供应商重复填写协议地址。
 
 ## 普通使用
 
 1. 在 **设置 → 模型服务** 保存供应商、模型列表、API Key 和接口类型。
-2. 打开 Claude Code、Codex、Pi Agent、MiMo Code 或 OpenCode（1.x）的模型菜单，在「CreaOne」分组选择该供应商下的模型。也可以在 **设置 → Agent 引擎 → 外部 Agent 使用 CreaOne 模型** 设置默认来源。
+2. 打开 Claude Code、Codex、Pi Agent、MiMo Code、OpenCode（1.x）、Oh My Pi 或 DeepSeek Harness 的模型菜单，在「CreaOne」分组选择该供应商下的模型。也可以在 **设置 → Agent 引擎 → 外部 Agent 使用 CreaOne 模型** 设置默认来源。
 3. 在支持 CreaOne 模型的编排角色中同样可以直接选择自动接入的供应商与模型。
 
 普通配置不要求再创建「Agent 模型连接」。只有旧网关需要把推理地址、协议或鉴权方式单独拆开配置时，才使用 Agent 引擎设置中的「高级兼容连接」。
@@ -20,10 +20,12 @@ Claude Code、Codex、Pi Agent、MiMo Code 和 OpenCode（1.x）默认继续读�
 | Codex | 其他协议 | 需在「高级兼容连接」中明确提供 Responses 地址；Chat Completions 不会冒充 Responses |
 | MiMo Code | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；通过 `MIMOCODE_CONFIG_CONTENT` 内存环境变量注入临时供应商与短期票据 |
 | OpenCode（仅 1.x） | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；在无插件隔离环境下通过 `OPENCODE_CONFIG_CONTENT` 内存环境变量注入临时供应商与短期票据 |
+| Oh My Pi (`omp`) | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；每轮创建临时 `PI_CODING_AGENT_DIR` 与 `models.json`（仅引用票据环境变量名），保留受限审批参数并软链接共享会话目录以支持跨轮续接 |
+| DeepSeek Harness (`deepseek-harness`) | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；每轮通过临时 `--patch` 注入 `creaone_shared`（仅引用票据环境变量名）并禁用原生 `llm-deepseek` / `llm-deepseek-account`，隔离 `DSH_HOME` 并关闭遥测 |
 
-MiMo Code 和 OpenCode（1.x）的共享模型配置只在当前子进程环境中注入，不写入项目配置、全局配置或用户凭据目录；切回「跟随 Agent 默认」后不残留临时配置。共享路由按「连接 ID + 协议 + 模型」识别；连接失效、票据过期、上游错误或子进程未加载目标共享模型时明确报错并保留重试入口，不会静默回退到原生模型。
+MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 的共享模型配置只在当前子进程环境或受限临时目录中生效，不写入项目配置、全局配置或用户凭据目录；临时目录和 patch 文件在轮次结束时立即清理，切回「跟随 Agent 默认」后不残留临时配置。共享路由按「连接 ID + 协议 + 模型」识别；连接失效、票据过期、上游错误或子进程未加载目标共享模型时明确报错并保留重试入口，不会静默回退到原生模型。
 
-OpenCode 当前仅开放已实测通过的 **1.x** 版本；2.x 或无法确认主版本的安装会被显式阻止启用共享模型。OMP、DeepSeek Harness、Qwen Code 等其他 ACP 引擎不在当前共享模型范围内。
+OpenCode 当前仅开放已实测通过的 **1.x** 版本；2.x 或无法确认主版本的安装会被显式阻止启用共享模型。Qwen Code 等其他 ACP 引擎不在当前共享模型范围内。
 
 协议转换覆盖 Claude Code 常用的系统提示、用户和助手文本、图片、工具定义、工具调用增量、工具结果回传、流式结束原因与 Token 用量。Chat Completions 响应里的 `reasoning_content` 会转换为 Anthropic `thinking` 块，Claude Code 在下一轮工具请求中回传后重新写入 `reasoning_content`。本机票据内还会按工具调用 ID 暂存思考内容作为兜底，票据撤销时一起释放，不写入日志或导出。`count_tokens` 由宿主按请求体估算，不会向只支持 Chat Completions 的上游发送不兼容请求。
 
@@ -44,7 +46,7 @@ Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Comp
 
 - 原生配置、CC Switch 自动刷新和正在执行的原生轮次不受 CreaOne 共享模型配置影响。
 - Magpie 的探测、同步和内置模型路由保持原方式。只有用户在模型菜单中明确选择某个 CreaOne 模型时才会经过本机共享模型票据。
-- 其他未列入上述表格的 ACP 引擎（如 OMP、DeepSeek Harness、Qwen Code、Antigravity、Gemini CLI、Qoder/CN、ZCode）暂不自动接入共享模型连接。
+- 其他未列入上述表格的 ACP 引擎（如 Qwen Code、Antigravity、Gemini CLI、Qoder/CN、ZCode）暂不自动接入共享模型连接。
 - 协议兼容性由真实流式运行和连接测试共同验证。Claude Code 的 Chat Completions 桥接会保留 DeepSeek 思考模式所需的 `reasoning_content`；其他第三方供应商对图片、工具调用、工具选择或其他思考字段的支持仍有差异，遇到不支持的参数时应以该供应商的协议能力为准。
 
 ## 思考等级

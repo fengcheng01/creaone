@@ -109,7 +109,8 @@ const clientNames: Record<string, string> = {
   pi: "Pi",
   "mimo-code": "MiMo Code",
   opencode: "OpenCode",
-  omp: "Oh My Pi"
+  omp: "Oh My Pi",
+  "deepseek-harness": "DeepSeek Harness"
 };
 
 export interface ModelCheckPhaseView {

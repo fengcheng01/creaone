@@ -156,7 +156,7 @@ export async function startRuntime({
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
-  externalHarnesses ??= [new ClaudeCodeAdapter(), new CodexAdapter(), new PiAdapter(home), ...createBuiltinAcpHarnesses()];
+  externalHarnesses ??= [new ClaudeCodeAdapter(), new CodexAdapter(), new PiAdapter(home), ...createBuiltinAcpHarnesses(home)];
   const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
   const models = new Models(store, host);
