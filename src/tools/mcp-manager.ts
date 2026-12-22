@@ -156,13 +156,54 @@ export function redactMcpInput<T extends Input<'mcp'>>(input: T): T {
 
 type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
 type Redact = ReturnType<typeof redactor>;
-type RemoteTool = { name: string; inputSchema: Tool['inputSchema']; summary: McpToolSummary };
+type RemoteTool = {
+  name: string; inputSchema: Tool['inputSchema']; summary: McpToolSummary;
+  /** 对脱敏前定义计算的不可逆摘要，避免被掩码成相同文本的秘密变化漏检。 */
+  contentDigest: string;
+};
+type ToolBinding = { configurationDigest: string; definitionDigest: string };
 type Connection = {
   connectionCipher: McpServer['connectionCipher'];
   controller: AbortController; ready: Promise<RemoteTool[]>; refresh?: Promise<RemoteTool[]>; established: boolean;
   expiresAt: number; dirty: boolean; notification?: NodeJS.Timeout;
   client: Client; transport: Transport; redact: Redact;
 };
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  return '{' + Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([key, item]) => JSON.stringify(key) + ':' + canonicalJson(item))
+    .join(',') + '}';
+}
+
+function digest(value: unknown) {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+function configurationDigest(server: McpServer) {
+  // 只哈希稳定配置字段；连接密文本身不可逆，不进入错误或审批文案。
+  return digest(['mcp-configuration-v1', {
+    id: server.id,
+    pluginId: server.pluginId ?? null,
+    name: server.name,
+    transport: server.transport,
+    connectionCipher: server.connectionCipher ?? '',
+    riskLevel: server.riskLevel,
+    enabled: server.enabled,
+  }]);
+}
+
+function toolBindingDigest(serverId: string, tool: RemoteTool, configuration: string) {
+  return digest(['mcp-tool-definition-v1', {
+    serverId,
+    toolName: tool.name,
+    contentDigest: tool.contentDigest,
+    configurationDigest: configuration,
+  }]);
+}
 
 function transportFor(server: McpServer, connection: McpConnection, lifetime: AbortSignal): Transport {
   if (server.transport === 'stdio' && connection.command) {
@@ -352,19 +393,24 @@ export class McpManager {
         if (!entry) return [];
         const remote = await waitWithSignal(entry.ready, deadline);
         if (this.connections.get(server.id) !== entry) return [];
-        return remote.map(({ name, inputSchema, summary }) => ({
-          name: alias(server.id, name, summary.name),
-          // 部分引擎加上 mcp__creaone-orchestrator__ 前缀后最多允许 64 个字符。
-          bridgeName: 'mcp__' + createHash('sha256').update(JSON.stringify([server.id, name])).digest('hex').slice(0, 12) +
-            '__' + summary.name.replace(/[^a-zA-Z0-9_]/gu, '_').slice(0, 18),
-          description: summary.description, inputSchema,
-          serverId: server.id, rawName: name, current: () => this.connections.get(server.id) === entry,
-          riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
-          execute: (args: Record<string, unknown>) => {
-            if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新发起请求');
-            return this.callTool(server.id, name, args, signal);
-          },
-        }));
+        const configuration = configurationDigest(server);
+        return remote.map(tool => {
+          const { name, inputSchema, summary } = tool;
+          const binding = { configurationDigest: configuration, definitionDigest: toolBindingDigest(server.id, tool, configuration) };
+          return {
+            name: alias(server.id, name, summary.name),
+            // 部分引擎加上 mcp__creaone-orchestrator__ 前缀后最多允许 64 个字符。
+            bridgeName: 'mcp__' + createHash('sha256').update(JSON.stringify([server.id, name])).digest('hex').slice(0, 12) +
+              '__' + summary.name.replace(/[^a-zA-Z0-9_]/gu, '_').slice(0, 18),
+            description: summary.description, inputSchema,
+            serverId: server.id, rawName: name, current: () => this.connections.get(server.id) === entry,
+            riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
+            execute: (args: Record<string, unknown>) => {
+              if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');
+              return this.callTool(server.id, name, args, signal, binding);
+            },
+          };
+        });
       } catch {
         // 有故障的配置不影响其余工具和普通对话。
         return [];
@@ -374,11 +420,15 @@ export class McpManager {
     return tools.flat().filter(tool => tool.current() && enabled.has(tool.serverId));
   }
 
-  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal) {
+  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal,
+    binding: ToolBinding) {
     signal.throwIfAborted();
     const server = this.store.mcpServer(serverId);
     if (!server.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
       throw new ApiError(40301, 'MCP 服务或其所属插件已停用');
+    }
+    if (configurationDigest(server) !== binding.configurationDigest) {
+      throw new ApiError(40901, 'MCP 服务配置已变化，请重新审批后调用');
     }
     const entry = this.connections.get(serverId);
     if (!entry || entry.connectionCipher !== server.connectionCipher) throw new ApiError(40901, 'MCP 连接已变更');
@@ -386,7 +436,25 @@ export class McpManager {
     const requestSignal = AbortSignal.any([signal, entry.controller.signal]);
     const tools = await waitWithSignal(entry.ready, requestSignal);
     requestSignal.throwIfAborted();
-    if (!tools.some(tool => tool.name === toolName)) throw new ApiError(40401, 'MCP 工具不存在');
+    const current = this.store.mcpServer(serverId);
+    if (!current.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
+      throw new ApiError(40301, 'MCP 服务或其所属插件已停用');
+    }
+    const currentConfiguration = configurationDigest(current);
+    if (currentConfiguration !== binding.configurationDigest) {
+      throw new ApiError(40901, 'MCP 服务配置已变化，请重新审批后调用');
+    }
+    if (this.connections.get(serverId) !== entry || entry.connectionCipher !== current.connectionCipher) {
+      throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');
+    }
+    if (entry.dirty || entry.refresh) {
+      throw new ApiError(40901, 'MCP 工具清单仍在刷新，请重新审批后调用');
+    }
+    const tool = tools.find(item => item.name === toolName);
+    if (!tool) throw new ApiError(40401, 'MCP 工具不存在');
+    if (toolBindingDigest(serverId, tool, currentConfiguration) !== binding.definitionDigest) {
+      throw new ApiError(40901, 'MCP 工具定义已变化，请重新审批后调用');
+    }
     try {
       const result = await entry.client.callTool({ name: toolName, arguments: args }, undefined, { signal: requestSignal, timeout: 120_000 });
       return entry.redact(result);
@@ -493,8 +561,13 @@ export class McpManager {
         do {
           const page = await client.listTools(cursor ? { cursor } : undefined, options);
           for (const tool of page.tools) {
+            const contentDigest = digest(['mcp-tool-content-v1', {
+              name: tool.name,
+              description: tool.description ?? '',
+              inputSchema: tool.inputSchema,
+            }]);
             tools.set(tool.name, { name: tool.name, inputSchema: redact(tool.inputSchema),
-              summary: { name: redact(tool.name), description: redact(tool.description ?? '') } });
+              summary: { name: redact(tool.name), description: redact(tool.description ?? '') }, contentDigest });
           }
           cursor = page.nextCursor;
           if (cursor && seen.has(cursor)) throw new Error('MCP 工具分页游标重复');

@@ -176,7 +176,8 @@ for (const type of ['streamable-http', 'sse']) {
     const dynamic = (await manager.tools(AbortSignal.timeout(5000))).find(t => t.rawName === 'added');
     assert.equal((await dynamic.execute({})).content[0].text, 'new');
     const controller = new AbortController();
-    const pending = manager.callTool(saved.id, 'wait', {}, controller.signal);
+    const waiting = (await manager.tools(controller.signal)).find(t => t.rawName === 'wait');
+    const pending = waiting.execute({});
     await started.promise;
     controller.abort();
     await assert.rejects(pending, { name: 'AbortError' });

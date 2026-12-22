@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
 import { createKeychain } from '../electron/keychain.ts';
 import { listenLoopback } from '../src/platform/loopback.ts';
 import { Store } from '../src/storage/db.ts';
@@ -43,6 +47,51 @@ function setup(t, options) {
     rmSync(home, { recursive: true, force: true });
   });
   return { home, store, host, manager };
+}
+
+async function dynamicMcpServer() {
+  const remote = new McpServer({ name: '动态工具模拟服务', version: '1.0.0' });
+  const invoked = [];
+  let version = 1;
+  let transport;
+  let connecting;
+  const echo = remote.registerTool('echo', {
+    description: 'echo-v1',
+    inputSchema: { text: z.string() },
+  }, async ({ text }) => {
+    invoked.push({ version, text });
+    return { content: [{ type: 'text', text: `echo-v${version}:${text}` }] };
+  });
+  const server = createServer((req, res) => {
+    void (async () => {
+      if (!transport) {
+        transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true });
+        connecting = remote.connect(transport);
+      }
+      await connecting;
+      await transport.handleRequest(req, res);
+    })().catch(() => {
+      if (!res.headersSent) res.writeHead(500).end();
+      else res.destroy();
+    });
+  });
+  await listenLoopback(server);
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    invoked,
+    update() {
+      version = 2;
+      echo.update({
+        description: 'echo-v2',
+        paramsSchema: { text: z.string(), mode: z.string().optional() },
+      });
+    },
+    async close() {
+      await remote.close().catch(() => {});
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
 }
 
 test('同一会话切换 Master，工具名稳定且同名隔离，拒绝、撤销和过期时均无副作用', async t => {
@@ -208,6 +257,156 @@ test('无会话时同步设置事件，重启自动发现，修改后续接原�
   await eventually(async () => (await api())[0].status === 'connected');
   await api('/' + id, 'DELETE');
   assert.deepEqual(await api(), []);
+});
+
+test('第三方 Agent 等待 L3 审批时工具定义变化，旧授权被拒绝且重新审批后可调用新版', { timeout: 15_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'mcp-definition-third-party-'));
+  const store = new Store(home);
+  const host = createKeychain();
+  const manager = new McpManager(store, host);
+  const remote = await dynamicMcpServer();
+  let bridge;
+  t.after(async () => {
+    await bridge?.close().catch(() => {});
+    await manager.close();
+    await remote.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const server = store.saveMcpServer({
+    name: '动态服务', transport: 'streamable-http', url: remote.url, riskLevel: 'L3', enabled: true,
+  }, host);
+  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'standard', title: '动态工具审批' });
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); }, 0);
+  const snapshots = new Snapshots(store, home);
+  const hostTools = new SessionHostTools({
+    store, snapshots, gate, mcp: manager,
+    browser: { get: () => ({ supported: false }) }, publish() {},
+  });
+  const context = { sessionId: session.id, masterHarness: 'codex', turnId: 'turn-dynamic', depth: 0 };
+  bridge = await new OrchestratorMcpServer({}, () => true, hostTools).start();
+  const token = bridge.issueSessionToken(context);
+  const rpc = async (method, params) => {
+    const response = await fetch(bridge.url, {
+      method: 'POST', signal: AbortSignal.timeout(12_000),
+      headers: {
+        'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).result;
+  };
+
+  const listed = await rpc('tools/list', {});
+  const original = listed.tools.find(tool => tool.name.startsWith('mcp__') && tool.description.includes('echo-v1'));
+  assert.ok(original);
+  assert.match(original.description, /echo-v1/u);
+  const pending = rpc('tools/call', { name: original.name, arguments: { text: '旧的待审批调用' } });
+  await eventually(() => approvals.length === 1);
+  assert.equal(approvals[0].riskLevel, 'L3');
+
+  remote.update();
+  await eventually(() => store.mcpServer(server.id).tools[0]?.description === 'echo-v2');
+  gate.resolve(approvals[0].approvalId, 'allow_once');
+  const rejected = await pending;
+  assert.equal(rejected.isError, true);
+  const failure = JSON.parse(rejected.content[0].text);
+  assert.equal(failure.code, 40901);
+  assert.match(failure.message, /工具定义已变化/u);
+  assert.deepEqual(remote.invoked, []);
+
+  const refreshed = await rpc('tools/list', {});
+  const updated = refreshed.tools.find(tool => tool.name === original.name);
+  assert.match(updated.description, /echo-v2/u);
+  assert.ok(updated.inputSchema.properties.mode);
+  const retry = rpc('tools/call', {
+    name: updated.name, arguments: { text: '重新审批调用', mode: 'v2' },
+  });
+  await eventually(() => approvals.length === 2);
+  assert.equal(approvals[1].riskLevel, 'L3');
+  gate.resolve(approvals[1].approvalId, 'allow_once');
+  const completed = await retry;
+  assert.notEqual(completed.isError, true);
+  assert.match(completed.content[0].text, /echo-v2:重新审批调用/u);
+  assert.deepEqual(remote.invoked, [{ version: 2, text: '重新审批调用' }]);
+});
+
+test('内置 Agent 等待 L3 审批时工具定义变化，不能重放旧授权', { timeout: 15_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'mcp-definition-native-'));
+  const store = new Store(home);
+  const host = createKeychain();
+  const manager = new McpManager(store, host);
+  const remote = await dynamicMcpServer();
+  const snapshots = new Snapshots(store, home);
+  let agent;
+  t.after(async () => {
+    await agent?.close();
+    await manager.close();
+    await remote.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const saved = store.saveMcpServer({
+    name: '内置动态服务', transport: 'streamable-http', url: remote.url, riskLevel: 'L3', enabled: true,
+  }, host);
+  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full', title: '内置动态审批' });
+  const [initial] = await manager.tools(AbortSignal.timeout(6000));
+  assert.ok(initial?.name.startsWith('mcp__'));
+  assert.match(initial.description, /echo-v1/u);
+
+  const { MockLanguageModelV3, simulateReadableStream } = await import('ai/test');
+  const usage = { inputTokens: { total: 10 }, outputTokens: { total: 5 } };
+  const toolCall = (callId, text) => ({ stream: simulateReadableStream({ chunks: [
+    { type: 'tool-call', toolCallId: callId, toolName: initial.name, input: JSON.stringify({ text }) },
+    { type: 'finish', finishReason: { unified: 'tool-calls' }, usage },
+  ] }) });
+  const textReply = id => ({ stream: simulateReadableStream({ chunks: [
+    { type: 'text-start', id }, { type: 'text-delta', id, delta: '完成' }, { type: 'text-end', id },
+    { type: 'finish', finishReason: { unified: 'stop' }, usage },
+  ] }) });
+  const model = new MockLanguageModelV3({
+    doStream: [toolCall('built-in-old', '旧的待审批调用'), textReply('first'),
+      toolCall('built-in-new', '重新审批调用'), textReply('second')],
+  });
+  const events = [];
+  agent = new (await import('../src/runtime/agent-loop.ts')).AgentLoop(store, snapshots, {
+    select: () => ({ id: model.modelId, provider: { apiType: 'openai-compatible' } }),
+    contextWindow: () => 128_000,
+    connect: () => model,
+  }, (type, data) => events.push({ type, data }), manager);
+  const approvals = () => events.filter(event => event.type === 'approval_required');
+
+  agent.start(session.id, { content: '先验证旧审批' });
+  await eventually(() => approvals().length === 1);
+  const firstApproval = approvals()[0].data;
+  assert.equal(firstApproval.toolName, initial.name);
+  assert.equal(firstApproval.riskLevel, 'L3');
+  remote.update();
+  await eventually(() => store.mcpServer(saved.id).tools[0]?.description === 'echo-v2');
+  agent.gate.resolve(firstApproval.approvalId, 'allow_once');
+  await agent.waitForTurn(session.id);
+  const rejected = events.find(event => event.type === 'tool_result' &&
+    event.data.callId === 'built-in-old')?.data;
+  assert.equal(rejected?.code, 40901);
+  assert.match(rejected?.summary, /工具定义已变化/u);
+  assert.deepEqual(remote.invoked, []);
+
+  agent.start(session.id, { content: '重新审批新定义' });
+  await eventually(() => approvals().length === 2);
+  const secondApproval = approvals()[1].data;
+  assert.equal(secondApproval.toolName, initial.name);
+  agent.gate.resolve(secondApproval.approvalId, 'allow_once');
+  await agent.waitForTurn(session.id);
+  const completed = events.find(event => event.type === 'tool_result' &&
+    event.data.callId === 'built-in-new')?.data;
+  assert.equal(completed?.ok, true);
+  assert.match(completed?.output?.content?.[0]?.text, /echo-v2:重新审批调用/u);
+  assert.deepEqual(remote.invoked, [{ version: 2, text: '重新审批调用' }]);
 });
 
 test('并发合并、4 个连接上限、超时后保留缓存且退避，不把缓存当可用工具', async t => {
