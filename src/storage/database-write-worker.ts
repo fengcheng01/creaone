@@ -2,20 +2,81 @@ import { parentPort, workerData } from 'node:worker_threads';
 import type { SQLInputValue } from 'node:sqlite';
 import { apiError } from '../shared/errors.ts';
 import type {
-  CreateWorkflowGraphInput, HarnessId, Input, MemoryPatch, Role,
-  SaveWorkspaceProjectActionsInput, SceneCreateInput, SceneUpdateInput,
+  CreateWorkflowGraphInput, ExternalSessionCapturedMessage, ExternalSessionHarness, HarnessId, Input, MemoryPatch, Role,
+  SaveWorkspaceProjectActionsInput, SceneCreateInput, SceneUpdateInput, SessionStats,
   UpdateHarnessConfigInput, UpdateWorkflowGraphInput,
 } from '../shared/contract.ts';
 import { runWithBusyRetry } from './database-connection.ts';
-import type { StoredHarnessProbe } from './db.ts';
+import type { ExternalSessionLocalTurn, StoredHarnessProbe } from './db.ts';
 import { Store } from './db.ts';
+
+export type CommitTurnEventItem = {
+  role: Role;
+  eventType: string;
+  payload: object;
+  eventId?: string;
+  createdAt?: string;
+  /** 若为本轮助手消息，返回其 eventId 供外部会话回读绑定。 */
+  isAssistantMessage?: boolean;
+};
+
+export type CommitTurnExternalSync = {
+  turnId: string;
+  harnessId: ExternalSessionHarness;
+  externalId: string;
+  evidence: unknown;
+  local: ExternalSessionLocalTurn;
+  assistantContent: string;
+  completedSource?: {
+    messages: ExternalSessionCapturedMessage[];
+    userMessageId?: string;
+    sourceRevision?: string;
+    sourceCwd?: string;
+  };
+  sourceCheckDeferred: boolean;
+};
 
 export type DatabaseWriteOp =
   | { type: 'saveHarnessProbes'; records: Record<string, StoredHarnessProbe> }
   | { type: 'createSession'; input: Input<'session'> }
   | { type: 'updateSession'; id: string; input: Input<'sessionUpdate'> }
   | { type: 'deleteSession'; id: string }
-  | { type: 'appendEvent'; sessionId: string; role: Role; eventType: string; payload: object }
+  | { type: 'appendEvent'; sessionId: string; role: Role; eventType: string; payload: object; eventId?: string; createdAt?: string }
+  | { type: 'markHandoffDelivered'; sessionId: string; selectedIds: string[]; turnId: string }
+  | {
+      type: 'saveHarnessBinding';
+      sessionId: string;
+      harnessId: HarnessId;
+      externalSessionId: string;
+      syncedSeq?: number;
+      receiverVersion: number;
+      routeId?: string;
+    }
+  | {
+      type: 'saveSessionCompaction';
+      sessionId: string;
+      summaryText: string;
+      compactedBeforeSeq: number;
+      stats: SessionStats;
+      eventPayload: object;
+      eventId?: string;
+      createdAt?: string;
+    }
+  | {
+      type: 'commitTurnEvents';
+      sessionId: string;
+      events: CommitTurnEventItem[];
+      stats?: SessionStats;
+      markHandoffDelivered?: { selectedIds: string[]; turnId: string };
+      harnessBinding?: {
+        harnessId: HarnessId;
+        externalSessionId: string;
+        syncedSeq?: number;
+        receiverVersion: number;
+        routeId?: string;
+      };
+      externalSync?: CommitTurnExternalSync;
+    }
   | { type: 'editReview'; sessionId: string; input: Input<'reviewEdit'> }
   | { type: 'createWorkspace'; input: Input<'workspace'> }
   | { type: 'saveWorkspaceProjectActions'; id: string; input: SaveWorkspaceProjectActionsInput }
@@ -61,7 +122,82 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       db.deleteSession(op.id);
       return true;
     case 'appendEvent':
-      return db.append(op.sessionId, op.role, op.eventType, op.payload);
+      return db.append(op.sessionId, op.role, op.eventType, op.payload, op.eventId, op.createdAt);
+    case 'markHandoffDelivered':
+      db.markHandoffSelectionsDelivered(op.sessionId, op.selectedIds, op.turnId);
+      return true;
+    case 'saveHarnessBinding':
+      db.saveHarnessBinding(op.sessionId, op.harnessId, {
+        externalSessionId: op.externalSessionId,
+        lastSyncedSeq: op.syncedSeq ?? db.latestEventSeq(op.sessionId),
+        receiverVersion: op.receiverVersion,
+        routeId: op.routeId,
+      });
+      return true;
+    case 'saveSessionCompaction':
+      return db.transaction(() => {
+        db.saveSessionCompaction(op.sessionId, op.summaryText, op.compactedBeforeSeq, op.stats);
+        return db.append(op.sessionId, 'system', 'session_compacted', op.eventPayload, op.eventId, op.createdAt);
+      });
+    case 'commitTurnEvents':
+      return db.transaction(() => {
+        const eventIds: string[] = [];
+        let assistantEventId: string | undefined;
+        for (const item of op.events) {
+          const eventId = db.append(op.sessionId, item.role, item.eventType, item.payload, item.eventId, item.createdAt);
+          eventIds.push(eventId);
+          if (item.isAssistantMessage) assistantEventId = eventId;
+        }
+        if (op.stats) db.updateSessionStats(op.sessionId, op.stats);
+        if (op.harnessBinding) {
+          db.saveHarnessBinding(op.sessionId, op.harnessBinding.harnessId, {
+            externalSessionId: op.harnessBinding.externalSessionId,
+            lastSyncedSeq: op.harnessBinding.syncedSeq ?? db.latestEventSeq(op.sessionId),
+            receiverVersion: op.harnessBinding.receiverVersion,
+            routeId: op.harnessBinding.routeId,
+          });
+        }
+        if (op.markHandoffDelivered?.selectedIds.length) {
+          db.markHandoffSelectionsDelivered(
+            op.sessionId,
+            op.markHandoffDelivered.selectedIds,
+            op.markHandoffDelivered.turnId,
+          );
+        }
+        const ext = op.externalSync;
+        if (ext) {
+          if (ext.completedSource && !ext.sourceCheckDeferred) {
+            const local: ExternalSessionLocalTurn = {
+              ...ext.local,
+              ...(ext.completedSource.userMessageId ? { userSourceMessageId: ext.completedSource.userMessageId } : {}),
+              ...(assistantEventId ? { assistantEventId, assistantContent: ext.assistantContent } : {}),
+            };
+            const recorded = db.recordExternalSessionTurn(op.sessionId, ext.completedSource.messages, local);
+            const recordedIncomplete = Boolean(ext.assistantContent.trim()) && !recorded.assistantComplete;
+            if (!recordedIncomplete && ext.completedSource.sourceRevision) {
+              db.updateExternalSessionRevision(
+                op.sessionId,
+                ext.completedSource.sourceRevision,
+                ext.completedSource.sourceCwd,
+              );
+            }
+            if (recordedIncomplete) {
+              db.recordPendingExternalSessionTurn(
+                op.sessionId, ext.turnId, ext.harnessId, ext.externalId, ext.evidence, local,
+              );
+            }
+          } else if (ext.sourceCheckDeferred) {
+            const local: ExternalSessionLocalTurn = {
+              ...ext.local,
+              ...(assistantEventId ? { assistantEventId, assistantContent: ext.assistantContent } : {}),
+            };
+            db.recordPendingExternalSessionTurn(
+              op.sessionId, ext.turnId, ext.harnessId, ext.externalId, ext.evidence, local,
+            );
+          }
+        }
+        return { eventIds, assistantEventId };
+      });
     case 'editReview':
       return db.editReview(op.sessionId, op.input);
     case 'createWorkspace':

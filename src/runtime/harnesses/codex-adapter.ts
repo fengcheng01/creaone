@@ -10,7 +10,7 @@ import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
-import { engineConfigFile, hasCredentials, modelOptions, probeCli, resolveHarnessExecutable } from './registry.ts';
+import { engineConfigFile, hasCredentialsAsync, modelOptions, probeCli, resolveHarnessExecutable } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type {
   HarnessUsage, HarnessAdapter, HarnessExternalSessionSource, HarnessTurnCallbacks, HarnessTurnRequest,
@@ -867,12 +867,13 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
-    const authenticated = Boolean(process.env.OPENAI_API_KEY || hasCredentials(engineConfigFile('CODEX_HOME', '.codex', 'auth.json'),
-      auth => Boolean(auth.OPENAI_API_KEY || object(auth.tokens).access_token)));
+    const authenticated = Boolean(process.env.OPENAI_API_KEY) ||
+      await hasCredentialsAsync(engineConfigFile('CODEX_HOME', '.codex', 'auth.json'),
+        auth => Boolean(auth.OPENAI_API_KEY || object(auth.tokens).access_token));
     const info = await probeCli(this, 'codex', config, authenticated, signal);
     if (!info.available || !info.executablePath) return info;
     try {
-      const models = await this.usingConnection(info.executablePath, nativeConfigRevision(this.id), client => client.models(signal));
+      const models = await this.usingConnection(info.executablePath, await nativeConfigRevisionAsync(this.id), client => client.models(signal));
       const defaultModel = nativeConfiguredDefaultModel(this.id) || config.defaultModel ||
         models.find(model => model.isDefault)?.id || '';
       return { ...info, defaultModel, models: modelOptions(models, defaultModel) };

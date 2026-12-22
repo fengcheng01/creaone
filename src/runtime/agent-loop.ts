@@ -8,10 +8,12 @@ import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } f
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
-  ProjectActionId, ProjectActionResult, Publish, Risk, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
+  ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
@@ -265,6 +267,7 @@ function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, bu
 
 export class AgentLoop {
   private readonly store: Store;
+  private readonly writer?: DatabaseWriter;
   private readonly snapshots: Snapshots;
   private readonly models: Models;
   private readonly publish: Publish;
@@ -284,10 +287,11 @@ export class AgentLoop {
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
-    takeInstruction?: (sessionId: string, turnId: string) => string | undefined) {
+    takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
+    this.writer = writer;
     this.snapshots = snapshots;
     this.models = models;
     this.publish = publish;
@@ -295,9 +299,14 @@ export class AgentLoop {
     this.browser = browser;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
-    this.gate = gate ?? persistentPermissionGate(store, publish);
+    this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
     this.titles = new SessionTitleService({ store, models, publish, signal: this.shutdown.signal });
     this.backgroundSummaries = new BackgroundSummarizer({ store, models, signal: this.shutdown.signal });
+  }
+
+  private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
+    if (this.writer) return this.writer.enqueueAppend(sessionId, role, type, payload).eventId;
+    return this.store.append(sessionId, role, type, payload);
   }
 
   private acquireModelRequestSlot(providerId: string, kind: ModelRequestSlotKind, signal: AbortSignal) {
@@ -567,20 +576,35 @@ export class AgentLoop {
       status('failed', { detail: '模型未能生成会话摘要' });
       throw new ApiError(50001, '模型未能生成会话摘要，请重试');
     }
-    return this.applyCompaction(session, summaryText, compactedBeforeSeq, history, autoTurnId);
+    return await this.applyCompaction(session, summaryText, compactedBeforeSeq, history, autoTurnId);
   }
 
   /** 把一份已经得到的摘要落库并广播；同步压缩与后台预生成都走这里，保证产物一致。 */
-  private applyCompaction(session: Session, summaryText: string, compactedBeforeSeq: number,
-    history: ReturnType<typeof uncompressedMessages>, autoTurnId?: string): CompactSessionResult {
+  private async applyCompaction(session: Session, summaryText: string, compactedBeforeSeq: number,
+    history: ReturnType<typeof uncompressedMessages>, autoTurnId?: string): Promise<CompactSessionResult> {
     const sessionId = session.id;
     const stats = { ...session.stats, lastContextTokens: estimateTokens(summaryText) };
     const event = { sessionId, summaryText, compactedBeforeSeq, stats, ...(autoTurnId ? { auto: true } : {}) };
-    this.store.transaction(() => {
-      this.store.saveSessionCompaction(sessionId, summaryText, compactedBeforeSeq, stats);
-      this.store.append(sessionId, 'system', 'session_compacted', event);
-    });
-    this.publish('session_compacted', event, autoTurnId);
+    let eventId: string;
+    if (this.writer) {
+      eventId = randomUUID();
+      await this.writer.run({
+        type: 'saveSessionCompaction',
+        sessionId,
+        summaryText,
+        compactedBeforeSeq,
+        stats,
+        eventPayload: event,
+        eventId,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      eventId = this.store.transaction(() => {
+        this.store.saveSessionCompaction(sessionId, summaryText, compactedBeforeSeq, stats);
+        return this.store.append(sessionId, 'system', 'session_compacted', event);
+      });
+    }
+    this.publish('session_compacted', event, autoTurnId, eventId);
     this.publish('turn_metrics', { sessionId, turnId: autoTurnId ?? history.at(-1)!.turnId, stats });
     // 游标已经前移：取消仍在途的旧后台摘要并清空缓存，防止旧游标结果迟到回写。
     this.backgroundSummaries.cancelInFlight(sessionId);
@@ -601,8 +625,8 @@ export class AgentLoop {
   recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export' | 'restore' | 'copy') {
     const { id, filePath, isNew, additions, deletions, diffText } = snapshot;
     const event = { sessionId, turnId, source, snapshot: { id, filePath, isNew, additions, deletions, diffText } };
-    this.store.append(sessionId, 'tool', 'snapshot_created', event);
-    this.publish('snapshot_created', event);
+    const eventId = this.appendEvent(sessionId, 'tool', 'snapshot_created', event);
+    this.publish('snapshot_created', event, undefined, eventId);
   }
 
   abort(sessionId: string) {
@@ -659,8 +683,8 @@ export class AgentLoop {
     };
     try {
       const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
-      this.store.append(sessionId, 'system', 'turn_started', started);
-      this.publish('turn_started', started);
+      const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
+      this.publish('turn_started', started, undefined, startedEventId);
       const handoffPrefix = options.beforeTurn ? await options.beforeTurn() : options.handoffPrefix;
       signal.throwIfAborted();
       let cursor = session.compactedBeforeSeq ?? 0;
@@ -674,7 +698,7 @@ export class AgentLoop {
           : undefined;
         if (cached) {
           // 复用后台摘要时按实际请求无条件记账，不用非零 Token 推断调用次数。
-          const applied = this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId);
+          const applied = await this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId);
           if (this.usage) {
             this.usage.before(scope, 'compaction');
             this.usage.record(scope, 'compaction', {
@@ -895,12 +919,10 @@ export class AgentLoop {
                 const failure = {
                   ...common, ok: false, code: 40001, summary: toolFailureSummary(part.error), output: null, durationMs: 0,
                 };
-                this.store.transaction(() => {
-                  this.store.append(sessionId, 'tool', 'tool_call', call);
-                  this.store.append(sessionId, 'tool', 'tool_result', failure);
-                });
-                this.publish('tool_call', call);
-                this.publish('tool_result', failure);
+                const callEventId = this.appendEvent(sessionId, 'tool', 'tool_call', call);
+                const resultEventId = this.appendEvent(sessionId, 'tool', 'tool_result', failure);
+                this.publish('tool_call', call, undefined, callEventId);
+                this.publish('tool_result', failure, undefined, resultEventId);
               }
               if (part.type === 'text-delta' && part.text) {
                 emitText(part.text, separateOnStart && !stepText);
@@ -1010,7 +1032,7 @@ export class AgentLoop {
       stats = { ...stats, rounds: stats.rounds + 1 };
       await afterTurn();
       signal.throwIfAborted();
-      this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
+      await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
       if (stats.contextWindow > 0 && stats.lastContextTokens / stats.contextWindow >= 0.75) {
@@ -1035,19 +1057,48 @@ export class AgentLoop {
         checkpointFailed = true;
       }
       if (controller.signal.aborted && !checkpointFailed) {
-        this.finish(turn, text, reasoning, 'aborted', stats);
+        await this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
         const { code, message } = apiError(error);
         const event = { ...scope, code, message };
-        this.store.transaction(() => {
-          this.persistOutput(turn, text, reasoning);
-          this.store.updateSessionStats(sessionId, stats);
-          this.store.append(sessionId, 'system', 'turn_error', event);
-        });
+        let terminalEventId: string;
+        if (this.writer) {
+          const events = this.outputEvents(turn, text, reasoning);
+          terminalEventId = randomUUID();
+          events.push({
+            role: 'system',
+            eventType: 'turn_error',
+            payload: event,
+            eventId: terminalEventId,
+            createdAt: new Date().toISOString(),
+          });
+          await this.writer.run({ type: 'commitTurnEvents', sessionId, events, stats });
+        } else {
+          terminalEventId = this.store.transaction(() => {
+            this.persistOutput(turn, text, reasoning);
+            this.store.updateSessionStats(sessionId, stats);
+            return this.store.append(sessionId, 'system', 'turn_error', event);
+          });
+        }
         this.publish('turn_metrics', { ...scope, stats });
-        this.publish('turn_error', event);
+        this.publish('turn_error', event, undefined, terminalEventId);
       }
     }
+  }
+
+  private outputEvents({ turnId }: Turn, text: string, reasoning: string, stepLimitReached = false): CommitTurnEventItem[] {
+    const events: CommitTurnEventItem[] = [];
+    if (reasoning) {
+      events.push({ role: 'assistant', eventType: 'reasoning_delta', payload: { turnId, delta: reasoning } });
+    }
+    if (text.trim()) {
+      events.push({
+        role: 'assistant',
+        eventType: 'assistant_message',
+        payload: { turnId, content: text, ...(stepLimitReached ? { stepLimitReached } : {}) },
+      });
+    }
+    return events;
   }
 
   private persistOutput({ session, turnId }: Turn, text: string, reasoning: string, stepLimitReached = false) {
@@ -1057,16 +1108,30 @@ export class AgentLoop {
     });
   }
 
-  private finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
+  private async finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
     const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}) };
-    this.store.transaction(() => {
-      this.persistOutput(turn, text, reasoning, stepLimitReached);
-      this.store.updateSessionStats(turn.session.id, stats);
-      this.store.append(turn.session.id, 'system', 'turn_completed', event);
-    });
+    let terminalEventId: string;
+    if (this.writer) {
+      const events = this.outputEvents(turn, text, reasoning, stepLimitReached);
+      terminalEventId = randomUUID();
+      events.push({
+        role: 'system',
+        eventType: 'turn_completed',
+        payload: event,
+        eventId: terminalEventId,
+        createdAt: new Date().toISOString(),
+      });
+      await this.writer.run({ type: 'commitTurnEvents', sessionId: turn.session.id, events, stats });
+    } else {
+      terminalEventId = this.store.transaction(() => {
+        this.persistOutput(turn, text, reasoning, stepLimitReached);
+        this.store.updateSessionStats(turn.session.id, stats);
+        return this.store.append(turn.session.id, 'system', 'turn_completed', event);
+      });
+    }
     this.publish('turn_metrics', metrics);
-    this.publish('turn_completed', event);
+    this.publish('turn_completed', event, undefined, terminalEventId);
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
@@ -1148,7 +1213,7 @@ export class AgentLoop {
             const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
             if (worker) worker.callbacks.emit('tool_call', call);
             else {
-              const callEventId = this.store.append(session.id, 'tool', 'tool_call', call);
+              const callEventId = this.appendEvent(session.id, 'tool', 'tool_call', call);
               this.publish('tool_call', call, undefined, callEventId);
             }
           }
@@ -1350,7 +1415,7 @@ export class AgentLoop {
         const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure, durationMs: Date.now() - started };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
-          const resultEventId = this.store.append(session.id, 'tool', 'tool_result', result);
+          const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
           this.publish('tool_result', result, undefined, resultEventId);
         }
         return { ok, summary, output, ...failure };
@@ -1419,8 +1484,8 @@ export class AgentLoop {
       onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot, 'export') };
     const officeEnabled = enabledPlugins.has('office-suite');
     const emit = (event: ArtifactPreviewPayload) => {
-      const eventId = this.store.append(session.id, 'tool', 'artifact_preview', event);
-      this.publish('artifact_preview', { ...event, eventId });
+      const eventId = this.appendEvent(session.id, 'tool', 'artifact_preview', event);
+      this.publish('artifact_preview', { ...event, eventId }, undefined, eventId);
       return { title: event.payload.title, kind: event.kind };
     };
     if (officeEnabled) {
@@ -1451,12 +1516,12 @@ export class AgentLoop {
         usage: this.usage, signal: AbortSignal.any([signal, turn.subagentController.signal]),
         acquireSlot: subagentSignal => this.acquireModelRequestSlot(providerId, 'background', subagentSignal),
         started: event => {
-          this.store.append(session.id, 'tool', 'subagent_started', event);
-          this.publish('subagent_started', event);
+          const eventId = this.appendEvent(session.id, 'tool', 'subagent_started', event);
+          this.publish('subagent_started', event, undefined, eventId);
         },
         completed: event => {
-          this.store.append(session.id, 'tool', 'subagent_completed', event);
-          this.publish('subagent_completed', event);
+          const eventId = this.appendEvent(session.id, 'tool', 'subagent_completed', event);
+          this.publish('subagent_completed', event, undefined, eventId);
         },
       });
       turn.subagents.add(task);
@@ -1598,7 +1663,7 @@ export class AgentLoop {
     const currentNpm = npmAction ? npmProjectActionContext(actionId, projectRoot) : undefined;
     if (worker) worker.callbacks.emit('tool_call', call);
     else {
-      const callEventId = this.store.append(sessionId, 'tool', 'tool_call', call);
+      const callEventId = this.appendEvent(sessionId, 'tool', 'tool_call', call);
       this.publish('tool_call', call, undefined, callEventId);
     }
     let output: ProjectActionResult;
@@ -1699,7 +1764,7 @@ export class AgentLoop {
     const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: Date.now() - started };
     if (worker) worker.callbacks.emit('tool_result', event);
     else {
-      const resultEventId = this.store.append(sessionId, 'tool', 'tool_result', event);
+      const resultEventId = this.appendEvent(sessionId, 'tool', 'tool_result', event);
       this.publish('tool_result', event, undefined, resultEventId);
     }
     return response;

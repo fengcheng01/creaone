@@ -1641,6 +1641,7 @@ class CreaOneApiClient {
       onApprovalResolved?: (p: SseApprovalResolvedPayload) => void;
       onSnapshotCreated?: (p: SseSnapshotCreatedPayload) => void;
       onSessionTitleUpdated?: (p: SseSessionTitleUpdatedPayload) => void;
+      onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
@@ -1701,6 +1702,7 @@ class CreaOneApiClient {
     bind("approval_resolved", handlers.onApprovalResolved);
     bind("snapshot_created", handlers.onSnapshotCreated);
     bind("session_title_updated", handlers.onSessionTitleUpdated);
+    bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
     bind("task_usage", handlers.onTaskUsage);

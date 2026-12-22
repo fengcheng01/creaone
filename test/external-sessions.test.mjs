@@ -12,6 +12,16 @@ import { Store } from '../src/storage/db.ts';
 
 const profileKey = 'a'.repeat(32);
 
+/** 等待会话当前轮次完成终态落库并释放外部会话锁。 */
+async function waitTurnSettled(request, sessionId) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const snap = await request(`/sessions/${sessionId}/turn-input`);
+    if (snap.code === 0 && snap.data?.turn === null) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`等待会话 ${sessionId} 轮次落盘超时`);
+}
+
 function createSource(cwd, initialMessages) {
   const state = {
     cwd,
@@ -642,6 +652,7 @@ test('继续原会话绑定原 ID，不重发旧历史，并在源时间线变�
   assert.equal(source.state.runCalls, 1);
   assert.equal(source.state.seenRequests[0].externalSessionId, 'source-thread-1');
   assert.equal(source.state.seenRequests[0].handoffPrefix, undefined);
+  await waitTurnSettled(request, imported.data.session.id);
 
   source.state.revision = 'revision-external-change';
   source.state.messages = [...source.state.messages, {
@@ -720,6 +731,7 @@ test('续聊只登记本次原生轮次，回读前交错的另一窗口消息�
   assert.equal(source.state.runCalls, 1);
   assert.equal(source.state.captureCalls, 1);
   assert.equal(source.state.messages.length, 5);
+  await waitTurnSettled(request, sessionId);
 
   const synchronized = await request('/external-sessions/import', 'POST', {
     ...ref, mode: 'resume', workspaceId: workspace.data.id,
@@ -827,6 +839,7 @@ test('原线程没有并发变化时推进到本次精确轮次版本，下一�
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(source.state.captureCalls, 1);
+  await waitTurnSettled(request, sessionId);
 
   const second = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '第二条续聊' });
   assert.equal(second.code, 0, second.message);
@@ -979,6 +992,7 @@ test('已绑定会话可同步追加历史并恢复续接，历史被改写时�
   }
   assert.equal(source.state.runCalls, 1);
   assert.equal(source.state.seenRequests[0].externalSessionId, 'source-thread-1');
+  await waitTurnSettled(request, sessionId);
 
   source.state.messages[1] = { ...source.state.messages[1], content: '已改写的旧回复' };
   source.state.revision = 'revision-3';
@@ -1475,6 +1489,7 @@ test('本地续聊写回的历史被原线程删除后拒绝重新绑定', { tim
   for (let attempt = 0; attempt < 100 && source.state.messages.length < 4; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
+  await waitTurnSettled(request, sessionId);
   source.state.messages = source.state.messages.filter(message => !message.turnId?.startsWith('turn-local-'));
   source.state.revision = 'revision-deleted-local';
   const rejected = await request('/external-sessions/import', 'POST', {
@@ -1648,6 +1663,7 @@ test('多段助手消息按同轮正文关联到原事件，不因分段和空�
   for (let attempt = 0; attempt < 100 && source.state.captureCalls === 0; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
+  await waitTurnSettled(request, sessionId);
   const synchronized = await request('/external-sessions/import', 'POST', {
     ...ref, mode: 'resume', workspaceId: workspace.data.id,
   });
@@ -1686,6 +1702,7 @@ test('同 ID 的未完成回答只在明确前缀补全时更新原事件，正�
   for (let attempt = 0; attempt < 100 && source.state.captureCalls === 0; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
+  await waitTurnSettled(request, sessionId);
   const assistant = source.state.messages.find(message =>
     message.turnId?.startsWith('turn-local-') && message.role === 'assistant');
   assistant.content = '前半后半';
@@ -1731,6 +1748,7 @@ test('回读暂时只有用户消息时保留原轮次，补齐回复后不拆�
   for (let attempt = 0; attempt < 100 && source.state.captureCalls < 1; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
+  await waitTurnSettled(request, sessionId);
   const synchronized = await request('/external-sessions/import', 'POST', {
     ...ref, mode: 'resume', workspaceId: workspace.data.id,
   });

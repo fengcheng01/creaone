@@ -1,6 +1,25 @@
+import { randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
+import type { Role } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { DatabaseWriteOp } from './database-write-worker.ts';
+
+function sessionIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
+  switch (op.type) {
+    case 'appendEvent':
+    case 'commitTurnEvents':
+    case 'markHandoffDelivered':
+    case 'saveHarnessBinding':
+    case 'saveSessionCompaction':
+    case 'editReview':
+      return op.sessionId;
+    case 'updateSession':
+    case 'deleteSession':
+      return op.id;
+    default:
+      return undefined;
+  }
+}
 
 export interface DatabaseWriterOptions {
   /** Worker 连接内部忙等待超时（毫秒），默认 50ms，配合异步指数退避避免锁阻塞。 */
@@ -33,6 +52,8 @@ export class DatabaseWriter {
   private worker?: Worker;
   private current?: PendingWrite;
   private readonly queue: PendingWrite[] = [];
+  private readonly pendingBySession = new Map<string, Set<Promise<unknown>>>();
+  private readonly sessionErrors = new Map<string, Error>();
   private nextId = 1;
   private closed = false;
   private closing?: Promise<void>;
@@ -98,7 +119,8 @@ export class DatabaseWriter {
   run<T = unknown>(op: DatabaseWriteOp, signal?: AbortSignal): Promise<T> {
     if (this.closed) return Promise.reject(new Error('数据库写入线程已关闭'));
     signal?.throwIfAborted();
-    return new Promise<T>((resolve, reject) => {
+    const sessionId = sessionIdOfWriteOp(op);
+    const promise = new Promise<T>((resolve, reject) => {
       const item: PendingWrite = {
         id: this.nextId++,
         op,
@@ -126,6 +148,84 @@ export class DatabaseWriter {
       this.queue.push(item);
       this.pump();
     });
+    if (sessionId) {
+      let set = this.pendingBySession.get(sessionId);
+      if (!set) {
+        set = new Set();
+        this.pendingBySession.set(sessionId, set);
+      }
+      set.add(promise);
+      const cleanup = () => {
+        const current = this.pendingBySession.get(sessionId);
+        current?.delete(promise);
+        if (current && current.size === 0) this.pendingBySession.delete(sessionId);
+      };
+      promise.then(cleanup, error => {
+        cleanup();
+        this.sessionErrors.set(sessionId, error as Error);
+      });
+    }
+    return promise;
+  }
+
+  /** 将写操作异步入队而不阻塞当前调用栈（保留 FIFO 顺序）。 */
+  enqueue(op: DatabaseWriteOp): Promise<unknown> {
+    const persisted = this.run(op);
+    persisted.catch(() => {
+      // 后台入队错误会在 flush 或后续终态事务中被感知，这里防止未处理的拒绝警告。
+    });
+    return persisted;
+  }
+
+  /**
+   * 同步分配事件 ID 与时间戳并异步入队写入：SSE 可立即以同一 eventId 推送，
+   * 落库在 Worker 线程内按严格 FIFO 顺序完成，不阻塞主进程事件循环。
+   */
+  enqueueAppend(
+    sessionId: string,
+    role: Role,
+    eventType: string,
+    payload: object,
+    fixedEventId?: string,
+    fixedCreatedAt?: string,
+  ): { eventId: string; createdAt: string; persisted: Promise<string> } {
+    const eventId = fixedEventId ?? randomUUID();
+    const createdAt = fixedCreatedAt ?? new Date().toISOString();
+    const persisted = this.run<string>({
+      type: 'appendEvent',
+      sessionId,
+      role,
+      eventType,
+      payload,
+      eventId,
+      createdAt,
+    });
+    persisted.catch(() => {
+      // 防未处理拒绝；调用方如需感知落盘失败可 await persisted 或 flush(sessionId)。
+    });
+    return { eventId, createdAt, persisted };
+  }
+
+  /** 等待指定会话（或全部）已在途/排队的写入任务落盘完成，保证读写一致性。 */
+  async flush(sessionId?: string): Promise<void> {
+    if (sessionId) {
+      while (true) {
+        const set = this.pendingBySession.get(sessionId);
+        if (!set || set.size === 0) break;
+        await Promise.allSettled([...set]);
+      }
+      return;
+    }
+    while (this.current || this.queue.length > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, 5));
+    }
+  }
+
+  /** 取出并清除某会话最近一次后台异步写入失败错误（若有）。 */
+  takeSessionError(sessionId: string): Error | undefined {
+    const error = this.sessionErrors.get(sessionId);
+    if (error) this.sessionErrors.delete(sessionId);
+    return error;
   }
 
   /** 等待所有在途与排队写入完成后关闭 Worker，确保不丢数据。 */

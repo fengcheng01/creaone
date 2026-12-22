@@ -1804,6 +1804,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     streamBatchRef.current = streamBatch;
 
     let connected = false;
+    let harnessUpdateTimer: number | null = null;
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
       onOpen: () => {
         if (activeSessionIdRef.current !== sid) return;
@@ -2291,6 +2292,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           prev.map((s) => (s.id === p.sessionId ? { ...s, title: p.title } : s))
         );
       },
+      onHarnessesUpdated: () => {
+        if (harnessUpdateTimer !== null) return;
+        harnessUpdateTimer = window.setTimeout(() => {
+          harnessUpdateTimer = null;
+          void syncHarnessListRef.current();
+        }, 150);
+      },
       onTurnMetrics: (p) => {
         if (p.stats.tokensPerSec > 0) {
           streamHasServerMetricsRef.current = true;
@@ -2675,6 +2683,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
 
     return () => {
+      if (harnessUpdateTimer !== null) {
+        window.clearTimeout(harnessUpdateTimer);
+        harnessUpdateTimer = null;
+      }
       unsubscribe();
       if (activeSessionIdRef.current === sid) {
         // 同一会话内重连（如运行时恢复）：先应用攒下的增量，不丢文本。

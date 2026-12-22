@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { dataHome, expandHostPath, hostPathProtection, realHostPath, within } from '../../platform/paths.ts';
 import {
-  agentCliEnvironment, resolveCliExecutable, runProcess, spawnCliProcess,
+  agentCliEnvironment, agentCliEnvironmentAsync, resolveCliExecutable, runProcess, spawnCliProcess,
 } from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
 import type {
@@ -36,7 +36,7 @@ import {
   resolveDshPermissionPolicy,
 } from './acp-shared-model.ts';
 import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
-import { modelOptions, resolveHarnessExecutable } from './registry.ts';
+import { modelOptions, resolveHarnessExecutableAsync } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
@@ -503,6 +503,13 @@ function environment(overrides: Record<string, string>): NodeJS.ProcessEnv {
   return Object.fromEntries(new Map(entries.map(entry => [entry[0].toUpperCase(), entry])).values());
 }
 
+/** 异步构造子进程环境，供后台探测路径避免同步扫描 PATH 与 npm 前缀。 */
+async function environmentAsync(overrides: Record<string, string>): Promise<NodeJS.ProcessEnv> {
+  if (process.platform !== 'win32') return agentCliEnvironmentAsync({ ...process.env, ...overrides });
+  const entries = [...Object.entries(process.env), ...Object.entries(overrides)];
+  return Object.fromEntries(new Map(entries.map(entry => [entry[0].toUpperCase(), entry])).values());
+}
+
 function prepareGeminiNotificationIsolation(baseEnv: NodeJS.ProcessEnv) {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-gemini-hooks-'));
   const settings = join(directory, 'system-settings.json');
@@ -617,7 +624,7 @@ export class AcpAdapter implements HarnessAdapter {
       // 内置引擎的 acp 子命令可能忽略 --version，或者启动协议服务。
       const args = this.id.startsWith('acp-') ? this.config.args : [];
       const probe = await runProcess(executablePath, [...args, '--version'], homedir(), signal, 3500,
-        environment(this.config.readEnv?.() ?? {}));
+        await environmentAsync(this.config.readEnv?.() ?? {}));
       if (probe.exitCode !== 0) return null;
       const output = `${probe.stdout}\n${probe.stderr}`;
       return cliVersion(output);
@@ -631,7 +638,7 @@ export class AcpAdapter implements HarnessAdapter {
     signal.throwIfAborted();
     const configuredPath = config.executablePath ?? '';
     const defaultModel = config.defaultModel ?? '';
-    const executablePath = resolveHarnessExecutable(this.id, {
+    const executablePath = await resolveHarnessExecutableAsync(this.id, {
       ...config, command: this.config.command,
     } as HarnessRuntimeConfig);
     const qoderPreset = this.config.presetId === 'qoder' || this.config.presetId === 'qoder-cn';
@@ -653,7 +660,8 @@ export class AcpAdapter implements HarnessAdapter {
       if (this.omp) {
         const aliased = /(?:^|[/\\])pi(?:\.(?:exe|cmd|bat))?$/iu.test(executablePath);
         try {
-          const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500, environment(this.config.readEnv?.() ?? {}));
+          const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500,
+            await environmentAsync(this.config.readEnv?.() ?? {}));
           const raw = (probe.stdout + '\n' + probe.stderr).trim();
           if (probe.exitCode === 126 || probe.exitCode === 127) {
             canConnect = false;
@@ -687,7 +695,7 @@ export class AcpAdapter implements HarnessAdapter {
         let openCodeRuntime: ReturnType<typeof prepareOpenCodeNotificationIsolation> | undefined;
         let geminiRuntime: ReturnType<typeof prepareGeminiNotificationIsolation> | undefined;
         try {
-          const baseEnv = environment(this.config.readEnv?.() ?? {});
+          const baseEnv = await environmentAsync(this.config.readEnv?.() ?? {});
           let runtimeEnv: NodeJS.ProcessEnv | undefined;
           if (this.config.presetId === 'opencode') {
             openCodeRuntime = prepareOpenCodeNotificationIsolation(baseEnv, homedir());

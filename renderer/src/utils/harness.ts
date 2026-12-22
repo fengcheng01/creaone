@@ -1298,6 +1298,7 @@ export function projectEventsToChatEntries(
   const entries: ChatEntry[] = [];
   const turnEntryMap = new Map<string, ChatEntry>();
   const endedEntries = new Set<ChatEntry>();
+  const endedTurnIds = new Set<string>();
 
   /** 获取或创建与 turnId 关联的助手条目 */
   const ensureAssistantEntry = (turnId: string | undefined, createdAt: string, eventSeq?: number): ChatEntry => {
@@ -1646,6 +1647,7 @@ export function projectEventsToChatEntries(
       entry.isStreaming = false;
       entry.endedAt = ev.createdAt;
       endedEntries.add(entry);
+      if (turnId) endedTurnIds.add(turnId);
       continue;
     }
 
@@ -1657,6 +1659,7 @@ export function projectEventsToChatEntries(
       entry.isStreaming = false;
       entry.endedAt = ev.createdAt;
       endedEntries.add(entry);
+      if (turnId) endedTurnIds.add(turnId);
       continue;
     }
 
@@ -1706,21 +1709,22 @@ export function projectEventsToChatEntries(
     }
   }
 
-  // 对已结束轮次内仍无 approval_resolved 的遗留待审批事件自动收敛，避免重放产生永久 pending 僵尸卡
-  const withDeferred = deferredActivityTurns
+  // 先收敛已结束轮次（同时按引用与稳定 turnId 判定），再挂载延后活动标记，避免复制对象导致漏收敛。
+  const settled = endedEntries.size > 0 || endedTurnIds.size > 0
     ? entries.map((entry) => {
+      const isEnded = endedEntries.has(entry) || Boolean(entry.turnId && endedTurnIds.has(entry.turnId));
+      if (!isEnded) return entry;
+      return settleEndedTurnTraces(settleEndedTurnApprovals(entry));
+    })
+    : entries;
+  const projected = deferredActivityTurns
+    ? settled.map((entry) => {
       if (entry.role !== "assistant" || !entry.turnId) return entry;
       const summary = deferredActivityTurns[entry.turnId];
       if (!summary) return entry;
       return { ...entry, deferredActivity: { turnId: entry.turnId, ...summary } };
     })
-    : entries;
-  const projected = endedEntries.size > 0
-    ? withDeferred.map((entry) => {
-      if (!endedEntries.has(entry)) return entry;
-      return settleEndedTurnTraces(settleEndedTurnApprovals(entry));
-    })
-    : withDeferred;
+    : settled;
 
   return mergeHarnessHandoffEntries(projected);
 }

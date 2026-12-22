@@ -61,6 +61,36 @@ export function estimateSnapshotBytes(snapshot: SessionMessageSnapshot): number 
   return bytes;
 }
 
+function isValidHistoryCursorEntry(entry: ChatEntry): boolean {
+  return (
+    entry.role === "user" &&
+    (!entry.type || entry.type === "user_message") &&
+    !entry.id.startsWith("user-opt-") &&
+    typeof entry.eventSeq === "number" &&
+    Number.isFinite(entry.eventSeq) &&
+    entry.eventSeq > 0
+  );
+}
+
+function earliestUserSeq(groups: readonly (readonly ChatEntry[])[]): number | null {
+  let min: number | null = null;
+  for (const group of groups) {
+    for (const entry of group) {
+      if (!isValidHistoryCursorEntry(entry)) continue;
+      const seq = entry.eventSeq!;
+      if (min === null || seq < min) min = seq;
+    }
+  }
+  return min;
+}
+
+/** 裁掉最早保留 user_message 游标之前的孤立前导条目，保证与服务端 seq < before 严格衔接。 */
+function trimLeadingBefore(entries: readonly ChatEntry[], minSeq: number): ChatEntry[] {
+  const startIndex = entries.findIndex(entry => typeof entry.eventSeq === "number" && entry.eventSeq >= minSeq);
+  if (startIndex < 0) return [];
+  return startIndex === 0 ? [...entries] : entries.slice(startIndex);
+}
+
 /**
  * 当前进程内的会话消息 LRU，同时限制最大会话数与总字节预算。
  * 超大单会话自动裁剪较早的 history.pages（保留 before 游标以便向上翻页）。
@@ -93,19 +123,23 @@ export class SessionMessageCache {
 
     let stored = snapshot;
     let bytes = estimateSnapshotBytes(stored);
-    // 若单条会话超出总字节预算，按最旧历史页顺序裁剪，并把 before 游标指向被裁剪的最早消息序号。
+    // 若单条会话超出总字节预算，按最旧历史页顺序裁剪，并把 before 游标更新为最早保留的有效 user_message 序号。
     if (bytes > this.maxTotalBytes && stored.history.pages.length > 0) {
-      const remainingPages = [...stored.history.pages];
+      let remainingPages = [...stored.history.pages];
+      let liveEntries = stored.liveEntries;
       let before = stored.history.before;
       while (remainingPages.length > 0 && bytes > this.maxTotalBytes) {
-        const dropped = remainingPages.shift()!;
-        const droppedSeq = remainingPages[0]?.find(entry => typeof entry.eventSeq === "number")?.eventSeq
-          ?? stored.liveEntries.find(entry => typeof entry.eventSeq === "number")?.eventSeq
-          ?? dropped.find(entry => typeof entry.eventSeq === "number")?.eventSeq;
-        if (typeof droppedSeq === "number") {
-          before = before === null ? droppedSeq : Math.min(before, droppedSeq);
+        const candidatePages = remainingPages.slice(1);
+        const nextBefore = earliestUserSeq([...candidatePages, liveEntries]);
+        if (nextBefore === null) break;
+        remainingPages = candidatePages
+          .map(page => trimLeadingBefore(page, nextBefore))
+          .filter(page => page.length > 0);
+        if (remainingPages.length === 0) {
+          liveEntries = trimLeadingBefore(liveEntries, nextBefore);
         }
-        stored = { liveEntries: stored.liveEntries, history: { before, pages: remainingPages } };
+        before = nextBefore;
+        stored = { liveEntries, history: { before, pages: remainingPages } };
         bytes = estimateSnapshotBytes(stored);
       }
     }

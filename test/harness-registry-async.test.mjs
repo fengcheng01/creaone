@@ -110,3 +110,79 @@ test('withFsTimeout 超时后及时拒绝而不挂起', async () => {
     /文件探测超时/u,
   );
 });
+
+test('HarnessRegistry.onProbed 仅在后台复检摘要实质变化时触发，仅 checkedAt 变化不重复通知', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-reg-onprobed-')));
+  try {
+    const fakeExe = join(dir, process.platform === 'win32' ? 'fake.cmd' : 'fake');
+    writeFileSync(fakeExe, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+    const cache = new Map();
+    const probedEvents = [];
+    const oldCheckedAt = new Date(Date.now() - 60_000).toISOString();
+
+    const baseCapabilities = {
+      supportsResume: true, supportsStreaming: true, supportsTools: true,
+      supportsImages: false, supportsWriteWorker: false,
+    };
+    const makeInfo = (id, version, checkedAt = oldCheckedAt) => ({
+      id, name: id, kind: 'builtin', available: true, authenticated: true, nativeAuthenticated: true,
+      executablePath: fakeExe, configuredPath: '', defaultModel: 'm1', models: [{ id: 'm1', label: 'm1' }],
+      version, reason: null, checkedAt, capabilities: baseCapabilities,
+    });
+
+    cache.set('unchanged-agent', {
+      fingerprint: 'stale-1',
+      configFingerprint: JSON.stringify([VERSION, process.platform, 'unchanged-agent', { command: 'unchanged-agent' }, false]),
+      info: makeInfo('unchanged-agent', '1.0.0'),
+    });
+    cache.set('changed-agent', {
+      fingerprint: 'stale-2',
+      configFingerprint: JSON.stringify([VERSION, process.platform, 'changed-agent', { command: 'changed-agent' }, false]),
+      info: makeInfo('changed-agent', '1.0.0'),
+    });
+
+    let doneCount = 0;
+    const registry = new HarnessRegistry(
+      [
+        {
+          id: 'unchanged-agent', name: 'unchanged-agent', kind: 'builtin', capabilities: baseCapabilities,
+          probe: async () => {
+            doneCount += 1;
+            return makeInfo('unchanged-agent', '1.0.0', new Date().toISOString());
+          },
+          run: async () => {},
+        },
+        {
+          id: 'changed-agent', name: 'changed-agent', kind: 'builtin', capabilities: baseCapabilities,
+          probe: async () => {
+            doneCount += 1;
+            return makeInfo('changed-agent', '2.0.0', new Date().toISOString());
+          },
+          run: async () => {},
+        },
+      ],
+      id => ({ command: id }),
+      {
+        refreshAfterMs: 1_000,
+        probeCache: {
+          get: id => cache.get(id),
+          set: (id, rec) => cache.set(id, rec),
+          remove: id => cache.delete(id),
+        },
+        resolveExecutableAsync: async () => fakeExe,
+        onProbed: info => probedEvents.push({ id: info.id, version: info.version }),
+      },
+    );
+
+    const list = await registry.list();
+    assert.equal(list.length, 2);
+    for (let i = 0; i < 60 && doneCount < 2; i++) await delay(20);
+    await delay(30);
+
+    assert.equal(doneCount, 2, '两个过期缓存都应触发后台复检');
+    assert.deepEqual(probedEvents, [{ id: 'changed-agent', version: '2.0.0' }], '只有摘要实质变化的引擎才触发 onProbed');
+    await registry.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

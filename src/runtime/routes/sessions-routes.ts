@@ -215,9 +215,9 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       }
       return true;
     }
-    if (action === 'args' || action === 'output') { send(res, toolDetail(store, id, nested, action)); return true; }
-    if (action === 'table') { send(res, tableDetail(store, id, nested)); return true; }
-    if (action === 'diff') { send(res, diffDetail(store, id, nested, url.searchParams)); return true; }
+    if (action === 'args' || action === 'output') { if (writer) await writer.flush(id); send(res, toolDetail(store, id, nested, action)); return true; }
+    if (action === 'table') { if (writer) await writer.flush(id); send(res, tableDetail(store, id, nested)); return true; }
+    if (action === 'diff') { if (writer) await writer.flush(id); send(res, diffDetail(store, id, nested, url.searchParams)); return true; }
   }
   // 停止当前轮并发送的操作进度：断线重试、重复提交与重连时按请求标识查询和处理。
   if (id && action === 'turn-input' && nested === 'operations' && operation) {
@@ -247,6 +247,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       store.session(id);
       const value = url.searchParams.get(action === 'versions' ? 'path' : 'turnId');
       if (!value || value.length > 4096) throw badRequest();
+      if (writer) await writer.flush(id);
       const result = await queryDatabase(res, action === 'versions'
         ? { type: 'versions', sessionId: id, path: value }
         : { type: 'sourceTurn', sessionId: id, turnId: value });
@@ -256,6 +257,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     }
     if (method === 'GET' && action === 'files') {
       store.session(id);
+      if (writer) await writer.flush(id);
       const catalog = await queryDatabase(res, { type: 'files', sessionId: id });
       store.session(id);
       send(res, catalog);
@@ -270,6 +272,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
             String(parsed) !== cursor) throw badRequest();
         before = parsed;
       }
+      if (writer) await writer.flush(id);
       // 用户打开会话（首次页）时补偿此前写入时间线失败的编排总结；失败记录保留脱敏错误码与重试次数。
       if (cursor === null) pipeline.recoverWorkflowChatDeliveries(id);
       const page = store.historyPage(id, before, compact);
@@ -291,10 +294,11 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       const rawOffset = Number(url.searchParams.get('offset') ?? '0');
       const rawLimit = Number(url.searchParams.get('limit') ?? '80');
       if (!Number.isFinite(rawOffset) || rawOffset < 0 || !Number.isFinite(rawLimit) || rawLimit < 1) throw badRequest();
+      if (writer) await writer.flush(id);
       send(res, store.turnActivityPage(id, turnId, rawOffset, rawLimit));
       return true;
     }
-    if (method === 'GET' && action === 'events') { send(res, store.workbenchEvents(id)); return true; }
+    if (method === 'GET' && action === 'events') { if (writer) await writer.flush(id); send(res, store.workbenchEvents(id)); return true; }
     if (method === 'GET' && action === 'handoff-options') {
       assertSessionAvailable(id);
       send(res, agent.handoffOptions(id));

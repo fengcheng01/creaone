@@ -9,7 +9,7 @@ import type {
   GetSessionInfoOptions, GetSessionMessagesOptions, ListSessionsOptions, Options, SDKSessionInfo, SDKUserMessage,
   SessionMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { agentCliEnvironment, runProcess, spawnCliProcess } from '../../platform/process.ts';
+import { agentCliEnvironmentAsync, runProcess, spawnCliProcess } from '../../platform/process.ts';
 import type {
   ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
@@ -18,7 +18,7 @@ import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
-import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
+import { engineConfigFile, hasCredentialsAsync, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type {
   HarnessAdapter, HarnessExternalSessionSource, HarnessTurnCallbacks, HarnessTurnRequest, HarnessTurnSourceEvidence,
@@ -504,21 +504,21 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
     let authenticated = Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN ||
-      process.env.CLAUDE_CODE_OAUTH_TOKEN ||
-      hasCredentials(engineConfigFile('CLAUDE_CONFIG_DIR', '.claude', '.credentials.json'),
+      process.env.CLAUDE_CODE_OAUTH_TOKEN) ||
+      await hasCredentialsAsync(engineConfigFile('CLAUDE_CONFIG_DIR', '.claude', '.credentials.json'),
         auth => Boolean(object(auth.claudeAiOauth).accessToken || auth.apiKey)) ||
-      hasCredentials(engineConfigFile('CLAUDE_CONFIG_DIR', '.claude', 'settings.json'), settings => {
+      await hasCredentialsAsync(engineConfigFile('CLAUDE_CONFIG_DIR', '.claude', 'settings.json'), settings => {
         const env = object(settings.env);
         return Boolean(string(settings.apiKeyHelper).trim() || string(env.ANTHROPIC_API_KEY).trim() ||
           string(env.ANTHROPIC_AUTH_TOKEN).trim() || string(env.CLAUDE_CODE_OAUTH_TOKEN).trim());
-      }));
+      });
     let info = await probeCli(this, 'claude', config, authenticated, signal);
     if (!info.executablePath || !info.available) return info;
     const executable = info.executablePath;
     if (!authenticated) {
       try {
         const result = await runProcess(executable, ['auth', 'status', '--json'], homedir(), signal, 2500,
-          agentCliEnvironment());
+          await agentCliEnvironmentAsync());
         authenticated = object(JSON.parse(result.stdout)).loggedIn === true;
         if (authenticated) info = { ...info, authenticated, reason: null };
       } catch {

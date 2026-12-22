@@ -71,6 +71,16 @@ export class EventStreams {
     }
   };
 
+  /** 向所有活跃 SSE 连接广播全局轻量通知（如后台引擎复检结果变化），不写入会话重放桶。 */
+  broadcastGlobal<K extends keyof StreamEvents>(type: K, data: StreamEvents[K]): void {
+    const text = 'event: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n';
+    for (const sockets of this.listeners.values()) {
+      for (const res of sockets.keys()) {
+        this.write(res, text);
+      }
+    }
+  }
+
   connect(sessionId: string, res: ServerResponse, after?: string, activeTurnId?: string, compact = false) {
     if (compact) this.compactListeners.add(res);
     res.writeHead(200, {

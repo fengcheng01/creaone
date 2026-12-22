@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
-import { cliCandidateEntries, spawnCliProcess } from '../../platform/process.ts';
+import { cliCandidateEntriesAsync, spawnCliProcess } from '../../platform/process.ts';
 import type { ExplicitReasoningLevel, HarnessModelOption, ReasoningLevel, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { EXPLICIT_REASONING_LEVELS, normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
@@ -234,7 +234,7 @@ export class PiAdapter implements HarnessAdapter {
         foreignVersion ??= version;
         return ompMessages.piEntryIsOmp;
       },
-      moreCandidates: async () => cliCandidateEntries('pi'),
+      moreCandidates: () => cliCandidateEntriesAsync('pi'),
       foreignOnly: () => ompForeignPiEntryMessage(foreignVersion ?? '未知版本'),
     });
     if (!info.available || !info.executablePath) return info;

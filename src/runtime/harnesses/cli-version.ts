@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs';
+import { constants } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import { agentCliEnvironmentAsync, resolveCliExecutableAsync, runProcess, withFsTimeout } from '../../platform/process.ts';
 
 export function cliVersion(output?: string | null) {
   return /(?:^|[\s(=:])v?(\d+\.\d+\.\d+(?:-[\da-z-]+(?:\.[\da-z-]+)*)?(?:\+[\da-z.-]+)?)(?=$|[\s),])/iu
@@ -15,14 +16,25 @@ export async function zcodeVersion(env: NodeJS.ProcessEnv, signal: AbortSignal) 
     : process.platform === 'win32'
       ? [join(env.LOCALAPPDATA ?? join(homedir(), 'AppData/Local'), 'Programs/ZCode/resources/glm/zcode.cjs')]
       : ['/opt/ZCode/resources/glm/zcode.cjs', '/opt/zcode/resources/glm/zcode.cjs'];
-  const path = env.ZCODE_BIN || resolveCliExecutable('zcode', '', env) || bundled.find(file => existsSync(file));
+  let path = env.ZCODE_BIN || await resolveCliExecutableAsync('zcode', '', env);
+  if (!path) {
+    for (const file of bundled) {
+      try {
+        await withFsTimeout(access(file, constants.F_OK), 1500);
+        path = file;
+        break;
+      } catch {
+        // 未找到当前候选路径，继续尝试下一个安装位置。
+      }
+    }
+  }
   if (!path) return null;
   const script = /\.[cm]?js$/iu.test(path);
-  const executable = resolveCliExecutable(script ? 'node' : path, '', env);
+  const executable = await resolveCliExecutableAsync(script ? 'node' : path, '', env);
   if (!executable) return null;
   try {
-    const result = await runProcess(executable, script ? [path, '--version'] : ['--version'], homedir(), signal, 5000,
-      agentCliEnvironment(env));
+    const cliEnv = await agentCliEnvironmentAsync(env);
+    const result = await runProcess(executable, script ? [path, '--version'] : ['--version'], homedir(), signal, 5000, cliEnv);
     return result.exitCode === 0 ? cliVersion(result.stdout + '\n' + result.stderr) : null;
   } catch {
     signal.throwIfAborted();

@@ -6,6 +6,7 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { IslandPendingApproval } from './island-bridge.ts';
 
 type PendingObserver = (approvals: IslandPendingApproval[]) => void;
@@ -22,12 +23,19 @@ export function interactiveApprovalTimeoutMs() {
   return configured && /^\d+$/u.test(configured) ? Number(configured) : 120_000;
 }
 
-export function persistentPermissionGate(store: Store, publish: Publish, onPendingChanged?: PendingObserver) {
+export function persistentPermissionGate(
+  store: Store,
+  publish: Publish,
+  onPendingChanged?: PendingObserver,
+  writer?: DatabaseWriter,
+) {
   return new PermissionGate((type, data) => {
+    let eventId: string | undefined;
     if ((type === 'approval_required' || type === 'approval_resolved') && 'sessionId' in data) {
-      store.append(data.sessionId, 'system', type, data);
+      if (writer) eventId = writer.enqueueAppend(data.sessionId, 'system', type, data).eventId;
+      else eventId = store.append(data.sessionId, 'system', type, data);
     }
-    publish(type, data);
+    publish(type, data, undefined, eventId);
   }, interactiveApprovalTimeoutMs(), onPendingChanged);
 }
 

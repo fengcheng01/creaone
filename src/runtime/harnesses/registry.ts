@@ -1,10 +1,10 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
+import { access, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { extname, isAbsolute, join, resolve } from 'node:path';
 import { within } from '../../platform/paths.ts';
 import {
-  agentCliEnvironment, cliCandidateEntries, cliCandidateEntriesAsync, refreshAgentCliEnvironment,
+  agentCliEnvironment, agentCliEnvironmentAsync, cliCandidateEntries, cliCandidateEntriesAsync, refreshAgentCliEnvironment,
   resolveCliExecutable, resolveCliExecutableAsync, runProcess, withFsTimeout,
   type AgentCliEnvironmentOptions,
 } from '../../platform/process.ts';
@@ -45,6 +45,27 @@ export interface HarnessRegistryOptions {
   fsTimeoutMs?: number;
   /** 测试或自定义环境注入：覆盖异步可执行文件解析器。 */
   resolveExecutableAsync?: (id: HarnessId, config?: HarnessRuntimeConfig, options?: AgentCliEnvironmentOptions) => Promise<string | null>;
+  /** 后台异步复检完成后，仅在探测摘要实质变化时触发，用于向界面推送最新列表。 */
+  onProbed?: (info: HarnessInfo) => void;
+}
+
+function harnessProbeSummaryKey(info: HarnessInfo): string {
+  return JSON.stringify([
+    info.available,
+    info.authenticated,
+    info.nativeAuthenticated ?? null,
+    info.version ?? null,
+    info.defaultModel ?? '',
+    info.executablePath ?? null,
+    info.reason ?? null,
+    (info.models ?? []).map(model => [
+      model.id,
+      model.label,
+      Boolean(model.isDefault),
+      model.contextWindow ?? null,
+      model.supportedReasoningLevels ?? null,
+    ]),
+  ]);
 }
 
 const defaultRefreshAfterMs = 10 * 60_000;
@@ -305,7 +326,16 @@ export class HarnessRegistry {
       const config = this.configFor(id);
       const fingerprint = await this.cacheFingerprintAsync(id, config);
       if (fingerprint === cached.fingerprint && !this.isStale(cached.info)) return undefined;
-      return this.runProbeWithFingerprint(id, true, fingerprint, config);
+      const previousKey = harnessProbeSummaryKey(cached.info);
+      const next = await this.runProbeWithFingerprint(id, true, fingerprint, config);
+      if (next && harnessProbeSummaryKey(next) !== previousKey) {
+        try {
+          this.options.onProbed?.(next);
+        } catch {
+          // 推送通知失败不影响已更新的探测缓存。
+        }
+      }
+      return next;
     }).catch(() => undefined).finally(() => {
       if (this.pendingBackgroundChecks.get(id) === task) this.pendingBackgroundChecks.delete(id);
     });
@@ -653,16 +683,17 @@ export class HarnessRegistry {
   // 检查更新不为每个已连接的 ACP 引擎重复创建会话。实际路径或版本变动时再刷新连接状态。
   async version(id: HarnessId) {
     const info = await this.probe(id);
-    if (id.startsWith('acp-')) return info.presetId && info.presetId !== 'custom' ? this.startProbe(id, true) : info;
+    if (id.startsWith('acp-')) return info.presetId && info.presetId !== 'custom' ? this.startProbeAsync(id, true) : info;
     if (!Object.hasOwn(BUILTIN_COMMANDS, id)) return info;
-    const path = resolveHarnessExecutable(id, this.configFor(id));
-    if (path !== info.executablePath) return this.startProbe(id, true);
+    const path = await this.resolveHarnessExecAsync(id, this.configFor(id));
+    if (path !== info.executablePath) return this.startProbeAsync(id, true);
     const signal = this.shutdown.signal;
     let version: string | null = null;
     if (id === 'zcode') version = await zcodeVersion(process.env, signal);
     else if (path) {
       try {
-        const result = await runProcess(path, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
+        const cliEnv = await agentCliEnvironmentAsync(process.env, {}, this.fsTimeoutMs);
+        const result = await runProcess(path, ['--version'], homedir(), signal, 3500, cliEnv);
         if (result.exitCode === 0) {
           const combined = result.stdout + '\n' + result.stderr;
           version = id === 'omp' ? ompVersionFromOutput(combined) : cliVersion(combined);
@@ -671,7 +702,7 @@ export class HarnessRegistry {
         signal.throwIfAborted();
       }
     }
-    return version === info.version ? info : this.startProbe(id, true);
+    return version === info.version ? info : this.startProbeAsync(id, true);
   }
 
   versions() {
@@ -965,6 +996,21 @@ export function hasCredentials(filename: string, matches: (auth: Record<string, 
   }
 }
 
+/** 异步限时读取凭据文件，避免后台探测在慢磁盘上阻塞主进程事件循环。 */
+export async function hasCredentialsAsync(
+  filename: string,
+  matches: (auth: Record<string, unknown>) => boolean,
+  timeoutMs = defaultFsTimeoutMs,
+): Promise<boolean> {
+  try {
+    const raw = await withFsTimeout(readFile(filename, 'utf8'), timeoutMs);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/u, ''));
+    return Boolean(parsed && typeof parsed === 'object' && matches(parsed));
+  } catch {
+    return false;
+  }
+}
+
 export interface CliIdentityCheck {
   /** 入口的 --version 输出显示它是其它引擎时返回提示文案；undefined 表示身份正常。 */
   foreign: (rawVersionOutput: string) => string | undefined;
@@ -977,10 +1023,11 @@ export interface CliIdentityCheck {
 export async function probeCli(
   adapter: { id: HarnessId; name: string; capabilities: HarnessCapabilities }, command: string,
   config: HarnessRuntimeConfig, authenticated: boolean, signal: AbortSignal, identity?: CliIdentityCheck,
+  timeoutMs = defaultFsTimeoutMs,
 ): Promise<HarnessInfo> {
   const configuredPath = config.executablePath ?? '';
   const manual = Boolean(config.executablePath?.trim());
-  const resolved = resolveHarnessExecutable(adapter.id, { ...config, command });
+  const resolved = await resolveHarnessExecutableAsync(adapter.id, { ...config, command }, {}, timeoutMs);
   const candidates: string[] = resolved ? [resolved] : [];
   let output = '';
   // 自动探测会枚举 PATH 里的所有候选（含不存在的路径）。只有确认磁盘上存在文件却启动失败，
@@ -989,23 +1036,24 @@ export async function probeCli(
   let emptyCandidate: string | null = null;
   let foreignReason: string | undefined;
   let adopted: string | null = null;
-  const existingFile = (target: string) => {
+  const existingFileAsync = async (target: string) => {
     try {
-      return statSync(target).isFile();
+      return (await withFsTimeout(stat(target), timeoutMs)).isFile();
     } catch {
       return false;
     }
   };
   const inspect = async (target: string): Promise<boolean> => {
     try {
-      const result = await runProcess(target, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
+      const cliEnv = await agentCliEnvironmentAsync(process.env, {}, timeoutMs);
+      const result = await runProcess(target, ['--version'], homedir(), signal, 3500, cliEnv);
       if (result.exitCode === 0) {
         output = result.stdout.trim() || result.stderr.trim();
         if (!output) emptyCandidate ??= target;
         return Boolean(output);
       }
       output = '';
-      if (result.exitCode === 126 || result.exitCode === 127 || existingFile(target)) {
+      if (result.exitCode === 126 || result.exitCode === 127 || await existingFileAsync(target)) {
         brokenCandidate ??= target;
       }
       return false;
@@ -1014,20 +1062,20 @@ export async function probeCli(
       output = '';
       const code = (error as NodeJS.ErrnoException)?.code;
       // 脚本解释器缺失时 spawn 报 ENOENT，但脚本本身是存在的；路径不存在则只是普通未命中。
-      if (code === 'EACCES' || code === 'ENOEXEC' || (code === 'ENOENT' && existingFile(target))) {
+      if (code === 'EACCES' || code === 'ENOEXEC' || (code === 'ENOENT' && await existingFileAsync(target))) {
         brokenCandidate ??= target;
       }
       return false;
     }
   };
-  const canonical = (value: string) => {
-    try { return realpathSync.native(value); } catch { return resolve(value); }
+  const canonicalAsync = async (value: string) => {
+    try { return await withFsTimeout(realpath(value), timeoutMs); } catch { return resolve(value); }
   };
-  const seen = new Set(candidates.map(canonical));
+  const seen = new Set(await Promise.all(candidates.map(canonicalAsync)));
   const extend = async () => {
     if (!identity?.moreCandidates || manual) return;
     for (const next of await identity.moreCandidates()) {
-      const key = canonical(next);
+      const key = await canonicalAsync(next);
       if (seen.has(key)) continue;
       seen.add(key);
       candidates.push(next);

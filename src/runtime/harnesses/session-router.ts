@@ -5,13 +5,15 @@ import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessHandoffOutcome,
   HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
-  Publish, ReasoningLevel, ToolGroupId,
+  Publish, ReasoningLevel, Role, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
+import type { CommitTurnEventItem, CommitTurnExternalSync } from '../../storage/database-write-worker.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
@@ -105,6 +107,7 @@ function externalModelSelection(
 
 export class SessionRouter {
   private readonly store: Store;
+  private readonly writer?: DatabaseWriter;
   private readonly native: NativeAdapter;
   private readonly registry: HarnessRegistry;
   private readonly checkpoints: GitCheckpoints;
@@ -126,7 +129,7 @@ export class SessionRouter {
   readonly gate: PermissionGate;
 
   constructor(options: {
-    store: Store; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
+    store: Store; writer?: DatabaseWriter; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
@@ -137,6 +140,7 @@ export class SessionRouter {
     this.onSettled = options.onSettled;
     this.onCapabilitiesChanged = options.onCapabilitiesChanged;
     this.store = options.store;
+    this.writer = options.writer;
     this.native = options.native;
     this.registry = options.registry;
     this.checkpoints = options.checkpoints;
@@ -149,6 +153,11 @@ export class SessionRouter {
     this.titles = options.titles ?? new SessionTitleService({ store: options.store, publish: options.publish, signal: this.shutdown.signal });
     this.sharedModels = options.sharedModels;
     this.externalSessionContinuity = options.externalSessionContinuity;
+  }
+
+  private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
+    if (this.writer) return this.writer.enqueueAppend(sessionId, role, type, payload).eventId;
+    return this.store.append(sessionId, role, type, payload);
   }
 
   isActive(id: string) {
@@ -215,8 +224,8 @@ export class SessionRouter {
     const result = await sending;
     const record = () => {
       const event = { sessionId: id, turnId, id: randomUUID(), content };
-      this.store.append(id, 'user', 'turn_instruction', event);
-      this.publish('turn_instruction', event);
+      const eventId = this.appendEvent(id, 'user', 'turn_instruction', event);
+      this.publish('turn_instruction', event, undefined, eventId);
       return { id: event.id, content };
     };
     // 处理器正常返回但没有回执的引擎，按注入即送达处理。
@@ -735,8 +744,8 @@ export class SessionRouter {
       if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, true);
       if (!result) return;
       const data = { sessionId: id, turnId, checkpoint: result };
-      this.store.append(id, 'tool', 'checkpoint_created', data);
-      this.publish('checkpoint_created', data);
+      const eventId = this.appendEvent(id, 'tool', 'checkpoint_created', data);
+      this.publish('checkpoint_created', data, undefined, eventId);
     };
 
     let queuedMessage: StreamEvents['user_message'] | undefined;
@@ -794,8 +803,8 @@ export class SessionRouter {
         ...(selectedEvent.handoffId ? { handoffId: selectedEvent.handoffId } : {}),
         selectionEventId: selectedEventId,
       };
-      this.store.append(id, 'system', 'harness_handoff_result', result);
-      this.publish('harness_handoff_result', result);
+      const eventId = this.appendEvent(id, 'system', 'harness_handoff_result', result);
+      this.publish('harness_handoff_result', result, undefined, eventId);
     };
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal };
     const synchronize = (externalSessionId: string, syncedSeq?: number) => this.store.saveHarnessBinding(id, target, {
@@ -832,7 +841,7 @@ export class SessionRouter {
     const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-        selectedIds, declaredWrites, localTurn: local, turnStartSeq, verifyRoute, contextMode: actualMode, toolGroups,
+        selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
         onDelivered: emitHandoffResult,
         ...(contextFallback ? {
           contextFallback: {
@@ -919,7 +928,13 @@ export class SessionRouter {
           bind: synchronize,
           delivered: () => {
             active.delivered = true;
-            if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+            if (selectedIds.length) {
+              if (this.writer) {
+                this.writer.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
+              } else {
+                this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+              }
+            }
             emitHandoffResult();
           },
           approve: () => false,
@@ -993,6 +1008,7 @@ export class SessionRouter {
       selectedIds: string[]; declaredWrites: Set<string>;
       localTurn: { userEventId: string };
       turnStartSeq: number;
+      routeId?: string;
       contextFallback?: { reason: HandoffFallbackReason; message: string };
       /** 本轮与引擎线程的衔接方式，送达后据此报告上下文状态。 */
       contextMode?: HandoffMode;
@@ -1055,15 +1071,15 @@ export class SessionRouter {
       if ('delta' in data) meter.append(String(data.delta));
       publishMetrics(type === 'tool_call');
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
-      const eventId = tool ? this.store.append(sessionId, 'tool', type, payload) : undefined;
+      const eventId = tool ? this.appendEvent(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
     };
     const emitFallback = () => {
       if (!fallbackNotice || fallbackEmitted) return;
       fallbackEmitted = true;
       const payload = { ...scope, harnessId: adapter.id, reason: fallbackNotice.reason, message: fallbackNotice.message };
-      this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
-      this.publish('harness_resume_fallback', payload);
+      const eventId = this.appendEvent(sessionId, 'system', 'harness_resume_fallback', payload);
+      this.publish('harness_resume_fallback', payload, undefined, eventId);
     };
     /** 送达后如实报告上下文如何衔接：续接原线程、交接给新线程，或没能按原样衔接。 */
     const emitContextStatus = () => {
@@ -1126,7 +1142,16 @@ export class SessionRouter {
         emitContextStatus();
         options.onDelivered?.(fallbackNotice?.reason);
         if (options.selectedIds.length) {
-          this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
+          if (this.writer) {
+            this.writer.enqueue({
+              type: 'markHandoffDelivered',
+              sessionId,
+              selectedIds: options.selectedIds,
+              turnId: scope.turnId,
+            });
+          } else {
+            this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
+          }
         }
         publishMetrics(true);
       },
@@ -1150,8 +1175,8 @@ export class SessionRouter {
     };
     let failure: ReturnType<SessionRouter['errorPayload']> | undefined;
     let token: string | undefined;
-    this.store.append(sessionId, 'system', 'turn_started', started);
-    this.publish('turn_started', started);
+    const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
+    this.publish('turn_started', started, undefined, startedEventId);
     try {
       request.handoffPrefix = await before();
       signal.throwIfAborted();
@@ -1247,52 +1272,129 @@ export class SessionRouter {
         sourceCheckDeferred = true;
       }
     }
-    this.store.transaction(() => {
-      if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
-      // 送达后的原线程可能稍后才落盘正文。先保留本轮助手事件位置，
-      // 恢复正文时原位更新，避免回答排到后续轮次之后或拆成独立导入卡。
-      const assistantEventId = text.trim() || shouldCheckImportedTurn
-        ? this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text })
-        : undefined;
-      if (delivered) this.store.updateSessionStats(sessionId, stats);
-      if (failure) this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
-      else this.store.append(sessionId, 'system', 'turn_completed', terminal);
-      // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
-      if (delivered) {
-        const boundId = externalId || deliveredExternalId || request.externalSessionId;
-        if (boundId) synchronize(boundId, failure || signal.aborted ? options.turnStartSeq : undefined);
-        this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
+    let terminalEventId: string | undefined;
+    if (this.writer) {
+      const events: CommitTurnEventItem[] = [];
+      if (reasoning) {
+        events.push({
+          role: 'assistant',
+          eventType: 'reasoning_delta',
+          payload: { turnId: scope.turnId, delta: reasoning },
+        });
       }
-      let recordedIncomplete = false;
-      if (completedSource && !sourceCheckDeferred) {
-        const local = {
-          ...options.localTurn,
-          ...(completedSource.userMessageId ? { userSourceMessageId: completedSource.userMessageId } : {}),
-          ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
-        };
-        const recorded = this.store.recordExternalSessionTurn(sessionId, completedSource.messages, local);
-        recordedIncomplete = Boolean(text.trim()) && !recorded.assistantComplete;
-        if (!recordedIncomplete && completedSource.sourceRevision) {
-          this.store.updateExternalSessionRevision(
-            sessionId, completedSource.sourceRevision, completedSource.sourceCwd);
+      if (text.trim() || shouldCheckImportedTurn) {
+        events.push({
+          role: 'assistant',
+          eventType: 'assistant_message',
+          payload: { turnId: scope.turnId, content: text },
+          isAssistantMessage: true,
+        });
+      }
+      terminalEventId = randomUUID();
+      if (failure) {
+        events.push({
+          role: 'system',
+          eventType: 'turn_error',
+          payload: { ...scope, ...failure },
+          eventId: terminalEventId,
+          createdAt: new Date().toISOString(),
+        });
+      } else {
+        events.push({
+          role: 'system',
+          eventType: 'turn_completed',
+          payload: terminal,
+          eventId: terminalEventId,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      const boundId = delivered ? (externalId || deliveredExternalId || request.externalSessionId) : undefined;
+      const externalSync: CommitTurnExternalSync | undefined = shouldCheckImportedTurn
+        ? {
+            turnId: scope.turnId,
+            harnessId: trackedHarness!,
+            externalId: trackedExternalId!,
+            evidence: trackedEvidence,
+            local: options.localTurn,
+            assistantContent: text,
+            ...(completedSource && !sourceCheckDeferred ? {
+              completedSource: {
+                messages: completedSource.messages,
+                ...(completedSource.userMessageId ? { userMessageId: completedSource.userMessageId } : {}),
+                ...(completedSource.sourceRevision ? { sourceRevision: completedSource.sourceRevision } : {}),
+                ...(completedSource.sourceCwd ? { sourceCwd: completedSource.sourceCwd } : {}),
+              },
+            } : {}),
+            sourceCheckDeferred,
+          }
+        : undefined;
+      await this.writer.run({
+        type: 'commitTurnEvents',
+        sessionId,
+        events,
+        ...(delivered ? { stats } : {}),
+        ...(delivered && options.selectedIds.length ? {
+          markHandoffDelivered: { selectedIds: options.selectedIds, turnId: scope.turnId },
+        } : {}),
+        ...(boundId ? {
+          harnessBinding: {
+            harnessId: adapter.id,
+            externalSessionId: boundId,
+            syncedSeq: failure || signal.aborted ? options.turnStartSeq : undefined,
+            receiverVersion: this.store.harnessReceiverVersion(adapter.id),
+            routeId: request.modelRoute?.identity ?? options.routeId ?? '',
+          },
+        } : {}),
+        ...(externalSync ? { externalSync } : {}),
+      });
+    } else {
+      this.store.transaction(() => {
+        if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
+        // 送达后的原线程可能稍后才落盘正文。先保留本轮助手事件位置，
+        // 恢复正文时原位更新，避免回答排到后续轮次之后或拆成独立导入卡。
+        const assistantEventId = text.trim() || shouldCheckImportedTurn
+          ? this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text })
+          : undefined;
+        if (delivered) this.store.updateSessionStats(sessionId, stats);
+        if (failure) terminalEventId = this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
+        else terminalEventId = this.store.append(sessionId, 'system', 'turn_completed', terminal);
+        // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
+        if (delivered) {
+          const boundId = externalId || deliveredExternalId || request.externalSessionId;
+          if (boundId) synchronize(boundId, failure || signal.aborted ? options.turnStartSeq : undefined);
+          this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
         }
-        if (recordedIncomplete) {
+        let recordedIncomplete = false;
+        if (completedSource && !sourceCheckDeferred) {
+          const local = {
+            ...options.localTurn,
+            ...(completedSource.userMessageId ? { userSourceMessageId: completedSource.userMessageId } : {}),
+            ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
+          };
+          const recorded = this.store.recordExternalSessionTurn(sessionId, completedSource.messages, local);
+          recordedIncomplete = Boolean(text.trim()) && !recorded.assistantComplete;
+          if (!recordedIncomplete && completedSource.sourceRevision) {
+            this.store.updateExternalSessionRevision(
+              sessionId, completedSource.sourceRevision, completedSource.sourceCwd);
+          }
+          if (recordedIncomplete) {
+            this.store.recordPendingExternalSessionTurn(sessionId, scope.turnId, trackedHarness!,
+              trackedExternalId!, trackedEvidence, local);
+          }
+        } else if (sourceCheckDeferred && shouldCheckImportedTurn) {
+          const local = {
+            ...options.localTurn,
+            ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
+          };
+          // 收尾回读失败、超时或暂时为空时保留精确轮次证据，下次同步先补核再扫描。
           this.store.recordPendingExternalSessionTurn(sessionId, scope.turnId, trackedHarness!,
             trackedExternalId!, trackedEvidence, local);
         }
-      } else if (sourceCheckDeferred && shouldCheckImportedTurn) {
-        const local = {
-          ...options.localTurn,
-          ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
-        };
-        // 收尾回读失败、超时或暂时为空时保留精确轮次证据，下次同步先补核再扫描。
-        this.store.recordPendingExternalSessionTurn(sessionId, scope.turnId, trackedHarness!,
-          trackedExternalId!, trackedEvidence, local);
-      }
-    });
+      });
+    }
     this.publish('turn_metrics', { ...scope, stats: committedStats });
-    if (failure) this.publish('turn_error', { ...scope, ...failure });
-    else this.publish('turn_completed', terminal);
+    if (failure) this.publish('turn_error', { ...scope, ...failure }, undefined, terminalEventId);
+    else this.publish('turn_completed', terminal, undefined, terminalEventId);
     if (!failure && !signal.aborted) {
       // 外部引擎轮次成功完成后异步总结会话标题（默认「新会话」且用户未改名时），失败降级从首条需求提炼。
       const prompt = request.input.content ?? '';

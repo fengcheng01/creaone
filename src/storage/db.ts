@@ -3611,9 +3611,9 @@ export class Store extends DatabaseConnection {
   private eventInsert?: StatementSync;
   private touchSession?: StatementSync;
 
-  append(id: string, role: Role, type: string, payload: object) {
-    const timestamp = now();
-    const eventId = randomUUID();
+  append(id: string, role: Role, type: string, payload: object, fixedEventId?: string, fixedTimestamp?: string) {
+    const timestamp = fixedTimestamp ?? now();
+    const eventId = fixedEventId ?? randomUUID();
     const json = JSON.stringify(payload);
     this.transaction(() => {
       // 仅在子查询里读取序号，避免同表 INSERT ... SELECT 将大段正文写入临时表。

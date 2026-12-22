@@ -276,10 +276,10 @@ export async function startRuntime({
   }
   const browser = new BrowserManager(store, streams.publish, host.browser);
   const island = new IslandBridge(islandBridgePath);
-  const gate = persistentPermissionGate(store, (type, data) => {
+  const gate = persistentPermissionGate(store, (type, data, replayTurnId, eventId) => {
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
-    publishAll(type, data);
-  }, pending => island.syncPendingApprovals(pending));
+    publishAll(type, data, replayTurnId, eventId);
+  }, pending => island.syncPendingApprovals(pending), writer);
   const publishTurn: Publish = (type, data, replayTurnId, eventId) => {
     if ('sessionId' in data) {
       if (type === 'turn_completed' && 'finishReason' in data) {
@@ -320,13 +320,28 @@ export async function startRuntime({
   };
   const taskUsage = new TaskUsageTracker({ store, publish: publishAll });
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
-    (id, turnId) => queues.takeInstruction(id, turnId));
+    (id, turnId) => queues.takeInstruction(id, turnId), writer);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
     readEnv: () => Object.fromEntries(Object.entries(envCipher).map(([key, value]) => [key, host.decrypt(value)])),
   });
   const storedHarnessProbes = store.harnessProbes();
+  let harnessUpdateTimer: NodeJS.Timeout | undefined;
+  const pendingUpdatedHarnesses = new Set<string>();
+  const scheduleHarnessesUpdated = (harnessId: string) => {
+    if (shutdown.signal.aborted) return;
+    pendingUpdatedHarnesses.add(harnessId);
+    if (harnessUpdateTimer) return;
+    harnessUpdateTimer = setTimeout(() => {
+      harnessUpdateTimer = undefined;
+      const harnessIds = [...pendingUpdatedHarnesses];
+      pendingUpdatedHarnesses.clear();
+      if (!harnessIds.length || shutdown.signal.aborted) return;
+      streams.broadcastGlobal('harnesses_updated', { at: new Date().toISOString(), harnessIds });
+    }, 150);
+    harnessUpdateTimer.unref?.();
+  };
   // 自定义 ACP 实例排在内置引擎之后：正常情况下 id 由 acp- 前缀保证不冲突，
   // 历史上经 API 手动指定的内置 id（如 omp）以内置引擎为准，配置原样保留在库里，不静默迁移。
   const registry = new HarnessRegistry(
@@ -334,6 +349,7 @@ export async function startRuntime({
     {
       sharedModelReady: (id, config) => Boolean(config.sharedConnectionId && config.sharedModelId &&
         sharedModels.canUse(id, config.sharedConnectionId, config.sharedModelId)),
+      onProbed: info => scheduleHarnessesUpdated(info.id),
       probeCache: {
         get: id => storedHarnessProbes[id],
         set: (id, record) => {
@@ -436,7 +452,7 @@ export async function startRuntime({
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
-    store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
+    store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     sharedModels,
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
@@ -1165,6 +1181,8 @@ export async function startRuntime({
         clearTimeout(indexTimer);
         clearTimeout(storageTimer);
         clearTimeout(retentionTimer);
+        clearTimeout(harnessUpdateTimer);
+        pendingUpdatedHarnesses.clear();
         sourceWarmup?.abort();
         streams.close();
         externalFileGrants.revokeAll();
