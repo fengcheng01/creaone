@@ -99,7 +99,7 @@ async function fixture(t, options = {}) {
   const session = await call('/sessions', 'POST', { workspaceId: workspace.id, title: '编排排队' });
   const path = '/sessions/' + session.id;
   return {
-    api: call, path, seen, dataHome,
+    api: call, request: api, path, seen, dataHome,
     releaseChat: chatHold.resolve,
     releaseRecovery: recoveryHold.resolve,
     queue: () => call(path + '/queue'),
@@ -431,7 +431,15 @@ test('异步探测期间暂停流水线，显式继续前不创建运行或消�
     assert.deepEqual(await f.workflows(), []);
     assert.equal(f.seen.length, 0);
     assert.equal((await f.queue()).items[0].id, queued.items[0].id);
-    await f.editQueue(paused, 'resume');
+    await until(async () => {
+      const resumed = await f.request(f.path + '/queue', 'PATCH', {
+        revision: paused.revision, op: 'resume',
+      });
+      if (resumed.code === 0) return true;
+      assert.equal(resumed.code, 40301);
+      assert.match(resumed.message, /队列项正在启动/u);
+      return false;
+    });
     await until(async () => (await f.workflows())[0]?.status === 'completed');
     assert.equal(f.seen.length, 1);
     assert.equal((await f.queue()).items.length, 0);
