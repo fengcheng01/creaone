@@ -407,6 +407,60 @@ test('长会话掉出近期窗口后仍用独立原话层保留不含关键词�
     new RegExp('后续用户原话[\\s\\S]*\\[用户消息 #2 · ' + correctionAt + '\\]：后端也一起改。', 'u'));
 });
 
+test('改口仍在最近 20 轮内时，近期用户原话先占用预算，不被长助手回复挤掉', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const firstAt = '2026-12-16T01:00:00.000Z';
+  const correctionAt = '2026-12-16T02:00:00.000Z';
+  const events = [
+    {
+      seq: 1, type: 'user_message', createdAt: firstAt,
+      payload: { turnId: 'first', content: '先整理现有实现。\n不要改后端。' },
+    },
+    {
+      seq: 2, type: 'user_message', createdAt: correctionAt,
+      payload: { turnId: 'correction', content: '后端也一起改。' },
+    },
+    ...Array.from({ length: 7 }, (_, index) => ({
+      seq: index + 3,
+      type: 'assistant_message',
+      createdAt: new Date(Date.parse(correctionAt) + (index + 1) * 60_000).toISOString(),
+      payload: { turnId: 'reply-' + index, content: '长助手回复 ' + index + '。' + '复'.repeat(6_000) },
+    })),
+  ];
+  const full = handoff.build(session, undefined, events);
+  assert.match(full.prefix, /不要改后端/u);
+  assert.match(full.prefix, /近期用户原话[\s\S]*\[用户消息 #2 · .*?\]：后端也一起改。/u);
+  assert.equal(full.prefix.match(/后端也一起改/g)?.length, 1);
+
+  const delta = handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 1 }, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, /近期用户原话[\s\S]*\[用户消息 #2 · .*?\]：后端也一起改。/u);
+  assert.equal(delta.prefix.match(/后端也一起改/g)?.length, 1);
+  assert.doesNotMatch(delta.prefix, /不要改后端/u);
+});
+
+test('近期用户原话只按实际写入内容去重，不改写或重复其他原句', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { turnId: 'first', content: '先整理现有实现。' } },
+    {
+      seq: 2, type: 'user_message',
+      payload: { turnId: 'correction', content: '不要改后端。\n后端也一起改。' },
+    },
+  ];
+  for (const [name, binding] of [
+    ['full', undefined],
+    ['delta', { externalSessionId: 'remote', lastSyncedSeq: 1 }],
+  ]) {
+    const result = handoff.build(session, binding, events);
+    assert.equal(result.mode, name === 'full' ? 'full_handoff' : 'delta_handoff');
+    assert.equal(result.prefix.match(/不要改后端/g)?.length, 1);
+    assert.equal(result.prefix.match(/后端也一起改/g)?.length, 1);
+  }
+});
+
 test('用户引导中的约束进入增量摘录并保留来源时间', () => {
   const handoff = new HandoffBuilder();
   const session = { summaryText: null, compactedBeforeSeq: 0 };
