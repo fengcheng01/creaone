@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -297,9 +297,11 @@ test('模拟 ACP 进程：共享模型切换后强制核对实际选中模型，
     initialModel = 'native/default',
     availableModels = ['native/default', sharedModel],
   }) => {
-    let promptCount = 0;
+    const markerDir = mkdtempSync(join(tmpdir(), 'creaone-acp-switch-'));
+    const markerFile = join(markerDir, 'prompts.log');
     let deliveredCount = 0;
     const stub = `
+const fs = require('node:fs');
 const rl = require('node:readline').createInterface({ input: process.stdin });
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 const useConfigOption = ${JSON.stringify(useConfigOption)};
@@ -341,7 +343,7 @@ rl.on('line', line => {
     }
     send({ jsonrpc: '2.0', id: msg.id, result: setResult });
   } else if (msg.method === 'session/prompt') {
-    process.stderr.write('CREAONE_TEST_PROMPT_SENT\\n');
+    fs.appendFileSync(${JSON.stringify(markerFile)}, '1\\n');
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-switch', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
     send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
   }
@@ -349,13 +351,7 @@ rl.on('line', line => {
     const adapter = new AcpAdapter({
       id: presetId, name: presetId === 'mimo-code' ? 'MiMo Code' : 'OpenCode',
       command: process.execPath, args: [], presetId,
-    }, (_exe, _args, options) => {
-      const child = spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' });
-      child.stderr.on('data', chunk => {
-        if (String(chunk).includes('CREAONE_TEST_PROMPT_SENT')) promptCount += 1;
-      });
-      return child;
-    });
+    }, (_exe, _args, options) => spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' }));
     let error = null;
     try {
       await adapter.run({
@@ -370,6 +366,15 @@ rl.on('line', line => {
     } catch (caught) {
       error = caught;
     }
+    const promptCount = (() => {
+      try {
+        return readFileSync(markerFile, 'utf8').trim().split('\n').filter(Boolean).length;
+      } catch {
+        return 0;
+      } finally {
+        rmSync(markerDir, { recursive: true, force: true });
+      }
+    })();
     return { error, promptCount, deliveredCount };
   };
 
