@@ -10,6 +10,8 @@ CreaOne 将编码实现、问题排查、需求评审与办公自动化集中在
 
 当前版本：`v1.3.6`
 
+下一版本的系统要求：Windows x64 支持范围不变；macOS 仅支持 **15.0 及以上**，继续提供 Apple Silicon `arm64` 与 Intel `x64` 两种安装包。
+
 ---
 
 ## 核心特性
@@ -101,7 +103,7 @@ creaone/
 
 开发环境需要 **Node.js `^24.14.0`**。已打包应用自带 SQLite 读取扩展，从源码构建还需准备以下工具。
 
-- macOS 安装 Xcode Command Line Tools。构建脚本使用 `xcrun clang` 编译 arm64 与 x86_64 通用扩展。
+- macOS 15.0 及以上安装 Xcode Command Line Tools。构建脚本使用 `xcrun clang` 编译 arm64 与 x86_64 通用扩展，并显式将最低系统版本设为 15.0。
 - Windows x64 安装 LLVM Clang、Visual Studio C++ 构建工具和 Windows SDK，并确保 `clang.exe` 可被找到。
 - 首次构建会从 sqlite.org 下载 SQLite 3.51.2 归档并校验 SHA-256。离线环境可提前将归档放到 `node_modules/.cache/creaone/sqlite-amalgamation-3510200.zip`。
 
@@ -204,20 +206,25 @@ npm run dist:mac:arm64
 npm run dist:mac:x64
 ```
 
-Windows 输出 NSIS 安装包。macOS 输出 Apple 芯片与 Intel 芯片两个 DMG，文件名格式为 `CreaOne-<版本>-mac-arm64.dmg` 与 `CreaOne-<版本>-mac-x64.dmg`。
+Windows 输出 NSIS 安装包。macOS 输出 Apple 芯片与 Intel 芯片两个 DMG，文件名格式为 `CreaOne-<版本>-mac-arm64.dmg` 与 `CreaOne-<版本>-mac-x64.dmg`，两种安装包均要求 macOS 15.0 及以上。最低系统版本集中定义在 [`release-compatibility.json`](./release-compatibility.json)，构建与候选校验会阻止配置、架构或二进制最低版本不一致的包。
 
-### 自动发布
+### 持续集成与发布
 
-[`.github/workflows/release.yml`](./.github/workflows/release.yml) 支持两种触发方式。
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 负责日常快速 CI：普通推送与 PR 只做 Lint、TypeScript 和受影响测试，不打包、不签名；涉及数据库、Agent 适配器、进程管理、Electron、更新器、构建配置或依赖时自动扩大专项范围，无法可靠判断影响面时回退全量。macOS 固定使用 `macos-15`（arm64）与 `macos-15-intel`（x64）。
 
-- **手动触发**：在 `windows-latest` 与 `macos-latest` 并行检查、构建并上传 `.exe` 与 `.dmg` 产物。
-- **标签发布**：推送与 `package.json` 版本一致的 `v*` 标签。构建完成后自动生成含下载地址与 SHA-256 的 `latest.json`，并创建 GitHub Release。
+正式发布只消费已经冻结并通过验收的候选包，详见[发布操作手册](./docs/RELEASE-PROCESS.md)：
+
+1. 手动运行 `release-candidate.yml`，对冻结的完整 SHA 在 Windows、macOS arm64、macOS x64 上完成全量测试、打包、签名清单和真实安装验收。
+2. 查看候选报告并完成受保护环境审批；任一门禁失败、哈希不符、旧 SHA、缺资产或验收未执行都会拒绝进入发布。
+3. 手动运行 `release.yml` 消费原候选安装包，只生成正式签名清单、核验后发布，不重新安装依赖、编译或打包。标签本身不能绕过候选验收。
 
 ---
 
 ## 相关文档
 
 - [快速上手](./docs/QUICKSTART.md)
+- [下一版本更新说明（未发布）](./docs/NEXT-RELEASE.md)
+- [发布操作手册](./docs/RELEASE-PROCESS.md)
 - [系统架构与模块说明](./docs/DESIGN.md)
 - [分阶段开发路线图](./docs/ROADMAP.md)
 - [功能评估与实测记录](./docs/AGENT-REVIEW.md)

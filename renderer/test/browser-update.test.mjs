@@ -202,6 +202,16 @@ test("桌面更新页只提供当前平台下载更新，不平铺全部平台�
   assert.match(source, /updateCheckResult\?\.download\b/u);
 });
 
+test("macOS 版本不兼容时更新页显示原因并隐藏安装入口", () => {
+  const source = readFileSync(
+    new URL("../src/components/settings/AboutUpdateTab.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(source, /需要更高版本的 macOS/u);
+  assert.match(source, /updateCheckResult\?\.updateBlockedReason/u);
+  assert.match(source, /\{!updateBlockedReason &&/u);
+});
+
 test("resolveSceneMeta 支持内置场景解析、动态自定义场景命中及未知 ID 安全兜底", () => {
   const customScenes = [
     {

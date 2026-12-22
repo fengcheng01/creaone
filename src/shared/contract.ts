@@ -2144,6 +2144,10 @@ export interface UpdateCheckResult {
   currentVersion: string;
   latestVersion: string;
   hasUpdate: boolean;
+  /** 已发现新版本，但因当前 macOS 版本不满足最低要求而不提供安装入口。 */
+  updateBlockedReason?: string | null;
+  /** 新版本要求的 macOS 版本；仅在不兼容结果中出现。 */
+  minimumSystemVersion?: string | null;
   notes: string;
   publishedAt: string | null;
   downloadUrl: string | null;

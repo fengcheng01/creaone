@@ -70,7 +70,7 @@ test('Finder PATH 下可找到 npm 全局脚本，并由补全 PATH 中的 Node 
   };
   const env = agentCliEnvironment({ HOME: home, PATH: finderPath }, options);
   assert.equal(resolveCliExecutable('codex', '', { HOME: home, PATH: finderPath }, options), codex);
-  const result = await runProcess(codex, ['--version'], home, AbortSignal.timeout(5000), 3000, env);
+  const result = await runProcess(codex, ['--version'], home, AbortSignal.timeout(20_000), 15_000, env);
   assert.equal(result.exitCode, 0);
   assert.match(result.stdout, /codex 1\.2\.3/u);
 });

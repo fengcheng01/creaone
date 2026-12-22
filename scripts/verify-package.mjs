@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { verifyMacPackageLayout } from './macos-package-verify.mjs';
 
 const [resources] = process.argv.slice(2);
 if (!resources) throw new Error('请传入打包后的 Resources 目录');
@@ -50,6 +51,23 @@ for (const file of unpacked) {
   const native = join(...file.split('/'));
   assert.equal(statFile(archive, native).unpacked, true, '文件应在 ASAR 外解包：' + file);
   assert.ok(statSync(join(resources, 'app.asar.unpacked', native)).isFile());
+}
+if (process.platform === 'darwin') {
+  const macos = verifyMacPackageLayout({ resources });
+  const report = process.env.CREAONE_PACKAGE_VERIFY_REPORT?.trim();
+  if (report) {
+    mkdirSync(dirname(report), { recursive: true });
+    writeFileSync(report, JSON.stringify({
+      schemaVersion: 1,
+      platform: process.platform,
+      expectedArch: macos.expectedArch,
+      resources,
+      status: 'passed',
+      macos,
+      checkedAt: new Date().toISOString(),
+    }, null, 2) + '\n');
+  }
+  console.log(`macOS 包兼容性已校验：${macos.minimumSystemVersion}，${macos.expectedArch}`);
 }
 
 // 直接从 app.asar 提取编译产物，验证正式包中的 updater.js 默认强验签且拒收无签名/篡改清单。

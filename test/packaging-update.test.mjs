@@ -653,26 +653,48 @@ function createMacInstallFixture(t, runCommand, options = {}) {
     spawnInstaller: options.spawnInstaller ?? ((file, args) => spawned.push({ file, args })),
     quit: () => { quit += 1; },
     runCommand,
+    systemVersion: options.systemVersion ?? '15.0',
     macReadyChecks: options.macReadyChecks,
     macRollbackFallbackChecks: options.macRollbackFallbackChecks,
   });
   return { directory, bundle, digest, spawned, installer, quitCount: () => quit };
 }
 
-function fakeMacCommands(runDitto) {
+function fakePlist(minimumSystemVersion) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>LSMinimumSystemVersion</key><string>${minimumSystemVersion}</string></dict></plist>
+`;
+}
+
+function fakeMacCommands(runDitto, installedMinimum = '15.0') {
   return async (file, args) => {
     if (file === '/usr/bin/hdiutil' && args[0] === 'attach') {
       const mount = args[args.indexOf('-mountpoint') + 1];
       const appDir = join(mount, 'CreaOne.app', 'Contents', 'MacOS');
       mkdirSync(appDir, { recursive: true });
       writeFileSync(join(appDir, 'CreaOne'), 'new version', { mode: 0o755 });
+      writeFileSync(join(mount, 'CreaOne.app', 'Contents', 'Info.plist'), fakePlist(installedMinimum));
       return { code: 0, stdout: '', stderr: '' };
     }
     if (file === '/usr/bin/hdiutil' && args[0] === 'detach') {
       rmSync(args[2], { recursive: true, force: true });
       return { code: 0, stdout: '', stderr: '' };
     }
-    if (file === '/usr/bin/ditto') return runDitto(args);
+    if (file === '/usr/bin/ditto') {
+      const result = await runDitto(args);
+      if (result.code === 0) {
+        mkdirSync(join(args[1], 'Contents'), { recursive: true });
+        writeFileSync(join(args[1], 'Contents', 'Info.plist'), fakePlist(installedMinimum));
+      }
+      return result;
+    }
+    if (file === '/usr/bin/plutil') {
+      const contents = readFileSync(args.at(-1), 'utf8');
+      const match = /<key>LSMinimumSystemVersion<\/key>\s*<string>([^<]+)<\/string>/u.exec(contents);
+      return match
+        ? { code: 0, stdout: match[1] + '\n', stderr: '' }
+        : { code: 1, stdout: '', stderr: 'missing LSMinimumSystemVersion' };
+    }
     return { code: 1, stdout: '', stderr: 'unexpected command' };
   };
 }
@@ -745,6 +767,53 @@ test('macOS 更新先在应用内解压并回报进度，再交由替换脚本�
   assert.equal(phases.at(-1), 'restarting');
   const staging = events.filter(event => event.phase === 'staging');
   assert.ok(staging.some(event => event.received > 0 && event.total > 0));
+});
+
+test('macOS 15 以下系统在退出旧进程前拒绝候选更新并保留应用与数据', async t => {
+  const runDitto = async args => {
+    const [source, target] = args;
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(target, 'Contents', 'MacOS', 'CreaOne'),
+      readFileSync(join(source, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), { mode: 0o755 });
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const fixture = createMacInstallFixture(t, fakeMacCommands(runDitto), { systemVersion: '14.7' });
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-arm64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  const installed = await fixture.installer.install(downloaded.filePath);
+  assert.equal(installed.ok, false);
+  assert.match(installed.error, /macOS 15\.0/u);
+  assert.match(installed.error, /14\.7/u);
+  assert.equal(fixture.quitCount(), 0);
+  assert.equal(fixture.spawned.length, 0);
+  assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
+  assert.deepEqual(readdirSync(dirname(fixture.bundle)).filter(name => name.startsWith('.creaone-update-')), []);
+});
+
+test('macOS 更新包最低版本元数据缺失或损坏时失败关闭', async t => {
+  const runDitto = async args => {
+    mkdirSync(join(args[1], 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(args[1], 'Contents', 'MacOS', 'CreaOne'), 'new version', { mode: 0o755 });
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const commands = fakeMacCommands(runDitto);
+  const fixture = createMacInstallFixture(t, async (file, args) => file === '/usr/bin/plutil'
+    ? { code: 1, stdout: '', stderr: 'metadata missing' }
+    : commands(file, args));
+  const downloaded = await fixture.installer.download(
+    { fileName: 'CreaOne-9.9.9-mac-x64.dmg', url: 'https://example.test/CreaOne.dmg', sha256: fixture.digest },
+    () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  const installed = await fixture.installer.install(downloaded.filePath);
+  assert.equal(installed.ok, false);
+  assert.match(installed.error, /最低版本信息无效/u);
+  assert.equal(fixture.quitCount(), 0);
+  assert.equal(fixture.spawned.length, 0);
+  assert.equal(readFileSync(join(fixture.bundle, 'Contents', 'MacOS', 'CreaOne'), 'utf8'), 'old version');
 });
 
 /** 用假 open 命令实际执行替换脚本，模拟新版启动失败、未确认就绪与正常就绪。 */
@@ -1479,7 +1548,7 @@ for (const failure of ['mount', 'missing-app', 'missing-executable']) {
       assert.equal(result.requiresManualInstall, true);
       assert.equal(await installer.manualPackage(filePath), filePath);
     } else {
-      assert.equal(result.downloadRequired, true);
+      assert.equal(result.downloadRequired, true, JSON.stringify(result));
       assert.equal(await installer.manualPackage(filePath), null);
     }
   });

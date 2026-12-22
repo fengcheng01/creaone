@@ -87,6 +87,15 @@ for (const [name, source] of files) {
     await copyFile(source, join(output, 'evidence', 'stages', name));
   }
 }
+const packageVerification = [];
+for (const [name, source] of files) {
+  if (!/^package-verify-.+\.json$/u.test(name)) continue;
+  const report = JSON.parse(await readFile(source, 'utf8'));
+  assert.equal(report.status, 'passed', `${name} macOS 产物验证失败`);
+  assert.equal(report.platform, 'darwin', `${name} 不是 macOS 产物验证报告`);
+  packageVerification.push(report);
+  await copyFile(source, join(output, 'evidence', name));
+}
 const requiredStages = [
   'install', 'typecheck', 'lint', 'test', 'stability', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify',
 ];
@@ -137,6 +146,7 @@ const candidate = {
   retentionDays: 14,
   assets,
   acceptance,
+  packageVerification,
   stageReports,
   ...(timing ? { timing } : {}),
 };

@@ -29,6 +29,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 候选任务会在 Windows x64、macOS arm64、macOS x64 原生环境并行执行全量测试、类型检查、构建、Reader、Smoke、10 次稳定性门禁、打包、`verify-package.mjs` 和真实安装包启动。Windows 还会安装上一正式版、写入真实数据、原位升级并核验迁移；macOS 也会由上一正式版写入数据后由候选读取。macOS 验收使用本次 job 临时创建、解锁并在结束时删除的独立系统钥匙串，真实通过 `safeStorage` 写入模型密钥，不启用明文回退；macOS Intel 同时兼容 electron-builder 的 `mac-x64/` 与 `mac/` 输出目录。
 
+后续版本的最低 macOS 版本集中定义在 `release-compatibility.json`，当前为 15.0，Windows 支持范围不变。两种 Mac 候选包都会分别验证：主应用架构与候选 arm64/x64 一致；`Info.plist` 的 `LSMinimumSystemVersion` 为 15.0；通用 `artifact-reader.dylib` 同时包含 arm64 与 x86_64；两个架构的 `LC_BUILD_VERSION.minos` 均为 15.0。真实启动验收还会让打包应用通过审批写入大型合成文件，再经文件快照分页接口读取首页和末页，确认 SQLite 读取扩展被实际加载并完成预览。配置、架构或最低版本不一致会在签名和上传前阻断候选。
+
 每个平台的安装包和 JSON 报告会先整理为 `candidate-stage/assets/`、`candidate-stage/reports/` 再上传。签名作业按固定目录合并 artifact，不会保留 `build/release/` 多路径前缀；合并后的安装包必须直接位于 `installers/assets/` 后才能签发清单。
 
 每个平台的验收阶段会先完成 Lint、全量测试和稳定性门禁，再生成图标、构建并打包。`verify-package.mjs` 同时核对包内 ASAR、Worker、原生库、更新验签能力和 CI 配置的 Ed25519 公钥；构建和测试步骤始终只拿公钥。
@@ -42,6 +44,7 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 - 候选 run 的结论是 `success`，head SHA 等于冻结 SHA，输入 SHA 完全一致；
 - `candidate.json` 状态是 `accepted`，平台为 `win32/x64`、`darwin/arm64`、`darwin/x64`；
 - 每个平台都实际执行并通过首次启动、旧数据迁移、核心会话、审批、停止、托盘窗口恢复、通知；Windows 另有独立的任务栏最小化恢复和上一正式版安装升级；
+- 两种 macOS 安装包分别通过 `Info.plist`、主应用架构、reader 双架构与两个 `LC_BUILD_VERSION.minos` 校验，并实际完成文件快照分页预览；
 - 三个安装包和 `latest.json` 的 SHA256 与清单、候选报告一致，Ed25519 签名可由内置公钥验证；
 - 候选产物尚未过期。过期后必须重新生成候选，不能手工延期或复用。
 
@@ -60,10 +63,16 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 如果发布在 Draft 已创建、但资产上传或 Draft 完整性核验阶段失败，该未公开 Draft 会占住同名标签，后续运行会 fail-closed。由仓库管理员检查失败 run 和 Draft 内容后手工删除这个未公开 Draft，再重新运行正式发布门禁；绝不修改或删除上一已公开版本。资产在 Draft 全部核齐前不会被公开。
 
+## 更新兼容与旧客户端边界
+
+`latest.json` 继续使用现有已签名格式，不增加会改变签名载荷的最低系统版本字段，因此 Windows 与满足要求的 macOS 15+ 客户端保持原有升级路径。新版客户端发现 macOS 更新时先读取当前系统版本：14.7、低于 15.0 或版本解析异常都只显示兼容性提示，不提供安装按钮。新版客户端的 DMG 暂存流程会在退出旧进程前用系统 `plutil` 读取新包的 `LSMinimumSystemVersion`；字段缺失、损坏、低于 15.0 基线或高于当前系统时，都会拒绝替换并保留旧应用与数据。
+
+已经安装的旧客户端不包含版本检查和 DMG 暂存校验。服务端当前不会按系统版本筛选旧客户端的更新清单，也无法把已经下发到旧系统的版本收回，因此不能声称已阻止所有旧系统升级。旧系统用户应保留原版本或先升级 macOS；本项目不为这些旧客户端继续维护兼容分支。破坏性演练只使用专用测试密钥和隔离更新源，正式签名链与用户更新通道不会接收测试包。
+
 ## 可观测性与专项稳定性
 
 每个阶段通过 `scripts/run-stage.mjs` 保存平台、命令、开始/结束时间、耗时、退出码、具体测试名和首个错误。`release-timing.mjs` 在全部作业结束后从 Actions API 补记 runner 排队时间，因此 CI、候选和正式发布各自都有独立的最终 timing artifact，可查看排队、安装、测试、稳定性、打包、校验、签名和上传耗时；失败运行也会保留 timing job 的证据。候选 `candidate.json` 中的 timing 是冻结候选时的快照，最终上传和 assemble 耗时以同一 run 的 `candidate-timing-<run ID>-<run attempt>` 为准。
 
-普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。Windows 与 macOS 专项都固定使用 `macos-15`，不跟随浮动的 `macos-latest`。夜间 stability 任务和候选预检会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告和失败输出尾部一起归档，任何一次失败都会让门禁失败。
+普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。macOS 专项和夜间 stability 固定使用 `macos-15`（arm64）与 `macos-15-intel`（x64），不跟随浮动的 `macos-latest`。夜间 stability 任务和候选预检会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告和失败输出尾部一起归档，任何一次失败都会让门禁失败。
 
 SQLite 锁竞争测试等待 Worker 发出的真实 `busy` 事件，不再睡固定秒数猜进度；Writer 的完成回执来自提交后的 Worker 回复。ACP/MiMo 诊断等待进程退出、stdout/stderr 自然结束或进程树清理后的管道关闭事件，短暂定时器只作为清理失败的最终兜底。

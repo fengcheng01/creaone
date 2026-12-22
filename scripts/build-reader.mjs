@@ -5,11 +5,19 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
+import compatibility from '../release-compatibility.json' with { type: 'json' };
 
 const path = name => fileURLToPath(new URL('../' + name, import.meta.url));
 const source = path('native/artifact-reader.c');
 const output = path('electron/dist/src/storage/artifact-reader');
 export const WINDOWS_BUILD_BATCH = 'build-msvc.cmd';
+export const MACOS_MINIMUM_SYSTEM_VERSION = compatibility.macOS.minimumSystemVersion;
+
+export function macosReaderCompilerArgs(sourceFile, candidate, minimumSystemVersion = MACOS_MINIMUM_SYSTEM_VERSION) {
+  return ['-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64', '-arch', 'x86_64',
+    '-mmacosx-version-min=' + minimumSystemVersion,
+    sourceFile, '-install_name', '@loader_path/artifact-reader.dylib', '-o', candidate];
+}
 
 function quoteBatch(value) {
   return '"' + value.replaceAll('%', '%%').replaceAll('"', '""') + '"';
@@ -95,8 +103,7 @@ async function main() {
     const dir = mkdtempSync(output + '-');
     const candidate = join(dir, 'artifact-reader.dylib');
     try {
-      execFileSync('xcrun', ['clang', '-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64', '-arch', 'x86_64',
-        source, '-install_name', '@loader_path/artifact-reader.dylib', '-o', candidate], { stdio: 'inherit' });
+      execFileSync('xcrun', ['clang', ...macosReaderCompilerArgs(source, candidate)], { stdio: 'inherit' });
       if (!existsSync(target) || !readFileSync(candidate).equals(readFileSync(target))) renameSync(candidate, target);
     } finally { rmSync(dir, { force: true, recursive: true }); }
   } else if (process.platform === 'win32') {

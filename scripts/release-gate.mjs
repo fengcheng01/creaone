@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assetNames, sha256File } from './release-manifest.mjs';
 import { verifyManifest } from './verify-release-manifest.mjs';
+import compatibility from '../release-compatibility.json' with { type: 'json' };
 
 const fullSha = /^[a-f0-9]{40}$/u;
 
@@ -50,7 +51,9 @@ export async function verifyCandidateBundle({
     assert.ok(Array.isArray(record.checks) && record.checks.length >= 6, `${platform}/${arch} 验收项不完整`);
     const requiredChecks = [
       'first-start', 'legacy-migration', 'core-session', 'stop', 'approval', 'window-restore', 'notification',
-      ...(platform === 'win32' ? ['windows-taskbar-restore', 'previous-release-upgrade'] : []),
+      ...(platform === 'win32'
+        ? ['windows-taskbar-restore', 'previous-release-upgrade']
+        : ['artifact-reader-preview']),
     ];
     for (const name of requiredChecks) {
       assert.ok(record.checks.some(check => check.name === name), `${platform}/${arch} 缺少验收项 ${name}`);
@@ -59,6 +62,23 @@ export async function verifyCandidateBundle({
       assert.equal(check.status, 'passed', `${platform}/${arch} ${check.name} 未通过`);
       assert.equal(check.executed, true, `${platform}/${arch} ${check.name} 未执行`);
       assert.notEqual(check.simulated, true, `${platform}/${arch} ${check.name} 不得以模拟替代`);
+    }
+  }
+  assert.equal(Array.isArray(report.packageVerification), true, '候选缺少 macOS 产物验证记录');
+  for (const arch of ['arm64', 'x64']) {
+    const record = report.packageVerification.find(item => item.expectedArch === arch);
+    assert.ok(record, `候选缺少 macOS ${arch} 产物验证记录`);
+    assert.equal(record.status, 'passed', `macOS ${arch} 产物验证未通过`);
+    assert.equal(record.platform, 'darwin', `macOS ${arch} 产物验证平台不符`);
+    assert.deepEqual(record.macos?.executableArchitectures, [arch === 'x64' ? 'x86_64' : 'arm64'],
+      `macOS ${arch} 安装包应用架构不符`);
+    assert.deepEqual(record.macos?.readerArchitectures, ['arm64', 'x86_64'],
+      `macOS ${arch} 包内 reader 架构不符`);
+    assert.equal(record.macos?.minimumSystemVersion, compatibility.macOS.minimumSystemVersion,
+      `macOS ${arch} Info.plist 最低系统版本不符`);
+    for (const readerArch of ['arm64', 'x86_64']) {
+      assert.equal(record.macos?.readerBuildVersions?.[readerArch], compatibility.macOS.minimumSystemVersion,
+        `macOS ${arch} 包内 reader ${readerArch} minos 不符`);
     }
   }
 

@@ -17,6 +17,11 @@ import type {
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
   UpdateInstallPhase, UpdateInstallProgress, UpdateInstallResult,
 } from '../src/shared/contract.ts';
+import {
+  compareMacOSVersions, evaluateMacOSCompatibility,
+  MACOS_MINIMUM_SYSTEM_VERSION, parseMacOSVersion,
+} from '../common/macos-compatibility.ts';
+import { hostMacOSVersion } from '../src/runtime/macos-host-version.ts';
 import { MAX_UPDATE_REDIRECTS, secureUpdateUrl } from '../src/shared/update-url.ts';
 import { safeRedirectTarget } from './update-url.ts';
 
@@ -346,6 +351,8 @@ export interface UpdateInstallerDeps {
   macRollbackFallbackChecks?: number;
   /** 可在测试中挂起文件替换，验证取消与提交的先后顺序。 */
   renamePackage?: typeof rename;
+  /** 当前 macOS 系统版本；桌面宿主默认读取系统产品版本，测试可显式注入。 */
+  systemVersion?: string;
 }
 
 export interface UpdateInstaller {
@@ -643,6 +650,30 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       const executable = join(staged, 'Contents', 'MacOS', 'CreaOne');
       if (!(await access(executable, constants.X_OK).then(() => true, () => false))) {
         return { ok: false, downloadRequired: true, error: '更新包中的应用不完整，请重新下载' };
+      }
+      const minimum = await runCommand('/usr/bin/plutil', [
+        '-extract', 'LSMinimumSystemVersion', 'raw', '-o', '-', join(staged, 'Contents', 'Info.plist'),
+      ]);
+      const packageMinimum = minimum.code === 0 ? parseMacOSVersion(minimum.stdout.trim()) : null;
+      const supportedMinimum = parseMacOSVersion(MACOS_MINIMUM_SYSTEM_VERSION);
+      if (!packageMinimum || !supportedMinimum ||
+        compareMacOSVersions(packageMinimum, supportedMinimum) < 0) {
+        return {
+          ok: false,
+          downloadRequired: true,
+          error: `更新包的 macOS 最低版本信息无效或低于 CreaOne ${MACOS_MINIMUM_SYSTEM_VERSION} 支持基线，已保留当前版本和数据`,
+        };
+      }
+      const packageMinimumText = minimum.stdout.trim();
+      const compatibility = evaluateMacOSCompatibility(
+        deps.systemVersion ?? hostMacOSVersion(),
+        packageMinimumText,
+      );
+      if (!compatibility.supported) {
+        return {
+          ok: false,
+          error: `${compatibility.reason} 已保留当前应用与数据，未退出或替换。`,
+        };
       }
       report(total, total > 0 ? total : null);
       return null;

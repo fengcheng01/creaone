@@ -85,6 +85,7 @@ export const AboutUpdateTab: React.FC = () => {
   };
 
   const releaseNotes = useMemo(() => formatReleaseNotes(updateCheckResult?.notes), [updateCheckResult?.notes]);
+  const updateBlockedReason = updateCheckResult?.updateBlockedReason ?? null;
 
   /** 桌面宿主支持在应用内完成下载与安装时，用进度条替代跳转浏览器下载 */
   const inAppUpdateSupported = Boolean(
@@ -223,16 +224,24 @@ export const AboutUpdateTab: React.FC = () => {
       {updateCheckResult && (
         <div
           className={`ext-card ${
-            updateCheckResult.hasUpdate ? "about-result-card has-update" : "about-result-card up-to-date"
+            updateCheckResult.hasUpdate
+              ? "about-result-card has-update"
+              : updateBlockedReason
+                ? "about-result-card update-blocked"
+                : "about-result-card up-to-date"
           }`}
         >
           <div className="ext-top">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span className={`source-tag ${updateCheckResult.hasUpdate ? "team" : "builtin"}`}>
-                {updateCheckResult.hasUpdate ? "发现可用新版本" : "已是最新版本"}
+              <span className={`source-tag ${updateCheckResult.hasUpdate || updateBlockedReason ? "team" : "builtin"}`}>
+                {updateCheckResult.hasUpdate
+                  ? "发现可用新版本"
+                  : updateBlockedReason
+                    ? "需要更高版本的 macOS"
+                    : "已是最新版本"}
               </span>
               <strong>
-                {updateCheckResult.hasUpdate
+                {updateCheckResult.hasUpdate || updateBlockedReason
                   ? `${formatVersionTag(updateCheckResult.currentVersion)} → ${formatVersionTag(updateCheckResult.latestVersion)}`
                   : formatVersionTag(updateCheckResult.currentVersion)}
               </strong>
@@ -248,7 +257,13 @@ export const AboutUpdateTab: React.FC = () => {
             </div>
           )}
 
-          {updateCheckResult.hasUpdate && releaseNotes.items.length > 0 && (
+          {updateBlockedReason && (
+            <div className="about-update-hint" role="status">
+              {updateBlockedReason}
+            </div>
+          )}
+
+          {(updateCheckResult.hasUpdate || updateBlockedReason) && releaseNotes.items.length > 0 && (
             <div className="about-release-block">
               <div className="about-release-title">更新日志</div>
               <ul className="about-release-notes">
@@ -261,7 +276,7 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
       )}
 
-      {(flowBusy || task.ready || updateCheckResult?.hasUpdate) && (
+      {!updateBlockedReason && (flowBusy || task.ready || updateCheckResult?.hasUpdate) && (
         <div className="ext-card about-result-card has-update">
           {(flowBusy || task.ready) && downloadState && (
             <strong>更新任务 {formatVersionTag(downloadState.version)}</strong>

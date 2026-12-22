@@ -80,17 +80,37 @@ async function candidateFixture(t) {
   }
   const checks = [
     'first-start', 'legacy-migration', 'core-session', 'approval', 'stop', 'window-restore',
-    'notification', 'windows-taskbar-restore', 'previous-release-upgrade',
+    'notification', 'windows-taskbar-restore', 'previous-release-upgrade', 'artifact-reader-preview',
   ].map(name => ({ name, status: 'passed', executed: true, skipped: false, simulated: false }));
   const acceptance = [
     ['win32', 'x64'], ['darwin', 'arm64'], ['darwin', 'x64'],
   ].map(([platform, arch]) => ({
     platform, arch, status: 'passed', executed: true, skipped: false,
     checks: platform === 'win32'
-      ? checks
+      ? checks.filter(check => check.name !== 'artifact-reader-preview')
       : checks.filter(check =>
           check.name !== 'previous-release-upgrade' && check.name !== 'windows-taskbar-restore'),
   }));
+  const packageVerification = [
+    {
+      platform: 'darwin', expectedArch: 'arm64', status: 'passed',
+      macos: {
+        minimumSystemVersion: '15.0',
+        executableArchitectures: ['arm64'],
+        readerArchitectures: ['arm64', 'x86_64'],
+        readerBuildVersions: { arm64: '15.0', x86_64: '15.0' },
+      },
+    },
+    {
+      platform: 'darwin', expectedArch: 'x64', status: 'passed',
+      macos: {
+        minimumSystemVersion: '15.0',
+        executableArchitectures: ['x86_64'],
+        readerArchitectures: ['arm64', 'x86_64'],
+        readerBuildVersions: { arm64: '15.0', x86_64: '15.0' },
+      },
+    },
+  ];
   const report = {
     schemaVersion: 1,
     kind: 'creaone-release-candidate',
@@ -103,6 +123,7 @@ async function candidateFixture(t) {
     createdAt: new Date().toISOString(),
     assets,
     acceptance,
+    packageVerification,
   };
   writeFileSync(join(value.assets, 'candidate.json'), JSON.stringify(report, null, 2) + '\n');
   return { ...value, report };
@@ -236,7 +257,23 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
               { name: 'windows-taskbar-restore', status: 'passed', executed: true, skipped: false },
               { name: 'previous-release-upgrade', status: 'passed', executed: true, skipped: false },
             ]
-          : checks,
+          : [
+              ...checks,
+              { name: 'artifact-reader-preview', status: 'passed', executed: true, skipped: false },
+            ],
+    }));
+  }
+  for (const arch of ['arm64', 'x64']) {
+    writeFileSync(join(value.assets, `package-verify-${arch}.json`), JSON.stringify({
+      platform: 'darwin',
+      expectedArch: arch,
+      status: 'passed',
+      macos: {
+        minimumSystemVersion: '15.0',
+        executableArchitectures: [arch === 'x64' ? 'x86_64' : 'arm64'],
+        readerArchitectures: ['arm64', 'x86_64'],
+        readerBuildVersions: { arm64: '15.0', x86_64: '15.0' },
+      },
     }));
   }
   const stages = [
@@ -262,6 +299,7 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
   const report = JSON.parse(readFileSync(join(output, 'candidate.json'), 'utf8'));
   assert.equal(report.status, 'accepted');
   assert.ok(report.acceptance.every(item => item.executed === true && item.skipped === false));
+  assert.equal(report.packageVerification.length, 2);
   await verifyCandidateBundle({
     directory: output, version: VERSION, sha: SHA, runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: value.publicKeyPem,
@@ -300,6 +338,14 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
     repository: REPOSITORY, publicKeyPem: windowsAcceptance.publicKeyPem,
   }), /windows-taskbar-restore/u);
 
+  const wrongMinimum = await candidateFixture(t);
+  wrongMinimum.report.packageVerification.find(item => item.expectedArch === 'x64').macos.minimumSystemVersion = '14.7';
+  writeFileSync(join(wrongMinimum.assets, 'candidate.json'), JSON.stringify(wrongMinimum.report));
+  await assert.rejects(verifyCandidateBundle({
+    directory: wrongMinimum.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: wrongMinimum.publicKeyPem,
+  }), /最低系统版本不符/u);
+
   await assert.rejects(verifyCandidateBundle({
     directory: changed.assets, version: VERSION, sha: 'b'.repeat(40), runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: changed.publicKeyPem,
@@ -311,8 +357,8 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
 
 test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳定性失败', () => {
   const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
-  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15']);
-  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15']);
+  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15', 'macos-15-intel']);
+  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15', 'macos-15-intel']);
 
   const candidateText = readFileSync(
     new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8');
@@ -332,6 +378,7 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   const packagedText = readFileSync(new URL('../scripts/verify-packaged-app.mjs', import.meta.url), 'utf8');
   assert.match(packagedText, /windows-taskbar-restore/u);
   assert.match(packagedText, /restore-windows-taskbar\.ps1/u);
+  assert.match(packagedText, /artifact-reader-preview/u);
 });
 
 test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 run', () => {

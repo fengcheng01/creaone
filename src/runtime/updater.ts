@@ -4,6 +4,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { canonicalUpdateManifestPayload } from '../../common/update-signature.ts';
+import {
+  evaluateMacOSCompatibility, MACOS_MINIMUM_SYSTEM_VERSION,
+} from '../../common/macos-compatibility.ts';
+import { hostMacOSVersion } from './macos-host-version.ts';
 import { httpUrl } from '../shared/contract.ts';
 import type { UpdateCheckResult } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -174,6 +178,10 @@ export interface CheckUpdateOptions {
   appPath?: string;
   /** 是否允许环境变量 CREAONE_UPDATE_PUBLIC_KEY 覆盖内置公钥（正式打包态固定为 false）。 */
   allowEnvKeyOverride?: boolean;
+  /** 当前 macOS 系统版本；桌面宿主默认读取系统产品版本，测试可显式注入。 */
+  systemVersion?: string;
+  /** 当前平台；测试可模拟 Windows 与 macOS，正式调用保持宿主机平台。 */
+  platform?: NodeJS.Platform;
 }
 
 async function readManifest(response: UpdateManifestResponse, options?: CheckUpdateOptions) {
@@ -250,9 +258,25 @@ export async function checkUpdate(
     throw new ApiError(50201, '更新源清单版本号无效');
   }
   // 应用内下载需要与当前平台、芯片架构完全对应的安装包，才谈得上校验 SHA-256。
-  const download = downloads?.[`${process.platform}-${process.arch}`] ?? downloads?.[process.platform] ?? null;
+  const platform = options?.platform ?? process.platform;
+  const hasNewerVersion = compareVersion(latest, current) > 0;
+  const download = downloads?.[`${platform}-${process.arch}`] ?? downloads?.[platform] ?? null;
+  if (platform === 'darwin' && hasNewerVersion) {
+    const compatibility = evaluateMacOSCompatibility(options?.systemVersion ?? hostMacOSVersion());
+    if (!compatibility.supported) {
+      return {
+        currentVersion, latestVersion: latest.normalized, hasUpdate: false,
+        updateBlockedReason: compatibility.reason,
+        minimumSystemVersion: MACOS_MINIMUM_SYSTEM_VERSION,
+        notes, publishedAt: publishedAt ?? null,
+        downloadUrl: null,
+        download: null,
+        feedUrl, checkedAt: new Date().toISOString(),
+      };
+    }
+  }
   return {
-    currentVersion, latestVersion: latest.normalized, hasUpdate: compareVersion(latest, current) > 0,
+    currentVersion, latestVersion: latest.normalized, hasUpdate: hasNewerVersion,
     notes, publishedAt: publishedAt ?? null,
     downloadUrl: download?.url ?? null,
     download,

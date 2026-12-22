@@ -23,6 +23,16 @@ const expectLegacy = option('expect-legacy');
 const firstStartReport = option('first-start-report');
 if (!executable || !version) throw new Error('需要 --executable 与 --version');
 
+function packagedArchitecture(path) {
+  if (process.platform !== 'darwin') return process.arch;
+  const architectures = execFileSync('/usr/bin/lipo', ['-archs', path], { encoding: 'utf8' }).trim().split(/\s+/u);
+  if (architectures.length !== 1) throw new Error(`候选应用架构不唯一：${architectures.join(', ')}`);
+  if (architectures[0] === 'arm64') return 'arm64';
+  if (architectures[0] === 'x86_64') return 'x64';
+  throw new Error(`不支持的候选应用架构：${architectures[0]}`);
+}
+
+const arch = packagedArchitecture(executable);
 const checks = [];
 let child;
 let cdp;
@@ -241,9 +251,21 @@ async function fullAcceptance(session, client) {
     record('legacy-migration', `${expectLegacy} -> ${version}`);
   }
 
+  const readerPreviewContent = 'reader-preview-start\n' +
+    'reader-preview-line\n'.repeat(80_000) + 'reader-preview-end\n';
+  let readerPreviewToolRequested = false;
   fake = await startFakeModel({
     respond({ task, toolCount, write }) {
       if (typeof task === 'string' && task.includes('停止验收')) return 'hold';
+      if (typeof task === 'string' && task.includes('扩展预览验收')) {
+        if (!readerPreviewToolRequested) {
+          readerPreviewToolRequested = true;
+          writeToolCalls(write, ['write_file', { path: 'reader-preview.txt', content: readerPreviewContent }]);
+        } else {
+          write({ content: '扩展预览验收完成' }, 'stop');
+        }
+        return true;
+      }
       if (typeof task === 'string' && task.includes('审批验收')) {
         if (!toolCount) writeToolCalls(write, ['run_shell', { command: 'python3 -c "print(1)"' }]);
         else write({ content: '审批验收完成' }, 'stop');
@@ -323,6 +345,38 @@ async function fullAcceptance(session, client) {
     (await client.api('/activity')).find(item => item.sessionId === target.id)?.status !== 'running', 15_000);
   record('stop', '进行中的模型请求被真实停止并进入终态');
 
+  if (process.platform === 'darwin') {
+    activeCheck = 'artifact-reader-preview';
+    let readerApprovalResolved = false;
+    await messageStream(client, target.id, '扩展预览验收', async frame => {
+      if (frame.type === 'approval_required' && !readerApprovalResolved) {
+        readerApprovalResolved = true;
+        await client.api(`/approvals/${frame.data.approvalId}/resolve`, 'POST', { decision: 'allow_once' });
+      }
+      return frame.type === 'turn_completed' || frame.type === 'turn_error';
+    });
+    assert.equal(readerApprovalResolved, true, '合成文件写入未进入真实审批门禁');
+    const readerEvents = await client.api(`/sessions/${target.id}/events`);
+    const snapshotEvent = readerEvents.findLast(event => event.type === 'snapshot_created' &&
+      event.payload?.snapshot?.filePath === 'reader-preview.txt');
+    const snapshotId = snapshotEvent?.payload?.snapshot?.id;
+    assert.ok(snapshotId, '合成文件预览没有生成真实文件快照');
+    const query = new URLSearchParams({
+      source: 'file_snapshot', path: 'reader-preview.txt', page: '0',
+    });
+    const firstPage = await client.api(
+      `/sessions/${target.id}/diff/${encodeURIComponent(snapshotId)}?${query}`,
+    );
+    assert.ok(firstPage.pages > 1, `合成文件差异未进入分页读取：${firstPage.pages}`);
+    assert.match(firstPage.text, /reader-preview-start/u);
+    query.set('page', String(firstPage.pages - 1));
+    const lastPage = await client.api(
+      `/sessions/${target.id}/diff/${encodeURIComponent(snapshotId)}?${query}`,
+    );
+    assert.match(lastPage.text, /reader-preview-end/u);
+    record('artifact-reader-preview', '打包应用加载 SQLite 读取扩展并完成大型合成文件分页预览');
+  }
+
   activeCheck = 'window-restore';
   await cdp.evaluate(`window.creaoneHost.windowControl('close-to-tray')`);
   await waitFor('窗口进入托盘', async () =>
@@ -371,7 +425,7 @@ async function fullAcceptance(session, client) {
   assert.equal(first.status, 'passed', '首次启动报告未通过');
   assert.equal(first.version, version, '首次启动报告版本与候选版本不一致');
   assert.equal(first.platform, process.platform, '首次启动报告平台与验收平台不一致');
-  assert.equal(first.arch, process.arch, '首次启动报告架构与验收架构不一致');
+  assert.equal(first.arch, arch, '首次启动报告架构与验收架构不一致');
   assert.equal(resolve(first.executable), resolve(executable), '首次启动报告不是由当前候选可执行文件生成');
   const firstCheck = first.checks?.find(check => check.name === 'first-start' && check.status === 'passed');
   assert.ok(firstCheck?.executed && !firstCheck.skipped && !firstCheck.simulated, '首次启动报告未实际通过');
@@ -394,7 +448,7 @@ try {
   const report = {
     schemaVersion: 1,
     platform: process.platform,
-    arch: process.arch,
+    arch,
     version,
     executable: resolve(executable),
     status: 'passed',
@@ -408,7 +462,7 @@ try {
   const report = {
     schemaVersion: 1,
     platform: process.platform,
-    arch: process.arch,
+    arch,
     version,
     executable: executable ? resolve(executable) : null,
     status: 'failed',

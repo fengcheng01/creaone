@@ -4,6 +4,7 @@
     "lib": ["ES2024", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
     "module": "NodeNext",
     "moduleDetection": "legacy",
+    "resolveJsonModule": true,
     "rootDir": ".",
     "outDir": "electron/dist",
     "rewriteRelativeImportExtensions": true,

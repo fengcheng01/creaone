@@ -1,0 +1,9 @@
+{
+  "macOS": {
+    "minimumSystemVersion": "15.0",
+    "ciRunners": {
+      "arm64": "macos-15",
+      "x64": "macos-15-intel"
+    }
+  }
+}

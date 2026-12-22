@@ -181,6 +181,8 @@ jobs:
         shell: bash
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+          CREAONE_EXPECTED_MACOS_ARCH: ${{ matrix.arch }}
+          CREAONE_PACKAGE_VERIFY_REPORT: qa-tmp/reports/package-verify-${{ matrix.key }}.json
         run: |
           resources=$(node scripts/release-package-layout.mjs resources \
             --release-dir build/release --target "$PACKAGE_TARGET" --arch "$PLATFORM_ARCH")

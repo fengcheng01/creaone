@@ -35,6 +35,7 @@ win:
 mac:
   target:
     - dmg
+  minimumSystemVersion: "15.0"
   icon: build/icon.png
   category: public.app-category.productivity
   identity: "-"
