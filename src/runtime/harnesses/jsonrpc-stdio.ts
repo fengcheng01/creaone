@@ -139,6 +139,15 @@ export class JsonRpcStdio {
     return this.stderrTail.slice(-Math.max(0, limit));
   }
 
+  /** 错误响应与 stderr 来自独立管道；仅诊断路径短暂等待尾部数据到达。 */
+  async recentStderrAfterSettle(limit = 400, settleMs = 100) {
+    const deadline = Date.now() + settleMs;
+    while (!this.stderrTail && !this.stopped && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return this.recentStderr(limit);
+  }
+
   private write(message: object) {
     const stdin = this.child.stdin;
     if (this.stopped || !stdin.writable) throw disconnected();

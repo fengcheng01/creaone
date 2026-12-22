@@ -1195,11 +1195,11 @@ export class AcpAdapter implements HarnessAdapter {
               accepted = await sendPrompt();
             } catch (retryError) {
               if (route) {
-                const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+                const diagnostic = stderrDiagnostic(await connection.recentStderrAfterSettle(600));
                 throw acpSharedModelFailure(this.name, route, retryError, diagnostic);
               }
               if (this.mimo && providerErrorKind(retryError) === 'auth_failed') {
-                const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+                const diagnostic = stderrDiagnostic(await connection.recentStderrAfterSettle(600));
                 throw new ApiError(40301, '请运行 mimo auth login，或为当前模型配置凭据' +
                   (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
               }
@@ -1207,13 +1207,13 @@ export class AcpAdapter implements HarnessAdapter {
             }
           } else {
             if (route) {
-              const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+              const diagnostic = stderrDiagnostic(await connection.recentStderrAfterSettle(600));
               throw acpSharedModelFailure(this.name, route, error, diagnostic);
             }
             // MiMo 的结构化鉴权失败（401/403、invalid api key 等）按固定文案提示；
             // 原始详情经脱敏限长后仅作诊断，不展示密钥。
             if (this.mimo && providerErrorKind(error) === 'auth_failed') {
-              const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+              const diagnostic = stderrDiagnostic(await connection.recentStderrAfterSettle(600));
               throw new ApiError(40301, '请运行 mimo auth login，或为当前模型配置凭据' +
                 (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
             }
@@ -1234,7 +1234,7 @@ export class AcpAdapter implements HarnessAdapter {
         // MiMo 无凭据或共享模式下（MiMo/OpenCode 遇到 401/404 等错误）会「正常」结束却什么都没产出：
         // 不能算成功，也不能盲猜缺原生 Key。共享模式下明确归因到共享连接且绝不提示原生登录。
         if ((this.mimo || route) && !hasText && !sawTool && (!stopReason || stopReason === 'end_turn')) {
-          const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+          const diagnostic = stderrDiagnostic(await connection.recentStderrAfterSettle(600));
           if (route) {
             throw new ApiError(50001, `${this.name} 使用 CreaOne 共享模型「${route.modelId}」未返回内容：本轮已正常结束，但没有回复正文或工具结果。未回退到原生模型，请检查模型连接后重试` +
               (diagnostic ? `（引擎诊断：${diagnostic}）` : ''));
