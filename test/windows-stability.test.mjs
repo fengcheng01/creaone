@@ -81,6 +81,7 @@ test('Windows 中文、空格、长路径、大小写、盘符及 .cmd 调用保
       marker: process.env.CREAONE_PATH_MARKER,
     }));
   `);
+  assert.match(readFileSync(cli, 'utf8'), /node-cli-[a-f0-9]{12}\.fixture\.cjs/u);
   assert.match(longDirectory, /^[A-Za-z]:\\/u);
   const wrongCase = realpathSync.native(cli).replace(/Agent 工具\.cmd$/u, 'agent 工具.CMD');
   const resolved = await resolveCliExecutable(wrongCase);
