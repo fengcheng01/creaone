@@ -1,3 +1,4 @@
+import { shouldFollowChatBottom } from "./chatScroll.ts";
 export const TRAY_SNAPSHOT_STORAGE_KEY = "creaone.traySnapshot.v1";
 
 export interface StoredChatScroll {
@@ -108,7 +109,7 @@ export function captureChatScroll(
     }>;
   }
 ): StoredChatScroll {
-  const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 120;
+  const atBottom = shouldFollowChatBottom(container.scrollHeight - container.scrollTop - container.clientHeight);
   if (atBottom) {
     return { sessionId, atBottom: true, offset: 0, scrollTop: container.scrollTop };
   }

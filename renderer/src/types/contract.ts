@@ -327,6 +327,8 @@ export interface ApprovalCardItem {
 
 /** 前端展示用消息/轮次项 */
 export interface ChatEntry {
+  activity?: { callId: string; result: boolean; text: number; reasoning: number; inferred?: true }[];
+  endedAt?: string;
   instructions?: { id: string; content: string }[];
   answerStart?: number;
   id: string;

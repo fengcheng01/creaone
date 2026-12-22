@@ -5,10 +5,10 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useEffect, useMemo, useState } from "react";
 import {
-  Brain, Check, CircleCheck, CircleAlert, CirclePause, Copy, ListPlus, LoaderCircle,
-  ChevronDown, Quote, RotateCcw, ShieldCheck, ShieldAlert
+  Check, CirclePause, Copy, LoaderCircle, Quote, RotateCcw
 } from "lucide-react";
-import { ToolDetail } from "../ArtifactDetail";
+import { useHistoryState } from "./HistoryState";
+import { TurnActivity } from "./TurnActivity";
 import { UsageBadge } from "../UsageBadge";
 import {
   resolveSceneMeta,
@@ -18,9 +18,9 @@ import {
   type HarnessInfo,
   type SceneConfig
 } from "../../types/contract";
-import { CodeQuoteLink, FileLink } from "../Deliverable";
+import { CodeQuoteLink } from "../Deliverable";
 import { ApprovalApplicants } from "../ApprovalApplicants";
-import { AnswerProse, MarkdownRenderer } from "../MarkdownRenderer";
+import { AnswerProse } from "../MarkdownRenderer";
 import { parseCodeQuoteReference } from "../../utils/codeQuote";
 import { parseMessageQuoteBlocks } from "../../utils/messageQuote";
 import {
@@ -35,26 +35,12 @@ import { formatCompactTokens, formatTokensPerSec } from "../../utils/telemetry";
 import {
   copyTextToClipboard,
   splitAssistantOutput,
-  formatCharCount,
-  formatResolvedApprovalsSummary,
   partitionApprovals,
-  resolveApprovalStatusLabel,
   settleEndedTurnTraces,
-  summarizeTrace,
-  recoveryDraft,
-  formatStepTime,
-  toolAction,
-  summarizeToolArgs
+  summarizeTrace
 } from "../../utils/chatUi";
-import {
-  hasAgentTaskDiffFiles,
-  isAgentTaskActive,
-  resolveAgentTaskModeLabel,
-  resolveAgentTaskRoleLabel,
-  resolveAgentTaskStatusMeta,
-  summarizeAgentTaskFiles,
-  type AgentTaskProgressMeta
-} from "../../utils/agentTasks";
+import { AgentTaskCardsBlock } from "./AgentTasks";
+import type { ChatFeed } from "../../stores/chatFeed";
 import { useLocalStreamRate } from "../../stores/streamRate";
 import { approvalButtonLabel } from "../../utils/approvals";
 
@@ -124,7 +110,7 @@ export function UserMessageContent({ content }: { content: string }) {
 
 /** 会话压缩摘要分割卡片组件（区分自动换窗摘要与手动 /compact 压缩） */
 export const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = memo(function CompactedSummaryCard({ entry }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useHistoryState("compact-" + entry.id, false);
   const isAuto = Boolean(entry.compactAuto);
 
   return (
@@ -216,156 +202,6 @@ export const HarnessSwitchedCard: React.FC<{
     </div>
   );
 });
-
-/** 多 Agent 协同任务卡片列表组件 */
-export const AgentTaskCardsBlock: React.FC<{
-  tasks: AgentTaskRecord[];
-  harnesses: HarnessInfo[];
-  taskProgressMap: Record<string, AgentTaskProgressMeta>;
-  title?: string;
-  onCancelTask: (taskId: string) => Promise<boolean>;
-  onViewDiff: () => void;
-}> = ({ tasks, harnesses, taskProgressMap, title, onCancelTask, onViewDiff }) => {
-  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
-  const [expandedSummaryIds, setExpandedSummaryIds] = useState<Record<string, boolean>>({});
-
-  if (tasks.length === 0) return null;
-
-  const activeCount = tasks.filter((t) => isAgentTaskActive(t.status)).length;
-
-  return (
-    <div className="agent-tasks-section">
-      <div className="agent-tasks-header">
-        <span>
-          ⚡ {title || "多 Agent 协同任务"}（{tasks.length}）
-        </span>
-        {activeCount > 0 && (
-          <span className="agent-tasks-running-count">{activeCount} 项进行中</span>
-        )}
-      </div>
-      <div className="agent-tasks-list">
-        {tasks.map((task) => {
-          const workerMeta = resolveHarnessDisplayMeta(task.workerHarness, harnesses);
-          const statusMeta = resolveAgentTaskStatusMeta(task.status);
-          const modeLabel = resolveAgentTaskModeLabel(task.mode, Boolean(task.worktreeBranch));
-          const progress = taskProgressMap[task.id];
-          const fileStats = summarizeAgentTaskFiles(task);
-          const active = isAgentTaskActive(task.status);
-          const canViewDiff = hasAgentTaskDiffFiles(task);
-          const isCancelling = Boolean(cancellingIds[task.id]);
-          const summaryText = task.summary?.trim() || "";
-          const isLongSummary = summaryText.length > 140 || summaryText.includes("\n");
-          const summaryExpanded = Boolean(expandedSummaryIds[task.id]);
-
-          return (
-            <div key={task.id} className={`agent-task-card tone-${statusMeta.tone}`}>
-              <div className="agent-task-head">
-                <div className="agent-task-title-wrap">
-                  <strong className="agent-task-role">{resolveAgentTaskRoleLabel(task.role)}</strong>
-                  <span className={`harness-badge tone-${workerMeta.badgeTone}`}>
-                    {workerMeta.shortLabel}
-                  </span>
-                  <span className="agent-task-mode">{modeLabel}</span>
-                  {task.modelId && <span className="agent-task-model">{task.modelId}</span>}
-                </div>
-                <span className={`agent-task-status tone-${statusMeta.tone}`}>
-                  {statusMeta.label}
-                </span>
-              </div>
-
-              {task.worktreeBranch && (
-                <div className="agent-task-branch">
-                  <span>Worktree 分支：</span>
-                  <code>{task.worktreeBranch}</code>
-                </div>
-              )}
-
-              {active && (
-                <div className="agent-task-progress">
-                  <span className="agent-task-dot" />
-                  <span>
-                    {progress?.toolName ? `[${progress.toolName}] ` : ""}
-                    {progress?.message || (task.status === "queued" ? "等待调度执行…" : "正在协同执行中…")}
-                  </span>
-                </div>
-              )}
-
-              {fileStats.filesCount > 0 && (
-                <div className="agent-task-files-stat">
-                  <span>改动 {fileStats.filesCount} 个文件</span>
-                  <span className="add">+{fileStats.additions}</span>
-                  <span className="del">-{fileStats.deletions}</span>
-                </div>
-              )}
-
-              {task.errorMessage && (
-                <div className="agent-task-error">异常：{task.errorMessage}</div>
-              )}
-
-              {summaryText && (
-                <div className="agent-task-summary">
-                  <div className="agent-task-summary-head">
-                    <span>结果摘要</span>
-                    {isLongSummary && (
-                      <button
-                        type="button"
-                        className="trace-args-toggle"
-                        onClick={() =>
-                          setExpandedSummaryIds((prev) => ({
-                            ...prev,
-                            [task.id]: !prev[task.id]
-                          }))
-                        }
-                      >
-                        {summaryExpanded ? "收起 ▾" : "展开全文 ▸"}
-                      </button>
-                    )}
-                  </div>
-                  <div className={`agent-task-summary-body ${isLongSummary && !summaryExpanded ? "clamped" : ""}`}>
-                    {summaryText}
-                  </div>
-                </div>
-              )}
-
-              {(active || canViewDiff) && (
-                <div className="agent-task-actions">
-                  {active && (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      style={{ padding: "2px 9px", fontSize: 11 }}
-                      disabled={isCancelling}
-                      onClick={async () => {
-                        setCancellingIds((prev) => ({ ...prev, [task.id]: true }));
-                        try {
-                          await onCancelTask(task.id);
-                        } finally {
-                          setCancellingIds((prev) => ({ ...prev, [task.id]: false }));
-                        }
-                      }}
-                    >
-                      {isCancelling ? "中止中…" : "中止"}
-                    </button>
-                  )}
-                  {canViewDiff && (
-                    <button
-                      type="button"
-                      className="btn btn-subtle"
-                      style={{ padding: "2px 9px", fontSize: 11 }}
-                      onClick={onViewDiff}
-                    >
-                      查看 Diff
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-};
 
 /** 单个待确认 L2 / L3 风险审批卡片（同时供助手消息卡片与流水线孤立审批区复用） */
 export const PendingApprovalCard: React.FC<{
@@ -507,6 +343,8 @@ export const PendingApprovalCard: React.FC<{
   );
 };
 
+const noSubscription = () => () => {};
+
 /**
  * 单个助手轮次卡片组件。记忆化：流式输出时只有内容变化的那一张重渲染，历史消息整段跳过；
  * 传给它的回调与数组因此都必须保持引用稳定。
@@ -518,7 +356,8 @@ export const AssistantMessageCard: React.FC<{
   scenes: SceneConfig[];
   harnesses: HarnessInfo[];
   tasks: AgentTaskRecord[];
-  taskProgressMap: Record<string, AgentTaskProgressMeta>;
+  feed?: ChatFeed;
+  onStreamLayout?: () => void;
   streamingBusy: boolean;
   stopping: boolean;
   isLatest?: boolean;
@@ -534,11 +373,12 @@ export const AssistantMessageCard: React.FC<{
 }> = memo(function AssistantMessageCard({
   sourceCall,
   sessionId,
-  entry,
+  entry: initial,
   scenes,
   harnesses,
   tasks,
-  taskProgressMap,
+  feed,
+  onStreamLayout,
   streamingBusy,
   stopping,
   isLatest = false,
@@ -552,9 +392,11 @@ export const AssistantMessageCard: React.FC<{
   onCancelTask,
   onViewDiff
 }) {
-  const [panel, setPanel] = useState<"reasoning" | "trace" | "approvals" | "progress" | null>(sourceCall ? "trace" : null);
-  const panelId = React.useId();
-  const [detail, setDetail] = useState<{ callId: string; field: "args" | "output" } | null>(null);
+  const entry = React.useSyncExternalStore(feed?.subscribe ?? noSubscription,
+    () => feed?.current.find(item => item.id === initial.id) ?? initial);
+  React.useLayoutEffect(() => {
+    if (entry.isStreaming && entry !== initial) onStreamLayout?.();
+  }, [entry, initial, onStreamLayout]);
   const [copiedReply, setCopiedReply] = useState(false);
   const copyTimerRef = React.useRef<number | null>(null);
   useEffect(() => () => {
@@ -566,13 +408,9 @@ export const AssistantMessageCard: React.FC<{
     [entry.harnessId, harnesses]
   );
 
-  const [issuesOnly, setIssuesOnly] = useState(false);
-  const { pending: pendingApprovals, resolved: resolvedApprovals, counts: resolvedCounts } = useMemo(
-    () => partitionApprovals(entry.approvals),
-    [entry.approvals]
-  );
+  const approvals = useMemo(() => partitionApprovals(entry.approvals), [entry.approvals]);
+  const pendingApprovals = approvals.pending;
   const waiting = pendingApprovals.length > 0;
-  const hasRejected = resolvedCounts.rejected + resolvedCounts.timedOut + resolvedCounts.cancelled > 0;
   const settledEntry = useMemo(
     () => (entry.finishReason || entry.errorMessage ? settleEndedTurnTraces(entry) : entry),
     [entry]
@@ -581,15 +419,10 @@ export const AssistantMessageCard: React.FC<{
     () => summarizeTrace(settledEntry.toolCalls, settledEntry.subagents, waiting),
     [settledEntry.toolCalls, settledEntry.subagents, waiting]
   );
-  const StateIcon = trace?.state === "running" ? LoaderCircle : trace?.state === "waiting" ? ShieldAlert
-    : trace?.state === "error" ? CircleAlert : trace?.state === "interrupted" ? CirclePause : CircleCheck;
   const { progress, answer } = useMemo(() => splitAssistantOutput(entry), [entry]);
-  const thinking = entry.isStreaming && !stopping && !entry.content && !trace && !waiting;
-  const showActivity = stopping || (entry.isStreaming && !waiting && trace?.state !== "running" && !(thinking && entry.reasoning));
-  const resolvedApprovalsSummary = useMemo(
-    () => formatResolvedApprovalsSummary(resolvedApprovals, resolvedCounts),
-    [resolvedApprovals, resolvedCounts]
-  );
+  const fileContext = useMemo(() => ({ messageId: entry.messageEventId, turnId: entry.turnId }),
+    [entry.messageEventId, entry.turnId]);
+  const hasActivity = Boolean(progress || entry.reasoning || trace || entry.approvals.length);
 
   return (
     <div className="msg-row anim-in" data-message-id={entry.id}>
@@ -608,221 +441,17 @@ export const AssistantMessageCard: React.FC<{
           </details>
         ))}
 
-        {(progress || entry.reasoning || trace || resolvedApprovals.length > 0) && (
-          <div className="activity-group">
-            <div className="activity-buttons">
-              {entry.reasoning && (
-                <button type="button" className={`reasoning-toggle${thinking ? " thinking" : ""}`}
-                  aria-expanded={panel === "reasoning"} aria-controls={panel === "reasoning" ? panelId : undefined}
-                  onClick={() => setPanel(panel === "reasoning" ? null : "reasoning")}>
-                  <Brain size={15} />
-                  {thinking ? "思考中" : "思考过程"}
-                  <span className="activity-meta">{formatCharCount(entry.reasoning.length)}</span>
-                  <ChevronDown className="activity-chevron" size={14} />
-                </button>
-              )}
-              {trace && (
-                <button type="button" className={`trace-summary ${trace.state}`} aria-live="polite"
-                  aria-expanded={panel === "trace"} aria-controls={panel === "trace" ? panelId : undefined}
-                  onClick={() => {
-                    setIssuesOnly(false);
-                    setPanel(panel === "trace" ? null : "trace");
-                  }}>
-                  <StateIcon className="activity-icon" size={15} />
-                  <span className="activity-title" title={trace.label}>{trace.label}</span>
-                  {trace.details && <span className="activity-meta">{trace.details}</span>}
-                  {trace.marks.length > 1 && (
-                    <span aria-hidden="true" className="trace-marks">
-                      {trace.marks.map((status, i) => <i key={i} className={status} />)}
-                    </span>
-                  )}
-                  <ChevronDown className="activity-chevron" size={14} />
-                </button>
-              )}
-              {progress && <button type="button" className="reasoning-toggle"
-                aria-expanded={panel === "progress"} aria-controls={panel === "progress" ? panelId : undefined}
-                onClick={() => setPanel(panel === "progress" ? null : "progress")}>
-                <ListPlus size={15} />执行进度
-                <span className="activity-meta">{formatCharCount(progress.length)}</span>
-                <ChevronDown className="activity-chevron" size={14} />
-              </button>}
-              {resolvedApprovals.length > 0 && (
-                <button type="button" className="approval-history-summary"
-                  title={resolvedApprovalsSummary} aria-label={resolvedApprovalsSummary}
-                  aria-expanded={panel === "approvals"} aria-controls={panel === "approvals" ? panelId : undefined}
-                  onClick={() => setPanel(panel === "approvals" ? null : "approvals")}>
-                  {hasRejected ? <ShieldAlert size={15} color="var(--amber)" /> : <ShieldCheck size={15} />}
-                  审批记录 {resolvedApprovals.length}
-                  <ChevronDown className="activity-chevron" size={14} />
-                </button>
-              )}
-            </div>
-            {panel === "progress" && progress && <div id={panelId} className="msg-prose progress-prose">
-              <MarkdownRenderer files fileContext={{ messageId: entry.messageEventId, turnId: entry.turnId }} content={progress} onLinkError={onLinkError} />
-            </div>}
-            {/* 执行中把最新一段思考实时露出来：DeepSeek 等外部引擎把叙述写在 reasoning 通道，
-                否则整轮只剩「正在执行命令」，看不到任何流式文字。 */}
-            {entry.isStreaming && !entry.content && entry.reasoning && panel !== "reasoning" && (
-              <div className="thinking-live" aria-live="polite">
-                <Brain size={14} className="thinking-live-icon" aria-hidden="true" />
-                <span className="thinking-live-text">{reasoningTail(entry.reasoning)}</span>
-              </div>
-            )}
-            {panel === "approvals" && resolvedApprovals.length > 0 && (
-              <div className="approval-history-list" id={panelId}>
-                {resolvedApprovals.map((appr) => {
-                  const isAllowed = appr.status === "allow_once" || appr.status === "allow_session";
-                  const statusLabel = resolveApprovalStatusLabel(appr.status, appr.expired, appr.resolutionReason);
-                  return (
-                    <div
-                      key={appr.approvalId}
-                      className={`approval-history-item ${isAllowed ? "done" : "rejected"}`}
-                    >
-                      <div className="approval-history-row">
-                        <span className="approval-history-title">
-                          {appr.title || "操作风险审批"} ·{" "}
-                          <code>{appr.toolName}</code>
-                        </span>
-                        <span className={`risk-pill ${isAllowed ? "ok" : "no"}`}>
-                          {statusLabel}
-                        </span>
-                      </div>
-                      {appr.commandOrPath && (
-                        <div className="approval-history-target" title={appr.commandOrPath}>
-                          {appr.commandOrPath}
-                        </div>
-                      )}
-                      {appr.guardrailReason && (
-                        <div className="approval-history-guardrail">
-                          🛡 {appr.guardrailReason}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {panel === "reasoning" && entry.reasoning && (
-              <div id={panelId} className="reasoning-text">{entry.reasoning}</div>
-            )}
-            {panel === "trace" && trace && (
-              <div id={panelId} className="trace-body">
-                <div className="trace-heading">
-                  <strong>执行时间线 · {trace.steps.length} 步</strong>
-                  {trace.issues > 0 && (
-                    <button type="button" aria-pressed={issuesOnly}
-                      onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {trace.issues}</button>
-                  )}
-                </div>
-                {(trace.timing || (trace.issues > 0 && onDraftRecovery)) && (
-                  <div className="trace-analysis">
-                    {trace.timing && (
-                      <span title="仅统计已上报耗时的结束步骤，并行和嵌套步骤可能重叠">
-                        {trace.timing.count} 步累计 {formatStepTime(trace.timing.totalMs)}
-                        {trace.timing.count > 1 && <> · 最慢为第 {trace.timing.longestStep} 步（{formatStepTime(trace.timing.longestMs)}）</>}
-                      </span>
-                    )}
-                    {trace.issues > 0 && onDraftRecovery && (
-                      <button type="button" title="将异常步骤追加到输入框，确认后再发送"
-                        onClick={() => onDraftRecovery(recoveryDraft(trace.steps))}>拟定恢复指令</button>
-                    )}
-                  </div>
-                )}
-                {trace.steps.map((step, index) => {
-                  if (issuesOnly && trace.issues && step.status !== "error" && step.status !== "interrupted") return null;
-                  const number = <span className="trace-number">第 {index + 1} 步</span>;
-                  if ("subagentId" in step) {
-                    const label = { running: "调研中", interrupted: "已中断", error: "异常", done: "已完成" }[step.status];
-                    return (
-                      <div key={`agent-${step.subagentId}`} className={`trace-step-wrap ${step.status}`}>
-                        <div className="trace-step">
-                          {number}
-                          <span className="badge sub">子代理</span>
-                          <span className={`badge ${step.status === "error" ? "fail" : step.status}`}>{label}</span>
-                          <strong>{step.role}</strong>
-                          {typeof step.durationMs === "number" && <span className="time">{formatStepTime(step.durationMs)}</span>}
-                        </div>
-                        {step.task && <div className="subagent-task-line">任务 · {step.task}</div>}
-                        {step.summary && <div className="subagent-summary-line">结论 · {step.summary}</div>}
-                      </div>
-                    );
-                  }
-                  const tool = step;
-                  const isSubagentTool = tool.toolName === "spawn_subagent";
-                  const isWorkBrowserHostTrace = tool.toolName === "creaone_work_browser_trace" &&
-                    tool.callId.startsWith("creaone-work-browser:");
-                  const isWorkBrowser = isWorkBrowserHostTrace ||
-                    (entry.harnessId === "creaone-native" && /^browser_(?:open|observe|read|scroll_to|act|request_human_handoff)$/u.test(tool.toolName));
-                  const browserOutcomeUnknown = isWorkBrowserHostTrace && tool.summary?.endsWith(" · 结果待确认");
-                  const badgeClass = browserOutcomeUnknown ? "badge" :
-                    tool.status === "running"
-                      ? "badge running"
-                      : tool.status === "error"
-                        ? "badge fail"
-                        : "badge";
-                  const statusLabel = browserOutcomeUnknown ? "待确认" :
-                    tool.status === "interrupted" ? "已中断" : tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
-                  const argPreview = summarizeToolArgs(tool.args);
-                  const filePath = tool.status === "done" && tool.ok !== false &&
-                    ["write_file", "patch_file", "office_export_spreadsheet", "office_export_word"].includes(tool.toolName) &&
-                    typeof tool.args.path === "string" && tool.args.path;
-                  const hasArgs = tool.argsRef || Object.keys(tool.args).length > 0;
-                  const argsExpanded = detail?.callId === tool.callId && detail.field === "args";
-                  const outputExpanded = detail?.callId === tool.callId && detail.field === "output";
-                  return (
-                    <div
-                      key={`tool-${tool.callId}`}
-                      className={`trace-step-wrap ${browserOutcomeUnknown ? "done" : tool.status}${sourceCall === tool.callId ? " source-step" : ""}`}
-                    >
-                      <div className="trace-step">
-                        {number}
-                        <span className={badgeClass}>{statusLabel}</span>
-                        {isSubagentTool && <span className="badge sub">Subagent</span>}
-                        <strong
-                          style={{ color: "var(--text-primary)" }}
-                          title={tool.toolName}
-                        >
-                          {isWorkBrowser ? "CreaOne 工作浏览器" : toolAction(tool.toolName)}
-                        </strong>
-                        {tool.summary && tool.summary !== "操作完成" && <span>{tool.summary}</span>}
-                        {!argsExpanded && filePath ? <FileLink path={filePath} /> : !argsExpanded && argPreview && (
-                          <span className="trace-args-preview" title={argPreview}>
-                            {argPreview}
-                          </span>
-                        )}
-                        {(["args", "output"] as const).map(field => {
-                          if (field === "args" ? !hasArgs : !tool.outputRef && tool.output == null) return null;
-                          const open = field === "args" ? argsExpanded : outputExpanded;
-                          const label = field === "args" ? "参数" : "输出";
-                          return (
-                            <button key={field} type="button" className="trace-args-toggle" aria-expanded={open}
-                              onClick={() => setDetail(open ? null : { callId: tool.callId, field })}>
-                              {open ? "收起" + label : label + " ▸"}
-                            </button>
-                          );
-                        })}
-                        {typeof tool.durationMs === "number" && (
-                          <span className="time">{formatStepTime(tool.durationMs)}</span>
-                        )}
-                      </div>
-                      {detail?.callId === tool.callId && (
-                        <ToolDetail key={detail.field} sessionId={sessionId} field={detail.field}
-                          eventId={argsExpanded ? tool.argsRef : tool.outputRef} inline={argsExpanded ? tool.args : tool.output} />
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+        {hasActivity && <TurnActivity id={entry.id} sourceCall={sourceCall} sessionId={sessionId}
+          harnessId={entry.harnessId} trace={trace} progress={progress} reasoning={entry.reasoning}
+          points={entry.activity} approvals={approvals} start={entry.createdAt} end={entry.endedAt}
+          live={!!entry.isStreaming} failed={!!entry.errorMessage} stopping={stopping} answering={!!answer}
+          fileContext={fileContext} onLinkError={onLinkError} onDraftRecovery={onDraftRecovery} />}
 
         {/* 多 Agent 协同任务卡片列表 */}
         {tasks.length > 0 && (
           <AgentTaskCardsBlock
             tasks={tasks}
             harnesses={harnesses}
-            taskProgressMap={taskProgressMap}
             onCancelTask={onCancelTask}
             onViewDiff={onViewDiff}
           />
@@ -830,10 +459,10 @@ export const AssistantMessageCard: React.FC<{
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {answer && (
-          <AnswerProse content={answer} fileContext={{ messageId: entry.messageEventId, turnId: entry.turnId }} streaming={entry.isStreaming && !stopping} onLinkError={onLinkError} onQuote={onQuoteReply} />
+          <AnswerProse content={answer} fileContext={fileContext} stateKey={entry.id} streaming={entry.isStreaming} onLinkError={onLinkError} onQuote={onQuoteReply} />
         )}
 
-        {showActivity && (
+        {!hasActivity && (stopping || entry.isStreaming) && (
           <LiveActivity label={stopping ? "正在停止，等待当前操作收尾" : entry.content ? "正在生成回复" : "思考中"} />
         )}
 
@@ -944,13 +573,6 @@ export const AssistantMessageCard: React.FC<{
     </div>
   );
 });
-
-/** 取思考内容最后一段作为实时预览，让外部引擎执行期间也能看到流式文字。 */
-export function reasoningTail(text: string, limit = 180): string {
-  const lines = text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
-  const tail = lines.at(-1) ?? text.trim();
-  return tail.length > limit ? "…" + tail.slice(-limit) : tail;
-}
 
 export function LiveActivity({ label }: { label: string }) {
   return (

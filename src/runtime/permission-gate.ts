@@ -60,6 +60,7 @@ interface Request {
 }
 
 type PendingWaiter = {
+  requestedAt: string;
   request: Request;
   complete: (decision: Decision, completion?: ApprovalCompletion) => void;
 };
@@ -241,7 +242,7 @@ export class PermissionGate {
         reason: 'timeout', error: rejectOnTimeout ? new ApprovalTimeoutError() : undefined,
       }), timeoutMs) : undefined;
       signal.addEventListener('abort', abort, { once: true });
-      const waiter: PendingWaiter = { request: { ...pendingRequest }, complete };
+      const waiter: PendingWaiter = { requestedAt: new Date().toISOString(), request: { ...pendingRequest }, complete };
       if (joinable) {
         const previousRecord = joinable.record;
         joinable.waiters.set(waiterId, waiter);
@@ -274,9 +275,9 @@ export class PermissionGate {
   private approvalRecord(entry: Pick<PendingEntry, 'id' | 'request' | 'waiters'>): PendingApprovalRecord {
     const { request } = entry;
     const { title, detail } = approvalCopy(request, Boolean(request.allowSession));
-    const applicants = [...entry.waiters.values()].flatMap(({ request: waiterRequest }) => {
+    const applicants = [...entry.waiters.values()].flatMap(({ request: waiterRequest, requestedAt }) => {
       const applicant = trustedApplicant(waiterRequest);
-      return applicant ? [applicant] : [];
+      return applicant ? [{ ...applicant, requestedAt }] : [];
     });
     return {
       sessionId: request.sessionId, turnId: request.turnId, approvalId: entry.id,

@@ -1,3 +1,6 @@
+import { createChatFeed } from "./chatFeed";
+import { createTaskProgress } from "./taskProgress";
+import { activityPoint } from "../utils/turnActivity";
 import { UsageContext, useUsageFeed } from "./usage";
 import { clearLocalStreamRate, setLocalStreamRate } from "./streamRate";
 import { chooseOption, confirmAction } from "../utils/appDialog";
@@ -196,8 +199,7 @@ import {
   applyWorktreeReady,
   formatCancelTaskFeedback,
   resolveAgentTaskRoleLabel,
-  upsertAgentTask,
-  type AgentTaskProgressMeta
+  upsertAgentTask
 } from "../utils/agentTasks";
 import { draftSubmitFeedback } from "../utils/taskDraft";
 import { applyContextStatus, clearContextStatus } from "../utils/contextStatus";
@@ -256,7 +258,7 @@ import {
   isSupportedOpenCodeSharedModelVersion,
   openCodeSharedModelVersionError
 } from "../../../common/opencode-version.ts";
-import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
+import { createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
 import { createResumeRefreshCoalescer } from "../utils/resumeCoalescer";
 import {
@@ -358,10 +360,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const historyRef = useRef(history);
   historyRef.current = history;
   const pageRequest = useRef(0);
-  const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
-  // chatEntries 的同步引用，供 SSE 回调在 setState 之外判断“某回合是否有内容”
-  const chatEntriesRef = useRef<ChatEntry[]>(chatEntries);
-  useEffect(() => { chatEntriesRef.current = chatEntries; }, [chatEntries]);
+  const [chatEntries, publishChatEntries] = useState<ChatEntry[]>([]);
+  const [chatEntriesRef] = useState(() => createChatFeed(publishChatEntries));
+  const setChatEntries = chatEntriesRef.update;
+
   const [pendingApprovals, setPendingApprovalsState] = useState<PendingApprovalRecord[]>([]);
   const pendingApprovalsRef = useRef<PendingApprovalRecord[]>([]);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
@@ -402,7 +404,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
   const [checkpoints, setCheckpoints] = useState<GitCheckpoint[]>([]);
   const [sessionTasks, setSessionTasks] = useState<AgentTaskRecord[]>([]);
-  const [taskProgressMap, setTaskProgressMap] = useState<Record<string, AgentTaskProgressMeta>>({});
+  const [taskProgress] = useState(createTaskProgress);
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>(DEFAULT_HARNESS_LIST);
   const [acpPresets, setAcpPresets] = useState<AcpHarnessPreset[]>(DEFAULT_ACP_PRESETS);
   const [probingHarnessId, setProbingHarnessId] = useState<HarnessId | null>(null);
@@ -613,7 +615,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     if (!activeSessionId || loadingSessionMessages || !hydratedSessionIdsRef.current.has(activeSessionId)) return;
     sessionMessageCacheRef.current!.set(activeSessionId, {
-      liveEntries: chatEntries,
+      liveEntries: chatEntriesRef.current,
       history
     });
   }, [activeSessionId, chatEntries, history, loadingSessionMessages]);
@@ -1250,7 +1252,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setCheckpoints([]);
     setSessionTasks([]);
     setSessionWorkflows([]);
-    setTaskProgressMap({});
+    taskProgress.clear();
     setTablePreviews([]);
     setReviewChecklists([]);
     setBrowserState(null);
@@ -1607,7 +1609,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         .then((next) => {
           if (!current()) return;
           setSessionTasks(next);
-          setTaskProgressMap({});
         })
         .catch(() => undefined);
       const workflowsTask = apiClient.listSessionWorkflows(sessionId, signal)
@@ -1797,7 +1798,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       cancel: (handle) => window.clearTimeout(handle as number),
       apply: (batches) => {
         if (activeSessionIdRef.current !== sid) return;
-        setChatEntries((prev) => applyStreamBatches(prev, batches));
+        chatEntriesRef.append(batches);
       },
     });
     streamBatchRef.current = streamBatch;
@@ -1921,6 +1922,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // 终态优先：已结束轮次忽略迟到的 turn_started，避免重新标记为运行中。
         if (!sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId)) return;
         setStreamingTurnId(p.turnId);
+        const started = new Date().toISOString();
         const turnHarness = p.harnessId ? normalizeHarnessId(p.harnessId) : undefined;
         setChatEntries((prev) => {
           if (prev.some((e) => e.turnId === p.turnId && e.role === "assistant")) {
@@ -1928,6 +1930,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               e.turnId === p.turnId && e.role === "assistant"
                 ? {
                     ...e,
+                    createdAt: e.createdAt ?? started,
                     isStreaming: true,
                     modelId: p.modelId,
                     scene: p.scene,
@@ -1942,6 +1945,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               id: `turn-${p.turnId}`,
               role: "assistant",
               turnId: p.turnId,
+              createdAt: started,
               content: "",
               modelId: p.modelId,
               ...(turnHarness ? { harnessId: turnHarness } : {}),
@@ -2102,6 +2106,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return {
               ...e,
               isStreaming: true,
+              activity: [...(e.activity ?? []), activityPoint(e, p.callId, false, p, "live")],
               answerStart: e.content.length || undefined,
               toolCalls: [
                 ...e.toolCalls,
@@ -2183,7 +2188,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     durationMs: p.durationMs
                   }
                 ];
-            return { ...e, toolCalls: nextCalls };
+            return { ...e, toolCalls: nextCalls, activity: [...(e.activity ?? []), activityPoint(e, p.callId, true, p, "live")] };
           });
         });
       },
@@ -2475,6 +2480,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ? settleEndedTurnTraces(settleEndedTurnApprovals({
                 ...e,
                 isStreaming: false,
+                endedAt: new Date().toISOString(),
                 finishReason: p.finishReason,
                 answerStart: p.answerStart,
                 ...(p.stepLimitReached ? { stepLimitReached: true } : {})
@@ -2527,7 +2533,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
               ? settleEndedTurnTraces(
-                  settleEndedTurnApprovals({ ...e, isStreaming: false, errorMessage: p.message })
+                  settleEndedTurnApprovals({ ...e, isStreaming: false, endedAt: new Date().toISOString(), errorMessage: p.message })
                 )
               : e
           )
@@ -2588,18 +2594,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           return applyTaskProgress(prev, {}, p).tasks;
         });
-        setTaskProgressMap((prev) => {
-          const cur = prev[p.taskId];
-          if (
-            cur &&
-            cur.message === p.message &&
-            cur.status === p.status &&
-            cur.toolName === p.toolName
-          ) {
-            return prev;
-          }
-          return applyTaskProgress([], prev, p).progressMap;
-        });
+        taskProgress.push(p);
       },
       onTaskCompleted: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
@@ -7062,7 +7057,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     snapshots,
     checkpoints,
     sessionTasks,
-    taskProgressMap,
+    taskProgress,
+    chatFeed: chatEntriesRef,
     turnHarnessMap,
     deliveryCard,
     refreshSnapshots,

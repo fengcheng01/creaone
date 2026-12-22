@@ -120,7 +120,7 @@ export function applyTaskProgress(
     if (TERMINAL_TASK_STATUSES.has(t.status)) return t;
     if (t.status === payload.status) return t;
     changed = true;
-    return { ...t, status: payload.status };
+    return { ...t, status: payload.status, ...(payload.startedAt ? { startedAt: payload.startedAt } : {}) };
   });
 
   return {

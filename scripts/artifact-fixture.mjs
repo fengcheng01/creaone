@@ -80,12 +80,17 @@ export async function verifyArtifacts() {
       await new Promise(done => requestAnimationFrame(done));
     }
   };
-  const last = () => find('.artifact-pages [aria-label="末页"]').click();
-  last();
+  const last = async () => {
+    // 表格预览先显示首批单元格，页数计算完成后才有末页按钮。
+    const target = '.artifact-pages [aria-label="末页"]:not(:disabled)';
+    await wait(() => find(target));
+    find(target).click();
+  };
+  await last();
   await wait(() => find('.data-table tbody')?.textContent.includes('cell-999-35'));
   find('.right-tabs button').click();
   await wait(() => find('.diff-line'));
-  last();
+  await last();
   await wait(() => find('.diff-code')?.textContent.includes('item5999'));
   find('[aria-label="切换工作面板"]').click();
   find('.trace-summary').click();
@@ -93,11 +98,11 @@ export async function verifyArtifacts() {
   const buttons = [...document.querySelectorAll('.trace-step .trace-args-toggle')];
   buttons.find(el => el.textContent.includes('输出')).click();
   await wait(() => find('.tool-detail .artifact-pages'));
-  last();
+  await last();
   await wait(() => find('.tool-detail .trace-args')?.textContent.includes('end-of-log-0'));
   const args = buttons.filter(el => el.textContent.includes('参数')).at(-1);
   args.click();
   await wait(() => args.closest('.trace-step-wrap')?.querySelector('.tool-detail .artifact-pages'));
-  last();
+  await last();
   await wait(() => find('.tool-detail .trace-args')?.textContent.includes('cell-999-35'));
 }

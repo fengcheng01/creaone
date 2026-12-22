@@ -98,7 +98,8 @@ import type {
   WorkflowRun,
   Workspace
 } from "../types/contract";
-import type { AgentTaskProgressMeta } from "../utils/agentTasks";
+import type { TaskProgress } from "./taskProgress";
+import type { ChatFeed } from "./chatFeed";
 import type { CodeLocation } from "../utils/codeQuote";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import type { DeliverableSelection } from "../utils/deliverableState";
@@ -269,7 +270,8 @@ export interface WorkbenchContextValue {
   snapshots: FileSnapshot[];
   checkpoints: GitCheckpoint[];
   sessionTasks: AgentTaskRecord[];
-  taskProgressMap: Record<string, AgentTaskProgressMeta>;
+  taskProgress: TaskProgress;
+  chatFeed: ChatFeed;
   turnHarnessMap: Record<string, HarnessId>;
   deliveryCard: DeliveryCardState;
   refreshSnapshots: () => Promise<void>;

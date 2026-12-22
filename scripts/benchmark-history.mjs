@@ -118,10 +118,14 @@ async function verifyPaging() {
   document.querySelector('.history-top').click();
   await wait(() => scroller.scrollTop < 1 && scroller.textContent.includes('结果-10000-1881'));
   if (scroller.querySelectorAll('.history-block').length !== 5) throw new Error('回到顶部不应自动加载历史');
+  const firstPage = scroller.querySelector('.history-block');
+  firstPage.querySelector('.trace-summary').click();
+  await wait(() => firstPage.querySelector('.reasoning-text'));
   const latest = document.querySelector('.history-latest');
   latest.click();
   await wait(() => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 2 &&
     scroller.querySelectorAll('.msg-row').length <= 96);
+  await wait(() => firstPage.childElementCount === 0);
   const last = scroller.textContent.includes('结果-10000-2000');
   await wait(() => !document.querySelector('.history-jumps'));
   document.querySelector('.message-find').click();
@@ -134,6 +138,7 @@ async function verifyPaging() {
   document.querySelector('.message-results button').click();
   await wait(() => scroller.querySelector('.msg-row:focus')?.textContent.includes(marker) &&
     scroller.querySelectorAll('.msg-row').length <= 96);
+  if (!scroller.querySelector('.msg-row:focus .reasoning-text')) throw new Error('回收后未恢复展开的活动');
   const target = scroller.querySelector('.msg-row:focus').getBoundingClientRect();
   const viewport = scroller.getBoundingClientRect();
   if (target.top < viewport.top || target.top >= viewport.bottom) throw new Error('查找后未跳到离屏消息');

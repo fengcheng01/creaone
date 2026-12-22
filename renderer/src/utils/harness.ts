@@ -1,3 +1,4 @@
+import { activityPoint } from "./turnActivity.ts";
 /**
  * 多 Agent Harness 元数据解析、切换交接文案、以及时间线事件投影纯逻辑工具
  * 供前端组件与 Node 单元测试共用（无 DOM / React 运行时依赖）
@@ -1504,6 +1505,7 @@ export function projectEventsToChatEntries(
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : ev.id;
       if (!entry.toolCalls.some((t) => t.callId === callId)) {
+        (entry.activity ??= []).push(activityPoint(entry, callId, false, p, "history"));
         entry.toolCalls.push({
           callId,
           toolName: typeof p.toolName === "string" ? p.toolName : "tool",
@@ -1519,6 +1521,7 @@ export function projectEventsToChatEntries(
     if (ev.type === "tool_result") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : "";
+      (entry.activity ??= []).push(activityPoint(entry, callId || ev.id, true, p, "history"));
       const target = entry.toolCalls.find((t) => t.callId === callId);
       const ok = Boolean(p.ok);
       if (target) {
@@ -1640,6 +1643,7 @@ export function projectEventsToChatEntries(
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
       entry.isStreaming = false;
+      entry.endedAt = ev.createdAt;
       endedEntries.add(entry);
       continue;
     }
@@ -1650,6 +1654,7 @@ export function projectEventsToChatEntries(
       entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
       if (p.stepLimitReached === true) entry.stepLimitReached = true;
       entry.isStreaming = false;
+      entry.endedAt = ev.createdAt;
       endedEntries.add(entry);
       continue;
     }

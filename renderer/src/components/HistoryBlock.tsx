@@ -1,8 +1,10 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import "../styles/history.css";
+import { HistoryState } from "./chat/HistoryState";
 
 // 只回收远离视口的整页。以实际高度占位，避免 Markdown、代码块和工具详情高度不同造成滚动跳动。
 export function HistoryBlock({ pinned, children }: { pinned: boolean; children: () => ReactNode }) {
+  const [state] = useState(() => new Map<string, unknown>());
   const ref = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState<number | null>(null);
   useLayoutEffect(() => {
@@ -25,7 +27,7 @@ export function HistoryBlock({ pinned, children }: { pinned: boolean; children: 
   const hidden = !pinned && height !== null;
   return (
     <div ref={ref} className="history-block" style={hidden ? { height } : undefined}>
-      {!hidden && children()}
+      <HistoryState.Provider value={state}>{!hidden && children()}</HistoryState.Provider>
     </div>
   );
 }

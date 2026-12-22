@@ -929,7 +929,7 @@ html[data-os="win"] .win-controls {
   flex-wrap: wrap;
 }
 
-/* 独立收起思考与执行详情，控件仅占内容宽度。 */
+/* 同轮活动与异常共用一行摘要。 */
 .activity-buttons {
   container-type: inline-size;
   display: flex;
@@ -950,10 +950,6 @@ html[data-os="win"] .win-controls {
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-}
-
-.activity-buttons .reasoning-toggle {
-  padding-inline: 2px 5px;
 }
 
 .activity-buttons .trace-summary {
@@ -977,32 +973,23 @@ html[data-os="win"] .win-controls {
 .activity-chevron { color: var(--text-muted); }
 [aria-expanded="true"] > .activity-chevron { transform: rotate(180deg); }
 
-/* 执行中的思考实时预览：外部引擎把叙述写在思考通道时，仍能看到流式文字 */
-.thinking-live {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-top: 2px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--text-muted);
-}
-
-.thinking-live-icon {
-  flex: none;
-  margin-top: 2px;
-  opacity: 0.75;
-}
-
-.thinking-live-text {
+.activity-preview {
   min-width: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  max-width: 30em;
   overflow: hidden;
-  white-space: pre-wrap;
-  word-break: break-word;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-weight: 400;
 }
+.trace-grouped { display: grid; gap: 6px; }
+.trace-earlier { align-self: center; }
+.activity-failure { color: var(--red); }
+.activity-warning, .trace-summary.waiting .activity-title { color: var(--amber); }
+.trace-summary > :is(strong, .activity-meta) { white-space: nowrap; }
+.trace-summary .activity-meta::before { content: "·"; margin-right: 7px; }
+.trace-body > * { flex: none; }
+.trace-body .reasoning-text { max-height: none; margin: 0; padding-block: 0; }
 
 .trace-summary { --state: var(--green); }
 .trace-summary.running { --state: var(--accent); }
@@ -1010,8 +997,7 @@ html[data-os="win"] .win-controls {
 .trace-summary.waiting, .trace-summary.interrupted { --state: var(--amber); }
 .trace-summary .activity-icon { color: var(--state); }
 .trace-summary.running .activity-icon { animation: trace-spin 1.1s linear infinite; }
-.trace-summary.running .activity-title, .reasoning-toggle.thinking { color: var(--accent); }
-.trace-summary.error .activity-meta { color: var(--red); }
+.trace-summary.running .activity-title { color: var(--accent); }
 .activity-title {
   min-width: 4em;
   overflow: hidden;
@@ -1020,25 +1006,11 @@ html[data-os="win"] .win-controls {
   text-align: left;
 }
 
-.trace-marks { display: flex; gap: 2px; margin-inline-start: 1px; }
-.trace-marks i {
-  width: 3px;
-  height: 11px;
-  border-radius: 3px;
-  background: var(--green);
-  opacity: .8;
-}
-
-@container (max-width: 360px) {
-  .activity-buttons .trace-marks { display: none; }
+@container (max-width: 480px) {
   .activity-buttons .trace-summary { flex-wrap: wrap; }
   .activity-buttons .activity-title { max-width: calc(100% - 48px); }
-  .activity-buttons .trace-summary .activity-meta { order: 1; flex-basis: 100%; text-align: left; }
+  .activity-preview { flex-basis: 100%; order: 1; text-align: left; }
 }
-
-.trace-marks .running { background: var(--accent); }
-.trace-marks .error { background: var(--red); }
-.trace-marks .interrupted { background: var(--amber); }
 
 .reasoning-text, .trace-body {
   margin-top: 8px;
@@ -1217,15 +1189,6 @@ html[data-os="win"] .win-controls {
 }
 
 /* 已处理审批记录紧凑折叠卡 */
-.approval-history-list {
-  margin-top: 8px;
-  padding-block: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  border-top: 1px solid var(--border-hairline);
-}
-
 .approval-history-item {
   display: flex;
   flex-direction: column;
@@ -7383,69 +7346,43 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
   color: var(--accent);
 }
 
-.agent-tasks-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.agent-task-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-panel);
-}
-
-.agent-task-card.tone-running {
-  border-color: rgba(217, 83, 47, 0.35);
-}
-
-.agent-task-card.tone-completed,
-.agent-task-card.tone-merged {
-  border-color: rgba(29, 122, 86, 0.28);
-}
-
-.agent-task-card.tone-failed {
-  border-color: rgba(201, 59, 48, 0.3);
-}
-
-.agent-task-head {
+.agent-tasks-list { container-type: inline-size; }
+.agent-task-row + .agent-task-row { border-top: 1px solid var(--border-hairline); }
+.agent-task-toggle {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.agent-task-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.agent-task-role {
-  font-size: 12.5px;
-  color: var(--text-primary);
-}
-
-.agent-task-mode {
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--bg-muted);
+  gap: 9px;
+  width: 100%;
+  padding: 7px 3px;
   color: var(--text-secondary);
-  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-
-.agent-task-model {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-muted);
+.agent-task-toggle:hover { background: var(--bg-muted); }
+.agent-task-toggle strong, .task-worker, .task-step {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-task-toggle strong { max-width: 24%; color: var(--text-primary); }
+.task-worker { max-width: 18%; color: var(--text-muted); }
+.task-step { flex: 1; min-width: 0; }
+.task-body {
+  display: grid;
+  gap: 8px;
+  padding: 6px 4px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+.task-body p, .task-body pre { white-space: pre-wrap; max-height: 14em; overflow: auto; }
+.task-body pre { padding: 8px; background: var(--bg-panel); border-radius: var(--radius-sm); }
+.task-body .btn { padding: 2px 9px; font-size: 11px; }
+@container (max-width: 520px) {
+  .agent-task-toggle { flex-wrap: wrap; gap: 4px 7px; }
+  .agent-task-toggle .task-step { order: 1; flex-basis: 100%; }
+  .agent-task-status { margin-inline-start: auto; }
 }
 
 .agent-task-status {
@@ -7478,94 +7415,13 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
   color: var(--red);
 }
 
-.agent-task-branch {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.agent-task-branch code {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-secondary);
-}
-
-.agent-task-progress {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.agent-task-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: pulseDot 1.3s ease-in-out infinite;
-  flex-shrink: 0;
-}
-
-.agent-task-files-stat {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  font-family: var(--font-mono);
-  color: var(--text-secondary);
-}
-
-.agent-task-files-stat .add {
-  color: var(--green);
-}
-
-.agent-task-files-stat .del {
-  color: var(--red);
-}
-
 .agent-task-error {
+  overflow-wrap: anywhere;
   padding: 5px 8px;
   border-radius: var(--radius-sm);
   background: var(--red-soft);
   color: var(--red);
   font-size: 11.5px;
-}
-
-.agent-task-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-shell);
-  border: 1px solid var(--border-hairline);
-}
-
-.agent-task-summary-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted);
-}
-
-.agent-task-summary-body {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.agent-task-summary-body.clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .agent-task-actions {

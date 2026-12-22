@@ -466,7 +466,7 @@ export class OrchestratorEngine {
       if (!toolName && Date.now() - lastProgress < 300) return;
       lastProgress = Date.now();
       this.options.publish('task_progress', { sessionId, turnId, taskId: id, workerHarness, role,
-        status: 'running', message: message.slice(-500), ...(toolName && { toolName }) });
+        status: 'running', startedAt: work.task.startedAt ?? undefined, message: message.slice(-500), ...(toolName && { toolName }) });
     };
     const onTrace = this.options.onTaskTrace;
     let trace: ReturnType<typeof recordTaskTrace> | undefined;

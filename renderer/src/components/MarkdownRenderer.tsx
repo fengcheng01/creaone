@@ -5,6 +5,8 @@
 
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { streamMarkdown, type MarkdownFrame } from "../utils/streamMarkdown";
+import { HistoryState, useHistoryState } from "./chat/HistoryState";
 import { Quote } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -16,6 +18,8 @@ import type { DeliverableContext } from "../types/contract";
 
 interface MarkdownRendererProps {
   content: string;
+  streaming?: boolean;
+  stateKey?: string;
   files?: boolean;
   fileContext?: DeliverableContext;
   localPreview?: boolean;
@@ -143,9 +147,12 @@ function extractPlainText(node: React.ReactNode): string {
 }
 
 /** 带语言标签与一键复制反馈的多行代码块卡片 */
-const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language, code }) => {
-  const [copied, setCopied] = useState(false);
-  const [folded, setFolded] = useState(false);
+const BlockOffset = React.createContext(0);
+const CodeBlockCard: React.FC<{ language: string; code: string; block: string; offset: number }> = ({ language, code, block, offset }) => {
+  const key = block + ":" + (React.useContext(BlockOffset) + offset);
+  const [copiedUntil, setCopiedUntil] = useHistoryState(key + ":copy", 0);
+  const copied = copiedUntil > Date.now();
+  const [folded, setFolded] = useHistoryState(key + ":fold", false);
   const codeId = React.useId();
   const lines = useMemo(() => {
     let count = 1;
@@ -155,15 +162,15 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
   const collapsed = folded && lines >= 12;
 
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1600);
+    if (!copiedUntil) return;
+    const timer = window.setTimeout(() => setCopiedUntil(0), Math.max(0, copiedUntil - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [copied]);
+  }, [copiedUntil, setCopiedUntil]);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(code);
-      setCopied(true);
+      setCopiedUntil(Date.now() + 1600);
     } catch {
       // 无剪贴板权限时降级使用隐藏文本域复制
       const ta = document.createElement("textarea");
@@ -174,7 +181,7 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
       ta.select();
       try {
         document.execCommand("copy");
-        setCopied(true);
+        setCopiedUntil(Date.now() + 1600);
       } finally {
         document.body.removeChild(ta);
       }
@@ -214,11 +221,13 @@ const remarkPlugins = [remarkGfm];
 export function AnswerProse({
   content,
   streaming,
+  stateKey,
   fileContext,
   onLinkError,
   onQuote,
-}: MarkdownRendererProps & { streaming?: boolean; onQuote?: (text: string) => void }) {
+}: MarkdownRendererProps & { onQuote?: (text: string) => void }) {
   const body = useRef<HTMLDivElement>(null);
+  const [outlineOpen, setOutlineOpen] = useHistoryState(stateKey + ":outline", false);
   const [headings, setHeadings] = useState<HTMLElement[]>([]);
   const [quoteTarget, setQuoteTarget] = useState<ReplyQuoteTarget | null>(null);
   const closeQuoteMenu = React.useCallback((restoreFocus = false) => {
@@ -266,7 +275,7 @@ export function AnswerProse({
       }}
     >
       {!streaming && headings.length > 0 && (
-        <details className="answer-outline" onKeyDown={event => {
+        <details className="answer-outline" open={outlineOpen} onToggle={event => setOutlineOpen(event.currentTarget.open)} onKeyDown={event => {
           if (event.key !== "Escape") return;
           event.currentTarget.open = false;
           event.currentTarget.querySelector("summary")?.focus();
@@ -289,7 +298,7 @@ export function AnswerProse({
           </nav>
         </details>
       )}
-      <MarkdownRenderer files fileContext={fileContext} content={content} onLinkError={onLinkError} />
+      <MarkdownRenderer files streaming={streaming} stateKey={stateKey} fileContext={fileContext} content={content} onLinkError={onLinkError} />
       {quoteTarget && onQuote && (
         <ReplyQuoteMenu target={quoteTarget} onQuote={onQuote} close={closeQuoteMenu} />
       )}
@@ -312,7 +321,28 @@ function isSafeLocalImageSrc(src: string | undefined): boolean {
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
  * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
  */
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, fileContext, localPreview, onLinkError }) {
+const MarkdownBlock = memo(function MarkdownBlock({ text, offset, components }: {
+  text: string; offset: number; components: Components;
+}) {
+  return <BlockOffset.Provider value={offset}>
+    <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>{text}</ReactMarkdown>
+  </BlockOffset.Provider>;
+});
+
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, streaming, stateKey, files, fileContext, localPreview, onLinkError }) {
+  const localId = React.useId();
+  const block = stateKey ?? localId;
+  const page = React.useContext(HistoryState);
+  const [local] = useState(() => new Map<string, unknown>());
+  const previous = useRef<MarkdownFrame | undefined>(undefined);
+  const frame = useMemo(() => {
+    if (streaming) return streamMarkdown(content, previous.current);
+    if (previous.current?.blocks.length && content.startsWith(previous.current.source)) {
+      return streamMarkdown(content, undefined, true);
+    }
+    return undefined;
+  }, [streaming, content]);
+  useLayoutEffect(() => { previous.current = frame; }, [frame]);
   const components = useMemo<Components>(
     () => ({
       img: ({ alt, src, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) => {
@@ -334,16 +364,17 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
       li({ children, node: _node, ...props }) {
         return <li {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></li>;
       },
-      pre({ children }) {
+      pre({ children, node }) {
+        const offset = node?.position?.start.offset ?? 0;
         const child = Array.isArray(children) ? children[0] : children;
         if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
           const langMatch = /language-([^\s]+)/i.exec(child.props.className ?? "");
           const language = langMatch?.[1] ?? "text";
           const rawCode = extractPlainText(child.props.children).replace(/\n$/, "");
-          return <CodeBlockCard language={language} code={rawCode} />;
+          return <CodeBlockCard key={offset} block={block} offset={offset} language={language} code={rawCode} />;
         }
         const fallbackCode = extractPlainText(children).replace(/\n$/, "");
-        return <CodeBlockCard language="text" code={fallbackCode} />;
+        return <CodeBlockCard key={offset} block={block} offset={offset} language="text" code={fallbackCode} />;
       },
       code: function InlineCode({ className, children, node: _node, ...props }) {
         const nested = React.useContext(InLink);
@@ -397,12 +428,11 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       }
     }),
-    [files, fileContext, localPreview, onLinkError]
+    [block, files, fileContext, localPreview, onLinkError]
   );
 
-  return (
-    <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
-      {content}
-    </ReactMarkdown>
-  );
+  const blocks = frame ? [...frame.blocks, frame.tail] : [{ text: content, offset: 0 }];
+  return <HistoryState.Provider value={page ?? local}>
+    {blocks.map(item => <MarkdownBlock key={item.offset} {...item} components={components} />)}
+  </HistoryState.Provider>;
 });

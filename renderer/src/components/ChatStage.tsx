@@ -136,8 +136,8 @@ import {
 } from "../utils/orchestration";
 import { projectEventsToChatEntries, useWorkbench } from "../stores/workbench";
 import { reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
+import { AgentTaskCardsBlock, TaskContext } from "./chat/AgentTasks";
 import {
-  AgentTaskCardsBlock,
   AssistantMessageCard,
   CompactedSummaryCard,
   HarnessSwitchedCard,
@@ -323,7 +323,8 @@ export const ChatStage: React.FC = () => {
     resolveApproval,
     recheckApprovals,
     sessionTasks,
-    taskProgressMap,
+    taskProgress,
+    chatFeed,
     cancelAgentTask,
     orchestrationProfile,
     sessionWorkflows,
@@ -543,6 +544,13 @@ export const ChatStage: React.FC = () => {
     return { chronologicalTasks: chronological, tasksByTurnId: grouped };
   }, [sessionTasks]);
 
+  const taskContext = useMemo(() => ({
+    progress: taskProgress,
+    waiting: new Map(pendingApprovals.flatMap(item => item.applicants?.map(a => [a.taskId, a.requestedAt] as const) ?? [])),
+    stages: new Map(sessionWorkflows.flatMap(run => run.stages.flatMap(stage =>
+      stage.taskId ? [[stage.taskId, stage] as const] : [])))
+  }), [taskProgress, pendingApprovals, sessionWorkflows]);
+
   /** 未挂到当前可见对话轮次上的会话级任务 */
   const orphanTasks = useMemo(() => {
     const turnIds = new Set<string>();
@@ -745,6 +753,11 @@ export const ChatStage: React.FC = () => {
       el.scrollTop += previous.node.getBoundingClientRect().top - previous.top;
     }
   }, [history]);
+
+  const followStream = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (el && !el.hidden && !loadingSessionMessages && chatStickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [loadingSessionMessages]);
 
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
@@ -1851,7 +1864,8 @@ export const ChatStage: React.FC = () => {
           scenes={scenes}
           harnesses={harnesses}
           tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
-          taskProgressMap={taskProgressMap}
+          feed={entry.isStreaming && !sourceCall ? chatFeed : undefined}
+          onStreamLayout={entry.isStreaming && !sourceCall ? followStream : undefined}
           streamingBusy={isStreaming || sending}
           stopping={isStopping && entry.turnId === streamingTurnId}
           isLatest={entry === latestMessage}
@@ -1871,6 +1885,7 @@ export const ChatStage: React.FC = () => {
   };
 
   return (
+    <TaskContext.Provider value={taskContext}>
     <main className={`main-stage ${welcome ? "welcome" : ""}`}>
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
@@ -1900,7 +1915,11 @@ export const ChatStage: React.FC = () => {
               renderTimelineItem({ kind: "entry", key: entry.id, entry, ts: 0, order }, sourceTask.callId))}
         </div>
       </section>}
-      <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll} hidden={!!sourceTask}>
+      <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
+        onWheel={event => {
+          if (event.deltaY < 0 && event.currentTarget.scrollTop > 0 &&
+              !(event.target as Element).closest(".trace-body, .md-code-pre, .task-body pre")) chatStickToBottomRef.current = false;
+        }} hidden={!!sourceTask}>
         {loadingSessionMessages ? (
           <div className="chat-skeleton" role="status" aria-label="正在加载会话消息">
             <div className="chat-skeleton-bar chat-skeleton-user" />
@@ -1965,7 +1984,6 @@ export const ChatStage: React.FC = () => {
               <AgentTaskCardsBlock
                 tasks={orphanTasks}
                 harnesses={harnesses}
-                taskProgressMap={taskProgressMap}
                 title="当前会话协同任务汇总"
                 onCancelTask={cancelAgentTask}
                 onViewDiff={handleOpenTaskDiffPanel}
@@ -3448,7 +3466,7 @@ export const ChatStage: React.FC = () => {
         {!empty && !loadingSessionData && (
           <div className="telemetry-bar">
             <div className="telemetry-group">
-              {!sourceTask && <MessageFinder key={activeSession?.id} entries={chatEntries}
+              {!sourceTask && <MessageFinder feed={chatFeed} key={activeSession?.id} entries={chatEntries}
                 shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
                 loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
               <span className="telemetry-item" title="当前会话已完成轮次、工具/推理步数及输出速度">
@@ -3588,5 +3606,6 @@ export const ChatStage: React.FC = () => {
         </div>
       )}
     </main>
+    </TaskContext.Provider>
   );
 };

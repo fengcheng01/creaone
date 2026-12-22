@@ -125,6 +125,7 @@ function assessRemoteMcp(rawName: string, riskLevel: Risk, commandOrPath: string
 
 interface Turn {
   answerStart?: number;
+  outputPosition?: () => { textOffset: number; reasoningOffset: number } | undefined;
   session: Session;
   turnId: string;
   controller: AbortController;
@@ -642,6 +643,8 @@ export class AgentLoop {
     const scope = { sessionId, turnId };
     let text = '';
     let reasoning = '';
+    // 文本在轮次结束时合并落库，工具位置只保存两个 UTF-16 偏移，供历史视图还原顺序。
+    turn.outputPosition = () => text || reasoning ? { textOffset: text.length, reasoningOffset: reasoning.length } : undefined;
     const windowResolution = this.models.resolveContextWindow?.(selection);
     let stats = {
       ...session.stats,
@@ -887,7 +890,7 @@ export class AgentLoop {
               }
               if (part.type === 'tool-error' && !executedCallIds.has(part.toolCallId)) {
                 const toolName = stepTools && Object.hasOwn(stepTools, part.toolName) ? part.toolName : 'unknown_tool';
-                const common = { ...scope, callId: part.toolCallId, toolName };
+                const common = { ...scope, callId: part.toolCallId, toolName, ...turn.outputPosition?.() };
                 const call = { ...common, args: {}, riskLevel: 'L1' as const };
                 const failure = {
                   ...common, ok: false, code: 40001, summary: toolFailureSummary(part.error), output: null, durationMs: 0,
@@ -1142,7 +1145,7 @@ export class AgentLoop {
           try {
             assessment = assess(input);
           } finally {
-            const call = { ...common, args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
+            const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
             if (worker) worker.callbacks.emit('tool_call', call);
             else {
               const callEventId = this.store.append(session.id, 'tool', 'tool_call', call);
@@ -1344,7 +1347,7 @@ export class AgentLoop {
           }
         }
         const failure = code === undefined ? {} : { code };
-        const result = { ...common, ok, summary, output, ...failure, durationMs: Date.now() - started };
+        const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure, durationMs: Date.now() - started };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
           const resultEventId = this.store.append(session.id, 'tool', 'tool_result', result);
@@ -1586,7 +1589,7 @@ export class AgentLoop {
     const worker = turn.worker;
     const started = Date.now();
     const common = { sessionId, turnId, callId, toolName: 'run_project_action' };
-    const call = { ...common, args: { actionId }, riskLevel: 'L3' as const };
+    const call = { ...common, ...turn.outputPosition?.(), args: { actionId }, riskLevel: 'L3' as const };
     const grant = worker?.validationGrants?.find(item => item.actionId === actionId);
     const authorized = grant ? this.validationGrantExecution(turn, root, grant) : undefined;
     const config = authorized?.config ?? this.store.getWorkspaceProjectActions(workspaceId);
@@ -1693,7 +1696,7 @@ export class AgentLoop {
     }
     const { summary } = output;
     const response = { ok: output.status === 'passed', summary, output };
-    const event = { ...common, ...response, durationMs: Date.now() - started };
+    const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: Date.now() - started };
     if (worker) worker.callbacks.emit('tool_result', event);
     else {
       const resultEventId = this.store.append(sessionId, 'tool', 'tool_result', event);

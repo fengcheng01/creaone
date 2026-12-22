@@ -260,7 +260,8 @@ test("旧历史响应晚到时序 2：新轮结束后，旧运行中快照不能
 test("上滚阅读时不跳底，原本贴底时才跟随新输出，且加载骨架期间不覆写滚动位置", () => {
   assert.equal(shouldCaptureChatScroll(true), false);
   assert.equal(shouldCaptureChatScroll(false), true);
-  assert.equal(shouldFollowChatBottom(40), true);
+  assert.equal(shouldFollowChatBottom(1), true);
+  assert.equal(shouldFollowChatBottom(40), false);
   assert.equal(shouldFollowChatBottom(240), false);
   assert.equal(
     resolveFollowOnNewContent({ sessionChanged: false, loadingSessionMessages: false, stickToBottom: false }),

@@ -796,7 +796,7 @@ test("独立结果、跨页关联、结果先到与重复 SSE 都保持幂等且
 
 test("前端只读展示切换结果，菜单文案自然且 SSE 已接入结果事件", () => {
   const cardStart = messageCards.indexOf("export const HarnessSwitchedCard");
-  const cardEnd = messageCards.indexOf("/** 多 Agent 协同任务卡片列表组件 */", cardStart);
+  const cardEnd = messageCards.indexOf("export const PendingApprovalCard", cardStart);
   assert.ok(cardStart >= 0 && cardEnd > cardStart);
   const cardSource = messageCards.slice(cardStart, cardEnd);
   assert.match(cardSource, /resolveHarnessSwitchResultLabel/u);

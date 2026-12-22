@@ -325,7 +325,7 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
     counts.interrupted && `${counts.interrupted} 项中断`,
     agents?.length && `${agents.length} 个子代理`
   ].filter(Boolean).join(" · ");
-  return { state, label, details, steps, timing: timing.count ? timing : null,
+  return { state, label, details, steps, counts, timing: timing.count ? timing : null,
     issues: counts.error + counts.interrupted, marks: steps.slice(-10).map(step => step.status) };
 }
 

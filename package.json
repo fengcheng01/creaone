@@ -30,6 +30,7 @@
     "benchmark:large": "npm run build && electron scripts/benchmark-large.mjs",
     "benchmark:desktop": "node scripts/benchmark-desktop.mjs",
     "benchmark:artifacts": "npm run build && electron scripts/benchmark-history.mjs --artifacts",
+    "benchmark:chat": "node renderer/test/benchmark-chat.mjs",
     "benchmark:history": "npm run build && electron scripts/benchmark-history.mjs",
     "benchmark:task-history": "npm run build:main && node scripts/benchmark-task-history.mjs",
     "benchmark:git": "node scripts/benchmark-git-processes.mjs",

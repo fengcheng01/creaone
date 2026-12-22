@@ -737,6 +737,7 @@ export type CancelTaskResult = { cancelled: boolean; task: AgentTaskRecord };
 
 export type TaskDispatchedPayload = Turn & { task: AgentTaskRecord };
 export type TaskProgressPayload = Turn & {
+  startedAt?: string;
   taskId: string; workerHarness: HarnessId; role: string; status: AgentTaskStatus; message: string; toolName?: string;
 };
 export type TaskCompletedPayload = TaskDispatchedPayload;
@@ -1830,6 +1831,8 @@ export interface Memory {
 }
 
 type Turn = { sessionId: string; turnId: string };
+/** 工具事件到达时已生成的文本长度。按 JS 字符串偏移切片，兼容无位置的旧事件。 */
+type ToolPosition = { textOffset?: number; reasoningOffset?: number };
 export type UsageSource = 'main' | 'subagent' | 'worker' | 'compaction' | 'external';
 export interface UsageTotals {
   calls: number;
@@ -2312,6 +2315,7 @@ export interface TaskNotificationSettings {
 
 /** 请求同一人工审批的 Worker。卡片只在完整动作、目录和风险均相同时合并。 */
 export interface ApprovalApplicant {
+  requestedAt?: string;
   taskId: string;
   role: string;
   cwd: string;
@@ -2528,8 +2532,8 @@ export interface StreamEvents {
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
-  tool_call: Turn & { callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk };
-  tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
+  tool_call: Turn & ToolPosition & { callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk };
+  tool_result: Turn & ToolPosition & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };

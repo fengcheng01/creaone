@@ -92,7 +92,8 @@ test('消息引用透传上下文，失败状态不再无条件挂载版本面�
 
   assert.match(md, /fileContext\?: DeliverableContext/u);
   assert.match(md, /<FileLink path=\{path\} context=\{fileContext\}/u);
-  assert.match(cards, /fileContext=\{\{ messageId: entry\.messageEventId, turnId: entry\.turnId \}\}/u);
+  assert.match(cards, /const fileContext = useMemo.*messageId: entry\.messageEventId, turnId: entry\.turnId/u);
+  assert.match(cards, /<AnswerProse .*fileContext=\{fileContext\}/u);
   assert.match(deliverable, /failure\?\.reason === "missing" && failure\.hasHistoryHint/u);
   assert.match(deliverable, /info\?\.referencePath \?\? failure\?\.resolvedPath \?\? file\.path/u);
   assert.doesNotMatch(deliverable, /\(history && info\) \|\| error/u);

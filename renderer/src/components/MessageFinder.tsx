@@ -1,9 +1,11 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ChatFeed } from "../stores/chatFeed";
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Search, X } from "lucide-react";
 import type { ChatEntry } from "../types/contract";
 import { findChatMessages } from "../utils/chatUi";
 
 interface MessageFinderProps {
+  feed: ChatFeed;
   entries: readonly ChatEntry[];
   loading: boolean;
   hasEarlier: boolean;
@@ -16,13 +18,16 @@ const timestamp = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
 });
 
-export function MessageFinder({ entries, loading, hasEarlier, onEarlier, onSelect, shortcutLabel }: MessageFinderProps) {
+export function MessageFinder({ feed, entries, loading, hasEarlier, onEarlier, onSelect, shortcutLabel }: MessageFinderProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(40);
   const dialog = useRef<HTMLDialogElement>(null);
   const results = useRef<HTMLDivElement>(null);
-  const matches = useMemo(() => open ? findChatMessages(entries, query, limit + 1) : [], [entries, query, limit, open]);
+  const live = useSyncExternalStore(feed.subscribe, () => open ? feed.current : null);
+  const matches = useMemo(() => live ? findChatMessages(entries.map(entry =>
+    entry.isStreaming ? live.find(item => item.id === entry.id) ?? entry : entry
+  ), query, limit + 1) : [], [entries, query, limit, live]);
   useLayoutEffect(() => {
     if (!open) return;
     const node = dialog.current!;

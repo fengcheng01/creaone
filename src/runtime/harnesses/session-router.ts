@@ -1032,7 +1032,10 @@ export class SessionRouter {
     const emit = <K extends TurnSignal>(
       type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>,
     ) => {
-      const payload = { ...scope, ...data };
+      const tool = type === 'tool_call' || type === 'tool_result';
+      const payload = { ...scope, ...data,
+        ...(tool && (text || reasoning) ? { textOffset: text.length, reasoningOffset: reasoning.length } : {}),
+      };
       if (type === 'text_delta' && 'delta' in data) {
         const delta = String(data.delta ?? '');
         // 工具调用后模型重新开口时补一个空行：外部引擎的文本块不带前导换行，
@@ -1051,7 +1054,7 @@ export class SessionRouter {
       if ('delta' in data) meter.append(String(data.delta));
       publishMetrics(type === 'tool_call');
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
-      const eventId = type === 'tool_call' || type === 'tool_result' ? this.store.append(sessionId, 'tool', type, payload) : undefined;
+      const eventId = tool ? this.store.append(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
     };
     const emitFallback = () => {
