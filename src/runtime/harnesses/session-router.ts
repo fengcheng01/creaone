@@ -3,12 +3,13 @@ import { join, relative, resolve, sep } from 'node:path';
 import { canonicalDirectory, expandHostPath, fileInfo, hostHomeDirectory, hostPathProtection, realHostPath, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessHandoffOutcome,
-  HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
+  AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, HandoffFallbackReason, HandoffMode,
+  HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   Publish, ReasoningLevel, Role, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
+import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../../shared/orchestration-profile.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
@@ -25,6 +26,8 @@ import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '.
 import { buildMemoryContext } from '../memory-context.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { operationFingerprint, planAutonomousTurn } from '../autonomous-collaboration.ts';
+import type { AutonomousTurnPlan } from '../autonomous-collaboration.ts';
 import { ExternalMeter, switchStats } from '../telemetry.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
@@ -52,6 +55,12 @@ const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用�
   '它们由当前会话执行并遵守当前审批权限，工具以本次实际提供的列表为准。' +
   '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用这些工具，也可派单给 creaone-native。' +
   '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
+/** 会话内直接提供的办公与浏览器工具说明；自主协同指引与单 Agent 模式都保留这一段。 */
+const hostToolInstructions = '当前连通的 CreaOne 工具还会直接提供 office_read_*、office_export_*、emit_table_preview 与 browser_*；' +
+  '它们由当前会话执行并遵守当前审批权限，工具以本次实际提供的列表为准。' +
+  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用这些工具。';
+/** 单 Agent 模式：撤除派单工具后仍保留的会话内能力说明。 */
+const singleAgentInstructions = '可通过 read_session_history 按序号回查当前会话。' + hostToolInstructions;
 type Active = {
   turnId: string;
   harnessId: HarnessId;
@@ -289,6 +298,21 @@ export class SessionRouter {
     return depth === 0 && active?.turnId === turnId && active.harnessId === masterHarness && !active.controller.signal.aborted;
   }
 
+  /** 在消息受理或入队瞬间冻结本轮协同配置；显式模式覆盖设置中的默认模式。 */
+  freezeAutonomousSnapshot(mode?: CollaborationMode): AutonomousTurnSnapshot {
+    return freezeAutonomousSnapshot(resolveAutonomousConfig(this.store.orchestrationProfile()), mode);
+  }
+
+  /** 零等待解析本轮实际生效的协同计划：只读 registry 已缓存的探测状态，不触发任何探测。 */
+  resolveAutonomousTurn(snapshot: AutonomousTurnSnapshot): AutonomousTurnPlan {
+    const registry = this.registry as Partial<HarnessRegistry>;
+    const agents = (registry.ids?.() ?? []).flatMap(id => {
+      const info = registry.cachedInfo?.(id);
+      return info ? [info] : [];
+    });
+    return planAutonomousTurn(snapshot, agents);
+  }
+
   private ensureIdle(id: string) {
     this.shutdown.signal.throwIfAborted();
     if (this.isActive(id)) throw busy();
@@ -479,9 +503,12 @@ export class SessionRouter {
       input.scene ?? session.scene, input.permissionMode ?? session.permissionMode]);
   }
 
-  start(id: string, input: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
+  start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
     expectedRoute?: string) {
     this.ensureIdle(id);
+    // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
+    const input: MessageInput = rawInput;
+    const autonomy = this.resolveAutonomousTurn(input.autonomousSnapshot ?? this.freezeAutonomousSnapshot(input.collaborationMode));
     const session = this.store.session(id);
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
@@ -608,7 +635,7 @@ export class SessionRouter {
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0) : '';
+      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy) : '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
@@ -808,7 +835,13 @@ export class SessionRouter {
       const eventId = this.appendEvent(id, 'system', 'harness_handoff_result', result);
       this.publish('harness_handoff_result', result, undefined, eventId);
     };
-    const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal };
+    // 本轮冻结的协同快照随编排上下文透传：MCP 令牌与内置编排工具都只认这一份。
+    const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal,
+      autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode };
+    // 主 Agent 的协同指引：单 Agent 模式只说明边界与会话内能力，不鼓励派单。
+    const autonomyPrompt = autonomy.guidance + '\n' + (autonomy.mode === 'single' ? singleAgentInstructions : hostToolInstructions);
+    const orchestration = this.orchestrator && adapter.capabilities?.canBeMaster
+      ? { engine: this.orchestrator, context, guidance: autonomyPrompt } : undefined;
     const synchronize = (externalSessionId: string, syncedSeq?: number) => this.store.saveHarnessBinding(id, target, {
       externalSessionId, lastSyncedSeq: syncedSeq ?? this.store.latestEventSeq(id),
       receiverVersion: this.store.harnessReceiverVersion(target),
@@ -844,7 +877,7 @@ export class SessionRouter {
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
-        onDelivered: emitHandoffResult,
+        onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -993,7 +1026,7 @@ export class SessionRouter {
             }, {
               controller, beforeTurn, afterTurn, history,
               precommitted: { session: next, userEventId: localUserEventId },
-              orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined,
+              orchestration,
             });
             readiness.resolve();
             return await running;
@@ -1019,8 +1052,7 @@ export class SessionRouter {
           approve: () => false,
           emit: () => {},
         },
-          { controller, onAccept, beforeTurn, afterTurn, history,
-            orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+          { controller, onAccept, beforeTurn, afterTurn, history, orchestration });
         readiness.resolve();
       }
     } catch (error) {
@@ -1066,21 +1098,30 @@ export class SessionRouter {
     return { code, message };
   }
 
-  private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0) {
+  private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
+    autonomy?: AutonomousTurnPlan) {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
     const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
       (!skill.pluginId || ready.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
       .map(skill => skill.name + '\n' + (skill.description || skill.contentMd)).join('\n\n').slice(0, 2000);
+    // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
+    // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
+    const orchestration = depth !== 0 ? ''
+      : autonomy ? autonomy.guidance + '\n' + (autonomy.mode === 'single'
+        ? singleAgentInstructions + '（如引擎自身带有原生子代理能力，请本轮不要使用，与用户保持单 Agent 执行。）'
+        : hostToolInstructions)
+      : orchestrated && orchestrationInstructions;
     return [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       buildMemoryContext(this.store, session.workspaceId),
       selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
-      orchestrated && orchestrationInstructions,
-      depth === 0 && formatOrchestrationPrompt(this.store.orchestrationProfile()),
+      orchestrated && depth === 0 && orchestration,
+      // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
+      depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
   }
 
@@ -1101,6 +1142,10 @@ export class SessionRouter {
       onDelivered?: (fallbackReason?: HandoffFallbackReason) => void;
       /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
       verifyRoute?: () => void;
+      /** 本轮冻结的协同计划：决定 MCP 是否暴露派单工具。 */
+      autonomy: AutonomousTurnPlan;
+      /** 主 Agent 的协同指引全文；ACP 引擎在建会话后才知道能否注入 MCP，届时再并入 systemAppend。 */
+      autonomyPrompt: string;
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -1265,9 +1310,11 @@ export class SessionRouter {
       signal.throwIfAborted();
       const mcp = this.orchestratorMcp;
       if (request.depth === 0 && adapter.capabilities?.canBeMaster && mcp) {
+        const { autonomy, autonomyPrompt: guidance } = options;
         const enableMcp = () => {
           token = mcp.issueSessionToken({
             ...scope, masterHarness: adapter.id, depth: 0, signal,
+            autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode,
             ...(options.toolGroups.length && { toolGroups: options.toolGroups }),
           });
           return { [ORCHESTRATOR_MCP_NAME]: {
@@ -1276,7 +1323,7 @@ export class SessionRouter {
         };
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
-            request.systemAppend = [request.systemAppend, orchestrationInstructions].filter(Boolean).join('\n\n');
+            request.systemAppend = [request.systemAppend, guidance].filter(Boolean).join('\n\n');
             return enableMcp();
           };
         } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {
@@ -1331,7 +1378,11 @@ export class SessionRouter {
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
     const committedStats = delivered ? stats : session.stats;
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
-    const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
+    // 外部主 Agent 正常退出而后台 Worker 仍在排队或运行：不把整轮当作已全部完成，
+    // 终态载荷如实透出未完成数；之后的终态、通知与队列推进都以服务端的任务记录为准。
+    const unfinishedTaskCount = failure || signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0;
+    const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const,
+      ...(unfinishedTaskCount > 0 && { unfinishedTaskCount, awaitingWorkers: true as const }) };
     const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
     const imported = this.store.externalSessionImport(sessionId);
     const trackedHarness = importedHarness;
@@ -1519,8 +1570,17 @@ export class SessionRouter {
     }
     const attachmentName = !command && !tool.writePaths?.length
       ? this.attachments?.tempAttachmentName(current.id, resolve(toolCwd, tool.commandOrPath)) : undefined;
-    return this.gate.wait({ ...tool, attachmentName, sessionId: current.id, turnId, workspaceId: current.workspaceId, permissionMode: current.permissionMode },
-      signal, { rejectOnTimeout: true });
+    const fingerprint = operationFingerprint(tool.toolName, tool.commandOrPath, tool.writePaths);
+    // 同一轮次内用户已明确拒绝的等价操作（含后台 Worker 被拒的）：不再弹审批，直接拒绝。
+    if (this.orchestrator?.wasDeniedInTurn(current.id, turnId, fingerprint)) return Promise.resolve(false);
+    const approval = this.gate.wait({ ...tool, attachmentName, sessionId: current.id, turnId, workspaceId: current.workspaceId,
+      permissionMode: current.permissionMode }, signal, { rejectOnTimeout: true });
+    const queued = this.gate.hasPendingTurn(current.id, turnId);
+    return approval.then(approved => {
+      // 人工拒绝登记为拒绝事实：同轮次内等价的审批请求（含后续 Worker 的）直接拒绝。
+      if (queued && !approved) this.orchestrator?.noteDeniedOperation(current.id, turnId, fingerprint);
+      return approved;
+    });
   }
 
   compactSession(id: string, input: Input<'compact'>) {

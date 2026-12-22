@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { settledTurnInputStates, unresolvedStopAndSend } from '../shared/contract.ts';
 import type {
-  Input, TurnInputGuidanceChannel, TurnInputOperation, TurnInputOperationState, TurnInputReasonCode,
+  MessageInput, TurnInputGuidanceChannel, TurnInputOperation, TurnInputOperationState, TurnInputReasonCode,
 } from '../shared/contract.ts';
 import type { Store } from './db.ts';
 
 export type StoredTurnInputOperation = Omit<TurnInputOperation, 'content' | 'channel'> & {
   /** 登记时冻结的输入快照；启动前复核、重启对账和转为排队都读取这一份。 */
-  input: Input<'message'>;
+  input: MessageInput;
   payloadHash: string;
   routeRevision: string;
   /** 引导进入本轮的通道；其他操作为空串。 */
@@ -57,7 +57,7 @@ export class TurnInputOperations {
     // 空列按缺省值返回，调用方与界面不需要区分「未设置」和数据库里的 NULL。
     return { ...rest, newTurnId: newTurnId ?? undefined, reasonCode: reasonCode ?? undefined,
       message: message ?? undefined, acknowledgedAt: acknowledgedAt ?? undefined,
-      input: JSON.parse(inputJson) as Input<'message'> };
+      input: JSON.parse(inputJson) as MessageInput };
   }
 
   get(sessionId: string, requestId: string) {

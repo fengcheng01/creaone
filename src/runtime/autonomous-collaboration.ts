@@ -65,11 +65,36 @@ export function autonomousPool(
 }
 
 /**
- * 本轮实际生效的模式：用户选了单 Agent，或者过滤后没有任何可派单引擎时，都按单 Agent 语义执行。
- * 后者让手动引擎池为空时真正进入单 Agent 模式，而不是让主 Agent 盲目派单后处处被拒。
+ * 本轮实际生效的模式：用户选了单 Agent，或者手动引擎池里没有任何可用引擎时，都按单 Agent 语义执行。
+ * 手动列表为空是确定性的降级，不依赖缓存；手动列表非空但按缓存全部未就绪时同样降级
+ * （`probed` 为 false 表示本地没有任何缓存探测记录，此时不做未就绪判断）。
+ * 自动策略不以可能过期的缓存为由降级：认证状态可能在上次探测后已变化，误降级会让派单整体不可用，
+ * 是否有可用引擎交由主 Agent 用 list_agents 实时核对。
  */
-export function effectiveCollaborationMode(snapshot: Pick<AutonomousTurnSnapshot, 'mode'>, pool: readonly unknown[]): CollaborationMode {
-  return snapshot.mode === 'single' || !pool.length ? 'single' : snapshot.mode;
+export function effectiveCollaborationMode(
+  snapshot: Pick<AutonomousTurnSnapshot, 'mode' | 'harnessPolicy' | 'enabledHarnesses'>, pool: readonly unknown[], probed = true,
+): CollaborationMode {
+  if (snapshot.mode === 'single') return 'single';
+  if (snapshot.harnessPolicy !== 'manual') return snapshot.mode;
+  const manualEmpty = !snapshot.enabledHarnesses.length;
+  return !pool.length && (probed || manualEmpty) ? 'single' : snapshot.mode;
+}
+
+export interface AutonomousTurnPlan {
+  /** 运行期使用的快照：mode 为经引擎池解析后的实际模式，其余字段与受理时冻结的一致。 */
+  snapshot: AutonomousTurnSnapshot;
+  mode: CollaborationMode;
+  pool: OrchestratorAgentOption[];
+  /** 主 Agent 首轮 systemAppend 中的指引文本。 */
+  guidance: string;
+}
+
+/** 把冻结快照与已缓存的引擎探测状态合成本轮的协同计划；不触发任何探测。 */
+export function planAutonomousTurn(snapshot: AutonomousTurnSnapshot, agents: readonly HarnessInfo[], depth = 0): AutonomousTurnPlan {
+  const pool = autonomousPool(snapshot, agents);
+  const probed = agents.length > 0;
+  const mode = effectiveCollaborationMode(snapshot, pool, probed);
+  return { snapshot: { ...snapshot, mode }, mode, pool, guidance: buildAutonomousGuidance(snapshot, pool, depth, probed, mode) };
 }
 
 function poolLine(pool: readonly OrchestratorAgentOption[], maxConcurrency: number): string {
@@ -83,13 +108,17 @@ const sharedDiscipline = '纪律：给 Worker 的 taskPrompt 只含子任务目�
 
 /** 主 Agent 首轮 systemAppend 中的自主协同指引；按冻结快照一次性组装，运行期不回读新设置。 */
 export function buildAutonomousGuidance(
-  snapshot: AutonomousTurnSnapshot, pool: readonly OrchestratorAgentOption[], depth = 0,
+  snapshot: AutonomousTurnSnapshot, pool: readonly OrchestratorAgentOption[], depth = 0, probed = true,
+  resolvedMode?: CollaborationMode,
 ): string {
   if (depth !== 0) return '';
-  const mode = effectiveCollaborationMode(snapshot, pool);
+  // 指引里的降级原因按用户原本选择的模式说明，不把“引擎池为空”说成“用户选了单 Agent”。
+  const mode = resolvedMode ?? effectiveCollaborationMode(snapshot, pool, probed);
   if (mode === 'single') {
-    return '本轮为单 Agent 模式：' + (snapshot.mode === 'single' ? '用户已选择单 Agent。' : '没有可用的派单引擎。')
-      + '不派出 Worker 或子代理，全部任务由你直接完成。';
+    const reason = snapshot.mode === 'single' ? '用户已选择单 Agent。'
+      : snapshot.harnessPolicy === 'manual' && !snapshot.enabledHarnesses.length ? '没有选择任何可用的派单引擎。'
+        : '手动选择的引擎当前都未就绪。';
+    return '本轮为单 Agent 模式：' + reason + '不派出 Worker 或子代理，全部任务由你直接完成。';
   }
   const poolText = poolLine(pool, snapshot.maxConcurrency);
   const strategy = mode === 'parallel'

@@ -86,7 +86,8 @@ export async function fixture(t, respond = () => '已完成', options = {}) {
     if (context.task.includes('中止测试') && context.task.startsWith('[implementing/')) return 'hold';
     const result = await respond(context);
     if (Array.isArray(result) && !context.toolCount) writeToolCalls(context.write, ...result);
-    else context.write({ content: Array.isArray(result) ? '已完成写入' : result }, 'stop');
+    // 只把字符串当作正文：布尔等其他返回值不能写进流式分片，否则会被分片校验判为格式错误。
+    else context.write({ content: Array.isArray(result) ? '已完成写入' : typeof result === 'string' ? result : '已完成' }, 'stop');
     return true;
   } });
   let runtime;

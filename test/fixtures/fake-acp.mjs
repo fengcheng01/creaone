@@ -92,7 +92,10 @@ async function prompt(params) {
     return;
   }
   if (master) {
-    const task = await callMcp('dispatch_task', { workerHarness: 'acp-worker', role: '编辑', taskPrompt: '工作树写入', mode: 'workspace_write' });
+    // 普通聊天的写入派单必须声明 fileScope；这里只允许改动 note.txt。
+    const task = await callMcp('dispatch_task', {
+      workerHarness: 'acp-worker', role: '编辑', taskPrompt: '工作树写入', mode: 'workspace_write', fileScope: ['note.txt'],
+    });
     const [completed] = await callMcp('wait_tasks', { taskIds: [task.id] });
     assert.equal(completed.status, 'completed', completed.errorMessage);
     assert.equal(completed.files.length, 1);

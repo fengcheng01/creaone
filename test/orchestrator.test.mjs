@@ -727,8 +727,9 @@ test('内置 Master 和 Worker 用真实模型工具链完成隔离写入，Work
       if (!toolCount) writeToolCalls(write, ['write_file', { path: 'note.txt', content: '内置 Worker 改动' }]);
       else write({ content: '工作树修改已完成' }, 'stop');
     } else if (!toolCount) {
+      // 普通聊天的写入派单必须声明 fileScope：这里只允许改动 note.txt。
       writeToolCalls(write, ['orchestrator_dispatch_task', {
-        workerHarness: 'creaone-native', role: '编辑', taskPrompt: '隔离修改', mode: 'workspace_write',
+        workerHarness: 'creaone-native', role: '编辑', taskPrompt: '隔离修改', mode: 'workspace_write', fileScope: ['note.txt'],
       }]);
     } else if (toolCount === 1) {
       const output = JSON.parse(body.messages.find(message => message.role === 'tool').content).output;
@@ -816,7 +817,9 @@ test('外部 Master 派单、等待、采纳及回滚使用真实 HTTP 契约', 
           assert.equal(result.isError, undefined, JSON.stringify(result));
           return result.structuredContent.result;
         };
-        const task = await call('dispatch_task', { workerHarness: 'codex', role: '编辑', taskPrompt: '修改文件', mode: 'workspace_write' });
+        const task = await call('dispatch_task', {
+          workerHarness: 'codex', role: '编辑', taskPrompt: '修改文件', mode: 'workspace_write', fileScope: ['note.txt'],
+        });
         const [completed] = await call('wait_tasks', { taskIds: [task.id] });
         assert.equal(completed.status, 'completed', completed.errorMessage);
         assert.equal(completed.files.length, 1);

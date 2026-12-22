@@ -45,6 +45,7 @@ import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './model
 import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
+import { operationFingerprint } from './autonomous-collaboration.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import { ApprovalTimeoutError, persistentPermissionGate } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
@@ -68,6 +69,9 @@ const metricsIntervalMs = 300;
 const agentSafetyStepLimit = 256;
 const stepLimitPrompt = '已达到本轮安全执行步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
 const maxLengthContinuations = 3;
+/** 终态收口兜底：主 Agent 准备结束但本轮仍有后台 Worker 时注入的提醒，每轮最多一次。 */
+const unfinishedTasksReminder = '本轮仍有后台 Worker 在排队或运行，派单成功不等于任务完成。请先调用 orchestrator_wait_tasks 等待终态，'
+  + '并用 orchestrator_get_task_output 核对每个任务的真实状态、摘要、文件差异与失败原因后再汇总；不再需要的任务请显式 orchestrator_cancel_task。';
 const readableTextExtensions = new Set([
   '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.xml', '.yaml', '.yml', '.log',
   '.java', '.kt', '.kts', '.groovy', '.gradle', '.properties', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
@@ -140,7 +144,8 @@ export interface NativeTurnOptions {
   afterTurn?: () => Promise<void>;
   /** 上游真正返回首个有效响应或工具事件后确认送达。 */
   onDelivered?: () => void;
-  orchestration?: { engine: OrchestratorEngine; context: OrchestratorContext };
+  /** 普通聊天的编排上下文；guidance 是按本轮冻结快照组装的协同指引（单 Agent 模式为边界说明）。 */
+  orchestration?: { engine: OrchestratorEngine; context: OrchestratorContext; guidance?: string };
 }
 
 type ToolAssessment = {
@@ -713,7 +718,9 @@ export class AgentLoop {
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
-      const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? []) +
+      const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
+        turn.orchestration?.context.collaborationMode !== 'single') +
+        (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
       const fullHistory = uncompressedMessages(past, cursor);
@@ -965,6 +972,7 @@ export class AgentLoop {
         }
       };
       let step = 0;
+      let remindedUnfinished = false;
       for (; step < maxSteps; step++) {
         const { result, toolCount, stepText, finish } = await streamStep(step, tools, nextSeparate);
         this.publish('turn_metrics', { ...scope, stats });
@@ -994,7 +1002,23 @@ export class AgentLoop {
           if (stepText.trim() || text.trim()) break;
           throw new ApiError(50001, '模型连续多次达到输出上限且未输出有效正文');
         }
-        if (stepText.trim()) break;
+        if (stepText.trim()) {
+          // 终态收口兜底：本轮仍有排队或运行的 Worker 时最多提醒一次，要求主 Agent 核对真实终态再汇总。
+          if (!remindedUnfinished && this.hasUnfinishedTasks(turn)) {
+            remindedUnfinished = true;
+            try {
+              messages.push(...(await result.response).messages);
+            } catch {
+              // 响应消息暂不可读时仍通过提醒衔接，模型会基于已有上下文继续。
+            }
+            messages.push({ role: 'user', content: unfinishedTasksReminder });
+            retries = 0;
+            lengthContinuations = 0;
+            nextSeparate = true;
+            continue;
+          }
+          break;
+        }
         if (step + 1 === maxSteps) continue;
         if (retries++ >= 2) throw new ApiError(50001, '模型重试后仍未输出可用内容');
         nextSeparate = true;
@@ -1063,6 +1087,13 @@ export class AgentLoop {
     }
   }
 
+  /** 本轮是否仍有排队或运行的后台 Worker；只有带编排器的主轮次才需要收口。 */
+  private hasUnfinishedTasks(turn: Turn) {
+    const orchestration = turn.orchestration;
+    return Boolean(orchestration && orchestration.context.depth === 0
+      && orchestration.engine.unfinishedTaskCount(turn.session.id, turn.turnId));
+  }
+
   private outputEvents({ turnId }: Turn, text: string, reasoning: string, stepLimitReached = false): CommitTurnEventItem[] {
     const events: CommitTurnEventItem[] = [];
     if (reasoning) {
@@ -1087,7 +1118,10 @@ export class AgentLoop {
 
   private async finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
-    const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}) };
+    // 主 Agent 结束时仍有后台 Worker：终态载荷如实透出未完成数，之后的终态与队列推进以服务端任务记录为准。
+    const unfinishedTaskCount = finishReason === 'stop' ? turn.orchestration?.engine.unfinishedTaskCount(turn.session.id, turn.turnId) ?? 0 : 0;
+    const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}),
+      ...(unfinishedTaskCount > 0 && { unfinishedTaskCount, awaitingWorkers: true as const }) };
     let terminalEventId: string | undefined;
     if (this.writer) {
       try {
@@ -1123,7 +1157,7 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[], depth = 0) {
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true) {
     const selected = new Set(skillIds);
     const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
@@ -1144,7 +1178,8 @@ export class AgentLoop {
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildMemoryContext(this.store, session.workspaceId),
       skillText ? '已启用的技能：\n' + skillText : '',
-      depth === 0 && formatOrchestrationPrompt(this.store.orchestrationProfile()),
+      // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
+      depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n');
   }
 
@@ -1299,6 +1334,16 @@ export class AgentLoop {
             }
           }
           if (!autoApprove) {
+            // 同一轮次内用户已明确拒绝的等价操作：主 Agent 与内置 Worker 都不再弹审批，直接拒绝，避免重复申请或改派绕过。
+            const fingerprint = operationFingerprint(name, gateRequest.commandOrPath);
+            const orchestration = turn.orchestration;
+            if (orchestration && orchestration.engine.wasDeniedInTurn(session.id, turnId, fingerprint)) {
+              worker?.callbacks.approvalAudit?.({
+                toolName: name, outcome: 'auto_deny',
+                reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过',
+              });
+              throw new ApiError(40301, '用户已在同轮拒绝过该操作，本轮不再重复申请');
+            }
             const approval = this.gate.wait({ ...common, ...gateRequest, taskId: worker?.taskId,
               ...(worker?.taskId && worker.role ? {
                 applicant: { taskId: worker.taskId, role: worker.role, cwd: shellRoot },
@@ -1323,10 +1368,13 @@ export class AgentLoop {
                   ? approved ? '用户在审批卡中允许了本次操作' : '用户拒绝了本次操作'
                   : approved ? gatedReason : '该操作未满足自动放行条件',
                 ...(gateRequest.riskLevel !== 'L1' ? { riskLevel: gateRequest.riskLevel } : {}),
+                ...(queued && !approved && { fingerprint }),
               });
             }
             if (!approved) {
               if (dynamicRetry) this.lockDynamicProbes(worker?.taskId);
+              // 人工拒绝登记为拒绝事实：同轮次内等价的审批请求（含 Worker 的）直接拒绝。
+              if (queued) orchestration?.engine.noteDeniedOperation(session.id, turnId, fingerprint);
               throw new ApiError(40301, '用户拒绝了该操作');
             }
           }
@@ -1497,8 +1545,18 @@ export class AgentLoop {
       tools.emit_review_checklist = define('emit_review_checklist', '将按高危、中危、边界与测试分组的清单发送到右侧预览',
         officeInputs.emit_review_checklist, input => emit({ ...scope, kind: 'review', payload: { ...input, kind: 'review' } }), readOnlyRisk);
     }
-    if (!worker) tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
+    // 单 Agent 模式（含引擎池为空时的降级）：内置 spawn_subagent 与 5 个编排工具全部不注册。
+    const singleAgent = !worker && turn.orchestration?.context.collaborationMode === 'single';
+    if (!worker && !singleAgent) tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
       turn.releaseModelSlot?.();
+      // 内置子代理与自主协同 Worker 共用本轮并发名额；固定编排轮次或没有编排器时直接放行。
+      const orchestration = turn.orchestration;
+      const context = orchestration?.context;
+      if (context?.collaborationMode === 'single') throw new ApiError(40301, '当前轮次为单 Agent 模式，禁止派出子代理');
+      const releaseSlot = context
+        ? await orchestration!.engine.acquireAutonomousSlot({ ...context, signal },
+          AbortSignal.any([signal, turn.subagentController.signal]))
+        : undefined;
       const task = runSubagent(model, input, {
         ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
         usage: this.usage, signal: AbortSignal.any([signal, turn.subagentController.signal]),
@@ -1517,9 +1575,10 @@ export class AgentLoop {
         return await task;
       } finally {
         turn.subagents.delete(task);
+        releaseSlot?.();
       }
     }, readOnlyRisk);
-    if (!worker && turn.orchestration?.context.depth === 0) {
+    if (!worker && !singleAgent && turn.orchestration?.context.depth === 0) {
       const { engine, context } = turn.orchestration;
       const actions = orchestratorTools(engine, { ...context, signal });
       const { list_agents, dispatch_task, wait_tasks, get_task_output, cancel_task } = actions;

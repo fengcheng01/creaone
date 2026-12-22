@@ -782,6 +782,7 @@ export type WorktreeReadyPayload = Turn & {
   filesCount: number; additions: number; deletions: number;
 };
 export type TaskMergedPayload = Omit<MergeTaskResult, 'merged'> & { sessionId: string; taskId: string };
+export type TaskOutOfScopePayload = Turn & { taskId: string; workerHarness: HarnessId; role: string; files: string[] };
 export type TaskDiscardedPayload = { sessionId: string; taskId: string; task: AgentTaskRecord };
 
 export const orchestrationRoleIdSchema = z.enum(['planner', 'frontend', 'backend', 'reviewer']);
@@ -2626,7 +2627,7 @@ export interface StreamEvents {
   task_discarded: TaskDiscardedPayload;
   task_draft_submitted: TaskDraftSubmittedPayload;
   /** Worker 完成时真实 Diff 超出声明 fileScope：记录已标记越界，采纳默认被阻断。 */
-  task_out_of_scope: Turn & { taskId: string; workerHarness: HarnessId; role: string; files: string[] };
+  task_out_of_scope: TaskOutOfScopePayload;
   user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };

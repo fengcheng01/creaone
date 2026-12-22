@@ -15,6 +15,8 @@ import type { SessionHostTools } from './session-host-tools.ts';
 import { sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 
 export const ORCHESTRATOR_MCP_NAME = 'creaone-orchestrator';
+/** 派单类工具；单 Agent 模式下这些工具既不在 ListTools 出现，调用也直接拒绝。 */
+export const ORCHESTRATOR_DISPATCH_TOOLS = ['list_agents', 'dispatch_task', 'wait_tasks', 'get_task_output', 'cancel_task'] as const;
 type Services = Pick<OrchestratorEngine, 'listAgents' | 'dispatchTask' | 'waitTasks' | 'getTaskOutput' | 'cancelTask' | 'readSessionHistory'>;
 const ttlMs = 30 * 60_000;
 const maxBodyBytes = 256 * 1024;
@@ -26,7 +28,8 @@ export function orchestratorTools(engine: Services, context: OrchestratorContext
       run: () => engine.listAgents(context),
     },
     dispatch_task: {
-      description: '异步向指定 Worker 派单。编码工作区的写入任务默认使用独立 Git 工作树。', schema: dispatchTaskSchema,
+      description: '异步向指定 Worker 派单。编码工作区的写入任务默认使用独立 Git 工作树；'
+        + '写入任务必须声明 fileScope，有前置依赖的任务传 dependsOnTaskIds。', schema: dispatchTaskSchema,
       run: (input: Parameters<Services['dispatchTask']>[1]) => engine.dispatchTask(context, input),
     },
     wait_tasks: {
@@ -46,6 +49,23 @@ export function orchestratorTools(engine: Services, context: OrchestratorContext
       run: (input: unknown) => engine.readSessionHistory(context, input),
     },
   };
+}
+
+type OrchestratorToolSet = ReturnType<typeof orchestratorTools>;
+
+/** 单 Agent 模式（含引擎池为空时的降级）：不对 ListTools 暴露任何派单类工具，只保留回查会话历史。 */
+function singleAgentTools(engine: Services, context: OrchestratorContext): Partial<OrchestratorToolSet> {
+  return {
+    read_session_history: {
+      description: sessionHistoryDescription, schema: sessionHistorySchema,
+      run: (input: unknown) => engine.readSessionHistory(context, input),
+    },
+  };
+}
+
+/** 按本轮冻结的协同模式决定暴露哪些编排工具。 */
+export function sessionOrchestrationTools(engine: Services, context: OrchestratorContext): Partial<OrchestratorToolSet> {
+  return context.collaborationMode === 'single' ? singleAgentTools(engine, context) : orchestratorTools(engine, context);
 }
 
 type Ticket = {
@@ -145,7 +165,7 @@ export class OrchestratorMcpServer {
       ...(ticket.context.signal ? [ticket.context.signal] : [])]);
     if (signal.aborted || ticket.expiresAt <= Date.now() || !this.isActive(ticket.context)) return this.reply(res, 401, '编排 MCP 令牌无效');
     res.once('close', () => client.abort());
-    const tools = orchestratorTools(this.engine, {
+    const tools = sessionOrchestrationTools(this.engine, {
       ...ticket.context,
       signal,
       parentSignal: ticket.context.signal ?? ticket.controller.signal,
@@ -176,7 +196,12 @@ export class OrchestratorMcpServer {
           return await tool.run(input) as CallToolResult;
         }
         const tool = local.find(item => item.name === params.name);
-        if (!tool) throw new ApiError(40401, '工具不存在');
+        if (!tool) {
+          // 模型凭记忆调用被撤除的派单工具时给出明确原因，而不是笼统的“工具不存在”。
+          const removed = ticket.context.collaborationMode === 'single' &&
+            (ORCHESTRATOR_DISPATCH_TOOLS as readonly string[]).includes(params.name);
+          throw new ApiError(removed ? 40301 : 40401, removed ? '当前轮次为单 Agent 模式，禁止自动派单' : '工具不存在');
+        }
         const parsed = tool.schema.safeParse(input);
         if (!parsed.success) throw new ApiError(40001, '工具参数不符合要求');
         const result = await (tool.run as (args: unknown) => unknown)(parsed.data);

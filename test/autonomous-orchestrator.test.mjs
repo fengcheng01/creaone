@@ -98,7 +98,9 @@ test('引擎池：手动策略严格按列表过滤，空列表即没有任何�
   assert.deepEqual(autonomousPool(manual, agents).map(agent => agent.id), ['codex'], '未就绪的引擎即使被勾选也不可用');
   assert.deepEqual(autonomousPool(snapshot({ harnessPolicy: 'manual', enabledHarnesses: [] }), agents), []);
   assert.equal(effectiveCollaborationMode(snapshot({ harnessPolicy: 'manual', enabledHarnesses: [] }), []), 'single');
-  assert.equal(effectiveCollaborationMode(snapshot(), []), 'single', '自动策略下全部引擎离线同样按单 Agent 执行');
+  assert.equal(effectiveCollaborationMode(snapshot(), []), 'auto', '自动策略不以可能过期的缓存为由降级，由主 Agent 用 list_agents 核对');
+  assert.equal(effectiveCollaborationMode(snapshot({ harnessPolicy: 'manual', enabledHarnesses: ['codex'] }), []), 'single', '手动选择的引擎全部未就绪');
+  assert.equal(effectiveCollaborationMode(snapshot({ harnessPolicy: 'manual', enabledHarnesses: ['codex'] }), [], false), 'auto', '没有任何缓存记录时不做未就绪判断');
   assert.equal(effectiveCollaborationMode(snapshot(), agents), 'auto');
   assert.equal(effectiveCollaborationMode(snapshot({ mode: 'single' }), agents), 'single');
   const writable = autonomousPool(snapshot(), [info('omp', { capabilities: { canBeMaster: true, canInjectMcp: true, supportsWriteWorker: false } }),
@@ -111,7 +113,14 @@ test('自主协同指引：单 Agent 不鼓励派单，auto 与 parallel 策略�
   const pool = autonomousPool(snapshot(), [info('codex'), info('creaone-native', { capabilities: { canBeMaster: true, canInjectMcp: true, supportsWriteWorker: false } })]);
   const single = buildAutonomousGuidance(snapshot({ mode: 'single' }), pool);
   assert.match(single, /单 Agent/u);
-  assert.match(buildAutonomousGuidance(snapshot({ harnessPolicy: 'manual', enabledHarnesses: [] }), []), /没有可用的派单引擎/u);
+  assert.match(buildAutonomousGuidance(snapshot({ harnessPolicy: 'manual', enabledHarnesses: [] }), []), /没有选择任何可用的派单引擎/u);
+  assert.match(buildAutonomousGuidance(snapshot({ harnessPolicy: 'manual', enabledHarnesses: ['codex'] }), []),
+    /单 Agent 模式：手动选择的引擎当前都未就绪/u);
+  // 自动策略下即使缓存里没有就绪引擎也不降级：指引照常给出策略，并如实列出 0 个可派单引擎。
+  const emptyAuto = buildAutonomousGuidance(snapshot(), []);
+  assert.doesNotMatch(emptyAuto, /单 Agent 模式/u);
+  assert.match(emptyAuto, /可派单引擎 0 个/u);
+  assert.equal(effectiveCollaborationMode(snapshot(), [], false), 'auto');
   const auto = buildAutonomousGuidance(snapshot(), pool);
   const parallel = buildAutonomousGuidance(snapshot({ mode: 'parallel', maxConcurrency: 3 }), pool);
   assert.match(auto, /自主决定是否派单/u);

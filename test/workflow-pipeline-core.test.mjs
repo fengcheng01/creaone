@@ -685,9 +685,11 @@ test('删除工作区先停止聊天直派 Worker，后置子任务阻断时保�
     },
   };
   const f = await fixture(t, ({ task, toolCount, body }) => {
+    // 主 Agent 派单后准备结束时会收到一次终态收口提醒；这里模拟模型仍直接结束，让 Worker 留在后台运行。
+    if (typeof task === 'string' && task.includes('派单成功不等于任务完成')) return '后台任务继续运行';
     if (!task?.includes('聊天直派删除验证')) return false;
     if (!toolCount) return [['orchestrator_dispatch_task', {
-      workerHarness: 'codex', role: '后台修改', taskPrompt: '保持聊天子任务运行', mode: 'workspace_write',
+      workerHarness: 'codex', role: '后台修改', taskPrompt: '保持聊天子任务运行', mode: 'workspace_write', fileScope: ['note.txt'],
     }]];
     const toolMessage = [...body.messages].reverse().find(message => message.role === 'tool');
     dispatched.resolve(toolMessage ? JSON.parse(toolMessage.content) : null);

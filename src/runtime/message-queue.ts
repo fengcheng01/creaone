@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  GuidanceResult, Input, MessageQueue, MessageQueueDagItem, MessageQueueItem, MessageQueueMessageItem, MessageQueueWorkflowItem,
+  GuidanceResult, Input, MessageInput, MessageQueue, MessageQueueDagItem, MessageQueueItem, MessageQueueMessageItem, MessageQueueWorkflowItem,
   Publish, WorkflowStartInput,
 } from '../shared/contract.ts';
+import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../shared/orchestration-profile.ts';
 import { ApiError, apiError, rpcDeliveryUnknown } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { TurnInputOperationPatch } from '../storage/turn-input-operations.ts';
@@ -110,14 +111,20 @@ export class MessageQueues {
     return this.starting.has(id) || this.options.isBusy(id);
   }
 
-  add(id: string, input: Input<'message'>) {
+  add(id: string, input: MessageInput) {
     const q = this.get(id);
     const { store, hasPending } = this.options;
     if (hasPending(id)) q.paused = approval;
     else if (!this.isBusy(id)) q.paused ??= '当前轮已结束，请确认后继续';
     q.items.push({
       id: randomUUID(), kind: 'message',
-      input: { ...input, permissionMode: store.session(id).permissionMode },
+      // 入队瞬间冻结协同快照：之后改设置只影响后续新提交的消息；队列文本编辑只改正文，不替换快照。
+      // 已带快照的输入（如从“停止当前轮并发送”转为排队）沿用原快照。
+      input: {
+        ...input, permissionMode: store.session(id).permissionMode,
+        autonomousSnapshot: input.autonomousSnapshot
+          ?? freezeAutonomousSnapshot(resolveAutonomousConfig(store.orchestrationProfile()), input.collaborationMode),
+      },
     });
     return this.save(q);
   }

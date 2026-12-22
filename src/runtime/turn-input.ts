@@ -1,8 +1,9 @@
 import { unresolvedStopAndSend } from '../shared/contract.ts';
 import type {
-  Input, Publish, TurnInputCapabilities, TurnInputGuidanceChannel, TurnInputOperation, TurnInputOperationState,
+  Input, MessageInput, Publish, TurnInputCapabilities, TurnInputGuidanceChannel, TurnInputOperation, TurnInputOperationState,
   TurnInputSnapshot, TurnInputTurnState,
 } from '../shared/contract.ts';
+import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../shared/orchestration-profile.ts';
 import { ApiError, apiError, routeChanged } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { payloadDigest } from '../storage/turn-input-operations.ts';
@@ -25,7 +26,7 @@ export interface TurnInputOptions {
   /** 解析后的路由身份。登记时冻结，启动前与提交前各核对一次；等待期间改了连接就必须回到用户确认。 */
   routeRevision(sessionId: string, input: Input<'message'>): string;
   /** 启动新轮。expectedRoute 是冻结的路由身份，会话路由在正式派发前再核对一次。 */
-  startTurn(sessionId: string, input: Input<'message'>, accept: (turnId: string) => void,
+  startTurn(sessionId: string, input: MessageInput, accept: (turnId: string) => void,
     reject: (error: unknown) => void, expectedRoute: string): { ready: Promise<void> };
 }
 
@@ -248,7 +249,7 @@ export class TurnInputCoordinator {
   }
 
   /** 首版只受理普通会话的纯文本；附件、技能、活跃协同任务和编排沿用只停止与排队。 */
-  private plainInput(input: Input<'message'>): Input<'message'> {
+  private plainInput(input: MessageInput): MessageInput {
     const { attachments, attachedFiles, skillIds, ...rest } = input;
     if (attachments?.length || attachedFiles?.length || skillIds?.length) {
       throw new ApiError(40001, '「停止当前轮并发送」目前只支持纯文本，附件和技能请排到下一轮', 'UNSUPPORTED_INPUT');
@@ -300,10 +301,14 @@ export class TurnInputCoordinator {
       throw new ApiError(40901, '已有一条等待处理的「停止当前轮并发送」，请先处理该操作', 'OPERATION_ACTIVE');
     }
     const now = new Date().toISOString();
+    // 登记优先消息时一并冻结协同快照：新轮启动、重试与重启恢复都回读这一份，不受之后改设置影响。
+    const frozenInput: MessageInput = { ...frozen,
+      autonomousSnapshot: frozen.autonomousSnapshot
+        ?? freezeAutonomousSnapshot(resolveAutonomousConfig(store.orchestrationProfile()), frozen.collaborationMode) };
     const operation = store.transaction(() => {
       const created: StoredTurnInputOperation = {
         requestId: input.requestId, sessionId, kind: 'stop_and_send', targetTurnId: input.expectedTurnId,
-        state: 'stopping', revision: 1, input: frozen, payloadHash, queueRevision: queue.revision,
+        state: 'stopping', revision: 1, input: frozenInput, payloadHash, queueRevision: queue.revision,
         routeRevision: this.freezeRoute(sessionId, frozen), channel: '', createdAt: now, updatedAt: now,
       };
       operations.insert(created);
