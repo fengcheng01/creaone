@@ -31,6 +31,20 @@ jobs:
       previous_tag: ${{ steps.release.outputs.previous_tag }}
       previous_version: ${{ steps.release.outputs.previous_version }}
     steps:
+      - name: 在检出候选前校验输入格式
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$TARGET_VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ || ${#TARGET_VERSION} -gt 128 ]]; then
+            echo "版本号格式无效" >&2
+            exit 1
+          fi
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "SHA 必须是 40 位小写十六进制完整提交 ID" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.sha }}

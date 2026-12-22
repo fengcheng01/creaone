@@ -131,6 +131,9 @@ test('工作流输入在进入 Shell 前校验并通过环境变量传递', () =
     for (const script of collectRunScripts(workflow.jobs)) {
       assert.doesNotMatch(script, /\$\{\{\s*inputs\./u, `${file} 的 Shell 脚本不得直接插值工作流输入`);
     }
+    const verifyJob = file === 'release-candidate.yml' ? workflow.jobs.preflight : workflow.jobs.verify;
+    assert.match(verifyJob.steps[0].run, /SHA 必须是 40 位小写十六进制/u);
+    assert.equal(verifyJob.steps[1].uses, 'actions/checkout@v5');
   }
 });
 
