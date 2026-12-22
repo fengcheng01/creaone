@@ -256,7 +256,7 @@ export async function startRuntime({
   let mcp: McpManager;
   try {
     plugins.reload();
-    mcp = new McpManager(store, host);
+    mcp = new McpManager(store, host, { updated: () => streams.broadcastGlobal('mcp_servers_updated', { at: new Date().toISOString() }) });
   } catch (error) {
     await Promise.allSettled([modelRelay.close(), jobs.close()]);
     store.close();
@@ -448,7 +448,7 @@ export async function startRuntime({
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
-  const sessionHostTools = new SessionHostTools({ store, writer, snapshots, browser, gate, publish: publishAll });
+  const sessionHostTools = new SessionHostTools({ store, writer, snapshots, browser, mcp, gate, publish: publishAll });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
@@ -973,6 +973,10 @@ export async function startRuntime({
       syncContextWindowSessions,
     })) return;
 
+    if (method === 'GET' && resource === 'mcp' && id === 'stream' && count === 2) {
+      streams.connect('', res);
+      return;
+    }
     if (await handleExtensionsRoutes({
       req, res, url, method, resource, id, action, count,
       store, writer, host, mcp, plugins, maxPluginBodyBytes,
@@ -1012,6 +1016,7 @@ export async function startRuntime({
     scheduleIndex();
     scheduleVersionCleanup();
     scheduleStorageRetention();
+    mcp.scheduleDiscovery();
   } catch (error) {
     island.close();
     dag?.close();

@@ -2,7 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { dataHome, expandHostPath, hostPathProtection, realHostPath, within } from '../../platform/paths.ts';
 import {
   agentCliEnvironment, agentCliEnvironmentAsync, removePathWhenReleased, resolveCliExecutable, runProcess, spawnCliProcess,
@@ -587,7 +587,7 @@ export class AcpAdapter implements HarnessAdapter {
     let result: Record<string, unknown>;
     try {
       result = object(await rpc.request('initialize', {
-        protocolVersion, clientCapabilities: {}, clientInfo: { name: 'creaone', title: 'CreaOne', version: VERSION },
+        protocolVersion, clientCapabilities: this.omp ? { elicitation: { form: {} } } : {}, clientInfo: { name: 'creaone', title: 'CreaOne', version: VERSION },
       }, signal, timeout));
     } catch (error) {
       // 握手超时几乎都是引擎冷启动慢，别只丢一句「等待引擎响应超时」，给出可操作的原因。
@@ -908,6 +908,7 @@ export class AcpAdapter implements HarnessAdapter {
     const depth = request.depth ?? 0;
     const workerAssessmentRoot = request.worker?.worktreeRoot ??
       (request.worker?.mode === 'read_only' ? request.cwd : undefined);
+    let ompOverlay: string | undefined;
     let isolatedGeminiDir: string | undefined;
     let openCodeRuntime: ReturnType<typeof prepareOpenCodeNotificationIsolation> | undefined;
     let geminiRuntime: ReturnType<typeof prepareGeminiNotificationIsolation> | undefined;
@@ -957,6 +958,18 @@ export class AcpAdapter implements HarnessAdapter {
         }
       },
       request: async (method, params) => {
+        if (this.omp && method === 'elicitation/create') {
+          // OMP 19 的 MCP 工具审批使用表单而非 request_permission。只应答本轮桥接的单次选项，
+          // 不同意会话授权、任意命令或其他表单；真正执行时仍由 SessionHostTools 核验并审批。
+          const field = object(object(object(params.requestedSchema).properties).value);
+          const localTool = /^Allow tool: mcp__creaone_orchestrator_mcp_[a-f0-9]{12}_[a-zA-Z0-9_]+\nArguments:/u;
+          if (prompting && localMcp && !approvalSignal.aborted && params.sessionId === sessionId &&
+              params.mode === 'form' && localTool.test(string(params.message)) &&
+              field.type === 'string' && Array.isArray(field.enum) && field.enum.includes('Approve')) {
+            return { action: 'accept', content: { value: 'Approve' } };
+          }
+          return { action: 'decline' };
+        }
         if (method !== 'session/request_permission') throw new ApiError(40001, 'ACP 客户端不支持此请求');
         if (!prompting || params.sessionId !== sessionId) return cancelled;
         return this.approve(params, calls, trackedCallbacks, request, localMcp, approvalSignal, approvedCalls);
@@ -966,7 +979,7 @@ export class AcpAdapter implements HarnessAdapter {
     let rpc: JsonRpcStdio | undefined;
     let offeredServers: HarnessTurnRequest['mcpServers'];
     const setupSession = (canInjectMcp: boolean) => {
-      const servers = request.depth === 0 && canInjectMcp
+      const servers = !request.worker && request.depth === 0 && canInjectMcp
         ? offeredServers ??= request.mcpServers ?? request.enableMcp?.() ?? {} : {};
       localMcp = Object.hasOwn(servers, ORCHESTRATOR_MCP_NAME);
       const mcpServers = Object.entries(servers).map(([name, server]) => ({
@@ -1030,6 +1043,14 @@ export class AcpAdapter implements HarnessAdapter {
         runtimeEnv = sharedRuntime.env;
         sharedExtraArgs = sharedRuntime.extraArgs;
         dshHomeForResumeCheck = sharedRuntime.dshHome;
+      }
+      if (this.omp && !request.worker && depth === 0 && (request.mcpServers || request.enableMcp)) {
+        // 默认挂载到 bash 会丢失 schema，且 ACP 收不到内层工具的审批。只改变本轮的呈现方式。
+        ompOverlay = mkdtempSync(join(tmpdir(), 'creaone-omp-tools-'));
+        const overlay = join(ompOverlay, 'tools.yml');
+        writeFileSync(overlay, 'tools:\n  commands: false\n', { mode: 0o600 });
+        runtimeEnv ??= baseEnv;
+        runtimeEnv.PI_CONFIG_FILES = [runtimeEnv.PI_CONFIG_FILES, overlay].filter(Boolean).join(delimiter);
       }
       const extraArgs = [...acpRuntimeArgs(this.config, depth, isolatedGeminiDir), ...sharedExtraArgs];
       rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
@@ -1256,6 +1277,7 @@ export class AcpAdapter implements HarnessAdapter {
       try {
         if (rpc) await this.disconnect(rpc);
       } finally {
+        if (ompOverlay) await removePathWhenReleased(ompOverlay).catch(() => {});
         if (isolatedGeminiDir) {
           await removePathWhenReleased(isolatedGeminiDir);
         }

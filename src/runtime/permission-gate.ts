@@ -190,7 +190,8 @@ export class PermissionGate {
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
     const isGuardrailForced = request.guardrail === 'force_confirm';
-    const mustApprove = request.requireApproval === true || request.kind === 'budget';
+    const mustApprove = request.requireApproval === true || request.kind === 'budget' ||
+      (request.kind === 'mcp' && request.riskLevel === 'L3');
     // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
     if (permissionMode === 'full' && !mustApprove) return Promise.resolve(true);
     const forced = isGuardrailForced || request.allowSession === false;

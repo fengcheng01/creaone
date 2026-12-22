@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { resolveSceneMeta, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
   ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Plus,
@@ -23,12 +24,11 @@ import {
 import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
 import { previewSessionGroup, SESSION_GROUP_PREVIEW_LIMIT } from "../utils/sessionGroups";
 import {
+  hasWorkspaceDragMoved,
   moveWorkspaceByOffset,
   reorderWorkspaceIds,
-  WORKSPACE_DRAG_MOVE_THRESHOLD,
-  WORKSPACE_LONG_PRESS_MS,
-  workspaceDropTarget,
-  type WorkspaceDropEdge
+  WORKSPACE_REORDER_ANIMATION_MS,
+  workspaceDropTarget
 } from "../utils/workspaceReorder";
 import { shortcutDisplayText } from "../utils/appShortcuts";
 
@@ -39,18 +39,26 @@ interface WorkspacePointerDrag {
   startY: number;
   lastY: number;
   active: boolean;
-  timer: number | null;
   scrollTimer: number | null;
   head: HTMLElement;
   controller: AbortController;
-  targetId?: string;
-  edge?: WorkspaceDropEdge;
+  sourceHeight: number;
+  previewIds: string[] | null;
+  overlayDeltaX: number;
+  overlayDeltaY: number;
 }
 
 interface WorkspaceDragView {
   sourceId: string;
-  targetId?: string;
-  edge?: WorkspaceDropEdge;
+  sourceHeight: number;
+  overlay: {
+    name: string;
+    kind: WorkspaceKind;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  };
 }
 
 /** 格式化相对时间展示 */
@@ -298,10 +306,16 @@ export const Sidebar: React.FC = () => {
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [expandedSessionGroups, setExpandedSessionGroups] = useState<Record<string, boolean>>({});
   const [workspaceDragView, setWorkspaceDragView] = useState<WorkspaceDragView | null>(null);
+  const [workspacePreviewOrder, setWorkspacePreviewOrder] = useState<string[] | null>(null);
+  const [workspaceSettleId, setWorkspaceSettleId] = useState<string | null>(null);
   const [workspaceOrderAnnouncement, setWorkspaceOrderAnnouncement] = useState("");
   const workspaceDragRef = useRef<WorkspacePointerDrag | null>(null);
   const suppressWorkspaceClickRef = useRef(false);
   const workspaceGroupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const workspaceDragOverlayRef = useRef<HTMLDivElement>(null);
+  const workspaceFlipFromRef = useRef<Map<string, number> | null>(null);
+  const workspaceAnimationsRef = useRef<Map<string, Animation>>(new Map());
+  const workspaceSettleTimerRef = useRef<number | null>(null);
   const sidebarScrollRef = useRef<HTMLDivElement>(null);
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "session"; id: string; title: string }
@@ -403,6 +417,16 @@ export const Sidebar: React.FC = () => {
   }, [sessions]);
   const bySpace = sessionGroupMode === "space";
   const canReorderWorkspaces = bySpace && !query && workspaces.length > 1 && runtimeStatus === "online";
+  const orderedWorkspaces = useMemo(() => {
+    if (!workspacePreviewOrder) return workspaces;
+    const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
+    const ordered = workspacePreviewOrder.flatMap((id) => {
+      const workspace = byId.get(id);
+      return workspace ? [workspace] : [];
+    });
+    const included = new Set(ordered.map((workspace) => workspace.id));
+    return [...ordered, ...workspaces.filter((workspace) => !included.has(workspace.id))];
+  }, [workspacePreviewOrder, workspaces]);
   const workspaceInteractionRef = useRef({
     workspaces,
     reorderWorkspaces,
@@ -414,77 +438,155 @@ export const Sidebar: React.FC = () => {
     canReorder: canReorderWorkspaces
   };
 
+  const captureWorkspaceVisualTops = (sourceId: string) => {
+    const scroller = sidebarScrollRef.current;
+    const scrollTop = scroller?.scrollTop ?? 0;
+    const scrollerTop = scroller?.getBoundingClientRect().top ?? 0;
+    const positions = new Map<string, number>();
+    for (const [id, element] of workspaceGroupRefs.current) {
+      if (id === sourceId) continue;
+      positions.set(id, element.getBoundingClientRect().top - scrollerTop + scrollTop);
+    }
+    return positions;
+  };
+
+  const applyWorkspaceOverlayPosition = (drag: WorkspacePointerDrag) => {
+    const overlay = workspaceDragOverlayRef.current;
+    if (!overlay) return;
+    overlay.style.setProperty("--workspace-drag-x", `${drag.overlayDeltaX}px`);
+    overlay.style.setProperty("--workspace-drag-y", `${drag.overlayDeltaY}px`);
+  };
+
+  React.useLayoutEffect(() => {
+    for (const animation of workspaceAnimationsRef.current.values()) animation.cancel();
+    workspaceAnimationsRef.current.clear();
+
+    const scroller = sidebarScrollRef.current;
+    const scrollTop = scroller?.scrollTop ?? 0;
+    const scrollerTop = scroller?.getBoundingClientRect().top ?? 0;
+    const previousTops = workspaceFlipFromRef.current;
+    workspaceFlipFromRef.current = null;
+    if (!previousTops || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    for (const [id, previousTop] of previousTops) {
+      const element = workspaceGroupRefs.current.get(id);
+      if (!element) continue;
+      const currentTop = element.getBoundingClientRect().top - scrollerTop + scrollTop;
+      const delta = previousTop - currentTop;
+      if (Math.abs(delta) < 1) continue;
+      const animation = element.animate(
+        [
+          { transform: `translate3d(0, ${delta}px, 0)` },
+          { transform: "translate3d(0, 0, 0)" }
+        ],
+        {
+          duration: WORKSPACE_REORDER_ANIMATION_MS,
+          easing: "cubic-bezier(0.2, 0.8, 0.2, 1)"
+        }
+      );
+      workspaceAnimationsRef.current.set(id, animation);
+      animation.addEventListener("finish", () => {
+        if (workspaceAnimationsRef.current.get(id) === animation) {
+          workspaceAnimationsRef.current.delete(id);
+        }
+      }, { once: true });
+    }
+  }, [orderedWorkspaces, workspaceDragView?.sourceId]);
+
+  const updateWorkspaceDropTarget = (
+    drag: WorkspacePointerDrag,
+    clientY: number,
+    updatePreview = true
+  ) => {
+    const interaction = workspaceInteractionRef.current;
+    const ids = interaction.workspaces.map((workspace) => workspace.id);
+    if (!interaction.canReorder) {
+      if (updatePreview && drag.previewIds) {
+        workspaceFlipFromRef.current = captureWorkspaceVisualTops(drag.sourceId);
+        drag.previewIds = null;
+        setWorkspacePreviewOrder(null);
+      }
+      return;
+    }
+
+    const scroller = sidebarScrollRef.current;
+    const scrollTop = scroller?.scrollTop ?? 0;
+    const scrollerTop = scroller?.getBoundingClientRect().top ?? 0;
+    const pointerY = scroller
+      ? clientY - scrollerTop + scrollTop
+      : clientY;
+    const rects = ids.flatMap((id) => {
+      const element = workspaceGroupRefs.current.get(id);
+      if (!element) return [];
+      // offsetTop 不受正在运行的 FLIP transform 影响，避免动画反向干扰落点判断。
+      return [{ id, top: element.offsetTop, height: element.offsetHeight }];
+    });
+    const candidate = workspaceDropTarget(rects, pointerY, drag.sourceId);
+    const nextIds = candidate
+      ? reorderWorkspaceIds(ids, drag.sourceId, candidate.targetId, candidate.edge)
+      : ids;
+    const unchanged = nextIds.every((id, index) => id === ids[index]);
+    const previewIds = unchanged ? null : nextIds;
+    const previousPreview = drag.previewIds;
+    const previewUnchanged = previousPreview === previewIds || (
+      previousPreview !== null
+      && previewIds !== null
+      && previousPreview.length === previewIds.length
+      && previousPreview.every((id, index) => id === previewIds[index])
+    );
+    drag.previewIds = previewIds;
+    if (!updatePreview || previewUnchanged) return;
+    workspaceFlipFromRef.current = captureWorkspaceVisualTops(drag.sourceId);
+    setWorkspacePreviewOrder(previewIds);
+  };
+
   const finishWorkspacePointer = (
     drag: WorkspacePointerDrag,
     commit: boolean,
     clientY?: number
   ) => {
     if (workspaceDragRef.current !== drag) return;
-    if (drag.timer !== null) window.clearTimeout(drag.timer);
     if (drag.scrollTimer !== null) window.clearInterval(drag.scrollTimer);
-    if (drag.active && clientY !== undefined) updateWorkspaceDropTarget(drag, clientY);
+    const visualTops = drag.active ? captureWorkspaceVisualTops(drag.sourceId) : null;
+    if (drag.active && clientY !== undefined) updateWorkspaceDropTarget(drag, clientY, false);
     const moved = drag.active;
     const sourceId = drag.sourceId;
-    const targetId = drag.targetId;
-    const edge = drag.edge;
+    const nextIds = drag.previewIds;
     drag.controller.abort();
     if (drag.head.hasPointerCapture(drag.pointerId)) {
       drag.head.releasePointerCapture(drag.pointerId);
     }
+    if (visualTops) workspaceFlipFromRef.current = visualTops;
     workspaceDragRef.current = null;
     setWorkspaceDragView(null);
+    setWorkspacePreviewOrder(null);
     if (!moved) return;
 
     suppressWorkspaceClickRef.current = true;
     window.setTimeout(() => {
       suppressWorkspaceClickRef.current = false;
     }, 0);
-    if (!commit || !targetId || !edge) return;
+    if (!commit || !nextIds) return;
 
     const interaction = workspaceInteractionRef.current;
     const ids = interaction.workspaces.map((workspace) => workspace.id);
-    const nextIds = reorderWorkspaceIds(ids, sourceId, targetId, edge);
     if (nextIds.every((id, index) => id === ids[index])) return;
     const movedIndex = nextIds.indexOf(sourceId);
     const movedWorkspace = interaction.workspaces.find((workspace) => workspace.id === sourceId);
+    setWorkspaceSettleId(sourceId);
+    if (workspaceSettleTimerRef.current !== null) {
+      window.clearTimeout(workspaceSettleTimerRef.current);
+    }
+    workspaceSettleTimerRef.current = window.setTimeout(() => {
+      workspaceSettleTimerRef.current = null;
+      setWorkspaceSettleId(null);
+    }, WORKSPACE_REORDER_ANIMATION_MS);
     void interaction.reorderWorkspaces(nextIds).then((saved) => {
       if (saved && movedWorkspace) {
         setWorkspaceOrderAnnouncement(
           `已将 ${movedWorkspace.name} 移到第 ${movedIndex + 1} 位，共 ${nextIds.length} 个项目`
         );
       }
-    });
-  };
-
-  const updateWorkspaceDropTarget = (drag: WorkspacePointerDrag, clientY: number) => {
-    const interaction = workspaceInteractionRef.current;
-    if (!interaction.canReorder) return;
-    const rects = interaction.workspaces.flatMap((workspace) => {
-      const element = workspaceGroupRefs.current.get(workspace.id);
-      if (!element) return [];
-      const rect = element.getBoundingClientRect();
-      return [{ id: workspace.id, top: rect.top, height: rect.height }];
-    });
-    const candidate = workspaceDropTarget(rects, clientY, drag.sourceId);
-    const ids = interaction.workspaces.map((workspace) => workspace.id);
-    const unchanged = candidate
-      ? reorderWorkspaceIds(ids, drag.sourceId, candidate.targetId, candidate.edge)
-        .every((id, index) => id === ids[index])
-      : true;
-    const target = unchanged ? null : candidate;
-    drag.targetId = target?.targetId;
-    drag.edge = target?.edge;
-    setWorkspaceDragView((previous) => {
-      if (previous?.sourceId === drag.sourceId
-        && previous.targetId === drag.targetId
-        && previous.edge === drag.edge) {
-        return previous;
-      }
-      return {
-        sourceId: drag.sourceId,
-        ...(drag.targetId ? { targetId: drag.targetId } : {}),
-        ...(drag.edge ? { edge: drag.edge } : {})
-      };
     });
   };
 
@@ -526,36 +628,60 @@ export const Sidebar: React.FC = () => {
       startY: event.clientY,
       lastY: event.clientY,
       active: false,
-      timer: null,
       scrollTimer: null,
       head,
-      controller
+      controller,
+      sourceHeight: 0,
+      previewIds: null,
+      overlayDeltaX: 0,
+      overlayDeltaY: 0
     };
     workspaceDragRef.current = drag;
-    drag.timer = window.setTimeout(() => {
-      if (workspaceDragRef.current !== drag || !workspaceInteractionRef.current.canReorder) return;
-      drag.timer = null;
-      drag.active = true;
-      try {
-        drag.head.setPointerCapture(drag.pointerId);
-      } catch {
-      }
-      setWorkspaceDragView({ sourceId: drag.sourceId });
-      updateWorkspaceDropTarget(drag, drag.lastY);
-      scrollWorkspaceDragIntoView(drag);
-      drag.scrollTimer = window.setInterval(() => scrollWorkspaceDragIntoView(drag), 64);
-    }, WORKSPACE_LONG_PRESS_MS);
 
     window.addEventListener("pointermove", (moveEvent) => {
       if (moveEvent.pointerId !== drag.pointerId || workspaceDragRef.current !== drag) return;
       drag.lastY = moveEvent.clientY;
       if (!drag.active) {
-        const distance = Math.hypot(
-          moveEvent.clientX - drag.startX,
-          moveEvent.clientY - drag.startY
-        );
-        if (distance > WORKSPACE_DRAG_MOVE_THRESHOLD) finishWorkspacePointer(drag, false);
-        return;
+        if (!hasWorkspaceDragMoved(
+          drag.startX,
+          drag.startY,
+          moveEvent.clientX,
+          moveEvent.clientY
+        )) return;
+        if (!workspaceInteractionRef.current.canReorder) {
+          finishWorkspacePointer(drag, false);
+          return;
+        }
+        drag.active = true;
+        drag.overlayDeltaX = moveEvent.clientX - drag.startX;
+        drag.overlayDeltaY = moveEvent.clientY - drag.startY;
+        try {
+          drag.head.setPointerCapture(drag.pointerId);
+        } catch {
+        }
+        const headRect = drag.head.getBoundingClientRect();
+        const groupRect = workspaceGroupRefs.current.get(drag.sourceId)?.getBoundingClientRect();
+        drag.sourceHeight = groupRect?.height ?? headRect.height;
+        setWorkspaceDragView({
+          sourceId: drag.sourceId,
+          sourceHeight: drag.sourceHeight,
+          overlay: {
+            name: workspace.name,
+            kind: workspace.kind,
+            left: headRect.left,
+            top: headRect.top,
+            width: headRect.width,
+            height: headRect.height
+          }
+        });
+        applyWorkspaceOverlayPosition(drag);
+        updateWorkspaceDropTarget(drag, moveEvent.clientY);
+        scrollWorkspaceDragIntoView(drag);
+        drag.scrollTimer = window.setInterval(() => scrollWorkspaceDragIntoView(drag), 64);
+      } else {
+        drag.overlayDeltaX = moveEvent.clientX - drag.startX;
+        drag.overlayDeltaY = moveEvent.clientY - drag.startY;
+        applyWorkspaceOverlayPosition(drag);
       }
       moveEvent.preventDefault();
       updateWorkspaceDropTarget(drag, moveEvent.clientY);
@@ -608,14 +734,19 @@ export const Sidebar: React.FC = () => {
 
   useEffect(() => () => {
     const drag = workspaceDragRef.current;
-    if (!drag) return;
-    if (drag.timer !== null) window.clearTimeout(drag.timer);
-    if (drag.scrollTimer !== null) window.clearInterval(drag.scrollTimer);
-    drag.controller.abort();
-    if (drag.head.hasPointerCapture(drag.pointerId)) {
-      drag.head.releasePointerCapture(drag.pointerId);
+    if (drag) {
+      if (drag.scrollTimer !== null) window.clearInterval(drag.scrollTimer);
+      drag.controller.abort();
+      if (drag.head.hasPointerCapture(drag.pointerId)) {
+        drag.head.releasePointerCapture(drag.pointerId);
+      }
+      workspaceDragRef.current = null;
     }
-    workspaceDragRef.current = null;
+    for (const animation of workspaceAnimationsRef.current.values()) animation.cancel();
+    workspaceAnimationsRef.current.clear();
+    if (workspaceSettleTimerRef.current !== null) {
+      window.clearTimeout(workspaceSettleTimerRef.current);
+    }
   }, []);
 
   const startChat = async (workspaceId?: string) => {
@@ -687,7 +818,7 @@ export const Sidebar: React.FC = () => {
             <p className="nav-empty">{matches?.query === query ? "没有匹配的会话" : "正在搜索…"}</p>
           ) : !bySpace ? (
             sessions.length ? sessions.map(renderSession) : <p className="nav-empty">暂无会话</p>
-          ) : workspaces.map((ws) => {
+          ) : orderedWorkspaces.map((ws) => {
             const items = groups.get(ws.id) ?? [];
             if (query && !items.length) return null;
             const collapsed = !query && !!collapsedSpaces[ws.id];
@@ -698,20 +829,19 @@ export const Sidebar: React.FC = () => {
               activeSessionId: activeSession?.id
             });
             const dragging = workspaceDragView?.sourceId === ws.id;
-            const dropEdge = workspaceDragView?.targetId === ws.id
-              ? workspaceDragView.edge
-              : undefined;
+            const settling = workspaceSettleId === ws.id;
             return (
               <div
-                className={`session-group${dragging ? " dragging" : ""}${dropEdge ? ` drop-${dropEdge}` : ""}`}
+                className={`session-group${dragging ? " workspace-drag-placeholder" : ""}`}
                 key={ws.id}
+                style={dragging ? { height: workspaceDragView.sourceHeight } : undefined}
                 ref={(node) => {
                   if (node) workspaceGroupRefs.current.set(ws.id, node);
                   else workspaceGroupRefs.current.delete(ws.id);
                 }}
               >
                 <div
-                  className={`session-group-head ${active ? "active" : ""}`}
+                  className={`session-group-head ${active ? "active" : ""}${settling ? " workspace-drop-settling" : ""}`}
                   onPointerDown={(event) => startWorkspacePointer(event, ws)}
                 >
                   <button className="group-collapse" disabled={!!query || !items.length}
@@ -737,7 +867,7 @@ export const Sidebar: React.FC = () => {
                       className="group-drag-handle"
                       disabled={!canReorderWorkspaces}
                       aria-label={`调整 ${ws.name} 的顺序`}
-                      title={canReorderWorkspaces ? "长按拖动，或用方向键调整顺序" : "当前无法调整项目顺序"}
+                      title={canReorderWorkspaces ? "拖动，或用方向键调整顺序" : "当前无法调整项目顺序"}
                       onKeyDown={(event) => handleWorkspaceReorderKey(event, ws, workspaces.indexOf(ws))}
                     >
                       <GripVertical size={13} />
@@ -756,10 +886,10 @@ export const Sidebar: React.FC = () => {
                     <Plus size={15} />
                   </button>
                 </div>
-                {!collapsed && preview.visible.length > 0 && (
+                {!dragging && !collapsed && preview.visible.length > 0 && (
                   <div className="session-group-list">{preview.visible.map(renderSession)}</div>
                 )}
-                {!collapsed && preview.canToggle && (
+                {!dragging && !collapsed && preview.canToggle && (
                   <button
                     type="button"
                     className="session-group-expand-btn"
@@ -1009,6 +1139,32 @@ export const Sidebar: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+      {workspaceDragView && createPortal(
+        <div
+          ref={(node) => {
+            workspaceDragOverlayRef.current = node;
+            const drag = workspaceDragRef.current;
+            if (node && drag) applyWorkspaceOverlayPosition(drag);
+          }}
+          className="workspace-drag-overlay"
+          style={{
+            left: workspaceDragView.overlay.left,
+            top: workspaceDragView.overlay.top,
+            width: workspaceDragView.overlay.width,
+            height: workspaceDragView.overlay.height
+          }}
+          aria-hidden="true"
+        >
+          <span className="workspace-drag-overlay-icon">
+            {workspaceDragView.overlay.kind === "coding"
+              ? <Folder size={15} />
+              : <UserRound size={15} />}
+          </span>
+          <span className="workspace-drag-overlay-name">{workspaceDragView.overlay.name}</span>
+          <GripVertical size={13} />
+        </div>,
+        document.body
       )}
     </>
   );

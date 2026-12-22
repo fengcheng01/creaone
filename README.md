@@ -42,6 +42,7 @@ CreaOne 将编码实现、问题排查、需求评审与办公自动化集中在
 ### 办公文档、评审与扩展
 
 - 使用 `exceljs`、`papaparse`、`mammoth`、`docx` 和 `unpdf` 读取 Excel、CSV、Word 与 PDF，无需单独安装 Python。
+- 在设置中启用 MCP 服务后，CreaOne 会自动发现工具，并通过会话桥接共享给支持接入的主 Agent。L3 工具在所有权限模式下逐次确认。详见[接入说明](docs/QUICKSTART.md#共享-mcp-服务)和[实测矩阵](docs/benchmarks/mcp-sharing-2026-12-22.md)。
 - Codex、Claude Code 和支持 HTTP MCP 的 ACP 引擎会通过当前会话的 CreaOne MCP 通道直接使用办公导出与工作浏览器工具。个人空间也能生成 Word、Excel 并在右侧打开预览。工具仍遵守插件开关、路径校验和当前审批模式，完整访问下不会重复弹出非红线确认。
 - 右侧面板支持交互式表格筛选排序、ECharts 统计图、需求评审清单和 `.xlsx` / `.docx` 报告导出。Agent 给出默认图，用户可在侧栏直接切换柱状、折线、横向条形与环形图，并重新选择分类列和数值列。搜索时图表默认跟随筛选，也可显式切换到全表，标题会标出当前范围与项数；原表和导出顺序不受影响。评审进度按会话持久化。
 - 内置 MCP 客户端，支持 `stdio`、`Streamable HTTP` 与 `SSE`，并对凭据参数和输出做脱敏。

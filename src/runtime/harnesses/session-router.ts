@@ -1279,7 +1279,7 @@ export class SessionRouter {
             request.systemAppend = [request.systemAppend, orchestrationInstructions].filter(Boolean).join('\n\n');
             return enableMcp();
           };
-        } else if (adapter.capabilities.canInjectMcp) {
+        } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {
           request.mcpServers = enableMcp();
         }
       }

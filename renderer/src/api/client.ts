@@ -1613,7 +1613,7 @@ class CreaOneApiClient {
 
   /* -------------------- 接口 7：会话 SSE 实时事件流 -------------------- */
   public subscribeSessionStream(
-    sessionId: string,
+    sessionId: string | null,
     handlers: {
       onOpen?: () => void;
       onReconnect?: (attempt: number) => void;
@@ -1641,6 +1641,7 @@ class CreaOneApiClient {
       onApprovalResolved?: (p: SseApprovalResolvedPayload) => void;
       onSnapshotCreated?: (p: SseSnapshotCreatedPayload) => void;
       onSessionTitleUpdated?: (p: SseSessionTitleUpdatedPayload) => void;
+      onMcpServersUpdated?: () => void;
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
@@ -1702,6 +1703,7 @@ class CreaOneApiClient {
     bind("approval_resolved", handlers.onApprovalResolved);
     bind("snapshot_created", handlers.onSnapshotCreated);
     bind("session_title_updated", handlers.onSessionTitleUpdated);
+    bind("mcp_servers_updated", handlers.onMcpServersUpdated);
     bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
@@ -1763,7 +1765,7 @@ class CreaOneApiClient {
       const query = new URLSearchParams();
       query.set("view", "compact");
       if (lastEventId) query.set("after", lastEventId);
-      const streamUrl = `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stream`;
+      const streamUrl = sessionId === null ? `${this.config.baseUrl}/mcp/stream` : `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stream`;
       const current = new AbortController();
       controller = current;
       const headers = new Headers({ Accept: "text/event-stream" });

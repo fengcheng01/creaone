@@ -379,6 +379,7 @@ export interface WorkbenchContextValue {
   refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
   syncMagpieModels: (input: SyncMagpieInput) => Promise<boolean>;
   mcpServers: McpServer[];
+  syncMcpServersList: () => Promise<void>;
   upsertMcpServer: (
     input: UpsertMcpServerInput,
     options?: { silent?: boolean }

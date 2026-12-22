@@ -7,9 +7,12 @@ import {
 } from "../src/utils/sessionGroups.ts";
 import {
   WORKSPACE_DRAG_MOVE_THRESHOLD,
-  WORKSPACE_LONG_PRESS_MS,
+  WORKSPACE_REORDER_ANIMATION_MS,
+  hasWorkspaceDragMoved,
+  mergeConfirmedWorkspaceOrder,
   moveWorkspaceByOffset,
   reorderWorkspaceIds,
+  workspaceRollbackOrder,
   workspaceDropTarget
 } from "../src/utils/workspaceReorder.ts";
 
@@ -103,9 +106,76 @@ test("项目拖拽排序纯逻辑处理前后插入、边界与键盘移动", ()
   assert.deepEqual(workspaceDropTarget(rects, 10, "b"), { targetId: "a", edge: "before" });
   assert.deepEqual(workspaceDropTarget(rects, 20, "b"), { targetId: "c", edge: "before" });
   assert.equal(workspaceDropTarget([rects[0]], 20, "a"), null);
+  assert.equal(hasWorkspaceDragMoved(10, 10, 16, 10), false);
+  assert.equal(hasWorkspaceDragMoved(10, 10, 16.1, 10), true);
 });
 
-test("侧栏接入会话收缩、长按拖拽、键盘排序与可访问反馈", () => {
+test("连续排序保存失败时始终恢复最后一次服务端确认顺序", () => {
+  const confirmed = ["a", "b", "c"].map((id) => ({ id }));
+  const firstOptimistic = ["b", "a", "c"].map((id) => ({ id }));
+  assert.deepEqual(
+    workspaceRollbackOrder(firstOptimistic, confirmed).map((item) => item.id),
+    ["a", "b", "c"]
+  );
+
+  const secondOptimistic = ["c", "b", "a"].map((id) => ({ id }));
+  assert.deepEqual(
+    workspaceRollbackOrder(secondOptimistic, confirmed).map((item) => item.id),
+    ["a", "b", "c"]
+  );
+  const firstConfirmed = ["b", "a", "c"].map((id) => ({ id }));
+  assert.deepEqual(
+    workspaceRollbackOrder(secondOptimistic, firstConfirmed).map((item) => item.id),
+    ["b", "a", "c"]
+  );
+  assert.deepEqual(
+    workspaceRollbackOrder([{ id: "a" }, { id: "new" }], confirmed).map((item) => item.id),
+    ["a", "new"]
+  );
+});
+
+test("排序确认与项目增删交错时保留最新成员并合并成功顺序", () => {
+  const created = ["d", "a", "b", "c"].map((id) => ({ id }));
+  const mergedAfterCreate = mergeConfirmedWorkspaceOrder(
+    created,
+    ["b", "a", "c"].map((id) => ({ id }))
+  );
+  assert.deepEqual(
+    mergedAfterCreate.map((item) => item.id),
+    ["d", "b", "a", "c"]
+  );
+  assert.deepEqual(
+    workspaceRollbackOrder(
+      ["a", "d", "c", "b"].map((id) => ({ id })),
+      mergedAfterCreate
+    ).map((item) => item.id),
+    ["d", "b", "a", "c"]
+  );
+
+  const deleted = ["d", "a", "b"].map((id) => ({ id }));
+  const mergedAfterDelete = mergeConfirmedWorkspaceOrder(
+    deleted,
+    ["b", "a", "c"].map((id) => ({ id }))
+  );
+  assert.deepEqual(mergedAfterDelete.map((item) => item.id), ["d", "b", "a"]);
+  assert.deepEqual(
+    workspaceRollbackOrder(
+      ["a", "d", "b"].map((id) => ({ id })),
+      mergedAfterDelete
+    ).map((item) => item.id),
+    ["d", "b", "a"]
+  );
+
+  assert.deepEqual(
+    mergeConfirmedWorkspaceOrder(
+      [{ id: "a", name: "最新名称" }, { id: "b", name: "B" }],
+      [{ id: "b", name: "旧 B" }, { id: "a", name: "旧 A" }]
+    ),
+    [{ id: "b", name: "B" }, { id: "a", name: "最新名称" }]
+  );
+});
+
+test("侧栏接入会话收缩、即时拖拽、FLIP 让位、键盘排序与可访问反馈", () => {
   const source = read("../src/components/Sidebar.tsx");
   const css = read("../src/styles/navigation.css");
   assert.match(source, /previewSessionGroup\(items/);
@@ -114,8 +184,7 @@ test("侧栏接入会话收缩、长按拖拽、键盘排序与可访问反馈",
   assert.match(source, /仅显示 \$\{Math\.min\(items\.length, SESSION_GROUP_PREVIEW_LIMIT\)\}/);
   assert.match(source, /aria-expanded=\{preview\.showAll\}/);
   assert.match(source, /canReorderWorkspaces = bySpace && !query/);
-  assert.match(source, /WORKSPACE_LONG_PRESS_MS/);
-  assert.match(source, /WORKSPACE_DRAG_MOVE_THRESHOLD/);
+  assert.match(source, /hasWorkspaceDragMoved\(/);
   assert.match(source, /setPointerCapture\(drag\.pointerId\)/);
   assert.match(source, /pointercancel/);
   assert.match(source, /addEventListener\("blur"/);
@@ -126,24 +195,51 @@ test("侧栏接入会话收缩、长按拖拽、键盘排序与可访问反馈",
   assert.match(source, /role="status" aria-live="polite"/);
   assert.match(source, /reorderWorkspaces\(nextIds\)/);
   assert.match(source, /event\.pointerType === "touch" && !dragHandle/);
-  assert.equal(WORKSPACE_LONG_PRESS_MS, 450);
-  assert.equal(WORKSPACE_DRAG_MOVE_THRESHOLD, 8);
+  assert.match(source, /createPortal\(/);
+  assert.match(source, /workspace-drag-overlay/);
+  assert.match(source, /workspace-drag-placeholder/);
+  assert.match(source, /setWorkspacePreviewOrder\(previewIds\)/);
+  assert.match(source, /captureWorkspaceVisualTops/);
+  assert.match(source, /element\.animate\(/);
+  assert.match(source, /element\.offsetTop/);
+  assert.match(source, /WORKSPACE_REORDER_ANIMATION_MS/);
+  assert.match(source, /拖动，或用方向键调整顺序/);
+  assert.doesNotMatch(source, /长按拖动/);
+  assert.equal(WORKSPACE_DRAG_MOVE_THRESHOLD, 6);
+  assert.ok(
+    WORKSPACE_REORDER_ANIMATION_MS >= 150
+    && WORKSPACE_REORDER_ANIMATION_MS <= 200
+  );
 
   assert.match(css, /\.session-group-expand-btn/);
-  assert.match(css, /\.session-group\.drop-before::before/);
-  assert.match(css, /\.session-group\.drop-after::after/);
+  assert.match(css, /\.sidebar-scroll[\s\S]*position:\s*relative/);
+  assert.match(css, /\.session-group\.workspace-drag-placeholder/);
+  assert.match(css, /\.workspace-drag-overlay[\s\S]*position:\s*fixed/);
+  assert.match(css, /\.workspace-drag-overlay[\s\S]*box-shadow:/);
+  assert.match(css, /@keyframes workspace-card-settle/);
   assert.match(css, /\.group-name[\s\S]*touch-action:\s*pan-y/);
   assert.match(css, /\.group-drag-handle[\s\S]*touch-action:\s*none/);
   assert.match(css, /\.sidebar\.is-workspace-dragging[\s\S]*user-select:\s*none/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*workspace-drag-overlay/);
 });
 
-test("工作空间重排先乐观更新、串行提交并在失败时恢复服务端顺序", () => {
+test("工作空间重排先乐观更新、串行提交并在连续失败时恢复确认顺序", () => {
   const source = read("../src/stores/workbench.tsx");
+  assert.match(source, /workspaceConfirmedOrderRef/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = \[\s*created/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = workspaceConfirmedOrderRef\.current\.filter/);
   assert.match(source, /workspaceReorderChainRef/);
   assert.match(source, /workspaceListRevisionRef/);
   assert.match(source, /prev\.some\(\(item\) => item\.id === created\.id\)/);
   assert.match(source, /workspacesRef\.current = nextWorkspaces/);
   assert.match(source, /apiClient\.reorderWorkspaces\(ids\)/);
+  assert.match(
+    source,
+    /const persisted = await apiClient\.reorderWorkspaces\(ids\);\s*workspaceConfirmedOrderRef\.current = mergeConfirmedWorkspaceOrder/
+  );
+  assert.match(source, /workspaceConfirmedOrderRef\.current = latest/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = fresh/);
+  assert.match(source, /workspaceRollbackOrder\(/);
   assert.match(source, /apiClient\.listWorkspaces\(\)/);
   assert.match(source, /调整工作空间顺序失败/);
 });

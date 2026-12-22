@@ -15,6 +15,10 @@ import {
   nextDeliverableSelection,
   type DeliverableSelection,
 } from "../utils/deliverableState";
+import {
+  mergeConfirmedWorkspaceOrder,
+  workspaceRollbackOrder
+} from "../utils/workspaceReorder";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -519,6 +523,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionsRef.current = sessions;
   const workspacesRef = useRef<Workspace[]>(workspaces);
   workspacesRef.current = workspaces;
+  const workspaceConfirmedOrderRef = useRef<Workspace[]>(workspaces);
   const workspaceListRevisionRef = useRef(0);
   const workspaceReorderRequestRef = useRef(0);
   const workspaceReorderChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -1698,6 +1703,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           apiClient.listSessions()
         ]);
         workspaceListRevisionRef.current++;
+        workspaceConfirmedOrderRef.current = wsList;
         setWorkspaces(wsList);
         setSessions(sessList);
         mergeSessionsStats(sessList);
@@ -3168,6 +3174,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const created = await apiClient.createWorkspace(input);
         setSearchQuery("");
         workspaceListRevisionRef.current++;
+        workspaceConfirmedOrderRef.current = [
+          created,
+          ...workspaceConfirmedOrderRef.current.filter((item) => item.id !== created.id)
+        ];
         setWorkspaces((prev) => (
           prev.some((item) => item.id === created.id) ? prev : [created, ...prev]
         ));
@@ -3208,12 +3218,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const run = workspaceReorderChainRef.current.catch(() => undefined).then(async () => {
         try {
           const persisted = await apiClient.reorderWorkspaces(ids);
+          workspaceConfirmedOrderRef.current = mergeConfirmedWorkspaceOrder(
+            workspaceConfirmedOrderRef.current,
+            persisted
+          );
           if (requestId === workspaceReorderRequestRef.current
             && listRevision === workspaceListRevisionRef.current) {
             let latest = persisted;
             try {
               latest = await apiClient.listWorkspaces();
             } catch {
+            }
+            if (listRevision === workspaceListRevisionRef.current) {
+              workspaceConfirmedOrderRef.current = latest;
             }
             if (requestId === workspaceReorderRequestRef.current
               && listRevision === workspaceListRevisionRef.current) {
@@ -3227,14 +3244,23 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             if (listRevision === workspaceListRevisionRef.current) {
               try {
                 const fresh = await apiClient.listWorkspaces();
-                if (requestId === workspaceReorderRequestRef.current
-                  && listRevision === workspaceListRevisionRef.current) {
-                  workspacesRef.current = fresh;
-                  setWorkspaces(fresh);
+                if (listRevision === workspaceListRevisionRef.current) {
+                  workspaceConfirmedOrderRef.current = fresh;
+                  if (requestId === workspaceReorderRequestRef.current) {
+                    workspacesRef.current = fresh;
+                    setWorkspaces(fresh);
+                  }
                 }
               } catch {
                 if (requestId === workspaceReorderRequestRef.current
-                  && listRevision === workspaceListRevisionRef.current) setWorkspaces(current);
+                  && listRevision === workspaceListRevisionRef.current) {
+                  const fallback = workspaceRollbackOrder(
+                    current,
+                    workspaceConfirmedOrderRef.current
+                  );
+                  workspacesRef.current = fallback;
+                  setWorkspaces(fallback);
+                }
               }
             }
             pushToast(err instanceof Error ? err.message : "调整工作空间顺序失败", "error");
@@ -3264,6 +3290,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         const remaining = workspaces.filter((w) => w.id !== id);
         workspaceListRevisionRef.current++;
+        workspaceConfirmedOrderRef.current = workspaceConfirmedOrderRef.current.filter(
+          (workspace) => workspace.id !== id
+        );
         setWorkspaces(remaining);
         setSessions((prev) => prev.filter((s) => s.workspaceId !== id));
         if (activeWorkspaceId === id) {
@@ -3371,6 +3400,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const { session, workspace } = result;
         setSearchQuery("");
         workspaceListRevisionRef.current++;
+        workspaceConfirmedOrderRef.current = workspaceConfirmedOrderRef.current.some(
+          (item) => item.id === workspace.id
+        )
+          ? workspaceConfirmedOrderRef.current.map((item) => (
+              item.id === workspace.id ? workspace : item
+            ))
+          : [workspace, ...workspaceConfirmedOrderRef.current];
         setWorkspaces((prev) => {
           const exists = prev.some((item) => item.id === workspace.id);
           return exists
@@ -6005,7 +6041,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const exists = prev.some((s) => s.id === saved.id);
           return exists ? prev.map((s) => (s.id === saved.id ? saved : s)) : [saved, ...prev];
         });
-        if (chatEntries.length > 0) setCacheDirty(true);
         if (!options?.silent) pushToast(`已保存 MCP 服务「${saved.name}」`);
         return { ok: true };
       } catch (err) {
@@ -6014,7 +6049,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { ok: false, error: msg };
       }
     },
-    [chatEntries.length, pushToast]
+    [pushToast]
   );
 
   /** 启停 MCP 服务 */
@@ -6023,14 +6058,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const updated = await apiClient.toggleMcpServer(id, enabled);
         setMcpServers((prev) => prev.map((s) => (s.id === id ? updated : s)));
-        if (chatEntries.length > 0) setCacheDirty(true);
         pushToast(`${enabled ? "已启用" : "已停用"} MCP 服务：${updated.name}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "切换 MCP 服务状态失败";
         pushToast(msg, "error");
       }
     },
-    [chatEntries.length, pushToast]
+    [pushToast]
   );
 
   /** 删除 MCP 服务 */
@@ -6039,14 +6073,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         await apiClient.deleteMcpServer(id);
         setMcpServers((prev) => prev.filter((s) => s.id !== id));
-        if (chatEntries.length > 0) setCacheDirty(true);
         pushToast("已删除 MCP 服务");
       } catch (err) {
         const msg = err instanceof Error ? err.message : "删除 MCP 服务失败";
         pushToast(msg, "error");
       }
     },
-    [chatEntries.length, pushToast]
+    [pushToast]
   );
 
   /** 测试 MCP 服务连接并拉取远端工具清单 */
@@ -7155,6 +7188,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     refreshMagpieStatus,
     syncMagpieModels,
     mcpServers,
+    syncMcpServersList,
     upsertMcpServer,
     toggleMcpServer,
     deleteMcpServer,

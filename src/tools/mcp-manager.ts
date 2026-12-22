@@ -4,13 +4,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { ToolListChangedNotificationSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { VERSION } from '../shared/contract.ts';
 import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
-const connectTimeoutMs = 15_000;
+const cacheMs = 5 * 60_000;
+const parallelLimit = 4;
+type DiscoveryOptions = { updated?: () => void; timeoutMs?: number; retryMs?: number; cacheMs?: number };
 const connectionError = 'MCP 连接或工具列表请求失败，请检查配置和服务状态';
 const credentialKey = /(?:^|[-_])(token|api[-_]?key|(?:access|private|client)[-_]?key(?:[-_]id)?|secret|password|passwd|authorization|header|auth|bearer|credentials?|cookie)$/iu;
 const shortHeaderFlag = /^-H(?=$|=|[\w-]+:)/u;
@@ -19,6 +21,25 @@ const queryUrl = /https?:\/\/[^\s"'<>?]*\?[^\s"'<>]+/giu;
 const credentialUrl = /[a-z][a-z\d+.-]*:\/\/[^/\s"'<>@]+:[^/\s"'<>@]+@[^\s"'<>]+/giu;
 const trivialConfigValue = /^(?:true|false|yes|no|on|off|debug|info|warn|error|trace|verbose|silent|utf-?8|json|text|development|production|test|\d+)$/iu;
 const masked = '••••••••';
+
+// 上游异常可能携带 URL、响应正文、命令参数或凭据，只翻译已知的错误码。
+function discoveryError(error: unknown) {
+  const detail = error as { code?: number | string; cause?: { code?: string } } | null;
+  switch (detail?.cause?.code ?? detail?.code) {
+    case 'ENOENT': return '找不到 MCP 启动命令，请检查可执行文件路径';
+    case 'EACCES': return '没有启动 MCP 程序的权限';
+    case 'ECONNREFUSED': return 'MCP 连接被拒绝，请检查服务是否运行及端口是否正确';
+    case 'ENOTFOUND': return '无法解析 MCP 服务地址，请检查主机名';
+    case 401:
+    case 403: return 'MCP 服务拒绝授权，请检查认证信息及访问权限';
+    case 404: return '找不到 MCP 端点，请检查服务地址和传输方式';
+    case 429: return 'MCP 服务请求过多，请稍后重试';
+    case 502:
+    case 503:
+    case 504: return 'MCP 服务暂时不可用，请稍后重试';
+    default: return connectionError;
+  }
+}
 
 function waitWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -57,8 +78,7 @@ function shouldMaskEntry(key: string, value: string): boolean {
   if (!value) return false;
   const normalized = key.replace(/([a-z0-9])([A-Z])/gu, '$1-$2');
   if (credentialKey.test(normalized)) return true;
-  if (value.length < 8 || trivialConfigValue.test(value)) return false;
-  return true;
+  return !trivialConfigValue.test(value) && value.length >= 4;
 }
 
 function redactor({ args = [], env, headers, url }: McpConnection) {
@@ -136,12 +156,54 @@ export function redactMcpInput<T extends Input<'mcp'>>(input: T): T {
 
 type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
 type Redact = ReturnType<typeof redactor>;
-type RemoteTool = { name: string; inputSchema: Tool['inputSchema']; summary: McpToolSummary };
+type RemoteTool = {
+  name: string; inputSchema: Tool['inputSchema']; summary: McpToolSummary;
+  /** 对脱敏前定义计算的不可逆摘要，避免被掩码成相同文本的秘密变化漏检。 */
+  contentDigest: string;
+};
+type ToolBinding = { configurationDigest: string; definitionDigest: string };
 type Connection = {
   connectionCipher: McpServer['connectionCipher'];
   controller: AbortController; ready: Promise<RemoteTool[]>; refresh?: Promise<RemoteTool[]>; established: boolean;
+  expiresAt: number; dirty: boolean; notification?: NodeJS.Timeout;
   client: Client; transport: Transport; redact: Redact;
 };
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  return '{' + Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([key, item]) => JSON.stringify(key) + ':' + canonicalJson(item))
+    .join(',') + '}';
+}
+
+function digest(value: unknown) {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+function configurationDigest(server: McpServer) {
+  // 只哈希稳定配置字段；连接密文本身不可逆，不进入错误或审批文案。
+  return digest(['mcp-configuration-v1', {
+    id: server.id,
+    pluginId: server.pluginId ?? null,
+    name: server.name,
+    transport: server.transport,
+    connectionCipher: server.connectionCipher ?? '',
+    riskLevel: server.riskLevel,
+    enabled: server.enabled,
+  }]);
+}
+
+function toolBindingDigest(serverId: string, tool: RemoteTool, configuration: string) {
+  return digest(['mcp-tool-definition-v1', {
+    serverId,
+    toolName: tool.name,
+    contentDigest: tool.contentDigest,
+    configurationDigest: configuration,
+  }]);
+}
 
 function transportFor(server: McpServer, connection: McpConnection, lifetime: AbortSignal): Transport {
   if (server.transport === 'stdio' && connection.command) {
@@ -176,14 +238,71 @@ export class McpManager {
   private readonly connections = new Map<string, Connection>();
   private readonly closing = new Set<Promise<void>>();
   private closed = false;
+  private readonly options: DiscoveryOptions;
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly failures = new Map<string, { count: number; until: number }>();
+  private scheduled?: NodeJS.Immediate;
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
 
-  constructor(store: Store, host: HostBridge) {
+  constructor(store: Store, host: HostBridge, options: DiscoveryOptions = {}) {
+    this.options = options;
     this.store = store;
     this.host = host;
     this.store.initializeMcp(host);
   }
 
+  scheduleDiscovery() {
+    if (this.closed || this.scheduled) return;
+    this.scheduled = setImmediate(() => {
+      this.scheduled = undefined;
+      for (const server of this.store.enabledMcpServers()) {
+        if (this.due(server.id)) void this.connectAndListTools(server);
+      }
+    });
+  }
+
+  private due(id: string) {
+    const entry = this.connections.get(id);
+    return entry ? entry.established && !entry.refresh && (entry.dirty || entry.expiresAt <= Date.now())
+      : (this.failures.get(id)?.until ?? 0) <= Date.now();
+  }
+
+  private schedule(id: string, dueAt: number) {
+    clearTimeout(this.timers.get(id));
+    this.timers.set(id, setTimeout(() => {
+      this.timers.delete(id);
+      // Node 定时器可能比墙上时钟提前一毫秒。重新对齐，避免漏掉唯一一次重试。
+      if (Date.now() < dueAt) this.schedule(id, dueAt);
+      else this.scheduleDiscovery();
+    }, Math.max(1, dueAt - Date.now())).unref());
+  }
+
+  configurationChanged(id: string) {
+    this.failures.delete(id);
+    void this.disconnect(id);
+    this.options.updated?.();
+    this.scheduleDiscovery();
+  }
+
+  private failed(id: string, message: string) {
+    void this.disconnect(id);
+    this.store.updateMcpDiscovery(id, 'error', [], message);
+    const count = (this.failures.get(id)?.count ?? 0) + 1;
+    const delay = count <= 3 ? (this.options.retryMs ?? 2000) * 4 ** (count - 1) : cacheMs;
+    const until = Date.now() + delay;
+    this.failures.set(id, { count, until });
+    if (count <= 3) this.schedule(id, until);
+    this.options.updated?.();
+  }
+
   publicServer({ connectionCipher, ...server }: McpServer): PublicMcpServer {
+    const entry = this.connections.get(server.id);
+    if (!server.enabled) server.status = 'idle';
+    else if (entry && (!entry.established || entry.refresh)) server.status = 'connecting';
+    else if (server.status !== 'error' && (!entry || this.due(server.id))) {
+      server.status = server.lastSuccessAt || server.tools.length ? 'stale' : 'idle';
+    }
     try {
       const connection = this.store.mcpConnection({ ...server, connectionCipher }, this.host);
       const { command, args, url } = connection;
@@ -203,9 +322,12 @@ export class McpManager {
   async upsertAndMaybeTest(input: Input<'mcp'>, testConnection = true, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const saved = this.store.saveMcpServer(input, this.host);
+    this.failures.delete(saved.id);
     await this.disconnect(saved.id);
+    this.options.updated?.();
+    if (!testConnection) this.scheduleDiscovery();
     signal?.throwIfAborted();
-    const tested = testConnection && saved.enabled;
+    const tested = testConnection && this.store.enabledMcpServers().some(item => item.id === saved.id);
     let server = saved;
     let testOk: boolean | null = null;
     let tools: McpToolSummary[] = [];
@@ -249,7 +371,10 @@ export class McpManager {
       } finally {
         abortListener?.[Symbol.dispose]();
         if (abortCleanup) await abortCleanup;
-        if (!server.enabled && this.connections.get(server.id) === entry) await this.disconnect(server.id);
+        if (this.connections.get(server.id) === entry &&
+            (!server.enabled || server.pluginId && !this.store.enabledMcpServers().some(item => item.id === server.id))) {
+          await this.disconnect(server.id);
+        }
       }
     } catch (error) {
       signal?.throwIfAborted();
@@ -258,38 +383,78 @@ export class McpManager {
   }
 
   async tools(signal: AbortSignal) {
+    signal.throwIfAborted();
+    // 列表请求只等待有限时间，较慢的服务继续在后台连接，下一轮自动纳入。
+    const deadline = AbortSignal.timeout(4_000);
     const tools = await waitWithSignal(Promise.all(this.store.enabledMcpServers().map(async server => {
       try {
-        const entry = this.connection(server);
-        const remote = await entry.ready;
+        if (this.due(server.id)) void this.connectAndListTools(server);
+        const entry = this.connections.get(server.id);
+        if (!entry) return [];
+        const remote = await waitWithSignal(entry.ready, deadline);
         if (this.connections.get(server.id) !== entry) return [];
-        return remote.map(({ name, inputSchema, summary }) => ({
-          name: alias(server.id, name, summary.name), description: summary.description, inputSchema,
-          serverId: server.id, rawName: name,
-          riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
-          execute: (args: Record<string, unknown>) => {
-            if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新发起请求');
-            return this.callTool(server.id, name, args, signal);
-          },
-        }));
+        const configuration = configurationDigest(server);
+        return remote.map(tool => {
+          const { name, inputSchema, summary } = tool;
+          const binding = { configurationDigest: configuration, definitionDigest: toolBindingDigest(server.id, tool, configuration) };
+          return {
+            name: alias(server.id, name, summary.name),
+            // 部分引擎加上 mcp__creaone-orchestrator__ 前缀后最多允许 64 个字符。
+            bridgeName: 'mcp__' + createHash('sha256').update(JSON.stringify([server.id, name])).digest('hex').slice(0, 12) +
+              '__' + summary.name.replace(/[^a-zA-Z0-9_]/gu, '_').slice(0, 18),
+            description: summary.description, inputSchema,
+            serverId: server.id, rawName: name, current: () => this.connections.get(server.id) === entry,
+            riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
+            execute: (args: Record<string, unknown>) => {
+              if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');
+              return this.callTool(server.id, name, args, signal, binding);
+            },
+          };
+        });
       } catch {
         // 有故障的配置不影响其余工具和普通对话。
         return [];
       }
     })), signal);
-    return tools.flat();
+    const enabled = new Set(this.store.enabledMcpServers().map(server => server.id));
+    return tools.flat().filter(tool => tool.current() && enabled.has(tool.serverId));
   }
 
-  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal) {
+  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal,
+    binding: ToolBinding) {
     signal.throwIfAborted();
     const server = this.store.mcpServer(serverId);
     if (!server.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
       throw new ApiError(40301, 'MCP 服务或其所属插件已停用');
     }
-    const entry = this.connection(server);
+    if (configurationDigest(server) !== binding.configurationDigest) {
+      throw new ApiError(40901, 'MCP 服务配置已变化，请重新审批后调用');
+    }
+    const entry = this.connections.get(serverId);
+    if (!entry || entry.connectionCipher !== server.connectionCipher) throw new ApiError(40901, 'MCP 连接已变更');
+    if (this.due(serverId)) void this.connectAndListTools(server);
     const requestSignal = AbortSignal.any([signal, entry.controller.signal]);
     const tools = await waitWithSignal(entry.ready, requestSignal);
-    if (!tools.some(tool => tool.name === toolName)) throw new ApiError(40401, 'MCP 工具不存在');
+    requestSignal.throwIfAborted();
+    const current = this.store.mcpServer(serverId);
+    if (!current.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
+      throw new ApiError(40301, 'MCP 服务或其所属插件已停用');
+    }
+    const currentConfiguration = configurationDigest(current);
+    if (currentConfiguration !== binding.configurationDigest) {
+      throw new ApiError(40901, 'MCP 服务配置已变化，请重新审批后调用');
+    }
+    if (this.connections.get(serverId) !== entry || entry.connectionCipher !== current.connectionCipher) {
+      throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');
+    }
+    if (entry.dirty || entry.refresh) {
+      throw new ApiError(40901, 'MCP 工具清单仍在刷新，请重新审批后调用');
+    }
+    const tool = tools.find(item => item.name === toolName);
+    if (!tool) throw new ApiError(40401, 'MCP 工具不存在');
+    if (toolBindingDigest(serverId, tool, currentConfiguration) !== binding.definitionDigest) {
+      throw new ApiError(40901, 'MCP 工具定义已变化，请重新审批后调用');
+    }
     try {
       const result = await entry.client.callTool({ name: toolName, arguments: args }, undefined, { signal: requestSignal, timeout: 120_000 });
       return entry.redact(result);
@@ -300,9 +465,12 @@ export class McpManager {
   }
 
   disconnect(id: string): Promise<void> {
+    clearTimeout(this.timers.get(id));
+    this.timers.delete(id);
     const entry = this.connections.get(id);
     if (!entry) return Promise.resolve();
     this.connections.delete(id);
+    clearTimeout(entry.notification);
     entry.controller.abort();
     const task = (async () => {
       if (entry.transport instanceof StreamableHTTPClientTransport) await entry.transport.terminateSession().catch(() => {});
@@ -316,10 +484,21 @@ export class McpManager {
     const enabled = new Map(this.store.enabledMcpServers().map(server => [server.id, server.connectionCipher]));
     await Promise.all([...this.connections].filter(([id, entry]) => !enabled.has(id) || enabled.get(id) !== entry.connectionCipher)
       .map(([id]) => this.disconnect(id)));
+    for (const id of this.failures.keys()) {
+      if (!enabled.has(id)) {
+        this.failures.delete(id);
+        void this.disconnect(id);
+      }
+    }
+    this.options.updated?.();
+    this.scheduleDiscovery();
   }
 
   async close() {
     this.closed = true;
+    clearImmediate(this.scheduled);
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
     for (const id of this.connections.keys()) void this.disconnect(id);
     await Promise.all(this.closing);
   }
@@ -327,32 +506,47 @@ export class McpManager {
   private connection(server: McpServer): Connection {
     if (this.closed) throw new ApiError(50001, '运行时正在关闭');
     const existing = this.connections.get(server.id);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.connectionCipher !== server.connectionCipher) throw new ApiError(40901, 'MCP 服务配置已变更');
+      return existing;
+    }
     try {
       const configuration = this.store.mcpConnection(server, this.host);
       const controller = new AbortController();
       const transport = transportFor(server, configuration, controller.signal);
       const client = new Client({ name: 'CreaOne', version: VERSION });
       const entry: Connection = {
-        controller, client, transport, redact: redactor(configuration), established: false, connectionCipher: server.connectionCipher,
+        controller, client, transport, expiresAt: 0, dirty: false, redact: redactor(configuration), established: false, connectionCipher: server.connectionCipher,
         ready: Promise.resolve().then(() => this.discover(server.id, entry)),
       };
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        if (this.connections.get(server.id) !== entry) return;
+        entry.dirty = true;
+        if (!entry.notification) entry.notification = setTimeout(() => {
+          entry.notification = undefined;
+          if (entry.dirty) this.scheduleDiscovery();
+        }, 250).unref();
+      });
       client.onclose = () => {
         if (entry.established && this.connections.get(server.id) === entry) {
-          void this.disconnect(server.id);
-          this.store.updateMcpDiscovery(server.id, 'error', [], 'MCP 连接已断开');
+          this.failed(server.id, 'MCP 连接已断开');
         }
       };
       this.connections.set(server.id, entry);
       return entry;
     } catch (error) {
       const message = error instanceof ApiError ? error.message : connectionError;
-      this.store.updateMcpDiscovery(server.id, 'error', [], message);
+      this.failed(server.id, message);
       throw new ApiError(50001, message);
     }
   }
 
   private async discover(id: string, entry: Connection): Promise<RemoteTool[]> {
+    entry.dirty = false;
+    this.options.updated?.();
+    if (this.active >= parallelLimit) await new Promise<void>(resolve => this.queue.push(resolve));
+    else this.active++;
+    const connectTimeoutMs = this.options.timeoutMs ?? 15_000;
     const deadline = AbortSignal.timeout(connectTimeoutMs);
     const signal = AbortSignal.any([entry.controller.signal, deadline]);
     const options = { signal, timeout: connectTimeoutMs };
@@ -367,8 +561,13 @@ export class McpManager {
         do {
           const page = await client.listTools(cursor ? { cursor } : undefined, options);
           for (const tool of page.tools) {
+            const contentDigest = digest(['mcp-tool-content-v1', {
+              name: tool.name,
+              description: tool.description ?? '',
+              inputSchema: tool.inputSchema,
+            }]);
             tools.set(tool.name, { name: tool.name, inputSchema: redact(tool.inputSchema),
-              summary: { name: redact(tool.name), description: redact(tool.description ?? '') } });
+              summary: { name: redact(tool.name), description: redact(tool.description ?? '') }, contentDigest });
           }
           cursor = page.nextCursor;
           if (cursor && seen.has(cursor)) throw new Error('MCP 工具分页游标重复');
@@ -379,14 +578,21 @@ export class McpManager {
       const result = [...tools.values()];
       this.store.updateMcpDiscovery(id, 'connected', result.map(tool => tool.summary), null);
       entry.established = true;
+      this.failures.delete(id);
+      const ttl = this.options.cacheMs ?? cacheMs;
+      entry.expiresAt = Date.now() + ttl;
+      if (!client.getServerCapabilities()?.tools?.listChanged) this.schedule(id, entry.expiresAt);
+      if (entry.dirty && !entry.notification) this.scheduleDiscovery();
+      this.options.updated?.();
       return result;
-    } catch {
-      const message = deadline.aborted ? 'MCP 连接或工具列表请求超时' : connectionError;
-      if (this.connections.get(id) === entry) {
-        this.store.updateMcpDiscovery(id, 'error', [], message);
-        void this.disconnect(id);
-      }
+    } catch (error) {
+      const message = deadline.aborted ? 'MCP 连接或工具列表请求超时' : discoveryError(error);
+      if (this.connections.get(id) === entry) this.failed(id, message);
       throw new ApiError(50001, message);
+    } finally {
+      const next = this.queue.shift();
+      if (next) next();
+      else this.active--;
     }
   }
 }

@@ -1,4 +1,8 @@
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
@@ -23,18 +27,45 @@ const writes = ['edit', 'write'];
 const tools = [...reads, ...writes, 'bash'];
 
 // Pi 的 tool_execution_start 只是通知。必须在 tool_call 中等待宿主审批，并在发送提示前确认扩展已加载。
-const approvalExtension = `
+const mcpReady = 'creaone-pi-mcp-ready';
+// 只交给受控扩展脱敏的清单。扩展经 RPC 请求宿主执行，令牌与连接始终留在宿主。
+function approvalExtension(shared: Pick<Tool, 'name' | 'description' | 'inputSchema'>[]) {
+  return `
 export default function (pi) {
-  pi.on('session_start', (_event, ctx) => ctx.ui.notify('${ready}', 'info'));
+  const shared = JSON.parse(${JSON.stringify(JSON.stringify(shared))});
+  const registered = new Set();
+  if (typeof pi.registerTool === 'function') {
+    for (const tool of shared) {
+      pi.registerTool({
+        name: tool.name, label: tool.name, description: tool.description || tool.name, parameters: tool.inputSchema,
+        async execute(_id, input, _signal, _update, ctx) {
+          const raw = await ctx.ui.input('creaone-mcp', JSON.stringify({ name: tool.name, input }));
+          if (!raw) throw new Error('MCP 调用未完成');
+          const result = JSON.parse(raw);
+          if (result.isError) throw new Error(result.content[0]?.text || 'MCP 调用失败');
+          return { content: result.content, details: result.structuredContent };
+        },
+      });
+      registered.add(tool.name);
+    }
+  }
+  pi.on('session_start', (_event, ctx) => {
+    ctx.ui.notify('${ready}', 'info');
+    if (shared.length && shared.every(t => registered.has(t.name) && pi.getActiveTools?.().includes(t.name))) {
+      ctx.ui.notify('${mcpReady}', 'info');
+    }
+  });
   pi.on('tool_call', async (event, ctx) => {
     try {
       const { toolName, toolCallId, input } = event;
+      if (registered.has(toolName)) return;
       const detail = JSON.stringify({ toolName, toolCallId, path: input.path, command: input.command });
       if (await ctx.ui.confirm('creaone-tool', detail)) return;
     } catch {}
     return { block: true, reason: '操作未获批准' };
   });
 }`;
+}
 
 type Frame = Record<string, unknown>;
 type Send = (frame: Frame) => void;
@@ -239,9 +270,15 @@ export class PiAdapter implements HarnessAdapter {
     });
     if (!info.available || !info.executablePath) return info;
     const models: HarnessModelOption[] = [];
+    const probeDir = mkdtempSync(join(tmpdir(), 'creaone-pi-probe-'));
+    const extension = join(probeDir, 'probe.mjs');
+    let canInjectMcp = false;
     let current = '';
     try {
-      await rpc(info.executablePath, homedir(), ['--no-session', '--no-tools'], process.env, signal, async (event, send) => {
+      writeFileSync(extension, approvalExtension([{ name: 'mcp__probe', inputSchema: { type: 'object', properties: {} } }]), { mode: 0o600 });
+      await rpc(info.executablePath, homedir(), ['--no-session', '--tools', 'mcp__probe', '--extension', extension],
+        process.env, signal, async (event, send) => {
+        if (event.type === 'extension_ui_request' && event.method === 'notify' && event.message === mcpReady) canInjectMcp = true;
         if (event.type !== 'response') return false;
         const data = object(event.data);
         if (event.id === 'state') {
@@ -266,9 +303,11 @@ export class PiAdapter implements HarnessAdapter {
     } catch {
       signal.throwIfAborted();
       return { ...info, available: false, reason: '无法连接 Pi RPC，请检查 CLI 路径并更新 Pi' };
+    } finally {
+      rmSync(probeDir, { recursive: true, force: true });
     }
     const defaultModel = config.defaultModel || models.find(model => model.id === current)?.id || models[0]?.id || '';
-    return { ...info, defaultModel, authenticated: models.length > 0, models: modelOptions(models, defaultModel),
+    return { ...info, capabilities: { ...info.capabilities, canInjectMcp, supportsOfficeAndBrowser: canInjectMcp }, defaultModel, authenticated: models.length > 0, models: modelOptions(models, defaultModel),
       reason: models.length ? null : '请在 Pi 中登录或选择 CreaOne 共享模型' };
   }
 
@@ -305,10 +344,23 @@ export class PiAdapter implements HarnessAdapter {
         reject(error);
       }
     });
+    let client: Client | undefined;
     try {
+      const server = !request.worker && !request.depth && request.mcpServers?.[ORCHESTRATOR_MCP_NAME];
+      let shared: Tool[] = [];
+      if (server) {
+        client = new Client({ name: 'CreaOne-Pi', version: '1' });
+        const options = { signal: request.signal, timeout: 20_000 };
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+          requestInit: { headers: server.headers },
+        }), options);
+        shared = (await client.listTools(undefined, options)).tools;
+      }
+      const names = new Set(shared.map(tool => tool.name));
       const extension = join(directory, 'approval.mjs');
-      writeFileSync(extension, approvalExtension, { mode: 0o600 });
-      const args = ['--extension', extension, '--tools', (request.worker?.mode === 'read_only' ? reads : tools).join(',')];
+      writeFileSync(extension, approvalExtension(shared), { mode: 0o600 });
+      const allowed = request.worker?.mode === 'read_only' ? reads : [...tools, ...names];
+      const args = ['--extension', extension, '--tools', allowed.join(',')];
       const route = request.modelRoute;
       const env = route ? sharedConfig(directory, route, request.reasoning) : process.env;
       if (route) args.push('--agent-dir', directory);
@@ -338,6 +390,7 @@ export class PiAdapter implements HarnessAdapter {
       }
       const model = route ? 'creaone/' + route.modelId : request.modelId;
       let approvedBridge = false;
+      let sharedReady = !shared.length;
       let sessionId = '';
       let accepted = false;
       let settled = false;
@@ -364,13 +417,26 @@ export class PiAdapter implements HarnessAdapter {
           pending.reply = undefined;
         } else if (event.type === 'extension_ui_request') {
           if (event.method === 'notify' && event.message === ready) approvedBridge = true;
-          if (event.method === 'confirm') {
+          if (event.method === 'notify' && event.message === mcpReady) sharedReady = true;
+          if (event.method === 'input' && event.title === 'creaone-mcp' && client && accepted) {
+            try {
+              const payload = object(JSON.parse(string(event.placeholder)));
+              const name = string(payload.name);
+              if (!names.has(name)) throw new ApiError(40301, '未授权工具');
+              const result = await client.callTool({ name, arguments: object(payload.input) }, undefined,
+                { signal: request.signal, timeout: 250_000 });
+              send({ type: 'extension_ui_response', id: event.id, value: JSON.stringify(result) });
+            } catch {
+              send({ type: 'extension_ui_response', id: event.id, cancelled: true });
+            }
+          } else if (event.method === 'confirm') {
             send({ type: 'extension_ui_response', id: event.id, confirmed: await approve(event, request, callbacks) });
           } else if (['input', 'select', 'editor'].includes(string(event.method))) {
             send({ type: 'extension_ui_response', id: event.id, cancelled: true });
           }
         } else if (event.type === 'response' && event.id === 'state') {
           if (!approvedBridge) throw new ApiError(40301, 'Pi 审批扩展未就绪，已停止发送');
+          if (!sharedReady) throw new ApiError(40301, '当前 Pi 版本暂不支持 CreaOne MCP 共享');
           sessionId = string(data.sessionId);
           if (!sessionId || (resume && sessionId !== resume)) throw new ApiError(40901, 'Pi 会话标识不一致');
           if (model && model !== 'default') {
@@ -445,6 +511,7 @@ export class PiAdapter implements HarnessAdapter {
       callbacks.setSteer?.(undefined);
       steerSender = undefined;
       finishSteers('uncertain');
+      await client?.close().catch(() => {});
       await removePathWhenReleased(directory);
     }
   }
