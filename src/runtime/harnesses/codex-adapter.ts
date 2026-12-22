@@ -379,7 +379,7 @@ class CodexConnection {
     await this.waitForReady(signal);
     signal.throwIfAborted();
     let method: 'thread/resume' | 'thread/start' = externalSessionId ? 'thread/resume' : 'thread/start';
-    const worker = (request.depth ?? 0) > 0 ? request.worker ?? { mode: 'read_only' as const, hasWorkspace: true } : undefined;
+    const worker = request.worker ?? ((request.depth ?? 0) > 0 ? { mode: 'read_only' as const, hasWorkspace: true } : undefined);
     const mcp = !worker ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
     const route = request.modelRoute;
     if (route && route.protocol !== 'openai-responses') {
@@ -902,7 +902,7 @@ export class CodexAdapter implements HarnessAdapter {
       }
       return evidence;
     }
-    if (request.mcpServers?.[ORCHESTRATOR_MCP_NAME] || (request.depth ?? 0) > 0) {
+    if (request.worker || request.mcpServers?.[ORCHESTRATOR_MCP_NAME] || (request.depth ?? 0) > 0) {
       if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
       if (request.externalSessionId) await this.retireConnections('', false, request.signal);
       // 已加载的线程续接时可能沿用旧 MCP 配置。进程随本轮结束，避免复用旧令牌。

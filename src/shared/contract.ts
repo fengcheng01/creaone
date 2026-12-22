@@ -1817,15 +1817,17 @@ export type DiscoveredSkill = Pick<Skill, 'id' | 'scene' | 'name' | 'description
 
 export type McpConnection = z.infer<typeof mcpFields>;
 export type McpToolSummary = { name: string; description: string };
-export type McpStatus = 'idle' | 'connected' | 'error';
+export type McpStatus = 'idle' | 'connecting' | 'stale' | 'connected' | 'error';
 export interface McpServer {
   id: string;
+  pluginId?: string | null;
   name: string;
   transport: z.infer<typeof transport>;
   connectionCipher?: string;
   riskLevel: Risk;
   enabled: boolean;
   status: McpStatus;
+  lastSuccessAt?: string;
   lastError: string | null;
   tools: McpToolSummary[];
   updatedAt: string;
@@ -2569,6 +2571,8 @@ export interface StreamEvents {
   /** 轮次能力或未决操作发生变化；只带标识、状态与版本，界面按版本重新查询，不携带正文。 */
   turn_input_capabilities_changed: { sessionId: string; turnId?: string; revision: number };
   turn_input_changed: TurnInputChangedPayload;
+  /** 仅通知状态变更，不在事件流中携带服务配置。 */
+  mcp_servers_updated: { at: string };
   /** 后台异步复检发现引擎可用性、登录态、版本或模型清单变化时广播。 */
   harnesses_updated: { at: string; harnessIds: HarnessId[] };
   heartbeat: { ts: number; replayGap?: boolean };

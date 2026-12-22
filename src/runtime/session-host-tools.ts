@@ -1,3 +1,6 @@
+import { hostHomeDirectory } from '../platform/paths.ts';
+import type { McpManager } from '../tools/mcp-manager.ts';
+import { assessRemoteMcp } from './mcp-risk.ts';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
@@ -47,6 +50,7 @@ export class SessionHostTools {
   private readonly writer?: DatabaseWriter;
   private readonly snapshots: Snapshots;
   private readonly browser: BrowserManager;
+  private readonly mcp?: McpManager;
   private readonly gate: PermissionGate;
   private readonly publish: Publish;
 
@@ -55,6 +59,7 @@ export class SessionHostTools {
     writer?: DatabaseWriter;
     snapshots: Snapshots;
     browser: BrowserManager;
+    mcp?: McpManager;
     gate: PermissionGate;
     publish: Publish;
   }) {
@@ -62,6 +67,7 @@ export class SessionHostTools {
     this.writer = options.writer;
     this.snapshots = options.snapshots;
     this.browser = options.browser;
+    this.mcp = options.mcp;
     this.gate = options.gate;
     this.publish = options.publish;
   }
@@ -152,6 +158,37 @@ export class SessionHostTools {
         throw error;
       }
     });
+  }
+
+  async sharedTools(context: HostToolContext & { stillActive: () => boolean }) {
+    if (context.depth !== 0 || !this.mcp) return [];
+    const remote = await this.mcp.tools(context.signal);
+    return remote.map(tool => ({
+      name: tool.bridgeName, description: tool.target + ' — ' + tool.description, inputSchema: tool.inputSchema,
+      run: async (input: Record<string, unknown>) => {
+        const session = this.store.session(context.sessionId);
+        const root = this.store.workspace(session.workspaceId).rootPath ?? hostHomeDirectory();
+        const assess = () => assessRemoteMcp(tool.rawName, tool.riskLevel, tool.target, input, root, this.snapshots.home);
+        const assessment = assess();
+        const { guardrail, ...request } = assessment;
+        if (guardrail === 'hard_deny') throw new ApiError(40301, '操作触及绝对红线');
+        const approved = await this.gate.wait({
+          ...request, commandOrPath: tool.redact(request.commandOrPath), guardrail, sessionId: session.id, turnId: context.turnId, workspaceId: session.workspaceId,
+          callId: randomUUID(), toolName: tool.name, kind: 'mcp', mcpServerId: tool.serverId,
+          permissionMode: session.permissionMode === 'full' ? 'full' : 'standard',
+        }, context.signal, { rejectOnTimeout: true });
+        if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
+        context.signal.throwIfAborted();
+        if (!context.stillActive()) throw new ApiError(40301, '当前轮次授权已失效');
+        const latest = this.store.session(session.id);
+        if (latest.workspaceId !== session.workspaceId || latest.permissionMode !== session.permissionMode ||
+            (this.store.workspace(latest.workspaceId).rootPath ?? hostHomeDirectory()) !== root ||
+            JSON.stringify(assess()) !== JSON.stringify(assessment)) {
+          throw new ApiError(40301, '会话权限或风险评估已变化，请重新发起操作');
+        }
+        return tool.execute(input);
+      },
+    }));
   }
 
   tools(context: HostToolContext): SessionHostTool[] {

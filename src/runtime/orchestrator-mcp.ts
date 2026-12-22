@@ -2,7 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { ListToolsRequestSchema, CallToolRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { listenLoopback } from '../platform/loopback.ts';
 import { emptyBodySchema } from '../shared/contract.ts';
@@ -141,43 +143,49 @@ export class OrchestratorMcpServer {
     const client = new AbortController();
     const signal = AbortSignal.any([client.signal, ticket.controller.signal, this.lifetime.signal,
       ...(ticket.context.signal ? [ticket.context.signal] : [])]);
-    if (signal.aborted || !this.isActive(ticket.context)) return this.reply(res, 401, '编排 MCP 令牌无效');
+    if (signal.aborted || ticket.expiresAt <= Date.now() || !this.isActive(ticket.context)) return this.reply(res, 401, '编排 MCP 令牌无效');
     res.once('close', () => client.abort());
     const tools = orchestratorTools(this.engine, {
       ...ticket.context,
       signal,
       parentSignal: ticket.context.signal ?? ticket.controller.signal,
     });
-    const server = new McpServer({ name: ORCHESTRATOR_MCP_NAME, version: '1.0.0' });
-    const reply = async (run: () => unknown) => {
+    // 原样转发上游 JSON Schema，避免把嵌套对象、联合类型和必填字段降级成宽泛的 Zod 对象。
+    const server = new Server({ name: ORCHESTRATOR_MCP_NAME, version: '1.0.0' }, { capabilities: { tools: {} } });
+    const context = { ...ticket.context, signal,
+      stillActive: () => !signal.aborted && ticket.expiresAt > Date.now() && this.isActive(ticket.context) };
+    const local = [...Object.entries(tools).map(([name, spec]) => ({ name, ...spec })),
+      ...(this.hostTools?.tools(context) ?? [])];
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const remote = await this.hostTools?.sharedTools(context) ?? [];
+      return { tools: [
+        ...local.map(({ name, description, schema }) => ({
+          name, description, inputSchema: z.toJSONSchema(schema, { io: 'input', target: 'draft-7' }),
+        })),
+        ...remote.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+      ] };
+    });
+    server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       try {
         signal.throwIfAborted();
-        const result = await run();
+        const input = params.arguments ?? {};
+        if (params.name.startsWith('mcp__')) {
+          const remote = await this.hostTools?.sharedTools(context) ?? [];
+          const tool = remote.find(item => item.name === params.name);
+          if (!tool || !context.stillActive()) throw new ApiError(40301, 'MCP 工具不可用');
+          return await tool.run(input) as CallToolResult;
+        }
+        const tool = local.find(item => item.name === params.name);
+        if (!tool) throw new ApiError(40401, '工具不存在');
+        const parsed = tool.schema.safeParse(input);
+        if (!parsed.success) throw new ApiError(40001, '工具参数不符合要求');
+        const result = await (tool.run as (args: unknown) => unknown)(parsed.data);
         return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: { result } };
       } catch (error) {
         const { code, message } = apiError(error);
         return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ code, message }) }] };
       }
-    };
-    server.registerTool('list_agents', { description: tools.list_agents.description, inputSchema: tools.list_agents.schema },
-      () => reply(tools.list_agents.run));
-    server.registerTool('dispatch_task', { description: tools.dispatch_task.description, inputSchema: tools.dispatch_task.schema },
-      input => reply(() => tools.dispatch_task.run(input)));
-    server.registerTool('wait_tasks', { description: tools.wait_tasks.description, inputSchema: tools.wait_tasks.schema },
-      input => reply(() => tools.wait_tasks.run(input)));
-    server.registerTool('get_task_output', { description: tools.get_task_output.description, inputSchema: tools.get_task_output.schema },
-      input => reply(() => tools.get_task_output.run(input)));
-    server.registerTool('cancel_task', { description: tools.cancel_task.description, inputSchema: tools.cancel_task.schema },
-      input => reply(() => tools.cancel_task.run(input)));
-    server.registerTool('read_session_history', { description: tools.read_session_history.description, inputSchema: tools.read_session_history.schema },
-      input => reply(() => tools.read_session_history.run(input)));
-    for (const hostTool of this.hostTools?.tools({
-      ...ticket.context,
-      signal,
-    }) ?? []) {
-      server.registerTool(hostTool.name, { description: hostTool.description, inputSchema: hostTool.schema },
-        input => reply(() => hostTool.run(input)));
-    }
+    });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await server.connect(transport);

@@ -20,3 +20,11 @@ export function validateMcpServerForm(input: {
   }
   return errors;
 }
+
+/** Windows 路径的反斜杠是字面值。多行时每行是一个参数，单行支持引号包裹的路径。 */
+export function parseArgsText(raw: string): string[] | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  if (value.includes("\n")) return value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  return value.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/gu)?.map(arg => arg.replace(/"([^"]*)"|'([^']*)'/gu, "$1$2"));
+}

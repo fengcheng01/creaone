@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -168,6 +169,12 @@ for (const type of ['streamable-http', 'sse']) {
     assert.equal(tool.riskLevel, 'L2');
     const response = await tool.execute({ text: '联调' });
     assert.equal(response.content[0].text, 'MCP 收到：联调');
+    remote.registerTool('added', { description: '动态工具' }, async () => ({ content: [{ type: 'text', text: 'new' }] }));
+    const until = Date.now() + 5000;
+    while (!store.mcpServer(saved.id).tools.some(t => t.name === 'added') && Date.now() < until) await delay(25);
+    assert.ok(store.mcpServer(saved.id).tools.some(t => t.name === 'added'), '无需再访问设置或新建会话，自动处理 list_changed');
+    const dynamic = (await manager.tools(AbortSignal.timeout(5000))).find(t => t.rawName === 'added');
+    assert.equal((await dynamic.execute({})).content[0].text, 'new');
     const controller = new AbortController();
     const pending = manager.callTool(saved.id, 'wait', {}, controller.signal);
     await started.promise;

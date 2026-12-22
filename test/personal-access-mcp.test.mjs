@@ -312,7 +312,7 @@ test('完整访问直接执行 MCP 管理操作，脱敏持久化并保留测试
   }
 });
 
-test('完整访问自动放行已启用 MCP 工具并保留硬拒绝，standard 模式按服务隔离放行', { timeout: 15_000 }, async t => {
+test('完整访问仍逐次确认 L3 MCP 并保留硬拒绝，standard 模式按服务隔离放行', { timeout: 15_000 }, async t => {
   const { temp, data } = fixture(t);
   const store = new Store(data);
   const host = createKeychain();
@@ -390,7 +390,7 @@ test('完整访问自动放行已启用 MCP 工具并保留硬拒绝，standard 
     rmSync(temp, { recursive: true, force: true });
   });
 
-  // 1) full 模式：L3 只读、终端 MCP 均自动放行，只有 rm -rf / 硬拒绝，不弹审批。
+  // 1) full 模式：L3 与命令护栏升级的操作均逐次确认，硬拒绝不弹审批。
   const required = [];
   emitter.on('approval_required', req => {
     required.push(req);
@@ -400,7 +400,8 @@ test('完整访问自动放行已启用 MCP 工具并保留硬拒绝，standard 
   agent.start(session.id, { content: '测试完整访问 MCP 护栏' });
   const [term1] = await done1;
   assert.equal(term1.type, 'turn_completed');
-  assert.equal(required.length, 0);
+  assert.equal(required.length, 2);
+  assert.ok(required.every(item => !item.allowSession));
   const resultsByCall = new Map(events.filter(e => e.type === 'tool_result').map(e => [e.payload.callId, e.payload]));
   assert.deepEqual(['c1', 'c2', 'c3'].map(id => resultsByCall.get(id)?.code ?? resultsByCall.get(id)?.ok), [true, 40301, true]);
   assert.equal(executed.length, 2);
