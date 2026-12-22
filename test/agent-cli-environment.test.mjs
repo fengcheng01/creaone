@@ -11,7 +11,7 @@ import { probeCli } from '../src/runtime/harnesses/registry.ts';
 
 const finderPath = '/usr/bin:/bin:/usr/sbin:/sbin';
 const systemBrewDirs = ['/opt/homebrew/bin', '/usr/local/bin'];
-const macOnly = { skip: process.platform === 'win32' };
+const macOnly = { skip: process.platform !== 'darwin' };
 
 function sandbox(t) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-agent-cli-')));
