@@ -164,15 +164,16 @@ test('结果身份：接口地址去掉查询串与凭证，客户端逐个标�
   assert.equal(endpointLabel('mailto:a@b.c'), '(无法识别的地址)');
   assert.deepEqual(modelCheckClients(['claude-code', 'pi']), [
     { harness: 'claude-code', status: 'unverified' }, { harness: 'codex', status: 'unavailable' },
-    { harness: 'pi', status: 'unverified' }, { harness: 'omp', status: 'unavailable' },
+    { harness: 'pi', status: 'unverified' }, { harness: 'mimo-code', status: 'unavailable' },
+    { harness: 'opencode', status: 'unavailable' }, { harness: 'omp', status: 'unavailable' },
   ]);
   const base = { id: 'p', baseUrl: 'https://a.example.com' };
-  assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'openai' }), ['claude-code', 'codex', 'pi']);
+  assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'openai' }), ['claude-code', 'codex', 'pi', 'mimo-code', 'opencode']);
   assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'anthropic' }), ['claude-code', 'pi']);
-  assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'openai-compatible' }), ['claude-code', 'pi']);
+  assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'openai-compatible' }), ['claude-code', 'pi', 'mimo-code', 'opencode']);
   assert.deepEqual(
     sharedHarnessesForProvider({ id: 'magpie-router', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:3425/v1' }),
-    ['claude-code', 'pi'],
+    ['claude-code', 'pi', 'mimo-code', 'opencode'],
   );
   assert.equal(relayFailureKind('upstream_unavailable'), 'network');
   assert.equal(relayFailureKind('redirect_blocked'), 'protocol_incompatible');
@@ -193,7 +194,8 @@ test('成功：依次报告可达、流式有效与工具调用有效；工具�
   // 上游链路通过不代表这些客户端已通过：逐个如实标记。
   assert.deepEqual(report.clients, [
     { harness: 'claude-code', status: 'unverified' }, { harness: 'codex', status: 'unavailable' },
-    { harness: 'pi', status: 'unverified' }, { harness: 'omp', status: 'unavailable' },
+    { harness: 'pi', status: 'unverified' }, { harness: 'mimo-code', status: 'unverified' },
+    { harness: 'opencode', status: 'unverified' }, { harness: 'omp', status: 'unavailable' },
   ]);
   assert.equal(f.up.received.length, 2);
   const [first, second] = f.up.received.map(item => item.body);
@@ -330,7 +332,7 @@ test('Anthropic 协议同样分三段报告，强制工具调用按 Anthropic �
   assert.deepEqual(verdicts(report), { reachable: 'passed', streaming: 'passed', toolCalling: 'passed' });
   assert.equal(report.target.protocol, 'anthropic-messages');
   assert.deepEqual(report.clients.map(item => item.harness + ':' + item.status),
-    ['claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'omp:unavailable']);
+    ['claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'mimo-code:unavailable', 'opencode:unavailable', 'omp:unavailable']);
   assert.deepEqual(f.up.received[0].body.tool_choice, { type: 'tool', name: 'creaone_ping' });
   assert.equal(f.up.received[1].body.messages.at(-1).content[0].type, 'tool_result');
   assert.equal(f.up.received[0].headers['x-api-key'], 'sk-model-check-secret');

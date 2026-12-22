@@ -6,6 +6,9 @@ import type {
   AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, HarnessId, HarnessInfo,
   ModelCheckReport, PublicAgentModelConnection
 } from "../../types/contract";
+import {
+  isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
+} from "../../../../common/opencode-version.ts";
 import { ModelCheckPanel } from "./ModelCheckPanel";
 import {
   connectionCheckTarget, modelCheckKey, modelCheckPhaseLabels, modelCheckSummary, recordModelCheck
@@ -15,6 +18,8 @@ const harnessProtocol: Partial<Record<HarnessId, AgentModelProtocol>> = {
   "claude-code": "anthropic-messages",
   codex: "openai-responses",
   pi: "anthropic-messages",
+  "mimo-code": "openai-chat-completions",
+  opencode: "openai-chat-completions",
 };
 
 const protocolLabels: Record<AgentModelProtocol, string> = {
@@ -203,7 +208,7 @@ export const AgentModelSharing: React.FC = () => {
             <span className="source-tag">密钥仅留在宿主</span>
           </div>
           <p>
-            让 Claude Code、Codex 和 Pi Agent 直接复用「模型服务」中的供应商；
+            让 Claude Code、Codex、Pi Agent、MiMo Code 和 OpenCode（1.x）直接复用「模型服务」中的供应商；
             协议不兼容时由 CreaOne 自动转换，每次运行使用独立短票据。
           </p>
         </div>
@@ -231,6 +236,11 @@ export const AgentModelSharing: React.FC = () => {
           const selection = bindings[id] ?? { connectionId: "", modelId: "" };
           const options = connections.filter(item => item.protocol === expected);
           const selected = options.find(item => item.id === selection.connectionId);
+          const openCodeVersionBlocked = id === "opencode" && Boolean(harness?.version) &&
+            !isSupportedOpenCodeSharedModelVersion(harness?.version);
+          const openCodeVersionReason = openCodeVersionBlocked
+            ? openCodeSharedModelVersionError(harness?.version)
+            : "";
           const checkKey = selected && selection.modelId ? modelCheckKey(connectionCheckTarget(selected, selection.modelId)) : "";
           const serverBinding = harness ? bindingOf(harness) : { connectionId: "", modelId: "" };
           const dirty = bindingKey(selection) !== bindingKey(serverBinding);
@@ -259,7 +269,7 @@ export const AgentModelSharing: React.FC = () => {
                       <option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</option>
                     )}
                     {options.map(item => (
-                      <option key={item.id} value={item.id}>
+                      <option key={item.id} value={item.id} disabled={openCodeVersionBlocked}>
                         {item.automatic
                           ? `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
                           : `${item.name} · ${item.providerName}`}
@@ -293,13 +303,18 @@ export const AgentModelSharing: React.FC = () => {
                 )}
                 <button
                   type="button"
-                  className={`btn btn-compact ${dirty && !incomplete ? "btn-accent" : "btn-subtle"}`}
-                  disabled={!dirty || incomplete || saving}
+                  className={`btn btn-compact ${dirty && !incomplete && !(openCodeVersionBlocked && selection.connectionId) ? "btn-accent" : "btn-subtle"}`}
+                  disabled={!dirty || incomplete || saving || (openCodeVersionBlocked && Boolean(selection.connectionId))}
                   onClick={() => void saveBinding(id)}
                 >
                   {saving ? "保存中…" : dirty ? "保存" : "已保存"}
                 </button>
               </div>
+              {openCodeVersionReason && (
+                <div className="agent-model-test-fail" style={{ fontSize: 12, marginTop: 4 }}>
+                  {openCodeVersionReason}
+                </div>
+              )}
               {checkKey && testResults[checkKey] && (
                 <div className="agent-model-binding-check">
                   <ModelCheckPanel report={testResults[checkKey]} />

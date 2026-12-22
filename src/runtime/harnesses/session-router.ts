@@ -5,10 +5,11 @@ import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessHandoffOutcome,
   HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
-  Publish, ToolGroupId,
+  Publish, ReasoningLevel, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
+import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
@@ -410,6 +411,37 @@ export class SessionRouter {
     return { target, config, modelId: selection.modelId, providerId: selection.providerId, modelSource: selection.source };
   }
 
+  /** 根据当前 Agent、模型来源、模型与协议校验并返回真正生效的思考等级（不支持或默认时归一为 auto）。 */
+  private resolveEffectiveReasoning(
+    route: ReturnType<SessionRouter['resolveRoute']>,
+    requested?: ReasoningLevel,
+  ): ReasoningLevel {
+    if (!requested || requested === 'auto') return 'auto';
+    if (route.target === NATIVE_HARNESS) {
+      const supported = resolveSupportedReasoningLevels({
+        harnessId: route.target,
+        modelSource: 'native',
+        modelId: route.modelId,
+        providerApiType: route.provider?.apiType,
+      });
+      return normalizeReasoningForTarget(requested, supported);
+    }
+    const connection = route.modelSource === 'creaone' && route.providerId
+      ? this.sharedModels?.publicConnections().find(item => item.id === route.providerId)
+      : undefined;
+    const probed = typeof this.registry.cachedInfo === 'function' ? this.registry.cachedInfo(route.target) : undefined;
+    const supported = resolveSupportedReasoningLevels({
+      harnessId: route.target,
+      modelSource: route.modelSource,
+      modelId: route.modelId,
+      sharedProtocol: connection?.protocol,
+      sharedUpstreamProtocol: connection?.upstreamProtocol,
+      harnessModels: probed?.models,
+      harnessDefaultModel: probed?.defaultModel ?? route.config?.defaultModel,
+    });
+    return normalizeReasoningForTarget(requested, supported);
+  }
+
   /**
    * 解析后的路由身份。除了引擎、模型、推理级别、场景与权限，还包含实际发起请求的那条连接：
    * 内置引擎的供应商地址与协议、共享连接的版本与地址、外部引擎的原生配置。
@@ -432,7 +464,7 @@ export class SessionRouter {
       // 引擎自带模型：连接就是它的原生配置（可执行文件、默认模型等），只取摘要，不含配置正文。
       connection = JSON.stringify([route.config ?? null, this.registry.get(target).nativeConfigRevision?.(route.config ?? {}) ?? null]);
     }
-    return payloadDigest([target, modelId, route.modelSource, connection, input.reasoning ?? '',
+    return payloadDigest([target, modelId, route.modelSource, connection, input.reasoning ?? 'auto',
       input.scene ?? session.scene, input.permissionMode ?? session.permissionMode]);
   }
 
@@ -447,7 +479,9 @@ export class SessionRouter {
     const adapter = this.registry.get(target);
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
       : adapter.id === 'codex' ? 'codex' as const : undefined;
-    const { config, modelId, providerId, modelSource } = this.resolveRoute(session, input);
+    const route = this.resolveRoute(session, input);
+    const { config, modelId, providerId, modelSource } = route;
+    const effectiveReasoning = this.resolveEffectiveReasoning(route, input.reasoning);
     // 调用方已冻结路由身份时（停止当前轮并发送），解析结果与冻结值不一致就不发：用户看到的那条连接才是要发往的地方。
     const verifyRoute = expectedRoute === undefined ? undefined : () => {
       if (this.routeIdentity(id, input) !== expectedRoute) {
@@ -525,6 +559,7 @@ export class SessionRouter {
       content: effectiveContent,
       modelId: modelId || undefined,
       providerId,
+      reasoning: effectiveReasoning,
       ...(refs.length ? { attachments: refs } : {}),
     };
 
@@ -723,6 +758,7 @@ export class SessionRouter {
       sessionId: id, turnId, cwd, input: turnInput,
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
       providerId: providerId ?? undefined,
+      ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
       externalSessionId,
       depth: 0,
     };
@@ -774,7 +810,7 @@ export class SessionRouter {
       (!next.modelId || next.modelId === modelId) &&
       (!next.providerId || next.providerId === providerId) &&
       (!next.scene || next.scene === effectiveScene) &&
-      (!next.reasoning || next.reasoning === input.reasoning) &&
+      (!next.reasoning || next.reasoning === effectiveReasoning) &&
       (!next.permissionMode || next.permissionMode === effectivePermissionMode);
     const selectedIds = pendingSelections.map(selection => selection.id);
     const active: Active = {

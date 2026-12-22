@@ -363,12 +363,14 @@ export function providerWireProtocol(apiType: ApiType): AgentModelProtocol {
 
 /** 供应商在当前版本里经本机转发器供哪些外部 Agent 使用；与自动派生的模型连接一致。 */
 export function sharedHarnessesForProvider(provider: Pick<ModelProvider, 'id' | 'apiType' | 'baseUrl'>): HarnessId[] {
-  return provider.apiType === 'openai' ? ['claude-code', 'codex', 'pi'] : ['claude-code', 'pi'];
+  if (provider.apiType === 'openai') return ['claude-code', 'codex', 'pi', 'mimo-code', 'opencode'];
+  if (provider.apiType === 'openai-compatible') return ['claude-code', 'pi', 'mimo-code', 'opencode'];
+  return ['claude-code', 'pi'];
 }
 
 /** 上游链路通过不代表客户端已通过：可供使用的标为未验证，其余如实标为不经这条链路。 */
 export function modelCheckClients(available: readonly HarnessId[]): ModelCheckClient[] {
-  return (['claude-code', 'codex', 'pi', 'omp'] as const).map(harness => ({
+  return (['claude-code', 'codex', 'pi', 'mimo-code', 'opencode', 'omp'] as const).map(harness => ({
     harness, status: available.includes(harness) ? 'unverified' as const : 'unavailable' as const,
   }));
 }

@@ -12,12 +12,17 @@ import { Models } from './models.ts';
 import {
   endpointLabel, maskModelCheckSecret, modelCheckClients, modelCheckReport, sharedHarnessesForProvider,
 } from './model-check.ts';
+import {
+  isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
+} from './harnesses/acp-shared-model.ts';
 import { checkSharedModel } from './shared-model-probe.ts';
 
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
   'claude-code': 'anthropic-messages',
   codex: 'openai-responses',
   pi: 'anthropic-messages',
+  'mimo-code': 'openai-chat-completions',
+  opencode: 'openai-chat-completions',
 };
 
 function compatibleHarnesses(protocol: AgentModelProtocol): HarnessId[] {
@@ -60,6 +65,7 @@ export class SharedModelRouter {
   private readonly host: HostBridge;
   private readonly relay: LocalModelRelay;
   private readonly modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'>;
+  private readonly harnessVersion?: (id: HarnessId) => string | null | undefined;
   private readonly leases = new Map<string, RelayLease>();
   private readonly leaseIds = new Map<string, string>();
 
@@ -68,11 +74,13 @@ export class SharedModelRouter {
     host: HostBridge,
     relay: LocalModelRelay,
     modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> = new Models(store, host),
+    options: { harnessVersion?: (id: HarnessId) => string | null | undefined } = {},
   ) {
     this.store = store;
     this.host = host;
     this.relay = relay;
     this.modelLimits = modelLimits;
+    this.harnessVersion = options.harnessVersion;
   }
 
   private automaticConnections(): ResolvedAgentModelConnection[] {
@@ -107,6 +115,20 @@ export class SharedModelRouter {
           name: provider.name,
           protocol: 'openai-responses',
           upstreamProtocol: 'openai-responses',
+          baseUrl: provider.baseUrl,
+          authMode: 'bearer',
+          revision,
+          automatic: true,
+        });
+      }
+      // MiMo Code 和 OpenCode（1.x）直接复用 OpenAI Chat Completions 供应商，不做协议伪装。
+      if (harnesses.includes('mimo-code') || harnesses.includes('opencode')) {
+        connections.push({
+          id: `automatic:openai-chat-completions:${provider.id}`,
+          providerId: provider.id,
+          name: provider.name,
+          protocol: 'openai-chat-completions',
+          upstreamProtocol: 'openai-chat-completions',
           baseUrl: provider.baseUrl,
           authMode: 'bearer',
           revision,
@@ -172,10 +194,19 @@ export class SharedModelRouter {
     ]);
   }
 
+  private openCodeVersionProblem(harness: HarnessId) {
+    if (harness !== 'opencode') return null;
+    const version = this.harnessVersion?.('opencode');
+    if (!version) return null;
+    return isSupportedOpenCodeSharedModelVersion(version) ? null : openCodeSharedModelVersionError(version);
+  }
+
   private sharedProblem(harness: HarnessId, connectionId: string, modelId: string) {
     const expected = supportedProtocols[harness];
     const connection = this.resolveConnection(connectionId);
     if (!expected) return '该 Agent 暂不支持选择 CreaOne 模型连接';
+    const versionProblem = this.openCodeVersionProblem(harness);
+    if (versionProblem) return versionProblem;
     if (!connection) return '所选 CreaOne 模型连接不存在，请重新选择模型来源';
     if (connection.protocol !== expected) {
       return `该模型连接不支持 ${harness}，请选择 ${expected} 协议连接`;
@@ -278,6 +309,8 @@ export class SharedModelRouter {
     }
     const expected = supportedProtocols[harness];
     if (!expected) throw new ApiError(40001, '该 Agent 暂不支持选择 CreaOne 模型连接');
+    const versionProblem = this.openCodeVersionProblem(harness);
+    if (versionProblem) throw new ApiError(40901, versionProblem);
     const connection = this.resolveConnection(connectionId);
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在，请重新选择模型来源');
     this.assertExpectedBinding(connection, expectedBinding);
@@ -328,8 +361,9 @@ export class SharedModelRouter {
     const connection = this.resolveConnection(connectionId);
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在');
     const harness = connection.protocol === 'anthropic-messages' ? 'claude-code'
-      : connection.protocol === 'openai-responses' ? 'codex' : undefined;
-    if (!harness) throw new ApiError(40001, '仅支持 Anthropic Messages 和 OpenAI Responses 协议连接');
+      : connection.protocol === 'openai-responses' ? 'codex'
+        : connection.protocol === 'openai-chat-completions' ? 'mimo-code' : undefined;
+    if (!harness) throw new ApiError(40001, '仅支持 Anthropic Messages、OpenAI Responses 和 OpenAI Chat Completions 协议连接');
     const lease = await this.issue(harness, connectionId, modelId);
     try {
       const outcome = await checkSharedModel(lease, signal);

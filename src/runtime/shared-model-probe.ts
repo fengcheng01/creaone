@@ -116,8 +116,13 @@ function forwardedFailure(status: number, body: string, relayFailure: string | n
 async function post(lease: SharedModelLease, body: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
   let response: Response;
+  const endpoint = lease.protocol === 'anthropic-messages'
+    ? '/v1/messages'
+    : lease.protocol === 'openai-responses'
+      ? '/v1/responses'
+      : '/v1/chat/completions';
   try {
-    response = await fetch(lease.baseUrl + (lease.protocol === 'anthropic-messages' ? '/v1/messages' : '/v1/responses'), {
+    response = await fetch(lease.baseUrl + endpoint, {
       method: 'POST', signal: requestSignal, redirect: 'manual',
       headers: {
         authorization: 'Bearer ' + lease.token, 'content-type': 'application/json',
@@ -170,6 +175,10 @@ const pingTool = {
   input_schema: pingSchema,
 };
 const responsesTool = { type: 'function', name: modelCheckToolName, description: pingTool.description, parameters: pingSchema, strict: true };
+const chatCompletionsTool = {
+  type: 'function',
+  function: { name: modelCheckToolName, description: pingTool.description, parameters: pingSchema },
+};
 
 interface StreamView {
   /** 流里出现过内容（文本、工具调用或内容块），而不是只有心跳与结束帧。 */
@@ -245,6 +254,43 @@ function responsesView(events: SseEvent[]): StreamView {
   return view;
 }
 
+function chatCompletionsView(events: SseEvent[]): StreamView {
+  const view: StreamView = { content: false, terminal: false, text: '' };
+  let callId = '';
+  let callName = '';
+  let argumentsText = '';
+  for (const frame of events) {
+    if (frame.event === 'error' || frame.data.error) {
+      view.errorText ??= JSON.stringify(frame.data.error ?? frame.data);
+      continue;
+    }
+    const choices = Array.isArray(frame.data.choices) ? frame.data.choices : [];
+    const choice = object(choices[0]);
+    const finish = choice.finish_reason;
+    if (typeof finish === 'string' && finish) view.terminal = true;
+    const delta = object(choice.delta);
+    if (typeof delta.content === 'string' && delta.content) {
+      view.content = true;
+      view.text += delta.content;
+    }
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) view.content = true;
+    if (Array.isArray(delta.tool_calls)) {
+      view.content = true;
+      for (const raw of delta.tool_calls) {
+        const call = object(raw);
+        const fn = object(call.function);
+        if (typeof call.id === 'string' && call.id) callId = call.id;
+        if (typeof fn.name === 'string' && fn.name) callName = fn.name;
+        if (typeof fn.arguments === 'string') argumentsText += fn.arguments;
+      }
+    }
+  }
+  if (callName === modelCheckToolName) {
+    view.toolCall = { id: callId, argumentsText };
+  }
+  return view;
+}
+
 const requests = {
   'anthropic-messages': {
     first: () => ({
@@ -275,13 +321,49 @@ const requests = {
       ],
     }),
   },
+  'openai-chat-completions': {
+    first: (forced = true) => ({
+      stream: true,
+      max_tokens: 128,
+      tools: [chatCompletionsTool],
+      tool_choice: forced ? { type: 'function', function: { name: modelCheckToolName } } : 'auto',
+      messages: [{ role: 'user', content: modelCheckPrompt }],
+    }),
+    second: (toolCall: { id: string; argumentsText: string }) => ({
+      stream: true,
+      max_tokens: 128,
+      tools: [chatCompletionsTool],
+      tool_choice: 'auto',
+      messages: [
+        { role: 'user', content: modelCheckPrompt },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: toolCall.id,
+            type: 'function',
+            function: { name: modelCheckToolName, arguments: toolCall.argumentsText || '{"ok":true}' },
+          }],
+        },
+        { role: 'tool', tool_call_id: toolCall.id, content: '{"ok":true}' },
+      ],
+    }),
+  },
 } as const;
 
 export async function checkSharedModel(lease: SharedModelLease, signal: AbortSignal): Promise<ModelCheckOutcome> {
   const build = requests[lease.protocol as keyof typeof requests];
-  if (!build) throw new ApiError(40001, '首版仅支持 Anthropic Messages 和 OpenAI Responses 的工具调用检测');
-  const label = lease.protocol === 'anthropic-messages' ? 'Anthropic Messages' : 'OpenAI Responses';
-  const viewOf = lease.protocol === 'anthropic-messages' ? anthropicView : responsesView;
+  if (!build) throw new ApiError(40001, '仅支持 Anthropic Messages、OpenAI Responses 和 OpenAI Chat Completions 的工具调用检测');
+  const label = lease.protocol === 'anthropic-messages'
+    ? 'Anthropic Messages'
+    : lease.protocol === 'openai-responses'
+      ? 'OpenAI Responses'
+      : 'OpenAI Chat Completions';
+  const viewOf = lease.protocol === 'anthropic-messages'
+    ? anthropicView
+    : lease.protocol === 'openai-responses'
+      ? responsesView
+      : chatCompletionsView;
   const started = Date.now();
   const phases = emptyModelCheckPhases();
   const done = (reply: string): ModelCheckOutcome => {
@@ -295,7 +377,11 @@ export async function checkSharedModel(lease: SharedModelLease, signal: AbortSig
 
   // 第一次请求：强制模型调用测试工具，验证流式响应与工具调用。
   const firstSentAt = Date.now();
-  const first = await send(build.first());
+  let first = await send(build.first());
+  if (!first.ok && lease.protocol === 'openai-chat-completions' && first.failure.rejectsToolChoice) {
+    // 部分 Chat Completions 兼容接口不支持强制 function tool_choice，降级为 auto 重试一次。
+    first = await send(requests['openai-chat-completions'].first(false));
+  }
   if (!first.ok) {
     failModelCheckPhase(phases, 'streaming', attempt(first, firstSentAt), started);
     return done('');

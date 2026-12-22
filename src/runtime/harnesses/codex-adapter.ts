@@ -2,8 +2,9 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { spawnCliProcess } from '../../platform/process.ts';
 import type {
-  ExternalSessionMessage, ExternalSessionSummary, HarnessModelOption, UpdateHarnessConfigInput,
+  ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, HarnessModelOption, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
+import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure, rpcDeliveryUnknown } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
@@ -183,8 +184,17 @@ class CodexConnection {
       for (const entry of Array.isArray(data.data) ? data.data : []) {
         const record = object(entry);
         const id = string(record.model) || string(record.id);
+        const efforts = Array.isArray(record.supportedReasoningEfforts)
+          ? normalizeExplicitReasoningLevels(record.supportedReasoningEfforts.map(item => {
+            if (typeof item === 'string') return item;
+            return string(object(item).reasoningEffort);
+          }))
+          : [];
         if (id && !record.hidden) models.push({ id, label: string(record.displayName) || id,
-          contextWindow: typeof record.contextWindow === 'number' ? record.contextWindow : undefined, isDefault: record.isDefault === true });
+          contextWindow: typeof record.contextWindow === 'number' ? record.contextWindow : undefined,
+          isDefault: record.isDefault === true,
+          ...(efforts.length ? { supportedReasoningLevels: efforts } : {}),
+        });
       }
       cursor = string(data.nextCursor) || undefined;
       if (!cursor || cursors.has(cursor)) break;
@@ -422,7 +432,9 @@ class CodexConnection {
     signal.addEventListener('abort', abort, { once: true });
     try {
       const start = this.rpc.request('turn/start', {
-        threadId, input: [{ type: 'text', text: turnPrompt(request), text_elements: [] }], model: (route?.modelId ?? modelId) || undefined,
+        threadId, input: [{ type: 'text', text: turnPrompt(request), text_elements: [] }],
+        model: (route?.modelId ?? modelId) || undefined,
+        ...(request.reasoning && request.reasoning !== 'auto' ? { effort: request.reasoning as ExplicitReasoningLevel } : {}),
       }).then(value => {
         const remote = object(object(value).turn);
         turn.remoteId = string(remote.id) || turn.remoteId;

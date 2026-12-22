@@ -72,6 +72,11 @@ import {
   PERMISSION_MODE_OPTIONS,
   resolvePermissionModeMeta
 } from "../utils/permissions";
+import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
+import {
+  isSupportedOpenCodeSharedModelVersion,
+  openCodeSharedModelVersionError
+} from "../../../common/opencode-version.ts";
 import { filterEnabledChatSkills } from "../utils/skills";
 import { shortcutDisplayText } from "../utils/appShortcuts";
 import { shortcutMatchesEvent } from "../../../common/shortcuts.ts";
@@ -290,6 +295,7 @@ export const ChatStage: React.FC = () => {
     selectedModelKey,
     setSelectedModelKey,
     reasoningLevel,
+    supportedReasoningLevels,
     setReasoningLevel,
     harnesses,
     activeHarness,
@@ -395,6 +401,7 @@ export const ChatStage: React.FC = () => {
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [stoppingAndSending, setStoppingAndSending] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
@@ -629,6 +636,7 @@ export const ChatStage: React.FC = () => {
   const harnessPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const reasoningPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -832,6 +840,9 @@ export const ChatStage: React.FC = () => {
       if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
         setModelPopoverOpen(false);
       }
+      if (reasoningPopoverWrapRef.current && !reasoningPopoverWrapRef.current.contains(target)) {
+        setReasoningPopoverOpen(false);
+      }
       if (moreMenuWrapRef.current && !moreMenuWrapRef.current.contains(target)) {
         setMoreMenuOpen(false);
       }
@@ -906,6 +917,13 @@ export const ChatStage: React.FC = () => {
       (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q)
     );
   }, [activeHarness, activeHarnessInfo.models, modelSearchQuery]);
+
+  const openCodeSharedVersionBlocked = activeHarness === "opencode" &&
+    Boolean(activeHarnessInfo.version) &&
+    !isSupportedOpenCodeSharedModelVersion(activeHarnessInfo.version);
+  const openCodeSharedVersionError = openCodeSharedVersionBlocked
+    ? openCodeSharedModelVersionError(activeHarnessInfo.version)
+    : "";
 
   const sharedHarnessConnections = useMemo(() => {
     const q = modelSearchQuery.trim().toLowerCase();
@@ -2474,6 +2492,7 @@ export const ChatStage: React.FC = () => {
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setModelPopoverOpen(false);
+                    setReasoningPopoverOpen(false);
                     setHarnessPopoverOpen((v) => !v);
                   }}
                   title={`当前执行引擎：${activeHarnessMeta.name}${
@@ -2611,6 +2630,7 @@ export const ChatStage: React.FC = () => {
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setModelPopoverOpen(false);
+                    setReasoningPopoverOpen(false);
                     setScenePopoverOpen((v) => !v);
                   }}
                   title={`当前工作场景：${activeSceneMeta.label}\n${activeSceneMeta.description || ""}\n${activeSceneMeta.toolsBadge}`}
@@ -2686,6 +2706,7 @@ export const ChatStage: React.FC = () => {
                     setHarnessPopoverOpen(false);
                     setScenePopoverOpen(false);
                     setModelPopoverOpen(false);
+                    setReasoningPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setPermPopoverOpen((v) => !v);
                   }}
@@ -2841,6 +2862,7 @@ export const ChatStage: React.FC = () => {
                     setHarnessPopoverOpen(false);
                     setScenePopoverOpen(false);
                     setPermPopoverOpen(false);
+                    setReasoningPopoverOpen(false);
                     setPendingFullConfirm(false);
                     if (needsModel) openSettings("models");
                     else setModelPopoverOpen((v) => !v);
@@ -2927,18 +2949,19 @@ export const ChatStage: React.FC = () => {
                       />
                     </div>
 
-                    {activeHarness === "creaone-native" && (
+                    {supportedReasoningLevels.length > 0 && (
                       <div className="model-popover-reasoning">
                         <span className="model-popover-reasoning-label">思考等级</span>
                         <select
+                          aria-label="思考等级"
                           className="form-select model-popover-reasoning-select"
                           value={reasoningLevel}
                           onChange={(e) => setReasoningLevel(e.target.value as ReasoningLevel)}
                         >
-                          <option value="auto">自动（跟随模型）</option>
-                          <option value="low">低</option>
-                          <option value="medium">中</option>
-                          <option value="high">高</option>
+                          <option value="auto">{REASONING_OPTION_LABELS.auto}</option>
+                          {supportedReasoningLevels.map((level) => (
+                            <option key={level} value={level}>{REASONING_OPTION_LABELS[level]}</option>
+                          ))}
                         </select>
                       </div>
                     )}
@@ -3018,6 +3041,13 @@ export const ChatStage: React.FC = () => {
                                   <span className="model-source-title">CreaOne 模型</span>
                                   <span className="model-source-hint">来自模型服务，密钥留在本机</span>
                                 </div>
+                                {openCodeSharedVersionBlocked && (
+                                  <div className="model-popover-empty" style={{ padding: "4px 8px" }}>
+                                    <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                      {openCodeSharedVersionError}
+                                    </div>
+                                  </div>
+                                )}
                                 {sharedHarnessConnections.map(({ connection, models: connectionModels }) => (
                                   <div className="model-group" key={connection.id}>
                                     <div className="model-group-label">
@@ -3033,11 +3063,15 @@ export const ChatStage: React.FC = () => {
                                         <button
                                           key={connection.id + ":" + modelId}
                                           type="button"
+                                          disabled={openCodeSharedVersionBlocked}
                                           className={`composer-model-opt ${active ? "active" : ""}`}
-                                          title={connection.automatic && connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol
-                                            ? "CreaOne 会自动转换协议并以短期本机票据转发，真实 API Key 不会进入 Agent 进程"
-                                            : "使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"}
+                                          title={openCodeSharedVersionBlocked
+                                            ? openCodeSharedVersionError
+                                            : connection.automatic && connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol
+                                              ? "CreaOne 会自动转换协议并以短期本机票据转发，真实 API Key 不会进入 Agent 进程"
+                                              : "使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"}
                                           onClick={() => {
+                                            if (openCodeSharedVersionBlocked) return;
                                             setSelectedHarnessModelId(activeHarness, modelId, connection.id, "creaone");
                                             setModelPopoverOpen(false);
                                             textareaRef.current?.focus();
@@ -3226,6 +3260,68 @@ export const ChatStage: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {supportedReasoningLevels.length > 0 && (
+                <div className="composer-reasoning-wrap" ref={reasoningPopoverWrapRef}>
+                  <button
+                    type="button"
+                    className={`composer-reasoning-trigger ${reasoningPopoverOpen ? "open" : ""}`}
+                    aria-haspopup="listbox"
+                    aria-expanded={reasoningPopoverOpen}
+                    aria-label={`思考等级：${REASONING_LABELS[reasoningLevel]}`}
+                    title={`思考等级：${REASONING_OPTION_LABELS[reasoningLevel]}（仅影响此后发送的消息）`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHarnessPopoverOpen(false);
+                      setScenePopoverOpen(false);
+                      setPermPopoverOpen(false);
+                      setModelPopoverOpen(false);
+                      setPendingFullConfirm(false);
+                      setReasoningPopoverOpen((v) => !v);
+                    }}
+                  >
+                    <span className="reasoning-trigger-label">思考：{REASONING_LABELS[reasoningLevel]}</span>
+                    <ChevronDown className="model-trigger-caret" size={12} />
+                  </button>
+
+                  {reasoningPopoverOpen && (
+                    <div
+                      className="composer-reasoning-popover"
+                      role="listbox"
+                      aria-label="选择思考等级"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setReasoningPopoverOpen(false);
+                          textareaRef.current?.focus();
+                        }
+                      }}
+                    >
+                      {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
+                        const active = reasoningLevel === level;
+                        return (
+                          <button
+                            key={level}
+                            type="button"
+                            role="option"
+                            aria-selected={active}
+                            className={`composer-reasoning-opt ${active ? "active" : ""}`}
+                            onClick={() => {
+                              setReasoningLevel(level);
+                              setReasoningPopoverOpen(false);
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            <span>{REASONING_OPTION_LABELS[level]}</span>
+                            {active && <span className="model-check">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {isStreaming && !isStopping && hasComposerContent && !hasActiveWorkflow && (
                 <span className="composer-key-hint" aria-hidden="true">

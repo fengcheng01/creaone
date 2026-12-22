@@ -1,11 +1,11 @@
 # 外部 Agent 模型共享
 
-Claude Code、Codex 和 Pi Agent 默认继续读取各自的原生配置。用户在 **设置 → 模型服务** 中保存的供应商也会自动出现在会话模型菜单的「CreaOne」分组中，不需要再为同一供应商重复填写协议地址。
+Claude Code、Codex、Pi Agent、MiMo Code 和 OpenCode（1.x）默认继续读取各自的原生配置。用户在 **设置 → 模型服务** 中保存的供应商也会自动出现在会话模型菜单的「CreaOne」分组中，不需要再为同一供应商重复填写协议地址。
 
 ## 普通使用
 
 1. 在 **设置 → 模型服务** 保存供应商、模型列表、API Key 和接口类型。
-2. 打开 Claude Code、Codex 或 Pi Agent 的模型菜单，在「CreaOne」分组选择该供应商下的模型。也可以在 **设置 → Agent 引擎 → Claude Code / Codex / Pi Agent 使用 CreaOne 模型** 设置默认来源。
+2. 打开 Claude Code、Codex、Pi Agent、MiMo Code 或 OpenCode（1.x）的模型菜单，在「CreaOne」分组选择该供应商下的模型。也可以在 **设置 → Agent 引擎 → 外部 Agent 使用 CreaOne 模型** 设置默认来源。
 3. 在支持 CreaOne 模型的编排角色中同样可以直接选择自动接入的供应商与模型。
 
 普通配置不要求再创建「Agent 模型连接」。只有旧网关需要把推理地址、协议或鉴权方式单独拆开配置时，才使用 Agent 引擎设置中的「高级兼容连接」。
@@ -18,6 +18,12 @@ Claude Code、Codex 和 Pi Agent 默认继续读取各自的原生配置。用�
 | Claude Code、Pi Agent | OpenAI、OpenAI Compatible | CreaOne 将 Anthropic Messages 转换为 Chat Completions，并把响应转换回来 |
 | Codex | OpenAI | 自动使用 OpenAI Responses |
 | Codex | 其他协议 | 需在「高级兼容连接」中明确提供 Responses 地址；Chat Completions 不会冒充 Responses |
+| MiMo Code | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；通过 `MIMOCODE_CONFIG_CONTENT` 内存环境变量注入临时供应商与短期票据 |
+| OpenCode（仅 1.x） | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；在无插件隔离环境下通过 `OPENCODE_CONFIG_CONTENT` 内存环境变量注入临时供应商与短期票据 |
+
+MiMo Code 和 OpenCode（1.x）的共享模型配置只在当前子进程环境中注入，不写入项目配置、全局配置或用户凭据目录；切回「跟随 Agent 默认」后不残留临时配置。共享路由按「连接 ID + 协议 + 模型」识别；连接失效、票据过期、上游错误或子进程未加载目标共享模型时明确报错并保留重试入口，不会静默回退到原生模型。
+
+OpenCode 当前仅开放已实测通过的 **1.x** 版本；2.x 或无法确认主版本的安装会被显式阻止启用共享模型。OMP、DeepSeek Harness、Qwen Code 等其他 ACP 引擎不在当前共享模型范围内。
 
 协议转换覆盖 Claude Code 常用的系统提示、用户和助手文本、图片、工具定义、工具调用增量、工具结果回传、流式结束原因与 Token 用量。Chat Completions 响应里的 `reasoning_content` 会转换为 Anthropic `thinking` 块，Claude Code 在下一轮工具请求中回传后重新写入 `reasoning_content`。本机票据内还会按工具调用 ID 暂存思考内容作为兜底，票据撤销时一起释放，不写入日志或导出。`count_tokens` 由宿主按请求体估算，不会向只支持 Chat Completions 的上游发送不兼容请求。
 
@@ -29,7 +35,7 @@ Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Comp
 
 - 每次共享模型轮次创建独立的本机回环路由和短期票据。真实 API Key 只在宿主内存中解密并注入上游鉴权，不进入 CLI 参数、子进程环境、项目目录、MCP、界面、日志或导出。
 - 自动连接按「供应商 ID、接口类型和地址」生成稳定版本。修改地址或接口类型会改变路由，旧编排计划会暂停确认；只轮换 API Key 不改变版本，已有会话可以继续使用原线程。
-- 路由只开放 Claude Code、Pi Agent 或 Codex 所需端点，不跟随重定向、不接受任意代理路径、不指向自身，并限制并发、请求数、请求体与响应体大小。轮次结束或取消时立即撤销票据，连接断开时中止上游请求。
+- 路由只开放目标 Agent 所需端点（Anthropic Messages、OpenAI Responses 或 OpenAI Chat Completions），不跟随重定向、不接受任意代理路径、不指向自身，并限制并发、请求数、请求体与响应体大小。轮次结束或取消时立即撤销票据，连接断开时中止上游请求。
 - 切换模型或自动连接会改变接收身份，复用现有交接和上下文预算。单纯生成新票据不会重建外部线程。
 - 编排运行在启动时把解析出的模型来源、模型、连接版本、协议、地址和鉴权方式冻结进计划快照。阶段派发、批准、恢复和重试都会核对绑定；自动连接地址或接口类型变化时以 `model_route_changed` 暂停。
 - 原生模式和共享模型是显式选择。配置、连接被删除或模型被移出列表时会在发送前提示，不会静默退回官方服务、另一模型或 Magpie。
@@ -38,8 +44,26 @@ Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Comp
 
 - 原生配置、CC Switch 自动刷新和正在执行的原生轮次不受 CreaOne 共享模型配置影响。
 - Magpie 的探测、同步和内置模型路由保持原方式。只有用户在模型菜单中明确选择某个 CreaOne 模型时才会经过本机共享模型票据。
-- ACP 引擎暂不自动接入共享模型连接。
+- 其他未列入上述表格的 ACP 引擎（如 OMP、DeepSeek Harness、Qwen Code、Antigravity、Gemini CLI、Qoder/CN、ZCode）暂不自动接入共享模型连接。
 - 协议兼容性由真实流式运行和连接测试共同验证。Claude Code 的 Chat Completions 桥接会保留 DeepSeek 思考模式所需的 `reasoning_content`；其他第三方供应商对图片、工具调用、工具选择或其他思考字段的支持仍有差异，遇到不支持的参数时应以该供应商的协议能力为准。
+
+## 思考等级
+
+聊天输入框底部在模型按钮旁提供轻量的「思考：自动 ▾」入口；窄窗口（输入框容器宽度 `<= 680px`）会自动收进模型菜单内，避免挤压发送、停止和附件按钮。界面始终只展示一套选择器。
+
+可用档位由 **Agent + 模型来源 + 模型 + 协议** 共同决定，默认为「自动（跟随模型）」且不发送覆盖参数。仅展示确认可传到目标端的档位（`低 / 中 / 高`）；当前组合不支持或尚未验证时隐藏入口并自动按「自动」处理。
+
+| 引擎 / 线路 | 思考等级支持情况 |
+| :--- | :--- |
+| CreaOne 内置（OpenAI） | 支持 `low / medium / high`（映射为 `reasoningEffort`） |
+| CreaOne 内置（Anthropic 思考型模型） | 支持 `low / medium / high`（映射为 `thinking.budgetTokens`） |
+| CreaOne 内置（OpenAI Compatible） | 默认不开放，不向兼容上游强行发送推理参数 |
+| Codex（原生 / Responses 共享） | 原生按 `model/list` 上报能力开放；Responses 共享开放 `low / medium / high` |
+| Claude Code（原生 / Anthropic 直连共享） | 原生按 `supportedEffortLevels` 开放；直连 Anthropic 的 Claude 4+ 模型开放 `low / medium / high`；Chat Completions 桥接不开放 |
+| Pi Agent（原生 / Anthropic 直连共享） | 原生按 `reasoning` / `thinkingLevelMap` 开放；直连 Anthropic 思考型模型开放 `low / medium / high`（仅显式选择时写入 `reasoning: true` 并传 `--thinking`）；Chat Completions 桥接不开放 |
+| MiMo Code / OpenCode / 其他 ACP | 当前版本不开放 |
+
+思考等级按「会话 + Agent」记忆，切换模型或 Agent 时重新校验，不把不兼容的档位带过去。更改只影响此后发送的消息，不中断正在进行的回复；排队消息使用入队时冻结的模型、连接与思考等级。
 
 ## 模型测试（模型验真）
 
@@ -55,4 +79,4 @@ Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Comp
 
 失败按类别说明原因：鉴权、模型不存在、限流或额度不足、协议不兼容、返回内容不合规、超时、网络、服务端异常。原因里不包含供应商原始报文与密钥。HTTP 200、模型列表可读或纯文本回复都不算工具能力通过。
 
-「测试模型」走内置引擎使用的 SDK 链路；「测试这条链路」走该 Agent 实际使用的本机转发链路（含协议转换）。结果只对被测的连接、协议、模型和地址有效，换了任一项都要重新测试。上游链路通过不代表 Claude Code、Codex、Pi 或 OMP 客户端已通过：可用链路上的客户端标为「未验证」，需在客户端里各启动一次对话确认；OMP 在当前版本不经这条链路使用模型，标为「不经这条链路」。
+「测试模型」走内置引擎使用的 SDK 链路；「测试这条链路」走该 Agent 实际使用的本机转发链路（含协议转换）。结果只对被测的连接、协议、模型和地址有效，换了任一项都要重新测试。上游链路通过不代表客户端本身已通过：可用链路上的客户端标为「未验证」，需在客户端里各启动一次对话确认；未经这条链路的客户端标为「不经这条链路」。

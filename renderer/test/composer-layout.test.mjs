@@ -67,9 +67,25 @@ test("workspace-layout 窄屏最小轨道适配 840px 最小窗口，中栏不�
 });
 
 test("ChatStage 渲染的 composer 类名与样式表保持一致", () => {
-  for (const className of ["composer-bar", "composer-tools", "composer-actions", "composer-model-trigger"]) {
+  for (const className of [
+    "composer-bar", "composer-tools", "composer-actions", "composer-model-trigger",
+    "composer-reasoning-wrap", "composer-reasoning-trigger", "model-popover-reasoning"
+  ]) {
     assert.ok(chatStage.includes(className), "ChatStage 缺少类名：" + className);
   }
+});
+
+test("思考等级入口：宽窗口独立显示，窄窗口（<=680px）收进模型菜单且不出现两套选择器", () => {
+  const inlineReasoning = ruleBody(".model-popover-reasoning");
+  assert.match(inlineReasoning, /display:\s*none/u, "宽窗口下隐藏模型菜单内思考等级，只保留独立按钮");
+  const wrap = ruleBody(".composer-reasoning-wrap");
+  assert.match(wrap, /flex:\s*0 0 auto/u);
+  const trigger = ruleBody(".composer-reasoning-trigger");
+  assert.match(trigger, /white-space:\s*nowrap/u);
+  assert.match(trigger, /flex-shrink:\s*0/u);
+  const container = between("@container composer (max-width: 680px)", "@container composer (max-width: 420px)");
+  assert.match(container, /\.composer-reasoning-wrap\s*\{[^}]*display:\s*none/su, "窄窗口下隐藏独立思考按钮避免挤压发送/停止/附件按钮");
+  assert.match(container, /\.model-popover-reasoning\s*\{[^}]*display:\s*flex/su, "窄窗口下在模型菜单内展示思考等级");
 });
 
 test("会话内容列在宽屏共用 1120px 宽度，减少两侧无效留白", () => {

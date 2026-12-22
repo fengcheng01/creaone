@@ -39,7 +39,7 @@ export type {
   PendingApprovalRecord, PendingApprovalTarget, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
   PreviewResource, PreviewTicketResult,
   ProjectActionPresetSummary, ProjectActionResult, ProjectActionStatus, ProjectActionTestStats,
-  ReasoningLevel, ResolveBrowserHandoffInput, RevertCheckpointInput, RevertCheckpointResult,
+  ReasoningLevel, ExplicitReasoningLevel, ResolveBrowserHandoffInput, RevertCheckpointInput, RevertCheckpointResult,
   ReviewChecklistPayload, RightTabType, RuntimeConfig, SaveWorkspaceProjectActionsInput, SceneConfig,
   SceneType, Session, SessionHandoffAttachment, SessionHandoffCard, SessionHandoffCodeReference,
   SessionHandoffExcerpt, SessionHandoffOption,

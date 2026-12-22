@@ -1,0 +1,387 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../src/shared/reasoning-capabilities.ts';
+import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
+import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
+import { PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
+import { reasoningProviderOptions } from '../src/runtime/models.ts';
+import { MessageQueues } from '../src/runtime/message-queue.ts';
+import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
+import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
+import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
+import { Store } from '../src/storage/db.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+
+test('思考等级能力矩阵严格按 Agent + 模型来源 + 模型 + 协议决定', () => {
+  // 内置引擎
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai', modelId: 'gpt-5' }),
+    ['low', 'medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'anthropic', modelId: 'claude-sonnet-4-6' }),
+    ['low', 'medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'anthropic', modelId: 'claude-3-5-haiku' }),
+    [],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({ harnessId: 'creaone-native', providerApiType: 'openai-compatible', modelId: 'deepseek-r1' }),
+    [],
+  );
+
+  // Pi：直连 Anthropic 思考型开放，桥接 Chat Completions 隐藏
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'pi', modelSource: 'creaone', modelId: 'claude-sonnet-4-5',
+      sharedProtocol: 'anthropic-messages', sharedUpstreamProtocol: 'anthropic-messages',
+    }),
+    ['low', 'medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'pi', modelSource: 'creaone', modelId: 'claude-sonnet-4-5',
+      sharedProtocol: 'anthropic-messages', sharedUpstreamProtocol: 'openai-chat-completions',
+    }),
+    [],
+  );
+
+  // Claude Code：直连 Anthropic 4+ 开放，桥接 Chat Completions 隐藏
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'claude-code', modelSource: 'creaone', modelId: 'claude-sonnet-4-6',
+      sharedProtocol: 'anthropic-messages', sharedUpstreamProtocol: 'anthropic-messages',
+    }),
+    ['low', 'medium', 'high'],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'claude-code', modelSource: 'creaone', modelId: 'claude-sonnet-4-6',
+      sharedProtocol: 'anthropic-messages', sharedUpstreamProtocol: 'openai-chat-completions',
+    }),
+    [],
+  );
+
+  // Codex：Responses 共享开放
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'codex', modelSource: 'creaone', modelId: 'gpt-5.4',
+      sharedProtocol: 'openai-responses', sharedUpstreamProtocol: 'openai-responses',
+    }),
+    ['low', 'medium', 'high'],
+  );
+
+  // MiMo Code / OpenCode 一律隐藏
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'mimo-code', modelSource: 'creaone', modelId: 'mimo-v2.6-pro',
+      sharedProtocol: 'openai-chat-completions', sharedUpstreamProtocol: 'openai-chat-completions',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    resolveSupportedReasoningLevels({
+      harnessId: 'opencode', modelSource: 'creaone', modelId: 'mimo-v2.6-pro',
+      sharedProtocol: 'openai-chat-completions', sharedUpstreamProtocol: 'openai-chat-completions',
+    }),
+    [],
+  );
+
+  // 不兼容档位自动归一为 auto
+  assert.equal(normalizeReasoningForTarget('high', []), 'auto');
+  assert.equal(normalizeReasoningForTarget('high', ['low', 'medium']), 'auto');
+  assert.equal(normalizeReasoningForTarget('medium', ['low', 'medium', 'high']), 'medium');
+  assert.equal(normalizeReasoningForTarget('auto', ['low', 'medium', 'high']), 'auto');
+});
+
+test('内置引擎 reasoningProviderOptions：auto 不发覆盖，openai-compatible 忽略', () => {
+  const openai = { id: 'gpt-5', provider: { apiType: 'openai' } };
+  assert.equal(reasoningProviderOptions(openai, 'auto'), undefined);
+  assert.deepEqual(reasoningProviderOptions(openai, 'high'), { openai: { reasoningEffort: 'high' } });
+
+  const anthropic = { id: 'claude-sonnet-4-6', provider: { apiType: 'anthropic' } };
+  assert.equal(reasoningProviderOptions(anthropic, 'auto'), undefined);
+  assert.deepEqual(reasoningProviderOptions(anthropic, 'low'), { anthropic: { thinking: { type: 'enabled', budgetTokens: 1024 } } });
+
+  const compatible = { id: 'deepseek-r1', provider: { apiType: 'openai-compatible' } };
+  assert.equal(reasoningProviderOptions(compatible, 'high'), undefined);
+});
+
+test('Claude Code Adapter：auto 不传 effort，low/high 精确传递 effort', async () => {
+  const captured = [];
+  const adapter = new ClaudeCodeAdapter(async function* (_exe, options) {
+    captured.push(options.effort);
+    yield { type: 'result', subtype: 'success', is_error: false, session_id: 'claude-s1', num_turns: 1 };
+  });
+  const baseReq = {
+    sessionId: 's', turnId: 't', cwd: tmpdir(), executablePath: '/fake/claude',
+    signal: new AbortController().signal, input: { content: 'hi' }, modelId: 'claude-sonnet-4-6',
+  };
+  const cb = { emit: () => {}, bind: () => {}, approve: () => false };
+  await adapter.run({ ...baseReq }, cb);
+  await adapter.run({ ...baseReq, reasoning: 'auto' }, cb);
+  await adapter.run({ ...baseReq, reasoning: 'low' }, cb);
+  await adapter.run({ ...baseReq, reasoning: 'high' }, cb);
+  assert.deepEqual(captured, [undefined, undefined, 'low', 'high']);
+});
+
+test('Codex Adapter：turn/start 在 auto 时不含 effort，low/high 时精确传入 effort', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-codex-effort-'));
+  const logFile = join(dir, 'efforts.jsonl');
+  const stub = `
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ id: msg.id, result: {} });
+  if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'th-1' } } });
+  if (msg.method === 'turn/start') {
+    fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(msg.params.effort ?? null) + '\\n');
+    send({ id: msg.id, result: { turn: { id: 'turn-1' } } });
+    send({ method: 'turn/completed', params: { threadId: 'th-1', turn: { id: 'turn-1', status: 'completed' } } });
+  }
+});`;
+  const adapter = new CodexAdapter((_exe, options) => spawn(
+    process.execPath, ['-e', stub], { env: options?.env, stdio: 'pipe' },
+  ));
+  try {
+    const cb = { emit: () => {}, bind: () => {}, approve: () => false };
+    for (const reasoning of [undefined, 'auto', 'low', 'high']) {
+      await adapter.run({
+        sessionId: 's', turnId: String(reasoning), cwd: dir, executablePath: '/fake/codex',
+        signal: new AbortController().signal, input: { content: 'hi' }, modelId: 'gpt-5.4', reasoning,
+      }, cb);
+    }
+    const captured = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(captured, [null, null, 'low', 'high']);
+  } finally {
+    await adapter.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pi Adapter 共享模式：auto 不写 reasoning:true 且不传 --thinking，high 才写入并传递', async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-pi-reasoning-')));
+  const logFile = join(home, 'pi-obs.jsonl');
+  const fakePi = join(home, 'fake-pi');
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+const agentIdx = args.indexOf('--agent-dir');
+const modelsJson = agentIdx >= 0 ? JSON.parse(fs.readFileSync(path.join(args[agentIdx + 1], 'models.json'), 'utf8')) : null;
+const thinkIdx = args.indexOf('--thinking');
+const thinking = thinkIdx >= 0 ? args[thinkIdx + 1] : null;
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+  thinking,
+  reasoningFlag: modelsJson?.providers?.creaone?.models?.[0]?.reasoning ?? null,
+}) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+const send = v => process.stdout.write(JSON.stringify(v) + '\\n');
+rl.on('line', line => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'get_state') {
+    send({ type: 'extension_ui_request', method: 'notify', message: 'creaone-pi-approval-ready' });
+    send({ type: 'response', id: cmd.id, success: true, data: { sessionId: 'pi-s1' } });
+  }
+  if (cmd.type === 'set_model') send({ type: 'response', id: cmd.id, success: true, data: { provider: cmd.provider, id: cmd.modelId } });
+  if (cmd.type === 'prompt') {
+    send({ type: 'response', id: cmd.id, success: true, data: { disposition: 'started' } });
+    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'OK' } });
+    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'OK' }], stopReason: 'stop' } });
+    send({ type: 'agent_settled', aborted: false });
+  }
+});`;
+  writeFileSync(fakePi, script, { mode: 0o755 });
+  const adapter = new PiAdapter(home);
+  const route = {
+    baseUrl: 'http://127.0.0.1:45678/creaone-model/pi-1',
+    token: 'pi-ticket',
+    protocol: 'anthropic-messages',
+    modelId: 'claude-sonnet-4-5',
+    identity: 'pi-r1',
+    expiresAt: Date.now() + 60_000,
+  };
+  try {
+    const cb = { emit: () => {}, bind: () => {}, approve: () => false };
+    for (const reasoning of [undefined, 'auto', 'high']) {
+      await adapter.run({
+        sessionId: 'sess-pi', turnId: String(reasoning), cwd: home, executablePath: fakePi,
+        signal: new AbortController().signal, input: { content: 'hi' }, modelId: route.modelId,
+        modelRoute: route, reasoning,
+      }, cb);
+    }
+    const observed = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(observed, [
+      { thinking: null, reasoningFlag: null },
+      { thinking: null, reasoningFlag: null },
+      { thinking: 'high', reasoningFlag: true },
+    ]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('排队消息完整冻结入队时的模型、连接与思考等级，出队执行不受后续修改影响', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-queue-freeze-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, scene: 'general', permissionMode: 'standard' });
+  const startedInputs = [];
+  let busy = true;
+  const queues = new MessageQueues({
+    store,
+    publish: () => {},
+    agent: {
+      start: (_id, input, accept) => {
+        startedInputs.push(input);
+        accept('turn-1');
+        return { turnId: 'turn-1', accepted: true, ready: Promise.resolve() };
+      },
+      activeTurnId: () => undefined,
+      supportsSteering: () => false,
+      acceptsInstruction: () => false,
+      canSteer: () => false,
+      usesStepSteering: () => false,
+      steer: async () => { throw new Error('unused'); },
+    },
+    hasPending: () => false,
+    acceptsInstruction: () => false,
+    checkAvailable: () => {},
+    isBusy: () => busy,
+    startWorkflow: async () => {},
+    startDag: async () => {},
+  });
+  queues.add(session.id, {
+    content: 'queued task',
+    harnessId: 'codex',
+    modelSource: 'creaone',
+    providerId: 'conn-A',
+    modelId: 'gpt-5.4',
+    reasoning: 'high',
+  });
+  // 入队后修改会话绑定，不应篡改队列项冻结的字段
+  store.setSessionHarness(session.id, 'opencode', 'other-model', 'conn-B', 'creaone');
+  const q = queues.get(session.id);
+  assert.equal(q.items.length, 1);
+  assert.equal(q.items[0].input.harnessId, 'codex');
+  assert.equal(q.items[0].input.providerId, 'conn-A');
+  assert.equal(q.items[0].input.modelId, 'gpt-5.4');
+  assert.equal(q.items[0].input.reasoning, 'high');
+  // 模拟上一轮结束并自动推进队列，确认实际出队参数仍为入队时冻结的值
+  busy = false;
+  queues.advance(session.id);
+  assert.equal(startedInputs.length, 1);
+  assert.equal(startedInputs[0].harnessId, 'codex');
+  assert.equal(startedInputs[0].providerId, 'conn-A');
+  assert.equal(startedInputs[0].modelId, 'gpt-5.4');
+  assert.equal(startedInputs[0].reasoning, 'high');
+});
+
+test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不支持的组合不传覆盖参数', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-reasoning-'));
+  const store = new Store(home);
+  const host = {
+    decrypt: value => Buffer.from(value, 'base64').toString('utf8'),
+    encrypt: value => Buffer.from(value, 'utf8').toString('base64'),
+  };
+  const relay = await startLocalModelRelay();
+  const shared = new SharedModelRouter(store, host, relay);
+  const observed = [];
+  const makeFakeAdapter = (id, kind = 'builtin') => ({
+    id,
+    name: id,
+    kind,
+    capabilities: {
+      canBeMaster: true, canInjectMcp: false, supportsResume: true,
+      supportsApprovals: true, supportsStreaming: true, supportsOfficeAndBrowser: false,
+    },
+    async probe() {
+      throw new Error('unused');
+    },
+    async run(request, callbacks) {
+      observed.push({ id, reasoning: request.reasoning, inputReasoning: request.input.reasoning });
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: 'ok' });
+    },
+  });
+  const adapters = new Map([
+    ['codex', makeFakeAdapter('codex')],
+    ['pi', makeFakeAdapter('pi')],
+    ['opencode', makeFakeAdapter('opencode', 'acp')],
+    ['mimo-code', makeFakeAdapter('mimo-code', 'acp')],
+  ]);
+  const router = new SessionRouter({
+    store,
+    native: {
+      loop: { isActive: () => false, close: async () => {}, forget: () => {} },
+      select: () => { throw new Error('unused'); },
+      run: async () => {},
+    },
+    registry: {
+      get: id => adapters.get(id),
+      ids: () => [...adapters.keys()],
+      retain: () => () => {},
+      resolveExecutable: () => process.execPath,
+      cachedInfo: id => ({
+        id, name: id, available: true, authenticated: true, version: id === 'opencode' ? '1.2.15' : '1.0.0',
+        executablePath: process.execPath, configuredPath: '', defaultModel: '', reason: null, models: [],
+        capabilities: adapters.get(id).capabilities, checkedAt: new Date().toISOString(),
+      }),
+      modelContextWindow: () => ({ modelId: 'm', tokens: 128000 }),
+      rememberContextWindow: () => {},
+      close: async () => {},
+    },
+    checkpoints: { captureBefore: async () => undefined, captureAfter: async () => undefined, coversPath: () => false, cleanupSession: async () => {} },
+    snapshots: { home, watchExternal: () => () => undefined, trackCheckpoint: () => () => {}, settleCheckpoint: () => {} },
+    gate: { wait: async () => false },
+    publish: () => {},
+    sharedModels: shared,
+  });
+  t.after(async () => {
+    await router.close();
+    await relay.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const openaiProvider = store.saveProvider({
+    name: 'OpenAI', apiType: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-o', models: ['gpt-5.4'],
+  }, host);
+  const chatProvider = store.saveProvider({
+    name: 'Chat', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-c', models: ['m1'],
+  }, host);
+  const codexConn = shared.publicConnections().find(c => c.providerId === openaiProvider.id && c.protocol === 'openai-responses');
+  const piBridgeConn = shared.publicConnections().find(c => c.providerId === chatProvider.id && c.protocol === 'anthropic-messages');
+  const acpConn = shared.publicConnections().find(c => c.providerId === chatProvider.id && c.protocol === 'openai-chat-completions');
+
+  const runCase = async (harnessId, providerId, modelId, reasoning) => {
+    const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, scene: 'general', permissionMode: 'standard' });
+    const started = router.start(session.id, {
+      content: 'hi', harnessId, modelSource: 'creaone', providerId, modelId, reasoning,
+    });
+    await started.ready;
+    while (router.isActive(session.id)) await new Promise(resolve => setTimeout(resolve, 10));
+  };
+
+  await runCase('codex', codexConn.id, 'gpt-5.4', 'high');
+  await runCase('codex', codexConn.id, 'gpt-5.4', 'auto');
+  await runCase('pi', piBridgeConn.id, 'm1', 'high');
+  await runCase('opencode', acpConn.id, 'm1', 'high');
+  await runCase('mimo-code', acpConn.id, 'm1', 'high');
+
+  assert.deepEqual(observed, [
+    { id: 'codex', reasoning: 'high', inputReasoning: 'high' },
+    { id: 'codex', reasoning: undefined, inputReasoning: 'auto' },
+    { id: 'pi', reasoning: undefined, inputReasoning: 'auto' },
+    { id: 'opencode', reasoning: undefined, inputReasoning: 'auto' },
+    { id: 'mimo-code', reasoning: undefined, inputReasoning: 'auto' },
+  ]);
+});

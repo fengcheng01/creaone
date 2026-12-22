@@ -60,6 +60,7 @@ import type {
   OrchestrationProfilePatch,
   PendingApprovalRecord,
   PermissionMode,
+  ExplicitReasoningLevel,
   ReasoningLevel,
   ReviewItemLevel,
   RightTabType,
@@ -366,6 +367,7 @@ export interface WorkbenchContextValue {
   selectedModelKey: string;
   setSelectedModelKey: (key: string) => void;
   reasoningLevel: ReasoningLevel;
+  supportedReasoningLevels: ExplicitReasoningLevel[];
   setReasoningLevel: (level: ReasoningLevel) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
   deleteModel: (id: string) => Promise<void>;

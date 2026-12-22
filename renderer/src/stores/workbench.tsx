@@ -244,6 +244,18 @@ import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { sharedConnectionModelError } from "../utils/modelConnection";
 import { modelCheckPhaseLabels, modelCheckSummary } from "../utils/modelCheck";
+import {
+  migrateDraftSessionReasoning,
+  parseStoredReasoningMap,
+  readStoredSessionReasoning,
+  resolveComposerReasoningState,
+  type StoredReasoningMap,
+  writeStoredSessionReasoning
+} from "../utils/reasoning";
+import {
+  isSupportedOpenCodeSharedModelVersion,
+  openCodeSharedModelVersionError
+} from "../../../common/opencode-version.ts";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
 import { createResumeRefreshCoalescer } from "../utils/resumeCoalescer";
@@ -436,21 +448,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [selectedModelKeyState, setSelectedModelKeyState] = useState<string>("");
   const selectedModelKey = selectedModelKeyState;
 
-  // 每个会话单独记忆「思考等级」，默认 auto（跟随模型）
-  const [reasoningBySession, setReasoningBySession] = useState<Record<string, ReasoningLevel>>(() => {
+  // 每个「会话 + Agent」单独记忆思考等级，默认 auto（跟随模型）；兼容旧版单层存储格式。
+  const [reasoningBySession, setReasoningBySession] = useState<StoredReasoningMap>(() => {
     try {
-      const raw = localStorage.getItem("creaone.reasoning.bySession");
-      return raw ? (JSON.parse(raw) as Record<string, ReasoningLevel>) : {};
+      return parseStoredReasoningMap(localStorage.getItem("creaone.reasoning.bySession"));
     } catch {
       return {};
     }
   });
-  const reasoningLevel: ReasoningLevel = (activeSessionId && reasoningBySession[activeSessionId]) || "auto";
-  const setReasoningLevel = useCallback((level: ReasoningLevel) => {
-    const key = activeSessionIdRef.current;
-    if (!key) return;
+  const persistReasoningMap = useCallback((updater: (prev: StoredReasoningMap) => StoredReasoningMap) => {
     setReasoningBySession((prev) => {
-      const next = { ...prev, [key]: level };
+      const next = updater(prev);
+      if (next === prev) return prev;
       try {
         localStorage.setItem("creaone.reasoning.bySession", JSON.stringify(next));
       } catch {
@@ -713,6 +722,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     (fromKey: string, toSessionId: string) => {
       if (!fromKey || !toSessionId || fromKey === toSessionId) return;
       composerTextStore.move(fromKey, toSessionId);
+      persistReasoningMap((prev) => migrateDraftSessionReasoning(prev, toSessionId, fromKey));
       commitAttachmentDrafts((prev) => {
         const source = prev[fromKey];
         if (!source || source.length === 0) return prev;
@@ -728,7 +738,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return next;
       });
     },
-    [commitAttachmentDrafts]
+    [commitAttachmentDrafts, persistReasoningMap]
   );
 
   /** 清理单个已删除会话的草稿（文本 + 附件 + objectURL） */
@@ -974,11 +984,30 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const setSelectedModelKey = useCallback(
     (key: string) => {
       setSelectedModelKeyState(key);
+      const sessionKey = activeSessionIdRef.current ?? "__new_session__";
+      const parsed = parseModelKey(key);
+      const provider = parsed ? models.find((item) => item.id === parsed.providerId) : undefined;
+      if (provider && parsed) {
+        persistReasoningMap((prev) => {
+          const requested = readStoredSessionReasoning(prev, sessionKey, "creaone-native");
+          if (requested === "auto") return prev;
+          const checked = resolveComposerReasoningState({
+            harnessId: "creaone-native",
+            modelSource: "native",
+            modelId: parsed.modelId,
+            providerApiType: provider.apiType,
+            requestedLevel: requested
+          });
+          return checked.effectiveLevel === requested
+            ? prev
+            : writeStoredSessionReasoning(prev, sessionKey, "creaone-native", "auto");
+        });
+      }
       if (runtimeStatusRef.current === "online") {
         void refreshModelContextWindows();
       }
     },
-    [refreshModelContextWindows]
+    [models, persistReasoningMap, refreshModelContextWindows]
   );
 
   // 模型列表单独就绪，避免等待外部引擎探测时误显示“尚未配置”。
@@ -2829,7 +2858,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return "default";
     }
     if (activeHarnessInfo.sharedConnectionId) return "creaone";
-    return ["claude-code", "codex", "opencode"].includes(activeHarness)
+    return ["claude-code", "codex", "opencode", "mimo-code"].includes(activeHarness)
       || !activeHarnessInfo.defaultModel ? "default" : "native";
   }, [
     activeHarness,
@@ -2894,12 +2923,86 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   ) => {
     const sessionId = activeSessionId ?? "__new_session__";
     const source = modelSource ?? (providerId ? "creaone" : modelId ? "native" : "default");
-    setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: { sessionId, modelId: source === "default" ? "" : modelId } }));
+    const effectiveModelId = source === "default" ? "" : modelId;
+    setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: { sessionId, modelId: effectiveModelId } }));
     setHarnessProvidersMap((prev) => ({
       ...prev,
       [harnessId]: { sessionId, providerId: source === "creaone" ? providerId : "", modelSource: source }
     }));
-  }, [activeSessionId]);
+    // 切换同一 Agent 的模型/来源时立即重新校验思考等级，不兼容档位重置为 auto，避免之后切回时误带旧值。
+    const info = harnesses.find((item) => item.id === harnessId) ??
+      DEFAULT_HARNESS_LIST.find((item) => item.id === harnessId);
+    const connection = source === "creaone" && providerId
+      ? agentModelConnections.find((item) => item.id === providerId)
+      : undefined;
+    persistReasoningMap((prev) => {
+      const requested = readStoredSessionReasoning(prev, sessionId, harnessId);
+      if (requested === "auto") return prev;
+      const checked = resolveComposerReasoningState({
+        harnessId,
+        modelSource: source,
+        modelId: effectiveModelId || undefined,
+        sharedProtocol: connection?.protocol,
+        sharedUpstreamProtocol: connection?.upstreamProtocol,
+        harnessModels: info?.models,
+        harnessDefaultModel: info?.defaultModel,
+        requestedLevel: requested
+      });
+      return checked.effectiveLevel === requested
+        ? prev
+        : writeStoredSessionReasoning(prev, sessionId, harnessId, "auto");
+    });
+  }, [activeSessionId, agentModelConnections, harnesses, persistReasoningMap]);
+
+  /** 按当前「会话 + Agent + 模型来源 + 模型 + 协议」实时校验的思考等级状态。 */
+  const composerReasoningState = useMemo(() => {
+    const sessionKey = activeSessionId ?? "__new_session__";
+    const requested = readStoredSessionReasoning(reasoningBySession, sessionKey, activeHarness);
+    if (activeHarness === "creaone-native") {
+      const parsed = parseModelKey(selectedModelKey);
+      const provider = parsed ? models.find((item) => item.id === parsed.providerId) : models[0];
+      const modelId = parsed?.modelId ?? provider?.models[0];
+      return resolveComposerReasoningState({
+        harnessId: activeHarness,
+        modelSource: "native",
+        modelId,
+        providerApiType: provider?.apiType,
+        requestedLevel: requested
+      });
+    }
+    const connection = selectedHarnessModelSource === "creaone" && selectedHarnessProviderId
+      ? agentModelConnections.find((item) => item.id === selectedHarnessProviderId)
+      : undefined;
+    return resolveComposerReasoningState({
+      harnessId: activeHarness,
+      modelSource: selectedHarnessModelSource,
+      modelId: selectedHarnessModelId || undefined,
+      sharedProtocol: connection?.protocol,
+      sharedUpstreamProtocol: connection?.upstreamProtocol,
+      harnessModels: activeHarnessInfo.models,
+      harnessDefaultModel: activeHarnessInfo.defaultModel,
+      requestedLevel: requested
+    });
+  }, [
+    activeHarness,
+    activeHarnessInfo.defaultModel,
+    activeHarnessInfo.models,
+    activeSessionId,
+    agentModelConnections,
+    models,
+    reasoningBySession,
+    selectedHarnessModelId,
+    selectedHarnessModelSource,
+    selectedHarnessProviderId,
+    selectedModelKey
+  ]);
+  const supportedReasoningLevels = composerReasoningState.supportedLevels;
+  const reasoningLevel = composerReasoningState.effectiveLevel;
+  const setReasoningLevel = useCallback((level: ReasoningLevel) => {
+    const sessionKey = activeSessionIdRef.current ?? "__new_session__";
+    const nextLevel = level === "auto" || supportedReasoningLevels.includes(level) ? level : "auto";
+    persistReasoningMap((prev) => writeStoredSessionReasoning(prev, sessionKey, activeHarness, nextLevel));
+  }, [activeHarness, persistReasoningMap, supportedReasoningLevels]);
 
   /** 当前选中模型的上下文窗口解析结果（优先后端权威解析，缺省时本地离线估算） */
   const currentModelContextResolution = useMemo<ContextWindowResolution | null>(() => {
@@ -4228,8 +4331,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const nativeMissing = selectedHarnessModelSource === "native" &&
           Boolean(selectedHarnessModelId) && activeHarnessInfo.models.length > 0 &&
           !activeHarnessInfo.models.some((model) => model.id === selectedHarnessModelId);
+        const openCodeVersionReason = currentHarness === "opencode" &&
+          selectedHarnessModelSource === "creaone" &&
+          Boolean(activeHarnessInfo.version) &&
+          !isSupportedOpenCodeSharedModelVersion(activeHarnessInfo.version)
+          ? openCodeSharedModelVersionError(activeHarnessInfo.version)
+          : null;
         const sharedReason = selectedHarnessModelSource === "creaone"
-          ? sharedConnectionModelError(
+          ? openCodeVersionReason ?? sharedConnectionModelError(
             effectiveConnections,
             effectiveConnectionsLoaded,
             selectedHarnessProviderId,
@@ -7028,6 +7137,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     selectedModelKey,
     setSelectedModelKey,
     reasoningLevel,
+    supportedReasoningLevels,
     setReasoningLevel,
     upsertModel,
     deleteModel,

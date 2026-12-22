@@ -160,7 +160,10 @@ export async function startRuntime({
   const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
   const models = new Models(store, host);
-  const sharedModels = new SharedModelRouter(store, host, modelRelay, models);
+  let registryRef: HarnessRegistry | undefined;
+  const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
+    harnessVersion: id => registryRef?.cachedInfo(id)?.version,
+  });
   const jobs = new DatabaseJobs(home);
   const largePreviewCache = new Map<string, boolean>();
   function isLargePreview(sessionId: string, kind: 'args' | 'output' | 'diff' | 'table', id: string, query: string) {
@@ -342,6 +345,7 @@ export async function startRuntime({
       },
     },
   );
+  registryRef = registry;
   const shutdown = new AbortController();
   const externalSessions = new ExternalSessions({ store, registry, signal: shutdown.signal });
   const magpie = new MagpieStatusMonitor(models);

@@ -2563,8 +2563,84 @@ html[data-os="win"] .win-controls {
   font-size: 12px;
 }
 
-.model-popover-reasoning {
+.composer-reasoning-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.composer-reasoning-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.composer-reasoning-trigger:hover,
+.composer-reasoning-trigger.open {
+  border-color: var(--border-strong);
+  background: var(--bg-shell);
+  color: var(--text-primary);
+}
+
+.reasoning-trigger-label {
+  font-weight: 500;
+}
+
+.composer-reasoning-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  min-width: 176px;
+  padding: 4px;
   display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  z-index: 50;
+  animation: fadeSlideUp 0.14s var(--ease);
+}
+
+.composer-reasoning-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-reasoning-opt:hover {
+  background: var(--bg-muted);
+}
+
+.composer-reasoning-opt.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 宽窗口下使用输入框底部独立入口；窄窗口（<= 680px）隐藏独立入口并收进模型菜单，避免同时出现两套选择器。 */
+.model-popover-reasoning {
+  display: none;
   align-items: center;
   gap: 8px;
   padding: 7px 9px;
@@ -6554,6 +6630,14 @@ html[data-theme="dark"] .model-source-badge.builtin {
     left: 0;
     right: auto;
     width: min(348px, calc(100cqi - 8px));
+  }
+
+  .composer-reasoning-wrap {
+    display: none;
+  }
+
+  .model-popover-reasoning {
+    display: flex;
   }
 }
 
@@ -12015,14 +12099,14 @@ svg.studio-edge-layer {
   border-color: var(--text-secondary);
 }
 .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger,
-  .composer-perm-trigger.mode-standard, .composer-model-trigger, .orch-composer-trigger:not(.active)) {
+  .composer-perm-trigger.mode-standard, .composer-model-trigger, .composer-reasoning-trigger, .orch-composer-trigger:not(.active)) {
   border: none;
   background: transparent;
   color: var(--text-secondary);
   box-shadow: none;
 }
 .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger,
-  .composer-perm-trigger.mode-standard, .composer-model-trigger, .orch-composer-trigger:not(.active)):is(:hover, .open) {
+  .composer-perm-trigger.mode-standard, .composer-model-trigger, .composer-reasoning-trigger, .orch-composer-trigger:not(.active)):is(:hover, .open) {
   color: var(--text-primary);
   background: var(--bg-muted);
 }
@@ -12153,7 +12237,7 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .msg-head { flex-wrap: wrap; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) {
   .studio-drawer-tab, .run-trend-row, .history-jumps button,
-  .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger, .composer-model-trigger, .composer-perm-trigger, .more-btn) {
+  .composer-bar :is(.composer-attach-btn, .composer-harness-trigger, .composer-scene-trigger, .composer-model-trigger, .composer-reasoning-trigger, .composer-perm-trigger, .more-btn) {
     transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out, transform 90ms ease-out;
   }
   :is(.btn, .send-btn, .stop-btn, .guide-btn, .titlebar-view-tab, .right-tab, .msg-action-btn, .msg-assistant-action-btn):active:not(:disabled) {

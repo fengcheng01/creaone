@@ -167,9 +167,9 @@ function allowedMethod(protocol: AgentModelProtocol, path: string, method: strin
 function upstreamUrl(baseUrl: string, path: string, search: string) {
   const upstream = new URL(baseUrl);
   const basePath = upstream.pathname.replace(/\/+$/u, '');
-  // CreaOne 的供应商地址通常以 /v1 结尾，而客户端也会发 /v1/...。只去掉一份版本段，
-  // 其余路径必须来自上面的协议白名单。
-  const suffix = basePath.endsWith('/v1') && path.startsWith('/v1/') ? path.slice(3) : path;
+  // CreaOne 的供应商地址可能以 /v1 或其他版本段（如 /v3、/v4）结尾，而客户端固定发 /v1/...。
+  // 只去掉一份版本段，其余路径必须来自上面的协议白名单。
+  const suffix = /\/v\d+(?:alpha|beta)?$/iu.test(basePath) && path.startsWith('/v1/') ? path.slice(3) : path;
   upstream.pathname = basePath + suffix;
   upstream.search = search;
   upstream.hash = '';
@@ -497,6 +497,20 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       return;
     }
     const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    if (!upstream.ok && grant.apiKey) {
+      let text = '';
+      try { text = await boundedText(upstream, 256 * 1024); } catch {
+        await upstream.body?.cancel().catch(() => {});
+      }
+      const sanitized = safeErrorMessage(text, grant.apiKey);
+      response.writeHead(upstream.status, {
+        'content-type': contentType,
+        'cache-control': upstream.headers.get('cache-control') || 'no-store',
+        'x-creaone-model-relay': '1',
+      });
+      response.end(sanitized);
+      return;
+    }
     response.writeHead(upstream.status, {
       'content-type': contentType,
       'cache-control': upstream.headers.get('cache-control') || 'no-store',

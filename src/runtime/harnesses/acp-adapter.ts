@@ -21,6 +21,10 @@ import {
   OMP_ACP_ARGS, isOmpCommand, ompAuthenticationProblem, ompLaunchPolicy, ompMessages,
   ompUpgradeMessage, ompVersionFromOutput, ompVersionOlderThan,
 } from './omp-acp.ts';
+import {
+  buildMimoSharedModelEnvironment, buildOpenCodeSharedModelEnvironment,
+  isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
+} from './acp-shared-model.ts';
 import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
 import { modelOptions, resolveHarnessExecutable } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
@@ -136,6 +140,54 @@ function sanitizeProbeError(error: unknown) {
     .replace(/\b[A-Za-z0-9_-]{32,}\b/gu, '[已脱敏]')
     .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/giu, '[已脱敏]')
     .slice(0, 300);
+}
+
+/** 共享模型模式下把本机转发器/上游错误转为明确且不含密钥的失败提示，绝不引导原生登录或回退。 */
+function acpSharedModelFailure(
+  name: string,
+  route: NonNullable<HarnessTurnRequest['modelRoute']>,
+  error: unknown,
+  diagnostic: string,
+): ApiError {
+  const detail = sanitizeProbeError(error);
+  const diagSuffix = diagnostic ? `（引擎诊断：${diagnostic}）` : '';
+  const tail = '（未回退到原生模型，请检查模型连接后重试）';
+  if (/ticket_expired|票据已过期/iu.test(detail)) {
+    return new ApiError(40901, `${name} 使用 CreaOne 共享模型「${route.modelId}」失败：本机模型票据已过期${tail}${diagSuffix}`);
+  }
+  if (/route_not_found|invalid_ticket|模型路由不存在|模型路由票据无效|已失效/iu.test(detail)) {
+    return new ApiError(40901, `${name} 使用 CreaOne 共享模型「${route.modelId}」失败：本机模型路由已失效${tail}${diagSuffix}`);
+  }
+  if (/model_not_allowed|只允许已确认的模型/iu.test(detail)) {
+    return new ApiError(40301, `${name} 使用 CreaOne 共享模型「${route.modelId}」失败：请求的模型不在当前授权范围内${tail}${diagSuffix}`);
+  }
+  if (providerErrorKind(error) === 'auth_failed') {
+    return new ApiError(40301, `${name} 使用 CreaOne 共享模型「${route.modelId}」失败：上游鉴权失败，请检查模型服务中的 API Key${tail}${diagSuffix}`);
+  }
+  if (error instanceof ApiError && error.message.includes('CreaOne 共享模型')) return error;
+  return new ApiError(
+    error instanceof ApiError ? error.code : 50001,
+    `${name} 使用 CreaOne 共享模型「${route.modelId}」失败：${detail}${tail}${diagSuffix}`,
+  );
+}
+
+/** 从 ACP session 响应中提取可用的模型选项 ID 列表（兼容 configOptions 与 models.availableModels）。 */
+function acpSessionModelValues(session: Record<string, unknown>): {
+  selection?: Record<string, unknown>;
+  currentModelId: string;
+  values: string[];
+} {
+  const selection = records(session.configOptions).find(option => option.category === 'model' && option.type === 'select');
+  if (selection) {
+    const values = records(selection.options).flatMap(option =>
+      Array.isArray(option.options) ? records(option.options).map(sub => string(sub.value)) : [string(option.value)]).filter(Boolean);
+    return { selection, currentModelId: string(selection.currentValue), values };
+  }
+  const modelsObj = object(session.models);
+  const values = records(modelsObj.availableModels)
+    .map(item => string(item.modelId) || string(item.id))
+    .filter(Boolean);
+  return { currentModelId: string(modelsObj.currentModelId), values };
 }
 
 function isQoderCredentialFailure(error: unknown) {
@@ -755,8 +807,29 @@ export class AcpAdapter implements HarnessAdapter {
         isolatedGeminiDir = mkdtempSync(join(tmpdir(), 'creaone-agy-worker-'));
       }
       const baseEnv = environment(this.config.readEnv?.() ?? {});
+      const route = request.modelRoute;
+      if (route && route.expiresAt <= Date.now()) {
+        throw new ApiError(
+          40901,
+          `${this.name} 使用 CreaOne 共享模型「${route.modelId}」失败：本机模型票据已过期（未回退到原生模型，请检查模型连接后重试）`,
+        );
+      }
+      let expectedSharedAcpModelId = '';
       let runtimeEnv: NodeJS.ProcessEnv | undefined;
-      if (this.config.presetId === 'opencode') {
+      if (route) {
+        if (this.config.presetId === 'mimo-code') {
+          const shared = buildMimoSharedModelEnvironment(route, baseEnv);
+          runtimeEnv = shared.env;
+          expectedSharedAcpModelId = shared.acpModelId;
+        } else if (this.config.presetId === 'opencode') {
+          openCodeRuntime = prepareOpenCodeNotificationIsolation(baseEnv, cwd);
+          const shared = buildOpenCodeSharedModelEnvironment(route, openCodeRuntime.env);
+          runtimeEnv = shared.env;
+          expectedSharedAcpModelId = shared.acpModelId;
+        } else {
+          throw new ApiError(40001, '该 ACP 引擎暂不支持 CreaOne 共享模型');
+        }
+      } else if (this.config.presetId === 'opencode') {
         openCodeRuntime = prepareOpenCodeNotificationIsolation(baseEnv, cwd);
         runtimeEnv = openCodeRuntime.env;
       } else if (this.config.presetId === 'gemini-cli') {
@@ -778,6 +851,12 @@ export class AcpAdapter implements HarnessAdapter {
         init = await this.initialize(rpc, signal);
       }
       signal.throwIfAborted();
+      if (route && this.config.presetId === 'opencode') {
+        const actualVersion = init.version || await this.cliVersion(executable, signal);
+        if (!isSupportedOpenCodeSharedModelVersion(actualVersion)) {
+          throw new ApiError(40901, openCodeSharedModelVersionError(actualVersion));
+        }
+      }
       let setup = setupSession(init.capabilities.canInjectMcp);
       let session: Record<string, unknown> = {};
       let resumed = false;
@@ -810,12 +889,27 @@ export class AcpAdapter implements HarnessAdapter {
         if (externalSessionId) trackedCallbacks.resumeFallback?.();
       }
       trackedCallbacks.bind(sessionId);
-      if (request.modelId && request.modelId !== 'default') {
+      if (route && expectedSharedAcpModelId) {
+        const { selection, currentModelId, values } = acpSessionModelValues(session);
+        const normalize = (value: string) => value.replaceAll('\\', '/');
+        const matched = values.find(value => normalize(value) === normalize(expectedSharedAcpModelId));
+        if (!matched) {
+          throw new ApiError(
+            40901,
+            `${this.name} 未加载 CreaOne 共享模型「${route.modelId}」，已阻止回退到原生模型，请检查 CLI 版本或重试`,
+          );
+        }
+        if (normalize(currentModelId) !== normalize(matched)) {
+          if (selection && selection.id) {
+            await rpc.request('session/set_config_option', { sessionId, configId: selection.id, value: matched }, signal, sessionCreateTimeout);
+          } else {
+            await rpc.request('session/set_model', { sessionId, modelId: matched }, signal, sessionCreateTimeout);
+          }
+        }
+      } else if (request.modelId && request.modelId !== 'default') {
         const requestedModelId = request.modelId;
-        const selection = records(session.configOptions).find(option => option.category === 'model' && option.type === 'select');
-        if (selection && selection.id && selection.currentValue !== requestedModelId) {
-          const optionValues = records(selection.options).flatMap(option =>
-            Array.isArray(option.options) ? records(option.options).map(sub => string(sub.value)) : [string(option.value)]).filter(Boolean);
+        const { selection, currentModelId, values: optionValues } = acpSessionModelValues(session);
+        if (selection && selection.id && currentModelId !== requestedModelId) {
           let valueToSet = requestedModelId;
           if (optionValues.length > 0) {
             // 引擎给出了可选项列表时，归一化分隔符后匹配真实模型值（兼容 magpie\group 与 magpie/group）；匹配不到则快速报错，避免无效模型长时间等待。
@@ -825,7 +919,7 @@ export class AcpAdapter implements HarnessAdapter {
             valueToSet = matched;
           }
           await rpc.request('session/set_config_option', { sessionId, configId: selection.id, value: valueToSet }, signal, sessionCreateTimeout);
-        } else if (!selection && session.models && object(session.models).currentModelId !== requestedModelId) {
+        } else if (!selection && session.models && currentModelId !== requestedModelId) {
           await rpc.request('session/set_model', { sessionId, modelId: requestedModelId }, signal, sessionCreateTimeout);
         }
       }
@@ -860,6 +954,10 @@ export class AcpAdapter implements HarnessAdapter {
         try {
           accepted = await sendPrompt();
         } catch (error) {
+          if (route) {
+            const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+            throw acpSharedModelFailure(this.name, route, error, diagnostic);
+          }
           // MiMo 的结构化鉴权失败（401/403、invalid api key 等）按固定文案提示；
           // 原始详情经脱敏限长后仅作诊断，不展示密钥。
           if (this.mimo && providerErrorKind(error) === 'auth_failed') {
@@ -884,10 +982,14 @@ export class AcpAdapter implements HarnessAdapter {
         if (!hasText && stopReason && stopReason !== 'end_turn') {
           throw new ApiError(50001, 'ACP 引擎提前中止（' + stopReason + '），未产出回复内容');
         }
-        // MiMo 无凭据时会「正常」结束却什么都没产出：不能算成功，也不盲猜缺 Key。
-        // 结构化鉴权失败已在上面单独提示；这里只按事实说明引擎没有返回内容。
-        if (this.mimo && !hasText && !sawTool && (!stopReason || stopReason === 'end_turn')) {
+        // MiMo 无凭据或共享模式下（MiMo/OpenCode 遇到 401/404 等错误）会「正常」结束却什么都没产出：
+        // 不能算成功，也不能盲猜缺原生 Key。共享模式下明确归因到共享连接且绝不提示原生登录。
+        if ((this.mimo || route) && !hasText && !sawTool && (!stopReason || stopReason === 'end_turn')) {
           const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+          if (route) {
+            throw new ApiError(50001, `${this.name} 使用 CreaOne 共享模型「${route.modelId}」未返回内容：本轮已正常结束，但没有回复正文或工具结果。未回退到原生模型，请检查模型连接后重试` +
+              (diagnostic ? `（引擎诊断：${diagnostic}）` : ''));
+          }
           throw new ApiError(50001, '引擎未返回内容：本轮已正常结束，但没有回复正文或工具结果。' +
             '请检查引擎状态或换用其它引擎重试' + (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
         }

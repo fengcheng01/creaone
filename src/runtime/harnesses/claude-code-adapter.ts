@@ -11,8 +11,9 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { agentCliEnvironment, runProcess, spawnCliProcess } from '../../platform/process.ts';
 import type {
-  ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
+  ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
+import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { nativeConfigRevision, nativeConfiguredDefaultModel } from './native-config.ts';
@@ -30,6 +31,7 @@ import { isClaudeCodeInternalTranscriptMessage } from '../../../common/claude-tr
 
 type RunnerOptions = {
   cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
+  effort?: ExplicitReasoningLevel;
   messageUuid?: SDKUserMessage['uuid'];
   modelRoute?: HarnessTurnRequest['modelRoute'];
   mcpServers?: HarnessTurnRequest['mcpServers'];
@@ -374,6 +376,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
     session = query({ prompt: input(), options: {
       ...baseOptions, settings: settings.path, cwd: options.cwd,
       model: options.modelRoute?.modelId ?? options.model, resume: options.resume,
+      ...(options.effort ? { effort: options.effort } : {}),
       ...(options.modelRoute ? { settingSources: [] } : {}),
       mcpServers: options.mcpServers, tools: options.tools,
       ...(options.tools && { persistSession: false }),
@@ -403,6 +406,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
     if (options.resume) args.push('--resume', options.resume);
     const effectiveModel = options.modelRoute?.modelId ?? options.model;
     if (effectiveModel) args.push('--model', effectiveModel);
+    if (options.effort) args.push('--effort', options.effort);
     if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
     if (options.tools) args.push('--tools', options.tools.join(','), '--no-session-persistence');
     const running = child = spawnCliProcess(executable, args, {
@@ -532,7 +536,20 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       const models = await session.supportedModels();
       const defaultModel = nativeConfiguredDefaultModel(this.id) ||
         config.defaultModel || models.find(model => model.value === 'default')?.value || '';
-      return { ...info, defaultModel, models: modelOptions(models.map(model => ({ id: model.value, label: model.displayName })), defaultModel) };
+      return {
+        ...info,
+        defaultModel,
+        models: modelOptions(models.map(model => {
+          const supportedReasoningLevels = model.supportsEffort && Array.isArray(model.supportedEffortLevels)
+            ? normalizeExplicitReasoningLevels(model.supportedEffortLevels)
+            : [];
+          return {
+            id: model.value,
+            label: model.displayName,
+            ...(supportedReasoningLevels.length ? { supportedReasoningLevels } : {}),
+          };
+        }), defaultModel),
+      };
     } catch {
       return info;
     } finally {
@@ -565,8 +582,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const worker = (request.depth ?? 0) > 0;
     const mcpServers = worker ? undefined : request.mcpServers;
     const tools = worker ? (request.worker?.mode === 'workspace_write' ? [...readTools, ...writeTools, ...shellTools] : readTools) : undefined;
+    const explicitEffort = request.reasoning && request.reasoning !== 'auto' ? request.reasoning : undefined;
     const run = this.runner(request.executablePath, {
       cwd: request.cwd, prompt: turnPrompt(request), model: request.modelId && request.modelId !== 'default' ? request.modelId : undefined,
+      ...(explicitEffort ? { effort: explicitEffort } : {}),
       modelRoute: request.modelRoute,
       signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
       messageUuid: sourceUserMessageId,

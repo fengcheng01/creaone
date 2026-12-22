@@ -215,6 +215,11 @@ export class HarnessRegistry {
       Date.now() - checked >= (this.options.refreshAfterMs ?? defaultRefreshAfterMs);
   }
 
+  /** 同步读取已缓存的探测信息（不触发新探测），供路由预检读取版本与模型能力。 */
+  cachedInfo(id: HarnessId): HarnessInfo | undefined {
+    return this.persisted(id);
+  }
+
   /** 优先返回上次探测结果，过期时只在后台复检，不阻塞界面和首次预检。 */
   inspect(id: HarnessId): Promise<HarnessInfo> {
     const cached = this.persisted(id);

@@ -430,7 +430,8 @@ export class AgentLoop {
         !next.attachments?.length && !next.attachedFiles?.length && !next.skillIds?.length &&
         (!next.harnessId || next.harnessId === NATIVE_HARNESS) &&
         (!next.modelId || next.modelId === model.id) && (!next.providerId || next.providerId === model.provider.id) &&
-        (!next.scene || next.scene === session.scene) && (!next.reasoning || next.reasoning === input.reasoning) &&
+        (!next.scene || next.scene === session.scene) &&
+        (!next.reasoning || next.reasoning === (input.reasoning ?? 'auto')) &&
         next.permissionMode === session.permissionMode,
     });
     return { turnId, accepted: true as const };

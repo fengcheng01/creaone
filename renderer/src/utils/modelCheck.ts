@@ -107,6 +107,8 @@ const clientNames: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   pi: "Pi",
+  "mimo-code": "MiMo Code",
+  opencode: "OpenCode",
   omp: "Oh My Pi"
 };
 

@@ -26,7 +26,9 @@ export const orchestrationModelSourceSchema = z.enum(['inherit', 'native', 'crea
 export type OrchestrationModelSource = z.infer<typeof orchestrationModelSourceSchema>;
 /** 思考等级：auto 跟随模型默认；low/medium/high 映射到 provider 的推理强度 */
 export const reasoningLevelSchema = z.enum(['auto', 'low', 'medium', 'high']);
-export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;const decision = z.enum(['allow_once', 'allow_session', 'reject']);
+export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;
+export type ExplicitReasoningLevel = Exclude<ReasoningLevel, 'auto'>;
+const decision = z.enum(['allow_once', 'allow_session', 'reject']);
 const risk = z.enum(['L1', 'L2', 'L3']);
 const transport = z.enum(['stdio', 'streamable-http', 'sse']);
 const apiKey = z.string().trim().max(16384).regex(/^[\x20-\x7e\xa0-\xff]*$/u).optional();
@@ -386,6 +388,8 @@ export interface HarnessModelOption {
   label: string;
   contextWindow?: number;
   isDefault?: boolean;
+  /** 模型明确支持且已验证的显式思考等级（不含 auto）；缺省或空数组表示不支持。 */
+  supportedReasoningLevels?: ExplicitReasoningLevel[];
 }
 
 export interface HarnessInfo {

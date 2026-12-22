@@ -3,7 +3,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
 import { cliCandidateEntries, spawnCliProcess } from '../../platform/process.ts';
-import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import type { ExplicitReasoningLevel, HarnessModelOption, ReasoningLevel, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import { EXPLICIT_REASONING_LEVELS, normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { nativeConfigRevision } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
@@ -149,7 +150,21 @@ async function approve(event: Frame, request: HarnessTurnRequest, callbacks: Har
   }
 }
 
-function sharedConfig(directory: string, route: NonNullable<HarnessTurnRequest['modelRoute']>) {
+function piSupportedReasoningLevels(model: Frame): ExplicitReasoningLevel[] | undefined {
+  if (model.reasoning !== true) return undefined;
+  const map = object(model.thinkingLevelMap);
+  if (Object.keys(map).length > 0) {
+    const supported = EXPLICIT_REASONING_LEVELS.filter(level => map[level] !== null && map[level] !== undefined);
+    return supported.length ? supported : undefined;
+  }
+  return [...EXPLICIT_REASONING_LEVELS];
+}
+
+function sharedConfig(
+  directory: string,
+  route: NonNullable<HarnessTurnRequest['modelRoute']>,
+  reasoning?: ReasoningLevel,
+) {
   if (route.protocol !== 'anthropic-messages') throw new ApiError(40001, 'Pi 需要 Anthropic Messages 模型连接');
   const env: NodeJS.ProcessEnv = { CREAONE_PI_TOKEN: route.token };
   for (const [key, value] of Object.entries(process.env)) {
@@ -157,9 +172,12 @@ function sharedConfig(directory: string, route: NonNullable<HarnessTurnRequest['
       env[key] = value;
     }
   }
+  const explicitReasoning = Boolean(reasoning && reasoning !== 'auto');
   const model = {
     id: route.modelId,
     name: route.modelId,
+    // 仅在显式选择思考等级时开启 reasoning：避免 auto 模式下 Pi 自行下发默认 budget_tokens 覆盖。
+    ...(explicitReasoning ? { reasoning: true } : {}),
     ...(typeof route.contextWindow === 'number' && Number.isSafeInteger(route.contextWindow) && route.contextWindow > 0
       ? { contextWindow: route.contextWindow } : {}),
     ...(typeof route.maxOutputTokens === 'number' && Number.isSafeInteger(route.maxOutputTokens) && route.maxOutputTokens > 0
@@ -230,7 +248,14 @@ export class PiAdapter implements HarnessAdapter {
         for (const raw of Array.isArray(data.models) ? data.models : []) {
           const model = object(raw);
           const id = modelKey(model);
-          if (id) models.push({ id, label: id, ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}) });
+          const supportedReasoningLevels = normalizeExplicitReasoningLevels(piSupportedReasoningLevels(model));
+          if (id) {
+            models.push({
+              id, label: id,
+              ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
+              ...(supportedReasoningLevels.length ? { supportedReasoningLevels } : {}),
+            });
+          }
         }
         return true;
       });
@@ -281,7 +306,7 @@ export class PiAdapter implements HarnessAdapter {
       writeFileSync(extension, approvalExtension, { mode: 0o600 });
       const args = ['--extension', extension, '--tools', (request.worker?.mode === 'read_only' ? reads : tools).join(',')];
       const route = request.modelRoute;
-      const env = route ? sharedConfig(directory, route) : process.env;
+      const env = route ? sharedConfig(directory, route, request.reasoning) : process.env;
       if (route) args.push('--agent-dir', directory);
       if (request.reasoning && request.reasoning !== 'auto') args.push('--thinking', request.reasoning);
       let resume = request.externalSessionId;

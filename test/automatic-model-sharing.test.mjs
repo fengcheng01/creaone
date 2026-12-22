@@ -446,7 +446,7 @@ test('自动连接通过 Claude 协议测试并完成 Chat Completions 流式工
   });
   // 上游通过不代表客户端已通过；OMP 在当前版本不经这条链路，如实标为不可用。
   assert.deepEqual(report.clients.map(item => item.harness + ':' + item.status),
-    ['claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'omp:unavailable']);
+    ['claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'mimo-code:unavailable', 'opencode:unavailable', 'omp:unavailable']);
   assert.equal(received.length, 2);
   assert.equal(received[0].url, '/api/paas/v4/chat/completions');
   assert.equal(received[0].headers.authorization, 'Bearer sk-real-bridge');
