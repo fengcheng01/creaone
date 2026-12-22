@@ -1,7 +1,7 @@
 import type {
   AgentTaskMode, ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, ExternalSessionSummary,
   HarnessCapabilities, HarnessId,
-  HarnessInfo, Input, ProjectActionId, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
+  HarnessInfo, Input, PermissionMode, ProjectActionId, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
@@ -109,6 +109,8 @@ export interface HarnessTurnRequest {
   modelId?: string;
   providerId?: string;
   reasoning?: ReasoningLevel;
+  /** 当前会话生效的权限模式，供需要显式下发沙箱与审批策略的引擎使用。 */
+  permissionMode?: PermissionMode;
   /** 宿主生成的短期回环路由；真实上游密钥不会传给 Adapter 或子进程。 */
   modelRoute?: {
     baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';

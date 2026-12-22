@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import test from 'node:test';
 import { AcpAdapter } from '../src/runtime/harnesses/acp-adapter.ts';
 import {
@@ -12,10 +13,14 @@ import {
   buildAcpSharedModelConfig,
   buildMimoSharedModelEnvironment,
   buildOpenCodeSharedModelEnvironment,
+  dshSessionPolicyMatches,
+  inspectDshPersistedSessionPolicy,
   isSupportedOpenCodeSharedModelVersion,
   parseOpenCodeMajorVersion,
+  prepareDeepSeekHarnessNativeRuntime,
   prepareDeepSeekHarnessSharedModelRuntime,
   prepareOmpSharedModelRuntime,
+  resolveDshPermissionPolicy,
 } from '../src/runtime/harnesses/acp-shared-model.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { checkSharedModel } from '../src/runtime/shared-model-probe.ts';
@@ -605,13 +610,13 @@ rl.on('line', line => {
   }, callbacks);
   assert.equal(dshObserved[0].hasToken, true);
   assert.ok(dshObserved[0].args.includes('--patch'));
-  // 切回默认后无 --patch 与票据残留
+  // 切回默认后：无票据残留，且原生 DSH 仍显式附带权限策略 --patch（不禁用原生 llm-deepseek）
   await dshAdapter.run({
     sessionId: 's', turnId: 't2', cwd: tmpdir(), executablePath: process.execPath,
     signal: new AbortController().signal, input: { content: 'hi' },
   }, callbacks);
   assert.equal(dshObserved[1].hasToken, false);
-  assert.equal(dshObserved[1].args.includes('--patch'), false);
+  assert.equal(dshObserved[1].args.includes('--patch'), true);
 
   // 2. OMP 共享模式：session/load 后首次 session/prompt 报 -32002 时自动宽限重试并成功；且切回默认无残留
   const ompObserved = [];
@@ -667,6 +672,150 @@ rl.on('line', line => {
   }, callbacks);
   assert.equal(ompObserved[1].hasToken, false);
   assert.equal(ompObserved[1].piDir, undefined);
+});
+
+test('DSH 权限策略映射、原生权限 patch、多帧 zstd 会话核对与旧会话降级重建', async () => {
+  // 1. 策略映射矩阵
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 1, worker: { mode: 'read_only', hasWorkspace: true }, permissionMode: 'full' }),
+    { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' },
+  );
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 1 }),
+    { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' },
+  );
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 1, worker: { mode: 'workspace_write', hasWorkspace: true }, permissionMode: 'full' }),
+    { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only' },
+  );
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 0, permissionMode: 'standard' }),
+    { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only' },
+  );
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 0 }),
+    { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only' },
+  );
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 0, permissionMode: 'workspace' }),
+    { sandboxMode: 'workspace-write', approvalPolicy: 'ask', presetKey: 'workspace-write' },
+  );
+  assert.deepEqual(
+    resolveDshPermissionPolicy({ depth: 0, permissionMode: 'full' }),
+    { sandboxMode: 'danger-full-access', approvalPolicy: 'never', presetKey: 'danger-full-access' },
+  );
+
+  // 2. 原生 patch 保留原生 llm-deepseek 且显式设置权限预设
+  const nativeHome = mkdtempSync(join(tmpdir(), 'creaone-dsh-native-home-'));
+  const nativeRuntime = prepareDeepSeekHarnessNativeRuntime(
+    { PATH: '/usr/bin', DSH_HOME: nativeHome },
+    nativeHome,
+    { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' },
+  );
+  const nativePatch = JSON.parse(readFileSync(nativeRuntime.extraArgs[1], 'utf8'));
+  assert.equal(nativeRuntime.env.DSH_HOME, nativeHome);
+  assert.equal(nativeRuntime.env.DSH_PERMISSION_MODE, 'read-only');
+  assert.equal(nativePatch.some(e => e.id === 'llm-deepseek'), false);
+  assert.equal(nativePatch.find(e => e.id === 'sandbox-policy')?.config?.mode, 'read-only');
+  assert.equal(nativePatch.find(e => e.id === 'approval')?.config?.policy, 'never');
+  assert.equal(nativePatch.find(e => e.id === 'permission')?.config?.defaultPreset, 'read-only-locked');
+  await nativeRuntime.dispose();
+  assert.equal(existsSync(nativeRuntime.extraArgs[1]), false);
+
+  // 3. 多帧拼接 zstd 日志读取与 fail-closed 核对
+  const sessDir = join(nativeHome, 'sessions', '--work--', 'old-dsh-sess');
+  mkdirSync(sessDir, { recursive: true });
+  const frame1 = zstdCompressSync(Buffer.from('{"type":"session","version":4,"id":"old-dsh-sess"}\n'));
+  const frame2 = zstdCompressSync(Buffer.from([
+    '{"type":"permission/preset","seq":0,"data":{"preset":"workspace-write"}}',
+    '{"type":"sandbox/mode","seq":1,"data":{"mode":"workspace-write"}}',
+    '{"type":"approval/policy","seq":2,"data":{"policy":"ask"}}',
+  ].join('\n') + '\n'));
+  writeFileSync(join(sessDir, 'session.v4.jsonl.zstd'), Buffer.concat([frame1, frame2]));
+
+  const inspected = inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess');
+  assert.deepEqual(inspected, { sandboxMode: 'workspace-write', approvalPolicy: 'ask' });
+  assert.equal(dshSessionPolicyMatches(inspected, { sandboxMode: 'workspace-write', approvalPolicy: 'ask', presetKey: 'workspace-write' }), true);
+  assert.equal(dshSessionPolicyMatches(inspected, { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only' }), false);
+  assert.equal(inspectDshPersistedSessionPolicy(nativeHome, '../escape'), null);
+  assert.equal(inspectDshPersistedSessionPolicy(nativeHome, 'missing-sess'), null);
+  writeFileSync(join(sessDir, 'session.v5.jsonl.zstd'), Buffer.from('corrupt-zstd'));
+  assert.equal(inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess'), null);
+  // 恢复有效日志用于后续模拟 ACP 降级测试
+  rmSync(join(sessDir, 'session.v5.jsonl.zstd'));
+
+  // 4. 模拟 ACP：旧会话权限为 workspace-write，切换为 standard（read-only + ask）时拒绝 resume 并安全新建且携带交接上下文
+  const calls = [];
+  const prompts = [];
+  const stub = `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = v => process.stdout.write(JSON.stringify(v) + '\\n');
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      protocolVersion: 1, agentInfo: { name: 'deepseek-harness-acp', version: '0.0.1' },
+      agentCapabilities: { loadSession: false, sessionCapabilities: { resume: {} } },
+    }});
+  } else if (msg.method === 'session/resume') {
+    process.stderr.write('METHOD:session/resume\\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } });
+  } else if (msg.method === 'session/new') {
+    process.stderr.write('METHOD:session/new\\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'fresh-dsh-sess' } });
+  } else if (msg.method === 'session/prompt') {
+    process.stderr.write('PROMPT:' + JSON.stringify(msg.params.prompt[0].text) + '\\n');
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});`;
+  const adapter = new AcpAdapter({
+    id: 'deepseek-harness',
+    name: 'DeepSeek Harness',
+    command: process.execPath,
+    args: ['--profile', 'acp'],
+    presetId: 'deepseek-harness',
+    readEnv: () => ({ DSH_HOME: nativeHome }),
+  }, (_exe, _args, options) => {
+    const child = spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => {
+      for (const line of String(chunk).split('\n')) {
+        if (line.startsWith('METHOD:')) calls.push(line.slice(7));
+        if (line.startsWith('PROMPT:')) prompts.push(JSON.parse(line.slice(7)));
+      }
+    });
+    return child;
+  });
+
+  // 4a. fallbackRequiresHandoff 且缺 resumeFallbackPrefix 时明确报错，不新建空线程
+  await assert.rejects(() => adapter.run({
+    sessionId: 's', turnId: 't-fail', cwd: nativeHome, executablePath: process.execPath,
+    externalSessionId: 'old-dsh-sess', permissionMode: 'standard', fallbackRequiresHandoff: true,
+    signal: new AbortController().signal, input: { content: 'hi' },
+  }, { emit: () => {}, bind: () => {}, approve: () => false }), /原会话无法续接/u);
+  assert.deepEqual(calls, []);
+
+  // 4b. 有 resumeFallbackPrefix 时安全新建并注入交接上下文
+  let fellBack = false;
+  const bound = [];
+  await adapter.run({
+    sessionId: 's', turnId: 't-new', cwd: nativeHome, executablePath: process.execPath,
+    externalSessionId: 'old-dsh-sess', permissionMode: 'standard',
+    resumeFallbackPrefix: '[交接历史] 上轮改了 a.ts',
+    signal: new AbortController().signal, input: { content: '继续' },
+  }, {
+    emit: () => {},
+    bind: id => bound.push(id),
+    approve: () => false,
+    resumeFallback: () => { fellBack = true; },
+  });
+  assert.equal(fellBack, true);
+  assert.deepEqual(bound, ['fresh-dsh-sess']);
+  assert.deepEqual(calls, ['session/new']);
+  assert.match(prompts[0] ?? '', /\[交接历史\] 上轮改了 a\.ts/u);
+
+  rmSync(nativeHome, { recursive: true, force: true });
 });
 
 test('checkSharedModel 验证 OpenAI Chat Completions 流式回复与工具调用往返', async t => {

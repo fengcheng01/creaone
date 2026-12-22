@@ -25,10 +25,14 @@ import {
   type AcpSharedModelRuntime,
   buildMimoSharedModelEnvironment,
   buildOpenCodeSharedModelEnvironment,
+  dshSessionPolicyMatches,
+  inspectDshPersistedSessionPolicy,
   isSupportedOpenCodeSharedModelVersion,
   openCodeSharedModelVersionError,
+  prepareDeepSeekHarnessNativeRuntime,
   prepareDeepSeekHarnessSharedModelRuntime,
   prepareOmpSharedModelRuntime,
+  resolveDshPermissionPolicy,
 } from './acp-shared-model.ts';
 import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
 import { modelOptions, resolveHarnessExecutable } from './registry.ts';
@@ -333,8 +337,10 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const command = string(raw.command) || string(raw.CommandLine) || string(raw.commandLine) || string(raw.cmd) ||
     (kind === 'execute' ? string(tool.rawInput) : '');
   const rawCwd = string(raw.cwd) || string(raw.Cwd);
-  const shell = kind === 'execute' || Boolean(command) || /^(?:bash|shell|run_shell|run_command)$/iu.test(named);
-  const write = ['edit', 'delete', 'move'].includes(kind);
+  const requestedSandboxPermission = string(raw.sandbox_permissions);
+  const shell = kind === 'execute' || Boolean(command) || /^(?:bash|shell|run_shell|run_command)$/iu.test(named || name);
+  const write = ['edit', 'delete', 'move'].includes(kind) ||
+    /^(?:write|edit|apply_patch|write_file|edit_file|create_file|delete_file|move_file)$/iu.test(name);
   const paths = [...new Set([
     ...records(tool.locations).map(location => string(location.path)),
     ...records(tool.content).filter(item => item.type === 'diff').map(item => string(item.path)),
@@ -346,14 +352,20 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const server = string(raw.serverName) || string(raw.mcpServerName) || string(meta.serverName) || string(meta.mcpServerName) ||
     /^mcp__(.+?)__/u.exec(named)?.[1] ||
     (named.startsWith(ORCHESTRATOR_MCP_NAME + '_') ? ORCHESTRATOR_MCP_NAME : '');
-  const read = !server && !shell && !write && ['read', 'search'].includes(kind);
+  const read = !server && !shell && !write && !requestedSandboxPermission && ['read', 'search'].includes(kind);
   let riskLevel: HarnessToolApproval['riskLevel'] = read ? 'L1' : write && !shell && !server && !unknownWrite ? 'L2' : 'L3';
   let outsideWorkspace = false;
   let hardDeny = false;
   let guardrail: HarnessToolApproval['guardrail'];
   let guardrailReason: string | undefined;
   let allowSession: boolean | undefined;
-  if (unknownWrite) {
+  if (requestedSandboxPermission === 'danger-full-access') {
+    riskLevel = 'L3';
+    outsideWorkspace = true;
+    allowSession = false;
+    guardrail = 'force_confirm';
+    guardrailReason = '工具请求完全访问权限（danger-full-access），须逐次确认';
+  } else if (unknownWrite) {
     allowSession = false;
     guardrail = 'force_confirm';
     guardrailReason = 'ACP 引擎未提供明确的写入文件路径，属于高风险操作，须逐次确认';
@@ -751,14 +763,15 @@ export class AcpAdapter implements HarnessAdapter {
     const reject = once('reject_once');
     if (!allow && !reject) return cancelled;
     let approved = false;
+    const requestedSandboxPermission = Boolean(string(object(tool.rawInput).sandbox_permissions));
     if (hardDeny) {
       approved = false;
     } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
-      approval.toolName !== 'run_shell' && !approval.writePaths) {
+      approval.toolName !== 'run_shell' && !approval.writePaths && !requestedSandboxPermission) {
       approved = true;
     } else if (allow && !((request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only' &&
       (approval.riskLevel !== 'L1' || Boolean(approval.writePaths?.length) ||
-        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace)))) {
+        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace) || requestedSandboxPermission))) {
       try { approved = await callbacks.approve({ callId, ...approval }, signal); } catch { /* 审批异常按拒绝处理。 */ }
     }
     if (signal.aborted) return cancelled;
@@ -860,6 +873,8 @@ export class AcpAdapter implements HarnessAdapter {
       let expectedSharedAcpModelId = '';
       let runtimeEnv: NodeJS.ProcessEnv | undefined;
       let sharedExtraArgs: string[] = [];
+      const dshPolicy = this.config.presetId === 'deepseek-harness' ? resolveDshPermissionPolicy(request) : undefined;
+      let dshHomeForResumeCheck: string | undefined;
       if (route) {
         if (this.config.presetId === 'mimo-code') {
           const shared = buildMimoSharedModelEnvironment(route, baseEnv);
@@ -876,10 +891,14 @@ export class AcpAdapter implements HarnessAdapter {
           expectedSharedAcpModelId = sharedRuntime.acpModelId;
           sharedExtraArgs = sharedRuntime.extraArgs;
         } else if (this.config.presetId === 'deepseek-harness') {
-          sharedRuntime = prepareDeepSeekHarnessSharedModelRuntime(route, baseEnv, this.config.sharedStateDir);
+          sharedRuntime = prepareDeepSeekHarnessSharedModelRuntime(route, baseEnv, this.config.sharedStateDir, {
+            cwd,
+            policy: dshPolicy,
+          });
           runtimeEnv = sharedRuntime.env;
           expectedSharedAcpModelId = sharedRuntime.acpModelId;
           sharedExtraArgs = sharedRuntime.extraArgs;
+          dshHomeForResumeCheck = sharedRuntime.dshHome;
         } else {
           throw new ApiError(40001, '该 ACP 引擎暂不支持 CreaOne 共享模型');
         }
@@ -889,6 +908,11 @@ export class AcpAdapter implements HarnessAdapter {
       } else if (this.config.presetId === 'gemini-cli') {
         geminiRuntime = prepareGeminiNotificationIsolation(baseEnv);
         runtimeEnv = geminiRuntime.env;
+      } else if (this.config.presetId === 'deepseek-harness' && dshPolicy) {
+        sharedRuntime = prepareDeepSeekHarnessNativeRuntime(baseEnv, cwd, dshPolicy);
+        runtimeEnv = sharedRuntime.env;
+        sharedExtraArgs = sharedRuntime.extraArgs;
+        dshHomeForResumeCheck = sharedRuntime.dshHome;
       }
       const extraArgs = [...acpRuntimeArgs(this.config, depth, isolatedGeminiDir), ...sharedExtraArgs];
       rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
@@ -915,7 +939,17 @@ export class AcpAdapter implements HarnessAdapter {
       let session: Record<string, unknown> = {};
       let resumed = false;
       let loadedAt = 0;
-      if (externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0)) {
+      let allowResume = Boolean(externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0));
+      if (allowResume && this.config.presetId === 'deepseek-harness' && dshPolicy && externalSessionId) {
+        // DSH 续接会话会沿用会话日志里记录的旧权限；不一致或无法确认时拒绝续接，安全新建并带入交接上下文。
+        const persisted = dshHomeForResumeCheck
+          ? inspectDshPersistedSessionPolicy(dshHomeForResumeCheck, externalSessionId)
+          : null;
+        if (!dshSessionPolicyMatches(persisted, dshPolicy)) {
+          allowResume = false;
+        }
+      }
+      if (allowResume && externalSessionId) {
         try {
           const resumeMethod = init.canLoad ? 'session/load' : 'session/resume';
           session = object(await rpc.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal, sessionCreateTimeout));

@@ -759,6 +759,7 @@ export class SessionRouter {
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
       providerId: providerId ?? undefined,
       ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
+      permissionMode: input.permissionMode ?? session.permissionMode,
       externalSessionId,
       depth: 0,
     };
