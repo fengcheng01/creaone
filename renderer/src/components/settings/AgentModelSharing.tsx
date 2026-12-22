@@ -20,6 +20,8 @@ const harnessProtocol: Partial<Record<HarnessId, AgentModelProtocol>> = {
   pi: "anthropic-messages",
   "mimo-code": "openai-chat-completions",
   opencode: "openai-chat-completions",
+  omp: "openai-chat-completions",
+  "deepseek-harness": "openai-chat-completions",
 };
 
 const protocolLabels: Record<AgentModelProtocol, string> = {
@@ -208,7 +210,7 @@ export const AgentModelSharing: React.FC = () => {
             <span className="source-tag">密钥仅留在宿主</span>
           </div>
           <p>
-            让 Claude Code、Codex、Pi Agent、MiMo Code 和 OpenCode（1.x）直接复用「模型服务」中的供应商；
+            让 Claude Code、Codex、Pi Agent、MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 直接复用「模型服务」中的供应商；
             协议不兼容时由 CreaOne 自动转换，每次运行使用独立短票据。
           </p>
         </div>
@@ -313,6 +315,11 @@ export const AgentModelSharing: React.FC = () => {
               {openCodeVersionReason && (
                 <div className="agent-model-test-fail" style={{ fontSize: 12, marginTop: 4 }}>
                   {openCodeVersionReason}
+                </div>
+              )}
+              {id === "deepseek-harness" && (
+                <div className="agent-model-form-help" style={{ fontSize: 12, marginTop: 4 }}>
+                  共享模式使用独立的隔离 DSH_HOME（不复用原生凭据目录），原有原生 ACP 插件不会自动继承。
                 </div>
               )}
               {checkKey && testResults[checkKey] && (

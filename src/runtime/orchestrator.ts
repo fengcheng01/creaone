@@ -767,6 +767,7 @@ export class OrchestratorEngine {
           validationGrants: [...(work.validationGrants ?? [])] },
         modelId: modelId || undefined, providerId: work.providerId, executablePath: work.executablePath,
         reasoning: work.reasoning,
+        permissionMode: this.store.session(sessionId).permissionMode,
         systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
             ? '全程只读。优先直接使用 read_file 阅读文件；如运行终端检索，可使用工作区内静态只读命令。只读管道、&&/|| 和丢弃输出重定向会按安全策略自动放行；禁止使用变量或命令替换、动态求值、写文件重定向和越界路径。个别工具被拒时，请改用允许的只读工具继续完成分析并务必输出完整回复。'

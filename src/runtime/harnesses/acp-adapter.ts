@@ -22,8 +22,17 @@ import {
   ompUpgradeMessage, ompVersionFromOutput, ompVersionOlderThan,
 } from './omp-acp.ts';
 import {
-  buildMimoSharedModelEnvironment, buildOpenCodeSharedModelEnvironment,
-  isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
+  type AcpSharedModelRuntime,
+  buildMimoSharedModelEnvironment,
+  buildOpenCodeSharedModelEnvironment,
+  dshSessionPolicyMatches,
+  inspectDshPersistedSessionPolicy,
+  isSupportedOpenCodeSharedModelVersion,
+  openCodeSharedModelVersionError,
+  prepareDeepSeekHarnessNativeRuntime,
+  prepareDeepSeekHarnessSharedModelRuntime,
+  prepareOmpSharedModelRuntime,
+  resolveDshPermissionPolicy,
 } from './acp-shared-model.ts';
 import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
 import { modelOptions, resolveHarnessExecutable } from './registry.ts';
@@ -64,6 +73,8 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
 type AcpConfig = Pick<Required<UpdateHarnessConfigInput>, 'name' | 'command' | 'args'> & {
   id: string; presetId?: string; envKeys?: string[]; readEnv?: () => Record<string, string>;
   initializeTimeoutMs?: number;
+  /** 共享模型模式下持久化会话目录（仅存放会话历史，不写入密钥或票据）。 */
+  sharedStateDir?: string;
 };
 type ProcessFactory = (executable: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
 type RpcHandlers = ConstructorParameters<typeof JsonRpcStdio>[1];
@@ -247,9 +258,16 @@ export function extractAcpModels(session: Record<string, unknown>): { models: Ha
 }
 
 /** 创建随 CreaOne 随附启用的内置 ACP 引擎实例。 */
-export function createBuiltinAcpHarnesses(): AcpAdapter[] {
+export function createBuiltinAcpHarnesses(sharedStateRoot?: string): AcpAdapter[] {
   return [
-    new AcpAdapter({ id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh', args: ['--profile', 'acp'], presetId: 'deepseek-harness' }),
+    new AcpAdapter({
+      id: 'deepseek-harness',
+      name: 'DeepSeek Harness',
+      command: 'dsh',
+      args: ['--profile', 'acp'],
+      presetId: 'deepseek-harness',
+      ...(sharedStateRoot ? { sharedStateDir: join(sharedStateRoot, 'dsh-shared-home') } : {}),
+    }),
     new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: 'opencode', args: ['acp'], presetId: 'opencode' }),
     new AcpAdapter({ id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['--pure', 'acp'], presetId: 'mimo-code' }),
     new AcpAdapter({ id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], presetId: 'antigravity' }),
@@ -259,7 +277,14 @@ export function createBuiltinAcpHarnesses(): AcpAdapter[] {
     new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
     // Oh My Pi：与 Pi Agent 并列的独立入口，未安装也保留卡片（未安装、未登录、握手失败、就绪分别显示）。
     // 不进默认编排模板，不自动安装，不替代手动添加的 acp-* 实例。
-    new AcpAdapter({ id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' }),
+    new AcpAdapter({
+      id: 'omp',
+      name: 'Oh My Pi (ACP)',
+      command: 'omp',
+      args: [...OMP_ACP_ARGS],
+      presetId: 'omp',
+      ...(sharedStateRoot ? { sharedStateDir: join(sharedStateRoot, 'omp-shared-sessions') } : {}),
+    }),
   ];
 }
 
@@ -312,8 +337,10 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const command = string(raw.command) || string(raw.CommandLine) || string(raw.commandLine) || string(raw.cmd) ||
     (kind === 'execute' ? string(tool.rawInput) : '');
   const rawCwd = string(raw.cwd) || string(raw.Cwd);
-  const shell = kind === 'execute' || Boolean(command) || /^(?:bash|shell|run_shell|run_command)$/iu.test(named);
-  const write = ['edit', 'delete', 'move'].includes(kind);
+  const requestedSandboxPermission = string(raw.sandbox_permissions);
+  const shell = kind === 'execute' || Boolean(command) || /^(?:bash|shell|run_shell|run_command)$/iu.test(named || name);
+  const write = ['edit', 'delete', 'move'].includes(kind) ||
+    /^(?:write|edit|apply_patch|write_file|edit_file|create_file|delete_file|move_file)$/iu.test(name);
   const paths = [...new Set([
     ...records(tool.locations).map(location => string(location.path)),
     ...records(tool.content).filter(item => item.type === 'diff').map(item => string(item.path)),
@@ -325,14 +352,20 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const server = string(raw.serverName) || string(raw.mcpServerName) || string(meta.serverName) || string(meta.mcpServerName) ||
     /^mcp__(.+?)__/u.exec(named)?.[1] ||
     (named.startsWith(ORCHESTRATOR_MCP_NAME + '_') ? ORCHESTRATOR_MCP_NAME : '');
-  const read = !server && !shell && !write && ['read', 'search'].includes(kind);
+  const read = !server && !shell && !write && !requestedSandboxPermission && ['read', 'search'].includes(kind);
   let riskLevel: HarnessToolApproval['riskLevel'] = read ? 'L1' : write && !shell && !server && !unknownWrite ? 'L2' : 'L3';
   let outsideWorkspace = false;
   let hardDeny = false;
   let guardrail: HarnessToolApproval['guardrail'];
   let guardrailReason: string | undefined;
   let allowSession: boolean | undefined;
-  if (unknownWrite) {
+  if (requestedSandboxPermission === 'danger-full-access') {
+    riskLevel = 'L3';
+    outsideWorkspace = true;
+    allowSession = false;
+    guardrail = 'force_confirm';
+    guardrailReason = '工具请求完全访问权限（danger-full-access），须逐次确认';
+  } else if (unknownWrite) {
     allowSession = false;
     guardrail = 'force_confirm';
     guardrailReason = 'ACP 引擎未提供明确的写入文件路径，属于高风险操作，须逐次确认';
@@ -730,14 +763,15 @@ export class AcpAdapter implements HarnessAdapter {
     const reject = once('reject_once');
     if (!allow && !reject) return cancelled;
     let approved = false;
+    const requestedSandboxPermission = Boolean(string(object(tool.rawInput).sandbox_permissions));
     if (hardDeny) {
       approved = false;
     } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
-      approval.toolName !== 'run_shell' && !approval.writePaths) {
+      approval.toolName !== 'run_shell' && !approval.writePaths && !requestedSandboxPermission) {
       approved = true;
     } else if (allow && !((request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only' &&
       (approval.riskLevel !== 'L1' || Boolean(approval.writePaths?.length) ||
-        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace)))) {
+        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace) || requestedSandboxPermission))) {
       try { approved = await callbacks.approve({ callId, ...approval }, signal); } catch { /* 审批异常按拒绝处理。 */ }
     }
     if (signal.aborted) return cancelled;
@@ -760,6 +794,7 @@ export class AcpAdapter implements HarnessAdapter {
     let isolatedGeminiDir: string | undefined;
     let openCodeRuntime: ReturnType<typeof prepareOpenCodeNotificationIsolation> | undefined;
     let geminiRuntime: ReturnType<typeof prepareGeminiNotificationIsolation> | undefined;
+    let sharedRuntime: AcpSharedModelRuntime | undefined;
     let sessionId = '';
     let prompting = false;
     let delivered = false;
@@ -837,6 +872,9 @@ export class AcpAdapter implements HarnessAdapter {
       }
       let expectedSharedAcpModelId = '';
       let runtimeEnv: NodeJS.ProcessEnv | undefined;
+      let sharedExtraArgs: string[] = [];
+      const dshPolicy = this.config.presetId === 'deepseek-harness' ? resolveDshPermissionPolicy(request) : undefined;
+      let dshHomeForResumeCheck: string | undefined;
       if (route) {
         if (this.config.presetId === 'mimo-code') {
           const shared = buildMimoSharedModelEnvironment(route, baseEnv);
@@ -847,6 +885,20 @@ export class AcpAdapter implements HarnessAdapter {
           const shared = buildOpenCodeSharedModelEnvironment(route, openCodeRuntime.env);
           runtimeEnv = shared.env;
           expectedSharedAcpModelId = shared.acpModelId;
+        } else if (this.config.presetId === 'omp') {
+          sharedRuntime = prepareOmpSharedModelRuntime(route, baseEnv, this.config.sharedStateDir);
+          runtimeEnv = sharedRuntime.env;
+          expectedSharedAcpModelId = sharedRuntime.acpModelId;
+          sharedExtraArgs = sharedRuntime.extraArgs;
+        } else if (this.config.presetId === 'deepseek-harness') {
+          sharedRuntime = prepareDeepSeekHarnessSharedModelRuntime(route, baseEnv, this.config.sharedStateDir, {
+            cwd,
+            policy: dshPolicy,
+          });
+          runtimeEnv = sharedRuntime.env;
+          expectedSharedAcpModelId = sharedRuntime.acpModelId;
+          sharedExtraArgs = sharedRuntime.extraArgs;
+          dshHomeForResumeCheck = sharedRuntime.dshHome;
         } else {
           throw new ApiError(40001, '该 ACP 引擎暂不支持 CreaOne 共享模型');
         }
@@ -856,8 +908,13 @@ export class AcpAdapter implements HarnessAdapter {
       } else if (this.config.presetId === 'gemini-cli') {
         geminiRuntime = prepareGeminiNotificationIsolation(baseEnv);
         runtimeEnv = geminiRuntime.env;
+      } else if (this.config.presetId === 'deepseek-harness' && dshPolicy) {
+        sharedRuntime = prepareDeepSeekHarnessNativeRuntime(baseEnv, cwd, dshPolicy);
+        runtimeEnv = sharedRuntime.env;
+        sharedExtraArgs = sharedRuntime.extraArgs;
+        dshHomeForResumeCheck = sharedRuntime.dshHome;
       }
-      const extraArgs = acpRuntimeArgs(this.config, depth, isolatedGeminiDir);
+      const extraArgs = [...acpRuntimeArgs(this.config, depth, isolatedGeminiDir), ...sharedExtraArgs];
       rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
       let init: Awaited<ReturnType<AcpAdapter['initialize']>>;
       try {
@@ -882,7 +939,17 @@ export class AcpAdapter implements HarnessAdapter {
       let session: Record<string, unknown> = {};
       let resumed = false;
       let loadedAt = 0;
-      if (externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0)) {
+      let allowResume = Boolean(externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0));
+      if (allowResume && this.config.presetId === 'deepseek-harness' && dshPolicy && externalSessionId) {
+        // DSH 续接会话会沿用会话日志里记录的旧权限；不一致或无法确认时拒绝续接，安全新建并带入交接上下文。
+        const persisted = dshHomeForResumeCheck
+          ? inspectDshPersistedSessionPolicy(dshHomeForResumeCheck, externalSessionId)
+          : null;
+        if (!dshSessionPolicyMatches(persisted, dshPolicy)) {
+          allowResume = false;
+        }
+      }
+      if (allowResume && externalSessionId) {
         try {
           const resumeMethod = init.canLoad ? 'session/load' : 'session/resume';
           session = object(await rpc.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal, sessionCreateTimeout));
@@ -913,7 +980,8 @@ export class AcpAdapter implements HarnessAdapter {
       if (route && expectedSharedAcpModelId) {
         const { selection, currentModelId, values } = acpSessionModelValues(session);
         const normalize = (value: string) => value.replaceAll('\\', '/');
-        const matched = values.find(value => normalize(value) === normalize(expectedSharedAcpModelId));
+        const matched = values.find(value => value === expectedSharedAcpModelId)
+          ?? values.find(value => normalize(value) === normalize(expectedSharedAcpModelId));
         if (!matched) {
           throw new ApiError(
             40901,
@@ -921,7 +989,7 @@ export class AcpAdapter implements HarnessAdapter {
           );
         }
         const initialCurrentModelId = currentModelId || extractConfirmedAcpModel(session);
-        if (normalize(initialCurrentModelId) !== normalize(matched)) {
+        if (initialCurrentModelId !== matched && normalize(initialCurrentModelId) !== normalize(matched)) {
           observedAcpModelId = '';
           const setResult = selection && selection.id
             ? object(await rpc.request(
@@ -938,7 +1006,7 @@ export class AcpAdapter implements HarnessAdapter {
             ));
           // 切勿使用 session/load 复核（OpenCode 1.2.15 会把内存会话重置回默认模型），仅采信切换响应或切换期间通知。
           const confirmedModelId = extractConfirmedAcpModel(setResult) || observedAcpModelId;
-          if (!confirmedModelId || normalize(confirmedModelId) !== normalize(matched)) {
+          if (!confirmedModelId || (confirmedModelId !== matched && normalize(confirmedModelId) !== normalize(matched))) {
             const actualDetail = confirmedModelId
               ? `实际仍选中「${confirmedModelId}」`
               : '未返回可核验的实际生效模型';
@@ -996,22 +1064,39 @@ export class AcpAdapter implements HarnessAdapter {
         try {
           accepted = await sendPrompt();
         } catch (error) {
-          if (route) {
-            const diagnostic = stderrDiagnostic(connection.recentStderr(600));
-            throw acpSharedModelFailure(this.name, route, error, diagnostic);
-          }
-          // MiMo 的结构化鉴权失败（401/403、invalid api key 等）按固定文案提示；
-          // 原始详情经脱敏限长后仅作诊断，不展示密钥。
-          if (this.mimo && providerErrorKind(error) === 'auth_failed') {
-            const diagnostic = stderrDiagnostic(connection.recentStderr(600));
-            throw new ApiError(40301, '请运行 mimo auth login，或为当前模型配置凭据' +
-              (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
-          }
-          // 提示尚未开始就被拒为「会话不存在」，且刚续接不久：等引擎完成登记后重发一次，其余情况按原错误处理。
+          // 提示尚未开始就被拒为「会话不存在」，且刚续接不久（例如 OMP session/load 后登记窗口）：
+          // 先等引擎完成登记并重发一次；重发仍失败或不属于此情况，再按共享模型或原生错误归因。
           const code = (error as { rpcCode?: unknown } | null)?.rpcCode;
-          if (!resumed || code !== resourceNotFound || Date.now() - loadedAt > resumeGraceWindow) throw error;
-          await pause(resumeGraceDelay, promptSignal.signal);
-          accepted = await sendPrompt();
+          if (resumed && code === resourceNotFound && Date.now() - loadedAt <= resumeGraceWindow) {
+            await pause(resumeGraceDelay, promptSignal.signal);
+            try {
+              accepted = await sendPrompt();
+            } catch (retryError) {
+              if (route) {
+                const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+                throw acpSharedModelFailure(this.name, route, retryError, diagnostic);
+              }
+              if (this.mimo && providerErrorKind(retryError) === 'auth_failed') {
+                const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+                throw new ApiError(40301, '请运行 mimo auth login，或为当前模型配置凭据' +
+                  (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
+              }
+              throw retryError;
+            }
+          } else {
+            if (route) {
+              const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+              throw acpSharedModelFailure(this.name, route, error, diagnostic);
+            }
+            // MiMo 的结构化鉴权失败（401/403、invalid api key 等）按固定文案提示；
+            // 原始详情经脱敏限长后仅作诊断，不展示密钥。
+            if (this.mimo && providerErrorKind(error) === 'auth_failed') {
+              const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+              throw new ApiError(40301, '请运行 mimo auth login，或为当前模型配置凭据' +
+                (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
+            }
+            throw error;
+          }
         }
         const promptResult = object(accepted);
         signal.throwIfAborted();
@@ -1059,6 +1144,7 @@ export class AcpAdapter implements HarnessAdapter {
         }
         await openCodeRuntime?.dispose();
         await geminiRuntime?.dispose();
+        await sharedRuntime?.dispose();
       }
     }
   }

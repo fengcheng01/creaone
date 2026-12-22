@@ -2853,7 +2853,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return "default";
     }
     if (activeHarnessInfo.sharedConnectionId) return "creaone";
-    return ["claude-code", "codex", "opencode", "mimo-code"].includes(activeHarness)
+    return ["claude-code", "codex", "opencode", "mimo-code", "omp", "deepseek-harness"].includes(activeHarness)
       || !activeHarnessInfo.defaultModel ? "default" : "native";
   }, [
     activeHarness,
@@ -5222,7 +5222,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           (explicitRoute?.providerId ? "creaone" as const
             : explicitModel || modelId ? "native" as const
             : targetInfo?.sharedConnectionId ? "creaone" as const
-            : ["claude-code", "codex", "opencode"].includes(harnessId)
+            : ["claude-code", "codex", "opencode", "mimo-code", "omp", "deepseek-harness"].includes(harnessId)
               || !targetInfo?.defaultModel ? "default" as const : "native" as const);
       const resolvedProviderId = harnessId === "creaone-native"
         ? parsedNative?.providerId
