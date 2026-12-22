@@ -187,6 +187,21 @@ export class GitWorktrees {
     await git(repoRoot, ['update-ref', this.candidateRef(worktreePath), candidateTree]);
   }
 
+  /** 任务完成时登记的 Agent 候选树（diffWorktree 写入的引用）；没有改动时为 null。 */
+  readyTree(repoRoot: string, worktreePath: string) {
+    return this.agentCandidateTree(repoRoot, worktreePath);
+  }
+
+  /** 两棵树之间有差异的路径：只比对树对象，不读取工作树，供采纳前复核冻结的真实 Diff。 */
+  async changedPaths(repoRoot: string, beforeTree: string, afterTree: string) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(beforeTree) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(afterTree)) throw denied();
+    const [before, after] = await Promise.all([entries(repoRoot, beforeTree), entries(repoRoot, afterTree)]);
+    return [...new Set([...before.keys(), ...after.keys()])].filter(path => {
+      const original = before.get(path), next = after.get(path);
+      return original?.hash !== next?.hash || original?.mode !== next?.mode;
+    });
+  }
+
   async diffWorktree(worktreePath: string, baseTree: string) {
     const after = await this.worktreeTree(worktreePath, baseTree);
     const files = await changedFiles(worktreePath, baseTree, after, '二进制文件，可采纳工作树版本');

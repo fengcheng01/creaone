@@ -5,10 +5,15 @@ import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
-  AgentTaskDraft, AgentTaskRecord, CancelTaskResult, DiscardTaskResult, DraftPreview, DraftSubmitInput, DraftSubmitResult,
-  HarnessId, MergeFileState, MergeTaskResult, ProjectActionId, Publish, ReasoningLevel, Session, ToolGroupId,
-  WorkflowModelBinding, WorkflowTraceEntry, WorkflowValidationResult,
+  AgentTaskDraft, AgentTaskRecord, AgentTaskUsageSummary, AutonomousTurnSnapshot, CancelTaskResult, CollaborationMode,
+  DiscardTaskResult, DraftPreview, DraftSubmitInput, DraftSubmitResult, HarnessId, MergeFileState, MergeTaskResult,
+  OrchestratorAgentOption, ProjectActionId, Publish, ReasoningLevel, Session, ToolGroupId, WorkflowModelBinding,
+  WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
+import {
+  AutonomousSlots, canWriteWorker, findOutOfScopeFiles, normalizeFileScope, operationFingerprint, poolAllows, scopeOverlaps,
+  SESSION_WORKER_LIMIT,
+} from './autonomous-collaboration.ts';
 import { classifyDraftFiles, detectSecret, draftPreviewDigest, maxSecretScanBytes } from './task-draft.ts';
 import type { TreeEntry } from './task-draft.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -51,6 +56,10 @@ export interface OrchestratorContext {
   captureWorkspaceDiff?: boolean;
   /** 本轮按需加载的工具组：只增加 CreaOne 提供的工具，每个工具仍走原有审批。 */
   toolGroups?: readonly ToolGroupId[];
+  /** 普通聊天自主协同的轮次级冻结快照；固定编排与自由 DAG 的派单不带此字段。 */
+  autonomousSnapshot?: AutonomousTurnSnapshot;
+  /** 由快照派生并经引擎池解析后的实际模式；派生字段，便于入口守卫直接判断。 */
+  collaborationMode?: CollaborationMode;
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -59,6 +68,10 @@ export const dispatchTaskSchema = z.strictObject({
   taskPrompt: z.string().trim().min(1).max(64_000), mode: agentTaskModeSchema.default('read_only'),
   modelId: z.string().max(256).optional(), useWorktree: z.boolean().optional(),
   reasoning: reasoningLevelSchema.optional(),
+  /** 声明允许涉及的文件或目录范围；仅为意图约束而非沙箱，服务端会结合规范化真实 Diff 核查越界。 */
+  fileScope: z.array(z.string().trim().min(1).max(260)).max(50).optional(),
+  /** 声明前置依赖的 taskId；必须归属同一父轮次与工作区，且满足产物可见性要求。 */
+  dependsOnTaskIds: z.array(idSchema).max(10).optional(),
 });
 export const waitTasksSchema = z.strictObject({
   taskIds: z.array(idSchema).min(1).max(100).optional(),
@@ -68,7 +81,6 @@ export const taskIdSchema = z.strictObject({ taskId: idSchema });
 type DispatchInput = z.input<typeof dispatchTaskSchema>;
 type WaitInput = z.input<typeof waitTasksSchema>;
 
-const workerLimit = 4;
 // 正式任务结果不再复用实时预览的截断缓冲。保留完整结果，超过安全上限时明确失败，
 // 避免把缺少开头的片段交给审批或下游阶段。
 const maxTaskOutputCharacters = 1_000_000;
@@ -76,6 +88,7 @@ const pending = (task: AgentTaskRecord) => task.status === 'queued' || task.stat
 const now = () => new Date().toISOString();
 const notFound = () => new ApiError(40401, '派单任务不存在');
 const unavailable = () => new ApiError(40301, '仅当前活跃的 Master 轮次可调用编排工具');
+const singleModeDenied = () => new ApiError(40301, '当前轮次为单 Agent 模式，禁止自动派单');
 const clearedWorktree = { worktreePath: null, worktreeBranch: null, baseTree: null };
 type Work = {
   task: StoredAgentTask;
@@ -102,6 +115,10 @@ type Work = {
   dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
   persistenceError?: TaskPersistenceError;
+  /** 普通聊天自主协同 Worker：占用本轮共享并发名额，并受冻结引擎策略与范围约束。 */
+  autonomous?: { snapshot: AutonomousTurnSnapshot; slotHeld: boolean };
+  /** 本次运行内累计的审批等待次数；终态落库时与 usage 一起持久化。 */
+  approvalCount: number;
 };
 
 class TaskPersistenceError extends Error {
@@ -267,6 +284,10 @@ export class OrchestratorEngine {
   private readonly discarding = new Map<string, Promise<DiscardTaskResult>>();
   /** 适配器超过停止宽限期仍未退出时，保留工作树直到适配器给出退出确认。 */
   private readonly awaitingWorkerExit = new Map<string, Promise<void>>();
+  /** 普通聊天自主协同在本轮共用的并发名额：Worker 与内置 spawn_subagent 共同受限。 */
+  private readonly autonomousSlots = new AutonomousSlots(SESSION_WORKER_LIMIT);
+  /** 同一轮次内用户明确拒绝过的操作指纹；等价的重试不再弹审批，直接拒绝。 */
+  private readonly deniedOperations = new Map<string, Set<string>>();
   private closed = false;
 
   constructor(options: Options) {
@@ -282,11 +303,20 @@ export class OrchestratorEngine {
     }
   }
 
-  async listAgents(ctx?: OrchestratorContext) {
+  async listAgents(ctx?: OrchestratorContext): Promise<OrchestratorAgentOption[]> {
     if (ctx) this.assertMaster(ctx);
     const agents = await this.options.registry.list();
-    return agents.map(({ id, name, available, authenticated, defaultModel, capabilities }) =>
+    const base = agents.map(({ id, name, available, authenticated, defaultModel, capabilities }) =>
       ({ id, name, available, authenticated, defaultModel, capabilities }));
+    // 固定编排与自由 DAG 的派单不带冻结快照，沿用完整列表。
+    const snapshot = ctx?.autonomousSnapshot;
+    if (!snapshot) return base;
+    return base.map(agent => ({
+      ...agent,
+      // 单 Agent 模式（含引擎池为空时的降级）下任何引擎都不对自主协同开放。
+      enabledForAutonomous: ctx!.collaborationMode !== 'single' && poolAllows(snapshot, agent.id) && agent.available && agent.authenticated,
+      canWriteWorker: canWriteWorker(agent.capabilities),
+    }));
   }
 
   private ownedTask(sessionId: string, taskId: string) {
@@ -296,6 +326,39 @@ export class OrchestratorEngine {
     return task;
   }
 
+  /** 登记本轮被用户明确拒绝的操作；主 Agent 自身被拒的工具调用与 Worker 的审批都经这里记录。 */
+  noteDeniedOperation(sessionId: string, turnId: string, fingerprint: string | undefined) {
+    if (!fingerprint) return;
+    let denied = this.deniedOperations.get(sessionId);
+    if (!denied) this.deniedOperations.set(sessionId, denied = new Set());
+    // 拒绝事实只在同一轮次内生效：新一轮首次登记时清掉上一轮的指纹。
+    const prefix = turnId + ':';
+    if (denied.size && ![...denied].some(key => key.startsWith(prefix))) denied.clear();
+    denied.add(prefix + fingerprint);
+  }
+
+  wasDeniedInTurn(sessionId: string, turnId: string, fingerprint: string | undefined) {
+    return Boolean(fingerprint && this.deniedOperations.get(sessionId)?.has(turnId + ':' + fingerprint));
+  }
+
+  private forgetDenials(sessionId: string) {
+    this.deniedOperations.delete(sessionId);
+    this.autonomousSlots.forget(sessionId);
+  }
+
+  /** 本轮是否仍有排队或运行的 Worker；供主 Agent 终态收口与轮次终态载荷使用。 */
+  unfinishedTaskCount(sessionId: string, turnId?: string) {
+    return [...this.active.values()].filter(work => work.task.sessionId === sessionId && pending(work.task)
+      && (!turnId || work.task.parentTurnId === turnId)).length;
+  }
+
+  /** 内置 spawn_subagent 与自主协同 Worker 共用本轮并发名额；固定编排轮次不占用，直接放行。 */
+  acquireAutonomousSlot(ctx: OrchestratorContext, signal: AbortSignal): Promise<() => void> | undefined {
+    const snapshot = ctx.autonomousSnapshot;
+    if (!snapshot || ctx.collaborationMode === 'single') return undefined;
+    return this.autonomousSlots.acquire(ctx.sessionId, ctx.turnId, this.autonomousSlots.limit(snapshot), signal);
+  }
+
   dispatchTask(ctx: OrchestratorContext, raw: DispatchInput, authorization?: {
     validationGrants?: readonly WorkerValidationGrant[];
     /** 仅由服务器侧冻结的编排计划传入，不能从派单工具参数设置。 */
@@ -303,7 +366,13 @@ export class OrchestratorEngine {
     modelBinding?: WorkflowModelBinding;
   }) {
     this.assertMaster(ctx);
-    const { workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
+    if (ctx.collaborationMode === 'single') throw singleModeDenied();
+    const {
+      workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning, fileScope, dependsOnTaskIds,
+    } = dispatchTaskSchema.parse(raw);
+    // 普通聊天的自主协同派单：受冻结引擎策略、范围与依赖守卫约束；固定编排与自由 DAG 的派单沿用原语义。
+    const snapshot = ctx.autonomousSnapshot;
+    const autonomous = snapshot && !authorization ? snapshot : undefined;
     let modelId = requestedModelId;
     const adapter = this.options.registry.get(workerHarness);
     if (mode === 'workspace_write' && adapter.capabilities?.writesBypassApproval === true) {
@@ -314,10 +383,16 @@ export class OrchestratorEngine {
       throw new ApiError(40301, '该引擎暂不承担写入型 Worker：受限预设只约束引擎自带的写入工具，不是沙箱。'
         + '请以只读模式派单，或改用其它引擎');
     }
+    if (autonomous && !poolAllows(autonomous, workerHarness)) {
+      throw new ApiError(40301, autonomous.enabledHarnesses.length
+        ? `引擎「${workerHarness}」不在本轮可用的引擎池内，请改用：${autonomous.enabledHarnesses.join('、')}`
+        : '本轮没有选择任何可用引擎，自主协同已降级为单 Agent 模式，禁止自动派单');
+    }
     const session = this.store.session(ctx.sessionId);
     const { rootPath } = this.store.workspace(session.workspaceId);
     const cwd = rootPath ?? hostHomeDirectory();
-    const repo = mode === 'workspace_write' && useWorktree !== false && session.workspaceKind === 'coding'
+    const preferWorktree = !autonomous || autonomous.preferWorktreeForWrites;
+    const repo = mode === 'workspace_write' && useWorktree !== false && preferWorktree && session.workspaceKind === 'coding'
       ? detectGitRepo(rootPath) : null;
     const config = this.store.harnessConfig(workerHarness);
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
@@ -336,6 +411,9 @@ export class OrchestratorEngine {
         : authorization?.modelConnectionId ?? sharedConfig?.sharedConnectionId;
       if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
     }
+    // 范围规范化、并发写重叠与依赖守卫只针对自主协同派单。
+    const normalizedScope = autonomous
+      ? this.guardAutonomousDispatch(ctx, { mode, role, fileScope, dependsOnTaskIds }, { rootPath, repo }) : undefined;
     const execOptions = { excludedRoots: rootPath ? [rootPath] : [] };
     let executablePath: string | null | undefined;
     let resolveExecutable: Work['resolveExecutable'];
@@ -363,6 +441,7 @@ export class OrchestratorEngine {
       const record = this.store.createAgentTask({
         id: randomUUID(), sessionId: session.id, parentTurnId: ctx.turnId, masterHarness: ctx.masterHarness,
         workerHarness, role, taskPrompt, mode, modelId: modelId ?? config?.defaultModel ?? '',
+        ...(normalizedScope && { fileScope: normalizedScope }),
       });
       this.store.append(session.id, 'tool', 'task_dispatched', this.turnEvent(record));
       return record;
@@ -376,7 +455,9 @@ export class OrchestratorEngine {
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
       controller, pendingValidationCalls: new Map(), validationResults: [],
       dynamicProbes: { seen: new Set(), locked: false },
-      done: Promise.withResolvers<void>() };
+      done: Promise.withResolvers<void>(), approvalCount: 0,
+      ...(autonomous && { autonomous: { snapshot: autonomous, slotHeld: false } }),
+    };
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
     // 宽限退出流程收尾，避免上层已经返回“已取消”，后台模型或可写工具还在继续。
     const stopWithParent = () => { void this.cancel(work); };
@@ -401,11 +482,78 @@ export class OrchestratorEngine {
     return { sessionId: task.sessionId, turnId: task.parentTurnId, task: publicAgentTask(task) };
   }
 
+  /**
+   * 自主协同派单的守卫：拒绝防绕过、范围规范化、并发写重叠、非 Git 单写、依赖归属与产物可见性。
+   * 返回规范化后的 fileScope（未声明时为 undefined）。
+   */
+  private guardAutonomousDispatch(
+    ctx: OrchestratorContext, input: { mode: AgentTaskRecord['mode']; role: string; fileScope?: string[]; dependsOnTaskIds?: string[] },
+    roots: { rootPath: string | null; repo: string | null },
+  ): string[] | undefined {
+    const { sessionId, turnId } = ctx;
+    const label = (task: AgentTaskRecord) => `「${task.role}」`;
+    // 用户明确拒绝过的角色不得在同轮次改派重试。
+    if (this.store.agentTasks(sessionId).some(task => task.parentTurnId === turnId && task.denialReason === 'user_denied'
+      && task.role === input.role)) {
+      throw new ApiError(40301, `用户已拒绝「${input.role}」的操作，本轮不得改派子 Agent 或自行执行等价操作`);
+    }
+    let scope: string[] | undefined;
+    if (input.fileScope?.length) {
+      if (!roots.rootPath) throw new ApiError(40001, '个人空间没有工作区根目录，无法声明 fileScope');
+      scope = normalizeFileScope(input.fileScope, {
+        workspaceRoot: roots.rootPath, repoRoot: roots.repo ?? detectGitRepo(roots.rootPath) ?? roots.rootPath,
+      });
+    } else if (input.mode === 'workspace_write') {
+      throw new ApiError(40001, '自主协同的写入任务必须声明 fileScope（允许修改的文件或目录）');
+    }
+    const writes = [...this.active.values()].filter(work => work.task.sessionId === sessionId
+      && work.task.mode === 'workspace_write' && pending(work.task));
+    if (input.mode === 'workspace_write') {
+      for (const work of writes) {
+        const conflict = scope && work.task.fileScope
+          ? scopeOverlaps(scope, work.task.fileScope)
+          : { left: scope?.[0] ?? '*', right: work.task.fileScope?.[0] ?? '*' };
+        if (conflict) {
+          throw new ApiError(40901, `与正在执行的写入任务${label(work.task)}的范围重叠（${conflict.left} / ${conflict.right}），请改为串行或收窄范围`);
+        }
+      }
+      // 直接写入主工作区的任务没有隔离：非 Git 目录或显式关闭工作树时同时只允许一个写 Worker。
+      if (!roots.repo && writes.some(work => !work.repo)) {
+        throw new ApiError(40901, '非 Git 工作区同时只能有一个写入型 Worker，请等待当前写入任务结束');
+      }
+    }
+    if (input.dependsOnTaskIds?.length) {
+      for (const id of [...new Set(input.dependsOnTaskIds)]) {
+        const task = this.ownedTask(sessionId, id);
+        if (task.parentTurnId !== turnId) throw new ApiError(40301, `依赖任务${label(task)}不属于本轮，已拒绝跨轮次引用`);
+        if (task.denialReason === 'user_denied') throw new ApiError(40301, `依赖任务${label(task)}的操作已被用户拒绝，不能继续派单`);
+        if (pending(task)) throw new ApiError(40901, `依赖任务${label(task)}尚未结束，请先 wait_tasks`);
+        if (task.status === 'failed' || task.status === 'cancelled') {
+          throw new ApiError(40901, `依赖任务${label(task)}已${task.status === 'failed' ? '失败' : '中止'}，请先决定处理策略`);
+        }
+        // 依赖完成不等于文件可见：独立 Worktree 的改动在采纳合入前不在主工作区里。
+        if (task.mode === 'workspace_write' && task.worktreePath && task.status !== 'merged') {
+          throw new ApiError(40901, `依赖任务${label(task)}的改动仍在独立 Worktree 中，尚未采纳合入主工作区；`
+            + '请等用户采纳后再派单，或在 taskPrompt 中直接传入已冻结的差异文本供只读分析');
+        }
+      }
+    }
+    return scope;
+  }
+
   private schedule(sessionId: string) {
     if (this.closed || this.stopping.has(sessionId)) return;
     const work = [...this.active.values()].filter(item => item.task.sessionId === sessionId);
-    const slots = workerLimit - work.filter(item => item.task.status === 'running').length;
-    for (const item of work.filter(item => item.task.status === 'queued').slice(0, slots)) {
+    const slots = SESSION_WORKER_LIMIT - work.filter(item => item.task.status === 'running').length;
+    let started = 0;
+    for (const item of work.filter(item => item.task.status === 'queued')) {
+      if (started >= slots) break;
+      // 自主协同 Worker 额外受本轮冻结的并发上限约束（与内置子代理共用名额）；
+      // 固定编排与自由 DAG 的 Worker 只受会话级上限约束。
+      if (item.autonomous && !this.autonomousSlots.tryAcquire(sessionId, item.task.parentTurnId,
+        this.autonomousSlots.limit(item.autonomous.snapshot))) continue;
+      if (item.autonomous) item.autonomous.slotHeld = true;
+      started++;
       item.task = this.store.updateAgentTask(item.task.id, { status: 'running', startedAt: now() });
       void this.run(item).finally(() => this.finishWork(item)).catch(() => {});
     }
@@ -417,6 +565,11 @@ export class OrchestratorEngine {
     this.active.delete(work.task.id);
     work.releaseAdapter?.();
     work.done.resolve();
+    // 先归还名额再调度：等待名额的内置子代理按先来后到接手，剩余名额交给排队中的 Worker。
+    if (work.autonomous?.slotHeld) {
+      work.autonomous.slotHeld = false;
+      this.autonomousSlots.release(work.task.sessionId, work.task.parentTurnId);
+    }
     // 终态没有落盘时不再启动下一条任务，也不能通知队列继续推进；
     // 等待者会因库中仍为 running 且内存已无活动任务而收到明确恢复错误。
     if (work.persistenceError) return;
@@ -477,13 +630,23 @@ export class OrchestratorEngine {
     let text = '', progress = '', lastProgress = 0, liveOutput = '';
     let outputOverflow = false;
     const reportedUsage: HarnessUsage = {};
+    const usageSummary = (): AgentTaskUsageSummary | undefined => {
+      const summary: AgentTaskUsageSummary = {};
+      for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const) {
+        const value = reportedUsage[key];
+        if (typeof value === 'number') summary[key] = value;
+      }
+      return Object.keys(summary).length ? summary : undefined;
+    };
     const report = (message: string, islandSummary: string, toolName?: string) => {
       if (signal.aborted) return;
       island?.updateTaskSummary(id, islandSummary);
       if (!toolName && Date.now() - lastProgress < 300) return;
       lastProgress = Date.now();
+      const usage = usageSummary();
       this.options.publish('task_progress', { sessionId, turnId, taskId: id, workerHarness, role,
-        status: 'running', startedAt: work.task.startedAt ?? undefined, message: message.slice(-500), ...(toolName && { toolName }) });
+        status: 'running', startedAt: work.task.startedAt ?? undefined, message: message.slice(-500), ...(toolName && { toolName }),
+        ...(usage && { usage }) });
     };
     const onTrace = this.options.onTaskTrace;
     let trace: ReturnType<typeof recordTaskTrace> | undefined;
@@ -580,7 +743,19 @@ export class OrchestratorEngine {
       signal.throwIfAborted();
       this.options.onTaskRunning?.(publicAgentTask(work.task));
       trace?.finishInput('ok', isolated ? '已挂载隔离工作树' : '已准备工作目录');
+      /** 审批真正挂起等待人工确认时计数并落库（自动放行不计数）。 */
+      const countManualApproval = () => {
+        work.approvalCount++;
+        work.task = this.store.updateAgentTask(id, { approvalCount: work.approvalCount });
+      };
+      /** 用户明确拒绝：标记拒绝终态并登记操作指纹，等价的重试在本轮直接拒绝。 */
+      const noteDenial = (fingerprint?: string) => {
+        if (work.task.denialReason !== 'user_denied') work.task = this.store.updateAgentTask(id, { denialReason: 'user_denied' });
+        this.noteDeniedOperation(sessionId, turnId, fingerprint);
+      };
       const auditApproval = (event: WorkerApprovalAuditEvent) => {
+        // 内置 Worker 的人工拒绝经审计回调上报（挂起计数已在 approvalPending 完成）。
+        if (event.outcome === 'manual_reject') noteDenial(event.fingerprint);
         // 普通只读工具每次都成功放行，记进阶段轨迹会挤掉真正的工具过程。
         // 只保留需要解释的自动拒绝、引导，以及本次计划明确授权的验证动作和人工结果。
         if (event.outcome === 'auto_allow' && !event.reason.startsWith('本次运行已批准验证动作')) return;
@@ -626,14 +801,21 @@ export class OrchestratorEngine {
           try {
             const decision = this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal, auditApproval);
             queued = Boolean(this.options.gate?.hasPendingTask?.(id));
-            if (queued) report('等待人工审批，处理后继续', '等待人工审批');
+            if (queued) {
+              countManualApproval();
+              report('等待人工审批，处理后继续', '等待人工审批');
+            }
             return await decision;
           } finally {
             resumeWatchdogs();
             if (!queued) touchActivity();
           }
         },
-        approvalPending: pauseWatchdogs,
+        approvalPending: () => {
+          // 内置 Worker 经此通知审批已挂起；人工结果随后由 approvalAudit 上报。
+          countManualApproval();
+          pauseWatchdogs();
+        },
         approvalSettled: resumeWatchdogs,
         prepareValidation: async ({ actionId, callId: validationCallId }) => {
           await this.captureValidationContent(work, actionId, validationCallId, cwd);
@@ -879,8 +1061,15 @@ export class OrchestratorEngine {
       }
       if (isolated && !files.length) await this.remove(work.task, work.repo);
       signal.throwIfAborted();
+      // 完成时用真实 Diff 核查声明范围：fileScope 只是意图声明，越界改动写入记录并默认阻断采纳。
+      const outOfScopeFiles = findOutOfScopeFiles(files.map(file => file.filePath), work.task.fileScope);
+      const usage = usageSummary();
+      if (outOfScopeFiles.length) {
+        this.options.publish('task_out_of_scope', { sessionId, turnId, taskId: id, workerHarness, role, files: outOfScopeFiles });
+      }
       try {
         await this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
+          ...(usage && { usage }), ...(outOfScopeFiles.length && { outOfScopeFiles }),
           ...(!files.length && clearedWorktree) });
       } catch (error) {
         throw new TaskPersistenceError(error);
@@ -915,7 +1104,8 @@ export class OrchestratorEngine {
         await this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
           summary: outputOverflow ? null : text.trim() || null,
           errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
-          files: [], ...(!deferredWorktreeCleanup && !cleanupError && clearedWorktree) });
+          files: [], ...(usageSummary() && { usage: usageSummary() }),
+          ...(!deferredWorktreeCleanup && !cleanupError && clearedWorktree) });
       } catch (failure) {
         work.persistenceError = new TaskPersistenceError(failure);
         throw work.persistenceError;
@@ -1067,6 +1257,12 @@ export class OrchestratorEngine {
       });
       return false;
     }
+    // 同一轮次内用户已明确拒绝的等价操作：不再弹审批，直接拒绝，避免通过改派或重复申请绕过拒绝。
+    const fingerprint = operationFingerprint(tool.toolName, tool.commandOrPath, tool.writePaths);
+    if (this.wasDeniedInTurn(sessionId, turnId, fingerprint)) {
+      audit?.({ toolName: tool.toolName, outcome: 'auto_deny', reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过' });
+      return false;
+    }
     const approval = this.options.gate.wait({
       ...tool,
       sessionId,
@@ -1092,6 +1288,7 @@ export class OrchestratorEngine {
         ? approved ? '用户在审批卡中允许了本次操作' : '用户拒绝了本次操作'
         : approved ? decision.reason : '该操作未满足自动放行条件',
       ...(decision.riskLevel !== 'L1' ? { riskLevel: decision.riskLevel } : {}),
+      ...(queued && !approved && { fingerprint }),
     });
     if (!approved && dynamicRetry) work.dynamicProbes.locked = true;
     if (approved && authorizedValidation) await this.captureValidationContent(work, authorizedValidation.actionId, tool.callId, cwd);
@@ -1278,6 +1475,15 @@ export class OrchestratorEngine {
         preview.note = '工作树已回到 Agent 原始改动，送审会把候选换回原始内容，之前送审的试改不再采纳。';
       } else blockers.push('工作树里没有新的试改：当前内容与 Agent 候选一致');
     }
+    // 送审前按冻结的候选树重新核对声明范围：完成检查之后手工试改新写入的越界文件同样阻断送审。
+    const outOfScopeFiles = findOutOfScopeFiles(changes.map(file => file.filePath), task.fileScope);
+    if (outOfScopeFiles.length) {
+      // 越界是最重要的阻断原因，放在首位作为送审接口返回的提示。
+      blockers.unshift('候选包含超出声明文件范围的改动，不能送审：' + outOfScopeFiles.join('、'));
+      if (JSON.stringify(outOfScopeFiles) !== JSON.stringify(task.outOfScopeFiles ?? [])) {
+        this.store.updateAgentTask(taskId, { outOfScopeFiles });
+      }
+    }
     preview.blockers = blockers;
     preview.canSubmit = blockers.length === 0;
     preview.previewDigest = draftPreviewDigest({
@@ -1357,6 +1563,26 @@ export class OrchestratorEngine {
     });
   }
 
+  /**
+   * 采纳前的越界复核：按冻结的真实 Diff（送审候选树，或完成时登记的 Agent 候选树）重新比对声明范围。
+   * 完成时的检查之后工作树仍可能被改写；这里只认将要合入主工作区的那份内容。
+   */
+  private async frozenOutOfScope(task: StoredAgentTask, repo: string): Promise<string[]> {
+    if (!task.fileScope?.length || !task.baseTree) return [];
+    const tree = task.draft ? task.draft.candidateTree : await this.worktrees.readyTree(repo, task.worktreePath!);
+    const paths = tree ? await this.worktrees.changedPaths(repo, task.baseTree, tree) : task.files.map(file => file.filePath);
+    return findOutOfScopeFiles(paths, task.fileScope);
+  }
+
+  private assertWithinScope(task: StoredAgentTask, outOfScopeFiles: string[]) {
+    if (!outOfScopeFiles.length) return;
+    if (JSON.stringify(outOfScopeFiles) !== JSON.stringify(task.outOfScopeFiles ?? [])) {
+      this.store.updateAgentTask(task.id, { outOfScopeFiles });
+    }
+    throw new ApiError(40301, '该任务包含超出声明文件范围的改动，已阻断采纳：' + outOfScopeFiles.join('、')
+      + '。请丢弃该工作树或让主 Agent 按声明范围重新执行');
+  }
+
   async mergeTask(sessionId: string, taskId: string, force = false): Promise<MergeTaskResult> {
     const task = this.ownedTask(sessionId, taskId);
     const { worktreePath, baseTree } = task;
@@ -1364,9 +1590,13 @@ export class OrchestratorEngine {
     const scope = this.scope(sessionId), repo = detectGitRepo(scope);
     if (!scope || !repo) throw new ApiError(40301, '主工作区仓库不可用，无法采纳');
     if (this.discarding.has(taskId) || this.merging.has(taskId)) throw new ApiError(40301, '该工作树正在处理');
+    this.assertWithinScope(task, task.outOfScopeFiles?.length ? task.outOfScopeFiles : []);
     this.merging.add(taskId);
     return this.options.withRepoLock(sessionId, repo, async (): Promise<MergeTaskResult> => {
-      if (this.ownedTask(sessionId, taskId).status !== 'completed') throw new ApiError(40001, '该任务已处理');
+      const latest = this.ownedTask(sessionId, taskId);
+      if (latest.status !== 'completed') throw new ApiError(40001, '该任务已处理');
+      // 锁内按冻结的真实 Diff 再核对一次，期间登记的候选或范围变化不能绕过检查。
+      this.assertWithinScope(latest, await this.frozenOutOfScope(latest, repo));
       const expectedFiles = task.files.map(file => file.filePath);
       const checkpoint = await this.options.checkpoints.captureBefore(sessionId, task.id, task.workerHarness, repo, scope, expectedFiles);
       let checkpointId: string | undefined;
@@ -1470,6 +1700,7 @@ export class OrchestratorEngine {
     const trees = tasks.flatMap(({ worktreePath, worktreeBranch }) => worktreePath && worktreeBranch
       ? [{ repoRoot: repo, worktreePath, worktreeBranch }] : []);
     await this.worktrees.cleanupSession(sessionId, trees, repo);
+    this.forgetDenials(sessionId);
   }
 
   async recoverInterruptedTasks() {

@@ -29,7 +29,10 @@ import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTok
 import { redactSensitiveText } from '../shared/redaction.ts';
 import { validateAppShortcutConfig } from '../shared/shortcuts.ts';
 import { clipContextText } from '../../common/context-text.ts';
-import { DEFAULT_ORCHESTRATION_PROFILE, LEGACY_ORCHESTRATION_PRESETS, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
+import {
+  DEFAULT_ORCHESTRATION_PROFILE, LEGACY_ORCHESTRATION_PRESETS, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs,
+  resolveAutonomousConfig,
+} from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
 import { compactPayload } from './artifact-view.ts';
@@ -247,18 +250,24 @@ const checkpointColumns = 'id, session_id AS sessionId, turn_id AS turnId, harne
   'files_json AS filesJson, reverted, created_at AS createdAt';
 
 export type StoredAgentTask = AgentTaskRecord & { baseTree: string | null };
-type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft'> & { filesJson: string; draftJson: string | null };
+type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles'> & {
+  filesJson: string; draftJson: string | null;
+  usageJson: string | null; fileScopeJson: string | null; outOfScopeFilesJson: string | null; approvalCount: number;
+};
 type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId' | 'masterHarness' | 'workerHarness' |
-  'role' | 'taskPrompt' | 'mode' | 'modelId'>;
+  'role' | 'taskPrompt' | 'mode' | 'modelId'> & Pick<StoredAgentTask, 'fileScope'>;
 const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId, master_harness AS masterHarness, ' +
   'worker_harness AS workerHarness, role, task_prompt AS taskPrompt, mode, model_id AS modelId, status, ' +
   'worktree_path AS worktreePath, worktree_branch AS worktreeBranch, base_tree AS baseTree, summary, ' +
   'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
-  'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson';
+  'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson, usage_json AS usageJson, ' +
+  'file_scope_json AS fileScopeJson, out_of_scope_files_json AS outOfScopeFilesJson, approval_count AS approvalCount, denial_reason AS denialReason';
 const mutableTaskColumns = {
   status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
   summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
   finishedAt: 'finished_at', mergedAt: 'merged_at', draft: 'draft_json',
+  usage: 'usage_json', fileScope: 'file_scope_json', outOfScopeFiles: 'out_of_scope_files_json',
+  approvalCount: 'approval_count', denialReason: 'denial_reason',
 } as const;
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
@@ -310,9 +319,22 @@ function workflowValue({ profileSnapshot, reviews, reviewAttempts, stages, check
     ...(graphSnapshot && { graphSnapshot: JSON.parse(graphSnapshot) }), ...(runtimeVisual && JSON.parse(runtimeVisual)) };
 }
 
-function taskValue({ filesJson, draftJson, ...task }: AgentTaskRow): StoredAgentTask {
+function parseJsonColumn<T>(value: string | null): T | undefined {
+  return value ? JSON.parse(value) as T : undefined;
+}
+
+function taskValue({ filesJson, draftJson, usageJson, fileScopeJson, outOfScopeFilesJson, approvalCount, ...task }: AgentTaskRow): StoredAgentTask {
   const draft = draftJson ? JSON.parse(draftJson) as StoredAgentTask['draft'] : undefined;
-  return { ...task, files: JSON.parse(filesJson) as GitCheckpointFile[], ...(draft ? { draft } : {}) };
+  const usage = parseJsonColumn<StoredAgentTask['usage']>(usageJson);
+  const fileScope = parseJsonColumn<string[]>(fileScopeJson);
+  const outOfScopeFiles = parseJsonColumn<string[]>(outOfScopeFilesJson);
+  return {
+    ...task, approvalCount: Number.isInteger(approvalCount) && approvalCount >= 0 ? approvalCount : 0,
+    denialReason: task.denialReason ?? undefined,
+    files: JSON.parse(filesJson) as GitCheckpointFile[],
+    ...(draft ? { draft } : {}), ...(usage ? { usage } : {}), ...(fileScope ? { fileScope } : {}),
+    ...(outOfScopeFiles ? { outOfScopeFiles } : {}),
+  };
 }
 
 export function publicAgentTask({ baseTree: _baseTree, ...task }: StoredAgentTask): AgentTaskRecord {
@@ -1867,18 +1889,21 @@ export class Store extends DatabaseConnection {
   }
 
   createAgentTask(task: CreateAgentTask) {
-    this.run('INSERT INTO agent_tasks (id,session_id,parent_turn_id,master_harness,worker_harness,role,task_prompt,mode,model_id,status,created_at) ' +
-      "VALUES (?,?,?,?,?,?,?,?,?,'queued',?)", task.id, task.sessionId, task.parentTurnId, task.masterHarness, task.workerHarness,
-      task.role, task.taskPrompt, task.mode, task.modelId, now());
+    this.run('INSERT INTO agent_tasks (id,session_id,parent_turn_id,master_harness,worker_harness,role,task_prompt,mode,model_id,status,created_at,' +
+      'file_scope_json) VALUES (?,?,?,?,?,?,?,?,?,\'queued\',?,?)', task.id, task.sessionId, task.parentTurnId, task.masterHarness,
+    task.workerHarness, task.role, task.taskPrompt, task.mode, task.modelId, now(),
+    task.fileScope ? JSON.stringify(task.fileScope) : null);
     return this.agentTask(task.id)!;
   }
 
   updateAgentTask(taskId: string, patch: Partial<Pick<StoredAgentTask, keyof typeof mutableTaskColumns>>) {
     const keys = (Object.keys(mutableTaskColumns) as (keyof typeof mutableTaskColumns)[]).filter(key => patch[key] !== undefined);
     if (keys.length) {
+      const jsonKeys = new Set<string>(['usage', 'fileScope', 'outOfScopeFiles']);
       this.run('UPDATE agent_tasks SET ' + keys.map(key => mutableTaskColumns[key] + '=?').join(',') + ' WHERE id=?',
-        ...keys.map(key => key === 'files' ? JSON.stringify(patch.files)
-          : key === 'draft' ? (patch.draft ? JSON.stringify(patch.draft) : null) : patch[key] as string | null), taskId);
+        ...keys.map(key => key === 'draft' ? (patch.draft ? JSON.stringify(patch.draft) : null)
+          : key === 'files' || jsonKeys.has(key) ? JSON.stringify(patch[key])
+          : patch[key] as string | number | null), taskId);
     }
     const task = this.agentTask(taskId);
     if (!task) throw new ApiError(40401, '派单任务不存在');
@@ -1891,12 +1916,18 @@ export class Store extends DatabaseConnection {
 
   orchestrationProfile() {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='orchestration_profile'");
-    return row ? orchestrationProfileSchema.parse(JSON.parse(row.value)) : structuredClone(DEFAULT_ORCHESTRATION_PROFILE);
+    if (!row) return structuredClone(DEFAULT_ORCHESTRATION_PROFILE);
+    const profile = orchestrationProfileSchema.parse(JSON.parse(row.value));
+    // 升级前保存的档案没有自主协同配置：读取时填充默认值，不在这里写回。
+    return { ...profile, autonomous: resolveAutonomousConfig(profile) };
   }
 
-  patchOrchestrationProfile({ roles, ...patch }: OrchestrationProfilePatch) {
+  patchOrchestrationProfile({ roles, ...changes }: OrchestrationProfilePatch) {
     return this.transaction(() => {
       const current = this.orchestrationProfile();
+      // 嵌套的自主协同配置按字段与已保存值合并，未提交的字段保持原值。
+      const { autonomous: autonomousPatch, ...rest } = changes;
+      const patch = { ...rest, autonomous: { ...resolveAutonomousConfig(current), ...autonomousPatch } };
       const state = this.workflowGraphs();
       const preset = patch.presetId !== current.presetId
         ? [...ORCHESTRATION_PRESETS, ...LEGACY_ORCHESTRATION_PRESETS].find(item => item.id === patch.presetId)

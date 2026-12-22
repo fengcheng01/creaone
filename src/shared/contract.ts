@@ -655,7 +655,28 @@ export interface AgentTaskRecord {
   mergedAt: string | null;
   /** 试改送审后登记的候选身份；原草稿仍留在工作树里，不被移动、提交或推送。 */
   draft?: AgentTaskDraft;
+  /** 派单时声明并规范化的文件/目录范围（仓库相对路径）。只是意图声明，不是沙箱。 */
+  fileScope?: string[];
+  /** 真实 Diff 中超出声明 fileScope 的规范化路径；非空时默认阻断采纳合入。 */
+  outOfScopeFiles?: string[];
+  /** 该 Worker 累计报告的 Token 与调用次数。 */
+  usage?: AgentTaskUsageSummary;
+  /** 实际挂起等待人工审批的次数；自动放行不计数。 */
+  approvalCount?: number;
+  /** 区分用户明确拒绝导致的终态，防止通过降级改派或主 Agent 自行执行规避拒绝。 */
+  denialReason?: 'user_denied';
 }
+
+export interface AgentTaskUsageSummary {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  calls?: number;
+}
+
+/** 普通聊天自主协同的三态开关。 */
+export const collaborationModeSchema = z.enum(['auto', 'single', 'parallel']);
+export type CollaborationMode = z.infer<typeof collaborationModeSchema>;
 
 /** 试改送审后登记的候选身份。 */
 export interface AgentTaskDraft {
@@ -739,7 +760,22 @@ export type TaskDispatchedPayload = Turn & { task: AgentTaskRecord };
 export type TaskProgressPayload = Turn & {
   startedAt?: string;
   taskId: string; workerHarness: HarnessId; role: string; status: AgentTaskStatus; message: string; toolName?: string;
+  /** Worker 最近上报的用量摘要，随节流后的进度事件更新。 */
+  usage?: AgentTaskUsageSummary;
 };
+/** list_agents 返回的引擎条目：自主协同下额外标注本轮是否可派单以及能否承担写入型 Worker。 */
+export interface OrchestratorAgentOption {
+  id: HarnessId;
+  name: string;
+  available: boolean;
+  authenticated: boolean;
+  defaultModel: string;
+  capabilities: HarnessCapabilities;
+  /** 按本轮冻结的引擎策略是否允许自主协同派单。 */
+  enabledForAutonomous?: boolean;
+  /** 既能承担写入型 Worker，又不绕过 CreaOne 审批。 */
+  canWriteWorker?: boolean;
+}
 export type TaskCompletedPayload = TaskDispatchedPayload;
 export type WorktreeReadyPayload = Turn & {
   taskId: string; workerHarness: HarnessId; role: string; worktreeBranch: string;
@@ -780,6 +816,36 @@ const orchestrationRoleConfigSchema = z.strictObject({
   reasoning: reasoningLevelSchema.optional(),
 });
 export type OrchestrationRoleConfig = z.infer<typeof orchestrationRoleConfigSchema>;
+
+/** 引擎池选择策略：自动使用全部已就绪引擎，或严格按手动列表（允许为空）。 */
+export const autonomousHarnessPolicySchema = z.enum(['auto_all', 'manual']);
+export type AutonomousHarnessPolicy = z.infer<typeof autonomousHarnessPolicySchema>;
+export const autonomousCollaborationConfigSchema = z.strictObject({
+  defaultMode: collaborationModeSchema.default('auto'),
+  /** 显式区分「自动使用全部已就绪引擎」与「手动选择（允许为空，空时降级为单 Agent）」。 */
+  harnessPolicy: autonomousHarnessPolicySchema.default('auto_all'),
+  /** 仅在 harnessPolicy === 'manual' 时生效；空数组表示未选择任何引擎，不会反向启用全部引擎。 */
+  enabledHarnesses: z.array(z.string().trim().min(1).max(128)).max(16).default([]),
+  /** 仅作用于普通聊天自主协同的最大并发数（Worker 与内置子代理共用），不影响固定编排与自由 DAG。 */
+  maxConcurrency: z.number().int().min(1).max(4).default(4),
+  /** 编码工作区写入任务默认启用独立 Worktree。 */
+  preferWorktreeForWrites: z.boolean().default(true),
+});
+export type AutonomousCollaborationConfig = z.infer<typeof autonomousCollaborationConfigSchema>;
+/**
+ * 轮次级冻结快照：在消息受理/入队瞬间持久化，运行期间修改设置不影响本轮与已排队任务。
+ * 由服务端生成，不从客户端请求体读取。
+ */
+export const autonomousTurnSnapshotSchema = z.strictObject({
+  mode: collaborationModeSchema,
+  harnessPolicy: autonomousHarnessPolicySchema,
+  enabledHarnesses: z.array(z.string().trim().min(1).max(128)).max(16),
+  maxConcurrency: z.number().int().min(1).max(4),
+  preferWorktreeForWrites: z.boolean(),
+  frozenAt: z.string().min(1),
+});
+export type AutonomousTurnSnapshot = z.infer<typeof autonomousTurnSnapshotSchema>;
+
 export const orchestrationProfileSchema = z.strictObject({
   presetId: z.string().trim().min(1).max(128),
   implementationMode: workflowImplementationModeSchema.optional(),
@@ -790,10 +856,14 @@ export const orchestrationProfileSchema = z.strictObject({
   haltOnContractConflict: z.boolean(),
   haltOnRepeatedError: z.boolean(),
   injectIntoMasterPrompt: z.boolean(),
+  /** 普通聊天自主协同配置；旧数据缺省时由服务端填充默认值。 */
+  autonomous: autonomousCollaborationConfigSchema.optional(),
 });
 export type OrchestrationProfile = z.infer<typeof orchestrationProfileSchema>;
 export const orchestrationProfilePatchSchema = orchestrationProfileSchema.partial().extend({
   roles: z.partialRecord(orchestrationRoleIdSchema, orchestrationRoleConfigSchema.omit({ modelBinding: true }).partial()).optional(),
+  // 嵌套配置允许只改一部分字段，服务端与已保存值合并。
+  autonomous: autonomousCollaborationConfigSchema.partial().optional(),
 });
 export type OrchestrationProfilePatch = z.infer<typeof orchestrationProfilePatchSchema>;
 export interface OrchestrationPreset {
@@ -1263,6 +1333,8 @@ const messageInput = z.object({
   /** 本次任务按需加载的工具组，只对这一轮生效；不改变全局插件开关，也不放宽审批。 */
   toolGroups: z.array(toolGroupIdSchema).max(toolGroupIds.length).optional(),
   reasoning: reasoningLevelSchema.optional(),
+  /** 本条消息的协同模式；缺省时用设置中的默认模式。服务端在受理/入队瞬间冻结为 autonomousSnapshot。 */
+  collaborationMode: collaborationModeSchema.optional(),
   attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
   /** @deprecated Use attachments. */
   attachedFiles: z.array(attachmentPath).max(32).optional(),
@@ -1537,6 +1609,11 @@ export type Decision = z.infer<typeof decision>;
 export type ApprovalResolutionReason = 'user_rejected' | 'timeout' | 'cancelled';
 export type ResolveApprovalResult = { approvalId: string; decision: Decision; reason?: ApprovalResolutionReason };
 export type Input<K extends keyof typeof schemas> = z.infer<(typeof schemas)[K]>;
+/**
+ * 普通消息输入。`autonomousSnapshot` 由运行时在受理或入队瞬间冻结并随队列/操作记录持久化，
+ * 不来自客户端请求体（readBody 解析后会剥离未知字段）。
+ */
+export type MessageInput = Input<'message'> & { autonomousSnapshot?: AutonomousTurnSnapshot };
 export type Risk = z.infer<typeof risk>;
 export type Role = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -2179,7 +2256,8 @@ export interface WriteRecovery {
 export interface MessageQueueMessageItem {
   id: string;
   kind: 'message';
-  input: Input<'message'>;
+  /** 入队瞬间已冻结协同快照；队列文本编辑只改正文，不替换快照。 */
+  input: MessageInput;
   targetTurnId?: string;
 }
 
@@ -2547,6 +2625,8 @@ export interface StreamEvents {
   task_merged: TaskMergedPayload;
   task_discarded: TaskDiscardedPayload;
   task_draft_submitted: TaskDraftSubmittedPayload;
+  /** Worker 完成时真实 Diff 超出声明 fileScope：记录已标记越界，采纳默认被阻断。 */
+  task_out_of_scope: Turn & { taskId: string; workerHarness: HarnessId; role: string; files: string[] };
   user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
@@ -2572,7 +2652,13 @@ export interface StreamEvents {
   browser_state_updated: BrowserSessionState & { turnId?: string };
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
-  turn_completed: SseTurnMetricsPayload & { answerStart?: number; finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
+  turn_completed: SseTurnMetricsPayload & {
+    answerStart?: number; finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean;
+    /** 主 Agent 结束时仍在排队或运行的后台 Worker 数；大于 0 时会话保持后台运行态。 */
+    unfinishedTaskCount?: number;
+    /** 主 Agent 提前退出而后台 Worker 尚未终态；后续以 task_* 事件与服务端任务记录为准。 */
+    awaitingWorkers?: true;
+  };
   turn_error: Turn & { code: number; message: string; recoverable?: boolean };
   /** 轮次能力或未决操作发生变化；只带标识、状态与版本，界面按版本重新查询，不携带正文。 */
   turn_input_capabilities_changed: { sessionId: string; turnId?: string; revision: number };

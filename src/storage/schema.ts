@@ -661,7 +661,12 @@ export function migrate(db: DatabaseSync): void {
       active_provider: "TEXT NOT NULL DEFAULT ''", active_model_source: "TEXT NOT NULL DEFAULT ''",
     });
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
-    addMissingColumns(db, 'agent_tasks', { draft_json: 'TEXT' });
+    addMissingColumns(db, 'agent_tasks', {
+      draft_json: 'TEXT',
+      // 自主协同：单任务用量、声明范围、越界文件、审批次数与用户拒绝终态。
+      usage_json: 'TEXT', file_scope_json: 'TEXT', out_of_scope_files_json: 'TEXT',
+      approval_count: 'INTEGER NOT NULL DEFAULT 0', denial_reason: 'TEXT',
+    });
     addMissingColumns(db, 'workflow_runs', {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',
       review_attempts_json: "TEXT NOT NULL DEFAULT '[]'", plan_version: 'INTEGER NOT NULL DEFAULT 0', plan_approval_json: 'TEXT',

@@ -77,6 +77,8 @@ export interface WorkerApprovalAuditEvent {
   outcome: WorkflowApprovalOutcome;
   reason: string;
   riskLevel?: Risk;
+  /** 操作指纹（不含命令正文）：用户明确拒绝后，同轮次内等价的重试直接拒绝。 */
+  fingerprint?: string;
 }
 
 const dynamicProbeSyntax = /(?:^|[;&|]\s*)(?:export\s+)?[A-Za-z_][\w]*=|\$(?:\{|[A-Za-z_])|`[^`]+`|\$\(|%[A-Za-z_][\w]*%/u;

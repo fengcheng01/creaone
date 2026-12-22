@@ -1,7 +1,7 @@
 import { NATIVE_HARNESS, orchestrationRoleIdSchema } from './contract.ts';
 import type {
-  HarnessId, OrchestrationModelSource, OrchestrationPreset, OrchestrationProfile, OrchestrationRoleConfig, OrchestrationRoleId,
-  WorkflowImplementationMode,
+  AutonomousCollaborationConfig, AutonomousTurnSnapshot, CollaborationMode, HarnessId, OrchestrationModelSource,
+  OrchestrationPreset, OrchestrationProfile, OrchestrationRoleConfig, OrchestrationRoleId, WorkflowImplementationMode,
 } from './contract.ts';
 
 export const orchestrationRoles = orchestrationRoleIdSchema.options;
@@ -57,6 +57,15 @@ export function presetRoleConfigs(preset: OrchestrationPreset): OrchestrationPro
   });
 }
 
+/** 普通聊天自主协同的默认配置；与 autonomousCollaborationConfigSchema 的各项默认值保持一致。 */
+export const DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG: AutonomousCollaborationConfig = {
+  defaultMode: 'auto',
+  harnessPolicy: 'auto_all',
+  enabledHarnesses: [],
+  maxConcurrency: 4,
+  preferWorktreeForWrites: true,
+};
+
 export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
   presetId: ORCHESTRATION_PRESETS[0].id,
   implementationMode: 'unified',
@@ -67,4 +76,27 @@ export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
   haltOnContractConflict: true,
   haltOnRepeatedError: true,
   injectIntoMasterPrompt: true,
+  autonomous: DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG,
 };
+
+/** 旧版档案没有 autonomous 字段时填充默认值，不写回存储。 */
+export function resolveAutonomousConfig(profile: Pick<OrchestrationProfile, 'autonomous'>): AutonomousCollaborationConfig {
+  return { ...DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG, ...profile.autonomous };
+}
+
+/**
+ * 在消息受理或入队瞬间冻结本轮协同配置：之后修改设置只影响后续新提交的消息。
+ * 显式传入的模式覆盖默认模式。
+ */
+export function freezeAutonomousSnapshot(
+  config: AutonomousCollaborationConfig, mode?: CollaborationMode, frozenAt = new Date().toISOString(),
+): AutonomousTurnSnapshot {
+  return {
+    mode: mode ?? config.defaultMode,
+    harnessPolicy: config.harnessPolicy,
+    enabledHarnesses: [...config.enabledHarnesses],
+    maxConcurrency: config.maxConcurrency,
+    preferWorktreeForWrites: config.preferWorktreeForWrites,
+    frozenAt,
+  };
+}
