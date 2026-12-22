@@ -3132,6 +3132,7 @@ export class Store extends DatabaseConnection {
       interrupted: number | null; recoverable: number | null;
       summary: string | null; outputExitCode: number | null; outputExitCodeSnake: number | null;
       outputStatus: string | null; outputTimedOut: number | null; outputSummary: string | null;
+      outputAggregatedOutput: string | null;
       resultCommand: string | null; resultCommandOrPath: string | null;
       outputCommand: string | null; outputCommandPreview: string | null; outputCmd: string | null;
       mergedFilesJson: string | null;
@@ -3209,6 +3210,8 @@ export class Store extends DatabaseConnection {
         CASE WHEN type='tool_result' THEN json_extract(payload_json,'$.output.timedOut') END AS outputTimedOut,
         CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.summary')='text'
           THEN json_extract(payload_json,'$.output.summary') END AS outputSummary,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.aggregatedOutput')='text'
+          THEN json_extract(payload_json,'$.output.aggregatedOutput') END AS outputAggregatedOutput,
         CASE WHEN type='tool_result' THEN (
           CASE json_type(payload_json,'$.command')
             WHEN 'text' THEN json_extract(payload_json,'$.command')
@@ -3351,6 +3354,7 @@ export class Store extends DatabaseConnection {
           ...(row.outputStatus !== null && { status: safeField(row.outputStatus, 80) }),
           ...(booleanValue(row.outputTimedOut) !== undefined && { timedOut: booleanValue(row.outputTimedOut) }),
           ...(row.outputSummary !== null && { summary: safeField(row.outputSummary, 2000) }),
+          ...(row.outputAggregatedOutput !== null && { aggregatedOutput: safeField(row.outputAggregatedOutput, 2000) }),
           ...(row.outputCommand !== null && { command: safeField(row.outputCommand, 512) }),
           ...(row.outputCommandPreview !== null && { commandPreview: safeField(row.outputCommandPreview, 512) }),
           ...(row.outputCmd !== null && { cmd: safeField(row.outputCmd, 512) }),

@@ -64,7 +64,7 @@ test('交接区分首轮、首次切换、增量同步和直接续接', () => {
   assert.match(full.prefix, /历史摘要/u);
   assert.match(full.prefix, /问题24/u);
   assert.match(full.prefix, /问题0/u);
-  assert.doesNotMatch(full.prefix, /问题[1-4](?!\d)/u);
+  assert.match(full.prefix, /后续用户原话[\s\S]*\[用户消息 #2 [^\]]+\]：问题1/u);
   assert.ok(full.prefix.length <= 48_000);
   const delta = handoff.build(session, binding, events);
   assert.equal(delta.mode, 'delta_handoff');
@@ -374,6 +374,39 @@ test('用户改口保留前后原话与时间，紧预算仍优先保留后续�
   assert.doesNotMatch(bounded.prefix, /目{100}/u);
 });
 
+test('长会话掉出近期窗口后仍用独立原话层保留不含关键词的用户改口', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const firstAt = '2026-12-16T01:00:00.000Z';
+  const correctionAt = '2026-12-16T02:00:00.000Z';
+  const events = [
+    {
+      seq: 1, type: 'user_message', createdAt: firstAt,
+      payload: { turnId: 'first', content: '先整理现有实现。\n不要改后端。' },
+    },
+    {
+      seq: 2, type: 'user_message', createdAt: correctionAt,
+      payload: { turnId: 'correction', content: '后端也一起改。' },
+    },
+    ...Array.from({ length: 21 }, (_, index) => ({
+      seq: index + 3,
+      type: 'user_message',
+      createdAt: new Date(Date.parse(correctionAt) + (index + 1) * 60_000).toISOString(),
+      payload: { turnId: 'later-' + index, content: '后续普通对话 ' + index },
+    })),
+  ];
+  const full = handoff.build(session, undefined, events);
+  assert.match(full.prefix, /用户约束与更正摘录[\s\S]*不要改后端/u);
+  assert.match(full.prefix,
+    new RegExp('后续用户原话（未进入近期对话；较新发言优先保留）：[\\s\\S]*\\[用户消息 #2 · ' + correctionAt + '\\]：后端也一起改。', 'u'));
+  assert.equal(full.prefix.match(/后端也一起改/g)?.length, 1);
+
+  const bounded = handoff.build(session, undefined, events, undefined, 1_600);
+  assert.ok(Buffer.byteLength(bounded.prefix) <= 1_600);
+  assert.match(bounded.prefix,
+    new RegExp('后续用户原话[\\s\\S]*\\[用户消息 #2 · ' + correctionAt + '\\]：后端也一起改。', 'u'));
+});
+
 test('用户引导中的约束进入增量摘录并保留来源时间', () => {
   const handoff = new HandoffBuilder();
   const session = { summaryText: null, compactedBeforeSeq: 0 };
@@ -475,6 +508,13 @@ test('验证结果只有退出码或结构化状态才算通过，ok 单独成�
   assert.doesNotMatch(exitFailure, /50001/u);
   assert.match(lineFor(failed.prefix, 'npm run build'), /失败（命令超时）/u);
   assert.match(lineFor(failed.prefix, 'pnpm lint'), /失败（状态 failed）/u);
+
+  const skippedWithZero = handoff.build(session, undefined, verificationEvents([
+    { callId: 'skipped', command: 'npm test', ok: false, output: { status: 'skipped', exitCode: 0 } },
+  ]));
+  const skippedLine = lineFor(skippedWithZero.prefix, 'npm test');
+  assert.match(skippedLine, /失败（状态 skipped）/u);
+  assert.doesNotMatch(skippedLine, /退出码 0/u);
 });
 
 test('缺少可核实的命令投影时，不把 shell 成功回执误判为验证事件', () => {

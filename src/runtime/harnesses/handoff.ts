@@ -17,6 +17,7 @@ const maxAttachmentEntries = 8;
 const maxConstraintExcerpts = 8;
 const maxDecisionExcerpts = 4;
 const maxDeltaDecisionExcerpts = 3;
+const maxLaterUserExcerpts = 8;
 const maxExcerptBytes = 260;
 const maxVerificationEntries = 3;
 const maxTaskResultEntries = 3;
@@ -212,8 +213,10 @@ function evaluateVerification(event: HistoryEvent, toolName: string, output: Rec
   }
 
   if (failStatus || ok === false) {
+    if (exitCode !== undefined && exitCode !== 0) {
+      return { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
+    }
     if (failStatus) return { outcome: 'failed' as const, detail: '失败（状态 ' + displayStatus + '）' };
-    if (exitCode !== undefined) return { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
     return { outcome: 'failed' as const, detail: '失败（工具明确报告失败）' };
   }
   if (exitCode !== undefined) {
@@ -332,7 +335,35 @@ function collectUserContext(events: readonly HistoryEvent[], delta: boolean) {
     original: originalEvent && originalContent ? { event: originalEvent, content: originalContent } : undefined,
     constraints,
     decisions,
+    hidden,
   };
+}
+
+function selectLaterUserExcerpts(
+  events: readonly HistoryEvent[],
+  excludedEvents: ReadonlySet<number>,
+  excluded: ReadonlySet<string>,
+  limit: number,
+) {
+  const hidden = new Set(excluded);
+  const selected: UserExcerpt[] = [];
+  for (let eventIndex = events.length - 1; eventIndex >= 0 && selected.length < limit; eventIndex--) {
+    const event = events[eventIndex];
+    if (excludedEvents.has(event.seq)) continue;
+    const source = event.type === 'user_message' ? '用户消息' : event.type === 'turn_instruction' ? '用户引导' : undefined;
+    if (!source) continue;
+    const content = string(event.payload.content);
+    if (!content.trim()) continue;
+    const sentences = splitSentences(redactSensitiveText(content));
+    for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
+      const text = sentences[sentenceIndex];
+      const key = excerptKey(text);
+      if (!key || hidden.has(key)) continue;
+      hidden.add(key);
+      selected.push({ event, sentenceIndex, text, source });
+    }
+  }
+  return selected.reverse();
 }
 
 function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bodyLimit: number) {
@@ -364,6 +395,14 @@ function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bod
 function renderConstraintLayer(excerpts: readonly UserExcerpt[], maxBytes: number) {
   if (!excerpts.length || maxBytes <= 0) return '';
   const header = '\n\n用户约束与更正摘录（原话，按时间顺序；后续用户消息优先）：';
+  if (byteLength(header) >= maxBytes) return clipContextText(header, maxBytes, true);
+  const fitted = fitExcerptLines(excerpts, maxBytes - byteLength(header), maxExcerptBytes);
+  return fitted.text ? header + fitted.text : '';
+}
+
+function renderLaterUserLayer(excerpts: readonly UserExcerpt[], maxBytes: number) {
+  if (!excerpts.length || maxBytes <= 0) return '';
+  const header = '\n\n后续用户原话（未进入近期对话；较新发言优先保留）：';
   if (byteLength(header) >= maxBytes) return clipContextText(header, maxBytes, true);
   const fitted = fitExcerptLines(excerpts, maxBytes - byteLength(header), maxExcerptBytes);
   return fitted.text ? header + fitted.text : '';
@@ -463,7 +502,7 @@ function collectVerificationResults(events: readonly HistoryEvent[], calls: Read
         !(shellToolNames.has(normalizedTool) && command && verificationCommandPattern.test(command))) continue;
     const output = objectValue(event.payload.output);
     const evaluated = evaluateVerification(event, toolName, output);
-    const rawSummary = string(output.summary) || string(event.payload.summary);
+    const rawSummary = string(output.summary) || string(output.aggregatedOutput) || string(event.payload.summary);
     results.push({
       toolName,
       command,
@@ -811,6 +850,18 @@ export class HandoffBuilder {
       const recent = new Set([...new Set(messages.map(turn).reverse())].slice(0, maxFullTurns));
       messages = messages.filter(event => recent.has(turn(event)));
     }
+    const recentUserSeqs = new Set(messages.filter(dialogue).map(event => event.seq));
+    const laterUserHidden = new Set(userContext.hidden);
+    for (const event of messages) {
+      if (event.type !== 'user_message' && event.type !== 'turn_instruction') continue;
+      for (const sentence of splitSentences(redactSensitiveText(string(event.payload.content)))) {
+        const key = excerptKey(sentence);
+        if (key) laterUserHidden.add(key);
+      }
+    }
+    const laterUsers = delta
+      ? []
+      : selectLaterUserExcerpts(relevant, recentUserSeqs, laterUserHidden, maxLaterUserExcerpts);
 
     const heading = delta ? '[引擎交接：上次运行后新增的对话]' : '[引擎交接：会话历史]';
     const budget = Math.max(0, Math.min(this.maxBytes, maxBytes));
@@ -849,6 +900,15 @@ export class HandoffBuilder {
     const targetBudget = layerBudget(0.18, 3_600);
     const target = renderTargetLayer(original, userContext.decisions, targetBudget);
     append(target.text, targetBudget);
+
+    const laterUserBudget = laterUsers.length
+      ? Math.min(
+        2_400,
+        Math.max(480, Math.floor(totalAvailable * 0.10)),
+        Math.max(0, remaining - lookupReserve),
+      )
+      : 0;
+    append(renderLaterUserLayer(laterUsers, laterUserBudget), laterUserBudget);
 
     const executionBudget = layerBudget(delta ? 0.14 : 0.18, 3_200);
     append(renderExecutionLayer(relevant, calls, gitStatus, executionBudget), executionBudget);
