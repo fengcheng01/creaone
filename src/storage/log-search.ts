@@ -130,7 +130,7 @@ function indexContent(store: DatabaseConnection, content: string, existing: Uint
 
 // 只在后台小批量构建。读取、计算期间不持有写锁，若事件已被删除，UPDATE 不会重建它。
 export function indexLogs(store: DatabaseConnection, check?: () => void, yieldIndex?: () => boolean) {
-  const limit = yieldIndex ? 32 : 16;
+  const limit = 16;
   const pending = store.all<{ event_id: string; signature: Uint8Array | null }>(
     'SELECT event_id,signature FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT ?', limit + 1);
   if (!pending.length) { recent.delete(store); return false; }
@@ -146,7 +146,7 @@ export function indexLogs(store: DatabaseConnection, check?: () => void, yieldIn
     const content = raw.toLowerCase();
     batch.push({ id: event_id, ...indexContent(store, content, existing, check), sample: logSample(content),
       pos: Number(row?.pos ?? 0), size: Buffer.byteLength(raw) });
-    if (yieldIndex?.() || batch.length === limit || performance.now() - start >= 12) break;
+    if (yieldIndex?.() || batch.length === limit || performance.now() - start >= 8) break;
   }
   if (batch.length === pending.length) recent.delete(store);
   check?.();

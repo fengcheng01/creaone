@@ -8,6 +8,7 @@ import type { ArtifactPreview } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cachedTableExport } from '../../storage/artifact-blocks.ts';
 import type { DatabaseJob } from '../../storage/database-jobs.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
 import { hash } from '../../storage/file-state.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
@@ -30,6 +31,7 @@ export interface SessionFilesRouteContext {
   count: number;
   home: string;
   store: Store;
+  writer?: DatabaseWriter;
   snapshots: Snapshots;
   queues: MessageQueues;
   orchestrator: OrchestratorEngine;

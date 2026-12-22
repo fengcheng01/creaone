@@ -5,12 +5,71 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 
+export interface DatabaseConnectionOptions {
+  /** SQLite 内部忙等待毫秒数；专用写入 Worker 可设短超时并配合异步退避，避免长时阻塞。 */
+  busyTimeoutMs?: number;
+}
+
+export interface BusyRetryOptions {
+  /** 总等待上限（毫秒），默认 10 秒。 */
+  maxWaitMs?: number;
+  /** 首次退避毫秒数，默认 15ms。 */
+  initialDelayMs?: number;
+  /** 单次退避上限毫秒数，默认 200ms。 */
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+}
+
+/** 识别 SQLite 写锁忙错误，便于在 Worker 线程内异步指数退避重试。 */
+export function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: unknown; errcode?: unknown; message?: unknown };
+  const code = typeof err.code === 'string' ? err.code : '';
+  const errcode = typeof err.errcode === 'number' ? err.errcode : -1;
+  const message = typeof err.message === 'string' ? err.message : '';
+  return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || errcode === 5 || errcode === 6 ||
+    /database (?:table )?is locked|sqlite_busy|sqlite_locked/iu.test(message);
+}
+
+/** 异步指数退避重试 SQLite 忙错误（15 → 30 → 60 → 120 → 200ms），不占用主进程事件循环。 */
+export async function runWithBusyRetry<T>(work: () => T | Promise<T>, options: BusyRetryOptions = {}): Promise<T> {
+  const maxWaitMs = Math.max(0, options.maxWaitMs ?? 10_000);
+  const initialDelayMs = Math.max(1, options.initialDelayMs ?? 15);
+  const maxDelayMs = Math.max(initialDelayMs, options.maxDelayMs ?? 200);
+  const deadline = Date.now() + maxWaitMs;
+  let delayMs = initialDelayMs;
+  for (;;) {
+    options.signal?.throwIfAborted();
+    try {
+      return await work();
+    } catch (error) {
+      if (!isSqliteBusyError(error)) throw error;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw error;
+      const waitMs = Math.min(delayMs, remaining);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          options.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, waitMs);
+        timer.unref?.();
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(options.signal?.reason);
+        };
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      delayMs = Math.min(maxDelayMs, delayMs * 2);
+    }
+  }
+}
+
 // 预览与后台索引仅需要 SQLite，完整工作台的数据模型由 Store 按需加载。
 export class DatabaseConnection {
   readonly db: DatabaseSync;
   readonly incrementalReader: boolean;
 
-  constructor(home: string, migrate?: (db: DatabaseSync) => void) {
+  constructor(home: string, migrate?: (db: DatabaseSync) => void, options: DatabaseConnectionOptions = {}) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     this.incrementalReader = !migrate && (process.platform === 'darwin' || process.platform === 'win32') && import.meta.url.endsWith('.js');
     this.db = new DatabaseSync(join(home, 'creaone.sqlite'), { allowExtension: this.incrementalReader });
@@ -23,7 +82,8 @@ export class DatabaseConnection {
         this.db.loadExtension(fileURLToPath(reader));
         this.db.enableLoadExtension(false);
       }
-      if (!migrate) this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608');
+      const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? 5000));
+      if (!migrate) this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608`);
       else migrate(this.db);
     } catch (error) {
       this.db.close();

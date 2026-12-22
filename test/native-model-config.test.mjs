@@ -137,7 +137,13 @@ test('原生配置变化后普通列表自动重探，默认模式下一轮生�
   }
   replaceFileAtomically(revisionFile, 'model-b');
 
-  const switchedList = await api('/harnesses');
+  await api('/harnesses');
+  let switchedList;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    switchedList = await api('/harnesses');
+    if (probes > baselineProbes && switchedList.data.find(item => item.id === 'codex').defaultModel === 'model-b') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   assert.equal(switchedList.data.find(item => item.id === 'codex').defaultModel, 'model-b');
   assert.ok(probes > baselineProbes, '普通列表应因原生配置版本变化而重新探测');
   assert.equal((await api('/harnesses')).data.find(item => item.id === 'codex').defaultModel, 'model-b');

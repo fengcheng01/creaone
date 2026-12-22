@@ -6,6 +6,7 @@ import {
 import { ApiError } from '../../shared/errors.ts';
 import type { DatabaseJobs } from '../../storage/database-jobs.ts';
 import type { Store } from '../../storage/db.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { AgentLoop } from '../agent-loop.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { readBody, send } from '../http-helpers.ts';
@@ -143,6 +144,7 @@ export interface SystemRouteContext {
   action: string | undefined;
   count: number;
   store: Store;
+  writer?: DatabaseWriter;
   agent: {
     gate: { resolve: AgentLoop['gate']['resolve'] };
     revertSnapshot: (snapshotId: string, force: boolean) => Promise<unknown>;
@@ -157,15 +159,24 @@ export interface SystemRouteContext {
 export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boolean> {
   const {
     req, res, method, resource, id, action, count,
-    store, agent, browser, checkAppUpdate, onUpdateConfigChanged, disableBackgroundSummaries,
+    store, writer, agent, browser, checkAppUpdate, onUpdateConfigChanged, disableBackgroundSummaries,
   } = ctx;
 
   if (resource === 'scenes') {
     if (count === 1 && method === 'GET') { send(res, store.scenes()); return true; }
-    if (count === 1 && method === 'POST') { send(res, store.createScene(await readBody(req, sceneCreateSchema))); return true; }
-    if (count === 2 && method === 'PATCH' && id) { send(res, store.updateScene(id, await readBody(req, sceneUpdateSchema))); return true; }
+    if (count === 1 && method === 'POST') {
+      const input = await readBody(req, sceneCreateSchema);
+      send(res, writer ? await writer.run({ type: 'createScene', input }) : store.createScene(input));
+      return true;
+    }
+    if (count === 2 && method === 'PATCH' && id) {
+      const input = await readBody(req, sceneUpdateSchema);
+      send(res, writer ? await writer.run({ type: 'updateScene', id, input }) : store.updateScene(id, input));
+      return true;
+    }
     if (count === 2 && method === 'DELETE' && id) {
-      store.deleteScene(id);
+      if (writer) await writer.run({ type: 'deleteScene', id });
+      else store.deleteScene(id);
       send(res, { deleted: true });
       return true;
     }

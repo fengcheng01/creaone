@@ -4,6 +4,7 @@ import {
 } from '../../shared/contract.ts';
 import type { CreateAcpHarnessInput, DeleteAcpHarnessResult, HarnessInstallResponse, HostBridge } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store, StoredAcpHarness } from '../../storage/db.ts';
 import type { ExternalSessions } from '../external-sessions.ts';
 import { ACP_HARNESS_PRESETS } from '../harnesses/acp-adapter.ts';
@@ -41,6 +42,7 @@ export interface HarnessesRouteContext {
   action: string | undefined;
   count: number;
   store: Store;
+  writer?: DatabaseWriter;
   host: HostBridge;
   registry: HarnessRegistry;
   externalSessions: ExternalSessions;
@@ -56,7 +58,7 @@ export interface HarnessesRouteContext {
 export async function handleHarnessesRoutes(ctx: HarnessesRouteContext): Promise<boolean> {
   const {
     req, res, url, method, resource, id, action, count,
-    store, host, registry, externalSessions, orchestrator, pipeline, dag,
+    store, writer, host, registry, externalSessions, orchestrator, pipeline, dag,
     shutdownSignal, acpAdapter, isHarnessActive,
   } = ctx;
 
@@ -143,7 +145,8 @@ export async function handleHarnessesRoutes(ctx: HarnessesRouteContext): Promise
         // 保留上次仍可能可用的自动入口，手动路径仍保持更高优先级。
         const result = await installHarness(id, shutdownSignal);
         if (result.installed && result.executablePath) {
-          store.saveInstalledHarnessExecutable(id, result.executablePath);
+          if (writer) await writer.run({ type: 'saveInstalledHarnessExecutable', id, executablePath: result.executablePath });
+          else store.saveInstalledHarnessExecutable(id, result.executablePath);
         }
         const harness = await registry.probe(id, true);
         send(res, { result, harness } satisfies HarnessInstallResponse);
@@ -162,7 +165,8 @@ export async function handleHarnessesRoutes(ctx: HarnessesRouteContext): Promise
       } else {
         const { name, command, args, env, ...builtin } = config;
         if (name !== undefined || command !== undefined || args !== undefined || env !== undefined) throw badRequest();
-        store.saveHarnessConfig(id, builtin);
+        if (writer) await writer.run({ type: 'saveHarnessConfig', id, patch: builtin });
+        else store.saveHarnessConfig(id, builtin);
       }
       send(res, await registry.probe(id, true));
       return true;

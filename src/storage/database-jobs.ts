@@ -41,6 +41,15 @@ type Request = {
 /** 超过 16 MiB 的日志或 Diff 预览改用单路，避免两份顺序扫描同时持有大量临时窗口。 */
 export const LARGE_PREVIEW_BYTES = 16 * 1024 * 1024;
 
+const WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
+  'index', 'sourceIndex', 'compact', 'storageDelete', 'storageDeleteBatch',
+  'storageRetention', 'storageReminderRecord', 'versionStorage', 'versionMove',
+]);
+
+function isWriteJob(job: DatabaseJob): boolean {
+  return WRITE_JOB_TYPES.has(job.type);
+}
+
 // 每个线程只派发一个任务。队列留在主进程，先空闲的线程可以直接领取下一份产物。
 class Lane {
   private worker?: Worker;
@@ -151,8 +160,13 @@ export class DatabaseJobs {
   private dispatch() {
     if (this.search.current?.job.type === 'compact') return;
     let waiting = 0;
+    const writeBusy = Boolean(
+      (this.search.current && isWriteJob(this.search.current.job)) ||
+      this.pool.some(p => p.current && isWriteJob(p.current.job)),
+    );
     for (let i = 0; i < this.pending.length;) {
       const request = this.pending[i];
+      if (writeBusy && isWriteJob(request.job)) { i++; continue; }
       let lane: Lane | undefined;
       if (request.job.type === 'compact') {
         // 整理之前等旧任务结束，整理之后才能开始新的查询和缓存写入。

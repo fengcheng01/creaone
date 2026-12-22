@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { DatabaseConnection } from './database-connection.ts';
+import { DatabaseConnection, type DatabaseConnectionOptions } from './database-connection.ts';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
@@ -8,9 +8,9 @@ import {
   PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
+  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
   ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
-  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
+  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, TurnActivityPage, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
@@ -365,8 +365,8 @@ function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
 }
 
 export class Store extends DatabaseConnection {
-  constructor(home: string, secondary = false) {
-    super(home, secondary ? undefined : migrate);
+  constructor(home: string, secondary = false, options?: DatabaseConnectionOptions) {
+    super(home, secondary ? undefined : migrate, options);
     this.db.function('creaone_norm', { deterministic: true }, value =>
       typeof value === 'string' ? value.normalize('NFKC').toLowerCase() : '');
     this.db.function('creaone_issue', { deterministic: true }, (message, workflow) =>
@@ -3035,16 +3035,138 @@ export class Store extends DatabaseConnection {
       .filter(event => event.payload.turnId === turnId);
   }
 
-  historyPage(id: string, before?: number, compact = false): HistoryPage {
+  /**
+   * 分页读取会话历史。
+   * compact === true 时按字节与事件预算裁剪首屏，并将重型已结束轮次的工具明细延后到 turnActivityPage 按需分批加载；
+   * 原始事件始终完整保留，compact === false 仍返回完整事件流。
+   */
+  historyPage(
+    id: string,
+    before?: number,
+    compact = false,
+    options?: {
+      maxTurns?: number;
+      maxBytes?: number;
+      maxEvents?: number;
+      inlineToolThreshold?: number;
+      heavyToolThreshold?: number;
+    },
+  ): HistoryPage {
     this.session(id);
     const end = before ?? Number.MAX_SAFE_INTEGER;
     if (before !== undefined && !this.get("SELECT 1 FROM events WHERE session_id=? AND seq=? AND type='user_message'", id, end)) {
       throw new ApiError(40001, '无效的历史消息游标');
     }
+    const maxTurns = Math.max(1, Math.min(24, Math.trunc(options?.maxTurns ?? 24)));
     const starts = this.all<{ seq: number }>(`SELECT seq FROM events WHERE session_id=? AND type='user_message'
-      AND seq<? ORDER BY seq DESC LIMIT 25`, id, end);
-    const start = starts.length === 25 ? starts[23].seq : 0;
-    const events = this.applyReviewChanges(this.readEvents(id, compact, 'seq>=? AND seq<?', start, end));
+      AND seq<? ORDER BY seq DESC LIMIT ?`, id, end, maxTurns + 1);
+    let start = starts.length === maxTurns + 1 ? starts[maxTurns - 1].seq : 0;
+    let deferredActivityTurns: Record<string, DeferredTurnActivitySummary> | undefined;
+    let deferredTurnIds: string[] = [];
+
+    if (compact) {
+      const maxBytes = Math.max(16_384, Math.trunc(options?.maxBytes ?? 1_500_000));
+      const maxEvents = Math.max(50, Math.trunc(options?.maxEvents ?? 800));
+      const inlineThreshold = Math.max(4, Math.trunc(options?.inlineToolThreshold ?? 40));
+      const heavyThreshold = Math.max(inlineThreshold, Math.trunc(options?.heavyToolThreshold ?? 80));
+
+      type TurnAggRow = {
+        turnId: string;
+        minSeq: number;
+        maxSeq: number;
+        toolEvents: number;
+        toolSteps: number;
+        failedSteps: number;
+        completed: number;
+        nonToolEvents: number;
+        nonToolBytes: number;
+      };
+      const turnAggs = this.all<TurnAggRow>(`SELECT
+          coalesce(e.payload_json ->> 'turnId', '') AS turnId,
+          min(e.seq) AS minSeq,
+          max(e.seq) AS maxSeq,
+          sum(CASE WHEN e.type IN ('tool_call', 'tool_result') THEN 1 ELSE 0 END) AS toolEvents,
+          sum(CASE WHEN e.type = 'tool_call' THEN 1 ELSE 0 END) AS toolSteps,
+          sum(CASE WHEN e.type = 'tool_result' AND (json_extract(e.payload_json, '$.ok') = 0 OR (e.payload_json ->> 'ok') = 'false') THEN 1 ELSE 0 END) AS failedSteps,
+          max(CASE WHEN e.type IN ('turn_completed', 'turn_error', 'assistant_message') THEN 1 ELSE 0 END) AS completed,
+          sum(CASE WHEN e.type NOT IN ('tool_call', 'tool_result') THEN 1 ELSE 0 END) AS nonToolEvents,
+          sum(CASE WHEN e.type NOT IN ('tool_call', 'tool_result')
+            THEN coalesce(octet_length(s.summary), octet_length(e.payload_json)) ELSE 0 END) AS nonToolBytes
+        FROM events e
+        LEFT JOIN event_summaries s ON s.event_id = e.id
+        WHERE e.session_id = ? AND e.seq >= ? AND e.seq < ?
+        GROUP BY turnId
+        ORDER BY maxSeq DESC`, id, start, end);
+
+      const latestTurnId = turnAggs.find(row => row.turnId)?.turnId ?? '';
+      const deferredMap: Record<string, DeferredTurnActivitySummary> = {};
+      const deferredSet = new Set<string>();
+      for (const row of turnAggs) {
+        if (!row.turnId) continue;
+        const shouldDefer = row.toolEvents > heavyThreshold ||
+          (row.toolEvents > inlineThreshold && row.completed > 0 && row.turnId !== latestTurnId);
+        if (shouldDefer) {
+          deferredSet.add(row.turnId);
+          deferredMap[row.turnId] = {
+            totalSteps: Number(row.toolSteps || Math.ceil(row.toolEvents / 2)),
+            failedSteps: Number(row.failedSteps || 0),
+            totalEvents: Number(row.toolEvents),
+          };
+        }
+      }
+
+      // 从最新轮向前按实际首屏字节与事件数收敛分页边界，至少保留最新 1 轮。
+      const candidateBoundaries = [...starts.slice(0, maxTurns).map(r => r.seq)].sort((a, b) => b - a);
+      if (candidateBoundaries.length > 0) {
+        const statsByRange = this.all<{
+          boundary: number;
+          effectiveEvents: number;
+          effectiveBytes: number;
+        }>(`SELECT
+            coalesce((SELECT max(u.seq) FROM events u
+              WHERE u.session_id = e.session_id AND u.type = 'user_message' AND u.seq <= e.seq AND u.seq >= ? AND u.seq < ?), ?) AS boundary,
+            count(*) AS effectiveEvents,
+            sum(coalesce(octet_length(s.summary), octet_length(e.payload_json))) AS effectiveBytes
+          FROM events e
+          LEFT JOIN event_summaries s ON s.event_id = e.id
+          WHERE e.session_id = ? AND e.seq >= ? AND e.seq < ?
+            AND (e.type NOT IN ('tool_call', 'tool_result')
+              OR coalesce(e.payload_json ->> 'turnId', '') NOT IN (${deferredSet.size ? [...deferredSet].map(() => '?').join(',') : "''"}))
+          GROUP BY boundary
+          ORDER BY boundary DESC`, start, end, start, id, start, end, ...deferredSet);
+        let usedBytes = 0;
+        let usedEvents = 0;
+        let chosenStart = start;
+        let keptTurns = 0;
+        for (const row of statsByRange) {
+          const bBytes = Number(row.effectiveBytes || 0);
+          const bEvents = Number(row.effectiveEvents || 0);
+          if (keptTurns > 0 && (usedBytes + bBytes > maxBytes || usedEvents + bEvents > maxEvents)) {
+            break;
+          }
+          usedBytes += bBytes;
+          usedEvents += bEvents;
+          chosenStart = Number(row.boundary);
+          keptTurns += 1;
+        }
+        start = chosenStart;
+      }
+
+      // 只保留最终落在 [start, end) 窗口内的延后轮次统计。
+      const filteredDeferred: Record<string, DeferredTurnActivitySummary> = {};
+      for (const row of turnAggs) {
+        if (row.turnId && deferredMap[row.turnId] && row.maxSeq >= start && row.minSeq < end) {
+          filteredDeferred[row.turnId] = deferredMap[row.turnId];
+        }
+      }
+      deferredTurnIds = Object.keys(filteredDeferred);
+      if (deferredTurnIds.length > 0) deferredActivityTurns = filteredDeferred;
+    }
+
+    const excludeCondition = deferredTurnIds.length > 0
+      ? `seq>=? AND seq<? AND NOT (type IN ('tool_call','tool_result') AND coalesce(payload_json ->> 'turnId','') IN (${deferredTurnIds.map(() => '?').join(',')}))`
+      : 'seq>=? AND seq<?';
+    const events = this.applyReviewChanges(this.readEvents(id, compact, excludeCondition, start, end, ...deferredTurnIds));
     // 面板仍需所有历史产物、验证结果、快照来源。跳过旧正文和无关工具的输出。
     const context = before === undefined && start ? this.applyReviewChanges(this.readEvents(id, compact, `seq<? AND (
       type IN ('artifact_preview','snapshot_created','checkpoint_created','session_compacted')
@@ -3053,7 +3175,47 @@ export class Store extends DatabaseConnection {
       OR (type='turn_started' AND payload_json ->> 'turnId' IN
         (SELECT turn_id FROM file_snapshots WHERE session_id=?))
     )`, start, id)) : [];
-    return { events, before: start || null, context };
+    return {
+      events,
+      before: start || null,
+      context,
+      ...(deferredActivityTurns ? { deferredActivityTurns } : {}),
+    };
+  }
+
+  /** 分页读取指定轮次的工具活动明细（tool_call / tool_result），保留完整历史记录。 */
+  turnActivityPage(id: string, turnId: string, offset = 0, limit = 80): TurnActivityPage {
+    this.session(id);
+    const safeOffset = Math.max(0, Math.trunc(offset));
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const total = Number(this.get<{ count: number }>(
+      `SELECT count(*) AS count FROM events
+        WHERE session_id=? AND type IN ('tool_call','tool_result') AND payload_json ->> 'turnId'=?`,
+      id, turnId,
+    )?.count ?? 0);
+    const rows = this.db.prepare(
+      `SELECT e.id, e.session_id AS sessionId, e.seq, e.role, e.type,
+        coalesce(s.summary, e.payload_json) AS payloadJson,
+        e.created_at AS createdAt,
+        s.summary IS NOT NULL AS projected
+       FROM events e
+       LEFT JOIN event_summaries s ON s.event_id = e.id
+       WHERE e.session_id=? AND e.type IN ('tool_call','tool_result') AND e.payload_json ->> 'turnId'=?
+       ORDER BY e.seq
+       LIMIT ? OFFSET ?`,
+    ).all(id, turnId, safeLimit, safeOffset);
+    const events: HistoryEvent[] = rows.map(raw => {
+      const { payloadJson, projected, ...row } = raw as EventRow & { projected: number };
+      const payload = JSON.parse(payloadJson) as HistoryEvent['payload'];
+      return { ...row, payload: !projected ? compactPayload(row.type, payload, row.id, payloadJson.length) : payload };
+    });
+    return {
+      events,
+      offset: safeOffset,
+      limit: safeLimit,
+      total,
+      hasMore: safeOffset + events.length < total,
+    };
   }
 
   private applyReviewChanges(events: HistoryEvent[]) {

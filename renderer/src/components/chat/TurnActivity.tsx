@@ -5,7 +5,9 @@ import { FileLink } from "../Deliverable";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { Elapsed } from "./Elapsed";
 import { useHistoryState } from "./HistoryState";
-import type { ChatEntry, DeliverableContext } from "../../types/contract";
+import { apiClient } from "../../api/client";
+import type { ChatEntry, DeliverableContext, SessionEventRecord } from "../../types/contract";
+import { projectEventsToChatEntries } from "../../utils/harness";
 import {
   formatResolvedApprovalsSummary, resolveApprovalStatusLabel, summarizeTrace, recoveryDraft,
   formatStepTime, toolAction, summarizeToolArgs, type PartitionedApprovals
@@ -23,6 +25,7 @@ interface Props {
   reasoning?: string;
   points: ChatEntry["activity"];
   approvals: PartitionedApprovals;
+  deferredActivity?: ChatEntry["deferredActivity"];
   start?: string;
   end?: string;
   live: boolean;
@@ -122,7 +125,7 @@ class ActivityPanel extends React.Component<PanelProps, { first: number; count: 
 }
 
 export const TurnActivity = memo(function TurnActivity({
-  id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, start, end,
+  id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, deferredActivity, start, end,
   live, failed, stopping, answering, fileContext, onLinkError, onDraftRecovery
 }: Props) {
   const panelId = React.useId();
@@ -131,6 +134,36 @@ export const TurnActivity = memo(function TurnActivity({
   const [limit, setLimit] = useHistoryState(id + ":limit", pageSize);
   const [detail, setDetail] = useHistoryState<{ callId: string; field: "args" | "output" } | null>(id + ":detail", null);
   const [wasLive, setWasLive] = React.useState(live);
+  const [loadedEvents, setLoadedEvents] = React.useState<SessionEventRecord[]>([]);
+  const [loadedOffset, setLoadedOffset] = React.useState(0);
+  const [loadingMore, setLoadingMore] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const hasDeferred = Boolean(deferredActivity && sessionId);
+  const loadDeferredBatch = React.useCallback(async (offset: number) => {
+    if (!deferredActivity || !sessionId || loadingMore) return;
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const page = await apiClient.turnActivityPage(sessionId, deferredActivity.turnId, offset, 80);
+      setLoadedEvents(prev => offset === 0 ? page.events : [...prev, ...page.events]);
+      setLoadedOffset(offset + page.events.length);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "加载活动明细失败");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [deferredActivity, sessionId, loadingMore]);
+  React.useEffect(() => {
+    if (expanded && hasDeferred && loadedOffset === 0 && !loadingMore && !loadError) {
+      void loadDeferredBatch(0);
+    }
+  }, [expanded, hasDeferred, loadedOffset, loadingMore, loadError, loadDeferredBatch]);
+  const effectiveTrace = useMemo(() => {
+    if (!hasDeferred || loadedEvents.length === 0) return trace;
+    const projected = projectEventsToChatEntries(loadedEvents);
+    const mergedCalls = projected.flatMap(entry => entry.toolCalls);
+    return summarizeTrace(mergedCalls, [], approvals.pending.length > 0) ?? trace;
+  }, [hasDeferred, loadedEvents, trace, approvals.pending.length]);
   if (wasLive !== live) {
     setWasLive(live);
     if (!live && !sourceCall) setExpanded(false);
@@ -138,23 +171,26 @@ export const TurnActivity = memo(function TurnActivity({
   const waiting = approvals.pending.length > 0;
   const { rejected, timedOut, cancelled } = approvals.counts;
   const denied = rejected + timedOut + cancelled;
-  const state = waiting ? "waiting" : failed ? "error" : live ? "running" : trace?.state ?? "done";
+  const state = waiting ? "waiting" : failed ? "error" : live ? "running" : effectiveTrace?.state ?? (deferredActivity?.failedSteps ? "done" : "done");
   const StateIcon = state === "running" ? LoaderCircle : state === "waiting" ? ShieldAlert
     : state === "error" ? CircleAlert : state === "interrupted" ? CirclePause : CircleCheck;
   const label = waiting ? "等待审批" : stopping ? "正在停止" : failed ? "执行异常"
-    : trace?.state === "running" ? trace.label : live ? answering ? "正在生成回复" : "思考中"
-    : trace?.issues ? "执行有异常" : trace ? "执行结束" : "活动记录";
-  const counts = trace?.counts;
+    : effectiveTrace?.state === "running" ? effectiveTrace.label : live ? answering ? "正在生成回复" : "思考中"
+    : (effectiveTrace?.issues || deferredActivity?.failedSteps) ? "执行有异常" : (effectiveTrace || deferredActivity) ? "执行结束" : "活动记录";
+  const counts = effectiveTrace?.counts;
+  const displayDoneCount = counts?.done ?? (deferredActivity ? Math.max(0, deferredActivity.totalSteps - deferredActivity.failedSteps) : 0);
+  const displayErrorCount = counts?.error ?? (deferredActivity?.failedSteps ?? 0);
   const recent = live && !sourceCall;
-  const filtering = issuesOnly && !!trace?.issues;
+  const filtering = issuesOnly && !!(effectiveTrace?.issues);
   const preview = recent && !expanded && !waiting && !stopping
-    ? latestActivity(trace?.steps ?? [], points, reasoning, progress) : undefined;
-  const grouped = expanded && !live && !!trace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
+    ? latestActivity(effectiveTrace?.steps ?? [], points, reasoning, progress) : undefined;
+  const grouped = expanded && !live && !!effectiveTrace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
   const rows = useMemo(() => expanded
-    ? activityRows(trace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering)
-    : [], [expanded, trace, points, reasoning, progress, approvals.resolved, filtering, grouped]);
+    ? activityRows(effectiveTrace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering)
+    : [], [expanded, effectiveTrace, points, reasoning, progress, approvals.resolved, filtering, grouped]);
   const sourceIndex = sourceCall ? rows.findIndex(row =>
     row.kind === "step" && "callId" in row.step && row.step.callId === sourceCall) : -1;
+  const deferredRemaining = deferredActivity ? Math.max(0, deferredActivity.totalEvents - loadedOffset) : 0;
   return (
     <div className="activity-group">
       <div className="activity-buttons">
@@ -162,9 +198,9 @@ export const TurnActivity = memo(function TurnActivity({
           aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
           <StateIcon className="activity-icon" size={15} />
           <span className="activity-title" title={label}>{label}</span>
-          {!!counts?.done && <span className="activity-meta">{counts.done} 步完成</span>}
+          {!!displayDoneCount && <span className="activity-meta">{displayDoneCount} 步完成</span>}
           {counts && counts.running > 1 && <span>{counts.running} 项并行</span>}
-          {!!counts?.error && <strong className="activity-failure">{counts.error} 项失败</strong>}
+          {!!displayErrorCount && <strong className="activity-failure">{displayErrorCount} 项失败</strong>}
           {!!counts?.interrupted && <strong className="activity-warning">{counts.interrupted} 项中断</strong>}
           {!!denied && <strong className="activity-warning">{denied} 项未获批</strong>}
           <Elapsed start={start} end={end} live={live} />
@@ -173,30 +209,45 @@ export const TurnActivity = memo(function TurnActivity({
         </button>
       </div>
       {expanded && <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
-        recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1)} setLimit={setLimit} header={<>
-        {trace && <>
+        recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
+        {effectiveTrace && <>
           <div className="trace-heading">
-            <strong>执行时间线 · {trace.steps.length} 步</strong>
-            {trace.issues > 0 && (
+            <strong>执行时间线 · {deferredActivity ? deferredActivity.totalSteps : effectiveTrace.steps.length} 步</strong>
+            {effectiveTrace.issues > 0 && (
               <button type="button" aria-pressed={issuesOnly}
-                onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {trace.issues}</button>
+                onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {effectiveTrace.issues}</button>
             )}
           </div>
-          {(trace.timing || (trace.issues > 0 && onDraftRecovery)) && (
+          {(effectiveTrace.timing || (effectiveTrace.issues > 0 && onDraftRecovery)) && (
             <div className="trace-analysis">
-              {trace.timing && (
+              {effectiveTrace.timing && (
                 <span title="仅统计已上报耗时的结束步骤，并行和嵌套步骤可能重叠">
-                  {trace.timing.count} 步累计 {formatStepTime(trace.timing.totalMs)}
-                  {trace.timing.count > 1 && <> · 最慢为第 {trace.timing.longestStep} 步（{formatStepTime(trace.timing.longestMs)}）</>}
+                  {effectiveTrace.timing.count} 步累计 {formatStepTime(effectiveTrace.timing.totalMs)}
+                  {effectiveTrace.timing.count > 1 && <> · 最慢为第 {effectiveTrace.timing.longestStep} 步（{formatStepTime(effectiveTrace.timing.longestMs)}）</>}
                 </span>
               )}
-              {trace.issues > 0 && onDraftRecovery && (
+              {effectiveTrace.issues > 0 && onDraftRecovery && (
                 <button type="button" title="将异常步骤追加到输入框，确认后再发送"
-                  onClick={() => onDraftRecovery(recoveryDraft(trace.steps))}>拟定恢复指令</button>
+                  onClick={() => onDraftRecovery(recoveryDraft(effectiveTrace.steps))}>拟定恢复指令</button>
               )}
             </div>
           )}
         </>}
+        {hasDeferred && (loadingMore || loadError || deferredRemaining > 0) && (
+          <div className="trace-analysis">
+            {loadingMore && <span>正在按需加载工具活动明细…</span>}
+            {!loadingMore && loadError && (
+              <button type="button" className="trace-args-toggle" onClick={() => void loadDeferredBatch(loadedOffset)}>
+                加载失败：{loadError}（点击重试）
+              </button>
+            )}
+            {!loadingMore && !loadError && deferredRemaining > 0 && (
+              <button type="button" className="trace-args-toggle" onClick={() => void loadDeferredBatch(loadedOffset)}>
+                再加载 {Math.min(80, deferredRemaining)} 条活动记录 · 剩余 {deferredRemaining} 条
+              </button>
+            )}
+          </div>
+        )}
         {waiting && <strong className="activity-warning">有 {approvals.pending.length} 项操作等待审批，见下方确认卡片</strong>}
         {approvals.resolved.length > 0 && <div className="trace-analysis">
           {formatResolvedApprovalsSummary(approvals.resolved, approvals.counts)}

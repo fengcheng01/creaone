@@ -9,7 +9,7 @@ import { ApiError, providerFailure, rpcDeliveryUnknown } from '../../shared/erro
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
-import { nativeConfigRevision, nativeConfiguredDefaultModel } from './native-config.ts';
+import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli, resolveHarnessExecutable } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type {
@@ -751,6 +751,10 @@ export class CodexAdapter implements HarnessAdapter {
 
   nativeConfigRevision() {
     return nativeConfigRevision(this.id);
+  }
+
+  nativeConfigRevisionAsync(_config: UpdateHarnessConfigInput, timeoutMs?: number) {
+    return nativeConfigRevisionAsync(this.id, process.env, timeoutMs);
   }
 
   private connectionKey(path: string, revision: string) {

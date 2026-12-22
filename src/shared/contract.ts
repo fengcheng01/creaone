@@ -1602,11 +1602,27 @@ export interface SessionStats extends HarnessContextStats {
   cacheHitRate: number;
 }
 
+export interface DeferredTurnActivitySummary {
+  totalSteps: number;
+  failedSteps: number;
+  totalEvents: number;
+}
+
+export interface TurnActivityPage {
+  events: HistoryEvent[];
+  offset: number;
+  limit: number;
+  total: number;
+  hasMore: boolean;
+}
+
 export interface HistoryPage {
   events: HistoryEvent[];
   before: number | null;
   // 只在最新页提供工作面板依赖的早期事件，不作为对话消息渲染。
   context: HistoryEvent[];
+  /** 首屏延后加载的工具活动汇总（键为 turnId）；原始记录完整保留，按需通过 turn-activity 分页加载。 */
+  deferredActivityTurns?: Record<string, DeferredTurnActivitySummary>;
 }
 
 export interface HistoryEvent {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { BrowserWindow, session } from 'electron';
+import { app, BrowserWindow, session } from 'electron';
 import type { Session } from 'electron';
 import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/contract.ts';
 import type {
@@ -12,7 +12,9 @@ import {
 } from './browser-cdp.ts';
 import type { BrowserDispatchReceipt, BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 import {
-  clearBlockedWindow, consumeBlockedWindow, markBlockedWindow, shouldReclaimHiddenWindow,
+  DEFAULT_HIDDEN_WINDOW_IDLE_MS, DEFAULT_MAX_HIDDEN_MEMORY_MB, DEFAULT_MAX_HIDDEN_WINDOWS,
+  clearBlockedWindow, consumeBlockedWindow, markBlockedWindow,
+  selectHiddenWindowsToEvict, shouldReclaimHiddenWindow, shouldThrottleHiddenWindow,
 } from './browser-host-lifecycle.ts';
 
 type BrowserEntry = {
@@ -30,12 +32,13 @@ type BrowserEntry = {
   interaction: number;
   windowBlocked: boolean;
   handoffPending: boolean;
+  lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 };
 
 const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接，或复制目标地址后调用 browser_open。';
 const readSnapshotTtlMs = 10 * 60_000;
-const defaultHiddenWindowIdleMs = 30 * 60_000;
+const defaultHiddenWindowIdleMs = DEFAULT_HIDDEN_WINDOW_IDLE_MS;
 
 const cloudMetadataHosts = new Set([
   '169.254.169.254', '[fd00:ec2::254]', 'fd00:ec2::254', 'metadata.google.internal', 'metadata.goog',
@@ -109,13 +112,19 @@ function command(entry: BrowserEntry, revision?: number): SendCommand {
   };
 }
 
-export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {}): BrowserHostBridge & { close(): Promise<void> } {
+export function createBrowserHost(options: {
+  hiddenWindowIdleMs?: number;
+  maxHiddenWindows?: number;
+  maxHiddenMemoryMb?: number;
+} = {}): BrowserHostBridge & { close(): Promise<void> } {
   const work = session.fromPartition('persist:creaone-work');
   configurePartition(work);
   const windows = new Map<string, Map<BrowserMode, BrowserEntry>>();
   const listeners = new Set<(state: BrowserSessionState) => void>();
   const scrubbing = new Set<Promise<void>>();
   const hiddenWindowIdleMs = Math.max(1, Math.trunc(options.hiddenWindowIdleMs ?? defaultHiddenWindowIdleMs));
+  const maxHiddenWindows = Math.max(0, Math.trunc(options.maxHiddenWindows ?? DEFAULT_MAX_HIDDEN_WINDOWS));
+  const maxHiddenMemoryMb = Math.max(0, options.maxHiddenMemoryMb ?? DEFAULT_MAX_HIDDEN_MEMORY_MB);
   let clearing: Promise<void> | undefined;
 
   function state(id: string, mode: BrowserMode, entry?: BrowserEntry): BrowserSessionState {
@@ -160,7 +169,62 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
     });
   }
 
+  function syncBackgroundThrottling(entry: BrowserEntry) {
+    if (entry.window.isDestroyed()) return;
+    const contents = entry.window.webContents;
+    if (contents.isDestroyed()) return;
+    const throttle = shouldThrottleHiddenWindow({
+      destroyed: false,
+      visible: entry.window.isVisible(),
+      interaction: entry.interaction,
+      handoffPending: entry.handoffPending,
+    });
+    contents.setBackgroundThrottling(throttle);
+    if (throttle && entry.observation?.screenshotDataUrl) {
+      // 隐藏空闲窗口释放主进程截图缓存，下次主动 observe 时重新采集。
+      entry.observation = { ...entry.observation, screenshotDataUrl: '' };
+    }
+  }
+
+  function processMemoryByPid(): Map<number, number> {
+    const map = new Map<number, number>();
+    try {
+      for (const metric of app.getAppMetrics()) {
+        if (typeof metric.pid === 'number' && metric.memory?.workingSetSize > 0) {
+          map.set(metric.pid, metric.memory.workingSetSize / 1024);
+        }
+      }
+    } catch {
+      // 无法采集进程内存时仍按隐藏窗口数量预算执行 LRU 回收。
+    }
+    return map;
+  }
+
+  function enforceHiddenWindowBudget(exclude?: BrowserEntry) {
+    const memoryByPid = processMemoryByPid();
+    const candidates = [];
+    for (const contexts of windows.values()) {
+      for (const entry of contexts.values()) {
+        if (entry === exclude || entry.window.isDestroyed()) continue;
+        const pid = entry.window.webContents.getOSProcessId();
+        candidates.push({
+          item: entry,
+          destroyed: false,
+          visible: entry.window.isVisible(),
+          interaction: entry.interaction,
+          handoffPending: entry.handoffPending,
+          lastActiveAt: entry.lastActiveAt,
+          memoryMb: memoryByPid.get(pid) ?? 0,
+        });
+      }
+    }
+    for (const evicted of selectHiddenWindowsToEvict(candidates, { maxHiddenWindows, maxHiddenMemoryMb })) {
+      void destroy(evicted)?.catch(() => {});
+    }
+  }
+
   function scheduleIdleReclaim(entry: BrowserEntry) {
+    syncBackgroundThrottling(entry);
     cancelIdleReclaim(entry);
     if (!canReclaimIdleWindow(entry)) return;
     entry.idleTimer = setTimeout(() => {
@@ -188,17 +252,20 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
   function entryFor(id: string, mode: BrowserMode) {
     const contexts = windows.get(id) ?? new Map<BrowserMode, BrowserEntry>();
     const existing = contexts.get(mode);
-    if (existing) return existing;
+    if (existing) {
+      existing.lastActiveAt = Date.now();
+      return existing;
+    }
     const partition = mode === 'work' ? work : session.fromPartition('ephemeral:creaone-' + id + '-' + randomUUID(), { cache: false });
     if (mode === 'ephemeral') configurePartition(partition);
     const window = new BrowserWindow({
       width: 1100, height: 800, minWidth: 420, minHeight: 320, title: 'CreaOne 工作浏览器', show: false, autoHideMenuBar: true,
       webPreferences: { session: partition, contextIsolation: true, sandbox: true, nodeIntegration: false,
-        webSecurity: true, webviewTag: false, devTools: false, backgroundThrottling: false },
+        webSecurity: true, webviewTag: false, devTools: false, backgroundThrottling: true },
     });
     const entry: BrowserEntry = {
       id, mode, partition, window, revision: 0, reason: null, error: null, interaction: 0, windowBlocked: false,
-      handoffPending: false,
+      handoffPending: false, lastActiveAt: Date.now(),
     };
     const contents = window.webContents;
     contexts.set(mode, entry);
@@ -245,11 +312,13 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
       else void destroy(entry)?.catch(() => {});
     });
     window.on('show', () => {
+      entry.lastActiveAt = Date.now();
       scheduleIdleReclaim(entry);
       if (!entry.interaction) emit(entry);
     });
     window.on('hide', () => {
       scheduleIdleReclaim(entry);
+      enforceHiddenWindowBudget();
       if (!entry.interaction) emit(entry);
     });
     window.on('resize', () => {
@@ -257,6 +326,7 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
       invalidate(entry);
       if (!entry.interaction) emit(entry);
     });
+    enforceHiddenWindowBudget(entry);
     return entry;
   }
 
@@ -271,12 +341,16 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
 
   async function operate<T>(entry: BrowserEntry, operation: () => Promise<T>) {
     cancelIdleReclaim(entry);
+    entry.lastActiveAt = Date.now();
     entry.interaction += 1;
+    syncBackgroundThrottling(entry);
     try {
       return await operation();
     } finally {
       entry.interaction -= 1;
+      entry.lastActiveAt = Date.now();
       scheduleIdleReclaim(entry);
+      enforceHiddenWindowBudget();
     }
   }
 

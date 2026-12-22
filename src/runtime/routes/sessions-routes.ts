@@ -67,7 +67,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
   const {
     req, res, url, parts, method, resource, id, action, nested, operation, count,
     compact, streaming, attachmentPreview, deliverablePreview, maxAttachmentBodyBytes,
-    home, store, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
+    home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
     externalSessions, queues, turnInputOperations, turnInput, orchestrator, pipeline, dag, agent,
     deletingWorkspaces, deletingSessions, updatingVersions, shutdownSignal,
     publishAll, isLargePreview, issuePreviewTicket, warmFileSources, forgetSession, enqueueDag,
@@ -86,17 +86,20 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
   if (count === 1 && method === 'POST') {
     const input = await readBody(req, schemas.session);
     if (deletingWorkspaces.has(input.workspaceId)) throw new ApiError(40301, '该工作空间正在删除');
-    send(res, store.createSession(input));
+    send(res, writer ? await writer.run({ type: 'createSession', input }) : store.createSession(input));
     return true;
   }
   if (count === 2 && method === 'PATCH' && id) {
     const input = await readBody(req, schemas.sessionUpdate);
-    const updated = store.updateSession(id, input);
+    const updated = writer
+      ? await writer.run<ReturnType<typeof store.updateSession>>({ type: 'updateSession', id, input })
+      : store.updateSession(id, input);
     if (input.permissionMode === 'full') agent.gate.allowPendingForFullAccess(id);
     if (input.title !== undefined) {
       // 手动改名（title_auto 已置 0）写入时间线并广播，异步自动总结此后不得覆盖。
       const event = { sessionId: id, title: updated.title };
-      store.append(id, 'system', 'session_title_updated', event);
+      if (writer) await writer.run({ type: 'appendEvent', sessionId: id, role: 'system', eventType: 'session_title_updated', payload: event });
+      else store.append(id, 'system', 'session_title_updated', event);
       publishAll('session_title_updated', event);
     }
     send(res, updated);
@@ -282,6 +285,15 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       }
       return true;
     }
+    if (method === 'GET' && action === 'turn-activity') {
+      const turnId = url.searchParams.get('turnId') ?? '';
+      if (!turnId || turnId.length > 256) throw badRequest();
+      const rawOffset = Number(url.searchParams.get('offset') ?? '0');
+      const rawLimit = Number(url.searchParams.get('limit') ?? '80');
+      if (!Number.isFinite(rawOffset) || rawOffset < 0 || !Number.isFinite(rawLimit) || rawLimit < 1) throw badRequest();
+      send(res, store.turnActivityPage(id, turnId, rawOffset, rawLimit));
+      return true;
+    }
     if (method === 'GET' && action === 'events') { send(res, store.workbenchEvents(id)); return true; }
     if (method === 'GET' && action === 'handoff-options') {
       assertSessionAvailable(id);
@@ -308,7 +320,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     if (method === 'PATCH' && action === 'reviews') {
       const input = await readBody(req, schemas.reviewEdit);
       assertSessionNotDeleting(id, store.session(id).workspaceId);
-      send(res, store.editReview(id, input));
+      send(res, writer ? await writer.run({ type: 'editReview', sessionId: id, input }) : store.editReview(id, input));
       return true;
     }
     if (method === 'GET' && action === 'write-recovery') { send(res, snapshots.journal.list(id)); return true; }

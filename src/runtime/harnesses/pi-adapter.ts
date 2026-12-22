@@ -6,7 +6,7 @@ import { cliCandidateEntries, spawnCliProcess } from '../../platform/process.ts'
 import type { ExplicitReasoningLevel, HarnessModelOption, ReasoningLevel, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { EXPLICIT_REASONING_LEVELS, normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
-import { nativeConfigRevision } from './native-config.ts';
+import { nativeConfigRevision, nativeConfigRevisionAsync } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { modelOptions, probeCli } from './registry.ts';
 import { ompForeignPiEntryMessage, ompMessages, ompVersionFromOutput } from './omp-acp.ts';
@@ -217,6 +217,10 @@ export class PiAdapter implements HarnessAdapter {
 
   nativeConfigRevision() {
     return nativeConfigRevision(this.id);
+  }
+
+  nativeConfigRevisionAsync(_config: UpdateHarnessConfigInput, timeoutMs?: number) {
+    return nativeConfigRevisionAsync(this.id, process.env, timeoutMs);
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {

@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -505,6 +505,11 @@ class CreaOneApiClient {
   public historyPage(sessionId: string, before?: number, signal?: AbortSignal) {
     const query = "?view=compact" + (before === undefined ? "" : "&before=" + before);
     return this.request<HistoryPage & { usage: TaskUsage[] }>(`/sessions/${encodeURIComponent(sessionId)}/history${query}`, { signal });
+  }
+
+  public turnActivityPage(sessionId: string, turnId: string, offset = 0, limit = 80, signal?: AbortSignal) {
+    const query = `?turnId=${encodeURIComponent(turnId)}&offset=${Math.max(0, Math.trunc(offset))}&limit=${Math.max(1, Math.min(200, Math.trunc(limit)))}`;
+    return this.request<TurnActivityPage>(`/sessions/${encodeURIComponent(sessionId)}/turn-activity${query}`, { signal });
   }
 
   public artifactDetail<T>(sessionId: string, kind: "args" | "output" | "table" | "diff", id: string, signal: AbortSignal, query = "", preview?: (value: ArtifactPreview) => void) {

@@ -184,6 +184,8 @@ export interface HarnessAdapter {
   capabilities: HarnessCapabilities;
   /** 只返回原生配置元数据的摘要，用于判断是否需要重新探测，不包含配置正文或密钥。 */
   nativeConfigRevision?(config: UpdateHarnessConfigInput): string;
+  /** 异步限时版原生配置元数据摘要，避免慢磁盘阻塞主进程。 */
+  nativeConfigRevisionAsync?(config: UpdateHarnessConfigInput, timeoutMs?: number): Promise<string>;
   /** 本地可直接解析目标模型窗口时提供，无法判断则返回 undefined。 */
   contextWindow?(modelId?: string, providerId?: string): number | undefined;
   probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo>;

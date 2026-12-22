@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { expandHostPath, within } from './paths.ts';
@@ -40,6 +41,78 @@ function canonicalExistingDirectory(directory: string | null | undefined): strin
   } catch {
     return null;
   }
+}
+
+/** 为单次异步文件探测附加限时保护，避免慢磁盘/休眠盘/网络盘长期挂起探测任务。 */
+export function withFsTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!(timeoutMs > 0) || !Number.isFinite(timeoutMs)) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('文件探测超时')), timeoutMs);
+    timer.unref?.();
+    work.then(
+      value => { clearTimeout(timer); resolve(value); },
+      error => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+async function canonicalExistingDirectoryAsync(
+  directory: string | null | undefined,
+  timeoutMs = 1_500,
+): Promise<string | null> {
+  if (!directory || !isAbsolute(directory)) return null;
+  try {
+    const info = await withFsTimeout(stat(directory), timeoutMs);
+    if (!info.isDirectory()) return null;
+    return await withFsTimeout(realpath(directory), timeoutMs);
+  } catch {
+    return null;
+  }
+}
+
+/** 异步版本的 agentCliEnvironment：在 macOS 上通过异步限时 stat/realpath 补全常见目录。 */
+export async function agentCliEnvironmentAsync(
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+  timeoutMs = 1_500,
+): Promise<NodeJS.ProcessEnv> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') return env;
+  const home = agentCliHome(env, options);
+  const excluded: string[] = [];
+  for (const value of (options.excludedRoots ?? []).filter(isAbsolute)) {
+    const resolved = resolvePath(value);
+    try {
+      excluded.push(await withFsTimeout(realpath(resolved), timeoutMs));
+    } catch {
+      excluded.push(resolved);
+    }
+  }
+  const directories: string[] = [];
+  const seen = new Set<string>();
+  const add = async (raw: string) => {
+    const value = raw.replace(/^"|"$/gu, '').trim();
+    if (!value || !isAbsolute(value)) return;
+    const normalized = await canonicalExistingDirectoryAsync(resolvePath(value), timeoutMs);
+    if (!normalized) return;
+    if (excluded.some(root => within(root, normalized))) return;
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    directories.push(normalized);
+  };
+  for (const entry of environmentPath(env).split(delimiter)) await add(entry);
+  const npmBin = agentNpmBinCache.get(home)?.bin ?? null;
+  const fallback = [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    npmBin,
+    join(home, '.local', 'bin'),
+    join(home, '.npm-global', 'bin'),
+    ...(options.extraDirs ?? []),
+  ];
+  for (const directory of fallback) await add(directory ?? '');
+  return { ...env, PATH: directories.join(delimiter) };
 }
 
 /**
@@ -103,8 +176,8 @@ async function discoverNpmPrefixBin(
 ) {
   const cached = agentNpmBinCache.get(options.home);
   if (cached && cached.expiresAt > Date.now()) return;
-  const base = agentCliEnvironment(env, options);
-  const npm = resolveCliExecutable('npm', '', base, options);
+  const base = await agentCliEnvironmentAsync(env, options);
+  const npm = await resolveCliExecutableAsync('npm', '', base, options);
   if (!npm) {
     agentNpmBinCache.set(options.home, { bin: null, expiresAt: Date.now() + npmPrefixTtlMs });
     return;
@@ -116,7 +189,7 @@ async function discoverNpmPrefixBin(
     const result = await runProcess(npm, ['prefix', '-g'], options.home, controller.signal,
       npmPrefixTimeoutMs, base);
     const prefix = result.exitCode === 0 ? parseMacNpmPrefix(result.stdout) : null;
-    const bin = canonicalExistingDirectory(prefix ? join(prefix, 'bin') : null);
+    const bin = await canonicalExistingDirectoryAsync(prefix ? join(prefix, 'bin') : null);
     agentNpmBinCache.set(options.home, {
       bin,
       expiresAt: Date.now() + npmPrefixTtlMs,
@@ -402,6 +475,52 @@ export function resolveCliExecutable(
       return file;
     } catch {
       // 继续查找下一个可执行文件。
+    }
+  }
+  return null;
+}
+
+/** 异步枚举命令在 PATH 中的候选入口（不阻塞主进程）。 */
+export async function cliCandidateEntriesAsync(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+  timeoutMs = 1_500,
+): Promise<string[]> {
+  const commandPath = expandHostPath(name);
+  if (!commandPath || /[\\/]/u.test(commandPath)) return [];
+  const resolvedEnv = await agentCliEnvironmentAsync(env, options, timeoutMs);
+  const path = environmentPath(resolvedEnv);
+  const suffixes = windows && !/\.(?:exe|cmd|bat)$/iu.test(commandPath)
+    ? [commandPath + '.exe', commandPath + '.cmd', commandPath + '.bat'] : [commandPath];
+  return path.split(delimiter)
+    .map(directory => directory.replace(/^"|"$/gu, ''))
+    .filter(isAbsolute).flatMap(directory => suffixes.map(file => join(directory, file)));
+}
+
+/** 异步限时解析 CLI 可执行文件，慢磁盘/网络盘超时时跳过该候选而不卡住事件循环。 */
+export async function resolveCliExecutableAsync(
+  name: string,
+  configuredPath = '',
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+  timeoutMs = 1_500,
+): Promise<string | null> {
+  const commandPath = expandHostPath(name);
+  const configured = expandHostPath(configuredPath) || (isAbsolute(commandPath) ? commandPath : '');
+  if (!configured && /[\\/]/u.test(name)) return null;
+  const candidates = configured ? [configured] : await cliCandidateEntriesAsync(name, env, options, timeoutMs);
+  for (const candidate of candidates) {
+    if (!isAbsolute(candidate)) continue;
+    try {
+      const file = await withFsTimeout(realpath(candidate), timeoutMs);
+      if (windows && !/^(?:\.exe|\.cmd|\.bat)$/iu.test(extname(file))) continue;
+      const info = await withFsTimeout(stat(file), timeoutMs);
+      if (!info.isFile()) continue;
+      await withFsTimeout(access(file, windows ? constants.F_OK : constants.X_OK), timeoutMs);
+      return file;
+    } catch {
+      // 超时或不可访问时跳过当前候选。
     }
   }
   return null;

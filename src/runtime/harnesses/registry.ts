@@ -1,9 +1,11 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { extname, isAbsolute, join, resolve } from 'node:path';
 import { within } from '../../platform/paths.ts';
 import {
-  agentCliEnvironment, cliCandidateEntries, refreshAgentCliEnvironment, resolveCliExecutable, runProcess,
+  agentCliEnvironment, cliCandidateEntries, cliCandidateEntriesAsync, refreshAgentCliEnvironment,
+  resolveCliExecutable, resolveCliExecutableAsync, runProcess, withFsTimeout,
   type AgentCliEnvironmentOptions,
 } from '../../platform/process.ts';
 import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
@@ -18,6 +20,8 @@ import type { HarnessAdapter } from './types.ts';
 
 export interface HarnessProbeCacheRecord {
   fingerprint: string;
+  /** 纯内存配置指纹（不含磁盘路径/stat），用于窗口恢复时零同步 I/O 秒回缓存。 */
+  configFingerprint?: string;
   info: HarnessInfo;
   /** 外部引擎在真实回合中上报的窗口，优先于随后返回的模型清单旧值。 */
   reportedContextWindows?: Record<string, number>;
@@ -35,9 +39,17 @@ export interface HarnessRegistryOptions {
   refreshAfterMs?: number;
   /** 显式绑定到兼容 CreaOne 模型连接时，不需要 Agent 自己的登录态。 */
   sharedModelReady?: (id: HarnessId, config: UpdateHarnessConfigInput) => boolean;
+  /** 异步后台复检最大并发数（默认 3）。 */
+  maxProbeConcurrency?: number;
+  /** 单步文件探测超时毫秒数（默认 1500ms）。 */
+  fsTimeoutMs?: number;
+  /** 测试或自定义环境注入：覆盖异步可执行文件解析器。 */
+  resolveExecutableAsync?: (id: HarnessId, config?: HarnessRuntimeConfig, options?: AgentCliEnvironmentOptions) => Promise<string | null>;
 }
 
 const defaultRefreshAfterMs = 10 * 60_000;
+const defaultMaxProbeConcurrency = 3;
+const defaultFsTimeoutMs = 1_500;
 
 function stableValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stableValue);
@@ -65,6 +77,9 @@ export class HarnessRegistry {
   }>();
   private readonly verifiedExecutables = new Map<HarnessId, { fingerprint: string; path: string }>();
   private readonly pendingPiResolutions = new Map<string, Promise<string | null>>();
+  private readonly pendingBackgroundChecks = new Map<HarnessId, Promise<HarnessInfo | undefined>>();
+  private readonly probeQueue: Array<() => void> = [];
+  private runningProbes = 0;
   private readonly configFor: (id: HarnessId) => HarnessRuntimeConfig;
   private readonly options: HarnessRegistryOptions;
   private readonly shutdown = new AbortController();
@@ -150,6 +165,71 @@ export class HarnessRegistry {
     this.retiring.add(closed);
   }
 
+  private configFingerprint(id: HarnessId, config: HarnessRuntimeConfig) {
+    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
+    const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
+      this.options.sharedModelReady?.(id, config));
+    return JSON.stringify([VERSION, process.platform, id, stableValue(config), sharedReady]);
+  }
+
+  private get fsTimeoutMs() {
+    return this.options.fsTimeoutMs ?? defaultFsTimeoutMs;
+  }
+
+  private withProbeSlot<T>(work: () => Promise<T>): Promise<T> {
+    const limit = Math.max(1, this.options.maxProbeConcurrency ?? defaultMaxProbeConcurrency);
+    return new Promise<T>((resolve, reject) => {
+      const start = () => {
+        this.runningProbes += 1;
+        Promise.resolve().then(work).then(resolve, reject).finally(() => {
+          this.runningProbes -= 1;
+          const next = this.probeQueue.shift();
+          next?.();
+        });
+      };
+      if (this.runningProbes < limit) start();
+      else this.probeQueue.push(start);
+    });
+  }
+
+  private async resolveHarnessExecAsync(
+    id: HarnessId,
+    config?: HarnessRuntimeConfig,
+    options: AgentCliEnvironmentOptions = {},
+  ): Promise<string | null> {
+    if (this.options.resolveExecutableAsync) {
+      return this.options.resolveExecutableAsync(id, config, options);
+    }
+    return resolveHarnessExecutableAsync(id, config, options, this.fsTimeoutMs);
+  }
+
+  private async cacheFingerprintAsync(id: HarnessId, config: HarnessRuntimeConfig): Promise<string> {
+    const timeoutMs = this.fsTimeoutMs;
+    const executable = id === NATIVE_HARNESS ? null : await this.resolveHarnessExecAsync(id, config);
+    const adapter = this.adapters.get(id);
+    const nativeConfig = id === NATIVE_HARNESS
+      ? ''
+      : adapter?.nativeConfigRevisionAsync
+        ? await adapter.nativeConfigRevisionAsync(config, timeoutMs)
+        : adapter?.nativeConfigRevision?.(config) ?? '';
+    let stamp = '';
+    if (executable) {
+      try {
+        const info = await withFsTimeout(stat(executable), timeoutMs);
+        stamp = `${info.size}:${info.mtimeMs}`;
+      } catch {
+        stamp = 'missing';
+      }
+    }
+    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
+    const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
+      this.options.sharedModelReady?.(id, config));
+    const piCandidates = id === 'pi' && !config.executablePath?.trim() && !config.installedExecutablePath?.trim()
+      ? await cliCandidateEntriesAsync('pi', process.env, {}, timeoutMs)
+      : null;
+    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady, piCandidates]);
+  }
+
   private cacheFingerprint(id: HarnessId, config: HarnessRuntimeConfig) {
     const executable = id === NATIVE_HARNESS ? null : resolveHarnessExecutable(id, config);
     const nativeConfig = id === NATIVE_HARNESS ? '' : this.adapters.get(id)?.nativeConfigRevision?.(config) ?? '';
@@ -172,38 +252,40 @@ export class HarnessRegistry {
     return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady, piCandidates]);
   }
 
-  private persisted(id: HarnessId, config = this.configFor(id)): HarnessInfo | undefined {
+  private restoreContextWindowsFromRecord(id: HarnessId, record: HarnessProbeCacheRecord) {
+    if (this.contextWindows.has(id)) return;
+    this.rememberModelWindows(id, record.info, record.fingerprint);
+    const current = this.contextWindows.get(id);
+    const legacy = record.reportedContextWindows === undefined;
+    const reported = record.reportedContextWindows ?? Object.fromEntries(
+      record.info.models.flatMap(model => {
+        const tokens = normalizeContextWindowTokens(model.contextWindow);
+        return tokens === undefined ? [] : [[model.id, tokens]];
+      }),
+    );
+    for (const [modelId, value] of Object.entries(reported)) {
+      const tokens = normalizeContextWindowTokens(value);
+      if (tokens !== undefined) current?.reported.set(modelId, tokens);
+    }
+    if (legacy) {
+      try {
+        this.options.probeCache?.set(id, { ...record, reportedContextWindows: reported });
+      } catch {
+        // 旧缓存迁移写入失败时仍保留本次已恢复的窗口信息。
+      }
+    }
+  }
+
+  /** 零同步磁盘 I/O 读取缓存，供窗口恢复和 list() 秒回。 */
+  private persistedFast(id: HarnessId, config = this.configFor(id)): { info: HarnessInfo; fingerprint: string } | undefined {
     try {
       const record = this.options.probeCache?.get(id);
       if (!record || record.info?.id !== id) return;
-      // 旧缓存可能把“默认共享连接已就绪”覆盖成 authenticated，无法还原引擎原生认证状态。
-      // 配了默认共享连接的引擎不使用这类旧记录，避免明确原生角色被误判为已登录。
       if (id !== NATIVE_HARNESS && (config as { sharedConnectionId?: string }).sharedConnectionId &&
           record.info.nativeAuthenticated === undefined) return;
-      if (record.fingerprint !== this.cacheFingerprint(id, config)) return;
-      if (!this.contextWindows.has(id)) {
-        this.rememberModelWindows(id, record.info);
-        const current = this.contextWindows.get(id);
-        const legacy = record.reportedContextWindows === undefined;
-        const reported = record.reportedContextWindows ?? Object.fromEntries(
-          record.info.models.flatMap(model => {
-            const tokens = normalizeContextWindowTokens(model.contextWindow);
-            return tokens === undefined ? [] : [[model.id, tokens]];
-          }),
-        );
-        for (const [modelId, value] of Object.entries(reported)) {
-          const tokens = normalizeContextWindowTokens(value);
-          if (tokens !== undefined) current?.reported.set(modelId, tokens);
-        }
-        if (legacy) {
-          try {
-            this.options.probeCache?.set(id, { ...record, reportedContextWindows: reported });
-          } catch {
-            // 旧缓存迁移写入失败时仍保留本次已恢复的窗口信息。
-          }
-        }
-      }
-      return this.withKnownContextWindows(id, record.info);
+      if (record.configFingerprint && record.configFingerprint !== this.configFingerprint(id, config)) return;
+      this.restoreContextWindowsFromRecord(id, record);
+      return { info: this.withKnownContextWindows(id, record.info), fingerprint: record.fingerprint };
     } catch {
       return;
     }
@@ -215,17 +297,32 @@ export class HarnessRegistry {
       Date.now() - checked >= (this.options.refreshAfterMs ?? defaultRefreshAfterMs);
   }
 
-  /** 同步读取已缓存的探测信息（不触发新探测），供路由预检读取版本与模型能力。 */
-  cachedInfo(id: HarnessId): HarnessInfo | undefined {
-    return this.persisted(id);
+  private scheduleBackgroundVerify(id: HarnessId, cached: { info: HarnessInfo; fingerprint: string }) {
+    if (this.pendingBackgroundChecks.has(id) || this.shutdown.signal.aborted) return;
+    let task!: Promise<HarnessInfo | undefined>;
+    task = this.withProbeSlot(async () => {
+      if (this.shutdown.signal.aborted || !this.adapters.has(id)) return undefined;
+      const config = this.configFor(id);
+      const fingerprint = await this.cacheFingerprintAsync(id, config);
+      if (fingerprint === cached.fingerprint && !this.isStale(cached.info)) return undefined;
+      return this.runProbeWithFingerprint(id, true, fingerprint, config);
+    }).catch(() => undefined).finally(() => {
+      if (this.pendingBackgroundChecks.get(id) === task) this.pendingBackgroundChecks.delete(id);
+    });
+    this.pendingBackgroundChecks.set(id, task);
   }
 
-  /** 优先返回上次探测结果，过期时只在后台复检，不阻塞界面和首次预检。 */
+  /** 同步读取已缓存的探测信息（零磁盘 I/O，不触发新探测），供路由预检读取版本与模型能力。 */
+  cachedInfo(id: HarnessId): HarnessInfo | undefined {
+    return this.persistedFast(id)?.info;
+  }
+
+  /** 优先零同步 I/O 返回上次探测结果，在后台限并发异步核对指纹与新鲜度。 */
   inspect(id: HarnessId): Promise<HarnessInfo> {
-    const cached = this.persisted(id);
-    if (!cached) return this.probe(id);
-    if (this.isStale(cached) && !this.currentProbe(id)) void this.startProbe(id, true).catch(() => {});
-    return Promise.resolve(cached);
+    const cached = this.persistedFast(id);
+    if (!cached) return this.withProbeSlot(() => this.startProbeAsync(id, false));
+    this.scheduleBackgroundVerify(id, cached);
+    return Promise.resolve(cached.info);
   }
 
   private currentProbe(id: HarnessId, adapter = this.lookup(id), fingerprint?: string) {
@@ -353,24 +450,40 @@ export class HarnessRegistry {
     return refreshAgentCliEnvironment({ force: true }).then(() => this.startProbe(id, true));
   }
 
+  private async startProbeAsync(id: HarnessId, force: boolean): Promise<HarnessInfo> {
+    const config = this.configFor(id);
+    const fingerprint = await this.cacheFingerprintAsync(id, config);
+    return this.runProbeWithFingerprint(id, force, fingerprint, config);
+  }
+
   private startProbe(id: HarnessId, force: boolean): Promise<HarnessInfo> {
-    const adapter = this.lookup(id);
     const config = this.configFor(id);
     const fingerprint = this.cacheFingerprint(id, config);
+    return this.runProbeWithFingerprint(id, force, fingerprint, config);
+  }
+
+  private runProbeWithFingerprint(
+    id: HarnessId,
+    force: boolean,
+    fingerprint: string,
+    config = this.configFor(id),
+  ): Promise<HarnessInfo> {
+    const adapter = this.lookup(id);
     const cached = !force && this.cache.get(id);
     if (cached && this.cacheFingerprints.get(id) === fingerprint) return cached;
     // 首次直接探测前也先恢复上次已确认的实时上报值，避免新进程用旧清单覆盖它。
-    this.persisted(id, config);
+    this.persistedFast(id, config);
     let pending!: Promise<HarnessInfo>;
     pending = adapter.probe(config, this.shutdown.signal)
-      .then(info => {
+      .then(async info => {
         const current = this.cache.get(id);
         const sameRequest = current === pending;
         const sameAdapter = this.adapters.get(id) === adapter;
-        const sameConfig = this.cacheFingerprint(id, this.configFor(id)) === fingerprint;
+        const latestConfig = this.configFor(id);
+        const sameConfig = (await this.cacheFingerprintAsync(id, latestConfig)) === fingerprint;
         if (!sameRequest || !sameAdapter || !sameConfig) {
           if (current && !sameRequest) return current;
-          if (sameAdapter && this.adapters.has(id)) return this.startProbe(id, true);
+          if (sameAdapter && this.adapters.has(id)) return this.startProbeAsync(id, true);
           return info;
         }
         const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
@@ -401,6 +514,7 @@ export class HarnessRegistry {
               : undefined;
             this.options.probeCache.set(id, {
               fingerprint,
+              configFingerprint: this.configFingerprint(id, config),
               info: enriched,
               reportedContextWindows: reportedContextWindows ?? {},
             });
@@ -516,15 +630,23 @@ export class HarnessRegistry {
     return Promise.all([...this.adapters.keys()].map(id => this.inspect(id)));
   }
 
-  /** 等待已过期或缺失的探测完成；仍新鲜的缓存直接返回，不重新拉起外部进程。 */
+  /** 等待已过期、指纹变更或缺失的探测完成；全部走异步指纹与限并发队列，并复用进行中的后台复检。 */
   listFresh() {
     return refreshAgentCliEnvironment().then(() =>
-      Promise.all([...this.adapters.keys()].map(id => {
-        const cached = this.persisted(id);
-        if (cached && !this.isStale(cached)) return Promise.resolve(cached);
-        const adapter = this.lookup(id);
-        const fingerprint = this.cacheFingerprint(id, this.configFor(id));
-        return this.currentProbe(id, adapter, fingerprint) ?? this.startProbe(id, true);
+      Promise.all([...this.adapters.keys()].map(async id => {
+        const background = this.pendingBackgroundChecks.get(id);
+        if (background) {
+          const updated = await background;
+          if (updated) return updated;
+        }
+        return this.withProbeSlot(async () => {
+          const config = this.configFor(id);
+          const fingerprint = await this.cacheFingerprintAsync(id, config);
+          const cached = this.persistedFast(id, config);
+          if (cached && cached.fingerprint === fingerprint && !this.isStale(cached.info)) return cached.info;
+          const adapter = this.lookup(id);
+          return this.currentProbe(id, adapter, fingerprint) ?? this.runProbeWithFingerprint(id, true, fingerprint, config);
+        });
       })));
   }
 
@@ -732,6 +854,81 @@ export async function resolveVerifiedPiExecutable(
     throw new ApiError(40001, '已找到 Pi 可执行文件但无法确认 CLI 身份，请检查运行环境或重新安装官方 Pi');
   }
   return null;
+}
+
+async function ompInstallDirEntryAsync(env: NodeJS.ProcessEnv = process.env, timeoutMs = 1_500): Promise<string | null> {
+  const isWindows = process.platform === 'win32';
+  const entries = isWindows
+    ? ['omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat']
+    : ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
+  for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
+    if (!base) continue;
+    for (const name of entries) {
+      const candidate = join(base, 'omp', name);
+      try {
+        const file = await withFsTimeout(realpath(candidate), timeoutMs);
+        if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
+        const info = await withFsTimeout(stat(file), timeoutMs);
+        if (!info.isFile()) continue;
+        await withFsTimeout(access(file, isWindows ? constants.F_OK : constants.X_OK), timeoutMs);
+        return file;
+      } catch {
+        // 超时或不可访问，继续下一个候选。
+      }
+    }
+  }
+  return null;
+}
+
+async function agyInstallDirEntryAsync(
+  env: NodeJS.ProcessEnv = process.env,
+  excludedRoots?: readonly string[],
+  timeoutMs = 1_500,
+): Promise<string | null> {
+  const isWindows = process.platform === 'win32';
+  const entries = isWindows
+    ? ['agy.exe', 'agy.cmd', 'agy.bat']
+    : ['agy', 'agy.exe', 'agy.cmd', 'agy.bat'];
+  const base = env.LOCALAPPDATA;
+  if (!base) return null;
+  for (const name of entries) {
+    const candidate = join(base, 'agy', 'bin', name);
+    try {
+      const file = await withFsTimeout(realpath(candidate), timeoutMs);
+      if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
+      if (isExcludedPath(file, excludedRoots)) continue;
+      const info = await withFsTimeout(stat(file), timeoutMs);
+      if (!info.isFile()) continue;
+      await withFsTimeout(access(file, isWindows ? constants.F_OK : constants.X_OK), timeoutMs);
+      return file;
+    } catch {
+      // 超时或不可访问，继续下一个候选。
+    }
+  }
+  return null;
+}
+
+export async function resolveHarnessExecutableAsync(
+  id: HarnessId,
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+  timeoutMs = 1_500,
+): Promise<string | null> {
+  const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
+  if (config?.executablePath?.trim()) {
+    return resolveCliExecutableAsync(command, config.executablePath, process.env, options, timeoutMs);
+  }
+  if (config?.installedExecutablePath?.trim()) {
+    return resolveCliExecutableAsync(command, config.installedExecutablePath, process.env, options, timeoutMs);
+  }
+  return (
+    (await resolveCliExecutableAsync(command, '', process.env, options, timeoutMs)) ??
+    (command === 'omp'
+      ? await ompInstallDirEntryAsync(process.env, timeoutMs)
+      : command === 'agy'
+        ? await agyInstallDirEntryAsync(process.env, options.excludedRoots, timeoutMs)
+        : null)
+  );
 }
 
 export function resolveHarnessExecutable(

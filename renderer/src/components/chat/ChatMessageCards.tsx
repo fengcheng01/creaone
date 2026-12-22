@@ -422,7 +422,7 @@ export const AssistantMessageCard: React.FC<{
   const { progress, answer } = useMemo(() => splitAssistantOutput(entry), [entry]);
   const fileContext = useMemo(() => ({ messageId: entry.messageEventId, turnId: entry.turnId }),
     [entry.messageEventId, entry.turnId]);
-  const hasActivity = Boolean(progress || entry.reasoning || trace || entry.approvals.length);
+  const hasActivity = Boolean(progress || entry.reasoning || trace || entry.approvals.length || entry.deferredActivity);
 
   return (
     <div className="msg-row anim-in" data-message-id={entry.id}>
@@ -444,6 +444,7 @@ export const AssistantMessageCard: React.FC<{
         {hasActivity && <TurnActivity id={entry.id} sourceCall={sourceCall} sessionId={sessionId}
           harnessId={entry.harnessId} trace={trace} progress={progress} reasoning={entry.reasoning}
           points={entry.activity} approvals={approvals} start={entry.createdAt} end={entry.endedAt}
+          deferredActivity={entry.deferredActivity}
           live={!!entry.isStreaming} failed={!!entry.errorMessage} stopping={stopping} answering={!!answer}
           fileContext={fileContext} onLinkError={onLinkError} onDraftRecovery={onDraftRecovery} />}
 

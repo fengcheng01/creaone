@@ -17,7 +17,7 @@ import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
-import { nativeConfigRevision } from './native-config.ts';
+import { nativeConfigRevision, nativeConfigRevisionAsync } from './native-config.ts';
 import {
   OMP_ACP_ARGS, isOmpCommand, ompAuthenticationProblem, ompLaunchPolicy, ompMessages,
   ompUpgradeMessage, ompVersionFromOutput, ompVersionOlderThan,
@@ -547,6 +547,10 @@ export class AcpAdapter implements HarnessAdapter {
 
   nativeConfigRevision(_config: UpdateHarnessConfigInput) {
     return this.id === 'opencode' ? nativeConfigRevision(this.id) : '';
+  }
+
+  nativeConfigRevisionAsync(_config: UpdateHarnessConfigInput, timeoutMs?: number) {
+    return this.id === 'opencode' ? nativeConfigRevisionAsync(this.id, process.env, timeoutMs) : Promise.resolve('');
   }
 
   private connect(executable: string, cwd: string, handlers: RpcHandlers, extraArgs: string[] = [],

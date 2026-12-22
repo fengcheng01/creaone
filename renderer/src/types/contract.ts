@@ -61,9 +61,9 @@ export type {
   WorkflowTraceEntry, WorkflowTraceLane,
   WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
-  ArtifactPreview, DatabaseStats, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
+  ArtifactPreview, DatabaseStats, DeferredTurnActivitySummary, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
   MessageQueueMessageItem, SavedReview, SessionActivity, StreamEvents, TaskHistoryRecord,
-  TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage,
+  TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage, TurnActivityPage,
   TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
 } from "../../../src/shared/contract.ts";
 
@@ -380,6 +380,8 @@ export interface ChatEntry {
   contextTokensAfter?: number;
   /** true 表示自动换窗摘要，false/undefined 表示手动 /compact */
   compactAuto?: boolean;
+  /** 首屏延后加载的工具活动统计；点击展开活动栏后按需分批拉取完整明细。 */
+  deferredActivity?: Wire.DeferredTurnActivitySummary & { turnId: string };
 }
 
 /** Toast 消息条 */

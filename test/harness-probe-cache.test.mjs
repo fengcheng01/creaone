@@ -9,6 +9,13 @@ import { HarnessRegistry } from '../src/runtime/harnesses/registry.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 
+async function waitUntil(predicate, timeoutMs = 1_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) {
+    await delay(5);
+  }
+}
+
 const capabilities = {
   canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
   supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false,
@@ -202,6 +209,7 @@ test('连续普通刷新只探测一次，过期刷新共用正在进行的探�
   pending = Promise.withResolvers();
   const duringRecheck = await registry.list();
   assert.equal(duringRecheck[0].version, '1.0.0');
+  await waitUntil(() => calls === 2);
   assert.equal(calls, 2, '过期缓存应启动一次后台复检');
 
   const refreshed = Promise.all([registry.listFresh(), registry.listFresh()]);
@@ -343,6 +351,7 @@ test('过期缓存先返回旧结果并在后台复检，复检完成后更新�
     delay(500).then(() => assert.fail('过期探测不应阻塞列表返回')),
   ]);
   assert.equal(quick[0].version, '1.0.0');
+  await waitUntil(() => calls === 1);
   assert.equal(calls, 1);
   pending.promise.then(() => { settled = true; });
   const again = await Promise.race([
@@ -380,6 +389,9 @@ test('配置或可执行文件变化会使持久缓存失效，注销引擎会�
   const afterFileChange = new HarnessRegistry(
     [fakeAdapter(probe('2.0.0'))], () => ({ executablePath: file }), { probeCache: cache },
   );
+  // 普通 list() 零同步 I/O 先秒回旧缓存，并在后台检测到文件变更后自动重探更新。
+  assert.equal((await afterFileChange.list())[0].version, '1.0.0');
+  await waitUntil(() => calls === 2);
   assert.equal((await afterFileChange.list())[0].version, '2.0.0');
   assert.equal(calls, 2);
 
@@ -442,6 +454,7 @@ test('重启后的引擎列表立即使用持久缓存，过期缓存通过刷�
   const stale = await start(async () => { staleCalls++; return pending.promise; });
   const quick = await request(stale, '/harnesses');
   assert.equal(quick.data.find(h => h.id === 'fake-agent').version, '1.0.0');
+  await waitUntil(() => staleCalls === 1);
   assert.equal(staleCalls, 1);
   assert.equal(settled, false);
   const refreshing = request(stale, '/harnesses?refresh=1');

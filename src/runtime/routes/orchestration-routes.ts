@@ -9,6 +9,7 @@ import {
   dagDecisionSchema, dagModuleSchema, dagRolePresetSchema, dagTriggerCheckSchema, dagWorkflowDraftSchema,
   dagWorkflowSchema, startDagWorkflowSchema,
 } from '../../shared/workflow-dag.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
 import { badRequest, readBody, send } from '../http-helpers.ts';
 import type { DagWorkflowEngine } from '../workflow-dag-engine.ts';
@@ -27,6 +28,7 @@ export interface OrchestrationRouteContext {
   operation: string | undefined;
   count: number;
   store: Store;
+  writer?: DatabaseWriter;
   pipeline: WorkflowPipelineEngine;
   dag: DagWorkflowEngine | undefined;
   dagTriggersInFlight: Set<string>;
@@ -41,7 +43,7 @@ export interface OrchestrationRouteContext {
 export async function handleOrchestrationRoutes(ctx: OrchestrationRouteContext): Promise<boolean> {
   const {
     req, res, url, method, resource, id, action, nested, operation, count,
-    store, pipeline, dag, dagTriggersInFlight, enqueueDag,
+    store, writer, pipeline, dag, dagTriggersInFlight, enqueueDag,
   } = ctx;
 
   if (resource === 'orchestration' && count === 2) {
@@ -58,12 +60,20 @@ export async function handleOrchestrationRoutes(ctx: OrchestrationRouteContext):
   }
   if (resource === 'orchestration' && id === 'graphs') {
     if (count === 2 && method === 'GET') { send(res, store.workflowGraphs()); return true; }
-    if (count === 2 && method === 'POST') { send(res, store.createWorkflowGraph(await readBody(req, createWorkflowGraphSchema))); return true; }
-    if (count === 3 && action && method === 'PATCH') {
-      send(res, store.updateWorkflowGraph(action, await readBody(req, updateWorkflowGraphSchema)));
+    if (count === 2 && method === 'POST') {
+      const input = await readBody(req, createWorkflowGraphSchema);
+      send(res, writer ? await writer.run({ type: 'createWorkflowGraph', input }) : store.createWorkflowGraph(input));
       return true;
     }
-    if (count === 3 && action && method === 'DELETE') { send(res, store.deleteWorkflowGraph(action)); return true; }
+    if (count === 3 && action && method === 'PATCH') {
+      const input = await readBody(req, updateWorkflowGraphSchema);
+      send(res, writer ? await writer.run({ type: 'updateWorkflowGraph', id: action, input }) : store.updateWorkflowGraph(action, input));
+      return true;
+    }
+    if (count === 3 && action && method === 'DELETE') {
+      send(res, writer ? await writer.run({ type: 'deleteWorkflowGraph', id: action }) : store.deleteWorkflowGraph(action));
+      return true;
+    }
     if (count === 4 && action && method === 'POST' && (nested === 'activate' || nested === 'reset')) {
       await readBody(req, emptyBodySchema);
       send(res, nested === 'activate' ? store.activateWorkflowGraph(action) : store.resetWorkflowGraph(action));

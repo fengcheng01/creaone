@@ -1291,7 +1291,8 @@ function normalizeHarnessHandoffResult(
 /** 归并历史事件记录为聊天消息流条目（支持多 Harness 徽标与切换分隔卡投影） */
 export function projectEventsToChatEntries(
   events: readonly SessionEventRecord[],
-  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST,
+  deferredActivityTurns?: Record<string, { totalSteps: number; failedSteps: number; totalEvents: number }>
 ): ChatEntry[] {
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const entries: ChatEntry[] = [];
@@ -1706,12 +1707,20 @@ export function projectEventsToChatEntries(
   }
 
   // 对已结束轮次内仍无 approval_resolved 的遗留待审批事件自动收敛，避免重放产生永久 pending 僵尸卡
-  const projected = endedEntries.size > 0
+  const withDeferred = deferredActivityTurns
     ? entries.map((entry) => {
+      if (entry.role !== "assistant" || !entry.turnId) return entry;
+      const summary = deferredActivityTurns[entry.turnId];
+      if (!summary) return entry;
+      return { ...entry, deferredActivity: { turnId: entry.turnId, ...summary } };
+    })
+    : entries;
+  const projected = endedEntries.size > 0
+    ? withDeferred.map((entry) => {
       if (!endedEntries.has(entry)) return entry;
       return settleEndedTurnTraces(settleEndedTurnApprovals(entry));
     })
-    : entries;
+    : withDeferred;
 
   return mergeHarnessHandoffEntries(projected);
 }

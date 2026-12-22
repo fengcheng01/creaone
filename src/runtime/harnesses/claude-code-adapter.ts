@@ -16,7 +16,7 @@ import type {
 import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
-import { nativeConfigRevision, nativeConfiguredDefaultModel } from './native-config.ts';
+import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
@@ -496,6 +496,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
 
   nativeConfigRevision() {
     return nativeConfigRevision(this.id);
+  }
+
+  nativeConfigRevisionAsync(_config: UpdateHarnessConfigInput, timeoutMs?: number) {
+    return nativeConfigRevisionAsync(this.id, process.env, timeoutMs);
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {

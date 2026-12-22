@@ -95,7 +95,7 @@ export function indexFileSources(store: Store, sid: string, check?: () => void, 
           add('export', data.output?.filePath ?? data.output?.path, turn, data.callId);
         }
       }
-      if (batch.length >= 512) break;
+      if (batch.length >= 256) break;
     }
     if (next === cursor) break;
     check?.();

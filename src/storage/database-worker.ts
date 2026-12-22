@@ -3,7 +3,7 @@ import type { ArtifactPreview } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { textPage } from './artifact-text-page.ts';
 import { indexLogs } from './log-search.ts';
-import { DatabaseConnection } from './database-connection.ts';
+import { DatabaseConnection, runWithBusyRetry } from './database-connection.ts';
 import type { Store } from './db.ts';
 import {
   databaseStats, compactDatabase, deleteStorageEntries, deleteStorageEntry, manageStorageRetention,
@@ -121,6 +121,11 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
   }
 }
 
+const WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
+  'index', 'sourceIndex', 'compact', 'storageDelete', 'storageDeleteBatch',
+  'storageRetention', 'storageReminderRecord', 'versionStorage', 'versionMove',
+]);
+
 port.on('message', async (request: { job: DatabaseJob; flag?: Int32Array; progressive?: boolean } | null) => {
   if (!request) {
     connection?.close();
@@ -139,7 +144,9 @@ port.on('message', async (request: { job: DatabaseJob; flag?: Int32Array; progre
       // 此时已返回第一页或末尾片段，尚未写缓存。退出迭代器释放读游标，再排队完成分页。
       if (waiting) throw defer;
     } : undefined;
-    port.postMessage({ result: await execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview) });
+    const runJob = () => execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview);
+    const result = WRITE_JOB_TYPES.has(job.type) ? await runWithBusyRetry(runJob, { maxWaitMs: 10_000 }) : await runJob();
+    port.postMessage({ result });
   } catch (cause) {
     if (cause === defer) return port.postMessage({ deferred: true });
     const { code, message } = apiError(cause);

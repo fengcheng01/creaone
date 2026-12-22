@@ -26,41 +26,116 @@ export interface SessionLoadTicket {
   generation: number;
 }
 
+/** 估算单个聊天条目的内存占用（字节，按 UTF-16 字符计，避免 JSON.stringify 开销）。 */
+function estimateEntryBytes(entry: ChatEntry): number {
+  let bytes = 128;
+  if (entry.content) bytes += entry.content.length * 2;
+  if (entry.reasoning) bytes += entry.reasoning.length * 2;
+  if (entry.errorMessage) bytes += entry.errorMessage.length * 2;
+  if (entry.toolCalls?.length) {
+    for (const tool of entry.toolCalls) {
+      bytes += 96 + (tool.toolName?.length ?? 0) * 2 + (tool.summary?.length ?? 0) * 2;
+      if (tool.args) bytes += 160;
+      if (tool.output !== undefined) bytes += typeof tool.output === "string" ? tool.output.length * 2 : 160;
+    }
+  }
+  if (entry.approvals?.length) {
+    for (const appr of entry.approvals) {
+      bytes += 96 + (appr.title?.length ?? 0) * 2 + (appr.commandOrPath?.length ?? 0) * 2 +
+        (appr.detail?.length ?? 0) * 2;
+    }
+  }
+  if (entry.instructions?.length) {
+    for (const item of entry.instructions) bytes += 48 + item.content.length * 2;
+  }
+  if (entry.activity?.length) bytes += entry.activity.length * 48;
+  return bytes;
+}
+
+export function estimateSnapshotBytes(snapshot: SessionMessageSnapshot): number {
+  let bytes = 64;
+  for (const entry of snapshot.liveEntries) bytes += estimateEntryBytes(entry);
+  for (const page of snapshot.history.pages) {
+    for (const entry of page) bytes += estimateEntryBytes(entry);
+  }
+  return bytes;
+}
+
 /**
- * 当前进程内的会话消息 LRU。缓存只服务首屏与返回切换，权威数据仍由 historyPage 补齐。
+ * 当前进程内的会话消息 LRU，同时限制最大会话数与总字节预算。
+ * 超大单会话自动裁剪较早的 history.pages（保留 before 游标以便向上翻页）。
  */
 export class SessionMessageCache {
-  private readonly entries = new Map<string, SessionMessageSnapshot>();
+  private readonly entries = new Map<string, { snapshot: SessionMessageSnapshot; bytes: number }>();
   private readonly capacity: number;
+  private readonly maxTotalBytes: number;
+  private totalBytes = 0;
 
-  constructor(capacity = 12) {
-    this.capacity = capacity;
+  constructor(capacity = 12, maxTotalBytes = 8 * 1024 * 1024) {
+    this.capacity = Math.max(1, Math.trunc(capacity));
+    this.maxTotalBytes = Math.max(1024, Math.trunc(maxTotalBytes));
   }
 
   get(sessionId: string): SessionMessageSnapshot | undefined {
-    const snapshot = this.entries.get(sessionId);
-    if (!snapshot) return undefined;
+    const record = this.entries.get(sessionId);
+    if (!record) return undefined;
     this.entries.delete(sessionId);
-    this.entries.set(sessionId, snapshot);
-    return snapshot;
+    this.entries.set(sessionId, record);
+    return record.snapshot;
   }
 
   set(sessionId: string, snapshot: SessionMessageSnapshot): void {
-    this.entries.delete(sessionId);
-    this.entries.set(sessionId, snapshot);
-    while (this.entries.size > Math.max(1, this.capacity)) {
-      const oldest = this.entries.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.entries.delete(oldest);
+    const existing = this.entries.get(sessionId);
+    if (existing) {
+      this.totalBytes -= existing.bytes;
+      this.entries.delete(sessionId);
+    }
+
+    let stored = snapshot;
+    let bytes = estimateSnapshotBytes(stored);
+    // 若单条会话超出总字节预算，按最旧历史页顺序裁剪，并把 before 游标指向被裁剪的最早消息序号。
+    if (bytes > this.maxTotalBytes && stored.history.pages.length > 0) {
+      const remainingPages = [...stored.history.pages];
+      let before = stored.history.before;
+      while (remainingPages.length > 0 && bytes > this.maxTotalBytes) {
+        const dropped = remainingPages.shift()!;
+        const droppedSeq = remainingPages[0]?.find(entry => typeof entry.eventSeq === "number")?.eventSeq
+          ?? stored.liveEntries.find(entry => typeof entry.eventSeq === "number")?.eventSeq
+          ?? dropped.find(entry => typeof entry.eventSeq === "number")?.eventSeq;
+        if (typeof droppedSeq === "number") {
+          before = before === null ? droppedSeq : Math.min(before, droppedSeq);
+        }
+        stored = { liveEntries: stored.liveEntries, history: { before, pages: remainingPages } };
+        bytes = estimateSnapshotBytes(stored);
+      }
+    }
+
+    this.entries.set(sessionId, { snapshot: stored, bytes });
+    this.totalBytes += bytes;
+
+    while (this.entries.size > this.capacity || (this.totalBytes > this.maxTotalBytes && this.entries.size > 1)) {
+      const oldestKey = this.entries.keys().next().value as string | undefined;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey)!;
+      this.totalBytes -= oldest.bytes;
+      this.entries.delete(oldestKey);
     }
   }
 
   delete(sessionId: string): void {
+    const record = this.entries.get(sessionId);
+    if (!record) return;
+    this.totalBytes -= record.bytes;
     this.entries.delete(sessionId);
   }
 
   clear(): void {
     this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  stats(): { size: number; totalBytes: number; maxTotalBytes: number } {
+    return { size: this.entries.size, totalBytes: this.totalBytes, maxTotalBytes: this.maxTotalBytes };
   }
 }
 

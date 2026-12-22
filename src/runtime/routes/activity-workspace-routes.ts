@@ -13,6 +13,7 @@ import {
 } from '../../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../../tools/project-actions.ts';
 import { badRequest, readBody, send } from '../http-helpers.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { TaskUsageTracker } from '../task-usage.ts';
 import type { DagWorkflowEngine } from '../workflow-dag-engine.ts';
@@ -29,6 +30,7 @@ export interface ActivityWorkspaceRouteContext {
   nested: string | undefined;
   count: number;
   store: Store;
+  writer?: DatabaseWriter;
   gate: PermissionGate;
   taskUsage: TaskUsageTracker;
   pipeline: WorkflowPipelineEngine;
@@ -47,7 +49,7 @@ export interface ActivityWorkspaceRouteContext {
 export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteContext): Promise<boolean> {
   const {
     req, res, url, method, resource, id, action, nested, count,
-    store, gate, taskUsage, pipeline, dag, projectActionExecutor, shutdownSignal,
+    store, writer, gate, taskUsage, pipeline, dag, projectActionExecutor, shutdownSignal,
     deletingWorkspaces, deletingSessions, updatingVersions,
     isSessionActive, forgetAgentSessions, forgetSession,
   } = ctx;
@@ -104,7 +106,11 @@ export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteC
 
   if (resource === 'workspaces') {
     if (count === 1 && method === 'GET') { send(res, store.workspaces()); return true; }
-    if (count === 1 && method === 'POST') { send(res, store.createWorkspace(await readBody(req, schemas.workspace))); return true; }
+    if (count === 1 && method === 'POST') {
+      const input = await readBody(req, schemas.workspace);
+      send(res, writer ? await writer.run({ type: 'createWorkspace', input }) : store.createWorkspace(input));
+      return true;
+    }
     if (count === 2 && id === 'order' && method === 'PATCH') {
       const { ids } = await readBody(req, schemas.workspaceOrder);
       send(res, store.reorderWorkspaces(ids));
@@ -117,7 +123,8 @@ export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteC
           if (kind !== 'coding' || !rootPath) throw new ApiError(40001, '仅编码工作空间支持项目验证配置');
           const input = await readBody(req, saveWorkspaceProjectActionsSchema);
           validateProjectActionModule(rootPath, input.modulePath ?? '');
-          store.saveWorkspaceProjectActions(id, input);
+          if (writer) await writer.run({ type: 'saveWorkspaceProjectActions', id, input });
+          else store.saveWorkspaceProjectActions(id, input);
         }
         const config = store.getWorkspaceProjectActions(id);
         const detected = await detectHostJavaAndMaven(rootPath, shutdownSignal, projectActionExecutor);

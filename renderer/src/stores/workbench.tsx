@@ -1385,7 +1385,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const page = await apiClient.historyPage(sid, history.before);
       if (!current()) return;
       updateUsage(sid, page.usage);
-      const projected = projectEventsToChatEntries(page.events, harnessesRef.current);
+      const projected = projectEventsToChatEntries(page.events, harnessesRef.current, page.deferredActivityTurns);
       const entries = approvalLoadStateRef.current === "ready"
         ? reconcileChatEntriesWithActiveApprovals(projected, pendingApprovalsRef.current)
         : projected;
@@ -1533,7 +1533,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const firstPage = await apiClient.historyPage(sessionId, undefined, signal);
           if (!current()) return;
           updateUsage(sessionId, firstPage.usage);
-          const firstEntries = projectEventsToChatEntries(firstPage.events, harnessesRef.current);
+          const firstEntries = projectEventsToChatEntries(firstPage.events, harnessesRef.current, firstPage.deferredActivityTurns);
           if (preserveHistory) {
             applyMessageSnapshot(
               { liveEntries: firstEntries, history: { before: firstPage.before, pages: [] } },
@@ -1571,7 +1571,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             const olderPage = await apiClient.historyPage(sessionId, cursor, signal);
             if (!current()) return;
             fetched.push({
-              entries: projectEventsToChatEntries(olderPage.events, harnessesRef.current),
+              entries: projectEventsToChatEntries(olderPage.events, harnessesRef.current, olderPage.deferredActivityTurns),
               before: olderPage.before
             });
             const previousCursor = cursor;

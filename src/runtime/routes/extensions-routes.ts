@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { schemas } from '../../shared/contract.ts';
 import type { HostBridge } from '../../shared/contract.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
 import type { McpManager } from '../../tools/mcp-manager.ts';
 import { syncTeamBundle } from '../../tools/plugin-loader.ts';
@@ -18,6 +19,7 @@ export interface ExtensionsRouteContext {
   action: string | undefined;
   count: number;
   store: Store;
+  writer?: DatabaseWriter;
   host: HostBridge;
   mcp: McpManager;
   plugins: PluginLoader;
@@ -27,7 +29,7 @@ export interface ExtensionsRouteContext {
 
 /** 处理 MCP 服务、插件与团队配置包、技能及记忆相关路由。 */
 export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promise<boolean> {
-  const { req, res, url, method, resource, id, action, count, store, host, mcp, plugins, maxPluginBodyBytes, shutdownSignal } = ctx;
+  const { req, res, url, method, resource, id, action, count, store, writer, host, mcp, plugins, maxPluginBodyBytes, shutdownSignal } = ctx;
 
   if (resource === 'mcp') {
     if (count === 1 && method === 'GET') { send(res, store.mcpServers().map(server => mcp.publicServer(server))); return true; }
@@ -92,7 +94,11 @@ export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promi
       send(res, result);
       return true;
     }
-    if (count === 2 && id === 'skills' && method === 'POST') { send(res, store.saveSkill(await readBody(req, schemas.skill))); return true; }
+    if (count === 2 && id === 'skills' && method === 'POST') {
+      const input = await readBody(req, schemas.skill);
+      send(res, writer ? await writer.run({ type: 'saveSkill', input }) : store.saveSkill(input));
+      return true;
+    }
     if (count === 3 && id === 'skills' && action === 'scan' && method === 'POST') {
       const { workspaceId } = await readBody(req, schemas.skillScan);
       const workspaces = workspaceId ? [store.workspace(workspaceId)] : store.workspaces();
@@ -104,17 +110,26 @@ export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promi
     }
     if (count === 3 && id === 'skills' && action && method === 'PATCH') {
       const { enabled, scene } = await readBody(req, schemas.skillUpdate);
-      send(res, store.setSkillEnabled(action, enabled, scene));
+      send(res, writer ? await writer.run({ type: 'setSkillEnabled', id: action, enabled, scene }) : store.setSkillEnabled(action, enabled, scene));
       return true;
     }
   }
 
   if (resource === 'memories') {
     if (count === 1 && method === 'GET') { send(res, store.memories(url.searchParams.get('workspaceId') || undefined)); return true; }
-    if (count === 1 && method === 'POST') { send(res, store.createMemory(await readBody(req, schemas.memory))); return true; }
-    if (count === 2 && id && method === 'PATCH') { send(res, store.updateMemory(id, await readBody(req, schemas.memoryPatch))); return true; }
+    if (count === 1 && method === 'POST') {
+      const input = await readBody(req, schemas.memory);
+      send(res, writer ? await writer.run({ type: 'createMemory', input }) : store.createMemory(input));
+      return true;
+    }
+    if (count === 2 && id && method === 'PATCH') {
+      const input = await readBody(req, schemas.memoryPatch);
+      send(res, writer ? await writer.run({ type: 'updateMemory', id, input }) : store.updateMemory(id, input));
+      return true;
+    }
     if (count === 2 && id && method === 'DELETE') {
-      store.deleteMemory(id);
+      if (writer) await writer.run({ type: 'deleteMemory', id });
+      else store.deleteMemory(id);
       send(res, { deleted: true });
       return true;
     }

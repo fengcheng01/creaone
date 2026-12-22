@@ -34,6 +34,7 @@ import { ApiError, apiError } from '../shared/errors.ts';
 import { pendingDagApprovalTargets, startDagWorkflowSchema, type DagWorkflowRun } from '../shared/workflow-dag.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs, LARGE_PREVIEW_BYTES } from '../storage/database-jobs.ts';
+import { DatabaseWriter } from '../storage/database-writer.ts';
 import { Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
@@ -165,6 +166,7 @@ export async function startRuntime({
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
   });
   const jobs = new DatabaseJobs(home);
+  const writer = new DatabaseWriter(home);
   const largePreviewCache = new Map<string, boolean>();
   function isLargePreview(sessionId: string, kind: 'args' | 'output' | 'diff' | 'table', id: string, query: string) {
     const params = new URLSearchParams(query);
@@ -336,11 +338,11 @@ export async function startRuntime({
         get: id => storedHarnessProbes[id],
         set: (id, record) => {
           storedHarnessProbes[id] = record;
-          store.saveHarnessProbes(storedHarnessProbes);
+          void writer.run({ type: 'saveHarnessProbes', records: { ...storedHarnessProbes } }).catch(() => {});
         },
         remove: id => {
           delete storedHarnessProbes[id];
-          store.saveHarnessProbes(storedHarnessProbes);
+          void writer.run({ type: 'saveHarnessProbes', records: { ...storedHarnessProbes } }).catch(() => {});
         },
       },
     },
@@ -899,7 +901,7 @@ export async function startRuntime({
 
     if (await handleActivityWorkspaceRoutes({
       req, res, url, method, resource, id, action, nested, count,
-      store, gate, taskUsage, pipeline, dag, projectActionExecutor,
+      store, writer, gate, taskUsage, pipeline, dag, projectActionExecutor,
       shutdownSignal: shutdown.signal,
       deletingWorkspaces, deletingSessions, updatingVersions,
       isSessionActive: sessionId => agent.isActive(sessionId),
@@ -909,12 +911,12 @@ export async function startRuntime({
 
     if (await handleOrchestrationRoutes({
       req, res, url, method, resource, id, action, nested, operation, count,
-      store, pipeline, dag, dagTriggersInFlight, enqueueDag,
+      store, writer, pipeline, dag, dagTriggersInFlight, enqueueDag,
     })) return;
 
     if (await handleHarnessesRoutes({
       req, res, url, method, resource, id, action, count,
-      store, host, registry, externalSessions, orchestrator, pipeline, dag,
+      store, writer, host, registry, externalSessions, orchestrator, pipeline, dag,
       shutdownSignal: shutdown.signal,
       acpAdapter,
       isHarnessActive: harnessId => agent.isHarnessActive(harnessId),
@@ -923,7 +925,7 @@ export async function startRuntime({
     if (await handleSessionsRoutes({
       req, res, url, parts, method, resource, id, action, nested, operation, count,
       compact, streaming, attachmentPreview, deliverablePreview, maxAttachmentBodyBytes,
-      home, store, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
+      home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
       externalSessions, queues, turnInputOperations, turnInput, orchestrator, pipeline, dag, agent,
       deletingWorkspaces, deletingSessions, updatingVersions, shutdownSignal: shutdown.signal,
       getMutations: () => mutations,
@@ -935,7 +937,7 @@ export async function startRuntime({
 
     if (await handleSystemRoutes({
       req, res, method, resource, id, action, count,
-      store, agent, browser, checkAppUpdate,
+      store, writer, agent, browser, checkAppUpdate,
       onUpdateConfigChanged: feedChanged => {
         if (feedChanged) {
           updateFeedGeneration++;
@@ -957,7 +959,7 @@ export async function startRuntime({
 
     if (await handleExtensionsRoutes({
       req, res, url, method, resource, id, action, count,
-      store, host, mcp, plugins, maxPluginBodyBytes,
+      store, writer, host, mcp, plugins, maxPluginBodyBytes,
       shutdownSignal: shutdown.signal,
     })) return;
 
@@ -1183,6 +1185,7 @@ export async function startRuntime({
           ]);
           await closed;
         } finally {
+          await writer.close();
           await jobs.close();
           store.close();
         }
