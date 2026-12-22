@@ -8,13 +8,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
-  Quote, ShieldCheck, ShieldAlert, Square, Workflow, X
+  Quote, ShieldCheck, ShieldAlert, Square, Users, Workflow, X
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
   type ChatEntry,
+  type CollaborationMode,
   type DraftAttachment,
   type ExtensionSkill,
   type OrchestrationPreflightResult,
@@ -36,6 +37,10 @@ import {
 import { HistoryBlock } from "./HistoryBlock";
 import { MessageFinder } from "./MessageFinder";
 import { MessageQueueBar } from "./MessageQueueBar";
+import {
+  COLLABORATION_MODE_OPTIONS, readCollaborationModes, rememberCollaborationMode,
+  resolveCollaborationModeMeta, resolveComposerCollaborationMode
+} from "../utils/collaborationMode";
 import { TurnInputBar } from "./TurnInputBar";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -122,7 +127,7 @@ import {
 import { collectOrphanPendingApprovals } from "../utils/approvals";
 import { useAttachmentPreviewUrls } from "../hooks/usePreviewTickets";
 import {
-  isAgentTaskActive
+  isAgentTaskActive, resolveBackgroundWorkerState
 } from "../utils/agentTasks";
 import {
   WORKFLOW_MODE_OPTIONS,
@@ -312,6 +317,7 @@ export const ChatStage: React.FC = () => {
     switchPermissionMode,
     sendGuidance,
     sendMessage,
+    summarizeBackgroundWorkers,
     messageQueue,
     editQueue,
     abortGeneration,
@@ -401,6 +407,26 @@ export const ChatStage: React.FC = () => {
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
+  // 输入框的自主协同模式：按会话记忆最近一次选择，未选择时跟随设置默认值。
+  const [collabChoice, setCollabChoice] = useState<CollaborationMode | undefined>(() =>
+    activeDraftSessionId ? readCollaborationModes()[activeDraftSessionId] : undefined
+  );
+  const [collabPopoverOpen, setCollabPopoverOpen] = useState(false);
+  const collabCarryOverRef = useRef(false);
+  const collabSessionRef = useRef<string | null>(activeDraftSessionId);
+  useEffect(() => {
+    if (collabSessionRef.current === activeDraftSessionId) return;
+    const fromDraft = collabSessionRef.current === null;
+    collabSessionRef.current = activeDraftSessionId;
+    setCollabPopoverOpen(false);
+    // 首条消息创建了新会话：草稿期选择的模式随之写入新会话，之后切换会话则读取各自的记忆。
+    if (fromDraft && activeDraftSessionId && collabCarryOverRef.current && collabChoice) {
+      rememberCollaborationMode(localStorage, activeDraftSessionId, collabChoice);
+    } else {
+      setCollabChoice(activeDraftSessionId ? readCollaborationModes()[activeDraftSessionId] : undefined);
+    }
+    collabCarryOverRef.current = false;
+  }, [activeDraftSessionId, collabChoice]);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -465,6 +491,16 @@ export const ChatStage: React.FC = () => {
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
   const [draftBeforeEdit, setDraftBeforeEdit] = useState<ComposerEditDraft | null>(null);
   const [orchestrateBarOpen, setOrchestrateBarOpen] = useState(false);
+  const collaborationMode = resolveComposerCollaborationMode(collabChoice, orchestrationProfile.autonomous?.defaultMode);
+  const collabMeta = resolveCollaborationModeMeta(collaborationMode);
+  const collabDefaultMode = resolveCollaborationModeMeta(orchestrationProfile.autonomous?.defaultMode).id;
+  // 打开固定编排栏或任务发送中时弱化禁用，避免与 /orchestrate 的概念冲突。
+  const collabDisabled = orchestrateBarOpen || isStreaming || sending;
+  // 主 Agent 已结束而后台 Worker 仍在运行：计数取自服务端任务记录，不由前端自行推测。
+  const backgroundWorkers = useMemo(
+    () => resolveBackgroundWorkerState(sessionTasks, !isStreaming),
+    [sessionTasks, isStreaming]
+  );
   const [compactConfirmOpen, setCompactConfirmOpen] = useState(false);
   const [orchestrateMode, setOrchestrateMode] = useState<WorkflowRunMode>("full");
   const [orchestrating, setOrchestrating] = useState(false);
@@ -643,6 +679,7 @@ export const ChatStage: React.FC = () => {
   const scenePopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const harnessPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const collabPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const reasoningPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -704,6 +741,7 @@ export const ChatStage: React.FC = () => {
     setPreflightBlocker(null);
     setPendingFullConfirm(false);
     setPermPopoverOpen(false);
+    setCollabPopoverOpen(false);
   }, [activeSession?.id]);
 
   useEffect(() => {
@@ -849,6 +887,9 @@ export const ChatStage: React.FC = () => {
       if (permPopoverWrapRef.current && !permPopoverWrapRef.current.contains(target)) {
         setPermPopoverOpen(false);
         setPendingFullConfirm(false);
+      }
+      if (collabPopoverWrapRef.current && !collabPopoverWrapRef.current.contains(target)) {
+        setCollabPopoverOpen(false);
       }
       if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
         setModelPopoverOpen(false);
@@ -1408,12 +1449,15 @@ export const ChatStage: React.FC = () => {
     setDraftBeforeEdit(null);
     setSlashSubView(null);
     setSlashDismissed(false);
+    if (!activeDraftSessionId && collabChoice) collabCarryOverRef.current = true;
     const ok = await sendMessage(content, {
       restoreTextOnFailure: true,
       restoreText: restoredText,
       restoreQuotes: restoredQuotes,
-      queue: shouldQueue
+      queue: shouldQueue,
+      collaborationMode: collaborationMode
     });
+    if (!ok) collabCarryOverRef.current = false;
     if (ok && preservePausedQueue) {
       pushToast("已单独发送这条，原暂停队列保持不变", "info");
     }
@@ -1879,6 +1923,7 @@ export const ChatStage: React.FC = () => {
           onResolveApproval={resolveApproval}
           onCancelTask={cancelAgentTask}
           onViewDiff={handleOpenTaskDiffPanel}
+          onSummarize={summarizeBackgroundWorkers}
         />
       </React.Fragment>
     );
@@ -1985,6 +2030,7 @@ export const ChatStage: React.FC = () => {
                 tasks={orphanTasks}
                 harnesses={harnesses}
                 title="当前会话协同任务汇总"
+                turnEnded={!isStreaming}
                 onCancelTask={cancelAgentTask}
                 onViewDiff={handleOpenTaskDiffPanel}
               />
@@ -2055,11 +2101,22 @@ export const ChatStage: React.FC = () => {
         {turnInput && (
           <TurnInputBar key={turnInput.sessionId} snapshot={turnInput} resolve={resolveTurnInput} />
         )}
+        {backgroundWorkers.awaitingWorkers && !loadingSessionData && (
+          <div className="background-workers" role="status" data-testid="background-workers">
+            <LoaderCircle className="spin" size={14} />
+            <span>主 Agent 已结束，{backgroundWorkers.activeCount} 个子 Agent 仍在后台运行</span>
+            <small>终态以服务端任务记录为准；全部结束后队列才会继续</small>
+          </div>
+        )}
         {messageQueue && messageQueue.items.length > 0 && (
           <MessageQueueBar key={messageQueue.sessionId} queue={messageQueue}
             turnId={streamingTurnId}
             pending={!!pendingApprovals.length}
-            priorityPending={Boolean(pendingStopAndSend(turnInput))} edit={editQueue} />
+            priorityPending={Boolean(pendingStopAndSend(turnInput))}
+            waiting={backgroundWorkers.awaitingWorkers
+              ? `等待 ${backgroundWorkers.activeCount} 个后台子 Agent 结束后发送`
+              : undefined}
+            edit={editQueue} />
         )}
         {pendingApprovals.length > 0 && !loadingSessionData && (
           <button className="pending-jump" onClick={() => {
@@ -2847,6 +2904,99 @@ export const ChatStage: React.FC = () => {
                         }}
                       >
                         设置默认权限与查看护栏
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 输入框左下角：自主协同三态开关（自动 / 单 Agent / 优先并行） */}
+              <div className="composer-collab-wrap" ref={collabPopoverWrapRef}>
+                <button
+                  type="button"
+                  className={`composer-collab-trigger tone-${collabMeta.tone} ${collabPopoverOpen ? "open" : ""}`}
+                  disabled={collabDisabled}
+                  aria-haspopup="listbox"
+                  aria-expanded={collabPopoverOpen}
+                  aria-label={`自主协同：${collabMeta.label}`}
+                  data-testid="collab-trigger"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHarnessPopoverOpen(false);
+                    setScenePopoverOpen(false);
+                    setModelPopoverOpen(false);
+                    setReasoningPopoverOpen(false);
+                    setPermPopoverOpen(false);
+                    setPendingFullConfirm(false);
+                    setCollabPopoverOpen((v) => !v);
+                  }}
+                  title={`自主协同：${collabMeta.label}\n${collabMeta.description}${collabDisabled ? "\n（编排栏打开或任务发送中暂不可切换）" : ""}`}
+                >
+                  <Users size={14} />
+                  <span className="perm-trigger-name">{collabMeta.shortLabel}</span>
+                  <ChevronDown className="model-trigger-caret" size={12} />
+                </button>
+
+                {collabPopoverOpen && (
+                  <div
+                    className="composer-perm-popover composer-collab-popover"
+                    role="listbox"
+                    aria-label="自主协同模式"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setCollabPopoverOpen(false);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <div className="scene-popover-head">
+                      自主协同（仅对本会话生效，新建会话回到设置默认）
+                    </div>
+                    <div className="scene-popover-list">
+                      {COLLABORATION_MODE_OPTIONS.map((opt) => {
+                        const isCur = opt.id === collaborationMode;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isCur}
+                            data-testid={`collab-option-${opt.id}`}
+                            className={`composer-scene-opt collab-opt tone-${opt.tone} ${isCur ? "active" : ""}`}
+                            onClick={() => {
+                              setCollabPopoverOpen(false);
+                              if (isCur) return;
+                              setCollabChoice(opt.id);
+                              if (activeDraftSessionId) {
+                                rememberCollaborationMode(localStorage, activeDraftSessionId, opt.id);
+                              }
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            <div className="scene-opt-main">
+                              <div className="scene-opt-title">
+                                <span>{opt.label}</span>
+                                {opt.id === collabDefaultMode && <span className="source-tag builtin">默认</span>}
+                              </div>
+                              <div className="scene-opt-desc">{opt.description}</div>
+                            </div>
+                            {isCur && <span className="model-check">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="model-popover-foot">
+                      <button
+                        type="button"
+                        className="model-manage-link"
+                        onClick={() => {
+                          setCollabPopoverOpen(false);
+                          openSettings("orchestration");
+                        }}
+                      >
+                        配置可用引擎与并发上限 →
                       </button>
                     </div>
                   </div>

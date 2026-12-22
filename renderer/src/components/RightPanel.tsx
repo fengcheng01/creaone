@@ -859,6 +859,9 @@ export const RightPanel: React.FC = () => {
                       const hMeta = resolveHarnessDisplayMeta(grp.harnessId, harnesses);
                       const isWorktree = grp.source === "worktree_task";
                       const isBusyGroup = busyRevertId === grp.key;
+                      // 真实 Diff 超出 Worker 声明范围：服务端拒绝采纳，入口同步禁用并列出越界文件。
+                      const outOfScopeFiles = grp.taskOutOfScopeFiles ?? [];
+                      const mergeBlocked = outOfScopeFiles.length > 0;
                       return (
                         <div
                           key={grp.key}
@@ -909,6 +912,15 @@ export const RightPanel: React.FC = () => {
                                   {draftSubmittedLabel(grp.taskDraft)}
                                 </span>
                               )}
+                              {isWorktree && mergeBlocked && (
+                                <span
+                                  className="worktree-out-of-scope-pill"
+                                  title={`越界文件：${outOfScopeFiles.join("、")}`}
+                                  data-testid="worktree-out-of-scope-pill"
+                                >
+                                  越界 {outOfScopeFiles.length} 个文件 · 已阻断采纳
+                                </span>
+                              )}
                               <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
                                 {grp.turnId.slice(0, 8)} · +{grp.totalAdd} / -{grp.totalDel}
                               </span>
@@ -920,8 +932,9 @@ export const RightPanel: React.FC = () => {
                                     type="button"
                                     className="btn btn-subtle"
                                     style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
-                                    disabled={isBusyGroup}
+                                    disabled={isBusyGroup || mergeBlocked}
                                     data-testid="task-draft-open"
+                                    title={mergeBlocked ? "存在超出声明范围的改动，不能送审" : undefined}
                                     onClick={() => handleOpenTaskDraft(grp)}
                                   >
                                     将当前试改送审
@@ -930,7 +943,9 @@ export const RightPanel: React.FC = () => {
                                     type="button"
                                     className="btn btn-accent"
                                     style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
-                                    disabled={isBusyGroup}
+                                    disabled={isBusyGroup || mergeBlocked}
+                                    data-testid="task-merge"
+                                    title={mergeBlocked ? `越界文件：${outOfScopeFiles.join("、")}` : undefined}
                                     onClick={() => void handleMergeWorktreeGroup(grp)}
                                   >
                                     {isBusyGroup ? "处理中…" : "采纳合并到主工作区"}

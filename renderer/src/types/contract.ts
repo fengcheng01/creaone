@@ -7,8 +7,8 @@ import type {
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
-  AgentRuntimeConfig, AgentTaskDraft, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
-  ApprovalApplicant,
+  AgentRuntimeConfig, AgentTaskDraft, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, AgentTaskUsageSummary, ApiType,
+  ApprovalApplicant, AutonomousCollaborationConfig, AutonomousHarnessPolicy, AutonomousTurnSnapshot,
   AttachmentCheckResult, AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionReceipt, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
   VersionStorage, VersionStorageFile, VersionStorageSession, VersionCleanupRecord, VersionStorageSelection,
@@ -22,7 +22,7 @@ export type {
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
   WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   WorkbenchRestoreDiagSample, WorkbenchVisibilitySnapshot, WorkbenchWindowState,
-  ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
+  CollaborationMode, ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   DraftPreview, DraftPreviewFile, DraftSubmitInput, DraftSubmitResult,
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
@@ -31,11 +31,12 @@ export type {
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
   MagpieStatusData, McpStatus,
   ProcessMemoryDiagnostic,
-  MergeTaskInput, MergeTaskResult, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
+  MergeTaskInput, MergeTaskResult, MessageInput, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
   ModelCheckPhaseResult, ModelCheckReport, ModelCheckTarget, ModelCheckVerdict, ModelContextWindowItem,
   ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,
+  OrchestratorAgentOption,
   PendingApprovalRecord, PendingApprovalTarget, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
   PreviewResource, PreviewTicketResult,
   ProjectActionPresetSummary, ProjectActionResult, ProjectActionStatus, ProjectActionTestStats,
@@ -47,7 +48,7 @@ export type {
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryStatus,
   TaskHistorySummary, TaskHistoryTrendPoint,
-  TaskDraftSubmittedPayload, TaskMergedPayload, TaskProgressPayload, ToolGroupId,
+  TaskDraftSubmittedPayload, TaskMergedPayload, TaskOutOfScopePayload, TaskProgressPayload, ToolGroupId,
   TeamBundleConfig, TeamBundleSyncResult, TurnInputOperation, TurnInputOperationState, TurnInputSnapshot, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult, UpdateTaskState,
   MacUpdateRollbackReason, MacUpdateRollbackResult,
@@ -369,6 +370,8 @@ export interface ChatEntry {
   finishReason?: "stop" | "aborted";
   /** true 表示当前轮次达到步数上限并生成阶段性总结 */
   stepLimitReached?: boolean;
+  /** 主 Agent 结束时仍有子 Agent 在后台运行；该轮之后一旦开始新轮次即清除。 */
+  awaitingWorkers?: boolean;
   isStreaming?: boolean;
   /** 落库事件序号（用于历史快照与实时流顺序兜底判断） */
   eventSeq?: number;

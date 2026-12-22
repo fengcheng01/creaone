@@ -74,8 +74,26 @@ export function isApprovalExpiredOrNotFoundError(err: unknown): boolean {
   return false;
 }
 
-/** 将单个已结束轮次条目内仍停留在 pending 的审批收敛为已失效拒绝态 */
-export function settleEndedTurnApprovals(entry: ChatEntry): ChatEntry {
+/** 后台 Worker 发起的审批总会列出申请者；普通对话的审批不带该字段。 */
+export function isWorkerApproval(
+  approval: { callId?: string; applicants?: readonly ApprovalApplicant[] },
+  workerTaskIds?: ReadonlySet<string>
+): boolean {
+  if (approval.applicants?.length) return true;
+  return Boolean(
+    workerTaskIds?.size && typeof approval.callId === "string" &&
+    [...workerTaskIds].some((taskId) => approval.callId!.startsWith(taskId + ":"))
+  );
+}
+
+/**
+ * 将单个已结束轮次条目内仍停留在 pending 的审批收敛为已失效拒绝态；
+ * keepPending 命中的卡片保持待确认（主 Agent 提前退出后仍在后台运行的 Worker 审批）。
+ */
+export function settleEndedTurnApprovals(
+  entry: ChatEntry,
+  keepPending?: (approval: ApprovalCardItem) => boolean
+): ChatEntry {
   if (entry.role !== "assistant" || entry.approvals.length === 0) {
     return entry;
   }
@@ -84,7 +102,7 @@ export function settleEndedTurnApprovals(entry: ChatEntry): ChatEntry {
   return {
     ...entry,
     approvals: entry.approvals.map((a) =>
-      a.status === "pending"
+      a.status === "pending" && !keepPending?.(a)
         ? { ...a, status: "reject" as const, submitting: false, expired: true }
         : a
     )

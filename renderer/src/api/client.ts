@@ -136,7 +136,7 @@ import type {
   SyncMagpieInput,
   SyncTeamBundleInput,
   TaskCompletedPayload,
-  TaskDraftSubmittedPayload,
+  TaskOutOfScopePayload, TaskDraftSubmittedPayload,
   TaskDiscardedPayload,
   TaskDispatchedPayload,
   TaskHistory,
@@ -1663,6 +1663,7 @@ class CreaOneApiClient {
       onTaskMerged?: (p: TaskMergedPayload) => void;
       onTaskDiscarded?: (p: TaskDiscardedPayload) => void;
       onTaskDraftSubmitted?: (p: TaskDraftSubmittedPayload) => void;
+      onTaskOutOfScope?: (p: TaskOutOfScopePayload) => void;
       onWorkflowUpdated?: (p: SseWorkflowUpdatedPayload) => void;
       onWorkflowDelta?: (p: SseWorkflowDeltaPayload) => void;
     }
@@ -1724,6 +1725,7 @@ class CreaOneApiClient {
     bind("task_merged", handlers.onTaskMerged);
     bind("task_discarded", handlers.onTaskDiscarded);
     bind("task_draft_submitted", handlers.onTaskDraftSubmitted);
+    bind("task_out_of_scope", handlers.onTaskOutOfScope);
     bind("workflow_updated", handlers.onWorkflowUpdated);
     bind("workflow_delta", handlers.onWorkflowDelta);
 

@@ -9,6 +9,7 @@ import {
   approvalButtonLabel,
   collectOrphanPendingApprovals,
   isApprovalExpiredOrNotFoundError,
+  isWorkerApproval,
   reconcileChatEntriesWithActiveApprovals,
   reconcileChatEntryApprovalStatus,
   removePendingApproval,
@@ -359,4 +360,49 @@ test("多 Worker 审批按钮明确说明会同时处理全部申请", () => {
   );
   assert.equal(approvalButtonLabel("allow_once", applicants.slice(0, 1)), "允许本次");
   assert.equal(approvalButtonLabel("reject", undefined, { budget: true }), "停止任务");
+});
+
+test("主 Agent 提前退出：后台 Worker 的审批保持待确认，汇总入口只留给最新一轮", () => {
+  const worker = makePendingRecord({
+    approvalId: "w-appr",
+    turnId: "t1",
+    callId: "w1:call-1",
+    applicants: [{ taskId: "w1", role: "后端", cwd: "/repo" }]
+  });
+  const master = makePendingRecord({ approvalId: "m-appr", turnId: "t1", callId: "call-2" });
+  const shared = { sessionId: "s1", role: "system" };
+  const at = (minute) => `2026-12-22T10:0${minute}:00.000Z`;
+  const entries = projectEventsToChatEntries([
+    { ...shared, id: "a1", seq: 1, type: "turn_started", role: "assistant", payload: { turnId: "t1" }, createdAt: at(0) },
+    { ...shared, id: "a2", seq: 2, type: "approval_required", payload: worker, createdAt: at(0) },
+    { ...shared, id: "a3", seq: 3, type: "approval_required", payload: master, createdAt: at(0) },
+    {
+      ...shared, id: "a4", seq: 4, type: "turn_completed", role: "assistant", createdAt: at(1),
+      payload: { turnId: "t1", finishReason: "stop", unfinishedTaskCount: 2, awaitingWorkers: true }
+    },
+    { ...shared, id: "a5", seq: 5, type: "turn_started", role: "assistant", payload: { turnId: "t2" }, createdAt: at(2) },
+    {
+      ...shared, id: "a6", seq: 6, type: "turn_completed", role: "assistant", createdAt: at(3),
+      payload: { turnId: "t2", finishReason: "stop", unfinishedTaskCount: 1, awaitingWorkers: true }
+    }
+  ]);
+  assert.equal(entries.length, 2);
+  const [first, second] = entries;
+  // 主 Agent 自己的审批随轮次结束收敛；Worker 审批在服务端仍挂起，保留给用户确认
+  assert.equal(first.approvals.find((card) => card.approvalId === "m-appr").expired, true);
+  assert.equal(first.approvals.find((card) => card.approvalId === "w-appr").status, "pending");
+  // 其后开始了新轮次：旧轮次的待汇总标记失效，只保留最新一轮
+  assert.equal(first.awaitingWorkers, false);
+  assert.equal(second.awaitingWorkers, true);
+  // 再以服务端活跃集合核对：仍挂起的恢复可操作，已不在挂起集合的收敛为失效
+  const [active] = reconcileChatEntriesWithActiveApprovals([first], [worker]);
+  assert.equal(active.approvals.find((card) => card.approvalId === "w-appr").status, "pending");
+  const [dropped] = reconcileChatEntriesWithActiveApprovals([first], []);
+  assert.equal(dropped.approvals.find((card) => card.approvalId === "w-appr").expired, true);
+
+  assert.equal(isWorkerApproval(worker), true);
+  assert.equal(isWorkerApproval(master), false);
+  assert.equal(isWorkerApproval({ callId: "w1:call-1" }, new Set(["w1"])), true);
+  assert.equal(isWorkerApproval({ callId: "call-1" }, new Set(["w1"])), false);
+  assert.equal(isWorkerApproval({ callId: "w1:call-1" }, new Set()), false);
 });

@@ -16,10 +16,12 @@ type Props = {
   pending: boolean;
   /** 有未了结的「停止当前轮并发送」时原队列必须保持暂停，继续按钮置灰。 */
   priorityPending?: boolean;
+  /** 主 Agent 已结束而后台子 Agent 仍在运行：服务端暂不推进队列，这里如实说明原因。 */
+  waiting?: string;
   edit: (sid: string, change: Input<"queueEdit">) => Promise<boolean>;
 };
 
-export function MessageQueueBar({ queue, pending, turnId, priorityPending = false, edit }: Props) {
+export function MessageQueueBar({ queue, pending, turnId, priorityPending = false, waiting, edit }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState<{ id: string; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -35,17 +37,18 @@ export function MessageQueueBar({ queue, pending, turnId, priorityPending = fals
   };
   const instruction = queueMessageInstruction(items);
   const head = items[0];
+  const held = Boolean(waiting) && !paused && !instruction;
   const summary = instruction
     ? (paused ? "本轮引导未送达，请转为排队或撤回" : "将在本轮下个安全步骤注入")
     : paused && paused !== "已手动暂停" ? paused : head ? queueItemTitle(head) : "";
   return (
-    <section className="message-queue" aria-label="指令与编排队列">
+    <section className="message-queue" aria-label="指令与编排队列" data-waiting={held ? "workers" : undefined}>
       <div className="queue-head">
         <button type="button" className="queue-toggle" aria-expanded={expanded}
           disabled={!!draft} onClick={() => setExpanded(!expanded)}>
           <ListOrdered size={15} />
-          <strong>{items.length} 条{paused ? " · 已暂停" : instruction ? " · 待引导" : "待发送"}</strong>
-          <span title={summary}>{summary}</span>
+          <strong>{items.length} 条{paused ? " · 已暂停" : instruction ? " · 待引导" : held ? " · 等待后台任务" : "待发送"}</strong>
+          <span title={held ? `${waiting}；${summary}` : summary}>{held ? `${waiting} · ${summary}` : summary}</span>
           {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
         <button type="button" className="queue-switch"

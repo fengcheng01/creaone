@@ -370,6 +370,8 @@ export const AssistantMessageCard: React.FC<{
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
+  /** 主 Agent 提前退出后，对指定轮次发起收口汇总。 */
+  onSummarize?: (turnId: string) => Promise<boolean>;
 }> = memo(function AssistantMessageCard({
   sourceCall,
   sessionId,
@@ -390,7 +392,8 @@ export const AssistantMessageCard: React.FC<{
   onQuoteReply,
   onResolveApproval,
   onCancelTask,
-  onViewDiff
+  onViewDiff,
+  onSummarize
 }) {
   const entry = React.useSyncExternalStore(feed?.subscribe ?? noSubscription,
     () => feed?.current.find(item => item.id === initial.id) ?? initial);
@@ -453,8 +456,13 @@ export const AssistantMessageCard: React.FC<{
           <AgentTaskCardsBlock
             tasks={tasks}
             harnesses={harnesses}
+            approvals={entry.approvals}
+            turnEnded={Boolean(entry.finishReason || entry.errorMessage)}
+            masterExitedEarly={Boolean(entry.awaitingWorkers)}
             onCancelTask={onCancelTask}
             onViewDiff={onViewDiff}
+            onResolveApproval={onResolveApproval}
+            onSummarize={onSummarize && entry.turnId ? () => onSummarize(entry.turnId!) : undefined}
           />
         )}
 

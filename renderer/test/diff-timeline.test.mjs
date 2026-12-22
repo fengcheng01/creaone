@@ -430,3 +430,36 @@ test("mergeDiffTimeline 支持 worktree_task 投影、状态过滤与时间倒�
   assert.equal(merged.totalFiles, 4);
   assert.equal(merged.activeFiles, 3);
 });
+
+test("mergeDiffTimeline 透传 Worktree 任务的越界文件清单，供 Diff 面板禁用采纳", () => {
+  const base = {
+    sessionId: "s1",
+    parentTurnId: "turn-9",
+    masterHarness: "claude-code",
+    workerHarness: "codex",
+    role: "实现",
+    taskPrompt: "只改 b.ts",
+    mode: "workspace_write",
+    modelId: "",
+    status: "completed",
+    worktreePath: "/wt",
+    worktreeBranch: "creaone/wt/x",
+    summary: null,
+    errorMessage: null,
+    files: [{ filePath: "src/a.ts", isNew: false, isDeleted: false, additions: 1, deletions: 0, diffText: "+", reverted: false }],
+    startedAt: "2026-12-04T10:05:01.000Z",
+    finishedAt: "2026-12-04T10:06:00.000Z",
+    mergedAt: null
+  };
+  const merged = mergeDiffTimeline([], [], {}, [
+    { ...base, id: "task-oos", createdAt: "2026-12-04T10:05:00.000Z", fileScope: ["src/b.ts"], outOfScopeFiles: ["src/a.ts"] },
+    {
+      ...base, id: "task-clean", createdAt: "2026-12-04T10:07:00.000Z", finishedAt: "2026-12-04T10:08:00.000Z",
+      fileScope: ["src/a.ts"], outOfScopeFiles: []
+    }
+  ]);
+  assert.deepEqual(merged.groups.map((group) => group.key), ["wt:task-clean", "wt:task-oos"]);
+  assert.deepEqual(merged.groups[1].taskOutOfScopeFiles, ["src/a.ts"]);
+  // 没有越界文件时不写该字段，旧记录保持原样
+  assert.equal("taskOutOfScopeFiles" in merged.groups[0], false);
+});

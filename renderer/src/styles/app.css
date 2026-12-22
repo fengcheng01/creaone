@@ -7340,12 +7340,6 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
   color: var(--text-secondary);
 }
 
-.agent-tasks-running-count {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--accent);
-}
-
 .agent-tasks-list { container-type: inline-size; }
 .agent-task-row + .agent-task-row { border-top: 1px solid var(--border-hairline); }
 .agent-task-toggle {
@@ -14170,3 +14164,427 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   word-break: break-word;
 }
 .error-boundary-actions { display: flex; gap: 8px; margin-top: 4px; }
+
+/* ========== 自主协同（普通聊天）：输入框三态开关 ========== */
+.composer-collab-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.composer-collab-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: border-color 0.15s, background 0.15s, color 0.15s, opacity 0.15s;
+}
+
+.composer-collab-trigger:hover,
+.composer-collab-trigger.open {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+/* 自动：柔和强调态 */
+.composer-collab-trigger.tone-auto {
+  border-color: rgba(52, 84, 197, 0.28);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 单 Agent：静默灰态 */
+.composer-collab-trigger.tone-single {
+  background: var(--bg-muted);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+/* 优先并行：主色高亮态 */
+.composer-collab-trigger.tone-parallel {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.composer-collab-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-collab-trigger:disabled:hover {
+  background: var(--bg-panel);
+  border-color: var(--border-hairline);
+}
+
+.composer-collab-trigger.tone-auto:disabled:hover { background: var(--accent-soft); border-color: rgba(52, 84, 197, 0.28); }
+.composer-collab-trigger.tone-single:disabled:hover { background: var(--bg-muted); }
+.composer-collab-trigger.tone-parallel:disabled:hover { background: var(--accent); border-color: var(--accent); }
+
+.composer-collab-popover { width: 340px; }
+
+.composer-scene-opt.collab-opt.active { background: var(--accent-soft); }
+.composer-scene-opt.collab-opt.tone-single.active { background: var(--bg-muted); }
+.composer-scene-opt.collab-opt.tone-single.active .scene-opt-title span:first-child { color: var(--text-secondary); }
+.composer-scene-opt.collab-opt.tone-parallel.active { background: rgba(52, 84, 197, 0.16); }
+
+html[data-theme="dark"] .composer-collab-trigger.tone-auto { border-color: rgba(126, 154, 255, 0.32); }
+html[data-theme="dark"] .composer-collab-trigger.tone-parallel { color: #10131a; }
+
+/* 主 Agent 已结束而后台 Worker 仍在运行 */
+.background-workers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.background-workers small {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ========== 三层可折叠子 Agent 分组卡片 ========== */
+button.agent-tasks-header {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+button.agent-tasks-header:hover { color: var(--text-primary); }
+
+button.agent-tasks-header .activity-chevron {
+  margin-left: auto;
+  transition: transform 0.15s;
+}
+
+button.agent-tasks-header .activity-chevron.is-collapsed { transform: rotate(-90deg); }
+
+.agent-tasks-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.agent-tasks-chip {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.agent-tasks-chip.tone-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.agent-tasks-chip.tone-queued {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.agent-tasks-chip.tone-failed {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.agent-tasks-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.agent-tasks-footer .btn { padding: 3px 10px; font-size: 11.5px; }
+
+.agent-task-row-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.agent-task-row-head .agent-task-toggle { flex: 1; min-width: 0; }
+
+.agent-task-engine {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+.agent-task-engine.tone-native { background: var(--bg-muted); color: var(--text-secondary); }
+.agent-task-engine.tone-claude { background: var(--accent-soft); color: var(--accent); }
+.agent-task-engine.tone-codex { background: var(--green-soft); color: var(--green); }
+.agent-task-engine.tone-acp { background: rgba(37, 99, 235, 0.11); color: #2563eb; }
+
+html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 250, 0.16); color: #60a5fa; }
+
+.agent-task-pulse {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulseDot 1.4s ease-in-out infinite;
+}
+
+.agent-task-tab .agent-task-pulse { margin: 0 0 0 4px; }
+
+.agent-task-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  transition: color 0.12s, background 0.12s;
+}
+
+.agent-task-stop:hover { color: var(--red); background: var(--red-soft); }
+.agent-task-stop:disabled { opacity: 0.5; cursor: default; }
+
+.agent-task-warning {
+  margin: 0 3px 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.agent-task-warning ul,
+.agent-task-warning strong,
+.agent-task-warning span { display: block; }
+.agent-task-warning ul { margin: 4px 0 0; padding-left: 16px; }
+
+.agent-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.agent-task-prompt { margin: 0; color: var(--text-primary); }
+
+.agent-task-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.agent-task-tab {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.agent-task-tab:hover { color: var(--text-primary); }
+
+.agent-task-tab.is-active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.agent-task-tab-count {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--bg-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-task-tab-panel { display: grid; gap: 8px; }
+.agent-task-tab-panel p { margin: 0; }
+.agent-task-tab-panel p strong { display: block; margin-bottom: 2px; color: var(--text-primary); }
+
+.agent-task-empty { font-size: 11.5px; color: var(--text-muted); }
+
+.agent-task-kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 11.5px;
+}
+
+.agent-task-kv dt { color: var(--text-muted); }
+.agent-task-kv dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+
+.agent-task-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.agent-task-scope code,
+.agent-task-kv code,
+.agent-task-approval-command,
+.agent-task-warning code {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.agent-task-approval {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+}
+
+.agent-task-approval-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+}
+
+.agent-task-approval-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.agent-task-approval-risk {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--amber);
+}
+
+.agent-task-approval-command {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.agent-task-approval-note { font-size: 11px; color: var(--text-muted); }
+.agent-task-approval-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+
+.agent-task-diff.is-out-of-scope .trace-args-toggle { color: var(--amber); }
+
+.worktree-out-of-scope-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  white-space: nowrap;
+}
+
+/* ========== 设置页「自主协同（普通聊天）」卡片 ========== */
+.orch-autonomous-policy {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  flex-shrink: 0;
+}
+
+.orch-autonomous-policy button {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.orch-autonomous-policy button.active { background: var(--bg-elevated); color: var(--text-primary); box-shadow: var(--shadow-sm); }
+
+.orch-autonomous-pool {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+}
+
+.orch-autonomous-harness {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.orch-autonomous-harness.checked { border-color: var(--accent); background: var(--accent-soft); }
+.orch-autonomous-harness:has(input:disabled) { opacity: 0.55; cursor: not-allowed; }
+.orch-autonomous-harness input { margin: 0; accent-color: var(--accent); }
+
+.orch-autonomous-empty {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--amber);
+}
+
+.orch-round-pill.tone-single.active { background: var(--text-muted); border-color: var(--text-muted); }

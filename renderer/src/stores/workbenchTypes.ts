@@ -13,6 +13,7 @@ import type {
   BrowserMode,
   BrowserSessionState,
   ChatEntry,
+  CollaborationMode,
   ContextStatusPayload,
   ContextWindowResolution,
   CreateAcpHarnessInput,
@@ -240,8 +241,12 @@ export interface WorkbenchContextValue {
       isolated?: boolean;
       /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
       attachments?: readonly DraftAttachment[];
+      /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
+      collaborationMode?: CollaborationMode;
     }
   ) => Promise<boolean>;
+  /** 主 Agent 提前退出且后台 Worker 全部落定后，由用户确认发起收口汇总。 */
+  summarizeBackgroundWorkers: (turnId: string) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
   /** 当前会话的轮次能力与「停止当前轮并发送」操作记录；非当前会话时为空。 */
   turnInput: TurnInputSnapshot | null;

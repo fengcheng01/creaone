@@ -55,6 +55,7 @@ import {
   type BrowserSessionState,
   type ChatAttachment,
   type ChatEntry,
+  type CollaborationMode,
   type ContextWindowResolution,
   type CreateAcpHarnessInput,
   type CreateMemoryInput,
@@ -202,9 +203,13 @@ import {
   applyTaskProgress,
   applyWorktreeReady,
   formatCancelTaskFeedback,
+  isAgentTaskActive,
+  resolveAgentTaskOutOfScope,
   resolveAgentTaskRoleLabel,
+  resolveAgentTaskStatusMeta,
   upsertAgentTask
 } from "../utils/agentTasks";
+import { readCollaborationModes, resolveComposerCollaborationMode } from "../utils/collaborationMode";
 import { draftSubmitFeedback } from "../utils/taskDraft";
 import { applyContextStatus, clearContextStatus } from "../utils/contextStatus";
 import { onDemandToolGroupOptions, requestedToolGroups, toggleToolGroup } from "../utils/toolGroups";
@@ -226,6 +231,7 @@ import {
 } from "../utils/orchestration";
 import {
   isApprovalExpiredOrNotFoundError,
+  isWorkerApproval,
   reconcileChatEntriesWithActiveApprovals,
   reconcileChatEntryApprovalStatus,
   removePendingApproval,
@@ -304,6 +310,9 @@ const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
 
 /** 审批快照拉取失败后的有界退避重试（毫秒）；用尽后停止，保留“重新检查”入口。 */
 const APPROVAL_RESYNC_DELAYS = [500, 1000, 2000] as const;
+/** 主 Agent 提前退出后的收口汇总请求；由用户点击发起，按任务 ID 回读结果而不是重新派单。 */
+const BACKGROUND_SUMMARY_PROMPT =
+  "后台子 Agent 已全部结束。请按任务 ID 读取并核对各子 Agent 的结果（含失败或被中止的任务），汇总结论与改动并给出最终答复；不要重新派单。";
 
 
 export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -408,6 +417,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
   const [checkpoints, setCheckpoints] = useState<GitCheckpoint[]>([]);
   const [sessionTasks, setSessionTasks] = useState<AgentTaskRecord[]>([]);
+  // 供 SSE 处理器同步读取最新任务快照；后台 Worker 的计数与落定判断都以服务端任务记录为准。
+  const sessionTasksRef = useRef<AgentTaskRecord[]>([]);
+  useEffect(() => {
+    sessionTasksRef.current = sessionTasks;
+  }, [sessionTasks]);
   const [taskProgress] = useState(createTaskProgress);
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>(DEFAULT_HARNESS_LIST);
   const [acpPresets, setAcpPresets] = useState<AcpHarnessPreset[]>(DEFAULT_ACP_PRESETS);
@@ -1929,6 +1943,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // 终态优先：已结束轮次忽略迟到的 turn_started，避免重新标记为运行中。
         if (!sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId)) return;
         setStreamingTurnId(p.turnId);
+        // 新轮次开始后，旧轮次「主 Agent 提前退出、待汇总」的标记随之失效。
+        if (chatEntriesRef.current.some((e) => e.awaitingWorkers)) {
+          setChatEntries((prev) => prev.map((e) => (e.awaitingWorkers ? { ...e, awaitingWorkers: false } : e)));
+        }
         const started = new Date().toISOString();
         const turnHarness = p.harnessId ? normalizeHarnessId(p.harnessId) : undefined;
         setChatEntries((prev) => {
@@ -2473,6 +2491,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnCompleted: (p) => {
         sessionTurnRuntimeRef.current!.markTurnEnded(sid, p.turnId);
+        // 主 Agent 提前退出而 Worker 仍在后台运行：提示与计数取自服务端，不按前端推测显示。
+        const awaitingWorkers = p.awaitingWorkers === true;
+        const unfinished = p.unfinishedTaskCount ?? 0;
+        if (awaitingWorkers && unfinished > 0) {
+          pushToast(`主 Agent 已结束，${unfinished} 个子 Agent 仍在后台运行`, "info");
+        }
         if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
@@ -2487,7 +2511,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }));
         }
         markPendingApprovalsChanged();
-        setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
+        // 后台 Worker 的审批在服务端仍然挂起：保留给用户确认，其余审批随轮次结束收敛。
+        setPendingApprovals((prev) =>
+          prev.filter((item) => item.turnId !== p.turnId && !(awaitingWorkers && isWorkerApproval(item)))
+        );
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
@@ -2497,8 +2524,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 endedAt: new Date().toISOString(),
                 finishReason: p.finishReason,
                 answerStart: p.answerStart,
-                ...(p.stepLimitReached ? { stepLimitReached: true } : {})
-              }))
+                ...(p.stepLimitReached ? { stepLimitReached: true } : {}),
+                ...(awaitingWorkers ? { awaitingWorkers: true } : {})
+              }, awaitingWorkers ? isWorkerApproval : undefined))
               : e
           )
         );
@@ -2612,7 +2640,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTaskCompleted: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
+        // 主 Agent 提前退出后的最后一个后台 Worker 落定：按服务端任务记录确认后再提示可汇总。
+        const turnId = p.task.parentTurnId;
+        if (turnId && chatEntriesRef.current.some((e) => e.turnId === turnId && e.awaitingWorkers)) {
+          const activeInTurn = (tasks: readonly AgentTaskRecord[]) =>
+            tasks.some((t) => t.parentTurnId === turnId && isAgentTaskActive(t.status));
+          if (activeInTurn(sessionTasksRef.current) && !activeInTurn(applyTaskCompleted(sessionTasksRef.current, p))) {
+            pushToast("后台子 Agent 已全部结束，可让主 Agent 汇总结果", "info");
+          }
+        }
         setSessionTasks((prev) => applyTaskCompleted(prev, p));
+      },
+      onTaskOutOfScope: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) =>
+          prev.map((t) => (t.id === p.taskId && resolveAgentTaskOutOfScope(t).length !== p.files.length
+            ? { ...t, outOfScopeFiles: p.files }
+            : t))
+        );
+        pushToast(`子 Agent「${resolveAgentTaskRoleLabel(p.role)}」的改动超出声明范围（${p.files.length} 个文件），已阻断采纳合并`, "error");
       },
       onWorktreeReady: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
@@ -4300,6 +4346,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, pushToast, refreshTurnInput, turnInput]
   );
 
+  /** 本条消息实际生效的自主协同模式：会话记住的选择优先，其次设置中的默认模式。 */
+  const resolveSessionCollaborationMode = useCallback(
+    (sessionId: string | null | undefined): CollaborationMode =>
+      resolveComposerCollaborationMode(
+        sessionId ? readCollaborationModes()[sessionId] : undefined,
+        orchestrationProfile.autonomous?.defaultMode
+      ),
+    [orchestrationProfile]
+  );
+
   /** 发送消息并触发 Agent Loop（按捕获会话键清空与回滚草稿，切会话互不串扰） */
   const sendMessage = useCallback(
     async (
@@ -4313,6 +4369,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isolated?: boolean;
         /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
         attachments?: readonly DraftAttachment[];
+        /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
+        collaborationMode?: CollaborationMode;
       }
     ): Promise<boolean> => {
       const isolated = Boolean(options?.isolated);
@@ -4528,7 +4586,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           skillIds,
           ...(toolGroups ? { toolGroups } : {}),
           reasoning: reasoningLevel,
-          attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
+          attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined,
+          collaborationMode: options?.collaborationMode ?? resolveSessionCollaborationMode(targetSessionId)
         };
         const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
         if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));
@@ -4634,9 +4693,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       applyQueue,
       sessionWorkflows,
       skills,
-      syncHarnessList
+      syncHarnessList,
+      resolveSessionCollaborationMode
     ]
   );
+
+  /** 主 Agent 提前退出且后台 Worker 全部落定后，由用户确认发起收口汇总；仍是普通消息，不自动派单。 */
+  const summarizeBackgroundWorkers = useCallback(async (turnId: string): Promise<boolean> => {
+    if (!activeSessionIdRef.current) return false;
+    const entry = chatEntriesRef.current.find((e) => e.turnId === turnId && e.role === "assistant");
+    if (!entry?.awaitingWorkers) return false;
+    const tasks = sessionTasksRef.current.filter((t) => t.parentTurnId === turnId);
+    if (tasks.some((t) => isAgentTaskActive(t.status))) {
+      pushToast("仍有子 Agent 在后台运行，请等待其结束后再汇总", "info");
+      return false;
+    }
+    // 带上任务 ID 与终态，主 Agent 才能按 ID 读取结果，并如实告知失败或被中止的任务。
+    const lines = tasks.map((t) => `- ${t.role}：${resolveAgentTaskStatusMeta(t.status).label}（任务 ID ${t.id}）`);
+    return sendMessage([BACKGROUND_SUMMARY_PROMPT, ...lines].join("\n"), { isolated: true });
+  }, [pushToast, sendMessage]);
 
   /** 中断当前流式执行 */
   const abortGeneration = useCallback(async () => {
@@ -7087,6 +7162,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     editQueue,
     sendGuidance,
     sendMessage,
+    summarizeBackgroundWorkers,
     abortGeneration,
     turnInput: turnInput?.sessionId === activeSessionId ? turnInput : null,
     stopAndSend,

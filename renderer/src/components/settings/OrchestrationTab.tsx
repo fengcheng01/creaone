@@ -4,8 +4,9 @@
  * 调节闭环门禁/Worktree/熔断策略与最大审测轮次，并支持同步注入日常对话 Master 提示词。
  */
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AutonomousCollaborationConfig,
   HarnessId,
   HarnessInfo,
   OrchestrationPreset,
@@ -27,6 +28,15 @@ import {
   resolveMatchingPresetId,
   validateOrchestrationProfile
 } from "../../utils/orchestration";
+import {
+  AUTONOMOUS_CONCURRENCY_OPTIONS,
+  COLLABORATION_MODE_OPTIONS,
+  MAX_AUTONOMOUS_HARNESSES,
+  describeAutonomousPool,
+  harnessCanWriteWorker,
+  normalizeAutonomousConfig,
+  toggleEnabledHarness
+} from "../../utils/collaborationMode";
 
 const REVIEW_ROUND_OPTIONS = [1, 2, 3, 4, 5] as const;
 
@@ -82,9 +92,15 @@ export const OrchestrationTab: React.FC = () => {
     void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
   }, []);
 
-  /** 服务端最新配置到达时同步到本地草稿 */
+  // 上一次与服务端同步的配置：用来判断当前草稿是否已被用户改动。
+  const syncedProfileRef = useRef(orchestrationProfile);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  /** 服务端最新配置到达时同步到本地草稿；用户已开始修改则保留修改，不被晚到的刷新覆盖。 */
   useEffect(() => {
-    setDraft(cloneOrchestrationProfile(orchestrationProfile));
+    const untouched = JSON.stringify(draftRef.current) === JSON.stringify(syncedProfileRef.current);
+    syncedProfileRef.current = orchestrationProfile;
+    if (untouched) setDraft(cloneOrchestrationProfile(orchestrationProfile));
   }, [orchestrationProfile]);
 
   const matchingPresetId = useMemo(
@@ -231,6 +247,12 @@ export const OrchestrationTab: React.FC = () => {
     setDraft(cloneOrchestrationProfile(orchestrationProfile));
   };
 
+  /** 普通聊天的自主协同配置：缺失字段按默认值补全，手动引擎池允许为空（运行时降级为单 Agent）。 */
+  const autonomous = useMemo(() => normalizeAutonomousConfig(draft.autonomous), [draft.autonomous]);
+  const autonomousPool = useMemo(() => describeAutonomousPool(autonomous, harnesses), [autonomous, harnesses]);
+  const patchAutonomous = (patch: Partial<AutonomousCollaborationConfig>) =>
+    setDraft((prev) => ({ ...prev, autonomous: { ...normalizeAutonomousConfig(prev.autonomous), ...patch } }));
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
@@ -248,7 +270,11 @@ export const OrchestrationTab: React.FC = () => {
         presetId: matchingPresetId === "custom" ? draft.presetId : matchingPresetId,
         implementationMode
       };
-      await updateOrchestrationProfile(payload);
+      const saved = await updateOrchestrationProfile(payload);
+      if (saved) {
+        syncedProfileRef.current = saved;
+        setDraft(cloneOrchestrationProfile(saved));
+      }
     } finally {
       setSaving(false);
     }
@@ -256,6 +282,145 @@ export const OrchestrationTab: React.FC = () => {
 
   return (
     <form className="orch-tab-form" onSubmit={handleSave}>
+      {/* 0. 普通聊天的自主协同：与下方固定流程与 Studio 编排分开配置、分开限流 */}
+      <div className="ext-card orch-autonomous-card" data-testid="orch-autonomous-card">
+        <div className="ext-top">
+          <div>
+            <strong>自主协同（普通聊天）</strong>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+              只作用于普通对话里主 Agent 自主派出的 Worker 与内置子代理，不影响固定编排与自由 DAG。
+              每条消息发送时冻结配置，运行中修改不影响在途与排队任务。
+            </div>
+          </div>
+        </div>
+
+        <div className="orch-rounds-row">
+          <div>
+            <strong style={{ fontSize: 12.5 }}>默认模式</strong>
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              新会话的初始模式；输入框左下角的开关可按会话临时切换。
+            </div>
+          </div>
+          <div className="orch-rounds-pills" role="radiogroup" aria-label="默认模式">
+            {COLLABORATION_MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={autonomous.defaultMode === opt.id}
+                className={`orch-round-pill tone-${opt.tone} ${autonomous.defaultMode === opt.id ? "active" : ""}`}
+                title={opt.description}
+                data-testid={`autonomous-mode-${opt.id}`}
+                onClick={() => patchAutonomous({ defaultMode: opt.id })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="orch-rounds-row">
+          <div>
+            <strong style={{ fontSize: 12.5 }}>最大并发数</strong>
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              普通聊天中 Worker 与内置子代理共用的并发上限（1 ~ 4，默认 4）。
+            </div>
+          </div>
+          <div className="orch-rounds-pills" role="group" aria-label="最大并发数">
+            {AUTONOMOUS_CONCURRENCY_OPTIONS.map((num) => (
+              <button
+                key={num}
+                type="button"
+                className={`orch-round-pill ${autonomous.maxConcurrency === num ? "active" : ""}`}
+                onClick={() => patchAutonomous({ maxConcurrency: num })}
+              >
+                {num}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="orch-policies-list">
+          <div className="orch-policy-item">
+            <div>
+              <div className="orch-policy-title">可用引擎池</div>
+              <div className="orch-policy-desc" data-testid="autonomous-pool-summary">{autonomousPool.text}</div>
+            </div>
+            <div className="orch-autonomous-policy" role="radiogroup" aria-label="引擎选择策略">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={autonomous.harnessPolicy === "auto_all"}
+                className={autonomous.harnessPolicy === "auto_all" ? "active" : ""}
+                onClick={() => patchAutonomous({ harnessPolicy: "auto_all" })}
+              >
+                自动使用全部已就绪引擎
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={autonomous.harnessPolicy === "manual"}
+                className={autonomous.harnessPolicy === "manual" ? "active" : ""}
+                onClick={() => patchAutonomous({ harnessPolicy: "manual" })}
+              >
+                手动选择引擎
+              </button>
+            </div>
+          </div>
+
+          {autonomous.harnessPolicy === "manual" && (
+            <div className="orch-autonomous-pool" role="group" aria-label="手动选择的引擎">
+              {harnesses.length === 0 && <div className="orch-policy-desc">尚未配置任何引擎。</div>}
+              {harnesses.map((info) => {
+                const meta = resolveHarnessDisplayMeta(info.id, harnesses);
+                const ready = resolveHarnessReadyMeta(info);
+                const checked = autonomous.enabledHarnesses.includes(info.id);
+                // 达到数量上限后未勾选项置灰，已勾选项始终可以取消。
+                const disabled = !checked && autonomous.enabledHarnesses.length >= MAX_AUTONOMOUS_HARNESSES;
+                return (
+                  <label key={info.id} className={`orch-autonomous-harness ${checked ? "checked" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={disabled}
+                      aria-label={`使用 ${meta.name} 作为自主协同引擎`}
+                      onChange={(e) =>
+                        patchAutonomous({
+                          enabledHarnesses: toggleEnabledHarness(autonomous.enabledHarnesses, info.id, e.target.checked)
+                        })
+                      }
+                    />
+                    <span className={`harness-badge tone-${meta.badgeTone}`}>{meta.shortLabel}</span>
+                    <span className={`orch-ready-dot ${ready.tone}`} title={info.reason ?? undefined}>{ready.label}</span>
+                    <span className="source-tag">{harnessCanWriteWorker(info) ? "可写" : "仅只读"}</span>
+                  </label>
+                );
+              })}
+              {autonomous.enabledHarnesses.length === 0 && (
+                <div className="orch-autonomous-empty" role="status">
+                  未选择任何引擎，自主协同将自动降级为单 Agent
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="orch-policy-item">
+            <div>
+              <div className="orch-policy-title">写入型 Worker 优先使用独立 Worktree</div>
+              <div className="orch-policy-desc">
+                需要改动文件的子 Agent 默认在独立工作树中执行，真实 Diff 核对声明范围后才允许采纳合并；
+                关闭后仍在主工作区写入并逐项审批。
+              </div>
+            </div>
+            <Switch
+              checked={autonomous.preferWorktreeForWrites}
+              label="写入型 Worker 优先使用独立 Worktree"
+              onClick={() => patchAutonomous({ preferWorktreeForWrites: !autonomous.preferWorktreeForWrites })}
+            />
+          </div>
+        </div>
+      </div>
+
       {/* 1. 一键预设切换卡片 */}
       <div className="ext-card">
         <div className="ext-top">

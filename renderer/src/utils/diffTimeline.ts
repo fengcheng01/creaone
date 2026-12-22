@@ -55,6 +55,8 @@ export interface UnifiedDiffTurnGroup {
   workerHarness?: HarnessId;
   /** 试改送审后冻结的候选；采纳时只合入这份内容。 */
   taskDraft?: AgentTaskDraft;
+  /** 真实 Diff 中超出声明范围的文件；非空时服务端拒绝采纳合并。 */
+  taskOutOfScopeFiles?: string[];
 }
 
 export interface MergedDiffTimeline {
@@ -211,6 +213,7 @@ export function mergeDiffTimeline(
       taskRole: task.role,
       worktreeBranch: task.worktreeBranch ?? undefined,
       ...(task.draft && { taskDraft: task.draft }),
+      ...(Array.isArray(task.outOfScopeFiles) && task.outOfScopeFiles.length > 0 && { taskOutOfScopeFiles: task.outOfScopeFiles }),
       createdAt: groupTime,
       items,
       hasActive: task.status === "completed",

@@ -22,7 +22,7 @@ import type {
   WorkspaceKind
 } from "../types/contract.ts";
 import { isClaudeCodeInternalTranscriptMessage } from "../../../common/claude-transcript.ts";
-import { settleEndedTurnApprovals } from "./approvals.ts";
+import { isWorkerApproval, settleEndedTurnApprovals } from "./approvals.ts";
 import { settleEndedTurnTraces } from "./chatUi.ts";
 
 export { settleEndedTurnApprovals, settleEndedTurnTraces };
@@ -1299,6 +1299,8 @@ export function projectEventsToChatEntries(
   const turnEntryMap = new Map<string, ChatEntry>();
   const endedEntries = new Set<ChatEntry>();
   const endedTurnIds = new Set<string>();
+  // 主 Agent 结束时仍有子 Agent 在后台运行：其 Worker 审批保持待确认，等全部落定后提供汇总入口。
+  const awaitingWorkerTurnIds = new Set<string>();
 
   /** 获取或创建与 turnId 关联的助手条目 */
   const ensureAssistantEntry = (turnId: string | undefined, createdAt: string, eventSeq?: number): ChatEntry => {
@@ -1656,6 +1658,10 @@ export function projectEventsToChatEntries(
       if (typeof p.answerStart === "number") entry.answerStart = p.answerStart;
       entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
       if (p.stepLimitReached === true) entry.stepLimitReached = true;
+      if (p.awaitingWorkers === true && turnId) {
+        entry.awaitingWorkers = true;
+        awaitingWorkerTurnIds.add(turnId);
+      }
       entry.isStreaming = false;
       entry.endedAt = ev.createdAt;
       endedEntries.add(entry);
@@ -1709,12 +1715,21 @@ export function projectEventsToChatEntries(
     }
   }
 
+  // 汇总入口只对会话最新一轮有意义：其后一旦开始新轮次，旧轮的待汇总标记即失效。
+  if (awaitingWorkerTurnIds.size > 0) {
+    let latestTurnId: string | undefined;
+    for (let index = entries.length - 1; index >= 0 && !latestTurnId; index -= 1) latestTurnId = entries[index].turnId;
+    for (const entry of entries) {
+      if (entry.awaitingWorkers && (!entry.turnId || entry.turnId !== latestTurnId)) entry.awaitingWorkers = false;
+    }
+  }
   // 先收敛已结束轮次（同时按引用与稳定 turnId 判定），再挂载延后活动标记，避免复制对象导致漏收敛。
   const settled = endedEntries.size > 0 || endedTurnIds.size > 0
     ? entries.map((entry) => {
       const isEnded = endedEntries.has(entry) || Boolean(entry.turnId && endedTurnIds.has(entry.turnId));
       if (!isEnded) return entry;
-      return settleEndedTurnTraces(settleEndedTurnApprovals(entry));
+      const keepWorkerApprovals = Boolean(entry.turnId && awaitingWorkerTurnIds.has(entry.turnId));
+      return settleEndedTurnTraces(settleEndedTurnApprovals(entry, keepWorkerApprovals ? isWorkerApproval : undefined));
     })
     : entries;
   const projected = deferredActivityTurns

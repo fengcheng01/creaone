@@ -19,6 +19,11 @@ import type {
   WorkflowStageRecord
 } from "../types/contract.ts";
 
+import {
+  DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG,
+  MAX_AUTONOMOUS_HARNESSES,
+  normalizeAutonomousConfig
+} from "./collaborationMode.ts";
 /** 四大编排角色固定顺序 */
 export const ORCHESTRATION_ROLE_ORDER: OrchestrationRoleId[] = [
   "planner",
@@ -153,7 +158,8 @@ export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
   maxReviewRounds: 3,
   haltOnContractConflict: true,
   haltOnRepeatedError: true,
-  injectIntoMasterPrompt: true
+  injectIntoMasterPrompt: true,
+  autonomous: { ...DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG }
 };
 
 /** 活跃态状态集合 */
@@ -196,7 +202,9 @@ export function cloneOrchestrationProfile(profile: OrchestrationProfile): Orches
     maxReviewRounds: clampMaxReviewRounds(profile.maxReviewRounds),
     haltOnContractConflict: Boolean(profile.haltOnContractConflict),
     haltOnRepeatedError: Boolean(profile.haltOnRepeatedError),
-    injectIntoMasterPrompt: Boolean(profile.injectIntoMasterPrompt)
+    injectIntoMasterPrompt: Boolean(profile.injectIntoMasterPrompt),
+    // 自主协同配置随档案一起深拷贝，设置页草稿不与已保存配置共享数组。
+    autonomous: normalizeAutonomousConfig(profile.autonomous)
   };
 }
 
@@ -269,7 +277,8 @@ export function normalizeOrchestrationProfile(
     injectIntoMasterPrompt:
       typeof raw.injectIntoMasterPrompt === "boolean"
         ? raw.injectIntoMasterPrompt
-        : base.injectIntoMasterPrompt
+        : base.injectIntoMasterPrompt,
+    autonomous: normalizeAutonomousConfig(raw.autonomous)
   };
 }
 
@@ -279,6 +288,19 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): {
   errors: string[];
 } {
   const errors: string[] = [];
+
+  const autonomous = profile.autonomous;
+  if (autonomous) {
+    if (!Number.isInteger(autonomous.maxConcurrency) || autonomous.maxConcurrency < 1 || autonomous.maxConcurrency > 4) {
+      errors.push("自主协同最大并发数必须为 1 到 4 之间的整数");
+    }
+    if (autonomous.harnessPolicy === "manual" && autonomous.enabledHarnesses.some((id) => !id.trim())) {
+      errors.push("自主协同可用引擎列表含有空标识");
+    }
+    if (autonomous.enabledHarnesses.length > MAX_AUTONOMOUS_HARNESSES) {
+      errors.push(`自主协同可用引擎最多 ${MAX_AUTONOMOUS_HARNESSES} 个`);
+    }
+  }
 
   if (
     !Number.isInteger(profile.maxReviewRounds) ||
