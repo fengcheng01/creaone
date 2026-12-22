@@ -464,7 +464,7 @@ test('Claude Code → Codex → Claude Code 自动交接约束、改口、改动
   assert.equal(backToClaude.payload.handoffMode, 'delta_handoff');
   const claudeTurn = await send({ content: '续接回 Claude' });
   const claudeRequest = claudeRequests.at(-1);
-  const deltaPrefix = claudeRequest.handoffPrefix;
+  const deltaPrefix = claudeRequest.handoffPrefix.replaceAll('\\', '/');
   assert.equal(claudeRequest.externalSessionId, 'claude-thread-1');
   assert.match(deltaPrefix, /src\/changed\.ts/u);
   assert.match(deltaPrefix, /npm test/u);

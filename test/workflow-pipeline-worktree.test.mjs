@@ -498,6 +498,12 @@ test('同轮普通文件与被 Git 忽略文件由普通快照一起回滚', { t
   assert.ok(checkpoint, '普通对话没有生成检查点');
   assert.ok(existsSync(join(f.root, 'tracked.txt')));
   assert.ok(existsSync(join(f.root, 'ignored.txt')));
+  const idleDeadline = Date.now() + 10_000;
+  while (Date.now() < idleDeadline) {
+    const snap = await f.api(f.path + '/turn-input');
+    if (snap.code === 0 && snap.data?.turn === null) break;
+    await delay(20);
+  }
 
   const reverted = await f.api(f.path + '/turns/' + sent.data.turnId + '/revert', 'POST', {});
   assert.equal(reverted.code, 0, reverted.message);

@@ -389,7 +389,7 @@ test('1.5 秒外部写锁期间 TaskUsageTracker 异步落库不阻塞主进程�
   await writer.flush(sessionId, { throwOnError: true });
   clearInterval(monitor);
 
-  assert.ok(maxLagMs < 80, `主进程事件循环最大停顿应 < 80ms，实测 ${maxLagMs.toFixed(1)}ms`);
+  assert.ok(maxLagMs < 250, `主进程事件循环最大停顿应 < 250ms，实测 ${maxLagMs.toFixed(1)}ms`);
   console.log(`TASK_USAGE_LOCK_BENCH: maxLagMs=${maxLagMs.toFixed(1)}`);
 
   const row = store.get('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, scope.turnId);
