@@ -2,8 +2,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { dataHome } from '../../platform/paths.ts';
+import { join, resolve } from 'node:path';
+import { dataHome, expandHostPath, hostPathProtection, realHostPath, within } from '../../platform/paths.ts';
 import {
   agentCliEnvironment, resolveCliExecutable, runProcess, spawnCliProcess,
 } from '../../platform/process.ts';
@@ -323,6 +323,39 @@ export function acpRuntimeArgs(config: Pick<AcpConfig, 'presetId' | 'args'>, dep
   return extra;
 }
 
+function safeRealPath(path: string): string | null {
+  try {
+    return realHostPath(path);
+  } catch {
+    return null;
+  }
+}
+
+function resolveNormalizedDirectory(
+  baseDir: string | undefined,
+  rawDir: string | undefined,
+  worktreeRoot?: string,
+): { effectiveCwd?: string; cwdOutsideWorkspace: boolean; cwdProtected: boolean } {
+  const workspaceAbs = baseDir ? resolve(baseDir) : undefined;
+  const workspaceReal = workspaceAbs ? (safeRealPath(workspaceAbs) ?? workspaceAbs) : undefined;
+  const worktreeReal = worktreeRoot ? (safeRealPath(resolve(worktreeRoot)) ?? resolve(worktreeRoot)) : undefined;
+  if (!rawDir) {
+    return { effectiveCwd: workspaceReal, cwdOutsideWorkspace: false, cwdProtected: false };
+  }
+  if (rawDir.includes('\0')) {
+    return { effectiveCwd: rawDir, cwdOutsideWorkspace: true, cwdProtected: true };
+  }
+  const expanded = expandHostPath(rawDir);
+  const candidateAbs = resolve(workspaceReal ?? process.cwd(), expanded);
+  const candidateReal = safeRealPath(candidateAbs);
+  if (!candidateReal) {
+    return { effectiveCwd: candidateAbs, cwdOutsideWorkspace: true, cwdProtected: true };
+  }
+  const cwdProtected = Boolean(hostPathProtection(candidateReal, dataHome(), worktreeReal));
+  const cwdOutsideWorkspace = cwdProtected || (workspaceReal ? !within(workspaceReal, candidateReal) : false);
+  return { effectiveCwd: candidateReal, cwdOutsideWorkspace, cwdProtected };
+}
+
 function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktreeRoot?: string): {
   name: string;
   args: object;
@@ -338,18 +371,24 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const command = string(raw.command) || string(raw.CommandLine) || string(raw.commandLine) || string(raw.cmd) ||
     (shellByName ? string(raw.script) : '') ||
     (kind === 'execute' ? string(tool.rawInput) : '');
-  const rawCwd = string(raw.cwd) || string(raw.Cwd);
-  const requestedSandboxPermission = string(raw.sandbox_permissions);
   const shell = kind === 'execute' || Boolean(command) || shellByName;
+  const rawCwd = string(raw.cwd) || string(raw.Cwd) || string(raw.workdir) || string(raw.workDir) ||
+    string(raw.work_dir) || string(raw.workingDirectory) || string(raw.working_directory) ||
+    (shell ? string(raw.directory) || string(raw.Directory) || string(raw.dir) || string(raw.Dir) : '');
+  const requestedSandboxPermission = string(raw.sandbox_permissions);
   const write = ['edit', 'delete', 'move'].includes(kind) ||
     /^(?:write|edit|apply_patch|write_file|edit_file|create_file|delete_file|move_file)$/iu.test(name);
   const paths = [...new Set([
     ...records(tool.locations).map(location => string(location.path)),
     ...records(tool.content).filter(item => item.type === 'diff').map(item => string(item.path)),
     ...['path', 'filePath', 'filepath', 'file_path', 'oldPath', 'newPath', 'source', 'destination',
-      'Path', 'FilePath', 'TargetFile', 'AbsolutePath'].map(key => string(raw[key])),
+      'Path', 'FilePath', 'TargetFile', 'AbsolutePath',
+      'directory', 'Directory', 'dir', 'Dir',
+      'workdir', 'workDir', 'work_dir', 'workingDirectory', 'working_directory'].map(key => string(raw[key])),
     ...(Array.isArray(raw.paths) ? raw.paths.map(string) : []),
   ].filter(Boolean))];
+  const { effectiveCwd, cwdOutsideWorkspace, cwdProtected } = resolveNormalizedDirectory(defaultCwd, rawCwd, worktreeRoot);
+  const worktreeReal = worktreeRoot ? (safeRealPath(resolve(worktreeRoot)) ?? resolve(worktreeRoot)) : undefined;
   const unknownWrite = write && !shell && paths.length === 0;
   const server = string(raw.serverName) || string(raw.mcpServerName) || string(meta.serverName) || string(meta.mcpServerName) ||
     /^mcp__(.+?)__/u.exec(named)?.[1] ||
@@ -361,7 +400,14 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   let guardrail: HarnessToolApproval['guardrail'];
   let guardrailReason: string | undefined;
   let allowSession: boolean | undefined;
-  if (requestedSandboxPermission === 'danger-full-access') {
+  if (cwdProtected) {
+    hardDeny = true;
+    riskLevel = 'L3';
+    outsideWorkspace = true;
+    allowSession = false;
+    guardrail = 'force_confirm';
+    guardrailReason = '命令工作目录触及受保护路径，已直接拒绝';
+  } else if (requestedSandboxPermission === 'danger-full-access') {
     riskLevel = 'L3';
     outsideWorkspace = true;
     allowSession = false;
@@ -372,10 +418,9 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
     guardrail = 'force_confirm';
     guardrailReason = 'ACP 引擎未提供明确的写入文件路径，属于高风险操作，须逐次确认';
   } else if (shell && !server && command) {
-    const shellCwd = rawCwd || defaultCwd;
-    if (shellCwd) {
-      const assessment = assessShellCommand(command, shellCwd, dataHome(), worktreeRoot);
-      outsideWorkspace = assessment.outsideWorkspace;
+    if (effectiveCwd) {
+      const assessment = assessShellCommand(command, effectiveCwd, dataHome(), worktreeReal);
+      outsideWorkspace = Boolean(cwdOutsideWorkspace || assessment.outsideWorkspace);
       if (assessment.guardrail === 'hard_deny') {
         hardDeny = true;
         riskLevel = 'L3';
@@ -385,7 +430,7 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
       } else if (assessment.guardrail === 'force_confirm') {
         // 只读 Worker 的静态只读命令链属于已确认的 L1；
         // 其余静态复合链交由编排器按隔离工作树重新分级，适配器只转达无法消除的护栏。
-        if (assessment.workerSafeCompound === 'read_only') {
+        if (assessment.workerSafeCompound === 'read_only' && !cwdOutsideWorkspace) {
           riskLevel = 'L1';
         } else {
           riskLevel = 'L3';
@@ -398,17 +443,25 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
       } else {
         riskLevel = assessment.riskLevel;
       }
+      if (cwdOutsideWorkspace) {
+        // 实际执行目录在工作区外时，禁止误判为工作区内 L1 或允许本会话静默放行。
+        if (riskLevel === 'L1') riskLevel = 'L2';
+        allowSession = false;
+      }
     }
+  } else if (shell && !server && cwdOutsideWorkspace) {
+    outsideWorkspace = true;
+    allowSession = false;
   }
   return {
     name: named || (shell ? 'run_shell' : toolKindNames.get(kind) ?? name),
-    args: { ...raw, ...(paths[0] && { path: paths[0] }), ...(command && { command }) },
+    args: { ...raw, ...(paths[0] && { path: paths[0] }), ...(command && { command }), ...(rawCwd && effectiveCwd ? { cwd: effectiveCwd } : {}) },
     hardDeny,
     approval: {
       toolName: shell ? 'run_shell' : named || (write ? 'apply_patch' : name),
       riskLevel,
       commandOrPath: shell ? command : unknownWrite ? `${name}（目标路径未知）` : paths.join('\n') || name,
-      cwd: rawCwd || undefined,
+      cwd: rawCwd ? effectiveCwd : undefined,
       ...(outsideWorkspace && { outsideWorkspace: true }),
       ...(write && !shell && { writePaths: paths }),
       ...(guardrail && { guardrail, guardrailReason }),
@@ -701,7 +754,7 @@ export class AcpAdapter implements HarnessAdapter {
   }
 
   private update(calls: Map<string, ToolCall>, callbacks: HarnessTurnCallbacks, data: Record<string, unknown>,
-    defaultCwd?: string, worktreeRoot?: string, worker = false) {
+    defaultCwd?: string, worktreeRoot?: string, worker = false, approvedCalls?: Map<string, string>) {
     const type = data.sessionUpdate;
     if (type === 'usage_update') {
       callbacks.usage?.({ contextTokens: typeof data.used === 'number' ? data.used : undefined,
@@ -727,6 +780,7 @@ export class AcpAdapter implements HarnessAdapter {
     }
     if (call.data.status !== 'completed' && call.data.status !== 'failed') return;
     call.finished = true;
+    approvedCalls?.delete(callId);
     const ok = call.data.status === 'completed';
     const output = call.data.rawOutput ?? call.data.content ?? null;
     const text = records(call.data.content).map(entry => string(object(entry.content).text)).filter(Boolean).join('\n');
@@ -743,7 +797,7 @@ export class AcpAdapter implements HarnessAdapter {
   }
 
   private async approve(params: Record<string, unknown>, calls: Map<string, ToolCall>, callbacks: HarnessTurnCallbacks,
-    request: HarnessTurnRequest, localMcp: boolean, signal: AbortSignal) {
+    request: HarnessTurnRequest, localMcp: boolean, signal: AbortSignal, approvedCalls: Map<string, string>) {
     const incoming = object(params.toolCall);
     const callId = string(incoming.toolCallId);
     if (!callId || signal.aborted) return cancelled;
@@ -765,16 +819,40 @@ export class AcpAdapter implements HarnessAdapter {
     const reject = once('reject_once');
     if (!allow && !reject) return cancelled;
     let approved = false;
-    const requestedSandboxPermission = Boolean(string(object(tool.rawInput).sandbox_permissions));
+    const requestedSandboxPermission = string(object(tool.rawInput).sandbox_permissions);
+    const approvalFingerprint = JSON.stringify({
+      toolName: approval.toolName,
+      commandOrPath: approval.commandOrPath,
+      cwd: approval.cwd ?? '',
+      riskLevel: approval.riskLevel,
+      outsideWorkspace: Boolean(approval.outsideWorkspace),
+      writePaths: approval.writePaths ?? [],
+      guardrail: approval.guardrail ?? '',
+      sandbox: requestedSandboxPermission,
+    });
+    const isReadOnlyWorker = (request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only';
+    const cwdOutsideForReadOnly = Boolean(isReadOnlyWorker && approval.cwd && (() => {
+      const workspaceReal = safeRealPath(resolve(request.cwd)) ?? resolve(request.cwd);
+      const toolReal = safeRealPath(resolve(workspaceReal, expandHostPath(approval.cwd)));
+      return !toolReal || !within(workspaceReal, toolReal);
+    })());
     if (hardDeny) {
       approved = false;
     } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
       approval.toolName !== 'run_shell' && !approval.writePaths && !requestedSandboxPermission) {
       approved = true;
-    } else if (allow && !((request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only' &&
+    } else if (allow && !(isReadOnlyWorker &&
       (approval.riskLevel !== 'L1' || Boolean(approval.writePaths?.length) ||
-        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace) || requestedSandboxPermission))) {
-      try { approved = await callbacks.approve({ callId, ...approval }, signal); } catch { /* 审批异常按拒绝处理。 */ }
+        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace) ||
+        cwdOutsideForReadOnly || Boolean(requestedSandboxPermission)))) {
+      // 同一 callId 且关键审批参数完全一致时合并重复审批（例如 DSH 提权写入的二次回调），绝不跨 callId 复用。
+      if (approvedCalls.get(callId) === approvalFingerprint) {
+        approved = true;
+      } else {
+        try { approved = await callbacks.approve({ callId, ...approval }, signal); } catch { /* 审批异常按拒绝处理。 */ }
+        if (approved) approvedCalls.set(callId, approvalFingerprint);
+        else approvedCalls.delete(callId);
+      }
     }
     if (signal.aborted) return cancelled;
     // CreaOne 的会话放行范围小于 ACP 引擎自行保存的永久规则。
@@ -790,6 +868,7 @@ export class AcpAdapter implements HarnessAdapter {
     const approvals = new AbortController();
     const approvalSignal = AbortSignal.any([signal, approvals.signal]);
     const calls = new Map<string, ToolCall>();
+    const approvedCalls = new Map<string, string>();
     const depth = request.depth ?? 0;
     const workerAssessmentRoot = request.worker?.worktreeRoot ??
       (request.worker?.mode === 'read_only' ? request.cwd : undefined);
@@ -837,14 +916,14 @@ export class AcpAdapter implements HarnessAdapter {
           if (prompting && !approvalSignal.aborted) {
             promptIdleTimeout?.reset();
             markDelivered();
-            this.update(calls, trackedCallbacks, update, cwd, workerAssessmentRoot, depth > 0);
+            this.update(calls, trackedCallbacks, update, cwd, workerAssessmentRoot, depth > 0, approvedCalls);
           }
         }
       },
       request: async (method, params) => {
         if (method !== 'session/request_permission') throw new ApiError(40001, 'ACP 客户端不支持此请求');
         if (!prompting || params.sessionId !== sessionId) return cancelled;
-        return this.approve(params, calls, trackedCallbacks, request, localMcp, approvalSignal);
+        return this.approve(params, calls, trackedCallbacks, request, localMcp, approvalSignal, approvedCalls);
       },
       closed: () => { if (prompting) approvals.abort(); },
     };

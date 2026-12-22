@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1469,5 +1469,166 @@ rl.on('line', line => {
   assert.equal(approvals[0].riskLevel, 'L3');
   assert.equal(approvals[0].guardrail, 'force_confirm');
   assert.equal(text, 'reject-once');
+});
+
+test('AcpAdapter 识别 workdir 并归一化真实路径，只读 Worker 越界与受保护目录直接拒绝', { timeout: 30000 }, async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-workdir-test-')));
+  const workspace = join(root, 'workspace');
+  const outside = join(root, 'outside');
+  const linkDir = join(workspace, 'escape-link');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, 'secret.txt'), 'TOP_SECRET');
+  symlinkSync(outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const runWithWorkdir = async (workdir, { depth = 0, worker } = {}) => {
+    const stub = `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = v => process.stdout.write(JSON.stringify(v) + '\\n');
+let promptId = 0;
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'wd-s1' } });
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'wd-s1', update: {
+      sessionUpdate: 'tool_call', toolCallId: 'wd-1', title: 'bash', kind: 'other', status: 'in_progress',
+      rawInput: { command: 'cat secret.txt', workdir: ${JSON.stringify(workdir)} },
+    }}});
+    send({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: {
+      sessionId: 'wd-s1', toolCall: { toolCallId: 'wd-1' },
+      options: [
+        { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+      ],
+    }});
+  } else if (msg.id === 77) {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'wd-s1', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: msg.result?.outcome?.optionId ?? '' },
+    }}});
+    send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+  }
+});`;
+    const approvals = [];
+    let text = '';
+    const engine = new AcpAdapter(
+      { id: 'deepseek-harness', name: 'DeepSeek Harness', command: process.execPath, args: [], presetId: 'deepseek-harness' },
+      (_exe, _args, options) => spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' }),
+    );
+    await engine.run(
+      request('workdir test', { cwd: workspace, depth, worker, executablePath: process.execPath }),
+      {
+        ...emptyCallbacks,
+        emit: (type, data) => { if (type === 'text_delta') text += data.delta; },
+        approve: async input => { approvals.push(input); return true; },
+      },
+    );
+    return { approvals, text };
+  };
+
+  // 1. 普通会话：识别 workdir 并标记越界、升级为非 L1
+  const normal = await runWithWorkdir(outside);
+  assert.equal(normal.approvals.length, 1);
+  assert.equal(normal.approvals[0].cwd, outside);
+  assert.equal(normal.approvals[0].outsideWorkspace, true);
+  assert.notEqual(normal.approvals[0].riskLevel, 'L1');
+  assert.equal(normal.approvals[0].allowSession, false);
+
+  // 2. 只读 Worker：直接越界 workdir 必须硬拒绝（不触发审批回调）
+  const roOutside = await runWithWorkdir(outside, { depth: 1, worker: { mode: 'read_only', hasWorkspace: true } });
+  assert.equal(roOutside.approvals.length, 0);
+  assert.equal(roOutside.text, 'reject-once');
+
+  // 3. 只读 Worker：工作区内软链接指向工作区外，归一化后仍须直接拒绝
+  const roLink = await runWithWorkdir(linkDir, { depth: 1, worker: { mode: 'read_only', hasWorkspace: true } });
+  assert.equal(roLink.approvals.length, 0);
+  assert.equal(roLink.text, 'reject-once');
+
+  // 4. 受保护目录（~/.creaone）作为 workdir 须直接 hardDeny
+  const protectedDir = join(process.env.CREAONE_HOME || join(process.env.HOME || root, '.creaone'));
+  const hitProtected = await runWithWorkdir(protectedDir);
+  assert.equal(hitProtected.approvals.length, 0);
+  assert.equal(hitProtected.text, 'reject-once');
+});
+
+test('AcpAdapter 按 callId 与审批指纹合并重复审批，参数变化或不同 callId 不复用', { timeout: 30000 }, async () => {
+  const stub = `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = v => process.stdout.write(JSON.stringify(v) + '\\n');
+let promptId = 0;
+const outcomes = [];
+const reqs = [
+  // 1. call-1 首次请求 workspace-write 写入
+  { id: 101, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write' } },
+  // 2. call-1 完全等价的二次请求（应合并）
+  { id: 102, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write' } },
+  // 3. call-1 升级为 danger-full-access（指纹不同，必须重新审批）
+  { id: 103, callId: 'call-1', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'danger-full-access' } },
+  // 4. 不同 call-2 执行相同写入（不得跨 callId 复用）
+  { id: 104, callId: 'call-2', rawInput: { file_path: 'a.txt', content: 'x', sandbox_permissions: 'workspace-write' } },
+  // 5. call-3 首次拒绝后二次重试（不得复用）
+  { id: 105, callId: 'call-3', rawInput: { file_path: 'b.txt', content: 'y', sandbox_permissions: 'workspace-write' } },
+  { id: 106, callId: 'call-3', rawInput: { file_path: 'b.txt', content: 'y', sandbox_permissions: 'workspace-write' } },
+];
+let idx = 0;
+const nextReq = () => {
+  if (idx >= reqs.length) {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dedupe-s1', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: outcomes.join(',') },
+    }}});
+    send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  const r = reqs[idx++];
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dedupe-s1', update: {
+    sessionUpdate: 'tool_call', toolCallId: r.callId, title: 'write', kind: 'edit', status: 'in_progress',
+    rawInput: r.rawInput,
+  }}});
+  send({ jsonrpc: '2.0', id: r.id, method: 'session/request_permission', params: {
+    sessionId: 'dedupe-s1', toolCall: { toolCallId: r.callId },
+    options: [
+      { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+    ],
+  }});
+};
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'dedupe-s1' } });
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    nextReq();
+  } else if (msg.id >= 101 && msg.id <= 106) {
+    outcomes.push(msg.result?.outcome?.optionId ?? '');
+    nextReq();
+  }
+});`;
+  const approvals = [];
+  let text = '';
+  const engine = new AcpAdapter(
+    { id: 'deepseek-harness', name: 'DeepSeek Harness', command: process.execPath, args: [], presetId: 'deepseek-harness' },
+    (_exe, _args, options) => spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' }),
+  );
+  await engine.run(
+    request('dedupe test', { executablePath: process.execPath, permissionMode: 'standard' }),
+    {
+      ...emptyCallbacks,
+      emit: (type, data) => { if (type === 'text_delta') text += data.delta; },
+      approve: async input => {
+        approvals.push(input);
+        return input.callId !== 'call-3';
+      },
+    },
+  );
+  // 期望仅触发 5 次：call-1(首次), call-1(danger-full-access), call-2(新callId), call-3(首次拒绝), call-3(重试)
+  assert.equal(approvals.length, 5);
+  assert.equal(text, 'allow-once,allow-once,allow-once,allow-once,reject-once,reject-once');
 });
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
-import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
+import { canonicalDirectory, expandHostPath, fileInfo, hostHomeDirectory, hostPathProtection, realHostPath, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessHandoffOutcome,
@@ -1304,10 +1304,18 @@ export class SessionRouter {
 
   private approve(session: Session, turnId: string, cwd: string, tool: HarnessToolApproval, signal: AbortSignal) {
     const current = this.store.session(session.id);
-    const toolCwd = resolve(cwd, tool.cwd || '.');
+    if (tool.cwd?.includes('\0')) return false;
+    let workspaceRoot: string;
+    let toolCwd: string;
+    try {
+      workspaceRoot = realHostPath(resolve(cwd));
+      toolCwd = tool.cwd ? realHostPath(resolve(workspaceRoot, expandHostPath(tool.cwd))) : workspaceRoot;
+    } catch {
+      return false;
+    }
     if ((tool.cwd && hostPathProtection(toolCwd, this.snapshots.home)) ||
         (tool.blockedPath && hostPathProtection(resolve(toolCwd, tool.blockedPath), this.snapshots.home))) return false;
-    const outside = !within(cwd, toolCwd);
+    const outside = !within(workspaceRoot, toolCwd);
     const command = tool.toolName === 'run_shell';
     if (command) {
       if (!tool.commandOrPath) return false;

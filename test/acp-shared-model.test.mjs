@@ -773,8 +773,38 @@ test('DSH 权限策略映射、审批闸门插件、有界异步 zstd 会话核�
     '{"type":"approval/policy","seq":2,"data":{"policy":"ask"}}',
   ].join('\n') + '\n');
   assert.deepEqual(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), { sandboxMode: 'read-only', approvalPolicy: 'ask' });
-  // 非法 JSON 行与损坏 zstd 均返回 null
+  // 非法 JSON 行、未知权限值、custom 预设、非对象 JSON 行与损坏 zstd 均必须严格 fail-closed 返回 null
   writeFileSync(join(plainDir, 'session.v5.jsonl'), 'not-json\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
+    '{invalid json}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
+    '{"type":"sandbox/mode","data":{"mode":"future-mode"}}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
+    '{"type":"approval/policy","data":{"policy":"auto-approve"}}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
+    '{"type":"permission/preset","data":{"preset":"custom"}}',
+  ].join('\n') + '\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), [
+    '{"type":"sandbox/mode","data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","data":{"policy":"ask"}}',
+    '[1,2,3]',
+  ].join('\n') + '\n');
   assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
   writeFileSync(join(sessDir, 'session.v5.jsonl.zstd'), Buffer.from('corrupt-zstd'));
   assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess'), null);

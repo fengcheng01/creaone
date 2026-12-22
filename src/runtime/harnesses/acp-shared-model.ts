@@ -110,14 +110,16 @@ export function resolveDshPermissionPolicy(
 
 /** 生成注入到 DSH 的 CreaOne 工具执行前审批闸门插件源码（ESM）。 */
 export function buildDshApprovalGatePluginSource(): string {
-  return `import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+  return `import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 
 export const name = 'creaone-approval-gate';
 export const inject = ['tools'];
 
 const READ_ONLY_NO_PATH_TOOLS = new Set(['todo_write']);
 const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'grep', 'glob', 'ls', 'list_dir', 'find']);
+const SHELL_TOOLS = new Set(['bash', 'pwsh', 'powershell', 'cmd', 'shell', 'run_shell', 'run_command']);
 const WRITE_TOOLS = new Set([
   'write',
   'edit',
@@ -129,7 +131,28 @@ const WRITE_TOOLS = new Set([
   'move_file',
   'notebook_edit',
 ]);
-const PATH_KEYS = ['path', 'file_path', 'filePath', 'filepath', 'dir', 'directory', 'root', 'cwd', 'target'];
+const CWD_KEYS = [
+  'cwd',
+  'Cwd',
+  'workdir',
+  'workDir',
+  'work_dir',
+  'workingDirectory',
+  'working_directory',
+  'directory',
+  'Directory',
+  'dir',
+  'Dir',
+];
+const PATH_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'filepath',
+  ...CWD_KEYS,
+  'root',
+  'target',
+];
 
 function isInsideRoot(root, candidate) {
   const normalizedRoot = process.platform === 'win32' ? root.toLowerCase() : root;
@@ -138,20 +161,41 @@ function isInsideRoot(root, candidate) {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-function resolveRealRoot(workspaceRoot) {
-  try {
-    return realpathSync(workspaceRoot);
-  } catch {
-    return resolve(workspaceRoot);
+function realHostPath(target) {
+  let current = target;
+  for (;;) {
+    try {
+      return resolve(realpathSync(current), relative(current, target));
+    } catch (error) {
+      const parent = dirname(current);
+      if (parent === current) return null;
+      const code = error && typeof error === 'object' ? error.code : '';
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
+      current = parent;
+    }
   }
 }
 
-function extractPaths(args) {
-  const paths = [];
-  for (const key of PATH_KEYS) {
+function resolveRealRoot(workspaceRoot) {
+  return realHostPath(resolve(workspaceRoot)) ?? resolve(workspaceRoot);
+}
+
+function expandHomePath(rawPath) {
+  const match = /^(?:~|\\$(?:HOME|USERPROFILE)|\\$env:(?:HOME|USERPROFILE)|\\$\\{(?:env:)?(?:HOME|USERPROFILE)\\}|%HOMEDRIVE%%HOMEPATH%|%(?:USERPROFILE|HOMEPATH)%)(?=$|[\\\\/])/i.exec(rawPath);
+  return match ? homedir() + rawPath.slice(match[0].length) : rawPath;
+}
+
+function extractValues(args, keys) {
+  const values = [];
+  for (const key of keys) {
     const val = args[key];
-    if (typeof val === 'string' && val.trim()) paths.push(val.trim());
+    if (typeof val === 'string' && val.trim()) values.push(val.trim());
   }
+  return values;
+}
+
+function extractPaths(args) {
+  const paths = extractValues(args, PATH_KEYS);
   if (Array.isArray(args.paths)) {
     for (const item of args.paths) {
       if (typeof item === 'string' && item.trim()) paths.push(item.trim());
@@ -160,22 +204,17 @@ function extractPaths(args) {
   return paths;
 }
 
-function allPathsWithinWorkspace(workspaceRoot, args) {
+function allPathsWithinWorkspace(workspaceRoot, paths) {
   if (!workspaceRoot) return false;
   const resolvedRoot = resolve(workspaceRoot);
   const realRoot = resolveRealRoot(resolvedRoot);
-  const paths = extractPaths(args);
   for (const rawPath of paths) {
-    const target = resolve(resolvedRoot, rawPath);
-    if (!isInsideRoot(resolvedRoot, target)) return false;
-    if (existsSync(target)) {
-      try {
-        const realTarget = realpathSync(target);
-        if (!isInsideRoot(realRoot, realTarget)) return false;
-      } catch {
-        return false;
-      }
-    }
+    if (rawPath.includes('\\0')) return false;
+    const expanded = expandHomePath(rawPath);
+    const target = resolve(realRoot, expanded);
+    if (!isInsideRoot(resolvedRoot, target) && !isInsideRoot(realRoot, target)) return false;
+    const realTarget = realHostPath(target);
+    if (!realTarget || !isInsideRoot(realRoot, realTarget)) return false;
   }
   return true;
 }
@@ -196,11 +235,17 @@ export function apply(ctx, config) {
     if (readOnlyWorker && WRITE_TOOLS.has(tool)) {
       return { kind: 'deny', reason: '只读任务禁止修改文件' };
     }
+    if (readOnlyWorker && SHELL_TOOLS.has(tool)) {
+      const cwds = extractValues(args, CWD_KEYS);
+      if (cwds.length > 0 && !allPathsWithinWorkspace(workspaceRoot, cwds)) {
+        return { kind: 'deny', reason: '只读任务禁止在工作区外执行命令' };
+      }
+    }
     if (READ_ONLY_NO_PATH_TOOLS.has(tool)) {
       return next();
     }
     if (READ_ONLY_WORKSPACE_TOOLS.has(tool)) {
-      if (allPathsWithinWorkspace(workspaceRoot, args)) {
+      if (allPathsWithinWorkspace(workspaceRoot, extractPaths(args))) {
         return next();
       }
       return { kind: 'ask', reason: 'CreaOne approval required for outside-workspace read' };
@@ -333,25 +378,30 @@ function applyPolicyLine(
 ): boolean {
   const trimmed = rawLine.trim();
   if (!trimmed) return true;
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
-  // 绝大多数历史事件不包含权限字段，先做关键字过滤避免为无关注释/输出分配大量对象。
-  if (!trimmed.includes('"sandbox/mode"') && !trimmed.includes('"approval/policy"')) {
-    return true;
-  }
-  let event: { type?: unknown; data?: { mode?: unknown; policy?: unknown } };
+  let parsed: unknown;
   try {
-    event = JSON.parse(trimmed) as { type?: unknown; data?: { mode?: unknown; policy?: unknown } };
+    parsed = JSON.parse(trimmed);
   } catch {
     return false;
   }
-  if (event.type === 'sandbox/mode' && typeof event.data?.mode === 'string' && VALID_DSH_SANDBOX_MODES.has(event.data.mode)) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const event = parsed as { type?: unknown; data?: { mode?: unknown; policy?: unknown; preset?: unknown } };
+  if (event.type === 'sandbox/mode') {
+    if (typeof event.data?.mode !== 'string' || !VALID_DSH_SANDBOX_MODES.has(event.data.mode)) {
+      return false;
+    }
     state.sandboxMode = event.data.mode as DshSandboxMode;
-  } else if (
-    event.type === 'approval/policy' &&
-    typeof event.data?.policy === 'string' &&
-    VALID_DSH_APPROVAL_POLICIES.has(event.data.policy)
-  ) {
+  } else if (event.type === 'approval/policy') {
+    if (typeof event.data?.policy !== 'string' || !VALID_DSH_APPROVAL_POLICIES.has(event.data.policy)) {
+      return false;
+    }
     state.approvalPolicy = event.data.policy as DshApprovalPolicy;
+  } else if (event.type === 'permission/preset') {
+    if (typeof event.data?.preset !== 'string' || !event.data.preset.trim() || event.data.preset === 'custom') {
+      return false;
+    }
   }
   return true;
 }
@@ -426,6 +476,7 @@ export async function inspectDshPersistedSessionPolicy(
     };
 
     if (filePath.endsWith('.zstd')) {
+      const decoder = new TextDecoder('utf-8', { fatal: true });
       let offset = 0;
       let frames = 0;
       let totalDecompressed = 0;
@@ -440,9 +491,11 @@ export async function inspectDshPersistedSessionPolicy(
         });
         totalDecompressed += decompressed.length;
         if (totalDecompressed > limits.maxTotalDecompressedBytes) return null;
-        if (!consumeText(decompressed.toString('utf8'))) return null;
+        if (!consumeText(decoder.decode(decompressed, { stream: true }))) return null;
         offset = frameEnd;
       }
+      const tail = decoder.decode();
+      if (tail && !consumeText(tail)) return null;
     } else {
       const chunkSize = 64 * 1024;
       const chunkBuf = Buffer.allocUnsafe(chunkSize);
