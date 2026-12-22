@@ -2,24 +2,11 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { firstFailure } from './run-stage.mjs';
+import { MIN_STABILITY_ITERATIONS, stabilityTargets } from './stability-evidence.mjs';
 
-const targets = process.platform === 'win32'
-  ? [
-      ['test/windows-stability.test.mjs', 'Windows 子进程树|Windows 中文'],
-      ['test/acp-adapter.test.mjs', 'Windows ACP 父进程先退出时回收子进程|ACP 取消审批和轮次|JSON-RPC 以进程 close|MiMo 无凭据静默结束'],
-      ['test/pi-adapter.test.mjs', 'Pi 等待模型时响应停止请求|Pi 停止后旧进程退出|停止时仍在 Pi 队列里的引导'],
-      ['test/database-writer.test.mjs', 'DatabaseWriter 只在真实 busy|DatabaseWriter 在 1.5 秒外部写锁|1.5 秒外部写锁期间真实 SessionRouter|提交已落库但 Worker 丢失回执'],
-      ['test/workflow-queue.test.mjs', '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录'],
-    ]
-  : [
-      ['test/package-cancel-cleanup.test.mjs', '打包取消与超时'],
-      ['test/acp-adapter.test.mjs', 'ACP 取消审批和轮次|JSON-RPC 以进程 close|MiMo 无凭据静默结束'],
-      ['test/pi-adapter.test.mjs', 'Pi 等待模型时响应停止请求|Pi 停止后旧进程退出|停止时仍在 Pi 队列里的引导'],
-      ['test/database-writer.test.mjs', 'DatabaseWriter 只在真实 busy|DatabaseWriter 在 1.5 秒外部写锁|1.5 秒外部写锁期间真实 SessionRouter|提交已落库但 Worker 丢失回执'],
-      ['test/workflow-queue.test.mjs', '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录'],
-    ];
+const targets = stabilityTargets(process.platform);
 
-const iterations = Math.max(10, Number(process.env.CREAONE_STABILITY_ITERATIONS || 10));
+const iterations = Math.max(MIN_STABILITY_ITERATIONS, Number(process.env.CREAONE_STABILITY_ITERATIONS || 10));
 const reportPath = process.argv[2] || 'stability-report.json';
 const runName = basename(reportPath, '.json');
 const results = [];
@@ -43,7 +30,7 @@ function run(command, args) {
   });
 }
 
-for (const [targetIndex, [file, pattern]] of targets.entries()) {
+for (const [targetIndex, { file, pattern }] of targets.entries()) {
   for (let iteration = 1; iteration <= iterations; iteration++) {
     const started = performance.now();
     const startedAt = new Date().toISOString();
@@ -100,7 +87,7 @@ const report = {
   completedAt: new Date().toISOString(),
   iterations,
   status: failed.length ? 'failed' : 'passed',
-  targets: targets.map(([file, pattern]) => ({ file, pattern })),
+  targets,
   results,
   iterationReports: results.map(result => result.reportFile),
   flakyFailures: failed,

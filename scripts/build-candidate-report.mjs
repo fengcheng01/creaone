@@ -3,6 +3,7 @@ import { copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/pro
 import { basename, join, resolve } from 'node:path';
 import { assetNames, sha256File } from './release-manifest.mjs';
 import { verifyCandidateBundle } from './release-gate.mjs';
+import { verifyStabilityEvidence } from './stability-evidence.mjs';
 
 function options(argv) {
   return Object.fromEntries(argv.reduce((pairs, value, index, all) => {
@@ -107,28 +108,18 @@ for (const [name, platform, arch] of expectedStability) {
   const source = files.get(name);
   assert.ok(source, `候选合并缺少稳定性报告：${name}`);
   const report = JSON.parse(await readFile(source, 'utf8'));
-  assert.equal(report.status, 'passed', `${platform}/${arch} 稳定性报告未通过`);
-  assert.equal(report.platform, platform, `${platform}/${arch} 稳定性报告平台不符`);
-  assert.equal(report.arch, arch, `${platform}/${arch} 稳定性报告架构不符`);
-  assert.ok(report.iterations >= 10, `${platform}/${arch} 稳定性报告执行轮次不足`);
-  assert.ok(Array.isArray(report.results) && report.results.length > 0,
-    `${platform}/${arch} 稳定性报告缺少逐次结果`);
-  assert.ok(report.results.every(item => item.status === 'passed'),
-    `${platform}/${arch} 稳定性报告包含失败轮次`);
-  assert.deepEqual(report.flakyFailures, [], `${platform}/${arch} 稳定性报告记录了偶发失败`);
-  assert.equal(report.iterationReports?.length, report.results.length,
-    `${platform}/${arch} 稳定性报告与逐次报告数量不一致`);
+  await verifyStabilityEvidence({
+    report,
+    platform,
+    arch,
+    loadIteration: async iterationName => {
+      const iterationSource = files.get(iterationName);
+      assert.ok(iterationSource, `候选合并缺少逐次稳定性报告：${iterationName}`);
+      return JSON.parse(await readFile(iterationSource, 'utf8'));
+    },
+  });
   for (const iterationName of report.iterationReports) {
-    assert.equal(typeof iterationName, 'string', `${platform}/${arch} 逐次稳定性报告名无效`);
-    assert.equal(basename(iterationName), iterationName, `${platform}/${arch} 逐次稳定性报告不得越界`);
-    const iterationSource = files.get(iterationName);
-    assert.ok(iterationSource, `候选合并缺少逐次稳定性报告：${iterationName}`);
-    const iteration = JSON.parse(await readFile(iterationSource, 'utf8'));
-    assert.equal(iteration.kind, 'creaone-stability-iteration', `${iterationName} 报告类型不符`);
-    assert.equal(iteration.status, 'passed', `${iterationName} 稳定性执行失败`);
-    assert.equal(iteration.platform, platform, `${iterationName} 平台不符`);
-    assert.equal(iteration.arch, arch, `${iterationName} 架构不符`);
-    await copyFile(iterationSource, join(output, 'evidence', 'stability', iterationName));
+    await copyFile(files.get(iterationName), join(output, 'evidence', 'stability', iterationName));
   }
   stabilityReports.push(report);
   await copyFile(source, join(output, 'evidence', 'stability', name));

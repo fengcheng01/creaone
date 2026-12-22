@@ -15,6 +15,7 @@ import {
 import { macAppDirectory, stageCandidateInput } from '../scripts/release-package-layout.mjs';
 import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
 import { firstFailure, parseArgs } from '../scripts/run-stage.mjs';
+import { stabilityTargets } from '../scripts/stability-evidence.mjs';
 import { verifyManifest } from '../scripts/verify-release-manifest.mjs';
 
 const VERSION = '1.3.7-test.1';
@@ -71,6 +72,43 @@ async function signedFixture(t, options = {}) {
   return value;
 }
 
+function stabilityFixture(platform, arch) {
+  const targets = stabilityTargets(platform);
+  let tick = 0;
+  const iterations = [];
+  for (const [targetIndex, target] of targets.entries()) {
+    for (let iteration = 1; iteration <= 10; iteration++) {
+      const reportFile = `stability-${platform}-${arch}-${targetIndex + 1}-${iteration}.json`;
+      const startedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)).toISOString();
+      const completedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)).toISOString();
+      const result = {
+        ...target, iteration, status: 'passed', exitCode: 0,
+        startedAt, completedAt, durationMs: 1000, reportFile,
+      };
+      iterations.push({
+        result,
+        document: {
+          schemaVersion: 1,
+          kind: 'creaone-stability-iteration',
+          platform,
+          arch,
+          iterations: 10,
+          ...result,
+        },
+      });
+    }
+  }
+  const results = iterations.map(item => item.result);
+  return {
+    report: {
+      schemaVersion: 1, platform, arch, status: 'passed', iterations: 10,
+      startedAt: results[0].startedAt, completedAt: results.at(-1).completedAt,
+      targets, results, iterationReports: results.map(item => item.reportFile), flakyFailures: [],
+    },
+    iterations,
+  };
+}
+
 async function candidateFixture(t) {
   const value = await signedFixture(t);
   const assets = [];
@@ -111,34 +149,18 @@ async function candidateFixture(t) {
       },
     },
   ];
-  const stabilityReports = [
+  const stabilityFixtures = [
     ['win32', 'x64'],
     ['darwin', 'arm64'],
     ['darwin', 'x64'],
-  ].map(([platform, arch]) => {
-    const iterationReports = Array.from({ length: 10 }, (_, index) =>
-      `stability-${platform}-${arch}-${index + 1}.json`);
-    return {
-      platform, arch, status: 'passed', iterations: 10, flakyFailures: [],
-      results: iterationReports.map((reportFile, index) => ({
-        status: 'passed', iteration: index + 1, reportFile,
-      })),
-      iterationReports,
-    };
-  });
+  ].map(([platform, arch]) => stabilityFixture(platform, arch));
+  const stabilityReports = stabilityFixtures.map(item => item.report);
   const stabilityEvidence = join(value.assets, 'evidence', 'stability');
   mkdirSync(stabilityEvidence, { recursive: true });
-  for (const report of stabilityReports) {
-    for (const [index, name] of report.iterationReports.entries()) {
-      writeFileSync(join(stabilityEvidence, name), JSON.stringify({
-        schemaVersion: 1,
-        kind: 'creaone-stability-iteration',
-        platform: report.platform,
-        arch: report.arch,
-        iterations: report.iterations,
-        iteration: index + 1,
-        status: 'passed',
-      }));
+  for (const stability of stabilityFixtures) {
+    for (const iteration of stability.iterations) {
+      writeFileSync(join(stabilityEvidence, iteration.result.reportFile),
+        JSON.stringify(iteration.document));
     }
   }
   const report = {
@@ -157,7 +179,7 @@ async function candidateFixture(t) {
     stabilityReports,
   };
   writeFileSync(join(value.assets, 'candidate.json'), JSON.stringify(report, null, 2) + '\n');
-  return { ...value, report };
+  return { ...value, report, stabilityFixtures };
 }
 
 test('版本号必须在 package.json 与两份根锁文件标识中完全一致', async () => {
@@ -316,21 +338,13 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
         platform: `${platform}-${arch}`, stage, status: 'passed',
       }));
     }
+    const stability = value.stabilityFixtures.find(item =>
+      item.report.platform === platform && item.report.arch === arch);
     writeFileSync(join(value.assets, `stability-${platform}-${arch}.json`),
-      JSON.stringify(value.report.stabilityReports.find(item =>
-        item.platform === platform && item.arch === arch)));
-    for (const [index, name] of value.report.stabilityReports
-      .find(item => item.platform === platform && item.arch === arch)
-      .iterationReports.entries()) {
-      writeFileSync(join(value.assets, name), JSON.stringify({
-        schemaVersion: 1,
-        kind: 'creaone-stability-iteration',
-        platform,
-        arch,
-        iterations: 10,
-        iteration: index + 1,
-        status: 'passed',
-      }));
+      JSON.stringify(stability.report));
+    for (const iteration of stability.iterations) {
+      writeFileSync(join(value.assets, iteration.result.reportFile),
+        JSON.stringify(iteration.document));
     }
   }
   rmSync(join(value.assets, 'evidence'), { recursive: true, force: true });
@@ -356,8 +370,12 @@ test('候选汇总从三个平台的真实验收记录冻结不可变报告，�
     ['stability-darwin-x64.json']]) {
     assert.ok(existsSync(join(output, 'evidence', 'stability', name)));
   }
-  assert.ok(existsSync(join(output, 'evidence', 'stability', 'stability-win32-x64-1.json')));
-  assert.ok(existsSync(join(output, 'evidence', 'stability', 'stability-darwin-x64-10.json')));
+  assert.equal(report.stabilityReports.every(item => item.results.length === 50), true);
+  for (const stability of value.stabilityFixtures) {
+    for (const iteration of stability.iterations) {
+      assert.ok(existsSync(join(output, 'evidence', 'stability', iteration.result.reportFile)));
+    }
+  }
   await verifyCandidateBundle({
     directory: output, version: VERSION, sha: SHA, runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: value.publicKeyPem,
@@ -430,6 +448,43 @@ test('候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已
   }), /禁止覆盖/u);
 });
 
+test('稳定性门禁逐目标要求 10 次唯一且一致的执行记录', async t => {
+  const truncated = await candidateFixture(t);
+  for (const report of truncated.report.stabilityReports) {
+    report.results = report.results.slice(0, 1);
+    report.iterationReports = report.iterationReports.slice(0, 1);
+  }
+  writeFileSync(join(truncated.assets, 'candidate.json'), JSON.stringify(truncated.report));
+  await assert.rejects(verifyCandidateBundle({
+    directory: truncated.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: truncated.publicKeyPem,
+  }), /稳定性结果应为 50 次/u);
+
+  const duplicated = await candidateFixture(t);
+  const duplicatedReport = duplicated.report.stabilityReports
+    .find(item => item.platform === 'darwin' && item.arch === 'arm64');
+  duplicatedReport.results[1] = { ...duplicatedReport.results[0] };
+  duplicatedReport.iterationReports[1] = duplicatedReport.iterationReports[0];
+  writeFileSync(join(duplicated.assets, 'candidate.json'), JSON.stringify(duplicated.report));
+  await assert.rejects(verifyCandidateBundle({
+    directory: duplicated.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: duplicated.publicKeyPem,
+  }), /稳定性结果重复/u);
+
+  const inconsistentEvidence = await candidateFixture(t);
+  const inconsistentReport = inconsistentEvidence.report.stabilityReports
+    .find(item => item.platform === 'darwin' && item.arch === 'x64');
+  const [firstResult, secondResult] = inconsistentReport.results;
+  writeFileSync(
+    join(inconsistentEvidence.assets, 'evidence', 'stability', secondResult.reportFile),
+    readFileSync(join(inconsistentEvidence.assets, 'evidence', 'stability', firstResult.reportFile)),
+  );
+  await assert.rejects(verifyCandidateBundle({
+    directory: inconsistentEvidence.assets, version: VERSION, sha: SHA, runId: RUN_ID,
+    repository: REPOSITORY, publicKeyPem: inconsistentEvidence.publicKeyPem,
+  }), /轮次不一致|报告名不一致/u);
+});
+
 test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳定性失败', () => {
   const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
   assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15', 'macos-15-intel']);
@@ -449,8 +504,11 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   assert.doesNotMatch(candidateText, /-- npm run test:stability/u);
 
   const stabilityText = readFileSync(new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8');
-  assert.match(stabilityText, /Pi 等待模型时响应停止请求/u);
   assert.match(stabilityText, /creaone-stability-iteration/u);
+  const stabilityContract = readFileSync(
+    new URL('../scripts/stability-evidence.mjs', import.meta.url), 'utf8');
+  assert.match(stabilityContract, /Pi 等待模型时响应停止请求/u);
+  assert.match(stabilityContract, /stabilityTargets/u);
 
   const packagedText = readFileSync(new URL('../scripts/verify-packaged-app.mjs', import.meta.url), 'utf8');
   assert.match(packagedText, /windows-taskbar-restore/u);
