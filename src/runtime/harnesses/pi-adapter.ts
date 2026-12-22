@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
@@ -304,7 +304,7 @@ export class PiAdapter implements HarnessAdapter {
       signal.throwIfAborted();
       return { ...info, available: false, reason: '无法连接 Pi RPC，请检查 CLI 路径并更新 Pi' };
     } finally {
-      rmSync(probeDir, { recursive: true, force: true });
+      await removePathWhenReleased(probeDir);
     }
     const defaultModel = config.defaultModel || models.find(model => model.id === current)?.id || models[0]?.id || '';
     return { ...info, capabilities: { ...info.capabilities, canInjectMcp, supportsOfficeAndBrowser: canInjectMcp }, defaultModel, authenticated: models.length > 0, models: modelOptions(models, defaultModel),
