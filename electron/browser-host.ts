@@ -479,7 +479,7 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
         return state(id, mode, entry);
       });
     },
-    async act(id, mode, input) {
+    async act(id, mode, input, signal) {
       const entry = windows.get(id)?.get(mode);
       if (!entry || entry.observation?.id !== input.observationId) throw staleObservation();
       const action = browserActSchema.safeParse(input);
@@ -495,6 +495,7 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
         const send = command(entry, actRevision);
         clearBlockedWindow(entry);
         const checkContinue = () => {
+          if (signal?.aborted) return '操作已取消，已停止后续字段';
           if (entry.window.isDestroyed()) return '工作浏览器窗口已关闭，已停止后续字段';
           if (entry.revision !== actRevision) return '页面在批量填表途中跳转或变化，已停止后续字段';
           if (takeBlockedWindow(entry)) {

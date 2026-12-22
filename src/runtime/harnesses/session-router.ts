@@ -3,7 +3,8 @@ import { join, relative, resolve, sep } from 'node:path';
 import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
+  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessHandoffOutcome,
+  HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
   Publish, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
@@ -302,6 +303,7 @@ export class SessionRouter {
       sessionId: session.id, fromHarness, toHarness: target, modelId,
       providerId: providerId ?? '',
       handoffMode,
+      handoffId: randomUUID(),
       ...(receiverChanged ? { receiverChanged: true as const } : {}),
     };
   }
@@ -332,8 +334,8 @@ export class SessionRouter {
       const from = session.activeHarness ?? NATIVE_HARNESS;
       if (from !== target) this.store.updateSessionStats(session.id, switchStats(session.stats, from, target));
     }
-    if (event) this.store.append(session.id, 'system', 'harness_switched', event);
-    return this.store.session(session.id);
+    const eventId = event ? this.store.append(session.id, 'system', 'harness_switched', event) : undefined;
+    return { session: this.store.session(session.id), eventId };
   }
 
   handoffOptions(id: string): SessionHandoffOption[] {
@@ -382,7 +384,7 @@ export class SessionRouter {
       this.receiverChanged(id, input.harnessId, routeId);
     const event = this.switching(session, input.harnessId, modelId, history,
       this.handoff.mode(session, binding, history), receiverChanged, providerId);
-    const next = this.store.transaction(() => this.saveSelection(
+    const { session: next } = this.store.transaction(() => this.saveSelection(
       session, input.harnessId, modelId, providerId, event, modelSource));
     if (event) this.publish('harness_switched', event);
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
@@ -467,6 +469,7 @@ export class SessionRouter {
       ? this.sharedModels?.routeIdentity(providerId, modelId) ?? `unavailable:${providerId}:${modelId}` : '';
     const receiverChanged = target === (session.activeHarness ?? NATIVE_HARNESS) && this.receiverChanged(id, target, routeId);
     const binding = this.binding(id, target, history, routeId);
+    const turnStartSeq = Math.max(binding?.lastSyncedSeq ?? 0, history.at(-1)?.seq ?? 0);
     const controller = new AbortController();
     const turnId = randomUUID();
     const cwd = rootPath ?? hostHomeDirectory();
@@ -491,20 +494,20 @@ export class SessionRouter {
     for (const selection of pendingSelections) {
       if (selection.kind !== 'attachment') continue;
       const selected = selectedHandoffAttachments([selection])[0];
-      if (!selected) throw new ApiError(40001, '已确认的交接附件数据无效，请在交接卡中重新选择');
+      if (!selected) throw new ApiError(40001, '原交接附件数据无效，请在本轮重新附上该文件');
       if ('id' in selected.input) {
         if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
         try {
           const meta = this.attachments.readMeta(id, selected.input.id);
           if (meta.kind !== selected.input.kind) throw new ApiError(40001, '交接附件类型不匹配');
         } catch {
-          throw new ApiError(40401, '已确认的交接附件已不可用，请在交接卡中取消或重新选择');
+          throw new ApiError(40401, '原交接附件已不可用，请在本轮重新附上该文件');
         }
       } else {
         try {
           workspacePath(rootPath, selected.input.path, false, this.snapshots.home);
         } catch {
-          throw new ApiError(40401, '已确认的交接附件路径已不可用，请在交接卡中取消或重新选择');
+          throw new ApiError(40401, '原交接附件路径已不可用，请在本轮重新附上该文件');
         }
       }
       selectedInputs.push(selected.input);
@@ -584,18 +587,26 @@ export class SessionRouter {
         : undefined;
       if ((plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) || resumeFits === false) {
         if (fullHandoffBytes === 0) {
-          throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原会话与待交接状态。请缩短本轮消息或切换上下文更大的模型');
+          throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原线程与待交接状态。请缩短本轮消息或切换上下文更大的模型');
         }
         actualMode = 'full_handoff';
         externalSessionId = undefined;
         contextFallback = true;
       } else if (plannedMode === 'full_handoff' && fullHandoffBytes === 0) {
-        throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原会话与待交接状态。请缩短本轮消息或切换上下文更大的模型');
+        throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原线程与待交接状态。请缩短本轮消息或切换上下文更大的模型');
       }
     }
-    const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId) && !contextFallback;
+    const needsFallbackHandoff = adapter.resumeFallbackHandoff === true &&
+      Boolean(binding?.externalSessionId) && !contextFallback;
     const fallbackRequiresHandoff = needsFallbackHandoff && fullHandoffBytes === 0;
-    const event = this.switching(session, target, modelId, history, actualMode, receiverChanged, providerId);
+    const pendingSwitch = this.store.pendingHarnessSwitch(id, target);
+    let selectedEvent: HarnessSwitchedPayload | undefined = pendingSwitch
+      ? { ...pendingSwitch.payload, modelId, providerId: providerId ?? '' }
+      : undefined;
+    let selectedEventId = pendingSwitch?.eventId;
+    const event = pendingSwitch
+      ? undefined
+      : this.switching(session, target, modelId, history, actualMode, receiverChanged, providerId);
     const importedSource = this.store.externalSessionImport(id);
     // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
     const historyLookup = !external ||
@@ -603,6 +614,11 @@ export class SessionRouter {
     let checkpoint: CheckpointRecord | undefined;
     let stopTracking: (() => void) | undefined;
     const declaredWrites = new Set<string>();
+    let actualHandoffPrefix = '';
+    const preparedHandoff = (value?: string) => {
+      actualHandoffPrefix = value?.trim() ? value : '';
+      return value;
+    };
     const beforeTurn = async () => {
       controller.signal.throwIfAborted();
       if (repo && rootPath) {
@@ -629,19 +645,19 @@ export class SessionRouter {
       if (contextFallback) {
         const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
           backgroundTasks).prefix;
-        return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
+        return preparedHandoff([automatic, selectedContext].filter(Boolean).join('\n\n') || undefined);
       }
       if (actualMode === 'delta_handoff') {
         const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup, origins(),
           backgroundTasks).prefix;
-        return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
+        return preparedHandoff([automatic, selectedContext].filter(Boolean).join('\n\n') || undefined);
       }
       if (actualMode === 'full_handoff') {
         const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
           backgroundTasks).prefix;
-        return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
+        return preparedHandoff([automatic, selectedContext].filter(Boolean).join('\n\n') || undefined);
       }
-      return selectedContext || undefined;
+      return preparedHandoff(selectedContext || undefined);
     };
     const afterTurn = async () => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
@@ -697,7 +713,11 @@ export class SessionRouter {
       }
       // 旧消息接口只为本轮选择供应商。显式切换和带引擎的模型选择才更新会话选项。
       if (!external && same && (!input.harnessId || (!input.modelId && !input.providerId))) return;
-      this.saveSelection(session, target, modelId, providerId, event, modelSource);
+      const saved = this.saveSelection(session, target, modelId, providerId, event, modelSource);
+      if (event && saved.eventId) {
+        selectedEvent = event;
+        selectedEventId = saved.eventId;
+      }
     };
     const request: HarnessTurnRequest = {
       sessionId: id, turnId, cwd, input: turnInput,
@@ -706,9 +726,43 @@ export class SessionRouter {
       externalSessionId,
       depth: 0,
     };
+    let handoffResultEmitted = false;
+    const emitHandoffResult = (fallbackReason?: HandoffFallbackReason) => {
+      if (handoffResultEmitted || !selectedEvent || !selectedEventId) return;
+      handoffResultEmitted = true;
+      const receiverWasChanged = Boolean(selectedEvent.receiverChanged || receiverChanged);
+      const outcome: HarnessHandoffOutcome = fallbackReason || receiverWasChanged || actualMode === 'full_handoff'
+        ? 'new_thread'
+        : actualMode === 'resume' || actualMode === 'delta_handoff'
+          ? 'resumed'
+          : 'switched';
+      const nativeHistoryInjected = target === NATIVE_HARNESS &&
+        (actualMode === 'full_handoff' || actualMode === 'delta_handoff') &&
+        (((session.compactedBeforeSeq ?? 0) > 0 && Boolean(session.summaryText)) || history.some(event =>
+          event.seq > (session.compactedBeforeSeq ?? 0) &&
+          (event.type === 'user_message' || event.type === 'turn_instruction' || event.type === 'assistant_message') &&
+          typeof event.payload.content === 'string' && event.payload.content.trim()));
+      const resumeFallbackInjected = fallbackReason === 'resume_failed' &&
+        Boolean(request.resumeFallbackPrefix?.trim());
+      const result: HarnessHandoffResultPayload = {
+        sessionId: id, turnId,
+        fromHarness: selectedEvent.fromHarness, toHarness: selectedEvent.toHarness,
+        modelId: selectedEvent.modelId,
+        ...(selectedEvent.providerId ? { providerId: selectedEvent.providerId } : {}),
+        handoffMode: actualMode,
+        outcome,
+        contextInjected: Boolean(actualHandoffPrefix || resumeFallbackInjected || nativeHistoryInjected),
+        ...(fallbackReason ? { fallbackReason } : {}),
+        ...(receiverWasChanged ? { receiverChanged: true as const } : {}),
+        ...(selectedEvent.handoffId ? { handoffId: selectedEvent.handoffId } : {}),
+        selectionEventId: selectedEventId,
+      };
+      this.store.append(id, 'system', 'harness_handoff_result', result);
+      this.publish('harness_handoff_result', result);
+    };
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal };
-    const synchronize = (externalSessionId: string) => this.store.saveHarnessBinding(id, target, {
-      externalSessionId, lastSyncedSeq: this.store.latestEventSeq(id),
+    const synchronize = (externalSessionId: string, syncedSeq?: number) => this.store.saveHarnessBinding(id, target, {
+      externalSessionId, lastSyncedSeq: syncedSeq ?? this.store.latestEventSeq(id),
       receiverVersion: this.store.harnessReceiverVersion(target),
       routeId: request.modelRoute?.identity ?? routeId,
     });
@@ -741,11 +795,12 @@ export class SessionRouter {
     const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-        selectedIds, declaredWrites, localTurn: local, verifyRoute, contextMode: actualMode, toolGroups,
+        selectedIds, declaredWrites, localTurn: local, turnStartSeq, verifyRoute, contextMode: actualMode, toolGroups,
+        onDelivered: emitHandoffResult,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
-            message: '目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。',
+            message: '目标模型无法容纳原线程上下文，已新开线程并发送精简交接上下文。',
           },
         } : {}),
       },
@@ -828,6 +883,7 @@ export class SessionRouter {
           delivered: () => {
             active.delivered = true;
             if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+            emitHandoffResult();
           },
           approve: () => false,
           emit: () => {},
@@ -894,16 +950,19 @@ export class SessionRouter {
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
-    before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string) => void,
+    before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string, syncedSeq?: number) => void,
     coveredByCheckpoint: (path: string) => boolean, active: Active,
     options: {
       selectedIds: string[]; declaredWrites: Set<string>;
       localTurn: { userEventId: string };
+      turnStartSeq: number;
       contextFallback?: { reason: HandoffFallbackReason; message: string };
-      /** 本轮与引擎会话的衔接方式，送达后据此报告上下文状态。 */
+      /** 本轮与引擎线程的衔接方式，送达后据此报告上下文状态。 */
       contextMode?: HandoffMode;
       /** 本轮按需加载的工具组：只影响 CreaOne 提供给引擎的 MCP 工具，引擎自带工具不受约束。 */
       toolGroups: readonly ToolGroupId[];
+      /** 目标适配器确认收到本轮输入后，写入实际的 Agent 交接结果。 */
+      onDelivered?: (fallbackReason?: HandoffFallbackReason) => void;
       /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
       verifyRoute?: () => void;
     }) {
@@ -966,11 +1025,11 @@ export class SessionRouter {
       this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
       this.publish('harness_resume_fallback', payload);
     };
-    /** 送达后如实报告上下文如何衔接：续接原会话、交接给新会话，或没能按原样衔接。 */
+    /** 送达后如实报告上下文如何衔接：续接原线程、交接给新线程，或没能按原样衔接。 */
     const emitContextStatus = () => {
       const base = { ...scope, harnessId: adapter.id, at: new Date().toISOString() };
       if (fallbackNotice) {
-        // 续接失败或目标窗口放不下原上下文时都已另起引擎会话，不能算按原样衔接。
+        // 续接失败或目标窗口放不下原上下文时都已另起线程，不能算按原样衔接。
         const resume = fallbackNotice.reason === 'resume_failed';
         this.publish('context_status', {
           ...base, kind: resume ? 'resume' : 'handoff', state: 'failed', detail: fallbackNotice.message,
@@ -979,12 +1038,12 @@ export class SessionRouter {
       }
       if (options.contextMode === 'resume' && request.externalSessionId) {
         this.publish('context_status', {
-          ...base, kind: 'resume', state: 'completed', detail: '已在引擎原会话中继续，上下文保持连续',
+          ...base, kind: 'resume', state: 'completed', detail: '已在引擎原线程中继续，上下文保持连续',
         });
       } else if (options.contextMode === 'delta_handoff' || options.contextMode === 'full_handoff') {
         this.publish('context_status', {
           ...base, kind: 'handoff', state: 'completed',
-          detail: options.contextMode === 'delta_handoff' ? '已把上次之后的增量交接给引擎会话' : '已把完整交接上下文交给新的引擎会话',
+          detail: options.contextMode === 'delta_handoff' ? '已把上次之后的增量交接给引擎线程' : '已把完整交接上下文交给新的引擎线程',
         });
       }
     };
@@ -1011,7 +1070,7 @@ export class SessionRouter {
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
         fallbackNotice ??= {
           reason: 'resume_failed',
-          message: '引擎未能续接原会话，已新建引擎会话并发送交接上下文。',
+          message: '引擎未能续接原线程，已新开线程并发送交接上下文。',
         };
       },
       bind: externalSessionId => {
@@ -1025,6 +1084,10 @@ export class SessionRouter {
         deliveredExternalId ||= externalId || request.externalSessionId || '';
         emitFallback();
         emitContextStatus();
+        options.onDelivered?.(fallbackNotice?.reason);
+        if (options.selectedIds.length) {
+          this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
+        }
         publishMetrics(true);
       },
       sourceEvidence: evidence => {
@@ -1157,7 +1220,7 @@ export class SessionRouter {
       // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
       if (delivered) {
         const boundId = externalId || deliveredExternalId || request.externalSessionId;
-        if (boundId) synchronize(boundId);
+        if (boundId) synchronize(boundId, failure || signal.aborted ? options.turnStartSeq : undefined);
         this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
       }
       let recordedIncomplete = false;

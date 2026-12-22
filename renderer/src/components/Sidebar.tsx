@@ -4,9 +4,9 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { resolveSceneMeta, type Session, type WorkspaceKind } from "../types/contract";
+import { resolveSceneMeta, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
-  ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, Pencil, Plus,
+  ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Plus,
   History, Search, Settings2, SquarePen, Trash2, UserRound, X
 } from "lucide-react";
 import { TaskButton, SessionStatus } from "./TaskCenter";
@@ -21,6 +21,37 @@ import {
   updateTaskView
 } from "../utils/browserUpdate";
 import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
+import { previewSessionGroup, SESSION_GROUP_PREVIEW_LIMIT } from "../utils/sessionGroups";
+import {
+  moveWorkspaceByOffset,
+  reorderWorkspaceIds,
+  WORKSPACE_DRAG_MOVE_THRESHOLD,
+  WORKSPACE_LONG_PRESS_MS,
+  workspaceDropTarget,
+  type WorkspaceDropEdge
+} from "../utils/workspaceReorder";
+import { shortcutDisplayText } from "../utils/appShortcuts";
+
+interface WorkspacePointerDrag {
+  pointerId: number;
+  sourceId: string;
+  startX: number;
+  startY: number;
+  lastY: number;
+  active: boolean;
+  timer: number | null;
+  scrollTimer: number | null;
+  head: HTMLElement;
+  controller: AbortController;
+  targetId?: string;
+  edge?: WorkspaceDropEdge;
+}
+
+interface WorkspaceDragView {
+  sourceId: string;
+  targetId?: string;
+  edge?: WorkspaceDropEdge;
+}
 
 /** 格式化相对时间展示 */
 function formatRelativeTime(isoString: string, compact = false): string {
@@ -201,6 +232,7 @@ export const Sidebar: React.FC = () => {
   const {
     workspaces,
     osStyle,
+    appShortcuts,
     runtimeStatus,
     activeWorkspace,
     sessions: allSessions,
@@ -215,6 +247,7 @@ export const Sidebar: React.FC = () => {
     selectWorkspace,
     createWorkspace,
     deleteWorkspace,
+    reorderWorkspaces,
     selectSession,
     createSession,
     renameSession,
@@ -263,6 +296,13 @@ export const Sidebar: React.FC = () => {
   const [spaceRootPath, setSpaceRootPath] = useState("");
   const [submittingSpace, setSubmittingSpace] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [expandedSessionGroups, setExpandedSessionGroups] = useState<Record<string, boolean>>({});
+  const [workspaceDragView, setWorkspaceDragView] = useState<WorkspaceDragView | null>(null);
+  const [workspaceOrderAnnouncement, setWorkspaceOrderAnnouncement] = useState("");
+  const workspaceDragRef = useRef<WorkspacePointerDrag | null>(null);
+  const suppressWorkspaceClickRef = useRef(false);
+  const workspaceGroupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const sidebarScrollRef = useRef<HTMLDivElement>(null);
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "session"; id: string; title: string }
     | { kind: "workspace"; id: string; name: string }
@@ -362,10 +402,227 @@ export const Sidebar: React.FC = () => {
     return map;
   }, [sessions]);
   const bySpace = sessionGroupMode === "space";
+  const canReorderWorkspaces = bySpace && !query && workspaces.length > 1 && runtimeStatus === "online";
+  const workspaceInteractionRef = useRef({
+    workspaces,
+    reorderWorkspaces,
+    canReorder: canReorderWorkspaces
+  });
+  workspaceInteractionRef.current = {
+    workspaces,
+    reorderWorkspaces,
+    canReorder: canReorderWorkspaces
+  };
+
+  const finishWorkspacePointer = (
+    drag: WorkspacePointerDrag,
+    commit: boolean,
+    clientY?: number
+  ) => {
+    if (workspaceDragRef.current !== drag) return;
+    if (drag.timer !== null) window.clearTimeout(drag.timer);
+    if (drag.scrollTimer !== null) window.clearInterval(drag.scrollTimer);
+    if (drag.active && clientY !== undefined) updateWorkspaceDropTarget(drag, clientY);
+    const moved = drag.active;
+    const sourceId = drag.sourceId;
+    const targetId = drag.targetId;
+    const edge = drag.edge;
+    drag.controller.abort();
+    if (drag.head.hasPointerCapture(drag.pointerId)) {
+      drag.head.releasePointerCapture(drag.pointerId);
+    }
+    workspaceDragRef.current = null;
+    setWorkspaceDragView(null);
+    if (!moved) return;
+
+    suppressWorkspaceClickRef.current = true;
+    window.setTimeout(() => {
+      suppressWorkspaceClickRef.current = false;
+    }, 0);
+    if (!commit || !targetId || !edge) return;
+
+    const interaction = workspaceInteractionRef.current;
+    const ids = interaction.workspaces.map((workspace) => workspace.id);
+    const nextIds = reorderWorkspaceIds(ids, sourceId, targetId, edge);
+    if (nextIds.every((id, index) => id === ids[index])) return;
+    const movedIndex = nextIds.indexOf(sourceId);
+    const movedWorkspace = interaction.workspaces.find((workspace) => workspace.id === sourceId);
+    void interaction.reorderWorkspaces(nextIds).then((saved) => {
+      if (saved && movedWorkspace) {
+        setWorkspaceOrderAnnouncement(
+          `已将 ${movedWorkspace.name} 移到第 ${movedIndex + 1} 位，共 ${nextIds.length} 个项目`
+        );
+      }
+    });
+  };
+
+  const updateWorkspaceDropTarget = (drag: WorkspacePointerDrag, clientY: number) => {
+    const interaction = workspaceInteractionRef.current;
+    if (!interaction.canReorder) return;
+    const rects = interaction.workspaces.flatMap((workspace) => {
+      const element = workspaceGroupRefs.current.get(workspace.id);
+      if (!element) return [];
+      const rect = element.getBoundingClientRect();
+      return [{ id: workspace.id, top: rect.top, height: rect.height }];
+    });
+    const candidate = workspaceDropTarget(rects, clientY, drag.sourceId);
+    const ids = interaction.workspaces.map((workspace) => workspace.id);
+    const unchanged = candidate
+      ? reorderWorkspaceIds(ids, drag.sourceId, candidate.targetId, candidate.edge)
+        .every((id, index) => id === ids[index])
+      : true;
+    const target = unchanged ? null : candidate;
+    drag.targetId = target?.targetId;
+    drag.edge = target?.edge;
+    setWorkspaceDragView((previous) => {
+      if (previous?.sourceId === drag.sourceId
+        && previous.targetId === drag.targetId
+        && previous.edge === drag.edge) {
+        return previous;
+      }
+      return {
+        sourceId: drag.sourceId,
+        ...(drag.targetId ? { targetId: drag.targetId } : {}),
+        ...(drag.edge ? { edge: drag.edge } : {})
+      };
+    });
+  };
+
+  const scrollWorkspaceDragIntoView = (drag: WorkspacePointerDrag) => {
+    const scroller = sidebarScrollRef.current;
+    if (!scroller) return;
+    const rect = scroller.getBoundingClientRect();
+    const distance = 40;
+    const speed = 18;
+    const delta = drag.lastY < rect.top + distance
+      ? -speed
+      : drag.lastY > rect.bottom - distance
+        ? speed
+        : 0;
+    if (!delta) return;
+    const previous = scroller.scrollTop;
+    scroller.scrollTop += delta;
+    if (scroller.scrollTop !== previous) updateWorkspaceDropTarget(drag, drag.lastY);
+  };
+
+  const startWorkspacePointer = (
+    event: React.PointerEvent<HTMLDivElement>,
+    workspace: Workspace
+  ) => {
+    if (!canReorderWorkspaces || workspaceDragRef.current || !event.isPrimary || event.button !== 0) return;
+    const target = event.target as Element | null;
+    const dragHandle = target?.closest(".group-drag-handle");
+    if (event.pointerType === "touch" && !dragHandle) return;
+    const button = target?.closest("button");
+    if (button && !button.classList.contains("group-name") && !button.classList.contains("group-drag-handle")) {
+      return;
+    }
+    const head = event.currentTarget;
+    const controller = new AbortController();
+    const drag: WorkspacePointerDrag = {
+      pointerId: event.pointerId,
+      sourceId: workspace.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastY: event.clientY,
+      active: false,
+      timer: null,
+      scrollTimer: null,
+      head,
+      controller
+    };
+    workspaceDragRef.current = drag;
+    drag.timer = window.setTimeout(() => {
+      if (workspaceDragRef.current !== drag || !workspaceInteractionRef.current.canReorder) return;
+      drag.timer = null;
+      drag.active = true;
+      try {
+        drag.head.setPointerCapture(drag.pointerId);
+      } catch {
+      }
+      setWorkspaceDragView({ sourceId: drag.sourceId });
+      updateWorkspaceDropTarget(drag, drag.lastY);
+      scrollWorkspaceDragIntoView(drag);
+      drag.scrollTimer = window.setInterval(() => scrollWorkspaceDragIntoView(drag), 64);
+    }, WORKSPACE_LONG_PRESS_MS);
+
+    window.addEventListener("pointermove", (moveEvent) => {
+      if (moveEvent.pointerId !== drag.pointerId || workspaceDragRef.current !== drag) return;
+      drag.lastY = moveEvent.clientY;
+      if (!drag.active) {
+        const distance = Math.hypot(
+          moveEvent.clientX - drag.startX,
+          moveEvent.clientY - drag.startY
+        );
+        if (distance > WORKSPACE_DRAG_MOVE_THRESHOLD) finishWorkspacePointer(drag, false);
+        return;
+      }
+      moveEvent.preventDefault();
+      updateWorkspaceDropTarget(drag, moveEvent.clientY);
+      scrollWorkspaceDragIntoView(drag);
+    }, { signal: controller.signal, passive: false });
+    window.addEventListener("pointerup", (upEvent) => {
+      if (upEvent.pointerId !== drag.pointerId) return;
+      if (drag.active) upEvent.preventDefault();
+      finishWorkspacePointer(drag, drag.active, upEvent.clientY);
+    }, { signal: controller.signal, passive: false });
+    window.addEventListener("pointercancel", (cancelEvent) => {
+      if (cancelEvent.pointerId === drag.pointerId) finishWorkspacePointer(drag, false);
+    }, { signal: controller.signal });
+    window.addEventListener("blur", () => {
+      finishWorkspacePointer(drag, false);
+    }, { signal: controller.signal });
+    window.addEventListener("keydown", (keyEvent) => {
+      if (keyEvent.key !== "Escape" || workspaceDragRef.current !== drag) return;
+      keyEvent.preventDefault();
+      finishWorkspacePointer(drag, false);
+    }, { signal: controller.signal });
+  };
+
+  const handleWorkspaceReorderKey = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    workspace: Workspace,
+    index: number
+  ) => {
+    if (!canReorderWorkspaces) return;
+    let offset = 0;
+    if (event.key === "ArrowUp") offset = -1;
+    else if (event.key === "ArrowDown") offset = 1;
+    else if (event.key === "Home") offset = -index;
+    else if (event.key === "End") offset = workspaces.length - index - 1;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    const ids = workspaces.map((item) => item.id);
+    const nextIds = moveWorkspaceByOffset(ids, workspace.id, offset);
+    if (nextIds.every((id, itemIndex) => id === ids[itemIndex])) return;
+    const movedIndex = nextIds.indexOf(workspace.id);
+    void reorderWorkspaces(nextIds).then((saved) => {
+      if (saved) {
+        setWorkspaceOrderAnnouncement(
+          `已将 ${workspace.name} 移到第 ${movedIndex + 1} 位，共 ${nextIds.length} 个项目`
+        );
+      }
+    });
+  };
+
+  useEffect(() => () => {
+    const drag = workspaceDragRef.current;
+    if (!drag) return;
+    if (drag.timer !== null) window.clearTimeout(drag.timer);
+    if (drag.scrollTimer !== null) window.clearInterval(drag.scrollTimer);
+    drag.controller.abort();
+    if (drag.head.hasPointerCapture(drag.pointerId)) {
+      drag.head.releasePointerCapture(drag.pointerId);
+    }
+    workspaceDragRef.current = null;
+  }, []);
+
   const startChat = async (workspaceId?: string) => {
     if (await createSession(workspaceId)) document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
   };
-  const modifier = osStyle === "mac" ? "⌘" : "Ctrl+";
+  const newSessionShortcut = shortcutDisplayText(appShortcuts.newSession, osStyle);
+  const searchShortcut = shortcutDisplayText(appShortcuts.searchSessions, osStyle);
   const renderSession = (session: Session) => (
     <SessionRow key={session.id} session={session}
       isActive={activeSession?.id === session.id}
@@ -381,11 +638,12 @@ export const Sidebar: React.FC = () => {
 
   return (
     <>
-      <aside className="sidebar">
+      <aside className={`sidebar ${workspaceDragView ? "is-workspace-dragging" : ""}`}>
         <div className="sidebar-primary-split">
           <button className="new-chat-btn" disabled={runtimeStatus !== "online"}
-            onClick={() => void startChat()} title="在当前空间新建对话">
-            <SquarePen size={16} /> 新建对话 <kbd>{modifier}N</kbd>
+            onClick={() => void startChat()}
+            title={`在当前空间新建对话${newSessionShortcut ? `（${newSessionShortcut}）` : ""}`}>
+            <SquarePen size={16} /> 新建对话 {newSessionShortcut && <kbd>{newSessionShortcut}</kbd>}
           </button>
           <button
             type="button"
@@ -408,7 +666,7 @@ export const Sidebar: React.FC = () => {
             placeholder="搜索会话" aria-label="搜索会话标题或内容" />
           {searchQuery ? (
             <button onClick={() => setSearchQuery("")} aria-label="清空搜索"><X size={14} /></button>
-          ) : <kbd>{modifier}K</kbd>}
+          ) : searchShortcut ? <kbd>{searchShortcut}</kbd> : null}
         </div>
         <TaskButton />
         <div className="nav-group-title">
@@ -421,7 +679,10 @@ export const Sidebar: React.FC = () => {
             <FolderPlus size={16} />
           </button>
         </div>
-        <div className="sidebar-scroll">
+        <div className="sidebar-scroll" ref={sidebarScrollRef}>
+          <span className="sidebar-order-status" role="status" aria-live="polite">
+            {workspaceOrderAnnouncement}
+          </span>
           {query && !sessions.length ? (
             <p className="nav-empty">{matches?.query === query ? "没有匹配的会话" : "正在搜索…"}</p>
           ) : !bySpace ? (
@@ -431,19 +692,57 @@ export const Sidebar: React.FC = () => {
             if (query && !items.length) return null;
             const collapsed = !query && !!collapsedSpaces[ws.id];
             const active = activeWorkspace?.id === ws.id;
+            const preview = previewSessionGroup(items, {
+              searching: Boolean(query),
+              expanded: expandedSessionGroups[ws.id],
+              activeSessionId: activeSession?.id
+            });
+            const dragging = workspaceDragView?.sourceId === ws.id;
+            const dropEdge = workspaceDragView?.targetId === ws.id
+              ? workspaceDragView.edge
+              : undefined;
             return (
-              <div className="session-group" key={ws.id}>
-                <div className={`session-group-head ${active ? "active" : ""}`}>
+              <div
+                className={`session-group${dragging ? " dragging" : ""}${dropEdge ? ` drop-${dropEdge}` : ""}`}
+                key={ws.id}
+                ref={(node) => {
+                  if (node) workspaceGroupRefs.current.set(ws.id, node);
+                  else workspaceGroupRefs.current.delete(ws.id);
+                }}
+              >
+                <div
+                  className={`session-group-head ${active ? "active" : ""}`}
+                  onPointerDown={(event) => startWorkspacePointer(event, ws)}
+                >
                   <button className="group-collapse" disabled={!!query || !items.length}
                     aria-label={`${collapsed ? "展开" : "收起"}${ws.name}`} aria-expanded={!collapsed}
                     onClick={() => toggleSpaceCollapsed(ws.id)}>
                     <ChevronRight size={13} />
                   </button>
                   <button className="group-name" title={ws.rootPath ?? ws.name}
-                    onClick={() => void selectWorkspace(ws.id)}>
+                    onClick={(event) => {
+                      if (suppressWorkspaceClickRef.current) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        return;
+                      }
+                      void selectWorkspace(ws.id);
+                    }}>
                     {ws.kind === "coding" ? <Folder size={15} /> : <UserRound size={15} />}
                     <span>{ws.name}</span>
                   </button>
+                  {!query && (
+                    <button
+                      type="button"
+                      className="group-drag-handle"
+                      disabled={!canReorderWorkspaces}
+                      aria-label={`调整 ${ws.name} 的顺序`}
+                      title={canReorderWorkspaces ? "长按拖动，或用方向键调整顺序" : "当前无法调整项目顺序"}
+                      onKeyDown={(event) => handleWorkspaceReorderKey(event, ws, workspaces.indexOf(ws))}
+                    >
+                      <GripVertical size={13} />
+                    </button>
+                  )}
                   {ws.id !== "personal" && (
                     <button className="tiny-del-btn" title="删除工作空间" aria-label={`删除工作空间 ${ws.name}`}
                       onClick={() => {
@@ -457,7 +756,25 @@ export const Sidebar: React.FC = () => {
                     <Plus size={15} />
                   </button>
                 </div>
-                {!collapsed && items.length > 0 && <div className="session-group-list">{items.map(renderSession)}</div>}
+                {!collapsed && preview.visible.length > 0 && (
+                  <div className="session-group-list">{preview.visible.map(renderSession)}</div>
+                )}
+                {!collapsed && preview.canToggle && (
+                  <button
+                    type="button"
+                    className="session-group-expand-btn"
+                    aria-expanded={preview.showAll}
+                    title={preview.showAll
+                      ? `收起，仅显示 ${Math.min(items.length, SESSION_GROUP_PREVIEW_LIMIT)} 条会话`
+                      : `再显示 ${preview.hiddenCount} 条会话`}
+                    onClick={() => setExpandedSessionGroups((previous) => ({
+                      ...previous,
+                      [ws.id]: !preview.showAll
+                    }))}
+                  >
+                    {preview.showAll ? "收起显示" : "展开显示"}
+                  </button>
+                )}
               </div>
             );
           })}

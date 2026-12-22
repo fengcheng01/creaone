@@ -339,6 +339,7 @@ function prepareGeminiNotificationIsolation(baseEnv: NodeJS.ProcessEnv) {
 
 export class AcpAdapter implements HarnessAdapter {
   readonly kind = 'acp' as const;
+  readonly resumeFallbackHandoff = true;
   readonly id: string;
   readonly name: string;
   capabilities = { ...externalCapabilities, supportsResume: false };

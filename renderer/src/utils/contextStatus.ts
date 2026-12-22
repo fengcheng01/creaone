@@ -19,7 +19,7 @@ export function contextStatusLabel(status: ContextStatusPayload | undefined): st
   const { kind, state } = status;
   if (state === "running") return `正在整理（${kindLabels[kind]}）…`;
   if (kind === "compaction") return state === "completed" ? "压缩完成" : "压缩失败";
-  if (kind === "resume") return state === "completed" ? "已续接原会话" : "续接失败，已新建会话";
+  if (kind === "resume") return state === "completed" ? "已续接原线程" : "续接失败，已新开线程";
   return state === "completed" ? "已交接上下文" : "交接降级，已精简上下文";
 }
 

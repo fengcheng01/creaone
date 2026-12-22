@@ -10,19 +10,221 @@ import type { WorkflowReportOrigin } from './handoff-card.ts';
 const maxHandoffBytes = 40_000;
 const maxHandoffTokens = 16_000;
 const maxFullTurns = 20;
-const maxSingleMessage = 16_000;
+const maxLatestMessage = 12_000;
+const maxUserMessage = 12_000;
+const maxAssistantMessage = 6_000;
 const maxAttachmentEntries = 8;
+const maxConstraintExcerpts = 8;
+const maxDecisionExcerpts = 4;
+const maxDeltaDecisionExcerpts = 3;
+const maxExcerptBytes = 260;
+const maxVerificationEntries = 3;
+const maxTaskResultEntries = 3;
+const maxChangedFiles = 12;
+const maxTodoExcerpts = 5;
+const maxTodoBytes = 220;
+const constraintPattern =
+  /不要|不能|禁止|严禁|必须|务必|只改|只做|别动|别推|不推|不发|保留|不引入|保持|强制|不得|先不|暂不|暂时不|不改|避免|现在|目前|改为|改成|可以|允许|不再|不必|不用|无需|取消|撤销|放开|改做|\b(?:must not|must|do not|don't|never|only|keep|without|avoid)\b/iu;
+const correctionPattern =
+  /纠正|更正|改口|撤回|推翻|改回|更新为|后来|其实|算了|现在可以|现在允许|现在也|目前可以|目前允许|改为|改成|不再|取消|撤销/iu;
+const decisionPattern =
+  /决定|按这个|就按|先做|改为|改成|采用|方案|验收|确认|只看|优先|现在|目前|可以|允许|不再|不必|无需|取消|不做|改做|纠正|更正|改口|撤回|推翻|改回/iu;
+const assistantTodoPattern =
+  /待办|未完成|下一步|待验证|未验证|阻塞|后续|\b(?:TODO|Next|Remaining|Blocked)\b/iu;
+const verificationCommandPattern =
+  /\b(?:test|lint|typecheck|build|tsc|eslint|vitest|jest|pytest|mvn|gradle|gradlew|cargo\s+test|go\s+test)\b|verify:/iu;
+const shellToolNames = new Set(['run_shell', 'bash', 'shell', 'exec', 'run_command', 'command_execution']);
 const dialogue = (event: HistoryEvent) =>
   (event.type === 'user_message' || event.type === 'turn_instruction' || event.type === 'assistant_message') &&
   typeof event.payload.content === 'string';
-const changesContext = (event: HistoryEvent) =>
-  dialogue(event) ||
-  event.type === 'task_merged' ||
-  event.type === 'task_completed' ||
-  event.type === 'task_discarded' ||
-  event.type === 'snapshot_created' ||
-  event.type === 'checkpoint_created' ||
-  (event.type === 'tool_result' && event.payload.toolName === 'run_project_action');
+
+type UserExcerpt = {
+  event: HistoryEvent;
+  sentenceIndex: number;
+  text: string;
+  source: '用户消息' | '用户引导';
+};
+
+type ToolCallInfo = { toolName: string; command: string };
+type VerificationOutcome = 'passed' | 'failed' | 'unconfirmed';
+type VerificationResult = {
+  toolName: string;
+  command: string;
+  outcome: VerificationOutcome;
+  detail: string;
+  summary: string;
+};
+
+const byteLength = (value: string) => Buffer.byteLength(value);
+
+function eventTime(value: unknown) {
+  const raw = string(value).replace(/\s+/gu, ' ').trim();
+  return raw ? clipContextText(redactSensitiveText(raw), 40, false) : '时间未知';
+}
+
+function splitSentences(value: string) {
+  const sentences: string[] = [];
+  for (const line of value.replace(/\r\n?/gu, '\n').split('\n')) {
+    for (const part of line.split(/(?<=[。！？；])|(?<=[.!?;])(?=\s+)/u)) {
+      const sentence = part.trim();
+      if (sentence) sentences.push(sentence);
+    }
+  }
+  return sentences;
+}
+
+function excerptKey(value: string) {
+  return value.replace(/\s+/gu, ' ').trim().replace(/^[-*+]\s+/u, '').replace(/[。.!！？?；;]+$/u, '').toLowerCase();
+}
+
+function sanitizeInline(value: string, maxBytes: number, keepTail = true) {
+  return clipContextText(redactSensitiveText(value.replace(/\s+/gu, ' ').trim()), maxBytes, keepTail);
+}
+
+function optionalBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (value === 0 || value === 1) return value === 1;
+  return undefined;
+}
+
+function objectValue(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'string') return object(value);
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{')) return {};
+  try {
+    return object(JSON.parse(trimmed));
+  } catch {
+    return {};
+  }
+}
+
+function commandText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return commandText(JSON.parse(trimmed));
+      } catch {
+        return trimmed;
+      }
+    }
+    return trimmed;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => commandText(item)).filter(Boolean).join(' ').trim();
+  }
+  if (typeof value !== 'object') return '';
+  const data = object(value);
+  for (const key of ['command', 'cmd', 'commandOrPath', 'commandLine', 'script', 'argv']) {
+    const found = commandText(data[key]);
+    if (found) return found;
+  }
+  return '';
+}
+
+function callCommand(event: HistoryEvent, toolName: string) {
+  const payload = event.payload;
+  for (const key of ['command', 'cmd', 'commandOrPath', 'commandLine']) {
+    const found = commandText(payload[key]);
+    if (found) return found;
+  }
+  const args = payload.args;
+  const nested = commandText(args);
+  if (nested) {
+    if (typeof args !== 'string' || args.trim().startsWith('{') || args.trim().startsWith('[') ||
+        shellToolNames.has(toolName.toLowerCase())) return nested;
+  }
+  return '';
+}
+
+function buildToolCallIndex(events: readonly HistoryEvent[]) {
+  const calls = new Map<string, ToolCallInfo>();
+  for (const event of events) {
+    if (event.type !== 'tool_call') continue;
+    const callId = string(event.payload.callId);
+    if (!callId) continue;
+    const previous = calls.get(callId);
+    const toolName = string(event.payload.toolName) || previous?.toolName || '';
+    calls.set(callId, {
+      toolName,
+      command: callCommand(event, toolName) || previous?.command || '',
+    });
+  }
+  return calls;
+}
+
+function resultToolName(event: HistoryEvent, calls: ReadonlyMap<string, ToolCallInfo>) {
+  const directly = string(event.payload.toolName);
+  return directly || calls.get(string(event.payload.callId))?.toolName || '';
+}
+
+function resultCommand(event: HistoryEvent, calls: ReadonlyMap<string, ToolCallInfo>) {
+  const call = calls.get(string(event.payload.callId));
+  const output = objectValue(event.payload.output);
+  return call?.command || commandText(event.payload.command) || commandText(event.payload.commandOrPath) ||
+    commandText(output.command) || commandText(output.commandPreview) || commandText(output.cmd);
+}
+
+function exitCodeFrom(output: Record<string, unknown>) {
+  for (const key of ['exitCode', 'exit_code']) {
+    const value = output[key];
+    if (typeof value === 'number' && Number.isInteger(value)) return value;
+    if (typeof value === 'string' && /^-?\d+$/u.test(value.trim())) return Number(value.trim());
+  }
+  return undefined;
+}
+
+function normalizedStatus(value: unknown) {
+  return string(value).trim().toLowerCase().replace(/\s+/gu, '_');
+}
+
+function evaluateVerification(event: HistoryEvent, toolName: string, output: Record<string, unknown>) {
+  const normalizedTool = toolName.toLowerCase();
+  const projectAction = normalizedTool === 'run_project_action';
+  const ok = optionalBoolean(event.payload.ok);
+  const timedOut = output.timedOut === true || output.timed_out === true;
+  const status = normalizedStatus(output.status);
+  const displayStatus = status ? sanitizeInline(status, 40) : '';
+  const exitCode = exitCodeFrom(output);
+  const passStatus = status === 'passed' || status === 'pass' || status === 'success' || status === 'succeeded';
+  const failStatus = status === 'failed' || status === 'fail' || status === 'failure' || status === 'error' ||
+    status === 'env_error' || status === 'cancelled' || status === 'canceled' || status === 'timed_out' ||
+    status === 'timeout' || status === 'skipped' || status === 'no_tests';
+
+  if (timedOut) return { outcome: 'failed' as const, detail: '失败（命令超时）' };
+  if (projectAction) {
+    if (exitCode !== undefined && exitCode !== 0) {
+      return { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
+    }
+    if (status) {
+      if (passStatus && ok !== false) return { outcome: 'passed' as const, detail: '通过（状态 ' + displayStatus + '）' };
+      return { outcome: 'failed' as const, detail: '失败（状态 ' + displayStatus + '）' };
+    }
+    if (ok === false) return { outcome: 'failed' as const, detail: '失败（工具明确报告失败）' };
+    if (ok === true) return { outcome: 'passed' as const, detail: '通过（项目验证结构化回执）' };
+    if (exitCode !== undefined) {
+      return exitCode === 0
+        ? { outcome: 'passed' as const, detail: '通过（退出码 0）' }
+        : { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
+    }
+    return { outcome: 'unconfirmed' as const, detail: '未确认（无明确退出码或验证状态）' };
+  }
+
+  if (failStatus || ok === false) {
+    if (failStatus) return { outcome: 'failed' as const, detail: '失败（状态 ' + displayStatus + '）' };
+    if (exitCode !== undefined) return { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
+    return { outcome: 'failed' as const, detail: '失败（工具明确报告失败）' };
+  }
+  if (exitCode !== undefined) {
+    return exitCode === 0
+      ? { outcome: 'passed' as const, detail: '通过（退出码 0）' }
+      : { outcome: 'failed' as const, detail: '失败（退出码 ' + exitCode + '）' };
+  }
+  if (passStatus) return { outcome: 'passed' as const, detail: '通过（结构化状态 ' + displayStatus + '）' };
+  if (ok === true) return { outcome: 'unconfirmed' as const, detail: '未确认（仅工具成功回执，无明确退出码或验证状态）' };
+  return { outcome: 'unconfirmed' as const, detail: '未确认（无明确退出码或验证状态）' };
+}
 
 function contextReserves(contextWindow: number) {
   return {
@@ -77,63 +279,415 @@ export function resumeFitsContextWindow({
   return retained + fixedTokens + outputReserve + safetyReserve <= contextWindow;
 }
 
-function executionSummary(events: HistoryEvent[], gitStatus?: string) {
-  const files = new Set<string>();
-  const merges: string[] = [];
-  let verification = '';
-  for (let index = events.length - 1; index >= 0; index--) {
-    const { type, payload } = events[index];
-    if (type === 'snapshot_created' && files.size < 10) {
-      const path = string(object(payload.snapshot).filePath);
-      if (path) files.add(path);
+function selectUserExcerpts(
+  events: readonly HistoryEvent[],
+  predicate: (text: string) => boolean,
+  limit: number,
+  excluded: ReadonlySet<string>,
+) {
+  const hidden = new Set(excluded);
+  const selected: UserExcerpt[] = [];
+  for (let eventIndex = events.length - 1; eventIndex >= 0 && selected.length < limit; eventIndex--) {
+    const event = events[eventIndex];
+    const source = event.type === 'user_message' ? '用户消息' : event.type === 'turn_instruction' ? '用户引导' : undefined;
+    if (!source) continue;
+    const content = string(event.payload.content);
+    if (!content.trim()) continue;
+    const sentences = splitSentences(redactSensitiveText(content));
+    for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
+      const text = sentences[sentenceIndex];
+      if (!predicate(text)) continue;
+      const key = excerptKey(text);
+      if (!key || hidden.has(key)) continue;
+      hidden.add(key);
+      selected.push({ event, sentenceIndex, text, source });
     }
-    if (type === 'checkpoint_created' && files.size < 10) {
-      const changes = object(payload.checkpoint).files;
+  }
+  return selected.reverse();
+}
+
+function collectUserContext(events: readonly HistoryEvent[], delta: boolean) {
+  const ordered = [...events].sort((left, right) => left.seq - right.seq);
+  const constraints = selectUserExcerpts(
+    ordered, text => constraintPattern.test(text) || correctionPattern.test(text), maxConstraintExcerpts, new Set(),
+  );
+  const originalEvent = delta
+    ? undefined
+    : ordered.find(event => event.type === 'user_message' && string(event.payload.content).trim());
+  const originalContent = originalEvent ? redactSensitiveText(string(originalEvent.payload.content)).trim() : '';
+  const hidden = new Set(constraints.map(item => excerptKey(item.text)).filter(Boolean));
+  if (!delta) {
+    for (const sentence of splitSentences(originalContent)) {
+      const key = excerptKey(sentence);
+      if (key) hidden.add(key);
+    }
+  }
+  const decisions = selectUserExcerpts(
+    ordered,
+    text => decisionPattern.test(text),
+    delta ? maxDeltaDecisionExcerpts : maxDecisionExcerpts,
+    hidden,
+  );
+  return {
+    original: originalEvent && originalContent ? { event: originalEvent, content: originalContent } : undefined,
+    constraints,
+    decisions,
+  };
+}
+
+function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bodyLimit: number) {
+  if (!excerpts.length || maxBytes <= 0) return { text: '', bytes: 0 };
+  const ordered = [...excerpts].sort((left, right) =>
+    left.event.seq - right.event.seq || left.sentenceIndex - right.sentenceIndex);
+  const selected: Array<{ seq: number; sentenceIndex: number; line: string }> = [];
+  let used = 0;
+  for (let index = ordered.length - 1; index >= 0; index--) {
+    const excerpt = ordered[index];
+    const prefix = '\n- [' + excerpt.source + ' #' + excerpt.event.seq + ' · ' + eventTime(excerpt.event.createdAt) + ']：';
+    let body = clipContextText(excerpt.text, bodyLimit, true);
+    let line = prefix + body;
+    if (used + byteLength(line) > maxBytes) {
+      if (selected.length) continue;
+      const room = maxBytes - used - byteLength(prefix);
+      if (room <= 0) continue;
+      body = clipContextText(excerpt.text, Math.min(bodyLimit, room), true);
+      line = prefix + body;
+    }
+    if (!body || used + byteLength(line) > maxBytes) continue;
+    selected.push({ seq: excerpt.event.seq, sentenceIndex: excerpt.sentenceIndex, line });
+    used += byteLength(line);
+  }
+  selected.sort((left, right) => left.seq - right.seq || left.sentenceIndex - right.sentenceIndex);
+  return { text: selected.map(item => item.line).join(''), bytes: used };
+}
+
+function renderConstraintLayer(excerpts: readonly UserExcerpt[], maxBytes: number) {
+  if (!excerpts.length || maxBytes <= 0) return '';
+  const header = '\n\n用户约束与更正摘录（原话，按时间顺序；后续用户消息优先）：';
+  if (byteLength(header) >= maxBytes) return clipContextText(header, maxBytes, true);
+  const fitted = fitExcerptLines(excerpts, maxBytes - byteLength(header), maxExcerptBytes);
+  return fitted.text ? header + fitted.text : '';
+}
+
+function renderTargetLayer(
+  original: { event: HistoryEvent; content: string } | undefined,
+  decisions: readonly UserExcerpt[],
+  maxBytes: number,
+) {
+  if ((!original && !decisions.length) || maxBytes <= 0) return { text: '', originalIncluded: false };
+  const header = '\n\n目标与最新决定：';
+  if (byteLength(header) >= maxBytes) return { text: clipContextText(header, maxBytes, true), originalIncluded: false };
+  const remainingAfterHeader = maxBytes - byteLength(header);
+  const decisionFit = fitExcerptLines(decisions, remainingAfterHeader, maxExcerptBytes);
+  let originalLine = '';
+  let originalIncluded = false;
+  if (original) {
+    const prefix = '\n- 首轮需求 [用户消息 #' + original.event.seq + ' · ' + eventTime(original.event.createdAt) + ']：';
+    const room = remainingAfterHeader - decisionFit.bytes - byteLength(prefix);
+    if (room > 0) {
+      const visible = clipContextText(original.content, room, true);
+      if (visible) {
+        originalLine = prefix + visible;
+        originalIncluded = visible === original.content;
+      }
+    }
+  }
+  return { text: header + originalLine + decisionFit.text, originalIncluded };
+}
+
+function collectChangedFiles(events: readonly HistoryEvent[]) {
+  const files: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown) => {
+    const path = redactSensitiveText(string(value).replace(/\s+/gu, ' ')).trim();
+    if (!path || seen.has(path) || files.length >= maxChangedFiles) return;
+    seen.add(path);
+    files.push(path);
+  };
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.type === 'snapshot_created') add(object(event.payload.snapshot).filePath);
+    if (event.type === 'checkpoint_created') {
+      const changes = object(event.payload.checkpoint).files;
       if (Array.isArray(changes)) {
         for (const change of changes) {
-          const path = string(object(change).filePath);
-          if (path && files.size < 10) files.add(path);
+          const value = typeof change === 'string' ? change : object(change).filePath;
+          add(value);
         }
       }
     }
-    if (type === 'tool_result' && payload.toolName === 'run_project_action' && !verification) {
-      const output = object(payload.output);
-      verification = string(output.summary) || string(payload.summary) || (payload.ok ? '通过' : '未通过');
-    }
-    if (type === 'task_merged' && merges.length < 3) {
-      const paths = Array.isArray(payload.mergedFiles) ? payload.mergedFiles.filter(path => typeof path === 'string').slice(0, 5) : [];
-      const task = object(payload.task);
-      merges.push([paths.join('、'), string(task.summary) || string(task.role)].filter(Boolean).join(' · ') || '已合入');
-    }
-    if ((type === 'task_completed' || type === 'task_discarded') && merges.length < 3) {
-      const task = object(payload.task);
-      const status = type === 'task_discarded' ? '已丢弃' : ({
-        completed: '已完成（未合入）', failed: '失败', cancelled: '已取消',
-      } as Record<string, string>)[string(task.status)] || string(task.status);
-      const detail = string(task.summary) || string(task.errorMessage) || string(task.role);
-      if (status) merges.push([string(task.role), status, detail].filter(Boolean).join(' · '));
+    if (event.type === 'task_merged' && Array.isArray(event.payload.mergedFiles)) {
+      for (const path of event.payload.mergedFiles) add(path);
     }
   }
-  const parts = [
-    files.size ? '修改文件：' + [...files].join('、') : '',
-    verification && '最近验证：' + verification,
-    ...merges.map(merge => '编排合入：' + merge),
-    gitStatus === undefined ? '' : '当前 Git 变更：\n' + (gitStatus || '无'),
-  ].filter(Boolean);
-  return parts.length ? '\n\n执行摘要：\n' + clipContextText(redactSensitiveText(parts.join('\n')), 3_500, true) : '';
+  return files;
 }
 
-/** 交接时只列尚未进入历史终态的后台任务，避免把仍在运行的工作误当成已完成。 */
-function activeTaskSummary(tasks: readonly AgentTaskRecord[]) {
+function collectTaskOutcomes(events: readonly HistoryEvent[]) {
+  const outcomes: string[] = [];
+  for (let index = events.length - 1; index >= 0 && outcomes.length < maxTaskResultEntries; index--) {
+    const event = events[index];
+    if (event.type === 'task_merged') {
+      const paths = Array.isArray(event.payload.mergedFiles)
+        ? event.payload.mergedFiles.filter(path => typeof path === 'string').slice(0, 5)
+          .map(path => sanitizeInline(string(path).replace(/\s+/gu, ' '), 160))
+        : [];
+      const task = object(event.payload.task);
+      const summary = sanitizeInline(string(task.summary) || string(task.role), 180);
+      outcomes.push([paths.join('、'), summary].filter(Boolean).join(' · ') || '已合入');
+    }
+    if (event.type === 'task_completed' || event.type === 'task_discarded') {
+      const task = object(event.payload.task);
+      const rawStatus = string(task.status);
+      const status = event.type === 'task_discarded' ? '已丢弃' : ({
+        completed: '已完成（未合入）', failed: '失败', cancelled: '已取消',
+      } as Record<string, string>)[rawStatus] || sanitizeInline(rawStatus, 60);
+      const detail = sanitizeInline(string(task.summary) || string(task.errorMessage) || string(task.role), 180);
+      const role = sanitizeInline(string(task.role), 100);
+      if (status) outcomes.push([role, status, detail].filter(Boolean).join(' · '));
+    }
+  }
+  return outcomes.reverse();
+}
+
+function collectVerificationResults(events: readonly HistoryEvent[], calls: ReadonlyMap<string, ToolCallInfo>) {
+  const results: VerificationResult[] = [];
+  for (let index = events.length - 1; index >= 0 && results.length < maxVerificationEntries; index--) {
+    const event = events[index];
+    if (event.type !== 'tool_result') continue;
+    const toolName = resultToolName(event, calls);
+    const normalizedTool = toolName.toLowerCase();
+    const command = resultCommand(event, calls);
+    const projectAction = normalizedTool === 'run_project_action';
+    if (!projectAction &&
+        !(shellToolNames.has(normalizedTool) && command && verificationCommandPattern.test(command))) continue;
+    const output = objectValue(event.payload.output);
+    const evaluated = evaluateVerification(event, toolName, output);
+    const rawSummary = string(output.summary) || string(event.payload.summary);
+    results.push({
+      toolName,
+      command,
+      outcome: evaluated.outcome,
+      detail: evaluated.detail,
+      summary: rawSummary.trim() ? sanitizeInline(rawSummary, 180) : '',
+    });
+  }
+  return results.reverse();
+}
+
+function fitTextLines(lines: readonly string[], maxBytes: number, newestFirst = false) {
+  if (!lines.length || maxBytes <= 0) return { text: '', bytes: 0 };
+  const indexes: number[] = [];
+  let used = 0;
+  const order = lines.map((_, index) => index);
+  if (newestFirst) order.reverse();
+  for (const index of order) {
+    const line = lines[index];
+    if (used + byteLength(line) <= maxBytes) {
+      indexes.push(index);
+      used += byteLength(line);
+    } else if (!indexes.length) {
+      const clipped = clipContextText(line, maxBytes, true);
+      if (clipped) return { text: clipped, bytes: byteLength(clipped) };
+    } else break;
+  }
+  if (newestFirst) indexes.sort((left, right) => left - right);
+  return { text: indexes.map(index => lines[index]).join(''), bytes: used };
+}
+
+function renderChangedFileLine(files: readonly string[], maxBytes: number) {
+  if (!files.length || maxBytes <= 0) return '';
+  const prefix = '\n- 改动文件：';
+  if (byteLength(prefix) >= maxBytes) return clipContextText(prefix, maxBytes, true);
+  const shown: string[] = [];
+  let used = byteLength(prefix);
+  let hidden = 0;
+  for (let index = 0; index < files.length; index++) {
+    const path = clipContextText(files[index], 220, true);
+    const separator = shown.length ? '、' : '';
+    if (used + byteLength(separator + path) > maxBytes) {
+      hidden = files.length - index;
+      break;
+    }
+    shown.push(path);
+    used += byteLength(separator + path);
+  }
+  if (!shown.length && files.length) {
+    const room = maxBytes - byteLength(prefix);
+    if (room > 0) shown.push(clipContextText(files[0], room, true));
+    if (files.length > 1) hidden = files.length - 1;
+  }
+  let text = prefix + shown.join('、');
+  if (hidden) {
+    const note = '（另有 ' + hidden + ' 个未显示）';
+    if (byteLength(text + note) <= maxBytes) text += note;
+  }
+  return clipContextText(text, maxBytes, true);
+}
+
+function renderExecutionLayer(
+  events: readonly HistoryEvent[],
+  calls: ReadonlyMap<string, ToolCallInfo>,
+  gitStatus: string | undefined,
+  maxBytes: number,
+) {
+  const files = collectChangedFiles(events);
+  const verifications = collectVerificationResults(events, calls);
+  const tasks = collectTaskOutcomes(events);
+  if (!files.length && !verifications.length && !tasks.length && gitStatus === undefined) return '';
+  const header = '\n\n改动文件与验证结果：';
+  if (maxBytes <= 0) return '';
+  if (byteLength(header) >= maxBytes) return clipContextText(header, maxBytes, true);
+  let remaining = maxBytes - byteLength(header);
+  const sections: string[] = [];
+
+  if (files.length) {
+    const filesBudget = Math.min(remaining, 1_100, Math.max(100, Math.floor(maxBytes * 0.42)));
+    const fileLine = renderChangedFileLine(files, filesBudget);
+    if (fileLine) {
+      sections.push(fileLine);
+      remaining -= byteLength(fileLine);
+    }
+  }
+
+  const taskReserve = tasks.length ? Math.min(700, Math.floor(maxBytes * 0.24), remaining) : 0;
+  if (verifications.length) {
+    const lines = verifications.map(result => {
+      const tool = sanitizeInline(result.toolName || '工具', 80);
+      const command = result.command ? sanitizeInline(result.command.replace(/\s+/gu, ' '), 150) : '';
+      const summary = result.outcome === 'unconfirmed' ? '' : sanitizeInline(result.summary, 180);
+      return '\n- 验证：' + tool + (command ? ' · ' + command : '') + ' · ' + result.detail +
+        (summary ? ' · ' + summary : '');
+    });
+    const fitted = fitTextLines(lines, Math.min(1_200, Math.max(0, remaining - taskReserve)), true);
+    if (fitted.text) {
+      sections.push(fitted.text);
+      remaining -= fitted.bytes;
+    }
+  }
+
+  if (tasks.length) {
+    const lines = tasks.map(task => '\n- 编排结果：' + task);
+    const fitted = fitTextLines(lines, Math.min(700, remaining), true);
+    if (fitted.text) {
+      sections.push(fitted.text);
+      remaining -= fitted.bytes;
+    }
+  }
+
+  if (gitStatus !== undefined && remaining > 0) {
+    const git = clipContextText(redactSensitiveText('\n当前 Git 变更：\n' + (gitStatus || '无')), remaining, true);
+    if (git) sections.push(git);
+  }
+  return header + sections.join('');
+}
+
+function latestTerminalStatus(events: readonly HistoryEvent[]) {
+  let latest: HistoryEvent | undefined;
+  for (const event of events) {
+    if (event.type !== 'turn_completed' && event.type !== 'turn_error') continue;
+    if (!latest || event.seq > latest.seq) latest = event;
+  }
+  if (!latest) return '';
+  if (latest.type === 'turn_completed') {
+    return string(latest.payload.finishReason).toLowerCase() === 'aborted' ? '\n- 上轮状态：上轮已中止。' : '';
+  }
+  const message = sanitizeInline(string(latest.payload.message), 260);
+  const rawCode = latest.payload.code;
+  const code = typeof rawCode === 'number' && Number.isFinite(rawCode)
+    ? String(rawCode)
+    : sanitizeInline(string(rawCode), 40);
+  const codeText = code ? '（错误码 ' + code + '）' : '';
+  return '\n- 上轮状态：上轮异常' + (message ? '：' + message : '') + codeText;
+}
+
+function latestAssistantTodoLines(events: readonly HistoryEvent[]) {
+  let latest: HistoryEvent | undefined;
+  for (const event of events) {
+    if (event.type !== 'assistant_message' || !string(event.payload.content).trim()) continue;
+    if (!latest || event.seq > latest.seq) latest = event;
+  }
+  const content = latest ? redactSensitiveText(string(latest.payload.content)) : '';
+  if (!content) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of content.replace(/\r\n?/gu, '\n').split('\n')) {
+    const cleaned = rawLine.trim().replace(/^[-*+]\s+/u, '').replace(/^\d+[.)]\s+/u, '').trim();
+    if (!cleaned || !assistantTodoPattern.test(cleaned)) continue;
+    const meaningful = cleaned.replace(assistantTodoPattern, '').replace(/[\s:：\-—*#]/gu, '');
+    const key = excerptKey(cleaned);
+    if (!meaningful || !key || seen.has(key)) continue;
+    seen.add(key);
+    const visible = clipContextText(cleaned, maxTodoBytes, true);
+    if (visible) lines.push('\n- 上轮助手报告（未核实）：' + visible);
+    if (lines.length >= maxTodoExcerpts) break;
+  }
+  return lines;
+}
+
+function activeTaskLines(tasks: readonly AgentTaskRecord[]) {
   const active = tasks.filter(task => task.status === 'queued' || task.status === 'running');
-  if (!active.length) return '';
-  const lines = active.slice(0, 12).map(task =>
-    '- ' + task.id + ' · ' + task.role + ' · ' +
-    (task.status === 'queued' ? '排队中' : '执行中') + ' · ' +
-    (task.mode === 'workspace_write' ? '可写' : '只读') +
-    (task.worktreeBranch ? ' · 工作树 ' + task.worktreeBranch : ''));
-  if (active.length > lines.length) lines.push('- 另有 ' + (active.length - lines.length) + ' 个后台任务');
-  return '\n\n后台任务（仍在运行，结果会在下一轮交接中补充）：\n' + lines.join('\n');
+  const shown = active.slice(0, 12).map(task => {
+    const raw = task.id + ' · ' + task.role + ' · ' +
+      (task.status === 'queued' ? '排队中' : '执行中') + ' · ' +
+      (task.mode === 'workspace_write' ? '可写' : '只读') +
+      (task.worktreeBranch ? ' · 工作树 ' + task.worktreeBranch : '');
+    return '- ' + sanitizeInline(raw, 240);
+  });
+  return { lines: shown, total: active.length };
+}
+
+function renderStatusLayer(events: readonly HistoryEvent[], tasks: readonly AgentTaskRecord[], maxBytes: number) {
+  const terminal = latestTerminalStatus(events);
+  const todos = latestAssistantTodoLines(events);
+  const active = activeTaskLines(tasks);
+  if (!terminal && !todos.length && !active.total) return '';
+  const header = '\n\n未完成事项与上轮状态：';
+  if (maxBytes <= 0) return '';
+  if (byteLength(header) >= maxBytes) return clipContextText(header, maxBytes, true);
+  let remaining = maxBytes - byteLength(header);
+  const sections: string[] = [];
+
+  let terminalText = '';
+  if (terminal && remaining > 0) {
+    terminalText = clipContextText(terminal, Math.min(400, remaining), true);
+    remaining -= byteLength(terminalText);
+  }
+
+  const activeReserve = active.total ? Math.min(500, Math.floor(remaining * 0.45)) : 0;
+  let todoText = '';
+  if (todos.length && remaining > 0) {
+    const fitted = fitTextLines(todos, Math.min(1_400, Math.max(0, remaining - activeReserve)), false);
+    todoText = fitted.text;
+    remaining -= fitted.bytes;
+  }
+
+  if (active.total && remaining > 0) {
+    const prefix = '\n后台任务（仍在运行，结果会在下一轮交接中补充）：';
+    if (remaining > byteLength(prefix)) {
+      const selected: string[] = [];
+      let used = byteLength(prefix);
+      for (const line of active.lines) {
+        if (used + byteLength('\n' + line) > remaining) break;
+        selected.push('\n' + line);
+        used += byteLength('\n' + line);
+      }
+      let activeText = prefix + selected.join('');
+      const hidden = Math.max(0, active.total - selected.length);
+      const hiddenLine = hidden ? '\n- 另有 ' + hidden + ' 个后台任务' : '';
+      if (hiddenLine && byteLength(activeText + hiddenLine) <= remaining) activeText += hiddenLine;
+      else if (!selected.length) {
+        const partial = clipContextText('\n' + (active.lines[0] ?? ''), remaining - byteLength(prefix), true);
+        activeText = prefix + partial;
+      }
+      sections.push(activeText);
+      remaining -= byteLength(activeText);
+    }
+  }
+
+  if (terminalText) sections.push(terminalText);
+  if (todoText) sections.push(todoText);
+  return header + sections.join('');
 }
 
 type AttachmentEntry = { kind: '图片' | '文件'; name: string; mime: string; round: number; count: number };
@@ -150,15 +704,17 @@ export function attachmentMime(value: string) {
 
 /** 历史附件只交接名称、类型、来源轮次和数量，不复制字节，也不把本机路径带入新引擎。 */
 function attachmentSummary(events: HistoryEvent[], relevant = events) {
+  const orderedEvents = [...events].sort((left, right) => left.seq - right.seq);
+  const orderedRelevant = [...relevant].sort((left, right) => left.seq - right.seq);
   const rounds = new Map<number, number>();
   let round = 0;
-  for (const event of events) {
+  for (const event of orderedEvents) {
     if (event.type === 'user_message') rounds.set(event.seq, ++round);
   }
   const entries = new Map<string, AttachmentEntry>();
   let total = 0;
   const add = (kind: AttachmentEntry['kind'], rawName: string, rawMime: string, sourceRound: number) => {
-    const name = attachmentName(rawName);
+    const name = attachmentName(redactSensitiveText(rawName));
     if (!name) return;
     const mime = attachmentMime(rawMime);
     const key = sourceRound + '\0' + kind + '\0' + name + '\0' + mime;
@@ -167,8 +723,8 @@ function attachmentSummary(events: HistoryEvent[], relevant = events) {
     else entries.set(key, { kind, name, mime, round: sourceRound, count: 1 });
     total++;
   };
-  for (let index = relevant.length - 1; index >= 0; index--) {
-    const event = relevant[index];
+  for (let index = orderedRelevant.length - 1; index >= 0; index--) {
+    const event = orderedRelevant[index];
     if (event.type !== 'user_message') continue;
     const sourceRound = rounds.get(event.seq) ?? 0;
     const metas = Array.isArray(event.payload.attachments) ? event.payload.attachments : [];
@@ -190,8 +746,29 @@ function attachmentSummary(events: HistoryEvent[], relevant = events) {
     '- ' + (item.round ? '第 ' + item.round + ' 轮 · ' : '') + item.name + '（' + item.kind +
     (item.mime ? '，' + item.mime : '') + (item.count > 1 ? ' ×' + item.count : '') + '）');
   if (total > shownCount) lines.push('- 另有 ' + (total - shownCount) + ' 个附件未列出');
-  return '\n\n历史附件（仅清单，按来源轮次区分；不会自动重新发送）：\n' + lines.join('\n') +
-    '\n如需目标 Agent 读取某个旧附件，可在切换卡中明确选择后随下一条消息交接，或在当前消息中重新附加。';
+  return '\n\n历史附件（按来源轮次区分）：\n' + lines.join('\n') +
+    '\n旧附件仅保留引用清单，不会自动重传；如本轮确实需要读取某个缺失附件，请提示用户重新附上。';
+}
+
+function isVerificationToolResult(event: HistoryEvent, calls: ReadonlyMap<string, ToolCallInfo>) {
+  if (event.type !== 'tool_result') return false;
+  const toolName = resultToolName(event, calls).toLowerCase();
+  if (toolName === 'run_project_action') return true;
+  if (!shellToolNames.has(toolName)) return false;
+  const command = resultCommand(event, calls);
+  return Boolean(command && verificationCommandPattern.test(command));
+}
+
+function changesContext(event: HistoryEvent, calls: ReadonlyMap<string, ToolCallInfo>) {
+  return dialogue(event) ||
+    event.type === 'task_merged' ||
+    event.type === 'task_completed' ||
+    event.type === 'task_discarded' ||
+    event.type === 'snapshot_created' ||
+    event.type === 'checkpoint_created' ||
+    event.type === 'turn_error' ||
+    (event.type === 'turn_completed' && string(event.payload.finishReason).toLowerCase() === 'aborted') ||
+    isVerificationToolResult(event, calls);
 }
 
 export class HandoffBuilder {
@@ -203,23 +780,29 @@ export class HandoffBuilder {
   }
 
   mode(session: Pick<Session, 'summaryText'>, binding: SessionHarnessBinding | undefined, events: HistoryEvent[]): HandoffMode {
-    const previous = events.findLast(changesContext)?.seq ?? 0;
+    const calls = buildToolCallIndex(events);
+    const previous = events.reduce(
+      (latest, event) => changesContext(event, calls) ? Math.max(latest, event.seq) : latest, 0,
+    );
     if (binding?.externalSessionId) return binding.lastSyncedSeq >= previous ? 'resume' : 'delta_handoff';
-    return events.some(event => dialogue(event) || event.type === 'task_merged') || session.summaryText ? 'full_handoff' : 'none';
+    return events.some(event => changesContext(event, calls)) || session.summaryText ? 'full_handoff' : 'none';
   }
 
   build(session: Pick<Session, 'summaryText' | 'compactedBeforeSeq'>, binding: SessionHarnessBinding | undefined,
     events: HistoryEvent[], gitStatus?: string, maxBytes = this.maxBytes,
     historyLookup = true, workflowOrigins: readonly WorkflowReportOrigin[] = [],
     activeTasks: readonly AgentTaskRecord[] = []): { mode: HandoffMode; prefix?: string } {
-    const currentEvents = filterCurrentWorkflowReports(events, workflowOrigins);
+    const currentEvents = filterCurrentWorkflowReports(events, workflowOrigins)
+      .slice().sort((left, right) => left.seq - right.seq);
     const mode = this.mode(session, binding, currentEvents);
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
     const relevant = delta ? currentEvents.filter(event => event.seq > binding!.lastSyncedSeq) : currentEvents;
+    const calls = buildToolCallIndex(currentEvents);
+    const userContext = collectUserContext(relevant, delta);
     const allMessages = relevant.filter(dialogue);
-    const original = delta ? undefined : allMessages.find(event => event.type === 'user_message');
-    const candidates = allMessages.filter(event => event !== original);
+    const original = delta ? undefined : userContext.original;
+    const candidates = allMessages.filter(event => event.seq !== original?.event.seq);
     let messages = candidates;
     if (!delta) {
       const uncompacted = candidates.filter(event => event.seq > (session.compactedBeforeSeq ?? 0));
@@ -234,28 +817,56 @@ export class HandoffBuilder {
     if (budget === 0) return { mode };
     const headingBytes = Buffer.byteLength(heading);
     if (headingBytes >= budget) return { mode, prefix: clipContextText(heading, budget, true) };
-    let available = budget - headingBytes;
+    const totalAvailable = budget - headingBytes;
+    let remaining = totalAvailable;
+    const lookupReserve = Math.min(totalAvailable, delta ? 180 : 260);
+    const sections: string[] = [];
+    const layerBudget = (share: number, cap: number) => Math.min(
+      cap,
+      Math.floor(totalAvailable * share),
+      Math.max(0, remaining - lookupReserve),
+    );
+    const append = (section: string, allocated: number) => {
+      if (!section || allocated <= 0) return;
+      const safe = clipContextText(redactSensitiveText(section), allocated, true);
+      if (!safe) return;
+      sections.push(safe);
+      remaining -= byteLength(safe);
+    };
     const take = (value: string, share: number, cap: number) => {
-      if (!value || available <= 0) return '';
+      if (!value) return '';
+      const allocated = layerBudget(share, cap);
+      if (allocated <= 0) return '';
       // 必须先对完整字段脱敏再裁剪，避免长凭据被截断后绕过敏感字段识别。
-      const clipped = clipContextText(redactSensitiveText(value), Math.min(cap, Math.floor(available * share)), true);
-      available -= Buffer.byteLength(clipped);
+      const clipped = clipContextText(redactSensitiveText(value), allocated, true);
+      if (clipped) remaining -= byteLength(clipped);
       return clipped;
     };
-    const originalContent = original ? redactSensitiveText(string(original.payload.content)) : '';
-    const anchorRaw = original ? '\n首轮需求 #' + original.seq + '：' + originalContent : '';
-    const anchor = take(anchorRaw, 0.18, 3_200);
-    const summary = take(!delta && session.summaryText ? '\n历史摘要：\n' + session.summaryText : '', 0.14, 4_000);
-    // 增量交接优先让新增对话拿到预算，避免执行摘要和附件清单挤掉用户刚补充的关键约束。
-    const evidence = take(executionSummary(relevant, gitStatus), delta ? 0.12 : 0.22, 3_500);
-    const background = take(activeTaskSummary(activeTasks), 0.14, 1_800);
-    const attachments = take(attachmentSummary(events, relevant), delta ? 0.10 : 0.18, 2_400);
-    const lookupReserve = Math.min(available, delta ? 180 : 260);
-    let remaining = Math.max(0, available - lookupReserve);
+
+    const constraintBudget = layerBudget(0.16, 3_200);
+    append(renderConstraintLayer(userContext.constraints, constraintBudget), constraintBudget);
+
+    const targetBudget = layerBudget(0.18, 3_600);
+    const target = renderTargetLayer(original, userContext.decisions, targetBudget);
+    append(target.text, targetBudget);
+
+    const executionBudget = layerBudget(delta ? 0.14 : 0.18, 3_200);
+    append(renderExecutionLayer(relevant, calls, gitStatus, executionBudget), executionBudget);
+
+    const statusBudget = layerBudget(0.12, 2_200);
+    append(renderStatusLayer(relevant, activeTasks, statusBudget), statusBudget);
+
+    const summary = take(!delta && session.summaryText ? '\n\n历史摘要：\n' + session.summaryText : '', 0.10, 2_800);
+    if (summary) sections.push(summary);
+    const attachments = take(attachmentSummary(events, relevant), delta ? 0.08 : 0.10, 1_800);
+    if (attachments) sections.push(attachments);
+
     const included = new Set<number>();
-    if (original && originalContent.trim() && anchor.endsWith(originalContent)) included.add(original.seq);
-    const lines: string[] = [];
-    for (let index = messages.length - 1; index >= 0 && remaining > 80; index--) {
+    if (original && target.originalIncluded) included.add(original.event.seq);
+    let dialogueBudget = Math.max(0, remaining - lookupReserve);
+    const lines: Array<{ index: number; line: string }> = [];
+    let sawLatest = false;
+    for (let index = messages.length - 1; index >= 0 && dialogueBudget > 0; index--) {
       const event = messages[index];
       const explicitWorkflow = string(event.payload.sourceKind) === 'workflow' || Boolean(string(event.payload.workflowRunId));
       const turnId = string(event.payload.turnId);
@@ -266,22 +877,36 @@ export class HandoffBuilder {
       const label = '\n' + roleLabel + ' #' + event.seq + '：';
       const content = redactSensitiveText(string(event.payload.content)).trim();
       if (!content) continue;
-      const contentBudget = remaining - Buffer.byteLength(label);
+      const latest = !sawLatest;
+      sawLatest = true;
+      const maxContent = latest
+        ? maxLatestMessage
+        : event.type === 'assistant_message' ? maxAssistantMessage : maxUserMessage;
+      const contentBudget = Math.min(maxContent, dialogueBudget - byteLength(label));
       if (contentBudget <= 0) break;
-      const visible = clipContextText(content, Math.min(contentBudget, maxSingleMessage), true);
+      const visible = clipContextText(content, contentBudget, true);
+      if (!visible) break;
       if (visible === content) included.add(event.seq);
       const line = label + visible;
-      lines.push(line);
-      remaining -= Buffer.byteLength(line);
+      lines.push({ index, line });
+      dialogueBudget -= byteLength(line);
     }
-    const omitted = allMessages.filter(event => !included.has(event.seq) && string(event.payload.content).trim());
+    lines.sort((left, right) => left.index - right.index);
+    const dialogueText = lines.map(item => item.line).join('');
+    if (dialogueText) {
+      sections.push(dialogueText);
+      remaining -= byteLength(dialogueText);
+    }
+    const omitted = allMessages
+      .filter(event => !included.has(event.seq) && string(event.payload.content).trim())
+      .sort((left, right) => left.seq - right.seq);
     const first = omitted[0]?.seq;
     const last = omitted.at(-1)?.seq;
     // 只有目标引擎确实能拿到 read_session_history 工具时才提示按序号回查。
     const lookupRaw = first === undefined ? '' : '\n\n' + (historyLookup
       ? '历史有省略，可用 read_session_history 按序号回查 #' + first + (last === first ? '。' : ' 至 #' + last + '。')
       : '历史有省略：更早的对话未包含在本次交接中。');
-    const lookup = lookupRaw ? clipContextText(lookupRaw, lookupReserve, true) : '';
-    return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + background + attachments + lookup };
+    const lookup = lookupRaw ? clipContextText(lookupRaw, Math.min(remaining, lookupReserve), false) : '';
+    return { mode, prefix: heading + sections.join('') + lookup };
   }
 }

@@ -10,6 +10,8 @@ import type {
   ChatEntry,
   HandoffFallbackReason,
   HandoffMode,
+  HarnessHandoffOutcome,
+  HarnessHandoffResultPayload,
   HarnessId,
   HarnessInfo,
   SessionEventRecord,
@@ -31,8 +33,8 @@ export function harnessResumeFallbackEntry(
   message?: string
 ): ChatEntry {
   const fallback = reason === "context_window"
-    ? "目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。"
-    : "引擎未能续接原会话，已新建引擎会话并使用本地交接上下文。";
+    ? "目标模型无法容纳原线程上下文，已改用新线程并发送精简交接上下文。"
+    : "引擎未能续接原线程，已新建引擎线程并使用本地交接上下文。";
   return {
     id: `harness-resume-fallback-${turnId}`,
     role: "system",
@@ -642,22 +644,320 @@ export function resolveHarnessDisplayMeta(
   };
 }
 
-/** 解析切换引擎时的 Handoff 模式中文说明 */
+/** 菜单里的切换能力提示。这里只描述将要发生什么，不代表结果已经发生。 */
 export function resolveHandoffModeLabel(mode?: HandoffMode | string): {
   label: string;
   desc: string;
 } {
   switch (mode) {
     case "resume":
-      return { label: "断点续接", desc: "继续该引擎原会话，不重复注入历史；其他引擎会话保持不变" };
+      return { label: "可续接原线程", desc: "继续该 Agent 原线程，不重复带入历史" };
     case "delta_handoff":
-      return { label: "增量交接", desc: "复用该引擎原会话，只补切换期间的新增对话、执行摘要与 Git 变更；旧附件不会自动重发" };
+      return { label: "可续接原线程", desc: "继续该 Agent 原线程，并自动补齐切换期间的新增上下文" };
     case "full_handoff":
-      return { label: "全量交接", desc: "为首次使用的目标引擎注入摘要、近期对话与执行摘要；旧附件只列清单，不会自动重发" };
+      return { label: "带入上下文", desc: "切换时将自动带入关键约束、最新决定与未完成事项" };
     case "none":
     default:
-      return { label: "全新起步", desc: "当前无历史上下文，直接以目标引擎开启" };
+      return { label: "直接切换", desc: "当前没有历史上下文，直接切换到目标 Agent" };
   }
+}
+
+export interface HarnessSwitchDisplay {
+  outcome: HarnessHandoffOutcome | "pending";
+  label: string;
+  detail: string;
+}
+
+/**
+ * 时间线切换条的唯一文案出口。只有送达结果事件才能给出完成态；
+ * 无结果事件的历史记录最多显示中性的「已选择」。
+ */
+export function resolveHarnessSwitchResultLabel(
+  info: NonNullable<ChatEntry["harnessSwitch"]>,
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+): HarnessSwitchDisplay {
+  const result = info.result;
+  if (!result) {
+    const target = resolveHarnessDisplayMeta(info.toHarness, harnesses).shortLabel;
+    return {
+      outcome: "pending",
+      label: `已选择 ${target}`,
+      detail: `已选择 ${target}，目标 Agent 确认收到首条消息后显示实际衔接结果`
+    };
+  }
+
+  const outcome: HarnessHandoffOutcome = result.fallbackReason || result.receiverChanged
+    ? "new_thread"
+    : result.outcome === "resumed" || result.outcome === "new_thread" || result.outcome === "switched"
+      ? result.outcome
+      : "switched";
+  if (outcome === "resumed") {
+    return {
+      outcome,
+      label: "已续接原线程",
+      detail: "目标 Agent 已确认收到消息，并已在原线程中继续"
+    };
+  }
+  if (outcome === "new_thread") {
+    const contextInjected = result.contextInjected === true;
+    if (!contextInjected) {
+      return {
+        outcome,
+        label: "已新开线程",
+        detail: result.fallbackReason === "resume_failed"
+          ? "原线程续接失败，已新开线程"
+          : result.fallbackReason === "context_window"
+            ? "原线程上下文放不下，已新开线程"
+            : result.receiverChanged
+              ? "接收方配置已变化，已新开线程"
+              : "目标 Agent 已确认收到消息，并已新开线程"
+      };
+    }
+    return {
+      outcome,
+      label: "已新开线程并带入上下文",
+      detail: result.fallbackReason === "resume_failed"
+        ? "原线程续接失败，已新开线程并带入上下文"
+        : result.fallbackReason === "context_window"
+          ? "原线程上下文放不下，已新开线程并带入上下文"
+          : result.receiverChanged
+            ? "接收方配置已变化，已新开线程并带入上下文"
+            : "目标 Agent 已确认收到消息，并已新开线程带入上下文"
+    };
+  }
+  return {
+    outcome: "switched",
+    label: "已切换",
+    detail: "目标 Agent 已确认收到消息"
+  };
+}
+
+function sameHarnessHandoffResult(
+  left: HarnessHandoffResultPayload,
+  right: HarnessHandoffResultPayload
+): boolean {
+  return left.sessionId === right.sessionId
+    && left.turnId === right.turnId
+    && left.fromHarness === right.fromHarness
+    && left.toHarness === right.toHarness
+    && left.modelId === right.modelId
+    && left.providerId === right.providerId
+    && left.handoffMode === right.handoffMode
+    && left.outcome === right.outcome
+    && left.contextInjected === right.contextInjected
+    && left.fallbackReason === right.fallbackReason
+    && left.receiverChanged === right.receiverChanged
+    && left.handoffId === right.handoffId
+    && left.selectionEventId === right.selectionEventId;
+}
+
+function sameHarnessHandoffIdentity(
+  left: HarnessHandoffResultPayload,
+  right: HarnessHandoffResultPayload
+): boolean {
+  if (left.handoffId && right.handoffId) return left.handoffId === right.handoffId;
+  if (left.selectionEventId && right.selectionEventId) {
+    return left.selectionEventId === right.selectionEventId;
+  }
+  if (left.handoffId || right.handoffId || left.selectionEventId || right.selectionEventId) {
+    return false;
+  }
+  return left.turnId === right.turnId;
+}
+
+function matchesHarnessSwitchResult(
+  entry: ChatEntry,
+  info: NonNullable<ChatEntry["harnessSwitch"]>,
+  result: HarnessHandoffResultPayload
+): boolean {
+  if (info.resultOnly) return false;
+  if (info.handoffId && result.handoffId) return info.handoffId === result.handoffId;
+  const selectionEventId = result.selectionEventId;
+  return Boolean(selectionEventId && (info.selectionEventId ?? entry.id) === selectionEventId);
+}
+
+function attachHarnessHandoffResult(entry: ChatEntry, result: HarnessHandoffResultPayload): ChatEntry {
+  const info = entry.harnessSwitch;
+  if (!info || (info.result && sameHarnessHandoffResult(info.result, result))) return entry;
+  return {
+    ...entry,
+    harnessSwitch: {
+      ...info,
+      ...(result.handoffId ? { handoffId: result.handoffId } : {}),
+      ...(result.selectionEventId ? { selectionEventId: result.selectionEventId } : {}),
+      fromHarness: result.fromHarness,
+      toHarness: result.toHarness,
+      ...(result.modelId || info.modelId ? { modelId: result.modelId || info.modelId } : {}),
+      ...(result.providerId !== undefined || info.providerId !== undefined
+        ? { providerId: result.providerId ?? info.providerId } : {}),
+      handoffMode: result.handoffMode,
+      ...(result.receiverChanged || info.receiverChanged ? { receiverChanged: true } : {}),
+      result
+    }
+  };
+}
+
+function harnessHandoffResultEntryId(result: HarnessHandoffResultPayload): string {
+  return `harness-handoff-result-${result.handoffId ?? result.selectionEventId ?? result.turnId}`;
+}
+
+/** 应用一条已送达结果；存在同 handoffId/selectionEventId 的选择项时原地更新。 */
+export function applyHarnessHandoffResult(
+  entries: readonly ChatEntry[],
+  result: HarnessHandoffResultPayload,
+  options: { appendIfMissing?: boolean; createdAt?: string; eventSeq?: number } = {}
+): ChatEntry[] {
+  let matchIndex = -1;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const info = entry.harnessSwitch;
+    if (info && matchesHarnessSwitchResult(entry, info, result)) {
+      matchIndex = index;
+      break;
+    }
+  }
+  if (matchIndex >= 0) {
+    const current = entries[matchIndex];
+    const updated = attachHarnessHandoffResult(current, result);
+    return updated === current ? [...entries] : entries.map((entry, index) => index === matchIndex ? updated : entry);
+  }
+
+  let resultOnlyIndex = -1;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const info = entry.harnessSwitch;
+    if (info?.resultOnly && info.result && sameHarnessHandoffIdentity(info.result, result)) {
+      resultOnlyIndex = index;
+      break;
+    }
+  }
+  if (resultOnlyIndex >= 0) {
+    const current = entries[resultOnlyIndex];
+    const updated = attachHarnessHandoffResult(current, result);
+    return updated === current
+      ? [...entries]
+      : entries.map((entry, index) => index === resultOnlyIndex ? updated : entry);
+  }
+
+  if (options.appendIfMissing === false) return [...entries];
+  const fromLabel = resolveHarnessDisplayMeta(result.fromHarness).shortLabel;
+  const toLabel = resolveHarnessDisplayMeta(result.toHarness).shortLabel;
+  const entry: ChatEntry = {
+    id: harnessHandoffResultEntryId(result),
+    role: "system",
+    type: "harness_switched",
+    content: `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+    harnessSwitch: {
+      ...(result.handoffId ? { handoffId: result.handoffId } : {}),
+      ...(result.selectionEventId ? { selectionEventId: result.selectionEventId } : {}),
+      fromHarness: result.fromHarness,
+      toHarness: result.toHarness,
+      ...(result.modelId ? { modelId: result.modelId } : {}),
+      ...(result.providerId !== undefined ? { providerId: result.providerId } : {}),
+      handoffMode: result.handoffMode,
+      ...(result.receiverChanged ? { receiverChanged: true } : {}),
+      result,
+      resultOnly: true
+    },
+    toolCalls: [],
+    approvals: [],
+    ...(options.createdAt ? { createdAt: options.createdAt } : {}),
+    ...(typeof options.eventSeq === "number" ? { eventSeq: options.eventSeq } : {})
+  };
+  // 分页首屏暂时缺少选择事件时，结果条仍应出现在本轮用户消息之前，而不是助手回复之后。
+  if (result.turnId) {
+    const insertion = entries.findIndex((candidate) =>
+      candidate.turnId === result.turnId && (candidate.role === "user" || candidate.role === "assistant")
+    );
+    if (insertion >= 0) return [...entries.slice(0, insertion), entry, ...entries.slice(insertion)];
+  }
+  return [...entries, entry];
+}
+
+/** 供工作台判断结果应更新已加载页，还是作为独立结果条加入当前 live 列表。 */
+export function hasHarnessHandoffMatch(
+  entries: readonly ChatEntry[],
+  result: HarnessHandoffResultPayload
+): boolean {
+  return entries.some((entry) => {
+    const info = entry.harnessSwitch;
+    return Boolean(info && matchesHarnessSwitchResult(entry, info, result));
+  });
+}
+
+/**
+ * 合并选择事件与结果事件分属不同历史页时的投影：把独立结果并入最早可确定的选择项，
+ * 并去掉重复的独立结果条。
+ */
+export function mergeHarnessHandoffEntries(entries: readonly ChatEntry[]): ChatEntry[] {
+  const working = [...entries];
+  const removed = new Set<number>();
+
+  // 同一 handoffId 是同一个切换动作；历史页与实时 SSE 重叠时只保留最早一项，并合入后到结果。
+  const selectionByHandoff = new Map<string, number>();
+  for (let index = 0; index < working.length; index++) {
+    const info = working[index].harnessSwitch;
+    if (!info?.handoffId || info.resultOnly) continue;
+    const primaryIndex = selectionByHandoff.get(info.handoffId);
+    if (primaryIndex === undefined) {
+      selectionByHandoff.set(info.handoffId, index);
+      continue;
+    }
+    let primary = working[primaryIndex];
+    if (info.result) primary = attachHarnessHandoffResult(primary, info.result);
+    if (!primary.harnessSwitch?.selectionEventId && info.selectionEventId) {
+      primary = {
+        ...primary,
+        harnessSwitch: { ...primary.harnessSwitch!, selectionEventId: info.selectionEventId }
+      };
+    }
+    working[primaryIndex] = primary;
+    removed.add(index);
+  }
+
+  const standaloneIndexes: number[] = [];
+  for (let index = 0; index < working.length; index++) {
+    if (removed.has(index)) continue;
+    const entry = working[index];
+    const info = entry.harnessSwitch;
+    if (!info?.resultOnly || !info.result) continue;
+    const result = info.result;
+    let matchIndex = -1;
+    for (let candidate = 0; candidate < working.length; candidate++) {
+      if (candidate === index || removed.has(candidate)) continue;
+      const candidateEntry = working[candidate];
+      const candidateInfo = candidateEntry.harnessSwitch;
+      if (!candidateInfo || !matchesHarnessSwitchResult(candidateEntry, candidateInfo, result)) continue;
+      if (matchIndex < 0 || (candidate < index && (matchIndex > index || candidate > matchIndex))) {
+        matchIndex = candidate;
+      }
+    }
+    if (matchIndex >= 0) {
+      const updated = attachHarnessHandoffResult(working[matchIndex], result);
+      if (matchIndex > index) {
+        // 历史页的结果条比后到的实时选择更接近真实事件位置；迁移选择到该位置，
+        // 否则合并后会把它挪到本轮回复之后。
+        working[index] = updated;
+        removed.add(matchIndex);
+      } else {
+        working[matchIndex] = updated;
+        removed.add(index);
+      }
+      continue;
+    }
+    const duplicateIndex = standaloneIndexes.find((candidate) => {
+      if (removed.has(candidate)) return false;
+      const candidateResult = working[candidate].harnessSwitch?.result;
+      return candidateResult ? sameHarnessHandoffIdentity(candidateResult, result) : false;
+    });
+    if (duplicateIndex !== undefined) {
+      working[duplicateIndex] = attachHarnessHandoffResult(working[duplicateIndex], result);
+      removed.add(index);
+    } else {
+      standaloneIndexes.push(index);
+    }
+  }
+  return removed.size ? working.filter((_, index) => !removed.has(index)) : [...entries];
 }
 
 export interface HarnessChoiceGroup {
@@ -676,8 +976,8 @@ export function groupHarnessChoices(
   const others = harnesses.filter((item) => item.id !== activeHarness);
   if (!options) {
     return [
-      ...(current.length ? [{ key: "current" as const, label: "当前引擎", items: current }] : []),
-      ...(others.length ? [{ key: "all" as const, label: "切换执行引擎", items: others }] : [])
+      ...(current.length ? [{ key: "current" as const, label: "当前 Agent", items: current }] : []),
+      ...(others.length ? [{ key: "all" as const, label: "切换 Agent", items: others }] : [])
     ];
   }
   const modes = new Map(options.map((item) => [item.harnessId, item.mode]));
@@ -691,10 +991,10 @@ export function groupHarnessChoices(
     return mode === "none" || mode === undefined;
   });
   return [
-    ...(current.length ? [{ key: "current" as const, label: "当前引擎", items: current }] : []),
-    ...(resumable.length ? [{ key: "resumable" as const, label: "已有原会话 · 可续接", items: resumable }] : []),
-    ...(handoff.length ? [{ key: "handoff" as const, label: "首次交给此引擎 · 精简历史交接", items: handoff }] : []),
-    ...(fresh.length ? [{ key: "fresh" as const, label: "全新起步", items: fresh }] : [])
+    ...(current.length ? [{ key: "current" as const, label: "当前 Agent", items: current }] : []),
+    ...(resumable.length ? [{ key: "resumable" as const, label: "可续接原线程", items: resumable }] : []),
+    ...(handoff.length ? [{ key: "handoff" as const, label: "切换并带入上下文", items: handoff }] : []),
+    ...(fresh.length ? [{ key: "fresh" as const, label: "直接切换", items: fresh }] : [])
   ];
 }
 
@@ -935,6 +1235,58 @@ function normalizeImportSource(raw: unknown): ChatEntry["importSource"] {
   };
 }
 
+function normalizeHarnessHandoffResult(
+  raw: Record<string, unknown>,
+  sessionId: string | undefined
+): HarnessHandoffResultPayload | null {
+  const resolvedSessionId =
+    typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId.trim() : sessionId;
+  const turnId = typeof raw.turnId === "string" ? raw.turnId.trim() : "";
+  const fromHarness = typeof raw.fromHarness === "string" ? raw.fromHarness.trim() : "";
+  const toHarness = typeof raw.toHarness === "string" ? raw.toHarness.trim() : "";
+  if (
+    !resolvedSessionId
+    || !turnId
+    || !fromHarness
+    || !toHarness
+    || typeof raw.modelId !== "string"
+  ) {
+    return null;
+  }
+  if (raw.outcome !== "resumed" && raw.outcome !== "new_thread" && raw.outcome !== "switched") {
+    return null;
+  }
+  const fallbackReason = raw.fallbackReason === "resume_failed" || raw.fallbackReason === "context_window"
+    ? raw.fallbackReason
+    : typeof raw.fallbackReason === "string" && raw.fallbackReason.trim()
+      ? "resume_failed"
+      : undefined;
+  const handoffId = typeof raw.handoffId === "string" && raw.handoffId.trim()
+    ? raw.handoffId.trim()
+    : undefined;
+  const selectionEventId = typeof raw.selectionEventId === "string" && raw.selectionEventId.trim()
+    ? raw.selectionEventId.trim()
+    : undefined;
+  const providerId = typeof raw.providerId === "string" && raw.providerId.trim()
+    ? raw.providerId.trim()
+    : undefined;
+  return {
+    sessionId: resolvedSessionId,
+    turnId,
+    fromHarness: fromHarness as HarnessId,
+    toHarness: toHarness as HarnessId,
+    modelId: raw.modelId.trim(),
+    ...(providerId ? { providerId } : {}),
+    handoffMode: normalizeHandoffMode(raw.handoffMode),
+    outcome: raw.outcome,
+    contextInjected: raw.contextInjected === true,
+    ...(fallbackReason ? { fallbackReason } : {}),
+    ...(raw.receiverChanged === true ? { receiverChanged: true as const } : {}),
+    ...(handoffId ? { handoffId } : {}),
+    ...(selectionEventId ? { selectionEventId } : {})
+  };
+}
+
 /** 归并历史事件记录为聊天消息流条目（支持多 Harness 徽标与切换分隔卡投影） */
 export function projectEventsToChatEntries(
   events: readonly SessionEventRecord[],
@@ -1024,9 +1376,14 @@ export function projectEventsToChatEntries(
         typeof p.toHarness === "string" ? p.toHarness : undefined
       );
       const modelId = typeof p.modelId === "string" && p.modelId.trim() ? p.modelId.trim() : undefined;
+      const providerId = typeof p.providerId === "string" && p.providerId.trim()
+        ? p.providerId.trim()
+        : undefined;
+      const handoffId = typeof p.handoffId === "string" && p.handoffId.trim()
+        ? p.handoffId.trim()
+        : undefined;
       const handoffMode = normalizeHandoffMode(p.handoffMode);
       const receiverChanged = p.receiverChanged === true;
-      const fromLabel = resolveHarnessDisplayMeta(fromHarness, harnesses).shortLabel;
       const toLabel = resolveHarnessDisplayMeta(toHarness, harnesses).shortLabel;
       entries.push({
         id: ev.id,
@@ -1034,11 +1391,14 @@ export function projectEventsToChatEntries(
         type: "harness_switched",
         content: receiverChanged
           ? `「${toLabel}」的接收方身份已变化，下一条消息将重新交接`
-          : `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+          : `已选择「${toLabel}」`,
         harnessSwitch: {
+          ...(handoffId ? { handoffId } : {}),
+          selectionEventId: ev.id,
           fromHarness,
           toHarness,
           modelId,
+          ...(providerId ? { providerId } : {}),
           handoffMode,
           ...(receiverChanged ? { receiverChanged: true } : {})
         },
@@ -1047,6 +1407,17 @@ export function projectEventsToChatEntries(
         eventSeq: ev.seq,
         createdAt: ev.createdAt
       });
+      continue;
+    }
+
+    if (ev.type === "harness_handoff_result") {
+      const result = normalizeHarnessHandoffResult(p, ev.sessionId);
+      if (!result) continue;
+      const next = applyHarnessHandoffResult(entries, result, {
+        createdAt: ev.createdAt,
+        eventSeq: ev.seq
+      });
+      entries.splice(0, entries.length, ...next);
       continue;
     }
 
@@ -1330,14 +1701,14 @@ export function projectEventsToChatEntries(
   }
 
   // 对已结束轮次内仍无 approval_resolved 的遗留待审批事件自动收敛，避免重放产生永久 pending 僵尸卡
-  if (endedEntries.size > 0) {
-    return entries.map((entry) => {
+  const projected = endedEntries.size > 0
+    ? entries.map((entry) => {
       if (!endedEntries.has(entry)) return entry;
       return settleEndedTurnTraces(settleEndedTurnApprovals(entry));
-    });
-  }
+    })
+    : entries;
 
-  return entries;
+  return mergeHarnessHandoffEntries(projected);
 }
 
 /**

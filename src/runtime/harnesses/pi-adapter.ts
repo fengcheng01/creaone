@@ -189,6 +189,7 @@ function piModelFailure(
 export class PiAdapter implements HarnessAdapter {
   readonly id = 'pi';
   readonly name = 'Pi Agent';
+  readonly resumeFallbackHandoff = true;
   readonly capabilities = { ...externalCapabilities, supportsSteering: true };
   private readonly home: string;
 

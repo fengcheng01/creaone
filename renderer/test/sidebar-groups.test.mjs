@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  SESSION_GROUP_PREVIEW_LIMIT,
+  previewSessionGroup
+} from "../src/utils/sessionGroups.ts";
+import {
+  WORKSPACE_DRAG_MOVE_THRESHOLD,
+  WORKSPACE_LONG_PRESS_MS,
+  moveWorkspaceByOffset,
+  reorderWorkspaceIds,
+  workspaceDropTarget
+} from "../src/utils/workspaceReorder.ts";
+
+const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+const sessions = Array.from({ length: 8 }, (_, index) => ({ id: `s${index + 1}` }));
+
+test("项目会话默认保留最近 5 条，支持展开、收起、搜索与当前会话自动展开", () => {
+  assert.equal(SESSION_GROUP_PREVIEW_LIMIT, 5);
+  const collapsed = previewSessionGroup(sessions);
+  assert.deepEqual(collapsed.visible.map((session) => session.id), ["s1", "s2", "s3", "s4", "s5"]);
+  assert.equal(collapsed.canToggle, true);
+  assert.equal(collapsed.showAll, false);
+  assert.equal(collapsed.overflowCount, 3);
+  assert.equal(collapsed.hiddenCount, 3);
+
+  const expanded = previewSessionGroup(sessions, { expanded: true });
+  assert.equal(expanded.visible.length, 8);
+  assert.equal(expanded.showAll, true);
+  assert.equal(expanded.hiddenCount, 0);
+
+  const activeExpanded = previewSessionGroup(sessions, { activeSessionId: "s7" });
+  assert.equal(activeExpanded.visible.length, 8);
+  assert.equal(activeExpanded.showAll, true);
+
+  const explicitlyCollapsed = previewSessionGroup(sessions, {
+    activeSessionId: "s8",
+    expanded: false
+  });
+  assert.deepEqual(
+    explicitlyCollapsed.visible.map((session) => session.id),
+    ["s1", "s2", "s3", "s4", "s8"]
+  );
+  assert.equal(explicitlyCollapsed.visible.length, 5);
+  assert.equal(explicitlyCollapsed.showAll, false);
+  assert.equal(explicitlyCollapsed.hiddenCount, 3);
+
+  const activeAlreadyVisible = previewSessionGroup(sessions, {
+    activeSessionId: "s3",
+    expanded: false
+  });
+  assert.deepEqual(
+    activeAlreadyVisible.visible.map((session) => session.id),
+    ["s1", "s2", "s3", "s4", "s5"]
+  );
+
+  const singlePreview = previewSessionGroup(sessions, {
+    activeSessionId: "s8",
+    expanded: false,
+    limit: 1
+  });
+  assert.deepEqual(singlePreview.visible.map((session) => session.id), ["s8"]);
+
+  const missingActive = previewSessionGroup(sessions, {
+    activeSessionId: "missing",
+    expanded: false
+  });
+  assert.deepEqual(
+    missingActive.visible.map((session) => session.id),
+    ["s1", "s2", "s3", "s4", "s5"]
+  );
+
+  const searching = previewSessionGroup(sessions, {
+    searching: true,
+    expanded: false
+  });
+  assert.equal(searching.visible.length, 8);
+  assert.equal(searching.canToggle, false);
+
+  const small = previewSessionGroup(sessions.slice(0, 5));
+  assert.equal(small.visible.length, 5);
+  assert.equal(small.canToggle, false);
+});
+
+test("项目拖拽排序纯逻辑处理前后插入、边界与键盘移动", () => {
+  const ids = ["a", "b", "c", "d"];
+  assert.deepEqual(reorderWorkspaceIds(ids, "a", "c", "after"), ["b", "c", "a", "d"]);
+  assert.deepEqual(reorderWorkspaceIds(ids, "d", "a", "before"), ["d", "a", "b", "c"]);
+  assert.deepEqual(reorderWorkspaceIds(ids, "b", "b", "before"), ids);
+  assert.deepEqual(moveWorkspaceByOffset(ids, "c", -1), ["a", "c", "b", "d"]);
+  assert.deepEqual(moveWorkspaceByOffset(ids, "a", -1), ids);
+  assert.deepEqual(moveWorkspaceByOffset(ids, "d", 1), ids);
+
+  const rects = [
+    { id: "a", top: 0, height: 40 },
+    { id: "b", top: 50, height: 40 },
+    { id: "c", top: 100, height: 40 },
+  ];
+  assert.deepEqual(workspaceDropTarget(rects, 10, "a"), { targetId: "b", edge: "before" });
+  assert.deepEqual(workspaceDropTarget(rects, 90, "a"), { targetId: "c", edge: "before" });
+  assert.deepEqual(workspaceDropTarget(rects, 300, "a"), { targetId: "c", edge: "after" });
+  assert.deepEqual(workspaceDropTarget(rects, 10, "b"), { targetId: "a", edge: "before" });
+  assert.deepEqual(workspaceDropTarget(rects, 20, "b"), { targetId: "c", edge: "before" });
+  assert.equal(workspaceDropTarget([rects[0]], 20, "a"), null);
+});
+
+test("侧栏接入会话收缩、长按拖拽、键盘排序与可访问反馈", () => {
+  const source = read("../src/components/Sidebar.tsx");
+  const css = read("../src/styles/navigation.css");
+  assert.match(source, /previewSessionGroup\(items/);
+  assert.match(source, /展开显示/);
+  assert.match(source, /收起显示/);
+  assert.match(source, /仅显示 \$\{Math\.min\(items\.length, SESSION_GROUP_PREVIEW_LIMIT\)\}/);
+  assert.match(source, /aria-expanded=\{preview\.showAll\}/);
+  assert.match(source, /canReorderWorkspaces = bySpace && !query/);
+  assert.match(source, /WORKSPACE_LONG_PRESS_MS/);
+  assert.match(source, /WORKSPACE_DRAG_MOVE_THRESHOLD/);
+  assert.match(source, /setPointerCapture\(drag\.pointerId\)/);
+  assert.match(source, /pointercancel/);
+  assert.match(source, /addEventListener\("blur"/);
+  assert.match(source, /keyEvent\.key !== "Escape"/);
+  assert.match(source, /suppressWorkspaceClickRef\.current/);
+  assert.match(source, /event\.key === "ArrowUp"/);
+  assert.match(source, /event\.key === "ArrowDown"/);
+  assert.match(source, /role="status" aria-live="polite"/);
+  assert.match(source, /reorderWorkspaces\(nextIds\)/);
+  assert.match(source, /event\.pointerType === "touch" && !dragHandle/);
+  assert.equal(WORKSPACE_LONG_PRESS_MS, 450);
+  assert.equal(WORKSPACE_DRAG_MOVE_THRESHOLD, 8);
+
+  assert.match(css, /\.session-group-expand-btn/);
+  assert.match(css, /\.session-group\.drop-before::before/);
+  assert.match(css, /\.session-group\.drop-after::after/);
+  assert.match(css, /\.group-name[\s\S]*touch-action:\s*pan-y/);
+  assert.match(css, /\.group-drag-handle[\s\S]*touch-action:\s*none/);
+  assert.match(css, /\.sidebar\.is-workspace-dragging[\s\S]*user-select:\s*none/);
+});
+
+test("工作空间重排先乐观更新、串行提交并在失败时恢复服务端顺序", () => {
+  const source = read("../src/stores/workbench.tsx");
+  assert.match(source, /workspaceReorderChainRef/);
+  assert.match(source, /workspaceListRevisionRef/);
+  assert.match(source, /prev\.some\(\(item\) => item\.id === created\.id\)/);
+  assert.match(source, /workspacesRef\.current = nextWorkspaces/);
+  assert.match(source, /apiClient\.reorderWorkspaces\(ids\)/);
+  assert.match(source, /apiClient\.listWorkspaces\(\)/);
+  assert.match(source, /调整工作空间顺序失败/);
+});

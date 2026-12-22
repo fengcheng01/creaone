@@ -61,6 +61,7 @@ import type {
   FileSnapshot,
   GitCheckpoint,
   GuidanceResult,
+  HarnessHandoffResultPayload,
   HarnessId,
   HarnessInfo,
   HarnessUpgradeInfo,
@@ -388,6 +389,13 @@ class CreaOneApiClient {
     return this.request<Workspace>("/workspaces", {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  }
+
+  public reorderWorkspaces(ids: string[]): Promise<Workspace[]> {
+    return this.request<Workspace[]>("/workspaces/order", {
+      method: "PATCH",
+      body: JSON.stringify({ ids })
     });
   }
 
@@ -1617,6 +1625,7 @@ class CreaOneApiClient {
       onTurnInstruction?: (p: StreamEvents["turn_instruction"]) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
+      onHarnessHandoffResult?: (p: HarnessHandoffResultPayload) => void;
       onHarnessResumeFallback?: (p: HarnessResumeFallbackPayload) => void;
       onCheckpointCreated?: (p: CheckpointCreatedPayload) => void;
       onTextDelta?: (p: SseTextDeltaPayload) => void;
@@ -1676,6 +1685,7 @@ class CreaOneApiClient {
     bind("turn_instruction", handlers.onTurnInstruction);
     bind("turn_started", handlers.onTurnStarted);
     bind("harness_switched", handlers.onHarnessSwitched);
+    bind("harness_handoff_result", handlers.onHarnessHandoffResult);
     bind("harness_resume_fallback", handlers.onHarnessResumeFallback);
     bind("checkpoint_created", handlers.onCheckpointCreated);
     bind("text_delta", handlers.onTextDelta);

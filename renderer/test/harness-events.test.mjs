@@ -6,22 +6,30 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  applyHarnessHandoffResult,
   DEFAULT_ACP_PRESETS,
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
   groupHarnessChoices,
+  hasHarnessHandoffMatch,
   harnessResumeFallbackEntry,
+  mergeHarnessHandoffEntries,
   projectEventsToChatEntries,
   resolveDefaultHarnessId,
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel,
+  resolveHarnessSwitchResultLabel,
   resolveSelectedHarnessModel,
   shouldShowPersonalHarnessHint,
   syncHarnessDrafts
 } from "../src/utils/harness.ts";
 
 const harnessesTab = readFileSync(new URL("../src/components/settings/HarnessesTab.tsx", import.meta.url), "utf8");
+const messageCards = readFileSync(new URL("../src/components/chat/ChatMessageCards.tsx", import.meta.url), "utf8");
+const chatStage = readFileSync(new URL("../src/components/ChatStage.tsx", import.meta.url), "utf8");
+const apiClient = readFileSync(new URL("../src/api/client.ts", import.meta.url), "utf8");
+const workbench = readFileSync(new URL("../src/stores/workbench.tsx", import.meta.url), "utf8");
 
 test("projectEventsToChatEntries 能准确投影 turn_started.harnessId 与 harness_switched 分隔卡", () => {
   const events = [
@@ -136,11 +144,13 @@ test("projectEventsToChatEntries 能准确投影 turn_started.harnessId 与 harn
   assert.equal(entries[2].role, "system");
   assert.equal(entries[2].type, "harness_switched");
   assert.deepEqual(entries[2].harnessSwitch, {
+    selectionEventId: "ev-5",
     fromHarness: "creaone-native",
     toHarness: "claude-code",
     modelId: "claude-sonnet-4-5",
     handoffMode: "full_handoff"
   });
+  assert.equal(entries[2].content, "已选择「Claude Code」");
 
   assert.equal(entries[3].role, "user");
   assert.equal(entries[4].role, "assistant");
@@ -217,11 +227,11 @@ test("引擎元数据解析、模型兜底、Handoff 文案与个人空间提示
   assert.equal(codexMeta.shortLabel, "Codex");
   assert.equal(codexMeta.badgeTone, "codex");
 
-  assert.equal(resolveHandoffModeLabel("resume").label, "断点续接");
-  assert.equal(resolveHandoffModeLabel("delta_handoff").label, "增量交接");
-  assert.equal(resolveHandoffModeLabel("full_handoff").label, "全量交接");
-  assert.equal(resolveHandoffModeLabel("none").label, "全新起步");
-  assert.match(resolveHandoffModeLabel("delta_handoff").desc, /旧附件不会自动重发/u);
+  assert.equal(resolveHandoffModeLabel("resume").label, "可续接原线程");
+  assert.equal(resolveHandoffModeLabel("delta_handoff").label, "可续接原线程");
+  assert.equal(resolveHandoffModeLabel("full_handoff").label, "带入上下文");
+  assert.equal(resolveHandoffModeLabel("none").label, "直接切换");
+  assert.match(resolveHandoffModeLabel("delta_handoff").desc, /自动补齐/u);
 
   const mockClaude = {
     ...DEFAULT_HARNESS_LIST[1],
@@ -354,7 +364,7 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   const entries = projectEventsToChatEntries(events, harnesses);
   assert.equal(entries.length, 2);
   assert.equal(entries[0].type, "harness_switched");
-  assert.equal(entries[0].content, "引擎已从「CreaOne 内置」切换至「Gemini CLI (ACP)」");
+  assert.equal(entries[0].content, "已选择「Gemini CLI (ACP)」");
   assert.equal(entries[1].harnessId, "acp-gemini-cli");
   assert.equal(entries[1].content, "ACP 引擎响应完成");
   assert.deepEqual(extractTurnHarnessMap(events), { "t-acp-1": "acp-gemini-cli" });
@@ -516,9 +526,16 @@ test("引擎选择器按当前会话的真实交接模式分组，区分原会�
   assert.deepEqual(groups[1].items.map((item) => item.id), ["creaone-native"]);
   assert.deepEqual(groups[2].items.map((item) => item.id), ["codex"]);
   assert.ok(groups[3].items.some((item) => item.id === "opencode"));
+  assert.deepEqual(groups.map((group) => group.label), [
+    "当前 Agent",
+    "可续接原线程",
+    "切换并带入上下文",
+    "直接切换"
+  ]);
 
   const fallback = groupHarnessChoices(DEFAULT_HARNESS_LIST, "claude-code", null);
   assert.deepEqual(fallback.map((group) => group.key), ["current", "all"]);
+  assert.deepEqual(fallback.map((group) => group.label), ["当前 Agent", "切换 Agent"]);
 });
 
 test("续接失败与上下文不足使用不同的恢复提示，默认引擎声明实时引导能力", () => {
@@ -527,11 +544,11 @@ test("续接失败与上下文不足使用不同的恢复提示，默认引擎�
   assert.equal(DEFAULT_HARNESS_LIST.find(item => item.id === "claude-code").capabilities.supportsSteering, false);
   assert.match(
     harnessResumeFallbackEntry("t1", "2026-12-15T00:00:00.000Z", "context_window").content,
-    /目标模型无法容纳原会话上下文.*新会话.*精简交接上下文/u,
+    /目标模型无法容纳原线程上下文.*新线程.*精简交接上下文/u,
   );
   assert.match(
     harnessResumeFallbackEntry("t2", "2026-12-15T00:00:00.000Z", "resume_failed").content,
-    /未能续接原会话.*本地交接上下文/u,
+    /未能续接原线程.*引擎线程.*本地交接上下文/u,
   );
   assert.equal(
     harnessResumeFallbackEntry("t3", "2026-12-15T00:00:00.000Z", "context_window", "自定义恢复说明").content,
@@ -552,4 +569,250 @@ test("Pi Agent 作为内置 RPC 引擎展示，可审批、续接和实时引导
   for (const id of ["claude-code", "deepseek-harness"]) {
     assert.notEqual(DEFAULT_HARNESS_LIST.find(item => item.id === id)?.capabilities.supportsSteering, true, id);
   }
+});
+
+const handoffSelection = (overrides = {}) => ({
+  sessionId: "s-handoff",
+  fromHarness: "claude-code",
+  toHarness: "codex",
+  modelId: "gpt-5",
+  providerId: "provider-codex",
+  handoffMode: "full_handoff",
+  handoffId: "handoff-1",
+  ...overrides
+});
+
+const handoffResult = (overrides = {}) => ({
+  sessionId: "s-handoff",
+  turnId: "turn-handoff-1",
+  fromHarness: "claude-code",
+  toHarness: "codex",
+  modelId: "gpt-5",
+  providerId: "provider-codex",
+  handoffMode: "full_handoff",
+  outcome: "new_thread",
+  contextInjected: true,
+  handoffId: "handoff-1",
+  selectionEventId: "sel-1",
+  ...overrides
+});
+
+const handoffEvent = (id, seq, type, payload) => ({
+  id,
+  sessionId: "s-handoff",
+  seq,
+  role: "system",
+  type,
+  payload,
+  createdAt: `2026-12-20T00:00:0${seq}.000Z`
+});
+
+test("切换结果只由送达事件决定，计划模式不冒充完成且回退绝不显示续接成功", () => {
+  const pendingInfo = {
+    handoffId: "handoff-1",
+    selectionEventId: "sel-1",
+    fromHarness: "claude-code",
+    toHarness: "codex",
+    modelId: "gpt-5",
+    handoffMode: "resume"
+  };
+  const pending = resolveHarnessSwitchResultLabel(pendingInfo);
+  assert.equal(pending.outcome, "pending");
+  assert.equal(pending.label, "已选择 Codex");
+  assert.doesNotMatch(pending.label, /续接|线程/u);
+
+  const withResult = (result) => resolveHarnessSwitchResultLabel({
+    ...pendingInfo,
+    handoffMode: result.handoffMode,
+    result
+  });
+  assert.equal(withResult(handoffResult({ outcome: "resumed", contextInjected: false })).label, "已续接原线程");
+  assert.equal(withResult(handoffResult({ outcome: "new_thread", contextInjected: true })).label, "已新开线程并带入上下文");
+  assert.equal(withResult(handoffResult({ outcome: "new_thread", contextInjected: false })).label, "已新开线程");
+  assert.equal(withResult(handoffResult({ outcome: "switched", contextInjected: false })).label, "已切换");
+
+  const resumeFallback = withResult(handoffResult({
+    outcome: "new_thread",
+    contextInjected: true,
+    fallbackReason: "resume_failed"
+  }));
+  assert.equal(resumeFallback.label, "已新开线程并带入上下文");
+  assert.match(resumeFallback.detail, /原线程续接失败/u);
+  assert.doesNotMatch(resumeFallback.label, /已续接/u);
+
+  const contextFallback = withResult(handoffResult({
+    outcome: "new_thread",
+    contextInjected: false,
+    fallbackReason: "context_window"
+  }));
+  assert.equal(contextFallback.label, "已新开线程");
+  assert.match(contextFallback.detail, /上下文放不下/u);
+
+  // 即使上游结果字段自相矛盾，只要带回落原因或接收方已变更，也不能显示续接成功。
+  const contradictoryFallback = withResult(handoffResult({
+    outcome: "resumed",
+    contextInjected: true,
+    fallbackReason: "resume_failed"
+  }));
+  assert.equal(contradictoryFallback.outcome, "new_thread");
+  assert.equal(contradictoryFallback.label, "已新开线程并带入上下文");
+  const receiverFallback = withResult(handoffResult({
+    outcome: "resumed",
+    contextInjected: true,
+    receiverChanged: true,
+    handoffId: undefined,
+    fallbackReason: undefined
+  }));
+  assert.equal(receiverFallback.outcome, "new_thread");
+  assert.equal(receiverFallback.label, "已新开线程并带入上下文");
+});
+
+test("harness_handoff_result 按 handoffId 或 selectionEventId 更新同一条切换记录", () => {
+  const entries = projectEventsToChatEntries([
+    handoffEvent("sel-1", 1, "harness_switched", handoffSelection()),
+    handoffEvent("res-1", 2, "harness_handoff_result", handoffResult({ outcome: "resumed", contextInjected: false })),
+    handoffEvent("turn-start", 3, "turn_started", {
+      turnId: "turn-handoff-1",
+      scene: "coding",
+      modelId: "gpt-5",
+      harnessId: "codex"
+    })
+  ]);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].type, "harness_switched");
+  assert.equal(entries[0].harnessSwitch.handoffId, "handoff-1");
+  assert.equal(entries[0].harnessSwitch.selectionEventId, "sel-1");
+  assert.equal(entries[0].harnessSwitch.result.turnId, "turn-handoff-1");
+  assert.equal(resolveHarnessSwitchResultLabel(entries[0].harnessSwitch).label, "已续接原线程");
+  assert.equal(entries[1].turnId, "turn-handoff-1");
+
+  // 升级前没有 handoffId 的选择事件，仍可通过持久化事件 ID 关联结果。
+  const legacy = projectEventsToChatEntries([
+    handoffEvent("legacy-selection", 1, "harness_switched", handoffSelection({ handoffId: undefined })),
+    handoffEvent("legacy-result", 2, "harness_handoff_result", handoffResult({
+      handoffId: "new-handoff",
+      selectionEventId: "legacy-selection",
+      outcome: "switched",
+      contextInjected: false,
+      handoffMode: "none"
+    }))
+  ]);
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].harnessSwitch.selectionEventId, "legacy-selection");
+  assert.equal(legacy[0].harnessSwitch.handoffId, "new-handoff");
+  assert.equal(resolveHarnessSwitchResultLabel(legacy[0].harnessSwitch).label, "已切换");
+});
+
+test("独立结果、跨页关联、结果先到与重复 SSE 都保持幂等且不丢结果", () => {
+  const selectionEntries = projectEventsToChatEntries([
+    handoffEvent("sel-1", 1, "harness_switched", handoffSelection())
+  ]);
+  const resultOnlyEntries = projectEventsToChatEntries([
+    handoffEvent("res-1", 10, "harness_handoff_result", handoffResult())
+  ]);
+  assert.equal(resultOnlyEntries.length, 1);
+  assert.equal(resultOnlyEntries[0].harnessSwitch.resultOnly, true);
+  assert.equal(hasHarnessHandoffMatch(selectionEntries, handoffResult()), true);
+
+  const paginatedTurn = projectEventsToChatEntries([
+    handoffEvent("turn-user", 8, "user_message", {
+      turnId: "turn-handoff-1",
+      content: "继续",
+      attachments: [],
+      attachedFiles: []
+    }),
+    handoffEvent("turn-start", 9, "turn_started", {
+      turnId: "turn-handoff-1",
+      scene: "coding",
+      modelId: "gpt-5",
+      harnessId: "codex"
+    }),
+    handoffEvent("res-page", 10, "harness_handoff_result", handoffResult())
+  ]);
+  assert.equal(paginatedTurn[0].type, "harness_switched");
+  assert.equal(paginatedTurn[1].role, "user");
+  assert.equal(paginatedTurn[2].role, "assistant");
+
+  const crossPage = mergeHarnessHandoffEntries([...selectionEntries, ...resultOnlyEntries]);
+  assert.equal(crossPage.length, 1);
+  assert.equal(crossPage[0].harnessSwitch.resultOnly, undefined);
+  assert.equal(resolveHarnessSwitchResultLabel(crossPage[0].harnessSwitch).label, "已新开线程并带入上下文");
+
+  const resultBeforeLiveSelection = mergeHarnessHandoffEntries([
+    ...resultOnlyEntries,
+    ...paginatedTurn.slice(1),
+    ...selectionEntries
+  ]);
+  assert.deepEqual(resultBeforeLiveSelection.map((entry) => entry.role), ["system", "user", "assistant"]);
+  assert.equal(resultBeforeLiveSelection[0].id, "sel-1");
+  assert.equal(resultBeforeLiveSelection[0].harnessSwitch.resultOnly, undefined);
+  assert.equal(resultBeforeLiveSelection[0].harnessSwitch.result.outcome, "new_thread");
+
+  const resultFirst = mergeHarnessHandoffEntries([...resultOnlyEntries, ...selectionEntries]);
+  assert.equal(resultFirst.length, 1);
+  assert.equal(resultFirst[0].id, "sel-1");
+  assert.equal(resultFirst[0].harnessSwitch.result.outcome, "new_thread");
+
+  // 同一 handoffId 的历史/实时重复选择，只保留一条，并合入独立结果。
+  const duplicateSelection = projectEventsToChatEntries([
+    handoffEvent("sel-live-dup", 2, "harness_switched", handoffSelection())
+  ]);
+  const duplicated = mergeHarnessHandoffEntries([
+    ...selectionEntries,
+    ...resultOnlyEntries,
+    ...duplicateSelection
+  ]);
+  assert.equal(duplicated.length, 1);
+  assert.equal(duplicated[0].id, "sel-1");
+  assert.equal(duplicated[0].harnessSwitch.result.outcome, "new_thread");
+
+  // 单独结果重复到达（包括 handoffId 丢失但 selectionEventId 相同的副本）只保留一条。
+  const resultWithoutHandoff = resultOnlyEntries.map((entry) => ({
+    ...entry,
+    id: "res-dup",
+    harnessSwitch: {
+      ...entry.harnessSwitch,
+      handoffId: undefined,
+      result: { ...entry.harnessSwitch.result, handoffId: undefined }
+    }
+  }));
+  const dedupedStandalone = mergeHarnessHandoffEntries([...resultOnlyEntries, ...resultWithoutHandoff]);
+  assert.equal(dedupedStandalone.length, 1);
+
+  const first = applyHarnessHandoffResult(selectionEntries, handoffResult());
+  const repeated = applyHarnessHandoffResult(first, handoffResult());
+  assert.deepEqual(repeated, first);
+  assert.equal(repeated.length, 1);
+  assert.equal(repeated[0].harnessSwitch.resultOnly, undefined);
+
+  const resultBeforeSelection = projectEventsToChatEntries([
+    handoffEvent("res-early", 1, "harness_handoff_result", handoffResult()),
+    handoffEvent("sel-late", 2, "harness_switched", handoffSelection())
+  ]);
+  assert.equal(resultBeforeSelection.length, 1);
+  assert.equal(resultBeforeSelection[0].id, "sel-late");
+  assert.equal(resolveHarnessSwitchResultLabel(resultBeforeSelection[0].harnessSwitch).label, "已新开线程并带入上下文");
+});
+
+test("前端只读展示切换结果，菜单文案自然且 SSE 已接入结果事件", () => {
+  const cardStart = messageCards.indexOf("export const HarnessSwitchedCard");
+  const cardEnd = messageCards.indexOf("/** 多 Agent 协同任务卡片列表组件 */", cardStart);
+  assert.ok(cardStart >= 0 && cardEnd > cardStart);
+  const cardSource = messageCards.slice(cardStart, cardEnd);
+  assert.match(cardSource, /resolveHarnessSwitchResultLabel/u);
+  assert.doesNotMatch(
+    cardSource,
+    /getHandoffCard|confirmHandoffSelection|cancelHandoffSelection|aria-expanded|交接卡|harness-handoff-card/u
+  );
+  assert.match(apiClient, /bind\("harness_handoff_result", handlers\.onHarnessHandoffResult\)/u);
+  assert.match(workbench, /onHarnessHandoffResult:/u);
+  assert.match(workbench, /applyHarnessHandoffResult\(prev, p/u);
+
+  const menuStart = chatStage.indexOf('className="composer-harness-popover"');
+  const menuEnd = chatStage.indexOf("composer-scene-wrap", menuStart);
+  assert.ok(menuStart >= 0 && menuEnd > menuStart);
+  const menuSource = chatStage.slice(menuStart, menuEnd);
+  assert.match(menuSource, />\s*选择 Agent\s*</u);
+  assert.doesNotMatch(menuSource, /全新起步|新开会话|选择 Agent 执行引擎/u);
+  assert.doesNotMatch(menuSource, /handoff\s*\?\s*handoff\.desc/u);
 });

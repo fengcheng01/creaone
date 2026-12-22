@@ -64,9 +64,9 @@ export function memoryBrowser(options = {}) {
       revealed.push({ id, ...options });
       return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] });
     },
-    async act(id, _mode, action) {
+    async act(id, _mode, action, signal) {
       // 默认视为输入已交给页面；用例可以通过 act 选项把结果改写成结果未知、未发出或直接抛错。
-      const outcome = await options.act?.(id, action, states.get(id));
+      const outcome = await options.act?.(id, action, states.get(id), signal);
       if (outcome instanceof Error) throw outcome;
       // page：随这次动作一起变化的页面状态（例如需要人工处理的原因）。
       const { page = {}, ...receipt } = outcome ?? { state: 'dispatched' };

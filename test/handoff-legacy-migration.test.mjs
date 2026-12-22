@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { HandoffBuilder } from '../src/runtime/harnesses/handoff.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { Store } from '../src/storage/db.ts';
+
+const markerKey = 'legacy-handoff-selections-paused-v1';
+const oldAttachmentId = 'a'.repeat(24);
+const oldSelectedContext = '旧版已选摘录不应再注入';
+
+function insertSelection(store, {
+  id, sessionId, harnessId = 'codex', kind = 'attachment', status,
+  turnId = null, deliveredAt = null, payload,
+}) {
+  store.run(`INSERT INTO session_handoff_selections
+    (id,session_id,harness_id,kind,source_seq,source_round,source_turn_id,label,preview,payload_json,
+     status,turn_id,created_at,delivered_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  id, sessionId, harnessId, kind, 1, 1, 'old-turn', '旧版交接项', '旧版选择',
+  JSON.stringify(payload), status, turnId, '2026-01-01T00:00:00.000Z', deliveredAt);
+}
+
+function cleanupHome(t, home) {
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+}
+
+test('升级一次性暂停旧待发送交接项，保留终态和历史，二次启动不暂停新项', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-migration-'));
+  cleanupHome(t, home);
+  const initial = new Store(home);
+  let sessionId;
+  let eventSnapshot;
+  let terminalSnapshot;
+  try {
+    sessionId = initial.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '旧版交接' }).id;
+    initial.append(sessionId, 'user', 'user_message', {
+      content: '历史消息保持不变', attachments: [{ id: 'b'.repeat(24), kind: 'file', name: '历史附件.txt', mime: 'text/plain', size: 3 }],
+    });
+    initial.append(sessionId, 'assistant', 'assistant_message', { content: '历史回答保持不变' });
+    insertSelection(initial, {
+      id: 'legacy-pending', sessionId, status: 'pending',
+      payload: { attachment: { id: oldAttachmentId, kind: 'file', name: '旧附件.txt', mime: 'text/plain', size: 3 } },
+    });
+    insertSelection(initial, {
+      id: 'legacy-sending', sessionId, kind: 'excerpt', status: 'sending', turnId: 'old-sending-turn',
+      payload: { excerpt: oldSelectedContext, role: 'user' },
+    });
+    insertSelection(initial, {
+      id: 'already-delivered', sessionId, status: 'delivered', turnId: 'delivered-turn',
+      deliveredAt: '2026-01-02T00:00:00.000Z',
+      payload: { attachment: { id: 'c'.repeat(24), kind: 'file', name: '已送达.txt', mime: 'text/plain', size: 3 } },
+    });
+    insertSelection(initial, {
+      id: 'already-cancelled', sessionId, kind: 'code', status: 'cancelled',
+      payload: { reference: 'src/a.ts', path: 'src/a.ts', excerpt: 'const a = 1;' },
+    });
+    eventSnapshot = initial.all(`
+      SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt
+      FROM events ORDER BY seq
+    `).map(row => ({ ...row }));
+    terminalSnapshot = initial.all(`
+      SELECT id,status,turn_id AS turnId,delivered_at AS deliveredAt,payload_json AS payloadJson
+      FROM session_handoff_selections WHERE id IN ('already-delivered','already-cancelled') ORDER BY id
+    `).map(row => ({ ...row }));
+    initial.run('DELETE FROM app_settings WHERE key=?', markerKey);
+  } finally {
+    initial.close();
+  }
+
+  const migrated = new Store(home);
+  try {
+    const rows = Object.fromEntries(migrated.all(`
+      SELECT id,status,turn_id AS turnId,delivered_at AS deliveredAt
+      FROM session_handoff_selections WHERE id LIKE 'legacy-%' ORDER BY id
+    `).map(row => [row.id, { ...row }]));
+    assert.deepEqual(rows, {
+      'legacy-pending': { id: 'legacy-pending', status: 'paused', turnId: null, deliveredAt: null },
+      'legacy-sending': {
+        id: 'legacy-sending', status: 'paused', turnId: 'old-sending-turn', deliveredAt: null,
+      },
+    });
+    assert.deepEqual(migrated.pendingHandoffSelections(sessionId, 'codex'), []);
+    assert.equal(migrated.handoffSelection(sessionId, 'codex', 'legacy-pending')?.status, 'paused');
+    assert.throws(
+      () => migrated.cancelPendingHandoffSelection(sessionId, 'codex', 'legacy-pending'),
+      error => error.code === 40901 && /已暂停/u.test(error.message),
+    );
+    assert.throws(
+      () => migrated.claimPendingHandoffSelections(sessionId, 'codex', ['legacy-pending'], 'attempt-turn'),
+      error => error.code === 40901 && /已暂停/u.test(error.message),
+    );
+    assert.equal(migrated.handoffSelection(sessionId, 'codex', 'legacy-pending')?.status, 'paused');
+    assert.equal(migrated.get('SELECT count(*) AS count FROM app_settings WHERE key=?', markerKey).count, 1);
+    assert.deepEqual(migrated.all(`
+      SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt
+      FROM events ORDER BY seq
+    `).map(row => ({ ...row })), eventSnapshot);
+    assert.deepEqual(migrated.all(`
+      SELECT id,status,turn_id AS turnId,delivered_at AS deliveredAt,payload_json AS payloadJson
+      FROM session_handoff_selections WHERE id IN ('already-delivered','already-cancelled') ORDER BY id
+    `).map(row => ({ ...row })), terminalSnapshot);
+
+    migrated.replacePendingHandoffSelection({
+      id: 'post-upgrade', sessionId, harnessId: 'codex', kind: 'attachment', sourceSeq: 2, round: 1,
+      label: '升级后新确认', preview: '升级后确认', payload: {
+        attachment: { id: 'd'.repeat(24), kind: 'file', name: '新附件.txt', mime: 'text/plain', size: 3 },
+      },
+      status: 'pending', createdAt: '2026-01-03T00:00:00.000Z',
+    });
+  } finally {
+    migrated.close();
+  }
+
+  const reopened = new Store(home);
+  try {
+    assert.deepEqual(reopened.pendingHandoffSelections(sessionId, 'codex').map(item => ({
+      id: item.id, status: item.status,
+    })), [{ id: 'post-upgrade', status: 'pending' }]);
+    assert.equal(reopened.handoffSelection(sessionId, 'codex', 'legacy-sending')?.status, 'paused');
+    assert.deepEqual(reopened.all(`
+      SELECT id,status,turn_id AS turnId,delivered_at AS deliveredAt,payload_json AS payloadJson
+      FROM session_handoff_selections WHERE id IN ('already-delivered','already-cancelled') ORDER BY id
+    `).map(row => ({ ...row })), terminalSnapshot);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('迁移后的旧交接项不会随下一条目标 Agent 消息静默注入', { timeout: 20_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-handoff-no-send-')));
+  let runtime;
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const initial = new Store(home);
+  let sessionId;
+  try {
+    sessionId = initial.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '不静默补发' }).id;
+    initial.append(sessionId, 'user', 'user_message', { content: '旧历史问题', turnId: 'old-turn' });
+    initial.append(sessionId, 'assistant', 'assistant_message', { content: '旧历史回答', turnId: 'old-turn' });
+    insertSelection(initial, {
+      id: 'legacy-pending-attachment', sessionId, status: 'pending',
+      payload: { attachment: { id: oldAttachmentId, kind: 'file', name: '旧附件.txt', mime: 'text/plain', size: 3 } },
+    });
+    insertSelection(initial, {
+      id: 'legacy-sending-excerpt', sessionId, kind: 'excerpt', status: 'sending', turnId: 'old-turn',
+      payload: { excerpt: oldSelectedContext, role: 'user' },
+    });
+    initial.run('DELETE FROM app_settings WHERE key=?', markerKey);
+  } finally {
+    initial.close();
+  }
+
+  const requests = [];
+  const codex = {
+    id: 'codex', name: 'Codex',
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(request, callbacks) {
+      requests.push({
+        content: request.input.content,
+        attachments: request.input.attachments ?? [],
+        handoffPrefix: request.handoffPrefix ?? '',
+        systemAppend: request.systemAppend ?? '',
+      });
+      callbacks.bind('codex-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '完成' });
+    },
+  };
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [codex] });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  })).json();
+  assert.equal((await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath })).code, 0);
+  const accepted = await api(`/sessions/${sessionId}/messages`, 'POST', { harnessId: 'codex', content: '新消息' });
+  assert.equal(accepted.code, 0, accepted.message);
+  let terminal;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { data: events } = await api(`/sessions/${sessionId}/events`);
+    terminal = events.find(event => event.payload.turnId === accepted.data.turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (terminal) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(terminal?.type, 'turn_completed');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].attachments, []);
+  assert.doesNotMatch(requests[0].handoffPrefix, new RegExp(oldSelectedContext, 'u'));
+  assert.doesNotMatch(requests[0].systemAppend, /旧附件\.txt: /u);
+  assert.equal((await api(`/sessions/${sessionId}/handoff-card?harnessId=codex`)).data.pending.length, 0);
+});
+
+test('待处理的 harness_switched 只返回最新且尚未产生结果的切换', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-switch-lookup-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  try {
+    const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '切换查询' }).id;
+    const scope = { sessionId, modelId: 'model-a', handoffMode: 'full_handoff' };
+    const first = store.append(sessionId, 'system', 'harness_switched', {
+      ...scope, fromHarness: 'claude-code', toHarness: 'codex',
+    });
+    assert.deepEqual(store.pendingHarnessSwitch(sessionId, 'codex'), {
+      eventId: first,
+      payload: { ...scope, fromHarness: 'claude-code', toHarness: 'codex' },
+    });
+    store.append(sessionId, 'system', 'harness_handoff_result', {
+      sessionId, turnId: 't1', fromHarness: 'claude-code', toHarness: 'codex', modelId: 'model-a',
+      handoffMode: 'full_handoff', outcome: 'new_thread', contextInjected: true, selectionEventId: first,
+    });
+    assert.equal(store.pendingHarnessSwitch(sessionId, 'codex'), undefined);
+
+    const second = store.append(sessionId, 'system', 'harness_switched', {
+      ...scope, fromHarness: 'claude-code', toHarness: 'codex', providerId: 'provider-a', handoffId: 'handoff-2',
+    });
+    assert.equal(store.pendingHarnessSwitch(sessionId, 'codex')?.eventId, second);
+    store.append(sessionId, 'system', 'harness_handoff_result', {
+      sessionId, turnId: 't2', fromHarness: 'claude-code', toHarness: 'codex', modelId: 'model-a',
+      providerId: 'provider-a', handoffMode: 'full_handoff', outcome: 'resumed', contextInjected: false,
+      handoffId: 'handoff-2', selectionEventId: 'another-event',
+    });
+    assert.equal(store.pendingHarnessSwitch(sessionId, 'codex'), undefined);
+
+    store.append(sessionId, 'system', 'harness_switched', {
+      sessionId, fromHarness: 'codex', toHarness: 'claude-code', modelId: 'model-a', handoffMode: 'full_handoff',
+    });
+    assert.equal(store.pendingHarnessSwitch(sessionId, 'codex'), undefined);
+    const changedModel = store.append(sessionId, 'system', 'harness_switched', {
+      sessionId, fromHarness: 'claude-code', toHarness: 'codex', modelId: 'model-b', handoffMode: 'full_handoff',
+    });
+    assert.equal(store.pendingHarnessSwitch(sessionId, 'codex')?.eventId, changedModel);
+    const changedProvider = store.append(sessionId, 'system', 'harness_switched', {
+      sessionId, fromHarness: 'claude-code', toHarness: 'codex', modelId: 'model-a',
+      providerId: 'provider-b', handoffMode: 'full_handoff',
+    });
+    assert.equal(store.pendingHarnessSwitch(sessionId, 'codex')?.eventId, changedProvider);
+  } finally {
+    store.close();
+  }
+});
+
+test('conversationEvents 补齐交接所需的轻量终止、任务、工具参数与验证结果投影', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-projection-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  try {
+    const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '投影完整性' }).id;
+    const huge = '不应载入'.repeat(20_000);
+    store.append(sessionId, 'system', 'turn_completed', {
+      sessionId, turnId: 't-completed', finishReason: 'stop', stats: { raw: huge },
+    });
+    store.append(sessionId, 'system', 'turn_completed', {
+      sessionId, turnId: 't-aborted', finishReason: 'aborted', stepLimitReached: true, raw: huge,
+    });
+    store.append(sessionId, 'system', 'turn_error', {
+      sessionId, turnId: 't-error', code: 50001, message: '模型调用失败', interrupted: true,
+      recoverable: false, raw: huge,
+    });
+    store.append(sessionId, 'system', 'task_completed', {
+      sessionId, turnId: 't-task', taskId: 'task-done', task: {
+        id: 'task-done', parentTurnId: 't-task', role: 'reviewer', status: 'completed',
+        summary: '代码审查完成', errorMessage: '无', taskPrompt: huge,
+        files: [{ filePath: 'src/a.ts', diffText: huge }],
+      },
+    });
+    store.append(sessionId, 'system', 'task_discarded', {
+      sessionId, taskId: 'task-dropped', task: {
+        id: 'task-dropped', parentTurnId: 't-parent', role: 'backend', status: 'discarded',
+        summary: '方案已废弃', errorMessage: '用户取消', taskPrompt: huge,
+        files: [{ filePath: 'src/b.ts', diffText: huge }],
+      },
+    });
+    const call = store.append(sessionId, 'tool', 'tool_call', {
+      sessionId, turnId: 't-tools', callId: 'call-1', toolName: 'run_shell',
+      args: {
+        command: 'npm test', timeoutMs: 120_000, verbose: false, content: huge,
+        nested: { raw: huge }, extra: { raw: huge }, ignored: Array.from({ length: 10 }, () => huge),
+      },
+      riskLevel: 'L3',
+    });
+    store.append(sessionId, 'tool', 'tool_call', {
+      sessionId, turnId: 't-tools', callId: 'call-bash', toolName: 'Bash',
+      args: { type: 'commandExecution', command: ['bash', '-lc', 'npm run build'] },
+      riskLevel: 'L3',
+    });
+    store.append(sessionId, 'tool', 'tool_call', {
+      sessionId, turnId: 't-tools', callId: 'call-empty-command', toolName: 'run_shell',
+      args: { command: '   ', cmd: 'npm run lint' },
+      riskLevel: 'L3',
+    });
+    store.append(sessionId, 'tool', 'tool_result', {
+      sessionId, turnId: 't-tools', callId: 'call-bash', toolName: 'Bash', ok: true,
+      summary: '工具执行完成', output: { exitCode: 0, status: 'completed' },
+    });
+    store.append(sessionId, 'tool', 'tool_result', {
+      sessionId, turnId: 't-tools', callId: 'call-1', toolName: 'run_shell', ok: false, code: 42,
+      summary: '命令执行失败', output: {
+        exitCode: 2, exit_code: 2, status: 'failed', timedOut: false, summary: '测试未通过', stdout: huge,
+      },
+    });
+    store.append(sessionId, 'tool', 'tool_result', {
+      sessionId, turnId: 't-tools', callId: 'call-2', toolName: 'run_project_action', ok: true,
+      summary: '项目验证通过', output: {
+        status: 'passed', exitCode: 0, timedOut: false, summary: 'Maven 测试通过', logExcerpt: huge,
+      },
+    });
+    store.append(sessionId, 'tool', 'tool_result', {
+      sessionId, turnId: 't-tools', callId: 'call-3', toolName: 'read_file', ok: true,
+      summary: '读取大文件', output: huge,
+    });
+    for (const [index, item] of [
+      { output: { command: 'npm test', exitCode: 0, status: 'passed' } },
+      { output: { commandPreview: 'npm run lint', exitCode: 0, status: 'passed' } },
+      { output: { cmd: 'npm run build', exitCode: 0, status: 'passed' } },
+      { command: 'cargo test', output: { command: 'cargo test', exitCode: 0, status: 'passed' } },
+      { command: '   ', output: { command: 'pytest', exitCode: 0, status: 'passed' } },
+      { command: '\t', output: { command: 'python -m pytest', exitCode: 0, status: 'passed' } },
+      { command: '\u3000', output: { cmd: 'go test ./...', exitCode: 0, status: 'passed' } },
+      { command: '\n', output: { command: ['node', '--test'], exitCode: 0, status: 'passed' } },
+    ].entries()) {
+      store.append(sessionId, 'tool', 'tool_result', {
+        sessionId, turnId: 't-tools', callId: 'call-output-' + index, toolName: 'run_shell', ok: true,
+        summary: '结果侧命令', output: item.output,
+        ...(item.command !== undefined ? { command: item.command } : {}),
+      });
+    }
+
+    const projected = store.conversationEvents(sessionId);
+    assert.equal(projected.some(event => event.type === 'tool_result' && event.payload.toolName === 'read_file'), false);
+    assert.doesNotMatch(JSON.stringify(projected), /不应载入/u);
+    assert.ok(JSON.stringify(projected).length < 20_000);
+
+    const completed = projected.filter(event => event.type === 'turn_completed');
+    assert.deepEqual(completed.map(event => event.payload), [
+      { turnId: 't-completed', finishReason: 'stop' },
+      { turnId: 't-aborted', finishReason: 'aborted', stepLimitReached: true },
+    ]);
+    const failed = projected.find(event => event.type === 'turn_error');
+    assert.deepEqual(failed?.payload, {
+      turnId: 't-error', code: 50001, message: '模型调用失败', interrupted: true, recoverable: false,
+    });
+    const completedTask = projected.find(event => event.type === 'task_completed');
+    assert.deepEqual(completedTask?.payload, {
+      turnId: 't-task', taskId: 'task-done',
+      task: {
+        id: 'task-done', summary: '代码审查完成', role: 'reviewer', status: 'completed',
+        errorMessage: '无', parentTurnId: 't-task',
+      },
+    });
+    const discardedTask = projected.find(event => event.type === 'task_discarded');
+    assert.deepEqual(discardedTask?.payload, {
+      turnId: 't-parent', taskId: 'task-dropped',
+      task: {
+        id: 'task-dropped', summary: '方案已废弃', role: 'backend', status: 'discarded',
+        errorMessage: '用户取消', parentTurnId: 't-parent',
+      },
+    });
+    const toolCall = projected.find(event => event.type === 'tool_call');
+    assert.equal(toolCall?.payload.toolName, 'run_shell');
+    assert.equal(toolCall?.payload.callId, 'call-1');
+    assert.equal(toolCall?.payload.argsRef, call);
+    assert.deepEqual(toolCall?.payload.args, {
+      command: 'npm test', timeoutMs: 120_000, verbose: false,
+    });
+    const bashCall = projected.find(event => event.type === 'tool_call' && event.payload.callId === 'call-bash');
+    assert.equal(bashCall?.payload.toolName, 'Bash');
+    assert.equal(bashCall?.payload.args.command, '["bash","-lc","npm run build"]');
+    const emptyCommandCall = projected.find(event => event.type === 'tool_call' && event.payload.callId === 'call-empty-command');
+    assert.equal(emptyCommandCall?.payload.args.command, 'npm run lint');
+    const bashResult = projected.find(event => event.type === 'tool_result' && event.payload.callId === 'call-bash');
+    assert.equal(bashResult?.payload.toolName, 'Bash');
+    assert.equal(bashResult?.payload.output.exitCode, 0);
+    const shellResult = projected.find(event => event.type === 'tool_result' && event.payload.callId === 'call-1');
+    assert.deepEqual(shellResult?.payload, {
+      turnId: 't-tools', callId: 'call-1', toolName: 'run_shell', ok: false, code: 42,
+      summary: '命令执行失败',
+      output: { exitCode: 2, exit_code: 2, status: 'failed', timedOut: false, summary: '测试未通过' },
+    });
+    const projectResult = projected.find(event => event.type === 'tool_result' && event.payload.callId === 'call-2');
+    assert.equal(projectResult?.payload.ok, true);
+    assert.deepEqual(projectResult?.payload.output, {
+      exitCode: 0, status: 'passed', timedOut: false, summary: 'Maven 测试通过',
+    });
+    const outputResults = projected.filter(event =>
+      event.type === 'tool_result' && event.payload.callId?.startsWith('call-output-'));
+    assert.equal(outputResults[0].payload.output.command, 'npm test');
+    assert.equal(outputResults[1].payload.output.commandPreview, 'npm run lint');
+    assert.equal(outputResults[2].payload.output.cmd, 'npm run build');
+    assert.equal(outputResults[3].payload.command, 'cargo test');
+    assert.equal(outputResults[4].payload.command, '   ');
+    assert.equal(outputResults[4].payload.output.command, 'pytest');
+    assert.equal(outputResults[5].payload.command, '\t');
+    assert.equal(outputResults[5].payload.output.command, 'python -m pytest');
+    assert.equal(outputResults[6].payload.command, '\u3000');
+    assert.equal(outputResults[6].payload.output.cmd, 'go test ./...');
+    assert.equal(outputResults[7].payload.output.command, '["node","--test"]');
+    const blankCommandResult = outputResults[5];
+    const beforeBlank = projected.filter(event => event.seq < blankCommandResult.seq);
+    const rebuilt = new HandoffBuilder().build(
+      { summaryText: null, compactedBeforeSeq: 0 },
+      { externalSessionId: 'thread', lastSyncedSeq: beforeBlank.at(-1).seq },
+      [...beforeBlank, blankCommandResult],
+    );
+    assert.equal(rebuilt.mode, 'delta_handoff');
+    assert.match(rebuilt.prefix, /python -m pytest/u);
+    assert.match(rebuilt.prefix, /通过/u);
+  } finally {
+    store.close();
+  }
+});
+
+test('conversationEvents 先对完整字段脱敏，再按字节裁剪摘要与错误信息', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-redaction-'));
+  cleanupHome(t, home);
+  const previousSecret = process.env.CREAONE_HANDOFF_TEST_SECRET;
+  const secret = 'boundary-env-secret-value';
+  process.env.CREAONE_HANDOFF_TEST_SECRET = secret;
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.CREAONE_HANDOFF_TEST_SECRET;
+    else process.env.CREAONE_HANDOFF_TEST_SECRET = previousSecret;
+  });
+
+  const store = new Store(home);
+  try {
+    const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '脱敏边界' }).id;
+    const uriBoundary = '前'.repeat(2_000 - 'https://alice:supersecret'.length) +
+      'https://alice:supersecret@example.com/path';
+    const envBoundary = '后'.repeat(2_000 - secret.length) + secret + '-suffix';
+    store.append(sessionId, 'tool', 'tool_result', {
+      sessionId, turnId: 't-redact', callId: 'redact-call', toolName: 'Bash', ok: false,
+      output: { exitCode: 1, summary: uriBoundary },
+    });
+    store.append(sessionId, 'system', 'turn_error', {
+      sessionId, turnId: 't-redact', code: 50001, message: envBoundary,
+    });
+
+    const projected = store.conversationEvents(sessionId);
+    const summary = projected.find(event => event.type === 'tool_result')?.payload.output?.summary;
+    const message = projected.find(event => event.type === 'turn_error')?.payload.message;
+    assert.equal(typeof summary, 'string');
+    assert.equal(typeof message, 'string');
+    assert.doesNotMatch(summary, /alice:supersecret/u);
+    assert.doesNotMatch(message, /boundary-env-secret-value/u);
+    assert.match(summary, /\[已隐藏\]/u);
+    assert.match(message, /\[已隐藏\]/u);
+    assert.ok(Buffer.byteLength(summary, 'utf8') <= 2_000);
+    assert.ok(Buffer.byteLength(message, 'utf8') <= 2_000);
+  } finally {
+    store.close();
+  }
+});

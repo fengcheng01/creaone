@@ -1,7 +1,8 @@
 /** Wire types come from the runtime contract. The remaining models describe renderer state. */
 import type * as Wire from "../../../src/shared/contract.ts";
 import type {
-  AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode, HarnessId,
+  AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode,
+  HarnessHandoffResultPayload, HarnessId,
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
 } from "../../../src/shared/contract.ts";
 export type {
@@ -27,7 +28,7 @@ export type {
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
   ExternalSessionRef, ExternalSessionSummary,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
-  HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
+  HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
   MagpieStatusData, McpStatus,
   ProcessMemoryDiagnostic,
   MergeTaskInput, MergeTaskResult, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
@@ -82,6 +83,7 @@ export type ExportExcelInput = Wire.Input<"exportExcel"> | Wire.Input<"exportTab
 export type ExportWordInput = Wire.Input<"exportWord">;
 export type FileSnapshot = Wire.Snapshot;
 export type HarnessResumeFallbackPayload = Wire.StreamEvents["harness_resume_fallback"];
+export type SseHarnessHandoffResultPayload = Wire.StreamEvents["harness_handoff_result"];
 export type InstallPluginZipInput = Wire.Input<"pluginInstall">;
 export type McpServer = Wire.PublicMcpServer;
 export type McpToolInfo = Wire.McpToolSummary;
@@ -137,6 +139,7 @@ export type SettingsTabType =
   | "plugins"
   | "models"
   | "preferences"
+  | "shortcuts"
   | "mcp"
   | "memory"
   | "scenes"
@@ -339,11 +342,16 @@ export interface ChatEntry {
   harnessId?: HarnessId;
   scene?: SceneType;
   harnessSwitch?: {
+    handoffId?: string;
+    selectionEventId?: string;
     fromHarness: HarnessId;
     toHarness: HarnessId;
     modelId?: string;
+    providerId?: string;
     handoffMode: HandoffMode;
     receiverChanged?: boolean;
+    result?: HarnessHandoffResultPayload;
+    resultOnly?: true;
   };
   /** 来自外部 Agent 历史导入；只展示，不参与本轮统计或自动执行。 */
   imported?: boolean;

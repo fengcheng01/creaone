@@ -171,7 +171,7 @@ test('发送前断线不推进交接游标，送达确认后失败也保留绑�
   assert.match(seen[1].prefix, /失败/u);
   assert.match(seen[2].prefix, /失败[\s\S]*中止/u);
   assert.equal(seen[3].prefix, undefined);
-  assert.equal(seen[4].prefix, undefined);
+  assert.match(seen[4].prefix, /上轮异常[\s\S]*送达后失败/u);
 });
 
 test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存在资源', async () => {
@@ -315,7 +315,7 @@ test('按目标模型窗口裁剪全量交接，并返回各引擎可续接或�
   assert.match(handoff.prefix, /历史讨论/u);
 });
 
-test('旧引擎会话上下文已满时改用新会话接管；新旧会话都放不下则保留游标并拒绝发送', { timeout: 30000 }, async t => {
+test('旧引擎线程上下文已满时改用新线程接管；新旧线程都放不下则保留游标并拒绝发送', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-p1-'));
   const requests = [];
   const fake = id => ({
@@ -396,7 +396,7 @@ test('旧引擎会话上下文已满时改用新会话接管；新旧会话都�
   assert.equal(switchEvents.at(-1).payload.handoffMode, 'full_handoff');
   const notice = events.filter(event => event.type === 'harness_resume_fallback').at(-1);
   assert.equal(notice.payload.reason, 'context_window');
-  assert.match(notice.payload.message, /新会话并发送精简交接上下文/u);
+  assert.match(notice.payload.message, /新开线程并发送精简交接上下文/u);
 
   await runTurn('codex', 'small', '最后确认');
   const resumed = requests.at(-1);
@@ -435,7 +435,7 @@ test('同引擎换小窗口模型时，放得下继续原生会话，放不下�
       callbacks.bind(assigned);
       if (request.input.content === '首次断线') {
         callbacks.usage({ inputTokens: 260, outputTokens: 40, contextTokens: 300, contextWindow: 4_000 });
-        throw new Error('新会话收到消息前断开');
+        throw new Error('新线程收到消息前断开');
       }
       callbacks.delivered?.();
       if (request.input.content === '轻量任务') {
@@ -511,7 +511,7 @@ test('同引擎换小窗口模型时，放得下继续原生会话，放不下�
   const notice = (await request(crowdedPath + '/events')).data
     .filter(event => event.type === 'harness_resume_fallback').at(-1);
   assert.equal(notice.payload.reason, 'context_window');
-  assert.match(notice.payload.message, /目标模型无法容纳原会话上下文/u);
+  assert.match(notice.payload.message, /目标模型无法容纳原线程上下文/u);
 
   await runTurn(crowdedPath, 'small', '确认');
   const resumed = requests.at(-1);
@@ -544,6 +544,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
         assert.equal(approved, true);
         writeFileSync(file, '编码引擎更新');
       }
+      if (request.input.content.includes('运行时报错')) throw new Error('模拟运行时异常');
       callbacks.emit('text_delta', { delta: id + ' 的答复' });
     },
   });
@@ -566,7 +567,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
       title: '项目规则', content: '文'.repeat(2500) + '保留旧数据' });
     const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
     const path = '/sessions/' + session.id;
-    const turn = async (id, content, abort = false) => {
+    const turn = async (id, content, abort = false, expectError = false) => {
       const response = await raw(path + '/stream');
       const { data } = await api(path + '/messages', 'POST', { harnessId: id, content });
       assert.equal(data.accepted, true);
@@ -581,7 +582,10 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
           if (abort) assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
           else assert.equal((await api('/approvals/' + frame.data.approvalId + '/resolve', 'POST', { decision: 'allow_once' })).code, 0);
         }
-        if (frame.type === 'turn_error') assert.fail(frame.data.message);
+        if (frame.type === 'turn_error') {
+          if (expectError) return 'error:' + frame.data.message;
+          assert.fail(frame.data.message);
+        }
         if (frame.type === 'turn_completed') return frame.data.finishReason;
       }
       assert.fail('缺少轮次结束事件');
@@ -608,6 +612,15 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     assert.doesNotMatch(requests[2].systemAppend, /保留旧数据/u);
     assert.match(requests[2].handoffPrefix, /第二问/u);
     assert.doesNotMatch(requests[2].handoffPrefix, /第一问/u);
+    assert.equal(await turn('claude-code', '中止后的核对'), 'stop');
+    assert.equal(requests[3].externalSessionId, 'claude-code-thread');
+    assert.match(requests[3].handoffPrefix, /上轮已中止/u);
+    assert.match(requests[3].handoffPrefix, /第三问/u);
+    assert.equal(await turn('claude-code', '运行时报错', false, true), 'error:运行时或模型请求失败');
+    assert.equal(await turn('claude-code', '异常后的核对'), 'stop');
+    assert.equal(requests[5].externalSessionId, 'claude-code-thread');
+    assert.match(requests[5].handoffPrefix, /上轮异常/u);
+    assert.match(requests[5].handoffPrefix, /运行时报错/u);
     // 这两个引擎都不支持注入 MCP、拿不到历史回查工具：提示只说明历史有省略，不出现工具名。
     assert.match(requests[2].handoffPrefix, /历史有省略：更早的对话未包含在本次交接中。/u);
     assert.doesNotMatch(requests[2].handoffPrefix, /read_session_history/u);
@@ -1618,7 +1631,7 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
   assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 0);
 });
 
-test('外部引擎送达时如实报告上下文衔接：续接原会话、交接新会话与续接失败', { timeout: 30000 }, async t => {
+test('外部引擎送达时如实报告上下文衔接：续接原线程、交接新线程与续接失败', { timeout: 30000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-context-status-')));
   const fake = id => ({
     id, name: id,
@@ -1663,14 +1676,14 @@ test('外部引擎送达时如实报告上下文衔接：续接原会话、交�
   };
   // 首次使用引擎时新建会话，没有上下文衔接，不报告状态。
   assert.deepEqual(await turn('codex', '第一问'), []);
-  // 同一引擎继续：在引擎原会话里续接。
+  // 同一引擎继续：在引擎原线程里续接。
   assert.deepEqual((await turn('codex', '继续')).map(status => [status.kind, status.state]), [['resume', 'completed']]);
-  // 换引擎：把交接上下文交给新的引擎会话。
+  // 换引擎：把交接上下文交给新的引擎线程。
   assert.deepEqual((await turn('claude-code', '换引擎继续')).map(status => [status.kind, status.state]),
     [['handoff', 'completed']]);
   // 引擎续接失败后另起会话：不能算按原样衔接。
   const failed = await turn('claude-code', '续接会失败');
   assert.deepEqual(failed.map(status => [status.kind, status.state]), [['resume', 'failed']]);
-  assert.match(failed[0].detail, /引擎未能续接原会话/u);
+  assert.match(failed[0].detail, /引擎未能续接原线程/u);
   assert.ok(failed.every(status => status.harnessId === 'claude-code' && status.sessionId === session.id));
 });

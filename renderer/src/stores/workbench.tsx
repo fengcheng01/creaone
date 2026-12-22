@@ -4,6 +4,11 @@ import { chooseOption, confirmAction } from "../utils/appDialog";
 import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../types/contract";
 import type { CodeLocation } from "../utils/codeQuote";
 import {
+  resolveAppShortcuts,
+  validateAppShortcutConfig,
+  type AppShortcutConfig
+} from "../../../common/shortcuts.ts";
+import {
   nextDeliverableSelection,
   type DeliverableSelection,
 } from "../utils/deliverableState";
@@ -167,10 +172,12 @@ import {
   validateAttachmentSize
 } from "../utils/attachments";
 import {
+  applyHarnessHandoffResult,
   DEFAULT_ACP_PRESETS,
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
   harnessResumeFallbackEntry,
+  mergeHarnessHandoffEntries,
   normalizeDefaultHarnessId,
   normalizeEventAttachments,
   normalizeHarnessId,
@@ -287,7 +294,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const saved = localStorage.getItem("creaone.theme");
     return saved === "dark" ? "dark" : "light";
   });
-  const [osStyle, setOsStyle] = useState<"mac" | "win">("win");
+  const [osStyle, setOsStyle] = useState<"mac" | "win">(() => {
+    const platform = typeof navigator === "undefined"
+      ? ""
+      : `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
+    return /mac|iphone|ipad|ipod/iu.test(platform) ? "mac" : "win";
+  });
   const [mainView, setMainView] = useState<"chat" | "studio">("chat");
   const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
@@ -473,6 +485,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [updateRollback, setUpdateRollback] = useState<MacUpdateRollbackResult | null>(null);
   const [updateRollbackBannerDismissed, setUpdateRollbackBannerDismissed] = useState(false);
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
+  const appShortcuts = useMemo(
+    () => resolveAppShortcuts(desktopConfig?.appShortcuts, osStyle),
+    [desktopConfig?.appShortcuts, osStyle]
+  );
   const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false);
   const [savingTrayLowMemory, setSavingTrayLowMemory] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -490,6 +506,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   agentConfigRef.current = agentConfig;
   const sessionsRef = useRef<Session[]>(sessions);
   sessionsRef.current = sessions;
+  const workspacesRef = useRef<Workspace[]>(workspaces);
+  workspacesRef.current = workspaces;
+  const workspaceListRevisionRef = useRef(0);
+  const workspaceReorderRequestRef = useRef(0);
+  const workspaceReorderChainRef = useRef<Promise<void>>(Promise.resolve());
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
   const activeWorkspaceIdRef = useRef<string | null>(null);
@@ -1443,9 +1464,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           runtimeState,
           preserveRecentTurns: preserveHistory
         });
-        return approvalLoadStateRef.current === "ready"
+        const withApprovals = approvalLoadStateRef.current === "ready"
           ? reconcileChatEntriesWithActiveApprovals(reconciled.entries, pendingApprovalsRef.current)
           : reconciled.entries;
+        // 未落库事件 ID/序号的 SSE 切换与结果可能晚于历史快照生成；保留并与权威历史页合并。
+        return mergeHarnessHandoffEntries([
+          ...withApprovals,
+          ...prev.filter((entry) =>
+            entry.harnessSwitch
+            && typeof entry.eventSeq !== "number"
+            && !reconciled.entries.some((item) => item.id === entry.id)
+          )
+        ]);
       });
       const previews = extractArtifactPreviewsFromEvents(events);
       setSessionEvents(
@@ -1637,6 +1667,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           apiClient.listWorkspaces(),
           apiClient.listSessions()
         ]);
+        workspaceListRevisionRef.current++;
         setWorkspaces(wsList);
         setSessions(sessList);
         mergeSessionsStats(sessList);
@@ -1930,35 +1961,46 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               [p.toHarness]: { sessionId: p.sessionId, modelId: p.modelId! }
             }));
           }
-          const fromLabel = resolveHarnessDisplayMeta(p.fromHarness, harnessesRef.current).shortLabel;
           const toLabel = resolveHarnessDisplayMeta(p.toHarness, harnessesRef.current).shortLabel;
           const receiverChanged = p.receiverChanged === true;
+          const handoffId = typeof p.handoffId === "string" && p.handoffId.trim()
+            ? p.handoffId.trim()
+            : undefined;
           setChatEntries((prev) => {
-            const last = prev[prev.length - 1];
-            if (
-              last &&
-              last.type === "harness_switched" &&
-              last.harnessSwitch?.fromHarness === p.fromHarness &&
-              last.harnessSwitch?.toHarness === p.toHarness &&
-              last.harnessSwitch?.handoffMode === p.handoffMode &&
-              last.harnessSwitch?.modelId === p.modelId &&
-              Boolean(last.harnessSwitch?.receiverChanged) === receiverChanged
-            ) {
-              return prev;
+            const duplicate = prev.some((entry, index) => {
+              const info = entry.harnessSwitch;
+              if (!info || info.resultOnly) return false;
+              if (handoffId) return info.handoffId === handoffId;
+              if (index !== prev.length - 1) return false;
+              return info.fromHarness === p.fromHarness
+                && info.toHarness === p.toHarness
+                && info.handoffMode === p.handoffMode
+                && info.modelId === p.modelId
+                && Boolean(info.receiverChanged) === receiverChanged;
+            });
+            if (duplicate) {
+              return prev.some((entry) => entry.harnessSwitch?.resultOnly)
+                ? mergeHarnessHandoffEntries(prev)
+                : prev;
             }
-            return [
+            return mergeHarnessHandoffEntries([
               ...prev,
               {
-                id: `harness-switch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                id: handoffId
+                  ? `harness-switch-${handoffId}`
+                  : `harness-switch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 role: "system",
                 type: "harness_switched",
                 content: receiverChanged
                   ? `「${toLabel}」的接收方身份已变化，下一条消息将重新交接`
-                  : `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+                  : `已选择「${toLabel}」`,
                 harnessSwitch: {
+                  ...(handoffId ? { handoffId } : {}),
                   fromHarness: p.fromHarness,
                   toHarness: p.toHarness,
                   modelId: p.modelId,
+                  ...(typeof p.providerId === "string" && p.providerId.trim()
+                    ? { providerId: p.providerId.trim() } : {}),
                   handoffMode: p.handoffMode,
                   ...(receiverChanged ? { receiverChanged: true } : {})
                 },
@@ -1966,9 +2008,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 approvals: [],
                 createdAt: new Date().toISOString()
               }
-            ];
+            ]);
           });
         }
+      },
+      onHarnessHandoffResult: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        const createdAt = new Date().toISOString();
+        setChatEntries((prev) => mergeHarnessHandoffEntries(
+          applyHarnessHandoffResult(prev, p, { createdAt })
+        ));
       },
       onCheckpointCreated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
@@ -3008,7 +3057,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const created = await apiClient.createWorkspace(input);
         setSearchQuery("");
-        setWorkspaces((prev) => [created, ...prev]);
+        workspaceListRevisionRef.current++;
+        setWorkspaces((prev) => (
+          prev.some((item) => item.id === created.id) ? prev : [created, ...prev]
+        ));
         setActiveWorkspaceId(created.id);
         switchActiveSessionId(null);
         const nextScene: SceneType = created.kind === "personal" ? "office" : "coding";
@@ -3028,6 +3080,64 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast, resetActiveSessionData, resetPendingDraftHarness]
   );
 
+  const reorderWorkspaces = useCallback(
+    async (ids: string[]): Promise<boolean> => {
+      const current = workspacesRef.current;
+      const byId = new Map(current.map((workspace) => [workspace.id, workspace]));
+      const next = ids.map((id) => byId.get(id));
+      if (next.length !== current.length || next.some((workspace) => !workspace)) {
+        pushToast("工作空间列表已变化，请刷新后重试", "error");
+        return false;
+      }
+      const requestId = ++workspaceReorderRequestRef.current;
+      const listRevision = workspaceListRevisionRef.current;
+      const nextWorkspaces = next as Workspace[];
+      workspacesRef.current = nextWorkspaces;
+      setWorkspaces(nextWorkspaces);
+
+      const run = workspaceReorderChainRef.current.catch(() => undefined).then(async () => {
+        try {
+          const persisted = await apiClient.reorderWorkspaces(ids);
+          if (requestId === workspaceReorderRequestRef.current
+            && listRevision === workspaceListRevisionRef.current) {
+            let latest = persisted;
+            try {
+              latest = await apiClient.listWorkspaces();
+            } catch {
+            }
+            if (requestId === workspaceReorderRequestRef.current
+              && listRevision === workspaceListRevisionRef.current) {
+              workspacesRef.current = latest;
+              setWorkspaces(latest);
+            }
+          }
+          return true;
+        } catch (err) {
+          if (requestId === workspaceReorderRequestRef.current) {
+            if (listRevision === workspaceListRevisionRef.current) {
+              try {
+                const fresh = await apiClient.listWorkspaces();
+                if (requestId === workspaceReorderRequestRef.current
+                  && listRevision === workspaceListRevisionRef.current) {
+                  workspacesRef.current = fresh;
+                  setWorkspaces(fresh);
+                }
+              } catch {
+                if (requestId === workspaceReorderRequestRef.current
+                  && listRevision === workspaceListRevisionRef.current) setWorkspaces(current);
+              }
+            }
+            pushToast(err instanceof Error ? err.message : "调整工作空间顺序失败", "error");
+          }
+          return false;
+        }
+      });
+      workspaceReorderChainRef.current = run.then(() => undefined, () => undefined);
+      return run;
+    },
+    [pushToast]
+  );
+
   /** 删除工作空间 */
   const deleteWorkspace = useCallback(
     async (id: string) => {
@@ -3043,6 +3153,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           dropSessionDrafts(sid);
         }
         const remaining = workspaces.filter((w) => w.id !== id);
+        workspaceListRevisionRef.current++;
         setWorkspaces(remaining);
         setSessions((prev) => prev.filter((s) => s.workspaceId !== id));
         if (activeWorkspaceId === id) {
@@ -3149,6 +3260,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const result = await apiClient.importExternalSession(input);
         const { session, workspace } = result;
         setSearchQuery("");
+        workspaceListRevisionRef.current++;
         setWorkspaces((prev) => {
           const exists = prev.some((item) => item.id === workspace.id);
           return exists
@@ -6377,6 +6489,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           pushToast("全局唤起快捷键仅在桌面端可用", "error");
           return null;
         }
+        const validation = validateAppShortcutConfig(appShortcuts, {
+          platform: osStyle,
+          globalShortcut: accelerator
+        });
+        if (!validation.ok) {
+          pushToast(validation.error, "error");
+          return null;
+        }
         const host = window.creaoneHost;
         // 系统注册成功而配置保存失败时回滚系统注册，避免本次运行与重启后的快捷键不一致。
         const change = await changeGlobalShortcut(accelerator, desktopConfig?.globalShortcut ?? "", {
@@ -6407,7 +6527,31 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSavingGlobalShortcut(false);
       }
     },
-    [pushToast, desktopConfig]
+    [pushToast, desktopConfig, appShortcuts, osStyle]
+  );
+
+  const saveAppShortcuts = useCallback(
+    async (shortcuts: AppShortcutConfig): Promise<DesktopConfig | null> => {
+      const validation = validateAppShortcutConfig(shortcuts, {
+        platform: osStyle,
+        globalShortcut: desktopConfig?.globalShortcut ?? "",
+        existing: appShortcuts
+      });
+      if (!validation.ok) {
+        pushToast(validation.error, "error");
+        return null;
+      }
+      try {
+        const saved = await apiClient.saveDesktopConfig({ appShortcuts: validation.value });
+        setDesktopConfig(saved);
+        pushToast("应用内快捷键设置已保存");
+        return saved;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "保存快捷键设置失败", "error");
+        return null;
+      }
+    },
+    [pushToast, desktopConfig, appShortcuts, osStyle]
   );
 
   /** 保存托盘低内存策略；实际计时由桌面主进程在隐藏窗口时读取最新配置。 */
@@ -6752,6 +6896,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     selectWorkspace,
     createWorkspace,
     deleteWorkspace,
+    reorderWorkspaces,
     selectSession,
     createSession,
     importExternalSession,
@@ -6945,9 +7090,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     openUpdatePackage,
 
     desktopConfig,
+    appShortcuts,
     savingGlobalShortcut,
     savingTrayLowMemory,
     saveGlobalShortcut,
+    saveAppShortcuts,
     saveTrayLowMemory,
 
     toasts,

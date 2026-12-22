@@ -3,26 +3,20 @@
  */
 
 import brandIcon from "../../../../build/icon.png";
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useState } from "react";
 import {
   Brain, Check, CircleCheck, CircleAlert, CirclePause, Copy, ListPlus, LoaderCircle,
-  ChevronDown, ChevronUp, Quote, RefreshCw, RotateCcw, ShieldCheck, ShieldAlert
+  ChevronDown, Quote, RotateCcw, ShieldCheck, ShieldAlert
 } from "lucide-react";
 import { ToolDetail } from "../ArtifactDetail";
 import { UsageBadge } from "../UsageBadge";
-import { apiClient } from "../../api/client";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
   type ApprovalCardItem,
   type ChatEntry,
   type HarnessInfo,
-  type SceneConfig,
-  type SessionHandoffAttachment,
-  type SessionHandoffCard,
-  type SessionHandoffCodeReference,
-  type SessionHandoffExcerpt,
-  type SessionHandoffSelection
+  type SceneConfig
 } from "../../types/contract";
 import { CodeQuoteLink, FileLink } from "../Deliverable";
 import { ApprovalApplicants } from "../ApprovalApplicants";
@@ -30,8 +24,8 @@ import { AnswerProse, MarkdownRenderer } from "../MarkdownRenderer";
 import { parseCodeQuoteReference } from "../../utils/codeQuote";
 import { parseMessageQuoteBlocks } from "../../utils/messageQuote";
 import {
-  resolveHandoffModeLabel,
-  resolveHarnessDisplayMeta
+  resolveHarnessDisplayMeta,
+  resolveHarnessSwitchResultLabel
 } from "../../utils/harness";
 import {
   canAllowSessionForApproval,
@@ -173,59 +167,12 @@ export const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = memo(functio
   );
 });
 
-type HandoffCandidate =
-  | { kind: "attachment"; item: SessionHandoffAttachment }
-  | { kind: "excerpt"; item: SessionHandoffExcerpt; excerpt: string }
-  | { kind: "code"; item: SessionHandoffCodeReference };
-
-function handoffSelectionKindLabel(kind: SessionHandoffSelection["kind"]) {
-  if (kind === "attachment") return "附件";
-  if (kind === "code") return "代码引用";
-  return "摘录";
-}
-
-function formatHandoffBytes(size: number) {
-  if (!Number.isFinite(size) || size <= 0) return "";
-  if (size >= 1024 * 1024) return (size / 1024 / 1024).toFixed(1) + " MB";
-  if (size >= 1024) return Math.round(size / 1024) + " KB";
-  return Math.round(size) + " B";
-}
-
-/** 引擎切换时间线分隔卡组件，可展开查看并明确确认要交接的旧附件、历史摘录或代码引用 */
+/** 引擎切换时间线分隔条：选择阶段只提示已选择，送达结果事件到达后再显示真实衔接结果 */
 export const HarnessSwitchedCard: React.FC<{
   entry: ChatEntry;
   harnesses: HarnessInfo[];
-  sessionId?: string;
-  streaming?: boolean;
-  onNotice?: (text: string, kind?: "info" | "error") => void;
-}> = memo(function HarnessSwitchedCard({ entry, harnesses, sessionId, streaming, onNotice }) {
+}> = memo(function HarnessSwitchedCard({ entry, harnesses }) {
   const sw = entry.harnessSwitch;
-  const [expanded, setExpanded] = useState(false);
-  const [card, setCard] = useState<SessionHandoffCard | null>(null);
-  const [tab, setTab] = useState<"attachments" | "excerpts" | "code">("attachments");
-  const [candidate, setCandidate] = useState<HandoffCandidate | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [confirmError, setConfirmError] = useState<string | null>(null);
-
-  const loadCard = useCallback(async () => {
-    if (!sessionId || !sw) return;
-    setLoading(true);
-    setError(null);
-    try {
-      setCard(await apiClient.getHandoffCard(sessionId, sw.toHarness));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "无法读取交接卡");
-    } finally {
-      setLoading(false);
-    }
-  }, [sessionId, sw]);
-
-  useEffect(() => {
-    if (!expanded) return;
-    void loadCard();
-  }, [expanded, streaming, loadCard]);
 
   if (!sw) {
     return (
@@ -240,73 +187,11 @@ export const HarnessSwitchedCard: React.FC<{
   const fromMeta = resolveHarnessDisplayMeta(sw.fromHarness, harnesses);
   const toMeta = resolveHarnessDisplayMeta(sw.toHarness, harnesses);
   const receiverChanged = sw.receiverChanged === true;
-  const handoff = resolveHandoffModeLabel(sw.handoffMode);
-  const pendingCount = card?.pending.length ?? 0;
-  const recentExcerpts = card ? card.excerpts.slice(-30).reverse() : [];
-  const recentCodeReferences = card ? card.codeReferences.slice(-30).reverse() : [];
-
-  const confirmCandidate = async () => {
-    if (!sessionId || !candidate || busy) return;
-    setBusy(true);
-    setConfirmError(null);
-    try {
-      let next: SessionHandoffCard;
-      if (candidate.kind === "attachment") {
-        next = await apiClient.confirmHandoffSelection(sessionId, {
-          harnessId: sw.toHarness,
-          kind: "attachment",
-          sourceSeq: candidate.item.seq,
-          attachmentId: candidate.item.attachmentId ?? candidate.item.id
-        });
-      } else if (candidate.kind === "excerpt") {
-        next = await apiClient.confirmHandoffSelection(sessionId, {
-          harnessId: sw.toHarness,
-          kind: "excerpt",
-          sourceSeq: candidate.item.seq,
-          excerpt: candidate.excerpt.trim()
-        });
-      } else {
-        next = await apiClient.confirmHandoffSelection(sessionId, {
-          harnessId: sw.toHarness,
-          kind: "code",
-          sourceSeq: candidate.item.seq,
-          referenceId: candidate.item.id
-        });
-      }
-      setCard(next);
-      setCandidate(null);
-      onNotice?.("已确认交接内容，将在下一条目标引擎消息送达后标记为已交接", "info");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "确认交接内容失败";
-      setConfirmError(message);
-      onNotice?.(message, "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const cancelSelection = async (id: string) => {
-    if (!sessionId || busy) return;
-    setBusy(true);
-    setConfirmError(null);
-    try {
-      setCard(await apiClient.cancelHandoffSelection(sessionId, {
-        harnessId: sw.toHarness,
-        id
-      }));
-      setCandidate(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "取消交接内容失败";
-      setConfirmError(message);
-      onNotice?.(message, "error");
-    } finally {
-      setBusy(false);
-    }
-  };
+  const display = resolveHarnessSwitchResultLabel(sw, harnesses);
 
   return (
     <div className="msg-row anim-in">
-      <div className="harness-switch-divider" title={handoff.desc}>
+      <div className="harness-switch-divider" title={display.detail}>
         <div className="harness-switch-main">
           <div className="harness-switch-left">
             <span className="harness-switch-badge">{receiverChanged ? "⇄ 接收方变更" : "⇄ 引擎切换"}</span>
@@ -323,303 +208,10 @@ export const HarnessSwitchedCard: React.FC<{
             </span>
             {sw.modelId && <span className="harness-switch-model">{sw.modelId}</span>}
           </div>
-          <div className="harness-switch-actions">
-            <span className="harness-handoff-pill" title={handoff.desc}>
-              {handoff.label}
-            </span>
-            {sessionId && (
-              <button
-                type="button"
-                className={`harness-handoff-open ${expanded ? "open" : ""}`}
-                aria-expanded={expanded}
-                aria-label={`查看${toMeta.shortLabel}交接卡`}
-                onClick={() => setExpanded((value) => !value)}
-              >
-                交接卡{pendingCount > 0 ? ` · ${pendingCount}` : ""}
-                {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-            )}
-          </div>
+          <span className={`harness-handoff-pill tone-${display.outcome}`} title={display.detail}>
+            {display.label}
+          </span>
         </div>
-        {sw.handoffMode !== "none" && (
-          <span className="harness-handoff-detail">{handoff.desc}</span>
-        )}
-        {expanded && sessionId && (
-          <section className="harness-handoff-card" aria-label="交接卡">
-            <div className="handoff-card-head">
-              <div>
-                <strong>交给 {toMeta.name}</strong>
-                <p>默认只发送引擎切换摘要，不重传旧附件全文或整份代码文件。只有这里明确确认的项目，才会随下一条目标引擎消息交接。</p>
-              </div>
-              <button
-                type="button"
-                className="handoff-icon-btn"
-                title="刷新交接卡"
-                aria-label="刷新交接卡"
-                disabled={loading || busy}
-                onClick={() => void loadCard()}
-              >
-                <RefreshCw size={13} className={loading ? "spin" : ""} />
-              </button>
-            </div>
-
-            {error && !card && (
-              <div className="handoff-card-error">
-                <span>{error}</span>
-                <button type="button" onClick={() => void loadCard()}>重试</button>
-              </div>
-            )}
-            {loading && !card && (
-              <div className="handoff-card-loading"><LoaderCircle size={14} className="spin" /> 正在整理历史附件、摘录与代码引用…</div>
-            )}
-
-            {card && (
-              <>
-                {pendingCount > 0 && (
-                  <div className="handoff-pending-block">
-                    <div className="handoff-pending-title">已确认，等待送达</div>
-                    {card.pending.map((item) => (
-                      <div key={item.id} className="handoff-pending-item">
-                        <div>
-                          <strong>{handoffSelectionKindLabel(item.kind)} · {item.label}</strong>
-                          <small>{item.status === "sending"
-                            ? "已随消息发出，正在等待接收确认"
-                            : item.preview || "等待随下一条消息交接"}</small>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busy || item.status === "sending"}
-                          onClick={() => void cancelSelection(item.id)}
-                        >
-                          {item.status === "sending" ? "已发出" : "取消"}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="handoff-tabs" role="tablist" aria-label="交接待选类型">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "attachments"}
-                    className={tab === "attachments" ? "active" : ""}
-                    onClick={() => { setTab("attachments"); setCandidate(null); setConfirmError(null); }}
-                  >
-                    旧附件 {card.attachments.length}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "excerpts"}
-                    className={tab === "excerpts" ? "active" : ""}
-                    onClick={() => { setTab("excerpts"); setCandidate(null); setConfirmError(null); }}
-                  >
-                    历史摘录 {card.excerpts.length}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "code"}
-                    className={tab === "code" ? "active" : ""}
-                    onClick={() => { setTab("code"); setCandidate(null); setConfirmError(null); }}
-                  >
-                    代码引用 {card.codeReferences.length}
-                  </button>
-                </div>
-
-                {tab === "attachments" && (
-                  card.attachments.length ? (
-                    <div className="handoff-candidate-list" role="list">
-                      {[...card.attachments].reverse().map((item) => {
-                        const selected = candidate?.kind === "attachment" && candidate.item.id === item.id;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="listitem"
-                            className={`handoff-candidate ${selected ? "selected" : ""}`}
-                            onClick={() => {
-                              setCandidate({ kind: "attachment", item });
-                              setConfirmError(null);
-                            }}
-                          >
-                            <span className="handoff-candidate-title">
-                              第 {item.round} 轮 · {item.sourceLabel ? `${item.sourceLabel} · ` : ""}{item.name}
-                            </span>
-                            <span className="handoff-candidate-meta">
-                              {[item.kind === "image" ? "图片" : "文件", item.mime, formatHandoffBytes(item.size)].filter(Boolean).join(" · ")}
-                            </span>
-                            {item.sourcePrompt && (
-                              <span className="handoff-candidate-source">来源：{item.sourcePrompt}</span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="handoff-empty">当前会话还没有可交接的旧附件。</div>
-                  )
-                )}
-
-                {tab === "excerpts" && (
-                  recentExcerpts.length ? (
-                    <>
-                      {card.excerpts.length > recentExcerpts.length && (
-                        <div className="handoff-list-note">仅显示最近 {recentExcerpts.length} 条摘录</div>
-                      )}
-                      <div className="handoff-candidate-list" role="list">
-                        {recentExcerpts.map((item) => {
-                          const selected = candidate?.kind === "excerpt" && candidate.item.id === item.id;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              role="listitem"
-                              className={`handoff-candidate excerpt ${selected ? "selected" : ""}`}
-                              onClick={() => {
-                                setCandidate({ kind: "excerpt", item, excerpt: item.content });
-                                setConfirmError(null);
-                              }}
-                            >
-                              <span className="handoff-candidate-title">
-                                第 {item.round} 轮 · {item.sourceLabel ?? (item.role === "assistant" ? "助手" : "你")}
-                              </span>
-                              <span className="handoff-excerpt-text">
-                                {item.content}
-                                {item.truncated && <span aria-hidden="true">…</span>}
-                              </span>
-                              {item.truncated && (
-                                <span className="handoff-candidate-meta">
-                                  仅显示前 {item.content.length} 字符 · 原文 {item.fullLength} 字符
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="handoff-empty">当前会话还没有可交接的历史摘录。</div>
-                  )
-                )}
-
-                {tab === "code" && (
-                  recentCodeReferences.length ? (
-                    <>
-                      {card.codeReferences.length > recentCodeReferences.length && (
-                        <div className="handoff-list-note">仅显示最近 {recentCodeReferences.length} 条代码引用</div>
-                      )}
-                      <div className="handoff-candidate-list" role="list">
-                        {recentCodeReferences.map((item) => {
-                          const selected = candidate?.kind === "code" && candidate.item.id === item.id;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              role="listitem"
-                              className={`handoff-candidate code ${selected ? "selected" : ""}`}
-                              onClick={() => {
-                                setCandidate({ kind: "code", item });
-                                setConfirmError(null);
-                              }}
-                            >
-                              <span className="handoff-candidate-title">
-                                第 {item.round} 轮 · {item.sourceLabel ?? (item.role === "assistant" ? "助手" : "你")}
-                              </span>
-                              <span className="handoff-code-reference">
-                                {item.reference}{item.language ? ` · ${item.language}` : ""}
-                              </span>
-                              <span className="handoff-code-excerpt">{item.excerpt}</span>
-                              {item.truncated && (
-                                <span className="handoff-candidate-meta">
-                                  仅显示前 {item.excerpt.length} 字符 · 原文 {item.fullLength} 字符
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="handoff-empty">当前会话还没有可交接的代码引用。</div>
-                  )
-                )}
-
-                {candidate && (
-                  <div className="handoff-confirm-box">
-                    {candidate.kind === "attachment" && (
-                      <strong>
-                        确认交接第 {candidate.item.round} 轮{candidate.item.sourceLabel ? `「${candidate.item.sourceLabel}」` : ""}附件「{candidate.item.name}」？
-                      </strong>
-                    )}
-                    {candidate.kind === "excerpt" && (
-                      <strong>
-                        确认交接第 {candidate.item.round} 轮{candidate.item.sourceLabel ? `「${candidate.item.sourceLabel}」` : ""}摘录？
-                      </strong>
-                    )}
-                    {candidate.kind === "code" && (
-                      <strong>
-                        确认交接第 {candidate.item.round} 轮代码引用「{candidate.item.reference}」？
-                      </strong>
-                    )}
-                    {candidate.kind === "excerpt" && (
-                      <textarea
-                        rows={4}
-                        maxLength={4000}
-                        aria-label="待交接历史摘录"
-                        value={candidate.excerpt}
-                        disabled={busy}
-                        onChange={(event) => {
-                          setCandidate({ ...candidate, excerpt: event.target.value });
-                          setConfirmError(null);
-                        }}
-                      />
-                    )}
-                    {candidate.kind === "code" && (
-                      <>
-                        <span className="handoff-code-reference">
-                          {candidate.item.reference}{candidate.item.language ? ` · ${candidate.item.language}` : ""}
-                        </span>
-                        <pre className="handoff-code-preview">{candidate.item.excerpt}</pre>
-                        <small>
-                          来源：第 {candidate.item.round} 轮 · {candidate.item.sourceLabel ?? (candidate.item.role === "assistant" ? "助手" : "你")}。
-                          只交接这段代码摘录，不读取或重传整份文件。
-                          {candidate.item.truncated ? ` 原文共 ${candidate.item.fullLength} 字符，当前仅显示前 ${candidate.item.excerpt.length} 字符。` : ""}
-                        </small>
-                      </>
-                    )}
-                    {candidate.kind === "attachment" && candidate.item.sourcePrompt && (
-                      <small>来源：{candidate.item.sourcePrompt}</small>
-                    )}
-                    {confirmError && <div className="handoff-card-error">{confirmError}</div>}
-                    <div className="handoff-confirm-actions">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          setCandidate(null);
-                          setConfirmError(null);
-                        }}
-                      >
-                        取消选择
-                      </button>
-                      <button
-                        type="button"
-                        className="handoff-confirm-primary"
-                        disabled={busy || (candidate.kind === "excerpt" && !candidate.excerpt.trim())}
-                        onClick={() => void confirmCandidate()}
-                      >
-                        {busy ? "确认中…" : "确认交给目标 Agent"}
-                      </button>
-                    </div>
-                    <small>确认项会保存到目标引擎的待交接状态，只有在目标引擎确认收到下一条消息后才标记为已交接。</small>
-                  </div>
-                )}
-              </>
-            )}
-          </section>
-        )}
       </div>
     </div>
   );

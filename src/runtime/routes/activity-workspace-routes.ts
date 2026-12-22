@@ -105,6 +105,11 @@ export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteC
   if (resource === 'workspaces') {
     if (count === 1 && method === 'GET') { send(res, store.workspaces()); return true; }
     if (count === 1 && method === 'POST') { send(res, store.createWorkspace(await readBody(req, schemas.workspace))); return true; }
+    if (count === 2 && id === 'order' && method === 'PATCH') {
+      const { ids } = await readBody(req, schemas.workspaceOrder);
+      send(res, store.reorderWorkspaces(ids));
+      return true;
+    }
     if (id && action === 'project-actions') {
       if (count === 3 && (method === 'GET' || method === 'PATCH')) {
         const { kind, rootPath } = store.workspace(id);

@@ -62,6 +62,7 @@ import {
 } from "../utils/attachments";
 import {
   groupHarnessChoices,
+  mergeHarnessHandoffEntries,
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
   shouldShowPersonalHarnessHint
@@ -72,6 +73,8 @@ import {
   resolvePermissionModeMeta
 } from "../utils/permissions";
 import { filterEnabledChatSkills } from "../utils/skills";
+import { shortcutDisplayText } from "../utils/appShortcuts";
+import { shortcutMatchesEvent } from "../../../common/shortcuts.ts";
 import {
   formatCompactTokens,
   recoverLegacyStats,
@@ -338,13 +341,16 @@ export const ChatStage: React.FC = () => {
     openSettings,
     openOrchestratorStudio,
     openDagStudio,
+    appShortcuts,
+    osStyle,
     pushToast
   } = useWorkbench();
   const sessionInteractionBlocked = loadingSessionData
     || (Boolean(activeSession?.id) && approvalLoadState !== "ready");
 
-  const chatEntries = useMemo(() => history.pages.length
-    ? history.pages.flat().concat(liveEntries) : liveEntries, [history.pages, liveEntries]);
+  const chatEntries = useMemo(() => mergeHarnessHandoffEntries(
+    history.pages.length ? history.pages.flat().concat(liveEntries) : liveEntries
+  ), [history.pages, liveEntries]);
   const serverImageIds = useMemo(() => {
     const ids = new Set<string>();
     for (const entry of chatEntries) {
@@ -1480,15 +1486,20 @@ export const ChatStage: React.FC = () => {
     textareaRef.current?.focus();
   };
 
+  const guideShortcutLabel = shortcutDisplayText(appShortcuts.guideTurn, osStyle);
+  const guideShortcutSuffix = guideShortcutLabel ? `（${guideShortcutLabel}）` : "";
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // 中文输入法组合输入态期间不拦截键盘导航与回车
     if (e.nativeEvent.isComposing) return;
 
-    if (e.altKey && e.key === "Enter" && !e.shiftKey && isStreaming && !isStopping) {
+    if (shortcutMatchesEvent(appShortcuts.guideTurn, e.nativeEvent, osStyle)) {
       e.preventDefault();
-      void handleGuide();
+      if (isStreaming && !isStopping) void handleGuide();
       return;
     }
+
+    const plainEnter = e.key === "Enter" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
 
     if (slashPopoverVisible) {
       if (e.key === "ArrowDown" && activeSlashCount > 0) {
@@ -1510,7 +1521,7 @@ export const ChatStage: React.FC = () => {
         }
         return;
       }
-      if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && activeSlashCount > 0) {
+      if ((e.key === "Tab" || plainEnter) && activeSlashCount > 0) {
         e.preventDefault();
         if (inSkillSubView) {
           const picked = filteredSlashSkills[clampedSlashIndex];
@@ -1526,7 +1537,7 @@ export const ChatStage: React.FC = () => {
       }
     }
 
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (plainEnter) {
       e.preventDefault();
       handleSubmit();
     }
@@ -1752,9 +1763,6 @@ export const ChatStage: React.FC = () => {
         key={entry.id}
         entry={entry}
         harnesses={harnesses}
-        sessionId={activeSession?.id}
-        streaming={isStreaming}
-        onNotice={pushToast}
       />
     ) : entry.role === "system" ? (
       <div key={entry.id} className="msg-row anim-in">
@@ -2407,8 +2415,12 @@ export const ChatStage: React.FC = () => {
               title={
                 isStreaming
                   ? steeringSupported
-                    ? "Alt + Enter 引导本轮；Enter 加入下一轮队列；Shift + Enter 换行"
-                    : "当前引擎不支持中途引导；Enter 或 Alt + Enter 加入下一轮队列；Shift + Enter 换行"
+                    ? guideShortcutLabel
+                      ? `${guideShortcutLabel} 引导本轮；Enter 加入下一轮队列；Shift + Enter 换行`
+                      : "Enter 加入下一轮队列；Shift + Enter 换行"
+                    : guideShortcutLabel
+                      ? `当前引擎不支持中途引导；Enter 或 ${guideShortcutLabel} 加入下一轮队列；Shift + Enter 换行`
+                      : "当前引擎不支持中途引导；Enter 加入下一轮队列；Shift + Enter 换行"
                   : "Enter 发送，Shift + Enter 换行，支持拖入或粘贴文件"
               }
               value={inputText}
@@ -2420,8 +2432,12 @@ export const ChatStage: React.FC = () => {
                   ? "描述要交给多个 Agent 协作的任务…"
                   : isStreaming
                     ? steeringSupported
-                      ? "输入引导或下一轮要求；Alt+Enter 引导本轮，Enter 排队…"
-                      : "当前引擎不支持中途引导；按 Enter 或 Alt+Enter 加入下一轮队列…"
+                      ? guideShortcutLabel
+                        ? `输入引导或下一轮要求；${guideShortcutLabel} 引导本轮，Enter 排队…`
+                        : "输入引导或下一轮要求；Enter 加入下一轮队列…"
+                      : guideShortcutLabel
+                        ? `当前引擎不支持中途引导；按 Enter 或 ${guideShortcutLabel} 加入下一轮队列…`
+                        : "当前引擎不支持中途引导；按 Enter 加入下一轮队列…"
                   : "描述任务，拖入文件，或输入 / 使用命令"
               }
             />
@@ -2490,7 +2506,7 @@ export const ChatStage: React.FC = () => {
                     }}
                   >
                     <div className="scene-popover-head">
-                      选择 Agent 执行引擎（同一会话内续接或交接）
+                      选择 Agent
                     </div>
                     <div className="scene-popover-list">
                       {harnessChoiceGroups.map((group) => (
@@ -2537,7 +2553,10 @@ export const ChatStage: React.FC = () => {
                                         <span className="harness-badge tone-acp">ACP</span>
                                       )}
                                       {handoff && (
-                                        <span className={`harness-handoff-tag mode-${handoffMode ?? "none"}`}>
+                                        <span
+                                          className={`harness-handoff-tag mode-${handoffMode ?? "none"}`}
+                                          title={handoff.desc}
+                                        >
                                           {handoff.label}
                                         </span>
                                       )}
@@ -2553,11 +2572,9 @@ export const ChatStage: React.FC = () => {
                                   <div className="scene-opt-desc">
                                     {!h.available || !h.authenticated
                                       ? h.reason || "请前往设置中心检测 CLI 路径或完成登录认证"
-                                      : handoff
-                                        ? handoff.desc
-                                        : h.id === "creaone-native"
-                                          ? "支持全部内置办公导出、双会话工作浏览器与快照回滚"
-                                          : "支持代码读写、命令执行、审批穿透与 Git Checkpoint 回滚"}
+                                      : h.id === "creaone-native"
+                                        ? "支持全部内置办公导出、双会话工作浏览器与快照回滚"
+                                        : "支持代码读写、命令执行、审批穿透与 Git Checkpoint 回滚"}
                                   </div>
                                 </div>
                                 {isCur && <span className="model-check">✓</span>}
@@ -3212,7 +3229,9 @@ export const ChatStage: React.FC = () => {
 
               {isStreaming && !isStopping && hasComposerContent && !hasActiveWorkflow && (
                 <span className="composer-key-hint" aria-hidden="true">
-                  {steeringSupported ? "Enter 排队 · ⌥↵ 引导" : "Enter 排队"}
+                  {steeringSupported && guideShortcutLabel
+                    ? `Enter 排队 · ${guideShortcutLabel} 引导`
+                    : "Enter 排队"}
                 </span>
               )}
               {isStreaming && !isStopping && steeringSupported && !hasActiveWorkflow && (
@@ -3222,10 +3241,10 @@ export const ChatStage: React.FC = () => {
                   aria-label="引导本轮"
                   title={
                     activeHarness === "creaone-native"
-                      ? "在下一个安全工具节点注入当前轮；未进入工具步骤时会等待本轮结束（Alt + Enter）"
+                      ? `在下一个安全工具节点注入当前轮；未进入工具步骤时会等待本轮结束${guideShortcutSuffix}`
                       : activeHarness === "pi"
-                        ? "Pi 先受理排队，本轮下个步骤送达后才显示在对话里（Alt + Enter）"
-                        : "立即向当前轮次插入引导（Alt + Enter）"
+                        ? `Pi 先受理排队，本轮下个步骤送达后才显示在对话里${guideShortcutSuffix}`
+                        : `立即向当前轮次插入引导${guideShortcutSuffix}`
                   }
                   disabled={!canGuide}
                   onClick={() => void handleGuide()}
@@ -3334,6 +3353,7 @@ export const ChatStage: React.FC = () => {
           <div className="telemetry-bar">
             <div className="telemetry-group">
               {!sourceTask && <MessageFinder key={activeSession?.id} entries={chatEntries}
+                shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
                 loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
               <span className="telemetry-item" title="当前会话已完成轮次、工具/推理步数及输出速度">
                 <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />

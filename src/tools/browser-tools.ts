@@ -26,7 +26,8 @@ export const browserActGuidance: Record<BrowserActionReceipt['state'], string> =
   dispatched: '输入已经交给页面，但是否生效需要重新观察确认；不要因为页面没有立刻变化就重复提交或发送。',
   not_dispatched: '页面没有收到任何输入。按原因修正后重新 browser_observe 定位目标，即可再次执行。',
   unknown: '动作可能已经发出但结果无法确认（超时、断线或页面在执行途中跳转）：不要重复提交或发送，也不能当作失败直接重试。'
-    + '先重新 browser_observe 确认是否已经生效；确认未生效后传 retry: true 显式重试，无法确认时请用户人工检查。',
+    + '先重新 browser_observe 确认是否已经生效；确认未生效后传 retry: true 显式重试，无法确认时请用户人工检查。'
+    + '批量填表若已返回 receipt.fields，请保留所有 verified 项，只重新提交尚未完成的字段，不要重试整批。',
 };
 
 export interface BrowserActResult {
@@ -88,7 +89,9 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
         + '上一个相同的点击、按键、输入或批量填表已经发出或结果未知时，不传 retry 不会重放；中间做过滚动、观察或其它动作也不会解除。'
         + 'click/type/select 使用 targetId，type/select 加 text，press 用 key，scroll 用 deltaY；'
         + '批量填表使用 action: "fill_form" 与 fields（每项 kind 为 type/select/check/uncheck，最多 20 项），'
-        + '会先全量预检并在每项写入后经浏览器回读校验，遇到页面变化或值不符立即中止剩余字段。',
+        + '多字段必须属于同一文档中的同一表单；无法确认归属的自定义控件请每次只填写一个字段。'
+        + '会先全量预检并在每项写入后经浏览器回读校验，遇到页面变化或值不符立即中止剩余字段；'
+        + '取消或中止后根据 receipt.fields 只继续未完成项，不要重复填写 verified 项。',
       schema: browserActSchema,
       run: async (input: z.infer<typeof browserActSchema>): Promise<BrowserActResult> => {
         const result = (state: BrowserSessionState | undefined, receipt: BrowserActionReceipt): BrowserActResult => {

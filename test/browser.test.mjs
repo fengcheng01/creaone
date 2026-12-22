@@ -277,8 +277,10 @@ test('没有桌面宿主时浏览器状态和错误可识别', async t => {
 /** 记录真正到达页面的动作：用例决定每一次动作的回执，返回 Error 表示宿主在发出前报错。 */
 function pageBridge(outcomeFor) {
   const reachedPage = [];
+  const signals = [];
   const browser = memoryBrowser({
-    act: (id, action) => {
+    act: (id, action, _state, signal) => {
+      signals.push(signal);
       const outcome = outcomeFor(action, reachedPage);
       if (outcome instanceof Error) throw outcome;
       // 回执为「未发出」的动作同样没有到达页面。
@@ -286,7 +288,7 @@ function pageBridge(outcomeFor) {
       return outcome;
     },
   });
-  return { browser, reachedPage };
+  return { browser, reachedPage, signals };
 }
 
 function receiptManager(t, browser) {
@@ -630,6 +632,57 @@ test('fill_form 参与防重放指纹：原样重复被拦下，修改值或显�
   });
   assert.equal(retried.lastAction.state, 'dispatched');
   assert.equal(reachedPage.length, 3);
+});
+
+test('批量填表取消信号传至宿主，部分回执保留且只续填剩余字段不会被整批指纹误拦', async t => {
+  const controller = new AbortController();
+  let actionCount = 0;
+  const { browser, reachedPage, signals } = pageBridge(() => {
+    actionCount++;
+    if (actionCount === 1) {
+      controller.abort();
+      return {
+        state: 'unknown',
+        error: '操作已取消，已停止后续字段',
+        fields: [
+          { targetId: 'first', targetName: '第一项', kind: 'type', status: 'verified' },
+          { targetId: 'second', targetName: '第二项', kind: 'type', status: 'skipped', error: '操作已取消，已停止后续字段' },
+        ],
+      };
+    }
+    return {
+      state: 'dispatched',
+      fields: [{ targetId: 'second', targetName: '第二项', kind: 'type', status: 'verified' }],
+    };
+  });
+  const manager = receiptManager(t, browser);
+  await manager.open('cancel', 'https://example.test/form');
+  let observed = await manager.observe('cancel');
+  const scope = { sessionId: 'cancel', turnId: 'turn', signal: controller.signal };
+  const first = await manager.act('cancel', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: 'first', kind: 'type', text: '甲' },
+      { targetId: 'second', kind: 'type', text: '乙' },
+    ],
+  }, scope);
+  assert.equal(signals[0], controller.signal);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(first.lastAction.state, 'unknown');
+  assert.deepEqual(first.lastAction.fields.map(field => field.status), ['verified', 'skipped']);
+  assert.deepEqual(manager.receipt('cancel'), first.lastAction);
+  assert.equal(reachedPage.length, 1);
+
+  observed = await manager.observe('cancel');
+  const resumed = await manager.act('cancel', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [{ targetId: 'second', kind: 'type', text: '乙' }],
+  });
+  assert.equal(resumed.lastAction.state, 'dispatched');
+  assert.deepEqual(resumed.lastAction.fields.map(field => field.status), ['verified']);
+  assert.equal(reachedPage.length, 2);
 });
 
 test('browser_act 支持 observeAfter 链式执行；unknown 或人工接管时不附带观察', async t => {

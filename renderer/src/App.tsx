@@ -20,6 +20,7 @@ import {
   expandedSidebarWidth,
   rightPanelWidthBounds,
 } from "./utils/panelLayout";
+import { shortcutMatchesEvent } from "../../common/shortcuts.ts";
 
 const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
 const OrchestratorStudio = lazy(() => import("./components/studio/OrchestratorStudio").then((m) => ({ default: m.OrchestratorStudio })));
@@ -37,7 +38,16 @@ function readStoredRightPanelWidth(): number | null {
 }
 
 const WorkbenchShell: React.FC = () => {
-  const { settingsOpen, rightCollapsed, mainView, toggleRightPanel, createSession, runtimeStatus } = useWorkbench();
+  const {
+    settingsOpen,
+    rightCollapsed,
+    mainView,
+    toggleRightPanel,
+    createSession,
+    runtimeStatus,
+    appShortcuts,
+    osStyle
+  } = useWorkbench();
   // 首次展开后保留面板，避免折叠时丢失表格筛选和未提交的编辑。
   const [panelOpened, setPanelOpened] = useState(!rightCollapsed);
   useEffect(() => {
@@ -146,10 +156,9 @@ const WorkbenchShell: React.FC = () => {
   useEffect(() => {
     if (mainView !== "chat") return;
     const shortcut = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.isComposing ||
-          event.repeat || document.querySelector("dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
-      const key = event.key.toLowerCase();
-      if (key === "k") {
+      if (event.isComposing || event.repeat || event.defaultPrevented ||
+          document.querySelector("dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
+      if (shortcutMatchesEvent(appShortcuts.searchSessions, event, osStyle)) {
         event.preventDefault();
         showSidebar();
         requestAnimationFrame(() => {
@@ -157,22 +166,32 @@ const WorkbenchShell: React.FC = () => {
           search?.focus();
           search?.select();
         });
-      } else if (key === "f" && !event.defaultPrevented && !settingsOpen) {
-        const finder = document.querySelector<HTMLButtonElement>(".main-stage .message-find");
-        if (finder) {
-          event.preventDefault();
-          finder.click();
-        }
-      } else if (key === "n" && runtimeStatus === "online") {
+      } else if (shortcutMatchesEvent(appShortcuts.findMessages, event, osStyle) && !settingsOpen) {
         event.preventDefault();
-        void createSession().then((session) => {
-          if (session) document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
-        });
+        const finder = document.querySelector<HTMLButtonElement>(".main-stage .message-find");
+        finder?.click();
+      } else if (shortcutMatchesEvent(appShortcuts.newSession, event, osStyle)) {
+        event.preventDefault();
+        if (runtimeStatus === "online") {
+          void createSession().then((session) => {
+            if (session) document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
+          });
+        }
       }
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [mainView, createSession, runtimeStatus, narrow, rightCollapsed, toggleRightPanel, settingsOpen]);
+  }, [
+    mainView,
+    createSession,
+    runtimeStatus,
+    narrow,
+    rightCollapsed,
+    toggleRightPanel,
+    settingsOpen,
+    appShortcuts,
+    osStyle
+  ]);
 
   return (
     <div className="app-shell">

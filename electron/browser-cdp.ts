@@ -679,39 +679,136 @@ async function sendInput(send: SendCommand, steps: Array<[method: string, params
   return { state: 'dispatched' };
 }
 
+type SelectOptionReceipt =
+  | { state: 'dispatched' }
+  | { state: 'not_dispatched'; error: string }
+  | { state: 'unknown'; error: string; mismatch?: boolean }
+  | { state: 'stopped'; error: string };
+
+type PreDispatchGuard = () => Promise<string | undefined> | string | undefined;
+type StoppedDispatchReceipt = { state: 'stopped'; error: string };
+
+async function runPreDispatchGuard(beforeDispatch?: PreDispatchGuard): Promise<string | undefined> {
+  if (!beforeDispatch) return;
+  try {
+    return await beforeDispatch();
+  } catch (error) {
+    return failureText(error);
+  }
+}
+
+async function focusElementForDispatch(send: SendCommand, backendNodeId: number): Promise<boolean> {
+  let objectId: string | undefined;
+  try {
+    const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+    objectId = object.objectId;
+  } catch {
+    return false;
+  }
+  if (!objectId) return false;
+  try {
+    const { result, exceptionDetails } = await send<{
+      result?: { value?: unknown };
+      exceptionDetails?: unknown;
+    }>('Runtime.callFunctionOn', {
+      objectId,
+      returnByValue: true,
+      functionDeclaration: `function focusElementForDispatch() {
+        if (this.isConnected !== true || typeof this.focus !== 'function') return false;
+        this.focus({ preventScroll: true });
+        return this.isConnected === true;
+      }`,
+    });
+    return !exceptionDetails && result?.value === true;
+  } catch {
+    return false;
+  } finally {
+    await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
 // macOS 的原生菜单不会可靠响应后台窗口的方向键。只在已观察到的 select 上
 // 执行固定动作，选项文本始终作为 CDP 数据传递，不拼接到函数中。
-async function selectOption(send: SendCommand, backendNodeId: number, text: string): Promise<BrowserDispatchReceipt> {
-  const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
-  const objectId = object.objectId;
-  if (!objectId) throw new ApiError(40001, '下拉元素已失效');
+async function selectOption(
+  send: SendCommand,
+  backendNodeId: number,
+  text: string,
+  beforeDispatch?: PreDispatchGuard,
+): Promise<SelectOptionReceipt> {
+  let objectId: string | undefined;
   try {
-    let outcome: { result: { value?: boolean } };
+    try {
+      const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+      objectId = object.objectId;
+    } catch {
+      return { state: 'not_dispatched', error: '下拉元素查询失败，未执行选择' };
+    }
+    if (!objectId) return { state: 'not_dispatched', error: '下拉元素已失效，未执行选择' };
+    if (!(await focusElementForDispatch(send, backendNodeId))) {
+      return { state: 'not_dispatched', error: '下拉元素无法聚焦，未执行选择' };
+    }
+    const stopped = await runPreDispatchGuard(beforeDispatch);
+    if (stopped) return { state: 'stopped', error: stopped };
+
+    let outcome: { result?: { value?: unknown }; exceptionDetails?: unknown };
     try {
       outcome = await send('Runtime.callFunctionOn', {
         objectId, arguments: [{ value: text }], returnByValue: true,
         functionDeclaration: `function (text) {
-          if (!this.isConnected || this.matches(':disabled')) return false;
-          const option = Array.from(this.options).find(item =>
+          if (!this.isConnected || this.matches(':disabled')) return { dispatched: false };
+          const option = Array.from(this.options ?? []).find(item =>
             !item.matches(':disabled') && (item.value === text || item.label === text));
-          if (!option) return false;
-          this.focus();
-          if (!this.isConnected || !this.contains(option) || option.matches(':disabled')) return false;
+          if (!option) return { dispatched: false };
+          if (!this.isConnected || !this.contains(option) || option.matches(':disabled')) return { dispatched: false };
           this.selectedIndex = option.index;
           this.dispatchEvent(new Event('input', { bubbles: true }));
           this.dispatchEvent(new Event('change', { bubbles: true }));
-          return option.selected;
+          return { dispatched: true };
         }`,
       });
     } catch (error) {
-      return dispatchFailure(error, false);
+      const failure = dispatchFailure(error, false);
+      if (failure.state === 'not_dispatched') return { state: 'not_dispatched', error: failure.error! };
+      return { state: 'unknown', error: failure.state === 'unknown' ? failure.error! : failureText(error) };
     }
-    // 选择由页面脚本完成并带回结果：没有选中就是没有生效，可以重试。
-    return outcome.result.value === true
+    if (outcome.exceptionDetails) {
+      return { state: 'unknown', error: '下拉选择执行中断，无法确认是否已触发选择事件' };
+    }
+    const value = outcome.result?.value;
+    const dispatched = value === true || (typeof value === 'object' && value !== null &&
+      (value as { dispatched?: unknown }).dispatched === true);
+    const unavailable = value === false || (typeof value === 'object' && value !== null &&
+      (value as { dispatched?: unknown }).dispatched === false);
+    if (!dispatched) {
+      return unavailable
+        ? { state: 'not_dispatched', error: '下拉元素中未找到可用选项或选择未生效' }
+        : { state: 'unknown', error: '下拉选择返回结果无效，无法确认是否已触发选择事件' };
+    }
+
+    let verified: { result?: { value?: { connected?: boolean; matched?: boolean } }; exceptionDetails?: unknown };
+    try {
+      verified = await send('Runtime.callFunctionOn', {
+        objectId, arguments: [{ value: text }], returnByValue: true,
+        functionDeclaration: `function (text) {
+          if (!this.isConnected) return { connected: false, matched: false };
+          const selected = Array.from(this.selectedOptions ?? []).some(item => item.value === text || item.label === text);
+          return { connected: true, matched: selected };
+        }`,
+      });
+    } catch {
+      return { state: 'unknown', error: '下拉选择已派发，但无法读取结果' };
+    }
+    if (verified.exceptionDetails) {
+      return { state: 'unknown', error: '下拉选择已派发，但回读校验异常' };
+    }
+    if (verified.result?.value?.connected !== true) {
+      return { state: 'unknown', error: '下拉选择已派发，但目标控件已脱离页面' };
+    }
+    return verified.result?.value?.matched === true
       ? { state: 'dispatched' }
-      : { state: 'not_dispatched', error: '下拉元素中未找到可用选项或选择未生效' };
+      : { state: 'unknown', error: '下拉选择事件已派发，但选项未保持为预期结果', mismatch: true };
   } finally {
-    await send('Runtime.releaseObject', { objectId }).catch(() => {});
+    if (objectId) await send('Runtime.releaseObject', { objectId }).catch(() => {});
   }
 }
 
@@ -767,7 +864,16 @@ async function pointHitsTarget(send: SendCommand, backendNodeId: number, point: 
   }
 }
 
-async function clickElement(send: SendCommand, backendNodeId: number): Promise<BrowserDispatchReceipt> {
+async function clickElement(
+  send: SendCommand,
+  backendNodeId: number,
+  beforeDispatch?: PreDispatchGuard,
+): Promise<BrowserDispatchReceipt | StoppedDispatchReceipt> {
+  if (beforeDispatch) {
+    if (!(await focusElementForDispatch(send, backendNodeId))) {
+      return { state: 'not_dispatched', error: '目标元素无法聚焦，未执行点击' };
+    }
+  }
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
   const { x, y, width, height } = await bounds(send, backendNodeId);
   if (width <= 0 || height <= 0) throw new ApiError(40001, '目标元素不可见');
@@ -780,6 +886,10 @@ async function clickElement(send: SendCommand, backendNodeId: number): Promise<B
     }
   }
   if (!clickPoint) throw new ApiError(40001, '目标被遮挡，未执行点击');
+  if (beforeDispatch) {
+    const stopped = await runPreDispatchGuard(beforeDispatch);
+    if (stopped) return { state: 'stopped', error: stopped };
+  }
   const mouse = { x: clickPoint.x, y: clickPoint.y, button: 'left', clickCount: 1 };
   // 按下后页面可能立刻跳转（例如提交），松开事件发不出去：这时点击已经到达页面，按结果未知返回。
   return sendInput(send, [
@@ -795,7 +905,7 @@ async function prepareFieldForType(
   clear: boolean,
 ): Promise<{ connected: boolean; hadValue: boolean }> {
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId }).catch(() => {});
-  await send('DOM.focus', { backendNodeId });
+  if (!(await focusElementForDispatch(send, backendNodeId))) return { connected: false, hadValue: false };
   if (!clear) return { connected: true, hadValue: false };
   const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
   const objectId = object.objectId;
@@ -946,6 +1056,159 @@ function isTypeableTarget(element: BrowserElementInfo, node: DomNode): boolean {
     && attribute(node, 'autocomplete')?.toLowerCase() !== 'one-time-code';
 }
 
+type FormOwnership = 'same' | 'different_document' | 'missing_form' | 'different_form' | 'unconfirmed';
+
+interface BatchFormOwnership {
+  verify(backendNodeId: number): Promise<boolean>;
+  release(): Promise<void>;
+}
+
+async function prepareBatchFormOwnership(
+  send: SendCommand,
+  prepared: Array<{ field: BrowserFormField; target: BrowserTarget }>,
+): Promise<BatchFormOwnership | undefined> {
+  if (prepared.length < 2) return;
+  const objectIds: string[] = [];
+  let formObjectId: string | undefined;
+  let outcome: FormOwnership = 'unconfirmed';
+  try {
+    for (const { target } of prepared) {
+      let objectId: string | undefined;
+      try {
+        const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId: target.nodeId });
+        objectId = object.objectId;
+      } catch {
+        objectId = undefined;
+      }
+      if (!objectId) throw new ApiError(
+        40001,
+        '无法确认批量填表字段是否属于同一文档和表单，未执行任何输入；请拆分为单项操作',
+      );
+      objectIds.push(objectId);
+    }
+    try {
+      const { result, exceptionDetails } = await send<{
+        result?: { value?: unknown; objectId?: string };
+        exceptionDetails?: unknown;
+      }>('Runtime.callFunctionOn', {
+        objectId: objectIds[0],
+        arguments: objectIds.slice(1).map(objectId => ({ objectId })),
+        returnByValue: false,
+        functionDeclaration: `function batchFormOwnership(...others) {
+          const elements = [this, ...others];
+          const first = elements[0];
+          if (!first || first.isConnected !== true || first.ownerDocument?.nodeType !== 9) return 'unconfirmed';
+          const document = first.ownerDocument;
+          for (const element of elements) {
+            if (!element || element.isConnected !== true) return 'unconfirmed';
+            if (element.ownerDocument !== document) return 'different_document';
+          }
+          const isNative = element => {
+            const tag = typeof element.localName === 'string' ? element.localName.toLowerCase() : '';
+            return tag === 'button' || tag === 'fieldset' || tag === 'input'
+              || tag === 'object' || tag === 'output' || tag === 'select' || tag === 'textarea';
+          };
+          const view = document.defaultView;
+          const Form = view?.HTMLFormElement;
+          if (!Form) return 'unconfirmed';
+          const formOf = element => {
+            if (isNative(element)) return element.form instanceof Form ? element.form : null;
+            const ancestor = typeof element.closest === 'function' ? element.closest('form') : null;
+            return ancestor instanceof Form ? ancestor : null;
+          };
+          const form = formOf(first);
+          if (!(form instanceof Form) || form.isConnected !== true || form.ownerDocument !== document) {
+            return 'missing_form';
+          }
+          for (const element of elements) {
+            const candidate = formOf(element);
+            if (!(candidate instanceof Form) || candidate.isConnected !== true || candidate.ownerDocument !== document) {
+              return 'missing_form';
+            }
+            if (candidate !== form) return 'different_form';
+          }
+          return form;
+        }`,
+      });
+      if (!exceptionDetails && typeof result?.objectId === 'string' && result.objectId.length > 0) {
+        formObjectId = result.objectId;
+        outcome = 'same';
+      } else if (!exceptionDetails && typeof result?.value === 'string') {
+        const value = result.value;
+        if (value === 'same' || value === 'different_document' || value === 'missing_form' ||
+          value === 'different_form' || value === 'unconfirmed') outcome = value;
+      }
+    } catch {
+      outcome = 'unconfirmed';
+    }
+  } finally {
+    await Promise.allSettled(objectIds.map(objectId => send('Runtime.releaseObject', { objectId })));
+  }
+  if (outcome !== 'same' || !formObjectId) {
+    if (outcome === 'different_document') {
+      throw new ApiError(40001, '批量填表的字段必须属于同一文档，未执行任何输入；请拆分为单项操作');
+    }
+    if (outcome === 'different_form') {
+      throw new ApiError(40001, '批量填表的字段不属于同一表单，未执行任何输入；请按表单拆分');
+    }
+    throw new ApiError(40001, '批量填表的字段必须属于同一表单，未执行任何输入；无法确认归属的控件请每次只填写一个字段');
+  }
+
+  const retainedFormId = formObjectId;
+  let released = false;
+  return {
+    async verify(backendNodeId: number) {
+      let objectId: string | undefined;
+      try {
+        const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+        objectId = object.objectId;
+      } catch {
+        return false;
+      }
+      if (!objectId) return false;
+      try {
+        const { result, exceptionDetails } = await send<{
+          result?: { value?: unknown };
+          exceptionDetails?: unknown;
+        }>('Runtime.callFunctionOn', {
+          objectId,
+          arguments: [{ objectId: retainedFormId }],
+          returnByValue: true,
+          functionDeclaration: `function batchFormStillOwned(expectedForm) {
+            const tag = typeof this.localName === 'string' ? this.localName.toLowerCase() : '';
+            if (this.isConnected !== true || this.ownerDocument?.nodeType !== 9) return false;
+            const Form = this.ownerDocument.defaultView?.HTMLFormElement;
+            if (!Form || !(expectedForm instanceof Form)) return false;
+            const native = tag === 'button' || tag === 'fieldset' || tag === 'input'
+              || tag === 'object' || tag === 'output' || tag === 'select' || tag === 'textarea';
+            const form = native
+              ? (this.form instanceof Form ? this.form : null)
+              : (typeof this.closest === 'function' && this.closest('form') instanceof Form
+                ? this.closest('form')
+                : null);
+            return form instanceof Form
+              && form === expectedForm
+              && form.isConnected === true
+              && expectedForm.isConnected === true
+              && form.ownerDocument === this.ownerDocument
+              && expectedForm.ownerDocument === this.ownerDocument;
+          }`,
+        });
+        return !exceptionDetails && result?.value === true;
+      } catch {
+        return false;
+      } finally {
+        await send('Runtime.releaseObject', { objectId }).catch(() => {});
+      }
+    },
+    async release() {
+      if (released) return;
+      released = true;
+      await send('Runtime.releaseObject', { objectId: retainedFormId }).catch(() => {});
+    },
+  };
+}
+
 function skipRemainingFields(
   fields: BrowserFormField[],
   targets: Map<string, BrowserTarget>,
@@ -1010,64 +1273,100 @@ async function dispatchFormFill(
     }
     prepared.push({ field, target });
   }
+  const ownership = await prepareBatchFormOwnership(send, prepared);
 
   let dispatchedAny = false;
   const results: BrowserFormFieldReceipt[] = [];
-  for (let index = 0; index < prepared.length; index++) {
-    const { field, target } = prepared[index];
-    const targetName = target.element.name;
-    const base = {
-      targetId: field.targetId,
-      ...(targetName ? { targetName } : {}),
-      kind: field.kind,
-    };
-    if (index > 0) {
-      const stopReason = await shouldContinue?.();
-      if (stopReason) {
-        skipRemainingFields(fields, targets, results, index, stopReason);
-        return { state: 'unknown', error: stopReason, fields: results };
-      }
+  const checkContinue = async (): Promise<string | undefined> => {
+    try {
+      return await shouldContinue?.();
+    } catch (error) {
+      return failureText(error);
     }
+  };
+  const stopAt = (index: number, reason: string): BrowserDispatchReceipt => {
+    skipRemainingFields(fields, targets, results, index, reason);
+    return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: reason, fields: results };
+  };
+
+  try {
+    for (let index = 0; index < prepared.length; index++) {
+      const { field, target } = prepared[index];
+      const targetName = target.element.name;
+      const base = {
+        targetId: field.targetId,
+        ...(targetName ? { targetName } : {}),
+        kind: field.kind,
+      };
+      let stopReason = await checkContinue();
+      if (stopReason) return stopAt(index, stopReason);
+
+      const beforeDispatch: PreDispatchGuard = async () => {
+        if (ownership) {
+          let stillOwned = false;
+          try {
+            stillOwned = await ownership.verify(target.nodeId);
+          } catch {
+            stillOwned = false;
+          }
+          if (!stillOwned) return '当前字段已不再属于预检时的同一表单，已停止后续字段';
+        }
+        return checkContinue();
+      };
 
     if (field.kind === 'type') {
       const clear = field.clear !== false;
       const expected = field.text ?? '';
+      let fieldDispatched = false;
       let prep: { connected: boolean; hadValue: boolean };
       try {
         prep = await prepareFieldForType(send, target.nodeId, clear);
       } catch (error) {
         const message = failureText(error);
-        if (!dispatchedAny && dispatchOutcomeOf(error) === 'not_dispatched') {
-          results.push({ ...base, status: 'not_dispatched', error: message });
-          skipRemainingFields(fields, targets, results, index + 1);
-          return { state: 'not_dispatched', error: message, fields: results };
-        }
-        results.push({ ...base, status: 'unknown', error: message });
+        const fieldState = dispatchOutcomeOf(error) === 'not_dispatched' ? 'not_dispatched' : 'unknown';
+        results.push({ ...base, status: fieldState, error: message });
         skipRemainingFields(fields, targets, results, index + 1);
-        return { state: 'unknown', error: message, fields: results };
+        return { state: dispatchedAny ? 'unknown' : fieldState, error: message, fields: results };
       }
       if (!prep.connected) {
         const message = '目标输入控件已失效或脱离页面';
-        results.push({ ...base, status: dispatchedAny ? 'unknown' : 'not_dispatched', error: message });
+        results.push({ ...base, status: 'not_dispatched', error: message });
         skipRemainingFields(fields, targets, results, index + 1);
         return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: message, fields: results };
       }
-      const steps: Array<[method: string, params: object]> = [];
+      stopReason = await beforeDispatch();
+      if (stopReason) return stopAt(index, stopReason);
       if (clear && prep.hadValue) {
-        steps.push(...keyEvents('Backspace'));
-      }
-      if (expected.length > 0) {
-        steps.push(['Input.insertText', { text: expected }]);
-      }
-      if (steps.length > 0) {
-        const receipt = await sendInput(send, steps);
+        const receipt = await sendInput(send, keyEvents('Backspace'));
         if (receipt.state !== 'dispatched') {
-          const finalState = receipt.state === 'not_dispatched' && !dispatchedAny ? 'not_dispatched' : 'unknown';
-          results.push({ ...base, status: finalState === 'not_dispatched' ? 'not_dispatched' : 'unknown', error: receipt.error });
+          const fieldState = receipt.state === 'not_dispatched' ? 'not_dispatched' : 'unknown';
+          results.push({ ...base, status: fieldState, error: receipt.error });
           skipRemainingFields(fields, targets, results, index + 1);
-          return { state: finalState, error: receipt.error, fields: results };
+          return { state: dispatchedAny ? 'unknown' : fieldState, error: receipt.error, fields: results };
         }
         dispatchedAny = true;
+        fieldDispatched = true;
+      }
+      if (expected.length > 0) {
+        if (clear && prep.hadValue) {
+          stopReason = await beforeDispatch();
+          if (stopReason) {
+            results.push({ ...base, status: 'unknown', error: stopReason });
+            skipRemainingFields(fields, targets, results, index + 1);
+            return { state: 'unknown', error: stopReason, fields: results };
+          }
+        }
+        const receipt = await sendInput(send, [['Input.insertText', { text: expected }]]);
+        if (receipt.state !== 'dispatched') {
+          const fieldState = receipt.state === 'not_dispatched' && !fieldDispatched
+            ? 'not_dispatched'
+            : 'unknown';
+          results.push({ ...base, status: fieldState, error: receipt.error });
+          skipRemainingFields(fields, targets, results, index + 1);
+          return { state: dispatchedAny ? 'unknown' : fieldState, error: receipt.error, fields: results };
+        }
+        dispatchedAny = true;
+        fieldDispatched = true;
       }
       let check: { connected: boolean; matched: boolean };
       try {
@@ -1093,29 +1392,45 @@ async function dispatchFormFill(
     }
 
     if (field.kind === 'select') {
-      const receipt = await selectOption(send, target.nodeId, field.text!);
+      let receipt: SelectOptionReceipt;
+      try {
+        receipt = await selectOption(send, target.nodeId, field.text!, beforeDispatch);
+      } catch (error) {
+        const message = failureText(error);
+        results.push({ ...base, status: 'unknown', error: message });
+        skipRemainingFields(fields, targets, results, index + 1);
+        return {
+          state: 'unknown',
+          error: `批量填表在第 ${index + 1} 项选择时发生异常，无法确认是否已生效`,
+          fields: results,
+        };
+      }
+      if (receipt.state === 'stopped') return stopAt(index, receipt.error);
       if (receipt.state === 'dispatched') {
         dispatchedAny = true;
         results.push({ ...base, status: 'verified' });
         continue;
       }
       if (receipt.state === 'not_dispatched') {
-        if (!dispatchedAny) {
-          results.push({ ...base, status: 'not_dispatched', error: receipt.error });
-          skipRemainingFields(fields, targets, results, index + 1);
-          return { state: 'not_dispatched', error: receipt.error, fields: results };
-        }
-        results.push({ ...base, status: 'mismatch', error: receipt.error });
+        results.push({ ...base, status: 'not_dispatched', error: receipt.error });
         skipRemainingFields(fields, targets, results, index + 1);
         return {
-          state: 'unknown',
-          error: `批量填表在第 ${index + 1} 项选择未生效，已停止后续字段`,
+          state: dispatchedAny ? 'unknown' : 'not_dispatched',
+          error: dispatchedAny
+            ? `批量填表在第 ${index + 1} 项选择前失败，已停止后续字段`
+            : receipt.error,
           fields: results,
         };
       }
-      results.push({ ...base, status: 'unknown', error: receipt.error });
+      results.push({ ...base, status: receipt.mismatch ? 'mismatch' : 'unknown', error: receipt.error });
       skipRemainingFields(fields, targets, results, index + 1);
-      return { state: 'unknown', error: receipt.error, fields: results };
+      return {
+        state: 'unknown',
+        error: receipt.mismatch
+          ? `批量填表在第 ${index + 1} 项选择事件已派发，但结果与预期不符，已停止后续字段`
+          : receipt.error,
+        fields: results,
+      };
     }
 
     const desiredChecked = field.kind === 'check';
@@ -1124,35 +1439,38 @@ async function dispatchFormFill(
       before = await readElementChecked(send, target.nodeId);
     } catch (error) {
       const message = failureText(error);
-      results.push({ ...base, status: dispatchedAny ? 'unknown' : 'not_dispatched', error: message });
+      results.push({ ...base, status: 'not_dispatched', error: message });
       skipRemainingFields(fields, targets, results, index + 1);
       return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: message, fields: results };
     }
     if (!before.supported) {
       const errorText = '无法读取勾选控件的当前状态';
-      results.push({ ...base, status: dispatchedAny ? 'mismatch' : 'not_dispatched', error: errorText });
+      results.push({ ...base, status: 'not_dispatched', error: errorText });
       skipRemainingFields(fields, targets, results, index + 1);
       return { state: dispatchedAny ? 'unknown' : 'not_dispatched', error: errorText, fields: results };
     }
     if (before.checked === desiredChecked) {
+      stopReason = await beforeDispatch();
+      if (stopReason) return stopAt(index, stopReason);
       results.push({ ...base, status: 'verified' });
       continue;
     }
-    let clicked: BrowserDispatchReceipt;
+    let clicked: BrowserDispatchReceipt | StoppedDispatchReceipt;
     try {
-      clicked = await clickElement(send, target.nodeId);
+      clicked = await clickElement(send, target.nodeId, beforeDispatch);
     } catch (error) {
       const message = failureText(error);
-      const status = !dispatchedAny ? 'not_dispatched' : 'unknown';
-      results.push({ ...base, status, error: message });
+      const fieldState = dispatchOutcomeOf(error) === 'not_dispatched' ? 'not_dispatched' : 'unknown';
+      results.push({ ...base, status: fieldState, error: message });
       skipRemainingFields(fields, targets, results, index + 1);
-      return { state: status, error: message, fields: results };
+      return { state: dispatchedAny ? 'unknown' : fieldState, error: message, fields: results };
     }
+    if (clicked.state === 'stopped') return stopAt(index, clicked.error);
     if (clicked.state !== 'dispatched') {
-      const finalState = clicked.state === 'not_dispatched' && !dispatchedAny ? 'not_dispatched' : 'unknown';
-      results.push({ ...base, status: finalState === 'not_dispatched' ? 'not_dispatched' : 'unknown', error: clicked.error });
+      const fieldState = clicked.state === 'not_dispatched' ? 'not_dispatched' : 'unknown';
+      results.push({ ...base, status: fieldState, error: clicked.error });
       skipRemainingFields(fields, targets, results, index + 1);
-      return { state: finalState, error: clicked.error, fields: results };
+      return { state: dispatchedAny ? 'unknown' : fieldState, error: clicked.error, fields: results };
     }
     dispatchedAny = true;
     let after: { supported: boolean; checked: boolean };
@@ -1174,8 +1492,11 @@ async function dispatchFormFill(
       };
     }
     results.push({ ...base, status: 'verified' });
+    }
+    return { state: 'dispatched', fields: results };
+  } finally {
+    await ownership?.release();
   }
-  return { state: 'dispatched', fields: results };
 }
 
 export async function dispatchBrowserAction(
@@ -1216,7 +1537,10 @@ export async function dispatchBrowserAction(
       const href = await resolvedHref(send, backendNodeId);
       if (!href || !isHttpUrl(href)) throw new ApiError(40001, '目标链接必须使用 HTTP 或 HTTPS');
     }
-    return clickElement(send, backendNodeId);
+    const clicked = await clickElement(send, backendNodeId);
+    return clicked.state === 'stopped'
+      ? { state: 'not_dispatched', error: clicked.error }
+      : clicked;
   }
   const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
   if (action.action === 'type') {
@@ -1227,5 +1551,9 @@ export async function dispatchBrowserAction(
     return sendInput(send, [['Input.insertText', { text: action.text }]]);
   }
   if (node.localName !== 'select') throw new ApiError(40001, 'select 动作需要原生下拉选择元素');
-  return selectOption(send, backendNodeId, action.text!);
+  const selected = await selectOption(send, backendNodeId, action.text!);
+  if (selected.state === 'stopped') return { state: 'not_dispatched', error: selected.error };
+  return selected.state === 'unknown'
+    ? { state: 'unknown', error: selected.error }
+    : selected;
 }

@@ -1,5 +1,8 @@
 import { z } from 'zod';
+import { normalizeShortcut } from './shortcuts.ts';
 import type { DagWorkflowRun } from './workflow-dag.ts';
+
+export * from './shortcuts.ts';
 
 export const VERSION = '1.3.5';
 export const DEFAULT_TITLE = '新会话';
@@ -189,11 +192,27 @@ const trayLowMemorySchema = z.object({
   enabled: z.boolean(),
   delaySeconds: z.number().int().min(60).max(3600),
 }).strict();
+const appShortcutValueSchema = z.string().trim().max(64).refine(value => {
+  if (!value) return true;
+  return normalizeShortcut(value) !== null;
+}, '快捷键格式或组合无效');
+export const appShortcutsSchema = z.object({
+  searchSessions: appShortcutValueSchema,
+  findMessages: appShortcutValueSchema,
+  newSession: appShortcutValueSchema,
+  guideTurn: appShortcutValueSchema,
+}).strict();
+export const appShortcutsPatchSchema = appShortcutsSchema.partial().strict();
 export const desktopConfigSchema = z.object({
   globalShortcut: globalShortcutSchema,
   trayLowMemory: trayLowMemorySchema.optional(),
+  appShortcuts: appShortcutsSchema.optional(),
 }).strict();
-export const desktopConfigPatchSchema = desktopConfigSchema.partial().strict();
+export const desktopConfigPatchSchema = z.object({
+  globalShortcut: globalShortcutSchema.optional(),
+  trayLowMemory: trayLowMemorySchema.optional(),
+  appShortcuts: appShortcutsPatchSchema.optional(),
+}).strict();
 const sceneFields = z.object({
   label, shortLabel: label.optional(), description: z.string().trim().max(4096).optional(),
   toolsBadge: z.string().trim().max(4096).optional(), instruction: content.trim().min(1),
@@ -582,8 +601,26 @@ export interface GitCheckpoint {
 
 export type HarnessSwitchedPayload = {
   sessionId: string; fromHarness: HarnessId; toHarness: HarnessId; modelId: string; providerId?: string; handoffMode: HandoffMode;
+  /** 关联用户选择与目标 Agent 真正接收输入后写出的结果事件。 */
+  handoffId?: string;
   /** 同一引擎的命令、参数或账号身份已变化，下一条消息需要发给新的接收方。 */
   receiverChanged?: true;
+};
+export type HarnessHandoffOutcome = 'resumed' | 'new_thread' | 'switched';
+export type HarnessHandoffResultPayload = Turn & {
+  fromHarness: HarnessId; toHarness: HarnessId; modelId: string; providerId?: string;
+  handoffMode: HandoffMode;
+  /**
+   * 只在目标 Agent 确认收到第一条输入后写入。resume/delta/full 是计划，
+   * 最终结果必须以实际续接或回退后的线程为准。
+   */
+  outcome: HarnessHandoffOutcome;
+  contextInjected: boolean;
+  fallbackReason?: HandoffFallbackReason;
+  receiverChanged?: true;
+  /** 新事件优先用 handoffId 关联；selectionEventId 兼容升级前没有 handoffId 的选择事件。 */
+  handoffId?: string;
+  selectionEventId?: string;
 };
 export type HandoffFallbackReason = 'resume_failed' | 'context_window';
 export type CheckpointCreatedPayload = Turn & { checkpoint: GitCheckpoint };
@@ -1330,6 +1367,12 @@ export const schemas = {
     z.object({ op: z.literal('add'), checklistId: id.nullable(), ...checklistItem.pick({ text: true, level: true }).shape }),
   ]),
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
+  workspaceOrder: z.strictObject({
+    ids: z.array(id).min(1).max(1000).refine(
+      ids => new Set(ids).size === ids.length,
+      '工作空间排序不能包含重复项',
+    ),
+  }),
   session: z.object({
     workspaceId: id, scene: scene.optional(), title: label.optional(),
     permissionMode: permissionModeSchema.optional(), harnessId: id.optional(),
@@ -1979,7 +2022,7 @@ export interface BrowserHostBridge {
     includeValues?: boolean;
   }): Promise<BrowserPageContent>;
   scrollTo(sessionId: string, mode: BrowserMode, options: { snapshotId: string; offset: number }): Promise<BrowserSessionState>;
-  act(sessionId: string, mode: BrowserMode, action: BrowserAction): Promise<BrowserSessionState>;
+  act(sessionId: string, mode: BrowserMode, action: BrowserAction, signal?: AbortSignal): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;
   requestHumanHandoff(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
   resolveHandoff(sessionId: string, mode: BrowserMode, action: BrowserHandoffAction): Promise<BrowserSessionState>;
@@ -2440,7 +2483,7 @@ export interface SessionHandoffSelection {
   round: number;
   label: string;
   preview: string;
-  status: 'pending' | 'sending' | 'delivered' | 'cancelled';
+  status: 'pending' | 'sending' | 'paused' | 'delivered' | 'cancelled';
   turnId?: string;
   createdAt: string;
   deliveredAt?: string;
@@ -2476,6 +2519,7 @@ export interface StreamEvents {
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;
+  harness_handoff_result: HarnessHandoffResultPayload;
   harness_resume_fallback: Turn & { harnessId: HarnessId; reason?: HandoffFallbackReason; message?: string };
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };

@@ -8,7 +8,7 @@ import {
   PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
+  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
   ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
@@ -26,6 +26,9 @@ import {
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
+import { redactSensitiveText } from '../shared/redaction.ts';
+import { validateAppShortcutConfig } from '../shared/shortcuts.ts';
+import { clipContextText } from '../../common/context-text.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, LEGACY_ORCHESTRATION_PRESETS, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
@@ -375,7 +378,14 @@ export class Store extends DatabaseConnection {
   }
 
   workspaces() {
-    return this.all<Workspace>('SELECT ' + workspaceColumns + ' FROM workspaces ORDER BY last_opened_at DESC, id');
+    return this.all<Workspace>(
+      'SELECT ' + workspaceColumns + ' FROM workspaces ORDER BY sort_order ASC, last_opened_at DESC, id',
+    );
+  }
+
+  private nextWorkspaceSortOrder() {
+    const row = this.get<{ value: number | null }>('SELECT MIN(sort_order) AS value FROM workspaces');
+    return row?.value === null || row?.value === undefined ? 0 : row.value - 1;
   }
 
   workspace(id: string) {
@@ -387,8 +397,27 @@ export class Store extends DatabaseConnection {
   createWorkspace(input: Input<'workspace'>) {
     const root = input.kind === 'coding' ? canonicalDirectory(input.rootPath ?? '') : null;
     const id = randomUUID();
-    this.run('INSERT INTO workspaces VALUES (?,?,?,?,?)', id, input.name, input.kind, root, now());
+    this.transaction(() => {
+      this.run(
+        'INSERT INTO workspaces(id,name,kind,root_path,last_opened_at,sort_order) VALUES (?,?,?,?,?,?)',
+        id, input.name, input.kind, root, now(), this.nextWorkspaceSortOrder(),
+      );
+    });
     return this.workspace(id);
+  }
+
+  reorderWorkspaces(ids: string[]) {
+    return this.transaction(() => {
+      const current = this.all<{ id: string }>('SELECT id FROM workspaces');
+      const currentIds = new Set(current.map((workspace) => workspace.id));
+      if (new Set(ids).size !== ids.length || ids.length !== current.length ||
+        ids.some((id) => !currentIds.has(id))) {
+        throw new ApiError(40901, '工作空间列表已变化，请刷新后重试');
+      }
+      const update = this.db.prepare('UPDATE workspaces SET sort_order=? WHERE id=?');
+      for (const [index, id] of ids.entries()) update.run(index, id);
+      return this.workspaces();
+    });
   }
 
   deleteWorkspace(id: string) {
@@ -1209,8 +1238,9 @@ export class Store extends DatabaseConnection {
           workspaceId = this.workspace(input.workspaceId).id;
         } else if (input.newWorkspace) {
           workspaceId = randomUUID();
-          this.run('INSERT INTO workspaces(id,name,kind,root_path,last_opened_at) VALUES (?,?,?,?,?)',
-            workspaceId, input.newWorkspace.name, 'coding', input.newWorkspace.rootPath, now());
+          this.run('INSERT INTO workspaces(id,name,kind,root_path,last_opened_at,sort_order) VALUES (?,?,?,?,?,?)',
+            workspaceId, input.newWorkspace.name, 'coding', input.newWorkspace.rootPath, now(),
+            this.nextWorkspaceSortOrder());
           createdWorkspace = true;
         } else {
           throw new ApiError(40901, '未找到匹配的工作区，请确认复用现有工作区或登记原目录');
@@ -1483,7 +1513,8 @@ export class Store extends DatabaseConnection {
         if (!current) throw new ApiError(40401, '交接项不存在');
         throw new ApiError(40901, current.status === 'sending'
           ? '交接内容已随本轮消息发出，正在等待接收确认'
-          : current.status === 'delivered' ? '交接内容已送达' : '交接内容已取消');
+          : current.status === 'delivered' ? '交接内容已送达'
+            : current.status === 'paused' ? '旧版待交接内容已暂停，不会再自动发送' : '交接内容已取消');
       }
     }
   }
@@ -1496,7 +1527,8 @@ export class Store extends DatabaseConnection {
     if (!current) throw new ApiError(40401, '交接项不存在');
     throw new ApiError(40901, current.status === 'sending'
       ? '交接内容已随本轮消息发出，不能再取消'
-      : current.status === 'delivered' ? '交接内容已送达，不能再取消' : '交接内容已取消');
+      : current.status === 'delivered' ? '交接内容已送达，不能再取消'
+        : current.status === 'paused' ? '旧版待交接内容已暂停，不会再自动发送' : '交接内容已取消');
   }
 
   markHandoffSelectionsDelivered(sessionId: string, ids: string[], turnId: string) {
@@ -1519,6 +1551,40 @@ export class Store extends DatabaseConnection {
           "WHERE session_id=? AND id=? AND turn_id=? AND status='sending'", sessionId, id, turnId);
       }
     });
+  }
+
+  pendingHarnessSwitch(
+    sessionId: string, target: HarnessId,
+  ): { eventId: string; payload: HarnessSwitchedPayload } | undefined {
+    const row = this.get<{ eventId: string; payloadJson: string }>(`
+      SELECT id AS eventId, payload_json AS payloadJson
+      FROM events
+      WHERE session_id=? AND type='harness_switched' AND json_valid(payload_json)
+      ORDER BY seq DESC LIMIT 1
+    `, sessionId);
+    if (!row) return undefined;
+    let payload: HarnessSwitchedPayload;
+    try {
+      const parsed = JSON.parse(row.payloadJson) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      payload = parsed as HarnessSwitchedPayload;
+    } catch {
+      return undefined;
+    }
+    if (payload.toHarness !== target) return undefined;
+    const handoffId = typeof payload.handoffId === 'string' ? payload.handoffId : '';
+    const completed = this.get(`
+      SELECT 1 AS found
+      FROM events
+      WHERE session_id=? AND type='harness_handoff_result' AND json_valid(payload_json)
+        AND (
+          json_extract(payload_json,'$.selectionEventId')=?
+          OR (CAST(? AS TEXT) <> '' AND json_extract(payload_json,'$.handoffId')=?)
+        )
+      LIMIT 1
+    `, sessionId, row.eventId, handoffId ?? '', handoffId ?? '');
+    if (completed) return undefined;
+    return { eventId: row.eventId, payload };
   }
 
   harnessConfigs(): Record<string, HarnessRuntimeConfig> {
@@ -3059,8 +3125,18 @@ export class Store extends DatabaseConnection {
       sourceKind: string | null; workflowRunId: string | null; runRevision: number | null;
       imported: number | null; importSourceJson: string | null;
       attachmentsJson: string | null; attachedFilesJson: string | null; filePath: string | null; filesJson: string | null;
-      ok: number | null; summary: string | null; outputSummary: string | null; mergedFilesJson: string | null;
-      taskSummary: string | null; taskRole: string | null;
+      toolName: string | null; callId: string | null; argsJson: string | null;
+      argsCommand: string | null; argsCmd: string | null; argsCommandOrPath: string | null; argsItemCommand: string | null;
+      finishReason: string | null; stepLimitReached: number | null;
+      ok: number | null; code: number | null; errorMessage: string | null;
+      interrupted: number | null; recoverable: number | null;
+      summary: string | null; outputExitCode: number | null; outputExitCodeSnake: number | null;
+      outputStatus: string | null; outputTimedOut: number | null; outputSummary: string | null;
+      resultCommand: string | null; resultCommandOrPath: string | null;
+      outputCommand: string | null; outputCommandPreview: string | null; outputCmd: string | null;
+      mergedFilesJson: string | null;
+      taskId: string | null; taskSummary: string | null; taskRole: string | null; taskStatus: string | null;
+      taskErrorMessage: string | null; taskParentTurnId: string | null;
     };
     const rows = this.all<Row>(`
       SELECT id, seq, role, type, created_at AS createdAt,
@@ -3084,46 +3160,249 @@ export class Store extends DatabaseConnection {
           SELECT json_group_array(json_object('filePath', json_extract(file.value,'$.filePath')))
           FROM json_each(payload_json,'$.checkpoint.files') AS file
         ) END AS filesJson,
-        json_extract(payload_json,'$.ok') AS ok,
-        json_extract(payload_json,'$.summary') AS summary,
-        json_extract(payload_json,'$.output.summary') AS outputSummary,
-        json_extract(payload_json,'$.mergedFiles') AS mergedFilesJson,
-        json_extract(payload_json,'$.task.summary') AS taskSummary,
-        json_extract(payload_json,'$.task.role') AS taskRole
+        CASE WHEN type IN ('tool_call','tool_result') THEN json_extract(payload_json,'$.toolName') END AS toolName,
+        CASE WHEN type IN ('tool_call','tool_result') THEN json_extract(payload_json,'$.callId') END AS callId,
+        CASE WHEN type='tool_call' AND json_type(payload_json,'$.args')='object' THEN (
+          SELECT json_group_object(arg.key, CASE arg.type
+            WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') ELSE arg.value END)
+          FROM (
+            SELECT key,value,type,id FROM json_each(payload_json,'$.args')
+            WHERE typeof(key)='text' AND length(key)<=128
+              AND (type IN ('integer','real','true','false') OR (type='text' AND length(value)<=160))
+            ORDER BY id LIMIT 8
+          ) AS arg
+        ) END AS argsJson,
+        CASE WHEN type='tool_call' THEN (
+          CASE json_type(payload_json,'$.args.command')
+            WHEN 'text' THEN json_extract(payload_json,'$.args.command')
+            WHEN 'array' THEN json_extract(payload_json,'$.args.command')
+          END
+        ) END AS argsCommand,
+        CASE WHEN type='tool_call' THEN (
+          CASE WHEN json_type(payload_json,'$.args.cmd')='text'
+            THEN json_extract(payload_json,'$.args.cmd') END
+        ) END AS argsCmd,
+        CASE WHEN type='tool_call' THEN (
+          CASE WHEN json_type(payload_json,'$.args.commandOrPath')='text'
+            THEN json_extract(payload_json,'$.args.commandOrPath') END
+        ) END AS argsCommandOrPath,
+        CASE WHEN type='tool_call' THEN (
+          CASE json_type(payload_json,'$.args.item.command')
+            WHEN 'text' THEN json_extract(payload_json,'$.args.item.command')
+            WHEN 'array' THEN json_extract(payload_json,'$.args.item.command')
+          END
+        ) END AS argsItemCommand,
+        CASE WHEN type='turn_completed' THEN json_extract(payload_json,'$.finishReason') END AS finishReason,
+        CASE WHEN type='turn_completed' THEN json_extract(payload_json,'$.stepLimitReached') END AS stepLimitReached,
+        CASE WHEN type='tool_result' THEN json_extract(payload_json,'$.ok') END AS ok,
+        CASE WHEN type IN ('tool_result','turn_error') THEN json_extract(payload_json,'$.code') END AS code,
+        CASE WHEN type='turn_error' AND json_type(payload_json,'$.message')='text'
+          THEN json_extract(payload_json,'$.message') END AS errorMessage,
+        CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.interrupted') END AS interrupted,
+        CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.recoverable') END AS recoverable,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.summary')='text'
+          THEN json_extract(payload_json,'$.summary') END AS summary,
+        CASE WHEN type='tool_result' THEN json_extract(payload_json,'$.output.exitCode') END AS outputExitCode,
+        CASE WHEN type='tool_result' THEN json_extract(payload_json,'$.output.exit_code') END AS outputExitCodeSnake,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.status')='text'
+          THEN json_extract(payload_json,'$.output.status') END AS outputStatus,
+        CASE WHEN type='tool_result' THEN json_extract(payload_json,'$.output.timedOut') END AS outputTimedOut,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.summary')='text'
+          THEN json_extract(payload_json,'$.output.summary') END AS outputSummary,
+        CASE WHEN type='tool_result' THEN (
+          CASE json_type(payload_json,'$.command')
+            WHEN 'text' THEN json_extract(payload_json,'$.command')
+            WHEN 'array' THEN json_extract(payload_json,'$.command')
+          END
+        ) END AS resultCommand,
+        CASE WHEN type='tool_result' THEN (
+          CASE WHEN json_type(payload_json,'$.commandOrPath')='text'
+            THEN json_extract(payload_json,'$.commandOrPath') END
+        ) END AS resultCommandOrPath,
+        CASE WHEN type='tool_result' THEN (
+          CASE json_type(payload_json,'$.output.command')
+            WHEN 'text' THEN json_extract(payload_json,'$.output.command')
+            WHEN 'array' THEN json_extract(payload_json,'$.output.command')
+          END
+        ) END AS outputCommand,
+        CASE WHEN type='tool_result' THEN (
+          CASE json_type(payload_json,'$.output.commandPreview')
+            WHEN 'text' THEN json_extract(payload_json,'$.output.commandPreview')
+            WHEN 'array' THEN json_extract(payload_json,'$.output.commandPreview')
+          END
+        ) END AS outputCommandPreview,
+        CASE WHEN type='tool_result' THEN (
+          CASE json_type(payload_json,'$.output.cmd')
+            WHEN 'text' THEN json_extract(payload_json,'$.output.cmd')
+            WHEN 'array' THEN json_extract(payload_json,'$.output.cmd')
+          END
+        ) END AS outputCmd,
+        CASE WHEN type='task_merged' THEN json_extract(payload_json,'$.mergedFiles') END AS mergedFilesJson,
+        CASE WHEN type IN ('task_completed','task_discarded')
+          THEN coalesce(json_extract(payload_json,'$.taskId'),json_extract(payload_json,'$.task.id')) END AS taskId,
+        CASE WHEN type IN ('task_merged','task_completed','task_discarded') AND json_type(payload_json,'$.task.summary')='text'
+          THEN json_extract(payload_json,'$.task.summary') END AS taskSummary,
+        CASE WHEN type IN ('task_merged','task_completed','task_discarded') AND json_type(payload_json,'$.task.role')='text'
+          THEN json_extract(payload_json,'$.task.role') END AS taskRole,
+        CASE WHEN type IN ('task_completed','task_discarded') AND json_type(payload_json,'$.task.status')='text'
+          THEN json_extract(payload_json,'$.task.status') END AS taskStatus,
+        CASE WHEN type IN ('task_completed','task_discarded') AND json_type(payload_json,'$.task.errorMessage')='text'
+          THEN json_extract(payload_json,'$.task.errorMessage') END AS taskErrorMessage,
+        CASE WHEN type IN ('task_completed','task_discarded')
+          THEN json_extract(payload_json,'$.task.parentTurnId') END AS taskParentTurnId
       FROM events
       WHERE session_id=? AND seq>? AND json_valid(payload_json)
-        AND (type IN ('user_message','turn_instruction','assistant_message','snapshot_created','checkpoint_created','task_merged')
-          OR (type='tool_result' AND json_extract(payload_json,'$.toolName')='run_project_action'))
+        AND (type IN (
+          'user_message','turn_instruction','assistant_message','snapshot_created','checkpoint_created',
+          'task_merged','task_completed','task_discarded','turn_completed','turn_error'
+        ) OR (type IN ('tool_call','tool_result') AND lower(json_extract(payload_json,'$.toolName')) IN
+          ('run_shell','bash','shell','exec','run_command','command_execution','run_project_action')))
       ORDER BY seq`, sessionId, afterSeq);
     return rows.map(row => {
       const parsed = (value: string | null) => {
         if (!value) return [];
         try { return JSON.parse(value) as unknown[]; } catch { return []; }
       };
+      const objectValue = (value: string | null) => {
+        if (!value) return {};
+        try {
+          const result = JSON.parse(value) as unknown;
+          return result && typeof result === 'object' && !Array.isArray(result)
+            ? result as Record<string, unknown> : {};
+        } catch { return {}; }
+      };
+      const safeField = (value: string | null, maxBytes: number) =>
+        value === null ? null : clipContextText(redactSensitiveText(value), maxBytes, true);
+      const commandCandidatePresent = (value: unknown): boolean => {
+        if (typeof value === 'string') return Boolean(value.trim());
+        if (Array.isArray(value)) return value.some(commandCandidatePresent);
+        if (value && typeof value === 'object') {
+          const data = value as Record<string, unknown>;
+          return ['command', 'cmd', 'commandOrPath', 'commandLine', 'script', 'argv']
+            .some(key => commandCandidatePresent(data[key]));
+        }
+        return false;
+      };
+      const preferredCommand = (...values: Array<string | null>) => {
+        for (const value of values) {
+          if (value === null) continue;
+          const trimmed = value.trim();
+          if (!trimmed) continue;
+          if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+            try {
+              if (!commandCandidatePresent(JSON.parse(trimmed))) continue;
+            } catch {
+              // 以括号开头的 shell 文本不强制按 JSON 解析。
+            }
+          }
+          return value;
+        }
+        return null;
+      };
+      const booleanValue = (value: unknown) => {
+        if (typeof value === 'boolean') return value;
+        if (typeof value === 'number' && Number.isFinite(value)) return value !== 0;
+        return undefined;
+      };
+      const numberValue = (value: unknown) =>
+        typeof value === 'number' && Number.isFinite(value) ? value : undefined;
       const importSource = row.importSourceJson
         ? (() => { try { return JSON.parse(row.importSourceJson!) as Record<string, unknown>; } catch { return undefined; } })()
         : undefined;
       const imported = row.imported === 1 && importSource ? { imported: true, importSource } : {};
-      const payload: HistoryEvent['payload'] = row.type === 'user_message' ? {
-        content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
-        attachments: parsed(row.attachmentsJson), attachedFiles: parsed(row.attachedFilesJson),
-        ...imported,
-      } : row.type === 'turn_instruction' || row.type === 'assistant_message' ? {
-        content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
-        ...(row.sourceKind && { sourceKind: row.sourceKind }),
-        ...(row.workflowRunId && { workflowRunId: row.workflowRunId }),
-        ...(typeof row.runRevision === 'number' && { runRevision: row.runRevision }),
-        ...imported,
-      } : row.type === 'snapshot_created' ? {
-        snapshot: { filePath: row.filePath ?? '' },
-      } : row.type === 'checkpoint_created' ? {
-        checkpoint: { files: parsed(row.filesJson) },
-      } : row.type === 'tool_result' ? {
-        toolName: 'run_project_action', ok: Boolean(row.ok), summary: row.summary ?? '',
-        output: { summary: row.outputSummary ?? '' },
-      } : {
-        mergedFiles: parsed(row.mergedFilesJson), task: { summary: row.taskSummary ?? '', role: row.taskRole ?? '' },
-      };
+      let payload: HistoryEvent['payload'];
+      if (row.type === 'user_message') {
+        payload = {
+          content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
+          attachments: parsed(row.attachmentsJson), attachedFiles: parsed(row.attachedFilesJson),
+          ...imported,
+        };
+      } else if (row.type === 'turn_instruction' || row.type === 'assistant_message') {
+        payload = {
+          content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
+          ...(row.sourceKind && { sourceKind: row.sourceKind }),
+          ...(row.workflowRunId && { workflowRunId: row.workflowRunId }),
+          ...(typeof row.runRevision === 'number' && { runRevision: row.runRevision }),
+          ...imported,
+        };
+      } else if (row.type === 'snapshot_created') {
+        payload = { snapshot: { filePath: row.filePath ?? '' } };
+      } else if (row.type === 'checkpoint_created') {
+        payload = { checkpoint: { files: parsed(row.filesJson) } };
+      } else if (row.type === 'tool_call') {
+        const args = objectValue(row.argsJson);
+        const command = safeField(preferredCommand(
+          row.argsCommand, row.argsCmd, row.argsCommandOrPath, row.argsItemCommand,
+        ), 512);
+        if (command) args.command = command;
+        payload = {
+          ...(row.turnId && { turnId: row.turnId }),
+          ...(row.callId && { callId: row.callId }),
+          toolName: row.toolName ?? '',
+          args,
+          argsRef: row.id,
+        };
+      } else if (row.type === 'tool_result') {
+        const command = safeField(row.resultCommand, 512);
+        const commandOrPath = safeField(row.resultCommandOrPath, 512);
+        const output = {
+          ...(numberValue(row.outputExitCode) !== undefined && { exitCode: numberValue(row.outputExitCode) }),
+          ...(numberValue(row.outputExitCodeSnake) !== undefined && { exit_code: numberValue(row.outputExitCodeSnake) }),
+          ...(row.outputStatus !== null && { status: safeField(row.outputStatus, 80) }),
+          ...(booleanValue(row.outputTimedOut) !== undefined && { timedOut: booleanValue(row.outputTimedOut) }),
+          ...(row.outputSummary !== null && { summary: safeField(row.outputSummary, 2000) }),
+          ...(row.outputCommand !== null && { command: safeField(row.outputCommand, 512) }),
+          ...(row.outputCommandPreview !== null && { commandPreview: safeField(row.outputCommandPreview, 512) }),
+          ...(row.outputCmd !== null && { cmd: safeField(row.outputCmd, 512) }),
+        };
+        payload = {
+          ...(row.turnId && { turnId: row.turnId }),
+          ...(row.callId && { callId: row.callId }),
+          toolName: row.toolName ?? '',
+          ...(row.resultCommand !== null && { command }),
+          ...(row.resultCommandOrPath !== null && { commandOrPath }),
+          ...(booleanValue(row.ok) !== undefined && { ok: booleanValue(row.ok) }),
+          ...(numberValue(row.code) !== undefined && { code: numberValue(row.code) }),
+          summary: safeField(row.summary, 2000) ?? '',
+          output,
+        };
+      } else if (row.type === 'turn_completed') {
+        payload = {
+          ...(row.turnId && { turnId: row.turnId }),
+          ...(row.finishReason !== null && { finishReason: row.finishReason }),
+          ...(booleanValue(row.stepLimitReached) !== undefined && { stepLimitReached: booleanValue(row.stepLimitReached) }),
+        };
+      } else if (row.type === 'turn_error') {
+        payload = {
+          ...(row.turnId && { turnId: row.turnId }),
+          ...(numberValue(row.code) !== undefined && { code: numberValue(row.code) }),
+          ...(row.errorMessage !== null && { message: safeField(row.errorMessage, 2000) }),
+          ...(booleanValue(row.interrupted) !== undefined && { interrupted: booleanValue(row.interrupted) }),
+          ...(booleanValue(row.recoverable) !== undefined && { recoverable: booleanValue(row.recoverable) }),
+        };
+      } else if (row.type === 'task_completed' || row.type === 'task_discarded') {
+        const taskTurnId = row.turnId ?? row.taskParentTurnId;
+        payload = {
+          ...(taskTurnId && { turnId: taskTurnId }),
+          taskId: row.taskId ?? '',
+          task: {
+            id: row.taskId ?? '',
+            summary: safeField(row.taskSummary, 2000) ?? '',
+            role: safeField(row.taskRole, 128) ?? '',
+            status: safeField(row.taskStatus, 80) ?? '',
+            errorMessage: safeField(row.taskErrorMessage, 2000) ?? '',
+            ...(row.taskParentTurnId && { parentTurnId: row.taskParentTurnId }),
+          },
+        };
+      } else {
+        payload = {
+          mergedFiles: parsed(row.mergedFilesJson),
+          task: {
+            summary: safeField(row.taskSummary, 2000) ?? '',
+            role: safeField(row.taskRole, 128) ?? '',
+          },
+        };
+      }
       return { id: row.id, sessionId, seq: Number(row.seq), role: row.role, type: row.type, payload, createdAt: row.createdAt };
     });
   }
@@ -3420,10 +3699,35 @@ export class Store extends DatabaseConnection {
     return row ? desktopConfigSchema.parse(JSON.parse(row.value)) : { ...DEFAULT_DESKTOP_CONFIG };
   }
 
-  patchDesktopConfig(patch: Partial<DesktopConfig>): DesktopConfig {
+  patchDesktopConfig(patch: DesktopConfigPatch): DesktopConfig {
     const parsed = desktopConfigPatchSchema.safeParse(patch);
     if (!parsed.success) throw new ApiError(40001, '桌面配置无效');
-    const config = desktopConfigSchema.parse({ ...this.desktopConfig(), ...parsed.data });
+    const current = this.desktopConfig();
+    const merged: DesktopConfig = { ...current };
+    if (parsed.data.globalShortcut !== undefined) merged.globalShortcut = parsed.data.globalShortcut;
+    if (parsed.data.trayLowMemory !== undefined) merged.trayLowMemory = parsed.data.trayLowMemory;
+    const platform = process.platform === 'darwin' ? 'mac' : 'win';
+    const globalShortcut = parsed.data.globalShortcut ?? current.globalShortcut;
+
+    if (parsed.data.appShortcuts) {
+      const validation = validateAppShortcutConfig(parsed.data.appShortcuts, {
+        platform,
+        globalShortcut,
+        existing: current.appShortcuts,
+      });
+      if (!validation.ok) throw new ApiError(40001, validation.error);
+      merged.appShortcuts = validation.value;
+    } else if (parsed.data.globalShortcut !== undefined) {
+      const validation = validateAppShortcutConfig({}, {
+        platform,
+        globalShortcut,
+        existing: current.appShortcuts,
+      });
+      if (!validation.ok) throw new ApiError(40001, validation.error);
+      if (current.appShortcuts) merged.appShortcuts = validation.value;
+    }
+
+    const config = desktopConfigSchema.parse(merged);
     this.run("INSERT INTO app_settings VALUES ('desktop_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
     return config;
   }

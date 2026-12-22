@@ -4,7 +4,7 @@
 
 import React, { useEffect, useRef } from "react";
 import {
-  Bot, Boxes, Brain, Cable, CircleHelp, KeyRound, Puzzle,
+  Bot, Boxes, Brain, Cable, CircleHelp, Keyboard, KeyRound, Puzzle,
   ShieldCheck, SlidersHorizontal, X, type LucideIcon
 } from "lucide-react";
 import type { SettingsTabType } from "../types/contract";
@@ -17,11 +17,13 @@ import { ScenesConfigTab } from "./settings/ScenesConfigTab";
 import { HarnessesTab } from "./settings/HarnessesTab";
 import { OrchestrationTab } from "./settings/OrchestrationTab";
 import { AboutUpdateTab } from "./settings/AboutUpdateTab";
+import { ShortcutsTab } from "./settings/ShortcutsTab";
 
 const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }> = [
   { id: "models", label: "模型服务", icon: KeyRound },
   { id: "harnesses", label: "Agent 引擎", icon: Bot },
   { id: "preferences", label: "权限与偏好", icon: ShieldCheck },
+  { id: "shortcuts", label: "快捷键", icon: Keyboard },
   { id: "scenes", label: "场景与行为", icon: SlidersHorizontal },
   { id: "memory", label: "两级记忆", icon: Brain },
   { id: "plugins", label: "插件与技能", icon: Puzzle },
@@ -100,6 +102,7 @@ export const SettingsModal: React.FC = () => {
           <div className="modal-body" key={settingsTab}>
             {settingsTab === "plugins" && <PluginsSkillsTab />}
             {(settingsTab === "models" || settingsTab === "preferences") && <ModelsSecurityTab />}
+            {settingsTab === "shortcuts" && <ShortcutsTab />}
             {settingsTab === "harnesses" && <HarnessesTab />}
             {settingsTab === "orchestration" && <OrchestrationTab />}
             {settingsTab === "mcp" && <McpServersTab />}

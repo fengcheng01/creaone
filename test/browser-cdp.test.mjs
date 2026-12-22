@@ -797,16 +797,26 @@ test('按键、输入、滚动与选择按实际发出到哪一步给出回执',
     { state: 'dispatched' });
   assert.equal(scrollOk.pageInput[0].params.type, 'mouseWheel');
 
-  // 下拉选择由页面脚本带回结果：没有选中就是没有生效，可以重试；调用本身超时才算未知。
+  // 下拉选择先确认事件已派发，再单独回读选中结果。
   const select = { observationId: 'o', action: 'select', targetId: 'o:3', text: 'Dos' };
   const combo = { nodeId: 12, element: { targetId: 'o:3', role: 'combobox', name: 'Pick', tag: 'select' } };
-  const selectSend = (value, failure) => async (method, params) => {
+  const selectSend = (dispatched, failure, matched = dispatched) => async (method, params) => {
     if (method === 'DOM.describeNode') return { node: { localName: 'select', attributes: [] } };
     if (method === 'DOM.resolveNode') return { object: { objectId: 'object-12' } };
+    if (method === 'DOM.focus') return {};
     if (method === 'Runtime.releaseObject') return {};
     if (method === 'Runtime.callFunctionOn') {
+      if (params.functionDeclaration.includes('focusElementForDispatch')) {
+        return { result: { value: true } };
+      }
       if (failure) throw failure;
-      return { result: { value } };
+      return {
+        result: {
+          value: params.functionDeclaration.includes('this.selectedOptions')
+            ? { connected: true, matched }
+            : { dispatched },
+        },
+      };
     }
     throw new Error('Unexpected CDP command ' + method);
   };
@@ -816,6 +826,9 @@ test('按键、输入、滚动与选择按实际发出到哪一步给出回执',
     await dispatchBrowserAction(contents(), selectSend(true, markDispatch(new Error('工作浏览器页面响应超时'), 'unknown')), select, combo),
     { state: 'unknown', error: '工作浏览器页面响应超时' });
   assert.deepEqual(await dispatchBrowserAction(contents(), selectSend(true), select, combo), { state: 'dispatched' });
+  assert.deepEqual(await dispatchBrowserAction(contents(), selectSend(true, undefined, false), select, combo), {
+    state: 'unknown', error: '下拉选择事件已派发，但选项未保持为预期结果',
+  });
 
   // 返回与刷新：没有历史页面时如实说明未发出。
   assert.deepEqual(await dispatchBrowserAction(contents(), scriptableSend().send, { observationId: 'o', action: 'back' }),
@@ -948,7 +961,7 @@ test('DOMSnapshot 携带 nodeName 与 strings 时 collectTargets 不再逐项调
   assert.deepEqual(elements.map(item => item.tag), ['input', 'button', 'select']);
 });
 
-function createMockFormEnvironment(initial) {
+function createMockFormEnvironment(initial, options = {}) {
   const state = new Map(Object.entries(initial).map(([id, item]) => [Number(id), { ...item }]));
   const events = [];
   let selectedId = null;
@@ -969,6 +982,7 @@ function createMockFormEnvironment(initial) {
     });
   }
   const send = async (method, params) => {
+    options.onCommand?.(method, params);
     if (method === 'DOM.describeNode') {
       const item = state.get(params.backendNodeId);
       const attributes = [];
@@ -989,6 +1003,48 @@ function createMockFormEnvironment(initial) {
       const nodeId = Number(params.objectId.slice(4));
       const item = state.get(nodeId);
       const fn = params.functionDeclaration;
+      if (fn.includes('focusElementForDispatch')) {
+        focusedId = nodeId;
+        options.onFocus?.(nodeId);
+        return { result: { value: item.connected !== false && typeof item.localName === 'string' } };
+      }
+      if (fn.includes('batchFormOwnership')) {
+        const elements = [params.objectId, ...params.arguments.map(arg => arg.objectId)]
+          .map(objectId => state.get(Number(objectId.slice(4))));
+        if (elements.some(element => !element || element.connected === false)) {
+          return { result: { value: 'unconfirmed' } };
+        }
+        if (new Set(elements.map(element => element.documentId ?? 1)).size > 1) {
+          return { result: { value: 'different_document' } };
+        }
+        const usesClosest = fn.includes("element.closest('form')");
+        const native = element => [
+          'button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea',
+        ].includes(element.localName);
+        const forms = elements.map(element => {
+          const own = element.formId === undefined ? 1 : element.formId;
+          if (usesClosest && !native(element) && own === null) return element.outerFormId ?? null;
+          return own;
+        });
+        if (forms.some(formId => formId === null)) return { result: { value: 'missing_form' } };
+        if (new Set(forms).size > 1) return { result: { value: 'different_form' } };
+        return { result: { objectId: 'form:' + forms[0] } };
+      }
+      if (fn.includes('batchFormStillOwned')) {
+        const expectedForm = params.arguments[0].objectId.slice(5);
+        const native = [
+          'button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea',
+        ].includes(item.localName);
+        const own = item.formId === undefined ? 1 : item.formId;
+        const currentForm = !native && own === null ? item.outerFormId ?? null : own;
+        return {
+          result: {
+            value: item.connected !== false
+              && currentForm !== null
+              && String(currentForm) === expectedForm,
+          },
+        };
+      }
       if (fn.includes('hadValue')) {
         const hadValue = typeof item.value === 'string' && item.value.length > 0;
         if (hadValue) selectedId = nodeId;
@@ -1007,9 +1063,22 @@ function createMockFormEnvironment(initial) {
       if (fn.includes('this.selectedIndex')) {
         const text = params.arguments[0].value;
         const ok = item.options?.includes(text) === true;
-        if (ok) item.value = text;
-        events.push({ method: 'select', nodeId, text });
-        return { result: { value: ok } };
+        if (ok) {
+          if (!item.revertOnSelect) item.value = text;
+          events.push({ method: 'select', nodeId, text });
+        }
+        return { result: { value: { dispatched: ok } } };
+      }
+      if (fn.includes('this.selectedOptions')) {
+        const text = params.arguments[0].value;
+        return {
+          result: {
+            value: {
+              connected: item.connected !== false,
+              matched: item.connected !== false && item.value === text,
+            },
+          },
+        };
       }
       if (fn.includes('elementFromPoint')) {
         return { result: { value: true } };
@@ -1139,6 +1208,7 @@ test('fill_form 回读不符或中途页面变化时立即中止剩余字段并�
     1: { localName: 'input', role: 'textbox', name: '第一项', value: '' },
     2: { localName: 'input', role: 'textbox', name: '第二项', value: '' },
   });
+  let checks = 0;
   const stopped = await dispatchBrowserAction(
     contents(),
     navEnv.send,
@@ -1152,10 +1222,497 @@ test('fill_form 回读不符或中途页面变化时立即中止剩余字段并�
     },
     undefined,
     navEnv.targets,
-    () => '页面已跳转',
+    () => (++checks > 2 ? '页面已跳转' : undefined),
   );
   assert.equal(stopped.state, 'unknown');
   assert.equal(stopped.error, '页面已跳转');
   assert.deepEqual(stopped.fields.map(item => item.status), ['verified', 'skipped']);
   assert.equal(navEnv.state.get(2).value, '');
+});
+
+test('fill_form 在第一项派发前停止时没有副作用，并保留全部跳过回执', async () => {
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '第一项', value: '' },
+    2: { localName: 'input', role: 'textbox', name: '第二项', value: '' },
+  });
+  let checks = 0;
+  const receipt = await dispatchBrowserAction(
+    contents(),
+    env.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'type', text: '值1' },
+        { targetId: 'obs:2', kind: 'type', text: '值2' },
+      ],
+    },
+    undefined,
+    env.targets,
+    () => (++checks === 1 ? '操作已取消，已停止后续字段' : undefined),
+  );
+  assert.equal(receipt.state, 'not_dispatched');
+  assert.equal(receipt.error, '操作已取消，已停止后续字段');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['skipped', 'skipped']);
+  assert.equal(receipt.fields[0].error, '操作已取消，已停止后续字段');
+  assert.equal(receipt.fields[1].error, undefined);
+  assert.equal(env.events.length, 0);
+});
+
+test('fill_form 后续状态检查异常时不丢弃已完成项', async () => {
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '第一项', value: '' },
+    2: { localName: 'input', role: 'textbox', name: '第二项', value: '' },
+  });
+  let checks = 0;
+  const receipt = await dispatchBrowserAction(
+    contents(),
+    env.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'type', text: '值1' },
+        { targetId: 'obs:2', kind: 'type', text: '值2' },
+      ],
+    },
+    undefined,
+    env.targets,
+    () => {
+      if (++checks > 2) throw new Error('页面状态检查失败');
+    },
+  );
+  assert.equal(receipt.state, 'unknown');
+  assert.equal(receipt.error, '页面状态检查失败');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['verified', 'skipped']);
+  assert.equal(env.state.get(1).value, '值1');
+  assert.equal(env.state.get(2).value, '');
+});
+
+test('fill_form 下拉事件已派发但页面还原选项时记为 mismatch，不再回报未发出', async () => {
+  const env = createMockFormEnvironment({
+    1: { localName: 'select', role: 'combobox', name: '状态', options: ['草稿', '发布'], value: '草稿', revertOnSelect: true },
+    2: { localName: 'input', role: 'textbox', name: '后续框', value: '' },
+  });
+  const batch = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'select', text: '发布' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, env.targets);
+  assert.equal(batch.state, 'unknown');
+  assert.deepEqual(batch.fields.map(item => item.status), ['mismatch', 'skipped']);
+  assert.equal(env.state.get(1).value, '草稿');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.events.filter(event => event.method === 'select').length, 1);
+
+  const single = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'select',
+    targetId: 'obs:1',
+    text: '发布',
+  }, env.targets.get('obs:1'));
+  assert.equal(single.state, 'unknown');
+  assert.equal(single.error, '下拉选择事件已派发，但选项未保持为预期结果');
+});
+
+test('fill_form 后续下拉查询失败时保留已完成项，并以逐项回执返回 unknown', async () => {
+  let selectQueries = 0;
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '已填项', value: '' },
+    2: { localName: 'input', role: 'textbox', name: '剩余项', value: '' },
+    3: { localName: 'select', role: 'combobox', name: '查询失败项', options: ['草稿', '发布'], value: '草稿' },
+  }, {
+    onCommand(method, params) {
+      if (method === 'DOM.resolveNode' && params.backendNodeId === 3 && ++selectQueries === 2) {
+        throw new Error('目标查询失败');
+      }
+    },
+  });
+  const receipt = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '已写入' },
+      { targetId: 'obs:3', kind: 'select', text: '发布' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, env.targets);
+  assert.equal(receipt.state, 'unknown');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['verified', 'not_dispatched', 'skipped']);
+  assert.equal(env.state.get(1).value, '已写入');
+  assert.equal(env.state.get(3).value, '草稿');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.events.filter(event => event.method === 'select').length, 0);
+});
+
+test('fill_form 后续字段清空未派发时逐项仍记为 not_dispatched', async () => {
+  let focusedId = null;
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '已完成项', value: '旧值' },
+    2: { localName: 'input', role: 'textbox', name: '拒绝清空项', value: '保留值' },
+    3: { localName: 'input', role: 'textbox', name: '后续项', value: '' },
+  }, {
+    onCommand(method, params) {
+      if (method === 'Runtime.callFunctionOn' && params.functionDeclaration?.includes('focusElementForDispatch')) {
+        focusedId = Number(params.objectId.slice(4));
+      }
+      if (method === 'Input.dispatchKeyEvent' && focusedId === 2) {
+        throw markDispatch(new Error('清空命令未派发'), 'not_dispatched');
+      }
+    },
+  });
+  const receipt = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '已完成' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+      { targetId: 'obs:3', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, env.targets);
+  assert.equal(receipt.state, 'unknown');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['verified', 'not_dispatched', 'skipped']);
+  assert.equal(env.state.get(1).value, '已完成');
+  assert.equal(env.state.get(2).value, '保留值');
+  assert.equal(env.state.get(3).value, '');
+});
+
+test('fill_form 清空已派发但输入未派发时当前项记为 unknown', async () => {
+  let focusedId = null;
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '已完成项', value: '' },
+    2: { localName: 'input', role: 'textbox', name: '已清空但未输入项', value: '旧值' },
+    3: { localName: 'input', role: 'textbox', name: '后续项', value: '' },
+  }, {
+    onCommand(method, params) {
+      if (method === 'Runtime.callFunctionOn' && params.functionDeclaration?.includes('focusElementForDispatch')) {
+        focusedId = Number(params.objectId.slice(4));
+      }
+      if (method === 'Input.insertText' && focusedId === 2) {
+        throw markDispatch(new Error('输入命令未派发'), 'not_dispatched');
+      }
+    },
+  });
+  const receipt = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '已完成' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+      { targetId: 'obs:3', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, env.targets);
+  assert.equal(receipt.state, 'unknown');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['verified', 'unknown', 'skipped']);
+  assert.equal(env.state.get(1).value, '已完成');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.state.get(3).value, '');
+  assert.ok(env.events.some(event => event.method === 'Input.dispatchKeyEvent' && event.nodeId === 2));
+  assert.ok(!env.events.some(event => event.method === 'Input.insertText' && event.nodeId === 2));
+});
+
+test('fill_form 多字段写入前核验同一文档同一表单，归属不明时退回单字段', async () => {
+  const differentForms = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '表单甲', value: '', formId: 'a' },
+    2: { localName: 'input', role: 'textbox', name: '表单乙', value: '', formId: 'b' },
+  });
+  await assert.rejects(dispatchBrowserAction(contents(), differentForms.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '甲值' },
+      { targetId: 'obs:2', kind: 'type', text: '乙值' },
+    ],
+  }, undefined, differentForms.targets), error => error.code === 40001 && /不属于同一表单/u.test(error.message));
+  assert.equal(differentForms.events.length, 0);
+  assert.equal(differentForms.state.get(1).value, '');
+  assert.equal(differentForms.state.get(2).value, '');
+
+  const differentDocuments = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '文档甲', value: '', documentId: 'a' },
+    2: { localName: 'input', role: 'textbox', name: '文档乙', value: '', documentId: 'b' },
+  });
+  await assert.rejects(dispatchBrowserAction(contents(), differentDocuments.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '甲值' },
+      { targetId: 'obs:2', kind: 'type', text: '乙值' },
+    ],
+  }, undefined, differentDocuments.targets), error => error.code === 40001 && /同一文档/u.test(error.message));
+  assert.equal(differentDocuments.events.length, 0);
+
+  const unconfirmed = createMockFormEnvironment({
+    1: { localName: 'div', role: 'textbox', name: '自定义控件', value: '', formId: null },
+    2: { localName: 'input', role: 'textbox', name: '普通控件', value: '' },
+  });
+  await assert.rejects(dispatchBrowserAction(contents(), unconfirmed.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '自定义值' },
+      { targetId: 'obs:2', kind: 'type', text: '普通值' },
+    ],
+  }, undefined, unconfirmed.targets), error => error.code === 40001 && /每次只填写一个字段/u.test(error.message));
+  assert.equal(unconfirmed.events.length, 0);
+
+  const single = await dispatchBrowserAction(contents(), unconfirmed.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [{ targetId: 'obs:1', kind: 'type', text: '单字段值' }],
+  }, undefined, unconfirmed.targets);
+  assert.equal(single.state, 'dispatched');
+  assert.deepEqual(single.fields.map(item => item.status), ['verified']);
+  assert.equal(unconfirmed.state.get(1).value, '单字段值');
+});
+
+test('fill_form 原生控件只信 .form，不把外层表单当作自己的归属', async () => {
+  const orphan = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '原生无归属', value: '', formId: null, outerFormId: 'outer' },
+    2: { localName: 'input', role: 'textbox', name: '外层表单字段', value: '', formId: 'outer', outerFormId: 'outer' },
+  });
+  await assert.rejects(dispatchBrowserAction(contents(), orphan.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '不应写入' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, orphan.targets), error => error.code === 40001 && /同一表单/u.test(error.message));
+  assert.equal(orphan.events.length, 0);
+  assert.equal(orphan.state.get(1).value, '');
+  assert.equal(orphan.state.get(2).value, '');
+
+  const buttonOrphan = createMockFormEnvironment({
+    1: {
+      localName: 'button', role: 'checkbox', name: '按钮开关',
+      checked: false, formId: null, outerFormId: 'outer',
+    },
+    2: { localName: 'input', role: 'textbox', name: '外层表单字段', value: '', formId: 'outer', outerFormId: 'outer' },
+  });
+  await assert.rejects(dispatchBrowserAction(contents(), buttonOrphan.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'check' },
+      { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+    ],
+  }, undefined, buttonOrphan.targets), error => error.code === 40001 && /同一表单/u.test(error.message));
+  assert.equal(buttonOrphan.events.length, 0);
+  assert.equal(buttonOrphan.state.get(1).checked, false);
+  assert.equal(buttonOrphan.state.get(2).value, '');
+
+  const custom = createMockFormEnvironment({
+    1: { localName: 'div', role: 'textbox', name: '表单内自定义控件', value: '', formId: null, outerFormId: 'outer' },
+    2: { localName: 'input', role: 'textbox', name: '外层表单字段', value: '', formId: 'outer', outerFormId: 'outer' },
+  });
+  const customBatch = await dispatchBrowserAction(contents(), custom.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '自定义值' },
+      { targetId: 'obs:2', kind: 'type', text: '普通值' },
+    ],
+  }, undefined, custom.targets);
+  assert.equal(customBatch.state, 'dispatched');
+  assert.deepEqual(customBatch.fields.map(item => item.status), ['verified', 'verified']);
+  assert.equal(custom.state.get(1).value, '自定义值');
+  assert.equal(custom.state.get(2).value, '普通值');
+});
+
+test('fill_form 每项写入前复核表单归属，前一项动态移走后续字段时停止', async () => {
+  let env;
+  env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '第一项', value: '' },
+    2: { localName: 'input', role: 'textbox', name: '第二项', value: '' },
+  }, {
+    onCommand(method, params) {
+      if (method === 'Input.insertText' && params.text === '第一项') {
+        env.state.get(2).formId = 'other-form';
+      }
+    },
+  });
+  const receipt = await dispatchBrowserAction(contents(), env.send, {
+    observationId: 'obs',
+    action: 'fill_form',
+    fields: [
+      { targetId: 'obs:1', kind: 'type', text: '第一项' },
+      { targetId: 'obs:2', kind: 'type', text: '第二项' },
+    ],
+  }, undefined, env.targets);
+  assert.equal(receipt.state, 'unknown');
+  assert.match(receipt.error, /同一表单/u);
+  assert.deepEqual(receipt.fields.map(item => item.status), ['verified', 'skipped']);
+  assert.match(receipt.fields[1].error, /同一表单/u);
+  assert.equal(env.state.get(1).value, '第一项');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.events.filter(event => event.method === 'Input.insertText').length, 1);
+});
+
+test('fill_form 聚焦后取消会阻止当前字段清空与输入，并跳过剩余字段', async () => {
+  const controller = new AbortController();
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '当前字段', value: '旧值' },
+    2: { localName: 'input', role: 'textbox', name: '后续字段', value: '' },
+  }, {
+    onFocus(nodeId) {
+      if (nodeId === 1) controller.abort();
+    },
+  });
+  const receipt = await dispatchBrowserAction(
+    contents(),
+    env.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'type', text: '不应写入' },
+        { targetId: 'obs:2', kind: 'type', text: '也不应写入' },
+      ],
+    },
+    undefined,
+    env.targets,
+    () => controller.signal.aborted ? '操作已取消，已停止后续字段' : undefined,
+  );
+  assert.equal(receipt.state, 'not_dispatched');
+  assert.equal(receipt.error, '操作已取消，已停止后续字段');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['skipped', 'skipped']);
+  assert.equal(receipt.fields[0].error, '操作已取消，已停止后续字段');
+  assert.equal(env.state.get(1).value, '旧值');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.events.length, 0);
+});
+
+test('fill_form 在归属复核期间取消时不会继续清空或输入', async () => {
+  const controller = new AbortController();
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '当前字段', value: '旧值' },
+    2: { localName: 'input', role: 'textbox', name: '后续字段', value: '' },
+  }, {
+    onCommand(method, params) {
+      if (method === 'Runtime.callFunctionOn'
+        && params.functionDeclaration.includes('batchFormStillOwned')) {
+        controller.abort();
+      }
+    },
+  });
+  const receipt = await dispatchBrowserAction(
+    contents(),
+    env.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'type', text: '不应写入' },
+        { targetId: 'obs:2', kind: 'type', text: '也不应写入' },
+      ],
+    },
+    undefined,
+    env.targets,
+    () => controller.signal.aborted ? '操作已取消，已停止后续字段' : undefined,
+  );
+  assert.equal(receipt.state, 'not_dispatched');
+  assert.equal(receipt.error, '操作已取消，已停止后续字段');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['skipped', 'skipped']);
+  assert.equal(env.state.get(1).value, '旧值');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.events.length, 0);
+});
+
+test('fill_form 清空后、输入前取消时不再写入文本，但保留已清空字段的未知回执', async () => {
+  let cancelled = false;
+  const env = createMockFormEnvironment({
+    1: { localName: 'input', role: 'textbox', name: '当前字段', value: '旧值' },
+    2: { localName: 'input', role: 'textbox', name: '后续字段', value: '' },
+  }, {
+    onCommand(method, params) {
+      if (method === 'Input.dispatchKeyEvent' && params.key === 'Backspace' && params.type === 'rawKeyDown') {
+        cancelled = true;
+      }
+    },
+  });
+  const receipt = await dispatchBrowserAction(
+    contents(),
+    env.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'type', text: '不应写入' },
+        { targetId: 'obs:2', kind: 'type', text: '也不应写入' },
+      ],
+    },
+    undefined,
+    env.targets,
+    () => cancelled ? '操作已取消，已停止后续字段' : undefined,
+  );
+  assert.equal(receipt.state, 'unknown');
+  assert.deepEqual(receipt.fields.map(item => item.status), ['unknown', 'skipped']);
+  assert.equal(receipt.fields[0].error, '操作已取消，已停止后续字段');
+  assert.equal(env.state.get(1).value, '');
+  assert.equal(env.state.get(2).value, '');
+  assert.equal(env.events.filter(event => event.method === 'Input.insertText').length, 0);
+});
+
+test('fill_form 聚焦后取消会阻止当前下拉与勾选控件派发', async () => {
+  const selectController = new AbortController();
+  const selectEnv = createMockFormEnvironment({
+    1: { localName: 'select', role: 'combobox', name: '当前下拉', options: ['草稿', '发布'], value: '草稿' },
+    2: { localName: 'input', role: 'textbox', name: '后续字段', value: '' },
+  }, {
+    onFocus(nodeId) {
+      if (nodeId === 1) selectController.abort();
+    },
+  });
+  const selectReceipt = await dispatchBrowserAction(
+    contents(),
+    selectEnv.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'select', text: '发布' },
+        { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+      ],
+    },
+    undefined,
+    selectEnv.targets,
+    () => selectController.signal.aborted ? '操作已取消，已停止后续字段' : undefined,
+  );
+  assert.equal(selectReceipt.state, 'not_dispatched');
+  assert.deepEqual(selectReceipt.fields.map(item => item.status), ['skipped', 'skipped']);
+  assert.equal(selectEnv.state.get(1).value, '草稿');
+  assert.equal(selectEnv.events.length, 0);
+
+  const checkController = new AbortController();
+  const checkEnv = createMockFormEnvironment({
+    1: { localName: 'input', inputType: 'checkbox', role: 'checkbox', name: '当前勾选', checked: false },
+    2: { localName: 'input', role: 'textbox', name: '后续字段', value: '' },
+  }, {
+    onFocus(nodeId) {
+      if (nodeId === 1) checkController.abort();
+    },
+  });
+  const checkReceipt = await dispatchBrowserAction(
+    contents(),
+    checkEnv.send,
+    {
+      observationId: 'obs',
+      action: 'fill_form',
+      fields: [
+        { targetId: 'obs:1', kind: 'check' },
+        { targetId: 'obs:2', kind: 'type', text: '不应写入' },
+      ],
+    },
+    undefined,
+    checkEnv.targets,
+    () => checkController.signal.aborted ? '操作已取消，已停止后续字段' : undefined,
+  );
+  assert.equal(checkReceipt.state, 'not_dispatched');
+  assert.deepEqual(checkReceipt.fields.map(item => item.status), ['skipped', 'skipped']);
+  assert.equal(checkEnv.state.get(1).checked, false);
+  assert.equal(checkEnv.events.length, 0);
 });

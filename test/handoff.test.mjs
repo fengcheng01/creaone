@@ -243,11 +243,12 @@ test('历史附件只交接去重清单与数量，不暴露路径也不重复�
     },
   ];
   const full = handoff.build({ summaryText: null }, undefined, events);
-  assert.match(full.prefix, /历史附件（仅清单，按来源轮次区分；不会自动重新发送）/u);
+  assert.match(full.prefix, /历史附件（按来源轮次区分）/u);
   assert.match(full.prefix, /第 2 轮 · 设计稿\.png（图片，image\/png）/u);
   assert.match(full.prefix, /第 1 轮 · 设计稿\.png（图片，image\/png）/u);
   assert.match(full.prefix, /第 1 轮 · 报告\.pdf（文件，application\/pdf）/u);
-  assert.match(full.prefix, /不会自动复制|不会自动重新发送|重新附加/u);
+  assert.match(full.prefix, /旧附件仅保留引用清单，不会自动重传；如本轮确实需要读取某个缺失附件，请提示用户重新附上。/u);
+  assert.doesNotMatch(full.prefix, /切换卡|明确选择后随下一条消息交接/u);
   assert.doesNotMatch(full.prefix, /\/Users\/|\/tmp\/|C:\\Users|secret\.png/u);
 
   const delta = handoff.build(
@@ -286,4 +287,329 @@ test('全量和增量自动交接先对完整字段脱敏再裁剪，截断不�
   assert.equal(delta.mode, 'delta_handoff');
   assert.match(delta.prefix, /\[已隐藏\]/u);
   assert.doesNotMatch(delta.prefix, /delta-secret-value/u);
+});
+
+test('异常中止或轮次报错触发增量交接，普通完成与标题更新保持续接', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const synced = [
+    { seq: 1, type: 'user_message', payload: { content: '已同步的问题' } },
+    { seq: 2, type: 'assistant_message', payload: { content: '已同步的回答' } },
+  ];
+  const binding = { externalSessionId: 'remote', lastSyncedSeq: 2 };
+  const stop = [
+    ...synced,
+    { seq: 3, type: 'turn_completed', payload: { finishReason: 'stop' } },
+    { seq: 4, type: 'session_title_updated', payload: { title: '普通标题' } },
+  ];
+  assert.deepEqual(handoff.build(session, binding, stop), { mode: 'resume' });
+
+  const aborted = [
+    ...synced,
+    { seq: 3, type: 'turn_completed', payload: { finishReason: 'aborted' } },
+  ];
+  const abortedBuild = handoff.build(session, binding, aborted);
+  assert.equal(abortedBuild.mode, 'delta_handoff');
+  assert.match(abortedBuild.prefix, /上轮已中止/u);
+
+  const failed = [
+    ...synced,
+    { seq: 3, type: 'turn_error', payload: { code: 50001, message: '连接失败 token=error-secret-value' } },
+  ];
+  const failedBuild = handoff.build(session, binding, failed);
+  assert.equal(failedBuild.mode, 'delta_handoff');
+  assert.match(failedBuild.prefix, /上轮异常/u);
+  assert.match(failedBuild.prefix, /50001/u);
+  assert.match(failedBuild.prefix, /\[已隐藏\]/u);
+  assert.doesNotMatch(failedBuild.prefix, /error-secret-value/u);
+
+  const latestNormalStop = [
+    { seq: 1, type: 'user_message', payload: { content: '目标' } },
+    { seq: 2, type: 'turn_error', payload: { code: 50001, message: '旧错误' } },
+    { seq: 3, type: 'turn_completed', payload: { finishReason: 'stop' } },
+  ];
+  assert.doesNotMatch(handoff.build(session, undefined, latestNormalStop).prefix, /上轮已中止|上轮异常/u);
+
+  const latestError = [
+    { seq: 1, type: 'user_message', payload: { content: '目标' } },
+    { seq: 2, type: 'turn_completed', payload: { finishReason: 'stop' } },
+    { seq: 3, type: 'turn_error', payload: { code: 50002, message: '最新错误' } },
+  ];
+  assert.match(handoff.build(session, undefined, latestError).prefix, /上轮异常：最新错误/u);
+  assert.equal(handoff.mode({ summaryText: null }, undefined, [{ seq: 1, type: 'turn_error', payload: {} }]), 'full_handoff');
+  assert.equal(
+    handoff.mode({ summaryText: null }, undefined, [{ seq: 1, type: 'turn_completed', payload: { finishReason: 'stop' } }]),
+    'none',
+  );
+});
+
+test('用户改口保留前后原话与时间，紧预算仍优先保留后续纠正', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const firstAt = '2026-12-16T01:00:00.000Z';
+  const correctionAt = '2026-12-16T02:00:00.000Z';
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '首轮目标：整理交接。\n不要改后端。' }, createdAt: firstAt },
+    { seq: 2, type: 'assistant_message', payload: { content: '先按不改后端处理。' }, createdAt: '2026-12-16T01:30:00.000Z' },
+    { seq: 3, type: 'user_message', payload: { content: '现在可以改后端。' }, createdAt: correctionAt },
+  ];
+  const full = handoff.build(session, undefined, events);
+  assert.match(full.prefix,
+    new RegExp('用户约束与更正摘录[\\s\\S]*\\[用户消息 #1 · ' + firstAt + '\\]：不要改后端。[\\s\\S]*\\[用户消息 #3 · ' + correctionAt + '\\]：现在可以改后端。', 'u'));
+  const delta = handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 2 }, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, new RegExp('\\[用户消息 #3 · ' + correctionAt + '\\]：现在可以改后端', 'u'));
+  assert.doesNotMatch(delta.prefix, /不要改后端/u);
+
+  const longTarget = [
+    {
+      seq: 1, type: 'user_message', createdAt: firstAt,
+      payload: { content: '首轮长期目标：' + '目'.repeat(10_000) + '。不要改后端。' },
+    },
+    { seq: 3, type: 'user_message', payload: { content: '现在可以改后端。' }, createdAt: correctionAt },
+  ];
+  const bounded = handoff.build(session, undefined, longTarget, undefined, 1_200);
+  assert.ok(Buffer.byteLength(bounded.prefix) <= 1_200);
+  assert.match(bounded.prefix, /现在可以改后端/u);
+  assert.doesNotMatch(bounded.prefix, /目{100}/u);
+});
+
+test('用户引导中的约束进入增量摘录并保留来源时间', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const instructionAt = '2026-12-16T03:00:00.000Z';
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '先实现基础流程。' } },
+    {
+      seq: 2, type: 'turn_instruction', createdAt: instructionAt,
+      payload: { content: '必须保留 turn instruction 约束。' },
+    },
+  ];
+  const delta = handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 1 }, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, /用户引导 #2 · 2026-12-16T03:00:00\.000Z/u);
+  assert.match(delta.prefix, /必须保留 turn instruction 约束/u);
+});
+
+test('增量交接的首条新增用户消息中，普通决定也会进入高优先摘录', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '先讨论方案。' } },
+    { seq: 2, type: 'user_message', payload: { content: '决定采用方案 B。' } },
+    ...Array.from({ length: 10 }, (_, index) => ({
+      seq: index + 3,
+      type: 'assistant_message',
+      payload: { content: '第 ' + index + ' 段长回复：' + '细'.repeat(12_000) },
+    })),
+  ];
+  const delta = handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 1 }, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.ok(Buffer.byteLength(delta.prefix) <= 40_000);
+  assert.match(delta.prefix, /目标与最新决定[\s\S]*决定采用方案 B/u);
+});
+
+test('验证结果只有退出码或结构化状态才算通过，ok 单独成功标为未确认', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const verificationEvents = results => {
+    const events = [{ seq: 1, type: 'user_message', payload: { content: '执行验证' } }];
+    let seq = 2;
+    for (const result of results) {
+      events.push({
+        seq: seq++, type: 'tool_call', payload: {
+          callId: result.callId, toolName: result.toolName || 'Bash',
+          args: result.command === undefined ? { marker: 'unavailable' } : { command: result.command },
+          ...(result.argsRef ? { argsRef: result.argsRef } : {}),
+        },
+      });
+      events.push({
+        seq: seq++, type: 'tool_result',
+        payload: {
+          callId: result.callId, toolName: result.toolName, ok: result.ok,
+          summary: result.summary || '', output: result.output || {},
+          ...(result.code !== undefined ? { code: result.code } : {}),
+        },
+      });
+    }
+    return events;
+  };
+  const lines = prefix => prefix.split('\n');
+  const lineFor = (prefix, marker) => lines(prefix).find(line => line.includes(marker)) || '';
+
+  const mixed = handoff.build(session, undefined, verificationEvents([
+    { callId: 'old', command: 'npm test', ok: true, output: { exitCode: 0 }, summary: 'old-result' },
+    { callId: 'exit', command: 'npm test', argsRef: 'args-ref', ok: true, output: { exitCode: 0, summary: '3 tests passed' } },
+    { callId: 'ok-only', command: 'pnpm lint', ok: true, summary: '验证通过', output: { summary: '验证通过' } },
+    { callId: 'api-code', command: 'npx tsc --noEmit', ok: true, code: 127, output: { status: 'completed' } },
+  ]));
+  assert.doesNotMatch(mixed.prefix, /old-result/u, '验证结果只取最近 3 条');
+  const exitLine = lineFor(mixed.prefix, 'npm test');
+  assert.match(exitLine, /通过（退出码 0）/u);
+  assert.match(exitLine, /3 tests passed/u);
+  const okOnlyLine = lineFor(mixed.prefix, 'pnpm lint');
+  assert.match(okOnlyLine, /未确认（仅工具成功回执，无明确退出码或验证状态）/u);
+  assert.doesNotMatch(okOnlyLine, /验证通过|通过（/u);
+  const apiCodeLine = lineFor(mixed.prefix, 'npx tsc --noEmit');
+  assert.match(apiCodeLine, /未确认/u);
+  assert.doesNotMatch(apiCodeLine, /通过（|127/u, '顶层 API 错误码不能当作退出码');
+
+  const structured = handoff.build(session, undefined, verificationEvents([
+    { callId: 'status', command: 'npm test', ok: true, output: { status: 'passed' } },
+    { callId: 'action', toolName: 'run_project_action', command: 'npm test', ok: true, output: { status: 'passed', summary: '项目验证通过' } },
+    { callId: 'completed', command: 'npm run build', ok: true, output: { status: 'completed' } },
+  ]));
+  assert.match(lineFor(structured.prefix, 'npm test · 通过（结构化状态 passed）'), /通过（结构化状态 passed）/u);
+  assert.match(lineFor(structured.prefix, 'run_project_action'), /项目验证通过/u);
+  const completedLine = lineFor(structured.prefix, 'npm run build');
+  assert.match(completedLine, /未确认/u);
+  assert.doesNotMatch(completedLine, /通过（/u);
+
+  const failed = handoff.build(session, undefined, verificationEvents([
+    { callId: 'exit-code', command: 'npm test', ok: false, code: 50001, output: { exit_code: 2, summary: 'assertion failed' } },
+    { callId: 'timeout', command: 'npm run build', ok: true, output: { timedOut: true } },
+    { callId: 'explicit', command: 'pnpm lint', ok: false, output: { status: 'failed' } },
+  ]));
+  const exitFailure = lineFor(failed.prefix, 'npm test');
+  assert.match(exitFailure, /失败（退出码 2）/u);
+  assert.doesNotMatch(exitFailure, /50001/u);
+  assert.match(lineFor(failed.prefix, 'npm run build'), /失败（命令超时）/u);
+  assert.match(lineFor(failed.prefix, 'pnpm lint'), /失败（状态 failed）/u);
+});
+
+test('缺少可核实的命令投影时，不把 shell 成功回执误判为验证事件', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '执行命令' } },
+    {
+      seq: 2, type: 'tool_call',
+      payload: { callId: 'call-1', toolName: 'Bash', args: {}, argsRef: 'large-event-id' },
+    },
+    {
+      seq: 3, type: 'tool_result',
+      payload: { callId: 'call-1', toolName: 'Bash', ok: true, output: { exitCode: 0, summary: '完成' } },
+    },
+  ];
+  assert.deepEqual(
+    handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 2 }, events),
+    { mode: 'resume' },
+  );
+  const unrelatedJson = structuredClone(events);
+  unrelatedJson[1].payload.args = JSON.stringify({ description: 'npm test' });
+  assert.deepEqual(
+    handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 2 }, unrelatedJson),
+    { mode: 'resume' },
+  );
+  const withResultCommand = structuredClone(events);
+  withResultCommand[2].payload.output.command = 'npm test';
+  assert.equal(
+    handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 2 }, withResultCommand).mode,
+    'delta_handoff',
+  );
+});
+
+test('助手待办标为上轮未核实报告，长回复和新增字段均先完整脱敏再裁剪', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: '历史摘要 password=history-secret-value', compactedBeforeSeq: 0 };
+  const events = [
+    {
+      seq: 1, type: 'user_message', createdAt: '2026-12-16T00:00:00.000Z',
+      payload: { content: '首轮目标：' + '目'.repeat(10_000) + ' password=first-secret-value' },
+    },
+    {
+      seq: 2, type: 'assistant_message',
+      payload: { content: '回答开头' + '答'.repeat(20_000) + ' 回答结尾' },
+    },
+    { seq: 3, type: 'user_message', payload: { content: '不要改后端。' } },
+    {
+      seq: 4, type: 'snapshot_created',
+      payload: { snapshot: { filePath: 'src/changed.ts' } },
+    },
+    {
+      seq: 5, type: 'tool_call',
+      payload: { callId: 'verify', toolName: 'Bash', args: { command: 'npm test --token=command-secret-value' } },
+    },
+    {
+      seq: 6, type: 'tool_result',
+      payload: {
+        callId: 'verify', toolName: 'Bash', ok: true,
+        output: { exitCode: 0, summary: 'password=summary-secret-value 验证完成' },
+      },
+    },
+    {
+      seq: 7, type: 'user_message', createdAt: '2026-12-16T02:00:00.000Z',
+      payload: { content: '现在可以改后端。' },
+    },
+    {
+      seq: 8, type: 'assistant_message',
+      payload: {
+        content: '上轮结论。\n下一步：处理 Windows 待办\n待验证：api_key=' + 'S'.repeat(600),
+      },
+    },
+    {
+      seq: 9, type: 'turn_error',
+      payload: { code: 50001, message: 'Authorization: Bearer error-secret-value' },
+    },
+  ];
+  const built = handoff.build(
+    session,
+    undefined,
+    events,
+    'M src/foo.ts\napi_key=' + 'G'.repeat(700),
+    6_000,
+  );
+  assert.ok(Buffer.byteLength(built.prefix) <= 6_000);
+  assert.match(built.prefix, /用户约束与更正摘录[\s\S]*不要改后端[\s\S]*现在可以改后端/u);
+  assert.match(built.prefix, /首轮目标/u);
+  assert.match(built.prefix, /回答开头[\s\S]*回答结尾/u);
+  assert.match(built.prefix, /上轮异常[\s\S]*\[已隐藏\]/u);
+  assert.match(built.prefix, /上轮助手报告（未核实）：下一步：处理 Windows 待办/u);
+  assert.match(built.prefix, /上轮助手报告（未核实）：待验证：\[已隐藏\]/u);
+  assert.match(built.prefix, /当前 Git 变更：[\s\S]*\[已隐藏\]/u);
+  assert.match(built.prefix, /历史摘要：\n历史摘要 \[已隐藏\]/u);
+  assert.doesNotMatch(
+    built.prefix,
+    /first-secret-value|command-secret-value|summary-secret-value|history-secret-value|error-secret-value|S{20}|G{20}/u,
+  );
+  assert.ok(built.prefix.indexOf('现在可以改后端') < built.prefix.indexOf('回答开头'));
+});
+
+test('改动文件与编排结果分别限制为最近 12 项和 3 项，并保留脱敏后的 Git 状态', () => {
+  const handoff = new HandoffBuilder();
+  const events = Array.from({ length: 14 }, (_, index) => ({
+    seq: index + 1, type: 'snapshot_created',
+    payload: { snapshot: { filePath: 'src/file-' + (index + 1) + '.ts', diffText: '大差异'.repeat(500) } },
+  }));
+  events.push(
+    {
+      seq: 15, type: 'task_completed',
+      payload: { task: { role: '旧任务一', status: 'completed', summary: '结果一' } },
+    },
+    {
+      seq: 16, type: 'task_completed',
+      payload: { task: { role: '旧任务二', status: 'completed', summary: '结果二' } },
+    },
+    {
+      seq: 17, type: 'task_completed',
+      payload: { task: { role: '旧任务三', status: 'completed', summary: '结果三' } },
+    },
+    {
+      seq: 18, type: 'task_completed',
+      payload: { task: { role: '最新任务', status: 'completed', summary: '最新结果' } },
+    },
+  );
+  const full = handoff.build(
+    { summaryText: null, compactedBeforeSeq: 0 },
+    undefined,
+    events,
+    'M src/foo.ts\napi_key=' + 'G'.repeat(500),
+  );
+  assert.match(full.prefix, /src\/file-14\.ts/u);
+  assert.match(full.prefix, /src\/file-3\.ts/u);
+  assert.doesNotMatch(full.prefix, /src\/file-2\.ts|src\/file-1\.ts/u);
+  assert.match(full.prefix, /旧任务二[\s\S]*旧任务三[\s\S]*最新任务[\s\S]*最新结果/u);
+  assert.doesNotMatch(full.prefix, /旧任务一|结果一/u);
+  assert.match(full.prefix, /当前 Git 变更：[\s\S]*api_key=\[已隐藏\]|当前 Git 变更：[\s\S]*\[已隐藏\]/u);
+  assert.doesNotMatch(full.prefix, /G{20}|大差异/u);
 });

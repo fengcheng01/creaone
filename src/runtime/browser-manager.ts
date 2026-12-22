@@ -192,7 +192,7 @@ export class BrowserManager {
       if (previous && input.retry !== true) throw replayBlockedAction();
       this.update(context, withoutObservation(context.state), scope?.turnId);
       try {
-        let next = await host.act(id, mode, input);
+        let next = await host.act(id, mode, input, scope?.signal);
         // 宿主没有给出回执（旧桥接）时，返回即视为已经发出。
         const receipt = next.lastAction ?? { state: 'dispatched' as const, action: input.action, at: new Date().toISOString() };
         context.tracked = receipt;

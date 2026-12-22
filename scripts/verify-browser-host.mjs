@@ -20,8 +20,14 @@ const dynamicPageText = Array.from({ length: 12 }, (_, index) =>
   `动态段落 ${index} ${'甲'.repeat(60)}`).join('\n');
 // 页面真正收到的提交次数：验证回执丢失时不会重复提交。
 let submissions = 0;
+let abortBatchSignal;
 const server = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (req.method === 'POST' && req.url === '/abort-batch') {
+    abortBatchSignal?.();
+    res.statusCode = 204;
+    return res.end();
+  }
   if (req.url.startsWith('/submitted')) {
     submissions += 1;
     return res.end('<title>Submitted</title><p>已提交</p>');
@@ -120,6 +126,52 @@ const server = createServer((req, res) => {
       <input id="tamper" aria-label="Tamper" oninput="if (this.value.length > 2) this.value = 'BAD';">
       <input id="second" aria-label="Second">
       <input id="locked" aria-label="Locked" disabled>
+    </form>`);
+  }
+  if (req.url === '/two-forms') {
+    return res.end(`<title>Two Forms</title>
+      <form id="first"><input aria-label="First Field" value="old first"></form>
+      <form id="second"><input aria-label="Second Field" value="old second"></form>`);
+  }
+  if (req.url === '/custom-single') {
+    return res.end(`<title>Custom Single</title>
+      <div contenteditable="true" role="textbox" aria-label="Custom Single"></div>
+      <form><input aria-label="Native Field" value="old native"></form>`);
+  }
+  if (req.url === '/revert-form') {
+    return res.end(`<title>Revert Form</title><form>
+      <select aria-label="Reverting Pick" onchange="if (this.value === 'Dos') this.value = 'Uno';">
+        <option value="Uno">Uno</option><option value="Dos">Dos</option>
+      </select>
+      <input aria-label="After Revert">
+    </form>`);
+  }
+  if (req.url === '/cancel-form') {
+    return res.end(`<title>Cancel Form</title><form>
+      <input aria-label="Cancel First" oninput="const request = new XMLHttpRequest();
+        request.open('POST', '/abort-batch', false); request.send();">
+      <input aria-label="Cancel Second">
+    </form>`);
+  }
+  if (req.url === '/cancel-focus-form') {
+    return res.end(`<title>Cancel Focus Form</title><form>
+      <input aria-label="Focus Cancel First" value="old focus" onfocus="const request = new XMLHttpRequest();
+        request.open('POST', '/abort-batch', false); request.send();">
+      <input aria-label="Focus Cancel Second" value="old second">
+    </form>`);
+  }
+  if (req.url === '/moving-form') {
+    return res.end(`<title>Moving Form</title>
+      <form id="first">
+        <input aria-label="Move First" oninput="document.getElementById('move-second').setAttribute('form', 'second')">
+        <input id="move-second" aria-label="Move Second" value="old second">
+      </form>
+      <form id="second"><input aria-label="Second Anchor"></form>`);
+  }
+  if (req.url === '/orphan-form') {
+    return res.end(`<title>Orphan Form</title><form id="outer">
+      <input form="missing" aria-label="Orphan Native" value="old orphan">
+      <input aria-label="Outer Native" value="old outer">
     </form>`);
   }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
@@ -468,6 +520,160 @@ async function verifyBrowserHost() {
       { targetId: findEl('Locked').targetId, kind: 'type', text: 'Blocked' },
     ],
   }), error => error.code === 40001 && /禁用/u.test(error.message));
+
+  stage = '批量填表拒绝跨表单字段且下拉回滚保留 mismatch 回执';
+  await host.open('one', 'work', base + '/two-forms');
+  observed = await host.observe('one', 'work');
+  await assert.rejects(host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('First Field').targetId, kind: 'type', text: 'new first' },
+      { targetId: findEl('Second Field').targetId, kind: 'type', text: 'new second' },
+    ],
+  }), error => error.code === 40001 && /不属于同一表单/u.test(error.message));
+  const readCrossForms = await host.read('one', 'work', { includeValues: true });
+  assert.match(readCrossForms.text, /First Field：old first/u);
+  assert.match(readCrossForms.text, /Second Field：old second/u);
+  assert.doesNotMatch(readCrossForms.text, /new first|new second/u);
+
+  await host.open('one', 'work', base + '/custom-single');
+  observed = await host.observe('one', 'work');
+  await assert.rejects(host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Custom Single').targetId, kind: 'type', text: 'BatchWouldWrite' },
+      { targetId: findEl('Native Field').targetId, kind: 'type', text: 'BatchWouldWrite' },
+    ],
+  }), error => error.code === 40001 && /每次只填写一个字段/u.test(error.message));
+  const readCustomRejected = await host.read('one', 'work', { includeValues: true });
+  assert.match(readCustomRejected.text, /Native Field：old native/u);
+  assert.doesNotMatch(readCustomRejected.text, /BatchWouldWrite/u);
+  observed = await host.observe('one', 'work');
+  const customSingle = await host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [{ targetId: findEl('Custom Single').targetId, kind: 'type', text: 'single written' }],
+  });
+  assert.equal(customSingle.lastAction.state, 'dispatched', JSON.stringify(customSingle.lastAction));
+  assert.deepEqual(customSingle.lastAction.fields.map(field => field.status), ['verified']);
+  const readCustomSingle = await host.read('one', 'work', { includeValues: true });
+  assert.match(readCustomSingle.text, /single written/u);
+
+  await host.open('one', 'work', base + '/revert-form');
+  observed = await host.observe('one', 'work');
+  const reverted = await host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Reverting Pick').targetId, kind: 'select', text: 'Dos' },
+      { targetId: findEl('After Revert').targetId, kind: 'type', text: 'ShouldNotWrite' },
+    ],
+  });
+  assert.equal(reverted.lastAction.state, 'unknown', JSON.stringify(reverted.lastAction));
+  assert.deepEqual(reverted.lastAction.fields.map(field => field.status), ['mismatch', 'skipped']);
+  const readReverted = await host.read('one', 'work', { includeValues: true });
+  assert.match(readReverted.text, /Reverting Pick[^：\n]*：Uno/u);
+  assert.doesNotMatch(readReverted.text, /ShouldNotWrite/u);
+
+  stage = '批量填表拒绝 .form 为空的嵌套控件，并在逐项写入前复核归属';
+  await host.open('one', 'work', base + '/orphan-form');
+  observed = await host.observe('one', 'work');
+  await assert.rejects(host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Orphan Native').targetId, kind: 'type', text: 'ShouldNotWrite' },
+      { targetId: findEl('Outer Native').targetId, kind: 'type', text: 'ShouldNotWrite' },
+    ],
+  }), error => error.code === 40001 && /同一表单/u.test(error.message));
+  const readOrphan = await host.read('one', 'work', { includeValues: true });
+  assert.match(readOrphan.text, /Orphan Native：old orphan/u);
+  assert.match(readOrphan.text, /Outer Native：old outer/u);
+  assert.doesNotMatch(readOrphan.text, /ShouldNotWrite/u);
+
+  await host.open('one', 'work', base + '/moving-form');
+  observed = await host.observe('one', 'work');
+  const moved = await host.act('one', 'work', {
+    observationId: observed.lastObservationId,
+    action: 'fill_form',
+    fields: [
+      { targetId: findEl('Move First').targetId, kind: 'type', text: 'first written' },
+      { targetId: findEl('Move Second').targetId, kind: 'type', text: 'ShouldNotWrite' },
+    ],
+  });
+  assert.equal(moved.lastAction.state, 'unknown', JSON.stringify(moved.lastAction));
+  assert.deepEqual(moved.lastAction.fields.map(field => field.status), ['verified', 'skipped']);
+  assert.match(moved.lastAction.error, /同一表单/u);
+  const readMoved = await host.read('one', 'work', { includeValues: true });
+  assert.match(readMoved.text, /Move First：first written/u);
+  assert.match(readMoved.text, /Move Second：old second/u);
+  assert.doesNotMatch(readMoved.text, /ShouldNotWrite/u);
+
+  stage = '批量填表运行中取消后保留已完成项并跳过剩余字段';
+  await host.open('one', 'work', base + '/cancel-form');
+  observed = await host.observe('one', 'work');
+  const cancelController = new AbortController();
+  abortBatchSignal = () => cancelController.abort();
+  const cancelManager = new BrowserManager({ session: id => ({ id }), append() {} }, () => {}, host);
+  try {
+    await cancelManager.open('cancel', base + '/cancel-form', 'work');
+    const cancelObserved = await cancelManager.observe('cancel', 'work');
+    const cancelName = name => cancelObserved.elements.find(element => element.name === name);
+    const cancelled = await cancelManager.act('cancel', {
+      observationId: cancelObserved.lastObservationId,
+      action: 'fill_form',
+      fields: [
+        { targetId: cancelName('Cancel First').targetId, kind: 'type', text: 'first written' },
+        { targetId: cancelName('Cancel Second').targetId, kind: 'type', text: 'ShouldNotWrite' },
+      ],
+    }, { sessionId: 'cancel', turnId: 'cancel-turn', signal: cancelController.signal });
+    assert.equal(cancelController.signal.aborted, true);
+    assert.equal(cancelled.lastAction.state, 'unknown', JSON.stringify(cancelled.lastAction));
+    assert.deepEqual(cancelled.lastAction.fields.map(field => field.status), ['verified', 'skipped']);
+    const readCancelled = await host.read('cancel', 'work', { includeValues: true });
+    assert.match(readCancelled.text, /Cancel First：first written/u);
+    assert.doesNotMatch(readCancelled.text, /ShouldNotWrite/u);
+  } finally {
+    abortBatchSignal = undefined;
+    await cancelManager.close();
+  }
+
+  stage = '批量填表聚焦后取消时当前字段也不写入';
+  const focusCancelController = new AbortController();
+  abortBatchSignal = () => focusCancelController.abort();
+  const focusCancelManager = new BrowserManager({ session: id => ({ id }), append() {} }, () => {}, host);
+  try {
+    await focusCancelManager.open('focus-cancel', base + '/cancel-focus-form', 'work');
+    const focusWindow = BrowserWindow.getAllWindows().find(window =>
+      window.webContents.getURL() === base + '/cancel-focus-form');
+    assert.ok(focusWindow, '聚焦取消场景需要可见窗口以触发表单 focus 事件');
+    focusWindow.show();
+    focusWindow.focus();
+    focusWindow.webContents.focus();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const focusCancelObserved = await focusCancelManager.observe('focus-cancel', 'work');
+    const focusCancelName = name => focusCancelObserved.elements.find(element => element.name === name);
+    const focusCancelled = await focusCancelManager.act('focus-cancel', {
+      observationId: focusCancelObserved.lastObservationId,
+      action: 'fill_form',
+      fields: [
+        { targetId: focusCancelName('Focus Cancel First').targetId, kind: 'type', text: 'ShouldNotWrite' },
+        { targetId: focusCancelName('Focus Cancel Second').targetId, kind: 'type', text: 'ShouldNotWrite' },
+      ],
+    }, { sessionId: 'focus-cancel', turnId: 'focus-cancel-turn', signal: focusCancelController.signal });
+    assert.equal(focusCancelController.signal.aborted, true);
+    assert.equal(focusCancelled.lastAction.state, 'not_dispatched', JSON.stringify(focusCancelled.lastAction));
+    assert.deepEqual(focusCancelled.lastAction.fields.map(field => field.status), ['skipped', 'skipped']);
+    const readFocusCancelled = await host.read('focus-cancel', 'work', { includeValues: true });
+    assert.match(readFocusCancelled.text, /Focus Cancel First：old focus/u);
+    assert.match(readFocusCancelled.text, /Focus Cancel Second：old second/u);
+    assert.doesNotMatch(readFocusCancelled.text, /ShouldNotWrite/u);
+  } finally {
+    abortBatchSignal = undefined;
+    await focusCancelManager.close();
+  }
 
   stage = '人工接管和清理临时分区';
   const ephemeral = await host.open('one', 'ephemeral', base + '/login');

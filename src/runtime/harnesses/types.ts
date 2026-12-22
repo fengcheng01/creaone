@@ -177,6 +177,8 @@ export interface HarnessAdapter {
   id: HarnessId;
   name: string;
   kind?: HarnessInfo['kind'];
+  /** 原线程失效后会立即新开线程，因此路由层必须预先准备完整交接上下文。 */
+  resumeFallbackHandoff?: boolean;
   capabilities: HarnessCapabilities;
   /** 只返回原生配置元数据的摘要，用于判断是否需要重新探测，不包含配置正文或密钥。 */
   nativeConfigRevision?(config: UpdateHarnessConfigInput): string;

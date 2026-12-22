@@ -6,7 +6,8 @@ const logThreshold = 64 * 1024;
 
 const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS workspaces (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS workspace_project_actions (
     workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -607,6 +608,17 @@ export function migrate(db: DatabaseSync): void {
     const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
     const upgradeFiles = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_checkpoint_pending'").get();
     db.exec(schema);
+    const legacyHandoffMigration = db.prepare(
+      "SELECT 1 AS migrated FROM app_settings WHERE key='legacy-handoff-selections-paused-v1'",
+    ).get();
+    if (!legacyHandoffMigration) {
+      // 升级前用户手工确认的交接项会随下一条目标 Agent 消息自动注入；移除勾选面板后
+      // 改成一次性暂停，保留原记录，但不再进入活动队列或随旧发送失败恢复重试。
+      db.exec(`UPDATE session_handoff_selections SET status='paused'
+        WHERE status IN ('pending','sending') AND delivered_at IS NULL;
+        INSERT INTO app_settings(key,value_json) VALUES ('legacy-handoff-selections-paused-v1','1')`);
+    }
+    addMissingColumns(db, 'workspaces', { sort_order: 'INTEGER NOT NULL DEFAULT 0' });
     if (upgradeFiles) db.exec(`INSERT INTO file_checkpoint_pending SELECT id,session_id,hex(randomblob(12))
       FROM git_checkpoints WHERE after_tree IS NOT NULL`);
     addMissingColumns(db, 'log_search', { sample: 'TEXT', segments: 'TEXT', raw_start: 'INTEGER', raw_bytes: 'INTEGER' });
@@ -712,7 +724,8 @@ export function migrate(db: DatabaseSync): void {
     db.prepare(`INSERT OR IGNORE INTO version_schedule(id,enabled,mode,interval_hours,daily_time,time_zone,quota_only,notify)
       VALUES(1,0,'interval',24,'03:00','',0,1)`).run();
     db.prepare("UPDATE mcp_servers SET updated_at=? WHERE updated_at=''").run(now);
-    db.prepare("INSERT OR IGNORE INTO workspaces VALUES (?, '个人助手空间', 'personal', NULL, ?)").run(PERSONAL_WORKSPACE_ID, now);
+    db.prepare(`INSERT OR IGNORE INTO workspaces(id,name,kind,root_path,last_opened_at,sort_order)
+      VALUES (?, '个人助手空间', 'personal', NULL, ?, 0)`).run(PERSONAL_WORKSPACE_ID, now);
     const plugin = db.prepare(
       "INSERT OR IGNORE INTO plugins(id,name,version,source,description,enabled,status,updated_at) VALUES (?,?,'0.1.0','builtin',?,1,'ready',?)",
     );

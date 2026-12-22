@@ -103,6 +103,7 @@ import type { ComposerReplyQuote } from "../utils/composerDraft";
 import type { DeliverableSelection } from "../utils/deliverableState";
 import type { DeliveryCardState } from "../utils/deliveryCard";
 import type { TurnInputAction } from "../utils/turnInput";
+import type { AppShortcutConfig } from "../../../common/shortcuts.ts";
 
 export interface WorkbenchContextValue {
   // 界面与主题状态
@@ -172,6 +173,7 @@ export interface WorkbenchContextValue {
   selectWorkspace: (workspaceId: string) => Promise<void>;
   createWorkspace: (input: CreateWorkspaceInput) => Promise<Workspace | null>;
   deleteWorkspace: (id: string) => Promise<void>;
+  reorderWorkspaces: (ids: string[]) => Promise<boolean>;
   selectSession: (sessionId: string) => Promise<void>;
   createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
   importExternalSession: (input: ExternalSessionRef & {
@@ -433,9 +435,11 @@ export interface WorkbenchContextValue {
 
   // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
   desktopConfig: DesktopConfig | null;
+  appShortcuts: AppShortcutConfig;
   savingGlobalShortcut: boolean;
   savingTrayLowMemory: boolean;
   saveGlobalShortcut: (accelerator: string) => Promise<DesktopConfig | null>;
+  saveAppShortcuts: (config: AppShortcutConfig) => Promise<DesktopConfig | null>;
   saveTrayLowMemory: (config: NonNullable<DesktopConfig["trayLowMemory"]>) => Promise<DesktopConfig | null>;
 
   // Toast 通知

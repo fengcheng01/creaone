@@ -9,13 +9,14 @@ interface MessageFinderProps {
   hasEarlier: boolean;
   onEarlier: () => void;
   onSelect: (id: string) => void;
+  shortcutLabel?: string;
 }
 
 const timestamp = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
 });
 
-export function MessageFinder({ entries, loading, hasEarlier, onEarlier, onSelect }: MessageFinderProps) {
+export function MessageFinder({ entries, loading, hasEarlier, onEarlier, onSelect, shortcutLabel }: MessageFinderProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(40);
@@ -37,7 +38,7 @@ export function MessageFinder({ entries, loading, hasEarlier, onEarlier, onSelec
   return (
     <>
       <button type="button" className="message-find" aria-label="查找对话消息" aria-haspopup="dialog"
-        title="查找对话消息（⌘ / Ctrl + F）" onClick={() => setOpen(true)}>
+        title={`查找对话消息${shortcutLabel ? `（${shortcutLabel}）` : ""}`} onClick={() => setOpen(true)}>
         <Search size={14} />
       </button>
       {open && (

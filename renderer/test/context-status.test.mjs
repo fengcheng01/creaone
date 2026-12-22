@@ -24,8 +24,8 @@ test("状态文案区分压缩、续接与交接，只描述已经发生的事",
   assert.equal(contextStatusLabel(status("compaction", "running")), "正在整理（压缩）…");
   assert.equal(contextStatusLabel(status("compaction", "completed")), "压缩完成");
   assert.equal(contextStatusLabel(status("compaction", "failed")), "压缩失败");
-  assert.equal(contextStatusLabel(status("resume", "completed")), "已续接原会话");
-  assert.equal(contextStatusLabel(status("resume", "failed")), "续接失败，已新建会话");
+  assert.equal(contextStatusLabel(status("resume", "completed")), "已续接原线程");
+  assert.equal(contextStatusLabel(status("resume", "failed")), "续接失败，已新开线程");
   assert.equal(contextStatusLabel(status("handoff", "completed")), "已交接上下文");
   assert.equal(contextStatusLabel(status("handoff", "failed")), "交接降级，已精简上下文");
 });
@@ -41,10 +41,10 @@ test("提示如实说明外部引擎不报告自身压缩进度，没有事件�
   assert.deepEqual(contextStatusLines(undefined, "creaone-native"), []);
   assert.deepEqual(contextStatusLines(undefined, "codex"),
     ["外部引擎自身的上下文整理不向 CreaOne 报告进度；这里的压缩由 CreaOne 整理本地会话记录"]);
-  const lines = contextStatusLines(status("resume", "failed", { detail: "引擎未能续接原会话，已新建引擎会话。" }), "codex");
+  const lines = contextStatusLines(status("resume", "failed", { detail: "引擎未能续接原线程，已新建引擎线程。" }), "codex");
   assert.deepEqual(lines, [
-    "上下文续接：续接失败，已新建会话",
-    "引擎未能续接原会话，已新建引擎会话。",
+    "上下文续接：续接失败，已新开线程",
+    "引擎未能续接原线程，已新建引擎线程。",
     "外部引擎自身的上下文整理不向 CreaOne 报告进度；这里的压缩由 CreaOne 整理本地会话记录"
   ]);
   // 没有说明时不留空行。

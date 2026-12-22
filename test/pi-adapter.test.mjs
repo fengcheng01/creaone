@@ -312,6 +312,7 @@ test('Pi 续接原生会话，流式输出不重复，写入经宿主审批，�
 
 test('Pi 未加载审批扩展时拒绝发送，缺失会话时执行本地交接', async t => {
   const { home, adapter, request, callbacks, events, submitted } = setup(t);
+  assert.equal(adapter.resumeFallbackHandoff, true);
   writeFileSync(join(home, 'no-bridge'), '');
   await assert.rejects(adapter.run(request, callbacks), { code: 40301 });
   assert.deepEqual(events, []);
@@ -319,6 +320,10 @@ test('Pi 未加载审批扩展时拒绝发送，缺失会话时执行本地交�
   rmSync(join(home, 'no-bridge'));
   await adapter.run({ ...request, externalSessionId: 'missing', resumeFallbackPrefix: 'old' }, callbacks);
   assert.equal(submitted().message, 'old\n\n测试');
+  await assert.rejects(
+    adapter.run({ ...request, externalSessionId: 'missing', fallbackRequiresHandoff: true }, callbacks),
+    { code: 40901 },
+  );
 });
 
 test('Pi 只读 Worker 禁用写入和终端，不绑定会话，共享路由临时配置在退出时删除', async t => {
