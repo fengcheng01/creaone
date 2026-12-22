@@ -9,6 +9,7 @@ import {
   WORKSPACE_DRAG_MOVE_THRESHOLD,
   WORKSPACE_REORDER_ANIMATION_MS,
   hasWorkspaceDragMoved,
+  mergeConfirmedWorkspaceOrder,
   moveWorkspaceByOffset,
   reorderWorkspaceIds,
   workspaceRollbackOrder,
@@ -133,6 +134,47 @@ test("连续排序保存失败时始终恢复最后一次服务端确认顺序",
   );
 });
 
+test("排序确认与项目增删交错时保留最新成员并合并成功顺序", () => {
+  const created = ["d", "a", "b", "c"].map((id) => ({ id }));
+  const mergedAfterCreate = mergeConfirmedWorkspaceOrder(
+    created,
+    ["b", "a", "c"].map((id) => ({ id }))
+  );
+  assert.deepEqual(
+    mergedAfterCreate.map((item) => item.id),
+    ["d", "b", "a", "c"]
+  );
+  assert.deepEqual(
+    workspaceRollbackOrder(
+      ["a", "d", "c", "b"].map((id) => ({ id })),
+      mergedAfterCreate
+    ).map((item) => item.id),
+    ["d", "b", "a", "c"]
+  );
+
+  const deleted = ["d", "a", "b"].map((id) => ({ id }));
+  const mergedAfterDelete = mergeConfirmedWorkspaceOrder(
+    deleted,
+    ["b", "a", "c"].map((id) => ({ id }))
+  );
+  assert.deepEqual(mergedAfterDelete.map((item) => item.id), ["d", "b", "a"]);
+  assert.deepEqual(
+    workspaceRollbackOrder(
+      ["a", "d", "b"].map((id) => ({ id })),
+      mergedAfterDelete
+    ).map((item) => item.id),
+    ["d", "b", "a"]
+  );
+
+  assert.deepEqual(
+    mergeConfirmedWorkspaceOrder(
+      [{ id: "a", name: "最新名称" }, { id: "b", name: "B" }],
+      [{ id: "b", name: "旧 B" }, { id: "a", name: "旧 A" }]
+    ),
+    [{ id: "b", name: "B" }, { id: "a", name: "最新名称" }]
+  );
+});
+
 test("侧栏接入会话收缩、即时拖拽、FLIP 让位、键盘排序与可访问反馈", () => {
   const source = read("../src/components/Sidebar.tsx");
   const css = read("../src/styles/navigation.css");
@@ -184,12 +226,17 @@ test("侧栏接入会话收缩、即时拖拽、FLIP 让位、键盘排序与可
 test("工作空间重排先乐观更新、串行提交并在连续失败时恢复确认顺序", () => {
   const source = read("../src/stores/workbench.tsx");
   assert.match(source, /workspaceConfirmedOrderRef/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = \[\s*created/);
+  assert.match(source, /workspaceConfirmedOrderRef\.current = workspaceConfirmedOrderRef\.current\.filter/);
   assert.match(source, /workspaceReorderChainRef/);
   assert.match(source, /workspaceListRevisionRef/);
   assert.match(source, /prev\.some\(\(item\) => item\.id === created\.id\)/);
   assert.match(source, /workspacesRef\.current = nextWorkspaces/);
   assert.match(source, /apiClient\.reorderWorkspaces\(ids\)/);
-  assert.match(source, /workspaceConfirmedOrderRef\.current = persisted/);
+  assert.match(
+    source,
+    /const persisted = await apiClient\.reorderWorkspaces\(ids\);\s*workspaceConfirmedOrderRef\.current = mergeConfirmedWorkspaceOrder/
+  );
   assert.match(source, /workspaceConfirmedOrderRef\.current = latest/);
   assert.match(source, /workspaceConfirmedOrderRef\.current = fresh/);
   assert.match(source, /workspaceRollbackOrder\(/);

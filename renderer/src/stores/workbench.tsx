@@ -15,7 +15,10 @@ import {
   nextDeliverableSelection,
   type DeliverableSelection,
 } from "../utils/deliverableState";
-import { workspaceRollbackOrder } from "../utils/workspaceReorder";
+import {
+  mergeConfirmedWorkspaceOrder,
+  workspaceRollbackOrder
+} from "../utils/workspaceReorder";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -3215,9 +3218,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const run = workspaceReorderChainRef.current.catch(() => undefined).then(async () => {
         try {
           const persisted = await apiClient.reorderWorkspaces(ids);
-          if (listRevision === workspaceListRevisionRef.current) {
-            workspaceConfirmedOrderRef.current = persisted;
-          }
+          workspaceConfirmedOrderRef.current = mergeConfirmedWorkspaceOrder(
+            workspaceConfirmedOrderRef.current,
+            persisted
+          );
           if (requestId === workspaceReorderRequestRef.current
             && listRevision === workspaceListRevisionRef.current) {
             let latest = persisted;

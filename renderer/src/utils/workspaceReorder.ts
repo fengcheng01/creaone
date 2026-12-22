@@ -69,6 +69,20 @@ export function workspaceRollbackOrder<T extends { id: string }>(
   return [...(sameMembers ? confirmed : current)];
 }
 
+export function mergeConfirmedWorkspaceOrder<T extends { id: string }>(
+  confirmed: readonly T[],
+  serverOrder: readonly T[]
+): T[] {
+  const confirmedById = new Map(confirmed.map((workspace) => [workspace.id, workspace]));
+  const serverIds = new Set(serverOrder.map((workspace) => workspace.id));
+  const added = confirmed.filter((workspace) => !serverIds.has(workspace.id));
+  const reordered = serverOrder.flatMap((workspace) => {
+    const latest = confirmedById.get(workspace.id);
+    return latest ? [latest] : [];
+  });
+  return [...added, ...reordered];
+}
+
 export function moveWorkspaceByOffset(
   ids: readonly string[],
   workspaceId: string,
