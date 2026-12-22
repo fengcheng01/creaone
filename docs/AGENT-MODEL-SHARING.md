@@ -23,7 +23,7 @@ Claude Code、Codex、Pi Agent、MiMo Code、OpenCode（1.x）、Oh My Pi 和 De
 | Oh My Pi (`omp`) | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；每轮创建临时 `PI_CODING_AGENT_DIR` 与 `models.json`（仅引用票据环境变量名），保留受限审批参数并软链接共享会话目录以支持跨轮续接 |
 | DeepSeek Harness (`deepseek-harness`) | OpenAI、OpenAI Compatible | 同协议转发 OpenAI Chat Completions；每轮通过临时 `--patch` 注入 `creaone_shared`（仅引用票据环境变量名）并禁用原生 `llm-deepseek` / `llm-deepseek-account`，隔离 `DSH_HOME`（不复用原生凭据目录，原有原生 ACP 插件不会自动继承）并关闭遥测 |
 
-MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 的共享模型配置只在当前子进程环境或受限临时目录中生效，不写入项目配置、全局配置或用户凭据目录；临时目录和 patch 文件在轮次结束时立即清理，切回「跟随 Agent 默认」后不残留临时配置。DeepSeek Harness 原生与共享模式启动时均会按 CreaOne 会话权限和 Worker 类型显式锁定沙箱与审批策略：只读 Worker 强制 `read-only` 并禁止权限升级，标准权限默认 `read-only` 加逐次审批（`sandbox_permissions` 提权请求经 CreaOne 审批后才放行）；续接旧线程前会核对持久化会话日志中的实际权限，不一致或无法核对时自动安全新建线程并带入交接上下文。共享路由按「连接 ID + 协议 + 模型」识别；连接失效、票据过期、上游错误或子进程未加载目标共享模型时明确报错并保留重试入口，不会静默回退到原生模型。
+MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 的共享模型配置只在当前子进程环境或受限临时目录中生效，不写入项目配置、全局配置或用户凭据目录；临时目录和 patch 文件在轮次结束时立即清理，切回「跟随 Agent 默认」后不残留临时配置。DeepSeek Harness 原生与共享模式启动时均会按 CreaOne 会话权限和 Worker 类型显式锁定沙箱策略，并统一注入工具执行前审批闸门插件（禁用 `tool-plugin-manager`、`tool-workflow`、`workflow-ptc`、`ptc-runtime`、`tool-registry-ptc`、`tool-subagent`、`tool-subagent-fork`、`tool-subagent-control`、`tool-agent-team` 等不可在宿主审计的进程内插件）：所有命令、写入与越界操作均必须经 ACP `session/request_permission` 交由 CreaOne 权限引擎裁决，避免动态脚本或内联写文件绕过审批；只读 Worker 强制 `read-only` 并由闸门插件硬拒绝写入和权限升级（仅静态 `L1` 只读命令可通过审批）；续接旧线程前会以有界异步流式扫描核对持久化会话日志中的实际权限，不一致、超界或无法核对时自动安全新建线程并带入交接上下文。共享路由按「连接 ID + 协议 + 模型」识别；连接失效、票据过期、上游错误或子进程未加载目标共享模型时明确报错并保留重试入口，不会静默回退到原生模型。
 
 OpenCode 当前仅开放已实测通过的 **1.x** 版本；2.x 或无法确认主版本的安装会被显式阻止启用共享模型。Qwen Code 等其他 ACP 引擎不在当前共享模型范围内。
 

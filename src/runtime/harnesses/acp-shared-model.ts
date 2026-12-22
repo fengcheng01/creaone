@@ -1,10 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { open, readdir, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { zstdDecompress } from 'node:zlib';
 import { ApiError } from '../../shared/errors.ts';
 import type { HarnessTurnRequest } from './types.ts';
+
+const zstdDecompressAsync = promisify(zstdDecompress);
 
 /** 注入到 MiMo Code / OpenCode / OMP / DeepSeek Harness 临时配置中的共享供应商标识。 */
 export const CREAONE_SHARED_PROVIDER_ID = 'creaone_shared';
@@ -45,18 +48,53 @@ const VALID_DSH_SANDBOX_MODES = new Set<string>(['read-only', 'workspace-write',
 const VALID_DSH_APPROVAL_POLICIES = new Set<string>(['ask', 'never']);
 const ZSTD_MAGIC = 0xfd2fb528;
 
+/** DSH 审批闸门插件文件名（写入临时目录并与 --patch 同级，轮次结束后自动清理）。 */
+export const DSH_APPROVAL_GATE_PLUGIN_FILE = 'creaone-approval-gate.mjs';
+
+/** DSH 进程内不可纳入 CreaOne 审批闸门审计的插件清单，启动时统一禁用。 */
+export const DSH_DISABLED_BYPASS_PLUGIN_IDS = [
+  'tool-plugin-manager',
+  'tool-workflow',
+  'workflow-ptc',
+  'ptc-runtime',
+  'tool-registry-ptc',
+  'tool-subagent',
+  'tool-subagent-fork',
+  'tool-subagent-control',
+  'tool-agent-team',
+] as const;
+
+/** DSH 持久化会话策略有界异步扫描参数。 */
+export interface DshSessionPolicyInspectOptions {
+  maxFileBytes?: number;
+  maxFrameBytes?: number;
+  maxFrameDecompressedBytes?: number;
+  maxTotalDecompressedBytes?: number;
+  maxFrames?: number;
+}
+
+const DEFAULT_DSH_INSPECT_LIMITS: Required<DshSessionPolicyInspectOptions> = {
+  maxFileBytes: 64 * 1024 * 1024,
+  maxFrameBytes: 8 * 1024 * 1024,
+  maxFrameDecompressedBytes: 16 * 1024 * 1024,
+  maxTotalDecompressedBytes: 64 * 1024 * 1024,
+  maxFrames: 16_384,
+};
+
 /**
  * 将 CreaOne 会话权限与 Worker 类型映射为 DSH 沙箱模式及审批策略。
- * - 只读 Worker（含 depth > 0 未显式指定 worker 的情况）：read-only + never（禁止提权）
- * - 可写 Worker：read-only + ask（所有写入强制经 CreaOne 审批与隔离工作树护栏）
- * - 普通会话：standard/缺省 => read-only + ask；workspace => workspace-write + ask；full => danger-full-access + never
+ * DSH 的 ApprovalService 在 approvalPolicy === 'never' 时会直接拒绝所有 ask 请求而不发送 ACP 审批，
+ * 因此所有模式均统一使用 approvalPolicy: 'ask'，配合 creaone-approval-gate 插件将工具调用送入 CreaOne 裁决：
+ * - 只读 Worker（含 depth > 0 未显式指定 worker 的情况）：read-only + ask（插件硬拒绝写操作与提权，CreaOne 仅放行 L1 只读命令）
+ * - 可写 Worker：read-only + ask（所有写入与命令强制经 CreaOne 审批与隔离工作树护栏）
+ * - 普通会话：standard/缺省 => read-only + ask；workspace => workspace-write + ask；full => danger-full-access + ask
  */
 export function resolveDshPermissionPolicy(
   request: Pick<HarnessTurnRequest, 'depth' | 'worker' | 'permissionMode'>,
 ): DshPermissionPolicy {
   const depth = request.depth ?? 0;
   if (request.worker?.mode === 'read_only' || (depth > 0 && !request.worker)) {
-    return { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' };
+    return { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only-locked' };
   }
   if (request.worker?.mode === 'workspace_write') {
     return { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only' };
@@ -65,14 +103,118 @@ export function resolveDshPermissionPolicy(
     return { sandboxMode: 'workspace-write', approvalPolicy: 'ask', presetKey: 'workspace-write' };
   }
   if (request.permissionMode === 'full') {
-    return { sandboxMode: 'danger-full-access', approvalPolicy: 'never', presetKey: 'danger-full-access' };
+    return { sandboxMode: 'danger-full-access', approvalPolicy: 'ask', presetKey: 'danger-full-access' };
   }
   return { ...DEFAULT_DSH_POLICY };
 }
 
-/** 构造 DSH 权限策略 patch 项（同时覆盖 sandbox-policy、approval 与 permission 预设表避免 custom 报错）。 */
+/** 生成注入到 DSH 的 CreaOne 工具执行前审批闸门插件源码（ESM）。 */
+export function buildDshApprovalGatePluginSource(): string {
+  return `import { existsSync, realpathSync } from 'node:fs';
+import { isAbsolute, relative, resolve } from 'node:path';
+
+export const name = 'creaone-approval-gate';
+export const inject = ['tools'];
+
+const READ_ONLY_NO_PATH_TOOLS = new Set(['todo_write']);
+const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'grep', 'glob', 'ls', 'list_dir', 'find']);
+const WRITE_TOOLS = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'write_file',
+  'edit_file',
+  'create_file',
+  'delete_file',
+  'move_file',
+  'notebook_edit',
+]);
+const PATH_KEYS = ['path', 'file_path', 'filePath', 'filepath', 'dir', 'directory', 'root', 'cwd', 'target'];
+
+function isInsideRoot(root, candidate) {
+  const normalizedRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+  const normalizedCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const rel = relative(normalizedRoot, normalizedCandidate);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function resolveRealRoot(workspaceRoot) {
+  try {
+    return realpathSync(workspaceRoot);
+  } catch {
+    return resolve(workspaceRoot);
+  }
+}
+
+function extractPaths(args) {
+  const paths = [];
+  for (const key of PATH_KEYS) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) paths.push(val.trim());
+  }
+  if (Array.isArray(args.paths)) {
+    for (const item of args.paths) {
+      if (typeof item === 'string' && item.trim()) paths.push(item.trim());
+    }
+  }
+  return paths;
+}
+
+function allPathsWithinWorkspace(workspaceRoot, args) {
+  if (!workspaceRoot) return false;
+  const resolvedRoot = resolve(workspaceRoot);
+  const realRoot = resolveRealRoot(resolvedRoot);
+  const paths = extractPaths(args);
+  for (const rawPath of paths) {
+    const target = resolve(resolvedRoot, rawPath);
+    if (!isInsideRoot(resolvedRoot, target)) return false;
+    if (existsSync(target)) {
+      try {
+        const realTarget = realpathSync(target);
+        if (!isInsideRoot(realRoot, realTarget)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function apply(ctx, config) {
+  const workspaceRoot = typeof config?.workspaceRoot === 'string' ? config.workspaceRoot : '';
+  const readOnlyWorker = config?.readOnlyWorker === true;
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const tool = String(exec?.name || '').toLowerCase();
+    const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+    const requestedSandbox = typeof args.sandbox_permissions === 'string' && args.sandbox_permissions.trim().length > 0;
+    if (requestedSandbox) {
+      if (readOnlyWorker) {
+        return { kind: 'deny', reason: '只读任务禁止权限升级' };
+      }
+      return { kind: 'ask', reason: 'CreaOne approval required for sandbox escalation' };
+    }
+    if (readOnlyWorker && WRITE_TOOLS.has(tool)) {
+      return { kind: 'deny', reason: '只读任务禁止修改文件' };
+    }
+    if (READ_ONLY_NO_PATH_TOOLS.has(tool)) {
+      return next();
+    }
+    if (READ_ONLY_WORKSPACE_TOOLS.has(tool)) {
+      if (allPathsWithinWorkspace(workspaceRoot, args)) {
+        return next();
+      }
+      return { kind: 'ask', reason: 'CreaOne approval required for outside-workspace read' };
+    }
+    return { kind: 'ask', reason: 'CreaOne approval required for tool: ' + tool };
+  }, { prepend: true });
+}
+`;
+}
+
+/** 构造 DSH 权限策略 patch 项（覆盖沙箱、审批预设、禁用不可审计插件并挂载审批闸门插件）。 */
 export function buildDshPermissionPatchEntries(policy: DshPermissionPolicy, cwd: string) {
   return [
+    ...DSH_DISABLED_BYPASS_PLUGIN_IDS.map(id => ({ id, disabled: true })),
     { id: 'sandbox-policy', config: { mode: policy.sandboxMode, workspaceRoot: cwd } },
     { id: 'approval', config: { policy: policy.approvalPolicy } },
     {
@@ -87,76 +229,134 @@ export function buildDshPermissionPatchEntries(policy: DshPermissionPolicy, cwd:
           },
           'read-only-locked': {
             sandbox: 'read-only',
-            approval: 'never',
+            approval: 'ask',
             name: 'Read-only locked',
-            description: 'Read-only without escalation',
+            description: 'Read-only worker gated by CreaOne',
           },
           'workspace-write': {
             sandbox: 'workspace-write',
             approval: 'ask',
             name: 'Workspace-write',
-            description: 'Write in workspace',
+            description: 'Write in workspace with CreaOne gate',
           },
           'danger-full-access': {
             sandbox: 'danger-full-access',
-            approval: 'never',
+            approval: 'ask',
             name: 'Full access',
-            description: 'Full access',
+            description: 'Full access with CreaOne guardrails',
           },
         },
         defaultPreset: policy.presetKey,
       },
     },
+    {
+      insert: [
+        {
+          id: 'creaone-approval-gate',
+          name: `./${DSH_APPROVAL_GATE_PLUGIN_FILE}`,
+          config: {
+            workspaceRoot: cwd,
+            readOnlyWorker: policy.presetKey === 'read-only-locked',
+          },
+        },
+      ],
+    },
   ];
 }
 
-/**
- * 按 RFC 8878 帧边界逐帧解压多帧拼接的 Zstandard 容器。
- * DSH 的 session.v4.jsonl.zstd 会把 header 与后续事件分帧追加；Node 内置单次解压只会停在第一帧。
- */
-function decodeConcatenatedZstd(buffer: Buffer): string {
-  const parts: string[] = [];
-  let offset = 0;
-  while (offset < buffer.length) {
-    const start = offset;
-    if (buffer.length - offset < 4) throw new Error('truncated zstd frame magic');
-    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) throw new Error('invalid zstd frame magic');
-    offset += 4;
-    if (offset >= buffer.length) throw new Error('truncated zstd frame header');
-    const descriptor = buffer.readUInt8(offset++);
-    if ((descriptor & 0x18) !== 0) throw new Error('reserved zstd descriptor bit');
-    const contentSizeFlag = descriptor >>> 6;
-    const singleSegment = (descriptor & 0x20) !== 0;
-    const checksum = (descriptor & 0x04) !== 0;
-    const dictFlag = descriptor & 0x03;
-    const dictBytes = dictFlag === 3 ? 4 : dictFlag;
-    const sizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeFlag);
-    const remainingHeader = (singleSegment ? 0 : 1) + dictBytes + sizeBytes;
-    if (buffer.length - offset < remainingHeader) throw new Error('truncated zstd frame header fields');
-    offset += remainingHeader;
-    for (;;) {
-      if (buffer.length - offset < 3) throw new Error('truncated zstd block header');
-      const blockHeader = buffer.readUIntLE(offset, 3);
-      offset += 3;
-      const lastBlock = (blockHeader & 0x01) !== 0;
-      const blockType = (blockHeader >>> 1) & 0x03;
-      const blockSize = blockHeader >>> 3;
-      if (blockType === 3) throw new Error('reserved zstd block type');
-      const payloadBytes = blockType === 1 ? 1 : blockSize;
-      if (buffer.length - offset < payloadBytes) throw new Error('truncated zstd block payload');
-      offset += payloadBytes;
-      if (lastBlock) break;
-    }
-    if (checksum) {
-      if (buffer.length - offset < 4) throw new Error('truncated zstd frame checksum');
-      offset += 4;
-    }
-    parts.push(zstdDecompressSync(buffer.subarray(start, offset)).toString('utf8'));
+async function readExactBytes(
+  handle: Awaited<ReturnType<typeof open>>,
+  position: number,
+  length: number,
+): Promise<Buffer | null> {
+  if (length === 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const { bytesRead } = await handle.read(buffer, total, length - total, position + total);
+    if (bytesRead === 0) return null;
+    total += bytesRead;
   }
-  return parts.join('');
+  return buffer;
 }
 
-function findDshSessionLogFile(dshHome: string, externalSessionId: string): string | null {
+/** 仅按 RFC 8878 帧与块头部探测单帧边界（不把整个文件读入内存），超限或损坏返回 null。 */
+async function probeZstdFrameEnd(
+  handle: Awaited<ReturnType<typeof open>>,
+  startOffset: number,
+  fileSize: number,
+  maxFrameBytes: number,
+): Promise<number | null> {
+  let offset = startOffset;
+  if (fileSize - offset < 5) return null;
+  const prefix = await readExactBytes(handle, offset, 5);
+  if (!prefix) return null;
+  if (prefix.readUInt32LE(0) !== ZSTD_MAGIC) return null;
+  const descriptor = prefix.readUInt8(4);
+  if ((descriptor & 0x18) !== 0) return null;
+  const contentSizeFlag = descriptor >>> 6;
+  const singleSegment = (descriptor & 0x20) !== 0;
+  const checksum = (descriptor & 0x04) !== 0;
+  const dictFlag = descriptor & 0x03;
+  const dictBytes = dictFlag === 3 ? 4 : dictFlag;
+  const sizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeFlag);
+  const remainingHeader = (singleSegment ? 0 : 1) + dictBytes + sizeBytes;
+  offset += 5 + remainingHeader;
+  if (offset > fileSize || offset - startOffset > maxFrameBytes) return null;
+
+  const blockHeaderBuf = Buffer.allocUnsafe(3);
+  for (;;) {
+    if (fileSize - offset < 3) return null;
+    const { bytesRead } = await handle.read(blockHeaderBuf, 0, 3, offset);
+    if (bytesRead !== 3) return null;
+    offset += 3;
+    const blockHeader = blockHeaderBuf.readUIntLE(0, 3);
+    const lastBlock = (blockHeader & 0x01) !== 0;
+    const blockType = (blockHeader >>> 1) & 0x03;
+    const blockSize = blockHeader >>> 3;
+    if (blockType === 3) return null;
+    const payloadBytes = blockType === 1 ? 1 : blockSize;
+    offset += payloadBytes;
+    if (offset > fileSize || offset - startOffset > maxFrameBytes) return null;
+    if (lastBlock) break;
+  }
+  if (checksum) {
+    offset += 4;
+    if (offset > fileSize || offset - startOffset > maxFrameBytes) return null;
+  }
+  return offset;
+}
+
+function applyPolicyLine(
+  rawLine: string,
+  state: { sandboxMode?: DshSandboxMode; approvalPolicy?: DshApprovalPolicy },
+): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return true;
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  // 绝大多数历史事件不包含权限字段，先做关键字过滤避免为无关注释/输出分配大量对象。
+  if (!trimmed.includes('"sandbox/mode"') && !trimmed.includes('"approval/policy"')) {
+    return true;
+  }
+  let event: { type?: unknown; data?: { mode?: unknown; policy?: unknown } };
+  try {
+    event = JSON.parse(trimmed) as { type?: unknown; data?: { mode?: unknown; policy?: unknown } };
+  } catch {
+    return false;
+  }
+  if (event.type === 'sandbox/mode' && typeof event.data?.mode === 'string' && VALID_DSH_SANDBOX_MODES.has(event.data.mode)) {
+    state.sandboxMode = event.data.mode as DshSandboxMode;
+  } else if (
+    event.type === 'approval/policy' &&
+    typeof event.data?.policy === 'string' &&
+    VALID_DSH_APPROVAL_POLICIES.has(event.data.policy)
+  ) {
+    state.approvalPolicy = event.data.policy as DshApprovalPolicy;
+  }
+  return true;
+}
+
+async function findDshSessionLogFile(dshHome: string, externalSessionId: string): Promise<string | null> {
   if (!externalSessionId || /[\\/\0]/u.test(externalSessionId) || externalSessionId === '.' || externalSessionId === '..') {
     return null;
   }
@@ -164,7 +364,7 @@ function findDshSessionLogFile(dshHome: string, externalSessionId: string): stri
   if (!existsSync(sessionsRoot)) return null;
   const candidateDirs: string[] = [join(sessionsRoot, externalSessionId)];
   try {
-    for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+    for (const entry of await readdir(sessionsRoot, { withFileTypes: true })) {
       if (entry.isDirectory()) candidateDirs.push(join(sessionsRoot, entry.name, externalSessionId));
     }
   } catch {
@@ -173,10 +373,9 @@ function findDshSessionLogFile(dshHome: string, externalSessionId: string): stri
   let bestPath: string | null = null;
   let bestVersion = -1;
   for (const dir of candidateDirs) {
-    if (!existsSync(dir)) continue;
     let names: string[];
     try {
-      names = readdirSync(dir);
+      names = await readdir(dir);
     } catch {
       continue;
     }
@@ -194,38 +393,79 @@ function findDshSessionLogFile(dshHome: string, externalSessionId: string): stri
 }
 
 /**
- * 读取 DSH 持久化会话日志中最后生效的沙箱模式与审批策略。
- * 任何文件缺失、路径非法、帧损坏或缺少任一字段均保守返回 null（fail-closed）。
+ * 异步、有界地读取 DSH 持久化会话日志中最后生效的沙箱模式与审批策略。
+ * 使用逐帧/分块读取并把 Zstd 解压放到 libuv 线程池，避免阻塞事件循环或造成高内存尖峰。
+ * 任何文件缺失、路径非法、超界、帧损坏或缺少任一字段均保守返回 null（fail-closed）。
  */
-export function inspectDshPersistedSessionPolicy(
+export async function inspectDshPersistedSessionPolicy(
   dshHome: string,
   externalSessionId: string,
-): { sandboxMode: DshSandboxMode; approvalPolicy: DshApprovalPolicy } | null {
-  const filePath = findDshSessionLogFile(dshHome, externalSessionId);
+  options: DshSessionPolicyInspectOptions = {},
+): Promise<{ sandboxMode: DshSandboxMode; approvalPolicy: DshApprovalPolicy } | null> {
+  const limits = { ...DEFAULT_DSH_INSPECT_LIMITS, ...options };
+  const filePath = await findDshSessionLogFile(dshHome, externalSessionId);
   if (!filePath) return null;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    const raw = readFileSync(filePath);
-    const text = filePath.endsWith('.zstd') ? decodeConcatenatedZstd(raw) : raw.toString('utf8');
-    let sandboxMode: DshSandboxMode | undefined;
-    let approvalPolicy: DshApprovalPolicy | undefined;
-    for (const line of text.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const event = JSON.parse(trimmed) as { type?: unknown; data?: { mode?: unknown; policy?: unknown } };
-      if (event.type === 'sandbox/mode' && typeof event.data?.mode === 'string' && VALID_DSH_SANDBOX_MODES.has(event.data.mode)) {
-        sandboxMode = event.data.mode as DshSandboxMode;
-      } else if (
-        event.type === 'approval/policy' &&
-        typeof event.data?.policy === 'string' &&
-        VALID_DSH_APPROVAL_POLICIES.has(event.data.policy)
-      ) {
-        approvalPolicy = event.data.policy as DshApprovalPolicy;
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size <= 0 || info.size > limits.maxFileBytes) return null;
+    handle = await open(filePath, 'r');
+    const state: { sandboxMode?: DshSandboxMode; approvalPolicy?: DshApprovalPolicy } = {};
+    let remainder = '';
+    const consumeText = (chunk: string): boolean => {
+      const combined = remainder + chunk;
+      let lineStart = 0;
+      for (;;) {
+        const newline = combined.indexOf('\n', lineStart);
+        if (newline < 0) break;
+        if (!applyPolicyLine(combined.slice(lineStart, newline), state)) return false;
+        lineStart = newline + 1;
+      }
+      remainder = combined.slice(lineStart);
+      return remainder.length <= limits.maxFrameDecompressedBytes;
+    };
+
+    if (filePath.endsWith('.zstd')) {
+      let offset = 0;
+      let frames = 0;
+      let totalDecompressed = 0;
+      while (offset < info.size) {
+        if (++frames > limits.maxFrames) return null;
+        const frameEnd = await probeZstdFrameEnd(handle, offset, info.size, limits.maxFrameBytes);
+        if (frameEnd === null) return null;
+        const frameBuf = await readExactBytes(handle, offset, frameEnd - offset);
+        if (!frameBuf) return null;
+        const decompressed = await zstdDecompressAsync(frameBuf, {
+          maxOutputLength: limits.maxFrameDecompressedBytes,
+        });
+        totalDecompressed += decompressed.length;
+        if (totalDecompressed > limits.maxTotalDecompressedBytes) return null;
+        if (!consumeText(decompressed.toString('utf8'))) return null;
+        offset = frameEnd;
+      }
+    } else {
+      const chunkSize = 64 * 1024;
+      const chunkBuf = Buffer.allocUnsafe(chunkSize);
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let offset = 0;
+      while (offset < info.size) {
+        const toRead = Math.min(chunkSize, info.size - offset);
+        const { bytesRead } = await handle.read(chunkBuf, 0, toRead, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+        if (!consumeText(decoder.decode(chunkBuf.subarray(0, bytesRead), { stream: offset < info.size }))) {
+          return null;
+        }
       }
     }
-    if (!sandboxMode || !approvalPolicy) return null;
-    return { sandboxMode, approvalPolicy };
+
+    if (remainder && !applyPolicyLine(remainder, state)) return null;
+    if (!state.sandboxMode || !state.approvalPolicy) return null;
+    return { sandboxMode: state.sandboxMode, approvalPolicy: state.approvalPolicy };
   } catch {
     return null;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
@@ -458,6 +698,8 @@ export function prepareDeepSeekHarnessSharedModelRuntime(
       mkdirSync(dshHome, { recursive: true, mode: 0o700 });
     }
     patchPath = join(dir, 'creaone-shared-patch.yml');
+    // 与 patch 同级写入 CreaOne 工具执行前审批闸门插件，轮次结束随临时目录一并清理。
+    writeFileSync(join(dir, DSH_APPROVAL_GATE_PLUGIN_FILE), buildDshApprovalGatePluginSource(), { mode: 0o600 });
     // JSON 是合法 YAML 1.2，可避免模型 ID 或地址中的特殊字符引发 YAML 注入或解析歧义。
     writeFileSync(patchPath, JSON.stringify([
       { id: 'llm-deepseek', disabled: true },
@@ -523,6 +765,7 @@ export function prepareDeepSeekHarnessNativeRuntime(
   const dir = mkdtempSync(join(tmpdir(), 'creaone-dsh-native-'));
   const patchPath = join(dir, 'creaone-permission-patch.yml');
   try {
+    writeFileSync(join(dir, DSH_APPROVAL_GATE_PLUGIN_FILE), buildDshApprovalGatePluginSource(), { mode: 0o600 });
     writeFileSync(patchPath, JSON.stringify(buildDshPermissionPatchEntries(policy, cwd)), { mode: 0o600 });
   } catch (error) {
     void rm(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }).catch(() => {});

@@ -604,6 +604,33 @@ function ompInstallDirEntry(env: NodeJS.ProcessEnv = process.env): string | null
   return null;
 }
 
+/**
+ * Antigravity（agy）默认安装目录入口。Windows 官方安装器默认放在 %LOCALAPPDATA%\agy\bin\agy.exe，
+ * 未及时刷新 PATH 时作为回退检测；保留手动路径优先，只读检查且不改 PATH。
+ */
+function agyInstallDirEntry(env: NodeJS.ProcessEnv = process.env, excludedRoots?: readonly string[]): string | null {
+  const isWindows = process.platform === 'win32';
+  const entries = isWindows
+    ? ['agy.exe', 'agy.cmd', 'agy.bat']
+    : ['agy', 'agy.exe', 'agy.cmd', 'agy.bat'];
+  const base = env.LOCALAPPDATA;
+  if (!base) return null;
+  for (const name of entries) {
+    const candidate = join(base, 'agy', 'bin', name);
+    try {
+      const file = realpathSync.native(candidate);
+      if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
+      if (isExcludedPath(file, excludedRoots)) continue;
+      if (!statSync(file).isFile()) continue;
+      accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
+      return file;
+    } catch {
+      // 下一个候选。
+    }
+  }
+  return null;
+}
+
 function isExcludedPath(candidate: string, excludedRoots?: readonly string[]): boolean {
   return (excludedRoots ?? []).some(root => {
     try {
@@ -716,7 +743,14 @@ export function resolveHarnessExecutable(
   // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
   if (config?.executablePath?.trim()) return resolveCliExecutable(command, config.executablePath, process.env, options);
   if (config?.installedExecutablePath?.trim()) return resolveCliExecutable(command, config.installedExecutablePath, process.env, options);
-  return resolveCliExecutable(command, '', process.env, options) ?? (command === 'omp' ? ompInstallDirEntry() : null);
+  return (
+    resolveCliExecutable(command, '', process.env, options) ??
+    (command === 'omp'
+      ? ompInstallDirEntry()
+      : command === 'agy'
+        ? agyInstallDirEntry(process.env, options.excludedRoots)
+        : null)
+  );
 }
 
 export function modelOptions(models: HarnessModelOption[], defaultModel: string) {

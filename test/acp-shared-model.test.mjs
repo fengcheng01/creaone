@@ -10,6 +10,8 @@ import { AcpAdapter } from '../src/runtime/harnesses/acp-adapter.ts';
 import {
   CREAONE_SHARED_PROVIDER_ID,
   CREAONE_SHARED_TOKEN_ENV,
+  DSH_APPROVAL_GATE_PLUGIN_FILE,
+  DSH_DISABLED_BYPASS_PLUGIN_IDS,
   buildAcpSharedModelConfig,
   buildMimoSharedModelEnvironment,
   buildOpenCodeSharedModelEnvironment,
@@ -190,10 +192,18 @@ test('OMP 与 DeepSeek Harness 临时共享环境隔离原生凭据、仅引用�
   const patchEntries = JSON.parse(patchRaw);
   assert.equal(patchEntries.find(e => e.id === 'llm-deepseek')?.disabled, true);
   assert.equal(patchEntries.find(e => e.id === 'llm-deepseek-account')?.disabled, true);
+  for (const disabledId of DSH_DISABLED_BYPASS_PLUGIN_IDS) {
+    assert.equal(patchEntries.find(e => e.id === disabledId)?.disabled, true, `应禁用 ${disabledId}`);
+  }
+  const gateInsert = patchEntries.find(e => Array.isArray(e.insert))?.insert?.[0];
+  assert.equal(gateInsert?.id, 'creaone-approval-gate');
+  assert.equal(gateInsert?.name, `./${DSH_APPROVAL_GATE_PLUGIN_FILE}`);
+  assert.equal(existsSync(join(patchPath, '..', DSH_APPROVAL_GATE_PLUGIN_FILE)), true);
   assert.equal(patchEntries.find(e => e.id === 'llm-pi-ai')?.config?.providers?.[CREAONE_SHARED_PROVIDER_ID]?.apiKeyEnv, CREAONE_SHARED_TOKEN_ENV);
   assert.deepEqual(patchEntries.find(e => e.id === 'acp')?.config, { provider: CREAONE_SHARED_PROVIDER_ID, model: 'vendor:model/v1' });
   await dshRuntime.dispose();
   assert.equal(existsSync(patchPath), false);
+  assert.equal(existsSync(join(patchPath, '..', DSH_APPROVAL_GATE_PLUGIN_FILE)), false);
   assert.equal(existsSync(dshHomeDir), true);
 
   rmSync(persistentRoot, { recursive: true, force: true });
@@ -674,15 +684,15 @@ rl.on('line', line => {
   assert.equal(ompObserved[1].piDir, undefined);
 });
 
-test('DSH 权限策略映射、原生权限 patch、多帧 zstd 会话核对与旧会话降级重建', async () => {
-  // 1. 策略映射矩阵
+test('DSH 权限策略映射、审批闸门插件、有界异步 zstd 会话核对与旧会话降级重建', async () => {
+  // 1. 策略映射矩阵（所有模式 approvalPolicy 均须为 ask，由审批闸门插件把调用送入 CreaOne 裁决）
   assert.deepEqual(
     resolveDshPermissionPolicy({ depth: 1, worker: { mode: 'read_only', hasWorkspace: true }, permissionMode: 'full' }),
-    { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' },
+    { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only-locked' },
   );
   assert.deepEqual(
     resolveDshPermissionPolicy({ depth: 1 }),
-    { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' },
+    { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only-locked' },
   );
   assert.deepEqual(
     resolveDshPermissionPolicy({ depth: 1, worker: { mode: 'workspace_write', hasWorkspace: true }, permissionMode: 'full' }),
@@ -702,27 +712,38 @@ test('DSH 权限策略映射、原生权限 patch、多帧 zstd 会话核对与�
   );
   assert.deepEqual(
     resolveDshPermissionPolicy({ depth: 0, permissionMode: 'full' }),
-    { sandboxMode: 'danger-full-access', approvalPolicy: 'never', presetKey: 'danger-full-access' },
+    { sandboxMode: 'danger-full-access', approvalPolicy: 'ask', presetKey: 'danger-full-access' },
   );
 
-  // 2. 原生 patch 保留原生 llm-deepseek 且显式设置权限预设
+  // 2. 原生 patch 保留原生 llm-deepseek、禁用不可审计插件并挂载审批闸门插件
   const nativeHome = mkdtempSync(join(tmpdir(), 'creaone-dsh-native-home-'));
   const nativeRuntime = prepareDeepSeekHarnessNativeRuntime(
     { PATH: '/usr/bin', DSH_HOME: nativeHome },
     nativeHome,
-    { sandboxMode: 'read-only', approvalPolicy: 'never', presetKey: 'read-only-locked' },
+    { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only-locked' },
   );
   const nativePatch = JSON.parse(readFileSync(nativeRuntime.extraArgs[1], 'utf8'));
+  const nativeGatePath = join(nativeRuntime.extraArgs[1], '..', DSH_APPROVAL_GATE_PLUGIN_FILE);
   assert.equal(nativeRuntime.env.DSH_HOME, nativeHome);
   assert.equal(nativeRuntime.env.DSH_PERMISSION_MODE, 'read-only');
   assert.equal(nativePatch.some(e => e.id === 'llm-deepseek'), false);
+  for (const disabledId of DSH_DISABLED_BYPASS_PLUGIN_IDS) {
+    assert.equal(nativePatch.find(e => e.id === disabledId)?.disabled, true, `原生模式应禁用 ${disabledId}`);
+  }
   assert.equal(nativePatch.find(e => e.id === 'sandbox-policy')?.config?.mode, 'read-only');
-  assert.equal(nativePatch.find(e => e.id === 'approval')?.config?.policy, 'never');
+  assert.equal(nativePatch.find(e => e.id === 'approval')?.config?.policy, 'ask');
   assert.equal(nativePatch.find(e => e.id === 'permission')?.config?.defaultPreset, 'read-only-locked');
+  assert.equal(nativePatch.find(e => e.id === 'permission')?.config?.presets?.['read-only-locked']?.approval, 'ask');
+  assert.equal(nativePatch.find(e => e.id === 'permission')?.config?.presets?.['danger-full-access']?.approval, 'ask');
+  const gateInsert = nativePatch.find(e => Array.isArray(e.insert))?.insert?.[0];
+  assert.equal(gateInsert?.id, 'creaone-approval-gate');
+  assert.equal(gateInsert?.config?.readOnlyWorker, true);
+  assert.equal(existsSync(nativeGatePath), true);
   await nativeRuntime.dispose();
   assert.equal(existsSync(nativeRuntime.extraArgs[1]), false);
+  assert.equal(existsSync(nativeGatePath), false);
 
-  // 3. 多帧拼接 zstd 日志读取与 fail-closed 核对
+  // 3. 多帧拼接 zstd 日志有界异步读取与 fail-closed 核对
   const sessDir = join(nativeHome, 'sessions', '--work--', 'old-dsh-sess');
   mkdirSync(sessDir, { recursive: true });
   const frame1 = zstdCompressSync(Buffer.from('{"type":"session","version":4,"id":"old-dsh-sess"}\n'));
@@ -733,14 +754,30 @@ test('DSH 权限策略映射、原生权限 patch、多帧 zstd 会话核对与�
   ].join('\n') + '\n'));
   writeFileSync(join(sessDir, 'session.v4.jsonl.zstd'), Buffer.concat([frame1, frame2]));
 
-  const inspected = inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess');
+  const inspected = await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess');
   assert.deepEqual(inspected, { sandboxMode: 'workspace-write', approvalPolicy: 'ask' });
   assert.equal(dshSessionPolicyMatches(inspected, { sandboxMode: 'workspace-write', approvalPolicy: 'ask', presetKey: 'workspace-write' }), true);
   assert.equal(dshSessionPolicyMatches(inspected, { sandboxMode: 'read-only', approvalPolicy: 'ask', presetKey: 'read-only' }), false);
-  assert.equal(inspectDshPersistedSessionPolicy(nativeHome, '../escape'), null);
-  assert.equal(inspectDshPersistedSessionPolicy(nativeHome, 'missing-sess'), null);
+  // 边界限制均应 fail-closed 返回 null
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess', { maxFileBytes: 10 }), null);
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess', { maxFrames: 1 }), null);
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess', { maxFrameBytes: 8 }), null);
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess', { maxTotalDecompressedBytes: 32 }), null);
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, '../escape'), null);
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'missing-sess'), null);
+  // 未压缩 jsonl 同样支持异步分块扫描
+  const plainDir = join(nativeHome, 'sessions', '--work--', 'plain-dsh-sess');
+  mkdirSync(plainDir, { recursive: true });
+  writeFileSync(join(plainDir, 'session.v4.jsonl'), [
+    '{"type":"sandbox/mode","seq":1,"data":{"mode":"read-only"}}',
+    '{"type":"approval/policy","seq":2,"data":{"policy":"ask"}}',
+  ].join('\n') + '\n');
+  assert.deepEqual(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), { sandboxMode: 'read-only', approvalPolicy: 'ask' });
+  // 非法 JSON 行与损坏 zstd 均返回 null
+  writeFileSync(join(plainDir, 'session.v5.jsonl'), 'not-json\n');
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'plain-dsh-sess'), null);
   writeFileSync(join(sessDir, 'session.v5.jsonl.zstd'), Buffer.from('corrupt-zstd'));
-  assert.equal(inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess'), null);
+  assert.equal(await inspectDshPersistedSessionPolicy(nativeHome, 'old-dsh-sess'), null);
   // 恢复有效日志用于后续模拟 ACP 降级测试
   rmSync(join(sessDir, 'session.v5.jsonl.zstd'));
 

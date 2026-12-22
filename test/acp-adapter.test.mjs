@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1370,5 +1370,104 @@ test('ompLaunchPolicy 拒绝重复参数覆盖（last-wins 绕过审批验收）
   assert.equal(ompLaunchPolicy('omp', [
     'acp', '--approval-mode=always-ask', '--tools=read,bash',
   ]), 'gated');
+});
+
+test('AGY 默认安装路径回退（%LOCALAPPDATA%/agy/bin/agy.exe），且保留 PATH 与手动路径优先', t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-agy-entry-')));
+  const emptyBin = join(home, 'empty-bin');
+  const pathBin = join(home, 'path-bin');
+  const local = join(home, 'LocalAppData');
+  const agyBin = join(local, 'agy', 'bin');
+  mkdirSync(emptyBin, { recursive: true });
+  mkdirSync(pathBin, { recursive: true });
+  mkdirSync(agyBin, { recursive: true });
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+    if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. PATH 无 agy 且无 LOCALAPPDATA 时返回 null
+  process.env.PATH = emptyBin;
+  process.env.HOME = home;
+  delete process.env.LOCALAPPDATA;
+  assert.equal(resolveHarnessExecutable('antigravity', { command: 'agy' }), null);
+
+  // 2. 设置 LOCALAPPDATA 后回退命中 %LOCALAPPDATA%/agy/bin/agy.exe
+  const fallbackExe = join(agyBin, 'agy.exe');
+  writeFileSync(fallbackExe, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  process.env.LOCALAPPDATA = local;
+  assert.equal(resolveHarnessExecutable('antigravity', { command: 'agy' }), realpathSync.native(fallbackExe));
+
+  // 3. excludedRoots 排除时跳过回退路径
+  assert.equal(resolveHarnessExecutable('antigravity', { command: 'agy' }, { excludedRoots: [local] }), null);
+
+  // 4. PATH 存在 agy 时优先使用 PATH
+  const pathExe = join(pathBin, process.platform === 'win32' ? 'agy.exe' : 'agy');
+  writeFileSync(pathExe, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  process.env.PATH = pathBin;
+  assert.equal(resolveHarnessExecutable('antigravity', { command: 'agy' }), realpathSync.native(pathExe));
+
+  // 5. 手动路径优先级最高，且失效时不回退到 PATH 或 LOCALAPPDATA
+  const manualExe = join(home, process.platform === 'win32' ? 'custom-agy.exe' : 'custom-agy');
+  writeFileSync(manualExe, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  assert.equal(resolveHarnessExecutable('antigravity', { command: 'agy', executablePath: manualExe }), realpathSync.native(manualExe));
+  assert.equal(resolveHarnessExecutable('antigravity', { command: 'agy', executablePath: join(home, 'missing-agy') }), null);
+});
+
+test('AcpAdapter 将 pwsh 的 script 参数识别为 run_shell 并按高风险动态命令触发审批', { timeout: 30000 }, async () => {
+  const stub = `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = v => process.stdout.write(JSON.stringify(v) + '\\n');
+let promptId = 0;
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'pwsh-s1' } });
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'pwsh-s1', update: {
+      sessionUpdate: 'tool_call', toolCallId: 'pw-1', title: 'pwsh', kind: 'other', status: 'in_progress',
+      rawInput: { script: 'python3 -c "print(1)"' },
+    }}});
+    send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: {
+      sessionId: 'pwsh-s1', toolCall: { toolCallId: 'pw-1' },
+      options: [
+        { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+      ],
+    }});
+  } else if (msg.id === 99) {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'pwsh-s1', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: msg.result?.outcome?.optionId ?? '' },
+    }}});
+    send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+  }
+});`;
+  const approvals = [];
+  let text = '';
+  const engine = new AcpAdapter(
+    { id: 'deepseek-harness', name: 'DeepSeek Harness', command: process.execPath, args: [], presetId: 'deepseek-harness' },
+    (_exe, _args, options) => spawn(process.execPath, ['-e', stub], { env: options.env, stdio: 'pipe' }),
+  );
+  await engine.run(
+    request('pwsh test', { executablePath: process.execPath, permissionMode: 'workspace' }),
+    {
+      ...emptyCallbacks,
+      emit: (type, data) => { if (type === 'text_delta') text += data.delta; },
+      approve: async input => { approvals.push(input); return false; },
+    },
+  );
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].toolName, 'run_shell');
+  assert.equal(approvals[0].commandOrPath, 'python3 -c "print(1)"');
+  assert.equal(approvals[0].riskLevel, 'L3');
+  assert.equal(approvals[0].guardrail, 'force_confirm');
+  assert.equal(text, 'reject-once');
 });
 

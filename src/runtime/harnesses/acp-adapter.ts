@@ -334,11 +334,13 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const kind = string(tool.kind);
   const named = string(tool.name) || string(raw.toolName);
   const name = named || string(tool.title) || 'ACP 工具';
+  const shellByName = /^(?:bash|pwsh|powershell|cmd|shell|run_shell|run_command)$/iu.test(named || name);
   const command = string(raw.command) || string(raw.CommandLine) || string(raw.commandLine) || string(raw.cmd) ||
+    (shellByName ? string(raw.script) : '') ||
     (kind === 'execute' ? string(tool.rawInput) : '');
   const rawCwd = string(raw.cwd) || string(raw.Cwd);
   const requestedSandboxPermission = string(raw.sandbox_permissions);
-  const shell = kind === 'execute' || Boolean(command) || /^(?:bash|shell|run_shell|run_command)$/iu.test(named || name);
+  const shell = kind === 'execute' || Boolean(command) || shellByName;
   const write = ['edit', 'delete', 'move'].includes(kind) ||
     /^(?:write|edit|apply_patch|write_file|edit_file|create_file|delete_file|move_file)$/iu.test(name);
   const paths = [...new Set([
@@ -941,10 +943,12 @@ export class AcpAdapter implements HarnessAdapter {
       let loadedAt = 0;
       let allowResume = Boolean(externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0));
       if (allowResume && this.config.presetId === 'deepseek-harness' && dshPolicy && externalSessionId) {
-        // DSH 续接会话会沿用会话日志里记录的旧权限；不一致或无法确认时拒绝续接，安全新建并带入交接上下文。
+        // DSH 续接会话会沿用会话日志里记录的旧权限；不一致、超界或无法确认时拒绝续接，安全新建并带入交接上下文。
+        signal.throwIfAborted();
         const persisted = dshHomeForResumeCheck
-          ? inspectDshPersistedSessionPolicy(dshHomeForResumeCheck, externalSessionId)
+          ? await inspectDshPersistedSessionPolicy(dshHomeForResumeCheck, externalSessionId)
           : null;
+        signal.throwIfAborted();
         if (!dshSessionPolicyMatches(persisted, dshPolicy)) {
           allowResume = false;
         }
