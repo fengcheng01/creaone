@@ -426,6 +426,11 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   assert.doesNotMatch(publishBody, /CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
   assert.match(release, /--http-status/u);
   assert.match(release, /name: signed-release\s+overwrite: true/u);
+  const releaseWorkflow = parse(release);
+  assert.match(releaseWorkflow.jobs.verify.steps.find(step => step.name === '验证标签精确指向候选 SHA').if,
+    /env\.DRY_RUN/u);
+  assert.match(releaseWorkflow.jobs.sign.steps.find(step => step.name === '生成发布说明').run,
+    /DRY_RUN/u);
 
   const candidate = readFileSync('.github/workflows/release-candidate.yml', 'utf8');
   const candidateSign = candidate.slice(candidate.indexOf('  sign-candidate-manifest:'),

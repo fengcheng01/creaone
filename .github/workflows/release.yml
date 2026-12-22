@@ -41,6 +41,7 @@ jobs:
       TARGET_VERSION: ${{ inputs.version }}
       TARGET_SHA: ${{ inputs.sha }}
       CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+      DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - name: 在检出候选前校验输入格式
         shell: bash
@@ -70,6 +71,7 @@ jobs:
           node scripts/release-policy.mjs inputs \
             --version "$TARGET_VERSION" --sha "$TARGET_SHA" --run-id "$CANDIDATE_RUN_ID"
       - name: 验证标签精确指向候选 SHA
+        if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -128,6 +130,7 @@ jobs:
       TARGET_VERSION: ${{ inputs.version }}
       TARGET_SHA: ${{ inputs.sha }}
       CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+      DRY_RUN: ${{ inputs.dry_run }}
     permissions:
       contents: read
       actions: read
@@ -147,9 +150,13 @@ jobs:
           gh run download "$CANDIDATE_RUN_ID" --name "$CANDIDATE_ARTIFACT" --dir release-assets
       - name: 生成发布说明
         run: |
-          git fetch --no-tags origin "refs/tags/v$TARGET_VERSION:refs/tags/v$TARGET_VERSION"
-          node scripts/release-policy.mjs tag --tag "v$TARGET_VERSION" --sha "$TARGET_SHA"
-          node scripts/release-notes.mjs "v$TARGET_VERSION" > release-notes.md
+          if [[ "$DRY_RUN" == "true" ]]; then
+            printf 'CreaOne %s release dry-run rehearsal\n' "$TARGET_VERSION" > release-notes.md
+          else
+            git fetch --no-tags origin "refs/tags/v$TARGET_VERSION:refs/tags/v$TARGET_VERSION"
+            node scripts/release-policy.mjs tag --tag "v$TARGET_VERSION" --sha "$TARGET_SHA"
+            node scripts/release-notes.mjs "v$TARGET_VERSION" > release-notes.md
+          fi
       - name: 在受保护作业中生成并验证正式签名清单
         env:
           CREAONE_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.CREAONE_UPDATE_SIGNING_PRIVATE_KEY }}
