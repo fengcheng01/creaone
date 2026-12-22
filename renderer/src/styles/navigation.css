@@ -213,6 +213,7 @@
   flex: none;
 }
 .sidebar-scroll {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -231,20 +232,67 @@
   border: 0;
 }
 .session-group { position: relative; margin-bottom: 9px; }
-.session-group.dragging { opacity: 0.52; }
-.session-group.drop-before::before, .session-group.drop-after::after {
-  content: "";
-  position: absolute;
-  left: 26px;
-  right: 6px;
-  z-index: 2;
-  height: 2px;
-  border-radius: 99px;
-  background: var(--accent);
+.session-group.workspace-drag-placeholder {
+  overflow: hidden;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.workspace-drag-placeholder > .session-group-head {
+  opacity: 0;
   pointer-events: none;
 }
-.session-group.drop-before::before { top: -5px; }
-.session-group.drop-after::after { bottom: -5px; }
+.workspace-drag-overlay {
+  position: fixed;
+  z-index: 10000;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border-hairline));
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow:
+    0 12px 28px color-mix(in srgb, #000 22%, transparent),
+    0 3px 8px color-mix(in srgb, #000 12%, transparent);
+  transform:
+    translate3d(var(--workspace-drag-x, 0px), calc(var(--workspace-drag-y, 0px) - 2px), 0)
+    scale(1.012);
+  transform-origin: center;
+  will-change: transform;
+}
+.workspace-drag-overlay-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--accent);
+}
+.workspace-drag-overlay-name {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-drag-overlay > svg { flex: none; color: var(--text-muted); }
+.session-group-head.workspace-drop-settling {
+  animation: workspace-card-settle 170ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes workspace-card-settle {
+  from {
+    transform: translate3d(0, -2px, 0) scale(1.012);
+    box-shadow: 0 8px 20px color-mix(in srgb, #000 18%, transparent);
+  }
+  to {
+    transform: translate3d(0, 0, 0) scale(1);
+    box-shadow: 0 0 0 transparent;
+  }
+}
 .session-group-head, .group-name {
   display: flex;
   align-items: center;
@@ -320,6 +368,10 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .group-drag-handle, .session-group-expand-btn { transition: none; }
+  .workspace-drag-overlay {
+    transform: translate3d(var(--workspace-drag-x, 0px), var(--workspace-drag-y, 0px), 0);
+  }
+  .session-group-head.workspace-drop-settling { animation: none; }
 }
 .session-item-wrap { position: relative; margin: 1px 0; }
 .session-item-wrap:not(.editing) { content-visibility: auto; contain-intrinsic-size: auto 34px; }

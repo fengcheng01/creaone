@@ -1,5 +1,5 @@
-export const WORKSPACE_LONG_PRESS_MS = 450;
-export const WORKSPACE_DRAG_MOVE_THRESHOLD = 8;
+export const WORKSPACE_DRAG_MOVE_THRESHOLD = 6;
+export const WORKSPACE_REORDER_ANIMATION_MS = 170;
 
 export type WorkspaceDropEdge = "before" | "after";
 
@@ -12,6 +12,16 @@ export interface WorkspaceDropRect {
 export interface WorkspaceDropTarget {
   targetId: string;
   edge: WorkspaceDropEdge;
+}
+
+export function hasWorkspaceDragMoved(
+  startX: number,
+  startY: number,
+  clientX: number,
+  clientY: number,
+  threshold = WORKSPACE_DRAG_MOVE_THRESHOLD
+): boolean {
+  return Math.hypot(clientX - startX, clientY - startY) > threshold;
 }
 
 export function workspaceDropTarget(
