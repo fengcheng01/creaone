@@ -5,7 +5,7 @@ import {
   draftSubmitSchema, emptyBodySchema, mergeTaskSchema, NATIVE_HARNESS, previewTicketsSchema,
   schemas, switchSessionHarnessSchema, workflowStartSchema,
 } from '../../shared/contract.ts';
-import type { ArtifactPreview, AttachmentInput, PreviewResource, Publish } from '../../shared/contract.ts';
+import type { ArtifactPreview, AttachmentInput, HistoryPage, PreviewResource, Publish } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
 import { startDagWorkflowSchema } from '../../shared/workflow-dag.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../../storage/artifact-view.ts';
@@ -275,7 +275,9 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       if (writer) await writer.flush(id);
       // 用户打开会话（首次页）时补偿此前写入时间线失败的编排总结；失败记录保留脱敏错误码与重试次数。
       if (cursor === null) pipeline.recoverWorkflowChatDeliveries(id);
-      const page = store.historyPage(id, before, compact);
+      const page = await queryDatabase(res, {
+        type: 'history', sessionId: id, ...(before !== undefined ? { before } : {}), compact,
+      }) as HistoryPage;
       const turnIds = new Set<string>();
       for (const { payload } of page.events) {
         if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
@@ -295,7 +297,9 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       const rawLimit = Number(url.searchParams.get('limit') ?? '80');
       if (!Number.isFinite(rawOffset) || rawOffset < 0 || !Number.isFinite(rawLimit) || rawLimit < 1) throw badRequest();
       if (writer) await writer.flush(id);
-      send(res, store.turnActivityPage(id, turnId, rawOffset, rawLimit));
+      send(res, await queryDatabase(res, {
+        type: 'turnActivity', sessionId: id, turnId, offset: rawOffset, limit: rawLimit,
+      }));
       return true;
     }
     if (method === 'GET' && action === 'events') { if (writer) await writer.flush(id); send(res, store.workbenchEvents(id)); return true; }

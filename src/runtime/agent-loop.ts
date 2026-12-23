@@ -67,6 +67,20 @@ import { matchValidationGrant, validationGrantConfigDigest } from './validation-
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
 const agentSafetyStepLimit = 256;
+type ProviderOptionsMap = Record<string, Record<string, unknown>>;
+
+/** 合并各协议选项；保留所有非空 provider，并对同一 provider 的字段做浅合并。 */
+function mergeProviderOptions(...sources: Array<ProviderOptionsMap | undefined>): ProviderOptionsMap | undefined {
+  const merged: ProviderOptionsMap = {};
+  for (const source of sources) {
+    for (const [provider, options] of Object.entries(source ?? {})) {
+      if (!options || typeof options !== 'object' || Array.isArray(options)) continue;
+      merged[provider] = { ...(merged[provider] ?? {}), ...options };
+    }
+  }
+  return Object.keys(merged).length ? merged : undefined;
+}
+
 const stepLimitPrompt = '已达到本轮安全执行步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
 const maxLengthContinuations = 3;
 /** 终态收口兜底：主 Agent 准备结束但本轮仍有后台 Worker 时注入的提醒，每轮最多一次。 */
@@ -459,10 +473,7 @@ export class AgentLoop {
       const workerOffice = selection.provider.apiType === 'openai' && tools.office_export_spreadsheet
         ? { openai: { strictJsonSchema: false } } : undefined;
       const workerReasoning = reasoningProviderOptions(selection, request.reasoning);
-      const workerMergedOpenai = { ...(workerOffice?.openai ?? {}), ...((workerReasoning?.openai as Record<string, unknown> | undefined) ?? {}) };
-      const workerProviderOptions = (workerOffice || workerReasoning)
-        ? { ...(workerOffice ?? {}), ...(workerReasoning ?? {}), ...(Object.keys(workerMergedOpenai).length ? { openai: workerMergedOpenai } : {}) }
-        : undefined;
+      const workerProviderOptions = mergeProviderOptions(workerOffice, workerReasoning);
       let releaseModelSlot = () => {};
       const workerUsage: Required<Pick<HarnessUsage, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>> = {
         inputTokens: 0, outputTokens: 0, cachedInputTokens: 0,
@@ -867,13 +878,11 @@ export class AgentLoop {
             releaseTurnSlot = () => releaseModelSlot();
             turn.releaseModelSlot = releaseTurnSlot;
             armIdleTimeout();
-            const looseSchemaOptions = stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : {};
+            const looseSchemaOptions: ProviderOptionsMap | undefined =
+              stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined;
             const reasoningOptions = reasoningProviderOptions(selection, input.reasoning) ?? {};
-            const mergedOpenai = { ...(looseSchemaOptions.openai ?? {}), ...(reasoningOptions.openai ?? {}) };
-            const mergedProviderOptions = (Object.keys(mergedOpenai).length > 0 || reasoningOptions.anthropic)
-              ? { ...looseSchemaOptions, ...reasoningOptions, ...(Object.keys(mergedOpenai).length > 0 ? { openai: mergedOpenai } : {}) }
-              : undefined;
-            const providerOptions = mergedProviderOptions as Parameters<typeof streamText>[0]['providerOptions'];
+            const providerOptions = mergeProviderOptions(looseSchemaOptions, reasoningOptions) as
+              Parameters<typeof streamText>[0]['providerOptions'];
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,

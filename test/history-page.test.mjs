@@ -78,10 +78,16 @@ test('历史接口校验授权、会话和游标，并保持全量 events 接口
   for (const turnId of ['turn-1', 'turn-25']) {
     db.run('INSERT INTO task_usage VALUES(?,?,?)', id, turnId, JSON.stringify({ sessionId: id, turnId, revision: 1 }));
   }
+  db.append(id, 'assistant', 'tool_call', { turnId: 'turn-25', callId: 'call-25', toolName: 'read_file', args: {} });
+  db.append(id, 'tool', 'tool_result', { turnId: 'turn-25', callId: 'call-25', toolName: 'read_file', ok: true, output: '完成' });
   const count = db.workbenchEvents(id).length;
   db.close();
   const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const historyPage = Store.prototype.historyPage;
+  const turnActivityPage = Store.prototype.turnActivityPage;
   try {
+    Store.prototype.historyPage = () => { throw new Error('历史查询不应在 Electron 主线程同步执行'); };
+    Store.prototype.turnActivityPage = () => { throw new Error('活动明细查询不应在 Electron 主线程同步执行'); };
     const url = runtime.config.baseUrl + '/sessions/';
     const read = async path => (await fetch(url + path, { headers: { Authorization: 'Bearer ' + runtime.config.token } })).json();
     assert.equal((await fetch(url + id + '/history')).status, 401);
@@ -92,10 +98,16 @@ test('历史接口校验授权、会话和游标，并保持全量 events 接口
     assert.deepEqual(older.usage.map(item => item.turnId), ['turn-1']);
     assert.equal((await read(id + '/events')).data.length, count);
     assert.equal((await read(other + '/history?before=' + page.before)).code, 40001);
+    const activity = (await read(id + '/turn-activity?turnId=turn-25&offset=0&limit=25')).data;
+    assert.equal(activity.total, 2);
+    assert.equal(activity.events.length, 2);
+    assert.equal(activity.hasMore, false);
     for (const bad of ['', '0', '2', '-1', '9999999999999999999', 'abc']) {
       assert.equal((await read(id + '/history?before=' + bad)).code, 40001);
     }
   } finally {
+    Store.prototype.historyPage = historyPage;
+    Store.prototype.turnActivityPage = turnActivityPage;
     await runtime.close();
   }
 });

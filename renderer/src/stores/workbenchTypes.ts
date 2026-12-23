@@ -380,6 +380,11 @@ export interface WorkbenchContextValue {
   supportedReasoningLevels: ExplicitReasoningLevel[];
   setReasoningLevel: (level: ReasoningLevel) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
+  setModelReasoning: (
+    providerId: string,
+    modelId: string,
+    levels: ExplicitReasoningLevel[]
+  ) => Promise<boolean>;
   deleteModel: (id: string) => Promise<void>;
   testModel: (id: string, modelId?: string) => Promise<ModelCheckReport | null>;
   discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;

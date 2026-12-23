@@ -44,6 +44,7 @@ import {
   TaskReminderState
 } from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
+import { MainEventLoopJankMonitor, normalizeRendererJank } from './jank-monitor.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
 import type { TaskNavigationTarget, TaskNotificationSettings, UpdateCheckResult, UpdateTaskState, WorkbenchRestoreDiagSample } from '../src/shared/contract.ts';
 
@@ -82,6 +83,8 @@ let updateTaskState: UpdateTaskState | null = null;
 let macRollbackPackage: { filePath: string; sha256: string } | null = null;
 let latestUpdateCheck: UpdateCheckResult | null = null;
 let backgroundUpdateScheduler: ReturnType<typeof createBackgroundUpdateScheduler> | undefined;
+let mainJankMonitor: MainEventLoopJankMonitor | undefined;
+const rendererJankLoggedAt = new Map<string, number>();
 
 function wakeUpdateChecks() {
   backgroundUpdateScheduler?.wake();
@@ -100,6 +103,14 @@ const crashCodes = new Set(['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'ERR_STREAM_DEST
 
 function writeCrashLog(event: string, detail: object) {
   appendCrashLog(join(app.getPath('userData'), 'logs'), { timestamp: new Date().toISOString(), event, ...detail });
+}
+
+function startMainJankMonitor() {
+  if (mainJankMonitor) return;
+  mainJankMonitor = new MainEventLoopJankMonitor({
+    onJank: sample => writeCrashLog('main-event-loop-jank', sample),
+  });
+  mainJankMonitor.start();
 }
 
 /** 主进程持有的更新快照：托盘释放窗口后新窗口仍能恢复下载/安装进度与入口。 */
@@ -677,6 +688,19 @@ function setupIpc() {
       ...(typeof sample.refreshCount === 'number' ? { refreshCount: sample.refreshCount } : {}),
     });
   });
+  ipcMain.on('creaone:jank', (event, raw: unknown) => {
+    if (!window || event.sender !== window.webContents) return;
+    const sample = normalizeRendererJank(raw);
+    if (!sample) return;
+    const now = Date.now();
+    if (now - (rendererJankLoggedAt.get(sample.kind) ?? -Infinity) < 5_000) return;
+    rendererJankLoggedAt.set(sample.kind, now);
+    writeCrashLog('renderer-jank', {
+      kind: sample.kind,
+      durationMs: Math.round(sample.durationMs * 10) / 10,
+      thresholdMs: Math.round(sample.thresholdMs),
+    });
+  });
   ipcMain.on('creaone:tray-sleep-ready', (event, requestId: unknown, ready: unknown) => {
     if (!pendingTraySleep || event.sender !== pendingTraySleep.sender) return;
     if (requestId === pendingTraySleep.id) pendingTraySleep.finish(ready === true);
@@ -1174,6 +1198,8 @@ if (!app.requestSingleInstanceLock()) {
     if (approvalNotifyTimer) clearTimeout(approvalNotifyTimer);
     if (taskNotifyTimer) clearTimeout(taskNotifyTimer);
     if (metricsTraceTimer) clearInterval(metricsTraceTimer);
+    mainJankMonitor?.stop();
+    mainJankMonitor = undefined;
     pendingTraySleep?.finish(false);
     void (async () => {
       try {
@@ -1192,6 +1218,7 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     if (process.platform === 'darwin') app.dock?.setIcon(appIcon());
     startMetricsTrace();
+    startMainJankMonitor();
     return bootstrap();
   }).catch(error => {
     logMainError('bootstrap', error);

@@ -14,6 +14,8 @@ export type DatabaseJob =
       fields?: VersionDiffExportField[]; kinds?: VersionDiffCellChange[] }
   | { type: 'versionBytes'; sessionId: string; path: string; version: string }
   | { type: 'sourceTurn'; sessionId: string; turnId: string }
+  | { type: 'history'; sessionId: string; before?: number; compact: boolean }
+  | { type: 'turnActivity'; sessionId: string; turnId: string; offset: number; limit: number }
   | { type: 'files' | 'sourceIndex'; sessionId: string }
   | { type: 'deliverableLookup'; sessionId: string; input: string }
   | { type: 'search'; workspaceId?: string; query: string }

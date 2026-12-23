@@ -58,6 +58,7 @@ import type {
   ExtensionPlugin,
   ExtensionSkill,
   ExtensionsData,
+  ExplicitReasoningLevel,
   FileSnapshot,
   GitCheckpoint,
   GuidanceResult,
@@ -959,6 +960,17 @@ class CreaOneApiClient {
     return this.request<ModelProvider>("/models", {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  }
+
+  public setModelReasoning(
+    providerId: string,
+    modelId: string,
+    levels: ExplicitReasoningLevel[]
+  ): Promise<ModelProvider> {
+    return this.request<ModelProvider>(`/models/${encodeURIComponent(providerId)}/reasoning`, {
+      method: "PUT",
+      body: JSON.stringify({ modelId, levels })
     });
   }
 

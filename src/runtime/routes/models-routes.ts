@@ -56,6 +56,11 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       send(res, { deleted: true });
       return true;
     }
+    if (count === 3 && id && action === 'reasoning' && method === 'PUT') {
+      const { modelId, levels } = await readBody(req, schemas.modelReasoning);
+      send(res, publicProvider(store.setProviderReasoning(id, modelId, levels)));
+      return true;
+    }
     if (count === 3 && id && action === 'test' && method === 'POST') {
       const { modelId } = await readBody(req, schemas.modelTest);
       send(res, await models.test(id, modelId, shutdownSignal));

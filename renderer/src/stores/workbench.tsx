@@ -72,6 +72,7 @@ import {
   type ExportWorkflowResult,
   type ExternalSessionImportResult,
   type ExternalSessionRef,
+  type ExplicitReasoningLevel,
   type ExtensionPlugin,
   type ExtensionSkill,
   type FileSnapshot,
@@ -1020,6 +1021,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             modelSource: "native",
             modelId: parsed.modelId,
             providerApiType: provider.apiType,
+            configuredReasoningLevels: provider.reasoningModels?.[parsed.modelId]?.levels,
             requestedLevel: requested
           });
           return checked.effectiveLevel === requested
@@ -3041,6 +3043,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         modelSource: "native",
         modelId,
         providerApiType: provider?.apiType,
+        configuredReasoningLevels: provider?.reasoningModels?.[modelId ?? ""]?.levels,
         requestedLevel: requested
       });
     }
@@ -5991,6 +5994,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeWorkspaceId, loadGlobalConfigs, pushToast]
   );
 
+  const setModelReasoning = useCallback(
+    async (providerId: string, modelId: string, levels: ExplicitReasoningLevel[]): Promise<boolean> => {
+      try {
+        await apiClient.setModelReasoning(providerId, modelId, levels);
+        await loadGlobalConfigs(activeWorkspaceId);
+        pushToast(levels.length > 0 ? "已更新模型推理能力配置" : "已清除模型推理能力配置");
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "更新模型推理能力配置失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [activeWorkspaceId, loadGlobalConfigs, pushToast]
+  );
+
   const deleteModel = useCallback(
     async (id: string) => {
       try {
@@ -7301,6 +7320,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     supportedReasoningLevels,
     setReasoningLevel,
     upsertModel,
+    setModelReasoning,
     deleteModel,
     testModel,
     discoverModels,

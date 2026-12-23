@@ -428,7 +428,7 @@ test('排队消息完整冻结入队时的模型、连接与思考等级，出�
   assert.equal(startedInputs[0].reasoning, 'high');
 });
 
-test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不支持的组合不传覆盖参数', async t => {
+test('SessionRouter 启动内置与外部引擎时按能力矩阵透传思考等级，不支持的组合不传覆盖参数', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-reasoning-'));
   const store = new Store(home);
   const host = {
@@ -438,6 +438,7 @@ test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不
   const relay = await startLocalModelRelay();
   const shared = new SharedModelRouter(store, host, relay);
   const observed = [];
+  const nativeObserved = [];
   const makeFakeAdapter = (id, kind = 'builtin') => ({
     id,
     name: id,
@@ -456,6 +457,7 @@ test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不
     },
   });
   const adapters = new Map([
+    ['creaone-native', makeFakeAdapter('creaone-native')],
     ['codex', makeFakeAdapter('codex')],
     ['pi', makeFakeAdapter('pi')],
     ['opencode', makeFakeAdapter('opencode', 'acp')],
@@ -465,8 +467,13 @@ test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不
     store,
     native: {
       loop: { isActive: () => false, close: async () => {}, forget: () => {} },
-      select: () => { throw new Error('unused'); },
-      run: async () => {},
+      select: (providerId, modelId) => {
+        const provider = store.provider(providerId);
+        return { id: modelId ?? provider.models[0], provider };
+      },
+      run: async request => {
+        nativeObserved.push({ reasoning: request.reasoning, inputReasoning: request.input.reasoning });
+      },
     },
     registry: {
       get: id => adapters.get(id),
@@ -500,6 +507,7 @@ test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不
   }, host);
   const chatProvider = store.saveProvider({
     name: 'Chat', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-c', models: ['m1'],
+    reasoningModels: { m1: { levels: ['low', 'high'] } },
   }, host);
   const codexConn = shared.publicConnections().find(c => c.providerId === openaiProvider.id && c.protocol === 'openai-responses');
   const piBridgeConn = shared.publicConnections().find(c => c.providerId === chatProvider.id && c.protocol === 'anthropic-messages');
@@ -514,6 +522,17 @@ test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不
     while (router.isActive(session.id)) await new Promise(resolve => setTimeout(resolve, 10));
   };
 
+  const runNativeCase = async (reasoning) => {
+    const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, scene: 'general', permissionMode: 'standard' });
+    const started = router.start(session.id, {
+      content: 'hi', harnessId: 'creaone-native', modelSource: 'native', providerId: chatProvider.id, modelId: 'm1', reasoning,
+    });
+    await started.ready;
+    while (router.isActive(session.id)) await new Promise(resolve => setTimeout(resolve, 10));
+  };
+
+  await runNativeCase('high');
+  await runNativeCase('medium');
   await runCase('codex', codexConn.id, 'gpt-5.4', 'high');
   await runCase('codex', codexConn.id, 'gpt-5.4', 'auto');
   await runCase('pi', piBridgeConn.id, 'm1', 'high');
@@ -527,4 +546,20 @@ test('SessionRouter 启动外部引擎时按能力矩阵透传思考等级，不
     { id: 'opencode', reasoning: undefined, inputReasoning: 'auto' },
     { id: 'mimo-code', reasoning: undefined, inputReasoning: 'auto' },
   ]);
+  assert.deepEqual(nativeObserved, [
+    { reasoning: 'high', inputReasoning: 'high' },
+    { reasoning: undefined, inputReasoning: 'auto' },
+  ]);
+
+  const routeSession = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, scene: 'general', permissionMode: 'standard' });
+  const routeInput = {
+    content: 'hi', harnessId: 'creaone-native', modelSource: 'native',
+    providerId: chatProvider.id, modelId: 'm1', reasoning: 'high',
+  };
+  const before = router.routeIdentity(routeSession.id, routeInput);
+  store.saveProvider({
+    id: chatProvider.id, name: chatProvider.name, apiType: chatProvider.apiType, baseUrl: chatProvider.baseUrl,
+    models: chatProvider.models, reasoningModels: { m1: { levels: ['low'] } },
+  }, host);
+  assert.notEqual(router.routeIdentity(routeSession.id, routeInput), before);
 });

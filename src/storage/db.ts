@@ -9,7 +9,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
-  ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
+  ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider, ModelReasoningConfigMap,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, TurnActivityPage, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
@@ -39,6 +39,7 @@ import { compactPayload } from './artifact-view.ts';
 import { matchLogs } from './log-search.ts';
 import { indexFileSources } from './file-sources.ts';
 import { migrate } from './schema.ts';
+import { normalizeExplicitReasoningLevels } from '../shared/reasoning-capabilities.ts';
 
 const interruptedWorkflow = WORKFLOW_INTERRUPTED_MESSAGE;
 
@@ -127,12 +128,39 @@ type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned:
 const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
 const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
 const pluginColumns = 'id, name, version, source, description, enabled, status, last_error AS lastError';
-const providerColumns = 'id, name, api_type AS apiType, base_url AS baseUrl, models_json AS modelsJson, key_cipher AS keyCipher, is_default AS isDefault, is_utility AS isUtility';
+const providerColumns = 'id, name, api_type AS apiType, base_url AS baseUrl, models_json AS modelsJson, key_cipher AS keyCipher, is_default AS isDefault, is_utility AS isUtility, reasoning_models_json AS reasoningModelsJson';
 const mcpColumns = 'id, plugin_id AS pluginId, name, transport, config_json AS configJson, enabled, status, last_error AS lastError, updated_at AS updatedAt';
 
-type ProviderRow = Omit<ModelProvider, 'models' | 'isDefault' | 'isUtility'> & {
-  modelsJson: string; isDefault: number; isUtility: number;
+type ProviderRow = Omit<ModelProvider, 'models' | 'reasoningModels' | 'isDefault' | 'isUtility'> & {
+  modelsJson: string; reasoningModelsJson: string; isDefault: number; isUtility: number;
 };
+
+function normalizeProviderReasoningModels(
+  value: unknown,
+  models: readonly string[],
+  apiType: ModelProvider['apiType'],
+): ModelReasoningConfigMap {
+  if (apiType !== 'openai-compatible' || !value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const allowedModels = new Set(models);
+  const normalized: ModelReasoningConfigMap = {};
+  for (const [modelId, config] of Object.entries(value as Record<string, unknown>)) {
+    if (!allowedModels.has(modelId) || !config || typeof config !== 'object' || Array.isArray(config)) continue;
+    const candidates = (config as { levels?: unknown }).levels;
+    const levels = normalizeExplicitReasoningLevels(
+      Array.isArray(candidates) ? candidates.filter((item): item is string => typeof item === 'string') : undefined,
+    );
+    if (levels.length) normalized[modelId] = { levels };
+  }
+  return normalized;
+}
+
+function parseProviderReasoningModels(raw: string, models: readonly string[], apiType: ModelProvider['apiType']) {
+  try {
+    return normalizeProviderReasoningModels(JSON.parse(raw) as unknown, models, apiType);
+  } catch {
+    return {};
+  }
+}
 type PluginRow = Omit<Plugin, 'enabled'> & { enabled: number };
 type SkillRow = Omit<Skill, 'enabled'> & { enabled: number };
 type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trusted: number };
@@ -3104,7 +3132,25 @@ export class Store extends DatabaseConnection {
       inlineToolThreshold?: number;
       heavyToolThreshold?: number;
     },
+    check?: () => void,
   ): HistoryPage {
+    return this.readSnapshot(() => this.historyPageSnapshot(id, before, compact, options, check));
+  }
+
+  private historyPageSnapshot(
+    id: string,
+    before?: number,
+    compact = false,
+    options?: {
+      maxTurns?: number;
+      maxBytes?: number;
+      maxEvents?: number;
+      inlineToolThreshold?: number;
+      heavyToolThreshold?: number;
+    },
+    check?: () => void,
+  ): HistoryPage {
+    check?.();
     this.session(id);
     const end = before ?? Number.MAX_SAFE_INTEGER;
     if (before !== undefined && !this.get("SELECT 1 FROM events WHERE session_id=? AND seq=? AND type='user_message'", id, end)) {
@@ -3132,25 +3178,21 @@ export class Store extends DatabaseConnection {
         failedSteps: number;
         completed: number;
         nonToolEvents: number;
-        nonToolBytes: number;
       };
       const turnAggs = this.all<TurnAggRow>(`SELECT
-          coalesce(e.payload_json ->> 'turnId', '') AS turnId,
-          min(e.seq) AS minSeq,
-          max(e.seq) AS maxSeq,
-          sum(CASE WHEN e.type IN ('tool_call', 'tool_result') THEN 1 ELSE 0 END) AS toolEvents,
-          sum(CASE WHEN e.type = 'tool_call' THEN 1 ELSE 0 END) AS toolSteps,
-          sum(CASE WHEN e.type = 'tool_result' AND (json_extract(e.payload_json, '$.ok') = 0 OR (e.payload_json ->> 'ok') = 'false') THEN 1 ELSE 0 END) AS failedSteps,
-          max(CASE WHEN e.type IN ('turn_completed', 'turn_error', 'assistant_message') THEN 1 ELSE 0 END) AS completed,
-          sum(CASE WHEN e.type NOT IN ('tool_call', 'tool_result') THEN 1 ELSE 0 END) AS nonToolEvents,
-          sum(CASE WHEN e.type NOT IN ('tool_call', 'tool_result')
-            THEN coalesce(octet_length(s.summary), octet_length(e.payload_json)) ELSE 0 END) AS nonToolBytes
-        FROM events e
-        LEFT JOIN event_summaries s ON s.event_id = e.id
-        WHERE e.session_id = ? AND e.seq >= ? AND e.seq < ?
-        GROUP BY turnId
+          i.turn_id AS turnId,
+          min(i.seq) AS minSeq,
+          max(i.seq) AS maxSeq,
+          sum(CASE WHEN i.type IN ('tool_call', 'tool_result') THEN 1 ELSE 0 END) AS toolEvents,
+          sum(CASE WHEN i.type = 'tool_call' THEN 1 ELSE 0 END) AS toolSteps,
+          sum(CASE WHEN i.type = 'tool_result' AND i.failed = 1 THEN 1 ELSE 0 END) AS failedSteps,
+          max(CASE WHEN i.type IN ('turn_completed', 'turn_error', 'assistant_message') THEN 1 ELSE 0 END) AS completed,
+          sum(CASE WHEN i.type NOT IN ('tool_call', 'tool_result') THEN 1 ELSE 0 END) AS nonToolEvents
+        FROM event_turn_index i
+        WHERE i.session_id = ? AND i.seq >= ? AND i.seq < ?
+        GROUP BY i.turn_id
         ORDER BY maxSeq DESC`, id, start, end);
-
+      check?.();
       const latestTurnId = turnAggs.find(row => row.turnId)?.turnId ?? '';
       const deferredMap: Record<string, DeferredTurnActivitySummary> = {};
       const deferredSet = new Set<string>();
@@ -3171,22 +3213,34 @@ export class Store extends DatabaseConnection {
       // 从最新轮向前按实际首屏字节与事件数收敛分页边界，至少保留最新 1 轮。
       const candidateBoundaries = [...starts.slice(0, maxTurns).map(r => r.seq)].sort((a, b) => b - a);
       if (candidateBoundaries.length > 0) {
+        const deferredSql = deferredSet.size
+          ? ` AND (i.type NOT IN ('tool_call','tool_result') OR i.turn_id NOT IN (${[...deferredSet].map(() => '?').join(',')}))`
+          : '';
         const statsByRange = this.all<{
           boundary: number;
           effectiveEvents: number;
           effectiveBytes: number;
-        }>(`SELECT
+        }>(`WITH selected AS (
+            SELECT i.event_id AS eventId, i.session_id AS sessionId, i.seq AS seq
+            FROM event_turn_index i
+            WHERE i.session_id = ? AND i.seq >= ? AND i.seq < ?${deferredSql}
+          ), effective AS (
+            SELECT selected.sessionId AS sessionId, selected.seq AS seq,
+              coalesce(octet_length(s.summary), octet_length(e.payload_json)) AS bytes
+            FROM selected
+            JOIN events e ON e.id = selected.eventId
+            LEFT JOIN event_summaries s ON s.event_id = selected.eventId
+          )
+          SELECT
             coalesce((SELECT max(u.seq) FROM events u
-              WHERE u.session_id = e.session_id AND u.type = 'user_message' AND u.seq <= e.seq AND u.seq >= ? AND u.seq < ?), ?) AS boundary,
+              WHERE u.session_id = effective.sessionId AND u.type = 'user_message'
+                AND u.seq <= effective.seq AND u.seq >= ? AND u.seq < ?), ?) AS boundary,
             count(*) AS effectiveEvents,
-            sum(coalesce(octet_length(s.summary), octet_length(e.payload_json))) AS effectiveBytes
-          FROM events e
-          LEFT JOIN event_summaries s ON s.event_id = e.id
-          WHERE e.session_id = ? AND e.seq >= ? AND e.seq < ?
-            AND (e.type NOT IN ('tool_call', 'tool_result')
-              OR coalesce(e.payload_json ->> 'turnId', '') NOT IN (${deferredSet.size ? [...deferredSet].map(() => '?').join(',') : "''"}))
+            sum(bytes) AS effectiveBytes
+          FROM effective
           GROUP BY boundary
-          ORDER BY boundary DESC`, start, end, start, id, start, end, ...deferredSet);
+          ORDER BY boundary DESC`, id, start, end, ...deferredSet, start, end, start);
+        check?.();
         let usedBytes = 0;
         let usedEvents = 0;
         let chosenStart = start;
@@ -3217,7 +3271,9 @@ export class Store extends DatabaseConnection {
     }
 
     const excludeCondition = deferredTurnIds.length > 0
-      ? `seq>=? AND seq<? AND NOT (type IN ('tool_call','tool_result') AND coalesce(payload_json ->> 'turnId','') IN (${deferredTurnIds.map(() => '?').join(',')}))`
+      ? `seq>=? AND seq<? AND NOT (type IN ('tool_call','tool_result') AND EXISTS (
+          SELECT 1 FROM event_turn_index i WHERE i.event_id=events.id AND i.turn_id IN (${deferredTurnIds.map(() => '?').join(',')})
+        ))`
       : 'seq>=? AND seq<?';
     const events = this.applyReviewChanges(this.readEvents(id, compact, excludeCondition, start, end, ...deferredTurnIds));
     // 面板仍需所有历史产物、验证结果、快照来源。跳过旧正文和无关工具的输出。
@@ -3237,26 +3293,38 @@ export class Store extends DatabaseConnection {
   }
 
   /** 分页读取指定轮次的工具活动明细（tool_call / tool_result），保留完整历史记录。 */
-  turnActivityPage(id: string, turnId: string, offset = 0, limit = 80): TurnActivityPage {
+  turnActivityPage(id: string, turnId: string, offset = 0, limit = 80, check?: () => void): TurnActivityPage {
+    return this.readSnapshot(() => this.turnActivityPageSnapshot(id, turnId, offset, limit, check));
+  }
+
+  private turnActivityPageSnapshot(id: string, turnId: string, offset = 0, limit = 80, check?: () => void): TurnActivityPage {
+    check?.();
     this.session(id);
     const safeOffset = Math.max(0, Math.trunc(offset));
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
     const total = Number(this.get<{ count: number }>(
-      `SELECT count(*) AS count FROM events
-        WHERE session_id=? AND type IN ('tool_call','tool_result') AND payload_json ->> 'turnId'=?`,
+      `SELECT count(*) AS count FROM event_turn_index
+        WHERE session_id=? AND turn_id=? AND type IN ('tool_call','tool_result')`,
       id, turnId,
     )?.count ?? 0);
-    const rows = this.db.prepare(
-      `SELECT e.id, e.session_id AS sessionId, e.seq, e.role, e.type,
+    check?.();
+    const rows = this.all(
+      `WITH page AS (
+        SELECT event_id AS eventId, seq FROM event_turn_index
+        WHERE session_id=? AND turn_id=? AND type IN ('tool_call','tool_result')
+        ORDER BY seq LIMIT ? OFFSET ?
+      )
+      SELECT e.id, e.session_id AS sessionId, e.seq, e.role, e.type,
         coalesce(s.summary, e.payload_json) AS payloadJson,
         e.created_at AS createdAt,
         s.summary IS NOT NULL AS projected
-       FROM events e
-       LEFT JOIN event_summaries s ON s.event_id = e.id
-       WHERE e.session_id=? AND e.type IN ('tool_call','tool_result') AND e.payload_json ->> 'turnId'=?
-       ORDER BY e.seq
-       LIMIT ? OFFSET ?`,
-    ).all(id, turnId, safeLimit, safeOffset);
+       FROM page
+       JOIN events e ON e.id=page.eventId
+       LEFT JOIN event_summaries s ON s.event_id=e.id
+       ORDER BY page.seq`,
+      id, turnId, safeLimit, safeOffset,
+    );
+    check?.();
     const events: HistoryEvent[] = rows.map(raw => {
       const { payloadJson, projected, ...row } = raw as EventRow & { projected: number };
       const payload = JSON.parse(payloadJson) as HistoryEvent['payload'];
@@ -3711,8 +3779,15 @@ export class Store extends DatabaseConnection {
     return this.providerValue(row);
   }
 
-  private providerValue({ modelsJson, isDefault, isUtility, ...row }: ProviderRow): ModelProvider {
-    return { ...row, models: JSON.parse(modelsJson) as string[], isDefault: Boolean(isDefault), isUtility: Boolean(isUtility) };
+  private providerValue({ modelsJson, reasoningModelsJson, isDefault, isUtility, ...row }: ProviderRow): ModelProvider {
+    const models = JSON.parse(modelsJson) as string[];
+    return {
+      ...row,
+      models,
+      reasoningModels: parseProviderReasoningModels(reasoningModelsJson, models, row.apiType),
+      isDefault: Boolean(isDefault),
+      isUtility: Boolean(isUtility),
+    };
   }
 
   saveProvider(input: Input<'provider'>, host: HostBridge, fixedId?: string) {
@@ -3724,12 +3799,49 @@ export class Store extends DatabaseConnection {
       const key = input.apiKey === undefined ? old?.keyCipher ?? null : input.apiKey ? host.encrypt(input.apiKey) : null;
       const isDefault = input.isDefault ?? old?.isDefault ?? !this.providers().length;
       const isUtility = input.isUtility ?? old?.isUtility ?? false;
+      const models = [...new Set(input.models)];
+      const reasoningModels = normalizeProviderReasoningModels(
+        input.reasoningModels === undefined ? old?.reasoningModels : input.reasoningModels,
+        models,
+        input.apiType,
+      );
       if (isDefault) this.run('UPDATE model_providers SET is_default=0 WHERE is_default=1');
       if (isUtility) this.run('UPDATE model_providers SET is_utility=0 WHERE is_utility=1');
-      this.run('INSERT INTO model_providers VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, api_type=excluded.api_type, base_url=excluded.base_url, key_cipher=excluded.key_cipher, models_json=excluded.models_json, is_default=excluded.is_default, is_utility=excluded.is_utility',
-        id, input.name, input.apiType, input.baseUrl, key, JSON.stringify([...new Set(input.models)]), Number(isDefault), Number(isUtility));
+      this.run(`INSERT INTO model_providers(
+        id, name, api_type, base_url, key_cipher, models_json, is_default, is_utility, reasoning_models_json
+      ) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        name=excluded.name, api_type=excluded.api_type, base_url=excluded.base_url, key_cipher=excluded.key_cipher,
+        models_json=excluded.models_json, is_default=excluded.is_default, is_utility=excluded.is_utility,
+        reasoning_models_json=excluded.reasoning_models_json`,
+      id, input.name, input.apiType, input.baseUrl, key, JSON.stringify(models), Number(isDefault), Number(isUtility),
+      JSON.stringify(reasoningModels));
     });
     return this.provider(id);
+  }
+
+  /** 原子更新单个模型的兼容协议推理档位，避免并发设置其他模型时被旧快照覆盖。 */
+  setProviderReasoning(providerId: string, modelId: string, levels: readonly string[]) {
+    return this.transaction(() => {
+      const row = this.get<ProviderRow>('SELECT ' + providerColumns + ' FROM model_providers WHERE id=?', providerId);
+      if (!row) throw new ApiError(40401, '模型供应商不存在');
+      const provider = this.providerValue(row);
+      if (provider.apiType !== 'openai-compatible') {
+        throw new ApiError(40001, '只有 OpenAI Compatible 供应商可以配置推理档位');
+      }
+      if (!provider.models.includes(modelId)) {
+        throw new ApiError(40001, '所选供应商未配置该模型');
+      }
+      const reasoningModels = { ...provider.reasoningModels };
+      const normalized = normalizeExplicitReasoningLevels(levels);
+      if (normalized.length > 0) reasoningModels[modelId] = { levels: normalized };
+      else delete reasoningModels[modelId];
+      this.run(
+        'UPDATE model_providers SET reasoning_models_json=? WHERE id=?',
+        JSON.stringify(normalizeProviderReasoningModels(reasoningModels, provider.models, provider.apiType)),
+        providerId,
+      );
+      return this.provider(providerId);
+    });
   }
 
   deleteProvider(id: string) {

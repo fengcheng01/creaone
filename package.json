@@ -22,6 +22,7 @@
     "verify:studio-ui": "npm run build && electron scripts/verify-studio-ui.mjs",
     "verify:autonomous-ui": "npm run build && electron scripts/verify-autonomous-ui.mjs",
     "verify:session-timing": "npm run build && electron scripts/verify-session-timing.mjs",
+    "verify:reasoning-window": "node renderer/test/benchmark-reasoning.mjs",
     "verify:update-ready": "npm run build && electron scripts/verify-update-ready.mjs",
     "benchmark:preview-memory": "npm run build:main && electron scripts/benchmark-preview-memory.mjs",
     "benchmark:export": "npm run build:main && electron scripts/benchmark-export.mjs",

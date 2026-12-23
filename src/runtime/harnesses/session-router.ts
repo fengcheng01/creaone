@@ -465,6 +465,7 @@ export class SessionRouter {
         modelSource: 'native',
         modelId: route.modelId,
         providerApiType: route.provider?.apiType,
+        configuredReasoningLevels: route.provider?.reasoningModels?.[route.modelId]?.levels,
       });
       return normalizeReasoningForTarget(requested, supported);
     }
@@ -498,7 +499,12 @@ export class SessionRouter {
       // 同一供应商只改地址或协议，对模型来说就是另一条路由。
       const provider = route.provider;
       connection = provider
-        ? JSON.stringify([provider.id, provider.apiType, provider.baseUrl.replace(/\/+$/u, '')])
+        ? JSON.stringify([
+            provider.id,
+            provider.apiType,
+            provider.baseUrl.replace(/\/+$/u, ''),
+            provider.reasoningModels?.[modelId]?.levels ?? [],
+          ])
         : `unavailable:${providerId}:${modelId}`;
     } else if (providerId) {
       connection = this.sharedModels?.routeIdentity(providerId, modelId) ?? `unavailable:${providerId}:${modelId}`;

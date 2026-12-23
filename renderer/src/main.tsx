@@ -10,7 +10,9 @@ import "./styles/app.css";
 import "./styles/navigation.css";
 import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { installRendererJankMonitor } from "./utils/jankMonitor";
 
+installRendererJankMonitor();
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary root scope="工作台">

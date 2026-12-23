@@ -8,6 +8,7 @@ import type {
   DefaultPermissionMode,
   DesktopConfig,
   DiscoveredModelItem,
+  ExplicitReasoningLevel,
   ModelCheckReport,
   ModelProvider,
   ProcessMemoryDiagnostic
@@ -38,6 +39,11 @@ import {
 } from "../../utils/modelContext";
 import { buildModelKey, useWorkbench } from "../../stores/workbench";
 import { formatProcessMemoryDiagnostic } from "../../../../common/process-diagnostics";
+import {
+  EXPLICIT_REASONING_LEVELS,
+  normalizeExplicitReasoningLevels
+} from "../../../../common/reasoning-capabilities";
+import { REASONING_LABELS } from "../../utils/reasoning";
 import {
   normalizeDefaultHarnessId,
   resolveDefaultHarnessId,
@@ -202,6 +208,7 @@ export const ModelsSecurityTab: React.FC = () => {
     setModelContextWindowOverride,
     clearAllDrafts,
     upsertModel,
+    setModelReasoning,
     deleteModel,
     testModel,
     discoverModels,
@@ -340,6 +347,7 @@ export const ModelsSecurityTab: React.FC = () => {
     Record<string, { items: DiscoveredModelItem[]; selected: string[] }>
   >({});
   const [savingCardId, setSavingCardId] = useState<string | null>(null);
+  const [savingReasoningKeys, setSavingReasoningKeys] = useState<Set<string>>(() => new Set());
 
   /** 打开模型设置 Tab 时自动探测本机 Magpie 状态并拉取最新上下文窗口解析清单 */
   useEffect(() => {
@@ -738,6 +746,25 @@ export const ModelsSecurityTab: React.FC = () => {
       }
     } finally {
       setSavingCardId(null);
+    }
+  };
+
+  const handleSetProviderReasoningLevels = async (
+    providerId: string,
+    modelId: string,
+    levels: readonly ExplicitReasoningLevel[]
+  ) => {
+    const key = buildModelKey(providerId, modelId);
+    const normalized = normalizeExplicitReasoningLevels(levels);
+    setSavingReasoningKeys((previous) => new Set(previous).add(key));
+    try {
+      await setModelReasoning(providerId, modelId, normalized);
+    } finally {
+      setSavingReasoningKeys((previous) => {
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -1331,6 +1358,74 @@ export const ModelsSecurityTab: React.FC = () => {
                           </button>
                         )}
                       </div>
+
+                      {m.apiType === "openai-compatible" && (
+                        <div
+                          style={{
+                            flexBasis: "100%",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                            paddingTop: 2,
+                            fontSize: 11,
+                            color: "var(--text-muted)"
+                          }}
+                        >
+                          <span>推理能力（reasoning_effort）</span>
+                          {EXPLICIT_REASONING_LEVELS.map((level) => {
+                            const configured = normalizeExplicitReasoningLevels(
+                              m.reasoningModels?.[modelId]?.levels
+                            );
+                            const active = configured.includes(level);
+                            const saving = savingReasoningKeys.has(key);
+                            return (
+                              <button
+                                key={level}
+                                type="button"
+                                className="btn btn-subtle"
+                                aria-pressed={active}
+                                disabled={saving}
+                                style={{
+                                  padding: "2px 7px",
+                                  fontSize: 10.5,
+                                  ...(active
+                                    ? {
+                                        borderColor: "var(--accent)",
+                                        color: "var(--accent)",
+                                        background: "color-mix(in srgb, var(--accent) 12%, transparent)"
+                                      }
+                                    : {})
+                                }}
+                                onClick={() => void handleSetProviderReasoningLevels(
+                                  m.id,
+                                  modelId,
+                                  active ? configured.filter((item) => item !== level) : [...configured, level]
+                                )}
+                              >
+                                {REASONING_LABELS[level]}
+                              </button>
+                            );
+                          })}
+                          {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length === 0 && (
+                            <span>未启用（不发送参数）</span>
+                          )}
+                          {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-subtle"
+                              disabled={savingReasoningKeys.has(key)}
+                              style={{ padding: "2px 7px", fontSize: 10.5 }}
+                              onClick={() => void handleSetProviderReasoningLevels(m.id, modelId, [])}
+                            >
+                              清除
+                            </button>
+                          )}
+                          <span style={{ flexBasis: "100%" }}>
+                            仅在确认上游支持后开启；未声明的档位仍会保持“自动”，不会发送推理参数。
+                          </span>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

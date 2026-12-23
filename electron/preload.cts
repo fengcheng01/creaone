@@ -111,6 +111,9 @@ const bridge: Host = {
   reportRestoreDiag: sample => {
     ipcRenderer.send('creaone:restore-diag', sample);
   },
+  reportJank: sample => {
+    ipcRenderer.send('creaone:jank', sample);
+  },
   onTraySleepPrepare: listener => {
     traySleepListeners.add(listener);
     return () => traySleepListeners.delete(listener);

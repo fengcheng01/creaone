@@ -94,3 +94,38 @@ test("切换不兼容模型或 Agent 时隐藏或回落 auto，切回原 Agent �
   assert.deepEqual(codexPro.supportedLevels, ["high"]);
   assert.equal(codexPro.effectiveLevel, "auto");
 });
+
+test("OpenAI Compatible 按模型显式配置开放档位，未配置或未声明档位回落 auto", () => {
+  const configured = resolveComposerReasoningState({
+    harnessId: "creaone-native",
+    modelSource: "native",
+    modelId: "magpie-reasoner",
+    providerApiType: "openai-compatible",
+    configuredReasoningLevels: ["low", "high"],
+    requestedLevel: "high"
+  });
+  assert.equal(configured.visible, true);
+  assert.deepEqual(configured.supportedLevels, ["low", "high"]);
+  assert.equal(configured.effectiveLevel, "high");
+
+  const unsupported = resolveComposerReasoningState({
+    harnessId: "creaone-native",
+    modelSource: "native",
+    modelId: "magpie-reasoner",
+    providerApiType: "openai-compatible",
+    configuredReasoningLevels: ["low", "high"],
+    requestedLevel: "medium"
+  });
+  assert.equal(unsupported.effectiveLevel, "auto");
+
+  const unconfigured = resolveComposerReasoningState({
+    harnessId: "creaone-native",
+    modelSource: "native",
+    modelId: "magpie-default",
+    providerApiType: "openai-compatible",
+    requestedLevel: "high"
+  });
+  assert.equal(unconfigured.visible, false);
+  assert.deepEqual(unconfigured.supportedLevels, []);
+  assert.equal(unconfigured.effectiveLevel, "auto");
+});

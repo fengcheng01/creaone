@@ -38,6 +38,8 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     connection = store;
   }
   switch (job.type) {
+    case 'history': return store.historyPage(job.sessionId, job.before, job.compact, undefined, check);
+    case 'turnActivity': return store.turnActivityPage(job.sessionId, job.turnId, job.offset, job.limit, check);
     case 'sourceTurn': return store.sourceTurn(job.sessionId, job.turnId, check);
     case 'sourceIndex': {
       const { indexFileSources } = await import('./file-sources.ts');

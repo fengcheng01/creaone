@@ -28,6 +28,17 @@ export type OrchestrationModelSource = z.infer<typeof orchestrationModelSourceSc
 export const reasoningLevelSchema = z.enum(['auto', 'low', 'medium', 'high']);
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;
 export type ExplicitReasoningLevel = Exclude<ReasoningLevel, 'auto'>;
+export const modelReasoningConfigSchema = z.object({
+  levels: z.array(z.enum(['low', 'medium', 'high'])).min(1).max(3)
+    .refine(levels => new Set(levels).size === levels.length, '思考档位不能重复'),
+});
+export const modelReasoningUpdateSchema = z.object({
+  modelId: label,
+  levels: z.array(z.enum(['low', 'medium', 'high'])).max(3)
+    .refine(levels => new Set(levels).size === levels.length, '思考档位不能重复'),
+});
+export type ModelReasoningConfig = z.infer<typeof modelReasoningConfigSchema>;
+export type ModelReasoningConfigMap = Record<string, ModelReasoningConfig>;
 const decision = z.enum(['allow_once', 'allow_session', 'reject']);
 const risk = z.enum(['L1', 'L2', 'L3']);
 const transport = z.enum(['stdio', 'streamable-http', 'sse']);
@@ -52,6 +63,8 @@ const mcpFields = z.object({
 const provider = z.object({
   id: id.optional(), name: label, apiType, baseUrl, apiKey,
   models: modelIds, isDefault: z.boolean().optional(), isUtility: z.boolean().optional(),
+  reasoningModels: z.record(label, modelReasoningConfigSchema)
+    .refine(value => Object.keys(value).length <= 128, '推理配置的模型数量超过上限').optional(),
 });
 const mcp = mcpFields.extend({ id: id.optional(), name: label, transport, riskLevel: risk.optional(), enabled: z.boolean().optional() })
   .refine(input => input.transport === 'stdio' ? Boolean(input.command) : Boolean(input.url));
@@ -1528,6 +1541,7 @@ export const schemas = {
   approval: z.object({ decision, reason: z.string().max(4096).optional() }),
   revert: z.object({ force: z.boolean().optional() }),
   provider,
+  modelReasoning: modelReasoningUpdateSchema,
   modelTest: z.object({ modelId: label.optional() }),
   modelDiscover: z.object({ providerId: id.optional(), apiType: apiType.optional(), baseUrl: baseUrl.optional(), apiKey })
     .refine(input => Boolean(input.providerId || (input.apiType && input.baseUrl))),
@@ -1733,6 +1747,8 @@ export interface ModelProvider {
   apiType: ApiType;
   baseUrl: string;
   models: string[];
+  /** 仅 OpenAI Compatible 使用：逐模型声明已验证支持的 reasoning_effort 档位。 */
+  reasoningModels: ModelReasoningConfigMap;
   isDefault: boolean;
   isUtility: boolean;
   keyCipher: string | null;
@@ -3149,6 +3165,12 @@ export interface WorkbenchRestoreDiagSample {
   refreshCount?: number;
 }
 
+export interface RendererJankSample {
+  kind: 'long-task' | 'animation-frame';
+  durationMs: number;
+  thresholdMs: number;
+}
+
 export interface CreaOneHostBridge {
   saveVersionAs(sessionId: string, path: string, version: string, versionHash: string): Promise<{
     saved: boolean; message?: string;
@@ -3179,6 +3201,8 @@ export interface CreaOneHostBridge {
   onWorkbenchWindowState?(listener: (snapshot: WorkbenchVisibilitySnapshot) => void): () => void;
   /** 诊断开关开启时上报脱敏的恢复帧耗时与补查计数，不包含消息正文或路径。 */
   reportRestoreDiag?(sample: WorkbenchRestoreDiagSample): void;
+  /** 渲染线程卡顿超过阈值时上报耗时，不包含正文、路径或会话内容。 */
+  reportJank?(sample: RendererJankSample): void;
   /** 主进程在销毁工作台前请求保存草稿、当前会话和滚动位置。 */
   onTraySleepPrepare?(listener: () => void | Promise<void>): () => void;
   /** 后台任务状态或审批列表变化时触发轻量补全，替代未打开任务中心时的定时请求。 */

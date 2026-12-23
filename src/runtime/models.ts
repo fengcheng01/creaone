@@ -8,7 +8,9 @@ import type {
   ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
-import { supportedOpenAiReasoningLevels, supportsAnthropicThinkingModel } from '../shared/reasoning-capabilities.ts';
+import {
+  normalizeExplicitReasoningLevels, supportedOpenAiReasoningLevels, supportsAnthropicThinkingModel,
+} from '../shared/reasoning-capabilities.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import {
@@ -115,7 +117,7 @@ export class ProviderRequestLimiter {
  * 将「思考等级」映射为 AI SDK 的 providerOptions。
  * - OpenAI 系列：按具体模型能力返回 reasoningEffort（不支持的模型与未知模型返回 undefined）
  * - Anthropic：thinking.budgetTokens（仅对明确的思考型模型启用，避免不支持的模型报错）
- * - openai-compatible 及其它：无法确定能力，返回 undefined（自动忽略）
+ * - OpenAI Compatible：仅在模型配置明确声明该档位时发送 reasoning_effort，否则自动忽略
  */
 export function reasoningProviderOptions(selection: ModelSelection, level?: ReasoningLevel): Record<string, Record<string, unknown>> | undefined {
   if (!level || level === 'auto') return undefined;
@@ -130,6 +132,11 @@ export function reasoningProviderOptions(selection: ModelSelection, level?: Reas
     if (!supportsAnthropicThinkingModel(selection.id)) return undefined;
     const budgetTokens = level === 'high' ? 8000 : level === 'medium' ? 3000 : 1024;
     return { anthropic: { thinking: { type: 'enabled', budgetTokens } } };
+  }
+  if (selection.provider.apiType === 'openai-compatible') {
+    const configured = normalizeExplicitReasoningLevels(selection.provider.reasoningModels?.[selection.id]?.levels);
+    if (!configured.includes(effort)) return undefined;
+    return { creaone: { reasoningEffort: effort } };
   }
   return undefined;
 }

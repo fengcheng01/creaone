@@ -85,6 +85,8 @@ export interface ReasoningCapabilityInput {
   modelId?: string;
   /** 内置引擎当前选中供应商的接口类型。 */
   providerApiType?: 'openai' | 'anthropic' | 'openai-compatible';
+  /** 用户在模型配置中明确验证并启用的兼容协议推理档位。 */
+  configuredReasoningLevels?: readonly string[];
   /** 外部引擎共享连接暴露的协议。 */
   sharedProtocol?: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
   /** 外部引擎共享连接的真实上游协议（省略时视为与 sharedProtocol 相同）。 */
@@ -127,6 +129,7 @@ export function resolveSupportedReasoningLevels(input: ReasoningCapabilityInput)
     modelSource,
     modelId,
     providerApiType,
+    configuredReasoningLevels,
     sharedProtocol,
     sharedUpstreamProtocol,
     harnessModels,
@@ -140,8 +143,10 @@ export function resolveSupportedReasoningLevels(input: ReasoningCapabilityInput)
     if (providerApiType === 'anthropic' && supportsAnthropicThinkingModel(modelId)) {
       return [...EXPLICIT_REASONING_LEVELS];
     }
-    // openai-compatible 线路默认不宣称支持思考等级，避免向不兼容上游硬塞推理参数。
-    return [];
+    // 兼容协议无法仅凭模型名推断能力；只有用户明确验证并配置的档位才开放。
+    return providerApiType === 'openai-compatible'
+      ? normalizeExplicitReasoningLevels(configuredReasoningLevels)
+      : [];
   }
 
   if (harnessId === 'pi') {

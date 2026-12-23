@@ -5,9 +5,11 @@ import { FileLink } from "../Deliverable";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { Elapsed } from "./Elapsed";
 import { useHistoryState } from "./HistoryState";
+import { ReasoningText } from "./ReasoningText";
 import { apiClient } from "../../api/client";
 import type { ChatEntry, DeliverableContext, SessionEventRecord } from "../../types/contract";
 import { projectEventsToChatEntries } from "../../utils/harness";
+import { resolveActivityPagination } from "../../utils/activityPagination";
 import {
   formatResolvedApprovalsSummary, resolveApprovalStatusLabel, summarizeTrace, recoveryDraft,
   formatStepTime, toolAction, summarizeToolArgs, type PartitionedApprovals
@@ -138,6 +140,8 @@ export const TurnActivity = memo(function TurnActivity({
   const [loadedOffset, setLoadedOffset] = React.useState(0);
   const [loadingMore, setLoadingMore] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [activityTotal, setActivityTotal] = React.useState<number | null>(null);
+  const [activityHasMore, setActivityHasMore] = React.useState(false);
   const hasDeferred = Boolean(deferredActivity && sessionId);
   const loadDeferredBatch = React.useCallback(async (offset: number) => {
     if (!deferredActivity || !sessionId || loadingMore) return;
@@ -147,6 +151,8 @@ export const TurnActivity = memo(function TurnActivity({
       const page = await apiClient.turnActivityPage(sessionId, deferredActivity.turnId, offset, 80);
       setLoadedEvents(prev => offset === 0 ? page.events : [...prev, ...page.events]);
       setLoadedOffset(offset + page.events.length);
+      setActivityTotal(page.total);
+      setActivityHasMore(page.hasMore);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "加载活动明细失败");
     } finally {
@@ -190,7 +196,12 @@ export const TurnActivity = memo(function TurnActivity({
     : [], [expanded, effectiveTrace, points, reasoning, progress, approvals.resolved, filtering, grouped]);
   const sourceIndex = sourceCall ? rows.findIndex(row =>
     row.kind === "step" && "callId" in row.step && row.step.callId === sourceCall) : -1;
-  const deferredRemaining = deferredActivity ? Math.max(0, deferredActivity.totalEvents - loadedOffset) : 0;
+  const pagination = resolveActivityPagination(
+    deferredActivity, loadedOffset, activityTotal, activityHasMore, effectiveTrace?.steps.length ?? 0,
+  );
+  const deferredRemaining = pagination.remaining;
+  const canLoadMore = pagination.canLoadMore;
+  const displayedStepCount = pagination.steps;
   return (
     <div className="activity-group">
       <div className="activity-buttons">
@@ -212,7 +223,7 @@ export const TurnActivity = memo(function TurnActivity({
         recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
         {effectiveTrace && <>
           <div className="trace-heading">
-            <strong>执行时间线 · {deferredActivity ? deferredActivity.totalSteps : effectiveTrace.steps.length} 步</strong>
+            <strong>执行时间线 · {displayedStepCount} 步</strong>
             {effectiveTrace.issues > 0 && (
               <button type="button" aria-pressed={issuesOnly}
                 onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {effectiveTrace.issues}</button>
@@ -233,7 +244,7 @@ export const TurnActivity = memo(function TurnActivity({
             </div>
           )}
         </>}
-        {hasDeferred && (loadingMore || loadError || deferredRemaining > 0) && (
+        {hasDeferred && (loadingMore || loadError || canLoadMore) && (
           <div className="trace-analysis">
             {loadingMore && <span>正在按需加载工具活动明细…</span>}
             {!loadingMore && loadError && (
@@ -241,7 +252,7 @@ export const TurnActivity = memo(function TurnActivity({
                 加载失败：{loadError}（点击重试）
               </button>
             )}
-            {!loadingMore && !loadError && deferredRemaining > 0 && (
+            {!loadingMore && !loadError && canLoadMore && (
               <button type="button" className="trace-args-toggle" onClick={() => void loadDeferredBatch(loadedOffset)}>
                 再加载 {Math.min(80, deferredRemaining)} 条活动记录 · 剩余 {deferredRemaining} 条
               </button>
@@ -254,7 +265,7 @@ export const TurnActivity = memo(function TurnActivity({
         </div>}
         {grouped && !filtering && <section className="trace-grouped">
           <div className="trace-analysis">本轮文字汇总 · 未记录与工具步骤的先后顺序</div>
-          {reasoning && <div className="reasoning-text"><strong>思考摘要</strong>{"\n"}{reasoning}</div>}
+          {reasoning && <ReasoningText text={reasoning} />}
           {progress && <div className="msg-prose progress-prose">
             <MarkdownRenderer files fileContext={fileContext} stateKey={id + ":progress"} content={progress} onLinkError={onLinkError} />
           </div>}
@@ -293,7 +304,7 @@ export const TurnActivity = memo(function TurnActivity({
             );
           }
           if (row.kind !== "step") return row.kind === "reasoning"
-            ? <div key={row.key} className="reasoning-text"><strong>思考摘要</strong>{"\n"}{row.text}</div>
+            ? <ReasoningText key={row.key} text={row.text} />
             : <div key={row.key} className="msg-prose progress-prose">
                 <MarkdownRenderer files fileContext={fileContext} stateKey={id + row.key} content={row.text} onLinkError={onLinkError} />
               </div>;

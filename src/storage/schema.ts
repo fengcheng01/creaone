@@ -48,6 +48,49 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS events_terminal_turn_lookup ON events(
     session_id, json_extract(payload_json, '$.turnId'), seq DESC
   ) WHERE type IN ('turn_completed','turn_error') AND json_valid(payload_json);
+  CREATE TABLE IF NOT EXISTS event_turn_index (
+    event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    failed INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS event_turn_index_session ON event_turn_index(session_id, seq, type, turn_id, failed);
+  CREATE INDEX IF NOT EXISTS event_turn_index_turn ON event_turn_index(session_id, turn_id, type, seq);
+  DROP TRIGGER IF EXISTS event_turn_index_insert;
+  CREATE TRIGGER IF NOT EXISTS event_turn_index_insert AFTER INSERT ON events BEGIN
+    INSERT OR REPLACE INTO event_turn_index(event_id,session_id,seq,type,turn_id,failed)
+    VALUES (
+      new.id, new.session_id, new.seq, new.type,
+      CASE WHEN json_valid(new.payload_json) THEN
+        CASE WHEN json_type(new.payload_json,'$.turnId')='text'
+          THEN coalesce(new.payload_json ->> '$.turnId','') ELSE '' END
+      ELSE '' END,
+      CASE WHEN new.type='tool_result' AND json_valid(new.payload_json)
+        AND (json_extract(new.payload_json,'$.ok')=0 OR (new.payload_json ->> '$.ok')='false')
+        THEN 1 ELSE 0 END
+    );
+  END;
+  DROP TRIGGER IF EXISTS event_turn_index_update;
+  CREATE TRIGGER IF NOT EXISTS event_turn_index_update AFTER UPDATE OF id,session_id,seq,type,payload_json ON events BEGIN
+    DELETE FROM event_turn_index WHERE event_id=old.id;
+    INSERT OR REPLACE INTO event_turn_index(event_id,session_id,seq,type,turn_id,failed)
+    VALUES (
+      new.id, new.session_id, new.seq, new.type,
+      CASE WHEN json_valid(new.payload_json) THEN
+        CASE WHEN json_type(new.payload_json,'$.turnId')='text'
+          THEN coalesce(new.payload_json ->> '$.turnId','') ELSE '' END
+      ELSE '' END,
+      CASE WHEN new.type='tool_result' AND json_valid(new.payload_json)
+        AND (json_extract(new.payload_json,'$.ok')=0 OR (new.payload_json ->> '$.ok')='false')
+        THEN 1 ELSE 0 END
+    );
+  END;
+  DROP TRIGGER IF EXISTS event_turn_index_delete;
+  CREATE TRIGGER IF NOT EXISTS event_turn_index_delete AFTER DELETE ON events BEGIN
+    DELETE FROM event_turn_index WHERE event_id=old.id;
+  END;
   CREATE TABLE IF NOT EXISTS review_changes (
     event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     item_id TEXT NOT NULL, done INTEGER NOT NULL, level TEXT, text TEXT,
@@ -272,7 +315,8 @@ const schema = /* sql */ `
   );
   CREATE TABLE IF NOT EXISTS model_providers (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, api_type TEXT NOT NULL, base_url TEXT NOT NULL,
-    key_cipher TEXT, models_json TEXT NOT NULL, is_default INTEGER NOT NULL, is_utility INTEGER NOT NULL
+    key_cipher TEXT, models_json TEXT NOT NULL, is_default INTEGER NOT NULL, is_utility INTEGER NOT NULL,
+    reasoning_models_json TEXT NOT NULL DEFAULT '{}'
   );
   CREATE UNIQUE INDEX IF NOT EXISTS model_default ON model_providers(is_default) WHERE is_default = 1;
   CREATE UNIQUE INDEX IF NOT EXISTS model_utility ON model_providers(is_utility) WHERE is_utility = 1;
@@ -619,6 +663,7 @@ export function migrate(db: DatabaseSync): void {
         INSERT INTO app_settings(key,value_json) VALUES ('legacy-handoff-selections-paused-v1','1')`);
     }
     addMissingColumns(db, 'workspaces', { sort_order: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'model_providers', { reasoning_models_json: "TEXT NOT NULL DEFAULT '{}'" });
     if (upgradeFiles) db.exec(`INSERT INTO file_checkpoint_pending SELECT id,session_id,hex(randomblob(12))
       FROM git_checkpoints WHERE after_tree IS NOT NULL`);
     addMissingColumns(db, 'log_search', { sample: 'TEXT', segments: 'TEXT', raw_start: 'INTEGER', raw_bytes: 'INTEGER' });
@@ -646,6 +691,23 @@ export function migrate(db: DatabaseSync): void {
           WHERE type IN ('user_message', 'assistant_message')
              OR (type='tool_result' AND octet_length(payload_json)<${logThreshold});
         INSERT INTO search_index_migrations(name,version) VALUES('events-fts-v1',1)
+          ON CONFLICT(name) DO UPDATE SET version=excluded.version`);
+    }
+    const eventTurnIndexMigration = db.prepare(
+      "SELECT version FROM search_index_migrations WHERE name='event-turn-index-v1'",
+    ).get() as { version: number } | undefined;
+    if (Number(eventTurnIndexMigration?.version ?? 0) < 1) {
+      db.exec(`INSERT OR REPLACE INTO event_turn_index(event_id,session_id,seq,type,turn_id,failed)
+        SELECT id,session_id,seq,type,
+          CASE WHEN json_valid(payload_json) THEN
+            CASE WHEN json_type(payload_json,'$.turnId')='text'
+              THEN coalesce(payload_json ->> '$.turnId','') ELSE '' END
+          ELSE '' END,
+          CASE WHEN type='tool_result' AND json_valid(payload_json)
+            AND (json_extract(payload_json,'$.ok')=0 OR (payload_json ->> '$.ok')='false')
+            THEN 1 ELSE 0 END
+        FROM events;
+        INSERT INTO search_index_migrations(name,version) VALUES('event-turn-index-v1',1)
           ON CONFLICT(name) DO UPDATE SET version=excluded.version`);
     }
     if (upgradeCache) {

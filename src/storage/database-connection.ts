@@ -136,4 +136,18 @@ export class DatabaseConnection {
       throw error;
     }
   }
+
+  /** 只读查询使用延迟事务，固定首次读取时的快照；不获取写锁，也不影响 WAL 并发写入。 */
+  readSnapshot<T>(work: () => T): T {
+    if (this.db.isTransaction) return work();
+    this.db.exec('BEGIN DEFERRED');
+    try {
+      const value = work();
+      this.db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* 已中止的事务不影响原始错误 */ }
+      throw error;
+    }
+  }
 }

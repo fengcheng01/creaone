@@ -110,6 +110,7 @@ export interface ComposerReasoningInput {
   modelSource?: "default" | "native" | "creaone";
   modelId?: string;
   providerApiType?: ApiType;
+  configuredReasoningLevels?: readonly ExplicitReasoningLevel[];
   sharedProtocol?: AgentModelProtocol;
   sharedUpstreamProtocol?: AgentModelProtocol;
   harnessModels?: readonly HarnessModelOption[];
