@@ -1379,8 +1379,10 @@ export class OrchestratorEngine {
     }
   }
 
-  hasActiveTasks(sessionId: string) {
-    return [...this.active.values()].some(work => work.task.sessionId === sessionId);
+  /** 指定轮次时只看该轮派出的 Worker；不带轮次时看整个会话。 */
+  hasActiveTasks(sessionId: string, turnId?: string) {
+    return [...this.active.values()].some(work => work.task.sessionId === sessionId &&
+      (!turnId || work.task.parentTurnId === turnId));
   }
 
   usesHarness(id: HarnessId) {

@@ -344,6 +344,44 @@ test('轮次结果在 Worker 已全部落定或没有任何 Worker 时立即汇�
   assert.equal(tracker.accept('task_completed', { sessionId: 's1', turnId: 't4', task: { id: 'w1', status: 'cancelled' } }), undefined);
 });
 
+test('停止整个会话：撤销等待汇总的轮次结果，被取消的 Worker 落定不再产生信号；其他会话与单独取消不受影响', () => {
+  const tracker = new TaskResultTracker();
+  const dispatch = (taskId, turnId, sessionId = 's1') => tracker.accept('task_dispatched', { sessionId, turnId, task: { id: taskId } });
+  const complete = (taskId, status, turnId, sessionId = 's1') => tracker.accept('task_completed', {
+    sessionId, turnId, task: { id: taskId, status },
+  });
+  const ended = (turnId, sessionId = 's1') => tracker.accept('turn_completed', {
+    sessionId, turnId, finishReason: 'stop', awaitingWorkers: true,
+  });
+  // s1 的主 Agent 提前退出、两个 Worker 在等汇总；s2 是另一个会话的同样状态。
+  dispatch('w1', 't1');
+  dispatch('w2', 't1');
+  dispatch('w9', 't9', 's2');
+  assert.equal(ended('t1'), undefined);
+  assert.equal(ended('t9', 's2'), undefined);
+  tracker.stopSession('s1');
+  // 用户停止后被取消的 Worker 陆续落定：不产生任何结果信号。
+  assert.equal(complete('w1', 'cancelled', 't1'), undefined);
+  assert.equal(complete('w2', 'cancelled', 't1'), undefined, '最后一个 Worker 落定也不汇总');
+  assert.equal(tracker.accept('turn_completed', { sessionId: 's1', turnId: 't1', finishReason: 'stop' }), undefined, '重复终态仍不重复');
+  // 其他会话不受影响：它的 Worker 落定后照常汇总。
+  assert.deepEqual(complete('w9', 'completed', 't9', 's2'), { key: 'turn:t9', outcome: 'completed', sessionId: 's2' });
+  // 主 Agent 仍在运行时停止：它随后结束也不再汇总。
+  const running = new TaskResultTracker();
+  running.accept('task_dispatched', { sessionId: 's1', turnId: 't2', task: { id: 'w1' } });
+  running.stopSession('s1');
+  assert.equal(running.accept('turn_completed', { sessionId: 's1', turnId: 't2', finishReason: 'stop', awaitingWorkers: true }), undefined);
+  assert.equal(running.accept('task_completed', { sessionId: 's1', turnId: 't2', task: { id: 'w1', status: 'cancelled' } }), undefined);
+  // 只取消单个 Worker 不等于停止整轮：其余 Worker 落定后照常按主 Agent 的结果汇总一次。
+  const single = new TaskResultTracker();
+  single.accept('task_dispatched', { sessionId: 's1', turnId: 't3', task: { id: 'w1' } });
+  single.accept('task_dispatched', { sessionId: 's1', turnId: 't3', task: { id: 'w2' } });
+  assert.equal(single.accept('turn_completed', { sessionId: 's1', turnId: 't3', finishReason: 'stop', awaitingWorkers: true }), undefined);
+  assert.equal(single.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w1', status: 'cancelled' } }), undefined);
+  assert.deepEqual(single.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w2', status: 'completed' } }),
+    { key: 'turn:t3', outcome: 'completed', sessionId: 's1' });
+});
+
 test('编排只从活动态转入终态时产生一次结果信号，重复终态和取消不提醒', () => {
   const tracker = new TaskResultTracker();
   const event = status => ({

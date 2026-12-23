@@ -19,6 +19,8 @@ interface TurnWorkers {
   failed: boolean;
   /** 主 Agent 已结束而在等 Worker：最后一个 Worker 落定时要发出的轮次结果。 */
   deferred?: TaskResultSignal;
+  /** 用户已停止整个会话：本轮 Worker 随后落定不汇总，也不产生结果信号。 */
+  stopped?: boolean;
 }
 
 /**
@@ -37,6 +39,19 @@ export class TaskResultTracker {
     return sessionId + '/' + turnId;
   }
 
+  /**
+   * 用户停止整个会话：撤销这个会话所有等待汇总的轮次结果。被取消的 Worker 随后落定时不产生结果信号，
+   * 与主动停止的轮次一样不提醒；只取消单个 Worker 不走这里，其余 Worker 落定后照常汇总。
+   */
+  stopSession(sessionId: string) {
+    const prefix = sessionId + '/';
+    for (const [key, workers] of this.turnWorkers) {
+      if (!key.startsWith(prefix)) continue;
+      workers.stopped = true;
+      workers.deferred = undefined;
+    }
+  }
+
   /** 主轮结束：本轮仍有未落定的 Worker 时先挂起，最后一个 Worker 落定时再汇总。 */
   private settleTurn(sessionId: string, turnId: string, outcome: 'completed' | 'failed'): TaskResultSignal | undefined {
     const key = this.turnKey(sessionId, turnId);
@@ -46,6 +61,8 @@ export class TaskResultTracker {
       this.turnWorkers.delete(key);
       return signal;
     }
+    // 用户已停止：本轮不再汇总，等 Worker 落定后静默清理。
+    if (workers.stopped) return undefined;
     workers.deferred = signal;
     workers.failed ||= outcome === 'failed';
     return undefined;

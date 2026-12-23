@@ -444,7 +444,9 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       // 旧客户端不带请求体；新版带上预期轮次，迟到的停止不会波及后来启动的轮次。
       const { turnId } = await readBody(req, schemas.sessionAbort);
       store.session(id);
-      if (turnId && (agent.activeTurnId(id) ?? pipeline.activeTurnId(id) ?? dag?.activeTurnId(id)) !== turnId) {
+      const activeTurn = agent.activeTurnId(id) ?? pipeline.activeTurnId(id) ?? dag?.activeTurnId(id);
+      // 主 Agent 已结束而后台 Worker 仍在运行：这些 Worker 所属的轮次同样可以被停止。
+      if (turnId && activeTurn !== turnId && !(!activeTurn && agent.hasBackgroundTasks(id, turnId))) {
         throw new ApiError(40901, '当前轮次已变化，没有发送停止请求', 'TURN_CHANGED');
       }
       if (pipeline.hasActiveRun(id)) {

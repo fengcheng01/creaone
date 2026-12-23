@@ -138,6 +138,8 @@ export class SessionRouter {
   private readonly externalSessionContinuity?: ExternalSessionContinuity;
   private readonly onCapabilitiesChanged?: (id: string, turnId: string) => void;
   private readonly onSettled?: (id: string) => void;
+  /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
+  private readonly onBackgroundStop?: (id: string, masterRunning: boolean) => void;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -146,10 +148,12 @@ export class SessionRouter {
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
+    onBackgroundStop?: (id: string, masterRunning: boolean) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
   }) {
     this.onSettled = options.onSettled;
+    this.onBackgroundStop = options.onBackgroundStop;
     this.onCapabilitiesChanged = options.onCapabilitiesChanged;
     this.store = options.store;
     this.writer = options.writer;
@@ -1605,14 +1609,27 @@ export class SessionRouter {
     return this.native.loop.compactSession(id, input);
   }
 
-  /** 停止当前轮次及其派生的协同任务；指定 turnId 时该轮已变化则不停止其他轮次。 */
+  /** 指定轮次是否仍有后台 Worker 在运行或排队；不带轮次时看整个会话。 */
+  hasBackgroundTasks(id: string, turnId?: string) {
+    return this.orchestrator?.hasActiveTasks(id, turnId) ?? false;
+  }
+
+  /**
+   * 停止当前轮次及其派生的协同任务；指定 turnId 时该轮已变化则不停止其他轮次。
+   * 主 Agent 已结束、只剩后台 Worker 时没有“轮次已中止”事件来撤销轮次结果和暂停队列：
+   * 必须先登记停止意图并暂停队列，再取消 Worker，否则最后一个 Worker 落定会发出完成通知并自动推进队列。
+   * 只取消单个 Worker 不经这里，其余 Worker 落定后照常汇总。
+   */
   async abort(id: string, turnId?: string) {
     const current = this.active.get(id);
     const turn = turnId && current?.turnId !== turnId ? undefined : current;
-    if (turnId && !turn) return false;
-    const aborted = Boolean(turn && !turn.controller.signal.aborted) || Boolean(this.orchestrator?.hasActiveTasks(id));
-    if (turn && !turn.controller.signal.aborted) this.native.loop.usage?.markStopping(id, turn.turnId);
+    // 指定的轮次已没有运行中的主 Agent：它的后台 Worker 仍在时照样停止。
+    if (turnId && !turn && !this.orchestrator?.hasActiveTasks(id, turnId)) return false;
+    const masterRunning = Boolean(turn && !turn.controller.signal.aborted);
+    const aborted = masterRunning || this.hasBackgroundTasks(id);
+    if (turn && masterRunning) this.native.loop.usage?.markStopping(id, turn.turnId);
     turn?.controller.abort();
+    if (this.hasBackgroundTasks(id)) this.onBackgroundStop?.(id, masterRunning);
     await this.orchestrator?.abortSessionTasks(id);
     return aborted;
   }

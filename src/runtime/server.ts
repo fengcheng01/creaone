@@ -457,6 +457,12 @@ export async function startRuntime({
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
     onSettled: id => advanceSession(id),
+    // 停止后台 Worker 前先登记停止意图：落定后不发完成通知。主 Agent 仍在运行时，队列由它的
+    // “轮次已中止”事件暂停；只有主 Agent 已结束、没有这个事件时才在这里先暂停队列，落定后不自动推进。
+    onBackgroundStop: (id, masterRunning) => {
+      taskResults.stopSession(id);
+      if (!masterRunning) queues.pause(id, '后台子 Agent 已停止，请手动继续');
+    },
   });
   const pipeline = new WorkflowPipelineEngine({
     store, registry, orchestrator, publish: publishAll, island, titles, attachments, sharedModels,

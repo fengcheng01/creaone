@@ -79,9 +79,11 @@ async function setup(t, { respond, master, git } = {}) {
   });
   const { baseUrl, token } = runtime.config;
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+  })).json();
   const api = async (path, method = 'GET', body) => {
-    const response = await fetch(baseUrl + path, { method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
-    const result = await response.json();
+    const result = await request(path, method, body);
     assert.equal(result.code, 0, JSON.stringify(result));
     return result.data;
   };
@@ -114,7 +116,7 @@ async function setup(t, { respond, master, git } = {}) {
     assert.ok(terminal, '轮次未结束');
     return terminal;
   };
-  return { api, route, live, waitTerminal, sleep, project, runtime, sessionId: session.id };
+  return { api, request, route, live, waitTerminal, sleep, project, runtime, sessionId: session.id };
 }
 
 const isWorker = body => body.messages[0]?.role === 'system' && body.messages[0].content.includes('你是独立 Worker');
@@ -604,6 +606,151 @@ test('内置 Worker 的 Token 用量逐步累计：经 Worker 回调上报并写
   for (const event of background.events.filter(item => item.type === 'task_progress' && item.data.usage)) {
     assert.ok([1280, 2560].includes(event.data.usage.inputTokens), JSON.stringify(event.data.usage));
   }
+});
+
+/** 外部主 Agent 派出若干内置 Worker 后立即退出；Worker 由假模型扣住，直到测试放行或被取消。 */
+async function setupEarlyExit(t, roles = ['调研']) {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let startedCount = 0;
+  let dispatched = false;
+  const context = await setup(t, {
+    respond: async ({ body, write, res }) => {
+      if (!isWorker(body)) return false;
+      if (++startedCount === roles.length) started.resolve();
+      await release.promise;
+      if (res.destroyed) return 'hold';
+      write({ content: '调研结论' }, 'stop');
+      return true;
+    },
+    master: async (request, callbacks) => {
+      if (dispatched) {
+        callbacks.emit('text_delta', { delta: '完成' });
+        return true;
+      }
+      dispatched = true;
+      const mcp = mcpClient(request.mcpServers[ORCHESTRATOR_MCP_NAME]);
+      await mcp.open();
+      for (const role of roles) {
+        const result = await mcp.call('tools/call', { name: 'dispatch_task', arguments: {
+          workerHarness: 'creaone-native', role, taskPrompt: '总结项目现状',
+        } });
+        assert.equal(result.result.isError, undefined, JSON.stringify(result));
+      }
+      await started.promise;
+      callbacks.emit('text_delta', { delta: '已派发' });
+      return true;
+    },
+  });
+  const results = [];
+  context.runtime.subscribeActivity(change => { if (change.taskResult) results.push(change.taskResult); });
+  const background = await context.live();
+  const startedTurn = await context.api(context.route + '/messages', 'POST', { harnessId: 'codex', content: '帮我调研' });
+  const terminal = await waitTerminalEvents(background, startedTurn.turnId);
+  assert.equal(terminal.data.awaitingWorkers, true, '主 Agent 在 Worker 落定前退出');
+  // 排队一条消息：它在 Worker 全部落定后才会被自动发送。
+  await context.api(context.route + '/queue', 'POST', { content: '排队等 Worker 结束' });
+  assert.equal(background.events.filter(event => event.type === 'turn_started').length, 1);
+  return { ...context, results, background, turnId: startedTurn.turnId, release: () => release.resolve() };
+}
+
+test('主 Agent 提前退出后停止整个会话：Worker 落定为已取消，不发完成通知，队列保持暂停不自动推进', { timeout: 40_000 }, async t => {
+  const { api, route, results, background, release } = await setupEarlyExit(t);
+  assert.deepEqual(await api(route + '/abort', 'POST', {}), { aborted: true });
+  await until(() => background.events.some(event => event.type === 'task_completed'), 20_000);
+  assert.equal((await api(route + '/tasks'))[0].status, 'cancelled');
+  assert.deepEqual(results, [], '主动停止不产生任务完成通知');
+  const queue = await api(route + '/queue');
+  assert.equal(queue.items.length, 1, '排队消息保留');
+  assert.ok(queue.paused, '停止后队列应保持暂停，等待用户确认');
+  await sleep(400);
+  assert.equal(background.events.filter(event => event.type === 'turn_started').length, 1, '没有自动发送下一条');
+  assert.deepEqual(results, [], '落定之后也不会补发通知');
+  release();
+  // 用户确认后手动继续：排队消息才发送。
+  await api(route + '/queue', 'PATCH', { revision: queue.revision, op: 'resume' });
+  await until(() => background.events.filter(event => event.type === 'turn_started').length === 2, 20_000);
+  await background.stop();
+});
+
+test('主 Agent 提前退出后带预期轮次停止：轮次已没有主 Agent 但后台 Worker 仍属于它，照样停止', { timeout: 40_000 }, async t => {
+  const { api, request, route, results, background, turnId, release } = await setupEarlyExit(t);
+  assert.deepEqual(await api(route + '/abort', 'POST', { turnId }), { aborted: true });
+  await until(() => background.events.some(event => event.type === 'task_completed'), 20_000);
+  assert.equal((await api(route + '/tasks'))[0].status, 'cancelled');
+  assert.deepEqual(results, []);
+  assert.ok((await api(route + '/queue')).paused);
+  // 已经没有任何后台任务：带同一轮次再次停止按“轮次已变化”拒绝，不会波及之后的新轮次。
+  assert.equal((await request(route + '/abort', 'POST', { turnId })).code, 40901);
+  release();
+  await background.stop();
+});
+
+test('单独取消某个 Worker 不等同于停止整轮：其余 Worker 继续，全部落定后照常汇总并自动推进队列', { timeout: 40_000 }, async t => {
+  const { api, route, results, background, turnId, sessionId, release } = await setupEarlyExit(t, ['调研', '审测']);
+  const tasks = await api(route + '/tasks');
+  assert.equal(tasks.length, 2);
+  const cancelled = await api(route + '/tasks/' + tasks[0].id + '/cancel', 'POST', {});
+  assert.equal(cancelled.cancelled, true);
+  await until(() => background.events.filter(event => event.type === 'task_completed').length === 1, 20_000);
+  assert.equal((await api(route + '/tasks')).filter(task => task.status === 'running').length, 1, '另一个 Worker 不受影响');
+  assert.deepEqual(results, [], '仍有 Worker 运行，不产生轮次结果');
+  assert.equal((await api(route + '/queue')).paused, null, '单独取消不暂停队列');
+  assert.equal(background.events.filter(event => event.type === 'turn_started').length, 1);
+  release();
+  await until(() => background.events.filter(event => event.type === 'task_completed').length === 2, 20_000);
+  await until(() => results.length >= 1, 10_000);
+  // 单独取消的 Worker 不改写结果：这一轮按主 Agent 的结果汇总一次，随后队列自动推进。
+  assert.deepEqual(results[0], { key: 'turn:' + turnId, outcome: 'completed', sessionId });
+  await until(() => background.events.filter(event => event.type === 'turn_started').length === 2, 20_000);
+  assert.equal(background.events.filter(event => event.type === 'turn_started')[1].data.turnId !== turnId, true, '排队消息已自动发送');
+  await background.stop();
+});
+
+test('主 Agent 仍在运行时停止：后台 Worker 一并取消且不发通知，队列仍由轮次中止事件按原有原因暂停', { timeout: 40_000 }, async t => {
+  const workerStarted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let masterHeld = false;
+  const { api, route, live, waitTerminal, runtime } = await setup(t, {
+    respond: async ({ body, write, res }) => {
+      if (isWorker(body)) {
+        workerStarted.resolve();
+        await release.promise;
+        if (res.destroyed) return 'hold';
+        write({ content: '调研结论' }, 'stop');
+        return true;
+      }
+      if (!isMaster(body)) return false;
+      if (!body.messages.some(message => message.role === 'tool')) {
+        writeToolCalls(write, ['orchestrator_dispatch_task', {
+          workerHarness: 'creaone-native', role: '调研', taskPrompt: '总结项目现状',
+        }]);
+        return true;
+      }
+      // 主 Agent 等 Worker 期间模型请求一直不返回，直到用户停止。
+      masterHeld = true;
+      return 'hold';
+    },
+  });
+  const results = [];
+  runtime.subscribeActivity(change => { if (change.taskResult) results.push(change.taskResult); });
+  const background = await live();
+  const started = await api(route + '/messages', 'POST', { content: '调研并汇报' });
+  await workerStarted.promise;
+  await until(() => masterHeld, 10_000);
+  await api(route + '/queue', 'POST', { content: '排队' });
+  assert.deepEqual(await api(route + '/abort', 'POST', { turnId: started.turnId }), { aborted: true });
+  const terminal = await waitTerminal(started.turnId);
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(terminal.payload.finishReason, 'aborted');
+  await until(() => background.events.some(event => event.type === 'task_completed'), 20_000);
+  assert.equal((await api(route + '/tasks'))[0].status, 'cancelled');
+  assert.deepEqual(results, [], '主动停止不产生任务完成通知');
+  assert.equal((await api(route + '/queue')).paused, '上一轮已停止', '队列暂停原因保持原有口径');
+  await sleep(300);
+  assert.equal(background.events.filter(event => event.type === 'turn_started').length, 1, '没有自动发送下一条');
+  release.resolve();
+  await background.stop();
 });
 
 test('single 模式下外部引擎的 MCP 只暴露会话回查，调用派单工具直接拒绝', { timeout: 30_000 }, async t => {
