@@ -155,7 +155,7 @@ jobs:
           else
             git fetch --no-tags origin "refs/tags/v$TARGET_VERSION:refs/tags/v$TARGET_VERSION"
             node scripts/release-policy.mjs tag --tag "v$TARGET_VERSION" --sha "$TARGET_SHA"
-            node scripts/release-notes.mjs "v$TARGET_VERSION" > release-notes.md
+            GITHUB_REF_NAME="v$TARGET_VERSION" node scripts/release-notes.mjs "v$TARGET_VERSION" > release-notes.md
           fi
       - name: 在受保护作业中生成并验证正式签名清单
         env:
