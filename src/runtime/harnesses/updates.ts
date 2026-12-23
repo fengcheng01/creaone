@@ -4,6 +4,7 @@ import { join, sep } from 'node:path';
 import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import type { HarnessInfo, HarnessUpgradeInfo, HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
+import { classifyCliLaunchFailure, cliLaunchFailureDescription } from './cli-launch.ts';
 import { cliVersion } from './cli-version.ts';
 import { agentPackage } from './install.ts';
 
@@ -165,16 +166,43 @@ export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprob
     if (prefix.exitCode !== 0 || !root || !matches) throw new ApiError(40001, '当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道');
   }
   const execArgs = plan.method === 'npm' ? [...args, '--ignore-scripts'] : args;
-  const result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
-    agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
-  const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
-  if (result.timedOut || result.exitCode !== 0) {
-    throw new ApiError(50001, result.timedOut ? '升级超时，请重新检查版本' : '升级失败：' + (output || result.exitCode));
+  let result;
+  try {
+    result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
+      agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
+  } catch (error) {
+    signal.throwIfAborted();
+    const failure = classifyCliLaunchFailure({ error }) ?? {
+      kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
+    };
+    throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
   }
-  const harness = await reprobe();
+  const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
+  if (result.timedOut) throw new ApiError(50001, '升级超时，请重新检查版本');
+  if (result.exitCode !== 0) {
+    const failure = classifyCliLaunchFailure(result);
+    if (failure && failure.kind !== 'unknown') {
+      throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
+    }
+    throw new ApiError(50001, '升级失败：' + (output || result.exitCode));
+  }
+  let harness: HarnessInfo;
+  try {
+    harness = await reprobe();
+  } catch (error) {
+    signal.throwIfAborted();
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ApiError(50001, '升级命令已完成，但升级后启动检查失败：' + detail);
+  }
+  if (harness.available === false) {
+    throw new ApiError(50001, '升级后启动检查失败：' + (harness.reason || '升级后的入口无法启动'));
+  }
   const version = cliVersion(harness.version);
   if (!version || compareVersions(version, info.latestVersion) < 0) {
-    throw new ApiError(50001, '升级后仍未检测到目标版本 ' + info.latestVersion + '，请核对实际启动路径和安装渠道');
+    throw new ApiError(50001,
+      '升级后仍未检测到目标版本 ' + info.latestVersion +
+      (harness.version ? '（实际启动版本 ' + harness.version + '）' : '') +
+      '，当前可用入口为 ' + (harness.executablePath || h.executablePath));
   }
   const installed: HarnessInstallResult = { installed: true, command: plan.command, output, executablePath: harness.executablePath };
   return { result: installed, harness };

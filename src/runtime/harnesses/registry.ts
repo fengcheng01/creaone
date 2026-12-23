@@ -2,10 +2,10 @@ import { accessSync, constants, readFileSync, realpathSync, statSync } from 'nod
 import { access, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { extname, isAbsolute, join, resolve } from 'node:path';
-import { within } from '../../platform/paths.ts';
+import { expandHostPath, within } from '../../platform/paths.ts';
 import {
   agentCliEnvironment, agentCliEnvironmentAsync, cliCandidateEntries, cliCandidateEntriesAsync, refreshAgentCliEnvironment,
-  resolveCliExecutable, resolveCliExecutableAsync, runProcess, withFsTimeout,
+  resolveCliExecutable, runProcess, withFsTimeout,
   type AgentCliEnvironmentOptions,
 } from '../../platform/process.ts';
 import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
@@ -14,6 +14,7 @@ import type {
 } from '../../shared/contract.ts';
 import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
+import { classifyCliLaunchFailure, cliLaunchFailureReason, type CliLaunchFailure } from './cli-launch.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import { ompForeignPiEntryMessage, ompMessages, ompVersionFromOutput } from './omp-acp.ts';
 import type { HarnessAdapter } from './types.ts';
@@ -226,51 +227,51 @@ export class HarnessRegistry {
 
   private async cacheFingerprintAsync(id: HarnessId, config: HarnessRuntimeConfig): Promise<string> {
     const timeoutMs = this.fsTimeoutMs;
-    const executable = id === NATIVE_HARNESS ? null : await this.resolveHarnessExecAsync(id, config);
+    const executables = id === NATIVE_HARNESS
+      ? []
+      : this.options.resolveExecutableAsync
+        ? [await this.resolveHarnessExecAsync(id, config)].filter((value): value is string => Boolean(value))
+        : await resolveHarnessExecutableCandidatesAsync(id, config, {}, timeoutMs);
     const adapter = this.adapters.get(id);
     const nativeConfig = id === NATIVE_HARNESS
       ? ''
       : adapter?.nativeConfigRevisionAsync
         ? await adapter.nativeConfigRevisionAsync(config, timeoutMs)
         : adapter?.nativeConfigRevision?.(config) ?? '';
-    let stamp = '';
-    if (executable) {
+    const stamps = await Promise.all(executables.map(async executable => {
       try {
         const info = await withFsTimeout(stat(executable), timeoutMs);
-        stamp = `${info.size}:${info.mtimeMs}`;
+        return `${info.size}:${info.mtimeMs}`;
       } catch {
-        stamp = 'missing';
+        return 'missing';
       }
-    }
+    }));
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
     const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
       this.options.sharedModelReady?.(id, config));
-    const piCandidates = id === 'pi' && !config.executablePath?.trim() && !config.installedExecutablePath?.trim()
-      ? await cliCandidateEntriesAsync('pi', process.env, {}, timeoutMs)
-      : null;
-    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady, piCandidates]);
+    return JSON.stringify([
+      VERSION, process.platform, id, stableValue(config), executables, stamps, nativeConfig, sharedReady,
+    ]);
   }
 
   private cacheFingerprint(id: HarnessId, config: HarnessRuntimeConfig) {
-    const executable = id === NATIVE_HARNESS ? null : resolveHarnessExecutable(id, config);
+    const executables = id === NATIVE_HARNESS ? [] : resolveHarnessExecutableCandidates(id, config);
     const nativeConfig = id === NATIVE_HARNESS ? '' : this.adapters.get(id)?.nativeConfigRevision?.(config) ?? '';
-    let stamp = '';
-    if (executable) {
+    const stamps = executables.map(executable => {
       try {
         const info = statSync(executable);
-        stamp = `${info.size}:${info.mtimeMs}`;
+        return `${info.size}:${info.mtimeMs}`;
       } catch {
-        stamp = 'missing';
+        return 'missing';
       }
-    }
+    });
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
     const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
       this.options.sharedModelReady?.(id, config));
-    // Pi 自动解析会在 PATH 中跳过 OMP 别名；把候选顺序纳入指纹，避免 PATH 变更后沿用旧缓存。
-    const piCandidates = id === 'pi' && !config.executablePath?.trim() && !config.installedExecutablePath?.trim()
-      ? cliCandidateEntries('pi')
-      : null;
-    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady, piCandidates]);
+    // 把完整候选顺序与磁盘状态纳入指纹，首个入口损坏时新增的可用安装路径也会触发复检。
+    return JSON.stringify([
+      VERSION, process.platform, id, stableValue(config), executables, stamps, nativeConfig, sharedReady,
+    ]);
   }
 
   private restoreContextWindowsFromRecord(id: HarnessId, record: HarnessProbeCacheRecord) {
@@ -795,10 +796,11 @@ function isExcludedPath(candidate: string, excludedRoots?: readonly string[]): b
 }
 
 function canonicalExistingExecutable(candidate: string): string | null {
-  if (!isAbsolute(candidate)) return null;
+  const expanded = expandHostPath(candidate);
+  if (!isAbsolute(expanded)) return null;
   const isWindows = process.platform === 'win32';
   try {
-    const file = realpathSync.native(candidate);
+    const file = realpathSync.native(expanded);
     if (isWindows && !/^(?:\.exe|\.cmd|\.bat)$/iu.test(extname(file))) return null;
     if (!statSync(file).isFile()) return null;
     accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
@@ -887,11 +889,16 @@ export async function resolveVerifiedPiExecutable(
   return null;
 }
 
-async function ompInstallDirEntryAsync(env: NodeJS.ProcessEnv = process.env, timeoutMs = 1_500): Promise<string | null> {
+async function ompInstallDirEntriesAsync(
+  env: NodeJS.ProcessEnv = process.env,
+  excludedRoots?: readonly string[],
+  timeoutMs = 1_500,
+): Promise<string[]> {
   const isWindows = process.platform === 'win32';
   const entries = isWindows
     ? ['omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat']
     : ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
+  const result: string[] = [];
   for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
     if (!base) continue;
     for (const name of entries) {
@@ -899,29 +906,31 @@ async function ompInstallDirEntryAsync(env: NodeJS.ProcessEnv = process.env, tim
       try {
         const file = await withFsTimeout(realpath(candidate), timeoutMs);
         if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
+        if (isExcludedPath(file, excludedRoots)) continue;
         const info = await withFsTimeout(stat(file), timeoutMs);
         if (!info.isFile()) continue;
         await withFsTimeout(access(file, isWindows ? constants.F_OK : constants.X_OK), timeoutMs);
-        return file;
+        if (!result.includes(file)) result.push(file);
       } catch {
         // 超时或不可访问，继续下一个候选。
       }
     }
   }
-  return null;
+  return result;
 }
 
-async function agyInstallDirEntryAsync(
+async function agyInstallDirEntriesAsync(
   env: NodeJS.ProcessEnv = process.env,
   excludedRoots?: readonly string[],
   timeoutMs = 1_500,
-): Promise<string | null> {
+): Promise<string[]> {
   const isWindows = process.platform === 'win32';
   const entries = isWindows
     ? ['agy.exe', 'agy.cmd', 'agy.bat']
     : ['agy', 'agy.exe', 'agy.cmd', 'agy.bat'];
   const base = env.LOCALAPPDATA;
-  if (!base) return null;
+  if (!base) return [];
+  const result: string[] = [];
   for (const name of entries) {
     const candidate = join(base, 'agy', 'bin', name);
     try {
@@ -931,12 +940,69 @@ async function agyInstallDirEntryAsync(
       const info = await withFsTimeout(stat(file), timeoutMs);
       if (!info.isFile()) continue;
       await withFsTimeout(access(file, isWindows ? constants.F_OK : constants.X_OK), timeoutMs);
-      return file;
+      if (!result.includes(file)) result.push(file);
     } catch {
       // 超时或不可访问，继续下一个候选。
     }
   }
-  return null;
+  return result;
+}
+
+async function canonicalHarnessCandidate(
+  raw: string,
+  options: AgentCliEnvironmentOptions,
+  timeoutMs: number,
+  requireExecutable: boolean,
+): Promise<string | null> {
+  const candidate = expandHostPath(raw.trim());
+  if (!candidate || !isAbsolute(candidate)) return null;
+  try {
+    const file = await withFsTimeout(realpath(candidate), timeoutMs);
+    if (process.platform === 'win32' && !/^(?:\.exe|\.cmd|\.bat)$/iu.test(extname(file))) return null;
+    if (isExcludedPath(file, options.excludedRoots)) return null;
+    const info = await withFsTimeout(stat(file), timeoutMs);
+    if (!info.isFile()) return null;
+    if (requireExecutable) {
+      await withFsTimeout(access(file, process.platform === 'win32' ? constants.F_OK : constants.X_OK), timeoutMs);
+    }
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 按实际启动顺序枚举所有安装入口。自动探测会保留 PATH 中后续候选和产品专属安装目录；
+ * 手动路径与安装器确认的入口仍只返回指定的单一路径，绝不静默切换到同名旧程序。
+ */
+export async function resolveHarnessExecutableCandidatesAsync(
+  id: HarnessId,
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+  timeoutMs = 1_500,
+  requireExecutable = true,
+): Promise<string[]> {
+  const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
+  const configured = config?.executablePath?.trim() || config?.installedExecutablePath?.trim();
+  if (configured) {
+    const resolved = await canonicalHarnessCandidate(configured, options, timeoutMs, requireExecutable);
+    return resolved ? [resolved] : [];
+  }
+  const commandPath = expandHostPath(command);
+  const entries = isAbsolute(commandPath)
+    ? [commandPath]
+    : await cliCandidateEntriesAsync(command, process.env, options, timeoutMs);
+  if (command === 'omp') {
+    entries.push(...await ompInstallDirEntriesAsync(process.env, options.excludedRoots, timeoutMs));
+  } else if (command === 'agy') {
+    entries.push(...await agyInstallDirEntriesAsync(process.env, options.excludedRoots, timeoutMs));
+  }
+  const resolved: string[] = [];
+  for (const entry of entries) {
+    const candidate = await canonicalHarnessCandidate(entry, options, timeoutMs, requireExecutable);
+    if (candidate && !resolved.includes(candidate)) resolved.push(candidate);
+  }
+  return resolved;
 }
 
 export async function resolveHarnessExecutableAsync(
@@ -945,21 +1011,39 @@ export async function resolveHarnessExecutableAsync(
   options: AgentCliEnvironmentOptions = {},
   timeoutMs = 1_500,
 ): Promise<string | null> {
+  return (await resolveHarnessExecutableCandidatesAsync(id, config, options, timeoutMs))[0] ?? null;
+}
+
+export function resolveHarnessExecutableCandidates(
+  id: HarnessId,
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+): string[] {
   const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
-  if (config?.executablePath?.trim()) {
-    return resolveCliExecutableAsync(command, config.executablePath, process.env, options, timeoutMs);
+  // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
+  const configured = config?.executablePath?.trim() || config?.installedExecutablePath?.trim();
+  if (configured) {
+    const file = canonicalExistingExecutable(configured);
+    return file && !isExcludedPath(file, options.excludedRoots) ? [file] : [];
   }
-  if (config?.installedExecutablePath?.trim()) {
-    return resolveCliExecutableAsync(command, config.installedExecutablePath, process.env, options, timeoutMs);
+  const commandPath = expandHostPath(command);
+  const entries = isAbsolute(commandPath)
+    ? [commandPath]
+    : cliCandidateEntries(command, process.env, options);
+  if (command === 'omp') {
+    const fallback = ompInstallDirEntry(process.env);
+    if (fallback) entries.push(fallback);
+  } else if (command === 'agy') {
+    const fallback = agyInstallDirEntry(process.env, options.excludedRoots);
+    if (fallback) entries.push(fallback);
   }
-  return (
-    (await resolveCliExecutableAsync(command, '', process.env, options, timeoutMs)) ??
-    (command === 'omp'
-      ? await ompInstallDirEntryAsync(process.env, timeoutMs)
-      : command === 'agy'
-        ? await agyInstallDirEntryAsync(process.env, options.excludedRoots, timeoutMs)
-        : null)
-  );
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    const file = canonicalExistingExecutable(entry);
+    if (!file || isExcludedPath(file, options.excludedRoots) || candidates.includes(file)) continue;
+    candidates.push(file);
+  }
+  return candidates;
 }
 
 export function resolveHarnessExecutable(
@@ -967,18 +1051,7 @@ export function resolveHarnessExecutable(
   config?: HarnessRuntimeConfig,
   options: AgentCliEnvironmentOptions = {},
 ) {
-  const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
-  // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
-  if (config?.executablePath?.trim()) return resolveCliExecutable(command, config.executablePath, process.env, options);
-  if (config?.installedExecutablePath?.trim()) return resolveCliExecutable(command, config.installedExecutablePath, process.env, options);
-  return (
-    resolveCliExecutable(command, '', process.env, options) ??
-    (command === 'omp'
-      ? ompInstallDirEntry()
-      : command === 'agy'
-        ? agyInstallDirEntry(process.env, options.excludedRoots)
-        : null)
-  );
+  return resolveHarnessExecutableCandidates(id, config, options)[0] ?? null;
 }
 
 export function modelOptions(models: HarnessModelOption[], defaultModel: string) {
@@ -1027,22 +1100,25 @@ export async function probeCli(
 ): Promise<HarnessInfo> {
   const configuredPath = config.executablePath ?? '';
   const manual = Boolean(config.executablePath?.trim());
-  const resolved = await resolveHarnessExecutableAsync(adapter.id, { ...config, command }, {}, timeoutMs);
-  const candidates: string[] = resolved ? [resolved] : [];
+  const pinned = Boolean(config.executablePath?.trim() || config.installedExecutablePath?.trim());
+  const candidates = await resolveHarnessExecutableCandidatesAsync(
+    adapter.id, { ...config, command }, {}, timeoutMs, false,
+  );
   let output = '';
-  // 自动探测会枚举 PATH 里的所有候选（含不存在的路径）。只有确认磁盘上存在文件却启动失败，
-  // 才算“找到了但不能运行”，不能因为没拿到版本号就退化成“未找到”。
-  let brokenCandidate: string | null = null;
   let emptyCandidate: string | null = null;
   let foreignReason: string | undefined;
   let adopted: string | null = null;
-  const existingFileAsync = async (target: string) => {
-    try {
-      return (await withFsTimeout(stat(target), timeoutMs)).isFile();
-    } catch {
-      return false;
-    }
+  const failedCandidates: Array<{ target: string; failure: CliLaunchFailure; priority: number }> = [];
+  const rememberFailure = (target: string, failure: CliLaunchFailure) => {
+    const priority = failure.kind === 'security' ? 5
+      : failure.kind === 'permission' ? 4
+        : failure.kind === 'environment' ? 3
+          : failure.kind === 'timeout' ? 2 : 1;
+    failedCandidates.push({ target, failure, priority });
   };
+  const failedCandidate = () => failedCandidates.reduce<(typeof failedCandidates)[number] | null>(
+    (best, entry) => (!best || entry.priority > best.priority ? entry : best), null,
+  );
   const inspect = async (target: string): Promise<boolean> => {
     try {
       const cliEnv = await agentCliEnvironmentAsync(process.env, {}, timeoutMs);
@@ -1053,52 +1129,45 @@ export async function probeCli(
         return Boolean(output);
       }
       output = '';
-      if (result.exitCode === 126 || result.exitCode === 127 || await existingFileAsync(target)) {
-        brokenCandidate ??= target;
-      }
+      rememberFailure(target, classifyCliLaunchFailure(result) ?? {
+        kind: 'unknown', detail: '', exitCode: result.exitCode, signal: result.signal,
+      });
       return false;
     } catch (error) {
       signal.throwIfAborted();
       output = '';
-      const code = (error as NodeJS.ErrnoException)?.code;
-      // 脚本解释器缺失时 spawn 报 ENOENT，但脚本本身是存在的；路径不存在则只是普通未命中。
-      if (code === 'EACCES' || code === 'ENOEXEC' || (code === 'ENOENT' && await existingFileAsync(target))) {
-        brokenCandidate ??= target;
-      }
+      rememberFailure(target, classifyCliLaunchFailure({ error }) ?? {
+        kind: 'unknown', detail: error instanceof Error ? error.message : String(error),
+      });
       return false;
     }
   };
-  const canonicalAsync = async (value: string) => {
-    try { return await withFsTimeout(realpath(value), timeoutMs); } catch { return resolve(value); }
-  };
-  const seen = new Set(await Promise.all(candidates.map(canonicalAsync)));
+  const seen = new Set(candidates);
   const extend = async () => {
-    if (!identity?.moreCandidates || manual) return;
+    if (!identity?.moreCandidates || pinned) return;
     for (const next of await identity.moreCandidates()) {
-      const key = await canonicalAsync(next);
+      const key = await canonicalHarnessCandidate(next, {}, timeoutMs, false);
+      if (!key) continue;
       if (seen.has(key)) continue;
       seen.add(key);
-      candidates.push(next);
+      candidates.push(key);
     }
   };
-  if (!candidates.length && !manual) await extend();
-  for (let index = 0; index < candidates.length; index++) {
-    if (!await inspect(candidates[index])) {
-      if (index === candidates.length - 1) await extend();
-      continue;
-    }
+  await extend();
+  for (const candidate of candidates) {
+    if (!await inspect(candidate)) continue;
     const foreign = identity?.foreign(output);
     if (foreign !== undefined) {
       foreignReason ??= foreign;
       // 手动路径不静默换：如实报告选错了引擎，由用户切换或改路径。
       if (manual) break;
-      if (index === candidates.length - 1) await extend();
       continue;
     }
-    adopted = candidates[index];
+    adopted = candidate;
     break;
   }
-  const executablePath = adopted ?? (manual ? resolved : brokenCandidate ?? emptyCandidate);
+  const failed = failedCandidate();
+  const executablePath = adopted ?? (pinned ? candidates[0] ?? null : failed?.target ?? emptyCandidate);
   const defaultModel = config.defaultModel ?? '';
   return {
     id: adapter.id, name: adapter.name, capabilities: adapter.capabilities, executablePath, configuredPath, defaultModel,
@@ -1107,10 +1176,10 @@ export async function probeCli(
       ? (!authenticated ? '未检测到引擎登录态' : null)
       : foreignReason !== undefined
         ? manual ? foreignReason
-          : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
+          : failed ? cliLaunchFailureReason(failed.failure)
           : identity?.foreignOnly?.() ?? foreignReason
         : !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
-        : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
+        : failed ? cliLaunchFailureReason(failed.failure)
         : emptyCandidate ? '无法运行引擎，请检查可执行文件'
         : !authenticated ? '未检测到引擎登录态' : null,
     models: modelOptions([], defaultModel), checkedAt: new Date().toISOString(),

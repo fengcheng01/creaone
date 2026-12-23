@@ -138,7 +138,21 @@ export async function handleHarnessesRoutes(ctx: HarnessesRouteContext): Promise
       await registry.withInstallation(id, async () => {
         if (action === 'upgrade') {
           const current = await registry.version(id);
-          send(res, await upgradeHarness(current, shutdownSignal, () => registry.probe(id, true)));
+          const upgraded = await upgradeHarness(current, shutdownSignal, () => registry.probe(id, true));
+          // 只有实际启动与目标版本都验证通过后才更新自动入口。手动路径优先级更高，
+          // 不改写它；升级失败会在落盘前抛出，原入口和用户配置保持不变。
+          if (!current.configuredPath && upgraded.result.executablePath) {
+            if (writer) {
+              await writer.run({
+                type: 'saveInstalledHarnessExecutable',
+                id,
+                executablePath: upgraded.result.executablePath,
+              });
+            } else {
+              store.saveInstalledHarnessExecutable(id, upgraded.result.executablePath);
+            }
+          }
+          send(res, upgraded);
           return;
         }
         // 只有新入口验证成功后才替换。失败、取消或 npm 未产出可执行文件时，

@@ -1190,6 +1190,40 @@ test('OMP 入口解析：优先 PATH 的 omp；只认 omp 安装目录里的 pi 
   assert.equal(good.capabilities.supportsWriteWorker, false);
 });
 
+test('ACP 自动探测跳过无法启动的首个入口，继续验证后续安装路径', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-acp-candidates-')));
+  const firstBin = join(home, 'first-bin');
+  const secondBin = join(home, 'second-bin');
+  mkdirSync(firstBin, { recursive: true });
+  mkdirSync(secondBin, { recursive: true });
+  ompWriteCli(firstBin, 'creaone-acp-candidate', 'process.stderr.write("interpreter unavailable\\n"); process.exit(126);');
+  const working = ompWriteCli(secondBin, 'creaone-acp-candidate',
+    `const { pathToFileURL } = require('node:url');
+import(pathToFileURL(${JSON.stringify(fixture)}).href).catch(error => {
+  console.error(error);
+  process.exit(1);
+});`);
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+  process.env.PATH = [firstBin, secondBin].join(delimiter);
+  process.env.HOME = home;
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const engine = new AcpAdapter({
+    id: 'acp-candidate-test', name: '候选入口测试', command: 'creaone-acp-candidate', args: [],
+  });
+  try {
+    const info = await engine.probe({}, AbortSignal.timeout(15000));
+    assert.equal(info.available, true, info.reason);
+    assert.equal(info.executablePath, realpathSync.native(working));
+    assert.equal(info.version, '1.2.3');
+  } finally {
+    await engine.close();
+  }
+});
+
 test('低版本 OMP 握手失败时提示升级，不去掉受限参数', { timeout: 30000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-old-')));
   mkdirSync(join(home, 'omp'), { recursive: true });

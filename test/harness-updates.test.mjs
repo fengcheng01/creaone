@@ -9,7 +9,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliVersion, zcodeVersion } from '../src/runtime/harnesses/cli-version.ts';
-import { HarnessRegistry } from '../src/runtime/harnesses/registry.ts';
+import { HarnessRegistry, probeCli } from '../src/runtime/harnesses/registry.ts';
 import { compareVersions, coreVersion, checkHarnessUpdates, upgradeHarness } from '../src/runtime/harnesses/updates.ts';
 
 test('coreVersion 提取数字核心版本，compareVersions 正确比较', () => {
@@ -166,6 +166,33 @@ test('更新只运行选定的 CLI，非零退出和版本未变都报错，成�
   const done = await upgradeHarness(harness, signal, async () => ({ ...harness, version: '1.5.31' }));
   assert.equal(done.result.command, 'agy update');
   assert.equal(done.harness.version, '1.5.31');
+});
+
+test('升级命令成功后仍检查实际启动，保留安全拦截分类且不误报检查 Node', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-upgrade-start-')));
+  const win = process.platform === 'win32';
+  const executablePath = join(dir, win ? 'agy.cmd' : 'agy');
+  const harness = { id: 'antigravity', executablePath, version: '1.5.26' };
+  const signal = AbortSignal.timeout(15000);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '1.5.31' }));
+  writeFileSync(executablePath, win
+    ? '@echo off\r\nif "%~1"=="update" exit /b 0\r\necho cannot be opened because the developer cannot be verified 1>&2\r\nexit /b 1\r\n'
+    : '#!/bin/sh\n[ "$1" = update ] && exit 0\necho "cannot be opened because the developer cannot be verified" >&2\nexit 1\n',
+  { mode: 0o755 });
+  await assert.rejects(upgradeHarness(harness, signal, () => probeCli(
+    { id: 'antigravity', name: 'Antigravity', capabilities: {} },
+    'agy',
+    { executablePath },
+    false,
+    signal,
+  )), error => {
+    assert.match(error.message, /升级后启动检查失败/u);
+    assert.match(error.message, /系统安全机制/u);
+    assert.doesNotMatch(error.message, /检查 Node|Node\.js/u);
+    return true;
+  });
+  assert.equal(harness.executablePath, executablePath);
 });
 
 test('npm 升级核对安装前缀，不修改另一份同名 CLI', { skip: process.platform === 'win32' }, async t => {

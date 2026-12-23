@@ -257,3 +257,60 @@ test('自动探测到入口但启动失败时区分未安装与无法启动', ma
   assert.equal(missing.executablePath, null);
   assert.match(missing.reason, /未找到可执行文件/u);
 });
+
+test('自动探测跳过无法启动的首个 CLI，继续验证后续安装入口', macOnly, async (t) => {
+  const home = sandbox(t);
+  const firstBin = join(home, 'first-bin');
+  const secondBin = join(home, 'second-bin');
+  mkdirSync(firstBin, { recursive: true });
+  mkdirSync(secondBin, { recursive: true });
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+  process.env.HOME = home;
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+  });
+  executable(join(firstBin, 'creaone-auto-agent'), '#!/bin/sh\necho "interpreter unavailable" >&2\nexit 126\n');
+  const working = executable(join(secondBin, 'creaone-auto-agent'), '#!/bin/sh\necho "auto-agent 2.4.0"\n');
+  process.env.PATH = [firstBin, secondBin].join(delimiter);
+  const info = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} },
+    'creaone-auto-agent',
+    {},
+    true,
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(info.available, true, info.reason);
+  assert.equal(info.executablePath, realpathSync.native(working));
+  assert.equal(info.version, '2.4.0');
+  assert.equal(info.reason, null);
+});
+
+test('启动失败原因区分 macOS 安全拦截、权限和运行环境，不统一提示检查 Node', macOnly, async (t) => {
+  const home = sandbox(t);
+  const security = executable(join(home, 'security-cli'),
+    '#!/bin/sh\necho "cannot be opened because the developer cannot be verified" >&2\nexit 1\n');
+  const securityInfo = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} }, 'security-cli',
+    { executablePath: security }, false, AbortSignal.timeout(5000),
+  );
+  assert.match(securityInfo.reason, /系统安全机制/u);
+  assert.doesNotMatch(securityInfo.reason, /检查 Node/u);
+
+  const denied = join(home, 'denied-cli');
+  writeFileSync(denied, '#!/bin/sh\necho "denied-cli 1.0.0"\n', { mode: 0o644 });
+  const permissionInfo = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} }, 'denied-cli',
+    { executablePath: denied }, false, AbortSignal.timeout(5000),
+  );
+  assert.match(permissionInfo.reason, /权限不足/u);
+
+  const missingRuntime = executable(join(home, 'missing-runtime'),
+    '#!/usr/bin/env creaone-definitely-missing-interpreter\n');
+  const runtimeInfo = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} }, 'missing-runtime',
+    { executablePath: missingRuntime }, false, AbortSignal.timeout(5000),
+  );
+  assert.match(runtimeInfo.reason, /运行环境/u);
+  assert.doesNotMatch(runtimeInfo.reason, /检查 Node/u);
+});
