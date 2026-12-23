@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -636,6 +636,12 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
           `${file} 的 PowerShell 步骤「${step.name}」必须使用 PowerShell 续行或写成单行，反斜杠续行会导致解析失败`);
       }
     }
+  }
+  for (const file of readdirSync(new URL('../scripts', import.meta.url)).filter(name => name.endsWith('.ps1'))) {
+    const raw = readFileSync(new URL(`../scripts/${file}`, import.meta.url));
+    const hasBom = raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF;
+    assert.ok(hasBom || [...raw].every(byte => byte < 0x80),
+      `scripts/${file} 含非 ASCII 字符时必须带 UTF-8 BOM，否则 Windows PowerShell 5.1 会按本地代码页解析失败`);
   }
 
   const candidateText = readFileSync(

@@ -27,11 +27,11 @@ while ([DateTime]::UtcNow -lt $deadline) {
   Start-Sleep -Milliseconds 100
 }
 if ($handle -eq [IntPtr]::Zero) {
-  throw "未找到进程 $ProcessId 的主窗口"
+  throw "Main window not found for process $ProcessId"
 }
 if (-not [CreaOneWindowRestore]::IsIconic($handle)) {
-  throw "窗口句柄 $handle 尚未进入系统最小化状态"
+  throw "Window handle $handle has not entered the minimized state"
 }
 if (-not [CreaOneWindowRestore]::ShowWindowAsync($handle, 9)) {
-  throw "调用系统恢复窗口失败：$handle"
+  throw "ShowWindowAsync failed to restore window handle $handle"
 }
