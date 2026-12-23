@@ -136,6 +136,22 @@ function blockedPlainTextContext(text: string, start: number): boolean {
 
 const hardDelimiter = /[\s,;!?()[\]{}<>"'`，。；：、！？（）【】《》“”‘’\u3000]/u;
 const asciiPathRun = /[A-Za-z0-9_./\\:~%+@#$&*-]+/gu;
+const pathClause = /[^,;!?，。；：、\n\r]+/gu;
+const MAX_WHITESPACE_PATH_WORDS = 12;
+const pathConnectorWords = new Set([
+  'and', 'or', 'with', 'to', 'for', 'in', 'on', 'at', 'by', 'from',
+  '和', '与', '及', '跟', '同', '或', '以及', '还有', '然后', '并且',
+]);
+
+/** 普通文本候选的最终过滤：省略号后缀、赋值右侧、产品名与 map 代码符号不生成链接。 */
+function plainTextPathAllowed(path: string, text: string, start: number, end: number): boolean {
+  if (text[start - 1] === '…' || text[start - 1] === '⋯') return false;
+  if (blockedPlainTextContext(text, start)) return false;
+  const bare = !path.includes('/') && !path.includes('\\');
+  if (bare && plainTextProductNames.has(path.toLowerCase())) return false;
+  if (bare && looksLikePlainTextMapSymbol(path, text, end)) return false;
+  return true;
+}
 
 function pushReference(
   references: DeliverableReference[],
@@ -147,16 +163,51 @@ function pushReference(
   while (start < end && hardDelimiter.test(text[start])) start++;
   while (end > start && /[.,;:!?]/u.test(text[end - 1])) end--;
   if (end <= start) return;
-  if (plainText && blockedPlainTextContext(text, start)) return;
   const raw = text.slice(start, end);
   const path = deliverablePath(raw);
   if (!path) return;
-  if (plainText) {
-    const bare = !path.includes('/') && !path.includes('\\');
-    if (bare && plainTextProductNames.has(path.toLowerCase())) return;
-    if (bare && looksLikePlainTextMapSymbol(path, text, start + raw.length)) return;
-  }
+  if (plainText && !plainTextPathAllowed(path, text, start, end)) return;
   references.push({ start, end, path, kind: deliverableKind(path) });
+}
+
+/**
+ * 识别包含空格、内部由空白分隔的路径（如 `build/my fw dir/boot.bin`）。
+ * 从首个疑似路径词向后拼接有限的词窗口，只接受最早的完整边界，避免把后缀截成单独链接。
+ */
+function scanWhitespacePaths(text: string, references: DeliverableReference[]) {
+  for (const clause of text.matchAll(pathClause)) {
+    const offset = clause.index!;
+    const words: Array<{ start: number; end: number }> = [];
+    for (const word of clause[0].matchAll(/\S+/gu)) {
+      let start = offset + word.index!;
+      let end = start + word[0].length;
+      while (start < end && hardDelimiter.test(text[start])) start++;
+      while (end > start && hardDelimiter.test(text[end - 1])) end--;
+      if (end > start) words.push({ start, end });
+    }
+    for (let index = 0; index < words.length; index++) {
+      const first = text.slice(words[index].start, words[index].end);
+      if (!/[\\/]/u.test(first) && !deliverablePath(first)) continue;
+      const limit = Math.min(words.length, index + MAX_WHITESPACE_PATH_WORDS);
+      for (let last = index; last < limit; last++) {
+        let joined = true;
+        for (let middle = index + 1; middle < last; middle++) {
+          const word = text.slice(words[middle].start, words[middle].end);
+          if (pathConnectorWords.has(word.toLowerCase()) || deliverablePath(word)) {
+            joined = false;
+            break;
+          }
+        }
+        if (!joined) continue;
+        let end = words[last].end;
+        while (end > words[index].start && /[.,;:!?]/u.test(text[end - 1])) end--;
+        const path = deliverablePath(text.slice(words[index].start, end));
+        if (!path || !plainTextPathAllowed(path, text, words[index].start, end)) continue;
+        references.push({ start: words[index].start, end, path, kind: deliverableKind(path) });
+        break;
+      }
+    }
+  }
 }
 
 function scanQuoted(text: string, references: DeliverableReference[]) {
@@ -211,6 +262,34 @@ function scanWindowsPaths(text: string, references: DeliverableReference[]) {
   }
 }
 
+function scanPlainReferences(text: string): DeliverableReference[] {
+  const found: DeliverableReference[] = [];
+  scanQuoted(text, found);
+  scanWindowsPaths(text, found);
+  scanWhitespacePaths(text, found);
+  for (const match of text.matchAll(asciiPathRun)) {
+    pushReference(found, text, match.index!, match.index! + match[0].length, true);
+  }
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && hardDelimiter.test(text[index])) index++;
+    const start = index;
+    while (index < text.length && !hardDelimiter.test(text[index])) index++;
+    if (index > start) pushReference(found, text, start, index, true);
+  }
+  if (!found.length) return [];
+  // 先按起点升序、同起点更长者优先排序，再线性剔除重叠候选，避免长会话中的平方级遍历。
+  found.sort((left, right) => left.start - right.start || right.end - left.end);
+  const selected: DeliverableReference[] = [];
+  let lastEnd = -1;
+  for (const item of found) {
+    if (item.start < lastEnd) continue;
+    selected.push(item);
+    lastEnd = item.end;
+  }
+  return selected;
+}
+
 /**
  * 从普通 Markdown 文本节点中查找文件与目录引用。
  * 只在点击/渲染阶段使用共享规则，不访问磁盘；候选是否真实存在由后端在点击时校验。
@@ -221,10 +300,12 @@ export function findDeliverableReferences(
 ): DeliverableReference[] {
   if (!text || text.length < 3) return [];
   if (!/[./\\]/u.test(text)) return [];
+  const plain = scanPlainReferences(text);
+  // 表格单元格常直接放一个带空格的路径；但先判断是否存在多个独立路径，
+  // 避免把 "build/a.bin 和 build/b.bin" 整格误当成一个路径。
+  if (!options.allowWhitespacePath || plain.length > 1) return plain;
   const trimmed = text.trim();
-  // 表格单元格常直接放一个带空格的路径，允许把整个单元格当作单个候选；
-  // 正文仍按词切分，避免把整句中文与路径拼成一个不存在的文件。
-  if (options.allowWhitespacePath && trimmed.length >= 3 && !hardDelimiter.test(trimmed[0])) {
+  if (trimmed.length >= 3 && !hardDelimiter.test(trimmed[0])) {
     const wholePath = deliverablePath(trimmed);
     if (wholePath) {
       const bare = !wholePath.includes('/') && !wholePath.includes('\\');
@@ -240,41 +321,5 @@ export function findDeliverableReferences(
       }
     }
   }
-  const found: DeliverableReference[] = [];
-  scanQuoted(text, found);
-  scanWindowsPaths(text, found);
-  // 以标点或换行分隔的独立片段若整段是一个带空格的相对路径，按完整路径识别。
-  for (const clause of text.matchAll(/[^,;!?，。；：、\n\r]+/gu)) {
-    const raw = clause[0];
-    const value = raw.trim();
-    if (!/\s/u.test(value)) continue;
-    const firstToken = value.split(/\s+/u)[0] ?? "";
-    if (!/[\\/]/u.test(firstToken)) continue;
-    const path = deliverablePath(value);
-    if (!path) continue;
-    // 同一片段里以空白分隔多个独立路径（如 "one/a.txt 与 two/a.txt"）时，
-    // 不能把整句当成一个带空格的路径；交给后续逐词扫描分别识别。
-    if (value.split(/\s+/u).filter(token => deliverablePath(token)).length > 1) continue;
-    const leading = raw.length - raw.trimStart().length;
-    const start = clause.index! + leading;
-    found.push({ start, end: start + value.length, path, kind: deliverableKind(path) });
-  }
-  for (const match of text.matchAll(asciiPathRun)) {
-    pushReference(found, text, match.index!, match.index! + match[0].length, true);
-  }
-  let index = 0;
-  while (index < text.length) {
-    while (index < text.length && hardDelimiter.test(text[index])) index++;
-    const start = index;
-    while (index < text.length && !hardDelimiter.test(text[index])) index++;
-    if (index > start) pushReference(found, text, start, index, true);
-  }
-  if (!found.length) return [];
-  found.sort((left, right) => left.start - right.start || right.end - left.end);
-  const selected: DeliverableReference[] = [];
-  for (const item of found) {
-    if (selected.some(existing => item.start < existing.end && item.end > existing.start)) continue;
-    selected.push(item);
-  }
-  return selected;
+  return plain;
 }

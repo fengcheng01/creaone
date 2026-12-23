@@ -25,12 +25,14 @@ test('统一识别正文、列表、表格、行内代码和链接中的固件�
     '- Windows：C:\\Users\\Test User\\fw\\demo.bin',
     '',
     'build/my fw dir/boot.img',
+    '正文中的 build/my fw dir/update.hex 已生成。',
     '',
     '| 文件 | 说明 |',
     '| --- | --- |',
     '| build/out/update.uf2 | 固件 |',
     '| 相对/路径/升级.img | 镜像 |',
     '| A & B/table-cell.map | 映射 |',
+    '| build/a.bin 和 build/b.bin | 两个文件 |',
     '',
     '[发布说明](docs/发布%20说明.md)',
     '[固件目录](build/metalio_s31_wifi_v14/firmware/)',
@@ -55,9 +57,12 @@ test('统一识别正文、列表、表格、行内代码和链接中的固件�
     '资料/测试报告.pdf',
     'C:\\Users\\Test User\\fw\\demo.bin',
     'build/my fw dir/boot.img',
+    'build/my fw dir/update.hex',
     'build/out/update.uf2',
     '相对/路径/升级.img',
     'A & B/table-cell.map',
+    'build/a.bin',
+    'build/b.bin',
     'docs/发布 说明.md',
     'boot.map',
     'build/meta/app.exe',
@@ -67,6 +72,9 @@ test('统一识别正文、列表、表格、行内代码和链接中的固件�
   ];
   for (const item of expected) assert.ok(refs.includes(item), `缺少识别结果：${item}`);
   assert.ok(!refs.some(item => item.includes('与')), '多个路径及其连接词被合并成一个引用');
+  assert.ok(!refs.includes('dir/update.hex'), '带空格路径被截成目录后缀');
+  assert.ok(!refs.includes('build/a.bin 和 build/b.bin'), '表格内多个路径被合并成一个引用');
+  assert.ok(!refs.some(item => item.includes('incremental.bin')), '省略号缩写的后缀不应生成链接');
   for (const ignored of ['secret.bin', 'link.elf', 'Array.map', 'arr.map', 'items.map', 'v1.2.3', '0x0800FC00', 'demo.bin', 'output.bin', 'fw.bin', 'incremental.bin']) {
     assert.ok(!refs.includes(ignored), `误识别：${ignored}`);
   }
@@ -177,6 +185,64 @@ test('裸文件名优先使用同一回复与同一轮的目录上下文，组�
       && error.candidates?.includes(join(root, 'first', 'out', 'same.bin'))
       && error.candidates?.includes(join(root, 'second', 'out', 'same.bin')),
   );
+});
+
+test('回复明确的目录上下文优先于根目录同名文件，多个目录候选必须让用户选择', t => {
+  const { root, home, store, id } = fixture(t);
+  mkdirSync(join(root, 'build', 'out'), { recursive: true });
+  mkdirSync(join(root, 'other', 'out'), { recursive: true });
+  writeFileSync(join(root, 'firmware.bin'), 'stale');
+  const fresh = join(root, 'build', 'out', 'firmware.bin');
+  const other = join(root, 'other', 'out', 'firmware.bin');
+  writeFileSync(fresh, 'fresh');
+  writeFileSync(other, 'other');
+
+  const message = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-priority',
+    content: '产物目录 build/out/，固件 firmware.bin 已生成。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, 'firmware.bin', { messageId: message.id, turnId: 'turn-priority' }).target,
+    fresh,
+  );
+
+  const ambiguousMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-priority-ambiguous',
+    content: '目录 build/out/ 与 other/out/ 都存在 firmware.bin',
+  });
+  assert.throws(
+    () => resolveDeliverable(store, home, id, 'firmware.bin', {
+      messageId: ambiguousMessage.id,
+      turnId: 'turn-priority-ambiguous',
+    }),
+    error => error?.code === 40901 && error.deliverableReason === 'ambiguous'
+      && error.candidates?.includes(fresh) && error.candidates?.includes(other),
+  );
+
+  writeFileSync(join(root, 'root-only.bin'), 'root');
+  const fallbackMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-priority-fallback',
+    content: '已检查目录 build/none/。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, 'root-only.bin', {
+      messageId: fallbackMessage.id,
+      turnId: 'turn-priority-fallback',
+    }).target,
+    join(root, 'root-only.bin'),
+  );
+});
+
+test('大量引用扫描保持线性去重且结果完整', () => {
+  const count = 20_000;
+  const text = Array.from({ length: count }, (_, index) => `build/f${index}.bin`).join(' ');
+  const started = performance.now();
+  const refs = findDeliverableReferences(text);
+  const elapsed = performance.now() - started;
+  assert.equal(refs.length, count);
+  assert.equal(refs[0].path, 'build/f0.bin');
+  assert.equal(refs.at(-1).path, `build/f${count - 1}.bin`);
+  assert.ok(elapsed < 1500, `扫描耗时过长：${elapsed.toFixed(0)}ms`);
 });
 
 test('受管工作树按任务上下文解析，项目根与工作树同名时仅按上下文优先且链接仍被拒绝', t => {

@@ -453,7 +453,7 @@ function findDirectoryContextMatch(
   return undefined;
 }
 
-/** 先校验直接路径、同轮目录组合，再按需进入会话产物清单查找。 */
+/** 先校验同轮目录组合与直接路径，再按需进入会话产物清单查找。 */
 function resolveBeforeCatalog(
   prepared: PreparedResolution,
   store: Store,
@@ -461,6 +461,19 @@ function resolveBeforeCatalog(
   sessionId: string,
 ): ResolvedDeliverable | undefined {
   const { roots, effectiveInput, boundFromMessage, directoryContexts, rootPath } = prepared;
+  const bare = isBareFileName(effectiveInput.trim());
+  // 回复明确给出的目录上下文优先于工作区根目录的同名文件，避免误开旧构建产物；
+  // 多个目录都能匹配时必须让用户选择。
+  if (!boundFromMessage && bare && directoryContexts.length) {
+    const combined = findDirectoryContextMatch(roots, home, sessionId, directoryContexts, effectiveInput.trim());
+    if (combined?.status === 'found') return resolvedDeliverable(combined.match);
+    if (combined?.status === 'ambiguous') {
+      throw new DeliverableError(40901, '同一轮任务中存在多个同名文件，请选择具体路径', {
+        reason: 'ambiguous',
+        candidates: combined.candidates,
+      });
+    }
+  }
   const direct = findEntryInRoots(roots, home, sessionId, effectiveInput);
   if (direct.status === 'found') return resolvedDeliverable(direct.match);
   if (direct.status === 'ambiguous') {
@@ -478,16 +491,6 @@ function resolveBeforeCatalog(
   }
   if (boundFromMessage) {
     throwMissingError(store, rootPath, home, sessionId, effectiveInput);
-  }
-  if (directoryContexts.length && isBareFileName(effectiveInput.trim())) {
-    const combined = findDirectoryContextMatch(roots, home, sessionId, directoryContexts, effectiveInput.trim());
-    if (combined?.status === 'found') return resolvedDeliverable(combined.match);
-    if (combined?.status === 'ambiguous') {
-      throw new DeliverableError(40901, '同一轮任务中存在多个同名文件，请选择具体路径', {
-        reason: 'ambiguous',
-        candidates: combined.candidates,
-      });
-    }
   }
   return undefined;
 }
