@@ -4,6 +4,7 @@
  * 调节闭环门禁/Worktree/熔断策略与最大审测轮次，并支持同步注入日常对话 Master 提示词。
  */
 
+import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AutonomousCollaborationConfig,
@@ -556,7 +557,7 @@ export const OrchestrationTab: React.FC = () => {
                   <label className="form-label" htmlFor={`orch-harness-${roleId}`}>
                     执行引擎
                   </label>
-                  <select
+                  <Select
                     id={`orch-harness-${roleId}`}
                     className="form-select"
                     value={roleCfg.harnessId}
@@ -565,12 +566,12 @@ export const OrchestrationTab: React.FC = () => {
                     {harnesses.map((h) => {
                       const statusMeta = resolveHarnessReadyMeta(h);
                       return (
-                        <option key={h.id} value={h.id}>
+                        <Select.Option key={h.id} value={h.id}>
                           {h.name}（{statusMeta.label}）
-                        </option>
+                        </Select.Option>
                       );
                     })}
-                  </select>
+                  </Select>
                 </div>
 
                 <div className="form-field">
@@ -579,7 +580,7 @@ export const OrchestrationTab: React.FC = () => {
                       <label className="form-label" htmlFor={`orch-model-source-${roleId}`}>
                         模型来源
                       </label>
-                      <select
+                      <Select
                         id={`orch-model-source-${roleId}`}
                         className="form-select"
                         value={roleModelSource}
@@ -587,15 +588,15 @@ export const OrchestrationTab: React.FC = () => {
                           roleId, e.target.value as "inherit" | "native" | "creaone"
                         )}
                       >
-                        <option value="inherit">继承 {selectedHarnessInfo?.name ?? roleCfg.harnessId} 的默认模型来源</option>
-                        <option value="native">使用 Agent 自己的配置（原生）</option>
-                        <option
+                        <Select.Option value="inherit">继承 {selectedHarnessInfo?.name ?? roleCfg.harnessId} 的默认模型来源</Select.Option>
+                        <Select.Option value="native">使用 Agent 自己的配置（原生）</Select.Option>
+                        <Select.Option
                           value="creaone"
                           disabled={sharedConnections.length === 0 && !roleCfg.sharedConnectionId}
                         >
                           指定 CreaOne 共享模型
-                        </option>
-                      </select>
+                        </Select.Option>
+                      </Select>
                     </>
                   )}
                   {roleCfg.harnessId !== "creaone-native" && roleModelSource === "creaone" && (
@@ -603,23 +604,23 @@ export const OrchestrationTab: React.FC = () => {
                       <label className="form-label" htmlFor={`orch-shared-${roleId}`}>
                         共享连接
                       </label>
-                      <select
+                      <Select
                         id={`orch-shared-${roleId}`}
                         className="form-select"
                         value={roleCfg.sharedConnectionId ?? ""}
                         onChange={e => handleRoleSharedConnectionChange(roleId, e.target.value)}
                       >
                         {roleCfg.sharedConnectionId && !selectedSharedConnection && (
-                          <option value={roleCfg.sharedConnectionId} disabled>
+                          <Select.Option value={roleCfg.sharedConnectionId} disabled>
                             已失效的连接 · {roleCfg.sharedConnectionId}
-                          </option>
+                          </Select.Option>
                         )}
                         {sharedConnections.map(connection => (
-                          <option key={connection.id} value={connection.id}>
+                          <Select.Option key={connection.id} value={connection.id}>
                             CreaOne · {connection.name}
-                          </option>
+                          </Select.Option>
                         ))}
-                      </select>
+                      </Select>
                     </>
                   )}
                   <label className="form-label" htmlFor={`orch-model-${roleId}`}>
@@ -644,7 +645,7 @@ export const OrchestrationTab: React.FC = () => {
                       }
                     />
                     {modelSuggestions.length > 0 && (
-                      <select
+                      <Select
                         aria-label={`${roleMeta.label}快速选择模型`}
                         className="form-select orch-model-quick-select"
                         value={
@@ -654,13 +655,13 @@ export const OrchestrationTab: React.FC = () => {
                         }
                         onChange={(e) => handleRoleModelChange(roleId, e.target.value)}
                       >
-                        <option value="">默认 / 列表选择</option>
+                        <Select.Option value="">默认 / 列表选择</Select.Option>
                         {modelSuggestions.map((m) => (
-                          <option key={m.id} value={m.id}>
+                          <Select.Option key={m.id} value={m.id}>
                             {m.label}
-                          </option>
+                          </Select.Option>
                         ))}
-                      </select>
+                      </Select>
                     )}
                   </div>
                   {modelSuggestions.length > 0 && (

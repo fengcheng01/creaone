@@ -195,6 +195,61 @@ test('升级命令成功后仍检查实际启动，保留安全拦截分类且�
   assert.equal(harness.executablePath, executablePath);
 });
 
+test('升级后只认可原渠道入口，另一入口健康时明确报告升级未生效', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-upgrade-channel-')));
+  const win = process.platform === 'win32';
+  const originalPath = join(dir, win ? 'agy-original.cmd' : 'agy-original');
+  const fallbackPath = join(dir, win ? 'agy-fallback.cmd' : 'agy-fallback');
+  const harness = { id: 'antigravity', executablePath: originalPath, version: '1.5.26' };
+  const signal = AbortSignal.timeout(15000);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '1.5.31' }));
+  writeFileSync(originalPath, win
+    ? '@echo off\r\nif "%~1"=="update" exit /b 0\r\nexit /b 0\r\n'
+    : '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await assert.rejects(
+    upgradeHarness(harness, signal, async () => ({
+      ...harness, executablePath: fallbackPath, version: '1.5.31', available: true, reason: null,
+    })),
+    error => {
+      assert.match(error.message, /原渠道升级未生效/u);
+      assert.match(error.message, /另一入口仍可用/u);
+      assert.match(error.message, /1\.5\.31/u);
+      return true;
+    },
+  );
+  assert.equal(harness.executablePath, originalPath);
+  assert.equal(harness.version, '1.5.26');
+});
+
+test('Homebrew 升级后解析到同渠道的新版本路径才算成功', { skip: process.platform === 'win32' }, async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-brew-upgrade-')));
+  const bin = join(root, 'bin');
+  mkdirSync(join(root, 'Cellar/opencode/1.0.0/bin'), { recursive: true });
+  mkdirSync(join(root, 'Cellar/opencode/1.1.0/bin'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  const oldPath = join(root, 'Cellar/opencode/1.0.0/bin/opencode');
+  const newPath = join(root, 'Cellar/opencode/1.1.0/bin/opencode');
+  writeFileSync(oldPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(newPath, '#!/bin/sh\necho "opencode 1.1.0"\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'brew'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const key = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');
+  const previous = process.env[key];
+  process.env[key] = bin + (previous ? ':' + previous : '');
+  t.after(() => {
+    process.env[key] = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ versions: { stable: '1.1.0' } }));
+  const harness = { id: 'opencode', executablePath: oldPath, version: '1.0.0' };
+  const done = await upgradeHarness(harness, AbortSignal.timeout(10000), async () => ({
+    ...harness, executablePath: newPath, version: '1.1.0', available: true, reason: null,
+  }));
+  assert.equal(done.result.command, 'brew upgrade --formula opencode');
+  assert.equal(done.harness.executablePath, newPath);
+  assert.equal(done.harness.version, '1.1.0');
+});
+
 test('npm 升级核对安装前缀，不修改另一份同名 CLI', { skip: process.platform === 'win32' }, async t => {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-npm-upgrade-')));
   const key = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');

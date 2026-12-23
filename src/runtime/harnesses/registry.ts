@@ -14,7 +14,10 @@ import type {
 } from '../../shared/contract.ts';
 import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
-import { classifyCliLaunchFailure, cliLaunchFailureReason, type CliLaunchFailure } from './cli-launch.ts';
+import {
+  cachedCliLaunchFailure, classifyCliLaunchFailure, cliLaunchFailureReason, forgetCliLaunchFailure,
+  rememberCliLaunchFailure, type CliLaunchFailure,
+} from './cli-launch.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import { ompForeignPiEntryMessage, ompMessages, ompVersionFromOutput } from './omp-acp.ts';
 import type { HarnessAdapter } from './types.ts';
@@ -413,10 +416,10 @@ export class HarnessRegistry {
         const resolved = realpathSync.native(candidate);
         if (statSync(resolved).isFile()) return resolved;
       } catch {
-        // 缓存路径已失效时回退常规解析。
+        // 缓存路径已失效时回到异步探测，不把未经启动验证的首个候选交给会话。
       }
     }
-    return resolveHarnessExecutable(id, effective, options);
+    return null;
   }
 
   /**
@@ -429,10 +432,17 @@ export class HarnessRegistry {
     options: AgentCliEnvironmentOptions = {},
     signal?: AbortSignal,
   ): Promise<string | null> {
-    if (id !== 'pi') return this.resolveExecutable(id, config, options);
     signal?.throwIfAborted();
     const effective = config ?? this.configFor(id);
     const hasPinnedPath = Boolean(effective?.executablePath?.trim() || effective?.installedExecutablePath?.trim());
+    if (id !== 'pi') {
+      if (hasPinnedPath) return this.resolveExecutable(id, effective, options);
+      const cached = this.resolveExecutable(id, effective, options);
+      if (cached) return cached;
+      await this.probe(id);
+      signal?.throwIfAborted();
+      return this.resolveExecutable(id, effective, options);
+    }
     if (!hasPinnedPath) {
       const cached = this.resolveExecutable(id, effective, options);
       if (cached) return cached;
@@ -477,8 +487,17 @@ export class HarnessRegistry {
 
   /** 用户显式重新检测：先强制刷新 macOS 的 npm 前缀，再绕过探测缓存。 */
   refreshProbe(id: HarnessId): Promise<HarnessInfo> {
+    const forgetCurrentCandidates = () => {
+      for (const candidate of resolveHarnessExecutableCandidates(id, this.configFor(id))) {
+        forgetCliLaunchFailure(candidate);
+      }
+    };
+    forgetCurrentCandidates();
     if (process.platform !== 'darwin') return this.startProbe(id, true);
-    return refreshAgentCliEnvironment({ force: true }).then(() => this.startProbe(id, true));
+    return refreshAgentCliEnvironment({ force: true }).then(() => {
+      forgetCurrentCandidates();
+      return this.startProbe(id, true);
+    });
   }
 
   private async startProbeAsync(id: HarnessId, force: boolean): Promise<HarnessInfo> {
@@ -1120,25 +1139,36 @@ export async function probeCli(
     (best, entry) => (!best || entry.priority > best.priority ? entry : best), null,
   );
   const inspect = async (target: string): Promise<boolean> => {
+    const cachedFailure = cachedCliLaunchFailure(target);
+    if (cachedFailure) {
+      output = '';
+      rememberFailure(target, cachedFailure);
+      return false;
+    }
     try {
       const cliEnv = await agentCliEnvironmentAsync(process.env, {}, timeoutMs);
       const result = await runProcess(target, ['--version'], homedir(), signal, 3500, cliEnv);
       if (result.exitCode === 0) {
         output = result.stdout.trim() || result.stderr.trim();
         if (!output) emptyCandidate ??= target;
+        forgetCliLaunchFailure(target);
         return Boolean(output);
       }
       output = '';
-      rememberFailure(target, classifyCliLaunchFailure(result) ?? {
+      const failure = classifyCliLaunchFailure(result) ?? {
         kind: 'unknown', detail: '', exitCode: result.exitCode, signal: result.signal,
-      });
+      };
+      rememberCliLaunchFailure(target, failure);
+      rememberFailure(target, failure);
       return false;
     } catch (error) {
       signal.throwIfAborted();
       output = '';
-      rememberFailure(target, classifyCliLaunchFailure({ error }) ?? {
+      const failure = classifyCliLaunchFailure({ error }) ?? {
         kind: 'unknown', detail: error instanceof Error ? error.message : String(error),
-      });
+      };
+      rememberCliLaunchFailure(target, failure);
+      rememberFailure(target, failure);
       return false;
     }
   };

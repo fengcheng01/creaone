@@ -207,6 +207,14 @@ async function verifyDagDraft(win) {
       el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
     })()`);
   };
+  const choose = async (selector, index) => {
+    await click(selector);
+    await wait(`$(".crea-select-menu")?.querySelectorAll(".crea-select-option")[${index}]`);
+    const label = await evaluate(`$(".crea-select-menu").querySelectorAll(".crea-select-option")[${index}].textContent`);
+    await evaluate(`$(".crea-select-menu").querySelectorAll(".crea-select-option")[${index}].click()`);
+    await wait(`!$(".crea-select-menu")`);
+    await wait(`$(${JSON.stringify(selector)}).querySelector(".crea-select-value").textContent === ${JSON.stringify(label)}`);
+  };
   const back = async () => {
     const rect = await evaluate('$(".dag-back-button").getBoundingClientRect().toJSON()');
     const point = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
@@ -230,23 +238,32 @@ async function verifyDagDraft(win) {
   await wait('!$(".confirm-dialog") && document.querySelectorAll(".dag-node").length === 2');
   await edit('.dag-inspector .dag-form-section input', '草稿节点');
   await edit('.dag-inspector .dag-prompt-area', '读取上游输出并总结');
-  await edit('[aria-label="连接起点"]', await evaluate('$(".is-connector select").options[1].value'));
-  await edit('[aria-label="连接终点"]', await evaluate('$(".is-connector select").options[2].value'));
-  await click('.is-connector button');
-  await wait('$(".dag-edge") && $(".dag-notice")?.textContent.includes("草稿节点")');
-  const nodeIds = await evaluate('Array.from($(".is-connector select").options).slice(1).map(option => option.value)');
-  await edit('[aria-label="连接起点"]', nodeIds[1]);
-  await edit('[aria-label="连接终点"]', nodeIds[0]);
-  await click('.is-connector button');
+  await choose('[aria-label="连接起点"]', 1);
+  await choose('[aria-label="连接终点"]', 2);
+  await click('.is-connector > button:last-child');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const firstEdge = await evaluate(`({
+    from: $('[aria-label="连接起点"]').textContent,
+    to: $('[aria-label="连接终点"]').textContent,
+    notice: $(".dag-notice")?.textContent || "",
+    validation: $(".dag-validation-pill")?.textContent || "",
+    edges: document.querySelectorAll(".dag-edge").length
+  })`);
+  if (!firstEdge.edges || !firstEdge.notice.includes('草稿节点')) {
+    throw new Error('连线未生成 ' + JSON.stringify(firstEdge));
+  }
+  await choose('[aria-label="连接起点"]', 2);
+  await choose('[aria-label="连接终点"]', 1);
+  await click('.is-connector > button:last-child');
   await wait('$(".dag-edge.is-conflict") && $(".dag-notice")?.textContent.includes("形成环路")');
   assert.equal(await evaluate('document.querySelectorAll(".dag-edge").length'), 1, '成环连线不应写入草稿');
   await evaluate('$(".dag-edge-hit").dispatchEvent(new MouseEvent("click", { bubbles: true }))');
   await wait('$(".dag-edge.is-selected") && $(".dag-edge-selection button")');
   await click('.dag-edge-selection button');
   await wait('!$(".dag-edge") && $(".dag-notice")?.textContent.includes("已断开连线")');
-  await edit('[aria-label="连接起点"]', nodeIds[0]);
-  await edit('[aria-label="连接终点"]', nodeIds[1]);
-  await click('.is-connector button');
+  await choose('[aria-label="连接起点"]', 1);
+  await choose('[aria-label="连接终点"]', 2);
+  await click('.is-connector > button:last-child');
   await wait('$(".dag-edge") && $(".dag-notice")?.textContent.includes("已连接")');
   await back();
   await wait('$(".confirm-dialog[open]")');

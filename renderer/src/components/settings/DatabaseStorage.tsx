@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle, ChevronRight, Clock3, FolderOpen, RefreshCw, RotateCcw, ShieldCheck, Trash2, X,
@@ -609,18 +610,18 @@ export function DatabaseStorage() {
               </label>
               <label>
                 <span>执行间隔</span>
-                <select value={draft.intervalHours} disabled={!draft.autoEnabled || storageActionBusy}
+                <Select value={draft.intervalHours} disabled={!draft.autoEnabled || storageActionBusy}
                   onChange={event => {
                     setDraft(current => current
                       ? { ...current, intervalHours: Number(event.target.value) } : current);
                     setRetentionConfirm(false);
                   }}>
                   {!retentionIntervals.some(option => option.hours === draft.intervalHours) &&
-                    <option value={draft.intervalHours}>每 {draft.intervalHours} 小时</option>}
-                  {retentionIntervals.map(option => <option key={option.hours} value={option.hours}>
+                    <Select.Option value={draft.intervalHours}>每 {draft.intervalHours} 小时</Select.Option>}
+                  {retentionIntervals.map(option => <Select.Option key={option.hours} value={option.hours}>
                     {option.label}
-                  </option>)}
-                </select>
+                  </Select.Option>)}
+                </Select>
               </label>
               <label className="storage-retention-budget">
                 <span>受管文件总预算</span>

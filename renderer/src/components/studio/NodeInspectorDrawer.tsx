@@ -4,6 +4,7 @@
  * 运行态：三泳道执行时间轴（Input / Model / Tool）、实时流式输出与变更 Diff / Git Checkpoint 回滚
  */
 
+import { Select } from "../ui/Select";
 import { remainingRevisions } from "../../../../common/workflow-routing";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -1024,7 +1025,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             <div className="studio-form-group studio-retry-stage">
               <label className="studio-form-label">重跑本阶段（可就地切换引擎 / 模型 / 思考等级）</label>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <select
+                <Select
                   className="studio-form-select"
                   style={{ flex: "1 1 140px" }}
                   value={retryEngine}
@@ -1037,30 +1038,30 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   }}
                 >
                   {harnesses.map((h) => (
-                    <option key={h.id} value={h.id}>
+                    <Select.Option key={h.id} value={h.id}>
                       {h.name}
                       {h.available && h.authenticated ? "" : "（未就绪）"}
-                    </option>
+                    </Select.Option>
                   ))}
-                </select>
+                </Select>
                 {(() => {
                   const target = harnesses.find((h) => h.id === retryEngine);
                   const models = target?.models ?? [];
                   if (models.length > 0) {
                     return (
-                      <select
+                      <Select
                         className="studio-form-select"
                         style={{ flex: "1 1 160px" }}
                         value={retryModel}
                         onChange={(e) => setRetryModel(e.target.value)}
                       >
-                        <option value="">默认（{target?.defaultModel || "跟随引擎"}）</option>
+                        <Select.Option value="">默认（{target?.defaultModel || "跟随引擎"}）</Select.Option>
                         {models.map((model) => (
-                          <option key={model.id} value={model.id}>
+                          <Select.Option key={model.id} value={model.id}>
                             {model.label || model.id}
-                          </option>
+                          </Select.Option>
                         ))}
-                      </select>
+                      </Select>
                     );
                   }
                   return (
@@ -1075,17 +1076,17 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 })()}
               </div>
               <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center", flexWrap: "wrap" }}>
-                <select
+                <Select
                   className="studio-form-select"
                   style={{ flex: "1 1 120px" }}
                   value={retryReasoning}
                   onChange={(e) => setRetryReasoning(e.target.value as ReasoningLevel)}
                 >
-                  <option value="auto">思考：自动</option>
-                  <option value="low">思考：低</option>
-                  <option value="medium">思考：中</option>
-                  <option value="high">思考：高</option>
-                </select>
+                  <Select.Option value="auto">思考：自动</Select.Option>
+                  <Select.Option value="low">思考：低</Select.Option>
+                  <Select.Option value="medium">思考：中</Select.Option>
+                  <Select.Option value="high">思考：高</Select.Option>
+                </Select>
                 <button
                   type="button"
                   className="btn btn-subtle"
@@ -1149,7 +1150,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <label className="studio-form-label" htmlFor="studio-edge-kind">
                 连线语义类型
               </label>
-              <select
+              <Select
                 id="studio-edge-kind"
                 className="studio-form-select"
                 value={selectedEdge.kind}
@@ -1160,9 +1161,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   })
                 }
               >
-                <option value="normal">主序流转边（实线流光）</option>
-                <option value="loop">审测失败回跳边（朱红虚线 · loop-to）</option>
-              </select>
+                <Select.Option value="normal">主序流转边（实线流光）</Select.Option>
+                <Select.Option value="loop">审测失败回跳边（朱红虚线 · loop-to）</Select.Option>
+              </Select>
             </div>
             <div className="studio-form-group">
               <label className="studio-form-label" htmlFor="studio-edge-label">
@@ -1212,7 +1213,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <label className="studio-form-label" htmlFor="studio-gate-approve">
                 需人工点击确认才放行
               </label>
-              <select
+              <Select
                 id="studio-gate-approve"
                 className="studio-form-select"
                 value={selectedNode.requireApproval ? "true" : "false"}
@@ -1222,9 +1223,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   })
                 }
               >
-                <option value="true">是 · 暂停流水线等待人工确认</option>
-                <option value="false">否 · 一键跳过确认自动放行</option>
-              </select>
+                <Select.Option value="true">是 · 暂停流水线等待人工确认</Select.Option>
+                <Select.Option value="false">否 · 一键跳过确认自动放行</Select.Option>
+              </Select>
             </div>}
 
             <div className="studio-form-group">
@@ -1283,7 +1284,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <label className="studio-form-label" htmlFor="studio-node-engine">
                 绑定执行引擎（支持跨厂商混搭）
               </label>
-              <select
+              <Select
                 id="studio-node-engine"
                 className="studio-form-select"
                 value={selectedNode.harnessId}
@@ -1304,11 +1305,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 }}
               >
                 {harnesses.map((h) => (
-                  <option key={h.id} value={h.id}>
+                  <Select.Option key={h.id} value={h.id}>
                     {h.name}（{h.available && h.authenticated ? "已就绪" : h.available ? "未认证" : "未检测"}）
-                  </option>
+                  </Select.Option>
                 ))}
-              </select>
+              </Select>
             </div>
 
             {(() => {
@@ -1338,7 +1339,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                       <label className="studio-form-label" htmlFor="studio-node-model-source">
                         模型来源
                       </label>
-                      <select
+                      <Select
                         id="studio-node-model-source"
                         className="studio-form-select"
                         value={modelSource}
@@ -1355,15 +1356,15 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                           });
                         }}
                       >
-                        <option value="inherit">继承 {selectedHarnessInfo?.name ?? selectedNode.harnessId} 的默认模型来源</option>
-                        <option value="native">使用 Agent 自己的配置（原生）</option>
-                        <option
+                        <Select.Option value="inherit">继承 {selectedHarnessInfo?.name ?? selectedNode.harnessId} 的默认模型来源</Select.Option>
+                        <Select.Option value="native">使用 Agent 自己的配置（原生）</Select.Option>
+                        <Select.Option
                           value="creaone"
                           disabled={sharedConnections.length === 0 && !selectedNode.sharedConnectionId}
                         >
                           指定 CreaOne 共享模型
-                        </option>
-                      </select>
+                        </Select.Option>
+                      </Select>
                     </>
                   )}
                   {selectedNode.harnessId !== "creaone-native" && modelSource === "creaone" && (
@@ -1371,7 +1372,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                       <label className="studio-form-label" htmlFor="studio-node-shared-connection">
                         共享连接
                       </label>
-                      <select
+                      <Select
                         id="studio-node-shared-connection"
                         className="studio-form-select"
                         value={selectedNode.sharedConnectionId ?? ""}
@@ -1385,14 +1386,14 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                         }}
                       >
                         {selectedNode.sharedConnectionId && !selectedSharedConnection && (
-                          <option value={selectedNode.sharedConnectionId} disabled>
+                          <Select.Option value={selectedNode.sharedConnectionId} disabled>
                             已失效的连接 · {selectedNode.sharedConnectionId}
-                          </option>
+                          </Select.Option>
                         )}
                         {sharedConnections.map(connection => (
-                          <option key={connection.id} value={connection.id}>CreaOne · {connection.name}</option>
+                          <Select.Option key={connection.id} value={connection.id}>CreaOne · {connection.name}</Select.Option>
                         ))}
-                      </select>
+                      </Select>
                     </>
                   )}
                   <label className="studio-form-label" htmlFor="studio-node-model">
@@ -1421,7 +1422,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                           <option key={m.id} value={m.id} />
                         ))}
                       </datalist>
-                      <select
+                      <Select
                         aria-label="快速选择模型"
                         className="studio-form-select"
                         value={
@@ -1435,13 +1436,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                           }
                         }}
                       >
-                        <option value="">默认 / 从探测列表选择…</option>
+                        <Select.Option value="">默认 / 从探测列表选择…</Select.Option>
                         {modelOptions.map((m) => (
-                          <option key={m.id} value={m.id}>
+                          <Select.Option key={m.id} value={m.id}>
                             {m.label}
-                          </option>
+                          </Select.Option>
                         ))}
-                      </select>
+                      </Select>
                     </>
                   )}
                 </div>
@@ -1453,17 +1454,17 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 <label className="studio-form-label" htmlFor="studio-node-reasoning">
                   思考等级（内置模型生效；外部 CLI 引擎忽略）
                 </label>
-                <select
+                <Select
                   id="studio-node-reasoning"
                   className="studio-form-select"
                   value={selectedNode.reasoning ?? "auto"}
                   onChange={(e) => onUpdateNode(selectedNode.id, { reasoning: e.target.value as ReasoningLevel })}
                 >
-                  <option value="auto">自动（跟随模型）</option>
-                  <option value="low">低</option>
-                  <option value="medium">中</option>
-                  <option value="high">高</option>
-                </select>
+                  <Select.Option value="auto">自动（跟随模型）</Select.Option>
+                  <Select.Option value="low">低</Select.Option>
+                  <Select.Option value="medium">中</Select.Option>
+                  <Select.Option value="high">高</Select.Option>
+                </Select>
               </div>
             )}
 
@@ -1471,7 +1472,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <label className="studio-form-label" htmlFor="studio-node-perm">
                 工具权限与工作树隔离
               </label>
-              <select
+              <Select
                 id="studio-node-perm"
                 className="studio-form-select"
                 value={selectedNode.permission}
@@ -1484,10 +1485,10 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   });
                 }}
               >
-                <option value="read_only">🔒 强制只读（read_only · 禁用写入）</option>
-                <option value="worktree_write">🌿 独立 Git Worktree 隔离读写</option>
-                <option value="checkpoint">📌 合并生成 Git Checkpoint</option>
-              </select>
+                <Select.Option value="read_only">🔒 强制只读（read_only · 禁用写入）</Select.Option>
+                <Select.Option value="worktree_write">🌿 独立 Git Worktree 隔离读写</Select.Option>
+                <Select.Option value="checkpoint">📌 合并生成 Git Checkpoint</Select.Option>
+              </Select>
             </div>
             {!DISPLAY_ONLY_GRAPH_EDITABLE && (
               <ReadonlyNote>
@@ -1500,20 +1501,20 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 {routed ? <ReadonlyNote>按责任方处理阻塞问题，请在「执行规则与试运行」中调整。</ReadonlyNote> :
                   <div className="studio-form-group">
                     <label className="studio-form-label" htmlFor="studio-node-onfail">审测失败时</label>
-                    <select id="studio-node-onfail" className="studio-form-select"
+                    <Select id="studio-node-onfail" className="studio-form-select"
                       value={selectedNode.onFail === "block" ? "block" : "fix"}
                       onChange={event => onUpdateNode(selectedNode.id, { onFail: event.target.value === "block"
                         ? "block" : `loop-to:${nodes.find(node => node.role === "frontend")?.id ?? "n-fe"}` })}>
-                      <option value="block">停止并交给人工处理</option>
-                      <option value="fix">按问题归属返工</option>
-                    </select>
+                      <Select.Option value="block">停止并交给人工处理</Select.Option>
+                      <Select.Option value="fix">按问题归属返工</Select.Option>
+                    </Select>
                   </div>}
 
                 <div className="studio-form-group">
                   <label className="studio-form-label" htmlFor="studio-node-maxrounds">
                     最大审测返工轮次（1 ~ 5）
                   </label>
-                  <select
+                  <Select
                     id="studio-node-maxrounds"
                     className="studio-form-select"
                     value={selectedNode.maxRounds ?? 3}
@@ -1524,11 +1525,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     }
                   >
                     {[1, 2, 3, 4, 5].map((num) => (
-                      <option key={num} value={num}>
+                      <Select.Option key={num} value={num}>
                         {num} 轮
-                      </option>
+                      </Select.Option>
                     ))}
-                  </select>
+                  </Select>
                 </div>
               </>
             )}

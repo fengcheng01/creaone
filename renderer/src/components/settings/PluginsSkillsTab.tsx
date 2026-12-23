@@ -3,6 +3,7 @@
  * 支持内置插件启停、扫描本机已安装 SKILL.md、来源筛选、关键词检索及每条 Skill 独立启停控制
  */
 
+import { Select } from "../ui/Select";
 import React, { useMemo, useRef, useState } from "react";
 import {
   isPluginError,
@@ -263,17 +264,17 @@ export const PluginsSkillsTab: React.FC = () => {
               </label>
               <label className="form-field">
                 <span className="form-label">绑定默认场景</span>
-                <select
+                <Select
                   className="form-select"
                   value={skillScene}
                   onChange={(e) => setSkillScene(e.target.value as SceneType)}
                 >
                   {scenes.map((sc) => (
-                    <option key={sc.id} value={sc.id}>
+                    <Select.Option key={sc.id} value={sc.id}>
                       {sc.label}
-                    </option>
+                    </Select.Option>
                   ))}
-                </select>
+                </Select>
               </label>
             </div>
             <label className="form-field">
@@ -411,21 +412,21 @@ export const PluginsSkillsTab: React.FC = () => {
               <div className="ext-top">
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
                   <strong>⚡ {sk.name}</strong>
-                  <select
+                  <Select
                     className="mini-scene-select"
                     value={sk.scene}
                     title="修改默认绑定场景"
                     onChange={(e) => void updateSkillScene(sk.id, e.target.value as SceneType)}
                   >
                     {!scenes.some((sc) => sc.id === sk.scene) && (
-                      <option value={sk.scene}>{resolveSceneMeta(sk.scene, scenes).shortLabel}</option>
+                      <Select.Option value={sk.scene}>{resolveSceneMeta(sk.scene, scenes).shortLabel}</Select.Option>
                     )}
                     {scenes.map((sc) => (
-                      <option key={sc.id} value={sc.id}>
+                      <Select.Option key={sc.id} value={sc.id}>
                         {sc.shortLabel}
-                      </option>
+                      </Select.Option>
                     ))}
-                  </select>
+                  </Select>
                   <span className={`source-tag ${sk.source}`}>
                     {SOURCE_LABELS[sk.source] ?? sk.source}
                   </span>

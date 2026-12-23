@@ -40,7 +40,7 @@ import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttach
 import type { WorkflowReportOrigin } from './handoff-card.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
-import { resolveHarnessExecutable, resolveVerifiedPiExecutable } from './registry.ts';
+import { resolveHarnessExecutable, resolveHarnessExecutableAsync, resolveVerifiedPiExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
 import type {
@@ -566,7 +566,7 @@ export class SessionRouter {
             ? null
             : resolveHarnessExecutable(target, config, execOptions))
       : null;
-    const needsAsyncExecutable = external && target === 'pi' && !executablePath;
+    const needsAsyncExecutable = external && !executablePath;
     if (external && !executablePath && !needsAsyncExecutable) {
       throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
     }
@@ -979,7 +979,10 @@ export class SessionRouter {
               if (needsAsyncExecutable) {
                 const resolved = typeof this.registry.resolveExecutableAsync === 'function'
                   ? await this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
-                  : await resolveVerifiedPiExecutable(config, execOptions, controller.signal);
+                  : target === 'pi'
+                    ? await resolveVerifiedPiExecutable(config, execOptions, controller.signal)
+                    : await resolveHarnessExecutableAsync(target, config, execOptions);
+                controller.signal.throwIfAborted();
                 if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
                 executablePath = resolved;
                 request.executablePath = resolved;

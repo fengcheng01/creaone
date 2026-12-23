@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Route, X } from "lucide-react";
 import {
@@ -58,28 +59,28 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
       {error ? <p role="alert">{error}</p> : <>
         <fieldset disabled={busy}>
           {!unified && <label>实现依赖
-            <select value={rules.first} onChange={event => setRules({ ...rules, first: event.target.value as Routing["first"] })}>
-              <option value="independent">前后端独立</option>
-              <option value="backend">后端完成后再做前端</option>
-              <option value="frontend">前端完成后再做后端</option>
-            </select>
+            <Select value={rules.first} onChange={event => setRules({ ...rules, first: event.target.value as Routing["first"] })}>
+              <Select.Option value="independent">前后端独立</Select.Option>
+              <Select.Option value="backend">后端完成后再做前端</Select.Option>
+              <Select.Option value="frontend">前端完成后再做后端</Select.Option>
+            </Select>
           </label>}
           <label>重新规划上限
-            <select value={rules.maxRevisions} disabled={!approval}
+            <Select value={rules.maxRevisions} disabled={!approval}
               onChange={event => setRules({ ...rules, maxRevisions: Number(event.target.value) })}>
-              {[0, 1, 2, 3, 4, 5].map(n => <option value={n} key={n}>{!approval ? "已跳过规划确认" : n + " 次"}</option>)}
-            </select>
+              {[0, 1, 2, 3, 4, 5].map(n => <Select.Option value={n} key={n}>{!approval ? "已跳过规划确认" : n + " 次"}</Select.Option>)}
+            </Select>
           </label>
           {(unified ? ["frontend"] as const : ["frontend", "backend"] as const).map(role => <label key={role}>{unified ? "审查未通过" : `${role === "frontend" ? "前端" : "后端"}阻塞问题`}
-            <select value={rules[role] ? "fix" : "halt"} onChange={event => setRules({ ...rules, [role]: event.target.value === "fix" })}>
-              <option value="fix">交给{unified ? "统一实现" : role === "frontend" ? "前端" : "后端"}返工</option>
-              <option value="halt">停止，交由人工处理</option>
-            </select>
+            <Select value={rules[role] ? "fix" : "halt"} onChange={event => setRules({ ...rules, [role]: event.target.value === "fix" })}>
+              <Select.Option value="fix">交给{unified ? "统一实现" : role === "frontend" ? "前端" : "后端"}返工</Select.Option>
+              <Select.Option value="halt">停止，交由人工处理</Select.Option>
+            </Select>
           </label>)}
           <label>审测上限
-            <select value={rounds} onChange={event => setRounds(Number(event.target.value))}>
-              {[1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n} 轮（含首次）</option>)}
-            </select>
+            <Select value={rounds} onChange={event => setRounds(Number(event.target.value))}>
+              {[1, 2, 3, 4, 5].map(n => <Select.Option key={n} value={n}>{n} 轮（含首次）</Select.Option>)}
+            </Select>
           </label>
           <p>{unified
             ? "统一实现始终只派发一个写 Worker；审查问题回到同一执行节点，不产生前后端并发分支。"
@@ -119,20 +120,20 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
           <strong>试运行</strong>
           <p>只推演执行路径，不调用模型或写入文件。单次问题按返工后通过推演。</p>
           <div className="trial-selects">
-            <select aria-label="试运行模式" value={mode} onChange={event => {
+            <Select aria-label="试运行模式" value={mode} onChange={event => {
               setMode(event.target.value as WorkflowRunMode);
               if (event.target.value === "review_only" && trial === "revise") setTrial("pass");
             }}>
-              {WORKFLOW_MODE_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-            </select>
-            <select aria-label="模拟结果" value={trial} onChange={event => setTrial(event.target.value as Trial)}>
-              <option value="pass">首次审测通过</option>
-              <option value="frontend-style">前端仅样式问题</option><option value="backend-style">后端仅样式问题</option>
-              <option value="frontend">前端行为变化（影响依赖）</option><option value="backend">后端行为变化（影响依赖）</option>
-              <option value="both">两端都有行为问题</option><option value="contract">契约冲突</option>
-              <option value="repeat">每轮出现相同问题</option>
-              {approval && mode !== "review_only" && <option value="revise">每次要求修改方案</option>}
-            </select>
+              {WORKFLOW_MODE_OPTIONS.map(option => <Select.Option key={option.id} value={option.id}>{option.label}</Select.Option>)}
+            </Select>
+            <Select aria-label="模拟结果" value={trial} onChange={event => setTrial(event.target.value as Trial)}>
+              <Select.Option value="pass">首次审测通过</Select.Option>
+              <Select.Option value="frontend-style">前端仅样式问题</Select.Option><Select.Option value="backend-style">后端仅样式问题</Select.Option>
+              <Select.Option value="frontend">前端行为变化（影响依赖）</Select.Option><Select.Option value="backend">后端行为变化（影响依赖）</Select.Option>
+              <Select.Option value="both">两端都有行为问题</Select.Option><Select.Option value="contract">契约冲突</Select.Option>
+              <Select.Option value="repeat">每轮出现相同问题</Select.Option>
+              {approval && mode !== "review_only" && <Select.Option value="revise">每次要求修改方案</Select.Option>}
+            </Select>
           </div>
           <ol aria-live="polite" data-halted={halted}>{path.map((step, index) =>
             <li key={index}>{index > 0 && <ArrowRight size={12} />}<span>{step}</span></li>)}</ol>

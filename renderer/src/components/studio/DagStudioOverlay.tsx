@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -1048,10 +1049,10 @@ export const DagStudioOverlay: React.FC<Props> = ({
                   <div className="dag-field-grid">
                     <DagField label="默认引擎"><input value={editRole.defaults.harnessId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, harnessId: event.target.value } })} /></DagField>
                     <DagField label="默认模型"><input value={editRole.defaults.modelId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelId: event.target.value } })} placeholder="继承默认" /></DagField>
-                    <DagField label="模型来源"><select value={editRole.defaults.modelSource} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelSource: event.target.value as DagRolePreset["defaults"]["modelSource"] } })}><option value="inherit">继承引擎默认</option><option value="native">引擎原生模型</option><option value="creaone">CreaOne 连接</option></select></DagField>
+                    <DagField label="模型来源"><Select value={editRole.defaults.modelSource} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelSource: event.target.value as DagRolePreset["defaults"]["modelSource"] } })}><Select.Option value="inherit">继承引擎默认</Select.Option><Select.Option value="native">引擎原生模型</Select.Option><Select.Option value="creaone">CreaOne 连接</Select.Option></Select></DagField>
                     {editRole.defaults.modelSource === "creaone" && <DagField label="共享连接 ID"><input value={editRole.defaults.sharedConnectionId ?? ""} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, sharedConnectionId: event.target.value || undefined } })} /></DagField>}
-                    <DagField label="默认权限"><select value={editRole.defaults.access} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, access: event.target.value as DagRolePreset["defaults"]["access"] } })}><option value="read_only">只读</option><option value="serial_write">串行写</option><option value="worktree_write">隔离写</option></select></DagField>
-                    <DagField label="默认输出"><select value={editRole.defaults.outputMode} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, outputMode: event.target.value as DagRolePreset["defaults"]["outputMode"] } })}><option value="text">普通结果</option><option value="assignments">分工</option><option value="review">审查</option></select></DagField>
+                    <DagField label="默认权限"><Select value={editRole.defaults.access} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, access: event.target.value as DagRolePreset["defaults"]["access"] } })}><Select.Option value="read_only">只读</Select.Option><Select.Option value="serial_write">串行写</Select.Option><Select.Option value="worktree_write">隔离写</Select.Option></Select></DagField>
+                    <DagField label="默认输出"><Select value={editRole.defaults.outputMode} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, outputMode: event.target.value as DagRolePreset["defaults"]["outputMode"] } })}><Select.Option value="text">普通结果</Select.Option><Select.Option value="assignments">分工</Select.Option><Select.Option value="review">审查</Select.Option></Select></DagField>
                   </div>
                   <button className="dag-button is-primary is-full" type="button" onClick={async () => {
                     try { const saved = await apiClient.saveDagRole(editRole); setRoles(current => [...current.filter(role => role.roleId !== saved.roleId), saved]); setInspectedRoleId(saved.roleId); setEditRole(null); }
@@ -1110,9 +1111,9 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 <button className="dag-button is-quiet" type="button" onClick={() => addControl("merge")}><Plus size={14} /> 合并</button>
               </div>
               <div className="dag-toolbar-group is-connector">
-                <select aria-label="连接起点" value={edgeFrom} onChange={event => setEdgeFrom(event.target.value)}><option value="">起点</option>{workflow.nodes.map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                <Select aria-label="连接起点" value={edgeFrom} onChange={event => setEdgeFrom(event.target.value)}><Select.Option value="">起点</Select.Option>{workflow.nodes.map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
                 <span aria-hidden="true">→</span>
-                <select aria-label="连接终点" value={edgeTo} onChange={event => setEdgeTo(event.target.value)}><option value="">终点</option>{workflow.nodes.map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                <Select aria-label="连接终点" value={edgeTo} onChange={event => setEdgeTo(event.target.value)}><Select.Option value="">终点</Select.Option>{workflow.nodes.map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
                 <button className="dag-button is-quiet" type="button" onClick={addEdge}>连接</button>
               </div>
             </div>
@@ -1124,7 +1125,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
             <div className="dag-config-grid">
               <DagField label="模板名称"><input value={workflow.name} onChange={event => setWorkflow({ ...workflow, name: event.target.value })} /></DagField>
               <DagField label="适用说明"><input value={workflow.description} onChange={event => setWorkflow({ ...workflow, description: event.target.value })} placeholder="这个流程适合处理什么" /></DagField>
-              <DagField label="触发方式"><select value={workflow.trigger.mode} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, mode: event.target.value as DagTriggerMode } })}><option value="manual">A 手动</option><option value="recommend">B 智能推荐</option><option value="auto">C 自动</option></select><small className="dag-field-help">{TRIGGER_EXPLANATIONS[workflow.trigger.mode]}</small></DagField>
+              <DagField label="触发方式"><Select value={workflow.trigger.mode} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, mode: event.target.value as DagTriggerMode } })}><Select.Option value="manual">A 手动</Select.Option><Select.Option value="recommend">B 智能推荐</Select.Option><Select.Option value="auto">C 自动</Select.Option></Select><small className="dag-field-help">{TRIGGER_EXPLANATIONS[workflow.trigger.mode]}</small></DagField>
               <DagField label="全局提示词" wide><textarea value={workflow.globalPrompt} onChange={event => setWorkflow({ ...workflow, globalPrompt: event.target.value })} placeholder="适用于流程中的所有 Agent" /></DagField>
               <DagField label="适合做什么"><input value={workflow.trigger.useWhen} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, useWhen: event.target.value } })} /></DagField>
               <DagField label="自动触发包含词组"><textarea value={workflow.trigger.includeGroups.map(group => group.join(" + ")).join("\n")} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, includeGroups: event.target.value.split("\n").map(line => line.split(/[+＋]/u).map(word => word.trim()).filter(Boolean)).filter(group => group.length) } })} placeholder="每行一组，组内用 +" /></DagField>
@@ -1261,12 +1262,12 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 {selectedNode.kind === "agent" && <>
                   <div className="dag-field-grid">
                     <DagField label="执行引擎"><input value={selectedNode.harnessId} onChange={event => patchNode(selectedNode.id, { harnessId: event.target.value })} /></DagField>
-                    <DagField label="模型来源"><select value={selectedNode.modelSource} onChange={event => patchNode(selectedNode.id, { modelSource: event.target.value as DagNode["modelSource"] })}><option value="inherit">继承引擎默认</option><option value="native">引擎原生模型</option><option value="creaone">CreaOne 模型连接</option></select></DagField>
+                    <DagField label="模型来源"><Select value={selectedNode.modelSource} onChange={event => patchNode(selectedNode.id, { modelSource: event.target.value as DagNode["modelSource"] })}><Select.Option value="inherit">继承引擎默认</Select.Option><Select.Option value="native">引擎原生模型</Select.Option><Select.Option value="creaone">CreaOne 模型连接</Select.Option></Select></DagField>
                     <DagField label="模型"><input value={selectedNode.modelId} onChange={event => patchNode(selectedNode.id, { modelId: event.target.value })} placeholder="留空继承默认" /></DagField>
-                    <DagField label="推理强度"><select value={selectedNode.reasoning ?? ""} onChange={event => patchNode(selectedNode.id, { reasoning: event.target.value ? event.target.value as DagNode["reasoning"] : undefined })}><option value="">继承引擎默认</option><option value="low">低：减少等待</option><option value="medium">中：平衡质量与速度</option><option value="high">高：复杂任务</option></select></DagField>
+                    <DagField label="推理强度"><Select value={selectedNode.reasoning ?? ""} onChange={event => patchNode(selectedNode.id, { reasoning: event.target.value ? event.target.value as DagNode["reasoning"] : undefined })}><Select.Option value="">继承引擎默认</Select.Option><Select.Option value="low">低：减少等待</Select.Option><Select.Option value="medium">中：平衡质量与速度</Select.Option><Select.Option value="high">高：复杂任务</Select.Option></Select></DagField>
                     {selectedNode.modelSource === "creaone" && <DagField label="共享连接 ID" wide><input value={selectedNode.sharedConnectionId ?? ""} onChange={event => patchNode(selectedNode.id, { sharedConnectionId: event.target.value || undefined })} /></DagField>}
-                    <DagField label="文件权限"><select value={selectedNode.access} onChange={event => patchNode(selectedNode.id, { access: event.target.value as DagNode["access"] })}><option value="read_only">只读</option><option value="serial_write">串行写入</option><option value="worktree_write">隔离写入</option></select></DagField>
-                    <DagField label="输出方式"><select value={selectedNode.outputMode} onChange={event => patchNode(selectedNode.id, { outputMode: event.target.value as DagNode["outputMode"] })}><option value="text">普通结果</option><option value="assignments">结构化分工</option><option value="review">结构化审查</option></select></DagField>
+                    <DagField label="文件权限"><Select value={selectedNode.access} onChange={event => patchNode(selectedNode.id, { access: event.target.value as DagNode["access"] })}><Select.Option value="read_only">只读</Select.Option><Select.Option value="serial_write">串行写入</Select.Option><Select.Option value="worktree_write">隔离写入</Select.Option></Select></DagField>
+                    <DagField label="输出方式"><Select value={selectedNode.outputMode} onChange={event => patchNode(selectedNode.id, { outputMode: event.target.value as DagNode["outputMode"] })}><Select.Option value="text">普通结果</Select.Option><Select.Option value="assignments">结构化分工</Select.Option><Select.Option value="review">结构化审查</Select.Option></Select></DagField>
                   </div>
                 </>}
               </section>
@@ -1280,7 +1281,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 {selectedNode.outputMode === "review" && <div className="dag-rework-editor">
                   <div className="dag-section-title"><span>未通过时允许返工</span><small>自动返工受目标与次数限制</small></div>
                   {workflow.reworkRules.filter(rule => rule.from === selectedNode.id).map(rule => <div key={rule.id} className="dag-rework-row">
-                    <select aria-label="返工目标" value={rule.to} onChange={event => patchReworkRule(rule.id, { to: event.target.value })}>{validation.ancestors[selectedNode.id]?.map(nodeId => workflow.nodes.find(node => node.id === nodeId)).filter((node): node is DagNode => Boolean(node && node.kind === "agent" && node.access !== "read_only")).map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                    <Select aria-label="返工目标" value={rule.to} onChange={event => patchReworkRule(rule.id, { to: event.target.value })}>{validation.ancestors[selectedNode.id]?.map(nodeId => workflow.nodes.find(node => node.id === nodeId)).filter((node): node is DagNode => Boolean(node && node.kind === "agent" && node.access !== "read_only")).map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
                     <input aria-label="最大返工次数" type="number" min={1} max={10} value={rule.maxReturns} onChange={event => patchReworkRule(rule.id, { maxReturns: Math.max(1, Math.min(10, Number(event.target.value) || 1)) })} />
                     <button className="dag-icon-button is-small is-danger" type="button" aria-label={`删除返工规则 ${rule.label}`} onClick={() => setWorkflow({ ...workflow, reworkRules: workflow.reworkRules.filter(item => item.id !== rule.id) })}><X size={14} /></button>
                   </div>)}

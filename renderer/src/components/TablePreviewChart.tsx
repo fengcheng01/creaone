@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BarChart, LineChart, PieChart } from "echarts/charts";
 import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
@@ -278,23 +279,23 @@ export const TablePreviewChart: React.FC<{
       <div className="table-chart-controls">
         <label>
           <span>图表类型</span>
-          <select value={type} onChange={event => onTypeChange(event.target.value as TableChartType)}>
+          <Select value={type} onChange={event => onTypeChange(event.target.value as TableChartType)}>
             {TABLE_CHART_TYPES.map(option => (
-              <option key={option.value} value={option.value}>{option.label}</option>
+              <Select.Option key={option.value} value={option.value}>{option.label}</Select.Option>
             ))}
-          </select>
+          </Select>
         </label>
         <label>
           <span>分类列</span>
-          <select value={chart.labelKey} onChange={event => onLabelKeyChange(event.target.value)}>
-            {labelOptions.map(column => <option key={column} value={column}>{column}</option>)}
-          </select>
+          <Select value={chart.labelKey} onChange={event => onLabelKeyChange(event.target.value)}>
+            {labelOptions.map(column => <Select.Option key={column} value={column}>{column}</Select.Option>)}
+          </Select>
         </label>
         <label>
           <span>数值列</span>
-          <select value={chart.valueKey} onChange={event => onValueKeyChange(event.target.value)}>
-            {valueOptions.map(column => <option key={column} value={column}>{column}</option>)}
-          </select>
+          <Select value={chart.valueKey} onChange={event => onValueKeyChange(event.target.value)}>
+            {valueOptions.map(column => <Select.Option key={column} value={column}>{column}</Select.Option>)}
+          </Select>
         </label>
       </div>
       <div className="table-chart-scroll">

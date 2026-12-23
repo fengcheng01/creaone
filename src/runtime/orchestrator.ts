@@ -27,7 +27,9 @@ import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import { assessShellCommand } from '../tools/shell-tool.ts';
-import { hasPiExecutableCandidate, resolveHarnessExecutable, resolveVerifiedPiExecutable } from './harnesses/registry.ts';
+import {
+  hasPiExecutableCandidate, resolveHarnessExecutable, resolveHarnessExecutableAsync, resolveVerifiedPiExecutable,
+} from './harnesses/registry.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
@@ -422,23 +424,27 @@ export class OrchestratorEngine {
     let executablePath: string | null | undefined;
     let resolveExecutable: Work['resolveExecutable'];
     if (workerHarness !== NATIVE_HARNESS) {
-      if (workerHarness === 'pi') {
-        executablePath = typeof this.options.registry.resolveExecutable === 'function'
-          ? this.options.registry.resolveExecutable(workerHarness, config, execOptions)
-          : null;
-        if (!executablePath) {
+      executablePath = typeof this.options.registry.resolveExecutable === 'function'
+        ? this.options.registry.resolveExecutable(workerHarness, config, execOptions)
+        : workerHarness === 'pi' ? null : resolveHarnessExecutable(workerHarness, config, execOptions);
+      if (!executablePath) {
+        if (workerHarness === 'pi') {
           if (!hasPiExecutableCandidate(config, execOptions)) {
             throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
           }
-          resolveExecutable = signal => typeof this.options.registry.resolveExecutableAsync === 'function'
-            ? this.options.registry.resolveExecutableAsync(workerHarness, config, execOptions, signal)
-            : resolveVerifiedPiExecutable(config, execOptions, signal);
+        } else if (!resolveHarnessExecutable(workerHarness, config, execOptions)) {
+          throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
         }
-      } else {
-        executablePath = typeof this.options.registry.resolveExecutable === 'function'
-          ? this.options.registry.resolveExecutable(workerHarness, config, execOptions)
-          : resolveHarnessExecutable(workerHarness, config, execOptions);
-        if (!executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
+        resolveExecutable = async signal => {
+          signal.throwIfAborted();
+          const verified = typeof this.options.registry.resolveExecutableAsync === 'function'
+            ? await this.options.registry.resolveExecutableAsync(workerHarness, config, execOptions, signal)
+            : workerHarness === 'pi'
+              ? await resolveVerifiedPiExecutable(config, execOptions, signal)
+              : await resolveHarnessExecutableAsync(workerHarness, config, execOptions);
+          signal.throwIfAborted();
+          return verified;
+        };
       }
     }
     const task = this.store.transaction(() => {

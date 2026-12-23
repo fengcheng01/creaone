@@ -37,7 +37,8 @@ import {
 import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
 import { modelOptions, resolveHarnessExecutableCandidatesAsync } from './registry.ts';
 import {
-  classifyCliLaunchFailure, cliLaunchFailureReason,
+  cachedCliLaunchFailure, classifyCliLaunchFailure, cliLaunchFailureReason, forgetCliLaunchFailure,
+  rememberCliLaunchFailure,
   type CliLaunchFailure, type CliLaunchObservation,
 } from './cli-launch.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
@@ -635,28 +636,35 @@ export class AcpAdapter implements HarnessAdapter {
     executablePath: string,
     signal: AbortSignal,
   ): Promise<{ version: string | null; failure: CliLaunchFailure | null }> {
+    const cached = cachedCliLaunchFailure(executablePath);
+    if (cached) return { version: null, failure: cached };
     try {
       // 内置引擎的 acp 子命令可能忽略 --version，或者启动协议服务。
       const args = this.id.startsWith('acp-') ? this.config.args : [];
       const probe = await runProcess(executablePath, [...args, '--version'], homedir(), signal, 3500,
         await environmentAsync(this.config.readEnv?.() ?? {}));
       if (probe.exitCode !== 0) {
+        const failure = classifyCliLaunchFailure(probe) ?? {
+          kind: 'unknown' as const, detail: '', exitCode: probe.exitCode, signal: probe.signal,
+        };
+        rememberCliLaunchFailure(executablePath, failure);
         return {
           version: null,
-          failure: classifyCliLaunchFailure(probe) ?? {
-            kind: 'unknown', detail: '', exitCode: probe.exitCode, signal: probe.signal,
-          },
+          failure,
         };
       }
       const output = `${probe.stdout}\n${probe.stderr}`;
+      forgetCliLaunchFailure(executablePath);
       return { version: cliVersion(output), failure: null };
     } catch (error) {
       signal.throwIfAborted();
+      const failure = classifyCliLaunchFailure({ error }) ?? {
+        kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
+      };
+      rememberCliLaunchFailure(executablePath, failure);
       return {
         version: null,
-        failure: classifyCliLaunchFailure({ error }) ?? {
-          kind: 'unknown', detail: error instanceof Error ? error.message : String(error),
-        },
+        failure,
       };
     }
   }
@@ -681,7 +689,15 @@ export class AcpAdapter implements HarnessAdapter {
       return 1;
     };
     for (const executablePath of candidates) {
-      const info = await this.probeExecutable(config, executablePath, signal);
+      const cached = cachedCliLaunchFailure(executablePath);
+      const info = cached
+        ? {
+            ...await this.probeExecutable(config, null, signal),
+            executablePath,
+            version: null,
+            reason: cliLaunchFailureReason(cached, '已找到 ACP 引擎程序但无法启动'),
+          }
+        : await this.probeExecutable(config, executablePath, signal);
       if (info.available) return info;
       if (!best || priority(info.reason) > priority(best.reason)) best = info;
     }
@@ -714,15 +730,21 @@ export class AcpAdapter implements HarnessAdapter {
       // 启动受限 ACP；不是 omp 的入口不做握手。核对失败不尝试其它入口，也不去掉限制参数。
       if (this.omp) {
         const aliased = /(?:^|[/\\])pi(?:\.(?:exe|cmd|bat))?$/iu.test(executablePath);
-        try {
+        const cached = cachedCliLaunchFailure(executablePath);
+        if (cached) {
+          canConnect = false;
+          reason = cliLaunchFailureReason(cached, '已找到 ACP 引擎程序但无法启动');
+        } else try {
           const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500,
             await environmentAsync(this.config.readEnv?.() ?? {}));
           const raw = (probe.stdout + '\n' + probe.stderr).trim();
           const launchFailure = classifyCliLaunchFailure(probe);
           if (launchFailure && launchFailure.kind !== 'unknown') {
+            rememberCliLaunchFailure(executablePath, launchFailure);
             canConnect = false;
             reason = cliLaunchFailureReason(launchFailure, '已找到 ACP 引擎程序但无法启动');
           } else {
+            if (probe.exitCode === 0) forgetCliLaunchFailure(executablePath);
             ompEntryVersion = probe.exitCode === 0 ? ompVersionFromOutput(raw) : null;
             if (aliased && !ompEntryVersion) {
               canConnect = false;
@@ -734,6 +756,7 @@ export class AcpAdapter implements HarnessAdapter {
           const failure = classifyCliLaunchFailure({ error }) ?? {
             kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
           };
+          rememberCliLaunchFailure(executablePath, failure);
           canConnect = false;
           reason = cliLaunchFailureReason(failure, '已找到 ACP 引擎程序但无法启动');
         }
@@ -810,6 +833,7 @@ export class AcpAdapter implements HarnessAdapter {
             ? classifyCliLaunchFailure({ ...observation, stderr: observation.stderr || stderr })
             : null;
           if (launchFailure && launchFailure.kind !== 'unknown') {
+            rememberCliLaunchFailure(executablePath, launchFailure);
             reason = cliLaunchFailureReason(launchFailure, '已找到 ACP 引擎程序但无法启动');
           } else if (error instanceof ApiError && /无法启动/u.test(error.message)) {
             reason = error.message;

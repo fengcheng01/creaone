@@ -521,6 +521,13 @@ button.dag-resource-row:hover,
   color: var(--text-secondary);
   font-size: 11px;
 }
+.dag-toolbar-group .crea-select-trigger {
+  width: auto;
+  min-width: 96px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 25px 0 8px;
+}
 .dag-config-panel {
   flex: none;
   max-height: 280px;
@@ -737,6 +744,7 @@ button.dag-resource-row:hover,
 }
 .dag-field input,
 .dag-field select { height: 34px; padding: 0 9px; }
+.dag-field .crea-select-trigger { width: 100%; height: 34px; min-height: 34px; padding: 0 28px 0 9px; }
 .dag-field textarea { min-height: 72px; padding: 8px 9px; line-height: 1.55; resize: vertical; }
 .dag-field input:hover,
 .dag-field select:hover,

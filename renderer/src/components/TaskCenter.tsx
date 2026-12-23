@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
 import {
@@ -927,18 +928,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               </div>
               <label className="task-history-issue">
                 <span>异常</span>
-                <select aria-label="按异常分类筛选历史任务" value={historyIssueFilter}
+                <Select aria-label="按异常分类筛选历史任务" value={historyIssueFilter}
                   onChange={(event) => {
                     const issue = event.target.value as TaskHistoryIssue | "all";
                     if (issue === historyIssueFilter) return;
                     resetHistoryView();
                     setHistoryIssueFilter(issue);
                   }}>
-                  <option value="all">全部</option>
+                  <Select.Option value="all">全部</Select.Option>
                   {taskHistoryIssues.map(issue => (
-                    <option key={issue} value={issue}>{issueLabels[issue]}</option>
+                    <Select.Option key={issue} value={issue}>{issueLabels[issue]}</Select.Option>
                   ))}
-                </select>
+                </Select>
               </label>
               <div className="task-history-actions">
                 {historyLoading && <span role="status">正在读取…</span>}

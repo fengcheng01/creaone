@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Link2 } from "lucide-react";
 import { apiClient } from "../api/client";
@@ -142,11 +143,11 @@ export function BatchMoves({ sessionId, files }: { sessionId: string; files: Ses
                 onChange={event => choose(path, event.target.checked ? available[0].destination : "")} />
               <span>{available[0].destination}</span>
             </label>}
-            {available.length > 1 && <select aria-label={"新位置 " + path} value={value} aria-invalid={conflict}
+            {available.length > 1 && <Select aria-label={"新位置 " + path} value={value} aria-invalid={conflict}
               title={value} onChange={event => choose(path, event.target.value)}>
-              <option value="">多个候选，请选择或跳过</option>
-              {available.map(item => <option key={item.destination} value={item.destination}>{item.destination}</option>)}
-            </select>}
+              <Select.Option value="">多个候选，请选择或跳过</Select.Option>
+              {available.map(item => <Select.Option key={item.destination} value={item.destination}>{item.destination}</Select.Option>)}
+            </Select>}
             {available.length > 1 && value.length > 20 && <span>→ {value}</span>}
             {choices.filter(item => item.conflict).map(item =>
               <p key={item.destination}>{item.conflict}

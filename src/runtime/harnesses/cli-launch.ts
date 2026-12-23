@@ -1,3 +1,5 @@
+import { statSync } from 'node:fs';
+
 export type CliLaunchFailureKind = 'security' | 'permission' | 'environment' | 'timeout' | 'unknown';
 
 export interface CliLaunchFailure {
@@ -15,6 +17,80 @@ export interface CliLaunchObservation {
   signal?: NodeJS.Signals | null;
   timedOut?: boolean;
   error?: unknown;
+}
+
+interface CachedCliFailure {
+  identity: string;
+  failure: CliLaunchFailure;
+  attempts: number;
+  nextRetryAt: number;
+}
+
+const failedExecutables = new Map<string, CachedCliFailure>();
+const retryBaseMs = 60_000;
+const retryMaxMs = 6 * 60 * 60_000;
+
+function executableIdentity(path: string) {
+  try {
+    const info = statSync(path);
+    return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':');
+  } catch {
+    return 'missing';
+  }
+}
+
+function retryDelay(failure: CliLaunchFailure, attempts: number) {
+  if (failure.kind === 'security') return Number.POSITIVE_INFINITY;
+  return Math.min(retryMaxMs, retryBaseMs * 5 ** Math.max(0, attempts - 1));
+}
+
+export function cachedCliLaunchFailure(path: string, now = Date.now()): CliLaunchFailure | null {
+  const cached = failedExecutables.get(path);
+  if (!cached) return null;
+  if (cached.identity !== executableIdentity(path)) {
+    failedExecutables.delete(path);
+    return null;
+  }
+  if (now >= cached.nextRetryAt) {
+    failedExecutables.delete(path);
+    return null;
+  }
+  return cached.failure;
+}
+
+export function rememberCliLaunchFailure(
+  path: string,
+  failure: CliLaunchFailure,
+  now = Date.now(),
+): CachedCliFailure {
+  const previous = failedExecutables.get(path);
+  const attempts = previous ? previous.attempts + 1 : 1;
+  const cached = {
+    identity: executableIdentity(path),
+    failure,
+    attempts,
+    nextRetryAt: now + retryDelay(failure, attempts),
+  };
+  failedExecutables.set(path, cached);
+  return cached;
+}
+
+export function forgetCliLaunchFailure(path: string) {
+  failedExecutables.delete(path);
+}
+
+export function clearCliLaunchFailureCache(pathPrefix?: string) {
+  if (pathPrefix === undefined) {
+    failedExecutables.clear();
+    return;
+  }
+  for (const path of failedExecutables.keys()) {
+    if (path === pathPrefix || path.startsWith(pathPrefix)) failedExecutables.delete(path);
+  }
+}
+
+export function cliLaunchFailureCacheSnapshot() {
+  return [...failedExecutables].map(([path, entry]) => ({ path, ...entry, failure: { ...entry.failure } }));
 }
 
 const securityPattern =

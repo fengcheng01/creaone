@@ -5,6 +5,7 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
+import { Select } from "./ui/Select";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
@@ -3133,17 +3134,17 @@ export const ChatStage: React.FC = () => {
                     {supportedReasoningLevels.length > 0 && (
                       <div className="model-popover-reasoning">
                         <span className="model-popover-reasoning-label">思考等级</span>
-                        <select
+                        <Select
                           aria-label="思考等级"
                           className="form-select model-popover-reasoning-select"
                           value={reasoningLevel}
                           onChange={(e) => setReasoningLevel(e.target.value as ReasoningLevel)}
                         >
-                          <option value="auto">{REASONING_OPTION_LABELS.auto}</option>
+                          <Select.Option value="auto">{REASONING_OPTION_LABELS.auto}</Select.Option>
                           {supportedReasoningLevels.map((level) => (
-                            <option key={level} value={level}>{REASONING_OPTION_LABELS[level]}</option>
+                            <Select.Option key={level} value={level}>{REASONING_OPTION_LABELS[level]}</Select.Option>
                           ))}
-                        </select>
+                        </Select>
                       </div>
                     )}
 

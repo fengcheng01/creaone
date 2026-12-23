@@ -3,6 +3,7 @@
  * 支持 stdio / Streamable HTTP / SSE 外部 MCP 服务配置、风险策略、启停开关、测试连接与远端工具展示
  */
 
+import { Select } from "../ui/Select";
 import React, { useEffect, useRef, useState } from "react";
 import type {
   McpServer,
@@ -369,7 +370,7 @@ export const McpServersTab: React.FC = () => {
 
               <label className="form-field">
                 <span className="form-label">传输类型</span>
-                <select
+                <Select
                   className="form-select"
                   value={transport}
                   onChange={(e) => {
@@ -378,23 +379,23 @@ export const McpServersTab: React.FC = () => {
                     clearFormError("url");
                   }}
                 >
-                  <option value="stdio">stdio</option>
-                  <option value="streamable-http">streamable-http</option>
-                  <option value="sse">sse</option>
-                </select>
+                  <Select.Option value="stdio">stdio</Select.Option>
+                  <Select.Option value="streamable-http">streamable-http</Select.Option>
+                  <Select.Option value="sse">sse</Select.Option>
+                </Select>
               </label>
 
               <label className="form-field">
                 <span className="form-label">风险审批策略</span>
-                <select
+                <Select
                   className="form-select"
                   value={riskLevel}
                   onChange={(e) => setRiskLevel(e.target.value as RiskLevel)}
                 >
-                  <option value="L1">L1 只读放行</option>
-                  <option value="L2">L2 写审批</option>
-                  <option value="L3">L3 每次确认</option>
-                </select>
+                  <Select.Option value="L1">L1 只读放行</Select.Option>
+                  <Select.Option value="L2">L2 写审批</Select.Option>
+                  <Select.Option value="L3">L3 每次确认</Select.Option>
+                </Select>
               </label>
             </div>
 

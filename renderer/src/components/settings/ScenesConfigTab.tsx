@@ -3,6 +3,7 @@
  * 用于管理内置与自定义工作场景
  */
 
+import { Select } from "../ui/Select";
 import React, { useState } from "react";
 import type { RightTabType, SceneConfig } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
@@ -161,17 +162,17 @@ export const ScenesConfigTab: React.FC = () => {
               </label>
               <label className="form-field">
                 <span className="form-label">默认右侧面板</span>
-                <select
+                <Select
                   className="form-select"
                   value={newRightTab}
                   onChange={(e) => setNewRightTab(e.target.value as RightTabType)}
                 >
                   {RIGHT_TAB_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
+                    <Select.Option key={opt.value} value={opt.value}>
                       {opt.label}
-                    </option>
+                    </Select.Option>
                   ))}
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -275,17 +276,17 @@ export const ScenesConfigTab: React.FC = () => {
                   </label>
                   <label className="form-field">
                     <span className="form-label">默认右侧面板</span>
-                    <select
+                    <Select
                       className="form-select"
                       value={editRightTab}
                       onChange={(e) => setEditRightTab(e.target.value as RightTabType)}
                     >
                       {RIGHT_TAB_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
+                        <Select.Option key={opt.value} value={opt.value}>
                           {opt.label}
-                        </option>
+                        </Select.Option>
                       ))}
-                    </select>
+                    </Select>
                   </label>
                 </div>
                 <label className="form-field">

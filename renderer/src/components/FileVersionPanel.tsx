@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Copy, GitCompareArrows, History, MessagesSquare, RotateCcw } from "lucide-react";
 import { apiClient } from "../api/client";
@@ -42,10 +43,10 @@ export function FileVersionPanel(props: Props) {
     <MovePanel sessionId={sessionId} path={path} list={list} refresh={() => { setSelected(undefined); setBaseId(""); setRetry(n => n + 1); }} />
     {list.missing && !list.movedTo && <p>{choices.length ? "可找回到原路径，也可另存副本。" : mentionOnlyMissing ? "仅在回复中提及，未保存可恢复的历史版本。" : "没有可找回的完整版本。"}</p>}
     {choices.length >= 2 && <label className="version-base">比较基准
-      <select aria-label="比较基准" value={base?.id ?? ""} onChange={event => { setBaseId(event.target.value); setSelected(undefined); }}>
-        <option value="">{list.missing ? "选择一个历史版本" : "当前文件"}</option>
-        {choices.map(item => <option key={item.id} value={item.id}>{number(item)} · {labels[item.source]} · {date.format(new Date(item.createdAt))}</option>)}
-      </select>
+      <Select aria-label="比较基准" value={base?.id ?? ""} onChange={event => { setBaseId(event.target.value); setSelected(undefined); }}>
+        <Select.Option value="">{list.missing ? "选择一个历史版本" : "当前文件"}</Select.Option>
+        {choices.map(item => <Select.Option key={item.id} value={item.id}>{number(item)} · {labels[item.source]} · {date.format(new Date(item.createdAt))}</Select.Option>)}
+      </Select>
     </label>}
     {list.items.slice(0, limit).map(item => <article key={item.id}>
       {item.version && <div className="version-tag">{number(item)}{base === item && " · 基准"}</div>}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -7,7 +7,10 @@ import {
   agentCliEnvironment, refreshAgentCliEnvironment, resolveCliExecutable, runProcess, spawnCliProcess,
 } from '../src/platform/process.ts';
 import { within } from '../src/platform/paths.ts';
-import { probeCli } from '../src/runtime/harnesses/registry.ts';
+import {
+  cachedCliLaunchFailure, clearCliLaunchFailureCache, rememberCliLaunchFailure,
+} from '../src/runtime/harnesses/cli-launch.ts';
+import { HarnessRegistry, probeCli } from '../src/runtime/harnesses/registry.ts';
 
 const finderPath = '/usr/bin:/bin:/usr/sbin:/sbin';
 const systemBrewDirs = ['/opt/homebrew/bin', '/usr/local/bin'];
@@ -284,6 +287,105 @@ test('自动探测跳过无法启动的首个 CLI，继续验证后续安装入�
   assert.equal(info.executablePath, realpathSync.native(working));
   assert.equal(info.version, '2.4.0');
   assert.equal(info.reason, null);
+});
+
+test('相同安全拦截入口在文件未变时不会再次启动，文件变化后重新验证', macOnly, async (t) => {
+  clearCliLaunchFailureCache();
+  t.after(() => clearCliLaunchFailureCache());
+  const home = sandbox(t);
+  const firstBin = join(home, 'first-bin');
+  const secondBin = join(home, 'second-bin');
+  mkdirSync(firstBin, { recursive: true });
+  mkdirSync(secondBin, { recursive: true });
+  const counter = join(home, 'launches.log');
+  const first = executable(join(firstBin, 'creaone-cache-agent'),
+    '#!/bin/sh\necho launch >> "' + counter + '"\necho "cannot be opened because the developer cannot be verified" >&2\nexit 1\n');
+  const working = executable(join(secondBin, 'creaone-cache-agent'), '#!/bin/sh\necho "cache-agent 3.0.0"\n');
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+  process.env.HOME = home;
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+  });
+  process.env.PATH = [firstBin, secondBin].join(delimiter);
+  const inspect = () => probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} },
+    'creaone-cache-agent',
+    {},
+    true,
+    AbortSignal.timeout(5000),
+  );
+  const firstResult = await inspect();
+  assert.equal(firstResult.available, true);
+  assert.equal(realpathSync.native(firstResult.executablePath), realpathSync.native(working));
+  assert.equal((await inspect()).executablePath, firstResult.executablePath);
+  assert.equal(readFileSync(counter, 'utf8').trim().split(/\r?\n/u).length, 1);
+  writeFileSync(first, readFileSync(first, 'utf8') + '# changed\n', { mode: 0o755 });
+  assert.equal((await inspect()).available, true);
+  assert.equal(readFileSync(counter, 'utf8').trim().split(/\r?\n/u).length, 2);
+});
+
+test('主动重新检测只清除目标引擎的失败缓存，不连带重试其他引擎', macOnly, async (t) => {
+  clearCliLaunchFailureCache();
+  t.after(() => clearCliLaunchFailureCache());
+  const home = sandbox(t);
+  const codexPath = executable(join(home, 'codex'), '#!/bin/sh\necho "codex 1.0.0"\n');
+  const blockedPath = executable(join(home, 'blocked-agent'), '#!/bin/sh\nexit 0\n');
+  rememberCliLaunchFailure(blockedPath, { kind: 'security', detail: 'blocked' });
+  const info = (id, name, executablePath) => ({
+    id, name, kind: 'builtin', available: true, authenticated: true, version: '1.0.0', executablePath,
+    configuredPath: '', defaultModel: '', models: [], capabilities: {}, reason: null,
+    checkedAt: new Date().toISOString(),
+  });
+  const registry = new HarnessRegistry([
+    { id: 'codex', name: 'Codex', capabilities: {}, probe: async () => info('codex', 'Codex', codexPath) },
+    {
+      id: 'claude-code', name: 'Claude Code', capabilities: {},
+      probe: async () => info('claude-code', 'Claude Code', blockedPath),
+    },
+  ], id => ({ command: id === 'codex' ? codexPath : blockedPath }));
+  t.after(() => registry.close());
+
+  await registry.refreshProbe('codex');
+  assert.ok(cachedCliLaunchFailure(blockedPath), '其他引擎的安全拦截缓存被连带清除');
+});
+
+test('自动模式只把经过启动探测的入口交给会话，手动路径保持原样', macOnly, async (t) => {
+  const home = sandbox(t);
+  const working = executable(join(home, 'healthy-cli'), '#!/bin/sh\necho "healthy-cli 1.0.0"\n');
+  let probes = 0;
+  const adapter = {
+    id: 'codex',
+    name: 'Codex',
+    capabilities: {},
+    probe: async () => {
+      probes += 1;
+      return {
+        id: 'codex', name: 'Codex', available: true, authenticated: false,
+        version: '1.0.0', executablePath: realpathSync.native(working), configuredPath: '',
+        defaultModel: '', reason: null, models: [], capabilities: {}, checkedAt: new Date().toISOString(),
+      };
+    },
+  };
+  const registry = new HarnessRegistry([adapter], () => ({ command: working }));
+  t.after(() => registry.close());
+  assert.equal(registry.resolveExecutable('codex'), null);
+  assert.equal(probes, 0);
+  assert.equal(realpathSync.native(await registry.resolveExecutableAsync('codex')), realpathSync.native(working));
+  assert.equal(probes, 1);
+
+  let manualProbes = 0;
+  const manual = new HarnessRegistry([{
+    ...adapter,
+    probe: async () => {
+      manualProbes += 1;
+      throw new Error('manual path must be respected');
+    },
+  }], () => ({ command: working, executablePath: working }));
+  t.after(() => manual.close());
+  assert.equal(realpathSync.native(manual.resolveExecutable('codex')), realpathSync.native(working));
+  assert.equal(realpathSync.native(await manual.resolveExecutableAsync('codex')), realpathSync.native(working));
+  assert.equal(manualProbes, 0);
 });
 
 test('启动失败原因区分 macOS 安全拦截、权限和运行环境，不统一提示检查 Node', macOnly, async (t) => {

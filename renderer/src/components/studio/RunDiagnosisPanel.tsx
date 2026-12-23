@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useState } from "react";
 import type { WorkflowRecoveryRecord, WorkflowRun } from "../../types/contract";
 import { resolveWorkflowModeLabel, resolveWorkflowStatusMeta } from "../../utils/orchestration";
@@ -85,14 +86,14 @@ function RunRuleComparison({ run, sessionRuns }: Pick<RunDiagnosisPanelProps, "r
       <div className="run-compare-body">
         <label className="run-compare-select">
           <span>对比规则</span>
-          <select aria-label="选择要对比的规则版本" value={selectedVersion}
+          <Select aria-label="选择要对比的规则版本" value={selectedVersion}
             onChange={event => setOtherVersion(event.target.value)}>
             {others.map(group => (
-              <option key={group.version} value={group.version}>
+              <Select.Option key={group.version} value={group.version}>
                 规则 {group.version} · {group.entries.length} 次 · 最近 {trendTime.format(new Date(group.entries[0].createdAt))}
-              </option>
+              </Select.Option>
             ))}
-          </select>
+          </Select>
         </label>
         <div className="run-compare-cards">
           <RuleVersionCard group={comparison.current} label="当前规则" />
@@ -648,15 +649,15 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
       <section className="diagnosis-head-card">
         <label>
           <span>试运行假设</span>
-          <select
+          <Select
             aria-label="路径对照的试运行假设"
             value={diagnosis.scenario}
             onChange={event => setScenario(event.target.value as Trial)}
           >
             {scenarios.map(item => (
-              <option key={item.id} value={item.id}>{item.label}</option>
+              <Select.Option key={item.id} value={item.id}>{item.label}</Select.Option>
             ))}
-          </select>
+          </Select>
         </label>
         <p>使用与「执行规则与试运行」相同的推演逻辑，对照当前运行冻结的快照。切换假设不会调用模型或修改运行。</p>
       </section>

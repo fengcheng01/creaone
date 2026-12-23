@@ -3,6 +3,7 @@
  * 支持个人全局记忆与当前工作空间项目记忆的查看、新增、编辑、常驻、停用与删除
  */
 
+import { Select } from "../ui/Select";
 import React, { useState } from "react";
 import type { MemoryItem } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
@@ -113,16 +114,16 @@ export const MemoryTab: React.FC = () => {
             <div style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 8 }}>
               <label className="form-field">
                 <span className="form-label">作用域</span>
-                <select
+                <Select
                   className="form-select"
                   value={memScope}
                   onChange={(e) => setMemScope(e.target.value as "user" | "project")}
                 >
-                  <option value="user">个人全局记忆</option>
-                  <option value="project" disabled={!activeWorkspace}>
+                  <Select.Option value="user">个人全局记忆</Select.Option>
+                  <Select.Option value="project" disabled={!activeWorkspace}>
                     项目记忆 ({activeWorkspace?.name ?? "无可用空间"})
-                  </option>
-                </select>
+                  </Select.Option>
+                </Select>
               </label>
               <label className="form-field">
                 <span className="form-label">记忆标题</span>

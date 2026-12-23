@@ -251,6 +251,15 @@
   outline: 2px solid var(--accent-soft);
   outline-offset: 1px;
 }
+.task-history-issue .crea-select-trigger {
+  max-width: 128px;
+  min-height: 28px;
+  padding: 4px 24px 4px 8px;
+  border-color: var(--border-hairline);
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  font-size: 11px;
+}
 .task-history-export {
   display: inline-flex;
   align-items: center;
