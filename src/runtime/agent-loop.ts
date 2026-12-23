@@ -1323,7 +1323,7 @@ export class AgentLoop {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
         const remoteMcp = name.startsWith('mcp__');
-        // MCP 与工作浏览器不继承工作区放行。L3 MCP 的逐次审批由 PermissionGate 统一处理。
+        // MCP 与工作浏览器不继承工作区放行；是否审批由 PermissionGate 按权限模式与风险评估统一处理。
         const currentMode = () => {
           const mode = this.store.session(session.id).permissionMode;
           return remoteMcp || name.startsWith('browser_') ? (mode === 'full' ? 'full' : 'standard') : mode;

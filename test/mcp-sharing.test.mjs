@@ -99,7 +99,7 @@ test('同一会话切换 Master，工具名稳定且同名隔离，拒绝、撤�
   const record = join(home, 'echo.txt');
   const first = store.saveMcpServer(config(record), host);
   const second = store.saveMcpServer({ ...config(join(home, 'other.txt')), name: 'fastsh' }, host);
-  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full' });
+  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'standard' });
   const approvals = [];
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
   const tools = new SessionHostTools({ store, snapshots: new Snapshots(store, home), gate, mcp: manager,
@@ -146,7 +146,7 @@ test('同一会话切换 Master，工具名稳定且同名隔离，拒绝、撤�
   assert.equal((await decide('reject')).isError, true);
   assert.equal(existsSync(record), false);
   assert.equal((await decide('allow_once', () => {
-    store.updateSession(session.id, { permissionMode: 'standard' });
+    store.updateSession(session.id, { permissionMode: 'workspace' });
   })).isError, true);
   assert.equal(existsSync(record), false);
   assert.match((await decide('allow_once')).content[0].text, /allowed/u);
@@ -354,7 +354,7 @@ test('内置 Agent 等待 L3 审批时工具定义变化，不能重放旧授权
   const saved = store.saveMcpServer({
     name: '内置动态服务', transport: 'streamable-http', url: remote.url, riskLevel: 'L3', enabled: true,
   }, host);
-  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full', title: '内置动态审批' });
+  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'standard', title: '内置动态审批' });
   const [initial] = await manager.tools(AbortSignal.timeout(6000));
   assert.ok(initial?.name.startsWith('mcp__'));
   assert.match(initial.description, /echo-v1/u);
