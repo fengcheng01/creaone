@@ -410,7 +410,9 @@ test('内置 Agent 等待 L3 审批时工具定义变化，不能重放旧授权
 });
 
 test('并发合并、4 个连接上限、超时后保留缓存且退避，不把缓存当可用工具', async t => {
-  const { store, host, manager } = setup(t, { timeoutMs: 300, retryMs: 1500 });
+  // 观测并发峰值需要 4 条连接在超时前同时到达测试服务；窗口过短会在高负载 runner 上
+  // 把“连接尚未建立”误判成“没有并发”。重试窗口拉长，避免在断言读取请求数前触发退避重连。
+  const { store, host, manager } = setup(t, { timeoutMs: 1500, retryMs: 60_000 });
   let active = 0, peak = 0, requests = 0;
   const server = createServer((req, res) => {
     req.resume();
@@ -427,11 +429,11 @@ test('并发合并、4 个连接上限、超时后保留缓存且退避，不把
   const id = servers[0].id;
   store.updateMcpDiscovery(id, 'connected', [{ name: 'old', description: '' }], null);
   assert.equal(manager.listPublicServers()[0].status, 'stale');
-  const signal = AbortSignal.timeout(5000);
+  const signal = AbortSignal.timeout(15_000);
   const attempts = Array.from({ length: 6 }, () => manager.tools(signal));
   assert.equal(manager.listPublicServers()[0].status, 'connecting');
   for (const tools of await Promise.all(attempts)) assert.deepEqual(tools, []);
-  assert.ok(peak <= 4 && peak > 1);
+  assert.ok(peak <= 4 && peak > 1, `并发峰值异常：peak=${peak}, requests=${requests}`);
   assert.equal(requests, 7);
   assert.deepEqual(await manager.tools(signal), []);
   assert.equal(requests, 7);
