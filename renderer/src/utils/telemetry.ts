@@ -78,9 +78,10 @@ function formatDuration(milliseconds: number | undefined): string {
 
 function throughputSourceLabel(throughput: SessionThroughputStats | undefined): string {
   const source = throughput?.model?.source;
-  if (source === "provider") return "CreaOne 内置模型 · 上游用量";
-  if (source === "relay") return "CreaOne 模型 Relay · 上游用量";
-  if (source === "adapter") return "Agent 原生事件";
+  const estimated = throughput?.model?.estimated === true;
+  if (source === "provider") return `CreaOne 内置模型 · ${estimated ? "流式估算" : "上游用量"}`;
+  if (source === "relay") return `CreaOne 模型 Relay · ${estimated ? "流式估算" : "上游用量"}`;
+  if (source === "adapter") return `Agent 原生事件${estimated ? " · 流式估算" : ""}`;
   if (source === "mixed") return "本地滚动估算";
   return "尚无模型级数据";
 }

@@ -272,12 +272,9 @@ function waitForDrain(response: ServerResponse, signal: AbortSignal): Promise<bo
   });
 }
 
-async function writeResponseBody(
-  response: ServerResponse, body: AsyncIterable<string>, signal: AbortSignal, observe?: (chunk: string) => void,
-) {
+async function writeResponseBody(response: ServerResponse, body: AsyncIterable<string>, signal: AbortSignal) {
   for await (const chunk of body) {
     if (response.destroyed || response.writableEnded || signal.aborted) break;
-    observe?.(chunk);
     if (!response.write(chunk) && !(await waitForDrain(response, signal))) break;
   }
 }
@@ -311,7 +308,7 @@ async function forwardAnthropicToChat(
   }
   const watchdog = attachUpstreamIdleWatchdog(controller);
   const telemetry = requestId && grant.onMetric
-    ? new ModelStreamTelemetry(requestId, grant.protocol, grant.onMetric)
+    ? new ModelStreamTelemetry(requestId, grant.upstreamProtocol, grant.onMetric)
     : undefined;
   let outcome: 'complete' | 'cancelled' | 'error' = 'complete';
   try {
@@ -344,6 +341,7 @@ async function forwardAnthropicToChat(
       let text: string;
       try {
         text = await boundedText(upstream, maxResponseBytes);
+        telemetry?.feed(text);
       } catch {
         outcome = 'error';
         sendAnthropicError(response, 502, '模型响应超过协议转换大小上限', 'api_error', 'response_too_large');
@@ -367,7 +365,6 @@ async function forwardAnthropicToChat(
         return;
       }
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      telemetry?.feed(JSON.stringify(translated));
       response.end(JSON.stringify(translated));
       return;
     }
@@ -379,7 +376,8 @@ async function forwardAnthropicToChat(
     try {
       await writeResponseBody(response, anthropicSseFromChatResponse(
         upstream, grant.modelId, controller.signal, maxResponseBytes, grant.reasoningCache,
-      ), controller.signal, chunk => telemetry?.feed(chunk));
+        chunk => telemetry?.feed(chunk),
+      ), controller.signal);
       if (controller.signal.aborted || response.destroyed) outcome = 'cancelled';
       response.end();
     } catch (error) {

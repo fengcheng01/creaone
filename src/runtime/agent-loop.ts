@@ -866,6 +866,17 @@ export class AgentLoop {
           const toolArgumentDeltas = new Set<string>();
           let releaseModelSlot = () => {};
           let releaseTurnSlot: (() => void) | undefined;
+          const beginModelRequest = () => {
+            if (modelRequestId && !modelRequestFinished) {
+              turnPerformance.accept({ type: 'finish', requestId: modelRequestId, outcome: 'error' });
+            }
+            modelRequestId = `${turnId}:request:${++modelRequestSequence}`;
+            modelRequestFinished = false;
+            const startedAt = performance.now();
+            turnPerformance.accept({ type: 'start', requestId: modelRequestId, source: 'provider', at: startedAt });
+            this.publish('turn_metrics', { ...scope, stats: applyTurnThroughput('waiting') });
+            lastMetricsMs = startedAt;
+          };
           const clearIdleTimeout = () => {
             if (idleTimer !== undefined) {
               clearTimeout(idleTimer);
@@ -893,6 +904,9 @@ export class AgentLoop {
               ? { ...looseSchemaOptions, ...reasoningOptions, ...(Object.keys(mergedOpenai).length > 0 ? { openai: mergedOpenai } : {}) }
               : undefined;
             const providerOptions = mergedProviderOptions as Parameters<typeof streamText>[0]['providerOptions'];
+            // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
+            // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
+            beginModelRequest();
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
@@ -902,6 +916,7 @@ export class AgentLoop {
             let generatedCharacters = 0;
             let firstDeltaMs: number | undefined;
             let lastDeltaMs: number | undefined;
+            let awaitingFirstStartStep = true;
             for await (const part of result.fullStream) {
               if (part.type === 'error') throw part.error;
               if (part.type === 'abort') {
@@ -915,14 +930,13 @@ export class AgentLoop {
                 continue;
               }
               if (part.type === 'start-step') {
-                if (modelRequestId && !modelRequestFinished) {
-                  turnPerformance.accept({ type: 'finish', requestId: modelRequestId, outcome: 'error' });
+                if (awaitingFirstStartStep) {
+                  awaitingFirstStartStep = false;
+                } else {
+                  // 默认每轮 streamText 只有一步；若供应商/未来配置让单次流包含多步，
+                  // 后续 start-step 仍各自建立请求，不与前一步串用计时。
+                  beginModelRequest();
                 }
-                modelRequestId = `${turnId}:request:${++modelRequestSequence}`;
-                modelRequestFinished = false;
-                turnPerformance.accept({ type: 'start', requestId: modelRequestId, source: 'provider', at: performance.now() });
-                this.publish('turn_metrics', { ...scope, stats: applyTurnThroughput('waiting') });
-                lastMetricsMs = performance.now();
               } else if (part.type === 'finish-step') {
                 if (modelRequestId && !modelRequestFinished) {
                   if (part.usage.outputTokens !== undefined) {

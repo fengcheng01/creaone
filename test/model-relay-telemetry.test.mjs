@@ -152,3 +152,97 @@ test('Relay 透传统计时为 Anthropic 与 Responses 建立相同请求级用�
     assert.equal(events.at(-1).type, 'finish');
   });
 });
+
+test('Anthropic 协议桥接观察上游原始 Chat SSE：无 usage 保留估算，有最终 usage 才精确校正', async t => {
+  for (const withUsage of [false, true]) await t.test(withUsage ? '最终 usage' : '无 usage', async t => {
+    const model = await upstream(async (request, response) => {
+      for await (const chunk of request) void chunk;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
+      response.write('data: {"choices":[{"delta":{"content":"甲"}}]}\n\n');
+      await delay(30);
+      response.write('data: {"choices":[{"delta":{"content":"乙"},"finish_reason":"stop"}]}\n\n');
+      if (withUsage) {
+        response.write('data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":19}}\n\n');
+      }
+      response.end('data: [DONE]\n\n');
+    });
+    const relay = await startLocalModelRelay();
+    t.after(async () => { await relay.close(); await model.close(); });
+    const events = [];
+    const meter = new TurnPerformanceMeter();
+    const lease = relay.issue({
+      connectionId: 'bridge-' + withUsage, revision: 'rev',
+      protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+      baseUrl: model.url, apiKey: 'secret', authMode: 'bearer', modelId: 'model-a',
+      onMetric: event => {
+        events.push(event);
+        meter.accept(event);
+      },
+    });
+    const response = await fetch(lease.baseUrl + '/v1/messages', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'model-a', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /甲[\s\S]*乙/u);
+    const snapshot = meter.snapshot();
+    assert.equal(snapshot.outputTokens, withUsage ? 19 : 2);
+    assert.equal(snapshot.estimated, !withUsage);
+    assert.ok(snapshot.tokensPerSec > 0, '缺少 usage 时仍应保留基于有效增量的估算 TPS');
+    if (withUsage) {
+      assert.equal(events.find(event => event.type === 'usage').outputTokens, 19);
+    } else {
+      assert.equal(events.some(event => event.type === 'usage'), false);
+    }
+  });
+});
+
+test('Anthropic 中途取消不把 message_start 的初始 1 Token 当成最终 usage', { timeout: 10_000 }, async t => {
+  const released = Promise.withResolvers();
+  const model = await upstream(async (request, response) => {
+    for await (const chunk of request) void chunk;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write(`event: message_start\ndata: ${JSON.stringify({
+      type: 'message_start', message: { id: 'm1', usage: { output_tokens: 1 } },
+    })}\n\n`);
+    response.write(`event: content_block_delta\ndata: ${JSON.stringify({
+      type: 'content_block_delta', delta: { type: 'text_delta', text: '半截' },
+    })}\n\n`);
+    await released.promise;
+    response.end();
+  });
+  const relay = await startLocalModelRelay();
+  t.after(async () => {
+    released.resolve();
+    await relay.close();
+    await model.close();
+  });
+  const events = [];
+  const meter = new TurnPerformanceMeter();
+  const lease = relay.issue({
+    connectionId: 'cancel', revision: 'rev', protocol: 'anthropic-messages',
+    baseUrl: model.url, apiKey: 'secret', authMode: 'x-api-key', modelId: 'model-a',
+    onMetric: event => {
+      events.push(event);
+      meter.accept(event);
+    },
+  });
+  const controller = new AbortController();
+  const response = await fetch(lease.baseUrl + '/v1/messages', {
+    method: 'POST', signal: controller.signal,
+    headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'model-a', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  const reader = response.body.getReader();
+  await reader.read();
+  controller.abort();
+  await reader.cancel().catch(() => {});
+  await delay(80);
+  released.resolve();
+  assert.equal(events.some(event => event.type === 'usage'), false);
+  assert.deepEqual(events.at(-1), { type: 'finish', requestId: events[0].requestId, outcome: 'cancelled' });
+  const snapshot = meter.snapshot();
+  assert.equal(snapshot.estimated, true);
+});

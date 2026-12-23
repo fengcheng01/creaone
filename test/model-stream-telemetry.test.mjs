@@ -52,6 +52,30 @@ test('Anthropic SSE 的心跳和空 delta 不算首 Token', () => {
   assert.equal(events.find(event => event.type === 'usage').outputTokens, 261);
 });
 
+test('Anthropic message_start 的初始用量只是临时累计，取消时不能当成精确最终用量', () => {
+  const events = [];
+  const observer = new ModelStreamTelemetry('request-cancelled', 'anthropic-messages', event => events.push(event));
+  observer.feed(Buffer.from([
+    `data: ${JSON.stringify({ type: 'message_start', message: { id: 'm1', usage: { output_tokens: 1 } } })}\n\n`,
+    `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: '半截' } })}\n\n`,
+  ].join('')));
+  observer.end('cancelled');
+  assert.deepEqual(events.filter(event => event.type === 'output').map(event => event.delta), ['半截']);
+  assert.equal(events.some(event => event.type === 'usage'), false);
+  assert.deepEqual(events.at(-1), { type: 'finish', requestId: 'request-cancelled', outcome: 'cancelled' });
+});
+
+test('Chat SSE 没有 usage 时结束不伪造精确 0 Token', () => {
+  const events = observe('openai-chat-completions', [
+    { choices: [{ delta: { content: '第一段' } }] },
+    { choices: [{ delta: { content: '第二段' } }] },
+    '[DONE]',
+  ]);
+  assert.deepEqual(events.filter(event => event.type === 'output').map(event => event.delta), ['第一段', '第二段']);
+  assert.equal(events.some(event => event.type === 'usage'), false);
+  assert.deepEqual(events.at(-1), { type: 'finish', requestId: 'request-1', outcome: 'complete' });
+});
+
 test('Responses SSE 覆盖正文、推理摘要和函数参数，完成事件提供精确 usage', () => {
   const events = observe('openai-responses', [
     { type: 'response.created', response: { id: 'resp-1' } },

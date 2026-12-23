@@ -50,6 +50,15 @@ test("无请求级数据时显示本轮估算或整轮平均，不伪造模型 T
   });
   assert.equal(average.compact, "本轮平均 24.5 tok/s");
   assert.equal(describeStreamRate({ isStreaming: false }).compact, "—");
+  const estimatedModel = describeStreamRate({
+    throughput: {
+      phase: "decoding",
+      model: { tokensPerSec: 24.5, estimated: true, source: "relay", phase: "decoding" }
+    },
+    isStreaming: true
+  });
+  assert.equal(estimatedModel.compact, "≈24.5 tok/s");
+  assert.match(estimatedModel.detail, /CreaOne 模型 Relay · 流式估算/u);
 });
 
 test("等待首 Token、工具执行、停止状态如实呈现", () => {

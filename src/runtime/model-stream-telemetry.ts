@@ -48,21 +48,32 @@ function outputDelta(protocol: AgentModelProtocol, frame: Record<string, unknown
   return '';
 }
 
-function usageOutputTokens(protocol: AgentModelProtocol, frame: Record<string, unknown>): number | undefined {
+type UsageObservation = { tokens: number; final: boolean };
+
+function usageObservation(protocol: AgentModelProtocol, frame: Record<string, unknown>): UsageObservation | undefined {
   if (protocol === 'anthropic-messages') {
-    if (frame.type === 'message_delta') return numeric(object(frame.usage).output_tokens);
-    if (frame.type === 'message_start') {
-      return numeric(object(object(frame.message).usage).output_tokens);
+    if (frame.type === 'message_delta') {
+      const tokens = numeric(object(frame.usage).output_tokens);
+      return tokens === undefined ? undefined : { tokens, final: true };
     }
-    return numeric(object(frame.usage).output_tokens);
+    if (frame.type === 'message_start') {
+      const tokens = numeric(object(object(frame.message).usage).output_tokens);
+      return tokens === undefined ? undefined : { tokens, final: false };
+    }
+    const tokens = numeric(object(frame.usage).output_tokens);
+    return tokens === undefined ? undefined : { tokens, final: frame.type === 'message' || frame.type === undefined };
   }
   if (protocol === 'openai-chat-completions') {
     const usage = object(frame.usage);
-    return numeric(usage.completion_tokens) ?? numeric(usage.output_tokens);
+    const tokens = numeric(usage.completion_tokens) ?? numeric(usage.output_tokens);
+    return tokens === undefined ? undefined : { tokens, final: true };
   }
   const response = object(frame.response);
   const usage = object(response.usage ?? frame.usage);
-  return numeric(usage.output_tokens) ?? numeric(usage.completion_tokens);
+  const tokens = numeric(usage.output_tokens) ?? numeric(usage.completion_tokens);
+  return tokens === undefined
+    ? undefined
+    : { tokens, final: frame.type === 'response.completed' || frame.type === 'response.incomplete' };
 }
 
 /**
@@ -75,7 +86,7 @@ export class ModelStreamTelemetry {
   private readonly protocol: AgentModelProtocol;
   private readonly emit: Emit;
   private buffer = '';
-  private usage?: number;
+  private finalUsage?: number;
   private sawSse = false;
   private finished = false;
   private failed = false;
@@ -91,22 +102,24 @@ export class ModelStreamTelemetry {
     this.emit({ type: 'output', requestId: this.requestId, delta });
   }
 
-  private observe(payload: Record<string, unknown>) {
+  private observe(payload: Record<string, unknown>, finalResponse = false) {
     if (payload.type === 'error' || payload.type === 'response.failed') this.failed = true;
     const delta = outputDelta(this.protocol, payload);
     if (delta) this.output(delta);
-    const usage = usageOutputTokens(this.protocol, payload);
-    if (usage !== undefined) this.usage = usage;
+    const usage = usageObservation(this.protocol, payload);
+    // message_start、response.created 等临时累计值可能只有 1 Token；只有协议明确
+    // 给出的最终值或完整非流式响应才能关闭估算并记为精确 usage。
+    if (usage && (usage.final || finalResponse)) this.finalUsage = usage.tokens;
   }
 
-  private consume(frame: string) {
+  private consume(frame: string, finalResponse = false) {
     const data = frame.split(/\r?\n/u)
       .filter(line => line.startsWith('data:'))
       .map(line => line.slice(5).trimStart())
       .join('\n');
     if (!data || data === '[DONE]') return;
     try {
-      this.observe(object(JSON.parse(data)));
+      this.observe(object(JSON.parse(data)), finalResponse);
     } catch {
       // 非 JSON 的 SSE 注释或供应商私有帧不影响透明转发，也不能产生虚假统计。
     }
@@ -138,15 +151,14 @@ export class ModelStreamTelemetry {
       else {
         try {
           const parsed = object(JSON.parse(tail));
-          const usage = usageOutputTokens(this.protocol, parsed);
-          if (usage !== undefined) this.usage = usage;
+          this.observe(parsed, true);
         } catch {
           // 非流式响应没有可用的数据帧时，不猜测 Token 或时间。
         }
       }
     }
-    if (this.usage !== undefined) {
-      this.emit({ type: 'usage', requestId: this.requestId, outputTokens: this.usage });
+    if (this.finalUsage !== undefined) {
+      this.emit({ type: 'usage', requestId: this.requestId, outputTokens: this.finalUsage });
     }
     this.emit({ type: 'finish', requestId: this.requestId, outcome: this.failed && outcome === 'complete' ? 'error' : outcome });
   }
