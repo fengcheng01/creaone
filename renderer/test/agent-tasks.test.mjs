@@ -25,6 +25,7 @@ import {
   resolveAgentTaskModeLabel,
   resolveAgentTaskOutOfScope,
   resolveAgentTaskStatusMeta,
+  resolveBackgroundStopTurnId,
   resolveBackgroundWorkerState,
   summarizeAgentTaskFiles,
   summarizeAgentTaskGroup
@@ -301,6 +302,21 @@ test("后台 Worker 状态由服务端任务记录推导：后台运行中 / 可
     { activeCount: 0, awaitingWorkers: false, readyToSummarize: true });
   assert.deepEqual(resolveBackgroundWorkerState([done], false), { activeCount: 0, awaitingWorkers: false, readyToSummarize: false });
   assert.deepEqual(resolveBackgroundWorkerState([], true), { activeCount: 0, awaitingWorkers: false, readyToSummarize: false });
+});
+
+test("「停止全部」只针对仍在运行的后台任务所属轮次；主 Agent 未结束或没有后台任务时不提供入口", () => {
+  const running = createTask({ id: "r1", status: "running", parentTurnId: "turn-9" });
+  const queued = createTask({ id: "q1", status: "queued", parentTurnId: "turn-9" });
+  const done = createTask({ id: "d1", status: "completed", parentTurnId: "turn-8" });
+  const earlier = createTask({ id: "e1", status: "cancelled", parentTurnId: "turn-7" });
+  // 主 Agent 已结束：取第一个仍在运行或排队的任务所属的轮次，迟到的停止请求不会波及后来启动的轮次。
+  assert.equal(resolveBackgroundStopTurnId([done, running, queued], true), "turn-9");
+  assert.equal(resolveBackgroundStopTurnId([queued], true), "turn-9");
+  // 主 Agent 仍在生成：输入框的「停止」负责整轮，不提供后台停止入口。
+  assert.equal(resolveBackgroundStopTurnId([running], false), null);
+  // 没有仍在运行的后台任务（全部落定、被取消或为空）时没有入口。
+  assert.equal(resolveBackgroundStopTurnId([done, earlier], true), null);
+  assert.equal(resolveBackgroundStopTurnId([], true), null);
 });
 
 test("分组卡片展示规则：需要关注时默认展开，汇总入口只给主 Agent 提前退出的轮次", () => {

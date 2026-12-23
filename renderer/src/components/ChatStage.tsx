@@ -321,6 +321,8 @@ export const ChatStage: React.FC = () => {
     messageQueue,
     editQueue,
     abortGeneration,
+    stopBackgroundWorkers,
+    stoppingBackgroundWorkers,
     turnInput,
     stopAndSend,
     resolveTurnInput,
@@ -2106,6 +2108,17 @@ export const ChatStage: React.FC = () => {
             <LoaderCircle className="spin" size={14} />
             <span>主 Agent 已结束，{backgroundWorkers.activeCount} 个子 Agent 仍在后台运行</span>
             <small>终态以服务端任务记录为准；全部结束后队列才会继续</small>
+            <button
+              type="button"
+              className="background-workers-stop"
+              data-testid="background-workers-stop"
+              disabled={stoppingBackgroundWorkers}
+              title="停止全部后台子 Agent；结束后队列保持暂停，可手动继续。单个子 Agent 可在任务卡片里单独停止。"
+              onClick={() => void stopBackgroundWorkers()}
+            >
+              {stoppingBackgroundWorkers ? <LoaderCircle className="spin" size={11} /> : <Square size={11} fill="currentColor" />}
+              {stoppingBackgroundWorkers ? "正在停止" : "停止全部"}
+            </button>
           </div>
         )}
         {messageQueue && messageQueue.items.length > 0 && (

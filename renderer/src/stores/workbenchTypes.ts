@@ -248,6 +248,9 @@ export interface WorkbenchContextValue {
   /** 主 Agent 提前退出且后台 Worker 全部落定后，由用户确认发起收口汇总。 */
   summarizeBackgroundWorkers: (turnId: string) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
+  /** 主 Agent 已结束而后台 Worker 仍在运行：经整轮停止接口停止全部后台任务；单个 Worker 仍可在任务卡片里单独停止。 */
+  stopBackgroundWorkers: () => Promise<void>;
+  stoppingBackgroundWorkers: boolean;
   /** 当前会话的轮次能力与「停止当前轮并发送」操作记录；非当前会话时为空。 */
   turnInput: TurnInputSnapshot | null;
   /** 登记停止当前轮并发送；任何拒绝都把原文留在输入框，由用户决定下一步。 */

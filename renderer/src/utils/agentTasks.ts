@@ -366,6 +366,15 @@ export function resolveBackgroundWorkerState(
   };
 }
 
+/**
+ * 「停止全部」要停止的后台任务所属的轮次：带着它调用整轮停止接口，迟到的停止请求就不会波及后来启动的轮次。
+ * 主 Agent 仍在生成或没有后台任务时返回 null，此时没有整轮停止入口。
+ */
+export function resolveBackgroundStopTurnId(tasks: readonly AgentTaskRecord[], turnEnded: boolean): string | null {
+  if (!turnEnded) return null;
+  return tasks.find((task) => isAgentTaskActive(task.status))?.parentTurnId ?? null;
+}
+
 /** 分组卡片第一层的展示规则；折叠状态只由用户手动选择覆盖。 */
 export interface AgentTaskGroupView {
   summary: AgentTaskGroupSummary;

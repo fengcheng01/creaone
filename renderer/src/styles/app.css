@@ -14258,6 +14258,25 @@ html[data-theme="dark"] .composer-collab-trigger.tone-parallel { color: #10131a;
   color: var(--text-muted);
 }
 
+.background-workers-stop {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: color 0.12s, background 0.12s;
+}
+
+.background-workers-stop:hover:not(:disabled) { color: var(--red); background: var(--red-soft); }
+.background-workers-stop:disabled { cursor: wait; opacity: 0.76; }
+
 /* ========== 三层可折叠子 Agent 分组卡片 ========== */
 button.agent-tasks-header {
   width: 100%;

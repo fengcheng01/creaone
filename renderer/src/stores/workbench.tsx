@@ -207,6 +207,7 @@ import {
   resolveAgentTaskOutOfScope,
   resolveAgentTaskRoleLabel,
   resolveAgentTaskStatusMeta,
+  resolveBackgroundStopTurnId,
   upsertAgentTask
 } from "../utils/agentTasks";
 import { readCollaborationModes, resolveComposerCollaborationMode } from "../utils/collaborationMode";
@@ -401,6 +402,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
   const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null);
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
+  const [stoppingBackgroundWorkers, setStoppingBackgroundWorkers] = useState(false);
   const [sessionStatsMap, setSessionStatsMap] = useState<Record<string, SessionStats>>({});
   const [compactingSession, setCompactingSession] = useState(false);
   // 每个会话最近一次上下文衔接状态，只由运行时的 context_status 事件改写。
@@ -1278,6 +1280,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setBrowserState(null);
     setStreamingTurnId(null);
     setStoppingTurnId(null);
+    setStoppingBackgroundWorkers(false);
     setCacheDirty(false);
     setStudioSelectedNodeId(null);
     setStudioSelectedRunId(null);
@@ -4756,6 +4759,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [activeSessionId, pushToast, stoppingTurnId, streamingTurnId]);
 
+  /**
+   * 主 Agent 已结束而后台 Worker 仍在运行：输入框的「停止」已随主轮结束消失，
+   * 由后台运行提示栏的「停止全部」经整轮停止接口停止它们；结束后队列保持暂停，需手动继续。
+   */
+  const stopBackgroundWorkers = useCallback(async () => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || streamingTurnId || stoppingBackgroundWorkers) return;
+    const turnId = resolveBackgroundStopTurnId(sessionTasksRef.current, true);
+    if (!turnId) return;
+    setStoppingBackgroundWorkers(true);
+    try {
+      // 带上后台任务所属的轮次：迟到的停止请求不会波及后来启动的轮次。
+      const result = await apiClient.abortSession(sessionId, turnId);
+      pushToast(result.aborted
+        ? "正在停止全部后台子 Agent；结束后队列保持暂停，可手动继续"
+        : "后台子 Agent 已全部结束，无需重复停止");
+    } catch (err) {
+      if (err instanceof ApiError && err.reason === "TURN_CHANGED") {
+        pushToast("后台子 Agent 已全部结束，无需重复停止");
+        return;
+      }
+      pushToast(err instanceof Error ? err.message : "停止后台任务失败", "error");
+    } finally {
+      if (activeSessionIdRef.current === sessionId) setStoppingBackgroundWorkers(false);
+    }
+  }, [pushToast, streamingTurnId, stoppingBackgroundWorkers]);
+
   /** 处理 L2/L3 风险审批（含 40401 失效自动收敛） */
   const resolveApproval = useCallback(
     async (approvalId: string, decision: ApprovalDecision, reason?: string) => {
@@ -7176,6 +7206,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sendMessage,
     summarizeBackgroundWorkers,
     abortGeneration,
+    stopBackgroundWorkers,
+    stoppingBackgroundWorkers,
     turnInput: turnInput?.sessionId === activeSessionId ? turnInput : null,
     stopAndSend,
     resolveTurnInput,

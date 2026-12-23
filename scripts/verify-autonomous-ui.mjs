@@ -3,11 +3,11 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { app, BrowserWindow, ipcMain } from 'electron';
-import { createKeychain } from '../electron/dist/electron/keychain.js';
 import { Store } from '../electron/dist/src/storage/db.js';
 import { startRuntime } from '../electron/dist/src/runtime/server.js';
+import { startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
 
-// 普通聊天「自主协同」界面回归：输入框三态开关、设置页引擎池卡片与三层子 Agent 分组卡片。
+// 普通聊天「自主协同」界面回归：输入框三态开关、设置页引擎池卡片、三层子 Agent 分组卡片与后台运行提示栏的「停止全部」。
 const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-autonomous-')));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
@@ -39,6 +39,7 @@ function seed() {
       status: 'completed', startedAt, finishedAt: '2026-12-22T10:01:00.000Z', summary: '调研完成'
     });
     db.patchUpdateConfig({ autoCheckOnStartup: false });
+    return id;
   } finally {
     db.close();
   }
@@ -176,10 +177,46 @@ async function checkGroupCard(h) {
   return '三层分组卡片检查通过';
 }
 
-let runtime, win;
+/**
+ * 后台 Worker 运行时的「停止全部」：真实运行时里主 Agent 派单后提前退出，页面显示提示栏与按钮；
+ * 点击后经整轮停止接口取消 Worker、提示栏消失，排队消息保留且队列暂停。
+ */
+async function checkStopAll(h) {
+  const { $, wait, check, text, tap } = h;
+  const banner = '[data-testid="background-workers"]';
+  const stop = '[data-testid="background-workers-stop"]';
+  await wait(() => $(banner) && $(stop), () => '后台 Worker 运行中未显示提示栏与「停止全部」');
+  check(text(banner).includes('1 个子 Agent 仍在后台运行'), '后台运行提示文案不符：' + text(banner));
+  check(text(stop).includes('停止全部'), '按钮文案不符：' + text(stop));
+  // 单独停止入口保留：需要关注的分组默认展开，任务行上仍有快捷停止。
+  check(Boolean($('.agent-task-stop')), '任务卡片上的单独停止入口应保留');
+  await tap($(stop), '停止全部');
+  await wait(() => document.body.innerText.includes('正在停止全部后台子 Agent'), () => '点击后未提示正在停止：' + document.body.innerText.slice(-400));
+  await wait(() => !$(banner), () => '后台 Worker 全部取消后提示栏应消失');
+  check(!$('.agent-task-stop'), '全部取消后不再有快捷停止入口');
+  return '后台运行提示栏的「停止全部」检查通过';
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * 烟测里的运行时不接系统钥匙串：只为假模型保存占位密钥，沿用测试用的显式前缀可逆封装，
+ * 既满足桌面宿主必须提供钥匙串的约束，也不会弹出系统钥匙串授权。
+ */
+function smokeKeychain() {
+  return {
+    encrypt: value => 'test:v1:' + Buffer.from(value).toString('base64'),
+    decrypt: ciphertext => {
+      if (!ciphertext.startsWith('test:v1:')) throw new Error('不支持的密钥存储格式');
+      return Buffer.from(ciphertext.slice('test:v1:'.length), 'base64').toString('utf8');
+    },
+  };
+}
+
+let runtime, win, fakeModel;
 void app.whenReady().then(async () => {
-  seed();
-  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [], islandBridgePath: null });
+  const sessionId = seed();
+  runtime = await startRuntime({ host: smokeKeychain(), home, externalHarnesses: [], islandBridgePath: null });
   ipcMain.handle('creaone:runtime', () => runtime.config);
   ipcMain.handle('creaone:window-theme', () => undefined);
   ipcMain.handle('creaone:update-state', () => null);
@@ -214,12 +251,64 @@ void app.whenReady().then(async () => {
   console.log(await run(checkRememberedMode));
   await win.loadFile(resolve('renderer/dist/index.html'));
   console.log(await run(checkGroupCard));
+
+  // 真实运行时：主 Agent 派出一个内置 Worker 后提前退出，Worker 由假模型扣住不结束。
+  fakeModel = await startFakeModel({
+    respond: async ({ body, write }) => {
+      if (body.messages[0]?.role === 'system' && body.messages[0].content.includes('你是独立 Worker')) return 'hold';
+      if (body.messages.some(message => message.role === 'tool')) write({ content: '已派出后台调研。' }, 'stop');
+      else writeToolCalls(write, ['orchestrator_dispatch_task', {
+        workerHarness: 'creaone-native', role: '后台调研', taskPrompt: '总结项目现状',
+      }]);
+      return true;
+    },
+  });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => {
+    const response = await fetch(baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+    });
+    const result = await response.json();
+    assert.equal(result.code, 0, JSON.stringify(result));
+    return result.data;
+  };
+  const route = '/sessions/' + sessionId;
+  await api('/models', 'POST', {
+    apiType: 'openai-compatible', baseUrl: fakeModel.baseUrl, apiKey: 'smoke-secret',
+    name: '界面冒烟模型', models: ['primary'], isDefault: true,
+  });
+  await api(route + '/messages', 'POST', { content: '后台调研后汇报' });
+  let background;
+  for (let i = 0; i < 400 && background?.status !== 'running'; i++) {
+    background = (await api(route + '/tasks')).find(task => task.role === '后台调研');
+    if (background?.status !== 'running') await sleep(25);
+  }
+  assert.ok(background, '后台 Worker 任务未派发');
+  assert.equal(background.status, 'running', '后台 Worker 应在主 Agent 退出后继续运行');
+  // 主 Agent 已提前退出：此时排队的消息要等后台 Worker 全部落定才会发送。
+  for (let i = 0; i < 400; i++) {
+    const ended = (await api(route + '/events')).some(event => event.type === 'turn_completed'
+      && event.payload.turnId === background.parentTurnId);
+    if (ended) break;
+    await sleep(25);
+  }
+  await api(route + '/queue', 'POST', { content: '排队等后台 Worker 结束' });
+  await win.loadFile(resolve('renderer/dist/index.html'));
+  console.log(await run(checkStopAll));
+  // 以服务端记录为准：Worker 落定为已取消，排队消息保留且队列暂停。
+  const cancelled = (await api(route + '/tasks')).find(task => task.id === background.id);
+  assert.equal(cancelled.status, 'cancelled');
+  const queue = await api(route + '/queue');
+  assert.equal(queue.items.length, 1, '排队消息应保留');
+  assert.equal(queue.paused, '后台子 Agent 已停止，请手动继续');
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;
 }).finally(async () => {
   win?.destroy();
   await runtime?.close();
+  await fakeModel?.close();
   rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   app.exit(process.exitCode ?? 0);
 });
