@@ -55,6 +55,7 @@ window.measureReasoningJump = async () => {
   await frame();
   const reasoning = document.querySelector(".reasoning-text");
   check(reasoning, "立即展开思考后未渲染思考区域");
+  const scroller = reasoning.closest(".trace-body") ?? reasoning;
   const content = reasoning.querySelector(".reasoning-content");
   const layoutHeight = document.querySelector(".chat-scroll").scrollHeight;
   const expandMs = performance.now() - started;
@@ -65,38 +66,85 @@ window.measureReasoningJump = async () => {
   const firstText = firstChunk.textContent;
   const meta = reasoning.querySelector(".reasoning-window-meta")?.textContent ?? "";
 
-  const delta = "\n实时追加的尾部思考";
-  const appendedAt = performance.now();
-  flushSync(() => feed.append(new Map([["turn-live", { reasoning: delta }]])));
-  const appendMs = performance.now() - appendedAt;
-  current += delta;
+  const liveDelta = "\n实时追加的尾部思考";
+  const liveAppendAt = performance.now();
+  flushSync(() => feed.append(new Map([["turn-live", { reasoning: liveDelta }]])));
+  const liveAppendMs = performance.now() - liveAppendAt;
+  current += liveDelta;
   await frame();
-  const appendedChunks = [...content.querySelectorAll(".reasoning-chunk")];
-  const lastChunk = appendedChunks.at(-1);
+  const liveChunks = [...content.querySelectorAll(".reasoning-chunk")];
+  const liveLastChunk = liveChunks.at(-1);
+  const liveTailAppended = liveLastChunk.textContent.includes(liveDelta) &&
+    content.textContent.endsWith(liveDelta);
+  const stableChunk = liveChunks[0] === firstChunk && firstChunk.textContent === firstText;
 
-  const earlier = [...reasoning.querySelectorAll("button")].find(button => button.textContent.includes("显示更早的"));
+  // 用户向上阅读后固定当前窗口；此时新到的流式内容只能累计未读，不能继续扩 DOM。
+  scroller.scrollTop = 0;
+  scroller.dispatchEvent(new Event("scroll"));
+  await frame();
+  const pinnedChunks = [...content.querySelectorAll(".reasoning-chunk")];
+  const pinnedChars = content.textContent.length;
+  const historyDelta = "\n后续未读思考：检查渲染窗口、滚动锚点与未读计数。\n".repeat(45_000);
+  const pinnedAppendAt = performance.now();
+  flushSync(() => feed.append(new Map([["turn-live", { reasoning: historyDelta }]])));
+  const pinnedAppendMs = performance.now() - pinnedAppendAt;
+  current += historyDelta;
+  await frame();
+
+  const pinnedAfterAppendChunks = [...content.querySelectorAll(".reasoning-chunk")];
+  const pinnedAfterAppendText = content.textContent;
+  const unread = reasoning.querySelector(".reasoning-unread")?.textContent ?? "";
+  const backToLatest = [...reasoning.querySelectorAll("button")]
+    .find(button => button.textContent.includes("回到最新"));
+  check(backToLatest, "固定历史窗口后没有提供回到最新入口");
+
+  const earlier = [...reasoning.querySelectorAll("button")]
+    .find(button => button.textContent.includes("显示更早的"));
   check(earlier, "超长思考没有提供按需补载入口");
   const beforeEarlier = content.textContent.length;
   earlier.click();
   await frame();
   const earlierChars = content.textContent.length;
-  const rendered = content.textContent;
+  const earlierStillPinned = !content.textContent.includes("后续未读思考：检查渲染窗口");
+
+  backToLatest.click();
+  await frame();
+  await frame();
+  const latestChunks = [...content.querySelectorAll(".reasoning-chunk")];
+  const latestRendered = content.textContent;
+  const latestAtBottom =
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 12;
 
   return {
     chars: current.length,
     domChars: initialChars,
     chunkCount: initialChunks.length,
+    liveChunkCount: liveChunks.length,
     maxWindowChars: REASONING_TAIL_CHARS + REASONING_CHUNK_CHARS,
     expandMs: Math.round(expandMs * 10) / 10,
-    appendMs: Math.round(appendMs * 10) / 10,
+    liveAppendMs: Math.round(liveAppendMs * 10) / 10,
+    pinnedAppendMs: Math.round(pinnedAppendMs * 10) / 10,
     layoutHeight,
     prefixHidden: !content.textContent.includes("最早思考记录"),
-    metaHasTotal: meta.includes(String(current.length - delta.length)),
-    stableChunk: appendedChunks[0] === firstChunk && firstChunk.textContent === firstText,
-    tailAppended: lastChunk.textContent.includes(delta) && rendered.endsWith(delta),
-    recordPreserved: rendered === current.slice(current.length - rendered.length),
+    metaHasTotal: meta.includes(String(fullReasoning.length)),
+    stableChunk,
+    liveTailAppended,
+    pinnedChunkCount: pinnedChunks.length,
+    pinnedAfterAppendChunkCount: pinnedAfterAppendChunks.length,
+    pinnedChars,
+    pinnedAfterAppendChars: pinnedAfterAppendText.length,
+    historyKeptOut: !pinnedAfterAppendText.includes("后续未读思考：检查渲染窗口"),
+    unreadCountShown: unread.includes(String(historyDelta.length)),
+    recordPreserved: current.endsWith(historyDelta) &&
+      current.startsWith(fullReasoning) &&
+      current.length === fullReasoning.length + liveDelta.length + historyDelta.length,
     earlierAdded: earlierChars - beforeEarlier,
     earlierIsChunk: earlierChars - beforeEarlier === REASONING_CHUNK_CHARS ||
-      earlierChars - beforeEarlier === REASONING_CHUNK_CHARS - 1
+      earlierChars - beforeEarlier === REASONING_CHUNK_CHARS - 1,
+    earlierStillPinned,
+    latestChunkCount: latestChunks.length,
+    latestChars: latestRendered.length,
+    latestTailContains: latestRendered.endsWith(historyDelta.slice(-200)),
+    latestAtBottom,
   };
 };

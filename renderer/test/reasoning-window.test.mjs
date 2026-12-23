@@ -39,6 +39,45 @@ test("流式追加只改变最后一个分块，既有分块的边界与文本�
   assert.equal(text(after), appended.slice(after.start));
 });
 
+test("阅读历史时固定窗口末端，流式追加只累计未读，返回最新后恢复尾部窗口", () => {
+  const base = source.slice(0, 1_201_128);
+  const tail = reasoningWindow(base, null);
+  const pinned = reasoningWindow(base, tail.start, undefined, undefined, tail.end);
+  const appended = base + "流式追加但暂不进入历史窗口。".repeat(80_000);
+  const stillPinned = reasoningWindow(
+    appended,
+    tail.start,
+    undefined,
+    undefined,
+    tail.end,
+  );
+
+  assert.equal(pinned.end, base.length);
+  assert.equal(pinned.unreadChars, 0);
+  assert.equal(stillPinned.start, tail.start);
+  assert.equal(stillPinned.end, tail.end);
+  assert.equal(stillPinned.unreadChars, appended.length - tail.end);
+  assert.equal(stillPinned.chunks.length, pinned.chunks.length);
+  assert.equal(text(stillPinned), base.slice(tail.start, tail.end));
+
+  const earlier = reasoningWindow(
+    appended,
+    stillPinned.previousStart,
+    undefined,
+    undefined,
+    stillPinned.end,
+  );
+  assert.equal(earlier.start, stillPinned.previousStart);
+  assert.equal(earlier.end, stillPinned.end);
+  assert.equal(text(earlier), base.slice(earlier.start, earlier.end));
+
+  const latest = reasoningWindow(appended, null);
+  assert.equal(latest.end, appended.length);
+  assert.equal(latest.unreadChars, 0);
+  assert.ok(latest.chunks.length <= 4);
+  assert.equal(text(latest), appended.slice(latest.start));
+});
+
 test("按需向前加载每次只补一块，最终可还原完整记录", () => {
   const tail = reasoningWindow(source, null);
   assert.ok(tail.previousStart !== null && tail.previousStart < tail.start);

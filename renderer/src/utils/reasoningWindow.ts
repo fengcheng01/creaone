@@ -12,6 +12,7 @@ export interface ReasoningWindow {
   start: number;
   end: number;
   hiddenBefore: number;
+  unreadChars: number;
   totalChars: number;
   previousStart: number | null;
   manual: boolean;
@@ -33,8 +34,7 @@ function nextBoundary(source: string, start: number, chunkChars: number, end: nu
 }
 
 /** 从字符串起点累进分块，保证追加流式文本时既有分块的边界和内容保持不变。 */
-function alignStart(source: string, target: number, chunkChars: number) {
-  const end = source.length;
+function alignStart(source: string, target: number, chunkChars: number, end = source.length) {
   let start = 0;
   for (;;) {
     const next = nextBoundary(source, start, chunkChars, end);
@@ -58,20 +58,21 @@ export function reasoningWindow(
   expandedStart: number | null,
   tailChars = REASONING_TAIL_CHARS,
   chunkChars = REASONING_CHUNK_CHARS,
+  pinnedEnd: number | null = null,
 ): ReasoningWindow {
   const chunk = Math.max(1, Math.trunc(chunkChars));
-  const end = source.length;
-  const tailStart = Math.max(0, end - Math.max(1, Math.trunc(tailChars)));
+  const totalChars = source.length;
+  const tailStart = Math.max(0, totalChars - Math.max(1, Math.trunc(tailChars)));
   const defaultStart = alignStart(source, tailStart, chunk);
-  let start = defaultStart;
+  const end = expandedStart !== null && pinnedEnd !== null && Number.isFinite(pinnedEnd)
+    ? safeBoundary(source, Math.max(0, Math.min(totalChars, Math.trunc(pinnedEnd))))
+    : totalChars;
+  let start = alignStart(source, Math.min(defaultStart, end), chunk, end);
   let manual = false;
   if (expandedStart !== null && Number.isFinite(expandedStart)) {
     const requested = Math.max(0, Math.trunc(expandedStart));
-    const candidate = alignStart(source, Math.min(requested, defaultStart), chunk);
-    if (candidate < defaultStart) {
-      start = candidate;
-      manual = true;
-    }
+    start = alignStart(source, Math.min(requested, defaultStart, end), chunk, end);
+    manual = start < defaultStart;
   }
   const chunks: ReasoningChunk[] = [];
   let position = start;
@@ -85,7 +86,8 @@ export function reasoningWindow(
     start,
     end,
     hiddenBefore: start,
-    totalChars: end,
+    unreadChars: Math.max(0, totalChars - end),
+    totalChars,
     previousStart: previousBoundary(source, start, chunk),
     manual,
   };

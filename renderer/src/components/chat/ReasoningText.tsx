@@ -1,5 +1,7 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
-import { reasoningWindow } from "../../utils/reasoningWindow";
+import {
+  REASONING_CHUNK_CHARS, REASONING_TAIL_CHARS, reasoningWindow,
+} from "../../utils/reasoningWindow";
 
 interface Props {
   text: string;
@@ -9,59 +11,99 @@ const ReasoningChunkView = memo(function ReasoningChunkView({ text }: { text: st
   return <span className="reasoning-chunk">{text}</span>;
 });
 
+function scrollContainer(node: HTMLDivElement) {
+  return node.closest<HTMLElement>(".trace-body") ?? node;
+}
+
 export const ReasoningText = memo(function ReasoningText({ text }: Props) {
   const panel = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
+  const followLatest = useRef(false);
   const pendingEarlier = useRef<{ height: number; top: number } | null>(null);
-  const [expandedStart, setExpandedStart] = useState<number | null>(null);
-  const window = reasoningWindow(text, expandedStart);
+  const scrollSnapshot = useRef<{ top: number; bottom: boolean } | null>(null);
+  const [pinnedWindow, setPinnedWindow] = useState<{ start: number; end: number } | null>(null);
+  const window = reasoningWindow(
+    text,
+    pinnedWindow?.start ?? null,
+    REASONING_TAIL_CHARS,
+    REASONING_CHUNK_CHARS,
+    pinnedWindow?.end ?? null,
+  );
   const hidden = window.hiddenBefore > 0;
+  const unread = window.unreadChars;
 
   useLayoutEffect(() => {
     const node = panel.current;
     if (!node) return;
+    const scroller = scrollContainer(node);
+    const bottom = () =>
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 12;
+    const remember = () => {
+      const position = bottom();
+      scrollSnapshot.current = { top: scroller.scrollTop, bottom: position };
+      atBottom.current = position;
+    };
     if (pendingEarlier.current) {
-      node.scrollTop = pendingEarlier.current.top + node.scrollHeight - pendingEarlier.current.height;
+      scroller.scrollTop = pendingEarlier.current.top + scroller.scrollHeight - pendingEarlier.current.height;
       pendingEarlier.current = null;
+      remember();
       return;
     }
-    if (!window.manual && atBottom.current) node.scrollTop = node.scrollHeight;
-  }, [window.manual, window.start, window.end, text]);
+    const previous = scrollSnapshot.current;
+    const movedUp = previous !== null && scroller.scrollTop < previous.top - 1;
+    const wasAtBottom = previous?.bottom ?? bottom();
+    if (pinnedWindow === null && (followLatest.current || (!movedUp && wasAtBottom))) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+    followLatest.current = false;
+    remember();
+  }, [pinnedWindow, window.start, window.end, text]);
+
+  useLayoutEffect(() => {
+    const node = panel.current;
+    if (!node) return;
+    const scroller = scrollContainer(node);
+    const handleScroll = () => {
+      const bottom =
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 12;
+      if (!bottom && atBottom.current && pinnedWindow === null) {
+        setPinnedWindow({ start: window.start, end: window.end });
+      }
+      scrollSnapshot.current = { top: scroller.scrollTop, bottom };
+      atBottom.current = bottom;
+    };
+    scroller.addEventListener("scroll", handleScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", handleScroll);
+  }, [pinnedWindow, window.start, window.end]);
 
   const loadEarlier = () => {
     const node = panel.current;
     if (!node || window.previousStart === null) return;
-    pendingEarlier.current = { height: node.scrollHeight, top: node.scrollTop };
-    setExpandedStart(window.previousStart);
+    const scroller = scrollContainer(node);
+    pendingEarlier.current = { height: scroller.scrollHeight, top: scroller.scrollTop };
+    setPinnedWindow({ start: window.previousStart, end: window.end });
   };
 
   const backToLatest = () => {
     atBottom.current = true;
-    setExpandedStart(null);
+    followLatest.current = true;
+    setPinnedWindow(null);
   };
 
   return (
-    <div ref={panel} className={`reasoning-text${hidden ? " is-windowed" : ""}`}
-      onScroll={event => {
-        const node = event.currentTarget;
-        const bottom = node.scrollHeight - node.scrollTop - node.clientHeight <= 12;
-        if (!bottom && atBottom.current && expandedStart === null) {
-          setExpandedStart(window.start);
-        }
-        if (bottom && expandedStart !== null && !window.manual) {
-          setExpandedStart(null);
-        }
-        atBottom.current = bottom;
-      }}>
+    <div ref={panel} className={`reasoning-text${hidden || unread > 0 ? " is-windowed" : ""}`}>
       <div className="reasoning-heading">
         <strong>思考摘要</strong>
-        {hidden && <span className="reasoning-window-meta">
-          显示最近 {window.end - window.start} 字 · 共 {window.totalChars} 字
+        {(hidden || unread > 0) && <span className="reasoning-window-meta">
+          显示第 {window.start + 1}–{window.end} 字 · 共 {window.totalChars} 字
+        </span>}
+        {unread > 0 && <span className="reasoning-window-meta reasoning-unread" role="status">
+          有 {unread} 字新思考未显示
         </span>}
         {hidden && window.previousStart !== null && <button type="button" className="trace-args-toggle" onClick={loadEarlier}>
           显示更早的 {window.start - window.previousStart} 字
         </button>}
-        {window.manual && <button type="button" className="trace-args-toggle" onClick={backToLatest}>
+        {pinnedWindow !== null && <button type="button" className="trace-args-toggle" onClick={backToLatest}>
           回到最新
         </button>}
       </div>

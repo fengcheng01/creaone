@@ -971,7 +971,8 @@ html[data-os="win"] .win-controls {
 .activity-buttons svg { flex: none; }
 .activity-meta { font-weight: 400; color: var(--text-muted); }
 .activity-chevron { color: var(--text-muted); }
-[aria-expanded="true"] > .activity-chevron { transform: rotate(180deg); }
+[aria-expanded="true"] > .activity-chevron,
+.trace-summary[aria-expanded="true"] .activity-expand .activity-chevron { transform: rotate(180deg); }
 
 .activity-preview {
   min-width: 0;
@@ -981,6 +982,44 @@ html[data-os="win"] .win-controls {
   white-space: nowrap;
   color: var(--text-secondary);
   font-weight: 400;
+}
+.activity-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.activity-state > :not(.activity-title) {
+  flex: none;
+  white-space: nowrap;
+}
+.activity-expand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 46px;
+  white-space: nowrap;
+}
+.trace-summary.is-status-bar {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+  width: 100%;
+  height: 42px;
+  min-height: 42px;
+  padding-block: 5px;
+  overflow: hidden;
+}
+.is-status-bar .activity-state { overflow: hidden; }
+.is-status-bar .activity-title { max-width: none; }
+.is-status-bar .activity-preview {
+  display: block;
+  max-width: none;
+  height: 18px;
+  line-height: 18px;
+  text-align: left;
 }
 .trace-grouped { display: grid; gap: 6px; }
 .trace-earlier { align-self: center; }
@@ -1010,6 +1049,23 @@ html[data-os="win"] .win-controls {
   .activity-buttons .trace-summary { flex-wrap: wrap; }
   .activity-buttons .activity-title { max-width: calc(100% - 48px); }
   .activity-preview { flex-basis: 100%; order: 1; text-align: left; }
+  .activity-buttons .trace-summary.is-status-bar {
+    grid-template-areas: "state expand" "preview preview";
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: 20px 18px;
+    row-gap: 2px;
+    height: 52px;
+    min-height: 52px;
+    flex-wrap: nowrap;
+  }
+  .is-status-bar .activity-state { grid-area: state; }
+  .is-status-bar .activity-title { max-width: none; }
+  .is-status-bar .activity-preview {
+    grid-area: preview;
+    flex-basis: auto;
+    order: initial;
+  }
+  .is-status-bar .activity-expand { grid-area: expand; }
 }
 
 .reasoning-text, .trace-body {
@@ -1045,6 +1101,11 @@ html[data-os="win"] .win-controls {
 .reasoning-window-meta {
   color: var(--text-muted);
   font-size: 10.5px;
+}
+
+.reasoning-unread {
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .reasoning-content {

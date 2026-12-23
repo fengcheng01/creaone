@@ -16,6 +16,7 @@ import {
 } from "../../utils/chatUi";
 import { shouldFollowChatBottom } from "../../utils/chatScroll";
 import { activityRows, latestActivity } from "../../utils/turnActivity";
+import { useThrottledValue } from "../../hooks/useThrottledValue";
 
 interface Props {
   id: string;
@@ -190,6 +191,7 @@ export const TurnActivity = memo(function TurnActivity({
   const filtering = issuesOnly && !!(effectiveTrace?.issues);
   const preview = recent && !expanded && !waiting && !stopping
     ? latestActivity(effectiveTrace?.steps ?? [], points, reasoning, progress) : undefined;
+  const visiblePreview = useThrottledValue(preview);
   const grouped = expanded && !live && !!effectiveTrace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
   const rows = useMemo(() => expanded
     ? activityRows(effectiveTrace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering)
@@ -205,18 +207,25 @@ export const TurnActivity = memo(function TurnActivity({
   return (
     <div className="activity-group">
       <div className="activity-buttons">
-        <button type="button" className={`trace-summary ${state}`} aria-expanded={expanded}
+        <button type="button" className={`trace-summary ${state}${recent ? " is-status-bar" : ""}`} aria-expanded={expanded}
           aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
-          <StateIcon className="activity-icon" size={15} />
-          <span className="activity-title" title={label}>{label}</span>
-          {!!displayDoneCount && <span className="activity-meta">{displayDoneCount} 步完成</span>}
-          {counts && counts.running > 1 && <span>{counts.running} 项并行</span>}
-          {!!displayErrorCount && <strong className="activity-failure">{displayErrorCount} 项失败</strong>}
-          {!!counts?.interrupted && <strong className="activity-warning">{counts.interrupted} 项中断</strong>}
-          {!!denied && <strong className="activity-warning">{denied} 项未获批</strong>}
-          <Elapsed start={start} end={end} live={live} />
-          {preview && <span className="activity-preview" title={preview}>{preview}</span>}
-          <ChevronDown className="activity-chevron" size={14} />
+          <span className="activity-state">
+            <StateIcon className="activity-icon" size={15} />
+            <span className="activity-title" title={label}>{label}</span>
+            {!!displayDoneCount && <span className="activity-meta">{displayDoneCount} 步完成</span>}
+            {counts && counts.running > 1 && <span>{counts.running} 项并行</span>}
+            {!!displayErrorCount && <strong className="activity-failure">{displayErrorCount} 项失败</strong>}
+            {!!counts?.interrupted && <strong className="activity-warning">{counts.interrupted} 项中断</strong>}
+            {!!denied && <strong className="activity-warning">{denied} 项未获批</strong>}
+            <Elapsed start={start} end={end} live={live} />
+          </span>
+          {recent && <span className="activity-preview" aria-hidden={expanded || !preview || !visiblePreview}>
+            {!expanded && preview ? visiblePreview : ""}
+          </span>}
+          {recent ? <span className="activity-expand">
+            {expanded ? "收起" : "展开"}
+            <ChevronDown className="activity-chevron" size={14} />
+          </span> : <ChevronDown className="activity-chevron" size={14} />}
         </button>
       </div>
       {expanded && <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}

@@ -128,7 +128,46 @@ window.verifyLiveActivity = async () => {
   show(live);
   const toggle = document.querySelector(".trace-summary");
   check(toggle.textContent.includes(live.reasoning), "收起时看不到最新思考");
+  check(toggle.classList.contains("is-status-bar"), "运行中的折叠摘要没有使用固定状态栏");
+  const preview = toggle.querySelector(".activity-preview");
+  const previewStyle = getComputedStyle(preview);
+  check(previewStyle.whiteSpace === "nowrap" && previewStyle.textOverflow === "ellipsis" &&
+    previewStyle.overflow === "hidden", "折叠预览没有固定单行并省略超长内容");
+  const wideHeight = toggle.getBoundingClientRect().height;
+  const widePreviewHeight = preview.getBoundingClientRect().height;
+  for (let i = 0; i < 8; i++) {
+    flushSync(() => feed.append(new Map([["t", { reasoning: "\n合并刷新第 " + i + " 段" }]])));
+  }
+  await new Promise(resolve => setTimeout(resolve, 180));
+  await frame();
+  check(preview.textContent.includes("合并刷新第 7 段"), "折叠预览没有显示合并后的最新思考");
+  check(Math.abs(toggle.getBoundingClientRect().height - wideHeight) <= 0.5 &&
+    Math.abs(preview.getBoundingClientRect().height - widePreviewHeight) <= 0.5,
+    "宽屏流式更新改变了状态栏高度");
+
+  const statusHost = toggle.parentElement;
+  statusHost.style.width = "360px";
+  await frame();
+  await frame();
+  const narrowHeight = toggle.getBoundingClientRect().height;
+  const narrowPreviewHeight = preview.getBoundingClientRect().height;
+  check(narrowHeight > wideHeight, "窄屏状态栏没有预留第二行");
+  for (let i = 0; i < 8; i++) {
+    flushSync(() => feed.append(new Map([["t", { reasoning: "\n窄屏合并第 " + i + " 段" }]])));
+  }
+  await new Promise(resolve => setTimeout(resolve, 180));
+  await frame();
+  check(preview.textContent.includes("窄屏合并第 7 段"), "窄屏折叠预览没有更新到最新思考");
+  check(Math.abs(toggle.getBoundingClientRect().height - narrowHeight) <= 0.5 &&
+    Math.abs(preview.getBoundingClientRect().height - narrowPreviewHeight) <= 0.5,
+    "窄屏流式更新改变了状态栏行数：" + narrowHeight + " → " + toggle.getBoundingClientRect().height +
+      "，预览 " + narrowPreviewHeight + " → " + preview.getBoundingClientRect().height);
   toggle.click();
+  await frame();
+  check(preview.textContent === "" &&
+    Math.abs(toggle.getBoundingClientRect().height - narrowHeight) <= 0.5,
+    "展开后清空预览时没有保留原有高度");
+  statusHost.style.width = "";
   await frame();
   const panel = document.querySelector(".trace-body");
   check(panel.scrollHeight > panel.clientHeight && gap(panel) <= 1 &&
