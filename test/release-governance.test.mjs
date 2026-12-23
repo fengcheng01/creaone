@@ -570,6 +570,7 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   assert.match(packagedText, /windows-taskbar-restore/u);
   assert.match(packagedText, /restore-windows-taskbar\.ps1/u);
   assert.match(packagedText, /artifact-reader-preview/u);
+  assert.match(packagedText, /--use-mock-keychain/u);
 });
 
 test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 run', () => {

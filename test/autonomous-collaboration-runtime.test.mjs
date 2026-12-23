@@ -384,7 +384,7 @@ test('主 Agent 被拒的写入：自身重试与内置 Worker 的自动放行�
 test('外部主 Agent 被拒的读取：同轮内自身重试与跨引擎 Worker 换工具名再读同一文件都直接拒绝', { timeout: 40_000 }, async t => {
   const asks = [];
   let target;
-  const { api, route, live, project } = await setup(t, {
+  const { api, route, project } = await setup(t, {
     master: async (request, callbacks) => {
       const ask = (callId, toolName) => callbacks.approve({ callId, toolName, commandOrPath: target, riskLevel: 'L1' });
       if (request.depth === 0) {
@@ -403,16 +403,20 @@ test('外部主 Agent 被拒的读取：同轮内自身重试与跨引擎 Worker
     },
   });
   target = join(project, 'context.txt');
-  const background = await live();
   await api(route + '/messages', 'POST', { harnessId: 'codex', content: '读取一个文件' });
-  await nextApproval(background, [], approval => api('/approvals/' + approval.approvalId + '/resolve', 'POST', { decision: 'reject' }));
-  await until(() => background.events.some(event => event.type === 'task_completed'), 20_000);
-  await background.stop();
+  let approval;
+  await until(async () => {
+    [approval] = await api(route + '/approvals');
+    return Boolean(approval);
+  }, 20_000);
+  await api('/approvals/' + approval.approvalId + '/resolve', 'POST', { decision: 'reject' });
+  await until(async () => (await api(route + '/tasks'))[0]?.status === 'completed', 20_000);
   assert.deepEqual(asks, [
     { who: 'master', results: [false, false] },
     { who: 'worker', results: [false, false] },
   ]);
-  assert.equal(background.events.filter(event => event.type === 'approval_required').length, 1, '等价读取不再弹新的审批');
+  const events = await api(route + '/events');
+  assert.equal(events.filter(event => event.type === 'approval_required').length, 1, '等价读取不再弹新的审批');
 });
 
 /** 从后台事件流中等待指定轮次的终态事件。 */
@@ -431,6 +435,7 @@ test('内置主 Agent 被提醒后等待终态再汇总：正常收口，终态�
   const workerStarted = Promise.withResolvers();
   const releaseWorker = Promise.withResolvers();
   let dispatched = false;
+  let reminded = false;
   const { api, route, waitTerminal } = await setup(t, {
     respond: async ({ body, write }) => {
       if (isWorker(body)) {
@@ -445,15 +450,16 @@ test('内置主 Agent 被提醒后等待终态再汇总：正常收口，终态�
       if (!toolCount && !dispatched) {
         dispatched = true;
         writeToolCalls(write, ['orchestrator_dispatch_task', { workerHarness: 'creaone-native', role: '调研', taskPrompt: '总结项目现状' }]);
-      } else if (body.messages.some(message => typeof message.content === 'string' && message.content.includes(unfinishedReminder))) {
+      } else if (!reminded && body.messages.some(message => typeof message.content === 'string' && message.content.includes(unfinishedReminder))) {
         // 收到提醒：放行 Worker 后等待终态并核对输出，再汇总。
+        reminded = true;
         releaseWorker.resolve();
         const dispatch = body.messages.find(message => message.role === 'tool' && typeof message.content === 'string'
           && /"status":"(?:queued|running)"/u.test(message.content));
         const taskId = /"id":"([^"]+)"/u.exec(dispatch.content)[1];
         writeToolCalls(write, ['orchestrator_wait_tasks', { timeoutMs: 10_000 }], ['orchestrator_get_task_output', { taskId }]);
       } else {
-        write({ content: '已派发' }, 'stop');
+        write({ content: reminded ? 'Worker 已完成，调研结论是可读取的文件。' : '已派发' }, 'stop');
       }
       return true;
     },

@@ -77,8 +77,10 @@ async function launch() {
   const userData = join(dataDirectory, '..', 'user-data-' + version + '-' + (seedOnly ? 'seed' : 'full'));
   const debugDeadline = createDeadline(debugTimeoutMs, 'Electron 调试启动');
   appPort = await freePort();
+  const keychainIsolationArgs = process.platform === 'darwin' ? ['--use-mock-keychain'] : [];
   child = trackProcess(spawn(executable, [
     `--remote-debugging-port=${appPort}`,
+    ...keychainIsolationArgs,
     `--user-data-dir=${userData}`,
     '--no-first-run',
     '--disable-background-networking',
