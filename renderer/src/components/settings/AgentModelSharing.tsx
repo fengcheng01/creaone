@@ -33,6 +33,25 @@ const protocolLabels: Record<AgentModelProtocol, string> = {
 
 type Binding = { connectionId: string; modelId: string };
 
+export function useAgentModelSharingState() {
+  const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
+  const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [testModels, setTestModels] = useState<Record<string, string>>({});
+  // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
+  const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
+  const [checkedFingerprint, setCheckedFingerprint] = useState("");
+  const [bindings, setBindings] = useState<Record<string, Binding>>({});
+  const [savingBinding, setSavingBinding] = useState<HarnessId | null>(null);
+  const bindingBaselineRef = useRef<Record<string, string>>({});
+  return {
+    connections, setConnections, testingKey, setTestingKey, testModels, setTestModels, testResults, setTestResults,
+    checkedFingerprint, setCheckedFingerprint, bindings, setBindings, savingBinding, setSavingBinding,
+    bindingBaselineRef,
+  };
+}
+
+export type AgentModelSharingState = ReturnType<typeof useAgentModelSharingState>;
+
 export function supportsHarnessModelSharing(id: HarnessId) {
   return id in harnessProtocol;
 }
@@ -50,6 +69,7 @@ interface AgentModelSharingProps {
   connectionsOnly?: boolean;
   refreshToken?: number;
   hidden?: boolean;
+  state?: AgentModelSharingState;
 }
 
 export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
@@ -57,9 +77,9 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
   connectionsOnly = false,
   refreshToken = 0,
   hidden = false,
+  state,
 }) => {
   const { models, harnesses, updateHarnessConfig, pushToast, openSettings } = useWorkbench();
-  const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
   const [editingId, setEditingId] = useState("");
   const [providerId, setProviderId] = useState("");
   const [name, setName] = useState("");
@@ -67,13 +87,13 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
   const [baseUrl, setBaseUrl] = useState("");
   const [authMode, setAuthMode] = useState<AgentModelAuthMode>("x-api-key");
   const [saving, setSaving] = useState(false);
-  const [testingKey, setTestingKey] = useState<string | null>(null);
-  const [testModels, setTestModels] = useState<Record<string, string>>({});
-  // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
-  const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
-  const [bindings, setBindings] = useState<Record<string, Binding>>({});
-  const [savingBinding, setSavingBinding] = useState<HarnessId | null>(null);
-  const bindingBaselineRef = useRef<Record<string, string>>({});
+  const localState = useAgentModelSharingState();
+  const activeState = state ?? localState;
+  const {
+    connections, setConnections, testingKey, setTestingKey, testModels, setTestModels, testResults, setTestResults,
+    checkedFingerprint, setCheckedFingerprint, bindings, setBindings, savingBinding, setSavingBinding,
+    bindingBaselineRef,
+  } = activeState;
 
   const load = async () => {
     try {
@@ -89,11 +109,11 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
     models.map(item => [item.id, item.apiType, item.baseUrl, item.hasApiKey, item.models]),
     connections.map(item => [item.id, item.revision, item.protocol, item.upstreamProtocol, item.baseUrl, item.models]),
   ]);
-  const [checkedFingerprint, setCheckedFingerprint] = useState(configFingerprint);
-  if (checkedFingerprint !== configFingerprint) {
+  useEffect(() => {
+    if (checkedFingerprint === configFingerprint) return;
     setCheckedFingerprint(configFingerprint);
     setTestResults({});
-  }
+  }, [checkedFingerprint, configFingerprint, setCheckedFingerprint, setTestResults]);
   useEffect(() => {
     const serverBindings = Object.fromEntries(
       harnesses.filter(item => harnessProtocol[item.id]).map(item => [item.id, bindingOf(item)]),

@@ -829,6 +829,21 @@ function canonicalExistingExecutable(candidate: string): string | null {
   }
 }
 
+function installedChannelMatcher(installedPath: string): ((candidate: string) => boolean) | null {
+  const normalized = installedPath.replaceAll('\\', '/');
+  const brew = /^(.*)\/(Cellar|Caskroom)\/([^/]+)\//u.exec(normalized);
+  if (brew) {
+    const root = `${brew[1]}/${brew[2]}/${brew[3]}/`;
+    return candidate => candidate.replaceAll('\\', '/').startsWith(root);
+  }
+  const npm = /^(.*\/node_modules\/)((?:@[^/]+\/)?[^/]+)\//u.exec(normalized);
+  if (npm) {
+    const root = `${npm[1]}${npm[2]}/`;
+    return candidate => candidate.replaceAll('\\', '/').startsWith(root);
+  }
+  return null;
+}
+
 function collectPiCandidates(
   config?: HarnessRuntimeConfig,
   options: AgentCliEnvironmentOptions = {},
@@ -1002,10 +1017,19 @@ export async function resolveHarnessExecutableCandidatesAsync(
   requireExecutable = true,
 ): Promise<string[]> {
   const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
-  const configured = config?.executablePath?.trim() || config?.installedExecutablePath?.trim();
-  if (configured) {
-    const resolved = await canonicalHarnessCandidate(configured, options, timeoutMs, requireExecutable);
+  const manual = config?.executablePath?.trim();
+  if (manual) {
+    const resolved = await canonicalHarnessCandidate(manual, options, timeoutMs, requireExecutable);
     return resolved ? [resolved] : [];
+  }
+  const installed = config?.installedExecutablePath?.trim();
+  let matchesInstalledChannel: ((candidate: string) => boolean) | null = null;
+  if (installed) {
+    const resolved = await canonicalHarnessCandidate(installed, options, timeoutMs, requireExecutable);
+    if (resolved) return isExcludedPath(resolved, options.excludedRoots) ? [] : [resolved];
+    // 安装器保存的旧版本目录在渠道升级后可能被移除；只允许在相同渠道内重新定位。
+    matchesInstalledChannel = installedChannelMatcher(installed);
+    if (!matchesInstalledChannel) return [];
   }
   const commandPath = expandHostPath(command);
   const entries = isAbsolute(commandPath)
@@ -1019,7 +1043,10 @@ export async function resolveHarnessExecutableCandidatesAsync(
   const resolved: string[] = [];
   for (const entry of entries) {
     const candidate = await canonicalHarnessCandidate(entry, options, timeoutMs, requireExecutable);
-    if (candidate && !resolved.includes(candidate)) resolved.push(candidate);
+    if (candidate && !isExcludedPath(candidate, options.excludedRoots) &&
+      (!matchesInstalledChannel || matchesInstalledChannel(candidate)) && !resolved.includes(candidate)) {
+      resolved.push(candidate);
+    }
   }
   return resolved;
 }
@@ -1039,11 +1066,19 @@ export function resolveHarnessExecutableCandidates(
   options: AgentCliEnvironmentOptions = {},
 ): string[] {
   const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
-  // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
-  const configured = config?.executablePath?.trim() || config?.installedExecutablePath?.trim();
-  if (configured) {
-    const file = canonicalExistingExecutable(configured);
+  // 手动路径始终固定；安装器入口失效时只允许在同一安装渠道内重新定位，不切换同名旧程序。
+  const manual = config?.executablePath?.trim();
+  if (manual) {
+    const file = canonicalExistingExecutable(manual);
     return file && !isExcludedPath(file, options.excludedRoots) ? [file] : [];
+  }
+  const installed = config?.installedExecutablePath?.trim();
+  let matchesInstalledChannel: ((candidate: string) => boolean) | null = null;
+  if (installed) {
+    const file = canonicalExistingExecutable(installed);
+    if (file) return isExcludedPath(file, options.excludedRoots) ? [] : [file];
+    matchesInstalledChannel = installedChannelMatcher(installed);
+    if (!matchesInstalledChannel) return [];
   }
   const commandPath = expandHostPath(command);
   const entries = isAbsolute(commandPath)
@@ -1059,7 +1094,8 @@ export function resolveHarnessExecutableCandidates(
   const candidates: string[] = [];
   for (const entry of entries) {
     const file = canonicalExistingExecutable(entry);
-    if (!file || isExcludedPath(file, options.excludedRoots) || candidates.includes(file)) continue;
+    if (!file || isExcludedPath(file, options.excludedRoots) ||
+      (matchesInstalledChannel && !matchesInstalledChannel(file)) || candidates.includes(file)) continue;
     candidates.push(file);
   }
   return candidates;

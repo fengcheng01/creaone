@@ -51,10 +51,8 @@ export function cachedCliLaunchFailure(path: string, now = Date.now()): CliLaunc
     failedExecutables.delete(path);
     return null;
   }
-  if (now >= cached.nextRetryAt) {
-    failedExecutables.delete(path);
-    return null;
-  }
+  // 到期只允许再次尝试，保留同一文件指纹的尝试次数，供下一次失败继续退避。
+  if (now >= cached.nextRetryAt) return null;
   return cached.failure;
 }
 
@@ -63,10 +61,11 @@ export function rememberCliLaunchFailure(
   failure: CliLaunchFailure,
   now = Date.now(),
 ): CachedCliFailure {
+  const identity = executableIdentity(path);
   const previous = failedExecutables.get(path);
-  const attempts = previous ? previous.attempts + 1 : 1;
+  const attempts = previous?.identity === identity ? previous.attempts + 1 : 1;
   const cached = {
-    identity: executableIdentity(path),
+    identity,
     failure,
     attempts,
     nextRetryAt: now + retryDelay(failure, attempts),

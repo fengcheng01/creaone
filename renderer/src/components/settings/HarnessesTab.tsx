@@ -18,7 +18,7 @@ import {
 } from "../../utils/harness";
 import { formatContextWindowTag } from "../../utils/telemetry";
 import { useWorkbench } from "../../stores/workbench";
-import { AgentModelSharing } from "./AgentModelSharing";
+import { AgentModelSharing, useAgentModelSharingState } from "./AgentModelSharing";
 
 interface NewAcpFormState {
   presetId: AcpHarnessPreset["id"] | "";
@@ -153,6 +153,7 @@ export const HarnessesTab: React.FC = () => {
   const [modelRefreshToken, setModelRefreshToken] = useState(0);
   // 正在一键安装的引擎 id
   const [installingId, setInstallingId] = useState<HarnessId | null>(null);
+  const agentModelSharingState = useAgentModelSharingState();
 
   // 新增自定义 ACP 引擎折叠表单状态
   const [addFormOpen, setAddFormOpen] = useState(false);
@@ -925,6 +926,7 @@ export const HarnessesTab: React.FC = () => {
                       harnessId={selectedHarness.id}
                       refreshToken={modelRefreshToken}
                       hidden={selectedHarness.id === "creaone-native"}
+                      state={agentModelSharingState}
                     />
                   </>
                 )}

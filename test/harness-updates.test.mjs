@@ -5,11 +5,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliVersion, zcodeVersion } from '../src/runtime/harnesses/cli-version.ts';
-import { HarnessRegistry, probeCli } from '../src/runtime/harnesses/registry.ts';
+import {
+  HarnessRegistry, probeCli, resolveHarnessExecutableCandidatesAsync,
+} from '../src/runtime/harnesses/registry.ts';
 import { compareVersions, coreVersion, checkHarnessUpdates, upgradeHarness } from '../src/runtime/harnesses/updates.ts';
 
 test('coreVersion 提取数字核心版本，compareVersions 正确比较', () => {
@@ -230,9 +232,11 @@ test('Homebrew 升级后解析到同渠道的新版本路径才算成功', { ski
   mkdirSync(bin, { recursive: true });
   const oldPath = join(root, 'Cellar/opencode/1.0.0/bin/opencode');
   const newPath = join(root, 'Cellar/opencode/1.1.0/bin/opencode');
+  const stablePath = join(bin, 'opencode');
   writeFileSync(oldPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(newPath, '#!/bin/sh\necho "opencode 1.1.0"\n', { mode: 0o755 });
   writeFileSync(join(bin, 'brew'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  symlinkSync(newPath, stablePath);
   const key = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');
   const previous = process.env[key];
   process.env[key] = bin + (previous ? ':' + previous : '');
@@ -248,6 +252,27 @@ test('Homebrew 升级后解析到同渠道的新版本路径才算成功', { ski
   assert.equal(done.result.command, 'brew upgrade --formula opencode');
   assert.equal(done.harness.executablePath, newPath);
   assert.equal(done.harness.version, '1.1.0');
+  assert.equal(done.configuredExecutablePath, stablePath);
+
+  // 旧版本目录被 Homebrew 清掉后，历史保存的版本路径仍须在相同 Formula 内重新定位。
+  rmSync(oldPath);
+  assert.deepEqual(
+    await resolveHarnessExecutableCandidatesAsync(
+      'opencode',
+      { command: 'opencode', installedExecutablePath: oldPath },
+    ),
+    [newPath],
+  );
+  const recovered = await probeCli(
+    { id: 'opencode', name: 'OpenCode', capabilities: {} },
+    'opencode',
+    { command: 'opencode', installedExecutablePath: oldPath },
+    true,
+    AbortSignal.timeout(10000),
+  );
+  assert.equal(recovered.available, true);
+  assert.equal(recovered.executablePath, newPath);
+  assert.equal(recovered.version, '1.1.0');
 });
 
 test('npm 升级核对安装前缀，不修改另一份同名 CLI', { skip: process.platform === 'win32' }, async t => {

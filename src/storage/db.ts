@@ -1720,7 +1720,7 @@ export class Store extends DatabaseConnection {
     return config;
   }
 
-  /** 一键安装器定位到的真实入口，与用户手动配置分开保存，避免相互覆盖。 */
+  /** 一键安装器或升级渠道定位到的稳定入口，与用户手动配置分开保存，避免相互覆盖。 */
   saveInstalledHarnessExecutable(id: HarnessId, executablePath: string) {
     const configs = this.harnessConfigs();
     const config = { ...configs[id] };

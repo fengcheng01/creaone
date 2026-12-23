@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
-import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import { agentCliEnvironment, cliCandidateEntries, resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import type { HarnessInfo, HarnessUpgradeInfo, HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { classifyCliLaunchFailure, cliLaunchFailureDescription } from './cli-launch.ts';
@@ -129,6 +129,36 @@ function sameUpgradeChannel(
     return originalAt >= 0 && verifiedAt >= 0 && original.slice(0, originalAt) === verified.slice(0, verifiedAt);
   }
   return original === verified;
+}
+
+function stableUpgradeExecutablePath(harness: HarnessInfo, plan: HarnessUpgradePlan) {
+  if (!harness.executablePath || plan.method !== 'brew') return harness.executablePath ?? '';
+  let target: string;
+  try {
+    target = realpathSync.native(harness.executablePath);
+  } catch {
+    return '';
+  }
+  const normalized = target.replaceAll('\\', '/');
+  const marker = (plan.formulaType === 'cask' ? '/Caskroom/' : '/Cellar/') + plan.formula + '/';
+  const at = normalized.indexOf(marker);
+  if (at < 0) return '';
+  const prefix = normalized.slice(0, at);
+  const name = normalized.slice(normalized.lastIndexOf('/') + 1);
+  if (!name) return '';
+  const candidates = [
+    `${prefix}/bin/${name}`,
+    ...cliCandidateEntries(name, process.env),
+  ];
+  for (const candidate of candidates) {
+    if (/\/(?:Cellar|Caskroom)\//u.test(candidate.replaceAll('\\', '/'))) continue;
+    try {
+      if (realpathSync.native(candidate) === target) return candidate;
+    } catch {
+      // 继续寻找仍在 PATH 中且指向已验证目标的稳定渠道入口。
+    }
+  }
+  return '';
 }
 
 function releaseUrl(packageName: string | null) {
@@ -277,5 +307,9 @@ export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprob
       (healthyFallback ? `；${fallbackNote}` : ''));
   }
   const installed: HarnessInstallResult = { installed: true, command: plan.command, output, executablePath: harness.executablePath };
-  return { result: installed, harness };
+  return {
+    result: installed,
+    harness,
+    configuredExecutablePath: stableUpgradeExecutablePath(harness, plan),
+  };
 }

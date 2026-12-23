@@ -103,8 +103,10 @@ async function run() {
   assert.deepEqual(toolbar, ['检测全部', '检查更新', '添加 ACP', '管理模型连接']);
 
   const currentBefore = $('.harness-list-item .source-tag.local')?.closest('.harness-list-item')?.textContent ?? '';
-  const firstName = $('.harness-list-item strong')?.textContent ?? '';
-  const secondItem = $$('.harness-list-item').find(item => !item.querySelector('.source-tag.local'));
+  const listItems = $$('.harness-list-item');
+  const firstName = listItems.find(item => item.getAttribute('aria-selected') === 'true')
+    ?.querySelector('strong')?.textContent ?? '';
+  const secondItem = listItems.find(item => item.getAttribute('aria-selected') !== 'true');
   assert.ok(secondItem, '缺少可切换查看的第二个引擎');
   secondItem.click();
   await sleep(250);
@@ -179,6 +181,61 @@ async function run() {
   $('.harness-model-dialog > header button').click();
   await wait(() => !$('.harness-model-dialog'), '模型连接管理未关闭');
 
+  statusTrigger.click();
+  await wait(() => $('.crea-select-menu'), '模型草稿检查前无法重置状态筛选');
+  const allStatusOption = $$('.crea-select-option').find(option => option.textContent?.includes('全部状态'));
+  assert.ok(allStatusOption, '缺少全部状态筛选项');
+  allStatusOption.click();
+  await wait(() => !$('.crea-select-menu'), '状态筛选未重置');
+  await wait(
+    () => $$('.harness-list-item').some(item => item.textContent?.includes('OpenCode')),
+    '缺少 OpenCode 引擎'
+  );
+  const openCodeItem = $$('.harness-list-item').find(item => item.textContent?.includes('OpenCode'));
+  openCodeItem.click();
+  await wait(() => $('.harness-detail-title h3')?.textContent === 'OpenCode', 'OpenCode 详情未打开');
+  const detailTab = label => $$('.harness-detail-tabs [role="tab"]')
+    .find(tab => tab.textContent?.trim() === label);
+  detailTab('模型配置').click();
+  const connectionTrigger = () => $('[aria-label="OpenCode 默认模型连接"]');
+  await wait(connectionTrigger, '缺少共享模型来源选择器');
+  connectionTrigger().click();
+  await wait(() => $('.crea-select-menu'), '共享模型来源下拉未打开');
+  const connectionOption = $$('.crea-select-option')
+    .find(option => option.textContent?.includes('长列表兼容连接'));
+  assert.ok(connectionOption, '缺少 OpenCode 兼容连接选项');
+  connectionOption.click();
+  await wait(() => !$('.crea-select-menu') && $('[aria-label="OpenCode 默认共享模型"]'), '共享模型未展开默认模型');
+  const modelTrigger = () => $('[aria-label="OpenCode 默认共享模型"]');
+  modelTrigger().click();
+  await wait(() => $('.crea-select-menu'), '共享模型下拉未打开');
+  const modelOption = $$('.crea-select-option').find(option => option.textContent?.trim() === 'model-00');
+  assert.ok(modelOption, '缺少共享模型选项');
+  modelOption.click();
+  await wait(() => !$('.crea-select-menu') && modelTrigger().textContent?.includes('model-00'), '共享模型草稿未选中');
+  const sourceDraft = connectionTrigger().textContent;
+  detailTab('启动配置').click();
+  await wait(() => !connectionTrigger(), '切换启动配置后模型表单仍被挂载');
+  detailTab('模型配置').click();
+  await wait(connectionTrigger, '返回模型配置后表单未恢复');
+  assert.ok(connectionTrigger().textContent?.includes('长列表兼容连接'), '切换页签后共享连接草稿丢失');
+  assert.ok(modelTrigger().textContent?.includes('model-00'), '切换页签后共享模型草稿丢失');
+  assert.equal(connectionTrigger().textContent, sourceDraft, '返回页签后连接草稿发生变化');
+  const codexItem = $$('.harness-list-item').find(item => item.textContent?.includes('Codex（界面验证）'));
+  assert.ok(codexItem, '缺少 Codex 引擎');
+  codexItem.click();
+  await wait(() => $('.harness-detail-title h3')?.textContent === 'Codex（界面验证）', 'Codex 详情未打开');
+  if (!detailTab('模型配置').getAttribute('aria-selected')?.includes('true')) detailTab('模型配置').click();
+  const codexConnectionTrigger = () => $('[aria-label="Codex（界面验证） 默认模型连接"]');
+  await wait(codexConnectionTrigger, 'Codex 模型配置未打开');
+  assert.ok(codexConnectionTrigger().textContent?.includes('Agent 自己的配置'), 'OpenCode 草稿污染了 Codex 配置');
+  assert.equal($('[aria-label="Codex（界面验证） 默认共享模型"]'), null, 'Codex 意外出现了共享模型草稿');
+  openCodeItem.click();
+  await wait(() => $('.harness-detail-title h3')?.textContent === 'OpenCode', '无法返回 OpenCode 详情');
+  await wait(connectionTrigger, '返回 OpenCode 后模型配置未恢复');
+  assert.ok(connectionTrigger().textContent?.includes('长列表兼容连接'), '切换引擎后 OpenCode 共享连接草稿丢失');
+  assert.ok(modelTrigger().textContent?.includes('model-00'), '切换引擎后 OpenCode 共享模型草稿丢失');
+
   const detail = $('.harness-detail-pane');
   assert.ok(detail, '缺少单引擎详情');
   const workspace = $('.harness-workspace');
@@ -231,8 +288,27 @@ void app.whenReady().then(async () => {
     }),
     run: async () => { throw new Error('测试引擎不可执行'); },
   };
+  const simulatedOpenCode = {
+    id: 'opencode',
+    name: 'OpenCode',
+    kind: 'acp',
+    capabilities: {
+      canBeMaster: true, canInjectMcp: true, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: true,
+    },
+    probe: async () => ({
+      id: 'opencode', name: 'OpenCode', kind: 'acp', available: true, authenticated: true,
+      version: '1.0.0', executablePath: '/tmp/creaone-ui-opencode', configuredPath: '', defaultModel: 'model-00',
+      models: [{ id: 'model-00', label: 'UI Model' }], capabilities: {
+        canBeMaster: true, canInjectMcp: true, supportsResume: true, supportsApprovals: true,
+        supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: true,
+      },
+      reason: null, checkedAt: new Date().toISOString(),
+    }),
+    run: async () => { throw new Error('测试引擎不可执行'); },
+  };
   runtime = await startRuntime({
-    host, home, externalHarnesses: [simulatedCodex], islandBridgePath: null,
+    host, home, externalHarnesses: [simulatedCodex, simulatedOpenCode], islandBridgePath: null,
   });
   ipcMain.handle('creaone:runtime', () => runtime.config);
   ipcMain.handle('creaone:window-theme', () => undefined);
