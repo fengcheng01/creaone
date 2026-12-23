@@ -237,6 +237,7 @@ import {
   removePendingApproval,
   settleChatEntryApprovalSubmitting,
   settleEndedTurnApprovals,
+  settleEndedTurnPendingApprovals,
   upsertPendingApproval
 } from "../utils/approvals";
 import { ApprovalSnapshotCoordinator } from "../utils/approvalSync";
@@ -2511,10 +2512,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }));
         }
         markPendingApprovalsChanged();
-        // 后台 Worker 的审批在服务端仍然挂起：保留给用户确认，其余审批随轮次结束收敛。
-        setPendingApprovals((prev) =>
-          prev.filter((item) => item.turnId !== p.turnId && !(awaitingWorkers && isWorkerApproval(item)))
-        );
+        // 后台 Worker 的审批在服务端仍然挂起：保留给用户确认，其余审批随轮次结束收敛；其他轮次的审批不动。
+        setPendingApprovals((prev) => settleEndedTurnPendingApprovals(prev, p.turnId, awaitingWorkers));
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
@@ -2569,13 +2568,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
         clearLocalStreamRate(p.sessionId);
+        // 主 Agent 异常退出而后台 Worker 仍在运行：服务端不会中止这些 Worker，其审批同样保留给用户确认。
+        const workersActive = sessionTasksRef.current.some(
+          (t) => t.parentTurnId === p.turnId && isAgentTaskActive(t.status)
+        );
         markPendingApprovalsChanged();
-        setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
+        setPendingApprovals((prev) => settleEndedTurnPendingApprovals(prev, p.turnId, workersActive));
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
               ? settleEndedTurnTraces(
-                  settleEndedTurnApprovals({ ...e, isStreaming: false, endedAt: new Date().toISOString(), errorMessage: p.message })
+                  settleEndedTurnApprovals(
+                    {
+                      ...e,
+                      isStreaming: false,
+                      endedAt: new Date().toISOString(),
+                      errorMessage: p.message,
+                      ...(workersActive ? { awaitingWorkers: true } : {})
+                    },
+                    workersActive ? isWorkerApproval : undefined
+                  )
                 )
               : e
           )

@@ -274,6 +274,76 @@ test('运行时只把真实结束的轮次和编排转成结果信号，忽略�
   }), { key: 'turn:t5', outcome: 'failed', sessionId: 's1' });
 });
 
+test('主 Agent 提前退出：轮次结果等本轮 Worker 全部落定后只汇总一次，任一失败按失败', () => {
+  const tracker = new TaskResultTracker();
+  const dispatch = (taskId, turnId = 't1') => tracker.accept('task_dispatched', { sessionId: 's1', turnId, task: { id: taskId } });
+  const complete = (taskId, status, turnId = 't1') => tracker.accept('task_completed', {
+    sessionId: 's1', turnId, task: { id: taskId, status },
+  });
+  const ended = { sessionId: 's1', turnId: 't1', finishReason: 'stop', awaitingWorkers: true, unfinishedTaskCount: 2 };
+  assert.equal(dispatch('w1'), undefined);
+  assert.equal(dispatch('w2'), undefined);
+  assert.equal(tracker.accept('turn_completed', ended), undefined, 'Worker 仍在运行时不得把轮次报成已完成');
+  assert.equal(tracker.accept('turn_completed', ended), undefined, '重复的终态事件不重复处理');
+  assert.equal(tracker.accept('turn_error', { sessionId: 's1', turnId: 't1', code: 50001, message: '收尾错误' }), undefined);
+  assert.equal(complete('w1', 'completed'), undefined, '仍有 Worker 未落定，继续等待');
+  // 另一轮次的 Worker 各自计数：那一轮的主 Agent 还没结束，Worker 落定不产生信号。
+  assert.equal(dispatch('w9', 't2'), undefined);
+  assert.equal(complete('w9', 'failed', 't2'), undefined);
+  assert.deepEqual(complete('w2', 'completed'), { key: 'turn:t1', outcome: 'completed', sessionId: 's1' },
+    '最后一个 Worker 落定后汇总且只汇总一次');
+  assert.equal(complete('w2', 'completed'), undefined, '重复的 Worker 终态不再汇总');
+  assert.equal(tracker.accept('turn_completed', ended), undefined);
+
+  // 任一 Worker 失败：即使主 Agent 正常结束也按失败汇总。
+  const failedWorker = new TaskResultTracker();
+  failedWorker.accept('task_dispatched', { sessionId: 's1', turnId: 't3', task: { id: 'w1' } });
+  failedWorker.accept('task_dispatched', { sessionId: 's1', turnId: 't3', task: { id: 'w2' } });
+  assert.equal(failedWorker.accept('turn_completed', { sessionId: 's1', turnId: 't3', finishReason: 'stop', awaitingWorkers: true }), undefined);
+  assert.equal(failedWorker.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w1', status: 'failed' } }), undefined);
+  assert.deepEqual(failedWorker.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w2', status: 'completed' } }),
+    { key: 'turn:t3', outcome: 'failed', sessionId: 's1' });
+  // 主轮结束前就已失败的 Worker 同样计入：提前退出的主 Agent 没有汇总过这次失败。
+  const earlyFailure = new TaskResultTracker();
+  earlyFailure.accept('task_dispatched', { sessionId: 's1', turnId: 't6', task: { id: 'bad' } });
+  earlyFailure.accept('task_dispatched', { sessionId: 's1', turnId: 't6', task: { id: 'slow' } });
+  assert.equal(earlyFailure.accept('task_completed', { sessionId: 's1', turnId: 't6', task: { id: 'bad', status: 'failed' } }), undefined);
+  assert.equal(earlyFailure.accept('turn_completed', { sessionId: 's1', turnId: 't6', finishReason: 'stop', awaitingWorkers: true }), undefined);
+  assert.deepEqual(earlyFailure.accept('task_completed', { sessionId: 's1', turnId: 't6', task: { id: 'slow', status: 'completed' } }),
+    { key: 'turn:t6', outcome: 'failed', sessionId: 's1' });
+  // 主 Agent 自身失败（不可恢复错误或步数耗尽）：有 Worker 在运行时等落定，没有时立即按失败汇总。
+  const failedMaster = new TaskResultTracker();
+  failedMaster.accept('task_dispatched', { sessionId: 's1', turnId: 't4', task: { id: 'w1' } });
+  assert.equal(failedMaster.accept('turn_error', { sessionId: 's1', turnId: 't4', code: 50001, message: '失败' }), undefined);
+  assert.deepEqual(failedMaster.accept('task_completed', { sessionId: 's1', turnId: 't4', task: { id: 'w1', status: 'completed' } }),
+    { key: 'turn:t4', outcome: 'failed', sessionId: 's1' });
+  assert.deepEqual(failedMaster.accept('turn_completed', { sessionId: 's1', turnId: 't5', finishReason: 'stop', stepLimitReached: true }),
+    { key: 'turn:t5', outcome: 'failed', sessionId: 's1' });
+});
+
+test('轮次结果在 Worker 已全部落定或没有任何 Worker 时立即汇总；用户取消 Worker 不改写主 Agent 的结果', () => {
+  const tracker = new TaskResultTracker();
+  // 事件里带着未完成数，但运行时没有任何登记中的 Worker：立即按主轮结果汇总，不无限等待。
+  assert.deepEqual(tracker.accept('turn_completed', {
+    sessionId: 's1', turnId: 't1', finishReason: 'stop', awaitingWorkers: true, unfinishedTaskCount: 1,
+  }), { key: 'turn:t1', outcome: 'completed', sessionId: 's1' });
+  // Worker 先于主 Agent 落定：主轮结束时立即汇总，不被残留记录拖住。
+  tracker.accept('task_dispatched', { sessionId: 's1', turnId: 't2', task: { id: 'w1' } });
+  assert.equal(tracker.accept('task_completed', { sessionId: 's1', turnId: 't2', task: { id: 'w1', status: 'failed' } }), undefined,
+    '主 Agent 尚未结束时 Worker 失败不单独产生轮次信号');
+  assert.deepEqual(tracker.accept('turn_completed', { sessionId: 's1', turnId: 't2', finishReason: 'stop' }),
+    { key: 'turn:t2', outcome: 'completed', sessionId: 's1' }, '主 Agent 自己收口并汇总过的轮次按主轮结果');
+  // 没有未完成标记但仍有 Worker 在运行：同样等待，不提前报完成。
+  tracker.accept('task_dispatched', { sessionId: 's1', turnId: 't3', task: { id: 'w1' } });
+  assert.equal(tracker.accept('turn_completed', { sessionId: 's1', turnId: 't3', finishReason: 'stop' }), undefined);
+  assert.deepEqual(tracker.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w1', status: 'cancelled' } }),
+    { key: 'turn:t3', outcome: 'completed', sessionId: 's1' });
+  // 主动停止的轮次照旧不提醒，其 Worker 随后落定也不产生信号。
+  tracker.accept('task_dispatched', { sessionId: 's1', turnId: 't4', task: { id: 'w1' } });
+  assert.equal(tracker.accept('turn_completed', { sessionId: 's1', turnId: 't4', finishReason: 'aborted' }), undefined);
+  assert.equal(tracker.accept('task_completed', { sessionId: 's1', turnId: 't4', task: { id: 'w1', status: 'cancelled' } }), undefined);
+});
+
 test('编排只从活动态转入终态时产生一次结果信号，重复终态和取消不提醒', () => {
   const tracker = new TaskResultTracker();
   const event = status => ({

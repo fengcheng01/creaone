@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
-import { canonicalDirectory, expandHostPath, fileInfo, hostHomeDirectory, hostPathProtection, realHostPath, within, workspacePath } from '../../platform/paths.ts';
+import {
+  canonicalDirectory, expandHostPath, fileInfo, hostHomeDirectory, hostPathProtection, realHostPath, resolveHostPath, within,
+  workspacePath,
+} from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, HandoffFallbackReason, HandoffMode,
@@ -26,7 +29,7 @@ import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '.
 import { buildMemoryContext } from '../memory-context.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
-import { operationFingerprint, planAutonomousTurn } from '../autonomous-collaboration.ts';
+import { operationFingerprint, pathKey, planAutonomousTurn, treePathKey } from '../autonomous-collaboration.ts';
 import type { AutonomousTurnPlan } from '../autonomous-collaboration.ts';
 import { ExternalMeter, switchStats } from '../telemetry.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
@@ -1570,7 +1573,19 @@ export class SessionRouter {
     }
     const attachmentName = !command && !tool.writePaths?.length
       ? this.attachments?.tempAttachmentName(current.id, resolve(toolCwd, tool.commandOrPath)) : undefined;
-    const fingerprint = operationFingerprint(tool.toolName, tool.commandOrPath, tool.writePaths);
+    // 操作指纹与内置主 Agent、内置 Worker、外部 Worker 同一口径（见 operationFingerprint）：
+    // 终端命令只看命令正文；文件目标按真实路径、工作树内按相对路径，与引擎的工具名无关。
+    const fingerprint = command ? operationFingerprint(tool.toolName, tool.commandOrPath)
+      : operationFingerprint(tool.toolName, tool.commandOrPath, tool.writePaths, target => {
+        if (tool.kind === 'mcp') return pathKey(target);
+        try {
+          return treePathKey(resolveHostPath(toolCwd, target, {
+            allowMissing: true, allowOutside: true, protectedHome: this.snapshots.home,
+          }).target, workspaceRoot);
+        } catch {
+          return pathKey(target);
+        }
+      });
     // 同一轮次内用户已明确拒绝的等价操作（含后台 Worker 被拒的）：不再弹审批，直接拒绝。
     if (this.orchestrator?.wasDeniedInTurn(current.id, turnId, fingerprint)) return Promise.resolve(false);
     const approval = this.gate.wait({ ...tool, attachmentName, sessionId: current.id, turnId, workspaceId: current.workspaceId,

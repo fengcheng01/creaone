@@ -28,6 +28,12 @@ export interface WorkerValidationGrant {
   unavailableReason?: string;
 }
 
+/** 同轮次被拒操作登记处：主 Agent、内置 Worker、外部 Worker 与宿主工具的审批入口共用同一份拒绝事实。 */
+export type OperationDenials = {
+  wasDeniedInTurn(sessionId: string, turnId: string, fingerprint: string | undefined): boolean;
+  noteDeniedOperation(sessionId: string, turnId: string, fingerprint: string | undefined): void;
+};
+
 export interface WorkerApprovalInput {
   mode: AgentTaskMode;
   permissionMode: PermissionMode;

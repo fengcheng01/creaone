@@ -11,11 +11,57 @@ export interface TaskResultSignal {
 const activeWorkflow = new Set<WorkflowRunStatus>(activeWorkflowStatuses);
 const maxFinishedTurns = 512;
 
-/** 从运行时事件中提取真正结束的后台任务，避免把中间阶段、重复终态和主动停止当成完成。 */
+/** 每个父轮次的后台 Worker 的落定情况；全部落定且主轮已结束后移除。 */
+interface TurnWorkers {
+  /** 尚未落定的任务号。 */
+  pending: Set<string>;
+  /** 本轮已有 Worker 失败。 */
+  failed: boolean;
+  /** 主 Agent 已结束而在等 Worker：最后一个 Worker 落定时要发出的轮次结果。 */
+  deferred?: TaskResultSignal;
+}
+
+/**
+ * 从运行时事件中提取真正结束的后台任务，避免把中间阶段、重复终态和主动停止当成完成。
+ * 主 Agent 提前退出而后台 Worker 仍在运行时，轮次结果先挂起，等本轮 Worker 全部落定后再汇总：
+ * 主 Agent 没能等到 Worker 就退出，因此主 Agent 失败或本轮任一 Worker 失败都按失败，其余按主 Agent 的结果；
+ * 主 Agent 自己等到 Worker 落定后才结束的轮次仍以主 Agent 的结果为准。每个轮次只产生一次结果信号。
+ */
 export class TaskResultTracker {
   private readonly finishedTurns = new Set<string>();
   private readonly activeWorkflows = new Map<string, number>();
+  private readonly turnWorkers = new Map<string, TurnWorkers>();
   private workflowSequence = 0;
+
+  private turnKey(sessionId: string, turnId: string) {
+    return sessionId + '/' + turnId;
+  }
+
+  /** 主轮结束：本轮仍有未落定的 Worker 时先挂起，最后一个 Worker 落定时再汇总。 */
+  private settleTurn(sessionId: string, turnId: string, outcome: 'completed' | 'failed'): TaskResultSignal | undefined {
+    const key = this.turnKey(sessionId, turnId);
+    const signal: TaskResultSignal = { key: 'turn:' + turnId, outcome, sessionId };
+    const workers = this.turnWorkers.get(key);
+    if (!workers?.pending.size) {
+      this.turnWorkers.delete(key);
+      return signal;
+    }
+    workers.deferred = signal;
+    workers.failed ||= outcome === 'failed';
+    return undefined;
+  }
+
+  /** Worker 落定：本轮 Worker 全部落定后清理记录；轮次已在等待汇总时在此汇总一次。 */
+  private settleWorker(sessionId: string, turnId: string, taskId: string, status: string): TaskResultSignal | undefined {
+    const key = this.turnKey(sessionId, turnId);
+    const workers = this.turnWorkers.get(key);
+    if (!workers?.pending.delete(taskId)) return undefined;
+    workers.failed ||= status === 'failed';
+    if (workers.pending.size) return undefined;
+    this.turnWorkers.delete(key);
+    // Worker 先于主轮全部落定时记录随之移除：之后主轮自己收口，结果以主 Agent 为准。
+    return workers.deferred ? (workers.failed ? { ...workers.deferred, outcome: 'failed' } : workers.deferred) : undefined;
+  }
 
   private rememberFinishedTurn(turnId: string) {
     this.finishedTurns.add(turnId);
@@ -30,14 +76,26 @@ export class TaskResultTracker {
       if (this.finishedTurns.has(event.turnId)) return undefined;
       this.rememberFinishedTurn(event.turnId);
       if (event.finishReason === 'aborted') return undefined;
-      return { key: 'turn:' + event.turnId, outcome: event.stepLimitReached ? 'failed' : 'completed',
-        sessionId: event.sessionId };
+      return this.settleTurn(event.sessionId, event.turnId, event.stepLimitReached ? 'failed' : 'completed');
     }
     if (type === 'turn_error') {
       const event = data as StreamEvents['turn_error'];
       if (event.recoverable || this.finishedTurns.has(event.turnId)) return undefined;
       this.rememberFinishedTurn(event.turnId);
-      return { key: 'turn:' + event.turnId, outcome: 'failed', sessionId: event.sessionId };
+      return this.settleTurn(event.sessionId, event.turnId, 'failed');
+    }
+    if (type === 'task_dispatched') {
+      const event = data as StreamEvents['task_dispatched'];
+      const key = this.turnKey(event.sessionId, event.turnId);
+      // 轮次已在等待汇总时迟到的派单同样计入，避免汇总后又冒出仍在运行的 Worker。
+      let workers = this.turnWorkers.get(key);
+      if (!workers) this.turnWorkers.set(key, workers = { pending: new Set(), failed: false });
+      workers.pending.add(event.task.id);
+      return undefined;
+    }
+    if (type === 'task_completed') {
+      const event = data as StreamEvents['task_completed'];
+      return this.settleWorker(event.sessionId, event.turnId, event.task.id, event.task.status);
     }
     if (type !== 'workflow_updated') return undefined;
     const { run } = data as StreamEvents['workflow_updated'];

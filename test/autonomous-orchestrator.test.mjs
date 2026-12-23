@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   AutonomousSlots, autonomousPool, buildAutonomousGuidance, effectiveCollaborationMode, findOutOfScopeFiles, normalizeFileScope,
-  operationFingerprint, pathKey, scopeOverlaps, SESSION_WORKER_LIMIT,
+  operationFingerprint, pathKey, scopeOverlaps, SESSION_WORKER_LIMIT, treePathKey,
 } from '../src/runtime/autonomous-collaboration.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
@@ -134,6 +134,36 @@ test('自主协同指引：单 Agent 不鼓励派单，auto 与 parallel 策略�
   assert.equal(buildAutonomousGuidance(snapshot(), pool, 1), '', 'Worker 深度不注入派单指引');
 });
 
+test('操作指纹统一口径：命令只看正文，文件只看目标（跨工具名、跨工作树），无目标才按工具名', t => {
+  const shell = operationFingerprint('run_shell', 'npm  test');
+  assert.equal(shell, operationFingerprint('run_shell', 'npm test'), '命令只做空白规范化');
+  assert.notEqual(shell, operationFingerprint('run_shell', 'npm test --silent'), '不同命令是不同操作');
+  // 各引擎的读写工具名不同：读写同一个文件是同一操作，与 writePaths 的书写方式无关。
+  const file = operationFingerprint('Edit', 'src/a.ts');
+  for (const [toolName, commandOrPath, writePaths] of [
+    ['write_file', 'src/a.ts', undefined], ['apply_patch', undefined, ['src/a.ts']], ['Read', 'src\\a.ts', undefined],
+    ['read_file', undefined, ['src/a.ts', 'src/a.ts']],
+  ]) assert.equal(operationFingerprint(toolName, commandOrPath, writePaths), file, toolName);
+  assert.notEqual(file, operationFingerprint('Edit', 'src/b.ts'));
+  assert.notEqual(file, operationFingerprint('Edit', 'src/a.ts', ['src/c.ts']), '多一个目标就是另一组操作');
+  assert.notEqual(file, shell, '文件操作与终端命令互不等价');
+  assert.equal(operationFingerprint('WebSearch'), operationFingerprint('websearch'), '无目标的工具按工具名且不区分大小写');
+  assert.notEqual(operationFingerprint('Read'), operationFingerprint('WebSearch'));
+  // 真实路径口径：主工作区与隔离工作树里的同一个仓库路径是同一操作，工作树之外的路径保留绝对路径。
+  const home = tempHome(t, 'creaone-fingerprint-');
+  const main = join(home, 'main');
+  const worktree = join(home, 'worktree');
+  mkdirSync(join(main, 'src'), { recursive: true });
+  mkdirSync(join(worktree, 'src'), { recursive: true });
+  const target = (treeRoot, path) => operationFingerprint('Edit', undefined, [path], absolute => treePathKey(absolute, treeRoot));
+  const inMain = target(main, join(main, 'src', 'a.ts'));
+  assert.equal(inMain, target(worktree, join(worktree, 'src', 'a.ts')), '同一个仓库路径在不同工作树里是同一操作');
+  assert.equal(inMain, file, '树内相对路径与调用方直接给出的相对路径口径一致');
+  assert.notEqual(inMain, target(worktree, join(worktree, 'src', 'b.ts')));
+  assert.equal(target(worktree, join(main, 'src', 'a.ts')), target(undefined, join(main, 'src', 'a.ts')), '工作树之外保留绝对路径');
+  assert.notEqual(target(undefined, join(main, 'src', 'a.ts')), inMain);
+});
+
 test('fileScope 规范化：相对/绝对路径、上级跳转、符号链接、越界拒绝与大小写口径', t => {
   const home = tempHome(t, 'creaone-scope-');
   const workspaceRoot = join(home, 'ws');
@@ -164,6 +194,10 @@ test('越界匹配与范围重叠：目录前缀命中、大小写折叠、空�
   assert.deepEqual(scopeOverlaps(['src/a/x.ts'], ['src/a']), { left: 'src/a/x.ts', right: 'src/a' });
   assert.deepEqual(scopeOverlaps(['SRC/A'], ['src/a/b']), caseFolded ? { left: 'SRC/A', right: 'src/a/b' } : undefined);
   assert.equal(scopeOverlaps(['src'], ['lib']), undefined);
+  // 仓库根（由 '.' 规范化而来）与任何子范围都重叠，两个方向都成立。
+  assert.deepEqual(scopeOverlaps([''], ['src']), { left: '', right: 'src' });
+  assert.deepEqual(scopeOverlaps(['src/a.ts'], ['']), { left: 'src/a.ts', right: '' });
+  assert.deepEqual(scopeOverlaps([''], ['']), { left: '', right: '' });
   assert.equal(operationFingerprint('run_shell', 'rm  -rf build'), operationFingerprint('run_shell', 'rm -rf   build'));
   assert.notEqual(operationFingerprint('run_shell', 'rm -rf build'), operationFingerprint('run_shell', 'rm -rf dist'));
   assert.equal(operationFingerprint('write_file', undefined, ['b', 'a']), operationFingerprint('write_file', undefined, ['a', 'b']));
@@ -200,6 +234,22 @@ test('并发名额：Worker 与子代理共用上限，FIFO 移交，中止的�
   const pending = slots.acquire('s', 't3', 1, new AbortController().signal);
   slots.forget('s');
   await assert.rejects(pending, { code: 40301 });
+});
+
+test('名额真正空出时通知编排器重新调度；直接移交给等待的子代理时不通知', async () => {
+  const freed = [];
+  const slots = new AutonomousSlots(4, (sessionId, turnId) => freed.push(sessionId + '/' + turnId));
+  assert.equal(slots.tryAcquire('s', 't1', 1), true);
+  const waiter = slots.acquire('s', 't1', 1, new AbortController().signal);
+  assert.equal(slots.waiting('s', 't1'), 1);
+  slots.release('s', 't1');
+  assert.deepEqual(freed, [], '名额直接移交给等待者，容量没有变化');
+  const releaseWaiter = await waiter;
+  releaseWaiter();
+  assert.deepEqual(freed, ['s/t1'], '没有等待者时名额空出，必须通知调度');
+  assert.equal(slots.tryAcquire('s', 't2', 1), true);
+  slots.release('s', 't2', false);
+  assert.deepEqual(freed, ['s/t1'], 'notify=false 留给调用方在终态落盘后自行调度');
 });
 
 test('single 模式硬禁用派单：入口返回 40301，list_agents 标注本轮不可派单', async t => {
@@ -275,7 +325,8 @@ test('写入任务必须声明 fileScope，并发写范围重叠时拒绝并指�
   const first = engine.dispatchTask(context, { ...write, role: '后端接口', fileScope: ['src/api'] });
   await until(() => runs === 1);
   const conflicts = [['同目录改动', ['src/api/users.ts'], /与正在执行的写入任务「后端接口」的范围重叠.*请改为串行/u],
-    ['父目录改动', ['src'], /范围重叠/u]];
+    ['父目录改动', ['src'], /范围重叠/u],
+    ['仓库根改动', ['.'], /与正在执行的写入任务「后端接口」的范围重叠/u]];
   if (caseFolded) conflicts.push(['大小写变体', ['SRC/API/USERS.TS'], /范围重叠/u]);
   for (const [role, fileScope, pattern] of conflicts) {
     assert.throws(() => engine.dispatchTask(context, { ...write, role, fileScope }), error => error.code === 40901 && pattern.test(error.message), role);
@@ -350,13 +401,15 @@ test('拒绝防绕过：用户拒绝的 Worker 记录拒绝终态，同角色不
   const engine = new OrchestratorEngine({
     store, home: join(home, 'rt'), gate, publish: () => {}, isMasterActive: () => true, workerApprovalTimeoutMs: 0,
     registry: { get: () => ({ async run(request, callbacks) {
-      const ask = async (callId, path) => {
-        const decision = callbacks.approve({ callId, toolName: 'Read', commandOrPath: path, riskLevel: 'L1' });
+      const ask = async (callId, path, toolName = 'Read') => {
+        const decision = callbacks.approve({ callId, toolName, commandOrPath: path, riskLevel: 'L1' });
         const queued = gate.hasPendingTask(request.worker.taskId);
         return { role: request.worker.role, approved: await decision, queued };
       };
       prompts.push(await ask('read', outside));
       if (request.worker.role === '审测') prompts[0].sameWorkerRetry = await ask('retry', outside);
+      // 换一个引擎的工具名（内置引擎的 read_file）申请同一个文件：仍是等价操作。
+      if (request.worker.role === '调研') prompts[1].otherToolName = await ask('native', outside, 'read_file');
     } }) },
   });
   t.after(async () => { await engine.close(); store.close(); });
@@ -377,9 +430,88 @@ test('拒绝防绕过：用户拒绝的 Worker 记录拒绝终态，同角色不
     error => error.code === 40301 && /用户已拒绝「审测」.*不得改派/u.test(error.message));
   // 另一个角色的 Worker 申请等价操作：按指纹直接拒绝，审批卡不再出现。
   engine.dispatchTask(context, { workerHarness: 'codex', role: '调研', taskPrompt: '再读一次', mode: 'read_only' });
-  await until(() => prompts.length === 2);
-  assert.deepEqual(prompts[1], { role: '调研', approved: false, queued: false });
+  await until(() => prompts.length === 2 && prompts[1].otherToolName);
+  assert.deepEqual(prompts[1], { role: '调研', approved: false, queued: false, otherToolName: { role: '调研', approved: false, queued: false } });
   assert.equal(approvals.length, 1);
+});
+
+test('声明仓库根（fileScope: [.]) 的写入任务运行期间，任何子范围的写入任务都按范围重叠拒绝', async t => {
+  const home = tempHome(t, 'creaone-root-scope-');
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const repo = gitRepo(home);
+  const workspace = store.createWorkspace({ name: 'ws', kind: 'coding', rootPath: repo });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const release = Promise.withResolvers();
+  const engine = new OrchestratorEngine({
+    store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({ async run() { await release.promise; } }) },
+  });
+  t.after(async () => { release.resolve(); await engine.close(); store.close(); });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
+    autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
+  const write = { workerHarness: 'codex', mode: 'workspace_write', taskPrompt: 'x' };
+  const root = engine.dispatchTask(context, { ...write, role: '整仓整理', fileScope: ['.'] });
+  assert.deepEqual(engine.getTaskOutput(context, root.id).fileScope, [''], "根目录规范化为仓库根");
+  for (const [role, fileScope] of [['只改 src', ['src']], ['只改一个文件', ['README.md']]]) {
+    assert.throws(() => engine.dispatchTask(context, { ...write, role, fileScope }),
+      error => error.code === 40901 && /与正在执行的写入任务「整仓整理」的范围重叠/u.test(error.message), role);
+  }
+  release.resolve();
+  await engine.waitTasks(context, { timeoutMs: 10_000 });
+});
+
+test('拒绝指纹先于一切放行分支：强制确认被拒后同一命令不再被自动放行，其他引擎在其他工作树里的等价文件操作同样拒绝', async t => {
+  const home = tempHome(t, 'creaone-denied-allow-');
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const repo = gitRepo(home, { 'src/a.ts': 'a\n', 'src/b.ts': 'b\n' });
+  const workspace = store.createWorkspace({ name: 'ws', kind: 'coding', rootPath: repo });
+  const sessionId = store.createSession({ workspaceId: workspace.id, permissionMode: 'standard' }).id;
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+  const prompts = [];
+  const engine = new OrchestratorEngine({
+    store, home: join(home, 'rt'), gate, publish: () => {}, isMasterActive: () => true, workerApprovalTimeoutMs: 0,
+    registry: { get: () => ({ async run(request, callbacks) {
+      const results = [];
+      const ask = (callId, tool) => callbacks.approve({ callId, riskLevel: 'L1', ...tool });
+      if (request.worker.role === '写入') {
+        // 写入 Worker 运行在隔离工作树里：引擎强制确认进入审批；不带强制确认时同一命令会命中自动放行。
+        results.push(await ask('force', { toolName: 'run_shell', commandOrPath: 'git status', guardrail: 'force_confirm' }));
+        results.push(await ask('auto', { toolName: 'run_shell', commandOrPath: 'git status' }));
+        // 另一个文件先经强制确认被拒，随后由其他角色的 Worker 换工具名、换工作树再试。
+        results.push(await ask('write-force', { toolName: 'Edit', commandOrPath: 'src/a.ts', riskLevel: 'L2', writePaths: ['src/a.ts'], guardrail: 'force_confirm' }));
+        results.push(await ask('write-auto', { toolName: 'write_file', commandOrPath: 'src/a.ts', riskLevel: 'L2' }));
+        // 没被拒绝过的文件不受影响，仍按隔离工作树规则自动放行。
+        results.push(await ask('other', { toolName: 'Edit', commandOrPath: 'src/b.ts', riskLevel: 'L2', writePaths: ['src/b.ts'] }));
+      } else {
+        results.push(await ask('read-denied', { toolName: 'Read', commandOrPath: 'src/a.ts' }));
+        results.push(await ask('read-other', { toolName: 'Read', commandOrPath: 'src/b.ts' }));
+      }
+      prompts.push({ role: request.worker.role, results, worktree: request.worker.worktreeRoot ?? null });
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
+    autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
+  const denied = engine.dispatchTask(context, {
+    workerHarness: 'codex', role: '写入', taskPrompt: '改文件', mode: 'workspace_write', fileScope: ['src'],
+  });
+  await until(() => approvals.length === 1);
+  gate.resolve(approvals[0].approvalId, 'reject');
+  await until(() => approvals.length === 2, 10_000);
+  gate.resolve(approvals[1].approvalId, 'reject');
+  const [record] = await engine.waitTasks(context, { taskIds: [denied.id], timeoutMs: 10_000 });
+  assert.equal(record.status, 'completed');
+  assert.ok(prompts[0].worktree, '写入任务应运行在隔离工作树中');
+  assert.deepEqual(prompts[0].results, [false, false, false, false, true], '被拒的命令与文件不再经任何放行分支通过，无关文件不受影响');
+  // 另一个角色的只读 Worker 运行在主工作区：读同一个仓库路径（换工具名、换工作树）直接拒绝，读其他文件照常放行。
+  engine.dispatchTask(context, { workerHarness: 'codex', role: '调研', taskPrompt: '再试一次', mode: 'read_only' });
+  await until(() => prompts.length === 2);
+  assert.equal(prompts[1].worktree, null);
+  assert.deepEqual(prompts[1].results, [false, true]);
+  assert.equal(approvals.length, 2, '等价操作不再弹出新的审批');
 });
 
 test('并发限流作用域隔离：自主协同 Worker 受冻结上限约束，固定编排派单只受会话级上限约束', async t => {
@@ -450,6 +582,35 @@ test('内置子代理与自主协同 Worker 共用并发名额：上限 1 时子
   const releaseSecond = await second;
   assert.equal(secondAcquired, true);
   releaseSecond();
+});
+
+test('内置子代理先占用名额：后排队的 Worker 在子代理归还名额后必须启动，且只启动一次', { timeout: 20_000 }, async t => {
+  const home = tempHome(t, 'creaone-shared-slots-first-');
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  let starts = 0;
+  const engine = new OrchestratorEngine({
+    store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({ async run() { starts++; } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
+    autonomousSnapshot: snapshot({ maxConcurrency: 1 }), collaborationMode: 'auto' };
+  const releaseSlot = await engine.acquireAutonomousSlot(context, new AbortController().signal);
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '调研', taskPrompt: 'x' });
+  await tick();
+  assert.equal(engine.getTaskOutput(context, task.id).status, 'queued');
+  assert.equal(starts, 0, '名额被内置子代理占用，Worker 只能排队');
+  // 归还名额后没有任何 Worker 结束事件，调度只能由名额池的释放回调触发。
+  releaseSlot();
+  const [record] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 10_000 });
+  assert.equal(record.status, 'completed');
+  assert.equal(starts, 1, '子代理归还名额后排队中的 Worker 必须启动，且只启动一次');
+  // 名额已全部归还：后续派单不必等待。
+  const followUp = engine.dispatchTask(context, { workerHarness: 'codex', role: '复核', taskPrompt: 'y' });
+  assert.equal((await engine.waitTasks(context, { taskIds: [followUp.id], timeoutMs: 10_000 }))[0].status, 'completed');
+  assert.equal(starts, 2);
 });
 
 test('Worker 完成时按真实 Diff 核查范围：越界文件写入记录并阻断采纳与试改送审', { timeout: 30_000 }, async t => {

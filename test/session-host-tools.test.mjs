@@ -187,3 +187,48 @@ test('外部引擎的办公与浏览器工具遵守审批和插件开关', { tim
   store.togglePlugin('work-browser', false);
   assert.ok(!hostTools.tools(context).some(tool => tool.name.startsWith('browser_')));
 });
+
+test('宿主工具审批共用同轮拒绝事实：被拒的操作在同轮直接拒绝并登记到父轮次，新一轮不受影响', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-host-tools-denial-')));
+  const store = new Store(home);
+  const snapshots = new Snapshots(store, home);
+  const browser = new BrowserManager(store, () => {}, memoryBrowser());
+  t.after(async () => {
+    await browser.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const session = store.createSession({ workspaceId: 'personal', scene: 'office', permissionMode: 'standard', title: '宿主工具拒绝' });
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); }, 0);
+  const denied = new Set();
+  const key = (sessionId, turnId, fingerprint) => sessionId + '/' + turnId + '/' + fingerprint;
+  const hostTools = new SessionHostTools({ store, snapshots, browser, gate, publish: () => {}, denials: {
+    wasDeniedInTurn: (sessionId, turnId, fingerprint) => denied.has(key(sessionId, turnId, fingerprint)),
+    noteDeniedOperation: (sessionId, turnId, fingerprint) => { denied.add(key(sessionId, turnId, fingerprint)); },
+  } });
+  const context = { sessionId: session.id, turnId: 'parent-turn', masterHarness: 'codex', depth: 1,
+    signal: new AbortController().signal };
+  const exportWord = (ctx, path, title = '拒绝回归') => hostTools.tools(ctx).find(tool => tool.name === 'office_export_word')
+    .run({ path, title, sections: [{ paragraphs: ['正文'] }] });
+  const exported = path => join(home, 'exports', session.id, path);
+
+  const first = exportWord(context, '被拒报告.docx');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(approvals.length, 1);
+  gate.resolve(approvals[0].approvalId, 'reject');
+  await assert.rejects(first, /用户拒绝了该操作/u);
+  assert.equal(denied.size, 1, '人工拒绝按父轮次登记');
+  assert.equal([...denied][0].startsWith(session.id + '/parent-turn/'), true, 'Worker 的宿主工具审批按父轮次登记');
+  // 同一轮次内换个标题重试同一个目标文件：直接拒绝，不再弹审批。
+  await assert.rejects(exportWord(context, '被拒报告.docx', '换个标题'), /用户已在同轮拒绝过该操作/u);
+  assert.equal(approvals.length, 1, '等价操作不再弹第二次审批');
+  assert.equal(existsSync(exported('被拒报告.docx')), false);
+  // 新一轮不受上一轮拒绝影响，照常进入审批。
+  const nextTurn = { ...context, turnId: 'next-turn' };
+  const again = exportWord(nextTurn, '被拒报告.docx');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(approvals.length, 2);
+  gate.resolve(approvals[1].approvalId, 'allow_once');
+  assert.ok(existsSync((await again).filePath));
+});

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,13 +47,19 @@ function mcpClient(server) {
 
 /**
  * 真实运行时：内置引擎走假模型，外部主 Agent 走可注入 MCP 的假引擎。
+ * git 为 true 时项目目录是带初始提交的 Git 仓库，会话绑定到这个编码工作区（写入型 Worker 可以获得隔离工作树）。
  */
-async function setup(t, { respond, master } = {}) {
+async function setup(t, { respond, master, git } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-autonomous-')));
   const project = join(home, 'project');
   const data = join(home, 'data');
   mkdirSync(project);
   writeFileSync(join(project, 'context.txt'), '可读取的文件');
+  if (git) {
+    execFileSync('git', ['-C', project, 'init', '-q']);
+    execFileSync('git', ['-C', project, 'add', '.']);
+    execFileSync('git', ['-C', project, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+  }
   const fakeModel = await startFakeModel({ respond });
   const fakeHarness = {
     id: 'codex', name: 'Codex', capabilities: { ...externalCapabilities, canInjectMcp: true },
@@ -82,7 +89,9 @@ async function setup(t, { respond, master } = {}) {
   await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
   await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'], isUtility: true });
   await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
-  const session = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const workspaceId = git ? (await api('/workspaces', 'POST', { name: '项目', kind: 'coding', rootPath: project })).id
+    : PERSONAL_WORKSPACE_ID;
+  const session = await api('/sessions', 'POST', { workspaceId });
   const route = '/sessions/' + session.id;
   /** 后台事件流：主轮结束后继续收集 Worker 的 task_* 事件与后续轮次。 */
   const live = async () => {
@@ -105,7 +114,7 @@ async function setup(t, { respond, master } = {}) {
     assert.ok(terminal, '轮次未结束');
     return terminal;
   };
-  return { api, route, live, waitTerminal, sleep };
+  return { api, route, live, waitTerminal, sleep, project, runtime, sessionId: session.id };
 }
 
 const isWorker = body => body.messages[0]?.role === 'system' && body.messages[0].content.includes('你是独立 Worker');
@@ -252,6 +261,157 @@ test('内置主 Agent 派单后直接结束：最多提醒一次；仍退出时�
   await background.stop();
 });
 
+test('上限 1：内置子代理先占用名额、跨引擎 Worker 后排队，子代理结束后 Worker 必须启动且只启动一次', { timeout: 40_000 }, async t => {
+  const subagentHeld = Promise.withResolvers();
+  let releaseSubagent = () => {};
+  let workerStarts = 0;
+  const { api, route, live } = await setup(t, {
+    respond: async ({ body, write, res }) => {
+      if (body.messages[0]?.role === 'system' && body.messages[0].content.includes('你是 CreaOne 只读子代理')) {
+        // 子代理占着唯一的名额但不结束，直到测试放行。
+        releaseSubagent = () => {
+          write({ content: '子代理完成' }, 'stop');
+          res.end('data: [DONE]\n\n');
+        };
+        subagentHeld.resolve();
+        return 'hold';
+      }
+      if (!isMaster(body)) return false;
+      const toolCount = body.messages.filter(message => message.role === 'tool').length;
+      if (!toolCount) {
+        writeToolCalls(write,
+          ['spawn_subagent', { role: '调研', task: '只读调研' }],
+          ['orchestrator_dispatch_task', { workerHarness: 'codex', role: '跨引擎 Worker', taskPrompt: '只读调研', mode: 'read_only' }]);
+      } else {
+        write({ content: '已派出' }, 'stop');
+      }
+      return true;
+    },
+    master: async (request, callbacks) => {
+      if (request.depth !== 1) return false;
+      workerStarts++;
+      callbacks.emit('text_delta', { delta: '跨引擎 Worker 完成' });
+      return true;
+    },
+  });
+  await api('/orchestration/profile', 'PATCH', { autonomous: { harnessPolicy: 'auto_all', maxConcurrency: 1 } });
+  const background = await live();
+  const started = await api(route + '/messages', 'POST', { content: '并行调研' });
+  await subagentHeld.promise;
+  await until(async () => (await api(route + '/tasks')).length === 1, 10_000);
+  assert.equal((await api(route + '/tasks'))[0].status, 'queued', '名额被内置子代理占用，跨引擎 Worker 只能排队');
+  assert.equal(workerStarts, 0);
+  releaseSubagent();
+  await until(() => background.events.some(event => event.type === 'task_completed'), 20_000);
+  assert.equal(workerStarts, 1, '子代理归还名额后排队中的 Worker 必须启动，且只启动一次');
+  assert.equal((await api(route + '/tasks'))[0].status, 'completed');
+  await waitTerminalEvents(background, started.turnId);
+  await background.stop();
+});
+
+/** 等待下一条审批并在弹出后处理；返回这条审批。 */
+async function nextApproval(background, after, handle) {
+  let approval;
+  await until(() => {
+    approval = background.events.find(event => event.type === 'approval_required' && !after.includes(event.data.approvalId));
+    return Boolean(approval);
+  }, 20_000);
+  after.push(approval.data.approvalId);
+  await handle(approval.data);
+  return approval.data;
+}
+
+test('主 Agent 被拒的写入：自身重试与内置 Worker 的自动放行分支在同轮直接拒绝，无关文件照常放行，全程只弹一次审批', { timeout: 40_000 }, async t => {
+  const masterBodies = [];
+  const workerBodies = [];
+  const denial = '用户已在同轮拒绝过该操作';
+  const { api, route, live } = await setup(t, {
+    git: true,
+    respond: async ({ body, write }) => {
+      if (isWorker(body)) {
+        workerBodies.push(body);
+        // 内置 Worker 运行在隔离工作树里：同样的写入本来会命中“隔离 Worktree 内的常规操作”自动放行。
+        if (body.messages.filter(message => message.role === 'tool').length) write({ content: 'Worker 结束' }, 'stop');
+        else {
+          writeToolCalls(write, ['write_file', { path: 'notes.txt', content: 'worker' }],
+            ['write_file', { path: 'other.txt', content: 'worker' }]);
+        }
+        return true;
+      }
+      if (!isMaster(body)) return false;
+      masterBodies.push(body);
+      const toolCount = body.messages.filter(message => message.role === 'tool').length;
+      if (toolCount === 0) writeToolCalls(write, ['write_file', { path: 'notes.txt', content: 'master' }]);
+      else if (toolCount === 1) writeToolCalls(write, ['write_file', { path: 'notes.txt', content: 'master again' }]);
+      else if (toolCount === 2) {
+        writeToolCalls(write, ['orchestrator_dispatch_task', {
+          workerHarness: 'creaone-native', role: '写入', taskPrompt: '写两个文件', mode: 'workspace_write', fileScope: ['notes.txt', 'other.txt'],
+        }]);
+      } else if (toolCount === 3) writeToolCalls(write, ['orchestrator_wait_tasks', { timeoutMs: 10_000 }]);
+      else write({ content: '已处理' }, 'stop');
+      return true;
+    },
+  });
+  const background = await live();
+  await api(route + '/messages', 'POST', { content: '写入文件' });
+  const handled = [];
+  await nextApproval(background, handled, approval => api('/approvals/' + approval.approvalId + '/resolve', 'POST', { decision: 'reject' }));
+  try {
+    await until(async () => (await api(route + '/events')).some(event => event.type === 'turn_completed'), 20_000);
+  } catch (error) {
+    const results = bodies => bodies.map(body => body.messages.filter(message => message.role === 'tool').map(message => String(message.content).slice(0, 300)));
+    throw new Error([error.message, 'master=' + JSON.stringify(results(masterBodies)), 'worker=' + JSON.stringify(results(workerBodies)),
+      'events=' + JSON.stringify(background.events.map(event => event.type)), 'tasks=' + JSON.stringify(await api(route + '/tasks'))].join('\n'));
+  }
+  await background.stop();
+  const toolResults = body => body.messages.filter(message => message.role === 'tool').map(message => String(message.content));
+  assert.equal(background.events.filter(event => event.type === 'approval_required').length, 1, '被拒的操作不再弹第二次审批');
+  // 主 Agent：第一次进入审批并被拒，重试同一文件时直接拒绝。
+  assert.equal(toolResults(masterBodies[1]).length, 1);
+  assert.ok(!toolResults(masterBodies[1])[0].includes(denial), '首次写入是人工拒绝');
+  assert.ok(toolResults(masterBodies[2])[1].includes(denial), '主 Agent 重试被拒的文件应直接拒绝：' + toolResults(masterBodies[2])[1]);
+  // 内置 Worker：被拒的文件直接拒绝，无关文件按隔离工作树规则自动放行并落盘。
+  assert.ok(toolResults(workerBodies[1])[0].includes(denial), '内置 Worker 写被拒的文件应直接拒绝：' + toolResults(workerBodies[1])[0]);
+  assert.ok(!toolResults(workerBodies[1])[1].includes(denial), '无关文件不应被连带拒绝：' + toolResults(workerBodies[1])[1]);
+  const [task] = await api(route + '/tasks');
+  assert.equal(task.status, 'completed');
+  assert.deepEqual(task.files.map(file => file.filePath), ['other.txt'], '只有无关文件被写入');
+});
+
+test('外部主 Agent 被拒的读取：同轮内自身重试与跨引擎 Worker 换工具名再读同一文件都直接拒绝', { timeout: 40_000 }, async t => {
+  const asks = [];
+  let target;
+  const { api, route, live, project } = await setup(t, {
+    master: async (request, callbacks) => {
+      const ask = (callId, toolName) => callbacks.approve({ callId, toolName, commandOrPath: target, riskLevel: 'L1' });
+      if (request.depth === 0) {
+        asks.push({ who: 'master', results: [await ask('m1', 'Read'), await ask('m2', 'Read')] });
+        const mcp = mcpClient(request.mcpServers[ORCHESTRATOR_MCP_NAME]);
+        await mcp.open();
+        const result = await mcp.call('tools/call', { name: 'dispatch_task', arguments: {
+          workerHarness: 'codex', role: '跨引擎', taskPrompt: '再读一次', mode: 'read_only',
+        } });
+        assert.equal(result.result.isError, undefined, JSON.stringify(result));
+      } else {
+        asks.push({ who: 'worker', results: [await ask('w1', 'Read'), await ask('w2', 'read_file')] });
+      }
+      callbacks.emit('text_delta', { delta: request.depth === 0 ? '外部主 Agent 完成' : 'Worker 完成' });
+      return true;
+    },
+  });
+  target = join(project, 'context.txt');
+  const background = await live();
+  await api(route + '/messages', 'POST', { harnessId: 'codex', content: '读取一个文件' });
+  await nextApproval(background, [], approval => api('/approvals/' + approval.approvalId + '/resolve', 'POST', { decision: 'reject' }));
+  await until(() => background.events.some(event => event.type === 'task_completed'), 20_000);
+  await background.stop();
+  assert.deepEqual(asks, [
+    { who: 'master', results: [false, false] },
+    { who: 'worker', results: [false, false] },
+  ]);
+  assert.equal(background.events.filter(event => event.type === 'approval_required').length, 1, '等价读取不再弹新的审批');
+});
+
 /** 从后台事件流中等待指定轮次的终态事件。 */
 async function waitTerminalEvents(background, turnId) {
   let terminal;
@@ -363,6 +523,87 @@ test('外部主 Agent 经 MCP 派单后提前退出：不标整轮完成、Worke
   await until(async () => (await api(route + '/queue')).items.length === 0, 20_000);
   await until(() => background.events.filter(event => event.type === 'turn_started').length === 2, 20_000);
   await background.stop();
+});
+
+test('主 Agent 提前退出后不报完成：等后台 Worker 全部落定后只发一次轮次结果，任一 Worker 失败按失败', { timeout: 40_000 }, async t => {
+  const workerStarted = Promise.withResolvers();
+  const releaseWorker = Promise.withResolvers();
+  const { api, route, live, runtime, sessionId } = await setup(t, {
+    respond: async ({ body, write }) => {
+      if (!isWorker(body)) return false;
+      workerStarted.resolve();
+      await releaseWorker.promise;
+      write({ content: '调研结论' }, 'stop');
+      return true;
+    },
+    master: async (request, callbacks) => {
+      if (request.depth === 1) throw new Error('审测 Worker 执行失败');
+      const mcp = mcpClient(request.mcpServers[ORCHESTRATOR_MCP_NAME]);
+      await mcp.open();
+      for (const role of ['审测', '调研']) {
+        const result = await mcp.call('tools/call', { name: 'dispatch_task', arguments: {
+          workerHarness: role === '审测' ? 'codex' : 'creaone-native', role, taskPrompt: '各自完成任务',
+        } });
+        assert.equal(result.result.isError, undefined, JSON.stringify(result));
+      }
+      await workerStarted.promise;
+      callbacks.emit('text_delta', { delta: '已派发' });
+      return true;
+    },
+  });
+  const results = [];
+  runtime.subscribeActivity(change => { if (change.taskResult) results.push(change.taskResult); });
+  const background = await live();
+  const started = await api(route + '/messages', 'POST', { harnessId: 'codex', content: '并行调研' });
+  const terminal = await waitTerminalEvents(background, started.turnId);
+  assert.equal(terminal.data.awaitingWorkers, true, '主 Agent 在 Worker 落定前退出');
+  await until(async () => (await api(route + '/tasks')).some(task => task.status === 'failed'), 10_000);
+  assert.equal((await api(route + '/tasks')).filter(task => task.status === 'running').length, 1, '审测已失败，调研仍在运行');
+  assert.deepEqual(results, [], '仍有 Worker 运行时不得向宿主发出轮次完成信号');
+  releaseWorker.resolve();
+  await until(() => background.events.filter(event => event.type === 'task_completed').length === 2, 20_000);
+  await until(() => results.length === 1, 10_000);
+  assert.deepEqual(results, [{ key: 'turn:' + started.turnId, outcome: 'failed', sessionId }],
+    '全部落定后只汇总一次，任一 Worker 失败按失败');
+  await sleep(300);
+  assert.equal(results.length, 1, '不会重复通知');
+  await background.stop();
+});
+
+test('内置 Worker 的 Token 用量逐步累计：经 Worker 回调上报并写入任务记录，终态事件携带同一份用量', { timeout: 40_000 }, async t => {
+  const { api, route, live } = await setup(t, {
+    respond: async ({ body, write }) => {
+      if (isWorker(body)) {
+        // 两步：先读文件，再给结论。
+        if (body.messages.filter(message => message.role === 'tool').length) write({ content: '调研结论' }, 'stop');
+        else writeToolCalls(write, ['read_file', { path: 'context.txt' }]);
+        return true;
+      }
+      if (!isMaster(body)) return false;
+      const toolCount = body.messages.filter(message => message.role === 'tool').length;
+      if (!toolCount) {
+        writeToolCalls(write, ['orchestrator_dispatch_task', {
+          workerHarness: 'creaone-native', role: '调研', taskPrompt: '读取 context.txt 并总结',
+        }]);
+      } else if (toolCount === 1) writeToolCalls(write, ['orchestrator_wait_tasks', { timeoutMs: 10_000 }]);
+      else write({ content: '已汇总' }, 'stop');
+      return true;
+    },
+  });
+  const background = await live();
+  const started = await api(route + '/messages', 'POST', { content: '调研并汇报' });
+  await waitTerminalEvents(background, started.turnId);
+  await background.stop();
+  // 假模型每个模型步骤返回 1280 输入、24 输出、其中 960 缓存命中；两步累计后落库。
+  const [task] = await api(route + '/tasks');
+  assert.equal(task.status, 'completed');
+  assert.deepEqual(task.usage, { inputTokens: 2560, outputTokens: 48, cachedInputTokens: 1920 });
+  const completed = background.events.find(event => event.type === 'task_completed');
+  assert.deepEqual(completed.data.task.usage, { inputTokens: 2560, outputTokens: 48, cachedInputTokens: 1920 }, '终态事件与任务记录一致');
+  // 进度事件随工具调用与文本节流发出，携带的是发出时刻的累计用量，不会超过已完成的步骤。
+  for (const event of background.events.filter(item => item.type === 'task_progress' && item.data.usage)) {
+    assert.ok([1280, 2560].includes(event.data.usage.inputTokens), JSON.stringify(event.data.usage));
+  }
 });
 
 test('single 模式下外部引擎的 MCP 只暴露会话回查，调用派单工具直接拒绝', { timeout: 30_000 }, async t => {

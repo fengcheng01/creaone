@@ -10,6 +10,7 @@ import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserToolSpecs } from '../tools/browser-tools.ts';
+import { operationFingerprint } from './autonomous-collaboration.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { BrowserToolSpec } from '../tools/browser-tools.ts';
 import {
@@ -17,6 +18,7 @@ import {
 } from '../tools/office-tools.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
+import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
 
 type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups'> & {
@@ -53,6 +55,8 @@ export class SessionHostTools {
   private readonly mcp?: McpManager;
   private readonly gate: PermissionGate;
   private readonly publish: Publish;
+  /** 同轮次被拒操作登记处；与主 Agent、Worker 的审批共用同一份拒绝事实。 */
+  private readonly denials?: OperationDenials;
 
   constructor(options: {
     store: Store;
@@ -62,6 +66,7 @@ export class SessionHostTools {
     mcp?: McpManager;
     gate: PermissionGate;
     publish: Publish;
+    denials?: OperationDenials;
   }) {
     this.store = options.store;
     this.writer = options.writer;
@@ -70,6 +75,24 @@ export class SessionHostTools {
     this.mcp = options.mcp;
     this.gate = options.gate;
     this.publish = options.publish;
+    this.denials = options.denials;
+  }
+
+  /**
+   * 宿主工具的审批等待，指纹口径与主 Agent、内置 Worker、外部 Worker 的审批一致：
+   * 同一轮次内用户已明确拒绝的等价操作直接拒绝，不再弹审批；人工拒绝登记指纹，供同轮次其他入口核对。
+   */
+  private async waitForApproval(context: HostToolContext, fingerprint: string,
+    request: Parameters<PermissionGate['wait']>[0]) {
+    if (this.denials?.wasDeniedInTurn(context.sessionId, context.turnId, fingerprint)) {
+      throw new ApiError(40301, '用户已在同轮拒绝过该操作，本轮不再重复申请');
+    }
+    const approval = this.gate.wait(request, context.signal, { rejectOnTimeout: true });
+    const queued = this.gate.hasPendingTurn(context.sessionId, context.turnId);
+    const approved = await approval;
+    if (queued && !approved) this.denials?.noteDeniedOperation(context.sessionId, context.turnId, fingerprint);
+    if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
+    context.signal.throwIfAborted();
   }
 
   private appendToolEvent(sessionId: string, type: string, payload: object, turnId?: string): string {
@@ -88,12 +111,10 @@ export class SessionHostTools {
     const session = this.store.session(context.sessionId);
     const permissionMode = toolName.startsWith('browser_') && session.permissionMode !== 'full'
       ? 'standard' : session.permissionMode;
-    const approved = await this.gate.wait({
+    await this.waitForApproval(context, operationFingerprint(toolName, commandOrPath), {
       sessionId: session.id, turnId: context.turnId, workspaceId: session.workspaceId,
       callId: randomUUID(), toolName, riskLevel, commandOrPath, permissionMode,
-    }, context.signal, { rejectOnTimeout: true });
-    if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
-    context.signal.throwIfAborted();
+    });
   }
 
   private recordSnapshot(context: HostToolContext, snapshot: Snapshot) {
@@ -172,13 +193,12 @@ export class SessionHostTools {
         const assessment = assess();
         const { guardrail, ...request } = assessment;
         if (guardrail === 'hard_deny') throw new ApiError(40301, '操作触及绝对红线');
-        const approved = await this.gate.wait({
-          ...request, commandOrPath: tool.redact(request.commandOrPath), guardrail, sessionId: session.id, turnId: context.turnId, workspaceId: session.workspaceId,
+        const commandOrPath = tool.redact(request.commandOrPath);
+        await this.waitForApproval(context, operationFingerprint(tool.name, commandOrPath), {
+          ...request, commandOrPath, guardrail, sessionId: session.id, turnId: context.turnId, workspaceId: session.workspaceId,
           callId: randomUUID(), toolName: tool.name, kind: 'mcp', mcpServerId: tool.serverId,
           permissionMode: session.permissionMode === 'full' ? 'full' : 'standard',
-        }, context.signal, { rejectOnTimeout: true });
-        if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
-        context.signal.throwIfAborted();
+        });
         if (!context.stillActive()) throw new ApiError(40301, '当前轮次授权已失效');
         const latest = this.store.session(session.id);
         if (latest.workspaceId !== session.workspaceId || latest.permissionMode !== session.permissionMode ||

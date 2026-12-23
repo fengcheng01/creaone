@@ -448,7 +448,7 @@ export async function startRuntime({
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
-  const sessionHostTools = new SessionHostTools({ store, writer, snapshots, browser, mcp, gate, publish: publishAll });
+  const sessionHostTools = new SessionHostTools({ store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({

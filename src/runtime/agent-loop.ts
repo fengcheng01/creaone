@@ -39,13 +39,13 @@ import {
   buildImageParts, buildPromptText, defaultAttachmentPrompt, normalizeAttachments, pathAttachment, unsupportedImagePrompt,
 } from './attachment-prompt.ts';
 import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
-import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
+import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
-import { operationFingerprint } from './autonomous-collaboration.ts';
+import { operationFingerprint, pathKey, treePathKey } from './autonomous-collaboration.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import { ApprovalTimeoutError, persistentPermissionGate } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
@@ -464,6 +464,9 @@ export class AgentLoop {
         ? { ...(workerOffice ?? {}), ...(workerReasoning ?? {}), ...(Object.keys(workerMergedOpenai).length ? { openai: workerMergedOpenai } : {}) }
         : undefined;
       let releaseModelSlot = () => {};
+      const workerUsage: Required<Pick<HarnessUsage, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>> = {
+        inputTokens: 0, outputTokens: 0, cachedInputTokens: 0,
+      };
       try {
         executionSignal.throwIfAborted();
         const result = streamText({
@@ -477,6 +480,12 @@ export class AgentLoop {
           },
           onStepFinish: ({ usage }) => {
             this.usage?.record(request, 'worker', usage);
+            // 每一步的用量累计后经 Worker 回调上报，与外部 Worker 同口径：任务卡片的 Token 统计和落库记录都取自这里。
+            for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const) {
+              const value = usage[key];
+              if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) workerUsage[key] += value;
+            }
+            callbacks.usage?.({ ...workerUsage });
             if (turn.releaseModelSlot === releaseModelSlot) turn.releaseModelSlot = undefined;
             releaseModelSlot();
           },
@@ -1253,6 +1262,33 @@ export class AgentLoop {
             ...request,
             ...(persistentGuardrail ? { guardrail: persistentGuardrail } : {}),
           };
+          // 同一轮次内用户已明确拒绝的等价操作：先于内置 Worker 的自动放行与主 Agent 的审批判定，直接拒绝，
+          // 不会通过改派或自行执行绕过。指纹与外部 Worker 共用同一口径（见 operationFingerprint）：
+          // 文件工具按 FileTools 的基准解析为真实路径、工作树内按相对路径，其余工具按目标文本。
+          // 主 Agent 经协同上下文拿到登记处；内置 Worker 由编排器随请求下发同一份登记处（父轮次口径）。
+          const denials = worker ? worker.denials : turn.orchestration?.engine;
+          const fingerprintTreeRoot = worktreeRoot ?? root ?? undefined;
+          const fingerprint = operationFingerprint(name, request.commandOrPath, undefined, target => {
+            if (!Object.hasOwn(fsInputs, name)) return pathKey(target);
+            try { return treePathKey(files!.inspectAccess(target, true, true).target, fingerprintTreeRoot); }
+            catch {
+              // 个人空间没有工作区根，FileTools 不解析路径：按用户主目录求绝对路径，与外部引擎同口径。
+              try {
+                return treePathKey(resolveHostPath(shellRoot, target, {
+                  allowMissing: true, allowOutside: true, protectedHome: this.snapshots.home,
+                }).target, fingerprintTreeRoot);
+              } catch {
+                return pathKey(target);
+              }
+            }
+          });
+          if (denials?.wasDeniedInTurn(session.id, turnId, fingerprint)) {
+            worker?.callbacks.approvalAudit?.({
+              toolName: name, outcome: 'auto_deny',
+              reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过',
+            });
+            throw new ApiError(40301, '用户已在同轮拒绝过该操作，本轮不再重复申请');
+          }
           let autoApprove = false;
           let dynamicRetry = false;
           let gatedReason = '该操作需要用户授权';
@@ -1334,16 +1370,6 @@ export class AgentLoop {
             }
           }
           if (!autoApprove) {
-            // 同一轮次内用户已明确拒绝的等价操作：主 Agent 与内置 Worker 都不再弹审批，直接拒绝，避免重复申请或改派绕过。
-            const fingerprint = operationFingerprint(name, gateRequest.commandOrPath);
-            const orchestration = turn.orchestration;
-            if (orchestration && orchestration.engine.wasDeniedInTurn(session.id, turnId, fingerprint)) {
-              worker?.callbacks.approvalAudit?.({
-                toolName: name, outcome: 'auto_deny',
-                reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过',
-              });
-              throw new ApiError(40301, '用户已在同轮拒绝过该操作，本轮不再重复申请');
-            }
             const approval = this.gate.wait({ ...common, ...gateRequest, taskId: worker?.taskId,
               ...(worker?.taskId && worker.role ? {
                 applicant: { taskId: worker.taskId, role: worker.role, cwd: shellRoot },
@@ -1351,8 +1377,10 @@ export class AgentLoop {
               workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
               mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
             { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
-            // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限。
-            const queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
+            // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限；
+            // 主 Agent 没有任务号，按本轮自身是否挂起判断，人工拒绝同样要登记为拒绝事实。
+            const queued = Boolean(worker?.taskId ? this.gate.hasPendingTask(worker.taskId)
+              : this.gate.hasPendingTurn(session.id, turnId));
             if (queued) worker?.callbacks.approvalPending?.();
             let approved: boolean;
             try {
@@ -1374,7 +1402,7 @@ export class AgentLoop {
             if (!approved) {
               if (dynamicRetry) this.lockDynamicProbes(worker?.taskId);
               // 人工拒绝登记为拒绝事实：同轮次内等价的审批请求（含 Worker 的）直接拒绝。
-              if (queued) orchestration?.engine.noteDeniedOperation(session.id, turnId, fingerprint);
+              if (queued) denials?.noteDeniedOperation(session.id, turnId, fingerprint);
               throw new ApiError(40301, '用户拒绝了该操作');
             }
           }

@@ -11,7 +11,7 @@ import type {
   WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
 import {
-  AutonomousSlots, canWriteWorker, findOutOfScopeFiles, normalizeFileScope, operationFingerprint, poolAllows, scopeOverlaps,
+  AutonomousSlots, canWriteWorker, findOutOfScopeFiles, normalizeFileScope, operationFingerprint, poolAllows, scopeOverlaps, treePathKey,
   SESSION_WORKER_LIMIT,
 } from './autonomous-collaboration.ts';
 import { classifyDraftFiles, detectSecret, draftPreviewDigest, maxSecretScanBytes } from './task-draft.ts';
@@ -284,8 +284,12 @@ export class OrchestratorEngine {
   private readonly discarding = new Map<string, Promise<DiscardTaskResult>>();
   /** 适配器超过停止宽限期仍未退出时，保留工作树直到适配器给出退出确认。 */
   private readonly awaitingWorkerExit = new Map<string, Promise<void>>();
-  /** 普通聊天自主协同在本轮共用的并发名额：Worker 与内置 spawn_subagent 共同受限。 */
-  private readonly autonomousSlots = new AutonomousSlots(SESSION_WORKER_LIMIT);
+  /**
+   * 普通聊天自主协同在本轮共用的并发名额：Worker 与内置 spawn_subagent 共同受限。
+   * 内置子代理归还名额后必须回到 schedule()，否则等待名额的 Worker 会一直停在排队中。
+   */
+  private readonly autonomousSlots = new AutonomousSlots(SESSION_WORKER_LIMIT,
+    sessionId => this.schedule(sessionId));
   /** 同一轮次内用户明确拒绝过的操作指纹；等价的重试不再弹审批，直接拒绝。 */
   private readonly deniedOperations = new Map<string, Set<string>>();
   private closed = false;
@@ -566,9 +570,10 @@ export class OrchestratorEngine {
     work.releaseAdapter?.();
     work.done.resolve();
     // 先归还名额再调度：等待名额的内置子代理按先来后到接手，剩余名额交给排队中的 Worker。
+    // 这里不触发名额池的回调：终态落盘前不能启动下一条任务，调度统一放到下面的检查之后。
     if (work.autonomous?.slotHeld) {
       work.autonomous.slotHeld = false;
-      this.autonomousSlots.release(work.task.sessionId, work.task.parentTurnId);
+      this.autonomousSlots.release(work.task.sessionId, work.task.parentTurnId, false);
     }
     // 终态没有落盘时不再启动下一条任务，也不能通知队列继续推进；
     // 等待者会因库中仍为 running 且内存已无活动任务而收到明确恢复错误。
@@ -963,7 +968,7 @@ export class OrchestratorEngine {
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, role, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
-          validationGrants: [...(work.validationGrants ?? [])] },
+          validationGrants: [...(work.validationGrants ?? [])], denials: this },
         modelId: modelId || undefined, providerId: work.providerId, executablePath: work.executablePath,
         reasoning: work.reasoning,
         permissionMode: this.store.session(sessionId).permissionMode,
@@ -1181,6 +1186,15 @@ export class OrchestratorEngine {
       });
       return false;
     }
+    // 同一轮次内用户已明确拒绝的等价操作：先于一切放行分支判定并直接拒绝。引擎强制确认、只读放行、
+    // 验证授权与完整访问都不能让同一个命令或同一个文件第二次通过，也堵住改派其他引擎或主 Agent 自行执行。
+    // 指纹口径与主 Agent、内置 Worker 共用（见 operationFingerprint）：文件目标按真实路径、工作树内按相对路径。
+    const fingerprint = shell ? operationFingerprint(tool.toolName, tool.commandOrPath)
+      : operationFingerprint(tool.toolName, undefined, resolved, path => treePathKey(path, worktreeRoot ?? work.workspaceRoot ?? undefined));
+    if (this.wasDeniedInTurn(sessionId, turnId, fingerprint)) {
+      audit?.({ toolName: tool.toolName, outcome: 'auto_deny', reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过' });
+      return false;
+    }
     const outside = Boolean(tool.outsideWorkspace || assessment?.outsideWorkspace || !within(cwd, toolCwd) ||
       resolved.some(path => !within(cwd, path)));
     const permissionMode = this.store.session(sessionId).permissionMode;
@@ -1255,12 +1269,6 @@ export class OrchestratorEngine {
         toolName: tool.toolName, outcome: 'auto_deny', reason: decision.reason,
         ...(tool.riskLevel !== 'L1' ? { riskLevel: tool.riskLevel } : {}),
       });
-      return false;
-    }
-    // 同一轮次内用户已明确拒绝的等价操作：不再弹审批，直接拒绝，避免通过改派或重复申请绕过拒绝。
-    const fingerprint = operationFingerprint(tool.toolName, tool.commandOrPath, tool.writePaths);
-    if (this.wasDeniedInTurn(sessionId, turnId, fingerprint)) {
-      audit?.({ toolName: tool.toolName, outcome: 'auto_deny', reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过' });
       return false;
     }
     const approval = this.options.gate.wait({

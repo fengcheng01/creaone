@@ -109,6 +109,21 @@ export function settleEndedTurnApprovals(
   };
 }
 
+/**
+ * 主轮结束时收敛会话级待审批列表，与对话卡片（settleEndedTurnApprovals）同一口径：
+ * 本轮主 Agent 自己的审批随轮次结束清除；主 Agent 提前退出而后台 Worker 仍在运行时，
+ * 本轮 Worker 的审批在服务端仍然挂起，必须保留给用户确认。其他轮次的审批不受影响。
+ */
+export function settleEndedTurnPendingApprovals(
+  list: readonly PendingApprovalRecord[],
+  turnId: string,
+  awaitingWorkers: boolean
+): PendingApprovalRecord[] {
+  return list.filter(
+    (item) => item.turnId !== turnId || (awaitingWorkers && isWorkerApproval(item))
+  );
+}
+
 /** 更新对话条目内指定 approvalId 的提交中状态 */
 export function settleChatEntryApprovalSubmitting(
   entries: readonly ChatEntry[],

@@ -14,6 +14,7 @@ import {
   reconcileChatEntryApprovalStatus,
   removePendingApproval,
   selectStudioPendingApprovals,
+  settleEndedTurnPendingApprovals,
   upsertPendingApproval
 } from "../src/utils/approvals.ts";
 import { formatResolvedApprovalsSummary, resolveApprovalStatusLabel } from "../src/utils/chatUi.ts";
@@ -405,4 +406,64 @@ test("主 Agent 提前退出：后台 Worker 的审批保持待确认，汇总�
   assert.equal(isWorkerApproval({ callId: "w1:call-1" }, new Set(["w1"])), true);
   assert.equal(isWorkerApproval({ callId: "call-1" }, new Set(["w1"])), false);
   assert.equal(isWorkerApproval({ callId: "w1:call-1" }, new Set()), false);
+});
+
+test("主轮结束时收敛会话级待审批列表：提前退出时保留同轮 Worker 审批与其他轮次审批，正常收口才清除", () => {
+  const workerOfTurn = (approvalId, turnId) => makePendingRecord({
+    approvalId, turnId, callId: turnId + "-w1:call-1",
+    applicants: [{ taskId: turnId + "-w1", role: "后端", cwd: "/repo" }]
+  });
+  const masterOfTurn = (approvalId, turnId) => makePendingRecord({ approvalId, turnId, callId: turnId + "-call-9" });
+  const list = [
+    workerOfTurn("t1-worker", "t1"),
+    masterOfTurn("t1-master", "t1"),
+    workerOfTurn("t0-worker", "t0"),
+    masterOfTurn("t0-master", "t0")
+  ];
+  // 主 Agent 提前退出（t1）：同轮 Worker 的审批在服务端仍挂起，必须保留；同轮主 Agent 的审批清除；其他轮次一律不动。
+  assert.deepEqual(
+    settleEndedTurnPendingApprovals(list, "t1", true).map((item) => item.approvalId),
+    ["t1-worker", "t0-worker", "t0-master"]
+  );
+  // 主 Agent 自己等到 Worker 落定后才结束：本轮所有审批随轮次结束清除，其他轮次仍不动。
+  assert.deepEqual(
+    settleEndedTurnPendingApprovals(list, "t1", false).map((item) => item.approvalId),
+    ["t0-worker", "t0-master"]
+  );
+  // 其他轮次结束不影响 t1 的审批。
+  assert.deepEqual(
+    settleEndedTurnPendingApprovals(list, "t0", false).map((item) => item.approvalId),
+    ["t1-worker", "t1-master"]
+  );
+});
+
+test("重连回归：按落库事件回放 turn_completed 后，仍挂起的 Worker 审批在卡片与待审批列表里都保留", () => {
+  const worker = makePendingRecord({
+    approvalId: "w-appr", turnId: "t1", callId: "w1:call-1",
+    applicants: [{ taskId: "w1", role: "后端", cwd: "/repo" }]
+  });
+  const master = makePendingRecord({ approvalId: "m-appr", turnId: "t1", callId: "call-2" });
+  const completed = { turnId: "t1", finishReason: "stop", unfinishedTaskCount: 1, awaitingWorkers: true };
+  const shared = { sessionId: "s1", role: "system" };
+  const at = "2026-12-22T10:00:00.000Z";
+  // 重连：服务端当前挂起集合先到，随后回放落库事件（含带 awaitingWorkers 的 turn_completed）。
+  const serverPending = [worker, master];
+  const [entry] = projectEventsToChatEntries([
+    { ...shared, id: "a1", seq: 1, type: "turn_started", role: "assistant", payload: { turnId: "t1" }, createdAt: at },
+    { ...shared, id: "a2", seq: 2, type: "approval_required", payload: worker, createdAt: at },
+    { ...shared, id: "a3", seq: 3, type: "approval_required", payload: master, createdAt: at },
+    { ...shared, id: "a4", seq: 4, type: "turn_completed", role: "assistant", payload: completed, createdAt: at }
+  ]);
+  assert.equal(entry.awaitingWorkers, true);
+  assert.equal(entry.approvals.find((card) => card.approvalId === "w-appr").status, "pending");
+  assert.equal(entry.approvals.find((card) => card.approvalId === "m-appr").expired, true);
+  // 回放走到轮次结束处理时，待审批列表按同一口径收敛：Worker 审批不被这一步清掉。
+  const retained = settleEndedTurnPendingApprovals(serverPending, completed.turnId, completed.awaitingWorkers === true);
+  assert.deepEqual(retained.map((item) => item.approvalId), ["w-appr"]);
+  // 以服务端当前挂起集合核对：Worker 审批仍可操作。
+  const [active] = reconcileChatEntriesWithActiveApprovals([entry], retained);
+  assert.equal(active.approvals.find((card) => card.approvalId === "w-appr").status, "pending");
+  // Worker 自己的审批被用户处理后，审批 resolutions 事件回放把卡片收敛，不再残留待确认。
+  const [resolved] = reconcileChatEntriesWithActiveApprovals([active], []);
+  assert.equal(resolved.approvals.find((card) => card.approvalId === "w-appr").expired, true);
 });

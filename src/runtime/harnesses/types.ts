@@ -4,7 +4,7 @@ import type {
   HarnessInfo, Input, PermissionMode, ProjectActionId, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
-import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
+import type { OperationDenials, WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
 
 export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
   'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode' | 'applicant'> & {
@@ -140,6 +140,8 @@ export interface HarnessTurnRequest {
     approvalTimeoutMs?: number;
     /** 仅在当前运行、当前角色和当前实际工作目录有效的验证预设。 */
     validationGrants?: WorkerValidationGrant[];
+    /** 父轮次的被拒操作登记处；内置 Worker 的审批据此与主 Agent、外部 Worker 共用同一份拒绝事实。 */
+    denials?: OperationDenials;
   };
 }
 

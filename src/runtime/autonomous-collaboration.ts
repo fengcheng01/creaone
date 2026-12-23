@@ -13,21 +13,38 @@ import type {
 export const SESSION_WORKER_LIMIT = 4;
 
 /**
- * 被拒操作指纹：工具名 + 规范化后的命令或写入路径（统一空白、分隔符与顺序）。
- * 同一轮次内据此识别等价重试，不保存命令正文。
+ * 被拒操作指纹的统一口径：主 Agent、内置 Worker 与外部 Worker 的审批路径按同一规则计算，
+ * 同一轮次内的等价操作得到相同指纹，与由哪个引擎、哪个工具名提出无关。只保存摘要，不保存命令正文或路径原文。
+ * - 终端命令只看规范化后的命令正文（各引擎的 Shell 工具在审批请求里都已归一为 run_shell）；
+ * - 其他工具只看规范化后的目标（commandOrPath 按行拆分，与 writePaths 合并），与工具名无关：
+ *   read_file / Read / write_file / Edit / apply_patch 读写同一个文件是同一操作；
+ * - 既没有目标也没有路径的工具才按工具名区分，不区分大小写。
+ * canonicalize 把目标换成跨引擎一致的键（文件路径用 treePathKey），缺省时只规范分隔符与大小写。
  */
-export function operationFingerprint(toolName: string, commandOrPath?: string, writePaths?: readonly string[]): string {
-  return createHash('sha256').update(JSON.stringify([
-    toolName,
-    (commandOrPath ?? '').split(/\r?\n/u).map(line => line.trim().replace(/\s+/gu, ' ')).filter(Boolean),
-    [...(writePaths ?? [])].map(path => path.split(/[\\/]/u).filter(Boolean).join('/')).sort(),
-  ])).digest('hex');
+export function operationFingerprint(
+  toolName: string, commandOrPath?: string, writePaths?: readonly string[], canonicalize?: (target: string) => string,
+): string {
+  const lines = (value: string | undefined) => (value ?? '').split(/\r?\n/u).map(line => line.trim().replace(/\s+/gu, ' ')).filter(Boolean);
+  const digest = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  if (toolName === 'run_shell') return digest(['shell', lines(commandOrPath)]);
+  const targets = [...new Set([...lines(commandOrPath), ...(writePaths ?? [])]
+    .map(target => canonicalize ? canonicalize(target) : pathKey(target)))].sort();
+  return targets.length ? digest(['target', targets]) : digest(['tool', toolName.trim().toLowerCase()]);
 }
 
 /** 比较用的路径键：统一为正斜杠；Windows 与 macOS 默认文件系统不区分大小写，按小写比较。 */
 export function pathKey(path: string): string {
   const normalized = path.split(/[\\/]/u).filter(Boolean).join('/');
   return process.platform === 'win32' || process.platform === 'darwin' ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * 指纹里的文件目标键：真实绝对路径落在当前工作树内时按树内相对路径记录，
+ * 主工作区与隔离 Worktree 里的同一个仓库路径因此是同一操作；工作树之外的路径保留绝对路径。
+ */
+export function treePathKey(absolute: string, treeRoot: string | undefined): string {
+  const root = treeRoot ? safeRealPath(treeRoot) : undefined;
+  return root && within(root, absolute) ? pathKey(relative(root, absolute)) : pathKey(absolute);
 }
 
 function safeRealPath(path: string): string {
@@ -171,9 +188,12 @@ export function findOutOfScopeFiles(paths: Iterable<string>, scope: readonly str
   return [...paths].filter(path => !scope.some(entry => scopeCovers(entry, path)));
 }
 
-/** 两组规范化范围是否存在目录或文件前缀重叠。 */
+/**
+ * 两组规范化范围是否存在目录或文件前缀重叠。
+ * 空字符串是仓库（或工作区）根本身：与任何范围都重叠，两个方向都成立。
+ */
 export function scopeOverlaps(left: readonly string[], right: readonly string[]): { left: string; right: string } | undefined {
-  const covers = (a: string, b: string) => a === b || b.startsWith(a + '/') || a.startsWith(b + '/');
+  const covers = (a: string, b: string) => a === '' || b === '' || a === b || b.startsWith(a + '/') || a.startsWith(b + '/');
   for (const a of left) {
     for (const b of right) {
       if (covers(pathKey(a), pathKey(b))) return { left: a, right: b };
@@ -191,14 +211,17 @@ type Waiter = {
 
 /**
  * 同一轮次内 Worker 与内置子代理共用的并发名额。固定编排与自由 DAG 的 Worker 不占这里的名额。
- * 名额按 FIFO 移交：先排队的内置子代理先拿到刚释放的名额。
+ * 名额按 FIFO 移交：先排队的内置子代理先拿到刚释放的名额；没有等待的子代理时名额真正空出，
+ * 由 onRelease 通知编排器重新调度排队中的 Worker（Worker 不在这里排队，它们在编排器的任务队列里）。
  */
 export class AutonomousSlots {
   private readonly turns = new Map<string, { held: number; waiters: Waiter[] }>();
   private readonly ceiling: number;
+  private readonly onRelease?: (sessionId: string, turnId: string) => void;
 
-  constructor(ceiling = SESSION_WORKER_LIMIT) {
+  constructor(ceiling = SESSION_WORKER_LIMIT, onRelease?: (sessionId: string, turnId: string) => void) {
     this.ceiling = ceiling;
+    this.onRelease = onRelease;
   }
 
   limit(snapshot: Pick<AutonomousTurnSnapshot, 'maxConcurrency'>): number {
@@ -231,7 +254,8 @@ export class AutonomousSlots {
     return true;
   }
 
-  release(sessionId: string, turnId: string): void {
+  /** 归还一个名额；notify 为 false 时不触发 onRelease（调用方随后会自行调度）。 */
+  release(sessionId: string, turnId: string, notify = true): void {
     const key = sessionId + '/' + turnId;
     const state = this.turns.get(key);
     if (!state) return;
@@ -243,6 +267,7 @@ export class AutonomousSlots {
     }
     state.held--;
     if (state.held <= 0 && !state.waiters.length) this.turns.delete(key);
+    if (notify) this.onRelease?.(sessionId, turnId);
   }
 
   private releaser(sessionId: string, turnId: string) {
