@@ -1,4 +1,5 @@
 name: CreaOne Release Validation
+run-name: Release Validation v${{ inputs.version }} [${{ inputs.automation_run_id && format('auto-{0}', inputs.automation_run_id) || 'manual' }}]
 
 on:
   workflow_dispatch:
@@ -10,6 +11,10 @@ on:
       sha:
         description: 冻结后的完整 main commit SHA
         required: true
+        type: string
+      automation_run_id:
+        description: 自动发布入口的 run ID（手动验证可留空）
+        required: false
         type: string
 
 permissions:
@@ -135,6 +140,10 @@ jobs:
             --report "qa-tmp/reports/stage-install-${{ matrix.key }}.json" -- npm ci
           node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-install-renderer-${{ matrix.key }}.json" -- npm ci --prefix renderer
+      - name: Windows PowerShell 5.1 语法检查
+        if: matrix.key == 'win32-x64'
+        shell: bash
+        run: node scripts/check-powershell-syntax.mjs
       - name: TypeScript
         shell: bash
         run: node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-typecheck-${{ matrix.key }}.json" -- npm run typecheck
@@ -200,9 +209,23 @@ jobs:
           if-no-files-found: ignore
           path: qa-tmp/reports/*.json
 
+  rehearsal:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 真实标签、Draft ID、上传失败恢复与在线发布前演练
+        run: node scripts/rehearse-release.mjs
+
   finalize:
     if: always() && needs.preflight.result == 'success'
-    needs: [preflight, linux-full, full, stability]
+    needs: [preflight, linux-full, full, stability, rehearsal]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

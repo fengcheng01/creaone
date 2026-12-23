@@ -1,4 +1,5 @@
 name: CreaOne Release
+run-name: Release v${{ inputs.version }} [${{ inputs.automation_run_id && format('auto-{0}', inputs.automation_run_id) || 'manual' }}]
 
 on:
   workflow_dispatch:
@@ -20,6 +21,10 @@ on:
         required: true
         type: boolean
         default: false
+      automation_run_id:
+        description: 自动发布入口的 run ID（手动发布可留空）
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -93,26 +98,23 @@ jobs:
             --run-id "$CANDIDATE_RUN_ID" --repository "$GITHUB_REPOSITORY"
           mkdir -p candidate
           gh run download "$CANDIDATE_RUN_ID" --name "$CANDIDATE_ARTIFACT" --dir candidate
-      - name: 拒绝覆盖已有 Release
+      - name: 确认候选 run 只重跑未成功作业
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          candidate_attempt=$(jq -r '.run_attempt // 1' candidate-run.json)
+          node scripts/verify-run-attempts.mjs \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$CANDIDATE_RUN_ID" --run-attempt "$candidate_attempt"
+      - name: 识别目标不存在、未公开 Draft 或已公开版本（已公开版本仅只读复验）
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          status=$(curl -sS -o existing-release.json -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/v$TARGET_VERSION")
-          if [[ "$status" != "200" && "$status" != "404" ]]; then
-            cat existing-release.json >&2
-            echo "查询已有 Release 失败：HTTP $status；不能把权限或网络错误当作不存在" >&2
-            exit 1
-          fi
-          if [[ "$status" == "404" ]]; then rm existing-release.json; fi
-          node scripts/release-gate.mjs release-target \
-            --release existing-release.json --http-status "$status" --tag "v$TARGET_VERSION" \
-            --version "$TARGET_VERSION" --sha "$TARGET_SHA"
+          node scripts/release-draft.mjs guard \
+            --repository "$GITHUB_REPOSITORY" --tag "v$TARGET_VERSION"
       - name: 验证原候选清单签名、SHA256、版本和两个平台安装包
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
@@ -211,45 +213,29 @@ jobs:
           node scripts/verify-release-manifest.mjs --manifest release-assets/latest.json \
             --directory release-assets --version "$TARGET_VERSION" \
             --repository "$GITHUB_REPOSITORY" --tag "v$TARGET_VERSION"
-      - name: 先上传完整资产到 Draft Release
+      - name: 公开前确认正式发布 run 只重跑未成功作业
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/verify-run-attempts.mjs \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output attempt-audit.json
+      - name: 按 Release ID 幂等创建或续传 Draft、逐项验签并公开
         if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         shell: bash
         run: |
           set -euo pipefail
           git fetch --no-tags origin "refs/tags/v$TARGET_VERSION:refs/tags/v$TARGET_VERSION"
           node scripts/release-policy.mjs tag --tag "v$TARGET_VERSION" --sha "$TARGET_SHA"
-          release_flags=()
-          if [[ "$TARGET_VERSION" == *-* ]]; then release_flags+=(--prerelease); fi
-          gh release create "v$TARGET_VERSION" \
-            "release-assets/CreaOne-$TARGET_VERSION-win-x64.exe" \
-            "release-assets/CreaOne-$TARGET_VERSION-mac-arm64.dmg" \
-            release-assets/latest.json \
-            --draft --verify-tag --title "CreaOne $TARGET_VERSION" \
-            --notes-file release-assets/release-notes.md "${release_flags[@]}"
-      - name: 下载 Draft 实际资产并逐项核验
-        if: env.DRY_RUN != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$TARGET_VERSION" > draft.json
-          gh release download "v$TARGET_VERSION" --dir downloaded-draft
-          node scripts/verify-release-assets.mjs --release draft.json --directory downloaded-draft \
-            --version "$TARGET_VERSION" --expect-draft true
-      - name: 资产齐全且摘要一致后才公开
-        if: env.DRY_RUN != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release edit "v$TARGET_VERSION" --draft=false
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$TARGET_VERSION" > published.json
-          node scripts/verify-release-assets.mjs --release published.json --directory release-assets \
-            --version "$TARGET_VERSION" --expect-draft false
+          node scripts/release-draft.mjs publish \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$TARGET_VERSION" --sha "$TARGET_SHA" --tag "v$TARGET_VERSION" \
+            --notes-file release-assets/release-notes.md \
+            --directory release-assets --download-dir downloaded-draft
   timing:
     if: always()
     needs: [verify, sign, publish]
@@ -265,14 +251,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          mkdir -p attempts
+          for attempt in $(seq 1 "$GITHUB_RUN_ATTEMPT"); do
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/$attempt/jobs?per_page=100" > "attempts/attempt-$attempt.json"
+          done
           mkdir -p annotations
-          for id in $(jq -r '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped") | .id' jobs.json); do
+          for id in $(jq -r '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped") | .id' attempts/*.json | sort -u); do
             if ! gh api "repos/${{ github.repository }}/check-runs/$id/annotations" > "annotations/$id.json"; then
               printf '[]\n' > "annotations/$id.json"
             fi
           done
           node scripts/release-timing.mjs --workflow release --run jobs.json \
-            --annotations-dir annotations --output release-timing.json
+            --attempts-dir attempts --annotations-dir annotations --output release-timing.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

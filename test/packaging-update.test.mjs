@@ -258,8 +258,20 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.equal(release.jobs.build, undefined);
   assert.equal(release.jobs.sign.environment, 'release-signing');
   assert.equal(release.jobs.publish.environment, 'production-release');
-  assert.match(releaseText, /gh release create[\s\S]*--draft[\s\S]*gh release edit[^\n]+--draft=false/u);
-  assert.match(releaseText, /release_flags\+=\(--prerelease\)/u);
+  assert.match(releaseText, /release-draft\.mjs guard/u);
+  assert.match(releaseText, /release-draft\.mjs publish[\s\S]*--download-dir downloaded-draft/u);
+  assert.doesNotMatch(releaseText, /gh release (?:create|edit)|releases\/tags/u);
+  const draftManager = read('scripts/release-draft.mjs').toString();
+  assert.match(draftManager, /listReleases/u);
+  assert.match(draftManager, /prerelease: version\.includes\('-'\)/u);
+  assert.match(draftManager, /verifyExistingAssets/u);
+  assert.match(draftManager, /verifyPublishedRelease/u);
+  assert.match(draftManager, /cleanAbandonedDraftAssets/u);
+  assert.match(draftManager, /resolveTagCommit/u);
+  assert.match(draftManager, /asset\.state === 'starter'/u);
+  assert.match(draftManager, /assert\.equal\(asset\.state, 'uploaded'/u);
+  assert.match(draftManager, /alreadyPublished: true/u);
+  assert.match(draftManager, /verifyManifest/u);
   assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
 });
 

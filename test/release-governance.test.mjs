@@ -14,7 +14,12 @@ import {
 } from '../scripts/release-gate.mjs';
 import { macAppDirectory, stageCandidateInput } from '../scripts/release-package-layout.mjs';
 import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
-import { analyzeReleaseTiming, classifyJobOutcome } from '../scripts/release-timing.mjs';
+import {
+  analyzeReleaseTiming,
+  auditReleaseAttempts,
+  classifyJobOutcome,
+  verifyReleaseAttempts,
+} from '../scripts/release-timing.mjs';
 import { firstFailure, parseArgs } from '../scripts/run-stage.mjs';
 import {
   classifyStabilityExecution, stabilityTargets, verifyStabilityEvidence,
@@ -180,6 +185,12 @@ async function candidateFixture(t) {
       queueMs: 1000,
       durationMs: 2000,
     })),
+    timing: {
+      attemptAudit: {
+        ok: true,
+        violations: [],
+      },
+    },
   };
   const stabilityEvidence = join(value.assets, 'evidence', 'stability');
   mkdirSync(stabilityEvidence, { recursive: true });
@@ -236,12 +247,12 @@ test('工作流输入在进入 Shell 前校验并通过环境变量传递', () =
     version: VERSION, sha: SHA, runId: RUN_ID,
   });
   assert.throws(() => validateWorkflowInputs({ version: VERSION, sha: SHA, runId: '1; echo bad' }), /正整数/u);
-  for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml']) {
+  for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml', 'release-auto.yml']) {
     const workflow = parse(readFileSync(new URL('../.github/workflows/' + file, import.meta.url), 'utf8'));
     for (const script of collectRunScripts(workflow.jobs)) {
       assert.doesNotMatch(script, /\$\{\{\s*inputs\./u, `${file} 的 Shell 脚本不得直接插值工作流输入`);
     }
-    if (file !== 'ci.yml') {
+    if (['release-validation.yml', 'release-candidate.yml', 'release.yml'].includes(file)) {
       const verifyJob = ['release-validation.yml', 'release-candidate.yml'].includes(file)
         ? workflow.jobs.preflight
         : workflow.jobs.verify;
@@ -627,7 +638,7 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
   assert.match(validationText, /name: creaone-validation-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.sha \}\}/u);
   assert.doesNotMatch(validationText, /electron-builder|dist:(?:win|mac)|CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
 
-  for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml']) {
+  for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml', 'release-auto.yml']) {
     const workflow = parse(readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8'));
     for (const job of Object.values(workflow.jobs)) {
       for (const step of job.steps ?? []) {
@@ -799,6 +810,68 @@ test('验证作业跨 attempt 复用成功结果，但最新失败不得回退�
   ]), /缺少必需作业：linux-full/u);
 });
 
+test('同 SHA attempt 审计只允许重跑未成功作业，GitHub 克隆的成功记录不算重跑', () => {
+  const job = (name, id, conclusion, startedAt, runnerName) => ({
+    id,
+    name,
+    status: 'completed',
+    conclusion,
+    runner_name: runnerName,
+    created_at: '2026-12-23T04:00:00Z',
+    started_at: startedAt,
+    completed_at: '2026-12-23T04:03:00Z',
+    steps: [{
+      name: '全量单元测试',
+      conclusion,
+      started_at: startedAt,
+      completed_at: '2026-12-23T04:03:00Z',
+    }],
+  });
+  const first = requiredReleaseValidationJobs.map((name, index) => job(
+    name,
+    100 + index,
+    name === 'stability (win32-x64)' ? 'cancelled' : 'success',
+    '2026-12-23T04:01:00Z',
+    'runner-1',
+  ));
+  const second = [
+    ...first
+      .filter(item => item.name !== 'stability (win32-x64)')
+      .map(item => ({ ...item, id: item.id + 1000 })),
+    job(
+      'stability (win32-x64)',
+      2000,
+      'success',
+      '2026-12-23T04:10:00Z',
+      'runner-2',
+    ),
+  ];
+  const audit = auditReleaseAttempts([
+    { attempt: 1, jobs: first },
+    { attempt: 2, jobs: second },
+  ]);
+  assert.equal(audit.ok, true);
+  assert.equal(audit.events.filter(event => event.action === 'reused').length, first.length - 1);
+  assert.deepEqual(audit.events.find(event => event.action === 'rerun-failed').name,
+    'stability (win32-x64)');
+  const reusable = collectReusableValidationJobs([
+    { attempt: 1, jobs: first },
+    { attempt: 2, jobs: second },
+  ]);
+  assert.equal(reusable.find(item => item.name === 'linux-full').attempt, 1);
+  assert.equal(reusable.find(item => item.name === 'stability (win32-x64)').attempt, 2);
+
+  const prohibited = second.map(item => item.name === 'linux-full'
+    ? job(item.name, 3000, 'success', '2026-12-23T04:20:00Z', 'runner-3')
+    : item);
+  assert.throws(() => verifyReleaseAttempts([
+    { attempt: 1, jobs: first.map(item => item.name === 'stability (win32-x64)'
+      ? { ...item, conclusion: 'success' }
+      : item) },
+    { attempt: 2, jobs: prohibited },
+  ]), /已成功.*再次执行/u);
+});
+
 test('发布前验证清单冻结跨 attempt 作业并校验必需平台集合', async () => {
   const run = {
     id: 9200,
@@ -817,17 +890,19 @@ test('发布前验证清单冻结跨 attempt 作业并校验必需平台集合',
     conclusion: 'success',
     runner_name: 'GitHub Actions',
     created_at: '2026-12-23T04:00:00Z',
-    started_at: '2026-12-23T04:01:00Z',
-    completed_at: '2026-12-23T04:02:00Z',
+    started_at: `2026-12-23T04:0${attempt}:00Z`,
+    completed_at: `2026-12-23T04:0${attempt + 1}:00Z`,
     steps: [{
       name: '全量单元测试', status: 'completed', conclusion: 'success',
-      started_at: '2026-12-23T04:01:00Z', completed_at: '2026-12-23T04:02:00Z',
+      started_at: `2026-12-23T04:0${attempt}:00Z`,
+      completed_at: `2026-12-23T04:0${attempt + 1}:00Z`,
     }],
   });
   const fetchImpl = async url => {
     if (url.endsWith('/actions/runs/9200')) return { ok: true, status: 200, json: async () => run };
     if (url.includes('/attempts/1/jobs')) {
       const jobs = requiredReleaseValidationJobs.map((name, index) => baseJob(name, 9000 + index, 1));
+      jobs.find(item => item.name === 'stability (win32-x64)').conclusion = 'failure';
       return { ok: true, status: 200, json: async () => ({ total_count: jobs.length, jobs }) };
     }
     const jobs = [baseJob('stability (win32-x64)', 9100, 2)];
@@ -845,6 +920,7 @@ test('发布前验证清单冻结跨 attempt 作业并校验必需平台集合',
   assert.equal(manifest.status, 'passed');
   assert.equal(manifest.runAttempt, 2);
   assert.equal(manifest.requiredJobs.find(item => item.name === 'stability (win32-x64)').attempt, 2);
+  assert.equal(manifest.timing.attemptAudit.ok, true);
   assert.equal(manifest.timing.totals.testMs, requiredReleaseValidationJobs.length * 60_000);
   assert.equal(manifest.timing.failureKinds.success, requiredReleaseValidationJobs.length);
   verifyValidationManifest({
@@ -1058,7 +1134,10 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   const publishBody = release.slice(release.indexOf('  publish:'));
   assert.match(signBody, /CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
   assert.doesNotMatch(publishBody, /CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
-  assert.match(release, /--http-status/u);
+  assert.doesNotMatch(release, /releases\/tags/u);
+  assert.match(release, /release-draft\.mjs guard/u);
+  assert.match(release, /release-draft\.mjs publish/u);
+  assert.match(release, /按 Release ID 幂等创建或续传 Draft/u);
   assert.match(release, /name: signed-release\s+overwrite: true/u);
   const releaseWorkflow = parse(release);
   assert.match(releaseWorkflow.jobs.verify.steps.find(step => step.name === '验证标签精确指向候选 SHA').if,

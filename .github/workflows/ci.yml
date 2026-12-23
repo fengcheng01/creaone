@@ -102,6 +102,9 @@ jobs:
         run: |
           node scripts/run-stage.mjs --stage install --platform linux-x64 --report qa-tmp/reports/stage-install-linux-x64.json -- npm ci
           node scripts/run-stage.mjs --stage install --platform linux-renderer --report qa-tmp/reports/stage-install-renderer.json -- npm ci --prefix renderer
+      - name: PowerShell 5.1 编码与 workflow 多行命令快速检查
+        if: needs.plan.outputs.docs_only != 'true'
+        run: node scripts/workflow-safety.mjs
       - name: Lint
         if: needs.plan.outputs.docs_only != 'true'
         run: node scripts/run-stage.mjs --stage lint --platform linux-x64 --report qa-tmp/reports/stage-lint-linux-x64.json -- npm run lint
@@ -163,6 +166,10 @@ jobs:
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage install --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-install-${{ runner.os }}.json" -- npm ci
+      - name: Windows PowerShell 5.1 语法检查
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node scripts/check-powershell-syntax.mjs
       - name: Windows/macOS 专项测试
         timeout-minutes: 15
         shell: bash
@@ -233,14 +240,18 @@ jobs:
         shell: bash
         run: |
           gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          mkdir -p attempts
+          for attempt in $(seq 1 "$GITHUB_RUN_ATTEMPT"); do
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/$attempt/jobs?per_page=100" > "attempts/attempt-$attempt.json"
+          done
           mkdir -p annotations
-          for id in $(jq -r '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped") | .id' jobs.json); do
+          for id in $(jq -r '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped") | .id' attempts/*.json | sort -u); do
             if ! gh api "repos/${{ github.repository }}/check-runs/$id/annotations" > "annotations/$id.json"; then
               printf '[]\n' > "annotations/$id.json"
             fi
           done
           node scripts/release-timing.mjs --workflow ci --run jobs.json \
-            --annotations-dir annotations --output qa-tmp/reports/ci-timing.json
+            --attempts-dir attempts --annotations-dir annotations --output qa-tmp/reports/ci-timing.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

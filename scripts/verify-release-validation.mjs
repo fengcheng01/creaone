@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { analyzeReleaseTiming } from './release-timing.mjs';
+import {
+  analyzeReleaseTiming,
+  executionFingerprint,
+  verifyReleaseAttempts,
+} from './release-timing.mjs';
 
 const fullSha = /^[a-f0-9]{40}$/u;
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
@@ -15,6 +19,7 @@ export const requiredReleaseValidationJobs = [
   'full (darwin-arm64)',
   'stability (win32-x64)',
   'stability (darwin-arm64)',
+  'rehearsal',
 ];
 
 export const requiredValidationEvidenceArtifacts = [
@@ -116,19 +121,22 @@ export function verifyReleaseValidationRun({
 }
 
 export function selectReusableValidationJobRecords(attempts) {
-  const ordered = [...attempts].sort((left, right) => right.attempt - left.attempt);
+  const ordered = [...attempts].sort((left, right) => left.attempt - right.attempt);
   const records = [];
   for (const name of requiredReleaseValidationJobs) {
-    let selected = null;
-    let selectedAttempt = null;
+    const executions = [];
     for (const attempt of ordered) {
       const matches = (attempt.jobs || []).filter(job => job.name === name);
       if (!matches.length) continue;
       assert.equal(matches.length, 1, `验证 attempt ${attempt.attempt} 中作业重复：${name}`);
-      selected = matches[0];
-      selectedAttempt = attempt.attempt;
-      break;
+      const job = matches[0];
+      const fingerprint = executionFingerprint(job);
+      if (executions.at(-1)?.fingerprint === fingerprint) continue;
+      executions.push({ attempt: attempt.attempt, job, fingerprint });
     }
+    const selectedExecution = executions.at(-1);
+    const selected = selectedExecution?.job;
+    const selectedAttempt = selectedExecution?.attempt;
     assert.ok(selected, `验证 run 缺少必需作业：${name}`);
     assert.equal(selected.status, 'completed',
       `验证必需作业 ${name} 的最新一次运行尚未完成（attempt=${selectedAttempt}, status=${selected.status}）`);
@@ -189,6 +197,10 @@ export function verifyValidationManifest({
   }
   assert.equal(manifest.requiredJobs.length, requiredReleaseValidationJobs.length,
     '验证证据必需作业数量不符');
+  assert.equal(manifest.timing?.attemptAudit?.ok, true,
+    '验证证据缺少通过的同 SHA attempt 重跑审计');
+  assert.deepEqual(manifest.timing.attemptAudit.violations || [], [],
+    '验证证据包含无故重跑已成功作业的记录');
   return manifest;
 }
 
@@ -290,12 +302,16 @@ export async function buildReleaseValidationManifest({
     );
     attempts.push({ attempt, jobs });
   }
+  const attemptAudit = verifyReleaseAttempts(attempts, {
+    governedNames: requiredReleaseValidationJobs,
+  });
   const records = selectReusableValidationJobRecords(attempts);
   const requiredJobs = collectReusableValidationJobs(attempts);
   const timing = analyzeReleaseTiming({
     jobs: records.map(record => record.job),
   });
   timing.workflow = 'release-validation';
+  timing.attemptAudit = attemptAudit;
   return {
     schemaVersion: 1,
     kind: 'creaone-release-validation',

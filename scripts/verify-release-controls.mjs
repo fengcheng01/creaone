@@ -18,8 +18,8 @@ function gh(args, { allowMissing = false } = {}) {
 for (const name of ['release-signing', 'production-release']) {
   const environment = gh([`repos/${repository}/environments/${name}`]);
   const reviewerRule = environment.protection_rules?.find(rule => rule.type === 'required_reviewers');
-  assert.ok(reviewerRule?.reviewers?.length > 0, `${name} 必须设置 required reviewer`);
-  assert.equal(reviewerRule.prevent_self_review, true, `${name} 必须禁止自审`);
+  assert.equal(reviewerRule, undefined,
+    `${name} 不得要求人工审批；自动发布依赖 main-only 环境、冻结 SHA 门禁和完整性校验`);
   assert.equal(environment.deployment_branch_policy?.custom_branch_policies, true,
     `${name} 必须设置自定义部署分支策略`);
   const branches = gh([`repos/${repository}/environments/${name}/deployment-branch-policies`]);
@@ -36,4 +36,4 @@ const repositorySecret = gh([
   `repos/${repository}/actions/secrets/CREAONE_UPDATE_SIGNING_PRIVATE_KEY`,
 ], { allowMissing: true });
 assert.equal(repositorySecret, null, '仓库级 secret 会扩大私钥可见范围，必须删除');
-console.log('发布环境保护通过：main-only、环境审批、禁止自审、私钥仅存在于 release-signing');
+console.log('发布环境保护通过：无人审批、main-only、签名私钥仅存在于 release-signing，自动入口不得跳过签名与完整性校验');
