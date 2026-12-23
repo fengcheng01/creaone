@@ -21,6 +21,13 @@ async function until(check) {
   assert.fail('等待队列状态超时');
 }
 
+/** 测试侧裸连接默认 busy_timeout=0，服务运行期间注入触发器或写入需等待 Worker 短暂提交。 */
+function openRawDatabase(path) {
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA busy_timeout=5000');
+  return db;
+}
+
 async function fixture(t) {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-queue-')));
   const rootPath = join(dir, 'work');
@@ -345,7 +352,7 @@ test('本轮补充写入失败时回滚出队，保留原指令且禁止自动�
   const { turnId } = await api(path + '/messages', { content: '查看目录' });
   const q = await add('显示文件名');
   const marked = await edit(q, 'supplement', { id: q.items[0].id, turnId });
-  const db = new DatabaseSync(databasePath);
+  const db = openRawDatabase(databasePath);
   try {
     db.exec(`CREATE TRIGGER reject_instruction BEFORE INSERT ON events WHEN NEW.type='turn_instruction'
       BEGIN SELECT RAISE(ABORT, 'reject_instruction'); END`);
@@ -442,7 +449,7 @@ test('消息写入失败时出队事务一同回滚，重试只发送一次', as
   const { api, databasePath, path, seen, get, add, edit, release } = await fixture(t);
   await api(path + '/messages', { content: '等待' });
   const original = await add('只执行一次');
-  const db = new DatabaseSync(databasePath);
+  const db = openRawDatabase(databasePath);
   try {
     db.exec(`CREATE TRIGGER reject_message BEFORE INSERT ON events WHEN NEW.type='user_message'
       BEGIN SELECT RAISE(ABORT, 'reject_message'); END`);
@@ -475,7 +482,7 @@ test('队列上限拒绝多余指令，重启后非空队列暂停，删除会�
   assert.ok(after.paused);
   assert.deepEqual(after.items, q.items);
   await api(path, undefined, 'DELETE');
-  const db = new DatabaseSync(databasePath);
+  const db = openRawDatabase(databasePath);
   try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM session_queues').get().n, 0);
   } finally {
@@ -487,7 +494,7 @@ test('旧数据库队列项缺少 kind 时仍按普通消息读取和编辑', as
   const { api, databasePath, path, get, edit } = await fixture(t);
   const sessionId = path.slice('/sessions/'.length);
   const legacy = [{ id: 'legacy-item', input: { content: '旧版队列消息', permissionMode: 'standard' } }];
-  const db = new DatabaseSync(databasePath);
+  const db = openRawDatabase(databasePath);
   try {
     db.prepare(`INSERT OR REPLACE INTO session_queues(session_id,revision,paused,item_count,items_json)
       VALUES(?,?,?,?,?)`).run(sessionId, 1, null, 1, JSON.stringify(legacy));
@@ -525,7 +532,7 @@ test('旧库升级回填编排计数，撤回和编排出队始终同步 workflo
       VALUES(?,?,?,?,?)`, session.id, 1, '已手动暂停', items.length, JSON.stringify(items));
     initial.close();
 
-    const raw = new DatabaseSync(databasePath);
+    const raw = openRawDatabase(databasePath);
     try {
       raw.exec('ALTER TABLE session_queues DROP COLUMN workflow_count');
     } finally {
