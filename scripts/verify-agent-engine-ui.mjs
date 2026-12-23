@@ -246,16 +246,51 @@ async function run() {
 async function desktopScrollCheck() {
   const { $, $$, sleep, wait } = checks();
   await wait(() => innerWidth >= 1200, '桌面滚动检查窗口未调整到目标宽度');
-  const shell = $('.modal-shell.is-harness-settings');
-  assert.ok(shell, '桌面端缺少 Agent 专用设置窗口');
-  const shellRect = shell.getBoundingClientRect();
-  assert.ok(Math.abs(shellRect.width - 1120) < 0.5, `Agent 设置窗口未扩展到 1120：${shellRect.width}`);
-  assert.ok(Math.abs(shellRect.height - 760) < 0.5, `Agent 设置窗口未扩展到 760：${shellRect.height}`);
+  const shell = $('.modal-shell');
+  assert.ok(shell, '桌面端缺少设置窗口');
+  const initialRect = shell.getBoundingClientRect();
+  assert.ok(Math.abs(initialRect.width - 1040) < 0.5, `设置窗口宽度不是 1040：${initialRect.width}`);
+  assert.ok(Math.abs(initialRect.height - 700) < 0.5, `设置窗口高度不是 700：${initialRect.height}`);
+
+  const modelsTab = $$('.modal-tab').find(button => button.textContent?.trim() === '模型服务');
+  assert.ok(modelsTab, '缺少模型服务设置页');
+  modelsTab.click();
+  await wait(() => !$('.harness-workspace'), '未切换到模型服务页');
+  assert.equal(getComputedStyle($('.modal-body')).overflowY, 'auto', '其他设置页未保留内容区滚动');
+  const modelsRect = shell.getBoundingClientRect();
+  assert.ok(
+    Math.abs(modelsRect.left - initialRect.left) < 0.5 && Math.abs(modelsRect.top - initialRect.top) < 0.5 &&
+      Math.abs(modelsRect.width - initialRect.width) < 0.5 && Math.abs(modelsRect.height - initialRect.height) < 0.5,
+    '切换设置页后窗口位置或大小发生变化'
+  );
+  const harnessTab = $$('.modal-tab').find(button => button.textContent?.trim() === 'Agent 引擎');
+  assert.ok(harnessTab, '缺少 Agent 引擎设置页');
+  harnessTab.click();
+  await wait(
+    () => $('.harness-workspace') && $$('.harness-list-item').length >= 20,
+    '切回 Agent 引擎页失败'
+  );
+  const restoredRect = shell.getBoundingClientRect();
+  assert.ok(
+    Math.abs(restoredRect.left - initialRect.left) < 0.5 && Math.abs(restoredRect.top - initialRect.top) < 0.5 &&
+      Math.abs(restoredRect.width - initialRect.width) < 0.5 && Math.abs(restoredRect.height - initialRect.height) < 0.5,
+    '切回 Agent 引擎页后窗口位置或大小发生变化'
+  );
 
   const body = $('.modal-body');
   const list = $('.harness-list');
   const detail = $('.harness-detail-pane');
   assert.ok(body && list && detail, '缺少 Agent 滚动容器');
+  const filters = $('.harness-sidebar-filters');
+  const search = $('.harness-search');
+  const statusFilter = $('.harness-status-filter');
+  assert.ok(filters && search && statusFilter, '缺少搜索或状态筛选控件');
+  const searchRect = search.getBoundingClientRect();
+  const statusRect = statusFilter.getBoundingClientRect();
+  assert.ok(Math.abs(searchRect.top - statusRect.top) < 1, '搜索和状态筛选未对齐到同一行');
+  assert.ok(searchRect.right <= statusRect.left + 0.5, '搜索和状态筛选未并排放置');
+  const firstItemRect = $('.harness-list-item').getBoundingClientRect();
+  assert.ok(firstItemRect.height <= 46, `引擎行不够紧凑：${firstItemRect.height}`);
   assert.equal(getComputedStyle(body).overflowY, 'hidden', '桌面端外层 modal-body 不应滚动');
   assert.ok($$('.harness-list-item').length >= 20, '长列表夹具不足');
   assert.ok(list.scrollHeight > list.clientHeight + 1, '长引擎列表没有在自身容器内滚动');
@@ -280,8 +315,16 @@ async function desktopScrollCheck() {
 }
 
 async function desktopDetailScrollCheck() {
-  const { $, sleep, wait } = checks();
+  const { $, $$, sleep, wait } = checks();
   await wait(() => innerWidth >= 1200 && innerHeight <= 600, '详情滚动检查窗口未调整到目标尺寸');
+  const openCodeItem = $$('.harness-list-item').find(item => item.textContent?.includes('OpenCode'));
+  assert.ok(openCodeItem, '详情滚动检查缺少 OpenCode 引擎');
+  openCodeItem.click();
+  await wait(() => $('.harness-detail-title h3')?.textContent === 'OpenCode', '详情滚动检查无法选中 OpenCode');
+  const detailTab = label => $$('.harness-detail-tabs [role="tab"]')
+    .find(tab => tab.textContent?.trim() === label);
+  detailTab('模型配置').click();
+  await wait(() => $('[aria-label="OpenCode 默认模型连接"]'), '详情滚动检查缺少 OpenCode 模型配置');
   const body = $('.modal-body');
   const detail = $('.harness-detail-pane');
   const toolbar = $('.harness-manager-head');
@@ -299,6 +342,11 @@ async function desktopDetailScrollCheck() {
 async function narrowScrollCheck() {
   const { $, sleep, wait } = checks();
   await wait(() => innerWidth <= 720, '窄窗口滚动检查未调整到目标宽度');
+  const shell = $('.modal-shell');
+  assert.ok(shell, '窄窗口缺少设置窗口');
+  const shellRect = shell.getBoundingClientRect();
+  assert.ok(Math.abs(shellRect.width - (innerWidth - 24)) < 1, '窄窗口宽度未随主窗口限幅');
+  assert.ok(Math.abs(shellRect.height - Math.min(700, innerHeight - 24)) < 1, '窄窗口高度未随主窗口限幅');
   const body = $('.modal-body');
   const list = $('.harness-list');
   const detail = $('.harness-detail-pane');
@@ -436,7 +484,7 @@ void app.whenReady().then(async () => {
     await rendererCall(zoomCheck);
   }
   win.webContents.setZoomFactor(1);
-  console.log('Agent 引擎管理、双滚动修复、浅深主题、长列表下拉、125%/150% 缩放与窄窗口检查通过');
+  console.log('Agent 引擎管理、统一设置窗口、双滚动修复、浅深主题、长列表下拉、125%/150% 缩放与窄窗口检查通过');
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;

@@ -690,27 +690,28 @@ export const HarnessesTab: React.FC = () => {
       )}
       <div className="harness-workspace">
         <aside className="harness-sidebar" aria-label="Agent 引擎列表">
-          <label className="harness-search">
-            <span>搜索引擎</span>
+          <div className="harness-sidebar-filters">
             <input
+              className="harness-search"
               type="search"
+              aria-label="搜索 Agent 引擎"
               value={harnessQuery}
               placeholder="名称、版本或路径"
               onChange={event => setHarnessQuery(event.target.value)}
             />
-          </label>
-          <Select
-            className="form-select harness-status-filter"
-            aria-label="按状态筛选 Agent 引擎"
-            value={statusFilter}
-            onChange={event => setStatusFilter(event.target.value as HarnessStatusFilter)}
-          >
-            <Select.Option value="all">全部状态 · {statusCounts.all}</Select.Option>
-            <Select.Option value="ready">已就绪 · {statusCounts.ready}</Select.Option>
-            <Select.Option value="issue">异常 · {statusCounts.issue}</Select.Option>
-            <Select.Option value="missing">未安装 · {statusCounts.missing}</Select.Option>
-            <Select.Option value="unauthenticated">未认证 · {statusCounts.unauthenticated}</Select.Option>
-          </Select>
+            <Select
+              className="form-select harness-status-filter"
+              aria-label="按状态筛选 Agent 引擎"
+              value={statusFilter}
+              onChange={event => setStatusFilter(event.target.value as HarnessStatusFilter)}
+            >
+              <Select.Option value="all">全部状态 · {statusCounts.all}</Select.Option>
+              <Select.Option value="ready">已就绪 · {statusCounts.ready}</Select.Option>
+              <Select.Option value="issue">异常 · {statusCounts.issue}</Select.Option>
+              <Select.Option value="missing">未安装 · {statusCounts.missing}</Select.Option>
+              <Select.Option value="unauthenticated">未认证 · {statusCounts.unauthenticated}</Select.Option>
+            </Select>
+          </div>
           <div className="harness-list" role="listbox" aria-label="Agent 引擎">
             {filteredHarnesses.map(item => {
               const status = harnessStatus(item);
