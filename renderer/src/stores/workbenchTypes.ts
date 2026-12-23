@@ -112,7 +112,7 @@ export interface WorkbenchContextValue {
   // 界面与主题状态
   theme: "light" | "dark";
   osStyle: "mac" | "win";
-  mainView: "chat" | "studio";
+  mainView: "chat" | "studio" | "tasks" | "bots";
   studioMode: "design" | "runtime";
   studioSelectedNodeId: string | null;
   studioSelectedRunId: string | null;
@@ -127,7 +127,7 @@ export interface WorkbenchContextValue {
   settingsTab: SettingsTabType;
   toggleTheme: () => void;
   toggleOsStyle: () => void;
-  setMainView: (view: "chat" | "studio") => void;
+  setMainView: (view: "chat" | "studio" | "tasks" | "bots") => void;
   setStudioMode: (mode: "design" | "runtime") => void;
   setStudioSelectedNodeId: (nodeId: string | null) => void;
   setStudioSelectedRunId: (runId: string | null) => void;

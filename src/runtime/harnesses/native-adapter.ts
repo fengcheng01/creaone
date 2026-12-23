@@ -12,6 +12,7 @@ export class NativeAdapter implements HarnessAdapter {
   readonly name = 'CreaOne 内置';
   readonly capabilities = {
     ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
+    enforcedReadOnly: true,
   };
   readonly loop: AgentLoop;
   private readonly store: Store;
@@ -54,7 +55,7 @@ export class NativeAdapter implements HarnessAdapter {
     const sessionId = request.sessionId;
     let delivered = false;
     this.loop.start(sessionId, request.input, {
-      ...options, turnId: request.turnId, handoffPrefix: request.handoffPrefix,
+      ...options, turnId: request.turnId, handoffPrefix: request.handoffPrefix, permissionCap: request.permissionCap,
       onDelivered: () => {
         if (delivered) return;
         delivered = true;

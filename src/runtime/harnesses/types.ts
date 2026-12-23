@@ -112,6 +112,8 @@ export interface HarnessTurnRequest {
   reasoning?: ReasoningLevel;
   /** 当前会话生效的权限模式，供需要显式下发沙箱与审批策略的引擎使用。 */
   permissionMode?: PermissionMode;
+  /** Bot 会话的权限上限；与普通权限、工作空间和引擎能力取更严交集。 */
+  permissionCap?: 'read_only';
   /** 宿主生成的短期回环路由；真实上游密钥不会传给 Adapter 或子进程。 */
   modelRoute?: {
     baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';

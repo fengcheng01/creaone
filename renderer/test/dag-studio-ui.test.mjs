@@ -111,7 +111,8 @@ test("显式跳转优先于首个待审批自动选中，每次点击带新请�
 
   // 通知、任务中心、历史入口共用 navigationQueue 与 sessionsRef。
   assert.match(taskCenter, /const enqueueNavigation = useCallback/);
-  assert.match(taskCenter, /onTaskOpen\?\.\(\(target\) => \{\s*enqueueNavigation\(target\);/);
+  // Bot/任务卡深链接直接切到对应主视图，其余目标仍进入统一的会话导航队列。
+  assert.match(taskCenter, /onTaskOpen\?\.\(\(target\) => \{[\s\S]*?enqueueNavigation\(target\);/);
   assert.match(taskCenter, /const jump = \(row: SessionActivity, specific\?: PendingApprovalTarget\) => \{\s*const firstTarget = specific \?\? row\.approvalTargets\?\.\[0\];\s*enqueueNavigation\(/);
   assert.match(taskCenter, /const jumpHistory = \(row: TaskHistoryRecord\) => \{\s*enqueueNavigation\(/);
   assert.match(taskCenter, /sessionsRef\.current\.some/);

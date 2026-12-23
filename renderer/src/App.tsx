@@ -6,7 +6,8 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
-import { TaskCenter } from "./components/TaskCenter";
+import { TaskCenter, TaskCenterMainView } from "./components/TaskCenter";
+import { BotsPage } from "./components/BotsPage";
 import { StorageReminderWatcher } from "./components/VersionTools";
 import { Sidebar } from "./components/Sidebar";
 import { DeliverableProvider } from "./components/Deliverable";
@@ -203,15 +204,21 @@ const WorkbenchShell: React.FC = () => {
         </ErrorBoundary>
       ) : (
         <div
-          className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}
+          className={`workspace-layout ${mainView !== "chat" ? "full-main-view" : ""} ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}
           style={rightCollapsed
             ? ({ "--panel-width": "0px" } as React.CSSProperties)
-            : currentPanelWidth === null
-              ? undefined
-              : ({ "--panel-width": `${currentPanelWidth}px` } as React.CSSProperties)}
+            : mainView !== "chat"
+              ? ({ "--panel-width": "0px" } as React.CSSProperties)
+              : currentPanelWidth === null
+                ? undefined
+                : ({ "--panel-width": `${currentPanelWidth}px` } as React.CSSProperties)}
         >
           <ErrorBoundary scope="会话侧栏"><Sidebar /></ErrorBoundary>
-          <DeliverableProvider>
+          {mainView === "tasks" ? (
+            <ErrorBoundary scope="任务中心"><TaskCenterMainView /></ErrorBoundary>
+          ) : mainView === "bots" ? (
+            <ErrorBoundary scope="我的 Bot"><BotsPage /></ErrorBoundary>
+          ) : <DeliverableProvider>
             <ErrorBoundary scope="对话"><ChatStage /></ErrorBoundary>
             {(panelOpened || !rightCollapsed) && <>
               {!rightCollapsed && <button
@@ -235,7 +242,7 @@ const WorkbenchShell: React.FC = () => {
               ><span aria-hidden="true">⋮</span></button>}
               <ErrorBoundary scope="右侧面板"><Suspense fallback={null}><RightPanel /></Suspense></ErrorBoundary>
             </>}
-          </DeliverableProvider>
+          </DeliverableProvider>}
         </div>
       )}
       {settingsOpen && <ErrorBoundary scope="设置"><Suspense fallback={null}><SettingsModal /></Suspense></ErrorBoundary>}

@@ -60,6 +60,8 @@ export interface OrchestratorContext {
   autonomousSnapshot?: AutonomousTurnSnapshot;
   /** 由快照派生并经引擎池解析后的实际模式；派生字段，便于入口守卫直接判断。 */
   collaborationMode?: CollaborationMode;
+  /** 只读 Bot 的单调权限上限：任何子任务只能继承或进一步收紧。 */
+  permissionCap?: 'read_only';
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -371,9 +373,11 @@ export class OrchestratorEngine {
   }) {
     this.assertMaster(ctx);
     if (ctx.collaborationMode === 'single') throw singleModeDenied();
-    const {
+    const parsedDispatch = dispatchTaskSchema.parse(raw);
+    let {
       workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning, fileScope, dependsOnTaskIds,
-    } = dispatchTaskSchema.parse(raw);
+    } = parsedDispatch;
+    if (ctx.permissionCap === 'read_only' && mode !== 'read_only') mode = 'read_only';
     // 普通聊天的自主协同派单：受冻结引擎策略、范围与依赖守卫约束；固定编排与自由 DAG 的派单沿用原语义。
     const snapshot = ctx.autonomousSnapshot;
     const autonomous = snapshot && !authorization ? snapshot : undefined;
@@ -972,6 +976,7 @@ export class OrchestratorEngine {
         modelId: modelId || undefined, providerId: work.providerId, executablePath: work.executablePath,
         reasoning: work.reasoning,
         permissionMode: this.store.session(sessionId).permissionMode,
+        ...(mode === 'read_only' ? { permissionCap: 'read_only' as const } : {}),
         systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
             ? '全程只读。优先直接使用 read_file 阅读文件；如运行终端检索，可使用工作区内静态只读命令。只读管道、&&/|| 和丢弃输出重定向会按安全策略自动放行；禁止使用变量或命令替换、动态求值、写文件重定向和越界路径。个别工具被拒时，请改用允许的只读工具继续完成分析并务必输出完整回复。'
@@ -979,7 +984,7 @@ export class OrchestratorEngine {
               '隔离工作树中的静态只读命令与普通文件写入可按安全策略自动放行。构建和测试会执行项目代码，只有本次计划勾选并原样匹配的验证预设可免重复确认；避免变量拼接、命令替换、解释器注入和高危开关。'),
           '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
           validationGuidance,
-          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
+          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId, work.session.botId),
         ].filter(Boolean).join('\n\n'),
       };
       const run = async () => {

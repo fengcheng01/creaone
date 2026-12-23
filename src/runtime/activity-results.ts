@@ -6,6 +6,8 @@ export interface TaskResultSignal {
   outcome: 'completed' | 'failed';
   sessionId: string;
   workflowId?: string;
+  projectTaskId?: string;
+  botId?: string;
 }
 
 const activeWorkflow = new Set<WorkflowRunStatus>(activeWorkflowStatuses);

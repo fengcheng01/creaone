@@ -1,5 +1,11 @@
 /** Wire types come from the runtime contract. The remaining models describe renderer state. */
 import type * as Wire from "../../../src/shared/contract.ts";
+export type {
+  AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotMemory, BotMemoryKind, BotProfile,
+  BotSchedule, BotScheduleInput, BotSessionBinding, CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput,
+  ExecutionRun, ExecutionRunStatus, ExecutionTrigger, JobKind, PermissionCap, ProjectTask, ProjectTaskEvent,
+  ProjectTaskStatus, ScheduleRule, UpdateBotInput,
+} from "../../../src/shared/project-control.ts";
 import type {
   AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode,
   HarnessHandoffResultPayload, HarnessId,
@@ -329,6 +335,8 @@ export interface ApprovalCardItem {
 
 /** 前端展示用消息/轮次项 */
 export interface ChatEntry {
+  /** 回复引用：稳定消息 ID 与发送时快照的安全摘要。 */
+  replyTo?: { messageId: string; role: "user" | "assistant" | "system" | "tool"; excerpt: string; createdAt?: string };
   activity?: { callId: string; result: boolean; text: number; reasoning: number; inferred?: true }[];
   endedAt?: string;
   instructions?: { id: string; content: string }[];

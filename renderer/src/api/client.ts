@@ -169,6 +169,10 @@ import type {
   Workspace,
   WorktreeReadyPayload
 } from "../types/contract";
+import type {
+  AcceptProjectTaskInput, AssignProjectTaskInput, BotMemory, BotProfile, BotSchedule, BotScheduleInput,
+  CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, ExecutionRun, ProjectTask, UpdateBotInput,
+} from "../types/contract";
 import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
 import { SseFrameParser } from "../utils/sseParser.ts";
 
@@ -287,6 +291,157 @@ class CreaOneApiClient {
   /** 获取当前标准化 Base URL */
   public getBaseUrl(): string {
     return this.config.baseUrl;
+  }
+
+  public async bots(workspaceId?: string): Promise<BotProfile[]> {
+    const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
+    return this.request<BotProfile[]>(`/bots${query}`);
+  }
+
+  public async createBot(input: CreateBotInput): Promise<BotProfile> {
+    return this.request<BotProfile>("/bots", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  public async updateBot(id: string, input: UpdateBotInput): Promise<BotProfile> {
+    return this.request<BotProfile>(`/bots/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(input),
+    });
+  }
+
+  public async botBySession(sessionId: string): Promise<BotProfile | null> {
+    return this.request<BotProfile | null>(`/bots/by-session/${encodeURIComponent(sessionId)}`);
+  }
+
+  public async openBotChat(id: string): Promise<Session> {
+    return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/open`, { method: "POST" });
+  }
+
+  public async newBotChat(id: string): Promise<Session> {
+    return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/new`, { method: "POST" });
+  }
+
+  public async botMemories(id: string, workspaceId?: string, includeDisabled = false): Promise<BotMemory[]> {
+    const query = new URLSearchParams();
+    if (workspaceId) query.set("workspaceId", workspaceId);
+    if (includeDisabled) query.set("includeDisabled", "1");
+    const suffix = query.toString();
+    return this.request<BotMemory[]>(`/bots/${encodeURIComponent(id)}/memories${suffix ? `?${suffix}` : ""}`);
+  }
+
+  public async createBotMemory(id: string, input: CreateBotMemoryInput): Promise<BotMemory> {
+    return this.request<BotMemory>(`/bots/${encodeURIComponent(id)}/memories`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async updateBotMemory(id: string, memoryId: string, input: Partial<CreateBotMemoryInput>): Promise<BotMemory> {
+    return this.request<BotMemory>(`/bots/${encodeURIComponent(id)}/memories/${encodeURIComponent(memoryId)}`, {
+      method: "PATCH", body: JSON.stringify(input),
+    });
+  }
+
+  public async botSchedules(id: string): Promise<BotSchedule[]> {
+    return this.request<BotSchedule[]>(`/bots/${encodeURIComponent(id)}/schedules`);
+  }
+
+  public async createBotSchedule(id: string, input: BotScheduleInput): Promise<BotSchedule> {
+    return this.request<BotSchedule>(`/bots/${encodeURIComponent(id)}/schedules`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async updateBotSchedule(id: string, scheduleId: string, input: Partial<BotScheduleInput>): Promise<BotSchedule> {
+    return this.request<BotSchedule>(
+      `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "PATCH", body: JSON.stringify(input) },
+    );
+  }
+
+  public async runBotScheduleNow(id: string, scheduleId: string): Promise<ExecutionRun> {
+    return this.request<ExecutionRun>(
+      `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}/run-now`, { method: "POST" },
+    );
+  }
+
+  public async projectTasks(query: {
+    workspaceId?: string; status?: string; q?: string; limit?: number; before?: string;
+  } = {}): Promise<{ items: ProjectTask[]; total: number; nextBefore?: string }> {
+    const params = new URLSearchParams();
+    if (query.workspaceId) params.set("workspaceId", query.workspaceId);
+    if (query.status) params.set("status", query.status);
+    if (query.q) params.set("q", query.q);
+    if (query.limit) params.set("limit", String(query.limit));
+    if (query.before) params.set("before", query.before);
+    const suffix = params.toString();
+    return this.request(`/project-tasks${suffix ? `?${suffix}` : ""}`);
+  }
+
+  public async projectTask(id: string): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}`);
+  }
+
+  public async createProjectTask(input: CreateProjectTaskInput): Promise<ProjectTask> {
+    return this.request<ProjectTask>("/project-tasks", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  public async updateProjectTask(id: string, input: Record<string, unknown>, expectedRevision: number): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}`, {
+      method: "PATCH", headers: { "If-Match": String(expectedRevision) }, body: JSON.stringify(input),
+    });
+  }
+
+  public async assignProjectTask(id: string, input: AssignProjectTaskInput): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/assign`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async reassignProjectTask(id: string, input: AssignProjectTaskInput & { stopTimeoutMs?: number }): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/reassign`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async startProjectTask(id: string, requestId: string, expectedRevision: number): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/start`, {
+      method: "POST", body: JSON.stringify({ requestId, expectedRevision }),
+    });
+  }
+
+  public async verifyProjectTask(id: string, input: Record<string, unknown>): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/verify`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async acceptProjectTask(id: string, input: AcceptProjectTaskInput): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/accept`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async reworkProjectTask(id: string, expectedRevision: number, reason: string, requestId: string): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/rework`, {
+      method: "POST", body: JSON.stringify({ requestId, expectedRevision, reason }),
+    });
+  }
+
+  public async cancelProjectTask(id: string, expectedRevision: number, reason: string, requestId: string): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/cancel`, {
+      method: "POST", body: JSON.stringify({ requestId, expectedRevision, reason }),
+    });
+  }
+
+  public async executionRuns(query: {
+    botId?: string; taskId?: string; scheduleId?: string; status?: string; workspaceId?: string;
+    limit?: number; before?: string;
+  } = {}): Promise<{ items: ExecutionRun[]; nextBefore?: string }> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== "") params.set(key, String(value));
+    }
+    const suffix = params.toString();
+    return this.request(`/execution-runs${suffix ? `?${suffix}` : ""}`);
   }
 
   /** 用已鉴权接口换取绑定会话、资源和版本的短时只读票据。 */

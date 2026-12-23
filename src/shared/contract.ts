@@ -394,6 +394,8 @@ export interface HarnessCapabilities {
   writesBypassApproval?: boolean;
   /** 为 false 表示该引擎暂不承担写入型 Worker（受限预设只约束引擎自带的写入工具，不是沙箱）；主对话与只读角色不受影响。 */
   supportsWriteWorker?: boolean;
+  /** 仅当五维只读保障均已实现并通过验证时显式声明；缺省一律按 false（Fail-Closed）处理。 */
+  enforcedReadOnly?: boolean;
 }
 
 export interface HarnessModelOption {
@@ -1341,6 +1343,8 @@ export type ToolGroupId = z.infer<typeof toolGroupIdSchema>;
 /** 普通消息输入；停止当前轮并发送复用同一组字段，再在运行时收窄为纯文本。 */
 const messageInput = z.object({
   content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
+  /** 回复引用的稳定消息 ID；仅允许引用同一会话内的可读消息。 */
+  replyToMessageId: id.optional(),
   providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
   modelSource: sessionModelSourceSchema.optional(),
   skillIds: z.array(id).max(64).optional(),
@@ -1353,6 +1357,12 @@ const messageInput = z.object({
   /** @deprecated Use attachments. */
   attachedFiles: z.array(attachmentPath).max(32).optional(),
 });
+export interface MessageReplyReference {
+  messageId: string;
+  role: Role;
+  excerpt: string;
+  createdAt?: string;
+}
 export const schemas = {
   versionStorage: z.strictObject({
     keep: z.number().int().min(0).max(1000).optional(),
@@ -1669,6 +1679,10 @@ export interface Session {
   activeModel?: string;
   activeProvider?: string;
   activeModelSource?: z.infer<typeof sessionModelSourceSchema>;
+  /** 由持久 Bot 会话绑定投影；客户端只读，不能据此提升权限。 */
+  botId?: string;
+  botName?: string;
+  botPermissionCap?: 'read_only' | 'standard';
 }
 
 export interface HarnessContextStats {
@@ -2437,6 +2451,10 @@ export interface TaskHistory {
 /** 桌面通知点击后由主进程交给工作台的导航目标，只包含会话与任务标识。 */
 export interface TaskNavigationTarget {
   sessionId: string;
+  /** 任务卡深链接：定位到任务中心的任务清单并选中该卡。 */
+  projectTaskId?: string;
+  /** Bot 深链接：定位到“我的 Bot”的指定 Bot。 */
+  botId?: string;
   workflowId?: string;
   approvalId?: string;
   dagRunId?: string;
@@ -2674,7 +2692,10 @@ export interface StreamEvents {
   task_draft_submitted: TaskDraftSubmittedPayload;
   /** Worker 完成时真实 Diff 超出声明 fileScope：记录已标记越界，采纳默认被阻断。 */
   task_out_of_scope: TaskOutOfScopePayload;
-  user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
+  user_message: Turn & {
+    content: string; attachedFiles: string[]; attachments: AttachmentMeta[];
+    replyTo?: MessageReplyReference;
+  };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;

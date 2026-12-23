@@ -117,6 +117,8 @@ export class TaskReminderState {
       key: record.key,
       outcome: record.outcome,
       sessionId: record.sessionId,
+      ...(record.projectTaskId ? { projectTaskId: record.projectTaskId } : {}),
+      ...(record.botId ? { botId: record.botId } : {}),
       ...(record.workflowId ? { workflowId: record.workflowId } : {}),
       ...(record.approvalId ? { approvalId: record.approvalId } : {}),
     });
@@ -184,6 +186,8 @@ export class TaskReminderState {
     for (const entry of this.unseen.values()) {
       const target: TaskNavigationTarget = {
         sessionId: entry.sessionId,
+        ...(entry.projectTaskId ? { projectTaskId: entry.projectTaskId } : {}),
+        ...(entry.botId ? { botId: entry.botId } : {}),
         ...(entry.workflowId ? { workflowId: entry.workflowId } : {}),
         ...(entry.approvalId ? { approvalId: entry.approvalId } : {}),
       };

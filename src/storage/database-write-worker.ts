@@ -9,6 +9,8 @@ import type {
 import { runWithBusyRetry } from './database-connection.ts';
 import type { ExternalSessionLocalTurn, StoredAgentTask, StoredHarnessProbe } from './db.ts';
 import { publicAgentTask, Store } from './db.ts';
+import { ProjectControlRepository } from './project-control-repository.ts';
+import type { ProjectControlWriteOp } from './project-control-repository.ts';
 
 export type CommitTurnEventItem = {
   role: Role;
@@ -124,6 +126,7 @@ export type DatabaseWriteOp =
   | { type: 'createWorkflowGraph'; input: CreateWorkflowGraphInput }
   | { type: 'updateWorkflowGraph'; id: string; input: UpdateWorkflowGraphInput }
   | { type: 'deleteWorkflowGraph'; id: string }
+  | ProjectControlWriteOp
   | { type: 'execTransaction'; statements: Array<{ sql: string; values?: SQLInputValue[] }> };
 
 const port = parentPort!;
@@ -334,6 +337,30 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       return db.updateWorkflowGraph(op.id, op.input);
     case 'deleteWorkflowGraph':
       return db.deleteWorkflowGraph(op.id);
+    case 'createBot':
+    case 'updateBot':
+    case 'bindBotSession':
+    case 'createBotMemory':
+    case 'updateBotMemory':
+    case 'createSchedule':
+    case 'updateSchedule':
+    case 'createProjectTask':
+    case 'updateProjectTask':
+    case 'createExecution':
+    case 'beginReassign':
+    case 'abortReassign':
+    case 'finishReassign':
+    case 'claimOutbox':
+    case 'finishOutbox':
+    case 'finishRun':
+    case 'recordSkippedRun':
+    case 'clearWorktree':
+    case 'cancelIdleTask':
+    case 'acceptTask':
+    case 'reworkTask':
+    case 'advanceSchedule':
+    case 'recoverAmbiguousOutbox':
+      return new ProjectControlRepository(db).execute(op);
     case 'execTransaction':
       return db.transaction(() => {
         const results: Array<{ changes: number; lastInsertRowid: number | bigint }> = [];

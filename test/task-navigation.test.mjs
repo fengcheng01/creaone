@@ -4,12 +4,16 @@ import { normalizeTaskNavigationTarget, TaskNavigationState } from '../electron/
 
 test('通知导航目标只保留合法会话、编排和审批标识', () => {
   assert.deepEqual(normalizeTaskNavigationTarget({
-    sessionId: 's1', workflowId: 'w1', approvalId: 'a1', dagRunId: 'd1', dagNodeId: 'n1', title: '不应进入导航',
-  }), { sessionId: 's1', workflowId: 'w1', approvalId: 'a1', dagRunId: 'd1', dagNodeId: 'n1' });
+    sessionId: 's1', workflowId: 'w1', approvalId: 'a1', dagRunId: 'd1', dagNodeId: 'n1',
+    projectTaskId: 'task-1', botId: 'bot-1', title: '不应进入导航',
+  }), { sessionId: 's1', projectTaskId: 'task-1', botId: 'bot-1', workflowId: 'w1', approvalId: 'a1',
+    dagRunId: 'd1', dagNodeId: 'n1' });
   assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: 's1', workflowId: '' }), undefined);
   assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: 's1', approvalId: 9 }), undefined);
   assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: 's1', dagRunId: '' }), undefined);
   assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: 's1', dagNodeId: 9 }), undefined);
+  assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: 's1', projectTaskId: '' }), undefined);
+  assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: 's1', botId: 9 }), undefined);
   assert.deepEqual(normalizeTaskNavigationTarget({ sessionId: '' }), undefined);
   assert.deepEqual(normalizeTaskNavigationTarget(null), undefined);
 });

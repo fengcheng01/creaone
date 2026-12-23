@@ -5,7 +5,7 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useEffect, useMemo, useState } from "react";
 import {
-  Check, CirclePause, Copy, LoaderCircle, Quote, RotateCcw
+  Check, CirclePause, Copy, CornerUpLeft, LoaderCircle, Quote, RotateCcw
 } from "lucide-react";
 import { useHistoryState } from "./HistoryState";
 import { TurnActivity } from "./TurnActivity";
@@ -434,6 +434,7 @@ export const AssistantMessageCard: React.FC<{
   onRetryReply?: (entryId: string) => void;
   onLinkError: (msg: string) => void;
   onQuoteReply: (text: string) => void;
+  onReplyTo?: () => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
@@ -457,6 +458,7 @@ export const AssistantMessageCard: React.FC<{
   onRetryReply,
   onLinkError,
   onQuoteReply,
+  onReplyTo,
   onResolveApproval,
   onCancelTask,
   onViewDiff,
@@ -617,6 +619,17 @@ export const AssistantMessageCard: React.FC<{
               <Quote size={13} />
               <span>引用</span>
             </button>
+            {onReplyTo && (
+              <button
+                type="button"
+                className="msg-assistant-action-btn"
+                title="引用这条回复并紧接着继续发消息"
+                onClick={onReplyTo}
+              >
+                <CornerUpLeft size={13} />
+                <span>回复</span>
+              </button>
+            )}
             {onRetryReply && (
               <button
                 type="button"

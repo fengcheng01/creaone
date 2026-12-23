@@ -7,7 +7,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { resolveSceneMeta, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
-  ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Plus,
+  ArrowDownWideNarrow, Bot, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Plus,
   History, Search, Settings2, SquarePen, Trash2, UserRound, X
 } from "lucide-react";
 import { TaskButton, SessionStatus } from "./TaskCenter";
@@ -262,6 +262,7 @@ export const Sidebar: React.FC = () => {
     deleteSession,
     openSettings,
     pushToast,
+    setMainView,
     updateCheckResult,
     updateBannerDismissed,
     dismissUpdateBanner,
@@ -800,6 +801,10 @@ export const Sidebar: React.FC = () => {
           ) : searchShortcut ? <kbd>{searchShortcut}</kbd> : null}
         </div>
         <TaskButton />
+        <button className="task-open" onClick={() => setMainView("bots")}
+          aria-label="我的 Bot" title="我的 Bot">
+          <Bot size={16} />我的 Bot
+        </button>
         <div className="nav-group-title">
           <span>{query ? "搜索结果" : bySpace ? "工作空间" : "最近会话"}</span>
           <button title={bySpace ? "按时间排序" : "按空间分组"} aria-label={bySpace ? "按时间排序" : "按空间分组"}

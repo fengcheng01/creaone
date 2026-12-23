@@ -12,6 +12,7 @@ import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
+import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
 export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
@@ -74,6 +75,7 @@ import { SessionHostTools } from './session-host-tools.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
+import { ProjectControlService } from './project-control.ts';
 import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
 import { WorkflowPipelineEngine } from './workflow-pipeline.ts';
@@ -241,14 +243,28 @@ export async function startRuntime({
       try { listener({ approvalsChanged, ...(taskResult ? { taskResult } : {}) }); } catch { /* 宿主订阅失败不影响运行时事件 */ }
     }
   };
+  let projectControl: ProjectControlService | undefined;
   const publishAll: Publish = (type, data, replayTurnId, eventId) => {
     streams.publish(type, data, replayTurnId, eventId);
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
       const approvalsChanged = type === 'dag_workflow_updated'
         ? syncDagPendingSignature((data as StreamEvents['dag_workflow_updated']).run)
         : type === 'approval_required' || type === 'approval_resolved';
-      emitActivity(approvalsChanged, taskResults.accept(type, data));
+      let taskResult = taskResults.accept(type, data);
+      if (taskResult && projectControl) {
+        const turnId = taskResult.key.startsWith('turn:') ? taskResult.key.slice(5) : undefined;
+        const run = turnId ? projectControl.runForTurn(turnId) : undefined;
+        if (run && (run.taskId || run.botId)) {
+          taskResult = {
+            ...taskResult,
+            ...(run.taskId ? { projectTaskId: run.taskId } : {}),
+            ...(run.botId ? { botId: run.botId } : {}),
+          };
+        }
+      }
+      emitActivity(approvalsChanged, taskResult);
     }
+    projectControl?.observeEvent(type, data);
   };
   const snapshots = new Snapshots(store, home);
   const checkpoints = new GitCheckpoints(store, home);
@@ -561,6 +577,12 @@ export async function startRuntime({
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,
   });
+  projectControl = new ProjectControlService({
+    home, store, writer, agent, queues, registry, publish: publishAll, signal: shutdown.signal,
+    isBusy: sessionId => agent.isActive(sessionId) || pipeline.hasActiveRun(sessionId) ||
+      dag?.hasActiveRun(sessionId) === true || orchestrator.hasActiveTasks(sessionId),
+  });
+  void projectControl.start().catch(() => {});
   const enqueueDag = async (
     sessionId: string,
     input: ReturnType<typeof startDagWorkflowSchema.parse>,
@@ -931,6 +953,10 @@ export async function startRuntime({
       forgetSession,
     })) return;
 
+    if (projectControl && await handleProjectControlRoutes({
+      req, res, url, method, resource, id, action, nested, operation, count, projectControl,
+    })) return;
+
     if (await handleOrchestrationRoutes({
       req, res, url, method, resource, id, action, nested, operation, count,
       store, writer, pipeline, dag, dagTriggersInFlight, enqueueDag,
@@ -1189,6 +1215,7 @@ export async function startRuntime({
       closing ??= (async () => {
         island.close();
         shutdown.abort();
+        projectControl?.dispose();
         clearTimeout(indexTimer);
         clearTimeout(storageTimer);
         clearTimeout(retentionTimer);

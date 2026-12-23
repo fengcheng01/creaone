@@ -7,13 +7,14 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
+  Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
   Quote, ShieldCheck, ShieldAlert, Square, Users, Workflow, X
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
+  type BotProfile,
   type ChatEntry,
   type CollaborationMode,
   type DraftAttachment,
@@ -105,6 +106,8 @@ import {
   useComposerQuotes,
   useComposerText
 } from "../stores/composerDrafts";
+import { rememberBotFocus } from "../utils/botFocus";
+import { rememberTaskFocus } from "../utils/taskFocus";
 import {
   resolveFollowOnNewContent,
   shouldCaptureChatScroll,
@@ -358,6 +361,8 @@ export const ChatStage: React.FC = () => {
     openDagStudio,
     appShortcuts,
     osStyle,
+    setMainView,
+    selectSession,
     pushToast
   } = useWorkbench();
   const sessionInteractionBlocked = loadingSessionData
@@ -405,7 +410,61 @@ export const ChatStage: React.FC = () => {
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
+  const [boundBot, setBoundBot] = useState<BotProfile | null>(null);
+  const [boundBotTaskId, setBoundBotTaskId] = useState<string | null>(null);
+  const [botChatBusy, setBotChatBusy] = useState(false);
+  const [runFocus, setRunFocus] = useState<{ runId: string; label: string } | null>(null);
+  const [replyTarget, setReplyTarget] = useState<{
+    messageId: string; role: "user" | "assistant"; excerpt: string;
+  } | null>(null);
   const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
+
+  useEffect(() => { setReplyTarget(null); }, [activeSession?.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeSession?.id) { setBoundBot(null); setBoundBotTaskId(null); return; }
+    apiClient.botBySession(activeSession.id).then(bot => {
+      if (cancelled) return;
+      setBoundBot(bot);
+      if (!bot) { setBoundBotTaskId(null); return; }
+      void apiClient.executionRuns({ botId: bot.id, limit: 10 }).then(page => {
+        if (!cancelled) setBoundBotTaskId(page.items.find(run => run.taskId)?.taskId ?? null);
+      }).catch(() => { if (!cancelled) setBoundBotTaskId(null); });
+    }).catch(() => { if (!cancelled) { setBoundBot(null); setBoundBotTaskId(null); } });
+    return () => { cancelled = true; };
+  }, [activeSession?.id]);
+
+  const botPanelCollapsedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!boundBot || !activeSession?.id || botPanelCollapsedFor.current === activeSession.id) return;
+    botPanelCollapsedFor.current = activeSession.id;
+    if (!rightCollapsed) toggleRightPanel();
+    // 仅在进入 Bot 会话时默认收起一次，之后再手动展开不被打断。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boundBot, activeSession?.id]);
+
+  useEffect(() => {
+    const read = () => {
+      try {
+        const raw = sessionStorage.getItem("creaone:run-focus");
+        if (!raw) return;
+        const detail = JSON.parse(raw) as { runId?: string; sessionId?: string; label?: string };
+        if (detail.runId && (!detail.sessionId || detail.sessionId === activeSession?.id)) {
+          setRunFocus({ runId: detail.runId, label: detail.label ?? "执行记录" });
+        }
+      } catch { /* 忽略无效的本地定位信息。 */ }
+    };
+    read();
+    const onFocus = (event: Event) => {
+      const detail = (event as CustomEvent<{ runId?: string; sessionId?: string; label?: string }>).detail;
+      if (detail?.runId && (!detail.sessionId || detail.sessionId === activeSession?.id)) {
+        setRunFocus({ runId: detail.runId, label: detail.label ?? "执行记录" });
+      }
+    };
+    window.addEventListener("creaone:run-focus", onFocus);
+    return () => window.removeEventListener("creaone:run-focus", onFocus);
+  }, [activeSession?.id]);
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
@@ -675,6 +734,20 @@ export const ChatStage: React.FC = () => {
 
   /** 链接打开失败的统一提示；引用保持稳定，历史消息卡片才能跳过重渲染 */
   const handleLinkError = useCallback((message: string) => pushToast(message, "error"), [pushToast]);
+
+  const startNewBotChat = useCallback(async () => {
+    if (!boundBot || botChatBusy) return;
+    setBotChatBusy(true);
+    try {
+      const session = await apiClient.newBotChat(boundBot.id);
+      setMainView("chat");
+      await selectSession(session.id);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "新建 Bot 对话失败", "error");
+    } finally {
+      setBotChatBusy(false);
+    }
+  }, [boundBot, botChatBusy, pushToast, selectSession, setMainView]);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1457,8 +1530,10 @@ export const ChatStage: React.FC = () => {
       restoreText: restoredText,
       restoreQuotes: restoredQuotes,
       queue: shouldQueue,
-      collaborationMode: collaborationMode
+      collaborationMode: collaborationMode,
+      ...(replyTarget ? { replyTo: replyTarget } : {})
     });
+    if (ok) setReplyTarget(null);
     if (!ok) collabCarryOverRef.current = false;
     if (ok && preservePausedQueue) {
       pushToast("已单独发送这条，原暂停队列保持不变", "info");
@@ -1486,6 +1561,19 @@ export const ChatStage: React.FC = () => {
       setCopiedUserEntryId((prev) => (prev === entry.id ? null : prev));
     }, 1800);
     pushToast("已复制消息内容");
+  };
+
+  /** 点击回复引用时定位原消息；未加载的历史不臆测位置。 */
+  const locateMessage = (messageId: string) => {
+    const selector = `[data-message-id="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(messageId) : messageId}"]`;
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) {
+      pushToast("原消息不在当前已加载的历史中，可加载更早消息后再定位", "info");
+      return;
+    }
+    element.scrollIntoView({ behavior: "smooth", block: "center" });
+    element.classList.add("msg-reply-highlight");
+    window.setTimeout(() => element.classList.remove("msg-reply-highlight"), 1600);
   };
 
   /** 将历史用户消息回填至底部输入框，支持就地修改后作为新指令发送 */
@@ -1804,7 +1892,8 @@ export const ChatStage: React.FC = () => {
 
   const starters = activeWorkspace?.kind === "personal" ? personalStarters : projectStarters;
   const empty = !loadingSessionData && !timelineItems.length && !orphanTasks.length && !orphanApprovals.length && !isStreaming;
-  const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments && !hasReplyQuotes;
+  const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments && !hasReplyQuotes
+    && !replyTarget;
   const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
   const handleSubmit = () => {
     if (runtimeStatus !== "online" || sessionInteractionBlocked) return;
@@ -1855,6 +1944,13 @@ export const ChatStage: React.FC = () => {
               导入历史 · {entry.importSource?.harnessId === "claude-code" ? "Claude Code" : "Codex"} · 不参与本轮统计
             </div>
           )}
+          {entry.replyTo && (
+            <button type="button" className="msg-reply-ref" title="定位到原消息"
+              onClick={() => locateMessage(entry.replyTo!.messageId)}>
+              <CornerDownRight size={12} aria-hidden="true" />
+              <span>{entry.replyTo.role === "assistant" ? "Bot" : "用户"}：{entry.replyTo.excerpt}</span>
+            </button>
+          )}
           <div className="msg-user">
             <UserMessageContent content={entry.content} />
             <MessageAttachments
@@ -1893,6 +1989,20 @@ export const ChatStage: React.FC = () => {
                 编辑
               </button>
             )}
+            {!entry.imported && (
+              <button
+                type="button"
+                className={`msg-action-btn ${replyTarget?.messageId === entry.id ? "active" : ""}`}
+                onClick={() => setReplyTarget({
+                  messageId: entry.id,
+                  role: "user",
+                  excerpt: entry.content.replace(/\s+/gu, " ").trim().slice(0, 120) || "（无正文）",
+                })}
+                title="引用这条消息回复"
+              >
+                ↪ 回复
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1922,6 +2032,11 @@ export const ChatStage: React.FC = () => {
           onRetryReply={!sourceCall && retrySourceByAssistantId.has(entry.id) ? handleRetryReply : undefined}
           onLinkError={handleLinkError}
           onQuoteReply={quoteReplyToComposer}
+          onReplyTo={() => setReplyTarget({
+            messageId: entry.id,
+            role: "assistant",
+            excerpt: entry.content.replace(/\s+/gu, " ").trim().slice(0, 120) || "（无正文）",
+          })}
           onResolveApproval={resolveApproval}
           onCancelTask={cancelAgentTask}
           onViewDiff={handleOpenTaskDiffPanel}
@@ -1933,7 +2048,7 @@ export const ChatStage: React.FC = () => {
 
   return (
     <TaskContext.Provider value={taskContext}>
-    <main className={`main-stage ${welcome ? "welcome" : ""}`}>
+    <main className={`main-stage ${welcome ? "welcome" : ""} ${boundBot ? "bot-chat" : ""}`}>
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
         <div className="cache-notice">
@@ -1946,6 +2061,45 @@ export const ChatStage: React.FC = () => {
           >
             立即刷新上下文（开新会话）
           </button>
+        </div>
+      )}
+      {boundBot && (
+        <div className="bot-chat-identity">
+          <span className="bot-avatar"><Bot size={16} /></span>
+          <div>
+            <strong>{boundBot.name}</strong>
+            <small>
+              {boundBot.enabled ? "可用" : "已停用"} · {boundBot.permissionCap === "read_only" ? "只读保护" : "标准审批"}
+              {boundBot.workspaceName ? ` · ${boundBot.workspaceName}` : ""}
+            </small>
+          </div>
+          <button type="button" className="btn btn-subtle"
+            onClick={() => {
+              rememberBotFocus(boundBot.id);
+              window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId: boundBot.id } }));
+              setMainView("bots");
+            }}>Bot 详情</button>
+          <button type="button" className="btn btn-subtle" disabled={botChatBusy}
+            onClick={() => void startNewBotChat()}>新建 Bot 对话</button>
+          <button type="button" className="btn btn-subtle"
+            onClick={() => toggleRightPanel()}>{rightCollapsed ? "上下文" : "收起上下文"}</button>
+          {boundBotTaskId && (
+            <button type="button" className="btn btn-subtle"
+              onClick={() => {
+                rememberTaskFocus(boundBotTaskId);
+                window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: boundBotTaskId } }));
+                setMainView("tasks");
+              }}>关联任务</button>
+          )}
+        </div>
+      )}
+      {runFocus && (
+        <div className="run-focus-banner" role="status">
+          <span>正在查看执行记录 <code>{runFocus.runId.slice(0, 8)}</code> · {runFocus.label}</span>
+          <button type="button" className="btn btn-subtle" onClick={() => {
+            setRunFocus(null);
+            try { sessionStorage.removeItem("creaone:run-focus"); } catch { /* 忽略存储不可用。 */ }
+          }}>关闭定位</button>
         </div>
       )}
 
@@ -2443,6 +2597,20 @@ export const ChatStage: React.FC = () => {
           )}
 
           <ToolGroupPicker disabled={isStreaming} />
+
+          {replyTarget && (
+            <div className="composer-reply-target" role="group" aria-label="回复引用">
+              <CornerDownRight size={14} aria-hidden="true" />
+              <span className="composer-reply-target-copy">
+                <strong>回复 {replyTarget.role === "assistant" ? "Bot" : "用户"}</strong>
+                <small>{replyTarget.excerpt}</small>
+              </span>
+              <button type="button" className="composer-reply-target-cancel" aria-label="取消回复引用"
+                title="取消回复引用（保留已输入正文）" onClick={() => setReplyTarget(null)}>
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           {/* Agent 回复引用卡片：独立于正文，不把选区写成输入框里的原始 Markdown */}
           {hasReplyQuotes && (

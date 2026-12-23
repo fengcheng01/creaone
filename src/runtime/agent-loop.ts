@@ -129,6 +129,7 @@ interface Turn {
   subagentController: AbortController;
   projectActions: Set<Promise<unknown>>;
   orchestration?: NativeTurnOptions['orchestration'];
+  permissionCap?: 'read_only';
   worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
   /** 当前主模型请求占用供应商名额；工具等待后台结果时主动归还，下一步再重新获取。 */
   releaseModelSlot?: () => void;
@@ -162,6 +163,7 @@ export interface NativeTurnOptions {
   onDelivered?: () => void;
   /** 普通聊天的编排上下文；guidance 是按本轮冻结快照组装的协同指引（单 Agent 模式为边界说明）。 */
   orchestration?: { engine: OrchestratorEngine; context: OrchestratorContext; guidance?: string };
+  permissionCap?: 'read_only';
 }
 
 type ToolAssessment = {
@@ -427,6 +429,7 @@ export class AgentLoop {
       executionSignal: AbortSignal.any([controller.signal, executionController.signal]),
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
       orchestration: options.orchestration,
+      permissionCap: options.permissionCap,
     };
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
@@ -461,6 +464,7 @@ export class AgentLoop {
     const turn: Turn = {
       session, turnId, controller, executionController, executionSignal, worker: { ...worker, callbacks },
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
+      permissionCap: worker.mode === 'read_only' || request.permissionCap === 'read_only' ? 'read_only' : undefined,
     };
     executionSignal.throwIfAborted();
     try {
@@ -505,7 +509,8 @@ export class AgentLoop {
           model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
-          system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
+          system: [this.systemPrompt(session, root, skills, enabled, [], request.depth,
+            worker.mode !== 'workspace_write', request.permissionCap), request.systemAppend]
             .filter(Boolean).join('\n\n'),
           prompt: request.input.content,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
@@ -754,7 +759,7 @@ export class AgentLoop {
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
-        turn.orchestration?.context.collaborationMode !== 'single') +
+        turn.orchestration?.context.collaborationMode !== 'single', turn.permissionCap) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
@@ -1262,7 +1267,7 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true) {
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, permissionCap?: 'read_only') {
     const selected = new Set(skillIds);
     const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
@@ -1278,10 +1283,10 @@ export class AgentLoop {
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
-      this.mcp && depth === 0 ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
+      this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      buildMemoryContext(this.store, session.workspaceId),
+      buildMemoryContext(this.store, session.workspaceId, session.botId),
       skillText ? '已启用的技能：\n' + skillText : '',
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
@@ -1464,6 +1469,35 @@ export class AgentLoop {
                 };
               }
             }
+          }
+          if (!worker && turn.permissionCap === 'read_only') {
+            if (remoteMcp || name === 'mcp_upsert') {
+              throw new ApiError(40301, '只读保护不允许管理或调用 MCP 工具');
+            }
+            const decision = decideWorkerApproval({
+              mode: 'read_only',
+              permissionMode: 'standard',
+              cwd: shellRoot,
+              toolName: name,
+              riskLevel: request.riskLevel,
+              outsideWorkspace: Boolean(request.outsideWorkspace),
+              command: name === 'run_shell' ? request.commandOrPath : undefined,
+              shell: name === 'run_shell' ? {
+                riskLevel: request.riskLevel,
+                guardrail: guardrail ?? 'none',
+                guardrailReason: request.guardrailReason,
+                outsideWorkspace: Boolean(request.outsideWorkspace),
+                compoundOnly: assessment.compoundOnly,
+                workerSafeCompound,
+                executesProjectCode: assessment.executesProjectCode,
+              } : undefined,
+              engineGuardrail: name !== 'run_shell' && guardrail === 'force_confirm' ? 'force_confirm' : undefined,
+              engineGuardrailReason: request.guardrailReason,
+            });
+            if (decision.action !== 'allow') {
+              throw new ApiError(40301, decision.reason || '该操作被只读保护拦截');
+            }
+            autoApprove = true;
           }
           if (!autoApprove) {
             const approval = this.gate.wait({ ...common, ...gateRequest, taskId: worker?.taskId,
@@ -1776,7 +1810,7 @@ export class AgentLoop {
           }, readOnlyRisk);
       }
     }
-    const mcp = worker ? undefined : this.mcp;
+    const mcp = worker || turn.permissionCap === 'read_only' ? undefined : this.mcp;
     if (mcp) {
       tools.mcp_list = define('mcp_list', '查看 CreaOne 当前已配置的 MCP 服务列表与脱敏元信息', emptyBodySchema,
         () => ({ servers: mcp.listPublicServers() }), () => ({ riskLevel: 'L1', commandOrPath: 'MCP 服务列表' }));

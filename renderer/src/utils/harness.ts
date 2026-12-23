@@ -1354,6 +1354,17 @@ export function projectEventsToChatEntries(
       const attachments = normalizeEventAttachments(p.attachments, attachedFiles);
       const imported = p.imported === true;
       const importSource = normalizeImportSource(p.importSource);
+      const replyReference = p.replyTo && typeof p.replyTo === "object" ? p.replyTo as Record<string, unknown> : null;
+      const replyTo = replyReference && typeof replyReference.messageId === "string" &&
+        (replyReference.role === "user" || replyReference.role === "assistant") &&
+        typeof replyReference.excerpt === "string"
+        ? {
+          messageId: replyReference.messageId,
+          role: replyReference.role as "user" | "assistant",
+          excerpt: replyReference.excerpt,
+          ...(typeof replyReference.createdAt === "string" ? { createdAt: replyReference.createdAt } : {})
+        }
+        : undefined;
       if (imported && importSource?.harnessId === "claude-code" &&
           isClaudeCodeInternalTranscriptMessage(content)) continue;
       entries.push({
@@ -1365,6 +1376,7 @@ export function projectEventsToChatEntries(
         attachedFiles,
         ...(imported ? { imported: true } : {}),
         ...(importSource ? { importSource } : {}),
+        ...(replyTo ? { replyTo } : {}),
         toolCalls: [],
         approvals: [],
         eventSeq: ev.seq,

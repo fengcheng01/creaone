@@ -29,6 +29,7 @@ type ActiveTurn = {
   approvalSignal: AbortController;
   remoteId?: string;
   worker?: HarnessTurnRequest['worker'];
+  readOnly?: boolean;
   orchestratorMcp?: boolean;
   items: Map<string, Item>;
   textItems: Set<string>;
@@ -380,7 +381,8 @@ class CodexConnection {
     signal.throwIfAborted();
     let method: 'thread/resume' | 'thread/start' = externalSessionId ? 'thread/resume' : 'thread/start';
     const worker = request.worker ?? ((request.depth ?? 0) > 0 ? { mode: 'read_only' as const, hasWorkspace: true } : undefined);
-    const mcp = !worker ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
+    const readOnly = request.permissionCap === 'read_only' || worker?.mode === 'read_only';
+    const mcp = !worker && !readOnly ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
     const route = request.modelRoute;
     if (route && route.protocol !== 'openai-responses') {
       throw new ApiError(40001, 'Codex 需要 OpenAI Responses 协议连接');
@@ -399,10 +401,10 @@ class CodexConnection {
     } : {};
     const baseMcp = mcp ? { mcp_servers: { [ORCHESTRATOR_MCP_NAME]: {
       url: mcp.url, http_headers: mcp.headers, default_tools_approval_mode: 'approve', required: false, tool_timeout_sec: 130,
-    } } } : worker ? await this.workerConfig(cwd, signal) : undefined;
+    } } } : worker || readOnly ? await this.workerConfig(cwd, signal) : undefined;
     const threadParameters = (threadId?: string) => ({
       cwd, model: (route?.modelId ?? modelId) || undefined, ...(threadId ? { threadId } : {}), sandbox: 'read-only',
-      approvalPolicy: worker?.mode === 'read_only' ? 'never' : 'on-request',
+      approvalPolicy: readOnly ? 'never' : 'on-request',
       ...(worker && { approvalsReviewer: 'user', ephemeral: true }),
     });
     let response: unknown;
@@ -454,7 +456,7 @@ class CodexConnection {
       completed.reject(new ApiError(50001, 'Codex 轮次等待响应超时，已自动中止'));
     });
     const turn: ActiveTurn = {
-      callbacks, worker, orchestratorMcp, approvalSignal: new AbortController(), items: new Map(), textItems: new Set(),
+      callbacks, worker, readOnly, orchestratorMcp, approvalSignal: new AbortController(), items: new Map(), textItems: new Set(),
       pauseTimeout: () => deadline.pause(), resumeTimeout: () => deadline.resume(),
       resetTimeout: () => deadline.reset(),
       notify: completed.resolve, fail: completed.reject,
@@ -549,7 +551,7 @@ class CodexConnection {
     const shell = method === 'item/commandExecution/requestApproval';
     if (!shell && method !== 'item/fileChange/requestApproval') throw new Error('Codex 发出了不支持的审批请求');
     if (!turn || params.turnId && turn.remoteId && params.turnId !== turn.remoteId) return { decision: 'decline' };
-    if (turn.worker?.mode === 'read_only') return { decision: 'decline' };
+    if (turn.readOnly || turn.worker?.mode === 'read_only') return { decision: 'decline' };
     const callId = string(params.itemId);
     const item = turn.items.get(callId);
     const changes = Array.isArray(item?.changes) ? item.changes : [];
@@ -665,6 +667,7 @@ export class CodexAdapter implements HarnessAdapter {
   readonly resumeFallbackHandoff = true;
   readonly capabilities = {
     ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
+    enforcedReadOnly: true,
   };
   private readonly spawn: CodexProcessFactory;
   private readonly connections = new Map<string, {

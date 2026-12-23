@@ -133,13 +133,16 @@ export function invalidateGitRepoMetadata(root?: string | null) {
   }
 }
 
-export function git(cwd: string, args: string[], options: { index?: string; input?: Buffer; allowFailure?: boolean; preview?: boolean } = {}) {
+export function git(cwd: string, args: string[], options: {
+  index?: string; input?: Buffer; allowFailure?: boolean; preview?: boolean; timeoutMs?: number; env?: NodeJS.ProcessEnv;
+} = {}) {
   const executable = findGit();
   if (!executable) throw gitFailure();
   return new Promise<Buffer>((resolve, reject) => {
-    const env = options.index ? { ...gitEnv, GIT_INDEX_FILE: options.index } : gitEnv;
+    const env = { ...gitEnv, ...(options.env ?? {}), ...(options.index ? { GIT_INDEX_FILE: options.index } : {}) };
     const child = execFile(executable, gitArgs(args), {
-      cwd, env, encoding: 'buffer', maxBuffer: options.preview ? previewLimit : maxBlob, timeout: 60_000, windowsHide: true,
+      cwd, env, encoding: 'buffer', maxBuffer: options.preview ? previewLimit : maxBlob,
+      timeout: options.timeoutMs ?? 60_000, windowsHide: true,
     }, (error, stdout) => {
       if (!error || (options.preview && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) resolve(stdout);
       else if (options.allowFailure && typeof error.code === 'number') resolve(Buffer.alloc(0));

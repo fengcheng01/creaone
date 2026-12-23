@@ -1,0 +1,740 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Play, Plus,
+  RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square, User, X,
+} from "lucide-react";
+import { apiClient } from "../api/client";
+import { useWorkbench } from "../stores/workbench";
+import type { AcceptanceCriterion, BotProfile, ProjectTask, ProjectTaskStatus } from "../types/contract";
+import "../styles/project-control.css";
+import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
+
+const statusLabel: Record<ProjectTaskStatus, string> = {
+  todo: "待处理", queued: "排队中", in_progress: "进行中", waiting_approval: "待审批",
+  pending_acceptance: "待验收", done: "已完成", failed: "失败", cancelled: "已取消",
+  stopping_for_reassign: "转派中",
+};
+
+const statusFilters: Array<{ value: ProjectTaskStatus | "all"; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "waiting_approval", label: "待审批" },
+  { value: "in_progress", label: "进行中" },
+  { value: "pending_acceptance", label: "待验收" },
+  { value: "todo", label: "待处理" },
+  { value: "failed", label: "失败" },
+  { value: "cancelled", label: "已取消" },
+  { value: "done", label: "已完成" },
+];
+
+const runStatusLabel: Record<string, string> = {
+  pending: "待投递", queued: "排队中", running: "运行中", waiting_approval: "待审批",
+  stopping_for_reassign: "停止中", succeeded: "成功", failed: "失败", cancelled: "已取消",
+  skipped: "已跳过", interrupted: "已中断", needs_review: "需人工核对",
+};
+
+const harnessOptions = [
+  ["creaone-native", "CreaOne 内置 Agent"],
+  ["codex", "Codex"],
+  ["claude-code", "Claude Code"],
+  ["pi", "Pi Agent"],
+  ["deepseek-harness", "DeepSeek Harness"],
+  ["opencode", "OpenCode"],
+  ["antigravity", "Antigravity"],
+] as const;
+
+function shortSha(value: string | null | undefined) {
+  return value ? value.slice(0, 8) : "—";
+}
+
+function timeLabel(value: string | null | undefined) {
+  if (!value) return "—";
+  return new Date(value).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+type AssignDraft = {
+  kind: "agent" | "bot";
+  botId: string;
+  harnessId: string;
+};
+
+type CriterionResolution = {
+  status: "verified" | "waived";
+  evidence: string;
+  reason: string;
+};
+
+function AssignDialog({ task, bots, busy, onClose, onSubmit }: {
+  task: ProjectTask;
+  bots: BotProfile[];
+  busy: boolean;
+  onClose: () => void;
+  onSubmit: (draft: AssignDraft) => void;
+}) {
+  const [draft, setDraft] = useState<AssignDraft>({
+    kind: task.assigneeKind === "bot" && task.assigneeId ? "bot" : "agent",
+    botId: task.assigneeKind === "bot" && task.assigneeId ? task.assigneeId : bots[0]?.id ?? "",
+    harnessId: task.assigneeKind === "agent" && task.assigneeId ? task.assigneeId : "creaone-native",
+  });
+  const eligibleBots = bots.filter(bot => bot.workspaceId === task.workspaceId && bot.enabled);
+  return (
+    <div className="pc-modal-backdrop" role="presentation" onMouseDown={event => {
+      if (event.target === event.currentTarget && !busy) onClose();
+    }}>
+      <div className="pc-modal" role="dialog" aria-modal="true" aria-label="指派执行者">
+        <header>
+          <h3>指派 Agent / Bot</h3>
+          <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
+        </header>
+        <div className="pc-field">
+          <span>执行者类型</span>
+          <div className="pc-segmented">
+            <button type="button" aria-pressed={draft.kind === "agent"}
+              onClick={() => setDraft(prev => ({ ...prev, kind: "agent" }))}><User size={14} />Agent</button>
+            <button type="button" aria-pressed={draft.kind === "bot"} disabled={!eligibleBots.length}
+              onClick={() => setDraft(prev => ({ ...prev, kind: "bot" }))}><Bot size={14} />Bot</button>
+          </div>
+          {!eligibleBots.length && <small>当前工作空间没有可用 Bot，请先在“我的 Bot”中创建。</small>}
+        </div>
+        {draft.kind === "bot" ? (
+          <label className="pc-field">
+            <span>选择 Bot</span>
+            <select value={draft.botId} onChange={event => setDraft(prev => ({ ...prev, botId: event.target.value }))}>
+              {eligibleBots.map(bot => (
+                <option key={bot.id} value={bot.id}>
+                  {bot.name} · {bot.permissionCap === "read_only" ? "只读保护" : "标准审批"}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <label className="pc-field">
+            <span>选择 Agent 引擎</span>
+            <select value={draft.harnessId} onChange={event => setDraft(prev => ({ ...prev, harnessId: event.target.value }))}>
+              {harnessOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+        )}
+        <footer>
+          <button type="button" disabled={busy} onClick={onClose}>取消</button>
+          <button type="button" className="primary" disabled={busy ||
+            (draft.kind === "bot" ? !draft.botId : !draft.harnessId)}
+            onClick={() => onSubmit(draft)}>
+            {busy ? "正在指派…" : task.activeRunId ? "停止旧执行并转派" : "开始执行"}
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function CreateTaskDialog({ defaultWorkspaceId, onClose, onCreated }: {
+  defaultWorkspaceId: string;
+  onClose: () => void;
+  onCreated: (task: ProjectTask) => void;
+}) {
+  const { workspaces, pushToast } = useWorkbench();
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [workspaceId, setWorkspaceId] = useState(defaultWorkspaceId || workspaces[0]?.id || "");
+  const [priority, setPriority] = useState<"low" | "normal" | "high" | "urgent">("normal");
+  const [dueAt, setDueAt] = useState("");
+  const [criteriaText, setCriteriaText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (!title.trim() || !workspaceId || busy) return;
+    setBusy(true);
+    try {
+      const criteria = criteriaText.split(/\r?\n/u).map(line => line.trim()).filter(Boolean)
+        .map((line, index) => ({
+          id: `criterion-${index + 1}-${Date.now().toString(36)}`,
+          text: line, required: true, status: "unverified" as const, evidenceRefs: [],
+        }));
+      const task = await apiClient.createProjectTask({
+        workspaceId, title: title.trim(), description: description.trim(), priority,
+        ...(dueAt ? { dueAt: new Date(dueAt).toISOString() } : {}),
+        acceptanceCriteria: criteria,
+      });
+      onCreated(task);
+      pushToast("任务卡已创建");
+      onClose();
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "创建任务失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pc-modal-backdrop" role="presentation" onMouseDown={event => {
+      if (event.target === event.currentTarget && !busy) onClose();
+    }}>
+      <div className="pc-modal pc-modal-wide" role="dialog" aria-modal="true" aria-label="新建任务卡">
+        <header>
+          <h3>新建任务卡</h3>
+          <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
+        </header>
+        <label className="pc-field">
+          <span>标题 <em>*</em></span>
+          <input autoFocus maxLength={256} value={title} placeholder="例如：修复登录页在 Windows 上闪退"
+            onChange={event => setTitle(event.target.value)} />
+        </label>
+        <label className="pc-field">
+          <span>需求与约束</span>
+          <textarea rows={4} maxLength={100000} value={description}
+            placeholder="描述目标、复现步骤、边界条件与不要改动的范围"
+            onChange={event => setDescription(event.target.value)} />
+        </label>
+        <div className="pc-row">
+          <label className="pc-field">
+            <span>工作空间 <em>*</em></span>
+            <select value={workspaceId} onChange={event => setWorkspaceId(event.target.value)}>
+              {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+            </select>
+          </label>
+          <label className="pc-field">
+            <span>优先级</span>
+            <select value={priority} onChange={event => setPriority(event.target.value as typeof priority)}>
+              <option value="low">低</option><option value="normal">普通</option>
+              <option value="high">高</option><option value="urgent">紧急</option>
+            </select>
+          </label>
+          <label className="pc-field">
+            <span>截止时间（可选）</span>
+            <input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} />
+          </label>
+        </div>
+        <label className="pc-field">
+          <span>验收条件（每行一条，创建后也可补充证据或显式豁免）</span>
+          <textarea rows={3} value={criteriaText} placeholder={"例如：Windows 11 实机完成登录回归\n单元测试全部通过"}
+            onChange={event => setCriteriaText(event.target.value)} />
+        </label>
+        <footer>
+          <button type="button" disabled={busy} onClick={onClose}>取消</button>
+          <button type="button" className="primary" disabled={busy || !title.trim() || !workspaceId} onClick={() => void submit()}>
+            {busy ? "正在创建…" : "创建任务卡"}
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function criterionBadge(criterion: AcceptanceCriterion) {
+  if (criterion.status === "verified") return <span className="pc-chip pc-chip-green"><CheckCircle2 size={12} />实测通过</span>;
+  if (criterion.status === "waived") return <span className="pc-chip pc-chip-amber"><ShieldCheck size={12} />显式豁免</span>;
+  return <span className="pc-chip pc-chip-muted"><CircleDashed size={12} />未验证</span>;
+}
+
+export function ProjectTasksPane() {
+  const { workspaces, activeWorkspace, selectSession, setMainView, pushToast } = useWorkbench();
+  const [workspaceId, setWorkspaceId] = useState(activeWorkspace?.id ?? "");
+  const [status, setStatus] = useState<ProjectTaskStatus | "all">("all");
+  const [query, setQuery] = useState("");
+  const [grouped, setGrouped] = useState(true);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [items, setItems] = useState<ProjectTask[]>([]);
+  const [total, setTotal] = useState(0);
+  const [nextBefore, setNextBefore] = useState<string | undefined>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(() => peekTaskFocus());
+  const [detail, setDetail] = useState<ProjectTask | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [bots, setBots] = useState<BotProfile[]>([]);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [assignTask, setAssignTask] = useState<ProjectTask | null>(null);
+  const [reassignTask, setReassignTask] = useState<ProjectTask | null>(null);
+  const [resolutions, setResolutions] = useState<Record<string, CriterionResolution>>({});
+  const requestRef = useRef(0);
+  const pendingFocusRef = useRef<string | null>(peekTaskFocus());
+
+  const refresh = useCallback(async (append = false) => {
+    const request = ++requestRef.current;
+    setLoading(true);
+    setError("");
+    try {
+      const page = await apiClient.projectTasks({
+        workspaceId: workspaceId || undefined,
+        status: status === "all" ? undefined : status,
+        q: query.trim() || undefined,
+        limit: 30,
+        ...(append && nextBefore ? { before: nextBefore } : {}),
+      });
+      if (request !== requestRef.current) return;
+      setItems(prev => append ? [...prev, ...page.items.filter(item => !prev.some(old => old.id === item.id))] : page.items);
+      setTotal(page.total);
+      setNextBefore(page.nextBefore);
+      const pending = pendingFocusRef.current;
+      if (pending && page.items.some(item => item.id === pending)) {
+        pendingFocusRef.current = null;
+        clearTaskFocus();
+        setSelectedId(pending);
+        return;
+      }
+      setSelectedId(previous => {
+        if (previous && (append || page.items.some(item => item.id === previous))) return previous;
+        return page.items[0]?.id ?? null;
+      });
+    } catch (err) {
+      if (request !== requestRef.current) return;
+      setError(err instanceof Error ? err.message : "读取任务失败");
+    } finally {
+      if (request === requestRef.current) setLoading(false);
+    }
+  }, [workspaceId, status, query, nextBefore]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void refresh(false); }, query ? 180 : 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceId, status, query]);
+
+  useEffect(() => {
+    if (pendingFocusRef.current) return;
+    if (selectedId && !items.some(item => item.id === selectedId) && !loading) {
+      setSelectedId(items[0]?.id ?? null);
+    }
+  }, [items, selectedId, loading]);
+
+  useEffect(() => {
+    if (!selectedId) { setDetail(null); return; }
+    let cancelled = false;
+    setDetailLoading(true);
+    setResolutions({});
+    apiClient.projectTask(selectedId).then(task => {
+      if (!cancelled) setDetail(task);
+    }).catch(err => {
+      if (!cancelled) pushToast(err instanceof Error ? err.message : "读取任务详情失败", "error");
+    }).finally(() => {
+      if (!cancelled) setDetailLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [selectedId, pushToast]);
+
+  useEffect(() => {
+    void apiClient.bots().then(setBots).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const focus = (event: Event) => {
+      const taskId = (event as CustomEvent<{ taskId?: string }>).detail?.taskId;
+      if (!taskId) return;
+      pendingFocusRef.current = taskId;
+      setStatus("all");
+      setQuery("");
+      setSelectedId(taskId);
+    };
+    window.addEventListener("creaone:focus-task", focus);
+    return () => window.removeEventListener("creaone:focus-task", focus);
+  }, []);
+
+  const reloadDetail = useCallback(async (id: string) => {
+    const task = await apiClient.projectTask(id);
+    setDetail(task);
+    setItems(prev => prev.map(item => item.id === id ? { ...item, ...task } : item));
+  }, []);
+
+  const groupedItems = useMemo(() => {
+    const groups = new Map<ProjectTaskStatus, ProjectTask[]>();
+    for (const item of items) {
+      const list = groups.get(item.status) ?? [];
+      list.push(item);
+      groups.set(item.status, list);
+    }
+    return [...groups.entries()];
+  }, [items]);
+
+  const selectedSummary = detail ?? items.find(item => item.id === selectedId) ?? null;
+
+  const assign = async (task: ProjectTask, draft: AssignDraft, reassign: boolean) => {
+    setBusy(true);
+    try {
+      const input = {
+        requestId: crypto.randomUUID(), expectedRevision: task.revision,
+        assigneeKind: draft.kind,
+        assigneeId: draft.kind === "bot" ? draft.botId : draft.harnessId,
+        harnessId: draft.kind === "bot" ? undefined : draft.harnessId,
+      };
+      const updated = reassign ? await apiClient.reassignProjectTask(task.id, input)
+        : await apiClient.assignProjectTask(task.id, input);
+      setDetail(updated);
+      setAssignTask(null);
+      setReassignTask(null);
+      setItems(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item));
+      pushToast(reassign ? "已停止旧执行并转派" : "已指派并开始执行");
+      void reloadDetail(updated.id);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "指派失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runAction = async (label: string, action: () => Promise<ProjectTask>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const updated = await action();
+      setDetail(updated);
+      setItems(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item));
+      pushToast(label);
+      void refresh(false);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "操作失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const accept = (task: ProjectTask) => {
+    const unresolved = task.acceptanceCriteria.filter(item => item.required && item.status === "unverified"
+      && !resolutions[item.id]);
+    if (unresolved.length) {
+      pushToast(`仍有 ${unresolved.length} 项必需验收未验证，请补充证据或显式豁免`, "error");
+      return;
+    }
+    void runAction("任务已确认完成", () => apiClient.acceptProjectTask(task.id, {
+      requestId: crypto.randomUUID(), expectedRevision: task.revision,
+      resolutions: Object.entries(resolutions).map(([id, value]) => ({
+        id, status: value.status,
+        evidenceRefs: value.status === "verified"
+          ? value.evidence.split(/[\n,]+/u).map(item => item.trim()).filter(Boolean) : [],
+        ...(value.status === "waived" ? { waivedReason: value.reason.trim(), waivedBy: "当前用户" } : {}),
+      })),
+    }));
+  };
+
+  const openSession = async (sessionId: string) => {
+    setMainView("chat");
+    await selectSession(sessionId);
+  };
+
+  const openBot = (botId: string) => {
+    window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId } }));
+    setMainView("bots");
+  };
+
+  return (
+    <div className="pc-tasks">
+      <div className="pc-toolbar">
+        <div className="pc-toolbar-filters">
+          <label className="pc-search">
+            <Search size={14} />
+            <input type="search" value={query} maxLength={120} placeholder="搜索标题、描述或进展"
+              aria-label="搜索任务卡" onChange={event => setQuery(event.target.value)} />
+            {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery("")}><X size={13} /></button>}
+          </label>
+          <select aria-label="按工作空间筛选" value={workspaceId} onChange={event => setWorkspaceId(event.target.value)}>
+            <option value="">全部空间</option>
+            {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+          </select>
+          <button type="button" className="pc-ghost" aria-pressed={grouped} onClick={() => setGrouped(value => !value)}>
+            {grouped ? <ChevronDown size={14} /> : <ChevronRight size={14} />}按状态分组
+          </button>
+        </div>
+        <div className="pc-toolbar-actions">
+          <button type="button" className="pc-ghost" onClick={() => void refresh(false)} disabled={loading}>
+            <RefreshCw size={14} className={loading ? "pc-spin" : ""} />刷新
+          </button>
+          <button type="button" className="primary" onClick={() => setCreateOpen(true)}>
+            <Plus size={15} />新建任务卡
+          </button>
+        </div>
+      </div>
+      <div className="pc-status-tabs" role="group" aria-label="按状态筛选">
+        {statusFilters.map(item => (
+          <button key={item.value} type="button" aria-pressed={status === item.value}
+            onClick={() => { setStatus(item.value); setSelectedId(null); }}>
+            {item.label}
+          </button>
+        ))}
+      </div>
+      {error && <div className="pc-error" role="alert">{error}
+        <button type="button" onClick={() => void refresh(false)}>重试</button></div>}
+      <div className="pc-tasks-body">
+        <div className="pc-task-list" aria-busy={loading}>
+          {!loading && !items.length ? (
+            <div className="pc-empty">
+              <CircleDashed size={26} />
+              <strong>{query || status !== "all" ? "没有符合条件的任务卡" : "还没有任务卡"}</strong>
+              <span>无需先创建会话，直接记录待办并指派 Agent 或 Bot。</span>
+              <button type="button" className="primary" onClick={() => setCreateOpen(true)}><Plus size={15} />新建任务卡</button>
+            </div>
+          ) : grouped ? groupedItems.map(([groupStatus, group]) => {
+            const isCollapsed = collapsed.has(groupStatus);
+            return (
+              <section key={groupStatus} className="pc-group">
+                <button type="button" className="pc-group-head" aria-expanded={!isCollapsed}
+                  onClick={() => setCollapsed(prev => {
+                    const next = new Set(prev);
+                    if (next.has(groupStatus)) next.delete(groupStatus); else next.add(groupStatus);
+                    return next;
+                  })}>
+                  {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                  <span className={`pc-status-dot pc-status-${groupStatus}`} />
+                  {statusLabel[groupStatus]} <small>{group.length}</small>
+                </button>
+                {!isCollapsed && group.map(task => (
+                  <button key={task.id} type="button" className={`pc-task-row ${selectedId === task.id ? "selected" : ""}`}
+                    onClick={() => setSelectedId(task.id)}>
+                    <span className={`pc-status-chip pc-status-${task.status}`}>{statusLabel[task.status]}</span>
+                    <span className="pc-task-row-main">
+                      <strong>{task.title}</strong>
+                      <small>{task.workspaceName ?? ""} · {task.assigneeName || (task.assigneeKind === "none" ? "未指派" : task.assigneeKind)}
+                        {task.acceptanceCriteria.length ? ` · 验收 ${task.acceptanceCriteria.filter(c => c.status !== "unverified").length}/${task.acceptanceCriteria.length}` : ""}</small>
+                    </span>
+                    <time dateTime={task.updatedAt}>{timeLabel(task.updatedAt)}</time>
+                  </button>
+                ))}
+              </section>
+            );
+          }) : items.map(task => (
+            <button key={task.id} type="button" className={`pc-task-row ${selectedId === task.id ? "selected" : ""}`}
+              onClick={() => setSelectedId(task.id)}>
+              <span className={`pc-status-chip pc-status-${task.status}`}>{statusLabel[task.status]}</span>
+              <span className="pc-task-row-main"><strong>{task.title}</strong>
+                <small>{task.workspaceName ?? ""} · {timeLabel(task.updatedAt)}</small></span>
+            </button>
+          ))}
+          {nextBefore && <button type="button" className="pc-load-more" disabled={loading}
+            onClick={() => void refresh(true)}>{loading ? "正在加载…" : "加载更多任务卡"}</button>}
+          {total > 0 && <small className="pc-count">共 {total} 张任务卡</small>}
+        </div>
+        <aside className="pc-detail" aria-label="任务详情" aria-busy={detailLoading}>
+          {!selectedSummary ? (
+            <div className="pc-empty pc-detail-empty"><ClipboardListIcon /><strong>选择左侧任务卡查看详情</strong>
+              <span>筛选切换后，详情会同步到首个可见任务或显示空状态。</span></div>
+          ) : (() => {
+            const task = detail && detail.id === selectedSummary.id ? detail : selectedSummary;
+            const activeRun = task.runs?.find(run => run.id === task.activeRunId)
+              ?? task.runs?.[0] ?? null;
+            const awaiting = task.status === "pending_acceptance";
+            return (
+              <>
+                <header className="pc-detail-head">
+                  <div>
+                    <span className={`pc-status-chip pc-status-${task.status}`}>{statusLabel[task.status]}</span>
+                    <h3>{task.title}</h3>
+                    <small>{task.workspaceName ?? ""} · 更新于 {timeLabel(task.updatedAt)}</small>
+                  </div>
+                  <div className="pc-detail-actions">
+                    {["todo", "failed", "cancelled"].includes(task.status) && (
+                      <button type="button" className="primary" disabled={busy} onClick={() => setAssignTask(task)}>
+                        <Send size={14} />{task.assigneeId ? "指派 / 开始执行" : "指派 Agent / Bot"}
+                      </button>
+                    )}
+                    {task.activeRunId && task.status !== "stopping_for_reassign" && (
+                      <>
+                        <button type="button" disabled={busy} onClick={() => setReassignTask(task)}>
+                          <RotateCcw size={14} />转派
+                        </button>
+                        <button type="button" disabled={busy} onClick={() => void runAction("已停止并取消任务",
+                          () => apiClient.cancelProjectTask(task.id, task.revision, "用户取消", crypto.randomUUID()))}>
+                          <Square size={13} />停止
+                        </button>
+                      </>
+                    )}
+                    {task.status === "todo" && task.assigneeId && !task.activeRunId && (
+                      <button type="button" disabled={busy} onClick={() => void runAction("已开始执行",
+                        () => apiClient.startProjectTask(task.id, crypto.randomUUID(), task.revision))}>
+                        <Play size={14} />开始
+                      </button>
+                    )}
+                  </div>
+                </header>
+                <div className="pc-detail-scroll">
+                  {task.description && <section className="pc-detail-section">
+                    <h4>需求与约束</h4><p>{task.description}</p>
+                  </section>}
+                  <section className="pc-detail-section">
+                    <h4>执行信息</h4>
+                    <dl className="pc-meta-grid">
+                      <div><dt>执行者</dt><dd>{task.assigneeKind === "bot" && task.assigneeId
+                        ? <button type="button" className="pc-link" onClick={() => openBot(task.assigneeId!)}>
+                          <Bot size={13} />{task.assigneeName ?? task.assigneeId}</button>
+                        : task.assigneeName || (task.assigneeKind === "none" ? "未指派" : task.assigneeId || "—")}</dd></div>
+                      <div><dt>优先级</dt><dd>{task.priority === "urgent" ? "紧急" : task.priority === "high" ? "高"
+                        : task.priority === "low" ? "低" : "普通"}</dd></div>
+                      <div><dt>关联会话</dt><dd>{task.linkedSessionId
+                        ? <button type="button" className="pc-link" onClick={() => void openSession(task.linkedSessionId!)}>打开会话</button>
+                        : activeRun?.sessionId
+                          ? <button type="button" className="pc-link" onClick={() => void openSession(activeRun.sessionId!)}>打开执行会话</button>
+                          : "—"}</dd></div>
+                      <div><dt>当前版本</dt><dd>{activeRun?.targetSha
+                        ? <code title={activeRun.targetSha}>{shortSha(activeRun.targetSha)}</code> : "—"}</dd></div>
+                    </dl>
+                  </section>
+                  <section className="pc-detail-section">
+                    <h4>验收清单 <small>{task.hasWaivers ? "含豁免项" : ""}</small></h4>
+                    {!task.acceptanceCriteria.length && <p className="pc-muted">未设置验收条件。</p>}
+                    {task.acceptanceCriteria.map(criterion => {
+                      const resolution = resolutions[criterion.id];
+                      return (
+                        <div key={criterion.id} className="pc-criterion">
+                          <div className="pc-criterion-head">
+                            <span>{criterion.required ? "必需" : "可选"} · {criterion.text}</span>
+                            {resolution
+                              ? <span className={`pc-chip pc-chip-${resolution.status === "verified" ? "green" : "amber"}`}>
+                                {resolution.status === "verified" ? "待提交：实测通过" : "待提交：显式豁免"}
+                              </span>
+                              : criterionBadge(criterion)}
+                          </div>
+                          {criterion.status === "verified" && criterion.evidenceRefs.length > 0 && (
+                            <small className="pc-evidence">证据：{criterion.evidenceRefs.join("、")}</small>
+                          )}
+                          {criterion.status === "waived" && (
+                            <small className="pc-evidence">豁免：{criterion.waivedReason}（{criterion.waivedBy}）</small>
+                          )}
+                          {awaiting && criterion.status === "unverified" && (
+                            <div className="pc-criterion-resolve">
+                              <input type="text" placeholder="证据引用（逗号分隔）" aria-label={`${criterion.text} 的证据引用`}
+                                value={resolution?.status === "verified" ? resolution.evidence : ""}
+                                onChange={event => setResolutions(prev => ({
+                                  ...prev,
+                                  [criterion.id]: { status: "verified", evidence: event.target.value, reason: prev[criterion.id]?.reason ?? "" },
+                                }))} />
+                              <button type="button" onClick={() => setResolutions(prev => ({
+                                ...prev,
+                                [criterion.id]: { status: "verified", evidence: prev[criterion.id]?.evidence ?? "", reason: "" },
+                              }))}>实测通过</button>
+                              <input type="text" placeholder="豁免理由（需用户明确签字）" aria-label={`${criterion.text} 的豁免理由`}
+                                value={resolution?.status === "waived" ? resolution.reason : ""}
+                                onChange={event => setResolutions(prev => ({
+                                  ...prev,
+                                  [criterion.id]: { status: "waived", reason: event.target.value, evidence: prev[criterion.id]?.evidence ?? "" },
+                                }))} />
+                              <button type="button" onClick={() => setResolutions(prev => ({
+                                ...prev,
+                                [criterion.id]: { status: "waived", reason: prev[criterion.id]?.reason ?? "", evidence: "" },
+                              }))}>签字豁免</button>
+                              {resolution && <button type="button" className="pc-ghost"
+                                onClick={() => setResolutions(prev => {
+                                  const next = { ...prev }; delete next[criterion.id]; return next;
+                                })}>清除</button>}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </section>
+                  {awaiting && (
+                    <section className="pc-detail-section pc-accept-actions">
+                      <button type="button" className="primary" disabled={busy} onClick={() => accept(task)}>
+                        <CheckCircle2 size={15} />确认完成
+                      </button>
+                      <details>
+                        <summary><RefreshCw size={14} />发起复验（不推进定时计划）</summary>
+                        <VerifyForm task={task} busy={busy} onSubmit={input => void runAction("已发起复验（不推进定时计划）", () => apiClient.verifyProjectTask(task.id, {
+                          requestId: crypto.randomUUID(), expectedRevision: task.revision, ...input,
+                        }).then(updated => { setDetail(updated); return updated; }))} />
+                      </details>
+                      <details>
+                        <summary><AlertTriangle size={14} />退回返工</summary>
+                        <ReworkForm task={task} busy={busy} onSubmit={reason => void runAction("已退回返工",
+                          () => apiClient.reworkProjectTask(task.id, task.revision, reason, crypto.randomUUID()))} />
+                      </details>
+                    </section>
+                  )}
+                  {detailLoading && <div className="pc-muted">正在读取任务详情…</div>}
+                  {task.runs && task.runs.length > 0 && (
+                    <section className="pc-detail-section">
+                      <h4>执行记录 <small>{task.runs.length}</small></h4>
+                      <ul className="pc-run-list">
+                        {task.runs.map(run => (
+                          <li key={run.id}>
+                            <div className="pc-run-line">
+                              <span className={`pc-run-state pc-run-${run.status}`}>{runStatusLabel[run.status] ?? run.status}</span>
+                              <strong>{run.trigger === "review" ? "复验" : run.trigger === "task" ? "任务执行"
+                                : run.trigger === "manual" ? "手动触发" : run.trigger === "scheduled" ? "定时触发" : "对话"}</strong>
+                              <time>{timeLabel(run.createdAt)}</time>
+                            </div>
+                            <small>{run.reason || "—"}{run.targetSha ? ` · ${shortSha(run.targetSha)}` : ""}</small>
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+                  {task.events && task.events.length > 0 && (
+                    <section className="pc-detail-section">
+                      <h4>进展时间线</h4>
+                      <ol className="pc-timeline">
+                        {task.events.map(event => (
+                          <li key={event.id}><span>{event.message}</span><time>{timeLabel(event.createdAt)}</time></li>
+                        ))}
+                      </ol>
+                    </section>
+                  )}
+                  <details className="pc-diagnostics">
+                    <summary>诊断详情</summary>
+                    <dl>
+                      <div><dt>任务 ID</dt><dd><code>{task.id}</code></dd></div>
+                      <div><dt>状态</dt><dd><code>{task.status}</code> · 修订 {task.revision}</dd></div>
+                      <div><dt>执行记录 ID</dt><dd><code>{task.activeRunId ?? activeRun?.id ?? "—"}</code></dd></div>
+                      <div><dt>版本 SHA</dt><dd><code>{activeRun?.targetSha ?? "—"}</code></dd></div>
+                    </dl>
+                  </details>
+                </div>
+              </>
+            );
+          })()}
+        </aside>
+      </div>
+      {createOpen && <CreateTaskDialog
+        defaultWorkspaceId={workspaceId || activeWorkspace?.id || ""}
+        onClose={() => setCreateOpen(false)}
+        onCreated={task => {
+          setItems(prev => [task, ...prev.filter(item => item.id !== task.id)]);
+          setSelectedId(task.id);
+          setDetail(task);
+          void refresh(false);
+        }} />}
+      {assignTask && <AssignDialog task={assignTask} bots={bots} busy={busy}
+        onClose={() => setAssignTask(null)} onSubmit={draft => void assign(assignTask, draft, false)} />}
+      {reassignTask && <AssignDialog task={reassignTask} bots={bots} busy={busy}
+        onClose={() => setReassignTask(null)} onSubmit={draft => void assign(reassignTask, draft, true)} />}
+    </div>
+  );
+}
+
+function ClipboardListIcon() {
+  return <CircleDashed size={26} aria-hidden="true" />;
+}
+
+function VerifyForm({ task, busy, onSubmit }: {
+  task: ProjectTask;
+  busy: boolean;
+  onSubmit: (input: { targetSha?: string; targetRef?: string }) => void;
+}) {
+  const [ref, setRef] = useState("");
+  const [sha, setSha] = useState("");
+  return (
+    <div className="pc-inline-form">
+      <p>绑定当前任务卡与版本发起复验。手动复验绝不推进定时计划游标。</p>
+      <input type="text" value={ref} placeholder="分支或 ref（可选，例如 fix/co-137）" onChange={event => setRef(event.target.value)} />
+      <input type="text" value={sha} placeholder="目标提交 SHA（可选，优先级更高）" onChange={event => setSha(event.target.value)} />
+      <button type="button" disabled={busy} onClick={() => onSubmit({
+        ...(sha.trim() ? { targetSha: sha.trim() } : {}),
+        ...(ref.trim() ? { targetRef: ref.trim() } : {}),
+      })}>{busy ? "正在发起…" : "发起复验"}</button>
+      <small>当前任务：{task.title}</small>
+    </div>
+  );
+}
+
+function ReworkForm({ task, busy, onSubmit }: {
+  task: ProjectTask;
+  busy: boolean;
+  onSubmit: (reason: string) => void;
+}) {
+  const [reason, setReason] = useState("");
+  return (
+    <div className="pc-inline-form">
+      <p>退回后任务回到“待处理”，全部历史证据保留。</p>
+      <textarea rows={2} value={reason} placeholder="请填写未通过原因" onChange={event => setReason(event.target.value)} />
+      <button type="button" disabled={busy || !reason.trim()} onClick={() => onSubmit(reason.trim())}>
+        {busy ? "正在退回…" : "退回返工"}
+      </button>
+      <small>{task.title}</small>
+    </div>
+  );
+}

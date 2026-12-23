@@ -112,6 +112,29 @@ export class GitWorktrees {
     }
   }
 
+  /**
+   * 为指定提交创建版本隔离 Worktree。它不提供文件系统只读保障；真正的只读约束由
+   * permissionCap 与引擎沙箱强制执行。该工作树不创建分支，任务结束后直接清理。
+   */
+  async createDetachedWorktree(repoRoot: string, sessionId: string, taskId: string, targetSha: string) {
+    if (resolve(repoRoot) === resolve(this.pool) || within(repoRoot, this.pool) ||
+        detectGitRepo(repoRoot) !== repoRoot) throw denied();
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(targetSha)) {
+      throw new ApiError(40001, '审查目标必须是完整的提交 SHA');
+    }
+    const worktreePath = join(this.pool, segment(sessionId), segment(taskId));
+    mkdirSync(dirname(worktreePath), { recursive: true, mode: 0o700 });
+    workspacePath(this.home, relative(this.home, worktreePath), true);
+    if (existsSync(worktreePath)) throw new ApiError(40301, '审查工作树目录已存在');
+    try {
+      await git(repoRoot, ['worktree', 'add', '--detach', '--', worktreePath, targetSha]);
+      return { worktreePath, worktreeBranch: '', baseTree: targetSha };
+    } catch (error) {
+      await this.removeWorktree(repoRoot, worktreePath, 'creaone/wt/0').catch(() => {});
+      throw error;
+    }
+  }
+
   private pathInPool(path: string) {
     const parts = relative(this.pool, path).split(/[\\/]/u);
     if (!within(this.pool, path) || parts.length !== 2 || parts.some(part => !/^[a-z0-9_-]+$/iu.test(part))) throw denied();

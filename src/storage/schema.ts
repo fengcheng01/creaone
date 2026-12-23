@@ -577,6 +577,180 @@ const schema = /* sql */ `
   CREATE UNIQUE INDEX IF NOT EXISTS turn_input_operations_unresolved ON turn_input_operations(session_id)
     WHERE kind='stop_and_send' AND state IN (${unresolvedStopAndSend.map(state => `'${state}'`).join(',')});
   CREATE INDEX IF NOT EXISTS turn_input_operations_updated ON turn_input_operations(updated_at);
+
+  -- 项目守护 Bot 与任务卡控制层。这里只保存业务元数据和权威实体引用，
+  -- 日志、审批、工件与 Token 仍分别使用既有的 events / permission_gate / task_usage。
+  CREATE TABLE IF NOT EXISTS bot_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    avatar TEXT NOT NULL DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT '',
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    preferred_harness_id TEXT NOT NULL DEFAULT 'creaone-native',
+    provider_id TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    model_source TEXT NOT NULL DEFAULT 'default',
+    reasoning TEXT NOT NULL DEFAULT 'auto',
+    skill_ids_json TEXT NOT NULL DEFAULT '[]',
+    collaboration_mode TEXT NOT NULL DEFAULT 'auto',
+    allowed_harnesses_json TEXT NOT NULL DEFAULT '[]',
+    max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency BETWEEN 1 AND 16),
+    permission_cap TEXT NOT NULL DEFAULT 'read_only' CHECK(permission_cap IN ('read_only','standard')),
+    auto_create_task_cards INTEGER NOT NULL DEFAULT 0,
+    tool_policy_id TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 1,
+    archived_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_profiles_workspace ON bot_profiles(workspace_id, archived_at, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS bot_sessions (
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra')),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    profile_revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(bot_id, session_id)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS bot_sessions_one_home ON bot_sessions(bot_id) WHERE kind='home';
+  CREATE INDEX IF NOT EXISTS bot_sessions_session ON bot_sessions(session_id);
+  CREATE INDEX IF NOT EXISTS bot_sessions_workspace ON bot_sessions(workspace_id, bot_id);
+
+  CREATE TABLE IF NOT EXISTS bot_memories (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('rule','fact','experience','ephemeral')),
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    source_session_id TEXT,
+    source_turn_id TEXT,
+    source_task_id TEXT,
+    source_commit TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    obsolete INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_memories_bucket ON bot_memories(bot_id, workspace_id, kind, obsolete, enabled, pinned, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS project_tasks (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    due_at TEXT,
+    status TEXT NOT NULL DEFAULT 'todo',
+    assignee_kind TEXT NOT NULL DEFAULT 'none',
+    assignee_id TEXT,
+    active_run_id TEXT,
+    linked_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    has_waivers INTEGER NOT NULL DEFAULT 0,
+    source_kind TEXT NOT NULL DEFAULT 'manual',
+    source_ref TEXT NOT NULL DEFAULT '',
+    parent_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+    dedupe_key TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    archived_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS project_tasks_dedupe ON project_tasks(workspace_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND archived_at IS NULL;
+  CREATE INDEX IF NOT EXISTS project_tasks_workspace_status ON project_tasks(workspace_id, status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS project_tasks_status_due ON project_tasks(status, due_at) WHERE archived_at IS NULL;
+
+  CREATE TABLE IF NOT EXISTS bot_schedules (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
+    job_kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    prompt TEXT NOT NULL,
+    template TEXT NOT NULL DEFAULT '',
+    target_ref TEXT NOT NULL DEFAULT '',
+    fetch_before_run INTEGER NOT NULL DEFAULT 0,
+    timezone TEXT NOT NULL,
+    catch_up_policy TEXT NOT NULL DEFAULT 'latest',
+    normalized_rule_json TEXT NOT NULL,
+    next_due_at TEXT,
+    last_successful_cursor TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled, next_due_at);
+
+  CREATE TABLE IF NOT EXISTS execution_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+    bot_id TEXT REFERENCES bot_profiles(id) ON DELETE SET NULL,
+    schedule_id TEXT REFERENCES bot_schedules(id) ON DELETE SET NULL,
+    scheduled_for TEXT,
+    trigger TEXT NOT NULL,
+    job_kind TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    assignment_revision INTEGER NOT NULL DEFAULT 0,
+    config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT,
+    workflow_run_id TEXT,
+    dag_run_id TEXT,
+    worktree_id TEXT,
+    worktree_path TEXT,
+    worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
+    base_sha TEXT,
+    target_sha TEXT,
+    updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT,
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    notify_state TEXT NOT NULL DEFAULT 'pending',
+    started_at TEXT,
+    ended_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_task ON execution_runs(task_id)
+    WHERE task_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');
+  CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_schedule_slot ON execution_runs(schedule_id, scheduled_for)
+    WHERE schedule_id IS NOT NULL AND scheduled_for IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS execution_runs_task ON execution_runs(task_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS execution_runs_bot ON execution_runs(bot_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS execution_runs_session ON execution_runs(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS execution_runs_turn ON execution_runs(turn_id) WHERE turn_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS execution_runs_status ON execution_runs(status, updated_at);
+
+  CREATE TABLE IF NOT EXISTS execution_outbox (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    receipt_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS execution_outbox_dispatch ON execution_outbox(state, created_at);
+
+  CREATE TABLE IF NOT EXISTS project_task_events (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES project_tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS project_task_events_task ON project_task_events(task_id, created_at DESC, id DESC);
 `;
 
 const plugins = [

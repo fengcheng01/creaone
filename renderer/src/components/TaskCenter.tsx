@@ -2,8 +2,9 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { confirmAction } from "../utils/appDialog";
 import {
   ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
-  Pause, Pencil, Play, Search, X
+  ClipboardList, Pause, Pencil, Play, Search, X
 } from "lucide-react";
+import { ProjectTasksPane } from "./ProjectTasksPane";
 import type {
   Input, MessageQueue, MessageQueueItem, PendingApprovalTarget, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
   TaskHistoryIssue, TaskHistoryStatus, TaskNotificationQuietHours, TaskNotificationSettings
@@ -17,6 +18,8 @@ import {
   type TaskHistoryTrendPoint
 } from "../../../common/task-history";
 import { apiClient } from "../api/client";
+import { rememberBotFocus } from "../utils/botFocus";
+import { rememberTaskFocus } from "../utils/taskFocus";
 import { useWorkbench } from "../stores/workbench";
 import { useWorkbenchWindowState } from "../stores/workbenchVisibility";
 import { formatStepTime } from "../utils/chatUi";
@@ -58,9 +61,11 @@ import "../styles/tasks.css";
 type Status = SessionActivity["status"];
 const labels = taskStatusLabels;
 const order = Object.keys(labels) as Status[];
-type TaskCenterView = "current" | "history";
+type TaskCenterView = "cards" | "current" | "history";
 type TaskFocusTarget = {
   sessionId: string;
+  projectTaskId?: string;
+  botId?: string;
   approvalId?: string;
   workflowId?: string;
   dagRunId?: string;
@@ -154,7 +159,14 @@ const ActivityContext = createContext<{
   bySession: Map<string, SessionActivity>;
   stale: boolean;
   open: () => void;
-}>({ bySession: new Map(), stale: false, open: () => {} });
+  page: React.ReactNode;
+}>({ bySession: new Map(), stale: false, open: () => {}, page: null });
+
+/** 任务中心作为主工作区视图时由该组件承载，与弹窗共享同一份活动状态。 */
+export function TaskCenterMainView() {
+  const { page } = useContext(ActivityContext);
+  return <section className="task-main-view" aria-label="任务中心">{page}</section>;
+}
 
 export async function confirmLeaveStudio(): Promise<boolean> {
   if (!document.querySelector('.studio-root[data-unsaved="true"]')) return true;
@@ -206,13 +218,13 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
 }
 
 export function TaskCenter({ children }: { children: React.ReactNode }) {
-  const { runtimeStatus, runtimeBaseUrl, sessions, activeSession, loadingSessionData,
+  const { mainView, runtimeStatus, runtimeBaseUrl, sessions, activeSession, loadingSessionData,
     selectSession, openOrchestratorStudio, openDagStudio, setMainView, pushToast, rightCollapsed, setRightTab,
     toggleRightPanel } = useWorkbench();
   const [rows, setRows] = useState<SessionActivity[]>([]);
   const [stale, setStale] = useState(false);
   const [visible, setVisible] = useState(false);
-  const [view, setView] = useState<TaskCenterView>("current");
+  const [view, setView] = useState<TaskCenterView>("cards");
   const [filter, setFilter] = useState<Status | "all">("all");
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
@@ -583,7 +595,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const historyExportCount = history
     ? historyStatusFilter === "all" ? history.counts.all : history.counts[historyStatusFilter]
     : 0;
-  const summary = view === "current" && visible && online && !stale ? summarizeActivity(shownCurrent) : null;
+  const summary = view === "current" && (visible || mainView === "tasks") && online && !stale
+    ? summarizeActivity(shownCurrent) : null;
   const historySummary = view === "history" && history ? history.summary : null;
   const searching = Boolean(search.trim());
   const filterKeys = view === "history"
@@ -610,6 +623,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const unsubscribe = window.creaoneHost?.onTaskOpen?.((target) => {
+      if (target.projectTaskId) {
+        rememberTaskFocus(target.projectTaskId);
+        window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: target.projectTaskId } }));
+        setMainView("tasks");
+        return;
+      }
+      if (target.botId) {
+        rememberBotFocus(target.botId);
+        window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId: target.botId } }));
+        setMainView("bots");
+        return;
+      }
       enqueueNavigation(target);
     });
     return () => {
@@ -863,28 +888,26 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const mutedSessionIds = taskNotify.mutedSessionIds ?? [];
 
   const openTaskCenter = useCallback(() => {
-    setView("current");
+    setView("cards");
     setFilter("all");
     setSearch("");
-    setVisible(true);
-  }, []);
-  const activityContextValue = useMemo(() => ({
-    bySession,
-    stale: stale || !online,
-    open: openTaskCenter,
-  }), [bySession, stale, online, openTaskCenter]);
-
-  return (
-    <ActivityContext.Provider value={activityContextValue}>
-      {children}
-      <dialog className="task-dialog" aria-label="任务中心" ref={dialog} onCancel={() => setVisible(false)}
-        onClick={(e) => { if (e.target === dialog.current) setVisible(false); }}>
-        {visible && <div>
+    setVisible(false);
+    setMainView("tasks");
+  }, [setMainView]);
+  const page = (
+    <div className="task-page-body">
           <header>
             <h2>任务中心</h2>
-            <button className="icon-btn" aria-label="关闭任务中心" onClick={() => setVisible(false)}><X size={17} /></button>
+            <button className="icon-btn" aria-label="关闭任务中心"
+              onClick={() => { if (mainView === "tasks") setMainView("chat"); else setVisible(false); }}>
+              <X size={17} />
+            </button>
           </header>
           <div className="task-view-tabs" role="group" aria-label="任务中心视图">
+            <button aria-pressed={view === "cards"}
+              onClick={() => { setView("cards"); setFilter("all"); }}>
+              <ClipboardList size={14} />任务清单
+            </button>
             <button aria-pressed={view === "current"}
               onClick={() => { setView("current"); setFilter("all"); }}>
               <ListTodo size={14} />最近任务
@@ -898,6 +921,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <History size={14} />历史与趋势
             </button>
           </div>
+          {view === "cards" ? <ProjectTasksPane /> : <>
           <div className="task-search">
             <Search size={14} aria-hidden="true" />
             <input type="search" value={search} maxLength={80} aria-label="搜索任务"
@@ -1296,7 +1320,22 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               </details>
             )}
           </footer>
-        </div>}
+          </>}
+    </div>
+  );
+  const activityContextValue = useMemo(() => ({
+    bySession,
+    stale: stale || !online,
+    open: openTaskCenter,
+    page,
+  }), [bySession, stale, online, openTaskCenter, page]);
+
+  return (
+    <ActivityContext.Provider value={activityContextValue}>
+      {children}
+      <dialog className="task-dialog" aria-label="任务中心" ref={dialog} onCancel={() => setVisible(false)}
+        onClick={(e) => { if (e.target === dialog.current) setVisible(false); }}>
+        {visible && page}
       </dialog>
     </ActivityContext.Provider>
   );

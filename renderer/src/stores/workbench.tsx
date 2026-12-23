@@ -331,7 +331,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       : `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
     return /mac|iphone|ipad|ipod/iu.test(platform) ? "mac" : "win";
   });
-  const [mainView, setMainView] = useState<"chat" | "studio">("chat");
+  const [mainView, setMainView] = useState<"chat" | "studio" | "tasks" | "bots">("chat");
   const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
@@ -1888,7 +1888,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ...e,
                     content: p.content || e.content,
                     ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
-                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {}),
+                    ...(p.replyTo ? { replyTo: p.replyTo } : {})
                   }
                 : e
             );
@@ -1911,7 +1912,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ...e,
                     turnId: p.turnId,
                     ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
-                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {}),
+                    ...(p.replyTo ? { replyTo: p.replyTo } : {})
                   }
                 : e
             );
@@ -1925,6 +1927,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               content: p.content,
               ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
               attachedFiles: p.attachedFiles,
+              ...(p.replyTo ? { replyTo: p.replyTo } : {}),
               toolCalls: [],
               approvals: [],
               createdAt: new Date().toISOString()
@@ -4396,6 +4399,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         attachments?: readonly DraftAttachment[];
         /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
         collaborationMode?: CollaborationMode;
+        /** 回复引用：发送稳定消息 ID，展示快照只用于乐观显示与失败重发。 */
+        replyTo?: { messageId: string; role: "user" | "assistant" | "system"; excerpt: string };
       }
     ): Promise<boolean> => {
       const isolated = Boolean(options?.isolated);
@@ -4585,6 +4590,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
           attachedFiles: legacyFilePaths.length > 0 ? legacyFilePaths : undefined,
           skillNames: skillObj ? [skillObj.name] : undefined,
+          ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
           toolCalls: [],
           approvals: [],
           createdAt: new Date().toISOString()
@@ -4612,7 +4618,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(toolGroups ? { toolGroups } : {}),
           reasoning: reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined,
-          collaborationMode: options?.collaborationMode ?? resolveSessionCollaborationMode(targetSessionId)
+          collaborationMode: options?.collaborationMode ?? resolveSessionCollaborationMode(targetSessionId),
+          ...(options?.replyTo ? { replyToMessageId: options.replyTo.messageId } : {})
         };
         const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
         if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));

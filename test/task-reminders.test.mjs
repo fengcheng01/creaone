@@ -414,3 +414,13 @@ test('编排只从活动态转入终态时产生一次结果信号，重复终�
   assert.deepEqual(tracker.accept('workflow_updated', event('halted')),
     { key: 'workflow:w1:3', outcome: 'failed', sessionId: 's1', workflowId: 'w1' });
 });
+
+test('Bot 与任务卡的后台结果通知保留精确跳转目标', () => {
+  const reminders = new TaskReminderState();
+  reminders.record(
+    { key: 'turn:bot', outcome: 'completed', sessionId: 's-bot', projectTaskId: 't1', botId: 'b1' },
+    true,
+    both,
+  );
+  assert.deepEqual(reminders.notificationTarget(), { sessionId: 's-bot', projectTaskId: 't1', botId: 'b1' });
+});
