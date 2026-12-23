@@ -23,10 +23,14 @@ const info = (id, extra = {}) => ({
 // Windows 与 macOS 默认文件系统不区分大小写，范围比较按小写折叠。
 const caseFolded = process.platform === 'win32' || process.platform === 'darwin';
 
-function tempHome(t, prefix) {
+function tempHome(t, prefix, { manualCleanup = false } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  if (!manualCleanup) t.after(() => rmSync(home, { recursive: true, force: true }));
   return home;
+}
+
+function removeTempHome(home) {
+  rmSync(home, { recursive: true, force: true });
 }
 
 /** 带初始提交的 Git 仓库，仓库根即工作区根。 */
@@ -64,9 +68,12 @@ test('冻结快照与默认配置：显式模式覆盖默认模式，旧档案�
 });
 
 test('存储：档案缺省时填充自主协同默认值，嵌套配置按字段合并，旧任务记录读出新列的默认值', t => {
-  const home = tempHome(t, 'creaone-profile-store-');
+  const home = tempHome(t, 'creaone-profile-store-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
-  t.after(() => store.close());
+  t.after(() => {
+    store.close();
+    removeTempHome(home);
+  });
   assert.deepEqual(store.orchestrationProfile().autonomous, DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG);
   store.run("INSERT INTO app_settings VALUES ('orchestration_profile',?)", JSON.stringify({ ...store.orchestrationProfile(), autonomous: undefined }));
   assert.deepEqual(store.orchestrationProfile().autonomous, DEFAULT_AUTONOMOUS_COLLABORATION_CONFIG, '升级前的档案读取时补默认值');
@@ -253,7 +260,7 @@ test('名额真正空出时通知编排器重新调度；直接移交给等待�
 });
 
 test('single 模式硬禁用派单：入口返回 40301，list_agents 标注本轮不可派单', async t => {
-  const home = tempHome(t, 'creaone-single-');
+  const home = tempHome(t, 'creaone-single-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   let runs = 0;
@@ -262,7 +269,7 @@ test('single 模式硬禁用派单：入口返回 40301，list_agents 标注本�
     registry: { list: async () => [info('codex'), info('claude-code', { authenticated: false })],
       get: () => ({ async run() { runs++; } }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
   const single = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot({ mode: 'single' }), collaborationMode: 'single' };
@@ -280,14 +287,14 @@ test('single 模式硬禁用派单：入口返回 40301，list_agents 标注本�
 });
 
 test('引擎策略：手动列表外的引擎被拒绝，空列表明确提示已降级；可写能力随列表标注', async t => {
-  const home = tempHome(t, 'creaone-policy-');
+  const home = tempHome(t, 'creaone-policy-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   const engine = new OrchestratorEngine({
     store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
     registry: { list: async () => [info('codex'), info('omp', { capabilities: { canBeMaster: true, canInjectMcp: true, supportsWriteWorker: false } })],
       get: () => ({ capabilities: {}, async run() {} }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
   const input = { workerHarness: 'codex', role: '调研', taskPrompt: 'x' };
@@ -302,7 +309,7 @@ test('引擎策略：手动列表外的引擎被拒绝，空列表明确提示�
 });
 
 test('写入任务必须声明 fileScope，并发写范围重叠时拒绝并指出冲突任务', async t => {
-  const home = tempHome(t, 'creaone-overlap-');
+  const home = tempHome(t, 'creaone-overlap-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const workspaceRoot = join(home, 'ws');
@@ -316,7 +323,7 @@ test('写入任务必须声明 fileScope，并发写范围重叠时拒绝并指�
     acquireWorkspaceLock: async () => () => {},
     registry: { get: () => ({ async run() { runs++; await release.promise; } }) },
   });
-  t.after(async () => { release.resolve(); await engine.close(); store.close(); });
+  t.after(async () => { release.resolve(); await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const write = { workerHarness: 'codex', mode: 'workspace_write', useWorktree: false, taskPrompt: 'x' };
@@ -342,7 +349,7 @@ test('写入任务必须声明 fileScope，并发写范围重叠时拒绝并指�
 });
 
 test('依赖守卫：跨轮次拒绝、未结束与失败上游拒绝、独立 Worktree 写入未采纳前不放行、只读上游放行', async t => {
-  const home = tempHome(t, 'creaone-deps-');
+  const home = tempHome(t, 'creaone-deps-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
@@ -356,7 +363,7 @@ test('依赖守卫：跨轮次拒绝、未结束与失败上游拒绝、独立 W
       });
     } }) },
   });
-  t.after(async () => { gate.resolve(); await engine.close(); store.close(); });
+  t.after(async () => { gate.resolve(); await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const input = { workerHarness: 'codex', role: '下游', taskPrompt: 'x', dependsOnTaskIds: [] };
@@ -386,7 +393,7 @@ test('依赖守卫：跨轮次拒绝、未结束与失败上游拒绝、独立 W
 });
 
 test('拒绝防绕过：用户拒绝的 Worker 记录拒绝终态，同角色不得改派，等价操作在同轮直接拒绝不再弹审批', async t => {
-  const home = tempHome(t, 'creaone-denial-');
+  const home = tempHome(t, 'creaone-denial-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const workspaceRoot = join(home, 'ws');
@@ -412,7 +419,7 @@ test('拒绝防绕过：用户拒绝的 Worker 记录拒绝终态，同角色不
       if (request.worker.role === '调研') prompts[1].otherToolName = await ask('native', outside, 'read_file');
     } }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const denied = engine.dispatchTask(context, { workerHarness: 'codex', role: '审测', taskPrompt: '读外部文件', mode: 'read_only' });
@@ -436,7 +443,7 @@ test('拒绝防绕过：用户拒绝的 Worker 记录拒绝终态，同角色不
 });
 
 test('声明仓库根（fileScope: [.]) 的写入任务运行期间，任何子范围的写入任务都按范围重叠拒绝', async t => {
-  const home = tempHome(t, 'creaone-root-scope-');
+  const home = tempHome(t, 'creaone-root-scope-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const repo = gitRepo(home);
@@ -447,7 +454,7 @@ test('声明仓库根（fileScope: [.]) 的写入任务运行期间，任何子�
     store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
     registry: { get: () => ({ async run() { await release.promise; } }) },
   });
-  t.after(async () => { release.resolve(); await engine.close(); store.close(); });
+  t.after(async () => { release.resolve(); await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const write = { workerHarness: 'codex', mode: 'workspace_write', taskPrompt: 'x' };
@@ -462,7 +469,7 @@ test('声明仓库根（fileScope: [.]) 的写入任务运行期间，任何子�
 });
 
 test('拒绝指纹先于一切放行分支：强制确认被拒后同一命令不再被自动放行，其他引擎在其他工作树里的等价文件操作同样拒绝', async t => {
-  const home = tempHome(t, 'creaone-denied-allow-');
+  const home = tempHome(t, 'creaone-denied-allow-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const repo = gitRepo(home, { 'src/a.ts': 'a\n', 'src/b.ts': 'b\n' });
@@ -492,7 +499,7 @@ test('拒绝指纹先于一切放行分支：强制确认被拒后同一命令�
       prompts.push({ role: request.worker.role, results, worktree: request.worker.worktreeRoot ?? null });
     } }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const denied = engine.dispatchTask(context, {
@@ -515,7 +522,7 @@ test('拒绝指纹先于一切放行分支：强制确认被拒后同一命令�
 });
 
 test('并发限流作用域隔离：自主协同 Worker 受冻结上限约束，固定编排派单只受会话级上限约束', async t => {
-  const home = tempHome(t, 'creaone-limits-');
+  const home = tempHome(t, 'creaone-limits-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
@@ -526,7 +533,7 @@ test('并发限流作用域隔离：自主协同 Worker 受冻结上限约束，
     store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
     registry: { get: () => ({ async run() { running++; peak = Math.max(peak, running); await release.promise; running--; } }) },
   });
-  t.after(async () => { release.resolve(); await engine.close(); store.close(); });
+  t.after(async () => { release.resolve(); await engine.close(); store.close(); removeTempHome(home); });
   const autonomous = { sessionId, turnId: 'auto', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot({ maxConcurrency: 2 }), collaborationMode: 'auto' };
   const input = { workerHarness: 'codex', role: '调研', taskPrompt: 'x' };
@@ -551,7 +558,7 @@ test('并发限流作用域隔离：自主协同 Worker 受冻结上限约束，
 });
 
 test('内置子代理与自主协同 Worker 共用并发名额：上限 1 时子代理等待 Worker 结束', { timeout: 20_000 }, async t => {
-  const home = tempHome(t, 'creaone-shared-slots-');
+  const home = tempHome(t, 'creaone-shared-slots-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
@@ -560,7 +567,7 @@ test('内置子代理与自主协同 Worker 共用并发名额：上限 1 时子
     store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
     registry: { get: () => ({ async run() { await release.promise; } }) },
   });
-  t.after(async () => { release.resolve(); await engine.close(); store.close(); });
+  t.after(async () => { release.resolve(); await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot({ maxConcurrency: 1 }), collaborationMode: 'auto' };
   const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '调研', taskPrompt: 'x' });
@@ -585,7 +592,7 @@ test('内置子代理与自主协同 Worker 共用并发名额：上限 1 时子
 });
 
 test('内置子代理先占用名额：后排队的 Worker 在子代理归还名额后必须启动，且只启动一次', { timeout: 20_000 }, async t => {
-  const home = tempHome(t, 'creaone-shared-slots-first-');
+  const home = tempHome(t, 'creaone-shared-slots-first-', { manualCleanup: true });
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
@@ -594,7 +601,7 @@ test('内置子代理先占用名额：后排队的 Worker 在子代理归还名
     store, home: join(home, 'rt'), publish: () => {}, isMasterActive: () => true,
     registry: { get: () => ({ async run() { starts++; } }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot({ maxConcurrency: 1 }), collaborationMode: 'auto' };
   const releaseSlot = await engine.acquireAutonomousSlot(context, new AbortController().signal);
@@ -614,7 +621,7 @@ test('内置子代理先占用名额：后排队的 Worker 在子代理归还名
 });
 
 test('Worker 完成时按真实 Diff 核查范围：越界文件写入记录并阻断采纳与试改送审', { timeout: 30_000 }, async t => {
-  const home = tempHome(t, 'creaone-out-of-scope-');
+  const home = tempHome(t, 'creaone-out-of-scope-', { manualCleanup: true });
   const repo = gitRepo(home);
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
@@ -638,7 +645,7 @@ test('Worker 完成时按真实 Diff 核查范围：越界文件写入记录并�
       callbacks.emit('text_delta', { delta: '已完成接口' });
     } }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const dispatched = engine.dispatchTask(context, { workerHarness: 'codex', role: '后端接口', taskPrompt: '写接口', mode: 'workspace_write', fileScope: ['src/api'] });
@@ -661,7 +668,7 @@ test('Worker 完成时按真实 Diff 核查范围：越界文件写入记录并�
 });
 
 test('完成检查通过后手工试改新增越界文件：送审预览按候选树重新核对，采纳按冻结候选树重新核对', { timeout: 30_000 }, async t => {
-  const home = tempHome(t, 'creaone-trial-scope-');
+  const home = tempHome(t, 'creaone-trial-scope-', { manualCleanup: true });
   const repo = gitRepo(home);
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
@@ -675,7 +682,7 @@ test('完成检查通过后手工试改新增越界文件：送审预览按候�
       writeFileSync(join(request.cwd, 'src', 'ok.ts'), 'export const ok = 1;\n');
     } }) },
   });
-  t.after(async () => { await engine.close(); store.close(); });
+  t.after(async () => { await engine.close(); store.close(); removeTempHome(home); });
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0,
     autonomousSnapshot: snapshot(), collaborationMode: 'auto' };
   const dispatched = engine.dispatchTask(context, { workerHarness: 'codex', role: '模块', taskPrompt: '写模块', mode: 'workspace_write', fileScope: ['src'] });

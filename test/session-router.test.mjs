@@ -1730,8 +1730,13 @@ test('模型请求性能按会话与轮次独立归因，整轮降级值不伪�
     method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
   })).json();
+  await request('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
   const createSession = async () => (await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID })).data;
-  const send = (sessionId, content) => request(`/sessions/${sessionId}/messages`, 'POST', { content, harnessId: 'codex' });
+  const send = async (sessionId, content) => {
+    const result = await request(`/sessions/${sessionId}/messages`, 'POST', { content, harnessId: 'codex' });
+    assert.equal(result.code, 0, result.message);
+    return result;
+  };
   const wait = async (sessionId, turnId) => {
     for (let attempt = 0; attempt < 200; attempt++) {
       const { data } = await request(`/sessions/${sessionId}/events`);

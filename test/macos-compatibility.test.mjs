@@ -124,9 +124,10 @@ Load command 7
 `), ['15.0']);
 
   const resources = join('/tmp', 'CreaOne-arm64.app', 'Contents', 'Resources');
+  const executableSuffix = join('Contents', 'MacOS', 'CreaOne');
   const run = (file, args) => {
     if (file === '/usr/bin/plutil') return '15.0\n';
-    if (file === '/usr/bin/lipo' && args.at(-1).endsWith('/Contents/MacOS/CreaOne')) return 'arm64\n';
+    if (file === '/usr/bin/lipo' && args.at(-1).endsWith(executableSuffix)) return 'arm64\n';
     if (file === '/usr/bin/lipo' && args.at(-1).endsWith('artifact-reader.dylib')) return 'arm64\n';
     if (file === 'xcrun' && args[0] === 'otool') {
       return '      cmd LC_BUILD_VERSION\n    minos 15.0\n';
@@ -144,9 +145,10 @@ Load command 7
 
 test('macOS ARM64 候选包的最低系统版本、架构或 reader minos 错误都会阻断发布', () => {
   const resources = join('/tmp', 'Invalid-arm64.app', 'Contents', 'Resources');
+  const executableSuffix = join('Contents', 'MacOS', 'CreaOne');
   const base = (overrides = {}) => (file, args) => {
     if (file === '/usr/bin/plutil') return overrides.plist ?? '15.0';
-    if (file === '/usr/bin/lipo' && args.at(-1).endsWith('/Contents/MacOS/CreaOne')) {
+    if (file === '/usr/bin/lipo' && args.at(-1).endsWith(executableSuffix)) {
       return overrides.appArch ?? 'arm64';
     }
     if (file === '/usr/bin/lipo') return overrides.readerArchs ?? 'arm64';

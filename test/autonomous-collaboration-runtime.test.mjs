@@ -99,10 +99,11 @@ async function setup(t, { respond, master, git } = {}) {
   const live = async () => {
     const controller = new AbortController();
     const events = [];
+    const response = await fetch(baseUrl + route + '/stream', {
+      headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(40_000)]),
+    });
     const collected = (async () => {
-      for await (const event of await fetch(baseUrl + route + '/stream', {
-        headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(40_000)]),
-      }).then(stream)) events.push(event);
+      for await (const event of stream(response)) events.push(event);
     })().catch(() => {});
     return { events, stop: () => { controller.abort(); return collected; } };
   };

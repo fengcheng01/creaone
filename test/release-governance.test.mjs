@@ -649,12 +649,14 @@ test('阶段失败报告保留平台无关的测试名与首个错误，命令�
 });
 
 test('工作流静态约束：CI 不打包签名、标签不能触发发布、生产私钥只在签名作业', () => {
-  const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+  const workflowText = file => readFileSync(new URL('../.github/workflows/' + file, import.meta.url), 'utf8')
+    .replaceAll('\r\n', '\n');
+  const ci = workflowText('ci.yml');
   assert.doesNotMatch(ci, /electron-builder|dist:(?:win|mac)|CREAONE_UPDATE_SIGNING_PRIVATE_KEY|gh release|git tag/u);
   assert.match(ci, /cancel-in-progress: true/u);
   assert.match(ci, /schedule:/u);
 
-  const release = readFileSync('.github/workflows/release.yml', 'utf8');
+  const release = workflowText('release.yml');
   assert.doesNotMatch(release, /push:\s*\n\s*tags:/u);
   assert.doesNotMatch(release, /npm (?:ci|test|run build)|electron-builder|dist:(?:win|mac)/u);
   assert.equal((release.match(/\$\{\{ secrets\.CREAONE_UPDATE_SIGNING_PRIVATE_KEY \}\}/g) || []).length, 1);
@@ -670,7 +672,7 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   assert.match(releaseWorkflow.jobs.sign.steps.find(step => step.name === '生成发布说明').run,
     /DRY_RUN/u);
 
-  const candidate = readFileSync('.github/workflows/release-candidate.yml', 'utf8');
+  const candidate = workflowText('release-candidate.yml');
   const candidateSign = candidate.slice(candidate.indexOf('  sign-candidate-manifest:'),
     candidate.indexOf('  assemble:'));
   assert.equal((candidate.match(/\$\{\{ secrets\.CREAONE_UPDATE_SIGNING_PRIVATE_KEY \}\}/g) || []).length, 1);
