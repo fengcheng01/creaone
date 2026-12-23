@@ -385,6 +385,7 @@ test('外部主 Agent 被拒的读取：同轮内自身重试与跨引擎 Worker
   const asks = [];
   let target;
   const { api, route, project } = await setup(t, {
+    git: true,
     master: async (request, callbacks) => {
       const ask = (callId, toolName) => callbacks.approve({ callId, toolName, commandOrPath: target, riskLevel: 'L1' });
       if (request.depth === 0) {
@@ -402,13 +403,24 @@ test('外部主 Agent 被拒的读取：同轮内自身重试与跨引擎 Worker
       return true;
     },
   });
-  target = join(project, 'context.txt');
+  // 明确放在项目工作区外，不能依赖个人工作区根目录在不同平台上与临时目录的相对关系。
+  target = join(project, '..', 'outside.txt');
+  writeFileSync(target, '工作区外的读取目标');
   await api(route + '/messages', 'POST', { harnessId: 'codex', content: '读取一个文件' });
   let approval;
-  await until(async () => {
-    [approval] = await api(route + '/approvals');
-    return Boolean(approval);
-  }, 20_000);
+  try {
+    await until(async () => {
+      [approval] = await api(route + '/approvals');
+      return Boolean(approval);
+    }, 20_000);
+  } catch (error) {
+    throw new Error([
+      error.message,
+      'asks=' + JSON.stringify(asks),
+      'events=' + JSON.stringify((await api(route + '/events')).map(event => event.type)),
+      'tasks=' + JSON.stringify(await api(route + '/tasks')),
+    ].join('\n'));
+  }
   await api('/approvals/' + approval.approvalId + '/resolve', 'POST', { decision: 'reject' });
   await until(async () => (await api(route + '/tasks'))[0]?.status === 'completed', 20_000);
   assert.deepEqual(asks, [
