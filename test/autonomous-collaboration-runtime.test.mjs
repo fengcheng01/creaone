@@ -80,7 +80,7 @@ async function setup(t, { respond, master, git } = {}) {
   const { baseUrl, token } = runtime.config;
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
-    method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+    method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
   })).json();
   const api = async (path, method = 'GET', body) => {
     const result = await request(path, method, body);

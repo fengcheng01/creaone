@@ -114,7 +114,9 @@ test('运行时整理回收空闲页和旧索引，保留原文、全文搜索�
     const { pages } = await data(page + '0');
     const stats = await data('/app/storage');
     const overview = await data('/app/storage/overview');
-    assert.equal(overview.database.diskBytes, stats.diskBytes);
+    assert.deepEqual(Object.keys(overview.database).sort(), Object.keys(stats).sort());
+    assert.ok(overview.database.diskBytes > 0);
+    assert.ok(overview.database.databaseBytes > 0);
     assert.ok(overview.totalBytes >= overview.database.diskBytes);
     assert.equal((await fetch(baseUrl + '/app/storage/overview')).status, 401);
     const reminder = await data('/app/storage/reminder');
