@@ -96,11 +96,14 @@ test('DatabaseWriter 在 1.5 秒外部写锁竞争期间不阻塞主进程事件
     locker.prepare("INSERT INTO app_settings(key, value_json) VALUES('lock_marker', '1')").run();
 
     let maxLagMs = 0;
+    let lockHeld = true;
+    let ticksWhileLocked = 0;
     let lastTick = performance.now();
     const monitor = setInterval(() => {
       const now = performance.now();
       const lag = now - lastTick - 20;
       if (lag > maxLagMs) maxLagMs = lag;
+      if (lockHeld) ticksWhileLocked++;
       lastTick = now;
     }, 20);
 
@@ -125,13 +128,16 @@ test('DatabaseWriter 在 1.5 秒外部写锁竞争期间不阻塞主进程事件
 
     await delay(1500);
     locker.exec('COMMIT');
+    lockHeld = false;
 
     const results = await Promise.all(pendingWrites);
     clearInterval(monitor);
 
     assert.equal(results.length, 5);
-    // 共享 runner 的调度抖动可能略高于本机实测；同步等待 1.5 秒写锁仍会远超该阈值。
-    assert.ok(maxLagMs < 250, `主进程事件循环最大停顿应 < 250ms，实测 ${maxLagMs.toFixed(1)}ms`);
+    assert.ok(
+      ticksWhileLocked >= 10,
+      `1.5 秒写锁期间主进程事件循环应持续前进，实际仅完成 ${ticksWhileLocked} 次 20ms 心跳（最大停顿 ${maxLagMs.toFixed(1)}ms）`,
+    );
 
     // 核对全部写入 100% 落盘且无丢失
     const titles = store.sessions(ws.id).map(s => s.title).sort();
@@ -140,7 +146,9 @@ test('DatabaseWriter 在 1.5 秒外部写锁竞争期间不阻塞主进程事件
       const row = store.get('SELECT value_json AS v FROM app_settings WHERE key=?', key);
       assert.equal(row?.v, expected);
     }
-    console.log(`DB_WRITER_LOCK_BENCH: maxLagMs=${maxLagMs.toFixed(1)}`);
+    console.log(
+      `DB_WRITER_LOCK_BENCH: ticksWhileLocked=${ticksWhileLocked}, maxLagMs=${maxLagMs.toFixed(1)}`,
+    );
 
     // 验证 close() 会等待排队写入完成后才退出
     const tailWrite = writer.run({

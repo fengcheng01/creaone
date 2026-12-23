@@ -15,7 +15,9 @@ import {
 import { macAppDirectory, stageCandidateInput } from '../scripts/release-package-layout.mjs';
 import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
 import { firstFailure, parseArgs } from '../scripts/run-stage.mjs';
-import { stabilityTargets, verifyStabilityEvidence } from '../scripts/stability-evidence.mjs';
+import {
+  classifyStabilityExecution, stabilityTargets, verifyStabilityEvidence,
+} from '../scripts/stability-evidence.mjs';
 import {
   fetchReleaseCiResult, requiredReleaseCiJobs, verifyReleaseCi,
 } from '../scripts/verify-release-ci.mjs';
@@ -771,6 +773,27 @@ test('阶段失败报告保留平台无关的测试名与首个错误，命令�
   ].join('\n'));
   assert.equal(failure.testName, 'Windows 中文路径与 .cmd 调用');
   assert.match(failure.firstError, /expected the same working directory/u);
+});
+
+test('稳定性失败报告保留首个断言与输出尾部，模式未命中时 fail-closed', () => {
+  const output = [
+    'TAP version 13',
+    'not ok 2 - 写锁期间主进程事件循环持续推进',
+    '  error: 主进程事件循环最大停顿应小于门限',
+    '# pass 1',
+    '# fail 1',
+  ].join('\n');
+  const failed = classifyStabilityExecution({ exitCode: 1, output }, '写锁期间');
+  assert.equal(failed.exitCode, 1);
+  assert.equal(failed.noMatch, false);
+  assert.equal(failed.failure.testName, '写锁期间主进程事件循环持续推进');
+  assert.match(failed.failure.firstError, /主进程事件循环最大停顿应小于门限/u);
+  assert.equal(failed.failure.outputTail, output);
+
+  const noMatch = classifyStabilityExecution({ exitCode: 0, output: '# pass 0\n' }, '不存在的用例');
+  assert.equal(noMatch.exitCode, 1);
+  assert.equal(noMatch.noMatch, true);
+  assert.match(noMatch.failure.firstError, /未匹配任何可执行用例/u);
 });
 
 test('工作流静态约束：CI 不打包签名、标签不能触发发布、生产私钥只在签名作业', () => {

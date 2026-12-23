@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { basename } from 'node:path';
+import { firstFailure } from './run-stage.mjs';
 
 export const MIN_STABILITY_ITERATIONS = 10;
 
@@ -22,6 +23,16 @@ const macTargets = [
 export function stabilityTargets(platform) {
   return (platform === 'win32' ? windowsTargets : macTargets)
     .map(([file, pattern]) => ({ file, pattern }));
+}
+
+export function classifyStabilityExecution(execution, pattern) {
+  const passed = Number(execution.output.match(/^# pass (\d+)/mu)?.[1] || 0);
+  const noMatch = execution.exitCode === 0 && passed === 0;
+  const exitCode = noMatch ? 1 : execution.exitCode;
+  const failure = exitCode === 0 ? null : noMatch
+    ? { testName: null, firstError: `测试名模式未匹配任何可执行用例：${pattern}` }
+    : { ...firstFailure(execution.output), outputTail: execution.output.slice(-16_384) };
+  return { exitCode, noMatch, failure };
 }
 
 function targetKey(file, pattern) {

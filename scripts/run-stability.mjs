@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { firstFailure } from './run-stage.mjs';
-import { MIN_STABILITY_ITERATIONS, stabilityTargets } from './stability-evidence.mjs';
+import {
+  classifyStabilityExecution, MIN_STABILITY_ITERATIONS, stabilityTargets,
+} from './stability-evidence.mjs';
 
 const targets = stabilityTargets(process.platform);
 
@@ -36,9 +37,7 @@ for (const [targetIndex, { file, pattern }] of targets.entries()) {
     const startedAt = new Date().toISOString();
     const args = ['--test', '--test-reporter=tap', '--test-name-pattern', pattern, file];
     const execution = await run(process.execPath, args);
-    const passed = Number(execution.output.match(/^# pass (\d+)/mu)?.[1] || 0);
-    const noMatch = execution.exitCode === 0 && passed === 0;
-    const exitCode = noMatch ? 1 : execution.exitCode;
+    const { exitCode, noMatch, failure } = classifyStabilityExecution(execution, pattern);
     const iterationReportPath = join(
       dirname(reportPath),
       `${runName}-${process.platform}-${process.arch}-${String(targetIndex + 1).padStart(2, '0')}-${
@@ -55,9 +54,7 @@ for (const [targetIndex, { file, pattern }] of targets.entries()) {
       completedAt: new Date().toISOString(),
       durationMs: Math.round(performance.now() - started),
       reportFile: basename(iterationReportPath),
-      ...(exitCode === 0 ? {} : noMatch
-        ? { testName: null, firstError: `测试名模式未匹配任何可执行用例：${pattern}` }
-        : { ...firstFailure(output), outputTail: output.slice(-16_384) }),
+      ...(failure ?? {}),
     };
     mkdirSync(dirname(iterationReportPath), { recursive: true });
     writeFileSync(iterationReportPath, JSON.stringify({
