@@ -8,9 +8,9 @@ CreaOne 将编码实现、问题排查、需求评审与办公自动化集中在
 
 [下载最新版本](https://github.com/fengcheng01/creaone/releases) · [快速上手](./docs/QUICKSTART.md) · [系统架构](./docs/DESIGN.md) · [开发路线图](./docs/ROADMAP.md)
 
-当前版本：`v1.3.6`
+当前版本：`v1.3.7`
 
-下一版本的系统要求：Windows x64 支持范围不变；macOS 仅支持 **15.0 及以上 Apple Silicon（`arm64`）**，不再提供 Intel Mac 安装包。`v1.3.6` 及更早版本的标签和历史安装包保持不变。
+本版本的系统要求：Windows x64 支持范围不变；macOS 仅支持 **15.0 及以上 Apple Silicon（`arm64`）**，不再提供 Intel Mac 安装包。`v1.3.6` 及更早版本的标签和历史安装包保持不变。
 
 ---
 
@@ -223,7 +223,7 @@ Windows 输出 NSIS 安装包。macOS 仅输出 Apple Silicon 的 `CreaOne-<版�
 ## 相关文档
 
 - [快速上手](./docs/QUICKSTART.md)
-- [下一版本更新说明（未发布）](./docs/NEXT-RELEASE.md)
+- [`v1.3.7` 更新说明](./docs/NEXT-RELEASE.md)
 - [发布操作手册](./docs/RELEASE-PROCESS.md)
 - [系统架构与模块说明](./docs/DESIGN.md)
 - [分阶段开发路线图](./docs/ROADMAP.md)
