@@ -1687,3 +1687,88 @@ test('外部引擎送达时如实报告上下文衔接：续接原线程、交�
   assert.match(failed[0].detail, /引擎未能续接原线程/u);
   assert.ok(failed.every(status => status.harnessId === 'claude-code' && status.sessionId === session.id));
 });
+
+test('模型请求性能按会话与轮次独立归因，整轮降级值不伪造模型 TPS', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-throughput-'));
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      callbacks.bind('throughput-thread');
+      callbacks.delivered?.();
+      if (request.input.content === '整轮降级') {
+        callbacks.emit('text_delta', { delta: '只有适配器整轮统计，没有请求边界与请求 ID。'.repeat(4) });
+        callbacks.usage?.({ inputTokens: 50, outputTokens: 80 });
+        return;
+      }
+      const base = performance.now();
+      const report = (id, start, first, last, outputTokens) => {
+        callbacks.metric?.({ type: 'start', requestId: id, source: 'adapter', at: base + start });
+        callbacks.metric?.({ type: 'output', requestId: id, at: base + first, delta: '首个有效增量' });
+        callbacks.metric?.({ type: 'output', requestId: id, at: base + last, delta: '末个有效增量' });
+        callbacks.metric?.({ type: 'usage', requestId: id, outputTokens });
+        callbacks.metric?.({ type: 'finish', requestId: id, outcome: 'complete' });
+      };
+      if (request.input.content === '加权多请求') {
+        report('req-fast', 0, 1_000, 3_000, 100);
+        report('req-long', 4_000, 5_000, 15_000, 200);
+        callbacks.usage?.({ inputTokens: 50, outputTokens: 300 });
+      } else if (request.input.content === '并行 A') {
+        report('session-a', 0, 1_000, 4_000, 100);
+        callbacks.usage?.({ inputTokens: 10, outputTokens: 100 });
+      } else {
+        report('session-b', 0, 1_000, 6_000, 300);
+        callbacks.usage?.({ inputTokens: 10, outputTokens: 300 });
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  const createSession = async () => (await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID })).data;
+  const send = (sessionId, content) => request(`/sessions/${sessionId}/messages`, 'POST', { content, harnessId: 'codex' });
+  const wait = async (sessionId, turnId) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const { data } = await request(`/sessions/${sessionId}/events`);
+      const terminal = data.find(event => event.payload.turnId === turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+  const stats = async sessionId => (await request('/sessions')).data.find(item => item.id === sessionId).stats;
+
+  const session = await createSession();
+  const weighted = await send(session.id, '加权多请求');
+  assert.equal((await wait(session.id, weighted.data.turnId)).type, 'turn_completed');
+  const weightedStats = await stats(session.id);
+  assert.equal(weightedStats.throughput.model.tokensPerSec, 25);
+  assert.equal(weightedStats.throughput.model.outputTokens, 300);
+  assert.ok(Math.abs(weightedStats.throughput.model.decodeMs - 12_000) < 1e-6);
+  assert.ok(Math.abs(weightedStats.throughput.model.ttftMs - 1_000) < 1e-6);
+  assert.equal(weightedStats.throughput.model.requestCount, 2);
+  assert.notEqual(weightedStats.throughput.turnAverage.tokensPerSec, 25);
+
+  const fallback = await send(session.id, '整轮降级');
+  assert.equal((await wait(session.id, fallback.data.turnId)).type, 'turn_completed');
+  const fallbackStats = await stats(session.id);
+  assert.equal(fallbackStats.throughput.model, undefined);
+  assert.ok(fallbackStats.throughput.turnAverage.tokensPerSec > 0);
+
+  const second = await createSession();
+  const third = await createSession();
+  const parallelA = send(second.id, '并行 A');
+  const parallelB = send(third.id, '并行 B');
+  await Promise.all([
+    parallelA.then(result => wait(second.id, result.data.turnId)),
+    parallelB.then(result => wait(third.id, result.data.turnId)),
+  ]);
+  assert.equal((await stats(second.id)).throughput.model.tokensPerSec, 33.3);
+  assert.equal((await stats(third.id)).throughput.model.tokensPerSec, 60);
+});

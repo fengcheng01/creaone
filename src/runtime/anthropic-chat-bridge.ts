@@ -544,6 +544,7 @@ export async function* anthropicSseFromChatResponse(
   signal: AbortSignal,
   maxResponseBytes: number,
   reasoningCache?: BoundedChatReasoningCache,
+  observe?: (chunk: Uint8Array | string) => void,
 ): AsyncGenerator<string> {
   signal.throwIfAborted();
   const contentType = response.headers.get('content-type') || '';
@@ -558,6 +559,7 @@ export async function* anthropicSseFromChatResponse(
           signal.throwIfAborted();
           const { done, value } = await reader.read();
           if (done) break;
+          observe?.(value);
           total += value.byteLength;
           if (total > maxResponseBytes) {
             await reader.cancel().catch(() => {});
@@ -571,6 +573,7 @@ export async function* anthropicSseFromChatResponse(
       text = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
     } else {
       text = await response.text();
+      observe?.(text);
       if (Buffer.byteLength(text, 'utf8') > maxResponseBytes) {
         throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');
       }
@@ -787,6 +790,7 @@ export async function* anthropicSseFromChatResponse(
       signal.throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      observe?.(value);
       bytes += value.byteLength;
       if (bytes > maxResponseBytes) {
         throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');

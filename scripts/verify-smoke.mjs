@@ -480,7 +480,10 @@ export async function verifySmoke() {
     assert.equal(started, true);
     assert.ok(liveMetrics);
     assert.ok(stats.tokensPerSec > 0);
-    assert.deepEqual({ ...stats, tokensPerSec: undefined }, {
+    assert.ok(stats.throughput?.model?.tokensPerSec > 0);
+    assert.ok(stats.throughput?.turnAverage?.tokensPerSec > 0);
+    const { throughput: _throughput, ...accounting } = stats;
+    assert.deepEqual({ ...accounting, tokensPerSec: undefined }, {
       rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
       lastContextTokens: 1304, contextWindow: 96000, contextWindowSource: 'discovered', tokensPerSec: undefined, cacheHitRate: 75,
     });

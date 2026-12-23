@@ -1,12 +1,19 @@
 import { useSyncExternalStore } from "react";
+import type { SessionStats, SessionThroughputStats } from "../types/contract";
 
-const rates = new Map<string, number>();
+export interface SessionTelemetrySnapshot {
+  throughput?: SessionThroughputStats;
+  stats?: SessionStats;
+  updatedAt: number;
+}
+
+const snapshots = new Map<string, SessionTelemetrySnapshot>();
+const lastPublishedAt = new Map<string, number>();
 const listeners = new Set<() => void>();
+const minimumPublishIntervalMs = 250;
 
 function emit(): void {
-  for (const listener of listeners) {
-    listener();
-  }
+  for (const listener of listeners) listener();
 }
 
 function subscribe(listener: () => void): () => void {
@@ -16,33 +23,90 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-/** 更新指定会话的本地流式估算速率（tok/s），仅通知速率订阅者，不触发 WorkbenchContext 重渲染。 */
-export function setLocalStreamRate(sessionId: string, tokensPerSec: number): void {
+function sameThroughput(left?: SessionThroughputStats, right?: SessionThroughputStats): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/**
+ * 统计事件只写入该独立 store。组件按 sessionId 订阅，不会触发 WorkbenchContext
+ * 或整页对话列表重渲染；发布节流为 250ms，终态校正可强制立即提交。
+ */
+export function setSessionTelemetry(
+  sessionId: string,
+  throughput: SessionThroughputStats | undefined,
+  options: { stats?: SessionStats; force?: boolean } = {}
+): void {
   if (!sessionId) return;
-  const next = tokensPerSec > 0 ? tokensPerSec : 0;
-  if ((rates.get(sessionId) ?? 0) === next) return;
-  if (next > 0) rates.set(sessionId, next);
-  else rates.delete(sessionId);
+  const now = Date.now();
+  const previous = snapshots.get(sessionId);
+  const last = lastPublishedAt.get(sessionId) ?? 0;
+  if (!options.force && now - last < minimumPublishIntervalMs) return;
+  const next: SessionTelemetrySnapshot = {
+    ...(throughput ? { throughput } : {}),
+    ...(options.stats ? { stats: options.stats } : previous?.stats ? { stats: previous.stats } : {}),
+    updatedAt: now
+  };
+  if (
+    sameThroughput(previous?.throughput, next.throughput) &&
+    previous?.stats === next.stats
+  ) return;
+  snapshots.set(sessionId, next);
+  lastPublishedAt.set(sessionId, now);
   emit();
 }
 
-/** 清理指定会话（或全部会话）的本地流式估算速率。 */
+/** 兼容旧本地估算入口；本地估算只覆盖模型速率，不伪造精确 TTFT 或本轮平均。 */
+export function setLocalStreamRate(sessionId: string, tokensPerSec: number): void {
+  if (!sessionId) return;
+  const rate = tokensPerSec > 0 ? tokensPerSec : undefined;
+  setSessionTelemetry(
+    sessionId,
+    rate
+      ? {
+          phase: "decoding",
+          model: {
+            tokensPerSec: rate,
+            estimated: true,
+            source: "mixed",
+            phase: "decoding"
+          }
+        }
+      : undefined,
+    { force: true }
+  );
+}
+
+/** 清理指定会话（或全部会话）的实时快照，最终统计随即由 turn_completed 恢复。 */
 export function clearLocalStreamRate(sessionId?: string): void {
   if (sessionId === undefined) {
-    if (!rates.size) return;
-    rates.clear();
+    if (!snapshots.size) return;
+    snapshots.clear();
+    lastPublishedAt.clear();
     emit();
     return;
   }
-  if (!rates.delete(sessionId)) return;
-  emit();
+  const deleted = snapshots.delete(sessionId);
+  lastPublishedAt.delete(sessionId);
+  if (deleted) emit();
 }
 
-/** 订阅指定会话的实时本地流式估算速率（tok/s）。 */
-export function useLocalStreamRate(sessionId: string | null | undefined): number {
+/** 仅用于测试与诊断，返回当前不可变快照引用。 */
+export function getSessionTelemetry(sessionId: string): SessionTelemetrySnapshot | undefined {
+  return snapshots.get(sessionId);
+}
+
+/** 订阅指定会话的实时统计快照。 */
+export function useSessionTelemetry(
+  sessionId: string | null | undefined
+): SessionTelemetrySnapshot | undefined {
   return useSyncExternalStore(
     subscribe,
-    () => (sessionId ? (rates.get(sessionId) ?? 0) : 0),
-    () => 0
+    () => (sessionId ? snapshots.get(sessionId) : undefined),
+    () => undefined
   );
+}
+
+/** 兼容旧的纯速率订阅接口。 */
+export function useLocalStreamRate(sessionId: string | null | undefined): number {
+  return useSessionTelemetry(sessionId)?.throughput?.model?.tokensPerSec ?? 0;
 }

@@ -572,6 +572,20 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     let activeMessageId = '';
     let streamedText = '';
     let streamedReasoning = '';
+    const metricRequests = new Set<string>();
+    const metricUsage = new Map<string, number>();
+    const metricFinished = new Set<string>();
+    const observeMetric = (requestId: string, delta: string) => {
+      if (!requestId || !delta || request.modelRoute) return;
+      metricRequests.add(requestId);
+      callbacks.metric?.({ type: 'output', requestId, delta });
+    };
+    const finishMetric = (requestId: string, outcome: 'complete' | 'cancelled' | 'error') => {
+      if (!requestId || request.modelRoute || metricFinished.has(requestId)) return;
+      metricRequests.add(requestId);
+      metricFinished.add(requestId);
+      callbacks.metric?.({ type: 'finish', requestId, outcome });
+    };
     const sourceUserMessageId = randomUUID();
     const sourceMessages = new Map<string, NonNullable<HarnessTurnSourceEvidence['messages']>[number]>([[
       sourceUserMessageId,
@@ -625,6 +639,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         messages: [...sourceMessages.values()],
       });
     };
+    try {
     for await (const value of run) {
       request.signal.throwIfAborted();
       const event = object(value);
@@ -654,17 +669,29 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
       if (event.type === 'stream_event') {
         if (stream.type === 'message_start') {
-          resetMessageState(string(object(stream.message).id));
-        }
+          const nextMessageId = string(object(stream.message).id);
+          if (activeMessageId && nextMessageId && activeMessageId !== nextMessageId) {
+            // 同一轮里开始下一请求仍未收到上一请求的 message_stop：有最终 assistant
+            // 用量才视为正常收尾，否则按重试前的失败请求归因。
+            finishMetric(activeMessageId, metricUsage.has(activeMessageId) ? 'complete' : 'error');
+          }
+          resetMessageState(nextMessageId);
+        } else if (stream.type === 'message_stop') finishMetric(activeMessageId, 'complete');
+        else if (stream.type === 'error') finishMetric(activeMessageId, 'error');
         const delta = object(stream.delta);
         if (delta.type === 'text_delta' && string(delta.text)) {
           const text = string(delta.text);
           streamedText += text;
+          observeMetric(activeMessageId, text);
           callbacks.emit('text_delta', { delta: text });
         } else if (delta.type === 'thinking_delta' && string(delta.thinking)) {
           const thinking = string(delta.thinking);
           streamedReasoning += thinking;
+          observeMetric(activeMessageId, thinking);
           callbacks.emit('reasoning_delta', { delta: thinking });
+        } else if (delta.type === 'input_json_delta' && string(delta.partial_json)) {
+          // 工具参数也是模型有效输出；只进入性能计量，不伪装成正文事件。
+          observeMetric(activeMessageId, string(delta.partial_json));
         }
       }
       const message = object(event.message);
@@ -695,7 +722,17 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             const window = object(models.length === 1 ? models[0] : object(event.modelUsage)[request.modelId ?? '']).contextWindow;
             callbacks.usage?.({ inputTokens: input, outputTokens: usage.output_tokens, cachedInputTokens: read,
               contextWindow: typeof window === 'number' ? window : undefined });
-          } else callbacks.usage?.({ contextTokens: input + usage.output_tokens });
+          } else {
+            callbacks.usage?.({ contextTokens: input + usage.output_tokens });
+            const metricId = string(message.id) || activeMessageId;
+            if (metricId && !request.modelRoute) {
+              metricRequests.add(metricId);
+              // 同一 message 可能对应多个 assistant 内容块；保留最后一次累计值，在轮次
+              // 后续值覆盖前值，不会把同一请求的推理或正文重复相加。
+              metricUsage.set(metricId, usage.output_tokens);
+              callbacks.metric?.({ type: 'usage', requestId: metricId, outputTokens: usage.output_tokens });
+            }
+          }
         }
       }
       if ((event.type === 'assistant' || event.type === 'user') && Array.isArray(content)) {
@@ -743,6 +780,14 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         // 句柄；若继续等迭代器自然结束，回合会永久显示“正在生成回复”且耗时持续增长。
         // 主动结束本轮消费，让 runner 进入既有清理流程；不能把进程存活当成模型仍在生成。
         break;
+      }
+    }
+    } finally {
+      const outcome = request.signal.aborted ? 'cancelled' : succeeded ? 'complete' : 'error';
+      if (!request.modelRoute) {
+        for (const requestId of metricRequests) {
+          if (!metricFinished.has(requestId)) finishMetric(requestId, outcome);
+        }
       }
     }
     request.signal.throwIfAborted();

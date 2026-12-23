@@ -5,6 +5,7 @@ import type {
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { OperationDenials, WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
+import type { ModelMetricEvent } from '../telemetry.ts';
 
 export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
   'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode' | 'applicant'> & {
@@ -156,6 +157,8 @@ export interface HarnessUsage {
 
 export interface HarnessTurnCallbacks {
   usage?(usage: HarnessUsage): void;
+  /** 适配器原生流中的请求边界、有效输出与上游用量；不带会话身份，由外层轮次独立归因。 */
+  metric?(event: ModelMetricEvent): void;
   startAnswer?(): void;
   emit<K extends TurnSignal>(type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>): void;
   bind(externalSessionId: string): void;

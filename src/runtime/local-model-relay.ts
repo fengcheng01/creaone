@@ -7,6 +7,8 @@ import {
   anthropicSseFromChatResponse, anthropicToChatCompletionRequest, BoundedChatReasoningCache,
   chatCompletionToAnthropic, estimateAnthropicInputTokens, ModelProtocolBridgeError,
 } from './anthropic-chat-bridge.ts';
+import { ModelStreamTelemetry } from './model-stream-telemetry.ts';
+import type { ModelMetricEvent } from './telemetry.ts';
 
 const maxRequestBytes = 16 * 1024 * 1024;
 const maxResponseBytes = 128 * 1024 * 1024;
@@ -48,6 +50,8 @@ export interface RelayGrantInput {
   maxRequests?: number;
   maxCountRequests?: number;
   maxConcurrent?: number;
+  /** 仅在本次轮次凭据内使用的请求级遥测回调；不携带上游凭据或响应正文。 */
+  onMetric?: (event: ModelMetricEvent) => void;
 }
 
 export interface RelayLease {
@@ -74,6 +78,7 @@ type Grant = Omit<RelayGrantInput, 'upstreamProtocol'> & {
   generationRequests: number;
   countRequests: number;
   activeRequests: number;
+  requestSequence: number;
   controllers: Set<AbortController>;
   reasoningCache: BoundedChatReasoningCache;
 };
@@ -277,6 +282,7 @@ async function writeResponseBody(response: ServerResponse, body: AsyncIterable<s
 async function forwardAnthropicToChat(
   grant: Grant, response: ServerResponse, baseUrl: string,
   parsedBody: Record<string, unknown>, suffix: string, controller: AbortController,
+  requestId?: string,
 ) {
   if (suffix === '/v1/messages/count_tokens') {
     const body = JSON.stringify({ input_tokens: estimateAnthropicInputTokens(parsedBody) });
@@ -301,18 +307,25 @@ async function forwardAnthropicToChat(
     return;
   }
   const watchdog = attachUpstreamIdleWatchdog(controller);
+  const telemetry = requestId && grant.onMetric
+    ? new ModelStreamTelemetry(requestId, grant.upstreamProtocol, grant.onMetric)
+    : undefined;
+  let outcome: 'complete' | 'cancelled' | 'error' = 'complete';
   try {
+    if (telemetry) grant.onMetric?.({ type: 'start', requestId: requestId!, source: 'relay' });
     const upstream = await fetch(destination, {
       method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
       body: JSON.stringify(chatBody), signal: controller.signal,
     });
     watchdog.reset();
     if (upstream.status >= 300 && upstream.status < 400) {
+      outcome = 'error';
       await upstream.body?.cancel();
       sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址', 'api_error', 'redirect_blocked');
       return;
     }
     if (!upstream.ok) {
+      outcome = 'error';
       let text = '';
       try { text = await boundedText(upstream, 256 * 1024); } catch {
         await upstream.body?.cancel();
@@ -328,12 +341,15 @@ async function forwardAnthropicToChat(
       let text: string;
       try {
         text = await boundedText(upstream, maxResponseBytes);
+        telemetry?.feed(text);
       } catch {
+        outcome = 'error';
         sendAnthropicError(response, 502, '模型响应超过协议转换大小上限', 'api_error', 'response_too_large');
         return;
       }
       let parsed: unknown;
       try { parsed = JSON.parse(text); } catch {
+        outcome = 'error';
         sendAnthropicError(response, 502, '模型服务返回了无法解析的响应', 'api_error', 'invalid_upstream_response');
         return;
       }
@@ -341,6 +357,7 @@ async function forwardAnthropicToChat(
       try {
         translated = chatCompletionToAnthropic(parsed, grant.modelId, grant.reasoningCache);
       } catch (error) {
+        outcome = 'error';
         sendAnthropicError(
           response, error instanceof ModelProtocolBridgeError ? error.status : 502,
           error instanceof Error ? safeErrorMessage(error.message, grant.apiKey) : '模型服务响应转换失败',
@@ -359,13 +376,17 @@ async function forwardAnthropicToChat(
     try {
       await writeResponseBody(response, anthropicSseFromChatResponse(
         upstream, grant.modelId, controller.signal, maxResponseBytes, grant.reasoningCache,
+        chunk => telemetry?.feed(chunk),
       ), controller.signal);
+      if (controller.signal.aborted || response.destroyed) outcome = 'cancelled';
       response.end();
     } catch (error) {
       if (controller.signal.aborted || response.destroyed) {
+        outcome = 'cancelled';
         response.destroy();
         return;
       }
+      outcome = 'error';
       const message = safeErrorMessage(
         error instanceof Error ? error.message : '模型响应转换失败', grant.apiKey,
       );
@@ -375,11 +396,14 @@ async function forwardAnthropicToChat(
       response.end();
     }
   } catch {
+    outcome = controller.signal.aborted ? 'cancelled' : 'error';
     if (controller.signal.aborted || response.destroyed) {
       response.destroy();
       return;
     }
     sendAnthropicError(response, 502, '无法连接配置的模型服务', 'api_error', 'upstream_unavailable');
+  } finally {
+    telemetry?.end(outcome);
   }
 }
 
@@ -476,14 +500,23 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   if (grant.upstreamProtocol !== grant.protocol) {
     if (grant.protocol === 'anthropic-messages' && grant.upstreamProtocol === 'openai-chat-completions' &&
         parsedBody) {
-      await forwardAnthropicToChat(grant, response, baseUrl, parsedBody, suffix, controller);
+      const requestId = !isCountRequest && grant.onMetric
+        ? `${grant.lease.id}:${++grant.requestSequence}` : undefined;
+      await forwardAnthropicToChat(grant, response, baseUrl, parsedBody, suffix, controller, requestId);
       return;
     }
     sendError(response, 400, 'protocol_bridge_unsupported', '该模型连接暂不支持此协议转换');
     return;
   }
   const watchdog = attachUpstreamIdleWatchdog(controller);
+  const requestId = !isCountRequest && request.method === 'POST' && grant.onMetric
+    ? `${grant.lease.id}:${++grant.requestSequence}` : undefined;
+  const telemetry = requestId && grant.onMetric
+    ? new ModelStreamTelemetry(requestId, grant.upstreamProtocol, grant.onMetric)
+    : undefined;
+  let outcome: 'complete' | 'cancelled' | 'error' = 'complete';
   try {
+    if (telemetry) grant.onMetric?.({ type: 'start', requestId: requestId!, source: 'relay' });
     const upstream = await fetch(destination, {
       method: request.method, headers: upstreamHeaders(grant.protocol, grant, request),
       body: body.length && request.method !== 'GET' && request.method !== 'HEAD'
@@ -491,6 +524,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       redirect: 'manual', signal: controller.signal,
     });
     watchdog.reset();
+    if (!upstream.ok) outcome = 'error';
     if (upstream.status >= 300 && upstream.status < 400) {
       await upstream.body?.cancel().catch(() => {});
       sendError(response, 502, 'redirect_blocked', '上游要求重定向，已阻止以免把凭据发送到其他地址');
@@ -521,8 +555,10 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     if (upstream.body) {
       for await (const chunk of upstream.body) {
         watchdog.reset();
+        telemetry?.feed(chunk);
         bytes += chunk.byteLength;
         if (bytes > maxResponseBytes) {
+          outcome = 'error';
           controller.abort();
           sendError(response, 502, 'response_too_large', '模型响应超过本机转发大小上限');
           return;
@@ -531,8 +567,10 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
         if (!response.write(chunk) && !(await waitForDrain(response, controller.signal))) break;
       }
     }
+    if (controller.signal.aborted || response.destroyed) outcome = 'cancelled';
     response.end();
   } catch (error) {
+    outcome = controller.signal.aborted ? 'cancelled' : 'error';
     if (!controller.signal.aborted) {
       sendError(response, 502, 'upstream_unavailable', '无法连接配置的模型服务');
     } else {
@@ -540,6 +578,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     }
   } finally {
     watchdog.stop();
+    telemetry?.end(outcome);
   }
 }
 
@@ -592,7 +631,8 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
       };
       grants.set(id, {
         ...input, upstreamProtocol,
-        lease, expiresAt, generationRequests: 0, countRequests: 0, activeRequests: 0, controllers: new Set(),
+        lease, expiresAt, generationRequests: 0, countRequests: 0, activeRequests: 0, requestSequence: 0,
+        controllers: new Set(),
         reasoningCache: new BoundedChatReasoningCache(),
         tokenHash: createHash('sha256').update(token).digest(),
       });

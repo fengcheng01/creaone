@@ -53,7 +53,9 @@ import type { TaskUsageTracker } from './task-usage.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
-import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
+import {
+  collectStepStats, throughputStats, turnAverageStats, TurnPerformanceMeter, validTokens,
+} from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
@@ -667,6 +669,9 @@ export class AgentLoop {
     const { session, turnId, controller, executionSignal: signal } = turn;
     const sessionId = session.id;
     const scope = { sessionId, turnId };
+    const turnStartedAt = performance.now();
+    const turnPerformance = new TurnPerformanceMeter();
+    let modelRequestSequence = 0;
     let text = '';
     let reasoning = '';
     // 文本在轮次结束时合并落库，工具位置只保存两个 UTF-16 偏移，供历史视图还原顺序。
@@ -682,6 +687,16 @@ export class AgentLoop {
       if (finalized) return;
       finalized = true;
       await options.afterTurn?.();
+    };
+    const applyTurnThroughput = (phase?: 'waiting' | 'decoding' | 'tool' | 'stopped' | 'complete') => {
+      if (phase) turnPerformance.setPhase(phase);
+      const model = turnPerformance.snapshot();
+      const average = turnAverageStats(model?.outputTokens ?? 0, performance.now() - turnStartedAt,
+        model?.estimated !== false);
+      const throughput = throughputStats(model, average);
+      stats = { ...stats, tokensPerSec: average?.tokensPerSec ?? 0,
+        ...(throughput ? { throughput } : { throughput: undefined }) };
+      return stats;
     };
     try {
       const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
@@ -856,8 +871,23 @@ export class AgentLoop {
           let stepText = '';
           let stepReasoning = '';
           let toolCount = 0;
+          let modelRequestId = '';
+          let modelRequestFinished = false;
+          let streamSucceeded = false;
+          const toolArgumentDeltas = new Set<string>();
           let releaseModelSlot = () => {};
           let releaseTurnSlot: (() => void) | undefined;
+          const beginModelRequest = () => {
+            if (modelRequestId && !modelRequestFinished) {
+              turnPerformance.accept({ type: 'finish', requestId: modelRequestId, outcome: 'error' });
+            }
+            modelRequestId = `${turnId}:request:${++modelRequestSequence}`;
+            modelRequestFinished = false;
+            const startedAt = performance.now();
+            turnPerformance.accept({ type: 'start', requestId: modelRequestId, source: 'provider', at: startedAt });
+            this.publish('turn_metrics', { ...scope, stats: applyTurnThroughput('waiting') });
+            lastMetricsMs = startedAt;
+          };
           const clearIdleTimeout = () => {
             if (idleTimer !== undefined) {
               clearTimeout(idleTimer);
@@ -883,6 +913,9 @@ export class AgentLoop {
             const reasoningOptions = reasoningProviderOptions(selection, input.reasoning) ?? {};
             const providerOptions = mergeProviderOptions(looseSchemaOptions, reasoningOptions) as
               Parameters<typeof streamText>[0]['providerOptions'];
+            // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
+            // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
+            beginModelRequest();
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
@@ -892,12 +925,49 @@ export class AgentLoop {
             let generatedCharacters = 0;
             let firstDeltaMs: number | undefined;
             let lastDeltaMs: number | undefined;
+            let awaitingFirstStartStep = true;
             for await (const part of result.fullStream) {
               if (part.type === 'error') throw part.error;
               if (part.type === 'abort') {
+                if (modelRequestId && !modelRequestFinished) {
+                  turnPerformance.accept({ type: 'finish', requestId: modelRequestId, outcome: 'cancelled' });
+                  modelRequestFinished = true;
+                  applyTurnThroughput('stopped');
+                }
                 signal.throwIfAborted();
                 if (stepTimedOut) throw new ApiError(50001, '模型响应超时，请稍后重试');
                 continue;
+              }
+              if (part.type === 'start-step') {
+                if (awaitingFirstStartStep) {
+                  awaitingFirstStartStep = false;
+                } else {
+                  // 默认每轮 streamText 只有一步；若供应商/未来配置让单次流包含多步，
+                  // 后续 start-step 仍各自建立请求，不与前一步串用计时。
+                  beginModelRequest();
+                }
+              } else if (part.type === 'finish-step') {
+                if (modelRequestId && !modelRequestFinished) {
+                  if (part.usage.outputTokens !== undefined) {
+                    turnPerformance.accept({ type: 'usage', requestId: modelRequestId,
+                      outputTokens: part.usage.outputTokens });
+                  }
+                  turnPerformance.accept({ type: 'finish', requestId: modelRequestId, outcome: 'complete' });
+                  modelRequestFinished = true;
+                  applyTurnThroughput(pendingToolCalls > 0 ? 'tool' : 'waiting');
+                }
+              } else if (modelRequestId &&
+                  ((part.type === 'text-delta' && part.text) ||
+                   (part.type === 'reasoning-delta' && part.text) ||
+                   (part.type === 'tool-input-delta' && part.delta))) {
+                const delta = part.type === 'tool-input-delta' ? part.delta : part.text;
+                if (part.type === 'tool-input-delta') toolArgumentDeltas.add(part.id);
+                turnPerformance.accept({ type: 'output', requestId: modelRequestId, delta });
+              } else if (part.type === 'tool-call' && modelRequestId &&
+                  !toolArgumentDeltas.has(part.toolCallId)) {
+                // 某些非流式工具协议只在终态给出完整参数；把它视为唯一一个有效参数增量。
+                turnPerformance.accept({ type: 'output', requestId: modelRequestId,
+                  delta: JSON.stringify(part.input ?? {}) });
               }
               if ((part.type === 'text-delta' && part.text) ||
                   (part.type === 'reasoning-delta' && part.text) ||
@@ -935,15 +1005,18 @@ export class AgentLoop {
                 reasoning += part.text;
                 this.publish('reasoning_delta', { ...scope, delta: part.text });
               }
-              if (part.type === 'text-delta' || part.type === 'reasoning-delta') {
+              if ((part.type === 'text-delta' && part.text) ||
+                  (part.type === 'reasoning-delta' && part.text) ||
+                  (part.type === 'tool-input-delta' && part.delta) ||
+                  part.type === 'finish-step') {
                 const now = performance.now();
-                firstDeltaMs ??= now;
-                lastDeltaMs = now;
-                generatedCharacters += part.text.length;
+                if (part.type === 'text-delta' || part.type === 'reasoning-delta') {
+                  firstDeltaMs ??= now;
+                  lastDeltaMs = now;
+                  generatedCharacters += part.text.length;
+                }
                 if (now - lastMetricsMs >= metricsIntervalMs) {
-                  const durationMs = now - (now === firstDeltaMs ? stepStartMs : firstDeltaMs);
-                  const tokensPerSec = tokenRate(estimateOutputTokens(generatedCharacters), durationMs);
-                  this.publish('turn_metrics', { ...scope, stats: { ...stats, tokensPerSec } });
+                  this.publish('turn_metrics', { ...scope, stats: applyTurnThroughput() });
                   lastMetricsMs = now;
                 }
               }
@@ -953,10 +1026,17 @@ export class AgentLoop {
             const generationEndMs = lastDeltaMs ?? performance.now();
             const generationStartMs = firstDeltaMs !== lastDeltaMs ? firstDeltaMs ?? stepStartMs : stepStartMs;
             const generationMs = generationEndMs - generationStartMs;
-            stats = await collectStepStats(stats, result, generatedCharacters, generationMs);
+            const resolvedUsage = await result.usage;
+            if (modelRequestId && validTokens(resolvedUsage.outputTokens)) {
+              turnPerformance.accept({ type: 'usage', requestId: modelRequestId,
+                outputTokens: resolvedUsage.outputTokens });
+            }
+            const finishedStats = applyTurnThroughput(pendingToolCalls > 0 ? 'tool' : 'waiting');
+            stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput);
             const finish = await result.finishReason;
             if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
+            streamSucceeded = true;
             return { result, toolCount, stepText, finish };
           } catch (error) {
             if (stepTimedOut && !signal.aborted) {
@@ -983,6 +1063,11 @@ export class AgentLoop {
             }
             throw error;
           } finally {
+            if (modelRequestId && !modelRequestFinished) {
+              turnPerformance.accept({ type: 'finish', requestId: modelRequestId,
+                outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error' });
+              if (signal.aborted) applyTurnThroughput('stopped');
+            }
             if (turn.releaseModelSlot === releaseTurnSlot) turn.releaseModelSlot = undefined;
             releaseModelSlot();
             clearIdleTimeout();
@@ -1048,6 +1133,7 @@ export class AgentLoop {
         const { stepText } = await streamStep(step, undefined, Boolean(text));
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
+      stats = applyTurnThroughput('complete');
       stats = { ...stats, rounds: stats.rounds + 1 };
       await afterTurn();
       signal.throwIfAborted();
@@ -1076,6 +1162,7 @@ export class AgentLoop {
         checkpointFailed = true;
       }
       if (controller.signal.aborted && !checkpointFailed) {
+        stats = applyTurnThroughput('stopped');
         await this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
         const { code, message } = apiError(error);

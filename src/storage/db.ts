@@ -402,6 +402,7 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, ...row 
   }
   if (typeof saved?.windowModelId === 'string') stats.windowModelId = saved.windowModelId;
   if (saved?.otherContexts && typeof saved.otherContexts === 'object') stats.otherContexts = saved.otherContexts;
+  if (saved?.throughput && typeof saved.throughput === 'object') stats.throughput = saved.throughput;
   const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
     ? activeModelSource : undefined;
   return { ...row, ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),

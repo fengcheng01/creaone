@@ -7,7 +7,8 @@ import type {
   ChatEntry, SessionStats, ContextWindowResolution,
   MagpieModelItem, MagpieStatusData,
   ModelContextWindowItem,
-  ModelProvider
+  ModelProvider,
+  SessionThroughputStats
 } from "../types/contract.ts";
 import {
   formatContextWindowTokens,
@@ -67,6 +68,76 @@ export function formatTokensPerSec(rate: number): string {
   if (!Number.isFinite(rate) || rate <= 0) return "0";
   if (rate >= 100) return String(Math.round(rate));
   return rate.toFixed(1).replace(/\.0$/, "");
+}
+
+function formatDuration(milliseconds: number | undefined): string {
+  if (milliseconds === undefined || !Number.isFinite(milliseconds)) return "—";
+  if (milliseconds < 1000) return `${Math.max(1, Math.round(milliseconds))}ms`;
+  return `${(milliseconds / 1000).toFixed(milliseconds < 10_000 ? 1 : 0)}s`;
+}
+
+function throughputSourceLabel(throughput: SessionThroughputStats | undefined): string {
+  const source = throughput?.model?.source;
+  const estimated = throughput?.model?.estimated === true;
+  if (source === "provider") return `CreaOne 内置模型 · ${estimated ? "流式估算" : "上游用量"}`;
+  if (source === "relay") return `CreaOne 模型 Relay · ${estimated ? "流式估算" : "上游用量"}`;
+  if (source === "adapter") return `Agent 原生事件${estimated ? " · 流式估算" : ""}`;
+  if (source === "mixed") return "本地滚动估算";
+  return "尚无模型级数据";
+}
+
+/** 生成底栏紧凑读数和悬浮/点击详情；模型 TPS/TTFT 与整轮墙钟平均始终分开展示。 */
+export function describeStreamRate({
+  throughput,
+  isStreaming,
+  isStopping,
+  serverTokensPerSec = 0,
+  rateEstimated = false
+}: {
+  throughput?: SessionThroughputStats;
+  isStreaming: boolean;
+  isStopping?: boolean;
+  serverTokensPerSec?: number;
+  rateEstimated?: boolean;
+}): { compact: string; detail: string } {
+  const model = throughput?.model;
+  const phase = isStopping ? "stopped" : throughput?.phase ?? model?.phase;
+  const modelRate = model?.tokensPerSec;
+  const turnRate = throughput?.turnAverage?.tokensPerSec ??
+    (serverTokensPerSec > 0 ? serverTokensPerSec : undefined);
+  const turnEstimated = throughput?.turnAverage?.estimated ?? rateEstimated;
+
+  let compact: string;
+  if (isStopping) compact = "正在停止…";
+  else if (phase === "stopped") compact = "已停止";
+  else if (isStreaming && phase === "tool") compact = "工具执行中";
+  else if (isStreaming && phase === "waiting") compact = "等待首字…";
+  else if (modelRate !== undefined && modelRate > 0) {
+    const ttft = model?.ttftMs !== undefined ? ` · 首字 ${formatDuration(model.ttftMs)}` : "";
+    compact = `${model?.estimated ? "≈" : ""}${formatTokensPerSec(modelRate)} tok/s${ttft}`;
+  } else if (turnRate !== undefined && turnRate > 0) {
+    compact = `${turnEstimated ? "本轮≈" : "本轮平均 "}${formatTokensPerSec(turnRate)} tok/s`;
+  } else compact = isStreaming ? "等待首字…" : "—";
+
+  const detail = [
+    modelRate !== undefined && modelRate > 0
+      ? `模型速度：${model?.estimated ? "≈" : ""}${formatTokensPerSec(modelRate)} tok/s` +
+        (model?.outputTokens !== undefined ? ` · ${model.outputTokens.toLocaleString()} 输出 Token` : "") +
+        (model?.decodeMs !== undefined ? ` / ${formatDuration(model.decodeMs)} 解码` : "")
+      : "模型速度：—（缺少请求级输出与解码时长）",
+    model?.ttftMs !== undefined ? `首 Token：${formatDuration(model.ttftMs)}` : "首 Token：—（无可靠请求起点）",
+    turnRate !== undefined && turnRate > 0
+      ? `本轮平均：${turnEstimated ? "≈" : ""}${formatTokensPerSec(turnRate)} tok/s` +
+        (throughput?.turnAverage?.outputTokens !== undefined
+          ? ` · ${throughput.turnAverage.outputTokens.toLocaleString()} / ${formatDuration(throughput.turnAverage.elapsedMs)}` : "")
+      : "本轮平均：—",
+    model?.requestCount ? `请求数：${model.requestCount}` : "",
+    `数据来源：${throughputSourceLabel(throughput)}`,
+    model?.estimated || (!model && turnEstimated)
+      ? "≈ 为字符/tokenizer 2–3 秒有界窗口估算，请求结束后由上游精确用量校正。"
+      : ""
+  ].filter(Boolean).join("\n");
+  return { compact, detail };
 }
 
 /** 判断供应商是否指向本地 Magpie 网关 */
