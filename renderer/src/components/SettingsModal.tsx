@@ -70,7 +70,7 @@ export const SettingsModal: React.FC = () => {
         if (event.target === event.currentTarget) closeSettings();
       }}
     >
-      <div className="modal-shell">
+      <div className={`modal-shell${settingsTab === "harnesses" ? " is-harness-settings" : ""}`}>
         {/* 左侧导航 Tab */}
         <nav className="modal-nav" aria-label="设置分类">
           <h2 id="settings-title" className="modal-nav-title">CreaOne 设置中心</h2>

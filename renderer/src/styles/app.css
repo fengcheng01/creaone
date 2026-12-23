@@ -7308,6 +7308,36 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
 .harness-card.active-harness {
   border-color: var(--accent);
 }
+.modal-shell.is-harness-settings {
+  max-width: 1120px;
+  height: min(760px, calc(100dvh - 40px));
+}
+.modal-shell.is-harness-settings .modal-main { min-width: 0; }
+.modal-shell.is-harness-settings .modal-body {
+  min-height: 0;
+  overflow: hidden;
+}
+.modal-shell.is-harness-settings .harness-manager-head { flex: 0 0 auto; }
+.modal-shell.is-harness-settings .harness-workspace {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+.modal-shell.is-harness-settings .harness-sidebar {
+  min-height: 0;
+  overflow: hidden;
+}
+.modal-shell.is-harness-settings .harness-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.modal-shell.is-harness-settings .harness-detail-pane {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .harness-toolbar, .harness-card > .ext-top { flex-wrap: wrap; }
 .harness-card > .ext-top .btn { padding: 4px 9px; font-size: 11.5px; }
 .harness-manager-head { gap: 10px; }
@@ -7332,7 +7362,7 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
 .harness-search input { width: 100%; min-height: 31px; box-sizing: border-box; padding: 6px 9px; border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); outline: none; background: var(--bg-elevated); color: var(--text-primary); font: inherit; font-size: 12px; }
 .harness-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .harness-status-filter { width: 100%; font-size: 11.5px; }
-.harness-list { display: grid; gap: 4px; max-height: 620px; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
+.harness-list { display: grid; gap: 4px; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
 .harness-list-item {
   display: flex;
   align-items: flex-start;
@@ -7561,10 +7591,33 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
 
 @media (max-width: 860px) {
   .harness-workspace { grid-template-columns: minmax(0, 1fr); }
-  .harness-list { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); max-height: 220px; }
+  .harness-list { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
   .harness-detail-header { flex-direction: column; }
   .harness-detail-actions { justify-content: flex-start; }
   .harness-single-field, .harness-native-model-card { align-items: stretch; flex-direction: column; }
+  .modal-shell.is-harness-settings .modal-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .modal-shell.is-harness-settings .harness-workspace {
+    flex: 0 0 auto;
+    align-items: start;
+  }
+  .modal-shell.is-harness-settings .harness-sidebar,
+  .modal-shell.is-harness-settings .harness-detail-pane {
+    overflow: visible;
+  }
+  .modal-shell.is-harness-settings .harness-list {
+    flex: none;
+    max-height: none;
+    overflow: visible;
+  }
+}
+
+@media (max-width: 720px) {
+  .modal-shell.is-harness-settings {
+    height: min(760px, calc(100dvh - 24px));
+  }
 }
 
 /* ============================================================================

@@ -109,9 +109,10 @@ async function run() {
   const secondItem = listItems.find(item => item.getAttribute('aria-selected') !== 'true');
   assert.ok(secondItem, '缺少可切换查看的第二个引擎');
   secondItem.click();
-  await sleep(250);
-  const selectedFresh = $('.harness-list-item[aria-selected="true"] strong')?.textContent ?? '';
-  assert.notEqual(selectedFresh, firstName, '列表选择状态未更新');
+  await wait(
+    () => ($('.harness-list-item[aria-selected="true"] strong')?.textContent ?? '') !== firstName,
+    '列表选择状态未更新'
+  );
   await wait(() => $('.harness-detail-title h3')?.textContent !== firstName, '选择列表项没有更新右侧详情');
   const currentAfter = $('.harness-list-item .source-tag.local')?.closest('.harness-list-item')?.textContent ?? '';
   assert.equal(currentAfter, currentBefore, '选择列表项错误地切换了当前会话 Agent');
@@ -242,6 +243,75 @@ async function run() {
   assert.ok(workspace.scrollWidth <= workspace.clientWidth + 1, '窄窗口下引擎管理区横向溢出');
 }
 
+async function desktopScrollCheck() {
+  const { $, $$, sleep, wait } = checks();
+  await wait(() => innerWidth >= 1200, '桌面滚动检查窗口未调整到目标宽度');
+  const shell = $('.modal-shell.is-harness-settings');
+  assert.ok(shell, '桌面端缺少 Agent 专用设置窗口');
+  const shellRect = shell.getBoundingClientRect();
+  assert.ok(Math.abs(shellRect.width - 1120) < 0.5, `Agent 设置窗口未扩展到 1120：${shellRect.width}`);
+  assert.ok(Math.abs(shellRect.height - 760) < 0.5, `Agent 设置窗口未扩展到 760：${shellRect.height}`);
+
+  const body = $('.modal-body');
+  const list = $('.harness-list');
+  const detail = $('.harness-detail-pane');
+  assert.ok(body && list && detail, '缺少 Agent 滚动容器');
+  assert.equal(getComputedStyle(body).overflowY, 'hidden', '桌面端外层 modal-body 不应滚动');
+  assert.ok($$('.harness-list-item').length >= 20, '长列表夹具不足');
+  assert.ok(list.scrollHeight > list.clientHeight + 1, '长引擎列表没有在自身容器内滚动');
+
+  list.scrollTop = list.scrollHeight;
+  await sleep(50);
+  const lastItem = list.querySelector('.harness-list-item:last-child');
+  const listRect = list.getBoundingClientRect();
+  const itemRect = lastItem.getBoundingClientRect();
+  assert.ok(list.scrollTop > 0, '长引擎列表无法滚动');
+  assert.ok(itemRect.top >= listRect.top - 1 && itemRect.bottom <= listRect.bottom + 1,
+    '滚动到底后最后一项未完整显示');
+  assert.equal(body.scrollTop, 0, '滚动引擎列表时外层产生了滚动距离');
+
+  assert.equal(getComputedStyle(detail).overflowY, 'auto', '右侧详情未配置为独立滚动');
+  if (detail.scrollHeight > detail.clientHeight + 1) {
+    detail.scrollTop = detail.scrollHeight;
+    await sleep(50);
+    assert.ok(detail.scrollTop > 0, '右侧长详情无法独立滚动');
+    assert.equal(body.scrollTop, 0, '滚动右侧详情时外层产生了滚动距离');
+  }
+}
+
+async function desktopDetailScrollCheck() {
+  const { $, sleep, wait } = checks();
+  await wait(() => innerWidth >= 1200 && innerHeight <= 600, '详情滚动检查窗口未调整到目标尺寸');
+  const body = $('.modal-body');
+  const detail = $('.harness-detail-pane');
+  const toolbar = $('.harness-manager-head');
+  assert.ok(body && detail && toolbar, '缺少详情滚动检查节点');
+  assert.equal(getComputedStyle(body).overflowY, 'hidden', '矮桌面视口下外层不应滚动');
+  assert.ok(detail.scrollHeight > detail.clientHeight + 1, '矮桌面视口下详情没有形成内部溢出');
+  const toolbarTop = toolbar.getBoundingClientRect().top;
+  detail.scrollTop = detail.scrollHeight;
+  await sleep(50);
+  assert.ok(detail.scrollTop > 0, '右侧详情无法独立滚动');
+  assert.equal(body.scrollTop, 0, '滚动右侧详情时外层产生了滚动距离');
+  assert.ok(Math.abs(toolbar.getBoundingClientRect().top - toolbarTop) < 0.5, '滚动详情时顶部工具栏未固定');
+}
+
+async function narrowScrollCheck() {
+  const { $, sleep, wait } = checks();
+  await wait(() => innerWidth <= 720, '窄窗口滚动检查未调整到目标宽度');
+  const body = $('.modal-body');
+  const list = $('.harness-list');
+  const detail = $('.harness-detail-pane');
+  assert.ok(body && list && detail, '缺少窄窗口 Agent 滚动容器');
+  assert.equal(getComputedStyle(body).overflowY, 'auto', '窄窗口未退化为外层滚动');
+  assert.equal(getComputedStyle(list).overflowY, 'visible', '窄窗口列表仍保留内部滚动');
+  assert.equal(getComputedStyle(detail).overflowY, 'visible', '窄窗口详情仍保留内部滚动');
+  assert.ok(list.scrollHeight <= list.clientHeight + 1, '窄窗口列表仍被裁切为独立滚动区');
+  body.scrollTop = body.scrollHeight;
+  await sleep(50);
+  assert.ok(body.scrollTop > 0, '窄窗口外层无法滚动到页面底部');
+}
+
 async function zoomCheck() {
   const { $, $$, wait, setNativeValue, assertMenuInViewport } = checks();
   const manage = $$('.harness-toolbar-actions button').find(button => button.textContent.trim() === '管理模型连接');
@@ -307,8 +377,32 @@ void app.whenReady().then(async () => {
     }),
     run: async () => { throw new Error('测试引擎不可执行'); },
   };
+  const simulatedLongList = Array.from({ length: 24 }, (_, index) => {
+    const suffix = String(index + 1).padStart(2, '0');
+    const id = `acp-long-${suffix}`;
+    const name = `长列表引擎 ${suffix}`;
+    const capabilities = {
+      canBeMaster: true, canInjectMcp: true, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: true,
+    };
+    return {
+      id,
+      name,
+      kind: 'acp',
+      capabilities,
+      probe: async () => ({
+        id, name, kind: 'acp', available: true, authenticated: true, version: `1.0.${index + 1}`,
+        executablePath: `/tmp/creaone-ui-${id}`, configuredPath: '', defaultModel: '', models: [],
+        capabilities, reason: null, checkedAt: new Date().toISOString(),
+      }),
+      run: async () => { throw new Error('测试引擎不可执行'); },
+    };
+  });
   runtime = await startRuntime({
-    host, home, externalHarnesses: [simulatedCodex, simulatedOpenCode], islandBridgePath: null,
+    host,
+    home,
+    externalHarnesses: [simulatedCodex, simulatedOpenCode, ...simulatedLongList],
+    islandBridgePath: null,
   });
   ipcMain.handle('creaone:runtime', () => runtime.config);
   ipcMain.handle('creaone:window-theme', () => undefined);
@@ -331,12 +425,18 @@ void app.whenReady().then(async () => {
     if (result?.error) throw new Error(result.error + '\n' + result.stack);
   };
   await rendererCall(run);
+  win.setContentSize(1280, 900);
+  await rendererCall(desktopScrollCheck);
+  win.setContentSize(1280, 560);
+  await rendererCall(desktopDetailScrollCheck);
+  win.setContentSize(720, 650);
+  await rendererCall(narrowScrollCheck);
   for (const factor of [1, 1.25, 1.5]) {
     win.webContents.setZoomFactor(factor);
     await rendererCall(zoomCheck);
   }
   win.webContents.setZoomFactor(1);
-  console.log('Agent 引擎管理、浅深主题、长列表下拉、125%/150% 缩放与窄窗口检查通过');
+  console.log('Agent 引擎管理、双滚动修复、浅深主题、长列表下拉、125%/150% 缩放与窄窗口检查通过');
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;
