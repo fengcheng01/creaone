@@ -37,6 +37,7 @@ test('产物按会话授权，支持反斜线和中文，安装包只返回元�
     path,
     referencePath: `installer/${name}`,
     name,
+    kind: 'file',
     bytes: 5,
     modified: file(path).stat.mtimeMs,
     revision: deliverableFileRevision(file(path).stat),

@@ -20,7 +20,7 @@ export type {
   StorageRetentionReason, StorageRetentionFile, StorageRetentionAreaState, StorageRetentionState,
   StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
-  WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
+  WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableKind, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   RendererJankSample, WorkbenchRestoreDiagSample, WorkbenchVisibilitySnapshot, WorkbenchWindowState,
   CollaborationMode, ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,

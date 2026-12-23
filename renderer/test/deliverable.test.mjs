@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
+import { fileCategory, fileTypeLabel, uniqueMoves } from '../src/utils/fileCatalog.ts';
 import { deliverablePath, deliverableVideoMime, resumeVideoTime } from '../../common/deliverable.ts';
 import { deliverableSelectionKey, nextDeliverableSelection } from '../src/utils/deliverableState.ts';
 
@@ -91,7 +91,7 @@ test('消息引用透传上下文，失败状态不再无条件挂载版本面�
   const versions = readFileSync(new URL('../src/components/FileVersionPanel.tsx', import.meta.url), 'utf8');
 
   assert.match(md, /fileContext\?: DeliverableContext/u);
-  assert.match(md, /<FileLink path=\{path\} context=\{fileContext\}/u);
+  assert.match(md, /<FileLink path=\{path\} kind=\{deliverableKind\(path\)\} context=\{fileContext\}/u);
   assert.match(cards, /const fileContext = useMemo.*messageId: entry\.messageEventId, turnId: entry\.turnId/u);
   assert.match(cards, /<AnswerProse .*fileContext=\{fileContext\}/u);
   assert.match(deliverable, /failure\?\.reason === "missing" && failure\.hasHistoryHint/u);
@@ -192,4 +192,121 @@ test('前后台 Markdown 链接解析一致（含中文、空格、括号、换�
   assert.ok(!backendRefs.includes('nested-ignored.mp4'), '已解析链接标签内的行内代码不应独立提取');
   assert.ok(!backendRefs.some(item => item.includes('ignored.mp4')), '围栏代码块内链接不应被提取');
   assert.ok(!backendRefs.some(item => item.endsWith('(归档')), '路径不应在第一个右括号处截断');
+});
+
+test('普通文本、列表、表格与行内代码共用识别规则，过滤版本号、代码符号和外链', async () => {
+  const { unified } = await import('unified');
+  const { default: remarkParse } = await import('remark-parse');
+  const { default: remarkGfm } = await import('remark-gfm');
+  const { applyFileRefs } = await import('../src/utils/remarkFileRefs.ts');
+  const { extractMarkdownFileRefs } = await import('../../common/markdown-file-refs.ts');
+  const { findDeliverableReferences, deliverableKind, deliverablePath } = await import('../../common/deliverable.ts');
+
+  const markdown = [
+    '产物目录 build/metalio_s31_wifi_v14/firmware/ 与文件 metalio_s31_wifi_v14.bin 已生成。',
+    '- 列表：`build/meta/app.elf`、app.hex 与 资料/测试报告.pdf',
+    '- Windows：C:\\Users\\Test User\\fw\\demo.bin',
+    '',
+    'build/my fw dir/boot.img',
+    '',
+    '| 文件 | 说明 |',
+    '| --- | --- |',
+    '| A & B/table-cell.map | 映射 |',
+    '| build/out/update.uf2 | 固件 |',
+    '',
+    '[发布说明](docs/发布%20说明.md)',
+    '[固件目录](build/meta/)',
+    '普通文本 boot.map 与 build/meta/app.exe。',
+    'Array.map、arr.map()、`Array.map`、node.js、window.location、v1.2.3、0x0800FC00。',
+    '命令 `git diff -- demo.bin` 与 https://example.com/fw.bin、file:///tmp/fw.bin。',
+    '```',
+    'build/ignored/secret.bin',
+    '```',
+  ].join('\n');
+
+  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown);
+  applyFileRefs(tree);
+  const frontendRefs = [];
+  const walk = node => {
+    if (node.type === 'code' || node.type === 'definition') return;
+    if (node.type === 'link') {
+      const parsed = deliverablePath(node.url.replace(/%(?![0-9A-Fa-f]{2})/gu, '%25'), true);
+      if (parsed) frontendRefs.push(parsed);
+      return;
+    }
+    if (node.type === 'inlineCode') {
+      const parsed = deliverablePath(node.value);
+      if (parsed) frontendRefs.push(parsed);
+      return;
+    }
+    if (node.type === 'text') {
+      const ref = node.data?.hProperties?.['data-file-ref'];
+      if (typeof ref === 'string') frontendRefs.push(ref);
+      return;
+    }
+    node.children?.forEach(walk);
+  };
+  walk(tree);
+
+  const backendRefs = [...extractMarkdownFileRefs(markdown)];
+  assert.deepEqual(frontendRefs, backendRefs);
+  for (const expected of [
+    'build/metalio_s31_wifi_v14/firmware/',
+    'metalio_s31_wifi_v14.bin',
+    'build/meta/app.elf',
+    'app.hex',
+    '资料/测试报告.pdf',
+    'C:\\Users\\Test User\\fw\\demo.bin',
+    'build/my fw dir/boot.img',
+    'A & B/table-cell.map',
+    'build/out/update.uf2',
+    'docs/发布 说明.md',
+    'build/meta/',
+    'boot.map',
+    'build/meta/app.exe',
+  ]) assert.ok(backendRefs.includes(expected), `缺少 ${expected}`);
+  for (const ignored of ['Array.map', 'arr.map', 'v1.2.3', '0x0800FC00', 'demo.bin', 'secret.bin', 'node.js', 'window.location']) {
+    assert.ok(!backendRefs.includes(ignored), `误识别 ${ignored}`);
+  }
+  assert.ok(!backendRefs.some(item => item.includes('example.com') || item.startsWith('file:')));
+  assert.equal(deliverableKind('build/metalio_s31_wifi_v14/firmware/'), 'directory');
+  assert.equal(deliverablePath('Array.map'), undefined);
+  assert.equal(deliverablePath('firmware.map'), 'firmware.map');
+  assert.deepEqual(
+    findDeliverableReferences('产物目录 build/fw/，固件 fw.bin。').map(item => [item.path, item.kind]),
+    [['build/fw/', 'directory'], ['fw.bin', 'file']],
+  );
+  assert.equal(fileCategory('build/meta/app.elf'), '固件与二进制');
+  assert.equal(fileTypeLabel('metalio_s31.bin'), 'BIN 二进制文件');
+  assert.equal(fileTypeLabel('boot.elf'), 'ELF 固件');
+});
+
+test('流式输出不生成文件链接，目录与文件菜单、复制路径和二进制元数据接入宿主接口', () => {
+  const md = readFileSync(new URL('../src/components/MarkdownRenderer.tsx', import.meta.url), 'utf8');
+  const deliverable = readFileSync(new URL('../src/components/Deliverable.tsx', import.meta.url), 'utf8');
+  const main = readFileSync(new URL('../../electron/main.ts', import.meta.url), 'utf8');
+  const contract = readFileSync(new URL('../../src/shared/contract.ts', import.meta.url), 'utf8');
+
+  assert.match(md, /const interactive = Boolean\(files\) && !streaming;/u);
+  assert.match(md, /const plugins = interactive \? fileRefPlugins : remarkPlugins;/u);
+  assert.match(md, /remarkFileRefs/u);
+  assert.match(md, /data-file-ref/u);
+  assert.match(md, /<FileLink path=\{ref\} kind=\{kind\} context=\{fileContext\}/u);
+
+  assert.match(deliverable, /actions\.openDirectory\(path, context\)/u);
+  assert.match(deliverable, /requestFile\(target, "inspect"\)/u);
+  assert.match(deliverable, /label: "打开目录"/u);
+  assert.match(deliverable, /label: "复制完整路径"/u);
+  assert.match(deliverable, /fileTypeLabel\(name\)/u);
+  assert.match(deliverable, /run\(file, "copyPath", info\.externalGrantId\)/u);
+  assert.match(deliverable, /run\(file, "openDirectory", info\.externalGrantId\)/u);
+  assert.match(deliverable, /info && binary && <div className="file-status"/u);
+
+  assert.match(contract, /export type DeliverableKind = 'file' \| 'directory';/u);
+  assert.match(contract, /'preview' \| 'reveal' \| 'openWith' \| 'inspect' \| 'openDirectory' \| 'copyPath'/u);
+  assert.match(main, /action === 'inspect'/u);
+  assert.match(main, /action === 'copyPath'\) clipboard\.writeText\(file\.target\)/u);
+  assert.match(main, /action === 'openDirectory'/u);
+  assert.match(main, /if \(file\.kind !== 'directory'\)/u);
+  assert.match(main, /shell\.openPath\(file\.target\)/u);
 });

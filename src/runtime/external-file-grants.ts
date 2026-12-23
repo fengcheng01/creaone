@@ -89,6 +89,7 @@ export class ExternalFileGrantStore {
     return {
       target: grant.canonicalPath,
       stat: stat!,
+      kind: 'file',
       externalGrantId: grant.grantId,
       externalReadOnly: true,
     };

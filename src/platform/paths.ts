@@ -276,9 +276,16 @@ export function classifyExternalFilePath(input: string, protectedHome: string): 
   return 'selectable';
 }
 
-export function resolveSessionFile(rootPath: string | null, home: string, sessionId: string, input: string) {
+export function resolveSessionEntry(rootPath: string | null, home: string, sessionId: string, input: string) {
   const target = sessionFileTarget(rootPath, home, sessionId, input);
   const stat = fileInfo(target);
-  if (!stat?.isFile()) throw new ApiError(40401, '文件不存在或已移动');
-  return { target, stat };
+  if (stat?.isFile()) return { target, stat, kind: 'file' as const };
+  if (stat?.isDirectory()) return { target, stat, kind: 'directory' as const };
+  throw new ApiError(40401, '文件不存在或已移动');
+}
+
+export function resolveSessionFile(rootPath: string | null, home: string, sessionId: string, input: string) {
+  const entry = resolveSessionEntry(rootPath, home, sessionId, input);
+  if (entry.kind !== 'file') throw new ApiError(40401, '文件不存在或已移动');
+  return { target: entry.target, stat: entry.stat };
 }

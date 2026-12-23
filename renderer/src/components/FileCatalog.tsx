@@ -1,6 +1,6 @@
 import { Select } from "./ui/Select";
 import { useEffect, useMemo, useState } from "react";
-import { HardDrive, History, File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FileVideo, FolderOpen, RefreshCw, Search } from "lucide-react";
+import { Binary, HardDrive, History, File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FileVideo, FolderOpen, RefreshCw, Search } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileCatalog } from "../types/contract";
@@ -12,7 +12,7 @@ import { VersionStoragePanel } from "./VersionTools";
 import { FileLink, useExternalAction } from "./Deliverable";
 
 const labels = { created: "新建", modified: "修改", export: "导出", mentioned: "提及" };
-const icons = { 文档: FileText, 代码: FileCode2, 表格: FileSpreadsheet, 图片: FileImage, 视频: FileVideo, 安装包与压缩包: FileArchive, 其他: File };
+const icons = { 文档: FileText, 代码: FileCode2, 表格: FileSpreadsheet, 图片: FileImage, 视频: FileVideo, 固件与二进制: Binary, 安装包与压缩包: FileArchive, 其他: File };
 const date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const pageSize = 40;
 
