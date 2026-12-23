@@ -265,14 +265,10 @@ jobs:
           $exe = Join-Path $installDir 'CreaOne.exe'
           if (-not (Test-Path $exe)) { throw '候选升级安装后未找到 CreaOne.exe' }
           $fresh = Join-Path $env:RUNNER_TEMP 'creaone-first-start'
-          node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION --data-dir $fresh \
-            --seed-only --report qa-tmp/reports/first-start-win32-x64.json
-          node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 \
-            --report qa-tmp/reports/stage-acceptance-win32-x64.json -- \
-            node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION \
-            --data-dir (Join-Path $env:RUNNER_TEMP 'creaone-legacy-data') --expect-legacy $env:PREVIOUS_VERSION \
-            --upgrade-from-version $env:PREVIOUS_VERSION \
-            --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
+          $legacy = Join-Path $env:RUNNER_TEMP 'creaone-legacy-data'
+          node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION --data-dir $fresh --seed-only --report qa-tmp/reports/first-start-win32-x64.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 --report qa-tmp/reports/stage-acceptance-win32-x64.json -- node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION --data-dir $legacy --expect-legacy $env:PREVIOUS_VERSION --upgrade-from-version $env:PREVIOUS_VERSION --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
       - name: macOS 真实启动候选包
         if: matrix.target == 'mac'
         shell: bash

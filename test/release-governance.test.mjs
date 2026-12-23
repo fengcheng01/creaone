@@ -627,6 +627,17 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
   assert.match(validationText, /name: creaone-validation-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.sha \}\}/u);
   assert.doesNotMatch(validationText, /electron-builder|dist:(?:win|mac)|CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
 
+  for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml']) {
+    const workflow = parse(readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8'));
+    for (const job of Object.values(workflow.jobs)) {
+      for (const step of job.steps ?? []) {
+        if (step.shell !== 'pwsh' || typeof step.run !== 'string') continue;
+        assert.doesNotMatch(step.run, /\\\r?\n/u,
+          `${file} 的 PowerShell 步骤「${step.name}」必须使用 PowerShell 续行或写成单行，反斜杠续行会导致解析失败`);
+      }
+    }
+  }
+
   const candidateText = readFileSync(
     new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8');
   assert.match(candidateText, /release-package-layout\.mjs resources/u);
