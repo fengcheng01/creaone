@@ -35,6 +35,7 @@ jobs:
       platform: ${{ steps.plan.outputs.platform }}
       node_tests: ${{ steps.plan.outputs.node_tests }}
       renderer_tests: ${{ steps.plan.outputs.renderer_tests }}
+      platform_tests: ${{ steps.plan.outputs.platform_tests }}
       changed_files: ${{ steps.plan.outputs.changed_files }}
       scheduled: ${{ steps.plan.outputs.scheduled }}
     steps:
@@ -56,6 +57,7 @@ jobs:
               echo "docs_only=false"
               echo "full=true"
               echo "platform=true"
+              echo "platform_tests=[]"
               echo "node_tests=[]"
               echo "renderer_tests=[]"
             } >> "$GITHUB_OUTPUT"
@@ -157,9 +159,18 @@ jobs:
       - name: Windows/macOS 专项测试
         timeout-minutes: 15
         shell: bash
+        env:
+          PLATFORM_TESTS_JSON: ${{ needs.plan.outputs.platform_tests }}
         run: |
-          tests="test/pi-adapter.test.mjs test/acp-adapter.test.mjs test/database-writer.test.mjs test/package-cancel-cleanup.test.mjs test/window-appearance.test.mjs test/windows-stability.test.mjs test/packaging-update.test.mjs"
-          node scripts/run-stage.mjs --stage test --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-test-${{ runner.os }}.json" -- node --test $tests
+          tests=()
+          while IFS= read -r test_file; do
+            tests+=("$test_file")
+          done < <(node -e 'const tests = JSON.parse(process.env.PLATFORM_TESTS_JSON || "[]"); for (const test of tests) console.log(test);')
+          if [[ ${#tests[@]} -eq 0 ]]; then
+            echo "变更计划未选择任何跨平台专项测试，拒绝把空测试集视为通过" >&2
+            exit 1
+          fi
+          node scripts/run-stage.mjs --stage test --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-test-${{ runner.os }}.json" -- node --test "${tests[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

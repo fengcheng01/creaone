@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CdpClient, waitFor,
 } from '../scripts/acceptance-timeout.mjs';
+import { diagnosticTail, redactDiagnosticText } from '../scripts/acceptance-diagnostics.mjs';
 
 class OpenSocket extends EventTarget {
   constructor() {
@@ -85,6 +86,20 @@ test('CDP WebSocket 握手和单次调用都有独立超时', async () => {
   client.close();
 });
 
+test('启动诊断只保留尾部并脱敏令牌、密码和 Bearer 凭据', () => {
+  const text = diagnosticTail(
+    '前文\n' +
+    '{"token":"json-secret","password":"password-secret"}\n' +
+    'api_key=query-secret\n' +
+    'Authorization: Bearer bearer-secret\n',
+    180,
+  );
+  assert.doesNotMatch(text, /json-secret|password-secret|query-secret|bearer-secret/u);
+  assert.match(text, /\[REDACTED\]/u);
+  assert.equal(redactDiagnosticText('x'.repeat(200)), 'x'.repeat(200));
+  assert.match(diagnosticTail('a'.repeat(100) + 'tail', 12), /已截断 92 字符/u);
+});
+
 test('调试端口只接受连接不返回数据时及时写失败报告并清理测试进程',
   { skip: process.platform !== 'darwin' }, t => {
     const directory = mkdtempSync(join(tmpdir(), 'creaone-acceptance-hang-'));
@@ -99,6 +114,10 @@ test('调试端口只接受连接不返回数据时及时写失败报告并清�
     const executable = join(directory, 'hung-debug-server');
     const pidFile = join(directory, 'pid');
     const report = join(directory, 'failed-report.json');
+    const crashDirectory = join(directory, 'user-data-1.3.6-full', 'logs');
+    mkdirSync(crashDirectory, { recursive: true });
+    writeFileSync(join(crashDirectory, 'main-crash.log'),
+      '{"event":"probe","token":"crash-secret","status":"before-timeout"}\n');
     writeFileSync(source, `
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -134,6 +153,10 @@ int main(int argc, char **argv) {
       listen(server, 1) != 0) return 2;
   int client = accept(server, NULL, NULL);
   if (client < 0) return 3;
+  fprintf(stdout, "fake stdout api_key=stdout-secret\\n");
+  fflush(stdout);
+  fprintf(stderr, "fake stderr Authorization: Bearer process-secret\\n");
+  fflush(stderr);
   for (;;) pause();
 }
 `);
@@ -158,8 +181,29 @@ int main(int argc, char **argv) {
     assert.equal(failed.status, 'failed');
     assert.equal(failed.failedCheck, 'packaged-startup');
     assert.match(failed.firstError, /Electron 调试页面超时/u);
+    assert.ok(failed.diagnostics);
     assert.ok(existsSync(pidFile), `假应用未启动：${result.stdout}\n${result.stderr}`);
     pid = Number(readFileSync(pidFile, 'utf8').trim());
     assert.ok(pid > 0);
+    assert.equal(failed.diagnostics.process.pid, pid);
+    assert.equal(failed.diagnostics.process.alive, true);
+    assert.match(failed.diagnostics.process.stdout, /api_key=\[REDACTED\]/u);
+    assert.match(failed.diagnostics.process.stderr, /Authorization:\s*\[REDACTED\]/u);
+    assert.doesNotMatch(result.stderr, /stdout-secret|process-secret/u);
+    assert.ok(failed.diagnostics.cdp.attempts > 0);
+    assert.match(failed.diagnostics.cdp.endpoint, /\/json\/list$/u);
+    assert.equal(failed.diagnostics.cdp.connected, false);
+    assert.ok(failed.diagnostics.cdp.lastError);
+    if (process.platform === 'darwin') {
+      assert.equal(failed.diagnostics.keychain.mode, 'mock');
+      assert.deepEqual(failed.diagnostics.keychain.launchArgs, ['--use-mock-keychain']);
+    } else {
+      assert.equal(failed.diagnostics.keychain.mode, 'not-applicable');
+    }
+    const crash = failed.diagnostics.crashLogs.files.find(file => file.name === 'main-crash.log');
+    assert.equal(crash.exists, true);
+    assert.match(crash.tail, /"token":"\[REDACTED\]"/u);
+    assert.doesNotMatch(JSON.stringify(failed.diagnostics), /crash-secret|stdout-secret|process-secret/u);
+    assert.match(result.stderr, /启动诊断：/u);
     assert.throws(() => process.kill(pid, 0), error => error.code === 'ESRCH');
   });

@@ -303,6 +303,21 @@ test('主 Agent 提前退出：轮次结果等本轮 Worker 全部落定后只�
   assert.equal(failedWorker.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w1', status: 'failed' } }), undefined);
   assert.deepEqual(failedWorker.accept('task_completed', { sessionId: 's1', turnId: 't3', task: { id: 'w2', status: 'completed' } }),
     { key: 'turn:t3', outcome: 'failed', sessionId: 's1' });
+  // 主轮在异步落盘期间，Worker 可以全部先于 turn_completed 落定。
+  // 终态仍携带 awaitingWorkers，说明主 Agent 退出时确实尚未收齐，失败不能被提前删除。
+  const settledBeforeTerminal = new TaskResultTracker();
+  settledBeforeTerminal.accept('task_dispatched', { sessionId: 's1', turnId: 't7', task: { id: 'bad' } });
+  settledBeforeTerminal.accept('task_dispatched', { sessionId: 's1', turnId: 't7', task: { id: 'slow' } });
+  assert.equal(settledBeforeTerminal.accept('task_completed', {
+    sessionId: 's1', turnId: 't7', task: { id: 'bad', status: 'failed' },
+  }), undefined);
+  assert.equal(settledBeforeTerminal.accept('task_completed', {
+    sessionId: 's1', turnId: 't7', task: { id: 'slow', status: 'completed' },
+  }), undefined);
+  assert.deepEqual(settledBeforeTerminal.accept('turn_completed', {
+    sessionId: 's1', turnId: 't7', finishReason: 'stop', awaitingWorkers: true,
+  }), { key: 'turn:t7', outcome: 'failed', sessionId: 's1' },
+  '主轮退出时尚有 Worker，随后全部落定的失败仍必须进入最终汇总');
   // 主轮结束前就已失败的 Worker 同样计入：提前退出的主 Agent 没有汇总过这次失败。
   const earlyFailure = new TaskResultTracker();
   earlyFailure.accept('task_dispatched', { sessionId: 's1', turnId: 't6', task: { id: 'bad' } });

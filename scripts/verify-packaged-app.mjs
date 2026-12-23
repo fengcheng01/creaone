@@ -11,6 +11,9 @@ import { startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs'
 import {
   CdpClient, completesWithin, createDeadline, remainingTime, waitFor,
 } from './acceptance-timeout.mjs';
+import {
+  collectCrashDiagnostics, collectKeychainDiagnostics, diagnosticTail, redactDiagnosticText,
+} from './acceptance-diagnostics.mjs';
 
 function option(name, fallback) {
   const index = process.argv.indexOf('--' + name);
@@ -48,9 +51,23 @@ let child;
 let cdp;
 let fake;
 let appPort;
+let userDataDirectory;
+let activeSession;
 const childProcesses = new Set();
 let activeCheck = 'packaged-startup';
 const startedAt = new Date();
+const startupDiagnostics = {
+  output: { stdout: '', stderr: '' },
+  cdp: {
+    endpoint: null,
+    attempts: 0,
+    lastStatus: null,
+    lastError: null,
+    lastTargetCount: null,
+    lastTargetTypes: [],
+    connected: false,
+  },
+};
 
 function record(name, detail = '') {
   activeCheck = name;
@@ -74,14 +91,25 @@ function trackProcess(processHandle) {
 
 async function launch() {
   await mkdir(dataDirectory, { recursive: true });
-  const userData = join(dataDirectory, '..', 'user-data-' + version + '-' + (seedOnly ? 'seed' : 'full'));
+  userDataDirectory = resolve(
+    join(dataDirectory, '..', 'user-data-' + version + '-' + (seedOnly ? 'seed' : 'full')),
+  );
   const debugDeadline = createDeadline(debugTimeoutMs, 'Electron 调试启动');
   appPort = await freePort();
   const keychainIsolationArgs = process.platform === 'darwin' ? ['--use-mock-keychain'] : [];
+  startupDiagnostics.cdp.endpoint = `http://127.0.0.1:${appPort}/json/list`;
+  startupDiagnostics.cdp.attempts = 0;
+  startupDiagnostics.cdp.lastStatus = null;
+  startupDiagnostics.cdp.lastError = null;
+  startupDiagnostics.cdp.lastTargetCount = null;
+  startupDiagnostics.cdp.lastTargetTypes = [];
+  startupDiagnostics.cdp.connected = false;
+  startupDiagnostics.output.stdout = '';
+  startupDiagnostics.output.stderr = '';
   child = trackProcess(spawn(executable, [
     `--remote-debugging-port=${appPort}`,
     ...keychainIsolationArgs,
-    `--user-data-dir=${userData}`,
+    `--user-data-dir=${userDataDirectory}`,
     '--no-first-run',
     '--disable-background-networking',
   ], {
@@ -94,23 +122,51 @@ async function launch() {
     windowsHide: true,
     detached: process.platform !== 'win32',
   }));
-  let stderr = '';
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    startupDiagnostics.output.stdout = (startupDiagnostics.output.stdout + chunk).slice(-32_000);
+  });
+  child.stderr.setEncoding('utf8').on('data', chunk => {
+    startupDiagnostics.output.stderr = (startupDiagnostics.output.stderr + chunk).slice(-32_000);
+  });
   const exited = Promise.withResolvers();
   let exitInfo;
   exited.promise.then(value => { exitInfo = value; });
   child.once('exit', (code, signal) => exited.resolve({ code, signal }));
   const target = await waitFor('Electron 调试页面', async ({ signal }) => {
-    if (exitInfo) throw new Error(stderr || `应用提前退出：code=${exitInfo.code} signal=${exitInfo.signal}`);
-    const response = await fetch(`http://127.0.0.1:${appPort}/json/list`, { signal });
-    if (!response.ok) throw new Error(`调试页面列表返回 HTTP ${response.status}`);
-    const targets = await response.json();
-    return targets.find(item => item.type === 'page' && item.webSocketDebuggerUrl);
+    startupDiagnostics.cdp.attempts += 1;
+    if (exitInfo) {
+      throw new Error(
+        startupDiagnostics.output.stderr || `应用提前退出：code=${exitInfo.code} signal=${exitInfo.signal}`,
+      );
+    }
+    try {
+      const response = await fetch(startupDiagnostics.cdp.endpoint, { signal });
+      startupDiagnostics.cdp.lastStatus = response.status;
+      if (!response.ok) throw new Error(`调试页面列表返回 HTTP ${response.status}`);
+      const targets = await response.json();
+      startupDiagnostics.cdp.lastTargetCount = targets.length;
+      startupDiagnostics.cdp.lastTargetTypes = targets.map(item => String(item.type || 'unknown'));
+      startupDiagnostics.cdp.lastError = null;
+      return targets.find(item => item.type === 'page' && item.webSocketDebuggerUrl);
+    } catch (error) {
+      startupDiagnostics.cdp.lastError = redactDiagnosticText(
+        error instanceof Error ? error.message : String(error),
+      );
+      throw error;
+    }
   }, remainingTime(debugDeadline, 'Electron 调试页面'));
   cdp = new CdpClient(target.webSocketDebuggerUrl, {
     handshakeTimeoutMs: remainingTime(debugDeadline, 'CDP WebSocket 握手'),
   });
-  await cdp.ready;
+  try {
+    await cdp.ready;
+    startupDiagnostics.cdp.connected = true;
+  } catch (error) {
+    startupDiagnostics.cdp.lastError = redactDiagnosticText(
+      error instanceof Error ? error.message : String(error),
+    );
+    throw error;
+  }
   const config = await waitFor('工作台与运行时就绪', async ({ signal }) => {
     const value = await cdp.evaluate(
       'window.creaoneHost ? window.creaoneHost.getRuntimeConfig() : null',
@@ -118,7 +174,38 @@ async function launch() {
     );
     return value?.baseUrl && value?.token ? value : null;
   }, remainingTime(debugDeadline, '工作台与运行时就绪'));
-  return { config, exited, get stderr() { return stderr; } };
+  return {
+    config,
+    exited,
+    get stdout() { return startupDiagnostics.output.stdout; },
+    get stderr() { return startupDiagnostics.output.stderr; },
+  };
+}
+
+async function collectStartupDiagnostics(session, failure) {
+  const alive = Boolean(child?.pid && child.exitCode === null && child.signalCode === null);
+  return {
+    capturedAt: new Date().toISOString(),
+    process: {
+      pid: child?.pid ?? null,
+      alive,
+      exitCode: child?.exitCode ?? null,
+      signalCode: child?.signalCode ?? null,
+      executable: executable ? resolve(executable) : null,
+      userDataDirectory,
+      stdout: diagnosticTail(session?.stdout ?? startupDiagnostics.output.stdout),
+      stderr: diagnosticTail(session?.stderr ?? startupDiagnostics.output.stderr),
+    },
+    cdp: {
+      ...startupDiagnostics.cdp,
+      connected: Boolean(cdp) && startupDiagnostics.cdp.connected,
+      lastError: startupDiagnostics.cdp.lastError || redactDiagnosticText(
+        failure instanceof Error ? failure.message : String(failure),
+      ),
+    },
+    keychain: collectKeychainDiagnostics(),
+    crashLogs: await collectCrashDiagnostics(userDataDirectory),
+  };
 }
 
 async function stopApp(session) {
@@ -425,7 +512,7 @@ async function fullAcceptance(session, client) {
 
 try {
   if (!dataDirectory) throw new Error('需要 --data-dir');
-  const session = await launch();
+  const session = activeSession = await launch();
   const client = apiClient(session.config);
   if (seedOnly) await seed(session, client);
   else await fullAcceptance(session, client);
@@ -443,6 +530,20 @@ try {
   await mkdir(resolve(reportPath, '..'), { recursive: true });
   await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
 } catch (error) {
+  const firstError = redactDiagnosticText(
+    error instanceof Error ? error.stack || error.message : String(error),
+  );
+  let diagnostics;
+  try {
+    diagnostics = await collectStartupDiagnostics(activeSession, error);
+  } catch (diagnosticError) {
+    diagnostics = {
+      capturedAt: new Date().toISOString(),
+      collectionError: redactDiagnosticText(
+        diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError),
+      ),
+    };
+  }
   const report = {
     schemaVersion: 1,
     platform: process.platform,
@@ -454,11 +555,13 @@ try {
     completedAt: new Date().toISOString(),
     checks,
     failedCheck: activeCheck,
-    firstError: error instanceof Error ? error.stack || error.message : String(error),
+    firstError,
+    diagnostics,
   };
   await mkdir(resolve(reportPath, '..'), { recursive: true });
   await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n').catch(() => {});
-  console.error(report.firstError);
+  console.error(firstError);
+  console.error('启动诊断：\n' + JSON.stringify(diagnostics, null, 2));
   process.exitCode = 1;
 } finally {
   cdp?.close();

@@ -16,6 +16,9 @@ import { macAppDirectory, stageCandidateInput } from '../scripts/release-package
 import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
 import { firstFailure, parseArgs } from '../scripts/run-stage.mjs';
 import { stabilityTargets, verifyStabilityEvidence } from '../scripts/stability-evidence.mjs';
+import {
+  fetchReleaseCiResult, requiredReleaseCiJobs, verifyReleaseCi,
+} from '../scripts/verify-release-ci.mjs';
 import { verifyManifest } from '../scripts/verify-release-manifest.mjs';
 
 const VERSION = '1.3.7-test.1';
@@ -545,6 +548,11 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
   assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15']);
   assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15']);
+  assert.match(ci.jobs.plan.outputs.platform_tests, /steps\.plan\.outputs\.platform_tests/u);
+  const platformTests = ci.jobs.platform.steps.find(step => step.name === 'Windows/macOS 专项测试');
+  assert.match(platformTests.env.PLATFORM_TESTS_JSON, /needs\.plan\.outputs\.platform_tests/u);
+  assert.match(platformTests.run, /PLATFORM_TESTS_JSON/u);
+  assert.doesNotMatch(platformTests.run, /test\/pi-adapter\.test\.mjs test\/acp-adapter/u);
 
   const candidateText = readFileSync(
     new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8');
@@ -558,6 +566,7 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   assert.match(candidateText, /security delete-keychain/u);
   assert.match(candidateText, /run-stability\.mjs "qa-tmp\/reports\/stability-\$PLATFORM_KEY\.json"/u);
   assert.doesNotMatch(candidateText, /-- npm run test:stability/u);
+  assert.match(candidateText, /verify-release-ci\.mjs/u);
 
   const stabilityText = readFileSync(new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8');
   assert.match(stabilityText, /creaone-stability-iteration/u);
@@ -571,6 +580,108 @@ test('治理工作流固定 macOS 15、整理候选层级并覆盖真实 Pi 稳�
   assert.match(packagedText, /restore-windows-taskbar\.ps1/u);
   assert.match(packagedText, /artifact-reader-preview/u);
   assert.match(packagedText, /--use-mock-keychain/u);
+  assert.match(packagedText, /collectStartupDiagnostics/u);
+  const diagnosticsText = readFileSync(
+    new URL('../scripts/acceptance-diagnostics.mjs', import.meta.url), 'utf8');
+  assert.match(diagnosticsText, /main-crash\.log/u);
+});
+
+test('候选预检只接受冻结 SHA 在 main 上最新 CI run 的 Linux、Windows、macOS 必需作业全绿', () => {
+  const run = {
+    id: 9001,
+    run_attempt: 2,
+    head_sha: SHA,
+    head_branch: 'main',
+    head_repository: { full_name: REPOSITORY },
+    path: '.github/workflows/ci.yml',
+    event: 'push',
+    status: 'completed',
+    conclusion: 'success',
+    created_at: '2026-12-23T04:00:00Z',
+    html_url: 'https://github.test/run/9001',
+  };
+  const jobs = requiredReleaseCiJobs.map((name, index) => ({
+    id: index + 1, name, status: 'completed', conclusion: 'success',
+  }));
+  assert.deepEqual(verifyReleaseCi({ runs: [run], jobs, sha: SHA, repository: REPOSITORY }), {
+    ok: true,
+    sha: SHA,
+    repository: REPOSITORY,
+    runId: 9001,
+    runAttempt: 2,
+    runUrl: run.html_url,
+    jobs: requiredReleaseCiJobs,
+  });
+
+  const olderSuccess = { ...run, id: 8999, created_at: '2026-12-23T03:00:00Z' };
+  const latestFailure = {
+    ...run, id: 9002, conclusion: 'failure', created_at: '2026-12-23T05:00:00Z',
+  };
+  assert.throws(() => verifyReleaseCi({
+    runs: [olderSuccess, latestFailure], jobs, sha: SHA, repository: REPOSITORY,
+  }), /最新 CI run #9002 未成功/u);
+  assert.throws(() => verifyReleaseCi({
+    runs: [run],
+    jobs: jobs.filter(job => job.name !== 'platform (macos-15)'),
+    sha: SHA,
+    repository: REPOSITORY,
+  }), /缺少必需作业：platform \(macos-15\)/u);
+  assert.throws(() => verifyReleaseCi({
+    runs: [run],
+    jobs: jobs.map(job => job.name === 'quick' ? { ...job, conclusion: 'failure' } : job),
+    sha: SHA,
+    repository: REPOSITORY,
+  }), /必需 CI 作业未通过：quick/u);
+  assert.throws(() => verifyReleaseCi({
+    runs: [{ ...run, head_sha: 'b'.repeat(40) }],
+    jobs,
+    sha: SHA,
+    repository: REPOSITORY,
+  }), /没有对应的 CI push run/u);
+  assert.throws(() => verifyReleaseCi({
+    runs: [{ ...run, head_branch: 'feature' }],
+    jobs,
+    sha: SHA,
+    repository: REPOSITORY,
+  }), /没有对应的 CI push run/u);
+});
+
+test('候选 CI 门禁按精确 SHA 查询 main run，并读取最新 attempt 的作业结果', async () => {
+  const run = {
+    id: 9001,
+    run_attempt: 3,
+    head_sha: SHA,
+    head_branch: 'main',
+    head_repository: { full_name: REPOSITORY },
+    path: '.github/workflows/ci.yml',
+    event: 'push',
+    status: 'completed',
+    conclusion: 'success',
+    created_at: '2026-12-23T04:00:00Z',
+  };
+  const jobs = requiredReleaseCiJobs.map((name, index) => ({
+    id: index + 1, name, status: 'completed', conclusion: 'success',
+  }));
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    const body = url.includes('/actions/workflows/ci.yml/runs')
+      ? { total_count: 1, workflow_runs: [run] }
+      : { total_count: jobs.length, jobs };
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const result = await fetchReleaseCiResult({
+    sha: SHA,
+    repository: REPOSITORY,
+    token: 'test-token',
+    fetchImpl,
+  });
+  assert.equal(result.runAttempt, 3);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].url, new RegExp(`/workflows/ci\\.yml/runs\\?head_sha=${SHA}&per_page=100&page=1$`, 'u'));
+  assert.match(calls[1].url, /\/actions\/runs\/9001\/attempts\/3\/jobs\?per_page=100&page=1$/u);
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer test-token');
+  assert.equal(calls[0].options.headers['X-GitHub-Api-Version'], '2022-11-28');
 });
 
 test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 run', () => {
@@ -610,7 +721,7 @@ test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 
 
 test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或构建配置回退全量', () => {
   assert.deepEqual(planCi(['docs/RELEASE.md']), {
-    docsOnly: true, full: false, platform: false, tests: [],
+    docsOnly: true, full: false, platform: false, tests: [], platformTests: [],
     changed: ['docs/RELEASE.md'], reason: '仅文档变更',
   });
   const adapter = planCi(['src/runtime/harnesses/pi-adapter.ts']);
@@ -621,6 +732,19 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(planCi(['src/runtime/new-subsystem.ts']).full, true);
   assert.equal(planCi(['package-lock.json']).full, true);
   assert.equal(planCi(['electron-builder.yml']).platform, true);
+  assert.ok(planCi(['electron-builder.yml']).platformTests.includes('test/autonomous-collaboration-runtime.test.mjs'));
+  assert.ok(planCi(['electron-builder.yml']).platformTests.includes('test/release-governance.test.mjs'));
+  const autonomous = planCi(['src/runtime/orchestrator.ts']);
+  assert.equal(autonomous.platform, true);
+  assert.ok(autonomous.platformTests.includes('test/autonomous-orchestrator.test.mjs'));
+  assert.ok(autonomous.platformTests.includes('test/autonomous-collaboration-runtime.test.mjs'));
+  const router = planCi(['src/runtime/harnesses/session-router.ts']);
+  assert.equal(router.platform, true);
+  assert.deepEqual(router.platformTests, [
+    'test/autonomous-collaboration-runtime.test.mjs',
+    'test/session-router.test.mjs',
+  ]);
+  assert.equal(planCi(['test/release-governance.test.mjs']).platform, true);
   assert.equal(planCi(['docs/example.js']).full, true);
 });
 
@@ -674,6 +798,7 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
     /DRY_RUN/u);
 
   const candidate = workflowText('release-candidate.yml');
+  const candidateWorkflow = parse(candidate);
   const candidateSign = candidate.slice(candidate.indexOf('  sign-candidate-manifest:'),
     candidate.indexOf('  assemble:'));
   assert.equal((candidate.match(/\$\{\{ secrets\.CREAONE_UPDATE_SIGNING_PRIVATE_KEY \}\}/g) || []).length, 1);
@@ -683,4 +808,13 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   assert.match(candidate, /name: candidate-input-\$\{\{ matrix\.key \}\}\n\s+overwrite: true/u);
   assert.match(candidate, /pattern: candidate-input-\*/u);
   assert.doesNotMatch(candidate, /candidate-input-\$\{\{ matrix\.key \}\}-\$\{\{ github\.run_attempt \}\}/u);
+  const preflightNames = candidateWorkflow.jobs.preflight.steps.map(step => step.name);
+  assert.ok(
+    preflightNames.indexOf('验证冻结 SHA 的 Linux、Windows、macOS CI 全部通过')
+      > preflightNames.indexOf('验证版本、main 可追溯性与精确 SHA'),
+  );
+  assert.ok(
+    preflightNames.indexOf('验证冻结 SHA 的 Linux、Windows、macOS CI 全部通过')
+      < preflightNames.indexOf('确定上一正式版'),
+  );
 });

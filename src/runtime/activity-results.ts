@@ -53,13 +53,18 @@ export class TaskResultTracker {
   }
 
   /** 主轮结束：本轮仍有未落定的 Worker 时先挂起，最后一个 Worker 落定时再汇总。 */
-  private settleTurn(sessionId: string, turnId: string, outcome: 'completed' | 'failed'): TaskResultSignal | undefined {
+  private settleTurn(
+    sessionId: string,
+    turnId: string,
+    outcome: 'completed' | 'failed',
+    awaitingWorkers: boolean,
+  ): TaskResultSignal | undefined {
     const key = this.turnKey(sessionId, turnId);
     const signal: TaskResultSignal = { key: 'turn:' + turnId, outcome, sessionId };
     const workers = this.turnWorkers.get(key);
     if (!workers?.pending.size) {
       this.turnWorkers.delete(key);
-      return signal;
+      return awaitingWorkers && workers?.failed ? { ...signal, outcome: 'failed' } : signal;
     }
     // 用户已停止：本轮不再汇总，等 Worker 落定后静默清理。
     if (workers.stopped) return undefined;
@@ -75,9 +80,14 @@ export class TaskResultTracker {
     if (!workers?.pending.delete(taskId)) return undefined;
     workers.failed ||= status === 'failed';
     if (workers.pending.size) return undefined;
-    this.turnWorkers.delete(key);
-    // Worker 先于主轮全部落定时记录随之移除：之后主轮自己收口，结果以主 Agent 为准。
-    return workers.deferred ? (workers.failed ? { ...workers.deferred, outcome: 'failed' } : workers.deferred) : undefined;
+    if (workers.deferred) {
+      this.turnWorkers.delete(key);
+      return workers.failed ? { ...workers.deferred, outcome: 'failed' } : workers.deferred;
+    }
+    // 主轮终态在异步落盘后才发布。Worker 可能恰好在这段窗口内全部落定，
+    // 此时必须保留失败结果，供随后带有 awaitingWorkers 标记的主轮终态汇总。
+    if (workers.stopped) this.turnWorkers.delete(key);
+    return undefined;
   }
 
   private rememberFinishedTurn(turnId: string) {
@@ -93,13 +103,18 @@ export class TaskResultTracker {
       if (this.finishedTurns.has(event.turnId)) return undefined;
       this.rememberFinishedTurn(event.turnId);
       if (event.finishReason === 'aborted') return undefined;
-      return this.settleTurn(event.sessionId, event.turnId, event.stepLimitReached ? 'failed' : 'completed');
+      return this.settleTurn(
+        event.sessionId,
+        event.turnId,
+        event.stepLimitReached ? 'failed' : 'completed',
+        event.awaitingWorkers === true,
+      );
     }
     if (type === 'turn_error') {
       const event = data as StreamEvents['turn_error'];
       if (event.recoverable || this.finishedTurns.has(event.turnId)) return undefined;
       this.rememberFinishedTurn(event.turnId);
-      return this.settleTurn(event.sessionId, event.turnId, 'failed');
+      return this.settleTurn(event.sessionId, event.turnId, 'failed', false);
     }
     if (type === 'task_dispatched') {
       const event = data as StreamEvents['task_dispatched'];
