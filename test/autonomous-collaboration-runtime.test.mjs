@@ -172,7 +172,7 @@ test('手动引擎池为空时即使不选单 Agent 也真正进入单 Agent 模
 test('运行期改设置只影响后续消息：排队消息回读入队时冻结的快照，编辑正文不替换快照', { timeout: 40_000 }, async t => {
   const requests = [];
   const release = Promise.withResolvers();
-  const { api, route, waitTerminal } = await setup(t, {
+  const { api, route, live } = await setup(t, {
     respond: async ({ body, write }) => {
       if (!isMaster(body)) return false;
       requests.push(body);
@@ -180,6 +180,8 @@ test('运行期改设置只影响后续消息：排队消息回读入队时冻�
       return simpleMaster(write);
     },
   });
+  const background = await live();
+  t.after(() => background.stop());
   const started = await api(route + '/messages', 'POST', { content: '第一轮', collaborationMode: 'parallel' });
   await until(() => requests.length === 1);
   // 第一轮运行中把两条消息排队：一条沿用设置默认模式，一条显式单 Agent。
@@ -196,19 +198,25 @@ test('运行期改设置只影响后续消息：排队消息回读入队时冻�
   // 运行期改设置：只影响之后新提交的消息。
   await api('/orchestration/profile', 'PATCH', { autonomous: { defaultMode: 'single', maxConcurrency: 1 } });
   release.resolve();
-  assert.equal((await waitTerminal(started.turnId)).type, 'turn_completed');
+  await waitTerminalEvents(background, started.turnId);
   assert.match(requests[0].messages[0].content, /本轮优先并行.*2-4 个 Worker/u, '第一轮按受理时的 parallel/4 执行');
-  await until(() => requests.length >= 3, 20_000);
+  await until(() => requests.length >= 3
+    && background.events.filter(event => event.type === 'turn_started').length >= 3, 20_000);
+  const queuedTurnIds = background.events
+    .filter(event => event.type === 'turn_started' && event.data.turnId !== started.turnId)
+    .map(event => event.data.turnId);
+  assert.equal(queuedTurnIds.length, 2);
   // 队首在入队时冻结的是 auto/并发 4，不受之后改成 single/1 的影响。
   assert.ok(toolNames(requests[1]).includes('orchestrator_dispatch_task'), '队列项沿用入队时的模式');
   assert.match(requests[1].messages[0].content, /并发上限 4/u);
   assert.ok(requests[1].messages.some(message => message.role === 'user' && message.content.includes('排队正文已修改')));
   assert.ok(!toolNames(requests[2]).includes('spawn_subagent'), '显式单 Agent 的队列项按自己的选择执行');
   assert.match(requests[2].messages[0].content, /用户已选择单 Agent/u);
+  for (const turnId of queuedTurnIds) await waitTerminalEvents(background, turnId);
   await until(async () => (await api(route + '/queue')).items.length === 0, 20_000);
   // 之后新提交的消息才使用新的默认设置。
   const latest = await api(route + '/messages', 'POST', { content: '设置修改后的新消息' });
-  assert.equal((await waitTerminal(latest.turnId)).type, 'turn_completed');
+  await waitTerminalEvents(background, latest.turnId);
   assert.match(requests.at(-1).messages[0].content, /单 Agent 模式：用户已选择单 Agent/u);
 });
 

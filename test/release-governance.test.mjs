@@ -620,7 +620,8 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
     ['windows-latest', 'macos-15']);
   assert.deepEqual(validation.jobs.stability.strategy.matrix.include.map(item => item.os),
     ['windows-latest', 'macos-15']);
-  assert.match(validationText, /npm test/u);
+  assert.match(validationText, /run-full-tests\.mjs --timeout-ms 180000/u);
+  assert.match(validationText, /npm run test:renderer/u);
   assert.match(validationText, /run-stability\.mjs "qa-tmp\/reports\/stability-\$\{\{ matrix\.key \}\}\.json"/u);
   assert.match(validationText, /verify-release-validation\.mjs finalize/u);
   assert.match(validationText, /name: creaone-validation-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.sha \}\}/u);

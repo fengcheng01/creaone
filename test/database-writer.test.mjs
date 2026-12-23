@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { Store } from '../src/storage/db.ts';
+import { isSqliteBusyError } from '../src/storage/database-connection.ts';
 import { persistentPermissionGate } from '../src/runtime/permission-gate.ts';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 
@@ -171,14 +172,35 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
   const wsDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-router-ws-')));
   const store = new Store(home);
   const locker = new DatabaseSync(join(home, 'creaone.sqlite'));
-  const writer = new DatabaseWriter(home, { busyTimeoutMs: 50, maxWaitMs: 10_000 });
+  const busyEvents = [];
+  const writer = new DatabaseWriter(home, {
+    busyTimeoutMs: 50,
+    maxWaitMs: 10_000,
+    onBusy: event => {
+      busyEvents.push({ ...event, at: Date.now() });
+      if (busyEvents.length > 200) busyEvents.shift();
+    },
+  });
   try {
     const ws = store.createWorkspace({ name: 'lock-router-ws', kind: 'coding', rootPath: wsDir });
     const session = store.createSession({ workspaceId: ws.id, scene: 'coding', title: 'router-lock' });
 
     const sseEvents = [];
+    const stages = [];
     let turnCompletedDbReady = false;
-    const turnCompletedSignal = Promise.withResolvers();
+    const turnTerminalSignal = Promise.withResolvers();
+    const mark = name => stages.push({ name, at: new Date().toISOString() });
+    const snapshot = () => JSON.stringify({
+      sseEvents: sseEvents.map(event => ({
+        type: event.type,
+        code: event.data?.code,
+        message: event.data?.message,
+        turnId: event.data?.turnId,
+      })),
+      stages,
+      busyEvents: busyEvents.slice(-30),
+      databaseEvents: store.events(session.id).map(event => ({ type: event.type, id: event.id })),
+    });
     const gate = persistentPermissionGate(
       store,
       (type, data, _replayTurnId, eventId) => {
@@ -199,7 +221,9 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
         const persisted = store.events(session.id);
         turnCompletedDbReady = persisted.some(ev => ev.type === 'turn_completed' && ev.id === eventId)
           && persisted.some(ev => ev.type === 'assistant_message');
-        turnCompletedSignal.resolve();
+      }
+      if (type === 'turn_completed' || type === 'turn_error') {
+        turnTerminalSignal.resolve({ type, data, eventId });
       }
     };
 
@@ -225,27 +249,61 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
       },
       probe: async () => { throw new Error('unused'); },
       run: async (_req, callbacks) => {
+        // 外部连接默认 busy_timeout=0；适配器启动时写入 Worker 可能仍在提交交接事件，
+        // 因此异步退避重试取锁，既不阻塞主线程也不把测试自身的抢锁冲突算成轮次失败。
+        const acquireExclusiveLock = async () => {
+          const deadline = Date.now() + 5_000;
+          for (;;) {
+            let began = false;
+            try {
+              locker.exec('BEGIN EXCLUSIVE');
+              began = true;
+              locker.prepare("INSERT INTO app_settings(key, value_json) VALUES('router_lock', '1')").run();
+              return;
+            } catch (error) {
+              if (began) {
+                try { locker.exec('ROLLBACK'); } catch { /* 事务已结束 */ }
+              }
+              if (!isSqliteBusyError(error)) {
+                stages.push({ name: 'lock_acquire_failed', code: error?.code, errcode: error?.errcode, message: error?.message });
+                throw error;
+              }
+              if (Date.now() >= deadline) {
+                stages.push({ name: 'lock_acquire_timeout', code: error?.code, errcode: error?.errcode, message: error?.message });
+                throw error;
+              }
+              await delay(5);
+            }
+          }
+        };
         callbacks.bind('ext-lock-1');
         callbacks.delivered();
+        mark('adapter_started');
         // 在轮次进行中持有 1.5s 排他写锁，复现实时事件并发落库时的锁竞争压测。
-        locker.exec('BEGIN EXCLUSIVE');
-        locker.prepare("INSERT INTO app_settings(key, value_json) VALUES('router_lock', '1')").run();
+        await acquireExclusiveLock();
         lockHeld = true;
+        mark('lock_acquired');
         const releaseLock = delay(1500).then(() => {
+          mark('lock_release_started');
           locker.exec('COMMIT');
+          mark('lock_released');
           lockHeld = false;
         });
         callbacks.emit('tool_call', { callId: 'c1', toolName: 'read_file', args: { path: 'a.txt' }, riskLevel: 'L1' });
         callbacks.emit('tool_result', { callId: 'c1', toolName: 'read_file', ok: true, summary: 'ok', output: 'hello', durationMs: 5 });
+        mark('approval_requested');
         const approved = await callbacks.approve({
           callId: 'c2', toolName: 'run_shell', riskLevel: 'L3', commandOrPath: 'python3 -c "print(1)"',
           guardrail: 'force_confirm', allowSession: false,
         });
+        mark('approval_resolved');
         assert.equal(approved, true);
         callbacks.emit('tool_call', { callId: 'c2', toolName: 'run_shell', args: { command: 'python3 -c "print(1)"' }, riskLevel: 'L3' });
         callbacks.emit('tool_result', { callId: 'c2', toolName: 'run_shell', ok: true, summary: 'ok', output: '1', durationMs: 8 });
         callbacks.emit('text_delta', { delta: '写锁测试完成' });
+        mark('adapter_waiting_lock_release');
         await releaseLock;
+        mark('adapter_completed');
       },
     };
 
@@ -289,10 +347,12 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
     const started = router.start(session.id, { content: '测试写锁', harnessId: 'pi' });
     await started.ready;
     try {
-      await Promise.race([
-        turnCompletedSignal.promise,
-        delay(8_000).then(() => assert.fail('等待轮次完成 SSE 事件超时')),
+      const terminal = await Promise.race([
+        turnTerminalSignal.promise,
+        delay(15_000).then(() => null),
       ]);
+      assert.ok(terminal, `等待轮次终态超时：${snapshot()}`);
+      assert.equal(terminal.type, 'turn_completed', snapshot());
     } finally {
       clearInterval(monitor);
     }

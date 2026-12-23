@@ -110,7 +110,14 @@ jobs:
         run: node scripts/run-stage.mjs --stage typecheck --platform linux-x64 --report qa-tmp/reports/stage-typecheck-linux-x64.json -- npm run typecheck
       - name: 全量单元测试
         if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.full == 'true'
-        run: node scripts/run-stage.mjs --stage test --platform linux-x64 --report qa-tmp/reports/stage-test-linux-x64.json -- npm test
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage test --platform linux-x64 \
+            --report qa-tmp/reports/stage-test-linux-x64.json -- \
+            node scripts/run-full-tests.mjs --timeout-ms 180000 --concurrency 4 --heartbeat-ms 15000 \
+            --report qa-tmp/reports/full-test-diagnostics-linux-x64.json
+          node scripts/run-stage.mjs --stage renderer-test --platform linux-renderer \
+            --report qa-tmp/reports/stage-renderer-test.json -- npm run test:renderer
       - name: 受影响模块单元测试
         if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.full != 'true'
         shell: bash
