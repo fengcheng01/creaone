@@ -4,6 +4,7 @@ import { basename, join, resolve } from 'node:path';
 import { assetNames, sha256File } from './release-manifest.mjs';
 import { verifyCandidateBundle } from './release-gate.mjs';
 import { verifyStabilityEvidence } from './stability-evidence.mjs';
+import { verifyValidationManifest } from './verify-release-validation.mjs';
 
 function options(argv) {
   return Object.fromEntries(argv.reduce((pairs, value, index, all) => {
@@ -33,7 +34,7 @@ function uniqueByName(files) {
 }
 
 const values = options(process.argv.slice(2));
-for (const key of ['input', 'output', 'version', 'sha', 'run-id', 'repository']) {
+for (const key of ['input', 'output', 'version', 'sha', 'run-id', 'repository', 'validation-run-id']) {
   if (!values[key]) throw new Error(`缺少参数 --${key}`);
 }
 const input = resolve(values.input);
@@ -47,6 +48,17 @@ const acceptanceFiles = [
 ];
 await mkdir(join(output, 'evidence', 'stages'), { recursive: true });
 await mkdir(join(output, 'evidence', 'stability'), { recursive: true });
+
+const validationSource = files.get('validation-manifest.json');
+assert.ok(validationSource, '候选合并缺少发布前验证证据：validation-manifest.json');
+const validation = verifyValidationManifest({
+  manifest: JSON.parse(await readFile(validationSource, 'utf8')),
+  version: values.version,
+  sha: values.sha,
+  repository: values.repository,
+  runId: values['validation-run-id'],
+});
+await copyFile(validationSource, join(output, 'evidence', 'validation-manifest.json'));
 
 for (const name of requiredFiles) {
   const source = files.get(name);
@@ -175,6 +187,12 @@ const candidate = {
   packageVerification,
   stabilityReports,
   stageReports,
+  validation: {
+    runId: validation.runId,
+    runAttempt: validation.runAttempt,
+    runUrl: validation.runUrl,
+    requiredJobs: validation.requiredJobs,
+  },
   ...(timing ? { timing } : {}),
 };
 await writeFile(join(output, 'candidate.json'), JSON.stringify(candidate, null, 2) + '\n');

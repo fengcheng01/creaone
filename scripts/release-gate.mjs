@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { assetNames, sha256File } from './release-manifest.mjs';
 import { verifyStabilityEvidence } from './stability-evidence.mjs';
 import { verifyManifest } from './verify-release-manifest.mjs';
+import { verifyValidationManifest } from './verify-release-validation.mjs';
 import compatibility from '../release-compatibility.json' with { type: 'json' };
 
 const fullSha = /^[a-f0-9]{40}$/u;
@@ -36,6 +37,21 @@ export async function verifyCandidateBundle({
   assert.equal(report.repository, repository, '候选仓库不符');
   assert.ok(!Number.isNaN(Date.parse(report.createdAt)), '候选创建时间无效');
   assert.ok(Date.parse(report.createdAt) <= now.getTime() + 5 * 60_000, '候选创建时间晚于当前时间');
+  assert.ok(report.validation && typeof report.validation === 'object', '候选缺少发布前验证证据');
+  const validationManifest = JSON.parse(await readFile(
+    join(directory, 'evidence', 'validation-manifest.json'), 'utf8'));
+  verifyValidationManifest({
+    manifest: validationManifest,
+    version,
+    sha,
+    repository,
+    runId: report.validation.runId,
+  });
+  assert.equal(Number(report.validation.runAttempt), validationManifest.runAttempt,
+    '候选验证证据 attempt 不一致');
+  assert.equal(report.validation.runUrl, validationManifest.runUrl, '候选验证证据 URL 不一致');
+  assert.deepEqual(report.validation.requiredJobs, validationManifest.requiredJobs,
+    '候选验证证据作业清单不一致');
   assert.equal(Array.isArray(report.acceptance), true, '候选缺少验收记录');
 
   const required = [

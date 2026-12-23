@@ -20,14 +20,15 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 该检查会确认两个环境都有审批与 `main` 分支限制、禁止自审，且私钥没有留在仓库级 secret。检查失败时不要触发候选或正式发布。
 
-## 第一步：生成候选
+## 第一步：冻结 SHA 并完成发布前验证
 
 1. 在 `main` 完成版本提交。`package.json`、`package-lock.json` 的 `version` 和 `packages[""].version` 必须一致。
 2. 记录该提交的完整 40 位 SHA。之后任何代码、依赖、构建配置或版本变化都会产生新 SHA，不能沿用旧候选。
-3. 在 Actions 手动运行 **CreaOne Release Candidate**，输入版本号和完整 SHA。所有输入先传入环境变量并校验为严格 SemVer、40 位小写 SHA 和正整数 run ID，绝不直接拼进 Shell。预检会查询同一精确 SHA 在 `main` 上的最新 CI push run，必须已完成且成功，并确认 `plan`、Linux `quick`、`platform (windows-latest)` 与 `platform (macos-15)` 全部通过；缺失、排队中、失败或取消都会在进入候选打包前阻断。工作流派生 `v<版本>` 供清单校验，但不会创建标签、正式更新源、Draft 或正式 Release。
-4. 检查预检 run 是否成功，并等待 `release-signing` 审批。候选产物名固定为 `creaone-candidate-<版本>-<完整SHA>`，保留 14 天，包含两个安装包、签名 `latest.json`、`candidate.json`、逐项验收与阶段报告。
+3. 在 Actions 手动运行 **CreaOne Release Validation**，输入版本号和完整 SHA。该工作流不打包、不签名，只验证这个冻结 SHA：Linux 全量检查、Windows/macOS 各自的全量类型检查、Lint 与单元测试、Windows/macOS 各自的高风险用例连续 10 次，分别作为独立 job 执行。
+4. 验证失败时在同一个 run 中只重跑失败 job（例如 `gh run rerun <run-id> --failed`）。每个必需 job 取“最新一次出现”的结果：已成功的同 SHA job 可以跨 attempt 复用，但某 job 最新一次失败时不能回退到更早的成功记录。`finalize` 汇总全部必需 job 后写出 `creaone-validation-<版本>-<完整SHA>`，缺失、过期或任一必需 job 未通过都会阻断后续候选打包。
+5. 验证全绿后，再在 Actions 手动运行 **CreaOne Release Candidate**，输入同一版本号和完整 SHA。候选预检要求同一 SHA 存在成功的最新 `release-validation` run、未过期验证 artifact，并再次校验其中的冻结清单；不会把日常 CI 的跨平台 runner 排队当作发布验证结果。
 
-候选任务只会在 Windows x64 与固定 `macos-15` ARM64 原生环境并行执行全量测试、类型检查、构建、Reader、Smoke、10 次稳定性门禁、打包、`verify-package.mjs` 和真实安装包启动。Windows 还会安装上一正式版、写入真实数据、原位升级并核验迁移；macOS 也会由上一正式版写入数据后由候选读取。macOS 验收使用本次 job 临时创建、解锁并在结束时删除的独立系统钥匙串，真实通过 `safeStorage` 写入模型密钥，不启用明文回退。
+候选工作流只消费已经通过验证的同 SHA 证据，在 Windows x64 与固定 `macos-15` ARM64 原生环境安装依赖、生成图标、构建、Reader、Smoke、打包、`verify-package.mjs` 和真实安装包启动。Windows 还会安装上一正式版、写入真实数据、原位升级并核验迁移；macOS 也会由上一正式版写入数据后由候选读取。macOS 验收使用本次 job 临时创建、解锁并在结束时删除的独立系统钥匙串，真实通过 `safeStorage` 写入模型密钥，不启用明文回退。候选产物名固定为 `creaone-candidate-<版本>-<完整SHA>`，保留 14 天，包含两个安装包、签名 `latest.json`、`candidate.json`、发布前验证证据、逐项验收与打包阶段报告。
 
 后续版本的最低 macOS 版本集中定义在 `release-compatibility.json`，当前为 15.0，Windows 支持范围不变。后续版本只提供 macOS ARM64：主应用必须只含 `arm64`；`Info.plist` 的 `LSMinimumSystemVersion` 为 15.0；原生 `artifact-reader.dylib` 只含 `arm64`，`LC_BUILD_VERSION.minos` 为 15.0。出现 `x86_64` 切片会阻断候选。真实启动验收还会让打包应用通过审批写入大型合成文件，再经文件快照分页接口读取首页和末页，确认 SQLite 读取扩展被实际加载并完成预览。配置、架构或最低版本不一致会在签名和上传前阻断候选。
 
@@ -35,14 +36,15 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 每个平台的安装包和 JSON 报告会先整理为 `candidate-stage/assets/`、`candidate-stage/reports/` 再上传。签名作业按固定目录合并 artifact，不会保留 `build/release/` 多路径前缀；合并后的安装包必须直接位于 `installers/assets/` 后才能签发清单。
 
-每个平台的验收阶段会先完成 Lint、全量测试和稳定性门禁，再生成图标、构建并打包。`verify-package.mjs` 同时核对包内 ASAR、Worker、原生库、更新验签能力和 CI 配置的 Ed25519 公钥；构建和测试步骤始终只拿公钥。
+发布前验证与候选打包是两套独立 run。候选打包不会再次运行 Lint、全量测试或稳定性门禁，而是从验证 run 下载同 SHA 的 Linux、Windows/macOS 全量测试与双平台稳定性 artifact，并在冻结候选时再次核对清单。`verify-package.mjs` 同时核对包内 ASAR、Worker、原生库、更新验签能力和 CI 配置的 Ed25519 公钥；构建和测试步骤始终只拿公钥。
 
-单个平台因 runner 或瞬时基础设施失败时，可在同一个 run 中只重跑失败作业；中间构建 artifact 允许被该 run 的失败作业替换。最终 `creaone-candidate-*` 只上传一次，已经形成后不得覆盖。若失败来自测试、代码、依赖或构建配置，修复后必须对新 SHA 重新预检，不能混用两个 SHA 的平台产物。
+单个平台因 runner 或瞬时基础设施失败时，验证 run 只重跑失败测试 job，已成功的同 SHA 结果继续复用；候选阶段如需重跑，也继续复用验证 run 的测试与稳定性证据，只重新执行对应打包与验收作业。最终 `creaone-candidate-*` 只上传一次，已经形成后不得覆盖。若失败来自测试、代码、依赖或构建配置，修复后必须对新 SHA 重新验证并重新生成候选，不能混用两个 SHA 的结果。
 
 ## 第二步：查看验收结果并审批
 
 只有同时满足以下条件才进入正式发布：
 
+- 同一冻结 SHA 的 `release-validation` run 成功，`validation-manifest.json` 与 `candidate.json` 中的 run、版本、SHA 和全部必需作业一致，验证证据与平台测试/稳定性 artifact 均未过期；
 - 候选 run 的结论是 `success`，head SHA 等于冻结 SHA，输入 SHA 完全一致；
 - `candidate.json` 状态是 `accepted`，平台恰好为 `win32/x64` 与 `darwin/arm64`；
 - 每个平台都实际执行并通过首次启动、旧数据迁移、核心会话、审批、停止、托盘窗口恢复、通知；Windows 另有独立的任务栏最小化恢复和上一正式版安装升级；
@@ -73,8 +75,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 ## 可观测性与专项稳定性
 
-每个阶段通过 `scripts/run-stage.mjs` 保存平台、命令、开始/结束时间、耗时、退出码、具体测试名和首个错误。`release-timing.mjs` 在全部作业结束后从 Actions API 补记 runner 排队时间，因此 CI、候选和正式发布各自都有独立的最终 timing artifact，可查看排队、安装、测试、稳定性、打包、校验、签名和上传耗时；失败运行也会保留 timing job 的证据。候选 `candidate.json` 中的 timing 是冻结候选时的快照，最终上传和 assemble 耗时以同一 run 的 `candidate-timing-<run ID>-<run attempt>` 为准。
+每个阶段通过 `scripts/run-stage.mjs` 保存平台、命令、开始/结束时间、耗时、退出码、具体测试名和首个错误。`release-timing.mjs` 在全部作业结束后从 Actions API 补记 runner 排队时间，并把 `queuedMs`、`testMs`、`packageMs`、`otherMs` 分开汇总；每个作业结果标记为 `success`、`software`、`cancelled`、`infrastructure`、`skipped` 或 `pending`，runner 未获取、容量不足等基础设施故障不会算成软件测试失败。CI、发布前验证、候选和正式发布各自保留 timing/验证证据；候选 `candidate.json` 中的 timing 是冻结候选时的快照，最终上传和 assemble 耗时以同一 run 的 `candidate-timing-<run ID>-<run attempt>` 为准。
 
-普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。跨平台专项集合也由变更计划生成：基础平台用例之外，自主协同、SessionRouter、任务结果汇总与发版验收相关变化会触发对应专项，完整回退集合包含自主协同、SessionRouter、发布治理与启动超时用例。macOS 专项和夜间 stability 固定使用 `macos-15`（ARM64），不跟随浮动的 `macos-latest`，也不再创建 Intel Mac 作业。夜间 stability 任务和候选预检会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告按平台和架构使用独立文件名、冻结进候选证据，失败输出尾部一并保留，任何一次失败或偶发失败记录都会让门禁失败。候选汇总与正式发布门禁会按规范目标逐项核对：每个平台必须包含全部规范目标，每个目标的第 1 至第 10 轮各执行一次且仅一次，逐次报告的文件、目标、轮次、退出码、时间和平台架构必须与聚合记录一致；只减少成功记录但保留 `iterations: 10`、遗漏或重复记录、伪造逐次证据都会被拒绝。
+普通 CI 只运行 Lint、TypeScript 和受影响测试，不打包、不签名，也不作为发布前双平台全量验证的替代。影响面无法可靠判断、依赖或构建配置变化时自动回退全量；纯文档只做文档基础校验。跨平台专项集合也由变更计划生成：基础平台用例之外，自主协同、SessionRouter、任务结果汇总与发版验收相关变化会触发对应专项，完整回退集合包含自主协同、SessionRouter、发布治理与启动超时用例。macOS 专项和夜间 stability 固定使用 `macos-15`（ARM64），不跟随浮动的 `macos-latest`，也不再创建 Intel Mac 作业。发布前验证和夜间 stability 会把 Pi 等待模型时响应停止、进程树、ACP/MiMo stderr、SQLite Writer、队列及 Windows 路径用例在对应平台连续执行 10 次。runner 不自动重试失败用例；每次执行都写出独立的 `creaone-stability-iteration` 报告，聚合报告按平台和架构使用独立文件名、冻结进候选证据，失败输出尾部一并保留，任何一次失败或偶发失败记录都会让门禁失败。候选汇总与正式发布门禁会按规范目标逐项核对：每个平台必须包含全部规范目标，每个目标的第 1 至第 10 轮各执行一次且仅一次，逐次报告的文件、目标、轮次、退出码、时间和平台架构必须与聚合记录一致；只减少成功记录但保留 `iterations: 10`、遗漏或重复记录、伪造逐次证据都会被拒绝。
 
 SQLite 锁竞争测试等待 Worker 发出的真实 `busy` 事件，不再睡固定秒数猜进度；Writer 的完成回执来自提交后的 Worker 回复。ACP/MiMo 诊断等待进程退出、stdout/stderr 自然结束或进程树清理后的管道关闭事件，短暂定时器只作为清理失败的最终兜底。

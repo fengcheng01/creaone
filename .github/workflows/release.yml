@@ -265,7 +265,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
-          node scripts/release-timing.mjs --run jobs.json --output release-timing.json
+          mkdir -p annotations
+          for id in $(jq -r '.jobs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped") | .id' jobs.json); do
+            if ! gh api "repos/${{ github.repository }}/check-runs/$id/annotations" > "annotations/$id.json"; then
+              printf '[]\n' > "annotations/$id.json"
+            fi
+          done
+          node scripts/release-timing.mjs --workflow release --run jobs.json \
+            --annotations-dir annotations --output release-timing.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
