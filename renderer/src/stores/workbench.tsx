@@ -2,7 +2,8 @@ import { createChatFeed } from "./chatFeed";
 import { createTaskProgress } from "./taskProgress";
 import { activityPoint } from "../utils/turnActivity";
 import { UsageContext, useUsageFeed } from "./usage";
-import { clearLocalStreamRate, setLocalStreamRate } from "./streamRate";
+import { clearLocalStreamRate, setLocalStreamRate, setSessionTelemetry } from "./streamRate";
+import { tokenWeight } from "../../../common/token-estimate.ts";
 import { chooseOption, confirmAction } from "../utils/appDialog";
 import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../types/contract";
 import type { CodeLocation } from "../utils/codeQuote";
@@ -563,7 +564,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   harnessesRef.current = harnesses;
   const draftHarnessManualRef = useRef(false);
   const streamFirstDeltaAtRef = useRef<number | null>(null);
-  const streamDeltaCharsRef = useRef<number>(0);
+  const streamSamplesRef = useRef<Array<{ at: number; weight: number }>>([]);
   const streamLastEstimateAtRef = useRef<number>(0);
   const approvalSnapshotRef = useRef<ApprovalSnapshotCoordinator | null>(null);
   approvalSnapshotRef.current ??= new ApprovalSnapshotCoordinator();
@@ -1790,22 +1791,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     void window.creaoneHost?.acknowledgeUpdateReady?.().catch(() => undefined);
   }, [runtimeStatus, workbenchReady]);
 
-  /** 在流式增量到达时本地平滑刷新 Token 生成速度（服务端推送 turn_metrics 后即以服务端为准） */
-  const bumpLocalStreamRate = useCallback((sessionId: string, deltaLength: number) => {
-    if (deltaLength <= 0) return;
+  /** 增量只进入 3 秒有界窗口，按字符/tokenizer 估算；服务端精确统计到达后立即停用。 */
+  const bumpLocalStreamRate = useCallback((sessionId: string, delta: string) => {
+    if (!delta || streamHasServerMetricsRef.current) return;
     const now = Date.now();
     if (streamFirstDeltaAtRef.current === null) {
       streamFirstDeltaAtRef.current = now;
     }
-    streamDeltaCharsRef.current += deltaLength;
-    if (streamHasServerMetricsRef.current) return;
-    const elapsedMs = now - streamFirstDeltaAtRef.current;
-    if (elapsedMs < 250 || now - streamLastEstimateAtRef.current < 280) return;
+    const samples = streamSamplesRef.current;
+    samples.push({ at: now, weight: tokenWeight(delta) });
+    while (samples.length > 256 || (samples.length > 1 && samples[0].at < now - 3000)) {
+      samples.shift();
+    }
+    if (now - (streamFirstDeltaAtRef.current ?? now) < 250 || now - streamLastEstimateAtRef.current < 280) return;
     streamLastEstimateAtRef.current = now;
-    const estimatedRate = Math.max(
-      1,
-      Math.round((streamDeltaCharsRef.current / 3) / (elapsedMs / 1000))
-    );
+    const first = samples[0]?.at ?? now;
+    const last = samples[samples.length - 1]?.at ?? now;
+    const weight = samples.reduce((sum, sample) => sum + sample.weight, 0);
+    const estimatedRate = Math.max(0.1, weight / (Math.max(250, last - first) / 1000));
     setLocalStreamRate(sessionId, estimatedRate);
   }, []);
 
@@ -1940,7 +1943,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         streamFirstDeltaAtRef.current = null;
         // 新一轮开始后，上一轮的衔接结论不再代表当前上下文。
         setContextStatusMap((prev) => clearContextStatus(prev, p.sessionId));
-        streamDeltaCharsRef.current = 0;
+        streamSamplesRef.current = [];
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
         clearLocalStreamRate(p.sessionId);
@@ -2112,12 +2115,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTextDelta: (p) => {
         if (activeSessionIdRef.current !== sid) return;
-        bumpLocalStreamRate(sid, p.delta.length);
+        bumpLocalStreamRate(sid, p.delta);
         streamBatch.push(p.turnId, "text", p.delta);
       },
       onReasoningDelta: (p) => {
         if (activeSessionIdRef.current !== sid) return;
-        bumpLocalStreamRate(sid, p.delta.length);
+        bumpLocalStreamRate(sid, p.delta);
         streamBatch.push(p.turnId, "reasoning", p.delta);
       },
       onToolCall: (p) => {
@@ -2328,32 +2331,36 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }, 150);
       },
       onTurnMetrics: (p) => {
-        if (p.stats.tokensPerSec > 0) {
+        if (p.stats.throughput?.model?.tokensPerSec !== undefined) {
           streamHasServerMetricsRef.current = true;
-          clearLocalStreamRate(p.sessionId);
         }
+        // 只通知遥测订阅者；会话列表与整页对话保持原引用，不随 300ms 指标刷新重渲染。
+        setSessionTelemetry(p.sessionId, p.stats.throughput, { stats: p.stats });
         if (p.stats.contextWindowSource === "discovered" && p.stats.contextWindow > 0 && p.stats.windowModelId) {
           const session = sessionsRef.current.find(item => item.id === p.sessionId);
           const harnessId = session?.activeHarness;
           if (harnessId && harnessId !== "creaone-native") {
-            setHarnesses(prev => prev.map(harness =>
-              harness.id === harnessId
-                ? {
-                    ...harness,
-                    models: withReportedModelContextWindow(
-                      harness.models,
-                      p.stats.windowModelId!,
-                      p.stats.contextWindow
-                    )
-                  }
-                : harness
-            ));
+            setHarnesses(prev => {
+              const index = prev.findIndex(harness => harness.id === harnessId);
+              if (index < 0) return prev;
+              const models = withReportedModelContextWindow(
+                prev[index].models,
+                p.stats.windowModelId!,
+                p.stats.contextWindow
+              );
+              const unchanged = models.length === prev[index].models.length &&
+                models.every((model, modelIndex) => {
+                  const before = prev[index].models[modelIndex];
+                  return before && before.id === model.id && before.label === model.label &&
+                    before.contextWindow === model.contextWindow;
+                });
+              if (unchanged) return prev;
+              const next = [...prev];
+              next[index] = { ...prev[index], models };
+              return next;
+            });
           }
         }
-        setSessionStatsMap((prev) => ({
-          ...prev,
-          [p.sessionId]: p.stats
-        }));
       },
       onSessionCompacted: (p) => {
         setSessionStatsMap((prev) => ({
@@ -2505,7 +2512,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
         if (p.stats) {
-          if (p.stats.tokensPerSec > 0) {
+          if (p.stats.throughput?.model?.tokensPerSec !== undefined) {
             streamHasServerMetricsRef.current = true;
           }
           clearLocalStreamRate(p.sessionId);

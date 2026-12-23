@@ -16,6 +16,8 @@ import {
   type ApprovalCardItem,
   type ChatEntry,
   type HarnessInfo,
+  type SessionStats,
+  type SessionThroughputStats,
   type SceneConfig
 } from "../../types/contract";
 import { CodeQuoteLink } from "../Deliverable";
@@ -31,7 +33,7 @@ import {
   canAllowSessionForApproval,
   resolveSessionGrantLabel
 } from "../../utils/permissions";
-import { formatCompactTokens, formatTokensPerSec } from "../../utils/telemetry";
+import { describeStreamRate, formatCompactTokens } from "../../utils/telemetry";
 import {
   copyTextToClipboard,
   splitAssistantOutput,
@@ -41,28 +43,93 @@ import {
 } from "../../utils/chatUi";
 import { AgentTaskCardsBlock } from "./AgentTasks";
 import type { ChatFeed } from "../../stores/chatFeed";
-import { useLocalStreamRate } from "../../stores/streamRate";
+import { useSessionTelemetry } from "../../stores/streamRate";
 import { approvalButtonLabel } from "../../utils/approvals";
 
-/** 独立订阅实时流式估算速率，避免每 280ms 触发整个工作台与对话列表重渲染。 */
+/** 模型 TPS/TTFT 与整轮平均分开显示；详情只在悬浮或点击后展开，不增加常驻行。 */
 export const StreamRateReadout = memo(function StreamRateReadout({
   sessionId,
   isStreaming,
+  isStopping,
   serverTokensPerSec,
-  rateEstimated
+  rateEstimated,
+  throughput
 }: {
   sessionId: string | null;
   isStreaming: boolean;
+  isStopping?: boolean;
   serverTokensPerSec: number;
   rateEstimated?: boolean;
+  throughput?: SessionThroughputStats;
 }) {
-  const localRate = useLocalStreamRate(isStreaming ? sessionId : null);
-  const effectiveRate = isStreaming && localRate > 0 ? localRate : serverTokensPerSec;
-  const showEstimated = (isStreaming && localRate > 0) || Boolean(rateEstimated);
+  const live = useSessionTelemetry(isStreaming ? sessionId : null)?.throughput;
+  const effective = live ?? throughput;
+  const { compact, detail } = describeStreamRate({
+    throughput: effective,
+    isStreaming,
+    isStopping,
+    serverTokensPerSec,
+    rateEstimated
+  });
+
   return (
-    <span className={isStreaming ? "telemetry-rate-live" : ""}>
-      {effectiveRate > 0 ? (showEstimated ? "≈" : "") + formatTokensPerSec(effectiveRate) : "—"} tok/s
-    </span>
+    <details className="telemetry-rate-details" title={detail}>
+      <summary className={isStreaming ? "telemetry-rate-live" : ""}>{compact}</summary>
+      <span className="telemetry-rate-detail-panel" role="tooltip">
+        {detail.split("\n").map((line, index) => <span key={index}>{line}</span>)}
+      </span>
+    </details>
+  );
+});
+
+/** 轮次、步数、用量和缓存共同订阅遥测 store，只重渲染这一小段底栏。 */
+export const SessionStatsReadout = memo(function SessionStatsReadout({
+  sessionId,
+  isStreaming,
+  isStopping,
+  fallbackStats,
+  harness
+}: {
+  sessionId: string | null;
+  isStreaming: boolean;
+  isStopping: boolean;
+  fallbackStats: SessionStats;
+  harness: string;
+}) {
+  const live = useSessionTelemetry(isStreaming ? sessionId : null);
+  const stats = live?.stats ?? fallbackStats;
+  const cacheHitPercent = Math.max(0, Math.min(100, Math.round(stats.cacheHitRate)));
+  const cacheReported = harness === "creaone-native"
+    ? stats.cachedInputTokens > 0
+    : stats.cacheReported === true;
+  return (
+    <>
+      <div className="telemetry-item" title="本轮/会话轮次、工具或推理步数，以及按单次模型请求计算的生成速度">
+        <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />
+        <span className="telemetry-session-count">{stats.rounds} 轮 {stats.steps} 步</span>
+        <span className="telemetry-sep telemetry-session-count">·</span>
+        <StreamRateReadout
+          sessionId={sessionId}
+          isStreaming={isStreaming}
+          isStopping={isStopping}
+          serverTokensPerSec={stats.tokensPerSec}
+          rateEstimated={stats.rateEstimated}
+          throughput={live?.throughput ?? stats.throughput}
+        />
+      </div>
+
+      <span className="telemetry-divider telemetry-secondary" aria-hidden="true" />
+
+      <span
+        className="telemetry-item telemetry-usage"
+        title={`累计输入 ${stats.inputTokens.toLocaleString()} · 累计输出 ${stats.outputTokens.toLocaleString()} · ` +
+          (cacheReported ? `缓存命中 ${stats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报")}
+      >
+        <span>{stats.usageEstimated ? "≈" : ""}{stats.totalTokens ? formatCompactTokens(stats.totalTokens) : "—"} tok</span>
+        <span className="telemetry-sep telemetry-cache">·</span>
+        <span className="telemetry-cache">{cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}</span>
+      </span>
+    </>
   );
 });
 

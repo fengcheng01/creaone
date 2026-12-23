@@ -1203,8 +1203,11 @@ export class SessionRouter {
       }
       if (type === 'tool_call' || type === 'tool_result') textGap = true;
       if (type === 'tool_call' && 'callId' in data) meter.tool(String(data.callId));
+      if (type === 'tool_result' && 'callId' in data) meter.toolDone(String(data.callId));
+      if (meter.hasActiveTools()) meter.phase('tool');
+      else if (type === 'tool_result') meter.phase('waiting');
       if ('delta' in data) meter.append(String(data.delta));
-      publishMetrics(type === 'tool_call');
+      publishMetrics(type === 'tool_call' || type === 'tool_result');
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
       const eventId = tool ? this.appendEvent(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
@@ -1256,6 +1259,10 @@ export class SessionRouter {
         }
         meter.report(snapshot);
         publishMetrics(true);
+      },
+      metric: event => {
+        meter.metric(event);
+        publishMetrics();
       },
       resumeFallback: () => {
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
@@ -1347,7 +1354,10 @@ export class SessionRouter {
             if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
             // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
             options.verifyRoute?.();
-            modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId);
+            // 经过本机 Relay 的请求具有真实发出/首增量时间，优先作为该路径的精确来源；
+            // 未经过 Relay 的 Claude Code 等适配器则由各自原生事件补充。
+            modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
+              event => meter.metric(event));
             request.modelRoute = modelLease;
           }
           const completedSource = await adapter.run(request, callbacks);
@@ -1381,6 +1391,7 @@ export class SessionRouter {
         }
       }
     }
+    if (signal.aborted) meter.phase('stopped');
     const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
     const committedStats = delivered ? stats : session.stats;

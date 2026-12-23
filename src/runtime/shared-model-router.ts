@@ -16,6 +16,7 @@ import {
   isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
 } from './harnesses/acp-shared-model.ts';
 import { checkSharedModel } from './shared-model-probe.ts';
+import type { ModelMetricEvent } from './telemetry.ts';
 
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
   'claude-code': 'anthropic-messages',
@@ -302,6 +303,7 @@ export class SharedModelRouter {
 
   async issue(
     harness: HarnessId, connectionId: string, modelId: string | undefined, expectedBinding?: WorkflowModelBinding,
+    onMetric?: (event: ModelMetricEvent) => void,
   ): Promise<SharedModelLease> {
     const now = Date.now();
     for (const [id, lease] of this.leases) {
@@ -345,6 +347,7 @@ export class SharedModelRouter {
       connectionId: connection.id, revision: connection.revision, protocol: connection.protocol,
       upstreamProtocol: connection.upstreamProtocol,
       baseUrl: connection.baseUrl, apiKey, authMode: connection.authMode, modelId,
+      ...(onMetric ? { onMetric } : {}),
     });
     this.leases.set(relayLease.id, relayLease);
     this.leaseIds.set(relayLease.token, relayLease.id);

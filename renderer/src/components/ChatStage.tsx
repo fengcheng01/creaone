@@ -148,7 +148,7 @@ import {
   HarnessSwitchedCard,
   LiveActivity,
   PendingApprovalCard,
-  StreamRateReadout,
+  SessionStatsReadout,
   UserMessageContent
 } from "./chat/ChatMessageCards";
 type SlashCommandId = "/orchestrate" | "/flow" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
@@ -3632,30 +3632,13 @@ export const ChatStage: React.FC = () => {
               {!sourceTask && <MessageFinder feed={chatFeed} key={activeSession?.id} entries={chatEntries}
                 shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
                 loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
-              <span className="telemetry-item" title="当前会话已完成轮次、工具/推理步数及输出速度">
-                <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />
-                <span>
-                  {sessionStats.rounds} 轮 {sessionStats.steps} 步
-                </span>
-                <span className="telemetry-sep">·</span>
-                <StreamRateReadout
-                  sessionId={activeSession?.id ?? null}
-                  isStreaming={isStreaming}
-                  serverTokensPerSec={sessionStats.tokensPerSec}
-                  rateEstimated={sessionStats.rateEstimated}
-                />
-              </span>
-
-              <span className="telemetry-divider" aria-hidden="true" />
-
-              <span
-                className="telemetry-item"
-                title={telemetryDetailTooltip}
-              >
-                <span>{usageEstimated ? "≈" : ""}{sessionStats.totalTokens ? formatCompactTokens(sessionStats.totalTokens) : "—"} tok</span>
-                <span className="telemetry-sep">·</span>
-                <span>{cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}</span>
-              </span>
+              <SessionStatsReadout
+                sessionId={activeSession?.id ?? null}
+                isStreaming={isStreaming}
+                isStopping={isStopping}
+                fallbackStats={sessionStats}
+                harness={activeHarness}
+              />
             </div>
 
             <button

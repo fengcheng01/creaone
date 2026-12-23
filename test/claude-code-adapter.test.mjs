@@ -10,6 +10,7 @@ import {
   buildClaudeSdkOptions,
   ClaudeCodeAdapter
 } from '../src/runtime/harnesses/claude-code-adapter.ts';
+import { TurnPerformanceMeter } from '../src/runtime/telemetry.ts';
 
 test('Claude Worker 的只读工具不进入主动审批规则', () => {
   const reads = ['Read', 'Glob', 'Grep', 'LS'];
@@ -497,4 +498,93 @@ test('Claude 分离末次上下文与整轮统计，输入包含缓存读取与�
   await adapter.run({ executablePath: process.execPath, signal: new AbortController().signal, input: { content: '测试' }, cwd: process.cwd() },
     { bind: () => {}, emit: () => {}, usage: report => snapshots.push(report), approve: () => false });
   assert.deepEqual(snapshots, [{ contextTokens: 148 }, { inputTokens: 410, outputTokens: 48, cachedInputTokens: 90, contextWindow: 200000 }]);
+});
+
+test('Claude 原生流按 message id 归属请求，不把整轮 result 用量重复算到每次请求', { timeout: 10_000 }, async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '思考' } } };
+    await new Promise(resolve => setTimeout(resolve, 15));
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"a":1}' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '答复' } } };
+    yield { type: 'assistant', message: { id: 'msg-1', content: [], usage: { input_tokens: 100, output_tokens: 17 } } };
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-2' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '第二请求' } } };
+    await new Promise(resolve => setTimeout(resolve, 15));
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '完成' } } };
+    yield { type: 'assistant', message: { id: 'msg-2', content: [], usage: { input_tokens: 120, output_tokens: 9 } } };
+    // result 是整轮汇总，不能再次作为某个请求的 usage。
+    yield { type: 'result', subtype: 'success', usage: { input_tokens: 220, output_tokens: 99 } };
+  });
+  const meter = new TurnPerformanceMeter();
+  const events = [];
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '测试原生请求归属' }, cwd: process.cwd(),
+  }, {
+    bind: () => {}, emit: () => {}, approve: () => false,
+    metric: event => {
+      events.push(event);
+      meter.accept(event);
+    },
+  });
+  assert.deepEqual(
+    events.filter(event => event.type === 'usage').map(event => [event.requestId, event.outputTokens]),
+    [['msg-1', 17], ['msg-2', 9]],
+  );
+  const snapshot = meter.snapshot();
+  assert.equal(snapshot.requestCount, 2);
+  assert.equal(snapshot.outputTokens, 26);
+  assert.equal(snapshot.estimated, false);
+  assert.equal(snapshot.ttftMs, undefined, '原生事件没有可靠请求发出时刻时不能伪造 TTFT');
+  assert.ok(snapshot.tokensPerSec > 0, '首末有效增量足以计算解码速度');
+});
+
+test('Claude 原生流独立收口重试与取消，不把已完成请求改记成后续请求的结果', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'retry-failed' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '半截' } } };
+    // 没收到 message_stop 就出现新请求，按重试前的失败请求处理。
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'done' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '完成' } } };
+    yield { type: 'assistant', message: { id: 'done', content: [], usage: { input_tokens: 10, output_tokens: 2 } } };
+    yield { type: 'stream_event', event: { type: 'message_stop' } };
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'cancelled' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '取消前' } } };
+    yield { type: 'result', subtype: 'error_during_execution' };
+  });
+  const events = [];
+  await assert.rejects(() => adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '测试请求终态' }, cwd: process.cwd(),
+  }, {
+    bind: () => {}, emit: () => {}, approve: () => false,
+    metric: event => events.push(event),
+  }));
+  assert.deepEqual(
+    events.filter(event => event.type === 'finish').map(event => [event.requestId, event.outcome]),
+    [['retry-failed', 'error'], ['done', 'complete'], ['cancelled', 'error']],
+  );
+});
+
+test('Claude 经 CreaOne Relay 时由 Relay 独占请求计时，避免与原生事件重复', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-shared' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '共享模型' } } };
+    yield { type: 'assistant', message: { id: 'msg-shared', content: [], usage: { input_tokens: 10, output_tokens: 5 } } };
+    yield { type: 'result', subtype: 'success', usage: { input_tokens: 10, output_tokens: 5 } };
+  });
+  const metrics = [];
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '测试' }, cwd: process.cwd(),
+    modelRoute: {
+      baseUrl: 'http://127.0.0.1:1/creaone-model/test', token: 'ticket',
+      protocol: 'anthropic-messages', modelId: 'model-a', identity: 'route', expiresAt: Date.now() + 60_000,
+    },
+  }, {
+    bind: () => {}, emit: () => {}, approve: () => false,
+    metric: event => metrics.push(event),
+  });
+  assert.deepEqual(metrics, []);
 });

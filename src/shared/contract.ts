@@ -1665,6 +1665,36 @@ export interface HarnessContextStats {
   contextEstimated?: boolean;
   windowModelId?: string;
   rateEstimated?: boolean;
+  throughput?: SessionThroughputStats;
+}
+
+export type ModelMetricSource = 'provider' | 'relay' | 'adapter' | 'mixed' | 'turn-average';
+export type ModelMetricPhase = 'waiting' | 'decoding' | 'tool' | 'stopped' | 'complete';
+
+/** 单次模型请求（或一次工具轮次内多个请求的加权汇总）的解码性能。 */
+export interface ModelThroughputStats {
+  tokensPerSec?: number;
+  ttftMs?: number;
+  outputTokens?: number;
+  decodeMs?: number;
+  requestCount?: number;
+  estimated?: boolean;
+  source?: ModelMetricSource;
+  phase?: ModelMetricPhase;
+}
+
+export interface TurnAverageStats {
+  tokensPerSec?: number;
+  outputTokens?: number;
+  elapsedMs?: number;
+  estimated?: boolean;
+}
+
+/** 模型解码速度与整轮墙钟平均分开保存，避免把等待工具或审批算进模型 TPS。 */
+export interface SessionThroughputStats {
+  model?: ModelThroughputStats;
+  turnAverage?: TurnAverageStats;
+  phase?: ModelMetricPhase;
 }
 
 export interface SessionStats extends HarnessContextStats {
