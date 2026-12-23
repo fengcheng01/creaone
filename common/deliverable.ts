@@ -9,12 +9,15 @@ const fileExtension = new RegExp(
   'iu',
 );
 const genericPathFile = /\/[^/\s]+\.[a-z][a-z0-9]{0,12}$/iu;
-const textExtensionBoundary = new RegExp(
+const textExtensionSource =
   '\\.(?:' + firmwareExtensionNames + '|exe|msi|dmg|pkg|deb|rpm|apk|ipa|iso|zip|7z|tar|gz|tgz|bz2|xz|rar|jar|war' +
   '|pdf|docx?|xlsx?|pptx?|rtf|csv|tsv|md|txt|log|jsonl?|ya?ml|toml|xml|ini|html?|css|[cm]?[jt]sx?|vue|py|java|go|rs|c|cpp|h|sh|sql|diff|patch' +
-  '|png|jpe?g|webp|gif|svg|ico|mp[34]|m4v|mov|ogv|wav|webm|lst|lds)(?![A-Za-z0-9_.-])',
-  'giu',
+  '|png|jpe?g|webp|gif|svg|ico|mp[34]|m4v|mov|ogv|wav|webm|lst|lds)(?![A-Za-z0-9_.-])';
+const windowsPathBoundary = new RegExp(
+  '[\\n\\r<>"|?*`，。；、！？）】》]|[/\\\\]|' + textExtensionSource,
+  'gu',
 );
+const windowsPathTerminator = /[\n\r<>"|?*`，。；、！？）】》]/u;
 const plainTextProductNames = new Set([
   'node.js', 'next.js', 'nuxt.js', 'vue.js', 'react.js', 'angular.js', 'three.js',
   'd3.js', 'chart.js', 'express.js', 'ember.js', 'backbone.js', 'solid.js', 'preact.js', 'deno.js',
@@ -224,41 +227,31 @@ function scanQuoted(text: string, references: DeliverableReference[]) {
   }
 }
 
-/** Windows 绝对路径可包含空格，以扩展名或目录分隔符后的空白作为结束位置。 */
+/** Windows 绝对路径可包含空格；只扫描到所属路径的边界或终止符，避免逐个盘符扫描剩余全文。 */
 function scanWindowsPaths(text: string, references: DeliverableReference[]) {
   for (const drive of text.matchAll(/(?<![A-Za-z0-9_])[A-Za-z]:[\\/]/gu)) {
     const start = drive.index!;
-    let limit = text.length;
-    for (let index = start + 3; index < text.length; index++) {
-      const char = text[index];
-      if (char === '\n' || char === '\r' || char === '<' || char === '>' || char === '"' || char === '|' ||
-          char === '?' || char === '*' || char === '`' || char === '，' || char === '。' || char === '；' ||
-          char === '、' || char === '！' || char === '？' || char === '）' || char === '】' || char === '》') {
-        limit = index;
-        break;
-      }
-    }
-    const span = text.slice(start, limit);
+    windowsPathBoundary.lastIndex = start + 3;
     let chosen: { end: number; path: string } | undefined;
-    textExtensionBoundary.lastIndex = 0;
-    for (const ext of span.matchAll(textExtensionBoundary)) {
-      const end = ext.index! + ext[0].length;
-      const path = deliverablePath(span.slice(0, end));
+    for (;;) {
+      const boundary = windowsPathBoundary.exec(text);
+      if (!boundary) break;
+      const token = boundary[0];
+      if (token.length === 1 && windowsPathTerminator.test(token)) break;
+      if (token === '/' || token === '\\') {
+        const next = text[boundary.index + 1];
+        if (next !== undefined && !hardDelimiter.test(next)) continue;
+        const end = boundary.index + 1;
+        const path = deliverablePath(text.slice(start, end));
+        if (path && isDirectoryReference(path)) { chosen = { end, path }; break; }
+        continue;
+      }
+      const end = boundary.index + token.length;
+      const path = deliverablePath(text.slice(start, end));
       if (path) { chosen = { end, path }; break; }
     }
-    if (!chosen) {
-      for (let index = 2; index < span.length; index++) {
-        if (span[index] !== '/' && span[index] !== '\\') continue;
-        const next = span[index + 1];
-        if (next !== undefined && !hardDelimiter.test(next)) continue;
-        const candidate = span.slice(0, index + 1);
-        const path = deliverablePath(candidate);
-        if (path && isDirectoryReference(path)) { chosen = { end: index + 1, path }; break; }
-      }
-    }
     if (!chosen) continue;
-    const value = span.slice(0, chosen.end);
-    references.push({ start, end: start + value.length, path: chosen.path, kind: deliverableKind(chosen.path) });
+    references.push({ start, end: chosen.end, path: chosen.path, kind: deliverableKind(chosen.path) });
   }
 }
 

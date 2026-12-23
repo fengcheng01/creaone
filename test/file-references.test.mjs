@@ -220,16 +220,21 @@ test('回复明确的目录上下文优先于根目录同名文件，多个目�
   );
 
   writeFileSync(join(root, 'root-only.bin'), 'root');
-  const fallbackMessage = store.append(id, 'assistant', 'assistant_message', {
-    turnId: 'turn-priority-fallback',
-    content: '已检查目录 build/none/。',
+  // 历史消息提到过根目录同名文件（会进入产物清单），也不能借此绕过本轮明确的目录上下文。
+  store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-priority-old',
+    content: '旧文件 root-only.bin 位于根目录。',
   });
-  assert.equal(
-    resolveDeliverable(store, home, id, 'root-only.bin', {
-      messageId: fallbackMessage.id,
-      turnId: 'turn-priority-fallback',
-    }).target,
-    join(root, 'root-only.bin'),
+  const deletedMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-priority-deleted',
+    content: '产物目录 build/new-out/，固件 root-only.bin 已生成。',
+  });
+  assert.throws(
+    () => resolveDeliverable(store, home, id, 'root-only.bin', {
+      messageId: deletedMessage.id,
+      turnId: 'turn-priority-deleted',
+    }),
+    error => error?.code === 40401 && error.deliverableReason === 'unresolved' && error.canSelectFile === true,
   );
 });
 
@@ -243,6 +248,18 @@ test('大量引用扫描保持线性去重且结果完整', () => {
   assert.equal(refs[0].path, 'build/f0.bin');
   assert.equal(refs.at(-1).path, `build/f${count - 1}.bin`);
   assert.ok(elapsed < 1500, `扫描耗时过长：${elapsed.toFixed(0)}ms`);
+});
+
+test('大量 Windows 绝对路径按路径边界扫描而不是逐个扫描剩余全文', () => {
+  const count = 10_000;
+  const text = Array.from({ length: count }, (_, index) => `C:\\build\\out\\fw${index}.bin`).join(' ');
+  const started = performance.now();
+  const refs = findDeliverableReferences(text);
+  const elapsed = performance.now() - started;
+  assert.equal(refs.length, count);
+  assert.equal(refs[0].path, 'C:\\build\\out\\fw0.bin');
+  assert.equal(refs.at(-1).path, `C:\\build\\out\\fw${count - 1}.bin`);
+  assert.ok(elapsed < 1500, `Windows 路径扫描耗时过长：${elapsed.toFixed(0)}ms`);
 });
 
 test('受管工作树按任务上下文解析，项目根与工作树同名时仅按上下文优先且链接仍被拒绝', t => {

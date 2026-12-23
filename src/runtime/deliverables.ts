@@ -473,6 +473,11 @@ function resolveBeforeCatalog(
         candidates: combined.candidates,
       });
     }
+    // 回复已经给出明确的目录上下文，但目录中不存在该文件：不能静默回退到根目录或产物清单里的同名旧文件。
+    throw new DeliverableError(40401, '回复指定的目录中没有找到该文件，请重新选择', {
+      reason: 'unresolved',
+      canSelectFile: true,
+    });
   }
   const direct = findEntryInRoots(roots, home, sessionId, effectiveInput);
   if (direct.status === 'found') return resolvedDeliverable(direct.match);
