@@ -81,25 +81,25 @@ function githubJson(path) {
   return JSON.parse(gh(['api', path]) || '{}');
 }
 
-function discoverArtifacts(repository, platform, arch, suite, fingerprint, now) {
-  const workflowRuns = githubJson(
-    `repos/${repository}/actions/workflows/ci.yml/runs?per_page=40`,
-  ).workflow_runs || [];
+function discoverArtifacts(repository, workflowRuns, platform, arch, suite, fingerprint, now) {
   const name = evidenceArtifactName(platform, arch, suite, fingerprint);
   const oldest = now.getTime() - 14 * 86_400_000;
-  return workflowRuns
+  const eligibleRuns = new Map(workflowRuns
     .filter(run => run.status === 'completed' && run.conclusion === 'success'
       && run.head_branch === 'main'
       && Date.parse(run.created_at) >= oldest)
-    .map(run => {
-      const artifacts = githubJson(
-        `repos/${repository}/actions/runs/${run.id}/artifacts?per_page=100`,
-      ).artifacts || [];
-      const artifact = artifacts.find(item => item.name === name && !item.expired
-        && Date.parse(item.expires_at) > now.getTime());
-      return artifact ? { run, artifact, name } : null;
-    })
-    .filter(Boolean);
+    .map(run => [Number(run.id), run]));
+  const artifacts = githubJson(
+    `repos/${repository}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`,
+  ).artifacts || [];
+  return artifacts
+    .filter(item => !item.expired && Date.parse(item.expires_at) > now.getTime()
+      && eligibleRuns.has(Number(item.workflow_run?.id)))
+    .map(artifact => ({
+      run: eligibleRuns.get(Number(artifact.workflow_run.id)),
+      artifact,
+      name,
+    }));
 }
 
 async function loadCandidate({
@@ -144,11 +144,14 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     throw new Error('解析发布证据需要 GH_TOKEN');
   }
   const fingerprint = computeStabilityFingerprint();
+  const workflowRuns = githubJson(
+    `repos/${repository}/actions/workflows/ci.yml/runs?per_page=40`,
+  ).workflow_runs || [];
   const candidatesByGate = {};
   const staged = {};
   for (const gate of releaseGates) {
     const discovered = discoverArtifacts(
-      repository, gate.platform, gate.arch, gate.suite, fingerprint, now,
+      repository, workflowRuns, gate.platform, gate.arch, gate.suite, fingerprint, now,
     );
     const environment = gateEnvironment(gate, nodeVersion);
     const candidates = [];

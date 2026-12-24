@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,8 @@ import {
 } from '../scripts/evidence-ledger.mjs';
 import { buildEvidencePlan } from '../scripts/resolve-release-evidence.mjs';
 import { selectReusableRun } from '../scripts/release-auto.mjs';
+import { finalizeValidationEvidence } from '../scripts/finalize-validation-evidence.mjs';
+import { verifyValidationManifest } from '../scripts/verify-release-validation.mjs';
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
@@ -274,4 +276,88 @@ test('非生产演练只用一次性密钥、临时 Draft 且不读取正式发�
   assert.match(workflow, /gh api -X DELETE.*releases/u);
   assert.match(workflow, /gh api -X DELETE.*git\/refs\/tags/u);
   assert.doesNotMatch(workflow, /releases\/latest|refs\/tags\/v\$|tag="v\$/u);
+});
+
+test('验证汇总保留复用来源 SHA，并生成可再次校验的 schema 2 清单', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'creaone-finalize-evidence-'));
+  const newRoot = join(root, 'new');
+  const reusedRoot = join(root, 'reused');
+  const output = join(root, 'output');
+  const gateDefinitions = buildEvidencePlan({
+    releaseSha: SHA_B,
+    repository: REPOSITORY,
+    nodeVersion: '24.14.0',
+    fingerprint: FINGERPRINT,
+    candidatesByGate: {},
+    now: NOW,
+  }).gates;
+  const writeGate = (base, id, sourceSha) => {
+    const definition = gateDefinitions[id];
+    const directory = join(base, id);
+    mkdirSync(directory, { recursive: true });
+    const report = `${id}-report.json`;
+    const content = JSON.stringify({ gate: id, passed: true });
+    writeFileSync(join(directory, report), content);
+    const manifest = evidence({
+      sourceSha,
+      suite: definition.suite,
+      platform: definition.platform,
+      arch: definition.arch,
+      environment: definition.environment,
+      fingerprint: FINGERPRINT,
+      runId: sourceSha === SHA_B ? 500 : 400,
+    });
+    manifest.gateId = id;
+    manifest.files = [{
+      path: report,
+      size: Buffer.byteLength(content),
+      sha256: createHash('sha256').update(content).digest('hex'),
+    }];
+    writeFileSync(join(directory, 'evidence.json'), JSON.stringify(manifest));
+    writeFileSync(join(directory, report), content);
+    return manifest;
+  };
+  try {
+    for (const id of Object.keys(gateDefinitions)) {
+      if (id === 'winStability') continue;
+      writeGate(newRoot, id, SHA_B);
+    }
+    const reusedManifest = writeGate(reusedRoot, 'winStability', SHA_A);
+    const plan = buildEvidencePlan({
+      releaseSha: SHA_B,
+      repository: REPOSITORY,
+      nodeVersion: '24.14.0',
+      fingerprint: FINGERPRINT,
+      candidatesByGate: {
+        winStability: [{ manifest: reusedManifest, artifact: { id: 9 } }],
+      },
+      now: NOW,
+    });
+    const manifest = await finalizeValidationEvidence({
+      plan,
+      newRoot,
+      reusedRoot,
+      output,
+      attemptAudit: { ok: true, violations: [] },
+      version: '1.3.10',
+      sha: SHA_B,
+      repository: REPOSITORY,
+      runId: 900,
+      runAttempt: 1,
+      now: NOW,
+    });
+    const reused = manifest.gates.find(gate => gate.id === 'winStability');
+    assert.equal(reused.sourceSha, SHA_A);
+    assert.equal(reused.releaseSha, SHA_B);
+    assert.equal(reused.basis, 'content-fingerprint');
+    assert.equal(verifyValidationManifest({
+      manifest,
+      version: '1.3.10',
+      sha: SHA_B,
+      repository: REPOSITORY,
+      runId: 900,
+    }).schemaVersion, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
