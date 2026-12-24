@@ -358,6 +358,7 @@ interface ProcessResult {
   stderr: string;
   combinedOutput?: string;
   exitCode: number | null;
+  signal: NodeJS.Signals | null;
   timedOut: boolean;
   truncated: boolean;
   treeTerminated: boolean | null;
@@ -644,7 +645,7 @@ export function runProcess(
       cleanup();
       reject(error);
     });
-    child.once('close', async exitCode => {
+    child.once('close', async (exitCode, exitSignal) => {
       cleanup();
       await termination;
       if (signal.aborted) reject(signal.reason);
@@ -653,7 +654,7 @@ export function runProcess(
         resolve({
           stdout: Buffer.concat(stdout).toString('utf8'),
           stderr: Buffer.concat(stderr).toString('utf8'),
-          exitCode, timedOut, treeTerminated, ...capture,
+          exitCode, signal: exitSignal, timedOut, treeTerminated, ...capture,
         });
       }
     });

@@ -106,7 +106,8 @@ for (const type of ['streamable-http', 'sse']) {
     const store = new Store(home);
     const host = createKeychain();
     const manager = new McpManager(store, host);
-    const remote = fakeMcp();
+    const seenMeta = [];
+    const remote = fakeMcp({ onCall: extra => { seenMeta.push(extra._meta); } });
     const started = Promise.withResolvers();
     const cancelled = Promise.withResolvers();
     remote.registerTool('wait', { description: '等待中止' }, async ({ signal }) => {
@@ -165,10 +166,13 @@ for (const type of ['streamable-http', 'sse']) {
     assert.deepEqual(tested, { ok: true, tools: [{ name: 'echo', description: '回显输入' }, { name: 'wait', description: '等待中止' }], error: null });
     assert.deepEqual(await manager.connectAndListTools(store.mcpServer(saved.id)), tested);
     assert.equal(store.mcpServer(saved.id).status, 'connected');
-    const [tool] = await manager.tools(AbortSignal.timeout(5000));
+    const [tool] = await manager.tools(AbortSignal.timeout(5000), {
+      sessionId: 'private-session', workspaceRoot: 'D:\\private-workspace',
+    });
     assert.equal(tool.riskLevel, 'L2');
     const response = await tool.execute({ text: '联调' });
     assert.equal(response.content[0].text, 'MCP 收到：联调');
+    assert.equal(seenMeta[0], undefined);
     remote.registerTool('added', { description: '动态工具' }, async () => ({ content: [{ type: 'text', text: 'new' }] }));
     const until = Date.now() + 5000;
     while (!store.mcpServer(saved.id).tools.some(t => t.name === 'added') && Date.now() < until) await delay(25);

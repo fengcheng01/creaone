@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bot, Check, CircleAlert, Clock3, FolderOpen, History, LoaderCircle, RefreshCw, Search, ShieldAlert, X
@@ -433,18 +434,18 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
                 <div className="external-import-workspace">
                   <label>
                     <span>导入到工作区</span>
-                    <select
+                    <Select
                       value={effectiveWorkspaceId}
                       disabled={effectiveCreateWorkspace || (mode === "resume" && matched)}
                       onChange={(event) => setWorkspaceId(event.target.value)}
                     >
-                      <option value="">请选择工作区</option>
+                      <Select.Option value="">请选择工作区</Select.Option>
                       {workspaces.map((workspace) => (
-                        <option key={workspace.id} value={workspace.id}>
+                        <Select.Option key={workspace.id} value={workspace.id}>
                           {workspace.name}{workspace.rootPath ? ` · ${workspace.rootPath}` : ""}
-                        </option>
+                        </Select.Option>
                       ))}
-                    </select>
+                    </Select>
                   </label>
                   {preview.cwdAvailable && !matched && (
                     <label className="external-import-check">

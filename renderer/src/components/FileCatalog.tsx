@@ -1,5 +1,6 @@
+import { Select } from "./ui/Select";
 import { useEffect, useMemo, useState } from "react";
-import { HardDrive, History, File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FileVideo, FolderOpen, RefreshCw, Search } from "lucide-react";
+import { Binary, HardDrive, History, File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FileVideo, FolderOpen, RefreshCw, Search } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileCatalog } from "../types/contract";
@@ -11,7 +12,7 @@ import { VersionStoragePanel } from "./VersionTools";
 import { FileLink, useExternalAction } from "./Deliverable";
 
 const labels = { created: "新建", modified: "修改", export: "导出", mentioned: "提及" };
-const icons = { 文档: FileText, 代码: FileCode2, 表格: FileSpreadsheet, 图片: FileImage, 视频: FileVideo, 安装包与压缩包: FileArchive, 其他: File };
+const icons = { 文档: FileText, 代码: FileCode2, 表格: FileSpreadsheet, 图片: FileImage, 视频: FileVideo, 固件与二进制: Binary, 安装包与压缩包: FileArchive, 其他: File };
 const date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const pageSize = 40;
 
@@ -101,19 +102,19 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
     <div className="catalog-filter">
       <label><Search size={14} /><input type="search" aria-label="搜索文件名或路径" placeholder="搜索文件名或路径" value={query}
         onChange={e => { setQuery(e.target.value); setLimit(pageSize); }} /></label>
-      <select aria-label="文件类型" value={category} onChange={e => { setCategory(e.target.value); setLimit(pageSize); }}>
-        <option value="">全部类型</option>{categories.map(name => <option key={name}>{name}</option>)}
-      </select>
+      <Select aria-label="文件类型" value={category} onChange={e => { setCategory(e.target.value); setLimit(pageSize); }}>
+        <Select.Option value="">全部类型</Select.Option>{categories.map(name => <Select.Option key={name}>{name}</Select.Option>)}
+      </Select>
     </div>
     {deleted && <div className="catalog-directory-filter">
       <span>原目录</span>
-      <select aria-label="原目录" value={directory}
+      <Select aria-label="原目录" value={directory}
         onChange={event => { setDirectory(event.target.value); setLimit(pageSize); }}>
-        <option value="">全部原目录（{catalog?.deleted.length}）</option>
-        {directories.map(option => <option key={option.key} value={option.key}>
+        <Select.Option value="">全部原目录（{catalog?.deleted.length}）</Select.Option>
+        {directories.map(option => <Select.Option key={option.key} value={option.key}>
           {option.path || "根目录"}（{option.count}）
-        </option>)}
-      </select>
+        </Select.Option>)}
+      </Select>
     </div>}
     {deleted && <p>打开文件可找回历史版本，移动或改名后可查找新位置。</p>}
     {deleted && !!matches.length && !busy && !error && <BatchMoves key={JSON.stringify([query, category, directory])}

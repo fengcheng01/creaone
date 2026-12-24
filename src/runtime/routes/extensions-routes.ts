@@ -8,6 +8,10 @@ import { syncTeamBundle } from '../../tools/plugin-loader.ts';
 import type { PluginLoader } from '../../tools/plugin-loader.ts';
 import { scanSkills } from '../../tools/skill-scanner.ts';
 import { maxBodyBytes, readBody, send } from '../http-helpers.ts';
+import { ApiError } from '../../shared/errors.ts';
+import type { IdeaIntegration } from '../../integrations/idea/integration.ts';
+
+const IDEA_MCP_ID = 'builtin-idea';
 
 export interface ExtensionsRouteContext {
   req: IncomingMessage;
@@ -22,6 +26,7 @@ export interface ExtensionsRouteContext {
   writer?: DatabaseWriter;
   host: HostBridge;
   mcp: McpManager;
+  idea: IdeaIntegration;
   plugins: PluginLoader;
   maxPluginBodyBytes: number;
   shutdownSignal: AbortSignal;
@@ -29,24 +34,30 @@ export interface ExtensionsRouteContext {
 
 /** 处理 MCP 服务、插件与团队配置包、技能及记忆相关路由。 */
 export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promise<boolean> {
-  const { req, res, url, method, resource, id, action, count, store, writer, host, mcp, plugins, maxPluginBodyBytes, shutdownSignal } = ctx;
+  const { req, res, url, method, resource, id, action, count, store, writer, host, mcp, idea, plugins, maxPluginBodyBytes, shutdownSignal } = ctx;
 
   if (resource === 'mcp') {
     if (count === 1 && method === 'GET') { send(res, mcp.listPublicServers()); mcp.scheduleDiscovery(); return true; }
     if (count === 1 && method === 'POST') {
-      const saved = store.saveMcpServer(await readBody(req, schemas.mcp), host);
+      const input = await readBody(req, schemas.mcp);
+      if (input.id === IDEA_MCP_ID) throw new ApiError(40301, '内置 IDEA 服务请通过专用开关管理');
+      idea.assertManualInputAllowed(input);
+      const saved = store.saveMcpServer(input, host);
       mcp.configurationChanged(saved.id);
       send(res, mcp.publicServer(saved));
       return true;
     }
     if (count === 2 && id && method === 'PATCH') {
+      if (id === IDEA_MCP_ID) throw new ApiError(40301, '内置 IDEA 服务请通过专用开关管理');
       const { enabled } = await readBody(req, schemas.mcpToggle);
+      idea.assertManualToggleAllowed(id, enabled);
       const updated = store.toggleMcpServer(id, enabled);
       mcp.configurationChanged(id);
       send(res, mcp.publicServer(updated));
       return true;
     }
     if (count === 2 && id && method === 'DELETE') {
+      if (id === IDEA_MCP_ID) throw new ApiError(40301, '内置 IDEA 服务不可删除，可以关闭');
       store.deleteMcpServer(id);
       mcp.configurationChanged(id);
       send(res, { deleted: true });
@@ -109,8 +120,10 @@ export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promi
       return true;
     }
     if (count === 3 && id === 'skills' && action && method === 'PATCH') {
-      const { enabled, scene } = await readBody(req, schemas.skillUpdate);
-      send(res, writer ? await writer.run({ type: 'setSkillEnabled', id: action, enabled, scene }) : store.setSkillEnabled(action, enabled, scene));
+      const { enabled, scene, always } = await readBody(req, schemas.skillUpdate);
+      send(res, writer
+        ? await writer.run({ type: 'setSkillEnabled', id: action, enabled, scene, always })
+        : store.setSkillEnabled(action, enabled, scene, always));
       return true;
     }
   }

@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle, ArrowDown, ArrowRight, ArrowUp, Bell, Bookmark, Check, ChevronLeft, ChevronRight,
@@ -317,15 +318,15 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
       </>}
       <p>写入前备份 {fileSize(stats.backups)} · 版本内容 {fileSize(stats.contents)} · 共 {stats.count} 份</p>
       {scope === "session" ? <fieldset disabled={busy}>
-        <label>每个文件<select value={stats.keep} onChange={event => void apply("preview", { keep: Number(event.target.value) })}>
-          <option value={0}>全部保留</option>
-          {[1, 3, 5, 10, 20, 50].map(n => <option key={n} value={n}>至少保留最近 {n} 次写入</option>)}
-        </select></label>
-        {stats.keep > 0 && <label>同时保留<select value={stats.days}
+        <label>每个文件<Select value={stats.keep} onChange={event => void apply("preview", { keep: Number(event.target.value) })}>
+          <Select.Option value={0}>全部保留</Select.Option>
+          {[1, 3, 5, 10, 20, 50].map(n => <Select.Option key={n} value={n}>至少保留最近 {n} 次写入</Select.Option>)}
+        </Select></label>
+        {stats.keep > 0 && <label>同时保留<Select value={stats.days}
           onChange={event => void apply("preview", { keep: stats.keep, days: Number(event.target.value) })}>
-          <option value={0}>不额外保留</option>
-          {[7, 30, 90, 180, 365].map(n => <option key={n} value={n}>最近 {n} 天的版本</option>)}
-        </select></label>}
+          <Select.Option value={0}>不额外保留</Select.Option>
+          {[7, 30, 90, 180, 365].map(n => <Select.Option key={n} value={n}>最近 {n} 天的版本</Select.Option>)}
+        </Select></label>}
       </fieldset> : <fieldset disabled={busy}>
         <label>空间配额（MiB）<input type="number" min="0" step="0.001" inputMode="decimal"
           aria-label="历史副本配额，单位 MiB" placeholder="0 表示不限制" value={quota}
@@ -342,18 +343,18 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
           </label>
         </div>
         <fieldset disabled={busy}>
-          <label>执行频率<select aria-label="定时清理频率"
+          <label>执行频率<Select aria-label="定时清理频率"
             value={stats.schedule.mode === "daily" ? "daily" : String(stats.schedule.intervalHours)}
             onChange={event => {
               const value = event.target.value;
               if (value === "daily") saveSchedule({ mode: "daily", timeZone: stats.schedule.timeZone || localTimeZone });
               else saveSchedule({ mode: "interval", intervalHours: Number(value) });
             }}>
-            <option value={12}>每 12 小时</option>
-            <option value={24}>每 24 小时</option>
-            <option value={168}>每 7 天</option>
-            <option value="daily">每天固定时刻</option>
-          </select></label>
+            <Select.Option value={12}>每 12 小时</Select.Option>
+            <Select.Option value={24}>每 24 小时</Select.Option>
+            <Select.Option value={168}>每 7 天</Select.Option>
+            <Select.Option value="daily">每天固定时刻</Select.Option>
+          </Select></label>
           {stats.schedule.mode === "daily" && <div className="storage-daily-schedule">
             <label>每日时刻<input type="time" aria-label="每日清理时刻" required value={stats.schedule.dailyTime}
               onChange={event => {
@@ -361,12 +362,12 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
                   saveSchedule({ dailyTime: event.target.value });
                 }
               }} /></label>
-            <label>时区<select aria-label="定时清理时区" value={stats.schedule.timeZone}
+            <label>时区<Select aria-label="定时清理时区" value={stats.schedule.timeZone}
               onChange={event => saveSchedule({ timeZone: event.target.value })}>
-              {scheduleTimeZones.map(zone => <option key={zone} value={zone}>
+              {scheduleTimeZones.map(zone => <Select.Option key={zone} value={zone}>
                 {zone}{zone === localTimeZone ? "（本机）" : ""}
-              </option>)}
-            </select></label>
+              </Select.Option>)}
+            </Select></label>
           </div>}
           <label className="storage-check">
             <input type="checkbox" checked={stats.schedule.quotaOnly}
@@ -480,21 +481,21 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
         <summary>执行与提醒历史 · {historyCount}</summary>
         {!historyCount && <p>暂无执行或已发送的提醒记录。</p>}
         {!!historyCount && <div className="storage-history-filters">
-          <label>执行结果<select aria-label="筛选执行历史" value={scheduleFilter}
+          <label>执行结果<Select aria-label="筛选执行历史" value={scheduleFilter}
             onChange={event => setScheduleFilter(event.target.value as ScheduleHistoryFilter)}>
-            <option value="all">全部结果</option>
-            <option value="cleaned">已清理</option>
-            <option value="failed">执行失败</option>
-            <option value="retry">自动重试</option>
-            <option value="empty">没有可清理副本</option>
-            <option value="within-quota">未超出配额</option>
-          </select></label>
-          <label>提醒渠道<select aria-label="筛选提醒历史" value={reminderFilter}
+            <Select.Option value="all">全部结果</Select.Option>
+            <Select.Option value="cleaned">已清理</Select.Option>
+            <Select.Option value="failed">执行失败</Select.Option>
+            <Select.Option value="retry">自动重试</Select.Option>
+            <Select.Option value="empty">没有可清理副本</Select.Option>
+            <Select.Option value="within-quota">未超出配额</Select.Option>
+          </Select></label>
+          <label>提醒渠道<Select aria-label="筛选提醒历史" value={reminderFilter}
             onChange={event => setReminderFilter(event.target.value as ReminderHistoryFilter)}>
-            <option value="all">全部渠道</option>
-            <option value="system">系统通知</option>
-            <option value="in-app">应用内</option>
-          </select></label>
+            <Select.Option value="all">全部渠道</Select.Option>
+            <Select.Option value="system">系统通知</Select.Option>
+            <Select.Option value="in-app">应用内</Select.Option>
+          </Select></label>
         </div>}
         {!!scheduleHistory.length && <div className="storage-history-section">
           <strong>定时执行 · {shownScheduleHistory.length}/{scheduleHistory.length}</strong>
@@ -867,17 +868,17 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
       </div>
     </div>
     <div className="workbook-export-options">
-      <label>工作表范围<select aria-label="差异导出范围" value={exportSheet}
+      <label>工作表范围<Select aria-label="差异导出范围" value={exportSheet}
         onChange={event => { setPresetId(""); setExportSheet(event.target.value as "current" | "all"); }}>
-        <option value="current">当前工作表</option><option value="all">全部工作表</option>
-      </select></label>
-      <label>筛选字段<select aria-label="差异筛选字段" value={filterField}
+        <Select.Option value="current">当前工作表</Select.Option><Select.Option value="all">全部工作表</Select.Option>
+      </Select></label>
+      <label>筛选字段<Select aria-label="差异筛选字段" value={filterField}
         onChange={event => { setPresetId(""); setFilterField(event.target.value as "all" | VersionDiffExportField); }}>
-        <option value="all">单元格地址或内容</option>
-        <option value="address">单元格地址</option>
-        <option value="before">原值</option>
-        <option value="after">新值</option>
-      </select></label>
+        <Select.Option value="all">单元格地址或内容</Select.Option>
+        <Select.Option value="address">单元格地址</Select.Option>
+        <Select.Option value="before">原值</Select.Option>
+        <Select.Option value="after">新值</Select.Option>
+      </Select></label>
       <label className="workbook-export-keyword">关键词<input type="search" aria-label="筛选差异关键词" maxLength={200}
         placeholder="留空匹配全部" value={filterQuery}
         onChange={event => { setPresetId(""); setFilterQuery(event.target.value); }} /></label>
@@ -893,10 +894,10 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
         </div>
       </div>
       <div className="workbook-filter-presets">
-        <select aria-label="常用筛选条件" value={presetId} onChange={event => applyPreset(event.target.value)}>
-          <option value="">常用筛选条件…</option>
-          {presets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
-        </select>
+        <Select aria-label="常用筛选条件" value={presetId} onChange={event => applyPreset(event.target.value)}>
+          <Select.Option value="">常用筛选条件…</Select.Option>
+          {presets.map(preset => <Select.Option key={preset.id} value={preset.id}>{preset.name}</Select.Option>)}
+        </Select>
         <div className="workbook-filter-preset-actions">
           <button type="button" aria-label="保存当前筛选条件" title="保存当前筛选条件"
             onClick={savePreset}><Bookmark size={12} />保存</button>
@@ -932,11 +933,11 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
         <button type="button" onClick={() => { setEditingPreset(false); setError(""); }}>取消</button>
       </div>}
       <div className="workbook-filter-import-mode">
-        <label>导入方式<select aria-label="筛选预设导入方式" value={importMode}
+        <label>导入方式<Select aria-label="筛选预设导入方式" value={importMode}
           onChange={event => setImportMode(event.target.value as WorkbookFilterImportMode)}>
-          <option value="merge">合并到现有条件</option>
-          <option value="replace">覆盖当前工作簿</option>
-        </select></label>
+          <Select.Option value="merge">合并到现有条件</Select.Option>
+          <Select.Option value="replace">覆盖当前工作簿</Select.Option>
+        </Select></label>
         <small>{importMode === "replace"
           ? "导入后仅保留文件中的条件；空文件包会清空当前工作簿的常用筛选。"
           : "保留现有条件，跳过重复项，并补足剩余容量。"}</small>
@@ -974,9 +975,9 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
         </div>
       </div>}
     </div>
-    <select aria-label="比较工作表" value={selected} onChange={event => void load(event.target.value, 0)}>
-      {sheets.map(item => <option key={item.name} value={item.name}>{item.name} · {sheetLabel[item.status]} ({item.count})</option>)}
-    </select>
+    <Select aria-label="比较工作表" value={selected} onChange={event => void load(event.target.value, 0)}>
+      {sheets.map(item => <Select.Option key={item.name} value={item.name}>{item.name} · {sheetLabel[item.status]} ({item.count})</Select.Option>)}
+    </Select>
     {!!workbook?.cells.length && <ol>{workbook.cells.map(cell => <li key={cell.address}>
       <strong>{cell.address}</strong>
       <div><del>{cell.before === null ? "空白" : clipped(cell.before)}</del>

@@ -332,6 +332,36 @@ test('专用测试密钥与隔离清单源：签名通过，篡改哈希或签�
   }), /签名无效/u);
 });
 
+test('演练标签仅接受 pipeline-rehearsal-<run>-<attempt>，正式清单仍强制 v 前缀', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-rehearsal-tag-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const names = assetNames(VERSION);
+  writeFileSync(join(dir, names.win32), `win bytes ${VERSION}\n`);
+  writeFileSync(join(dir, names['darwin-arm64']), `mac bytes ${VERSION}\n`);
+  const keys = generateKeyPairSync('ed25519');
+  const common = {
+    directory: dir,
+    version: VERSION,
+    repository: REPOSITORY,
+    notes: 'rehearsal',
+    privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    publishedAt: '2026-12-24T00:00:00.000Z',
+  };
+  await assert.rejects(createManifest({ ...common, tag: 'pipeline-rehearsal-51548922369-1' }),
+    /清单版本与发布标签不一致/u);
+  await assert.rejects(createManifest({
+    ...common, tag: 'v' + VERSION + '-rehearsal', allowRehearsalTag: true,
+  }), /清单版本与发布标签不一致/u);
+  await assert.rejects(createManifest({
+    ...common, tag: 'pipeline-rehearsal-latest-1', allowRehearsalTag: true,
+  }), /清单版本与发布标签不一致/u);
+  const rehearsal = await createManifest({
+    ...common, tag: 'pipeline-rehearsal-51548922369-1', allowRehearsalTag: true,
+  });
+  assert.match(rehearsal.manifest.downloads.win32.url, /\/releases\/download\/pipeline-rehearsal-51548922369-1\//u);
+});
+
 test('签名清单只允许 Windows 与 macOS ARM64，额外通用 darwin 或 darwin-x64 键会被拒绝', async t => {
   const value = await signedFixture(t, { localSource: true });
   const manifestPath = join(value.assets, 'latest.json');
@@ -616,8 +646,10 @@ test('稳定性门禁逐目标要求 10 次唯一且一致的执行记录', asyn
 
 test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结测试与稳定性证据', () => {
   const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
-  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15']);
-  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15']);
+  assert.deepEqual(ci.jobs.platform.strategy.matrix.include.map(item => item.os),
+    ['windows-2025', 'macos-15']);
+  assert.equal(ci.jobs.stability, undefined);
+  assert.ok(ci.jobs.platform.steps.some(step => step.name === '高风险用例连续 10 次'));
   assert.match(ci.jobs.plan.outputs.platform_tests, /steps\.plan\.outputs\.platform_tests/u);
   const platformTests = ci.jobs.platform.steps.find(step => step.name === 'Windows/macOS 专项测试');
   assert.match(platformTests.env.PLATFORM_TESTS_JSON, /needs\.plan\.outputs\.platform_tests/u);
@@ -627,14 +659,15 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
   const validationText = readFileSync(
     new URL('../.github/workflows/release-validation.yml', import.meta.url), 'utf8');
   const validation = parse(validationText);
-  assert.deepEqual(validation.jobs.full.strategy.matrix.include.map(item => item.os),
-    ['windows-latest', 'macos-15']);
-  assert.deepEqual(validation.jobs.stability.strategy.matrix.include.map(item => item.os),
-    ['windows-latest', 'macos-15']);
+  assert.deepEqual(validation.jobs.platform.strategy.matrix.include.map(item => item.os),
+    ['windows-2025', 'macos-15']);
+  assert.equal(validation.jobs.full, undefined);
+  assert.equal(validation.jobs.stability, undefined);
   assert.match(validationText, /run-full-tests\.mjs --timeout-ms 180000/u);
   assert.match(validationText, /npm run test:renderer/u);
-  assert.match(validationText, /run-stability\.mjs "qa-tmp\/reports\/stability-\$\{\{ matrix\.key \}\}\.json"/u);
-  assert.match(validationText, /verify-release-validation\.mjs finalize/u);
+  assert.match(validationText, /run-stability\.mjs "qa-tmp\/reports\/stability-\$\{\{ matrix\.platform \}\}\.json"/u);
+  assert.match(validationText, /finalize-validation-evidence\.mjs/u);
+  assert.match(validationText, /resolve-release-evidence\.mjs/u);
   assert.match(validationText, /name: creaone-validation-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.sha \}\}/u);
   assert.doesNotMatch(validationText, /electron-builder|dist:(?:win|mac)|CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
 
@@ -667,8 +700,9 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
   assert.match(candidateText, /security delete-keychain/u);
   assert.doesNotMatch(candidateText, /run-stability\.mjs|npm test|--stage (?:typecheck|lint|test|stability)/u);
   assert.match(candidateText, /verify-release-validation\.mjs candidate/u);
-  assert.match(candidateText, /gh run download "\$VALIDATION_RUN_ID"/u);
-  assert.match(candidateText, /--validation-run-id "\$VALIDATION_RUN_ID"/u);
+  assert.match(candidateText, /--wait-seconds 2700/u);
+  assert.match(candidateText, /gh run download "\$run_id"/u);
+  assert.match(candidateText, /--validation-run-id "\$validation_run_id"/u);
 
   const stabilityText = readFileSync(new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8');
   assert.match(stabilityText, /creaone-stability-iteration/u);
@@ -715,13 +749,7 @@ test('发布前验证门禁只接受最新同 SHA 成功 run 与未过期的冻�
     id: 80 + index,
     name,
   }));
-  assert.deepEqual(requiredValidationEvidenceArtifacts, [
-    'validation-full-linux-x64',
-    'validation-full-win32-x64',
-    'validation-full-darwin-arm64',
-    'validation-stability-win32-x64',
-    'validation-stability-darwin-arm64',
-  ]);
+  assert.deepEqual(requiredValidationEvidenceArtifacts, []);
   const allArtifacts = [artifact, ...platformArtifacts];
   const now = new Date('2026-12-23T06:00:00Z');
   const result = verifyReleaseValidationRun({
@@ -751,14 +779,6 @@ test('发布前验证门禁只接受最新同 SHA 成功 run 与未过期的冻�
     run, artifacts: { artifacts: [{ ...artifact, name: 'wrong-artifact' }, ...platformArtifacts] },
     version: VERSION, sha: SHA, repository: REPOSITORY, now,
   }), /缺少通过证据/u);
-  assert.throws(() => verifyReleaseValidationRun({
-    run,
-    artifacts: {
-      artifacts: [artifact, ...platformArtifacts.filter(item => item.name !== 'validation-full-linux-x64')],
-    },
-    version: VERSION, sha: SHA, repository: REPOSITORY, now,
-  }), /缺少平台证据 validation-full-linux-x64/u);
-
   const calls = [];
   const fetchImpl = async url => {
     calls.push(url);
@@ -870,6 +890,26 @@ test('同 SHA attempt 审计只允许重跑未成功作业，GitHub 克隆的成
       : item) },
     { attempt: 2, jobs: prohibited },
   ]), /已成功.*再次执行/u);
+});
+
+test('复用工作流前缀的 timing 汇总作业可在后续 attempt 重算而不算违规', () => {
+  const timingJob = (id, startedAt, runnerName) => ({
+    id,
+    name: 'rehearsal-release / timing',
+    status: 'completed',
+    conclusion: 'success',
+    runner_name: runnerName,
+    created_at: '2026-12-23T04:00:00Z',
+    started_at: startedAt,
+    completed_at: '2026-12-23T04:03:00Z',
+    steps: [],
+  });
+  const audit = auditReleaseAttempts([
+    { attempt: 1, jobs: [timingJob(1, '2026-12-23T04:01:00Z', 'runner-1')] },
+    { attempt: 2, jobs: [timingJob(2, '2026-12-23T04:10:00Z', 'runner-2')] },
+  ]);
+  assert.equal(audit.ok, true);
+  assert.equal(audit.events.find(event => event.attempt === 2).action, 'rerun-meta');
 });
 
 test('发布前验证清单冻结跨 attempt 作业并校验必需平台集合', async () => {
@@ -1012,6 +1052,7 @@ test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 
   const run = {
     id: RUN_ID,
     head_sha: SHA,
+    head_branch: 'main',
     path: '.github/workflows/release-candidate.yml',
     event: 'workflow_dispatch',
     status: 'completed',
@@ -1046,6 +1087,7 @@ test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 
 test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或构建配置回退全量', () => {
   assert.deepEqual(planCi(['docs/RELEASE.md']), {
     docsOnly: true, full: false, platform: false, tests: [], platformTests: [],
+    stability: false,
     changed: ['docs/RELEASE.md'], reason: '仅文档变更',
   });
   const adapter = planCi(['src/runtime/harnesses/pi-adapter.ts']);
@@ -1070,6 +1112,10 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   ]);
   assert.equal(planCi(['test/release-governance.test.mjs']).platform, true);
   assert.equal(planCi(['docs/example.js']).full, true);
+  assert.equal(planCi(['src/storage/database-writer.ts']).stability, true);
+  assert.equal(planCi(['assets/builtin/plugins/ui-design-craft/SKILL.md']).stability, false);
+  assert.ok(planCi(['src/runtime/fastsh.ts']).platformTests.includes('test/fastsh-acceleration.test.mjs'));
+  assert.ok(planCi(['src/runtime/orchestrator-mcp.ts']).platformTests.includes('test/ui-design-skill.test.mjs'));
 });
 
 test('Release 查询按 HTTP 状态 fail-closed，网络或权限错误不作为不存在', () => {
@@ -1157,12 +1203,14 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   assert.match(candidate, /pattern: candidate-input-\*/u);
   assert.doesNotMatch(candidate, /candidate-input-\$\{\{ matrix\.key \}\}-\$\{\{ github\.run_attempt \}\}/u);
   const preflightNames = candidateWorkflow.jobs.preflight.steps.map(step => step.name);
-  assert.ok(
-    preflightNames.indexOf('验证冻结 SHA 的双平台全量测试与十轮稳定性全部通过')
-      > preflightNames.indexOf('验证版本、main 可追溯性与精确 SHA'),
-  );
-  assert.ok(
-    preflightNames.indexOf('验证冻结 SHA 的双平台全量测试与十轮稳定性全部通过')
-      < preflightNames.indexOf('确定上一正式版'),
-  );
+  assert.equal(preflightNames.includes('验证冻结 SHA 的双平台全量测试与十轮稳定性全部通过'), false);
+  const assembleNames = candidateWorkflow.jobs.assemble.steps.map(step => step.name);
+  assert.ok(assembleNames.indexOf('等待同一冻结 SHA 的全部门禁证据完成并通过')
+    < assembleNames.indexOf('冻结不可变候选证据并自校验'));
+
+  const rehearsal = workflowText('pipeline-rehearsal.yml');
+  assert.match(rehearsal, /CREAONE_RELEASE_REHEARSAL=1/u);
+  assert.doesNotMatch(rehearsal, /\$\{\{\s*secrets\./u);
+  assert.doesNotMatch(release, /CREAONE_RELEASE_REHEARSAL/u);
+  assert.doesNotMatch(candidate, /CREAONE_RELEASE_REHEARSAL/u);
 });

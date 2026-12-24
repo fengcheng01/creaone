@@ -127,7 +127,9 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
       >
         <span>{stats.usageEstimated ? "≈" : ""}{stats.totalTokens ? formatCompactTokens(stats.totalTokens) : "—"} tok</span>
         <span className="telemetry-sep telemetry-cache">·</span>
-        <span className="telemetry-cache">{cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}</span>
+        <span className={`telemetry-cache ${cacheReported && cacheHitPercent > 0 ? "hit" : ""}`}>
+          {cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}
+        </span>
       </span>
     </>
   );
@@ -494,7 +496,9 @@ export const AssistantMessageCard: React.FC<{
   const { progress, answer } = useMemo(() => splitAssistantOutput(entry), [entry]);
   const fileContext = useMemo(() => ({ messageId: entry.messageEventId, turnId: entry.turnId }),
     [entry.messageEventId, entry.turnId]);
-  const hasActivity = Boolean(progress || entry.reasoning || trace || entry.approvals.length || entry.deferredActivity);
+  const hasActivity = Boolean(
+    progress || entry.reasoning || trace || entry.approvals.length || entry.deferredActivity || entry.loadedSkills?.length
+  );
 
   return (
     <div className="msg-row anim-in" data-message-id={entry.id}>
@@ -516,7 +520,7 @@ export const AssistantMessageCard: React.FC<{
         {hasActivity && <TurnActivity id={entry.id} sourceCall={sourceCall} sessionId={sessionId}
           harnessId={entry.harnessId} trace={trace} progress={progress} reasoning={entry.reasoning}
           points={entry.activity} approvals={approvals} start={entry.createdAt} end={entry.endedAt}
-          deferredActivity={entry.deferredActivity}
+          deferredActivity={entry.deferredActivity} loadedSkills={entry.loadedSkills}
           live={!!entry.isStreaming} failed={!!entry.errorMessage} stopping={stopping} answering={!!answer}
           fileContext={fileContext} onLinkError={onLinkError} onDraftRecovery={onDraftRecovery} />}
 

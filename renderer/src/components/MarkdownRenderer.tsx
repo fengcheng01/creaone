@@ -10,10 +10,12 @@ import { HistoryState, useHistoryState } from "./chat/HistoryState";
 import { Quote } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import type { PluggableList } from "unified";
 import { CodeQuoteLink, FileLink } from "./Deliverable";
-import { deliverablePath } from "../../../common/deliverable";
+import { deliverableKind, deliverablePath } from "../../../common/deliverable";
 import { openExternalSafe } from "../utils/browserUpdate";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
+import { remarkFileRefs } from "../utils/remarkFileRefs";
 import type { DeliverableContext } from "../types/contract";
 
 interface MarkdownRendererProps {
@@ -217,6 +219,7 @@ const InLink = React.createContext(false);
 /** 只有段落、列表和表格单元格里的行内代码才尝试解析代码引用，围栏代码块保持原样。 */
 const InlineCodeContext = React.createContext(false);
 const remarkPlugins = [remarkGfm];
+const fileRefPlugins: PluggableList = [remarkGfm, remarkFileRefs];
 
 export function AnswerProse({
   content,
@@ -321,11 +324,11 @@ function isSafeLocalImageSrc(src: string | undefined): boolean {
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
  * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
  */
-const MarkdownBlock = memo(function MarkdownBlock({ text, offset, components }: {
-  text: string; offset: number; components: Components;
+const MarkdownBlock = memo(function MarkdownBlock({ text, offset, components, plugins }: {
+  text: string; offset: number; components: Components; plugins: PluggableList;
 }) {
   return <BlockOffset.Provider value={offset}>
-    <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>{text}</ReactMarkdown>
+    <ReactMarkdown remarkPlugins={plugins} components={components}>{text}</ReactMarkdown>
   </BlockOffset.Provider>;
 });
 
@@ -333,6 +336,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
   const localId = React.useId();
   const block = stateKey ?? localId;
   const page = React.useContext(HistoryState);
+  const interactive = Boolean(files) && !streaming;
+  const plugins = interactive ? fileRefPlugins : remarkPlugins;
   const [local] = useState(() => new Map<string, unknown>());
   const previous = useRef<MarkdownFrame | undefined>(undefined);
   const frame = useMemo(() => {
@@ -359,10 +364,19 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         return <img src={src} alt={alt ?? ""} {...props} />;
       },
       p({ children, node: _node, ...props }) {
-        return <p {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></p>;
+        return <p {...props}><InlineCodeContext.Provider value={interactive}>{children}</InlineCodeContext.Provider></p>;
       },
       li({ children, node: _node, ...props }) {
-        return <li {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></li>;
+        return <li {...props}><InlineCodeContext.Provider value={interactive}>{children}</InlineCodeContext.Provider></li>;
+      },
+      span({ children, node: _node, ...props }) {
+        const data = props as Record<string, unknown>;
+        const ref = data["data-file-ref"];
+        if (interactive && typeof ref === "string") {
+          const kind = data["data-file-kind"] === "directory" ? "directory" : "file";
+          return <FileLink path={ref} kind={kind} context={fileContext}>{children}</FileLink>;
+        }
+        return <span {...props}>{children}</span>;
       },
       pre({ children, node }) {
         const offset = node?.position?.start.offset ?? 0;
@@ -380,10 +394,10 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         const nested = React.useContext(InLink);
         const inline = React.useContext(InlineCodeContext);
         const text = extractPlainText(children);
-        const reference = files && inline && !nested ? parseCodeQuoteReference(text) : null;
+        const reference = interactive && inline && !nested ? parseCodeQuoteReference(text) : null;
         if (reference) return <CodeQuoteLink reference={reference} />;
-        const path = files && !nested && deliverablePath(text);
-        if (path) return <FileLink path={path} context={fileContext} />;
+        const path = interactive && !nested ? deliverablePath(text) : undefined;
+        if (path) return <FileLink path={path} kind={deliverableKind(path)} context={fileContext} />;
         return (
           <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
             {children}
@@ -391,13 +405,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       },
       td({ children, node: _node, ...props }) {
-        const path = files && typeof children === "string" && deliverablePath(children);
-        return <td {...props}><InlineCodeContext.Provider value={Boolean(files)}>
-          {path ? <FileLink path={path} context={fileContext} /> : children}
+        return <td {...props}><InlineCodeContext.Provider value={interactive}>
+          {children}
         </InlineCodeContext.Provider></td>;
       },
       th({ children, node: _node, ...props }) {
-        return <th {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></th>;
+        return <th {...props}><InlineCodeContext.Provider value={interactive}>{children}</InlineCodeContext.Provider></th>;
       },
       table({ children }) {
         return (
@@ -407,8 +420,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       },
       a({ href, children }) {
-        const path = files && href && deliverablePath(href, true);
-        if (path) return <FileLink path={path} context={fileContext}>{extractPlainText(children)}</FileLink>;
+        const path = interactive && href ? deliverablePath(href, true) : undefined;
+        if (path) return <FileLink path={path} kind={deliverableKind(path)} context={fileContext}>{extractPlainText(children)}</FileLink>;
         return (
           <a
             href={href ?? "#"}
@@ -428,11 +441,11 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       }
     }),
-    [block, files, fileContext, localPreview, onLinkError]
+    [block, interactive, fileContext, localPreview, onLinkError]
   );
 
   const blocks = frame ? [...frame.blocks, frame.tail] : [{ text: content, offset: 0 }];
   return <HistoryState.Provider value={page ?? local}>
-    {blocks.map(item => <MarkdownBlock key={item.offset} {...item} components={components} />)}
+    {blocks.map(item => <MarkdownBlock key={item.offset} {...item} components={components} plugins={plugins} />)}
   </HistoryState.Provider>;
 });

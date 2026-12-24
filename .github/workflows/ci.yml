@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: full 或 nightly-stability
+        description: full、nightly-stability 或平台失败注入演练
         type: choice
-        options: [full, nightly-stability]
+        options: [full, nightly-stability, failure-fastsh, failure-ui-skill, rehearsal-release]
         default: full
 
 permissions:
@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.head_ref || github.ref_name }}
+  group: ci-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'push' }}
   cancel-in-progress: true
 
 env:
@@ -36,6 +36,7 @@ jobs:
       node_tests: ${{ steps.plan.outputs.node_tests }}
       renderer_tests: ${{ steps.plan.outputs.renderer_tests }}
       platform_tests: ${{ steps.plan.outputs.platform_tests }}
+      stability: ${{ steps.plan.outputs.stability }}
       changed_files: ${{ steps.plan.outputs.changed_files }}
       scheduled: ${{ steps.plan.outputs.scheduled }}
     steps:
@@ -56,10 +57,43 @@ jobs:
               echo "scheduled=true"
               echo "docs_only=false"
               echo "full=true"
+              echo "stability=true"
               echo "platform=true"
               echo "platform_tests=[]"
               echo "node_tests=[]"
               echo "renderer_tests=[]"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$CI_SCOPE" == "failure-fastsh" || "$CI_SCOPE" == "failure-ui-skill" ]]; then
+            if [[ "$CI_SCOPE" == "failure-fastsh" ]]; then
+              selected='["test/fastsh-acceleration.test.mjs"]'
+            else
+              selected='["test/ui-design-skill.test.mjs"]'
+            fi
+            {
+              echo "scheduled=false"
+              echo "docs_only=false"
+              echo "full=false"
+              echo "stability=false"
+              echo "platform=true"
+              echo "platform_tests=$selected"
+              echo "node_tests=[]"
+              echo "renderer_tests=[]"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$CI_SCOPE" == "rehearsal-release" ]]; then
+            {
+              echo "scheduled=false"
+              echo "docs_only=true"
+              echo "full=false"
+              echo "stability=false"
+              echo "platform=false"
+              echo "platform_tests=[]"
+              echo "node_tests=[]"
+              echo "renderer_tests=[]"
+              echo "changed_files=[]"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -78,8 +112,7 @@ jobs:
 
   quick:
     needs: plan
-    if: needs.plan.outputs.scheduled != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -135,6 +168,41 @@ jobs:
             node scripts/run-stage.mjs --stage test --platform linux-renderer --report qa-tmp/reports/stage-test-renderer.json -- \
               node --test $renderer_tests
           fi
+      - name: 生成可复用 Linux 全量证据
+        id: linux_evidence
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        env:
+          CREAONE_EVIDENCE_WORKFLOW: .github/workflows/ci.yml
+          CREAONE_EVIDENCE_JOB_NAME: quick
+        run: |
+          set -euo pipefail
+          evidence_dir=qa-tmp/ci-evidence/linux-x64-full
+          mkdir -p "$evidence_dir"
+          cp qa-tmp/reports/stage-install-linux-x64.json \
+            qa-tmp/reports/stage-install-renderer.json \
+            qa-tmp/reports/stage-lint-linux-x64.json \
+            qa-tmp/reports/stage-typecheck-linux-x64.json \
+            qa-tmp/reports/stage-test-linux-x64.json \
+            qa-tmp/reports/stage-renderer-test.json \
+            qa-tmp/reports/full-test-diagnostics-linux-x64.json \
+            "$evidence_dir/"
+          (
+            cd "$evidence_dir"
+            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
+              --suite full --gate-id linuxFull --platform linux --arch x64 \
+              --node-version "$NODE_VERSION" --runner-image ubuntu-24.04 \
+              --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
+              --output evidence.json
+          )
+      - name: 保存可复用 Linux 全量证据
+        if: needs.plan.outputs.full == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-evidence-linux-x64-full-${{ steps.linux_evidence.outputs.fingerprint_short }}
+          retention-days: 14
+          if-no-files-found: error
+          path: qa-tmp/ci-evidence/linux-x64-full/
       - uses: actions/upload-artifact@v4
         if: always() && needs.plan.outputs.docs_only != 'true'
         with:
@@ -145,11 +213,19 @@ jobs:
 
   platform:
     needs: plan
-    if: needs.plan.outputs.scheduled != 'true' && needs.plan.outputs.platform == 'true'
+    if: needs.plan.outputs.platform == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        include:
+          - os: windows-2025
+            key: win32-x64
+            platform: win32
+            arch: x64
+          - os: macos-15
+            key: darwin-arm64
+            platform: darwin
+            arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -165,16 +241,25 @@ jobs:
         timeout-minutes: 10
         shell: bash
         run: |
-          node scripts/run-stage.mjs --stage install --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-install-${{ runner.os }}.json" -- npm ci
+          node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-install-${{ matrix.key }}.json" -- npm ci
+      - name: 安装 renderer 全量测试依赖
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-install-renderer-${{ matrix.key }}.json" -- npm ci --prefix renderer
       - name: Windows PowerShell 5.1 语法检查
         if: runner.os == 'Windows'
         shell: bash
         run: node scripts/check-powershell-syntax.mjs
       - name: Windows/macOS 专项测试
+        if: needs.plan.outputs.full != 'true'
         timeout-minutes: 15
         shell: bash
         env:
           PLATFORM_TESTS_JSON: ${{ needs.plan.outputs.platform_tests }}
+          CREAONE_PLATFORM_FAILURE_DRILL: ${{ runner.os == 'Windows' && inputs.scope || '' }}
         run: |
           tests=()
           while IFS= read -r test_file; do
@@ -184,7 +269,107 @@ jobs:
             echo "变更计划未选择任何跨平台专项测试，拒绝把空测试集视为通过" >&2
             exit 1
           fi
-          node scripts/run-stage.mjs --stage test --platform "${{ runner.os }}" --report "qa-tmp/reports/stage-test-${{ runner.os }}.json" -- node --test "${tests[@]}"
+          node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- node --test "${tests[@]}"
+      - name: Windows/macOS TypeScript
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-typecheck-${{ matrix.key }}.json" -- npm run typecheck
+      - name: Windows/macOS Lint
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage lint --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-lint-${{ matrix.key }}.json" -- npm run lint
+      - name: Windows/macOS 全量测试
+        if: needs.plan.outputs.full == 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- \
+            node scripts/run-full-tests.mjs --timeout-ms 180000 --concurrency 4 --heartbeat-ms 15000 \
+            --report "qa-tmp/reports/full-test-diagnostics-${{ matrix.key }}.json"
+          node scripts/run-stage.mjs --stage renderer-test --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-renderer-test-${{ matrix.key }}.json" -- npm run test:renderer
+      - name: 高风险用例连续 10 次
+        if: needs.plan.outputs.stability == 'true'
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage stability --platform "${{ matrix.key }}" \
+            --report "qa-tmp/reports/stage-stability-${{ matrix.key }}.json" -- \
+            node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.key }}.json"
+      - name: 生成可复用全量证据
+        id: full_evidence
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        env:
+          CREAONE_EVIDENCE_WORKFLOW: .github/workflows/ci.yml
+          CREAONE_EVIDENCE_JOB_NAME: platform
+        run: |
+          set -euo pipefail
+          evidence_dir="qa-tmp/ci-evidence/${{ matrix.key }}-full"
+          mkdir -p "$evidence_dir"
+          cp "qa-tmp/reports/stage-install-${{ matrix.key }}.json" \
+            "qa-tmp/reports/stage-install-renderer-${{ matrix.key }}.json" \
+            "qa-tmp/reports/stage-typecheck-${{ matrix.key }}.json" \
+            "qa-tmp/reports/stage-lint-${{ matrix.key }}.json" \
+            "qa-tmp/reports/stage-test-${{ matrix.key }}.json" \
+            "qa-tmp/reports/stage-renderer-test-${{ matrix.key }}.json" \
+            "qa-tmp/reports/full-test-diagnostics-${{ matrix.key }}.json" \
+            "$evidence_dir/"
+          (
+            cd "$evidence_dir"
+            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
+              --suite full \
+              --gate-id "${{ matrix.key == 'win32-x64' && 'winFull' || 'macFull' }}" \
+              --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
+              --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+              --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
+              --output evidence.json
+          )
+      - name: 保存可复用全量证据
+        if: needs.plan.outputs.full == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-evidence-${{ matrix.key }}-full-${{ steps.full_evidence.outputs.fingerprint_short }}
+          retention-days: 14
+          if-no-files-found: error
+          path: qa-tmp/ci-evidence/${{ matrix.key }}-full/
+      - name: 生成可复用稳定性证据
+        id: stability_evidence
+        if: needs.plan.outputs.stability == 'true'
+        shell: bash
+        env:
+          CREAONE_EVIDENCE_WORKFLOW: .github/workflows/ci.yml
+          CREAONE_EVIDENCE_JOB_NAME: platform
+        run: |
+          set -euo pipefail
+          evidence_dir="qa-tmp/ci-evidence/${{ matrix.key }}-stability"
+          mkdir -p "$evidence_dir"
+          cp qa-tmp/reports/stability-${{ matrix.key }}.json "$evidence_dir/"
+          cp qa-tmp/reports/stability-${{ matrix.key }}-*.json "$evidence_dir/"
+          (
+            cd "$evidence_dir"
+            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
+              --suite stability \
+              --gate-id "${{ matrix.key == 'win32-x64' && 'winStability' || 'macStability' }}" \
+              --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
+              --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+              --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
+              --output evidence.json
+          )
+      - name: 保存可复用稳定性证据
+        if: needs.plan.outputs.stability == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-evidence-${{ matrix.key }}-stability-${{ steps.stability_evidence.outputs.fingerprint_short }}
+          retention-days: 14
+          if-no-files-found: error
+          path: qa-tmp/ci-evidence/${{ matrix.key }}-stability/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -193,40 +378,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  stability:
-    needs: plan
-    if: needs.plan.outputs.scheduled == 'true'
-    strategy:
-      fail-fast: true
-      matrix:
-        os: [windows-latest, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            renderer/package-lock.json
-      - run: npm ci
-      - run: npm ci --prefix renderer
-      - name: 高风险用例连续 10 次
-        run: node scripts/run-stage.mjs --stage stability --platform "${{ matrix.os }}" --report "qa-tmp/reports/stage-stability-${{ matrix.os }}.json" -- node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.os }}-${{ github.run_attempt }}.json"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stability-${{ matrix.os }}-${{ github.run_attempt }}
-          path: |
-            qa-tmp/reports/*.json
-          if-no-files-found: ignore
-          retention-days: 14
-
   timing:
     if: always()
-    needs: [plan, quick, platform, stability]
+    needs: [plan, quick, platform]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -259,3 +413,10 @@ jobs:
           path: qa-tmp/reports/ci-timing.json
           if-no-files-found: ignore
           retention-days: 14
+
+  rehearsal-release:
+    if: inputs.scope == 'rehearsal-release'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/pipeline-rehearsal.yml

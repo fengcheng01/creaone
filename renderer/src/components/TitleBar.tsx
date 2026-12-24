@@ -8,6 +8,7 @@ import { ChevronRight, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Se
 import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
+import { resolveSceneMeta } from "../types/contract";
 import { resolveWorkflowApprovalAttention } from "../utils/orchestration";
 import { requestLeaveDagStudio } from "../utils/dagStudioNavigation";
 
@@ -35,6 +36,8 @@ export const TitleBar: React.FC<{
     reconnectRuntime,
     activeWorkspace,
     activeSession,
+    activeScene,
+    scenes,
     deliveryCard,
     tablePreviews,
     reviewChecklists,
@@ -55,8 +58,11 @@ export const TitleBar: React.FC<{
     : workflowApprovalAttention.active ? "orchestration" : null;
   const panelLabel = attention === "browser" ? "待接管"
     : attention === "orchestration" ? (workflowApprovalAttention.label || "待审批")
-    : deliveryCard.changedFiles.length ? `${deliveryCard.changedFiles.length} 个文件`
+    : deliveryCard.changedFiles.length ? "变更产物"
     : tablePreviews.length || reviewChecklists.length ? "查看产物" : "工作面板";
+  const activeSceneLabel = mainView === "chat" && activeSession
+    ? resolveSceneMeta(activeScene, scenes).label
+    : null;
 
   const handlePanelClick = () => {
     if (rightCollapsed && (attention || rightTab !== "files")) {
@@ -232,6 +238,7 @@ export const TitleBar: React.FC<{
             <span>{activeWorkspace?.name ?? "未选择空间"}</span>
             <ChevronRight size={13} />
             <strong>{activeSession?.title ?? "新对话"}</strong>
+            {activeSceneLabel && <span className="breadcrumb-scene-chip">{activeSceneLabel}</span>}
           </div>
         </div>
 
@@ -284,6 +291,9 @@ export const TitleBar: React.FC<{
               title="变更、表格、评审、浏览器与编排" aria-label="切换工作面板" aria-expanded={!rightCollapsed}>
               <PanelRight size={16} />
               {rightCollapsed ? panelLabel : "收起面板"}
+              {rightCollapsed && !attention && deliveryCard.changedFiles.length > 0 && (
+                <span className="panel-switch-badge">{deliveryCard.changedFiles.length}</span>
+              )}
             </button>
           )}
           <button className="icon-btn" onClick={toggleTheme} title="切换主题" aria-label="切换主题">

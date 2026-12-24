@@ -1,10 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, ArrowLeft, Copy, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, ShieldOff, X } from "lucide-react";
+import { AppWindow, ArrowLeft, Binary, Copy, File, FileArchive, FileText, FileVideo, Folder, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, ShieldOff, X } from "lucide-react";
 import type { DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult } from "../types/contract";
-import { deliverableVideoMime, resumeVideoTime } from "../../../common/deliverable";
+import { deliverableKind, deliverableVideoMime, resumeVideoTime, type DeliverableKind } from "../../../common/deliverable";
 import { useDeliverablePreviewUrl } from "../hooks/usePreviewTickets";
-import { fileSize } from "../utils/fileCatalog";
+import { fileSize, fileTypeLabel } from "../utils/fileCatalog";
 import { FileVersionPanel } from "./FileVersionPanel";
 import { useWorkbench } from "../stores/workbench";
 import { composerTextStore, draftKeyForSession } from "../stores/composerDrafts";
@@ -23,7 +23,7 @@ interface Selection {
   context?: DeliverableContext;
   openId?: number;
 }
-interface MenuTarget extends Selection { x: number; y: number; trigger: HTMLElement }
+interface MenuTarget extends Selection { x: number; y: number; trigger: HTMLElement; kind?: DeliverableKind }
 
 interface DeliverableFailure {
   message: string;
@@ -54,6 +54,7 @@ class DeliverableRequestError extends Error {
 const FileActions = createContext<{
   preview(path: string, location?: CodeLocation, context?: DeliverableContext): void;
   menu(event: React.MouseEvent | React.KeyboardEvent, path: string, context?: DeliverableContext): void;
+  openDirectory(path: string, context?: DeliverableContext): void;
 } | null>(null);
 
 function withRawReference(path: string, context?: DeliverableContext): DeliverableContext {
@@ -75,13 +76,23 @@ async function requestFile({ sessionId, path, context }: Selection, action: Deli
 
 export function useExternalAction() {
   const { pushToast } = useWorkbench();
-  return (file: Selection, action: "openWith" | "reveal", grantId?: string) => {
-    void requestFile(file, action, undefined, grantId).catch(error => pushToast(error.message, "error"));
+  return (file: Selection, action: "openWith" | "reveal" | "openDirectory" | "copyPath", grantId?: string) => {
+    void requestFile(file, action, undefined, grantId).then(() => {
+      if (action === "copyPath") pushToast("已复制完整路径", "info");
+    }).catch(error => {
+      if (action === "copyPath" && error instanceof DeliverableRequestError && error.detail.resolvedPath) {
+        void copyTextToClipboard(error.detail.resolvedPath).then(ok => {
+          pushToast(ok ? "已复制已知路径" : "复制路径失败", ok ? "info" : "error");
+        });
+        return;
+      }
+      pushToast(error.message, "error");
+    });
   };
 }
 
 export function DeliverableProvider({ children }: { children: React.ReactNode }) {
-  const { activeSession, openDeliverable } = useWorkbench();
+  const { activeSession, openDeliverable, pushToast } = useWorkbench();
   const sessionId = activeSession?.id;
   const [target, setTarget] = useState<MenuTarget | null>(null);
   const close = useCallback(() => setTarget(null), []);
@@ -101,8 +112,12 @@ export function DeliverableProvider({ children }: { children: React.ReactNode })
         x: mouse?.clientX ?? rect.left,
         y: mouse?.clientY ?? rect.bottom,
       });
-    }
-  } : null, [sessionId, openDeliverable]);
+    },
+    openDirectory(path: string, context?: DeliverableContext) {
+      void requestFile({ sessionId, path, context: withRawReference(path, context) }, "openDirectory")
+        .catch(error => pushToast(error.message, "error"));
+    },
+  } : null, [sessionId, openDeliverable, pushToast]);
   useEffect(() => setTarget(null), [sessionId]);
   return <FileActions.Provider value={actions}>
     {children}
@@ -114,6 +129,17 @@ export function DeliverableProvider({ children }: { children: React.ReactNode })
 function FileMenu({ target, preview, close }: { target: MenuTarget; preview(path: string, location?: CodeLocation, context?: DeliverableContext): void; close(): void }) {
   const menu = useRef<HTMLDivElement>(null);
   const run = useExternalAction();
+  const [kind, setKind] = useState<DeliverableKind>(target.kind ?? deliverableKind(target.path));
+  useEffect(() => {
+    let current = true;
+    setKind(target.kind ?? deliverableKind(target.path));
+    void requestFile(target, "inspect").then(info => {
+      if (current && info?.kind) setKind(info.kind);
+    }).catch(() => {
+      // 路径缺失或存在歧义时保持静态判断，具体操作仍由后端重新校验并给出错误。
+    });
+    return () => { current = false; };
+  }, [target]);
   useLayoutEffect(() => {
     const el = menu.current!;
     el.style.left = Math.max(6, Math.min(target.x, innerWidth - el.offsetWidth - 6)) + "px";
@@ -131,11 +157,15 @@ function FileMenu({ target, preview, close }: { target: MenuTarget; preview(path
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("blur", dismiss);
     };
-  }, [target, close]);
-  const items = [
+  }, [target, close, kind]);
+  const items = kind === "directory" ? [
+    { label: "打开目录", icon: FolderOpen, onClick: () => run(target, "openDirectory") },
+    { label: "复制完整路径", icon: Copy, onClick: () => run(target, "copyPath") }
+  ] : [
     { label: "在右侧打开", icon: PanelRightOpen, onClick: () => preview(target.path, undefined, target.context) },
     { label: "使用其他应用打开…", icon: AppWindow, onClick: () => run(target, "openWith") },
-    { label: "打开文件所在位置", icon: FolderOpen, onClick: () => run(target, "reveal") }
+    { label: "打开文件所在位置", icon: FolderOpen, onClick: () => run(target, "reveal") },
+    { label: "复制完整路径", icon: Copy, onClick: () => run(target, "copyPath") }
   ];
   return createPortal(<div ref={menu} role="menu" aria-label="文件操作" className="file-menu" onKeyDown={event => {
     if (["Escape", "Tab"].includes(event.key)) {
@@ -156,13 +186,25 @@ function FileMenu({ target, preview, close }: { target: MenuTarget; preview(path
   </div>, document.body);
 }
 
-export function FileLink({ path, context, children, row }: { path: string; context?: DeliverableContext; row?: boolean; children?: React.ReactNode }) {
+export function FileLink({ path, kind, context, children, row }: {
+  path: string;
+  kind?: DeliverableKind;
+  context?: DeliverableContext;
+  row?: boolean;
+  children?: React.ReactNode;
+}) {
   const actions = useContext(FileActions);
   if (!actions) return <code className="md-inline-code">{children ?? path}</code>;
-  return <button type="button" className={row ? "catalog-link" : "file-link"} title={`${path}\n单击在右侧打开，右键查看更多操作`} aria-haspopup="menu"
-    onClick={() => actions.preview(path, undefined, context)} onContextMenu={event => actions.menu(event, path, context)}
+  const directory = (kind ?? deliverableKind(path)) === "directory";
+  const Icon = directory ? Folder : File;
+  return <button type="button" className={row ? "catalog-link" : `file-link${directory ? " is-directory" : ""}`}
+    title={`${path}\n${directory ? "单击在系统文件管理器中打开" : "单击在右侧打开"}，右键查看更多操作`} aria-haspopup="menu"
+    onClick={() => {
+      if (directory) actions.openDirectory(path, context);
+      else actions.preview(path, undefined, context);
+    }} onContextMenu={event => actions.menu(event, path, context)}
     onKeyDown={event => { if (event.key === "F10" && event.shiftKey) actions.menu(event, path, context); }}>
-    {!row && <File size={13} aria-hidden />}{children ?? path}
+    {!row && <Icon size={13} aria-hidden />}{children ?? path}
   </button>;
 }
 
@@ -251,9 +293,13 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     return () => { current = false; };
   }, [file, retry, sheet]);
   const displayPath = info?.path ?? failure?.resolvedPath ?? file.path;
-  const name = info?.name ?? displayPath.split(/[\\/]/u).pop()!;
+  const name = info?.name ?? (displayPath.replace(/[\\/]+$/u, "").split(/[\\/]/u).pop() || displayPath);
+  const directory = info?.kind === "directory";
   const video = info?.video ?? deliverableVideoMime(name);
-  const Icon = video ? FileVideo
+  const binary = !directory && /\.(?:bin|elf|hex|uf2|img|rom|fw|efi|axf|out|srec|s19|mot)$/iu.test(name);
+  const Icon = directory ? FolderOpen
+    : binary ? Binary
+    : video ? FileVideo
     : /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
   const videoUrl = useDeliverablePreviewUrl(
     file.sessionId,
@@ -543,18 +589,25 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     </div>
     <div className="panel-card" onContextMenu={event => actions?.menu(event, file.path, file.context)}>
       <div className="file-heading"><Icon size={23} /><strong>{name}</strong></div>
-      {info && <div className="file-meta">{fileSize(info.bytes)} · {new Date(info.modified).toLocaleString()}</div>}
+      {info && <div className="file-meta">
+        {directory ? "文件夹" : `${fileTypeLabel(name)} · ${fileSize(info.bytes)}`} · {new Date(info.modified).toLocaleString()}
+      </div>}
       {knownLocation && <div className="file-location">{knownLocation}</div>}
-      {info && <div className="file-buttons">
+      {info && (directory ? <div className="file-buttons">
+        <button type="button" onClick={() => run(file, "openDirectory", info.externalGrantId)}><FolderOpen size={15} />打开目录</button>
+        <button type="button" onClick={() => run(file, "copyPath", info.externalGrantId)}><Copy size={15} />复制完整路径</button>
+      </div> : <div className="file-buttons">
         <button type="button" onClick={() => run(file, "reveal", info.externalGrantId)}><FolderOpen size={15} />打开文件所在位置</button>
         <button type="button" onClick={() => run(file, "openWith", info.externalGrantId)}><AppWindow size={15} />使用其他应用打开…</button>
+        <button type="button" onClick={() => run(file, "copyPath", info.externalGrantId)}><Copy size={15} />复制完整路径</button>
         {info.externalReadOnly && info.externalGrantId && window.creaoneHost?.revokeExternalDeliverable && (
           <button type="button" onClick={() => void handleRevokeGrant()}><ShieldOff size={15} />移除授权</button>
         )}
-      </div>}
+      </div>)}
       {!info && (failure ? renderFailureState(failure) : <div role="status">正在读取文件信息…</div>)}
     </div>
-    {info && !info.externalReadOnly && <div className="file-view-tabs" role="group" aria-label="文件视图">
+    {info && binary && <div className="file-status" role="status">此类型不支持应用内预览，可使用其他应用打开或打开文件所在位置。</div>}
+    {info && !directory && !info.externalReadOnly && <div className="file-view-tabs" role="group" aria-label="文件视图">
       <button type="button" aria-pressed={!history} onClick={() => setHistory(false)}>预览</button>
       <button type="button" aria-pressed={history} onClick={() => setHistory(true)}>版本与来源</button>
     </div>}

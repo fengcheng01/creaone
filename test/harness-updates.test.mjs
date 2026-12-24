@@ -5,11 +5,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliVersion, zcodeVersion } from '../src/runtime/harnesses/cli-version.ts';
-import { HarnessRegistry } from '../src/runtime/harnesses/registry.ts';
+import {
+  HarnessRegistry, probeCli, resolveHarnessExecutableCandidatesAsync,
+} from '../src/runtime/harnesses/registry.ts';
 import { compareVersions, coreVersion, checkHarnessUpdates, upgradeHarness } from '../src/runtime/harnesses/updates.ts';
 
 test('coreVersion 提取数字核心版本，compareVersions 正确比较', () => {
@@ -166,6 +168,111 @@ test('更新只运行选定的 CLI，非零退出和版本未变都报错，成�
   const done = await upgradeHarness(harness, signal, async () => ({ ...harness, version: '1.5.31' }));
   assert.equal(done.result.command, 'agy update');
   assert.equal(done.harness.version, '1.5.31');
+});
+
+test('升级命令成功后仍检查实际启动，保留安全拦截分类且不误报检查 Node', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-upgrade-start-')));
+  const win = process.platform === 'win32';
+  const executablePath = join(dir, win ? 'agy.cmd' : 'agy');
+  const harness = { id: 'antigravity', executablePath, version: '1.5.26' };
+  const signal = AbortSignal.timeout(15000);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '1.5.31' }));
+  writeFileSync(executablePath, win
+    ? '@echo off\r\nif "%~1"=="update" exit /b 0\r\necho cannot be opened because the developer cannot be verified 1>&2\r\nexit /b 1\r\n'
+    : '#!/bin/sh\n[ "$1" = update ] && exit 0\necho "cannot be opened because the developer cannot be verified" >&2\nexit 1\n',
+  { mode: 0o755 });
+  await assert.rejects(upgradeHarness(harness, signal, () => probeCli(
+    { id: 'antigravity', name: 'Antigravity', capabilities: {} },
+    'agy',
+    { executablePath },
+    false,
+    signal,
+  )), error => {
+    assert.match(error.message, /升级后启动检查失败/u);
+    assert.match(error.message, /系统安全机制/u);
+    assert.doesNotMatch(error.message, /检查 Node|Node\.js/u);
+    return true;
+  });
+  assert.equal(harness.executablePath, executablePath);
+});
+
+test('升级后只认可原渠道入口，另一入口健康时明确报告升级未生效', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-upgrade-channel-')));
+  const win = process.platform === 'win32';
+  const originalPath = join(dir, win ? 'agy-original.cmd' : 'agy-original');
+  const fallbackPath = join(dir, win ? 'agy-fallback.cmd' : 'agy-fallback');
+  const harness = { id: 'antigravity', executablePath: originalPath, version: '1.5.26' };
+  const signal = AbortSignal.timeout(15000);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '1.5.31' }));
+  writeFileSync(originalPath, win
+    ? '@echo off\r\nif "%~1"=="update" exit /b 0\r\nexit /b 0\r\n'
+    : '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await assert.rejects(
+    upgradeHarness(harness, signal, async () => ({
+      ...harness, executablePath: fallbackPath, version: '1.5.31', available: true, reason: null,
+    })),
+    error => {
+      assert.match(error.message, /原渠道升级未生效/u);
+      assert.match(error.message, /另一入口仍可用/u);
+      assert.match(error.message, /1\.5\.31/u);
+      return true;
+    },
+  );
+  assert.equal(harness.executablePath, originalPath);
+  assert.equal(harness.version, '1.5.26');
+});
+
+test('Homebrew 升级后解析到同渠道的新版本路径才算成功', { skip: process.platform === 'win32' }, async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-brew-upgrade-')));
+  const bin = join(root, 'bin');
+  mkdirSync(join(root, 'Cellar/opencode/1.0.0/bin'), { recursive: true });
+  mkdirSync(join(root, 'Cellar/opencode/1.1.0/bin'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  const oldPath = join(root, 'Cellar/opencode/1.0.0/bin/opencode');
+  const newPath = join(root, 'Cellar/opencode/1.1.0/bin/opencode');
+  const stablePath = join(bin, 'opencode');
+  writeFileSync(oldPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(newPath, '#!/bin/sh\necho "opencode 1.1.0"\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'brew'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  symlinkSync(newPath, stablePath);
+  const key = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');
+  const previous = process.env[key];
+  process.env[key] = bin + (previous ? ':' + previous : '');
+  t.after(() => {
+    process.env[key] = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ versions: { stable: '1.1.0' } }));
+  const harness = { id: 'opencode', executablePath: oldPath, version: '1.0.0' };
+  const done = await upgradeHarness(harness, AbortSignal.timeout(10000), async () => ({
+    ...harness, executablePath: newPath, version: '1.1.0', available: true, reason: null,
+  }));
+  assert.equal(done.result.command, 'brew upgrade --formula opencode');
+  assert.equal(done.harness.executablePath, newPath);
+  assert.equal(done.harness.version, '1.1.0');
+  assert.equal(done.configuredExecutablePath, stablePath);
+
+  // 旧版本目录被 Homebrew 清掉后，历史保存的版本路径仍须在相同 Formula 内重新定位。
+  rmSync(oldPath);
+  assert.deepEqual(
+    await resolveHarnessExecutableCandidatesAsync(
+      'opencode',
+      { command: 'opencode', installedExecutablePath: oldPath },
+    ),
+    [newPath],
+  );
+  const recovered = await probeCli(
+    { id: 'opencode', name: 'OpenCode', capabilities: {} },
+    'opencode',
+    { command: 'opencode', installedExecutablePath: oldPath },
+    true,
+    AbortSignal.timeout(10000),
+  );
+  assert.equal(recovered.available, true);
+  assert.equal(recovered.executablePath, newPath);
+  assert.equal(recovered.version, '1.1.0');
 });
 
 test('npm 升级核对安装前缀，不修改另一份同名 CLI', { skip: process.platform === 'win32' }, async t => {

@@ -1,19 +1,28 @@
-import type { TurnInputReasonCode } from './contract.ts';
+import type { PromptPolishReasonCode, TurnInputReasonCode } from './contract.ts';
 
 const statuses = {
-  40001: 400, 40100: 401, 40301: 403, 40302: 403, 40401: 404, 40901: 409, 40902: 409, 50001: 500, 50201: 502,
+  40001: 400, 40100: 401, 40301: 403, 40302: 403, 40401: 404, 40901: 409, 40902: 409,
+  40910: 409, 40911: 409, 42201: 422, 50001: 500, 50201: 502, 50401: 504,
 } as const;
 
 export class ApiError extends Error {
   readonly code: keyof typeof statuses;
-  /** 执行中改方向相关接口的稳定原因码，界面据此给出可执行的下一步；其他接口保持缺省。 */
-  readonly reason?: TurnInputReasonCode;
+  /** 轮次输入与提示词润色等接口的稳定原因码，界面据此给出可执行的下一步；其他接口保持缺省。 */
+  readonly reason?: TurnInputReasonCode | PromptPolishReasonCode;
+  /** 可选的结构化错误附带载荷（如 40911 回退确认时的候选模型信息），绝不包含密钥或草稿原文。 */
+  readonly data?: unknown;
 
-  constructor(code: keyof typeof statuses, message: string, reason?: TurnInputReasonCode) {
+  constructor(
+    code: keyof typeof statuses,
+    message: string,
+    reason?: TurnInputReasonCode | PromptPolishReasonCode,
+    data?: unknown,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
     this.reason = reason;
+    if (data !== undefined) this.data = data;
   }
 
   get status(): number {

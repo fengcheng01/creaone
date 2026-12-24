@@ -18,14 +18,100 @@ import type {
   SessionEventRecord,
   SessionHandoffOption,
   SessionStats,
+  StreamEvents,
   SceneType,
+  ToolExecutionTrace,
   WorkspaceKind
 } from "../types/contract.ts";
 import { isClaudeCodeInternalTranscriptMessage } from "../../../common/claude-transcript.ts";
 import { isWorkerApproval, settleEndedTurnApprovals } from "./approvals.ts";
 import { settleEndedTurnTraces } from "./chatUi.ts";
+import { formatSkillUnavailableMessage } from "./skillFeedback.ts";
+import { mergeLoadedSkills } from "./turnCapabilities.ts";
 
 export { settleEndedTurnApprovals, settleEndedTurnTraces };
+
+function toolExecution(value: unknown): ToolExecutionTrace | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Partial<ToolExecutionTrace>;
+  if (candidate.backend !== "fastsh" && candidate.backend !== "native") return undefined;
+  return {
+    backend: candidate.backend,
+    ...(typeof candidate.durationMs === "number" ? { durationMs: candidate.durationMs } : {}),
+    ...(typeof candidate.commandCount === "number" ? { commandCount: candidate.commandCount } : {}),
+    ...(typeof candidate.fallbackReason === "string" ? { fallbackReason: candidate.fallbackReason } : {}),
+    ...(typeof candidate.failedCount === "number" ? { failedCount: candidate.failedCount } : {}),
+    ...(typeof candidate.skippedCount === "number" ? { skippedCount: candidate.skippedCount } : {})
+  };
+}
+
+const loadedSkillTriggers = new Set(["explicit", "always", "matched"]);
+const loadedSkillStatuses = new Set(["prepared", "delivered", "invoked"]);
+const validMcpSources = new Set(["native", "bridge", "external"]);
+
+type LoadedSkillNotice = StreamEvents["skills_loaded"]["skills"][number];
+type ToolMcpMeta = NonNullable<StreamEvents["tool_call"]["mcp"]>;
+
+/** 校验并归一化事件负载中的结构化 MCP 元数据。 */
+function normalizeToolMcpMeta(value: unknown): ToolMcpMeta | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.source !== "string" || !validMcpSources.has(item.source)) return undefined;
+  if (typeof item.serverName !== "string" || !item.serverName.trim()) return undefined;
+  if (typeof item.toolName !== "string" || !item.toolName.trim()) return undefined;
+  const serverId = typeof item.serverId === "string" && item.serverId.trim() ? item.serverId.trim() : undefined;
+  return {
+    source: item.source as ToolMcpMeta["source"],
+    ...(serverId ? { serverId } : {}),
+    serverName: item.serverName.trim(),
+    toolName: item.toolName.trim()
+  };
+}
+
+/** 历史事件里的已加载技能同样来自结构化事件，实时与回放保持一致。 */
+function normalizeLoadedSkillNotices(value: unknown): LoadedSkillNotice[] {
+  if (!Array.isArray(value)) return [];
+  const notices: LoadedSkillNotice[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.id !== "string" || !item.id) continue;
+    if (typeof item.name !== "string" || !item.name.trim()) continue;
+    if (typeof item.trigger !== "string" || !loadedSkillTriggers.has(item.trigger)) continue;
+    const status = typeof item.status === "string" && loadedSkillStatuses.has(item.status)
+      ? (item.status as LoadedSkillNotice["status"])
+      : undefined;
+    notices.push({
+      id: item.id,
+      name: item.name.trim(),
+      trigger: item.trigger as LoadedSkillNotice["trigger"],
+      ...(status ? { status } : {})
+    });
+  }
+  return notices;
+}
+
+const skillUnavailableReasons = new Set(["missing", "disabled", "plugin-disabled", "project-scope"]);
+
+type SkillUnavailableNotice = StreamEvents["skill_unavailable"]["skills"][number];
+
+/** 历史事件里的未加载技能提示同样来自结构化事件，不依赖实时 SSE 或模型转述。 */
+function normalizeSkillUnavailableNotices(value: unknown): SkillUnavailableNotice[] {
+  if (!Array.isArray(value)) return [];
+  const notices: SkillUnavailableNotice[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.id !== "string" || !item.id) continue;
+    if (typeof item.reason !== "string" || !skillUnavailableReasons.has(item.reason)) continue;
+    notices.push({
+      id: item.id,
+      ...(typeof item.name === "string" && item.name ? { name: item.name } : {}),
+      reason: item.reason as SkillUnavailableNotice["reason"]
+    });
+  }
+  return notices;
+}
 
 export function harnessResumeFallbackEntry(
   turnId: string,
@@ -1292,7 +1378,7 @@ function normalizeHarnessHandoffResult(
 export function projectEventsToChatEntries(
   events: readonly SessionEventRecord[],
   harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST,
-  deferredActivityTurns?: Record<string, { totalSteps: number; failedSteps: number; totalEvents: number }>
+  deferredActivityTurns?: Record<string, import("../types/contract").DeferredTurnActivitySummary>
 ): ChatEntry[] {
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const entries: ChatEntry[] = [];
@@ -1352,6 +1438,9 @@ export function projectEventsToChatEntries(
         ? p.attachedFiles.filter((x): x is string => typeof x === "string")
         : undefined;
       const attachments = normalizeEventAttachments(p.attachments, attachedFiles);
+      const skillIds = Array.isArray(p.skillIds)
+        ? p.skillIds.filter((x): x is string => typeof x === "string")
+        : undefined;
       const imported = p.imported === true;
       const importSource = normalizeImportSource(p.importSource);
       const replyReference = p.replyTo && typeof p.replyTo === "object" ? p.replyTo as Record<string, unknown> : null;
@@ -1373,6 +1462,7 @@ export function projectEventsToChatEntries(
         turnId,
         content,
         ...(attachments ? { attachments } : {}),
+        ...(skillIds?.length ? { skillIds } : {}),
         attachedFiles,
         ...(imported ? { imported: true } : {}),
         ...(importSource ? { importSource } : {}),
@@ -1443,6 +1533,36 @@ export function projectEventsToChatEntries(
       const turnIndex = entries.findIndex((item) => item.role === "assistant" && item.turnId === turnId);
       if (turnIndex < 0) entries.push(entry);
       else entries.splice(turnIndex, 0, entry);
+      continue;
+    }
+
+    if (ev.type === "skill_unavailable") {
+      const skills = normalizeSkillUnavailableNotices(p.skills);
+      if (!skills.length) continue;
+      const entry: ChatEntry = {
+        id: ev.id,
+        role: "system",
+        type: "skill_unavailable",
+        ...(turnId ? { turnId } : {}),
+        content: formatSkillUnavailableMessage(skills),
+        toolCalls: [],
+        approvals: [],
+        eventSeq: ev.seq,
+        createdAt: ev.createdAt
+      };
+      const turnIndex = turnId
+        ? entries.findIndex((item) => item.role === "assistant" && item.turnId === turnId)
+        : -1;
+      if (turnIndex < 0) entries.push(entry);
+      else entries.splice(turnIndex, 0, entry);
+      continue;
+    }
+
+    if (ev.type === "skills_loaded" && turnId) {
+      const skills = normalizeLoadedSkillNotices(p.skills);
+      if (!skills.length) continue;
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
+      entry.loadedSkills = mergeLoadedSkills(entry.loadedSkills, skills);
       continue;
     }
 
@@ -1520,6 +1640,7 @@ export function projectEventsToChatEntries(
     if (ev.type === "tool_call") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : ev.id;
+      const mcp = normalizeToolMcpMeta(p.mcp);
       if (!entry.toolCalls.some((t) => t.callId === callId)) {
         (entry.activity ??= []).push(activityPoint(entry, callId, false, p, "history"));
         entry.toolCalls.push({
@@ -1528,6 +1649,7 @@ export function projectEventsToChatEntries(
           argsRef: typeof p.argsRef === "string" ? p.argsRef : undefined,
           args: (typeof p.args === "object" && p.args !== null ? p.args : {}) as Record<string, unknown>,
           riskLevel: (p.riskLevel === "L2" || p.riskLevel === "L3" ? p.riskLevel : "L1"),
+          ...(mcp ? { mcp } : {}),
           status: "running"
         });
       }
@@ -1537,6 +1659,7 @@ export function projectEventsToChatEntries(
     if (ev.type === "tool_result") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : "";
+      const mcp = normalizeToolMcpMeta(p.mcp);
       (entry.activity ??= []).push(activityPoint(entry, callId || ev.id, true, p, "history"));
       const target = entry.toolCalls.find((t) => t.callId === callId);
       const ok = Boolean(p.ok);
@@ -1547,6 +1670,8 @@ export function projectEventsToChatEntries(
         target.output = p.output;
         target.outputRef = typeof p.outputRef === "string" ? p.outputRef : undefined;
         target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+        target.execution = toolExecution(p.execution);
+        if (mcp && !target.mcp) target.mcp = mcp;
       } else {
         entry.toolCalls.push({
           callId: callId || ev.id,
@@ -1558,7 +1683,9 @@ export function projectEventsToChatEntries(
           summary: typeof p.summary === "string" ? p.summary : "",
           output: p.output,
           outputRef: typeof p.outputRef === "string" ? p.outputRef : undefined,
-          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
+          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined,
+          execution: toolExecution(p.execution),
+          ...(mcp ? { mcp } : {})
         });
       }
       continue;

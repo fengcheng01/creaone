@@ -3,6 +3,7 @@
  * 支持 stdio / Streamable HTTP / SSE 外部 MCP 服务配置、风险策略、启停开关、测试连接与远端工具展示
  */
 
+import { Select } from "../ui/Select";
 import React, { useEffect, useRef, useState } from "react";
 import type {
   McpServer,
@@ -13,6 +14,7 @@ import type {
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import { Switch } from "../ui/Switch";
+import { IdeaMcpCard } from "./IdeaMcpCard";
 import {
   parseArgsText,
   validateMcpServerForm,
@@ -64,6 +66,7 @@ export const McpServersTab: React.FC = () => {
     syncTeamBundle,
     pushToast
   } = useWorkbench();
+  const [ideaRefreshVersion, setIdeaRefreshVersion] = useState(0);
 
   useEffect(() => {
     let timer: number | undefined;
@@ -72,6 +75,8 @@ export const McpServersTab: React.FC = () => {
       timer = window.setTimeout(() => {
         timer = undefined;
         void syncMcpServersList();
+        // 内置桥接发现完成也会推送同一条 MCP 更新事件，让状态卡片无需手动重扫。
+        setIdeaRefreshVersion(version => version + 1);
       }, 80);
     };
     // 设置可在尚无会话时打开，断线重连后也需要补齐最新状态。
@@ -285,8 +290,16 @@ export const McpServersTab: React.FC = () => {
     }
   };
 
+  // 内置 IDEA 服务使用专用卡片管理；保留在 MCP 列表里会导致重复开关和误删。
+  const visibleMcpServers = mcpServers.filter((srv) => srv.id !== "builtin-idea");
+
   return (
     <>
+      <IdeaMcpCard
+        onConfigurationChanged={syncMcpServersList}
+        refreshVersion={ideaRefreshVersion}
+      />
+
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
           支持标准 <code>stdio</code> / <code>Streamable HTTP</code> / <code>SSE</code> MCP 服务；启用后工具将以 <code>mcp__*</code> 挂载并受风险策略管控
@@ -369,7 +382,7 @@ export const McpServersTab: React.FC = () => {
 
               <label className="form-field">
                 <span className="form-label">传输类型</span>
-                <select
+                <Select
                   className="form-select"
                   value={transport}
                   onChange={(e) => {
@@ -378,23 +391,23 @@ export const McpServersTab: React.FC = () => {
                     clearFormError("url");
                   }}
                 >
-                  <option value="stdio">stdio</option>
-                  <option value="streamable-http">streamable-http</option>
-                  <option value="sse">sse</option>
-                </select>
+                  <Select.Option value="stdio">stdio</Select.Option>
+                  <Select.Option value="streamable-http">streamable-http</Select.Option>
+                  <Select.Option value="sse">sse</Select.Option>
+                </Select>
               </label>
 
               <label className="form-field">
                 <span className="form-label">风险审批策略</span>
-                <select
+                <Select
                   className="form-select"
                   value={riskLevel}
                   onChange={(e) => setRiskLevel(e.target.value as RiskLevel)}
                 >
-                  <option value="L1">L1 只读放行</option>
-                  <option value="L2">L2 写审批</option>
-                  <option value="L3">L3 每次确认</option>
-                </select>
+                  <Select.Option value="L1">L1 只读放行</Select.Option>
+                  <Select.Option value="L2">L2 写审批</Select.Option>
+                  <Select.Option value="L3">L3 每次确认</Select.Option>
+                </Select>
               </label>
             </div>
 
@@ -499,7 +512,7 @@ export const McpServersTab: React.FC = () => {
         </form>
       )}
 
-      {mcpServers.length === 0 ? (
+      {visibleMcpServers.length === 0 ? (
         <div className="phase-placeholder">
           <strong style={{ color: "var(--text-primary)" }}>尚未配置外部 MCP 服务</strong>
           <span>
@@ -508,7 +521,7 @@ export const McpServersTab: React.FC = () => {
           </span>
         </div>
       ) : (
-        mcpServers.map((srv) => {
+        visibleMcpServers.map((srv) => {
           const toolsOpen = Boolean(expandedToolsMap[srv.id]);
           const statusClass =
             srv.status === "connected" ? "ok" : srv.status === "error" ? "no" : "";

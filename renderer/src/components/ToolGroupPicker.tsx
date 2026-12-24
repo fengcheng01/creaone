@@ -2,6 +2,45 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useWorkbench } from "../stores/workbench";
 import { onDemandToolGroupOptions, toolGroupLabels } from "../utils/toolGroups";
 
+export const ToolGroupOptionsList: React.FC<{
+  disabled: boolean;
+  onChangeComplete?: () => void;
+}> = ({ disabled }) => {
+  const { plugins, pendingToolGroups, togglePendingToolGroup } = useWorkbench();
+  const options = useMemo(() => onDemandToolGroupOptions(plugins), [plugins]);
+  if (options.length === 0) {
+    return (
+      <p className="composer-toolgroups-empty">当前没有可按需加载的工具组。</p>
+    );
+  }
+  return (
+    <div className="composer-toolgroups-inline" role="menu" data-testid="tool-group-menu">
+      <p>
+        只对下一次发送生效。加载的工具仍按当前权限模式审批；引擎自带的工具不受此开关约束。
+      </p>
+      {options.map((option) => {
+        const checked = option.enabled || pendingToolGroups.includes(option.id);
+        return (
+          <label key={option.id} className="composer-toolgroups-option">
+            <input
+              type="checkbox"
+              role="menuitemcheckbox"
+              aria-checked={checked}
+              disabled={disabled || option.enabled}
+              checked={checked}
+              onChange={() => togglePendingToolGroup(option.id)}
+            />
+            <span>{option.label}</span>
+            <span className="composer-toolgroups-state">
+              {option.enabled ? "已全局启用" : "按需"}
+            </span>
+          </label>
+        );
+      })}
+    </div>
+  );
+};
+
 /**
  * 发送前选择本轮按需加载的工具组。只影响 CreaOne 提供给引擎的工具：
  * 不改变全局插件开关，加载进来的工具仍按当前权限模式审批，引擎自带的工具不受约束。

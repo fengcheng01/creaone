@@ -274,6 +274,6 @@ test("轮次能力与操作变化都有订阅，重连与回到窗口时重新�
   assert.match(workbench, /const unsubscribe = window\.creaoneHost\?\.onActivityChanged[\s\S]{0,600}\[activeSessionId, runtimeStatus, refreshApprovalsFromSignal, refreshTurnInput\]/u);
   assert.match(chatStage, /priorityPending=\{Boolean\(pendingStopAndSend\(turnInput\)\)\}/u);
   assert.match(queueBar, /disabled=\{busy \|\| !!draft \|\| priorityPending/u);
-  // 契约里的原因码要透传到界面，界面按原因码而不是文案处理。
-  assert.match(client, /throw new ApiError\(code, message, response\.status, payload\?\.reason\)/u);
+  // 契约里的原因码要透传到界面，界面按原因码而不是文案处理（允许附带可选 data 载荷）。
+  assert.match(client, /throw new ApiError\(code, message, response\.status, payload\?\.reason(?:,\s*payload\?\.data)?\)/u);
 });

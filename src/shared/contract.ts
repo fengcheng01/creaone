@@ -4,7 +4,7 @@ import type { DagWorkflowRun } from './workflow-dag.ts';
 
 export * from './shortcuts.ts';
 
-export const VERSION = '1.3.8';
+export const VERSION = '1.3.10';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = 128000;
@@ -94,8 +94,24 @@ export const reviewChecklistSchema = z.object({
 export const zipBytesLimit = 20 * 1024 * 1024;
 export const teamBundleBytesLimit = 4 * 1024 * 1024;
 const extensionId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u);
+const skillMatchTerm = z.string().trim().min(1).max(64);
+/** Skill 自动匹配规则：分句后按“触发词 / 动作+对象 / 排除语境”判定，规则由插件清单或团队包声明。 */
+export const skillMatchSchema = z.object({
+  /** 单独出现即可说明任务适用的强特征词（如“设计系统”“accessibility”）。 */
+  triggers: z.array(skillMatchTerm).max(64).optional(),
+  /** 需要与 targets 同时出现才表示在操作界面对象的动作词。 */
+  actions: z.array(skillMatchTerm).max(96).optional(),
+  /** 动作作用的对象词（页面、组件、dashboard 等）。 */
+  targets: z.array(skillMatchTerm).max(128).optional(),
+  /** 同分句出现即视为业务/接口等非本技能语境的排除词。 */
+  exclude: z.array(skillMatchTerm).max(128).optional(),
+  /** 任何场景下都作为候选（默认仅在与绑定场景一致的会话中候选）。 */
+  anyScene: z.boolean().optional(),
+}).strict();
+export type SkillMatchRules = z.infer<typeof skillMatchSchema>;
 const extensionSkill = z.object({
   id: id.optional(), name: label, scene, description: z.string().max(4096).default(''), contentMd: content,
+  match: skillMatchSchema.optional(),
 });
 const manifestSkill = extensionSkill.omit({ contentMd: true }).extend({
   contentMd: content.optional(), path: z.string().min(1).max(4096).optional(),
@@ -243,6 +259,7 @@ const agentConfigFields = {
   defaultPermissionMode: defaultPermissionModeSchema,
   defaultHarnessId: defaultHarnessIdSchema,
   backgroundSummaryEnabled: z.boolean(),
+  fastshAccelerationEnabled: z.boolean(),
 };
 // 保留普通对象读取，旧版本写入的预算与步数字段会被忽略，不再影响执行。
 export const agentConfigSchema = z.object({
@@ -250,6 +267,7 @@ export const agentConfigSchema = z.object({
   defaultPermissionMode: defaultPermissionModeSchema.default('standard'),
   defaultHarnessId: defaultHarnessIdSchema.default(''),
   backgroundSummaryEnabled: z.boolean().default(false),
+  fastshAccelerationEnabled: z.boolean().default(true),
 });
 export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
   .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
@@ -257,6 +275,7 @@ export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = {
   defaultPermissionMode: 'standard',
   defaultHarnessId: '',
   backgroundSummaryEnabled: false,
+  fastshAccelerationEnabled: true,
 };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class', 'npm_ci', 'npm_build', 'npm_test']);
@@ -1488,9 +1507,10 @@ export const schemas = {
     mode: z.enum(['resume', 'history']),
   }),
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(),
-    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional() })
+    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional(),
+    pinned: z.boolean().optional() })
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined ||
-      input.preferWorkBrowser !== undefined, '至少提供一个待更新字段'),
+      input.preferWorkBrowser !== undefined || input.pinned !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('supplement'), id, turnId: id }),
@@ -1567,14 +1587,40 @@ export const schemas = {
   exportWord: z.object({ ...reviewFields, items: z.array(reviewItem).max(500), fileName }),
   skill: z.object({ id: id.optional(), name: label, scene, contentMd: content }),
   skillScan: z.object({ workspaceId: id.optional() }),
-  skillUpdate: z.object({ enabled: z.boolean().optional(), scene: scene.optional() })
-    .refine(input => input.enabled !== undefined || input.scene !== undefined),
+  skillUpdate: z.object({ enabled: z.boolean().optional(), scene: scene.optional(), always: z.boolean().optional() })
+    .refine(input => input.enabled !== undefined || input.scene !== undefined || input.always !== undefined),
   mcp,
   mcpToggle: z.object({ enabled: z.boolean() }),
   memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content, pinned: z.boolean().optional() }),
   memoryPatch: z.object({ title: label.optional(), content: content.optional(), enabled: z.boolean().optional(),
     pinned: z.boolean().optional() }).strict().refine(patch => Object.keys(patch).length > 0, '至少提供一项修改'),
+  promptPolish: z.object({
+    draft: z.string().min(1).max(12_000).refine(t => !t.includes('\0') && Boolean(t.trim())),
+    sessionId: z.string().trim().min(1).max(200).optional(),
+    workspaceId: z.string().trim().min(1).max(200).optional(),
+    harnessId: z.string().trim().min(1).max(100).optional(),
+    providerId: z.string().trim().min(1).max(200).optional(),
+    modelId: z.string().trim().min(1).max(256).optional(),
+    modelSource: sessionModelSourceSchema.optional(),
+    /** 仅作历史字段兼容保留，后端绝不单独信任该布尔值 */
+    confirmSessionFallback: z.boolean().optional(),
+    /** 绑定具体会话、供应商/共享连接、模型 ID 与连接版本的显式确认信息 */
+    confirmedFallback: z.object({
+      providerId: z.string().trim().min(1).max(200),
+      modelId: z.string().trim().min(1).max(256),
+      connectionId: z.string().trim().min(1).max(200).optional(),
+      connectionRevision: z.string().trim().min(1).max(128),
+      confirmationKey: z.string().trim().min(1).max(256),
+    }).optional(),
+    previousTurn: z.object({
+      user: z.string().max(2_048).refine(t => !t.includes('\0')).optional(),
+      assistant: z.string().max(4_096).refine(t => !t.includes('\0')).optional(),
+    }).optional(),
+    attachments: z.array(z.string().trim().min(1).max(255).refine(n => !/[\\/\r\n\0]/u.test(n))).max(32).default([]),
+    files: z.array(z.string().trim().min(1).max(1_024).refine(p => !/[\r\n\0]/u.test(p))).max(32).default([]),
+  }),
 };
+export const promptPolishSchema = schemas.promptPolish;
 export type MemoryPatch = z.input<typeof schemas.memoryPatch>;
 
 export type SceneType = z.infer<typeof scene>;
@@ -1640,6 +1686,14 @@ export type Input<K extends keyof typeof schemas> = z.infer<(typeof schemas)[K]>
  */
 export type MessageInput = Input<'message'> & { autonomousSnapshot?: AutonomousTurnSnapshot };
 export type Risk = z.infer<typeof risk>;
+export type ToolExecutionTrace = {
+  backend: 'fastsh' | 'native';
+  durationMs?: number;
+  commandCount?: number;
+  fallbackReason?: string;
+  failedCount?: number;
+  skippedCount?: number;
+};
 export type Role = 'user' | 'assistant' | 'tool' | 'system';
 
 /** 可选的首屏，仅供展示。页数、索引和图表以最终响应为准。 */
@@ -1649,8 +1703,8 @@ export interface ApiResponse<T> {
   code: number;
   message: string;
   data: T;
-  /** 轮次输入类接口的稳定原因码，界面据此给出可执行的下一步；其他接口省略。 */
-  reason?: TurnInputReasonCode;
+  /** 轮次输入与提示词润色等接口的稳定原因码，界面据此给出可执行的下一步；其他接口省略。 */
+  reason?: TurnInputReasonCode | PromptPolishReasonCode;
 }
 
 export interface Workspace {
@@ -1674,6 +1728,10 @@ export interface Session {
   summaryText?: string | null;
   /** 用户选择的提示偏好，不是工具权限。 */
   preferWorkBrowser?: boolean;
+  /** 是否置顶到侧边栏顶部。 */
+  pinned?: boolean;
+  /** 置顶时间戳（ISO 8601），取消置顶时为空。 */
+  pinnedAt?: string | null;
   compactedBeforeSeq?: number;
   activeHarness?: HarnessId;
   activeModel?: string;
@@ -1738,10 +1796,42 @@ export interface SessionStats extends HarnessContextStats {
   cacheHitRate: number;
 }
 
+export type ToolMcpSource = 'native' | 'bridge' | 'external';
+
+/** 工具调用对应的结构化 MCP 来源元数据（避免前端仅靠工具名猜测）。 */
+export interface ToolMcpMeta {
+  source: ToolMcpSource;
+  serverId?: string;
+  serverName: string;
+  toolName: string;
+}
+
+export interface TurnMcpCapabilityTotal {
+  serverId?: string;
+  serverName: string;
+  source?: ToolMcpSource;
+  totalCount: number;
+  tools: { name: string; count: number }[];
+}
+
+export interface TurnSkillToolCapabilityTotal {
+  name: string;
+  count: number;
+}
+
+export interface DeferredTurnCapabilitiesSummary {
+  mcps: TurnMcpCapabilityTotal[];
+  engineSkills: TurnSkillToolCapabilityTotal[];
+  /** 已计入上述汇总的 MCP / 外部引擎 Skill 调用 callId；用于运行中轮次在快照后增量合并新调用且避免展开分页重复计数。 */
+  coveredCallIds?: string[];
+}
+
 export interface DeferredTurnActivitySummary {
   totalSteps: number;
   failedSteps: number;
   totalEvents: number;
+  /** 该延后轮次全量 tool_call 事件聚合出的 MCP 与外部引擎 Skill 调用总量。 */
+  capabilities?: DeferredTurnCapabilitiesSummary;
 }
 
 export interface TurnActivityPage {
@@ -1943,6 +2033,10 @@ export interface Skill {
   installPath: string | null;
   contentMd: string;
   enabled: boolean;
+  /** 显式常驻：在候选场景中每轮加载完整正文；默认 false 表示按需加载。 */
+  always: boolean;
+  /** 可选的确定性自动匹配规则（插件清单/团队包声明），缺省时仅按技能名称点名匹配。 */
+  match?: SkillMatchRules;
 }
 
 export type ExtensionsData = { plugins: Plugin[]; skills: Skill[] };
@@ -1972,6 +2066,16 @@ export interface McpServer {
 }
 
 export type PublicMcpServer = Omit<McpServer, 'connectionCipher'> & Pick<McpConnection, 'command' | 'args' | 'url'>;
+
+export type FastshAccelerationState = 'available' | 'unconfigured' | 'disabled' | 'error' | 'unsupported';
+export interface FastshAccelerationStatus {
+  supported: boolean;
+  enabled: boolean;
+  state: FastshAccelerationState;
+  serverName?: string;
+  reason?: string;
+  tools?: string[];
+}
 
 export interface Memory {
   id: string;
@@ -2506,6 +2610,90 @@ export const turnInputReasonCodes = [
 ] as const;
 export type TurnInputReasonCode = (typeof turnInputReasonCodes)[number];
 
+/** 提示词润色接口的稳定原因码。 */
+export const promptPolishReasonCodes = [
+  'invalid_draft',
+  'draft_too_long',
+  'draft_contains_credentials',
+  'polish_utility_required',
+  'polish_fallback_confirmation',
+  'polish_invalid_output',
+  'polish_timeout',
+  'polish_provider_error',
+] as const;
+export type PromptPolishReasonCode = (typeof promptPolishReasonCodes)[number];
+
+export type PromptPolishRequest = z.infer<typeof promptPolishSchema>;
+export type PromptPolishConfirmedFallback = NonNullable<PromptPolishRequest['confirmedFallback']>;
+export type PromptPolishRoute = 'utility' | 'session_fallback';
+
+export interface PromptPolishFallbackCandidate {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  connectionId?: string;
+  connectionRevision: string;
+  confirmationKey: string;
+}
+
+export type PromptPolishUsageCompleteness = 'complete' | 'partial' | 'unknown';
+
+export interface PromptPolishUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  firstTokenMs: number | null;
+  latencyMs: number;
+  usageCompleteness: PromptPolishUsageCompleteness;
+}
+
+export interface PromptPolishResult {
+  text: string;
+  unchanged: boolean;
+  route: PromptPolishRoute;
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  usage: PromptPolishUsage;
+  /** 语义边界存在扩大风险时返回 true，前端应展示原文/润色对比由用户确认替换。 */
+  requiresConfirmation?: boolean;
+  confirmationReason?: string;
+}
+
+/** 仅记录真实发出上游模型请求的记录（未发请求的阻断/拦截/确认不入库）。 */
+export type UtilityUsageStatus = 'ok' | 'same' | 'invalid' | 'aborted' | 'timeout' | 'error';
+
+export interface UtilityUsageLogEntry {
+  id: string;
+  kind: string;
+  sessionId: string | null;
+  workspaceId: string | null;
+  providerId: string;
+  modelId: string;
+  route: string;
+  status: UtilityUsageStatus;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  firstTokenMs: number | null;
+  latencyMs: number;
+  createdAt: string;
+}
+
+export interface UtilityUsageSummary {
+  kind: string | null;
+  totalCount: number;
+  byStatus: Partial<Record<UtilityUsageStatus, number>>;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedInputTokens: number;
+  unknownUsageCount: number;
+  partialUsageCount: number;
+  avgLatencyMs: number;
+  lastLatencyMs: number | null;
+  recent: UtilityUsageLogEntry[];
+}
+
 export type TurnInputOperationKind = 'stop_and_send' | 'guidance';
 /**
  * 停止当前轮并发送：stopping → settling → starting → committed，或进入 blocked / cancelled / requeued。
@@ -2675,6 +2863,25 @@ export interface SessionHandoffCard {
   pending: SessionHandoffSelection[];
 }
 
+export type SkillUnavailableReason = 'missing' | 'disabled' | 'plugin-disabled' | 'project-scope';
+
+export interface SkillUnavailableNotice {
+  id: string;
+  name?: string;
+  reason: SkillUnavailableReason;
+}
+
+export type LoadedSkillTrigger = 'explicit' | 'always' | 'matched';
+export type LoadedSkillStatus = 'prepared' | 'delivered' | 'invoked';
+
+export interface LoadedSkillNotice {
+  id: string;
+  name: string;
+  trigger: LoadedSkillTrigger;
+  /** 技能在本轮中的真实状态：prepared=已准备正文，delivered=已随请求送达引擎/模型，invoked=被工具显式调用。 */
+  status?: LoadedSkillStatus;
+}
+
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
@@ -2695,7 +2902,7 @@ export interface StreamEvents {
   /** Worker 完成时真实 Diff 超出声明 fileScope：记录已标记越界，采纳默认被阻断。 */
   task_out_of_scope: TaskOutOfScopePayload;
   user_message: Turn & {
-    content: string; attachedFiles: string[]; attachments: AttachmentMeta[];
+    content: string; attachedFiles: string[]; attachments: AttachmentMeta[]; skillIds?: string[];
     replyTo?: MessageReplyReference;
   };
   turn_instruction: Turn & { id: string; content: string };
@@ -2706,12 +2913,21 @@ export interface StreamEvents {
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
-  tool_call: Turn & ToolPosition & { callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk };
-  tool_result: Turn & ToolPosition & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
+  tool_call: Turn & ToolPosition & {
+    callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk; mcp?: ToolMcpMeta;
+  };
+  tool_result: Turn & ToolPosition & {
+    callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string;
+    durationMs: number; code?: number; execution?: ToolExecutionTrace; mcp?: ToolMcpMeta;
+  };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
+  /** 本轮显式选择的技能未能加载；由界面直接提示，不依赖模型转述。 */
+  skill_unavailable: Turn & { skills: SkillUnavailableNotice[] };
+  /** 本轮实际注入正文的技能清单（不含仅放进目录简介的候选技能）。 */
+  skills_loaded: Turn & { skills: LoadedSkillNotice[] };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;
@@ -3163,9 +3379,12 @@ export type DeliverableErrorReason =
   | 'expired'
   | 'read_failed';
 
+export type DeliverableKind = 'file' | 'directory';
+
 export interface DeliverableInfo {
   name: string;
   path: string;
+  kind: DeliverableKind;
   /** 相对当前工作空间或会话导出目录的稳定路径，用于代码引用与跨 Agent 交接。 */
   referencePath?: string;
   bytes: number;
@@ -3186,7 +3405,7 @@ export interface DeliverableInfo {
   notice?: string;
 }
 
-export type DeliverableAction = 'preview' | 'reveal' | 'openWith';
+export type DeliverableAction = 'preview' | 'reveal' | 'openWith' | 'inspect' | 'openDirectory' | 'copyPath';
 export type DeliverableResult =
   | { ok: true; info?: DeliverableInfo }
   | {

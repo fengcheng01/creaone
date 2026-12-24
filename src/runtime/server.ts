@@ -8,8 +8,10 @@ import { allowOrigin, badRequest, parseByteRange, send, serveDeliverableVideo, v
 import { handleActivityWorkspaceRoutes } from './routes/activity-workspace-routes.ts';
 import { handleStorageRoutes, handleSystemRoutes } from './routes/app-routes.ts';
 import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
+import { handleIdeaRoutes } from './routes/idea-routes.ts';
 import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
+import { handleComposerRoutes } from './routes/composer-routes.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
@@ -68,10 +70,12 @@ import { SessionRouter } from './harnesses/session-router.ts';
 import type { HarnessAdapter } from './harnesses/types.ts';
 import { IslandBridge } from './island-bridge.ts';
 import { MagpieStatusMonitor } from './magpie.ts';
+import { IdeaIntegration } from '../integrations/idea/integration.ts';
 import { Models } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
+import { FastshRuntime } from './fastsh.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
@@ -283,6 +287,8 @@ export async function startRuntime({
     store.close();
     throw error;
   }
+  const fastsh = new FastshRuntime({ mcp, store });
+  const idea = new IdeaIntegration({ store, host, manager: mcp });
   try {
     const sessions = new Set(store.sessions().map(session => session.id));
     attachments.sweep(30, id => sessions.has(id));
@@ -474,6 +480,8 @@ export async function startRuntime({
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
+    fastshGuidance: context => sessionHostTools.fastshGuidance(context),
+    releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
@@ -994,6 +1002,7 @@ export async function startRuntime({
     if (await handleSystemRoutes({
       req, res, method, resource, id, action, count,
       store, writer, agent, browser, checkAppUpdate,
+      fastsh,
       onUpdateConfigChanged: feedChanged => {
         if (feedChanged) {
           updateFeedGeneration++;
@@ -1013,13 +1022,20 @@ export async function startRuntime({
       syncContextWindowSessions,
     })) return;
 
+    if (await handleComposerRoutes({
+      req, res, url, method, resource, id, count,
+      store, host, models, sharedModels,
+      shutdownSignal: shutdown.signal,
+    })) return;
+
     if (method === 'GET' && resource === 'mcp' && id === 'stream' && count === 2) {
       streams.connect('', res);
       return;
     }
+    if (await handleIdeaRoutes({ req, res, method, resource, id, count, idea })) return;
     if (await handleExtensionsRoutes({
       req, res, url, method, resource, id, action, count,
-      store, writer, host, mcp, plugins, maxPluginBodyBytes,
+      store, writer, host, mcp, idea, plugins, maxPluginBodyBytes,
       shutdownSignal: shutdown.signal,
     })) return;
 
@@ -1045,12 +1061,14 @@ export async function startRuntime({
     // 停止当前轮并发送：重启前没有提交的操作转为待核对，不自动补发；终态记录按保留期清理。
     turnInputOperations.recoverInterrupted();
     turnInputOperations.prune();
+    store.pruneUtilityUsageLogs();
     store.recoverInterruptedWorkflowRuns();
     pipeline.recoverWorkflowChatDeliveries();
     dag.recoverInterrupted();
     store.recoverInterruptedApprovals();
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();
+    await idea.initialize();
     await listenLoopback(server, port);
     listeningPort = (server.address() as AddressInfo).port;
     scheduleIndex();
@@ -1061,7 +1079,7 @@ export async function startRuntime({
     island.close();
     dag?.close();
     await pipeline.close();
-    await Promise.allSettled([magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(), modelRelay.close()]);
+    await Promise.allSettled([idea.close(), magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(), modelRelay.close()]);
     store.close();
     throw error;
   }
@@ -1239,6 +1257,7 @@ export async function startRuntime({
         try {
           dag?.close();
           await Promise.allSettled([
+            idea.close(),
             magpie.close(),
             pipeline.close().then(() => agent.close()),
             orchestratorMcp.close(),

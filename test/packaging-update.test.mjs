@@ -186,7 +186,7 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   // Claude Code SDK 的平台运行时约 360 MB，适配器只用本机安装的 claude 命令，安装包必须排除它。
   assert.ok(config.files.includes('!node_modules/@anthropic-ai/claude-agent-sdk-*/**'));
   assert.deepEqual(config.asarUnpack, ['electron/dist/src/storage/artifact-reader.dll', 'electron/dist/src/storage/artifact-reader.dylib', 'assets/builtin/**/*', 'node_modules/unpdf/**/*']);
-  assert.match(pkg.scripts['build:main'], /build-reader\.mjs/u);
+  assert.match(pkg.scripts['build:main'], /tsc && node scripts\/prune-stale-main-build\.mjs && node scripts\/build-reader\.mjs/u);
   assert.ok(pkg.devDependencies['electron-builder']);
   for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);
   const macBuild = 'npm run build && node scripts/embed-update-key.mjs --require && electron-builder --mac dmg';
@@ -196,6 +196,13 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(pkg.scripts['dist:dir'], /embed-update-key\.mjs --require/u);
   assert.match(pkg.scripts['dist:win'], /embed-update-key\.mjs --require/u);
   assert.match(pkg.scripts['dist:win'], /package-windows\.mjs --win nsis --x64 --publish never/u);
+  assert.equal(pkg.scripts['verify:idea-assets'], undefined);
+  for (const key of ['dist:dir', 'dist:win', 'dist:mac', 'dist:mac:arm64']) {
+    assert.doesNotMatch(pkg.scripts[key], /verify:idea-assets|verify-idea-assets\.mjs/u);
+  }
+  assert.equal(existsSync(new URL('../scripts/verify-idea-assets.mjs', import.meta.url)), false);
+  assert.equal(existsSync(new URL('../assets/builtin/idea-mcp', import.meta.url)), false);
+  assert.equal(existsSync(new URL('../electron/dist/src/integrations/idea/installer.js', import.meta.url)), false);
   const png = read('build/icon.png');
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);

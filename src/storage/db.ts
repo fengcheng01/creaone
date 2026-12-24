@@ -5,7 +5,7 @@ import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
   DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
-  PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, updateConfigSchema, workflowGraphsStateSchema,
+  PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, skillMatchSchema, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
@@ -15,8 +15,10 @@ import type {
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint, TaskUsage,
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
+  UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { aggregateToolCallCapabilities } from '../shared/mcp-tool-meta.ts';
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES, TASK_HISTORY_EXPORT_MAX_RECORDS, TASK_HISTORY_PAGE_SIZE,
   encodeTaskHistoryCursor, isTaskHistoryIssue, isTaskHistoryStatus, normalizeTaskHistoryQuery,
@@ -118,7 +120,9 @@ function promptExcerpt(value: string | null): string {
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
-  's.permission_mode AS permissionMode, s.prefer_work_browser AS preferWorkBrowser, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
+  's.permission_mode AS permissionMode, s.prefer_work_browser AS preferWorkBrowser, ' +
+  's.pinned AS pinned, s.pinned_at AS pinnedAt, ' +
+  's.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider, ' +
   's.active_model_source AS activeModelSource, ' +
@@ -129,7 +133,7 @@ const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
 const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
-const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
+const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled, always_load AS always, match_json AS matchJson';
 const pluginColumns = 'id, name, version, source, description, enabled, status, last_error AS lastError';
 const providerColumns = 'id, name, api_type AS apiType, base_url AS baseUrl, models_json AS modelsJson, key_cipher AS keyCipher, is_default AS isDefault, is_utility AS isUtility, reasoning_models_json AS reasoningModelsJson';
 const mcpColumns = 'id, plugin_id AS pluginId, name, transport, config_json AS configJson, enabled, status, last_error AS lastError, updated_at AS updatedAt';
@@ -165,12 +169,16 @@ function parseProviderReasoningModels(raw: string, models: readonly string[], ap
   }
 }
 type PluginRow = Omit<Plugin, 'enabled'> & { enabled: number };
-type SkillRow = Omit<Skill, 'enabled'> & { enabled: number };
+type SkillRow = Omit<Skill, 'enabled' | 'always' | 'match'> & { enabled: number; always: number; matchJson: string | null };
 type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trusted: number };
 type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools' | 'lastSuccessAt'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
-type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser'> & { statsJson: string; preferWorkBrowser: number };
+type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned'> & {
+  statsJson: string;
+  preferWorkBrowser: number;
+  pinned: number;
+};
 export type SessionHarnessBinding = {
   externalSessionId: string | null;
   lastSyncedSeq: number;
@@ -383,12 +391,13 @@ export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | '
   installPath: string | null;
   installedFromZip?: boolean;
 };
-export type LoadedSkill = Omit<Skill, 'enabled'>;
+/** 插件加载/团队同步只写技能元数据；enabled 与 always 属于用户设置，重载不得覆盖。 */
+export type LoadedSkill = Omit<Skill, 'enabled' | 'always'>;
 
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
   'lastContextTokens', 'contextWindow', 'tokensPerSec', 'cacheHitRate'] as const;
 
-function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, ...row }: SessionRow): Session {
+function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
     lastContextTokens: 0, contextWindow: DEFAULT_CONTEXT_WINDOW, tokensPerSec: 0, cacheHitRate: 0,
@@ -409,11 +418,21 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, ...row 
   const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
     ? activeModelSource : undefined;
   return { ...row, ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
+    ...(pinned === 1 ? { pinned: true, ...(pinnedAt ? { pinnedAt } : {}) } : {}),
     ...(modelSource ? { activeModelSource: modelSource } : {}), stats };
 }
 
-function skillValue({ enabled, ...row }: SkillRow): Skill {
-  return { ...row, enabled: Boolean(enabled) };
+function skillValue({ enabled, always, matchJson, ...row }: SkillRow): Skill {
+  let match: Skill['match'];
+  if (matchJson) {
+    try {
+      const parsed = skillMatchSchema.safeParse(JSON.parse(matchJson));
+      if (parsed.success) match = parsed.data;
+    } catch {
+      // 损坏的匹配规则不影响技能本身，回退为只按技能名称点名匹配。
+    }
+  }
+  return { ...row, enabled: Boolean(enabled), always: Boolean(always), ...(match ? { match } : {}) };
 }
 
 function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
@@ -565,12 +584,23 @@ export class Store extends DatabaseConnection {
 
   updateSession(id: string, update: Input<'sessionUpdate'>) {
     this.session(id);
+    const hasContentChange = update.scene !== undefined || update.permissionMode !== undefined
+      || update.title !== undefined || update.preferWorkBrowser !== undefined;
+    const pinnedFlag = update.pinned === undefined ? null : Number(update.pinned);
+    const timestamp = now();
+    const pinnedAtValue = update.pinned === true ? timestamp : null;
     this.run('UPDATE sessions SET scene=coalesce(?,scene), permission_mode=coalesce(?,permission_mode), title=coalesce(?,title), ' +
       'prefer_work_browser=coalesce(?,prefer_work_browser), ' +
-      'title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, updated_at=? WHERE id=?',
+      'pinned=coalesce(?,pinned), ' +
+      'pinned_at=CASE WHEN ? IS NULL THEN pinned_at WHEN ?=1 THEN ? ELSE NULL END, ' +
+      'title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, ' +
+      'updated_at=CASE WHEN ?=1 THEN ? ELSE updated_at END WHERE id=?',
       update.scene ?? null, update.permissionMode ?? null, update.title ?? null,
       update.preferWorkBrowser === undefined ? null : Number(update.preferWorkBrowser),
-      update.title ?? null, now(), id);
+      pinnedFlag,
+      pinnedFlag, pinnedFlag, pinnedAtValue,
+      update.title ?? null,
+      Number(hasContentChange), timestamp, id);
     return this.session(id);
   }
 
@@ -1723,7 +1753,7 @@ export class Store extends DatabaseConnection {
     return config;
   }
 
-  /** 一键安装器定位到的真实入口，与用户手动配置分开保存，避免相互覆盖。 */
+  /** 一键安装器或升级渠道定位到的稳定入口，与用户手动配置分开保存，避免相互覆盖。 */
   saveInstalledHarnessExecutable(id: HarnessId, executablePath: string) {
     const configs = this.harnessConfigs();
     const config = { ...configs[id] };
@@ -3271,7 +3301,44 @@ export class Store extends DatabaseConnection {
         }
       }
       deferredTurnIds = Object.keys(filteredDeferred);
-      if (deferredTurnIds.length > 0) deferredActivityTurns = filteredDeferred;
+      if (deferredTurnIds.length > 0) {
+        // 一次轻量查询汇总所有延后轮次的全部 tool_call 能力，并记录已覆盖 callId 供运行中轮次增量合并。
+        const capabilityRows = this.all<{ turnId: string; eventId: string; payloadJson: string }>(
+          `SELECT i.turn_id AS turnId, e.id AS eventId, e.payload_json AS payloadJson
+           FROM event_turn_index i
+           JOIN events e ON e.id = i.event_id
+           WHERE i.session_id = ? AND i.type = 'tool_call'
+             AND i.turn_id IN (${deferredTurnIds.map(() => '?').join(',')})
+           ORDER BY i.seq ASC`,
+          id, ...deferredTurnIds,
+        );
+        const serverNameMap = new Map(this.mcpServers().map(server => [server.id, server.name]));
+        const grouped = new Map<string, { callId: string; toolName: string; args?: Record<string, unknown>; mcp?: unknown }[]>();
+        for (const row of capabilityRows) {
+          let payload: Record<string, unknown> | undefined;
+          try {
+            const parsed = JSON.parse(row.payloadJson);
+            if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (!payload || typeof payload.toolName !== 'string') continue;
+          const callId = typeof payload.callId === 'string' && payload.callId.trim() ? payload.callId.trim() : row.eventId;
+          const list = grouped.get(row.turnId) ?? [];
+          list.push({
+            callId,
+            toolName: payload.toolName,
+            args: payload.args && typeof payload.args === 'object' ? payload.args as Record<string, unknown> : undefined,
+            mcp: payload.mcp,
+          });
+          grouped.set(row.turnId, list);
+        }
+        const resolveName = (serverId: string) => serverNameMap.get(serverId);
+        for (const turnId of deferredTurnIds) {
+          filteredDeferred[turnId].capabilities = aggregateToolCallCapabilities(grouped.get(turnId) ?? [], resolveName);
+        }
+        deferredActivityTurns = filteredDeferred;
+      }
     }
 
     const excludeCondition = deferredTurnIds.length > 0
@@ -3995,14 +4062,17 @@ export class Store extends DatabaseConnection {
 
   saveLoadedSkill(skill: LoadedSkill) {
     const { id, pluginId, source, scene, name, description, installPath, contentMd } = skill;
-    const saved = this.run(`INSERT INTO skills(id,plugin_id,source,scene,name,description,install_path,content_md,enabled,scanned_at)
-      VALUES (?,?,?,?,?,?,?,?,1,?)
+    const matchJson = skill.match ? JSON.stringify(skill.match) : null;
+    const saved = this.run(`INSERT INTO skills(id,plugin_id,source,scene,name,description,install_path,content_md,enabled,scanned_at,match_json)
+      VALUES (?,?,?,?,?,?,?,?,1,?,?)
       ON CONFLICT(id) DO UPDATE SET plugin_id=excluded.plugin_id,scene=excluded.scene,name=excluded.name,
-        description=excluded.description,install_path=excluded.install_path,content_md=excluded.content_md,scanned_at=excluded.scanned_at
+        description=excluded.description,install_path=excluded.install_path,content_md=excluded.content_md,scanned_at=excluded.scanned_at,
+        match_json=excluded.match_json
       WHERE skills.source=excluded.source AND (skills.plugin_id IS NOT excluded.plugin_id OR skills.scene IS NOT excluded.scene
         OR skills.name IS NOT excluded.name OR skills.description IS NOT excluded.description
-        OR skills.install_path IS NOT excluded.install_path OR skills.content_md IS NOT excluded.content_md)`,
-    id, pluginId, source, scene, name, description, installPath, contentMd, now());
+        OR skills.install_path IS NOT excluded.install_path OR skills.content_md IS NOT excluded.content_md
+        OR skills.match_json IS NOT excluded.match_json)`,
+    id, pluginId, source, scene, name, description, installPath, contentMd, now(), matchJson);
     return Boolean(saved.changes);
   }
 
@@ -4174,9 +4244,9 @@ export class Store extends DatabaseConnection {
     return skillValue(row);
   }
 
-  setSkillEnabled(id: string, enabled?: boolean, scene?: Scene) {
-    this.run('UPDATE skills SET enabled=coalesce(?,enabled), scene=coalesce(?,scene) WHERE id=?',
-      enabled === undefined ? null : Number(enabled), scene ?? null, id);
+  setSkillEnabled(id: string, enabled?: boolean, scene?: Scene, always?: boolean) {
+    this.run('UPDATE skills SET enabled=coalesce(?,enabled), scene=coalesce(?,scene), always_load=coalesce(?,always_load) WHERE id=?',
+      enabled === undefined ? null : Number(enabled), scene ?? null, always === undefined ? null : Number(always), id);
     return this.skill(id);
   }
 
@@ -4259,27 +4329,43 @@ export class Store extends DatabaseConnection {
   }
 
   saveMcpServer(input: Input<'mcp'>, host: HostBridge) {
+    if (input.id === 'builtin-idea') throw new ApiError(40301, '内置 IDEA 服务请通过专用开关管理');
     return this.transaction(() => {
-      const old = input.id ? this.mcpServer(input.id) : undefined;
-      const previous = old?.transport === input.transport ? this.mcpConnection(old, host) : {};
-      let url = input.url;
-      if (url && previous.url) {
-        const previousUrl = new URL(previous.url);
-        const hasPrivateQuery = Boolean(previousUrl.search);
-        previousUrl.search = '';
-        if (hasPrivateQuery && previousUrl.href === new URL(url).href) url = previous.url;
-      }
-      const connection: McpConnection = input.transport === 'stdio'
-        ? { command: input.command, args: input.args ?? previous.args, env: input.env ?? previous.env }
-        : { url, headers: input.headers ?? previous.headers };
-      const id = old?.id ?? randomUUID();
-      const config: McpConfig = { connectionCipher: host.encrypt(JSON.stringify(connection)), riskLevel: input.riskLevel ?? old?.riskLevel ?? 'L3', tools: [] };
-      this.run(`INSERT INTO mcp_servers(id,name,transport,config_json,enabled,status,updated_at) VALUES (?,?,?,?,?,'idle',?)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,config_json=excluded.config_json,
-        enabled=excluded.enabled,status='idle',last_error=NULL,updated_at=excluded.updated_at`,
-      id, input.name, input.transport, JSON.stringify(config), Number(input.enabled ?? old?.enabled ?? true), now());
-      return this.mcpServer(id);
+      return this.writeMcpServer(input, host, input.id ? this.mcpServer(input.id) : undefined);
     });
+  }
+
+  /** 仅供 CreaOne 内置集成在用户首次启用时创建固定 ID 的记录。 */
+  ensureBuiltinMcpServer(input: Input<'mcp'>, host: HostBridge) {
+    if (input.id !== 'builtin-idea') throw new ApiError(40301, '内置服务标识无效');
+    const id = input.id;
+    return this.transaction(() => {
+      let old: McpServer | undefined;
+      try { old = this.mcpServer(id); }
+      catch (error) { if (!(error instanceof ApiError) || error.code !== 40401) throw error; }
+      return this.writeMcpServer(input, host, old, 'builtin-idea');
+    });
+  }
+
+  private writeMcpServer(input: Input<'mcp'>, host: HostBridge, old: McpServer | undefined, preferredId?: string) {
+    const previous = old?.transport === input.transport ? this.mcpConnection(old, host) : {};
+    let url = input.url;
+    if (url && previous.url) {
+      const previousUrl = new URL(previous.url);
+      const hasPrivateQuery = Boolean(previousUrl.search);
+      previousUrl.search = '';
+      if (hasPrivateQuery && previousUrl.href === new URL(url).href) url = previous.url;
+    }
+    const connection: McpConnection = input.transport === 'stdio'
+      ? { command: input.command, args: input.args ?? previous.args, env: input.env ?? previous.env }
+      : { url, headers: input.headers ?? previous.headers };
+    const id = old?.id ?? preferredId ?? randomUUID();
+    const config: McpConfig = { connectionCipher: host.encrypt(JSON.stringify(connection)), riskLevel: input.riskLevel ?? old?.riskLevel ?? 'L3', tools: [] };
+    this.run(`INSERT INTO mcp_servers(id,name,transport,config_json,enabled,status,updated_at) VALUES (?,?,?,?,?,'idle',?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,config_json=excluded.config_json,
+      enabled=excluded.enabled,status='idle',last_error=NULL,updated_at=excluded.updated_at`,
+    id, input.name, input.transport, JSON.stringify(config), Number(input.enabled ?? old?.enabled ?? true), now());
+    return this.mcpServer(id);
   }
 
   toggleMcpServer(id: string, enabled: boolean) {
@@ -4289,6 +4375,7 @@ export class Store extends DatabaseConnection {
   }
 
   deleteMcpServer(id: string) {
+    if (id === 'builtin-idea') throw new ApiError(40301, '内置 IDEA 服务不可删除，可以关闭');
     if (!this.run('DELETE FROM mcp_servers WHERE id=?', id).changes) throw new ApiError(40401, 'MCP 服务不存在');
   }
 
@@ -4334,5 +4421,174 @@ export class Store extends DatabaseConnection {
 
   deleteMemory(id: string) {
     if (!this.run('DELETE FROM memories WHERE id=?', id).changes) throw new ApiError(40401, '记忆不存在');
+  }
+
+  private utilityPruneLastAt = 0;
+  private utilityWritesSincePrune = 0;
+
+  /**
+   * 清理过期或超出上限的辅助小模型用量记录。
+   * 默认保留 30 天、最多保留 5,000 条。
+   */
+  pruneUtilityUsageLogs(options: { retentionDays?: number; maxRows?: number; nowMs?: number } = {}): number {
+    const retentionDays = Math.max(1, Math.floor(options.retentionDays ?? 30));
+    const maxRows = Math.max(1, Math.floor(options.maxRows ?? 5_000));
+    const nowMs = options.nowMs ?? Date.now();
+    const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
+
+    const deletedExpired = this.run('DELETE FROM utility_usage_logs WHERE created_at < ?', cutoffIso).changes;
+    const deletedOverflow = this.run(
+      `DELETE FROM utility_usage_logs
+       WHERE id IN (
+         SELECT id FROM utility_usage_logs
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT -1 OFFSET ?
+       )`,
+      maxRows,
+    ).changes;
+
+    this.utilityPruneLastAt = nowMs;
+    this.utilityWritesSincePrune = 0;
+    return Number(deletedExpired) + Number(deletedOverflow);
+  }
+
+  /**
+   * 写入一条辅助小模型用量记录（独立于 task_usage / events / sessionStats）。
+   * 仅在真实发出上游模型请求后调用；绝不存储草稿原文、上下文历史或模型密钥。
+   */
+  recordUtilityUsage(entry: Omit<UtilityUsageLogEntry, 'id' | 'createdAt'>): UtilityUsageLogEntry {
+    const id = randomUUID();
+    const createdAt = now();
+    const safeInt = (value: number | null | undefined): number | null =>
+      typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+    const latencyMs = Math.max(0, Math.round(Number.isFinite(entry.latencyMs) ? entry.latencyMs : 0));
+    const record: UtilityUsageLogEntry = {
+      id,
+      kind: entry.kind,
+      sessionId: entry.sessionId ?? null,
+      workspaceId: entry.workspaceId ?? null,
+      providerId: entry.providerId,
+      modelId: entry.modelId,
+      route: entry.route,
+      status: entry.status,
+      inputTokens: safeInt(entry.inputTokens),
+      outputTokens: safeInt(entry.outputTokens),
+      cachedInputTokens: safeInt(entry.cachedInputTokens),
+      firstTokenMs: safeInt(entry.firstTokenMs),
+      latencyMs,
+      createdAt,
+    };
+    this.run(
+      `INSERT INTO utility_usage_logs (
+        id, kind, session_id, workspace_id, provider_id, model_id, route, status,
+        input_tokens, output_tokens, cached_input_tokens, first_token_ms, latency_ms, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      record.id,
+      record.kind,
+      record.sessionId,
+      record.workspaceId,
+      record.providerId,
+      record.modelId,
+      record.route,
+      record.status,
+      record.inputTokens,
+      record.outputTokens,
+      record.cachedInputTokens,
+      record.firstTokenMs,
+      record.latencyMs,
+      record.createdAt,
+    );
+    this.utilityWritesSincePrune += 1;
+    const nowMs = Date.now();
+    if (this.utilityWritesSincePrune >= 50 || nowMs - this.utilityPruneLastAt >= 3_600_000) {
+      try {
+        this.pruneUtilityUsageLogs({ nowMs });
+      } catch {
+        // 后台节流清理失败不阻断当前记录返回
+      }
+    }
+    return record;
+  }
+
+  /** 查询辅助小模型用量聚合与最近 N 条明细（默认 50，上限 200），明确区分未知与部分用量。 */
+  utilityUsageSummary(options: { kind?: string; limit?: number } = {}): UtilityUsageSummary {
+    const kindFilter = typeof options.kind === 'string' && options.kind.trim() ? options.kind.trim() : null;
+    const rawLimit = Number(options.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
+    const whereSql = kindFilter ? 'WHERE kind = ?' : '';
+    const params: SQLInputValue[] = kindFilter ? [kindFilter] : [];
+
+    const agg = this.get<{
+      totalCount: number;
+      totalInputTokens: number;
+      totalOutputTokens: number;
+      totalCachedInputTokens: number;
+      unknownUsageCount: number;
+      partialUsageCount: number;
+      avgLatencyMs: number;
+    }>(
+      `SELECT
+        COUNT(*) AS totalCount,
+        COALESCE(SUM(input_tokens), 0) AS totalInputTokens,
+        COALESCE(SUM(output_tokens), 0) AS totalOutputTokens,
+        COALESCE(SUM(cached_input_tokens), 0) AS totalCachedInputTokens,
+        COALESCE(SUM(CASE WHEN input_tokens IS NULL AND output_tokens IS NULL THEN 1 ELSE 0 END), 0) AS unknownUsageCount,
+        COALESCE(SUM(CASE WHEN (input_tokens IS NULL) != (output_tokens IS NULL) THEN 1 ELSE 0 END), 0) AS partialUsageCount,
+        COALESCE(AVG(latency_ms), 0) AS avgLatencyMs
+       FROM utility_usage_logs ${whereSql}`,
+      ...params,
+    );
+
+    const statusRows = this.all<{ status: UtilityUsageStatus; count: number }>(
+      `SELECT status, COUNT(*) AS count FROM utility_usage_logs ${whereSql} GROUP BY status`,
+      ...params,
+    );
+    const byStatus: Partial<Record<UtilityUsageStatus, number>> = {};
+    for (const row of statusRows) {
+      byStatus[row.status] = Number(row.count);
+    }
+
+    const recent = this.all<{
+      id: string;
+      kind: string;
+      sessionId: string | null;
+      workspaceId: string | null;
+      providerId: string;
+      modelId: string;
+      route: string;
+      status: UtilityUsageStatus;
+      inputTokens: number | null;
+      outputTokens: number | null;
+      cachedInputTokens: number | null;
+      firstTokenMs: number | null;
+      latencyMs: number;
+      createdAt: string;
+    }>(
+      `SELECT
+        id, kind, session_id AS sessionId, workspace_id AS workspaceId,
+        provider_id AS providerId, model_id AS modelId, route, status,
+        input_tokens AS inputTokens, output_tokens AS outputTokens,
+        cached_input_tokens AS cachedInputTokens, first_token_ms AS firstTokenMs,
+        latency_ms AS latencyMs, created_at AS createdAt
+       FROM utility_usage_logs ${whereSql}
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`,
+      ...params,
+      limit,
+    );
+
+    return {
+      kind: kindFilter,
+      totalCount: Number(agg?.totalCount ?? 0),
+      byStatus,
+      totalInputTokens: Number(agg?.totalInputTokens ?? 0),
+      totalOutputTokens: Number(agg?.totalOutputTokens ?? 0),
+      totalCachedInputTokens: Number(agg?.totalCachedInputTokens ?? 0),
+      unknownUsageCount: Number(agg?.unknownUsageCount ?? 0),
+      partialUsageCount: Number(agg?.partialUsageCount ?? 0),
+      avgLatencyMs: Math.round(Number(agg?.avgLatencyMs ?? 0)),
+      lastLatencyMs: recent.length > 0 ? recent[0].latencyMs : null,
+      recent,
+    };
   }
 }

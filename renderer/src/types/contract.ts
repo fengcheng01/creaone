@@ -10,6 +10,7 @@ import type {
   AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode,
   HarnessHandoffResultPayload, HarnessId,
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
+  ToolExecutionTrace, ToolMcpMeta,
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
@@ -26,7 +27,7 @@ export type {
   StorageRetentionReason, StorageRetentionFile, StorageRetentionAreaState, StorageRetentionState,
   StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
-  WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
+  WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableKind, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   RendererJankSample, WorkbenchRestoreDiagSample, WorkbenchVisibilitySnapshot, WorkbenchWindowState,
   CollaborationMode, ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
@@ -35,7 +36,7 @@ export type {
   ExternalSessionRef, ExternalSessionSummary,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
-  MagpieStatusData, McpStatus,
+  FastshAccelerationStatus, MagpieStatusData, McpStatus, ToolExecutionTrace,
   ProcessMemoryDiagnostic,
   MergeTaskInput, MergeTaskResult, MessageInput, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
   ModelCheckPhaseResult, ModelCheckReport, ModelCheckTarget, ModelCheckVerdict, ModelContextWindowItem,
@@ -69,10 +70,13 @@ export type {
   WorkflowTraceEntry, WorkflowTraceLane,
   WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
-  ArtifactPreview, DatabaseStats, DeferredTurnActivitySummary, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
+  ArtifactPreview, DatabaseStats, DeferredTurnActivitySummary, DeferredTurnCapabilitiesSummary, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
+  LoadedSkillStatus, ToolMcpMeta, ToolMcpSource, TurnMcpCapabilityTotal, TurnSkillToolCapabilityTotal,
   MessageQueueMessageItem, SavedReview, SessionActivity, StreamEvents, TaskHistoryRecord,
   TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage, TurnActivityPage,
   TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
+  PromptPolishConfirmedFallback, PromptPolishFallbackCandidate, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult,
+  PromptPolishRoute, PromptPolishUsage, PromptPolishUsageCompleteness, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
 } from "../../../src/shared/contract.ts";
 
 export type ActBrowserInput = Wire.BrowserAction;
@@ -96,6 +100,48 @@ export type InstallPluginZipInput = Wire.Input<"pluginInstall">;
 export type McpServer = Wire.PublicMcpServer;
 export type McpToolInfo = Wire.McpToolSummary;
 export type McpTransport = Wire.McpServer["transport"];
+/** 内置 IDEA 集成由后端统一管理，状态值保留为可扩展字符串以兼容后续版本。 */
+export type IdeaIntegrationStatus =
+  | "disabled"
+  | "scanning"
+  | "needs_setup"
+  | "waiting_for_ide"
+  | "limited"
+  | "ready"
+  | "error";
+
+export interface IdeaInstallationView {
+  id: string;
+  name: string;
+  version: string;
+  build?: string;
+  configDir?: string;
+  installedPath?: string;
+  installDir?: string | null;
+  guidance?: string;
+  mcpPlugin?: {
+    installed?: boolean;
+    version?: string | null;
+    compatible?: boolean;
+    kind?: string;
+  };
+  consolePlugin?: {
+    installed?: boolean;
+    version?: string | null;
+    compatible?: boolean;
+  };
+}
+
+export interface IdeaIntegrationView {
+  enabled: boolean;
+  status: IdeaIntegrationStatus;
+  nativeSelection?: boolean;
+  console?: boolean;
+  message?: string;
+  lastError?: string | null;
+  existingManual?: boolean;
+  installations: IdeaInstallationView[];
+}
 export type MemoryItem = Wire.Memory;
 export type MemoryPatch = Wire.MemoryPatch;
 export type ModelProvider = Wire.PublicModelProvider;
@@ -103,6 +149,8 @@ export type ResolveApprovalInput = Wire.Input<"approval">;
 export type ReviewChecklistItem = Wire.ReviewChecklistPayload["items"][number];
 export type ReviewItemLevel = ReviewChecklistItem["level"];
 export type RiskLevel = Wire.Risk;
+export type LoadedSkillTrigger = Wire.LoadedSkillTrigger;
+export type LoadedSkillNotice = Wire.LoadedSkillNotice;
 export type ScanSkillsInput = Wire.Input<"skillScan">;
 export type SendMessageInput = Wire.Input<"message">;
 export type SessionEventRecord = Wire.HistoryEvent;
@@ -159,7 +207,8 @@ export type SettingsTabType =
 export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
   defaultPermissionMode: "standard",
   defaultHarnessId: "",
-  backgroundSummaryEnabled: false
+  backgroundSummaryEnabled: false,
+  fastshAccelerationEnabled: true
 };
 
 /** 默认全局唤起快捷键，与运行时契约保持一致 */
@@ -298,6 +347,9 @@ export interface ToolTraceItem {
   summary?: string;
   output?: unknown;
   durationMs?: number;
+  execution?: ToolExecutionTrace;
+  /** 后端上报的结构化 MCP 元数据；存在时优先展示真实服务名与原始工具名。 */
+  mcp?: ToolMcpMeta;
 }
 
 /** 单个 Subagent 只读子代理调度状态条目 */
@@ -349,6 +401,9 @@ export interface ChatEntry {
   attachments?: ChatAttachment[];
   attachedFiles?: string[];
   skillNames?: string[];
+  skillIds?: string[];
+  /** 本轮实际注入正文的 CreaOne 技能清单（不含仅放入目录简介的候选技能）。 */
+  loadedSkills?: LoadedSkillNotice[];
   reasoning?: string;
   modelId?: string;
   harnessId?: HarnessId;

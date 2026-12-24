@@ -1,3 +1,4 @@
+import { Select } from "./ui/Select";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RootContent } from "hast";
 import { LocateFixed } from "lucide-react";
@@ -189,9 +190,9 @@ export default function FilePreview({
   if (pdf) return <PdfPreview bytes={pdf} />;
   if (table) return <>
     <div className="file-toolbar">
-      <select aria-label="工作表" value={table.sheet} onChange={e => setSheet(e.target.value)}>
-        {table.sheets.map(sheet => <option key={sheet}>{sheet}</option>)}
-      </select>
+      <Select aria-label="工作表" value={table.sheet} onChange={e => setSheet(e.target.value)}>
+        {table.sheets.map(sheet => <Select.Option key={sheet}>{sheet}</Select.Option>)}
+      </Select>
       <span>显示 {table.rows.length} / {table.totalRows} 行</span>
     </div>
     {truncated && <small>仅预览前 100 个工作表、每表前 50 行和 20 列，长单元格已截短。</small>}

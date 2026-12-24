@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
 import { confirmAction } from "../../utils/appDialog";
@@ -32,6 +33,29 @@ const protocolLabels: Record<AgentModelProtocol, string> = {
 
 type Binding = { connectionId: string; modelId: string };
 
+export function useAgentModelSharingState() {
+  const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
+  const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [testModels, setTestModels] = useState<Record<string, string>>({});
+  // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
+  const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
+  const [checkedFingerprint, setCheckedFingerprint] = useState("");
+  const [bindings, setBindings] = useState<Record<string, Binding>>({});
+  const [savingBinding, setSavingBinding] = useState<HarnessId | null>(null);
+  const bindingBaselineRef = useRef<Record<string, string>>({});
+  return {
+    connections, setConnections, testingKey, setTestingKey, testModels, setTestModels, testResults, setTestResults,
+    checkedFingerprint, setCheckedFingerprint, bindings, setBindings, savingBinding, setSavingBinding,
+    bindingBaselineRef,
+  };
+}
+
+export type AgentModelSharingState = ReturnType<typeof useAgentModelSharingState>;
+
+export function supportsHarnessModelSharing(id: HarnessId) {
+  return id in harnessProtocol;
+}
+
 function bindingOf(harness: HarnessInfo): Binding {
   return { connectionId: harness.sharedConnectionId ?? "", modelId: harness.sharedModelId ?? "" };
 }
@@ -40,9 +64,22 @@ function bindingKey(binding: Binding) {
   return JSON.stringify([binding.connectionId, binding.modelId]);
 }
 
-export const AgentModelSharing: React.FC = () => {
+interface AgentModelSharingProps {
+  harnessId?: HarnessId;
+  connectionsOnly?: boolean;
+  refreshToken?: number;
+  hidden?: boolean;
+  state?: AgentModelSharingState;
+}
+
+export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
+  harnessId,
+  connectionsOnly = false,
+  refreshToken = 0,
+  hidden = false,
+  state,
+}) => {
   const { models, harnesses, updateHarnessConfig, pushToast, openSettings } = useWorkbench();
-  const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
   const [editingId, setEditingId] = useState("");
   const [providerId, setProviderId] = useState("");
   const [name, setName] = useState("");
@@ -50,13 +87,13 @@ export const AgentModelSharing: React.FC = () => {
   const [baseUrl, setBaseUrl] = useState("");
   const [authMode, setAuthMode] = useState<AgentModelAuthMode>("x-api-key");
   const [saving, setSaving] = useState(false);
-  const [testingKey, setTestingKey] = useState<string | null>(null);
-  const [testModels, setTestModels] = useState<Record<string, string>>({});
-  // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
-  const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
-  const [bindings, setBindings] = useState<Record<string, Binding>>({});
-  const [savingBinding, setSavingBinding] = useState<HarnessId | null>(null);
-  const bindingBaselineRef = useRef<Record<string, string>>({});
+  const localState = useAgentModelSharingState();
+  const activeState = state ?? localState;
+  const {
+    connections, setConnections, testingKey, setTestingKey, testModels, setTestModels, testResults, setTestResults,
+    checkedFingerprint, setCheckedFingerprint, bindings, setBindings, savingBinding, setSavingBinding,
+    bindingBaselineRef,
+  } = activeState;
 
   const load = async () => {
     try {
@@ -66,17 +103,17 @@ export const AgentModelSharing: React.FC = () => {
     }
   };
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load(); }, [refreshToken]);
   // 供应商或连接的配置变了（地址、协议、模型列表、被删除）：旧结果不再对应当前配置，清掉。
   const configFingerprint = JSON.stringify([
     models.map(item => [item.id, item.apiType, item.baseUrl, item.hasApiKey, item.models]),
     connections.map(item => [item.id, item.revision, item.protocol, item.upstreamProtocol, item.baseUrl, item.models]),
   ]);
-  const [checkedFingerprint, setCheckedFingerprint] = useState(configFingerprint);
-  if (checkedFingerprint !== configFingerprint) {
+  useEffect(() => {
+    if (checkedFingerprint === configFingerprint) return;
     setCheckedFingerprint(configFingerprint);
     setTestResults({});
-  }
+  }, [checkedFingerprint, configFingerprint, setCheckedFingerprint, setTestResults]);
   useEffect(() => {
     const serverBindings = Object.fromEntries(
       harnesses.filter(item => harnessProtocol[item.id]).map(item => [item.id, bindingOf(item)]),
@@ -201,21 +238,28 @@ export const AgentModelSharing: React.FC = () => {
     }
   };
 
+  const visibleHarnessIds = harnessId
+    ? (supportsHarnessModelSharing(harnessId) ? [harnessId] : [])
+    : Object.keys(harnessProtocol) as HarnessId[];
+
+  if (hidden) return null;
+
   return (
-    <section className="ext-card agent-model-sharing">
+    <section className={`ext-card agent-model-sharing ${harnessId ? "is-harness-detail" : ""}`}>
       <div className="agent-model-heading">
         <div>
           <div className="agent-model-title">
-            <strong>外部 Agent 使用 CreaOne 模型</strong>
+            <strong>{harnessId ? "模型配置" : "外部 Agent 使用 CreaOne 模型"}</strong>
             <span className="source-tag">密钥仅留在宿主</span>
           </div>
           <p>
-            让 Claude Code、Codex、Pi Agent、MiMo Code、OpenCode（1.x）、Oh My Pi 和 DeepSeek Harness 直接复用「模型服务」中的供应商；
-            协议不兼容时由 CreaOne 自动转换，每次运行使用独立短票据。
+            {harnessId
+              ? "优先使用 Agent 自身登录与模型；开启共享后由 CreaOne 注入短期模型凭据，不覆盖原生日志与配置。"
+              : "统一管理自动模型接入和旧版兼容连接；每个 Agent 的默认模型选择位于对应引擎详情的“模型配置”。"}
           </p>
         </div>
       </div>
-      <div className={`agent-model-sharing-auto ${automaticProviders > 0 ? "is-ready" : "is-empty"}`}>
+      {!harnessId && <div className={`agent-model-sharing-auto ${automaticProviders > 0 ? "is-ready" : "is-empty"}`}>
         <div className="agent-model-sharing-status">
           <span className="agent-model-status-dot" aria-hidden="true" />
           <span>
@@ -228,10 +272,10 @@ export const AgentModelSharing: React.FC = () => {
         <button type="button" className="btn btn-subtle btn-compact" onClick={() => openSettings("models")}>
           {automaticProviders > 0 ? "管理模型服务" : "添加模型服务"}
         </button>
-      </div>
+      </div>}
 
-      <div className="agent-model-binding-grid">
-        {(Object.keys(harnessProtocol) as HarnessId[]).map(id => {
+      {!connectionsOnly && <div className="agent-model-binding-grid">
+        {visibleHarnessIds.map(id => {
           const harness = harnesses.find(item => item.id === id);
           const agentName = harness?.name ?? id;
           const expected = harnessProtocol[id];
@@ -256,41 +300,43 @@ export const AgentModelSharing: React.FC = () => {
                   ? selected?.automatic ? "CreaOne 自动接入" : "CreaOne 兼容连接"
                   : "使用自身配置"}</span>
               </div>
-              <div className="agent-model-fields">
+              <div className={`agent-model-fields ${selection.connectionId ? "" : "is-native"}`}>
                 <label>
                   <span>模型来源</span>
-                  <select
+                  <Select
                     aria-label={agentName + " 默认模型连接"}
                     value={selection.connectionId}
                     onChange={event => setBindings(prev => ({ ...prev, [id]: {
                       connectionId: event.target.value, modelId: ""
                     } }))}
                   >
-                    <option value="">Agent 自己的配置</option>
+                    <Select.Option value="">Agent 自己的配置</Select.Option>
                     {selection.connectionId && !selected && (
-                      <option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</option>
+                      <Select.Option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</Select.Option>
                     )}
                     {options.map(item => (
-                      <option key={item.id} value={item.id} disabled={openCodeVersionBlocked}>
+                      <Select.Option key={item.id} value={item.id} disabled={openCodeVersionBlocked}>
                         {item.automatic
                           ? `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
                           : `${item.name} · ${item.providerName}`}
-                      </option>
+                      </Select.Option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
-                <label>
-                  <span>默认模型</span>
-                  <select
-                    aria-label={agentName + " 默认共享模型"}
-                    disabled={!selected}
-                    value={selection.modelId}
-                    onChange={event => setBindings(prev => ({ ...prev, [id]: { ...selection, modelId: event.target.value } }))}
-                  >
-                    <option value="">{selected ? "选择模型" : "先选择模型来源"}</option>
-                    {selected?.models.map(model => <option key={model} value={model}>{model}</option>)}
-                  </select>
-                </label>
+                {selection.connectionId && (
+                  <label>
+                    <span>默认模型</span>
+                    <Select
+                      aria-label={agentName + " 默认共享模型"}
+                      disabled={!selected}
+                      value={selection.modelId}
+                      onChange={event => setBindings(prev => ({ ...prev, [id]: { ...selection, modelId: event.target.value } }))}
+                    >
+                      <Select.Option value="">{selected ? "选择模型" : "先选择模型来源"}</Select.Option>
+                      {selected?.models.map(model => <Select.Option key={model} value={model}>{model}</Select.Option>)}
+                    </Select>
+                  </label>
+                )}
               </div>
               <div className="agent-model-row-actions">
                 {selected && selection.modelId && (
@@ -312,12 +358,12 @@ export const AgentModelSharing: React.FC = () => {
                   {saving ? "保存中…" : dirty ? "保存" : "已保存"}
                 </button>
               </div>
-              {openCodeVersionReason && (
+              {selection.connectionId && openCodeVersionReason && (
                 <div className="agent-model-test-fail" style={{ fontSize: 12, marginTop: 4 }}>
                   {openCodeVersionReason}
                 </div>
               )}
-              {id === "deepseek-harness" && (
+              {selection.connectionId && id === "deepseek-harness" && (
                 <div className="agent-model-form-help" style={{ fontSize: 12, marginTop: 4 }}>
                   共享模式使用独立的隔离 DSH_HOME（不复用原生凭据目录），原有原生 ACP 插件不会自动继承。
                 </div>
@@ -330,9 +376,12 @@ export const AgentModelSharing: React.FC = () => {
             </div>
           );
         })}
-      </div>
+        {harnessId && !visibleHarnessIds.length && <div className="agent-model-form-help">
+          此引擎不支持 CreaOne 共享模型，继续使用 Agent 原生模型配置。
+        </div>}
+      </div>}
 
-      <details className="agent-model-connection-form agent-model-advanced">
+      {!harnessId && <details className="agent-model-connection-form agent-model-advanced">
         <summary>高级兼容连接（通常不需要）</summary>
         <div className="agent-model-form-help">
           仅当同一供应商需要改用独立协议地址、不同鉴权方式或旧版手工连接时使用。
@@ -354,13 +403,13 @@ export const AgentModelSharing: React.FC = () => {
                     )}
                   </div>
                   <div>
-                    <select
+                    <Select
                       aria-label={connection.name + " 待测试模型"}
                       value={testModelId}
                       onChange={event => setTestModels(prev => ({ ...prev, [connection.id]: event.target.value }))}
                     >
-                      {connection.models.map(model => <option key={model} value={model}>{model}</option>)}
-                    </select>
+                      {connection.models.map(model => <Select.Option key={model} value={model}>{model}</Select.Option>)}
+                    </Select>
                     <button
                       type="button" className="btn"
                       disabled={testingKey !== null || !testModelId || !connection.supportedHarnesses.length}
@@ -385,16 +434,16 @@ export const AgentModelSharing: React.FC = () => {
         <div className="agent-model-form-grid">
           <label>
             已配置供应商
-            <select value={providerId} onChange={event => {
+            <Select value={providerId} onChange={event => {
               const next = event.target.value;
               const provider = models.find(item => item.id === next);
               setProviderId(next);
               if (provider && !baseUrl) setBaseUrl(provider.baseUrl);
               if (provider && !name) setName(provider.name + " · Agent");
             }}>
-              <option value="">请选择</option>
-              {models.map(provider => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
-            </select>
+              <Select.Option value="">请选择</Select.Option>
+              {models.map(provider => <Select.Option key={provider.id} value={provider.id}>{provider.name}</Select.Option>)}
+            </Select>
           </label>
           <label>
             连接名称
@@ -402,20 +451,20 @@ export const AgentModelSharing: React.FC = () => {
           </label>
           <label>
             协议
-            <select value={protocol} onChange={event => {
+            <Select value={protocol} onChange={event => {
               const next = event.target.value as AgentModelProtocol;
               setProtocol(next);
               setAuthMode(next === "anthropic-messages" ? "x-api-key" : "bearer");
             }}>
-              {Object.entries(protocolLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
+              {Object.entries(protocolLabels).map(([value, label]) => <Select.Option key={value} value={value}>{label}</Select.Option>)}
+            </Select>
           </label>
           <label>
             鉴权方式
-            <select value={authMode} onChange={event => setAuthMode(event.target.value as AgentModelAuthMode)}>
-              <option value="x-api-key">x-api-key</option>
-              <option value="bearer">Authorization: Bearer</option>
-            </select>
+            <Select value={authMode} onChange={event => setAuthMode(event.target.value as AgentModelAuthMode)}>
+              <Select.Option value="x-api-key">x-api-key</Select.Option>
+              <Select.Option value="bearer">Authorization: Bearer</Select.Option>
+            </Select>
           </label>
           <label className="agent-model-form-url">
             明确协议地址
@@ -432,7 +481,7 @@ export const AgentModelSharing: React.FC = () => {
             {saving ? "保存中…" : editingId ? "保存连接" : "添加连接"}
           </button>
         </div>
-      </details>
+      </details>}
     </section>
   );
 };

@@ -35,8 +35,6 @@ jobs:
     outputs:
       previous_tag: ${{ steps.release.outputs.previous_tag }}
       previous_version: ${{ steps.release.outputs.previous_version }}
-      validation_run_id: ${{ steps.validation.outputs.run_id }}
-      validation_artifact: ${{ steps.validation.outputs.artifact_name }}
     steps:
       - name: 在检出候选前校验输入格式
         shell: bash
@@ -69,29 +67,6 @@ jobs:
           git fetch origin main
           node scripts/release-policy.mjs candidate \
             --version "$TARGET_VERSION" --sha "$TARGET_SHA" --main-ref origin/main
-      - name: 验证冻结 SHA 的双平台全量测试与十轮稳定性全部通过
-        id: validation
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_VERSION: ${{ inputs.version }}
-          TARGET_SHA: ${{ inputs.sha }}
-          TARGET_REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          node scripts/verify-release-validation.mjs candidate \
-            --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
-            --repository "$TARGET_REPOSITORY" --output validation-run.json
-          run_id=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).runId")
-          artifact_name=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).artifactName")
-          gh run download "$run_id" --repo "$TARGET_REPOSITORY" \
-            --name "$artifact_name" --dir validation-preflight
-          node scripts/verify-release-validation.mjs manifest \
-            --manifest validation-preflight/validation-manifest.json \
-            --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
-            --repository "$TARGET_REPOSITORY" --run-id "$run_id"
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
       - name: 确定上一正式版
         id: release
         shell: bash
@@ -368,8 +343,6 @@ jobs:
     env:
       CANDIDATE_VERSION: ${{ inputs.version }}
       CANDIDATE_SHA: ${{ inputs.sha }}
-      VALIDATION_RUN_ID: ${{ needs.preflight.outputs.validation_run_id }}
-      VALIDATION_ARTIFACT: ${{ needs.preflight.outputs.validation_artifact }}
     permissions:
       contents: read
       actions: read
@@ -383,18 +356,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: inputs
-      - name: 下载同 SHA 的双平台测试与稳定性证据
+      - name: 等待同一冻结 SHA 的全部门禁证据完成并通过
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_SHA: ${{ inputs.sha }}
+        run: |
+          node scripts/verify-release-validation.mjs candidate \
+            --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
+            --repository "$GITHUB_REPOSITORY" --wait-seconds 2700 \
+            --output validation-run.json
+      - name: 下载已冻结的验证证据包
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download "$VALIDATION_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name "$VALIDATION_ARTIFACT" --dir inputs/validation
-          gh run download "$VALIDATION_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'validation-full-*' --dir inputs/full
-          gh run download "$VALIDATION_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'validation-stability-*' --dir inputs/stability
+          run_id=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).runId")
+          artifact=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).artifactName")
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --name "$artifact" --dir inputs/validation
       - name: 读取本次运行的实际耗时
         env:
           GH_TOKEN: ${{ github.token }}
@@ -411,11 +392,16 @@ jobs:
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         run: |
+          validation_run_id=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).runId")
+          node scripts/verify-release-validation.mjs manifest \
+            --manifest inputs/validation/validation-manifest.json \
+            --version "$CANDIDATE_VERSION" --sha "$CANDIDATE_SHA" \
+            --repository "$GITHUB_REPOSITORY" --run-id "$validation_run_id"
           node scripts/build-candidate-report.mjs \
             --input inputs --output candidate \
             --version "$CANDIDATE_VERSION" --sha "$CANDIDATE_SHA" \
             --run-id "$GITHUB_RUN_ID" --repository "$GITHUB_REPOSITORY" --jobs jobs.json \
-            --validation-run-id "$VALIDATION_RUN_ID"
+            --validation-run-id "$validation_run_id"
       - uses: actions/upload-artifact@v4
         with:
           name: creaone-candidate-${{ inputs.version }}-${{ inputs.sha }}

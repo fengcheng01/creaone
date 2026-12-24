@@ -6,7 +6,7 @@ import type { DeliverableContext, DeliverableResult, ProcessMemoryDiagnostic, Ve
 import { buildProcessMemoryDiagnostic, parsePsProcesses, parseWindowsProcesses } from '../src/shared/desktop-processes.ts';
 import type { SystemProcess } from '../src/shared/desktop-processes.ts';
 import { dataHome, hostPathProtection, realHostPath, registerProtectedRuntimeDir } from '../src/platform/paths.ts';
-import { inspectDeliverable, serializeDeliverableError } from '../src/runtime/deliverables.ts';
+import { describeDeliverable, inspectDeliverable, serializeDeliverableError } from '../src/runtime/deliverables.ts';
 import { basename, extname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -885,9 +885,21 @@ function setupIpc() {
     const context = normalizeDeliverableContext(rawContext);
     try {
       const file = await runtime!.deliverable(sessionId, path, context);
+      if (action === 'inspect') return { ok: true, info: describeDeliverable(file) };
       if (action === 'preview') return { ok: true, info: await inspectDeliverable(file, sheet) };
       if (action === 'reveal') shell.showItemInFolder(file.target);
+      else if (action === 'copyPath') clipboard.writeText(file.target);
+      else if (action === 'openDirectory') {
+        if (file.kind !== 'directory') {
+          return { ok: false, reason: 'read_failed', message: '目标不是目录' };
+        }
+        const failure = await shell.openPath(file.target);
+        if (failure) return { ok: false, reason: 'read_failed', message: `无法打开目录：${failure}` };
+      }
       else if (action === 'openWith') {
+        if (file.kind !== 'file') {
+          return { ok: false, reason: 'read_failed', message: '目录请在系统文件管理器中打开' };
+        }
         if (process.platform === 'win32') {
           await promisify(execFile)(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'OpenWith.exe'), [file.target]);
         } else {

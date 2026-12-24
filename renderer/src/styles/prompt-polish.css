@@ -1,0 +1,527 @@
+/* CreaOne 提示词润色独立样式表：严格复用 tokens.css 双主题令牌，零高度变化，不破坏既有输入舱布局契约 */
+
+@property --polish-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+/* 润色中与完成态：保持克制，不改变文字透明度、不加输入区扫光、不引起输入舱高度跳动 */
+.composer-box.is-polishing {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+}
+
+.composer-box.polish-applied {
+  animation: polishAppliedFlash 520ms var(--ease) 1;
+}
+
+@keyframes polishAppliedFlash {
+  0% {
+    border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent),
+      var(--shadow-sm);
+  }
+  100% {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sm);
+  }
+}
+
+/* 润色图标按钮：严格 30×30px 幽灵态，星芒润色笔 + 极光流光环 */
+.polish-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.polish-btn {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  overflow: visible;
+  transition:
+    background-color 160ms var(--ease),
+    color 160ms var(--ease),
+    border-color 160ms var(--ease),
+    transform 110ms var(--ease),
+    box-shadow 180ms var(--ease);
+}
+
+.polish-btn > span {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.polish-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.polish-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: 0 0 12px -4px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.polish-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.polish-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 常态星芒润色笔悬停微动 */
+.polish-wand .wand-body {
+  transform-origin: 10px 14px;
+  transition: transform 240ms var(--ease);
+}
+
+.polish-wand .wand-star-main {
+  transform-origin: 17.5px 5.5px;
+  transition: transform 320ms var(--ease), opacity 240ms var(--ease);
+}
+
+.polish-wand .wand-star-sub {
+  transform-origin: 6.5px 6px;
+  opacity: 0.72;
+  transition: transform 340ms var(--ease), opacity 240ms var(--ease);
+}
+
+.polish-btn:hover:not(:disabled) .polish-wand .wand-body {
+  transform: translate(-0.4px, 0.4px) rotate(-4deg);
+}
+
+.polish-btn:hover:not(:disabled) .polish-wand .wand-star-main {
+  transform: scale(1.18) rotate(22deg);
+  opacity: 1;
+}
+
+.polish-btn:hover:not(:disabled) .polish-wand .wand-star-sub {
+  transform: scale(1.22) rotate(-18deg);
+  opacity: 1;
+}
+
+/* 润色中：1.5px 极光流光旋转细环 + 三星辉错相呼吸 + 悬停切换取消 × */
+.polish-btn[data-mode="busy"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
+  border-color: transparent;
+  box-shadow: 0 0 14px -4px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.polish-btn[data-mode="busy"]::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 10px;
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--polish-angle),
+    color-mix(in srgb, var(--accent) 95%, transparent) 0deg,
+    #5cc8d8 85deg,
+    #a88bff 165deg,
+    color-mix(in srgb, var(--accent) 16%, transparent) 250deg,
+    color-mix(in srgb, var(--accent) 95%, transparent) 360deg
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: polishRingSpin 1.45s linear infinite;
+  pointer-events: none;
+  z-index: 1;
+}
+
+@supports not (background: conic-gradient(from 0deg, red, blue)) {
+  .polish-btn[data-mode="busy"]::before {
+    background: none;
+    border: 1.5px solid var(--accent);
+    border-right-color: transparent;
+    -webkit-mask: none;
+    mask: none;
+    animation: polishSpin 1.1s linear infinite;
+  }
+}
+
+@keyframes polishRingSpin {
+  to { --polish-angle: 360deg; }
+}
+
+@keyframes polishSpin {
+  to { transform: rotate(360deg); }
+}
+
+.polish-btn[data-mode="busy"] .icon-cancel { display: none; }
+.polish-btn[data-mode="busy"]:hover .icon-trio { display: none; }
+.polish-btn[data-mode="busy"]:hover .icon-cancel { display: block; color: var(--red); }
+
+.polish-btn[data-mode="busy"]:hover {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 35%, transparent);
+  box-shadow: 0 0 12px -4px color-mix(in srgb, var(--red) 45%, transparent);
+}
+
+.polish-btn[data-mode="busy"]:hover::before {
+  opacity: 0;
+}
+
+/* 三星辉错相呼吸闪烁 */
+.polish-trio .star-a,
+.polish-trio .star-b,
+.polish-trio .star-c {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.polish-trio .star-a { animation: polishStarTwinkle 1.35s ease-in-out infinite 0s; }
+.polish-trio .star-b { animation: polishStarTwinkle 1.35s ease-in-out infinite 0.38s; }
+.polish-trio .star-c { animation: polishStarTwinkle 1.35s ease-in-out infinite 0.72s; }
+
+@keyframes polishStarTwinkle {
+  0%, 100% { transform: scale(0.72); opacity: 0.42; }
+  45% { transform: scale(1.18); opacity: 1; }
+}
+
+/* 原文已清晰：微勾描边绘制 */
+.polish-check-path {
+  stroke-dasharray: 22;
+  stroke-dashoffset: 22;
+  animation: polishCheckDraw 360ms var(--ease) forwards;
+}
+
+@keyframes polishCheckDraw {
+  to { stroke-dashoffset: 0; }
+}
+
+.polish-btn[data-mode="undo"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.polish-btn[data-mode="same"] {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.polish-btn[data-mode="error"] {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 30%, transparent);
+}
+
+.polish-btn[data-mode="confirm_fallback"],
+.polish-btn[data-mode="confirm_replace"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+/* 外部右上角浮动轻提示（锚定 .composer-box 外顶，不占文档流，0px 高度变化） */
+.polish-popover-host {
+  position: absolute;
+  right: 10px;
+  bottom: calc(100% + 8px);
+  z-index: 45;
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.polish-popover-host > * {
+  pointer-events: auto;
+}
+
+.polish-float {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px 5px 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  max-width: min(440px, calc(100cqi - 16px));
+  animation: polishPopUp 160ms var(--ease);
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+
+.polish-float.is-closing {
+  opacity: 0;
+  transform: translateY(3px) scale(0.98);
+  pointer-events: none;
+}
+
+.polish-float.tone-ok { border-color: color-mix(in srgb, var(--accent) 40%, var(--border-strong)); }
+.polish-float.tone-same { border-color: color-mix(in srgb, var(--green) 42%, var(--border-strong)); color: var(--green); padding-right: 10px; }
+.polish-float.tone-error { border-color: color-mix(in srgb, var(--amber) 45%, var(--border-strong)); }
+
+.polish-float-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.polish-float-act {
+  border: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.polish-float-act:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.polish-float-act.subtle {
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+.polish-float-close {
+  border: none;
+  background: transparent;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.polish-float-close:hover {
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+/* 无辅助模型回退确认浮层 */
+.fallback-popover {
+  width: min(328px, calc(100cqi - 16px));
+  padding: 12px 13px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: polishPopUp 150ms var(--ease);
+}
+
+.fallback-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.fallback-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.fallback-desc code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+.fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.polish-btn-sm {
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  background: var(--bg-shell);
+  cursor: pointer;
+}
+
+.polish-btn-sm:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.polish-btn-sm.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+html[data-theme="dark"] .polish-btn-sm.primary {
+  color: #0e1426;
+}
+
+.polish-btn-sm.primary:hover {
+  filter: brightness(1.06);
+}
+
+/* 语义边界可疑时的原文/润色对比确认卡片 */
+.polish-compare-popover {
+  width: min(396px, calc(100cqi - 16px));
+}
+
+.polish-compare-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.polish-compare-box {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.polish-compare-box.candidate {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-shell));
+}
+
+.polish-compare-label {
+  font-size: 10px;
+  font-weight: 650;
+  color: var(--text-muted);
+}
+
+.polish-compare-text {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  max-height: 84px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@keyframes polishPopUp {
+  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* 窄容器适配：确保 500px / 360px / 320px 下浮层与操作栏零溢出、输入舱零高度跳动 */
+@container composer (max-width: 500px) {
+  .polish-popover-host {
+    left: 8px;
+    right: 8px;
+  }
+  .polish-float {
+    max-width: 100%;
+    white-space: normal;
+    border-radius: 12px;
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .fallback-popover {
+    width: 100%;
+  }
+}
+
+@container composer (max-width: 360px) {
+  .polish-btn {
+    width: 28px;
+    height: 28px;
+  }
+  .polish-popover-host {
+    left: 6px;
+    right: 6px;
+  }
+  .fallback-popover {
+    padding: 10px 11px;
+  }
+  .fallback-actions {
+    gap: 5px;
+  }
+  .polish-btn-sm {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+}
+
+@container composer (max-width: 320px) {
+  .polish-popover-host {
+    left: 4px;
+    right: 4px;
+  }
+  .polish-float {
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+  .polish-float-act {
+    padding: 2px 6px;
+    font-size: 10.5px;
+  }
+}
+
+/* 减弱动态效果无障碍降级 */
+@media (prefers-reduced-motion: reduce) {
+  .composer-box.polish-applied,
+  .polish-btn[data-mode="busy"]::before,
+  .polish-trio .star-a,
+  .polish-trio .star-b,
+  .polish-trio .star-c,
+  .polish-check-path,
+  .polish-float,
+  .fallback-popover {
+    animation: none !important;
+    transition: none !important;
+  }
+  .polish-btn,
+  .polish-wand .wand-body,
+  .polish-wand .wand-star-main,
+  .polish-wand .wand-star-sub {
+    transition: none !important;
+  }
+  .polish-check-path {
+    stroke-dashoffset: 0;
+  }
+  .polish-btn[data-mode="busy"] {
+    border-color: var(--accent);
+  }
+}

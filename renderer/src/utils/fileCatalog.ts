@@ -1,15 +1,30 @@
 import type { MovePreview } from "../types/contract";
 import { isCodeFilePath } from "../../../common/code-reference.ts";
 
-export const categories = ["文档", "表格", "代码", "图片", "视频", "安装包与压缩包", "其他"] as const;
+export const categories = ["文档", "表格", "代码", "图片", "视频", "固件与二进制", "安装包与压缩包", "其他"] as const;
 export function fileCategory(path: string): typeof categories[number] {
   if (/\.(pdf|docx?|pptx?|rtf|md|txt|log)$/iu.test(path)) return "文档";
   if (/\.(xlsx?|csv|tsv)$/iu.test(path)) return "表格";
   if (isCodeFilePath(path)) return "代码";
   if (/\.(png|jpe?g|webp|gif|svg|ico)$/iu.test(path)) return "图片";
   if (/\.(mp4|m4v|webm|mov|ogv|mkv|avi|wmv|flv)$/iu.test(path)) return "视频";
+  if (/\.(bin|elf|hex|uf2|img|map|out|axf|srec|s19|mot|rom|fw|efi|wasm|o|a|so|dylib|dll|dat|db|sqlite3?)$/iu.test(path)) return "固件与二进制";
   if (/\.(exe|msi|dmg|pkg|deb|rpm|apk|ipa|zip|7z|tar|gz|tgz|bz2|xz|rar|jar|war)$/iu.test(path)) return "安装包与压缩包";
   return "其他";
+}
+
+/** 右侧文件面板展示的简短类型说明，避免只显示“其他”。 */
+export function fileTypeLabel(path: string) {
+  const extension = /\.([A-Za-z0-9]{1,12})$/u.exec(path)?.[1]?.toLowerCase();
+  if (!extension) return fileCategory(path);
+  if (extension === "bin") return "BIN 二进制文件";
+  if (extension === "elf") return "ELF 固件";
+  if (extension === "hex") return "HEX 固件";
+  if (extension === "uf2") return "UF2 固件";
+  if (extension === "img") return "IMG 镜像";
+  if (extension === "map") return "MAP 映射文件";
+  const category = fileCategory(path);
+  return category === "其他" ? `${extension.toUpperCase()} 文件` : `${extension.toUpperCase()} · ${category}`;
 }
 
 export function fileSize(bytes: number) {

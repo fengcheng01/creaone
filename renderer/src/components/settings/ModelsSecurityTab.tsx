@@ -2,6 +2,7 @@
  * 设置中心 Tab 2：模型供应商配置、拉取最新模型列表、Magpie 本地路由管理与钥匙串安全
  */
 
+import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   ApiType,
@@ -749,6 +750,24 @@ export const ModelsSecurityTab: React.FC = () => {
     }
   };
 
+  const handleToggleUtilityModel = async (provider: ModelProvider) => {
+    if (savingCardId === provider.id || (!provider.isUtility && provider.models.length === 0)) return;
+    setSavingCardId(provider.id);
+    try {
+      await upsertModel({
+        id: provider.id,
+        name: provider.name,
+        apiType: provider.apiType,
+        baseUrl: provider.baseUrl,
+        models: provider.models,
+        isDefault: provider.isDefault,
+        isUtility: !provider.isUtility
+      });
+    } finally {
+      setSavingCardId(null);
+    }
+  };
+
   const handleSetProviderReasoningLevels = async (
     providerId: string,
     modelId: string,
@@ -806,22 +825,22 @@ export const ModelsSecurityTab: React.FC = () => {
         </div>
         <label className="form-field" style={{ maxWidth: 420 }}>
           <span className="form-label">默认执行引擎</span>
-          <select
+          <Select
             className="form-input"
             value={currentDefaultHarness}
             disabled={savingDefaultHarness}
             onChange={(event) => void handleSelectDefaultHarness(event.target.value)}
           >
-            <option value="">自动选择（优先外部 Agent）</option>
+            <Select.Option value="">自动选择（优先外部 Agent）</Select.Option>
             {harnesses.map(item => {
               const ready = item.available && item.authenticated;
               return (
-                <option key={item.id} value={item.id} disabled={!ready}>
+                <Select.Option key={item.id} value={item.id} disabled={!ready}>
                   {item.name}{ready ? "" : "（当前不可用）"}
-                </option>
+                </Select.Option>
               );
             })}
-          </select>
+          </Select>
         </label>
       </div>
 
@@ -951,17 +970,17 @@ export const ModelsSecurityTab: React.FC = () => {
               </label>
               <label className="form-field">
                 <span className="form-label">隐藏后等待时间</span>
-                <select
+                <Select
                   className="form-input"
                   value={trayDraft.delaySeconds}
                   disabled={!trayDraft.enabled}
                   onChange={(event) => setTrayDraft((prev) => ({ ...prev, delaySeconds: Number(event.target.value) }))}
                 >
-                  <option value={60}>1 分钟</option>
-                  <option value={300}>5 分钟</option>
-                  <option value={900}>15 分钟</option>
-                  <option value={1800}>30 分钟</option>
-                </select>
+                  <Select.Option value={60}>1 分钟</Select.Option>
+                  <Select.Option value={300}>5 分钟</Select.Option>
+                  <Select.Option value={900}>15 分钟</Select.Option>
+                  <Select.Option value={1800}>30 分钟</Select.Option>
+                </Select>
               </label>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
@@ -1134,15 +1153,15 @@ export const ModelsSecurityTab: React.FC = () => {
               </label>
               <label className="form-field">
                 <span className="form-label">协议类型</span>
-                <select
+                <Select
                   className="form-select"
                   value={apiType}
                   onChange={(e) => setApiType(e.target.value as ApiType)}
                 >
-                  <option value="openai-compatible">OpenAI Compatible</option>
-                  <option value="openai">OpenAI 官方</option>
-                  <option value="anthropic">Anthropic Claude</option>
-                </select>
+                  <Select.Option value="openai-compatible">OpenAI Compatible</Select.Option>
+                  <Select.Option value="openai">OpenAI 官方</Select.Option>
+                  <Select.Option value="anthropic">Anthropic Claude</Select.Option>
+                </Select>
               </label>
             </div>
 
@@ -1223,7 +1242,7 @@ export const ModelsSecurityTab: React.FC = () => {
                   checked={isUtilityModel}
                   onChange={(e) => setIsUtilityModel(e.target.checked)}
                 />
-                <span>设为辅助小模型（用于异步生成会话标题）</span>
+                <span>设为辅助小模型（用于提示词润色、会话标题与摘要）</span>
               </label>
             </div>
           </div>
@@ -1234,6 +1253,15 @@ export const ModelsSecurityTab: React.FC = () => {
             </button>
           </div>
         </form>
+      )}
+
+      {models.length > 0 && !models.some((m) => m.isUtility) && (
+        <div
+          className="phase-placeholder"
+          style={{ padding: "8px 12px", textAlign: "left", fontSize: 12, color: "var(--text-secondary)" }}
+        >
+          当前尚未指定辅助小模型：可在下方任意供应商卡片点击「设为辅助小模型」，用于提示词润色、异步生成会话标题与上下文摘要。
+        </div>
       )}
 
       {models.length === 0 ? (
@@ -1476,16 +1504,16 @@ export const ModelsSecurityTab: React.FC = () => {
 
               <div style={{ display: "flex", gap: 8, marginTop: 2, flexWrap: "wrap", alignItems: "center" }}>
                 {m.models.length > 0 && (
-                  <select
+                  <Select
                     className="model-test-select"
                     aria-label={`${m.name} 待测试模型`}
                     value={testModelId}
                     onChange={(event) => setTestModels((prev) => ({ ...prev, [m.id]: event.target.value }))}
                   >
                     {m.models.map((modelId) => (
-                      <option key={modelId} value={modelId}>{modelId}</option>
+                      <Select.Option key={modelId} value={modelId}>{modelId}</Select.Option>
                     ))}
-                  </select>
+                  </Select>
                 )}
                 <button
                   type="button"
@@ -1505,6 +1533,24 @@ export const ModelsSecurityTab: React.FC = () => {
                   onClick={() => void handleRefreshProviderModels(m)}
                 >
                   {refreshingProviderId === m.id ? "拉取中…" : "↻ 刷新模型"}
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${m.isUtility ? "btn-accent" : "btn-subtle"}`}
+                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  disabled={savingCardId === m.id || (!m.isUtility && m.models.length === 0)}
+                  title={
+                    m.isUtility
+                      ? "当前用于提示词润色、会话标题与摘要；点击取消"
+                      : "设为辅助小模型，用于提示词润色、会话标题与摘要"
+                  }
+                  onClick={() => void handleToggleUtilityModel(m)}
+                >
+                  {savingCardId === m.id
+                    ? "保存中…"
+                    : m.isUtility
+                      ? "✓ 辅助小模型"
+                      : "✦ 设为辅助小模型"}
                 </button>
                 <button
                   type="button"
@@ -1715,7 +1761,7 @@ export const ModelsSecurityTab: React.FC = () => {
                     checked={magpieIsUtility}
                     onChange={(e) => setMagpieIsUtility(e.target.checked)}
                   />
-                  <span>设为辅助小模型</span>
+                  <span>设为辅助小模型（用于提示词润色、会话标题与摘要）</span>
                 </label>
               </div>
               <button

@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -10,7 +11,17 @@ import type {
 } from "../../../../src/shared/workflow-dag";
 import { dagEdgePath, validateDagStructure as validateDag } from "../../../../common/workflow-dag";
 import { apiClient } from "../../api/client";
-import { calculateDagFit, findDagNodePosition } from "../../utils/dagGeometry";
+import {
+  DAG_NODE_HEIGHT,
+  DAG_NODE_WIDTH,
+  DAG_PORT_OFFSET_Y,
+  buildDagConnectorGeometry,
+  calculateDagFit,
+  computeDagZoomAroundPoint,
+  findDagNodePosition,
+  findSnapConnectionTarget,
+  getDagPortPosition,
+} from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { confirmAction, promptInput } from "../../utils/appDialog";
 import { registerDagStudioLeaveHandler } from "../../utils/dagStudioNavigation";
@@ -81,16 +92,78 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   cancelled: "已取消",
 };
 
+type ConnectingState = {
+  sourceNodeId: string;
+  side: "out" | "in";
+  mode: "drag" | "click";
+  cursor: { x: number; y: number };
+  targetNodeId: string | null;
+};
+
+type CanvasGesture =
+  | {
+      kind: "pan";
+      pointerId: number;
+      startX: number;
+      startY: number;
+      originPanX: number;
+      originPanY: number;
+      moved: boolean;
+    }
+  | {
+      kind: "node";
+      pointerId: number;
+      nodeId: string;
+      startX: number;
+      startY: number;
+      originX: number;
+      originY: number;
+      moved: boolean;
+    }
+  | {
+      kind: "connect-drag";
+      pointerId: number;
+      sourceNodeId: string;
+      side: "out" | "in";
+      startX: number;
+      startY: number;
+      moved: boolean;
+    };
+
+type RunPanGesture = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  originLeft: number;
+  originTop: number;
+};
+
+type DragItemPayload =
+  | { kind: "role"; roleId: string }
+  | { kind: "module"; moduleId: string };
+
+const DAG_DRAG_MIME = "application/x-creaone-dag-item";
+const DAG_STAGE_OFFSET = { x: 40, y: 34 };
+const DRAG_ACTIVATION_PX = 4;
+
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
+function connectorGeometry(from: DagNode, to: DagNode) {
+  return buildDagConnectorGeometry(
+    from.x + DAG_NODE_WIDTH,
+    from.y + DAG_PORT_OFFSET_Y,
+    to.x,
+    to.y + DAG_PORT_OFFSET_Y,
+  );
+}
+
 function connectorPath(from: DagNode, to: DagNode): string {
-  const x1 = from.x + 208;
-  const y1 = from.y + 43;
-  const x2 = to.x;
-  const y2 = to.y + 43;
-  const bend = Math.max(54, Math.abs(x2 - x1) * 0.42);
-  const direction = x2 >= x1 ? 1 : -1;
-  return `M ${x1} ${y1} C ${x1 + bend * direction} ${y1}, ${x2 - bend * direction} ${y2}, ${x2} ${y2}`;
+  return connectorGeometry(from, to).path;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(target.closest("input, textarea, select, [contenteditable='true']"));
 }
 
 function layoutOverlappingNodes(nodes: DagNode[], edges: DagWorkflow["edges"]): DagNode[] {
@@ -194,8 +267,21 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const [roles, setRoles] = useState<DagRolePreset[]>([]);
   const [modules, setModules] = useState<DagModule[]>([]);
   const [record, setRecord] = useState<DagWorkflowRecord | null>(null);
-  const [workflow, setWorkflow] = useState<DagWorkflow>(() => blankWorkflow());
-  const [baseline, setBaseline] = useState(() => JSON.stringify(workflow));
+  const [workflow, setWorkflowState] = useState<DagWorkflow>(() => blankWorkflow());
+  const workflowRef = useRef(workflow);
+  // 同步登记编辑，避免保存回调早于 React 提交渲染时读取到过期草稿。
+  const setWorkflow = useCallback((update: React.SetStateAction<DagWorkflow>) => {
+    const next = typeof update === "function" ? update(workflowRef.current) : update;
+    workflowRef.current = next;
+    setWorkflowState(next);
+  }, []);
+  const [baseline, setBaselineState] = useState(() => JSON.stringify(workflow));
+  const baselineRef = useRef(baseline);
+  const setBaseline = useCallback((next: string) => {
+    baselineRef.current = next;
+    setBaselineState(next);
+  }, []);
+  const isDirtyNow = useCallback(() => JSON.stringify(workflowRef.current) !== baselineRef.current, []);
   const dirty = useMemo(() => JSON.stringify(workflow) !== baseline, [workflow, baseline]);
   const [pending, setPending] = useState<Destination | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(workflow.nodes[0]?.id);
@@ -224,7 +310,14 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const [showValidationDetails, setShowValidationDetails] = useState(false);
   const [templateToDelete, setTemplateToDelete] = useState<DagWorkflowRecord | null>(null);
   const [deletingTemplate, setDeletingTemplate] = useState(false);
-  const [dragging, setDragging] = useState<{ nodeId: string; offsetX: number; offsetY: number } | null>(null);
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [canvasPanning, setCanvasPanning] = useState(false);
+  const [runCanvasPanning, setRunCanvasPanning] = useState(false);
+  const [spacePanMode, setSpacePanMode] = useState(false);
+  const [connecting, setConnecting] = useState<ConnectingState | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [canvasDropActive, setCanvasDropActive] = useState(false);
   const [libraryTab, setLibraryTab] = useState<"templates" | "roles" | "modules">("templates");
   const [libraryCollapsed, setLibraryCollapsed] = useState(() => (
     typeof window !== "undefined" && window.matchMedia("(max-width: 900px)").matches
@@ -241,6 +334,15 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const runCanvasViewportRef = useRef<HTMLDivElement>(null);
   const libraryScrollRef = useRef<HTMLDivElement>(null);
   const dragMovedRef = useRef(false);
+  const dragMovedTimerRef = useRef<number | null>(null);
+  const gestureRef = useRef<CanvasGesture | null>(null);
+  const runPanRef = useRef<RunPanGesture | null>(null);
+  const panRef = useRef(pan);
+  panRef.current = pan;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const connectingRef = useRef(connecting);
+  connectingRef.current = connecting;
   const lastApprovalAttentionRef = useRef("");
   const previewRequestRef = useRef(0);
   const validation = useMemo(() => validateDag(workflow), [workflow]);
@@ -391,7 +493,9 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const loadRecord = (next: DagWorkflowRecord | null) => {
     const copy = next ? cloneWorkflow(next.workflow) : blankWorkflow();
     setBaseline(JSON.stringify(copy));
-    setEdgeFrom(""); setEdgeTo(""); setDragging(null);
+    setEdgeFrom(""); setEdgeTo(""); setDraggingNodeId(null); setConnecting(null); setHoveredEdgeId(null);
+    setSelectedEdgeId(undefined); setHighlightedEdgeIds(new Set());
+    gestureRef.current = null;
     setRecord(next); setWorkflow(copy); setSelectedNodeId(copy.nodes[0]?.id);
     setModuleNodeIds(new Set()); setInspectedRoleId(undefined); setInspectedModuleId(undefined); setNotice("");
     if (window.matchMedia("(max-width: 900px)").matches) setLibraryCollapsed(true);
@@ -416,8 +520,6 @@ export const DagStudioOverlay: React.FC<Props> = ({
   };
 
   const savingPromiseRef = useRef<Promise<boolean> | null>(null);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
 
   const requestNavigation = (target: Destination) => {
     if (pending) {
@@ -429,7 +531,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       if (isCloseDestination(target) && typeof target === "object" && savingPromiseRef.current) {
         const pendingSave = savingPromiseRef.current;
         void pendingSave.then((savedOk) => {
-          if (savedOk && !dirtyRef.current) {
+          if (savedOk && !isDirtyNow()) {
             navigate(target);
           } else {
             target.afterCancel?.();
@@ -440,7 +542,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       if (isCloseDestination(target) && typeof target === "object") target.afterCancel?.();
       return;
     }
-    if (dirty) setPending(target);
+    if (isDirtyNow()) setPending(target);
     else navigate(target);
   };
 
@@ -452,15 +554,59 @@ export const DagStudioOverlay: React.FC<Props> = ({
     requestLeaveRef.current(afterClose, afterCancel)), []);
 
   useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || event.repeat || event.defaultPrevented || pending || busy) return;
+    return () => {
+      if (dragMovedTimerRef.current !== null) window.clearTimeout(dragMovedTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "design") {
+      setConnecting(null);
+      setSpacePanMode(false);
+      setDraggingNodeId(null);
+      setCanvasPanning(false);
+      setCanvasDropActive(false);
+      gestureRef.current = null;
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if (event.code === "Space" && tab === "design" && !isEditableTarget(event.target)) {
+        event.preventDefault();
+        setSpacePanMode(true);
+        return;
+      }
+      if ((event.key === "Delete" || event.key === "Backspace") && tab === "design" && selectedEdgeId && !isEditableTarget(event.target) && !pending && !busy) {
+        event.preventDefault();
+        disconnectEdge(selectedEdgeId);
+        return;
+      }
+      if (event.key !== "Escape" || event.repeat || event.defaultPrevented || pending || busy) return;
+      if (connectingRef.current) {
+        event.preventDefault();
+        setConnecting(null);
+        gestureRef.current = null;
+        return;
+      }
       event.preventDefault();
-      if (dirty) setPending("close");
+      if (isDirtyNow()) setPending("close");
       else onClose();
     };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose, pending, busy, dirty]);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space") setSpacePanMode(false);
+    };
+    const onWindowBlur = () => setSpacePanMode(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [onClose, pending, busy, isDirtyNow, tab, selectedEdgeId, workflow]);
 
   const patchNode = (id: string, patch: Partial<DagNode>) => {
     setWorkflow(current => ({ ...current, nodes: current.nodes.map(node => node.id === id ? { ...node, ...patch } : node) }));
@@ -483,15 +629,18 @@ export const DagStudioOverlay: React.FC<Props> = ({
     });
   };
 
-  const addRole = (role: DagRolePreset) => {
+  const addRole = (role: DagRolePreset, position?: { x: number; y: number }) => {
     const id = newId(role.roleId);
+    const placement = position
+      ? { x: Math.max(0, Math.round(position.x - DAG_NODE_WIDTH / 2)), y: Math.max(0, Math.round(position.y - DAG_NODE_HEIGHT / 2)) }
+      : findDagNodePosition(workflow.nodes, selectedNode);
     const node: DagNode = {
       id, kind: "agent", title: role.name, roleRef: { roleId: role.roleId, revision: role.revision },
       modulePrompt: "", prompt: role.defaultPrompt, harnessId: role.defaults.harnessId, modelId: role.defaults.modelId,
       modelSource: role.defaults.modelSource, ...(role.defaults.sharedConnectionId ? { sharedConnectionId: role.defaults.sharedConnectionId } : {}),
       access: role.defaults.access, outputMode: role.defaults.outputMode,
       outputFormat: "", assignmentTargets: [], approvalMessage: "",
-      ...findDagNodePosition(workflow.nodes, selectedNode),
+      ...placement,
     };
     setWorkflow(current => ({ ...current, nodes: [...current.nodes, node] }));
     setSelectedNodeId(id);
@@ -542,34 +691,74 @@ export const DagStudioOverlay: React.FC<Props> = ({
     setNotice("已复制节点。复制会保留独立配置，但不会自动复制连线与返工规则。");
   };
 
-  const addEdge = () => {
-    const from = workflow.nodes.find(node => node.id === edgeFrom);
-    const to = workflow.nodes.find(node => node.id === edgeTo);
-    if (!from || !to) { setNotice("请选择连接起点和终点"); return; }
-    if (edgeFrom === edgeTo || workflow.edges.some(edge => edge.from === edgeFrom && edge.to === edgeTo)) {
-      setNotice("不能重复连接，也不能连接节点自身"); return;
+  const evaluateConnection = useCallback((
+    fromId: string,
+    toId: string,
+  ): { ok: true } | { ok: false; reason: string; shortReason: string; cyclePath?: string[] } => {
+    const current = workflowRef.current;
+    const from = current.nodes.find(node => node.id === fromId);
+    const to = current.nodes.find(node => node.id === toId);
+    if (!from || !to) {
+      return { ok: false, reason: "请选择连接起点和终点", shortReason: "目标不存在" };
     }
-    const cyclePath = dagEdgePath(workflow.edges, edgeTo, edgeFrom);
+    if (fromId === toId) {
+      return { ok: false, reason: "不能重复连接，也不能连接节点自身", shortReason: "不能连向自身" };
+    }
+    if (current.edges.some(edge => edge.from === fromId && edge.to === toId)) {
+      return { ok: false, reason: "不能重复连接，也不能连接节点自身", shortReason: "不能重复连接" };
+    }
+    const cyclePath = dagEdgePath(current.edges, toId, fromId);
     if (cyclePath.length) {
-      setHighlightedEdgeIds(new Set(cyclePath));
-      setSelectedEdgeId(cyclePath[0]);
-      const conflict = cyclePath.map(id => workflow.nodes.find(node => node.id === workflow.edges.find(edge => edge.id === id)?.from)?.title)
+      const conflict = cyclePath
+        .map(id => current.nodes.find(node => node.id === current.edges.find(edge => edge.id === id)?.from)?.title)
         .filter(Boolean).join(" → ");
-      setNotice(`无法连接：${from.title} → ${to.title} 会形成环路。请先断开已突出显示的连线（${conflict} → ${from.title}）。`);
-      return;
+      return {
+        ok: false,
+        reason: `无法连接：${from.title} → ${to.title} 会形成环路。请先断开已突出显示的连线（${conflict} → ${from.title}）。`,
+        shortReason: "会形成环路",
+        cyclePath,
+      };
     }
-    const edge = { id: newId("edge"), from: edgeFrom, to: edgeTo };
-    const before = new Set(validation.issues.map(validationIssueKey));
-    const candidate = validateDag({ ...workflow, edges: [...workflow.edges, edge] });
+    const currentValidation = validateDag(current);
+    const before = new Set(currentValidation.issues.map(validationIssueKey));
+    const edge = { id: "preview-edge", from: fromId, to: toId };
+    const candidate = validateDag({ ...current, edges: [...current.edges, edge] });
     const introduced = candidate.issues.filter(issue => !before.has(validationIssueKey(issue)));
     if (introduced.length) {
-      setNotice(`无法连接：${introduced.map(issue => issue.message).join("；")}`);
-      return;
+      return {
+        ok: false,
+        reason: `无法连接：${introduced.map(issue => issue.message).join("；")}`,
+        shortReason: introduced[0].message,
+      };
     }
-    setWorkflow(current => ({ ...current, edges: [...current.edges, edge] }));
+    return { ok: true };
+  }, []);
+
+  const connectNodes = useCallback((fromId: string, toId: string): boolean => {
+    const check = evaluateConnection(fromId, toId);
+    if (!check.ok) {
+      if (check.cyclePath?.length) {
+        setHighlightedEdgeIds(new Set(check.cyclePath));
+        setSelectedEdgeId(check.cyclePath[0]);
+      }
+      setNotice(check.reason);
+      return false;
+    }
+    const current = workflowRef.current;
+    const from = current.nodes.find(node => node.id === fromId);
+    const to = current.nodes.find(node => node.id === toId);
+    const edge = { id: newId("edge"), from: fromId, to: toId };
+    setWorkflow(prev => ({ ...prev, edges: [...prev.edges, edge] }));
     setSelectedEdgeId(edge.id);
     setHighlightedEdgeIds(new Set());
-    setNotice(`已连接：${from.title} → ${to.title}`);
+    setEdgeFrom("");
+    setEdgeTo("");
+    setNotice(`已连接：${from?.title ?? fromId} → ${to?.title ?? toId}`);
+    return true;
+  }, [evaluateConnection, setWorkflow]);
+
+  const addEdge = () => {
+    connectNodes(edgeFrom, edgeTo);
   };
 
   const disconnectEdge = (edgeId: string) => {
@@ -615,11 +804,13 @@ export const DagStudioOverlay: React.FC<Props> = ({
     onOpenSettings?.(tab);
   };
 
-  const insertModule = (module: DagModule) => {
-    const mapped = remapModule(module, workflow.nodes.length, {
-      x: 80,
-      y: Math.max(0, ...workflow.nodes.map(node => node.y + 180)),
-    });
+  const insertModule = (module: DagModule, position?: { x: number; y: number }) => {
+    const minX = module.nodes.length ? Math.min(...module.nodes.map(node => node.x)) : 0;
+    const minY = module.nodes.length ? Math.min(...module.nodes.map(node => node.y)) : 0;
+    const offset = position
+      ? { x: Math.max(0, Math.round(position.x - minX)), y: Math.max(0, Math.round(position.y - minY)) }
+      : { x: 80, y: Math.max(0, ...workflow.nodes.map(node => node.y + 180)) };
+    const mapped = remapModule(module, workflow.nodes.length, offset);
     setWorkflow(current => ({
       ...current, nodes: [...current.nodes, ...mapped.nodes], edges: [...current.edges, ...mapped.edges],
       reworkRules: [...current.reworkRules, ...mapped.rules],
@@ -632,8 +823,10 @@ export const DagStudioOverlay: React.FC<Props> = ({
   };
 
   const save = async (copy: boolean, destination?: Destination): Promise<boolean> => {
-    if (busy) return false;
-    if (!validation.ok) { setNotice("请先修复校验问题"); return false; }
+    if (busy || savingPromiseRef.current || deletingTemplate) return false;
+    const submitted = cloneWorkflow(workflowRef.current);
+    if (!validateDag(submitted).ok) { setNotice("请先修复校验问题"); return false; }
+    const submittedBaseline = JSON.stringify(submitted);
     setBusy(true);
     let resolveSaving!: (ok: boolean) => void;
     const savingPromise = new Promise<boolean>((resolve) => {
@@ -643,12 +836,20 @@ export const DagStudioOverlay: React.FC<Props> = ({
     let savedOk = false;
     try {
       const saved = record && !copy
-        ? await apiClient.updateDagTemplate(record.graphId, record.revision, workflow)
-        : await apiClient.saveDagTemplate(workflow);
+        ? await apiClient.updateDagTemplate(record.graphId, record.revision, submitted)
+        : await apiClient.saveDagTemplate(submitted);
       savedOk = true;
-      dirtyRef.current = false;
       setTemplates(current => [saved, ...current.filter(item => item.graphId !== saved.graphId)]);
+      if (JSON.stringify(workflowRef.current) !== submittedBaseline) {
+        // 服务端只保存了提交时的快照。推进版本和保存基线，但绝不能覆盖较新的草稿或自动离开。
+        setRecord(saved);
+        setBaseline(JSON.stringify(saved.workflow));
+        cancelPendingNavigation();
+        setNotice(`已保存 ${saved.workflow.name} · v${saved.revision}，保存期间的修改已保留${isDirtyNow() ? "（未保存）" : ""}`);
+        return true;
+      }
       if (destination) {
+        setBaseline(JSON.stringify(submitted));
         navigate(typeof destination === "object" && "graphId" in destination && destination.graphId === saved.graphId ? saved : destination);
         return true;
       }
@@ -668,7 +869,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
 
   const deleteSavedTemplate = async () => {
     const target = templateToDelete;
-    if (!target || deletingTemplate) return;
+    if (!target || deletingTemplate || busy || savingPromiseRef.current) return;
     setDeletingTemplate(true);
     try {
       await apiClient.deleteDagTemplate(target.graphId);
@@ -797,33 +998,363 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const runCanvasHeight = Math.max(430, ...runDisplayNodes.map(node => node.y + 160));
   const runCanvasWidth = Math.max(760, ...runDisplayNodes.map(node => node.x + 250));
 
-  const beginNodeDrag = (event: React.PointerEvent<HTMLButtonElement>, node: DagNode) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const card = event.currentTarget.closest(".dag-node") as HTMLElement | null;
-    if (!card) return;
-    autoFitCanvas.current = false;
-    const bounds = card.getBoundingClientRect();
-    dragMovedRef.current = false;
-    setDragging({
-      nodeId: node.id,
-      offsetX: (event.clientX - bounds.left) / zoom,
-      offsetY: (event.clientY - bounds.top) / zoom,
-    });
-    event.currentTarget.setPointerCapture(event.pointerId);
+  const screenToWorld = useCallback((clientX: number, clientY: number) => {
+    const surface = canvasSurfaceRef.current;
+    if (!surface) return { x: 0, y: 0 };
+    const rect = surface.getBoundingClientRect();
+    const currentZoom = zoomRef.current || 1;
+    return {
+      x: (clientX - rect.left) / currentZoom,
+      y: (clientY - rect.top) / currentZoom,
+    };
+  }, []);
+
+  const markDragMoved = () => {
+    dragMovedRef.current = true;
+    if (dragMovedTimerRef.current !== null) window.clearTimeout(dragMovedTimerRef.current);
   };
 
-  const moveNodeDrag = (event: React.PointerEvent<HTMLButtonElement>) => {
-    if (!dragging || !canvasSurfaceRef.current) return;
-    const bounds = canvasSurfaceRef.current.getBoundingClientRect();
-    const nextX = Math.max(0, Math.round((event.clientX - bounds.left) / zoom - dragging.offsetX));
-    const nextY = Math.max(0, Math.round((event.clientY - bounds.top) / zoom - dragging.offsetY));
-    if (nextX !== workflow.nodes.find(node => node.id === dragging.nodeId)?.x
-      || nextY !== workflow.nodes.find(node => node.id === dragging.nodeId)?.y) {
-      dragMovedRef.current = true;
+  const clearDragMovedDeferred = () => {
+    if (dragMovedTimerRef.current !== null) window.clearTimeout(dragMovedTimerRef.current);
+    dragMovedTimerRef.current = window.setTimeout(() => {
+      dragMovedRef.current = false;
+      dragMovedTimerRef.current = null;
+    }, 0);
+  };
+
+  const captureViewportPointer = (pointerId: number) => {
+    try {
+      canvasViewportRef.current?.setPointerCapture(pointerId);
+    } catch {
+      // 忽略合成事件等未激活指针捕获时的异常
     }
-    patchNode(dragging.nodeId, { x: nextX, y: nextY });
+  };
+
+  const releaseViewportPointer = (pointerId: number) => {
+    try {
+      if (canvasViewportRef.current?.hasPointerCapture(pointerId)) {
+        canvasViewportRef.current.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // 忽略已释放时的异常
+    }
+  };
+
+  /** 从节点输入/输出端口按下：支持拖出连线，也支持单击后点击目标完成连线。 */
+  const handlePortPointerDown = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    node: DagNode,
+    side: "in" | "out",
+  ) => {
+    if (event.button !== 0 || spacePanMode) return;
+    event.stopPropagation();
+    event.preventDefault();
+
+    const active = connectingRef.current;
+    if (active?.mode === "click") {
+      if (active.sourceNodeId === node.id && active.side === side) {
+        setConnecting(null);
+        return;
+      }
+      if (active.sourceNodeId !== node.id) {
+        const fromId = active.side === "out" ? active.sourceNodeId : node.id;
+        const toId = active.side === "out" ? node.id : active.sourceNodeId;
+        connectNodes(fromId, toId);
+        setConnecting(null);
+        return;
+      }
+    }
+
+    const cursor = screenToWorld(event.clientX, event.clientY);
+    gestureRef.current = {
+      kind: "connect-drag",
+      pointerId: event.pointerId,
+      sourceNodeId: node.id,
+      side,
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: false,
+    };
+    setConnecting({
+      sourceNodeId: node.id,
+      side,
+      mode: "drag",
+      cursor,
+      targetNodeId: null,
+    });
+    captureViewportPointer(event.pointerId);
+  };
+
+  /** 节点卡片按下：整卡可拖动；若正处于点选连线态，直接完成连接到该节点。 */
+  const handleNodePointerDown = (event: React.PointerEvent<HTMLElement>, node: DagNode) => {
+    if (event.button === 1 || spacePanMode) return;
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement;
+    if (target.closest(".dag-port")) return;
+
+    const active = connectingRef.current;
+    if (active?.mode === "click") {
+      event.stopPropagation();
+      event.preventDefault();
+      if (active.sourceNodeId === node.id) {
+        setConnecting(null);
+        return;
+      }
+      const fromId = active.side === "out" ? active.sourceNodeId : node.id;
+      const toId = active.side === "out" ? node.id : active.sourceNodeId;
+      connectNodes(fromId, toId);
+      setConnecting(null);
+      return;
+    }
+
+    event.stopPropagation();
+    gestureRef.current = {
+      kind: "node",
+      pointerId: event.pointerId,
+      nodeId: node.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: node.x,
+      originY: node.y,
+      moved: false,
+    };
+  };
+
+  /** 画布空白区按下：启动长按拖动画布平移。 */
+  const handleCanvasViewportPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    const isMiddle = event.button === 1;
+    if (event.button !== 0 && !isMiddle) return;
+    const target = event.target as HTMLElement;
+    if (!isMiddle && !spacePanMode) {
+      if (target.closest(".dag-port, .dag-edge-hit, .dag-edge-disconnect, .dag-canvas-hint, .dag-node")) {
+        return;
+      }
+    }
+    event.preventDefault();
+    gestureRef.current = {
+      kind: "pan",
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originPanX: panRef.current.x,
+      originPanY: panRef.current.y,
+      moved: false,
+    };
+    setCanvasPanning(true);
+    captureViewportPointer(event.pointerId);
+  };
+
+  const handleCanvasViewportPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    if (gesture && gesture.pointerId === event.pointerId) {
+      const dx = event.clientX - gesture.startX;
+      const dy = event.clientY - gesture.startY;
+      if (gesture.kind === "pan") {
+        if (!gesture.moved && Math.hypot(dx, dy) > 2) {
+          gesture.moved = true;
+          autoFitCanvas.current = false;
+        }
+        setPan({
+          x: gesture.originPanX + dx,
+          y: gesture.originPanY + dy,
+        });
+        return;
+      }
+      if (gesture.kind === "node") {
+        if (!gesture.moved && Math.hypot(dx, dy) <= DRAG_ACTIVATION_PX) return;
+        if (!gesture.moved) {
+          gesture.moved = true;
+          markDragMoved();
+          autoFitCanvas.current = false;
+          setDraggingNodeId(gesture.nodeId);
+          setSelectedNodeId(gesture.nodeId);
+          captureViewportPointer(event.pointerId);
+        }
+        const currentZoom = zoomRef.current || 1;
+        const nextX = Math.max(0, Math.round(gesture.originX + dx / currentZoom));
+        const nextY = Math.max(0, Math.round(gesture.originY + dy / currentZoom));
+        patchNode(gesture.nodeId, { x: nextX, y: nextY });
+        return;
+      }
+      if (gesture.kind === "connect-drag") {
+        if (!gesture.moved && Math.hypot(dx, dy) > DRAG_ACTIVATION_PX) {
+          gesture.moved = true;
+        }
+        const cursor = screenToWorld(event.clientX, event.clientY);
+        const targetNodeId = findSnapConnectionTarget(
+          cursor,
+          workflowRef.current.nodes,
+          gesture.sourceNodeId,
+          gesture.side,
+        );
+        setConnecting({
+          sourceNodeId: gesture.sourceNodeId,
+          side: gesture.side,
+          mode: "drag",
+          cursor,
+          targetNodeId,
+        });
+        return;
+      }
+    }
+
+    const active = connectingRef.current;
+    if (active?.mode === "click") {
+      const cursor = screenToWorld(event.clientX, event.clientY);
+      const targetNodeId = findSnapConnectionTarget(
+        cursor,
+        workflowRef.current.nodes,
+        active.sourceNodeId,
+        active.side,
+      );
+      setConnecting(prev => prev && prev.mode === "click"
+        ? { ...prev, cursor, targetNodeId }
+        : prev);
+    }
+  };
+
+  const endCanvasGesture = (event: React.PointerEvent<HTMLDivElement>, cancelled = false) => {
+    const gesture = gestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    gestureRef.current = null;
+    releaseViewportPointer(event.pointerId);
+
+    if (gesture.kind === "pan") {
+      setCanvasPanning(false);
+      if (!cancelled && !gesture.moved) {
+        setSelectedEdgeId(undefined);
+        setHighlightedEdgeIds(new Set());
+        setConnecting(null);
+      }
+      return;
+    }
+
+    if (gesture.kind === "node") {
+      setDraggingNodeId(null);
+      if (gesture.moved) {
+        clearDragMovedDeferred();
+      }
+      return;
+    }
+
+    if (gesture.kind === "connect-drag") {
+      if (cancelled) {
+        setConnecting(null);
+        return;
+      }
+      if (!gesture.moved) {
+        // 单击端口后进入点选连线态，再点击任意目标节点或端口即可完成连接
+        setConnecting({
+          sourceNodeId: gesture.sourceNodeId,
+          side: gesture.side,
+          mode: "click",
+          cursor: screenToWorld(event.clientX, event.clientY),
+          targetNodeId: null,
+        });
+        setNotice(gesture.side === "out"
+          ? "请点击目标节点或左侧圆点完成连线（按 Esc 取消）"
+          : "请点击起点节点或右侧圆点完成连线（按 Esc 取消）");
+        return;
+      }
+      const cursor = screenToWorld(event.clientX, event.clientY);
+      const targetNodeId = findSnapConnectionTarget(
+        cursor,
+        workflowRef.current.nodes,
+        gesture.sourceNodeId,
+        gesture.side,
+      );
+      if (targetNodeId) {
+        const fromId = gesture.side === "out" ? gesture.sourceNodeId : targetNodeId;
+        const toId = gesture.side === "out" ? targetNodeId : gesture.sourceNodeId;
+        connectNodes(fromId, toId);
+      }
+      setConnecting(null);
+    }
+  };
+
+  /** 运行态画布支持空白处长按拖拽平移滚动。 */
+  const handleRunViewportPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    const isMiddle = event.button === 1;
+    if (event.button !== 0 && !isMiddle) return;
+    const target = event.target as HTMLElement;
+    if (!isMiddle && target.closest(".dag-run-node")) return;
+    const viewport = runCanvasViewportRef.current;
+    if (!viewport) return;
+    event.preventDefault();
+    runPanRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originLeft: viewport.scrollLeft,
+      originTop: viewport.scrollTop,
+    };
+    setRunCanvasPanning(true);
+    try {
+      viewport.setPointerCapture(event.pointerId);
+    } catch {
+      // 忽略异常
+    }
+  };
+
+  const handleRunViewportPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = runPanRef.current;
+    const viewport = runCanvasViewportRef.current;
+    if (!drag || !viewport || drag.pointerId !== event.pointerId) return;
+    viewport.scrollLeft = drag.originLeft - (event.clientX - drag.startX);
+    viewport.scrollTop = drag.originTop - (event.clientY - drag.startY);
+  };
+
+  const endRunViewportPan = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = runPanRef.current;
+    const viewport = runCanvasViewportRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    runPanRef.current = null;
+    setRunCanvasPanning(false);
+    try {
+      if (viewport?.hasPointerCapture(event.pointerId)) {
+        viewport.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // 忽略异常
+    }
+  };
+
+  const handleResourceDragStart = (event: React.DragEvent, payload: DragItemPayload) => {
+    event.dataTransfer.setData(DAG_DRAG_MIME, JSON.stringify(payload));
+    event.dataTransfer.effectAllowed = "copy";
+  };
+
+  const handleCanvasDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes(DAG_DRAG_MIME)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    if (!canvasDropActive) setCanvasDropActive(true);
+  };
+
+  const handleCanvasDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setCanvasDropActive(false);
+  };
+
+  const handleCanvasDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    setCanvasDropActive(false);
+    const raw = event.dataTransfer.getData(DAG_DRAG_MIME);
+    if (!raw) return;
+    event.preventDefault();
+    try {
+      const payload = JSON.parse(raw) as DragItemPayload;
+      const point = screenToWorld(event.clientX, event.clientY);
+      autoFitCanvas.current = false;
+      if (payload.kind === "role") {
+        const role = roles.find(item => item.roleId === payload.roleId);
+        if (role) addRole(role, point);
+      } else if (payload.kind === "module") {
+        const mod = modules.find(item => item.moduleId === payload.moduleId);
+        if (mod) insertModule(mod, point);
+      }
+    } catch {
+      // 忽略无法解析的拖放数据
+    }
   };
 
   const fitCanvas = (nodes: readonly DagNode[] = workflow.nodes) => {
@@ -833,12 +1364,9 @@ export const DagStudioOverlay: React.FC<Props> = ({
     if (!fit) return;
     autoFitCanvas.current = true;
     setZoom(fit.zoom);
-    window.requestAnimationFrame(() => {
-      viewport.scrollTo({
-        left: Math.max(0, fit.contentCenterX - viewport.clientWidth / 2),
-        top: Math.max(0, fit.contentCenterY - viewport.clientHeight / 2),
-        behavior: "instant",
-      });
+    setPan({
+      x: -(fit.contentCenterX - viewport.clientWidth / 2),
+      y: -(fit.contentCenterY - viewport.clientHeight / 2),
     });
   };
 
@@ -852,19 +1380,57 @@ export const DagStudioOverlay: React.FC<Props> = ({
     return () => observer.disconnect();
   }, [tab, workflow.nodes]);
 
+  /** 注册非 passive 滚轮监听，实现围绕光标平滑缩放画布。 */
+  useEffect(() => {
+    const viewport = canvasViewportRef.current;
+    if (!viewport || tab !== "design") return;
+    const onNativeWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      autoFitCanvas.current = false;
+      const rect = viewport.getBoundingClientRect();
+      const cursorX = event.clientX - rect.left;
+      const cursorY = event.clientY - rect.top;
+      const currentZoom = zoomRef.current;
+      const step = Math.abs(event.deltaY) >= 40 ? (event.deltaY < 0 ? 0.1 : -0.1) : -event.deltaY * 0.0025;
+      const nextZoom = clamp(Number((currentZoom + step).toFixed(3)), Math.min(currentZoom, 0.2), 1.8);
+      const zoomed = computeDagZoomAroundPoint(panRef.current, currentZoom, nextZoom, cursorX, cursorY, DAG_STAGE_OFFSET);
+      setZoom(zoomed.zoom);
+      setPan(zoomed.pan);
+    };
+    viewport.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", onNativeWheel);
+  }, [tab]);
+
   const adjustZoom = (amount: number) => {
     autoFitCanvas.current = false;
-    setZoom(current => clamp(current + amount, Math.min(current, 0.05), 1.25));
+    const viewport = canvasViewportRef.current;
+    const currentZoom = zoomRef.current;
+    const nextZoom = clamp(Number((currentZoom + amount).toFixed(2)), Math.min(currentZoom, 0.05), 1.8);
+    if (!viewport) {
+      setZoom(nextZoom);
+      return;
+    }
+    const zoomed = computeDagZoomAroundPoint(
+      panRef.current,
+      currentZoom,
+      nextZoom,
+      viewport.clientWidth / 2,
+      viewport.clientHeight / 2,
+      DAG_STAGE_OFFSET,
+    );
+    setZoom(zoomed.zoom);
+    setPan(zoomed.pan);
   };
 
   const focusNode = () => {
     if (!selectedNode) return;
     autoFitCanvas.current = false;
     setZoom(1);
-    window.requestAnimationFrame(() => {
-      canvasSurfaceRef.current?.querySelector(".dag-node.is-selected")?.scrollIntoView({
-        block: "center", inline: "center", behavior: "instant",
-      });
+    const viewport = canvasViewportRef.current;
+    if (!viewport) return;
+    setPan({
+      x: viewport.clientWidth / 2 - DAG_STAGE_OFFSET.x - (selectedNode.x + DAG_NODE_WIDTH / 2),
+      y: viewport.clientHeight / 2 - DAG_STAGE_OFFSET.y - (selectedNode.y + DAG_NODE_HEIGHT / 2),
     });
   };
 
@@ -992,7 +1558,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
                         <ChevronRight size={14} className="dag-row-arrow" />
                       </button>
                       {!BUILTIN_TEMPLATE_IDS.has(item.graphId) && <button type="button" className="dag-row-delete"
-                        title={`删除${item.workflow.name}`} aria-label={`删除模板 ${item.workflow.name}`}
+                        title={`删除${item.workflow.name}`} aria-label={`删除模板 ${item.workflow.name}`} disabled={busy || deletingTemplate}
                         onClick={() => setTemplateToDelete(item)}><Trash2 size={14} /></button>}
                     </div>
                   ))}
@@ -1008,7 +1574,8 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 <div className="dag-list-label">可用角色</div>
                 <div className="dag-resource-list">
                   {roles.map(role => (
-                    <div key={role.roleId} className={`dag-resource-row ${inspectedRoleId === role.roleId ? "is-selected" : ""}`}>
+                    <div key={role.roleId} className={`dag-resource-row ${inspectedRoleId === role.roleId ? "is-selected" : ""}`}
+                      draggable onDragStart={event => handleResourceDragStart(event, { kind: "role", roleId: role.roleId })}>
                       <button type="button" className="dag-resource-main" aria-expanded={inspectedRoleId === role.roleId}
                         onClick={() => { setInspectedRoleId(role.roleId); setEditRole(null); if (libraryScrollRef.current) libraryScrollRef.current.scrollTop = 0; }}>
                         <span className="dag-role-monogram">{{ builtin: "内", custom: "自" }[role.origin] || "角"}</span>
@@ -1048,10 +1615,10 @@ export const DagStudioOverlay: React.FC<Props> = ({
                   <div className="dag-field-grid">
                     <DagField label="默认引擎"><input value={editRole.defaults.harnessId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, harnessId: event.target.value } })} /></DagField>
                     <DagField label="默认模型"><input value={editRole.defaults.modelId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelId: event.target.value } })} placeholder="继承默认" /></DagField>
-                    <DagField label="模型来源"><select value={editRole.defaults.modelSource} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelSource: event.target.value as DagRolePreset["defaults"]["modelSource"] } })}><option value="inherit">继承引擎默认</option><option value="native">引擎原生模型</option><option value="creaone">CreaOne 连接</option></select></DagField>
+                    <DagField label="模型来源"><Select value={editRole.defaults.modelSource} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelSource: event.target.value as DagRolePreset["defaults"]["modelSource"] } })}><Select.Option value="inherit">继承引擎默认</Select.Option><Select.Option value="native">引擎原生模型</Select.Option><Select.Option value="creaone">CreaOne 连接</Select.Option></Select></DagField>
                     {editRole.defaults.modelSource === "creaone" && <DagField label="共享连接 ID"><input value={editRole.defaults.sharedConnectionId ?? ""} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, sharedConnectionId: event.target.value || undefined } })} /></DagField>}
-                    <DagField label="默认权限"><select value={editRole.defaults.access} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, access: event.target.value as DagRolePreset["defaults"]["access"] } })}><option value="read_only">只读</option><option value="serial_write">串行写</option><option value="worktree_write">隔离写</option></select></DagField>
-                    <DagField label="默认输出"><select value={editRole.defaults.outputMode} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, outputMode: event.target.value as DagRolePreset["defaults"]["outputMode"] } })}><option value="text">普通结果</option><option value="assignments">分工</option><option value="review">审查</option></select></DagField>
+                    <DagField label="默认权限"><Select value={editRole.defaults.access} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, access: event.target.value as DagRolePreset["defaults"]["access"] } })}><Select.Option value="read_only">只读</Select.Option><Select.Option value="serial_write">串行写</Select.Option><Select.Option value="worktree_write">隔离写</Select.Option></Select></DagField>
+                    <DagField label="默认输出"><Select value={editRole.defaults.outputMode} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, outputMode: event.target.value as DagRolePreset["defaults"]["outputMode"] } })}><Select.Option value="text">普通结果</Select.Option><Select.Option value="assignments">分工</Select.Option><Select.Option value="review">审查</Select.Option></Select></DagField>
                   </div>
                   <button className="dag-button is-primary is-full" type="button" onClick={async () => {
                     try { const saved = await apiClient.saveDagRole(editRole); setRoles(current => [...current.filter(role => role.roleId !== saved.roleId), saved]); setInspectedRoleId(saved.roleId); setEditRole(null); }
@@ -1064,7 +1631,8 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 <div className="dag-list-label">常用流程模块</div>
                 <div className="dag-resource-list">
                   {modules.map(module => (
-                    <div key={module.moduleId} className={`dag-resource-row ${inspectedModuleId === module.moduleId ? "is-selected" : ""}`}>
+                    <div key={module.moduleId} className={`dag-resource-row ${inspectedModuleId === module.moduleId ? "is-selected" : ""}`}
+                      draggable onDragStart={event => handleResourceDragStart(event, { kind: "module", moduleId: module.moduleId })}>
                       <button type="button" className="dag-resource-main" onClick={() => { setInspectedModuleId(module.moduleId); if (libraryScrollRef.current) libraryScrollRef.current.scrollTop = 0; }}>
                         <span className="dag-resource-icon"><Boxes size={15} /></span>
                         <span className="dag-resource-copy"><strong>{module.name}</strong><small>{module.nodes.length} 个节点 · {module.description || "流程模块"}</small></span>
@@ -1110,9 +1678,9 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 <button className="dag-button is-quiet" type="button" onClick={() => addControl("merge")}><Plus size={14} /> 合并</button>
               </div>
               <div className="dag-toolbar-group is-connector">
-                <select aria-label="连接起点" value={edgeFrom} onChange={event => setEdgeFrom(event.target.value)}><option value="">起点</option>{workflow.nodes.map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                <Select aria-label="连接起点" value={edgeFrom} onChange={event => setEdgeFrom(event.target.value)}><Select.Option value="">起点</Select.Option>{workflow.nodes.map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
                 <span aria-hidden="true">→</span>
-                <select aria-label="连接终点" value={edgeTo} onChange={event => setEdgeTo(event.target.value)}><option value="">终点</option>{workflow.nodes.map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                <Select aria-label="连接终点" value={edgeTo} onChange={event => setEdgeTo(event.target.value)}><Select.Option value="">终点</Select.Option>{workflow.nodes.map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
                 <button className="dag-button is-quiet" type="button" onClick={addEdge}>连接</button>
               </div>
             </div>
@@ -1124,7 +1692,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
             <div className="dag-config-grid">
               <DagField label="模板名称"><input value={workflow.name} onChange={event => setWorkflow({ ...workflow, name: event.target.value })} /></DagField>
               <DagField label="适用说明"><input value={workflow.description} onChange={event => setWorkflow({ ...workflow, description: event.target.value })} placeholder="这个流程适合处理什么" /></DagField>
-              <DagField label="触发方式"><select value={workflow.trigger.mode} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, mode: event.target.value as DagTriggerMode } })}><option value="manual">A 手动</option><option value="recommend">B 智能推荐</option><option value="auto">C 自动</option></select><small className="dag-field-help">{TRIGGER_EXPLANATIONS[workflow.trigger.mode]}</small></DagField>
+              <DagField label="触发方式"><Select value={workflow.trigger.mode} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, mode: event.target.value as DagTriggerMode } })}><Select.Option value="manual">A 手动</Select.Option><Select.Option value="recommend">B 智能推荐</Select.Option><Select.Option value="auto">C 自动</Select.Option></Select><small className="dag-field-help">{TRIGGER_EXPLANATIONS[workflow.trigger.mode]}</small></DagField>
               <DagField label="全局提示词" wide><textarea value={workflow.globalPrompt} onChange={event => setWorkflow({ ...workflow, globalPrompt: event.target.value })} placeholder="适用于流程中的所有 Agent" /></DagField>
               <DagField label="适合做什么"><input value={workflow.trigger.useWhen} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, useWhen: event.target.value } })} /></DagField>
               <DagField label="自动触发包含词组"><textarea value={workflow.trigger.includeGroups.map(group => group.join(" + ")).join("\n")} onChange={event => setWorkflow({ ...workflow, trigger: { ...workflow.trigger, includeGroups: event.target.value.split("\n").map(line => line.split(/[+＋]/u).map(word => word.trim()).filter(Boolean)).filter(group => group.length) } })} placeholder="每行一组，组内用 +" /></DagField>
@@ -1140,24 +1708,56 @@ export const DagStudioOverlay: React.FC<Props> = ({
             <button type="button" onClick={() => disconnectEdge(selectedEdge.id)}>断开连接</button>
           </div>}
 
-          <div className="dag-canvas-viewport" ref={canvasViewportRef}>
-            <div className="dag-canvas-stage" style={{ width: canvasWidth * zoom, height: canvasHeight * zoom }}>
-              <div className="dag-canvas-surface" ref={canvasSurfaceRef} style={{ width: canvasWidth, height: canvasHeight, transform: `scale(${zoom})` }}
-                onPointerUp={() => setDragging(null)} onPointerCancel={() => setDragging(null)}>
+          <div
+            className={`dag-canvas-viewport ${canvasPanning ? "is-panning" : ""} ${spacePanMode ? "is-space-pan" : ""} ${connecting ? "is-connecting" : ""} ${canvasDropActive ? "is-drop-active" : ""}`}
+            ref={canvasViewportRef}
+            style={{
+              backgroundPosition: `${DAG_STAGE_OFFSET.x + pan.x}px ${DAG_STAGE_OFFSET.y + pan.y}px`,
+              backgroundSize: `${Math.max(12, 18 * zoom)}px ${Math.max(12, 18 * zoom)}px`,
+            }}
+            onPointerDown={handleCanvasViewportPointerDown}
+            onPointerMove={handleCanvasViewportPointerMove}
+            onPointerUp={event => endCanvasGesture(event, false)}
+            onPointerCancel={event => endCanvasGesture(event, true)}
+            onDragOver={handleCanvasDragOver}
+            onDragLeave={handleCanvasDragLeave}
+            onDrop={handleCanvasDrop}
+          >
+            <div className="dag-canvas-stage" style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0)` }}>
+              <div className="dag-canvas-surface" ref={canvasSurfaceRef} style={{ width: canvasWidth, height: canvasHeight, transform: `scale(${zoom})` }}>
                 <svg className="dag-edge-layer" width={canvasWidth} height={canvasHeight} aria-hidden="true">
                   <defs>
                     <marker id="dag-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
+                    <marker id="dag-arrow-selected" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
+                    <marker id="dag-arrow-conflict" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
                     <marker id="dag-arrow-rework" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
                   </defs>
                   {workflow.edges.map(edge => {
                     const from = workflow.nodes.find(node => node.id === edge.from);
                     const to = workflow.nodes.find(node => node.id === edge.to);
                     if (!from || !to) return null;
-                    const path = connectorPath(from, to);
+                    const { path } = connectorGeometry(from, to);
+                    const isSelected = selectedEdgeId === edge.id;
+                    const isConflict = highlightedEdgeIds.has(edge.id);
+                    const isHovered = hoveredEdgeId === edge.id;
+                    const markerEnd = isConflict
+                      ? "url(#dag-arrow-conflict)"
+                      : isSelected || isHovered
+                        ? "url(#dag-arrow-selected)"
+                        : "url(#dag-arrow)";
                     return <g key={edge.id}>
-                      <path className="dag-edge-hit" d={path} onClick={() => setSelectedEdgeId(edge.id)} />
-                      <path className={`dag-edge ${selectedEdgeId === edge.id ? "is-selected" : ""} ${highlightedEdgeIds.has(edge.id) ? "is-conflict" : ""}`}
-                        d={path} markerEnd="url(#dag-arrow)" />
+                      <path
+                        className="dag-edge-hit"
+                        d={path}
+                        onPointerEnter={() => setHoveredEdgeId(edge.id)}
+                        onPointerLeave={() => setHoveredEdgeId(current => current === edge.id ? null : current)}
+                        onClick={() => setSelectedEdgeId(edge.id)}
+                      />
+                      <path
+                        className={`dag-edge ${isSelected ? "is-selected" : ""} ${isConflict ? "is-conflict" : ""} ${isHovered ? "is-hovered" : ""}`}
+                        d={path}
+                        markerEnd={markerEnd}
+                      />
                     </g>;
                   })}
                   {workflow.reworkRules.map(rule => {
@@ -1166,29 +1766,143 @@ export const DagStudioOverlay: React.FC<Props> = ({
                     return from && to ? <path key={rule.id} className="dag-edge is-rework" d={connectorPath(from, to)} markerEnd="url(#dag-arrow-rework)" /> : null;
                   })}
                 </svg>
+
                 {workflow.nodes.map(node => {
                   const incoming = workflow.edges.filter(edge => edge.to === node.id).length;
                   const outgoing = workflow.edges.filter(edge => edge.from === node.id).length;
                   const role = node.roleRef ? roles.find(item => item.roleId === node.roleRef?.roleId) : undefined;
-                  return <article key={node.id} className={`dag-node ${node.id === selectedNodeId ? "is-selected" : ""} ${moduleNodeIds.has(node.id) ? "is-module-selected" : ""} is-${node.kind}`}
-                    data-access={node.access} style={{ left: node.x, top: node.y }}>
+                  const isConnectSource = connecting?.sourceNodeId === node.id;
+                  const isSnapTarget = connecting?.targetNodeId === node.id;
+                  const snapEvaluation = isSnapTarget && connecting
+                    ? evaluateConnection(
+                        connecting.side === "out" ? connecting.sourceNodeId : node.id,
+                        connecting.side === "out" ? node.id : connecting.sourceNodeId,
+                      )
+                    : null;
+                  const targetStateClass = isSnapTarget
+                    ? (snapEvaluation?.ok ? "is-connect-target-valid" : "is-connect-target-invalid")
+                    : "";
+                  const inputPortCandidate = Boolean(connecting && connecting.side === "out" && connecting.sourceNodeId !== node.id);
+                  const outputPortCandidate = Boolean(connecting && connecting.side === "in" && connecting.sourceNodeId !== node.id);
+                  return <article
+                    key={node.id}
+                    className={`dag-node ${node.id === selectedNodeId ? "is-selected" : ""} ${moduleNodeIds.has(node.id) ? "is-module-selected" : ""} ${draggingNodeId === node.id ? "is-dragging" : ""} ${isConnectSource ? "is-connect-source" : ""} ${targetStateClass} is-${node.kind}`}
+                    data-access={node.access}
+                    style={{ left: node.x, top: node.y }}
+                    onPointerDown={event => handleNodePointerDown(event, node)}
+                  >
+                    <button
+                      type="button"
+                      className={`dag-port is-input ${inputPortCandidate ? "is-candidate" : ""} ${isConnectSource && connecting?.side === "in" ? "is-active" : ""} ${isSnapTarget && connecting?.side === "out" ? (snapEvaluation?.ok ? "is-valid" : "is-invalid") : ""}`}
+                      data-port="in"
+                      data-node-id={node.id}
+                      aria-label={`连接到 ${node.title} 的输入`}
+                      title="输入端口：接收连线或从此反向拖出"
+                      onPointerDown={event => handlePortPointerDown(event, node, "in")}
+                    />
                     <button className="dag-node-main" type="button" aria-pressed={node.id === selectedNodeId} onClick={event => {
                       if (dragMovedRef.current) { dragMovedRef.current = false; return; }
                       setSelectedNodeId(node.id);
                       toggleInspector(true);
                       if (event.shiftKey) setModuleNodeIds(current => { const next = new Set(current); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; });
-                    }} title={node.kind === "agent" ? "查看职责、权限、提示词和上下游连接" : "查看控制节点的作用和上下游连接"}>
+                    }} title={node.kind === "agent" ? "按住拖动移动节点，点击查看配置" : "按住拖动移动控制节点，点击查看配置"}>
                       <span className="dag-node-icon" aria-hidden="true">{node.kind === "agent" ? (role?.name || node.title).slice(0, 1) : node.kind === "approval" ? "门" : "合"}</span>
                       <span className="dag-node-copy"><strong>{node.title}</strong><small>{node.kind === "agent" ? `${node.harnessId} · ${node.access === "read_only" ? "只读" : node.access === "serial_write" ? "串行写" : "隔离写"}` : node.kind === "approval" ? "等待人工确认" : "汇总并核对改动"}</small></span>
                       <span className={`dag-node-state ${node.kind === "agent" ? (node.access === "read_only" ? "is-read" : "is-write") : "is-control"}`}>{node.kind === "agent" ? (node.outputMode === "review" ? "审查" : node.outputMode === "assignments" ? "分工" : "执行") : node.kind === "approval" ? "人工" : "合并"}</span>
                     </button>
-                    <div className="dag-node-meta"><span>上游 {incoming}</span><span>下游 {outgoing}</span><button className="dag-node-grip" type="button" aria-label={`拖动${node.title}`} title="拖动调整位置" onPointerDown={event => beginNodeDrag(event, node)} onPointerMove={moveNodeDrag} onPointerUp={() => setDragging(null)}><span /><span /><span /><span /><span /><span /></button></div>
+                    <div className="dag-node-meta">
+                      <span>上游 {incoming}</span>
+                      <span>下游 {outgoing}</span>
+                      <span className="dag-node-grip" aria-hidden="true" title="按住节点任意位置即可拖动"><span /><span /><span /><span /><span /><span /></span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`dag-port is-output ${outputPortCandidate ? "is-candidate" : ""} ${isConnectSource && connecting?.side === "out" ? "is-active" : ""} ${isSnapTarget && connecting?.side === "in" ? (snapEvaluation?.ok ? "is-valid" : "is-invalid") : ""}`}
+                      data-port="out"
+                      data-node-id={node.id}
+                      aria-label={`从 ${node.title} 拖出连线`}
+                      title="输出端口：按住拖到目标节点连线，或点击后点选目标"
+                      onPointerDown={event => handlePortPointerDown(event, node, "out")}
+                    />
                   </article>;
                 })}
-                {!workflow.nodes.length && <div className="dag-canvas-empty"><Workflow size={28} /><strong>画布还是空的</strong><span>从左侧加入角色，或直接新建一个 Agent。</span></div>}
+
+                {workflow.edges.map(edge => {
+                  if (edge.id !== hoveredEdgeId && edge.id !== selectedEdgeId) return null;
+                  const from = workflow.nodes.find(node => node.id === edge.from);
+                  const to = workflow.nodes.find(node => node.id === edge.to);
+                  if (!from || !to) return null;
+                  const { midX, midY } = connectorGeometry(from, to);
+                  return (
+                    <button
+                      key={`disconnect-${edge.id}`}
+                      type="button"
+                      className="dag-edge-disconnect"
+                      style={{ left: midX, top: midY }}
+                      aria-label={`断开 ${from.title} 到 ${to.title} 的连线`}
+                      title="断开连线"
+                      onPointerEnter={() => setHoveredEdgeId(edge.id)}
+                      onPointerLeave={() => setHoveredEdgeId(current => current === edge.id ? null : current)}
+                      onClick={event => {
+                        event.stopPropagation();
+                        disconnectEdge(edge.id);
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  );
+                })}
+
+                {connecting && (() => {
+                  const sourceNode = workflow.nodes.find(node => node.id === connecting.sourceNodeId);
+                  if (!sourceNode) return null;
+                  const targetNode = connecting.targetNodeId
+                    ? workflow.nodes.find(node => node.id === connecting.targetNodeId)
+                    : undefined;
+                  const startPos = getDagPortPosition(sourceNode, connecting.side);
+                  const endPos = targetNode
+                    ? getDagPortPosition(targetNode, connecting.side === "out" ? "in" : "out")
+                    : connecting.cursor;
+                  const fromPoint = connecting.side === "out" ? startPos : endPos;
+                  const toPoint = connecting.side === "out" ? endPos : startPos;
+                  const previewGeom = buildDagConnectorGeometry(fromPoint.x, fromPoint.y, toPoint.x, toPoint.y);
+                  const check = targetNode
+                    ? evaluateConnection(
+                        connecting.side === "out" ? sourceNode.id : targetNode.id,
+                        connecting.side === "out" ? targetNode.id : sourceNode.id,
+                      )
+                    : null;
+                  const isInvalid = Boolean(check && !check.ok);
+                  const isSnapped = Boolean(check && check.ok);
+                  return (
+                    <>
+                      <svg className="dag-edge-preview-layer" width={canvasWidth} height={canvasHeight} aria-hidden="true">
+                        <defs>
+                          <marker id="dag-arrow-preview" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
+                          <marker id="dag-arrow-preview-invalid" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker>
+                        </defs>
+                        <path
+                          className={`dag-edge-preview ${isSnapped ? "is-snapped" : ""} ${isInvalid ? "is-invalid" : ""}`}
+                          d={previewGeom.path}
+                          markerEnd={isInvalid ? "url(#dag-arrow-preview-invalid)" : "url(#dag-arrow-preview)"}
+                        />
+                      </svg>
+                      {targetNode && (
+                        <div
+                          className={`dag-connect-badge ${isInvalid ? "is-invalid" : "is-valid"}`}
+                          style={{ left: endPos.x, top: endPos.y - 26 }}
+                        >
+                          {isInvalid && check && !check.ok ? check.shortReason : "松手连接"}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+
+                {!workflow.nodes.length && <div className="dag-canvas-empty"><Workflow size={28} /><strong>画布还是空的</strong><span>从左侧拖入角色，或点击上方按钮新建 Agent。</span></div>}
               </div>
             </div>
-            <div className="dag-canvas-hint">拖动节点右上角手柄调整位置 · Shift 点击可加入模块选区</div>
+            <div className="dag-canvas-hint">拖动画布空白处平移 · 滚轮缩放 · 拖动卡片移动 · 从右侧圆点拖出连线 · 选中连线按 Delete 断开</div>
           </div>
 
           {!validation.ok && showValidationDetails && <section className="dag-validation-panel" role="alert" aria-label="编排校验问题">
@@ -1261,12 +1975,12 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 {selectedNode.kind === "agent" && <>
                   <div className="dag-field-grid">
                     <DagField label="执行引擎"><input value={selectedNode.harnessId} onChange={event => patchNode(selectedNode.id, { harnessId: event.target.value })} /></DagField>
-                    <DagField label="模型来源"><select value={selectedNode.modelSource} onChange={event => patchNode(selectedNode.id, { modelSource: event.target.value as DagNode["modelSource"] })}><option value="inherit">继承引擎默认</option><option value="native">引擎原生模型</option><option value="creaone">CreaOne 模型连接</option></select></DagField>
+                    <DagField label="模型来源"><Select value={selectedNode.modelSource} onChange={event => patchNode(selectedNode.id, { modelSource: event.target.value as DagNode["modelSource"] })}><Select.Option value="inherit">继承引擎默认</Select.Option><Select.Option value="native">引擎原生模型</Select.Option><Select.Option value="creaone">CreaOne 模型连接</Select.Option></Select></DagField>
                     <DagField label="模型"><input value={selectedNode.modelId} onChange={event => patchNode(selectedNode.id, { modelId: event.target.value })} placeholder="留空继承默认" /></DagField>
-                    <DagField label="推理强度"><select value={selectedNode.reasoning ?? ""} onChange={event => patchNode(selectedNode.id, { reasoning: event.target.value ? event.target.value as DagNode["reasoning"] : undefined })}><option value="">继承引擎默认</option><option value="low">低：减少等待</option><option value="medium">中：平衡质量与速度</option><option value="high">高：复杂任务</option></select></DagField>
+                    <DagField label="推理强度"><Select value={selectedNode.reasoning ?? ""} onChange={event => patchNode(selectedNode.id, { reasoning: event.target.value ? event.target.value as DagNode["reasoning"] : undefined })}><Select.Option value="">继承引擎默认</Select.Option><Select.Option value="low">低：减少等待</Select.Option><Select.Option value="medium">中：平衡质量与速度</Select.Option><Select.Option value="high">高：复杂任务</Select.Option></Select></DagField>
                     {selectedNode.modelSource === "creaone" && <DagField label="共享连接 ID" wide><input value={selectedNode.sharedConnectionId ?? ""} onChange={event => patchNode(selectedNode.id, { sharedConnectionId: event.target.value || undefined })} /></DagField>}
-                    <DagField label="文件权限"><select value={selectedNode.access} onChange={event => patchNode(selectedNode.id, { access: event.target.value as DagNode["access"] })}><option value="read_only">只读</option><option value="serial_write">串行写入</option><option value="worktree_write">隔离写入</option></select></DagField>
-                    <DagField label="输出方式"><select value={selectedNode.outputMode} onChange={event => patchNode(selectedNode.id, { outputMode: event.target.value as DagNode["outputMode"] })}><option value="text">普通结果</option><option value="assignments">结构化分工</option><option value="review">结构化审查</option></select></DagField>
+                    <DagField label="文件权限"><Select value={selectedNode.access} onChange={event => patchNode(selectedNode.id, { access: event.target.value as DagNode["access"] })}><Select.Option value="read_only">只读</Select.Option><Select.Option value="serial_write">串行写入</Select.Option><Select.Option value="worktree_write">隔离写入</Select.Option></Select></DagField>
+                    <DagField label="输出方式"><Select value={selectedNode.outputMode} onChange={event => patchNode(selectedNode.id, { outputMode: event.target.value as DagNode["outputMode"] })}><Select.Option value="text">普通结果</Select.Option><Select.Option value="assignments">结构化分工</Select.Option><Select.Option value="review">结构化审查</Select.Option></Select></DagField>
                   </div>
                 </>}
               </section>
@@ -1280,7 +1994,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 {selectedNode.outputMode === "review" && <div className="dag-rework-editor">
                   <div className="dag-section-title"><span>未通过时允许返工</span><small>自动返工受目标与次数限制</small></div>
                   {workflow.reworkRules.filter(rule => rule.from === selectedNode.id).map(rule => <div key={rule.id} className="dag-rework-row">
-                    <select aria-label="返工目标" value={rule.to} onChange={event => patchReworkRule(rule.id, { to: event.target.value })}>{validation.ancestors[selectedNode.id]?.map(nodeId => workflow.nodes.find(node => node.id === nodeId)).filter((node): node is DagNode => Boolean(node && node.kind === "agent" && node.access !== "read_only")).map(node => <option key={node.id} value={node.id}>{node.title}</option>)}</select>
+                    <Select aria-label="返工目标" value={rule.to} onChange={event => patchReworkRule(rule.id, { to: event.target.value })}>{validation.ancestors[selectedNode.id]?.map(nodeId => workflow.nodes.find(node => node.id === nodeId)).filter((node): node is DagNode => Boolean(node && node.kind === "agent" && node.access !== "read_only")).map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
                     <input aria-label="最大返工次数" type="number" min={1} max={10} value={rule.maxReturns} onChange={event => patchReworkRule(rule.id, { maxReturns: Math.max(1, Math.min(10, Number(event.target.value) || 1)) })} />
                     <button className="dag-icon-button is-small is-danger" type="button" aria-label={`删除返工规则 ${rule.label}`} onClick={() => setWorkflow({ ...workflow, reworkRules: workflow.reworkRules.filter(item => item.id !== rule.id) })}><X size={14} /></button>
                   </div>)}
@@ -1374,7 +2088,14 @@ export const DagStudioOverlay: React.FC<Props> = ({
               <button className="dag-button is-approval" type="button" onClick={() => selectRunNode(awaitingApprovalNodes[0].id, true)}>查看待审批 <ChevronRight size={14} /></button>
             </section>}
             {selectedRun.error && <div className="dag-run-banner is-error" role="alert"><AlertCircle size={16} /><span>{selectedRun.error}</span></div>}
-            <div className="dag-run-canvas-viewport" ref={runCanvasViewportRef}>
+            <div
+              className={`dag-run-canvas-viewport ${runCanvasPanning ? "is-panning" : ""}`}
+              ref={runCanvasViewportRef}
+              onPointerDown={handleRunViewportPointerDown}
+              onPointerMove={handleRunViewportPointerMove}
+              onPointerUp={endRunViewportPan}
+              onPointerCancel={endRunViewportPan}
+            >
               <div className="dag-run-canvas-surface" style={{ width: runCanvasWidth, height: runCanvasHeight }}>
                 <svg className="dag-edge-layer" width={runCanvasWidth} height={runCanvasHeight} aria-hidden="true"><defs><marker id="dag-run-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker></defs>{selectedRun.workflow.edges.map(edge => {
                   const from = runDisplayById.get(edge.from);

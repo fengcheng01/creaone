@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -59,6 +59,7 @@ import type {
   ExtensionSkill,
   ExtensionsData,
   ExplicitReasoningLevel,
+  FastshAccelerationStatus,
   FileSnapshot,
   GitCheckpoint,
   GuidanceResult,
@@ -74,6 +75,7 @@ import type {
   ListModelContextWindowsResult,
   MagpieStatusData,
   McpServer,
+  IdeaIntegrationView,
   MemoryItem,
   MemoryPatch,
   MergeTaskInput,
@@ -182,15 +184,24 @@ const DEV_STORAGE_KEY = "creaone.devRuntimeConfig";
 export class ApiError extends Error {
   public readonly code: number;
   public readonly status: number;
-  /** 执行中改方向相关接口的稳定原因码；界面按它区分处理，不依赖文案。 */
-  public readonly reason?: TurnInputReasonCode;
+  /** 执行中改方向与提示词润色等接口的稳定原因码；界面按它区分处理，不依赖文案。 */
+  public readonly reason?: TurnInputReasonCode | PromptPolishReasonCode;
+  /** 可选的结构化错误附带载荷（如 40911 回退确认时的候选模型信息）。 */
+  public readonly data?: unknown;
 
-  constructor(code: number, message: string, status = 500, reason?: TurnInputReasonCode) {
+  constructor(
+    code: number,
+    message: string,
+    status = 500,
+    reason?: TurnInputReasonCode | PromptPolishReasonCode,
+    data?: unknown
+  ) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.status = status;
     if (reason) this.reason = reason;
+    if (data !== undefined) this.data = data;
   }
 }
 
@@ -478,6 +489,9 @@ class CreaOneApiClient {
         headers
       });
     } catch (err) {
+      if (init.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : "网络请求失败";
       throw new ApiError(50001, `无法连接到本地 Runtime（${msg}）`, 0);
     }
@@ -496,7 +510,7 @@ class CreaOneApiClient {
     if (!response.ok || !payload || payload.code !== 0) {
       const code = payload?.code ?? (response.status === 409 ? 40901 : 50001);
       const message = payload?.message || `请求失败（HTTP ${response.status}）`;
-      throw new ApiError(code, message, response.status, payload?.reason);
+      throw new ApiError(code, message, response.status, payload?.reason, payload?.data);
     }
 
     return payload.data;
@@ -529,6 +543,27 @@ class CreaOneApiClient {
       throw new ApiError(code, message, response.status);
     }
     return { text: await response.text(), response };
+  }
+
+  /** 发起单次提示词润色请求（无状态文本转换，支持 AbortSignal 主动取消） */
+  public polishPrompt(input: PromptPolishRequest, signal?: AbortSignal): Promise<PromptPolishResult> {
+    return this.request<PromptPolishResult>("/composer/polish", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal
+    });
+  }
+
+  /** 查询独立辅助小模型用量汇总（不污染主对话统计） */
+  public getUtilityUsageSummary(
+    params: { kind?: string; limit?: number } = {},
+    signal?: AbortSignal
+  ): Promise<UtilityUsageSummary> {
+    const query = new URLSearchParams();
+    if (params.kind) query.set("kind", params.kind);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return this.request<UtilityUsageSummary>(`/utility-usage/summary${qs ? `?${qs}` : ""}`, { signal });
   }
 
   /* -------------------- 接口 1：健康检查 -------------------- */
@@ -1282,6 +1317,23 @@ class CreaOneApiClient {
     });
   }
 
+  /* -------------------- 内置 IDEA MCP -------------------- */
+  public getIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea");
+  }
+
+  public enableIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea/enable", { method: "POST" });
+  }
+
+  public disableIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea/disable", { method: "POST" });
+  }
+
+  public scanIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea/scan", { method: "POST" });
+  }
+
   /* -------------------- 接口 14：Magpie 本地模型路由 -------------------- */
   public getMagpieStatus(refresh = false): Promise<MagpieStatusData> {
     return this.request<MagpieStatusData>(refresh ? "/magpie/status?refresh=1" : "/magpie/status");
@@ -1473,6 +1525,10 @@ class CreaOneApiClient {
 
   public getAgentConfig(): Promise<AgentRuntimeConfig> {
     return this.request<AgentRuntimeConfig>("/app/agent/config");
+  }
+
+  public getFastshStatus(): Promise<FastshAccelerationStatus> {
+    return this.request<FastshAccelerationStatus>("/app/fastsh/status");
   }
 
   public saveAgentConfig(input: Partial<AgentRuntimeConfig>): Promise<AgentRuntimeConfig> {
@@ -1794,6 +1850,8 @@ class CreaOneApiClient {
       onTurnInputCapabilitiesChanged?: (p: StreamEvents["turn_input_capabilities_changed"]) => void;
       onTurnInputChanged?: (p: StreamEvents["turn_input_changed"]) => void;
       onUserMessage?: (p: SseUserMessagePayload) => void;
+      onSkillUnavailable?: (p: StreamEvents["skill_unavailable"]) => void;
+      onSkillsLoaded?: (p: StreamEvents["skills_loaded"]) => void;
       onTurnInstruction?: (p: StreamEvents["turn_instruction"]) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
@@ -1857,6 +1915,8 @@ class CreaOneApiClient {
     bind("turn_input_capabilities_changed", handlers.onTurnInputCapabilitiesChanged);
     bind("turn_input_changed", handlers.onTurnInputChanged);
     bind("user_message", handlers.onUserMessage);
+    bind("skill_unavailable", handlers.onSkillUnavailable);
+    bind("skills_loaded", handlers.onSkillsLoaded);
     bind("turn_instruction", handlers.onTurnInstruction);
     bind("turn_started", handlers.onTurnStarted);
     bind("harness_switched", handlers.onHarnessSwitched);

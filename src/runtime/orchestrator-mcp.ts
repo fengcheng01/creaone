@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { listenLoopback } from '../platform/loopback.ts';
 import { emptyBodySchema } from '../shared/contract.ts';
+import type { ToolMcpMeta } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { dispatchTaskSchema, taskIdSchema, waitTasksSchema } from './orchestrator.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
@@ -82,7 +83,7 @@ export class OrchestratorMcpServer {
   private readonly tickets = new Map<string, Ticket>();
   private readonly lifetime = new AbortController();
   private readonly requests = new Set<Promise<void>>();
-  private readonly http = createServer({ headersTimeout: 10_000, requestTimeout: 150_000 }, (req, res) => {
+  private readonly http = createServer({ headersTimeout: 10_000, requestTimeout: 190_000 }, (req, res) => {
     const request = this.handle(req, res).catch(() => {
       if (res.headersSent) res.destroy();
       else this.reply(res, 500, '编排 MCP 请求处理失败');
@@ -123,6 +124,7 @@ export class OrchestratorMcpServer {
     if (!ticket) return;
     this.tickets.delete(token);
     clearTimeout(ticket.timer);
+    this.hostTools?.releaseFastshTurn(ticket.context);
     ticket.controller.abort();
   }
 
@@ -218,6 +220,11 @@ export class OrchestratorMcpServer {
     } finally {
       await server.close();
     }
+  }
+
+  /** 按桥接工具名反查真实的 CreaOne 共享 MCP 元数据。 */
+  resolveBridgeMcp(bridgeName: string): ToolMcpMeta | undefined {
+    return this.hostTools?.resolveBridgeMcp(bridgeName);
   }
 
   async close() {

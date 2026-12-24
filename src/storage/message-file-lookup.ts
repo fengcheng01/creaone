@@ -1,4 +1,5 @@
 import { mentionedFiles } from './file-sources.ts';
+import { isDirectoryReference } from '../../common/deliverable.ts';
 import type { DeliverableContext } from '../shared/contract.ts';
 import type { Store } from './db.ts';
 
@@ -82,20 +83,25 @@ export function linkedAssistantContents(
   context: DeliverableContext | undefined,
 ): string[] {
   if (!context || (!context.messageId && !context.turnId)) return [];
-  const rows: Array<{ payload_json: string }> = [];
+  const rows: Array<{ id: string; payload_json: string }> = [];
+  const seen = new Set<string>();
+  const push = (row: { id: string; payload_json: string } | undefined) => {
+    if (!row || seen.has(row.id)) return;
+    seen.add(row.id);
+    rows.push(row);
+  };
   if (context.messageId) {
-    const exact = store.get<{ payload_json: string }>(
-      "SELECT payload_json FROM events WHERE session_id=? AND id=? AND type='assistant_message'",
+    push(store.get<{ id: string; payload_json: string }>(
+      "SELECT id,payload_json FROM events WHERE session_id=? AND id=? AND type='assistant_message'",
       sessionId,
       context.messageId,
-    );
-    if (exact) rows.push(exact);
+    ));
   }
-  if (!rows.length && context.turnId) {
+  if (context.turnId) {
     const matched = store.db.prepare(
-      "SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message' AND json_extract(payload_json, '$.turnId')=? ORDER BY seq ASC",
-    ).all(sessionId, context.turnId) as Array<{ payload_json: string }>;
-    rows.push(...matched);
+      "SELECT id,payload_json FROM events WHERE session_id=? AND type='assistant_message' AND json_extract(payload_json, '$.turnId')=? ORDER BY seq ASC",
+    ).all(sessionId, context.turnId) as Array<{ id: string; payload_json: string }>;
+    for (const row of matched) push(row);
   }
   if (!rows.length) return [];
   const contents: string[] = [];
@@ -108,6 +114,34 @@ export function linkedAssistantContents(
     }
   }
   return contents;
+}
+
+/**
+ * 从同一回复与同一轮任务正文里收集明确的目录上下文与带目录文件的父目录，
+ * 供后端在收到裸文件名时组合成真实候选并逐一校验；这里不做磁盘访问。
+ */
+export function messageDirectoryContexts(contents: readonly string[]): string[] {
+  const directories = new Map<string, string>();
+  const add = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 4096) return;
+    const key = trimmed.replaceAll('\\', '/');
+    if (!directories.has(key)) directories.set(key, trimmed);
+  };
+  for (const content of contents) {
+    if (!content) continue;
+    for (const candidate of mentionedFiles(content)) {
+      if (isDirectoryReference(candidate)) {
+        add(candidate);
+      } else if (hasDirectoryPrefix(candidate)) {
+        const normalized = candidate.replaceAll('\\', '/');
+        const separator = normalized.lastIndexOf('/');
+        if (separator > 0) add(normalized.slice(0, separator + 1));
+      }
+      if (directories.size >= 50) return [...directories.values()];
+    }
+  }
+  return [...directories.values()];
 }
 
 /**

@@ -108,6 +108,9 @@ import type { DeliveryCardState } from "../utils/deliveryCard";
 import type { TurnInputAction } from "../utils/turnInput";
 import type { AppShortcutConfig } from "../../../common/shortcuts.ts";
 
+import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
+export type { SwitchSessionHarnessOptions };
+
 export interface WorkbenchContextValue {
   // 界面与主题状态
   theme: "light" | "dark";
@@ -185,6 +188,7 @@ export interface WorkbenchContextValue {
     mode: "resume" | "history";
   }) => Promise<ExternalSessionImportResult | null>;
   renameSession: (sessionId: string, title: string) => Promise<Session | null>;
+  togglePinSession: (sessionId: string) => Promise<Session | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   switchScene: (scene: SceneType) => Promise<void>;
   switchPermissionMode: (mode: PermissionMode) => Promise<void>;
@@ -241,6 +245,8 @@ export interface WorkbenchContextValue {
       isolated?: boolean;
       /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
       attachments?: readonly DraftAttachment[];
+      /** 仅在 isolated 为 true 时生效，用于重试等场景复用原轮次显式选择的技能。 */
+      skillIds?: readonly string[];
       /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
       collaborationMode?: CollaborationMode;
     }
@@ -334,7 +340,11 @@ export interface WorkbenchContextValue {
   updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
   createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
   deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
-  switchSessionHarness: (harnessId: HarnessId, modelId?: string) => Promise<boolean>;
+  switchSessionHarness: (
+    harnessId: HarnessId,
+    modelId?: string,
+    options?: SwitchSessionHarnessOptions
+  ) => Promise<boolean>;
 
   // 内置多 Agent 闭环编排流水线与可视化图文档
   orchestrationPresets: OrchestrationPreset[];
@@ -413,6 +423,7 @@ export interface WorkbenchContextValue {
   scanSkills: (workspaceId?: string) => Promise<ScanSkillsResult | null>;
   toggleSkill: (id: string, enabled: boolean) => Promise<void>;
   updateSkillScene: (id: string, scene: SceneType) => Promise<void>;
+  updateSkillAlways: (id: string, always: boolean) => Promise<void>;
   memories: MemoryItem[];
   createMemory: (input: CreateMemoryInput) => Promise<boolean>;
   deleteMemory: (id: string) => Promise<void>;

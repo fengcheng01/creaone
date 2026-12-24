@@ -1,4 +1,8 @@
 import { assessRemoteMcp } from './mcp-risk.ts';
+import { FastshRuntime, type FastshExecutionMetadata } from './fastsh.ts';
+import {
+  countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
+} from '../tools/fastsh-protocol.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
@@ -9,7 +13,7 @@ import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } f
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
-  ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
+  ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta, WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -42,6 +46,7 @@ import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
+import { resolveSkillPrompt } from './skill-prompt.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
@@ -70,6 +75,19 @@ const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
 const agentSafetyStepLimit = 256;
 type ProviderOptionsMap = Record<string, Record<string, unknown>>;
+
+const executionTrace = Symbol('creaone.execution');
+
+function attachExecution<T extends object>(output: T, execution: FastshExecutionMetadata): T {
+  Object.defineProperty(output, executionTrace, { value: execution, enumerable: false, configurable: true });
+  return output;
+}
+
+function outputExecution(output: unknown): FastshExecutionMetadata | undefined {
+  return output && typeof output === 'object'
+    ? (output as Record<PropertyKey, unknown>)[executionTrace] as FastshExecutionMetadata | undefined
+    : undefined;
+}
 
 /** 合并各协议选项；保留所有非空 provider，并对同一 provider 的字段做浅合并。 */
 function mergeProviderOptions(...sources: Array<ProviderOptionsMap | undefined>): ProviderOptionsMap | undefined {
@@ -181,6 +199,9 @@ type ToolAssessment = {
   compoundOnly?: boolean;
   workerSafeCompound?: 'read_only' | 'workspace';
   executesProjectCode?: boolean;
+  blockedReason?: string;
+  commandCount?: number;
+  normalizedInput?: Record<string, unknown>;
 };
 
 class WorkerGuidanceError extends ApiError {
@@ -271,6 +292,7 @@ export class AgentLoop {
   private readonly models: Models;
   private readonly publish: Publish;
   private readonly mcp?: McpManager;
+  private readonly fastsh?: FastshRuntime;
   private readonly browser?: BrowserManager;
   private readonly projectActionExecutor?: ProjectActionExecutor;
   private readonly attachments?: AttachmentStore;
@@ -295,6 +317,7 @@ export class AgentLoop {
     this.models = models;
     this.publish = publish;
     this.mcp = mcp;
+    this.fastsh = mcp ? new FastshRuntime({ mcp, store }) : undefined;
     this.browser = browser;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
@@ -413,7 +436,10 @@ export class AgentLoop {
         });
       }
     }
-    const message = { turnId, content, attachedFiles, attachments: attachmentMetas };
+    const message = {
+      turnId, content, attachedFiles, attachments: attachmentMetas,
+      ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
+    };
     if (options.precommitted) {
       session = options.precommitted.session;
     } else {
@@ -439,7 +465,10 @@ export class AgentLoop {
     const task = Promise.resolve().then(() =>
       this.usage ? this.usage.track({ sessionId, turnId }, false, run) : run())
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
-      .finally(() => this.active.delete(sessionId));
+      .finally(() => {
+        this.mcp?.releaseFastshTurn(sessionId, turnId);
+        this.active.delete(sessionId);
+      });
     this.active.set(sessionId, { turnId, controller, task,
       acceptsInstruction: next => !turn.executionSignal.aborted &&
         !next.attachments?.length && !next.attachedFiles?.length && !next.skillIds?.length &&
@@ -515,7 +544,8 @@ export class AgentLoop {
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
           system: [this.systemPrompt(session, root, skills, enabled, [], request.depth,
-            worker.mode !== 'workspace_write', request.permissionCap, request.botId), request.systemAppend]
+            worker.mode !== 'workspace_write', request.input.content, undefined, undefined,
+            request.permissionCap, request.botId), request.systemAppend]
             .filter(Boolean).join('\n\n'),
           prompt: request.input.content,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
@@ -537,6 +567,7 @@ export class AgentLoop {
     } finally {
       executionController.abort();
       await Promise.allSettled(turn.inFlightTools);
+      this.mcp?.releaseFastshTurn(sessionId, turnId);
       if (worker.taskId) this.dynamicProbeAttempts.delete(worker.taskId);
     }
   }
@@ -754,6 +785,20 @@ export class AgentLoop {
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       // 按需加载的工具组只在本轮并入：工具定义照常经过同一套风险分级与审批，不放宽任何权限。
       for (const group of resolveToolGroups(extensions.plugins, input.toolGroups)) enabledPlugins.add(group);
+      const skillPrompt = resolveSkillPrompt({
+        skills: extensions.skills,
+        enabledPluginIds: enabledPlugins,
+        scene: session.scene,
+        projectRoot: root,
+        explicitSkillIds: input.skillIds ?? [],
+        userText: content,
+      });
+      if (skillPrompt.unavailable.length) {
+        const unavailable = { ...scope, skills: skillPrompt.unavailable };
+        const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
+        this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
+      }
+      // 技能正文此时仅为“已准备”，待模型请求实际送达（confirmDelivered）后再落库并发布 skills_loaded。
       const model = this.models.connect(selection);
       let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
@@ -763,8 +808,14 @@ export class AgentLoop {
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
+      const fastshGuidance = this.fastsh?.guidance({
+        cwd: root ?? hostHomeDirectory(), workspaceRoot: root,
+        ...(turn.worker?.worktreeRoot ? { worktreeRoot: turn.worker.worktreeRoot } : {}),
+        protectedHome: this.snapshots.home, sessionId: turn.session.id, turnId: turn.turnId,
+      }) ?? '';
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
-        turn.orchestration?.context.collaborationMode !== 'single', turn.permissionCap, turn.botId) +
+        turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
+        turn.permissionCap, turn.botId) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
@@ -812,6 +863,14 @@ export class AgentLoop {
       const confirmDelivered = () => {
         if (deliveredConfirmed) return;
         deliveredConfirmed = true;
+        if (skillPrompt.included.length) {
+          const loaded = {
+            ...scope,
+            skills: skillPrompt.included.map(skill => ({ ...skill, status: 'delivered' as const })),
+          };
+          const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
+          this.publish('skills_loaded', loaded, undefined, loadedEventId);
+        }
         options.onDelivered?.();
       };
       const maxSteps = agentSafetyStepLimit;
@@ -1272,13 +1331,12 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, permissionCap?: 'read_only',
-    botId?: string) {
-    const selected = new Set(skillIds);
-    const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
-      (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
-      .sort((a, b) => Number(selected.has(b.id)) - Number(selected.has(a.id)))
-      .map(skill => skill.name + '\n' + skill.contentMd).join('\n\n').slice(0, 48_000);
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
+    resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', botId?: string) {
+    const skillText = resolvedSkillText ?? resolveSkillPrompt({
+      skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
+      explicitSkillIds: skillIds, userText,
+    }).prompt;
     const codingNote = !enabledPlugins.has('coding-essentials')
       ? '当前工作空间未启用「编码基础」插件，本地文件读写和终端工具不可用。若任务需要操作代码或命令，请提示用户在设置中启用该插件。'
       : !root
@@ -1290,10 +1348,11 @@ export class AgentLoop {
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
+      fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
-      skillText ? '已启用的技能：\n' + skillText : '',
+      skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n');
@@ -1328,13 +1387,14 @@ export class AgentLoop {
       assess: (input: I) => ToolAssessment,
       redact?: (input: I) => object,
       mcpServerId?: string,
+      mcpMeta?: ToolMcpMeta,
     ) => tool({
       description, inputSchema,
       execute: (input, { toolCallId: callId }) => trackTool(callId, async () => {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
         const remoteMcp = name.startsWith('mcp__');
-        // MCP 与工作浏览器不继承工作区放行。L3 MCP 的逐次审批由 PermissionGate 统一处理。
+        // MCP 与工作浏览器不继承工作区放行；是否审批由 PermissionGate 按权限模式与风险评估统一处理。
         const currentMode = () => {
           const mode = this.store.session(session.id).permissionMode;
           return remoteMcp || name.startsWith('browser_') ? (mode === 'full' ? 'full' : 'standard') : mode;
@@ -1343,20 +1403,24 @@ export class AgentLoop {
         let summary: string;
         let ok = false;
         let code: number | undefined;
+        let executionInput = input;
         try {
           const permissionMode = currentMode();
           let assessment: ToolAssessment | undefined;
           try {
             assessment = assess(input);
           } finally {
-            const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
+            const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input,
+              riskLevel: assessment?.riskLevel ?? 'L3' as const, ...(mcpMeta ? { mcp: mcpMeta } : {}) };
             if (worker) worker.callbacks.emit('tool_call', call);
             else {
               const callEventId = this.appendEvent(session.id, 'tool', 'tool_call', call);
               this.publish('tool_call', call, undefined, callEventId);
             }
           }
-          const { guardrail, workerSafeCompound, ...request } = assessment;
+          const { guardrail, workerSafeCompound, blockedReason, normalizedInput, ...request } = assessment;
+          if (blockedReason) throw new ApiError(40301, blockedReason);
+          if (normalizedInput) executionInput = normalizedInput as I;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
           if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
             const hostname = new URL(request.commandOrPath).hostname;
@@ -1549,7 +1613,7 @@ export class AgentLoop {
           }
           if (name === 'run_shell' || Object.hasOwn(fsInputs, name) || remoteMcp) {
             const current = assess(input);
-            if (current.guardrail === 'hard_deny' || current.guardrail !== guardrail ||
+            if (current.guardrail === 'hard_deny' || current.guardrail !== guardrail || current.blockedReason !== blockedReason ||
                 current.outsideWorkspace !== request.outsideWorkspace || current.riskLevel !== request.riskLevel ||
                 current.guardrailReason !== request.guardrailReason || current.commandOrPath !== request.commandOrPath ||
                 current.grantDirectory !== request.grantDirectory || current.allowSession !== request.allowSession) {
@@ -1575,7 +1639,7 @@ export class AgentLoop {
             ok = actionOutput.status === 'passed';
             summary = actionOutput.summary;
           } else {
-            const completed = await run(input);
+            const completed = await run(executionInput);
             signal.throwIfAborted();
             output = completed;
             if (name === 'run_shell') {
@@ -1593,7 +1657,17 @@ export class AgentLoop {
                   : `动作未发出：${receipt.error ?? '原因未知'}`;
             } else {
               ok = !remoteMcp || !(output as { isError?: boolean }).isError;
-              summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
+              const execution = outputExecution(output);
+              const failedCount = execution?.failedCount ?? 0;
+              const skippedCount = execution?.skippedCount ?? 0;
+              const partial = failedCount || skippedCount
+                ? `（${[
+                  failedCount ? `${failedCount} 项失败` : '',
+                  skippedCount ? `${skippedCount} 项跳过` : '',
+                ].filter(Boolean).join('，')}）`
+                : '';
+              summary = ok ? partial ? `部分完成${partial}` : '操作完成'
+                : remoteMcp ? `MCP 工具报告执行失败${partial}` : '命令执行失败或超时';
             }
           }
         } catch (error) {
@@ -1612,7 +1686,9 @@ export class AgentLoop {
           }
         }
         const failure = code === undefined ? {} : { code };
-        const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure, durationMs: Date.now() - started };
+        const execution = outputExecution(output);
+        const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
+          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: Date.now() - started };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
           const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
@@ -1650,7 +1726,24 @@ export class AgentLoop {
       write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file,
         input => files.write(input), fileRisk('L2', true), ({ path }) => ({ path })),
       run_shell: define('run_shell', '在项目目录或个人空间的用户主目录执行 PowerShell 或 Unix Shell 命令，按 L1／L2／L3 分级', shellInput,
-        input => runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot),
+        async input => {
+          const routed = this.fastsh?.executeReadOnlyShell(input.command, input.timeoutMs ?? 15_000, {
+            cwd: shellRoot, workspaceRoot: root, ...(worktreeRoot ? { worktreeRoot } : {}),
+            ...(worker?.repoRoot ? { repoRoot: worker.repoRoot } : {}),
+            protectedHome: this.snapshots.home, sessionId: session.id, turnId,
+          }, signal);
+          const result = routed ? await routed : { attempted: false as const, fallbackReason: '' };
+          if (result.attempted && !result.fallback) {
+            return attachExecution(result.output, result.execution);
+          }
+          const nativeStarted = Date.now();
+          const native = await runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot);
+          return attachExecution(native, {
+            backend: 'native',
+            durationMs: Date.now() - nativeStarted,
+            ...(result.attempted && result.fallback ? { fallbackReason: result.fallbackReason } : {}),
+          });
+        },
         input => {
           const assessment = assessShellCommand(input.command, shellRoot, this.snapshots.home, assessmentWorktreeRoot);
           const outsideWorkspace = assessment.outsideWorkspace || (!root && assessment.guardrail !== 'hard_deny');
@@ -1835,11 +1928,44 @@ export class AgentLoop {
             guardrailReason: '新增或更新 MCP 服务可能引入外部进程或网络调用，须逐次审批',
           };
         }, redactMcpInput);
-      for (const remote of await mcp.tools(signal)) {
+      for (const remote of await mcp.tools(signal, {
+        sessionId: session.id,
+        turnId,
+        ...(root ? { workspaceRoot: root } : {}),
+      })) {
+        const execute = remote.fastsh
+          ? async (input: Record<string, unknown>) => {
+            const result = await remote.execute(input);
+            const parsed = parseFastshToolCall(remote.rawName ?? remote.name, input);
+            const durationMs = fastshReportedDurationMs(result);
+            const outcome = parsed.ok && parsed.call.kind === 'run_batch' ? fastshBatchOutcome(result) : undefined;
+            return result && typeof result === 'object'
+              ? attachExecution(result, {
+                backend: 'fastsh',
+                ...(parsed.ok ? { commandCount: countFastshCommands(parsed.call) } : {}),
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                ...(outcome ? { failedCount: outcome.failedCount, skippedCount: outcome.skippedCount } : {}),
+              })
+              : result;
+          }
+          : remote.execute;
         tools[remote.name] = define(remote.name, remote.description, jsonSchema<Record<string, unknown>>(remote.inputSchema),
-          remote.execute,
-          input => assessRemoteMcp(remote.rawName ?? remote.name, remote.riskLevel, remote.target, input, shellRoot, this.snapshots.home),
-          remote.redact, remote.serverId);
+          execute,
+          input => assessRemoteMcp(remote.rawName ?? remote.name, remote.riskLevel, remote.target, input, shellRoot,
+            this.snapshots.home, remote.fastsh && this.fastsh ? {
+              fastsh: this.fastsh,
+              fastshScope: {
+                cwd: shellRoot, workspaceRoot: root, ...(worktreeRoot ? { worktreeRoot } : {}),
+                ...(worker?.repoRoot ? { repoRoot: worker.repoRoot } : {}),
+                protectedHome: this.snapshots.home, sessionId: session.id, turnId,
+              },
+            } : undefined),
+          remote.redact, remote.serverId, {
+            source: 'native',
+            serverId: remote.serverId,
+            serverName: remote.serverName,
+            toolName: remote.rawName,
+          });
       }
     }
     return tools;

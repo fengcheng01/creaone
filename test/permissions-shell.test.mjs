@@ -65,6 +65,7 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
     defaultPermissionMode: 'workspace',
     defaultHarnessId: '',
     backgroundSummaryEnabled: false,
+    fastshAccelerationEnabled: true,
   });
   assert.equal(store.createSession({ workspaceId: workspace.id }).permissionMode, 'workspace');
   assert.equal(store.updateSession(session.id, { permissionMode: 'full' }).permissionMode, 'full');
@@ -123,6 +124,53 @@ test('标准与工作区模式保留分级审批，完整访问直接放行并�
     ...base, riskLevel: 'L3', permissionMode: 'full', guardrail: 'force_confirm', guardrailReason: '高危操作',
   }, signal), true);
   assert.equal(events.length, beforeFull);
+});
+
+test('MCP 工具在完整访问下直接执行，标准与工作区仍按风险审批且显式必审不可绕过', async () => {
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+  const signal = new AbortController().signal;
+  const base = {
+    turnId: 't', workspaceId: 'w', callId: 'c', toolName: 'mcp__srv__tool', kind: 'mcp', mcpServerId: 'srv',
+    commandOrPath: 'srv / tool',
+  };
+  assert.equal(await gate.wait({
+    ...base, sessionId: 's-mcp-full', riskLevel: 'L3', permissionMode: 'full',
+  }, signal), true);
+  assert.equal(await gate.wait({
+    ...base, sessionId: 's-mcp-full', riskLevel: 'L3', permissionMode: 'full',
+    guardrail: 'force_confirm', guardrailReason: 'MCP 命令护栏',
+  }, signal), true);
+  assert.equal(approvals.length, 0);
+
+  for (const permissionMode of ['standard', 'workspace']) {
+    const before = approvals.length;
+    const pending = gate.wait({
+      ...base, sessionId: 's-mcp-' + permissionMode, riskLevel: 'L3', permissionMode,
+    }, signal);
+    assert.equal(approvals.length, before + 1);
+    const record = approvals.at(-1);
+    assert.equal(record.riskLevel, 'L3');
+    assert.equal(record.allowSession, false);
+    assert.throws(() => gate.resolve(record.approvalId, 'allow_session'), { code: 40001 });
+    gate.resolve(record.approvalId, 'allow_once');
+    assert.equal(await pending, true);
+  }
+
+  // 完整访问也不能绕过显式必审（如只读 Worker 越界或预算确认）。
+  const explicit = gate.wait({
+    ...base, sessionId: 's-mcp-explicit', riskLevel: 'L3', permissionMode: 'full', requireApproval: true,
+  }, signal);
+  assert.equal(approvals.at(-1).toolName, 'mcp__srv__tool');
+  gate.resolve(approvals.at(-1).approvalId, 'allow_once');
+  assert.equal(await explicit, true);
+
+  // 会话切到完整访问后，挂起的 L3 MCP 审批立即放行。
+  const switching = gate.wait({
+    ...base, sessionId: 's-mcp-switch', riskLevel: 'L3', permissionMode: 'standard',
+  }, signal);
+  gate.allowPendingForFullAccess('s-mcp-switch');
+  assert.equal(await switching, true);
 });
 
 test('切换到完整访问后立即放行同会话挂起审批，不影响其他会话', async () => {

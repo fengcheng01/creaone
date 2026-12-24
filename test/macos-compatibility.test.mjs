@@ -30,8 +30,9 @@ test('macOS 最低版本集中配置与构建、CI 和打包配置一致', () =>
   assert.equal(readerArgs[readerArgs.indexOf('-arch') + 1], 'arm64');
   assert.equal(readerArgs.includes('x86_64'), false);
   const ci = parse(read('.github/workflows/ci.yml'));
-  assert.deepEqual(ci.jobs.platform.strategy.matrix.os, ['windows-latest', 'macos-15']);
-  assert.deepEqual(ci.jobs.stability.strategy.matrix.os, ['windows-latest', 'macos-15']);
+  assert.deepEqual(ci.jobs.platform.strategy.matrix.include.map(item => item.os),
+    ['windows-2025', 'macos-15']);
+  assert.equal(ci.jobs.stability, undefined);
   const candidate = parse(read('.github/workflows/release-candidate.yml'));
   assert.deepEqual(
     candidate.jobs.candidate.strategy.matrix.include

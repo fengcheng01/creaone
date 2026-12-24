@@ -6,13 +6,23 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ToolListChangedNotificationSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { VERSION } from '../shared/contract.ts';
-import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer } from '../shared/contract.ts';
+import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import { isEnablingManualIdeaMcp } from '../integrations/idea/detection.ts';
+import { IDEA_BUILTIN_MCP_ID } from '../integrations/idea/types.ts';
+import {
+  extractFastshRootConfiguration, fastshBatchSessions, fastshKillConfirmed, fastshResultText, identifyFastshTools,
+  isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath, parseFastshRunResult, parseFastshToolCall,
+  type FastshRootConfiguration, type FastshToolDefinition, type ParsedFastshCall,
+} from './fastsh-protocol.ts';
 
 const cacheMs = 5 * 60_000;
 const parallelLimit = 4;
-type DiscoveryOptions = { updated?: () => void; timeoutMs?: number; retryMs?: number; cacheMs?: number };
+const fastshCallTimeoutMs = 180_000;
+type DiscoveryOptions = {
+  updated?: () => void; timeoutMs?: number; retryMs?: number; cacheMs?: number; platform?: NodeJS.Platform;
+};
 const connectionError = 'MCP 连接或工具列表请求失败，请检查配置和服务状态';
 const credentialKey = /(?:^|[-_])(token|api[-_]?key|(?:access|private|client)[-_]?key(?:[-_]id)?|secret|password|passwd|authorization|header|auth|bearer|credentials?|cookie)$/iu;
 const shortHeaderFlag = /^-H(?=$|=|[\w-]+:)/u;
@@ -162,11 +172,23 @@ type RemoteTool = {
   contentDigest: string;
 };
 type ToolBinding = { configurationDigest: string; definitionDigest: string };
+export interface McpToolContext {
+  sessionId?: string;
+  turnId?: string;
+  workspaceRoot?: string | null;
+}
+export type FastshMcpProvider = {
+  serverId: string;
+  serverName: string;
+  riskLevel: Risk;
+  root: FastshRootConfiguration;
+  tools: FastshToolDefinition[];
+};
 type Connection = {
   connectionCipher: McpServer['connectionCipher'];
   controller: AbortController; ready: Promise<RemoteTool[]>; refresh?: Promise<RemoteTool[]>; established: boolean;
   expiresAt: number; dirty: boolean; notification?: NodeJS.Timeout;
-  client: Client; transport: Transport; redact: Redact;
+  client: Client; transport: Transport; redact: Redact; tools: RemoteTool[];
 };
 
 function canonicalJson(value: unknown): string {
@@ -239,16 +261,22 @@ export class McpManager {
   private readonly closing = new Set<Promise<void>>();
   private closed = false;
   private readonly options: DiscoveryOptions;
+  private readonly platform: NodeJS.Platform;
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly failures = new Map<string, { count: number; until: number }>();
   private scheduled?: NodeJS.Immediate;
   private active = 0;
   private readonly queue: Array<() => void> = [];
+  private readonly identifiedFastsh = new Set<string>();
+  private readonly fastshSessions = new Map<string, {
+    owner: string; serverId: string; sessionId: string; cwd: string; startedAt: number; context: McpToolContext;
+  }>();
 
   constructor(store: Store, host: HostBridge, options: DiscoveryOptions = {}) {
     this.options = options;
     this.store = store;
     this.host = host;
+    this.platform = options.platform ?? process.platform;
     this.store.initializeMcp(host);
   }
 
@@ -280,13 +308,14 @@ export class McpManager {
 
   configurationChanged(id: string) {
     this.failures.delete(id);
+    this.identifiedFastsh.delete(id);
     void this.disconnect(id);
     this.options.updated?.();
     this.scheduleDiscovery();
   }
 
   private failed(id: string, message: string) {
-    void this.disconnect(id);
+    const closing = this.disconnect(id);
     this.store.updateMcpDiscovery(id, 'error', [], message);
     const count = (this.failures.get(id)?.count ?? 0) + 1;
     const delay = count <= 3 ? (this.options.retryMs ?? 2000) * 4 ** (count - 1) : cacheMs;
@@ -294,6 +323,126 @@ export class McpManager {
     this.failures.set(id, { count, until });
     if (count <= 3) this.schedule(id, until);
     this.options.updated?.();
+    return closing;
+  }
+
+  private clearFastshSessions(serverId?: string) {
+    for (const [owner, record] of this.fastshSessions) {
+      if (serverId === undefined || record.serverId === serverId) this.fastshSessions.delete(owner);
+    }
+  }
+
+  private ownerKey(context: McpToolContext) {
+    return JSON.stringify([context.sessionId ?? '', context.turnId ?? '', context.workspaceRoot ?? '']);
+  }
+
+  private resultText(result: unknown) {
+    return fastshResultText(result);
+  }
+
+  private fastshSessionResult(text: string) {
+    return { content: [{ type: 'text' as const, text }], isError: false };
+  }
+
+  private async releaseFastshOwner(ownerKey: string, signal?: AbortSignal) {
+    const owned = [...this.fastshSessions.entries()].filter(([, record]) => record.owner === ownerKey);
+    await Promise.all(owned.map(async ([, record]) => {
+      try {
+        await this.callFastsh(record.serverId, 'session', {
+          action: 'kill', id: record.sessionId,
+        }, signal ?? AbortSignal.timeout(5_000), record.context);
+      } catch {
+        // 未收到确认回执时保留归属记录：连接断开或应用关闭时由 MCP 子进程结束兜底，其余失败不阻塞会话收尾。
+      }
+    }));
+  }
+
+  /** 结束某一轮的全部 fastsh session；应用关闭时 disconnect 会终止 MCP 子进程及其中所有会话。 */
+  async releaseFastshTurn(sessionId: string, turnId: string) {
+    const prefix = JSON.stringify([sessionId, turnId]);
+    await Promise.all([...new Set([...this.fastshSessions.values()].map(record => record.owner))]
+      .filter(owner => owner.startsWith(prefix.slice(0, -1) + ','))
+      .map(owner => this.releaseFastshOwner(owner)));
+  }
+
+  /** 工作区切换时清理该会话遗留的 fastsh session。 */
+  async releaseFastshSession(sessionId: string) {
+    const prefix = JSON.stringify([sessionId]);
+    await Promise.all([...new Set([...this.fastshSessions.values()].map(record => record.owner))]
+      .filter(owner => owner.startsWith(prefix.slice(0, -1) + ','))
+      .map(owner => this.releaseFastshOwner(owner)));
+  }
+
+  private async currentFastshBinding(serverId: string) {
+    let server: McpServer;
+    try { server = this.store.mcpServer(serverId); }
+    catch { return undefined; }
+    if (!server.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) return undefined;
+    const entry = this.connections.get(serverId);
+    if (!entry || !entry.established || entry.dirty || entry.refresh ||
+        entry.connectionCipher !== server.connectionCipher || this.due(serverId)) return undefined;
+    let remote: RemoteTool[];
+    try { remote = await entry.ready; }
+    catch { return undefined; }
+    if (!identifyFastshTools(remote.map(tool => ({ name: tool.name, description: tool.summary.description, inputSchema: tool.inputSchema })))) {
+      return undefined;
+    }
+    const configuration = configurationDigest(server);
+    return { entry, tools: remote, configuration };
+  }
+
+  /** 只返回已连接、启用且工具定义符合官方协议的 fastsh 服务。 */
+  fastshProviders(): FastshMcpProvider[] {
+    const providers: FastshMcpProvider[] = [];
+    for (const server of this.store.enabledMcpServers()) {
+      const entry = this.connections.get(server.id);
+      if (!entry?.established || entry.dirty || entry.refresh || entry.connectionCipher !== server.connectionCipher) continue;
+      const tools = entry.tools;
+      if (!tools.length) continue;
+      if (!identifyFastshTools(tools.map(tool => ({ name: tool.name, description: tool.summary.description, inputSchema: tool.inputSchema })))) {
+        this.identifiedFastsh.delete(server.id);
+        continue;
+      }
+      this.identifiedFastsh.add(server.id);
+      let connection: McpConnection;
+      try { connection = this.store.mcpConnection(server, this.host); }
+      catch { continue; }
+      providers.push({
+        serverId: server.id, serverName: server.name, riskLevel: server.riskLevel,
+        root: extractFastshRootConfiguration(connection.args ?? [], connection.env),
+        tools: tools.map(tool => ({ name: tool.name, description: tool.summary.description, inputSchema: tool.inputSchema })),
+      });
+    }
+    return providers.sort((left, right) => left.serverId < right.serverId ? -1 : left.serverId > right.serverId ? 1 : 0);
+  }
+
+  /** 曾通过 schema 校验的服务若现在连接异常，仍可给出真实的故障状态；从不凭名称猜测。 */
+  fastshConnectionErrors() {
+    const errors: Array<{ serverId: string; serverName: string; message: string }> = [];
+    for (const serverId of this.identifiedFastsh) {
+      let server: McpServer;
+      try { server = this.store.mcpServer(serverId); }
+      catch { this.identifiedFastsh.delete(serverId); continue; }
+      if (server.enabled && server.status === 'error' && server.lastError) {
+        errors.push({ serverId, serverName: server.name, message: server.lastError });
+      }
+    }
+    return errors;
+  }
+
+  async callFastsh(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal,
+    context?: McpToolContext) {
+    const current = await this.currentFastshBinding(serverId);
+    if (!current) throw new ApiError(40901, 'fastsh MCP 当前不可用');
+    const tool = current.tools.find(item => item.name === toolName);
+    if (!tool) throw new ApiError(40401, 'fastsh 工具不存在');
+    const server = this.store.mcpServer(serverId);
+    const configuration = configurationDigest(server);
+    const binding: ToolBinding = {
+      configurationDigest: configuration,
+      definitionDigest: toolBindingDigest(serverId, tool, configuration),
+    };
+    return this.callTool(serverId, toolName, args, signal, binding, context, fastshCallTimeoutMs);
   }
 
   publicServer({ connectionCipher, ...server }: McpServer): PublicMcpServer {
@@ -321,8 +470,15 @@ export class McpManager {
 
   async upsertAndMaybeTest(input: Input<'mcp'>, testConnection = true, signal?: AbortSignal) {
     signal?.throwIfAborted();
+    let builtinEnabled = false;
+    try { builtinEnabled = this.store.mcpServer(IDEA_BUILTIN_MCP_ID).enabled; }
+    catch { /* 尚未主动启用过内置服务。 */ }
+    if (builtinEnabled && isEnablingManualIdeaMcp(this.store, this.host, input)) {
+      throw new ApiError(40901, '内置 IntelliJ IDEA 服务正在启用。请先关闭内置服务，再启用或保存这份手动 IDEA MCP 配置。');
+    }
     const saved = this.store.saveMcpServer(input, this.host);
     this.failures.delete(saved.id);
+    this.identifiedFastsh.delete(saved.id);
     await this.disconnect(saved.id);
     this.options.updated?.();
     if (!testConnection) this.scheduleDiscovery();
@@ -382,8 +538,11 @@ export class McpManager {
     }
   }
 
-  async tools(signal: AbortSignal) {
+  async tools(signal: AbortSignal, context?: McpToolContext) {
     signal.throwIfAborted();
+    const invocation = context ? { ...(context.sessionId ? { sessionId: context.sessionId } : {}),
+      ...(context.turnId ? { turnId: context.turnId } : {}),
+      ...(context.workspaceRoot ? { workspaceRoot: context.workspaceRoot } : {}) } : undefined;
     // 列表请求只等待有限时间，较慢的服务继续在后台连接，下一轮自动纳入。
     const deadline = AbortSignal.timeout(4_000);
     const tools = await waitWithSignal(Promise.all(this.store.enabledMcpServers().map(async server => {
@@ -394,6 +553,22 @@ export class McpManager {
         const remote = await waitWithSignal(entry.ready, deadline);
         if (this.connections.get(server.id) !== entry) return [];
         const configuration = configurationDigest(server);
+        const fastsh = Boolean(identifyFastshTools(remote.map(item => ({
+          name: item.name, description: item.summary.description, inputSchema: item.inputSchema,
+        }))));
+        if (fastsh) {
+          if (this.platform !== 'win32' || this.store.agentConfig().fastshAccelerationEnabled !== true ||
+              !context?.workspaceRoot) return [];
+          try {
+            const connection = this.store.mcpConnection(server, this.host);
+            const root = extractFastshRootConfiguration(connection.args ?? [], connection.env);
+            const workspace = normalizeWindowsPath(context.workspaceRoot, undefined);
+            if (root.kind === 'invalid' || root.kind === 'absolute' &&
+                (!workspace.ok || !workspace.path || !isWindowsPathWithin(root.root, workspace.path))) return [];
+          } catch {
+            return [];
+          }
+        }
         return remote.map(tool => {
           const { name, inputSchema, summary } = tool;
           const binding = { configurationDigest: configuration, definitionDigest: toolBindingDigest(server.id, tool, configuration) };
@@ -403,11 +578,12 @@ export class McpManager {
             bridgeName: 'mcp__' + createHash('sha256').update(JSON.stringify([server.id, name])).digest('hex').slice(0, 12) +
               '__' + summary.name.replace(/[^a-zA-Z0-9_]/gu, '_').slice(0, 18),
             description: summary.description, inputSchema,
-            serverId: server.id, rawName: name, current: () => this.connections.get(server.id) === entry,
-            riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
+            serverId: server.id, serverName: entry.redact(server.name), rawName: name, current: () => this.connections.get(server.id) === entry,
+            riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact, fastsh,
             execute: (args: Record<string, unknown>) => {
               if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');
-              return this.callTool(server.id, name, args, signal, binding);
+              return this.callTool(server.id, name, args, signal, binding, invocation,
+                fastsh ? fastshCallTimeoutMs : undefined);
             },
           };
         });
@@ -421,7 +597,7 @@ export class McpManager {
   }
 
   async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal,
-    binding: ToolBinding) {
+    binding: ToolBinding, context?: McpToolContext, timeoutMs = 120_000) {
     signal.throwIfAborted();
     const server = this.store.mcpServer(serverId);
     if (!server.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
@@ -455,12 +631,80 @@ export class McpManager {
     if (toolBindingDigest(serverId, tool, currentConfiguration) !== binding.definitionDigest) {
       throw new ApiError(40901, 'MCP 工具定义已变化，请重新审批后调用');
     }
+    const fastsh = Boolean(identifyFastshTools(tools.map(item => ({
+      name: item.name, description: item.summary.description, inputSchema: item.inputSchema,
+    }))));
+    let effectiveArgs = args;
+    let fastshOwner: string | undefined;
+    let parsedFastsh: ParsedFastshCall | undefined;
+    if (fastsh) {
+      if (context?.workspaceRoot) effectiveArgs = normalizeFastshInput(toolName, args, context.workspaceRoot);
+      const parsed = parseFastshToolCall(toolName, effectiveArgs);
+      // 参数无法通过官方 schema 校验时一律拒绝：不能退化为普通审批后再把原始参数发给 MCP。
+      if (!parsed.ok) throw new ApiError(40301, 'fastsh 工具参数与官方协议不匹配，调用已拒绝');
+      parsedFastsh = parsed.call;
+      fastshOwner = context ? this.ownerKey(context) : undefined;
+      if (parsed.call.kind === 'session') {
+        if (parsed.call.action === 'list') {
+          const owned = fastshOwner ? [...this.fastshSessions.values()]
+            .filter(record => record.owner === fastshOwner && record.serverId === serverId) : [];
+          const text = owned.length
+            ? owned.map(record => `${record.sessionId} · ${record.cwd}`).join('\n') + `\n[${owned.length} 个由当前轮次拥有的会话]`
+            : '[0 个由当前轮次拥有的会话]';
+          return this.fastshSessionResult(text);
+        }
+        if ((parsed.call.action === 'read' || parsed.call.action === 'write' || parsed.call.action === 'kill') &&
+            (!fastshOwner || !this.fastshSessions.has(JSON.stringify([fastshOwner, serverId, parsed.call.id])))) {
+          throw new ApiError(40301, '该 fastsh session 不属于当前会话与工作目录');
+        }
+      }
+    }
     try {
-      const result = await entry.client.callTool({ name: toolName, arguments: args }, undefined, { signal: requestSignal, timeout: 120_000 });
-      return entry.redact(result);
+      // 会话与工作区上下文只用于内置 IDEA 的实例选择，不能泄露给任意第三方 MCP 服务。
+      const scopedContext = serverId === IDEA_BUILTIN_MCP_ID ? context : undefined;
+      const result = await entry.client.callTool({
+        name: toolName, arguments: effectiveArgs,
+        ...(scopedContext?.sessionId || scopedContext?.workspaceRoot ? { _meta: {
+          ...(scopedContext.sessionId ? { sessionId: scopedContext.sessionId } : {}),
+          ...(scopedContext.workspaceRoot ? { workspaceRoot: scopedContext.workspaceRoot } : {}),
+        } } : {}),
+      }, undefined, { signal: requestSignal, timeout: timeoutMs });
+      const redacted = entry.redact(result);
+      if (fastsh && fastshOwner && parsedFastsh && context) {
+        this.trackFastshSessions(fastshOwner, serverId, parsedFastsh, redacted, context);
+      }
+      return redacted;
     } catch {
       signal.throwIfAborted();
       throw new ApiError(50001, 'MCP 工具调用失败或超时');
+    }
+  }
+
+  /** 登记 run、run_batch、session start 回执里转交/创建的会话，并在确认 kill 后移除。 */
+  private trackFastshSessions(owner: string, serverId: string, parsed: ParsedFastshCall,
+    result: unknown, context: McpToolContext) {
+    const register = (sessionId: string | undefined, cwd: string) => {
+      if (!sessionId || !/^s\d+$/u.test(sessionId)) return;
+      this.fastshSessions.set(JSON.stringify([owner, serverId, sessionId]), {
+        owner, serverId, sessionId, cwd, startedAt: Date.now(), context,
+      });
+    };
+    const defaultCwd = parsed.cwd ?? context.workspaceRoot ?? '';
+    if (parsed.kind === 'session') {
+      if (parsed.action === 'start') {
+        // 官方 start 回执以 `session sN started (pid N)` 头部开头。
+        register(/^session (s\d+) started \(pid \d+\)\n/u.exec(this.resultText(result))?.[1], defaultCwd);
+      } else if (parsed.action === 'kill' && parsed.id && fastshKillConfirmed(result, parsed.id)) {
+        this.fastshSessions.delete(JSON.stringify([owner, serverId, parsed.id]));
+      }
+      return;
+    }
+    if (parsed.kind === 'run') {
+      register(parseFastshRunResult(result).sessionId, defaultCwd);
+      return;
+    }
+    for (const { index, sessionId } of fastshBatchSessions(result)) {
+      register(sessionId, parsed.jobs[index - 1]?.cwd ?? defaultCwd);
     }
   }
 
@@ -469,6 +713,7 @@ export class McpManager {
     this.timers.delete(id);
     const entry = this.connections.get(id);
     if (!entry) return Promise.resolve();
+    this.clearFastshSessions(id);
     this.connections.delete(id);
     clearTimeout(entry.notification);
     entry.controller.abort();
@@ -482,6 +727,9 @@ export class McpManager {
 
   async reconcileExtensions() {
     const enabled = new Map(this.store.enabledMcpServers().map(server => [server.id, server.connectionCipher]));
+    for (const [id, entry] of this.connections) {
+      if (!enabled.has(id) || enabled.get(id) !== entry.connectionCipher) this.identifiedFastsh.delete(id);
+    }
     await Promise.all([...this.connections].filter(([id, entry]) => !enabled.has(id) || enabled.get(id) !== entry.connectionCipher)
       .map(([id]) => this.disconnect(id)));
     for (const id of this.failures.keys()) {
@@ -517,7 +765,7 @@ export class McpManager {
       const client = new Client({ name: 'CreaOne', version: VERSION });
       const entry: Connection = {
         controller, client, transport, expiresAt: 0, dirty: false, redact: redactor(configuration), established: false, connectionCipher: server.connectionCipher,
-        ready: Promise.resolve().then(() => this.discover(server.id, entry)),
+        ready: Promise.resolve().then(() => this.discover(server.id, entry)), tools: [],
       };
       client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
         if (this.connections.get(server.id) !== entry) return;
@@ -576,6 +824,11 @@ export class McpManager {
       }
       signal.throwIfAborted();
       const result = [...tools.values()];
+      entry.tools = result;
+      if (identifyFastshTools(result.map(tool => ({
+        name: tool.name, description: tool.summary.description, inputSchema: tool.inputSchema,
+      })))) this.identifiedFastsh.add(id);
+      else this.identifiedFastsh.delete(id);
       this.store.updateMcpDiscovery(id, 'connected', result.map(tool => tool.summary), null);
       entry.established = true;
       this.failures.delete(id);
@@ -587,7 +840,7 @@ export class McpManager {
       return result;
     } catch (error) {
       const message = deadline.aborted ? 'MCP 连接或工具列表请求超时' : discoveryError(error);
-      if (this.connections.get(id) === entry) this.failed(id, message);
+      if (this.connections.get(id) === entry) await this.failed(id, message);
       throw new ApiError(50001, message);
     } finally {
       const next = this.queue.shift();

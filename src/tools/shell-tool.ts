@@ -50,6 +50,11 @@ const nonWrapperCommands = new Set([
 const runtimeReason = '运行时数据目录受保护，禁止通过终端访问或修改';
 const credentialReason = '本机敏感凭据路径受保护，禁止通过终端访问或修改';
 const destructReason = '禁止执行可能破坏系统或磁盘的命令';
+const fastshAutoReadCommands = new Set([
+  'rg', 'grep', 'fd', 'find', 'ls', 'cat', 'head', 'tail', 'wc', 'sort', 'cut', 'tr',
+  'jq', 'diff', 'stat', 'du', 'pwd',
+]);
+const fastshAutoGitReads = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'describe']);
 
 type Assessment = {
   riskLevel: Risk;
@@ -1007,11 +1012,74 @@ export function shellRisk(command: string, root = process.cwd(), protectedHome =
   return assessShellCommand(command, root, protectedHome).riskLevel;
 }
 
-function usesReadOnlyGit(command: string): boolean {
+/**
+ * 仅自动路由能由静态白名单确认只读、无动态展开、无可写重定向的 POSIX 查询。
+ * 这是 fastsh 兼容性的保守选择器，不替代统一风险评估，也不会把未命中项判为更高或更低风险。
+ */
+export function fastshReadOnlyEligibility(command: string, root: string, protectedHome: string, worktreeRoot?: string) {
+  if (/[\r\n\0]/u.test(command)) return { eligible: false as const, reason: '多行或控制字符命令继续使用原生终端' };
+  if (/[<>]/u.test(command)) return { eligible: false as const, reason: '带重定向的命令继续使用原生终端' };
+  if (hasDynamicShellSyntax(command) || stripSafeShellRedirects(command) === undefined) {
+    return { eligible: false as const, reason: '动态或无法解析的命令继续使用原生终端' };
+  }
+  const syntax = inspectSyntax(command);
+  if (syntax.compound || syntax.scripts.length || syntax.stageProcSub.some(Boolean) ||
+      syntax.stageHereInput.some(Boolean) || syntax.stageCmdSubWords.some(words => words.size > 0) ||
+      syntax.stages.some(words => words.length === 0)) {
+    return { eligible: false as const, reason: '复合或动态命令继续使用原生终端' };
+  }
+  const stagesAllowed = syntax.stages.every(words => {
+    const [executable = '', ...args] = words;
+    const name = commandName(executable);
+    if (/[\\/]/u.test(executable)) return false;
+    if (name === 'git') {
+      const verb = args.find(arg => !arg.startsWith('-'))?.toLowerCase() ?? '';
+      return fastshAutoGitReads.has(verb) &&
+        !args.some(arg => /^--(?:output|ext-diff|textconv|open-files-in-pager)(?:=|$)/u.test(arg)) &&
+        !args.some(arg => /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/u.test(arg)) &&
+        readOnlyCommand(words);
+    }
+    return fastshAutoReadCommands.has(name) && readOnlyCommand(words);
+  });
+  if (!stagesAllowed || syntax.stages.some(words => commandName(words[0] ?? '') === 'git') && syntax.stages.length > 1) {
+    return { eligible: false as const, reason: '命令不在已确认兼容的只读白名单中' };
+  }
+  const assessment = assessShellCommand(command, root, protectedHome, worktreeRoot);
+  if (assessment.guardrail !== 'none' || assessment.outsideWorkspace || assessment.riskLevel !== 'L1') {
+    return { eligible: false as const, reason: '统一命令风险评估未确认其为安全只读查询' };
+  }
+  return { eligible: true as const };
+}
+
+export function usesReadOnlyGit(command: string): boolean {
   const { stages } = inspectSyntax(stripSafeShellRedirects(command) ?? command);
   if (stages.some(words => commandName(words[0] ?? '') === 'git' && words[1] !== '--version')) return true;
   const script = stages.length === 1 ? staticInterpreterScript(command, stages[0]) : undefined;
   return script !== undefined && usesReadOnlyGit(script);
+}
+
+/**
+ * 只读 Git 查询执行前必须通过的仓库元数据检查：扫描 `.git` 目录与配置白名单，
+ * Worktree 还要校验 gitdir/commondir 指回主仓库且不存在 config.worktree。
+ * 原生终端与 fastsh 自动路由共用这一检查，任何一边都不能放宽。
+ */
+export function verifyGitRepositoryMetadata(root: string, protectedHome: string,
+  worktree?: { worktreeRoot: string; repoRoot: string }): { ceilingDirectory: string } {
+  if (worktree) {
+    const { worktreeRoot, repoRoot } = worktree;
+    checkGitRepository(repoRoot, protectedHome);
+    const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();
+    const gitDir = marker?.startsWith('gitdir: ') && resolve(worktreeRoot, marker.slice(8));
+    if (!gitDir || !within(join(repoRoot, '.git', 'worktrees'), gitDir) ||
+        workspacePath(repoRoot, gitDir) !== gitDir) throw new ApiError(40301, '工作树 Git 元数据已变化');
+    const common = readFileState(workspacePath(repoRoot, join(gitDir, 'commondir')), 4096)?.bytes.toString('utf8').trim();
+    if (!common || resolve(gitDir, common) !== join(repoRoot, '.git') || fileInfo(join(gitDir, 'config.worktree'))) {
+      throw new ApiError(40301, '工作树 Git 元数据已变化');
+    }
+    return { ceilingDirectory: dirname(worktreeRoot) };
+  }
+  checkGitRepository(root, protectedHome);
+  return { ceilingDirectory: dirname(root) };
 }
 
 export async function runShell(
@@ -1024,18 +1092,8 @@ export async function runShell(
   if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
   const env = shellEnvironment(root, protectedHome);
   if ((assessment.riskLevel === 'L1' || assessment.workerSafeCompound === 'read_only') && usesReadOnlyGit(command)) {
-    if (worktreeRoot && repoRoot) {
-      checkGitRepository(repoRoot, protectedHome);
-      const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();
-      const gitDir = marker?.startsWith('gitdir: ') && resolve(worktreeRoot, marker.slice(8));
-      if (!gitDir || !within(join(repoRoot, '.git', 'worktrees'), gitDir) ||
-          workspacePath(repoRoot, gitDir) !== gitDir) throw new ApiError(40301, '工作树 Git 元数据已变化');
-      const common = readFileState(workspacePath(repoRoot, join(gitDir, 'commondir')), 4096)?.bytes.toString('utf8').trim();
-      if (!common || resolve(gitDir, common) !== join(repoRoot, '.git') || fileInfo(join(gitDir, 'config.worktree'))) {
-        throw new ApiError(40301, '工作树 Git 元数据已变化');
-      }
-      env.GIT_CEILING_DIRECTORIES = dirname(worktreeRoot);
-    } else checkGitRepository(root, protectedHome);
+    env.GIT_CEILING_DIRECTORIES = verifyGitRepositoryMetadata(root, protectedHome,
+      worktreeRoot && repoRoot ? { worktreeRoot, repoRoot } : undefined).ceilingDirectory;
     Object.assign(env, {
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat',

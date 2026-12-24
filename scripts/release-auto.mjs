@@ -59,6 +59,54 @@ async function listRuns(workflow) {
   ], { json: true });
 }
 
+function listReusableRuns(workflow) {
+  return gh([
+    'run', 'list',
+    '--workflow', workflow,
+    '--status', 'success',
+    '--limit', '100',
+    '--json', 'databaseId,headSha,headBranch,status,conclusion,createdAt,url',
+  ], { json: true });
+}
+
+export function selectReusableRun(runs, { sha, artifacts, artifactName, now = new Date() }) {
+  const matching = [...runs]
+    .filter(run => run.headSha === sha && run.status === 'completed' && run.conclusion === 'success')
+    .sort((left, right) => Number(right.databaseId) - Number(left.databaseId));
+  for (const run of matching) {
+    const artifact = (artifacts?.artifacts || []).find(item => item.name === artifactName);
+    if (!artifact || artifact.expired || !(Date.parse(artifact.expires_at) > now.getTime())) continue;
+    if (artifact.size_in_bytes <= 0) continue;
+    return { ...run, artifact };
+  }
+  return null;
+}
+
+export function findReusableCompletedRun({
+  workflow,
+  sha,
+  artifactName,
+  listRunsImpl = listReusableRuns,
+  artifactsForRun = runId => gh([
+    'api', `repos/${process.env.GITHUB_REPOSITORY}/actions/runs/${runId}/artifacts?per_page=100`,
+  ], { json: true }),
+  now = new Date(),
+}) {
+  const runs = listRunsImpl(workflow);
+  const matching = runs.filter(run => run.headSha === sha && run.status === 'completed'
+    && run.conclusion === 'success' && run.headBranch === 'main');
+  for (const run of matching) {
+    const selected = selectReusableRun([run], {
+      sha,
+      artifacts: artifactsForRun(run.databaseId),
+      artifactName,
+      now,
+    });
+    if (selected) return selected;
+  }
+  return null;
+}
+
 export async function ensureCorrelatedRun({
   workflow,
   version,
@@ -166,21 +214,44 @@ async function main() {
     throw new Error('自动发布需要 TARGET_VERSION、TARGET_SHA、GITHUB_REPOSITORY 与 GITHUB_RUN_ID');
   }
   const allowResumeRerun = autoAttempt > 1;
-  const validation = await ensureCorrelatedRun({
-    workflow: 'release-validation.yml',
-    version,
-    sha,
-    automationRunId,
-  });
-  await waitForCorrelatedRun({ runId: validation.databaseId, allowFailedRerun: allowResumeRerun });
-
-  const candidate = await ensureCorrelatedRun({
+  const validationArtifact = `creaone-validation-${version}-${sha}`;
+  const candidateArtifact = `creaone-candidate-${version}-${sha}`;
+  const reusableCandidate = findReusableCompletedRun({
     workflow: 'release-candidate.yml',
-    version,
     sha,
-    automationRunId,
+    artifactName: candidateArtifact,
   });
-  await waitForCorrelatedRun({ runId: candidate.databaseId, allowFailedRerun: allowResumeRerun });
+  let validation;
+  let candidate = reusableCandidate;
+  if (!candidate) {
+    const reusableValidation = findReusableCompletedRun({
+      workflow: 'release-validation.yml',
+      sha,
+      artifactName: validationArtifact,
+    });
+    validation = reusableValidation || await ensureCorrelatedRun({
+      workflow: 'release-validation.yml',
+      version,
+      sha,
+      automationRunId,
+    });
+    candidate = await ensureCorrelatedRun({
+      workflow: 'release-candidate.yml',
+      version,
+      sha,
+      automationRunId,
+    });
+    const waits = [];
+    if (!reusableValidation) waits.push(waitForCorrelatedRun({
+      runId: validation.databaseId,
+      allowFailedRerun: allowResumeRerun,
+    }));
+    waits.push(waitForCorrelatedRun({
+      runId: candidate.databaseId,
+      allowFailedRerun: allowResumeRerun,
+    }));
+    await Promise.all(waits);
+  }
 
   const tag = `v${version}`;
   assertFrozenMain({ currentMainSha: remoteMainSha(), sha });
@@ -208,7 +279,7 @@ async function main() {
     ok: true,
     version,
     sha,
-    validationRunId: validation.databaseId,
+    validationRunId: validation?.databaseId ?? null,
     candidateRunId: candidate.databaseId,
     releaseRunId: release.databaseId,
     tag: tagResult,

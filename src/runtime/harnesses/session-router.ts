@@ -11,8 +11,9 @@ import type {
   MessageReplyReference,
   Publish, ReasoningLevel, Role, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
-  SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
+  LoadedSkillNotice, SkillUnavailableNotice, SwitchSessionHarnessInput, SwitchSessionHarnessResult, ToolMcpMeta, TurnInputTurnState,
 } from '../../shared/contract.ts';
+import { resolveToolMcpMeta } from '../../shared/mcp-tool-meta.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../../shared/orchestration-profile.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
@@ -29,6 +30,7 @@ import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { buildMemoryContext } from '../memory-context.ts';
+import { resolveSkillPrompt } from '../skill-prompt.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { operationFingerprint, pathKey, planAutonomousTurn, treePathKey } from '../autonomous-collaboration.ts';
@@ -42,7 +44,7 @@ import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttach
 import type { WorkflowReportOrigin } from './handoff-card.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
-import { resolveHarnessExecutable, resolveVerifiedPiExecutable } from './registry.ts';
+import { resolveHarnessExecutable, resolveHarnessExecutableAsync, resolveVerifiedPiExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
 import type {
@@ -134,6 +136,8 @@ export class SessionRouter {
   private readonly shutdown = new AbortController();
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
+  private readonly fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
+  private readonly releaseFastshSession?: (sessionId: string) => Promise<void> | void;
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
   private readonly sharedModels?: SharedModelRouter;
@@ -148,6 +152,8 @@ export class SessionRouter {
     store: Store; writer?: DatabaseWriter; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
+    fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
+    releaseFastshSession?: (sessionId: string) => Promise<void> | void;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
     onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
@@ -167,6 +173,8 @@ export class SessionRouter {
     this.gate = options.gate;
     this.orchestrator = options.orchestrator;
     this.orchestratorMcp = options.orchestratorMcp;
+    this.fastshGuidance = options.fastshGuidance;
+    this.releaseFastshSession = options.releaseFastshSession;
     this.attachments = options.attachments;
     this.titles = options.titles ?? new SessionTitleService({
       store: options.store, writer: options.writer, publish: options.publish, signal: this.shutdown.signal,
@@ -678,7 +686,7 @@ export class SessionRouter {
             ? null
             : resolveHarnessExecutable(target, config, execOptions))
       : null;
-    const needsAsyncExecutable = external && target === 'pi' && !executablePath;
+    const needsAsyncExecutable = external && !executablePath;
     if (external && !executablePath && !needsAsyncExecutable) {
       throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
     }
@@ -759,8 +767,10 @@ export class SessionRouter {
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
-    const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy, effectiveBotId) : '';
+    const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
+      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId) : { text: undefined, unavailable: [], loaded: [] };
+    const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
@@ -1014,6 +1024,8 @@ export class SessionRouter {
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
         onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
+        skillUnavailable: externalPrompt.unavailable,
+        skillsLoaded: externalPrompt.loaded,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -1027,8 +1039,11 @@ export class SessionRouter {
     void readiness.promise.catch(() => {});
     const commitUserMessage = () => {
       const next = this.store.transaction(() => {
-        const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
-          ...(replyTo ? { replyTo } : {}) };
+        const message = {
+          turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
+          ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
+          ...(replyTo ? { replyTo } : {}),
+        };
         onAccept(message);
         this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
         const updated = input.scene || input.permissionMode
@@ -1104,7 +1119,10 @@ export class SessionRouter {
               if (needsAsyncExecutable) {
                 const resolved = typeof this.registry.resolveExecutableAsync === 'function'
                   ? await this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
-                  : await resolveVerifiedPiExecutable(config, execOptions, controller.signal);
+                  : target === 'pi'
+                    ? await resolveVerifiedPiExecutable(config, execOptions, controller.signal)
+                    : await resolveHarnessExecutableAsync(target, config, execOptions);
+                controller.signal.throwIfAborted();
                 if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
                 executablePath = resolved;
                 request.executablePath = resolved;
@@ -1237,13 +1255,14 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan, botId?: string) {
+    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string):
+    { text: string | undefined; unavailable: SkillUnavailableNotice[]; loaded: LoadedSkillNotice[] } {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
-    const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
-      (!skill.pluginId || ready.has(skill.pluginId)) &&
-      (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
-      .map(skill => skill.name + '\n' + (skill.description || skill.contentMd)).join('\n\n').slice(0, 2000);
+    const skillPrompt = resolveSkillPrompt({
+      skills, enabledPluginIds: ready, scene: session.scene, projectRoot: root,
+      explicitSkillIds: skillIds, userText,
+    });
     // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
     const orchestration = depth !== 0 ? ''
@@ -1251,16 +1270,18 @@ export class SessionRouter {
         ? singleAgentInstructions + '（如引擎自身带有原生子代理能力，请本轮不要使用，与用户保持单 Agent 执行。）'
         : hostToolInstructions)
       : orchestrated && orchestrationInstructions;
-    return [
+    const text = [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
-      selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
+      skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
+      orchestrated && depth === 0 && turnId && this.fastshGuidance?.({ sessionId: session.id, turnId }),
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
+    return { text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included };
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
@@ -1284,6 +1305,8 @@ export class SessionRouter {
       autonomy: AutonomousTurnPlan;
       /** 主 Agent 的协同指引全文；ACP 引擎在建会话后才知道能否注入 MCP，届时再并入 systemAppend。 */
       autonomyPrompt: string;
+      skillUnavailable: SkillUnavailableNotice[];
+      skillsLoaded: LoadedSkillNotice[];
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -1312,11 +1335,35 @@ export class SessionRouter {
     };
     const approvals = new AbortController();
     const watched = new Map<string, ReturnType<Snapshots['watchExternal']>>();
+    const mcpByCallId = new Map<string, ToolMcpMeta>();
+    let serverNameCache = new Map(this.store.mcpServers().map(server => [server.id, server.name]));
+    const resolveServerName = (serverId: string) => {
+      const cached = serverNameCache.get(serverId);
+      if (cached) return cached;
+      serverNameCache = new Map(this.store.mcpServers().map(server => [server.id, server.name]));
+      return serverNameCache.get(serverId);
+    };
     const emit = <K extends TurnSignal>(
       type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>,
     ) => {
       const tool = type === 'tool_call' || type === 'tool_result';
+      let mcpMeta: ToolMcpMeta | undefined;
+      if (type === 'tool_call') {
+        const callData = data as Omit<StreamEvents['tool_call'], 'sessionId' | 'turnId'>;
+        mcpMeta = resolveToolMcpMeta({
+          toolName: callData.toolName,
+          args: (callData.args && typeof callData.args === 'object' ? callData.args : undefined) as Record<string, unknown> | undefined,
+          existing: callData.mcp,
+          resolveBridge: bridgeName => this.orchestratorMcp?.resolveBridgeMcp(bridgeName),
+          resolveServerName,
+        });
+        if (mcpMeta) mcpByCallId.set(callData.callId, mcpMeta);
+      } else if (type === 'tool_result') {
+        const resultData = data as Omit<StreamEvents['tool_result'], 'sessionId' | 'turnId'>;
+        mcpMeta = resultData.mcp ?? mcpByCallId.get(resultData.callId);
+      }
       const payload = { ...scope, ...data,
+        ...(mcpMeta ? { mcp: mcpMeta } : {}),
         ...(tool && (text || reasoning) ? { textOffset: text.length, reasoningOffset: reasoning.length } : {}),
       };
       if (type === 'text_delta' && 'delta' in data) {
@@ -1411,6 +1458,15 @@ export class SessionRouter {
         delivered = true;
         updateSteering(active.steer);
         deliveredExternalId ||= externalId || request.externalSessionId || '';
+        // 确认请求真正送达外部引擎后，才把已准备的 Skill 正文标记为已送达并落库发布。
+        if (options.skillsLoaded.length) {
+          const loaded = {
+            ...scope,
+            skills: options.skillsLoaded.map(skill => ({ ...skill, status: 'delivered' as const })),
+          };
+          const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
+          this.publish('skills_loaded', loaded, undefined, loadedEventId);
+        }
         emitFallback();
         emitContextStatus();
         options.onDelivered?.(fallbackNotice?.reason);
@@ -1450,6 +1506,11 @@ export class SessionRouter {
     let token: string | undefined;
     const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
     this.publish('turn_started', started, undefined, startedEventId);
+    if (options.skillUnavailable.length) {
+      const unavailable = { ...scope, skills: options.skillUnavailable };
+      const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
+      this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
+    }
     try {
       request.handoffPrefix = await before();
       signal.throwIfAborted();
@@ -1468,7 +1529,8 @@ export class SessionRouter {
         };
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
-            request.systemAppend = [request.systemAppend, guidance].filter(Boolean).join('\n\n');
+            request.systemAppend = [request.systemAppend, guidance,
+              this.fastshGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
             return enableMcp();
           };
         } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {
@@ -1905,6 +1967,7 @@ export class SessionRouter {
       }
       for (const session of sessions) {
         await this.orchestrator?.cleanupSession(session.id);
+        await this.releaseFastshSession?.(session.id);
         const root = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
         await this.checkpoints.cleanupSession(session.id, root);
       }

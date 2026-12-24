@@ -99,7 +99,7 @@ test('同一会话切换 Master，工具名稳定且同名隔离，拒绝、撤�
   const record = join(home, 'echo.txt');
   const first = store.saveMcpServer(config(record), host);
   const second = store.saveMcpServer({ ...config(join(home, 'other.txt')), name: 'fastsh' }, host);
-  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full' });
+  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'standard' });
   const approvals = [];
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
   const tools = new SessionHostTools({ store, snapshots: new Snapshots(store, home), gate, mcp: manager,
@@ -146,7 +146,7 @@ test('同一会话切换 Master，工具名稳定且同名隔离，拒绝、撤�
   assert.equal((await decide('reject')).isError, true);
   assert.equal(existsSync(record), false);
   assert.equal((await decide('allow_once', () => {
-    store.updateSession(session.id, { permissionMode: 'standard' });
+    store.updateSession(session.id, { permissionMode: 'workspace' });
   })).isError, true);
   assert.equal(existsSync(record), false);
   assert.match((await decide('allow_once')).content[0].text, /allowed/u);
@@ -354,7 +354,7 @@ test('内置 Agent 等待 L3 审批时工具定义变化，不能重放旧授权
   const saved = store.saveMcpServer({
     name: '内置动态服务', transport: 'streamable-http', url: remote.url, riskLevel: 'L3', enabled: true,
   }, host);
-  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full', title: '内置动态审批' });
+  const session = store.createSession({ workspaceId: 'personal', permissionMode: 'standard', title: '内置动态审批' });
   const [initial] = await manager.tools(AbortSignal.timeout(6000));
   assert.ok(initial?.name.startsWith('mcp__'));
   assert.match(initial.description, /echo-v1/u);
@@ -413,18 +413,29 @@ test('并发合并、4 个连接上限、超时后保留缓存且退避，不把
   // 观测并发峰值需要 4 条连接在超时前同时到达测试服务；窗口过短会在高负载 runner 上
   // 把“连接尚未建立”误判成“没有并发”。重试窗口拉长，避免在断言读取请求数前触发退避重连。
   const { store, host, manager } = setup(t, { timeoutMs: 1500, retryMs: 60_000 });
-  let active = 0, peak = 0, requests = 0;
+  let requests = 0;
+  const arrivals = [];
+  const methods = [];
   const server = createServer((req, res) => {
+    // 回环随机端口可能收到同机其它服务的探活，只统计本测试为 7 个服务注册的唯一路径。
+    if (!/^\/s[0-6]$/u.test(req.url ?? '')) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      // 本模拟服务故意不响应 initialize，仅允许 POST；外部或传输层的 GET 探活不算一次连接。
+      res.writeHead(405).end();
+      return;
+    }
+    methods.push({ method: req.method, url: req.url });
     req.resume();
-    active++;
     requests++;
-    peak = Math.max(peak, active);
-    res.once('close', () => active--);
+    arrivals.push(Date.now());
   });
   await listenLoopback(server);
   t.after(() => { server.close(); server.closeAllConnections(); });
   const servers = Array.from({ length: 7 }, (_, i) => store.saveMcpServer({
-    name: 'timeout-' + i, transport: 'streamable-http', url: 'http://127.0.0.1:' + server.address().port,
+    name: 'timeout-' + i, transport: 'streamable-http', url: 'http://127.0.0.1:' + server.address().port + '/s' + i,
   }, host));
   const id = servers[0].id;
   store.updateMcpDiscovery(id, 'connected', [{ name: 'old', description: '' }], null);
@@ -433,8 +444,11 @@ test('并发合并、4 个连接上限、超时后保留缓存且退避，不把
   const attempts = Array.from({ length: 6 }, () => manager.tools(signal));
   assert.equal(manager.listPublicServers()[0].status, 'connecting');
   for (const tools of await Promise.all(attempts)) assert.deepEqual(tools, []);
-  assert.ok(peak <= 4 && peak > 1, `并发峰值异常：peak=${peak}, requests=${requests}`);
-  assert.equal(requests, 7);
+  // 第 5 条只能在首批 1.5 秒连接超时后启动。这里不按服务端 socket close 统计，
+  // 因为已中止连接的 keep-alive socket 退出时间晚于客户端并发槽释放时间。
+  assert.ok(arrivals[4] - arrivals[0] >= 1000,
+    `第 5 条连接启动过早：${arrivals[4] - arrivals[0]}ms，requests=${requests}`);
+  assert.equal(requests, 7, JSON.stringify(methods));
   assert.deepEqual(await manager.tools(signal), []);
   assert.equal(requests, 7);
   const [failed] = manager.listPublicServers();

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
-  AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, OrchestrationModelSource,
-  PublicAgentModelConnection, WorkflowModelBinding,
+  AgentModelAuthMode, AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, ModelProvider,
+  OrchestrationModelSource, PublicAgentModelConnection, WorkflowModelBinding,
 } from '../shared/contract.ts';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -228,6 +228,83 @@ export class SharedModelRouter {
 
   canUse(harness: HarnessId, connectionId: string, modelId: string) {
     return this.sharedProblem(harness, connectionId, modelId) === null;
+  }
+
+  /**
+   * 仅解析共享模型连接背后的实际直连传输参数、供应商与综合版本（用于提示词润色显式回退确认）。
+   * - 严格使用连接自身配置的地址与实际协议，不回退成关联供应商地址；
+   * - 不兼容的协议/认证组合直接返回 null（明确阻断）；
+   * - 版本指纹纳入连接版本、协议、地址、认证方式与供应商凭据版本。
+   */
+  resolveDirectProvider(
+    connectionId: string,
+    modelId: string,
+  ): {
+    provider: ModelProvider;
+    modelId: string;
+    connectionId: string;
+    connectionName: string;
+    connectionRevision: string;
+    transport: {
+      baseUrl: string;
+      protocol: AgentModelProtocol;
+      authMode: AgentModelAuthMode;
+    };
+  } | null {
+    const connection = this.resolveConnection(connectionId);
+    if (!connection) return null;
+    let provider: ModelProvider;
+    try {
+      provider = this.store.provider(connection.providerId);
+    } catch {
+      return null;
+    }
+    const targetModel = modelId.trim() || provider.models[0] || '';
+    if (!targetModel || !provider.models.includes(targetModel)) return null;
+    if (!provider.keyCipher && !isLoopbackUrl(connection.baseUrl)) return null;
+
+    // 仅允许 SDK 可精确直连对齐的协议与认证组合；不兼容时明确阻断
+    const effectiveProtocol = connection.upstreamProtocol;
+    const compatibleAuth =
+      (effectiveProtocol === 'anthropic-messages' && (connection.authMode === 'x-api-key' || connection.authMode === 'bearer'))
+      || (effectiveProtocol === 'openai-chat-completions' && connection.authMode === 'bearer')
+      || (effectiveProtocol === 'openai-responses' && connection.authMode === 'bearer');
+    if (!compatibleAuth) return null;
+
+    let credentialFingerprint = 'no-key';
+    if (provider.keyCipher) {
+      try {
+        const plain = this.host.decrypt(provider.keyCipher);
+        credentialFingerprint = createHash('sha256').update(JSON.stringify(['cred-plain', plain])).digest('hex').slice(0, 32);
+      } catch {
+        credentialFingerprint = createHash('sha256').update(JSON.stringify(['cred-cipher', provider.keyCipher])).digest('hex').slice(0, 32);
+      }
+    }
+
+    const normalizedBaseUrl = connection.baseUrl.replace(/\/+$/u, '');
+    const connectionRevision = createHash('sha256').update(JSON.stringify([
+      'shared-polish-route',
+      connection.id,
+      connection.revision,
+      connection.protocol,
+      effectiveProtocol,
+      normalizedBaseUrl,
+      connection.authMode,
+      provider.id,
+      credentialFingerprint,
+    ])).digest('hex').slice(0, 32);
+    return {
+      provider,
+      modelId: targetModel,
+      connectionId: connection.id,
+      connectionName: connection.name,
+      connectionRevision,
+      transport: {
+        baseUrl: connection.baseUrl,
+        protocol: effectiveProtocol,
+        authMode: connection.authMode,
+      },
+    };
   }
 
   /** 预检与派单共用：把角色三态选择解析成可冻结的实际模型来源。 */

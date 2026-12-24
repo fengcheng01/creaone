@@ -6,6 +6,7 @@
  * Tab 4：Electron 内置双会话 CDP 工作浏览器（work / ephemeral 隔离）与人工接管面板
  */
 
+import { Select } from "./ui/Select";
 import { implementationGroups, remainingRevisions } from "../../../common/workflow-routing";
 
 import React, { useEffect, useMemo, useState } from "react";
@@ -1106,7 +1107,7 @@ export const RightPanel: React.FC = () => {
                   {tablePreviews.length > 1 && (
                     <div className="preview-switcher">
                       <span style={{ fontSize: 11, color: "var(--text-muted)" }}>切换表格：</span>
-                      <select
+                      <Select
                         className="form-select"
                         style={{ flex: 1, padding: "3px 8px", fontSize: 11.5 }}
                         value={safeTableIdx}
@@ -1119,11 +1120,11 @@ export const RightPanel: React.FC = () => {
                         }}
                       >
                         {tablePreviews.map((tbl, idx) => (
-                          <option key={idx} value={idx}>
+                          <Select.Option key={idx} value={idx}>
                             #{idx + 1} {tbl.title} ({tbl.rowCount ?? tbl.rows.length} 行)
-                          </option>
+                          </Select.Option>
                         ))}
-                      </select>
+                      </Select>
                     </div>
                   )}
 
@@ -1255,18 +1256,18 @@ export const RightPanel: React.FC = () => {
               {reviewChecklists.length > 1 && (
                 <div className="preview-switcher" style={{ marginBottom: 10 }}>
                   <span style={{ fontSize: 11, color: "var(--text-muted)" }}>切换清单：</span>
-                  <select
+                  <Select
                     className="form-select"
                     style={{ flex: 1, padding: "3px 8px", fontSize: 11.5 }}
                     value={safeReviewIdx}
                     onChange={(e) => setSelectedReviewIndex(Number(e.target.value))}
                   >
                     {reviewChecklists.map((rev, idx) => (
-                      <option key={idx} value={idx}>
+                      <Select.Option key={idx} value={idx}>
                         #{idx + 1} {rev.title} ({rev.items.length} 项)
-                      </option>
+                      </Select.Option>
                     ))}
-                  </select>
+                  </Select>
                 </div>
               )}
 
@@ -1308,18 +1309,18 @@ export const RightPanel: React.FC = () => {
 
               {/* 手动追加复核条目 */}
               <form onSubmit={handleAddCheck} className="review-add-form">
-                <select
+                <Select
                   className="form-select"
                   style={{ width: 78, padding: "5px 6px", fontSize: 11.5 }}
                   value={newItemLevel}
                   onChange={(e) => setNewItemLevel(e.target.value as ReviewItemLevel)}
                 >
                   {REVIEW_LEVELS.map((lv) => (
-                    <option key={lv} value={lv}>
+                    <Select.Option key={lv} value={lv}>
                       {lv}
-                    </option>
+                    </Select.Option>
                   ))}
-                </select>
+                </Select>
                 <input
                   className="form-input"
                   style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}

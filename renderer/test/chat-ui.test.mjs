@@ -17,8 +17,10 @@ import {
   summarizeTrace,
   formatStepTime,
   recoveryDraft,
+  buildRetrySourceMap,
   summarizeToolArgs
 } from "../src/utils/chatUi.ts";
+import { projectEventsToChatEntries } from "../src/utils/harness.ts";
 
 function makeApproval(overrides = {}) {
   return {
@@ -253,6 +255,25 @@ test("手动停止后收敛仍在运行的步骤，不继续显示正在执行",
   assert.doesNotMatch(`${trace.label} ${trace.details}`, /正在执行|项进行中/u);
 });
 
+test("工具结果投影保留 fastsh/原生终端执行轨迹与实测耗时", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const execution = {
+    backend: "fastsh", durationMs: 57, commandCount: 3, fallbackReason: "明确未开始",
+    failedCount: 1, skippedCount: 0
+  };
+  const [entry] = projectEventsToChatEntries([
+    ["turn_started", {}],
+    ["tool_call", { callId: "batch", toolName: "run_batch" }],
+    ["tool_result", { callId: "batch", toolName: "run_batch", ok: true, durationMs: 80, execution }],
+    ["turn_completed", {}]
+  ].map(([type, payload], seq) => ({
+    type, id: String(seq), seq, role: "system", payload: { turnId: "turn", ...payload },
+    createdAt: "2026-12-24T00:00:00Z"
+  })), []);
+  assert.deepEqual(entry.toolCalls[0].execution, execution);
+  assert.equal(entry.toolCalls[0].durationMs, 80);
+});
+
 test("终态收敛保留成功步骤，并同时覆盖普通错误与未返回结果的子代理", () => {
   const entry = {
     role: "assistant",
@@ -337,4 +358,70 @@ test("Claude Code 导入历史隐藏内部任务通知，但保留普通人话�
     "已经修复并完成验证",
     "请解释 <task-notification> 标签"
   ]);
+});
+
+test("用户消息记录显式选择的 Skill，重试来源复用同一技能", () => {
+  const events = [
+    {
+      id: "u1", seq: 1, role: "user", type: "user_message",
+      payload: { turnId: "turn-1", content: "精修设置页", attachedFiles: [], attachments: [], skillIds: ["ui-skill"] },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "a1", seq: 2, role: "assistant", type: "assistant_message",
+      payload: { turnId: "turn-1", content: "已完成" }, createdAt: "2026-12-23T01:00:01Z"
+    }
+  ];
+  const entries = projectEventsToChatEntries(events, []);
+  assert.deepEqual(entries[0].skillIds, ["ui-skill"]);
+  const retry = buildRetrySourceMap(entries);
+  const assistant = entries.find((entry) => entry.role === "assistant");
+  assert.ok(assistant);
+  assert.deepEqual(retry.get(assistant.id)?.skillIds, ["ui-skill"]);
+});
+
+test("历史投影把未加载 Skill 事件呈现为轮次内系统提示，实时 SSE 缺失时仍可见", () => {
+  const events = [
+    {
+      id: "u1", seq: 1, role: "user", type: "user_message",
+      payload: { turnId: "turn-1", content: "精修设置页", attachedFiles: [], attachments: [], skillIds: ["ui-craft"] },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "e1", seq: 2, role: "system", type: "turn_started",
+      payload: { sessionId: "s1", turnId: "turn-1", scene: "coding", modelId: "m", harnessId: "creaone-native" },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "e2", seq: 3, role: "system", type: "skill_unavailable",
+      payload: {
+        sessionId: "s1", turnId: "turn-1",
+        skills: [{ id: "ui-craft", name: "UI 设计与精修", reason: "disabled" }]
+      },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "a1", seq: 4, role: "assistant", type: "assistant_message",
+      payload: { turnId: "turn-1", content: "验收完成" }, createdAt: "2026-12-23T01:00:01Z"
+    }
+  ];
+  const entries = projectEventsToChatEntries(events, []);
+  const notice = entries.find((entry) => entry.type === "skill_unavailable");
+  assert.ok(notice);
+  assert.equal(notice.role, "system");
+  assert.equal(notice.turnId, "turn-1");
+  assert.equal(notice.content, "技能未加载：UI 设计与精修（已在设置中禁用）");
+  const assistantIndex = entries.findIndex((entry) => entry.role === "assistant");
+  const noticeIndex = entries.indexOf(notice);
+  assert.ok(noticeIndex >= 0 && noticeIndex < assistantIndex);
+
+  // 非法/缺失原因不产生空提示，避免污染历史。
+  const invalid = projectEventsToChatEntries([
+    {
+      id: "e3", seq: 1, role: "system", type: "skill_unavailable",
+      payload: { sessionId: "s1", turnId: "turn-1", skills: [{ id: "x", reason: "bogus" }] },
+      createdAt: "2026-12-23T01:00:00Z"
+    }
+  ], []);
+  assert.equal(invalid.length, 0);
 });

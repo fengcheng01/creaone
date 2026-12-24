@@ -207,6 +207,14 @@ async function verifyDagDraft(win) {
       el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
     })()`);
   };
+  const choose = async (selector, index) => {
+    await click(selector);
+    await wait(`$(".crea-select-menu")?.querySelectorAll(".crea-select-option")[${index}]`);
+    const label = await evaluate(`$(".crea-select-menu").querySelectorAll(".crea-select-option")[${index}].textContent`);
+    await evaluate(`$(".crea-select-menu").querySelectorAll(".crea-select-option")[${index}].click()`);
+    await wait(`!$(".crea-select-menu")`);
+    await wait(`$(${JSON.stringify(selector)}).querySelector(".crea-select-value").textContent === ${JSON.stringify(label)}`);
+  };
   const back = async () => {
     const rect = await evaluate('$(".dag-back-button").getBoundingClientRect().toJSON()');
     const point = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
@@ -222,7 +230,7 @@ async function verifyDagDraft(win) {
   await wait('$(".dag-resource-row") && $(\'[data-view="dag"]\').getAttribute("aria-selected") === "true"');
   await click('.dag-toolbar-group button');
   await wait('$(".dag-dirty") && $(".dag-validation-pill.is-invalid")');
-  const gap = await evaluate('$(".dag-node:last-child").offsetLeft - $(".dag-node:first-of-type").offsetLeft - $(".dag-node:first-of-type").offsetWidth');
+  const gap = await evaluate('$(".dag-node:last-of-type").offsetLeft - $(".dag-node:first-of-type").offsetLeft - $(".dag-node:first-of-type").offsetWidth');
   assert.ok(gap >= 48, '新增节点没有预留连线空间');
   await click('.dag-resource-row');
   await wait('$(".confirm-dialog[open] .btn-accent")?.disabled');
@@ -230,23 +238,32 @@ async function verifyDagDraft(win) {
   await wait('!$(".confirm-dialog") && document.querySelectorAll(".dag-node").length === 2');
   await edit('.dag-inspector .dag-form-section input', '草稿节点');
   await edit('.dag-inspector .dag-prompt-area', '读取上游输出并总结');
-  await edit('[aria-label="连接起点"]', await evaluate('$(".is-connector select").options[1].value'));
-  await edit('[aria-label="连接终点"]', await evaluate('$(".is-connector select").options[2].value'));
-  await click('.is-connector button');
-  await wait('$(".dag-edge") && $(".dag-notice")?.textContent.includes("草稿节点")');
-  const nodeIds = await evaluate('Array.from($(".is-connector select").options).slice(1).map(option => option.value)');
-  await edit('[aria-label="连接起点"]', nodeIds[1]);
-  await edit('[aria-label="连接终点"]', nodeIds[0]);
-  await click('.is-connector button');
+  await choose('[aria-label="连接起点"]', 1);
+  await choose('[aria-label="连接终点"]', 2);
+  await click('.is-connector > button:last-child');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const firstEdge = await evaluate(`({
+    from: $('[aria-label="连接起点"]').textContent,
+    to: $('[aria-label="连接终点"]').textContent,
+    notice: $(".dag-notice")?.textContent || "",
+    validation: $(".dag-validation-pill")?.textContent || "",
+    edges: document.querySelectorAll(".dag-edge").length
+  })`);
+  if (!firstEdge.edges || !firstEdge.notice.includes('草稿节点')) {
+    throw new Error('连线未生成 ' + JSON.stringify(firstEdge));
+  }
+  await choose('[aria-label="连接起点"]', 2);
+  await choose('[aria-label="连接终点"]', 1);
+  await click('.is-connector > button:last-child');
   await wait('$(".dag-edge.is-conflict") && $(".dag-notice")?.textContent.includes("形成环路")');
   assert.equal(await evaluate('document.querySelectorAll(".dag-edge").length'), 1, '成环连线不应写入草稿');
   await evaluate('$(".dag-edge-hit").dispatchEvent(new MouseEvent("click", { bubbles: true }))');
   await wait('$(".dag-edge.is-selected") && $(".dag-edge-selection button")');
   await click('.dag-edge-selection button');
   await wait('!$(".dag-edge") && $(".dag-notice")?.textContent.includes("已断开连线")');
-  await edit('[aria-label="连接起点"]', nodeIds[0]);
-  await edit('[aria-label="连接终点"]', nodeIds[1]);
-  await click('.is-connector button');
+  await choose('[aria-label="连接起点"]', 1);
+  await choose('[aria-label="连接终点"]', 2);
+  await click('.is-connector > button:last-child');
   await wait('$(".dag-edge") && $(".dag-notice")?.textContent.includes("已连接")');
   await back();
   await wait('$(".confirm-dialog[open]")');
@@ -258,7 +275,7 @@ async function verifyDagDraft(win) {
     await click('.dag-resource-row');
     await click('.confirm-dialog .btn-accent');
     await wait('$(".dag-notice")?.textContent.includes("保存失败") && !$(".confirm-dialog")');
-    assert.ok(await evaluate('Boolean($(".dag-dirty") && $(".dag-edge") && $(".dag-node:last-child strong").textContent === "草稿节点")'));
+    assert.ok(await evaluate('Boolean($(".dag-dirty") && $(".dag-edge") && $(".dag-node:last-of-type strong").textContent === "草稿节点")'));
   } finally {
     web.session.webRequest.onBeforeRequest(null);
   }
@@ -266,7 +283,7 @@ async function verifyDagDraft(win) {
   await click('.confirm-dialog .btn-accent');
   await wait('!$(".dag-dirty") && $(".dag-resource-row.is-selected")');
   await loadTemplate('未命名自由流程');
-  await wait('$(".dag-node:last-child strong")?.textContent === "草稿节点" && $(".dag-edge")');
+  await wait('$(".dag-node:last-of-type strong")?.textContent === "草稿节点" && $(".dag-edge")');
   await edit('.dag-task-dock textarea', '草稿不可启动');
   await wait('$(".dag-dock-primary button:enabled")');
   await evaluate('Array.from(document.querySelectorAll(".dag-dock-secondary button")).find(button => button.textContent.includes("试运行预检")).click()');
@@ -298,11 +315,59 @@ async function verifyDagDraft(win) {
   await click('[data-view="dag"]');
   await loadTemplate('未命名自由流程');
   await wait('$(".dag-node:first-of-type strong")?.textContent === "保存后退出"');
+
+  // 保存响应落后于草稿编辑：保留新提示词、节点位置和未保存状态；待保存后离开请求不能丢弃新编辑。
+  const originalVersion = await evaluate('$(".dag-version-pill").textContent');
+  await edit('.dag-inspector .dag-form-section input', '本次已提交的节点');
+  await evaluate(`(() => {
+    const realFetch = window.fetch;
+    window.__dagSaveRestore = () => { window.fetch = realFetch; };
+    window.fetch = async (...args) => {
+      const response = await realFetch(...args);
+      if (args[1]?.method === 'PUT' && new URL(String(args[0])).pathname.includes('/orchestration/dags/')) {
+        await new Promise(resolve => { window.__dagReleaseSaveResponse = resolve; });
+      }
+      return response;
+    };
+  })()`);
+  try {
+    await click('.dag-topbar-actions .dag-button');
+    await wait('window.__dagReleaseSaveResponse && $(".dag-topbar-actions .dag-button").disabled');
+    await edit('.dag-inspector .dag-form-section input', '保存期间的新节点');
+    await edit('.dag-inspector .dag-prompt-area', '保存期间的新提示词');
+    const beforeDrag = await evaluate('$(".dag-node.is-selected").style.left');
+    await evaluate(`(() => {
+      const node = $(".dag-node.is-selected");
+      const viewport = $(".dag-canvas-viewport");
+      const rect = node.getBoundingClientRect();
+      const point = { clientX: rect.x + 20, clientY: rect.y + 20, pointerId: 1, button: 0, bubbles: true };
+      node.dispatchEvent(new PointerEvent('pointerdown', point));
+      const next = { ...point, clientX: point.clientX + 80, clientY: point.clientY + 45 };
+      viewport.dispatchEvent(new PointerEvent('pointermove', next));
+      viewport.dispatchEvent(new PointerEvent('pointerup', next));
+    })()`);
+    await wait(`$(".dag-node.is-selected").style.left !== ${JSON.stringify(beforeDrag)}`);
+    const editedPosition = await evaluate('$(".dag-node.is-selected").style.left');
+    await click('[data-view="orchestrator"]');
+    await evaluate('window.__dagReleaseSaveResponse()');
+    await wait('$(".dag-notice")?.textContent.includes("保存期间的修改已保留") && !$(".dag-topbar-actions .dag-button").disabled');
+    assert.ok(await evaluate(`Boolean($(".dag-dirty") && $(".dag-studio") && $(".dag-version-pill").textContent !== ${JSON.stringify(originalVersion)} && $(".dag-node.is-selected strong").textContent === "保存期间的新节点" && $(".dag-prompt-area").value === "保存期间的新提示词" && $(".dag-node.is-selected").style.left === ${JSON.stringify(editedPosition)})`));
+  } finally {
+    await evaluate('(() => { window.__dagSaveRestore?.(); window.__dagReleaseSaveResponse?.(); delete window.__dagSaveRestore; delete window.__dagReleaseSaveResponse; })()');
+  }
+  // 基线必须推进到刚保存的版本：再次保存不得发生版本冲突，重开后才是新草稿内容。
+  await click('.dag-topbar-actions .dag-button');
+  await wait('!$(".dag-dirty") && $(".dag-notice")?.textContent.includes("已保存")');
+  await back();
+  await wait('!$(".dag-studio")');
+  await click('[data-view="dag"]');
+  await loadTemplate('未命名自由流程');
+  await wait('$(".dag-node:first-of-type strong")?.textContent === "保存期间的新节点" && $(".dag-prompt-area").value === "保存期间的新提示词"');
   await loadTemplate('产品研发团队');
   await wait('document.querySelectorAll(".dag-node").length > 2');
   win.setContentSize(666, 454);
   await wait('innerWidth === 666 && $(".dag-studio.is-inspector-collapsed")');
-  await click('.dag-node:last-child .dag-node-main');
+  await click('.dag-node:last-of-type .dag-node-main');
   await new Promise(resolve => setTimeout(resolve, 400));
   await wait('$(".dag-focus-node").matches(":enabled")');
   assert.ok(await evaluate('(() => { const r = $(".dag-focus-node").getBoundingClientRect(); return !!document.elementFromPoint(r.x + 6, r.y + 8)?.closest(".dag-focus-node"); })()'));

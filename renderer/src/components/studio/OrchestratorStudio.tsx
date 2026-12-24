@@ -6,6 +6,7 @@
  * - 右栏：属性检查器（双向同步编排配置）与三泳道轨迹 / 实时输出 / Diff & Checkpoint 回滚抽屉
  */
 
+import { Select } from "../ui/Select";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UsageBadge } from "../UsageBadge";
 import { ConfirmDialog } from "../ConfirmDialog";
@@ -951,18 +952,18 @@ export const OrchestratorStudio: React.FC = () => {
           ) : (
             <>
               {sessionWorkflows.length > 1 && (
-                <select
+                <Select
                   aria-label="选择观测的流水线实例"
                   className="studio-run-select"
                   value={observedRun?.id ?? ""}
                   onChange={(e) => setSelectedRunId(e.target.value)}
                 >
                   {sessionWorkflows.map((run) => (
-                    <option key={run.id} value={run.id}>
+                    <Select.Option key={run.id} value={run.id}>
                       [{resolveWorkflowStatusMeta(run.status, run.haltReason).label}] {run.prompt.slice(0, 22)}
-                    </option>
+                    </Select.Option>
                   ))}
-                </select>
+                </Select>
               )}
               {!hasActiveWorkflow && (
                 <button
@@ -1727,18 +1728,18 @@ export const OrchestratorStudio: React.FC = () => {
             <div className="form-grid">
               <label className="form-field">
                 <span className="form-label">执行模式</span>
-                <select
+                <Select
                   className="form-select"
                   value={quickMode}
                   disabled={startingRun}
                   onChange={(e) => { setMissingRoles([]); setQuickMode(e.target.value as WorkflowRunMode); }}
                 >
                   {WORKFLOW_MODE_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
+                    <Select.Option key={opt.id} value={opt.id}>
                       {opt.label} — {opt.description}
-                    </option>
+                    </Select.Option>
                   ))}
-                </select>
+                </Select>
               </label>
               <label className="form-field">
                 <span className="form-label">任务需求描述</span>

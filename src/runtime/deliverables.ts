@@ -4,18 +4,27 @@ import { open } from 'node:fs/promises';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import {
   classifyExternalFilePath,
+  fileInfo,
   isAbsoluteDeliverablePath,
-  resolveSessionFile,
+  sessionFileTarget,
+  workspacePath,
+  within,
 } from '../platform/paths.ts';
 import type {
   DeliverableContext,
   DeliverableErrorReason,
   DeliverableInfo,
+  DeliverableKind,
   DeliverableResult,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
-import { isBareFileName, linkedAssistantContents, lookupMessageFileReference } from '../storage/message-file-lookup.ts';
+import {
+  isBareFileName,
+  linkedAssistantContents,
+  lookupMessageFileReference,
+  messageDirectoryContexts,
+} from '../storage/message-file-lookup.ts';
 import { sessionFiles } from '../storage/session-files.ts';
 import { mentionedFiles } from '../storage/file-sources.ts';
 import {
@@ -171,9 +180,9 @@ function resolveSessionLookup(lookup: SessionFileLookupDetailed): string | undef
   }
 }
 
-function resolveCatalogSessionFile(store: Store, home: string, sessionId: string, input: string) {
+function lookupCatalogSessionFile(store: Store, home: string, sessionId: string, input: string) {
   if (!isSessionFileLookupInput(input)) return undefined;
-  return resolveSessionLookup(lookupSessionFileDetailed(sessionFiles(store, home, sessionId), input));
+  return lookupSessionFileDetailed(sessionFiles(store, home, sessionId), input);
 }
 
 function isSessionFileLookup(value: unknown): value is SessionFileLookupDetailed {
@@ -222,8 +231,164 @@ function throwMissingError(
   });
 }
 
-function resolveMessageBinding(store: Store, sessionId: string, input: string, context?: DeliverableContext) {
-  if (!context) return { effectiveInput: input, boundFromMessage: false };
+export interface ResolvedDeliverable {
+  target: string;
+  stat: NonNullable<ReturnType<typeof fileInfo>>;
+  kind: DeliverableKind;
+  referencePath?: string;
+  externalGrantId?: string;
+  externalReadOnly?: boolean;
+}
+
+type EntryStat = NonNullable<ReturnType<typeof fileInfo>>;
+
+interface SessionRoot {
+  root: string;
+  kind: 'workspace' | 'exports' | 'worktree';
+  contextTurn: boolean;
+}
+
+interface RootMatch {
+  root: SessionRoot;
+  target: string;
+  stat: EntryStat;
+  kind: DeliverableKind;
+}
+
+type RootLookup =
+  | { status: 'found'; match: RootMatch }
+  | { status: 'ambiguous'; candidates: string[] }
+  | { status: 'denied'; error: ApiError }
+  | { status: 'missing' };
+
+interface PreparedResolution {
+  rootPath: string | null;
+  roots: SessionRoot[];
+  effectiveInput: string;
+  boundFromMessage: boolean;
+  directoryContexts: string[];
+}
+
+/** 仅信任本会话受管工作树记录，并再次按应用数据目录逐段校验软链接与边界。 */
+function sessionWorktreeRoots(
+  store: Store,
+  home: string,
+  sessionId: string,
+  turnId: string | undefined,
+): SessionRoot[] {
+  const pool = resolve(join(home, 'worktrees', sessionId));
+  let rows: Array<{ parent_turn_id?: unknown; worktree_path?: unknown }>;
+  try {
+    rows = store.db.prepare(
+      'SELECT parent_turn_id,worktree_path FROM agent_tasks WHERE session_id=? AND worktree_path IS NOT NULL',
+    ).all(sessionId) as Array<{ parent_turn_id?: unknown; worktree_path?: unknown }>;
+  } catch {
+    return [];
+  }
+  const roots: SessionRoot[] = [];
+  for (const row of rows) {
+    if (typeof row.worktree_path !== 'string' || !row.worktree_path) continue;
+    const absolute = resolve(row.worktree_path.replaceAll('\\', '/'));
+    if (!within(pool, absolute) || comparableFilePath(absolute) === comparableFilePath(pool)) continue;
+    let validated: string;
+    try {
+      validated = workspacePath(home, relative(home, absolute), false);
+    } catch {
+      // 工作树已被清理或存在链接/越界时不作为可访问候选。
+      continue;
+    }
+    const stat = fileInfo(validated);
+    if (!stat?.isDirectory()) continue;
+    roots.push({
+      root: validated,
+      kind: 'worktree',
+      contextTurn: Boolean(turnId) && row.parent_turn_id === turnId,
+    });
+  }
+  return roots;
+}
+
+function sessionRoots(
+  store: Store,
+  home: string,
+  sessionId: string,
+  rootPath: string | null,
+  context: DeliverableContext | undefined,
+): SessionRoot[] {
+  const worktrees = sessionWorktreeRoots(store, home, sessionId, context?.turnId);
+  const roots: SessionRoot[] = [
+    ...worktrees.filter(root => root.contextTurn),
+    rootPath
+      ? { root: rootPath, kind: 'workspace' as const, contextTurn: false }
+      : { root: join(home, 'exports', sessionId), kind: 'exports' as const, contextTurn: false },
+    ...worktrees.filter(root => !root.contextTurn),
+  ];
+  const seen = new Set<string>();
+  return roots.filter(root => {
+    const key = comparableFilePath(root.root);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function findEntryInRoots(
+  roots: readonly SessionRoot[],
+  home: string,
+  sessionId: string,
+  input: string,
+  options: { filesOnly?: boolean } = {},
+): RootLookup {
+  const matches: RootMatch[] = [];
+  let denied: ApiError | undefined;
+  const absolute = isAbsoluteDeliverablePath(input);
+  for (const root of roots) {
+    if (absolute && !within(root.root, resolve(input))) continue;
+    let target: string;
+    try {
+      target = root.kind === 'worktree'
+        ? workspacePath(root.root, input.replaceAll('\\', '/'), true)
+        : sessionFileTarget(root.kind === 'exports' ? null : root.root, home, sessionId, input);
+    } catch (error) {
+      if (error instanceof ApiError) {
+        if (!denied) denied = error;
+        continue;
+      }
+      throw error;
+    }
+    const stat = fileInfo(target);
+    if (!stat) continue;
+    if (comparableFilePath(target) === comparableFilePath(root.root)) continue;
+    if (stat.isFile()) {
+      matches.push({ root, target, stat, kind: 'file' });
+    } else if (stat.isDirectory() && !options.filesOnly) {
+      matches.push({ root, target, stat, kind: 'directory' });
+    }
+  }
+  if (!matches.length) return denied ? { status: 'denied', error: denied } : { status: 'missing' };
+  if (matches.length === 1) return { status: 'found', match: matches[0] };
+  const contextual = matches.filter(match => match.root.contextTurn);
+  if (contextual.length === 1) return { status: 'found', match: contextual[0] };
+  return { status: 'ambiguous', candidates: matches.map(match => match.target) };
+}
+
+function resolvedDeliverable(match: RootMatch): ResolvedDeliverable {
+  const referencePath = relative(match.root.root, match.target).replaceAll('\\', '/');
+  return {
+    target: match.target,
+    stat: match.stat,
+    kind: match.kind,
+    referencePath: referencePath || '.',
+  };
+}
+
+function resolveMessageBinding(
+  store: Store,
+  sessionId: string,
+  input: string,
+  context?: DeliverableContext,
+): { effectiveInput: string; boundFromMessage: boolean; directoryContexts: string[] } {
+  if (!context) return { effectiveInput: input, boundFromMessage: false, directoryContexts: [] };
   const lookup = lookupMessageFileReference(store, sessionId, context, input);
   if (lookup.status === 'ambiguous') {
     throw new DeliverableError(40901, '同一回复中存在多个同名文件，请选择具体路径', {
@@ -232,30 +397,150 @@ function resolveMessageBinding(store: Store, sessionId: string, input: string, c
     });
   }
   if (lookup.status === 'found') {
-    return { effectiveInput: lookup.path, boundFromMessage: true };
+    return { effectiveInput: lookup.path, boundFromMessage: true, directoryContexts: [] };
   }
-  return { effectiveInput: input, boundFromMessage: false };
+  if (lookup.status === 'not_bare') {
+    return { effectiveInput: input, boundFromMessage: false, directoryContexts: [] };
+  }
+  return {
+    effectiveInput: input,
+    boundFromMessage: false,
+    directoryContexts: messageDirectoryContexts(linkedAssistantContents(store, sessionId, context)),
+  };
 }
 
-export interface ResolvedDeliverable {
-  target: string;
-  stat: ReturnType<typeof resolveSessionFile>['stat'];
-  referencePath?: string;
-  externalGrantId?: string;
-  externalReadOnly?: boolean;
-}
-
-function resolvedDeliverable(
-  rootPath: string | null,
+function prepareResolution(
+  store: Store,
   home: string,
   sessionId: string,
-  file: ReturnType<typeof resolveSessionFile>,
-): ResolvedDeliverable {
-  const base = rootPath ?? join(home, 'exports', sessionId);
+  input: string,
+  context?: DeliverableContext,
+): PreparedResolution {
+  const session = store.session(sessionId);
+  const rootPath = store.workspace(session.workspaceId).rootPath;
+  const binding = resolveMessageBinding(store, sessionId, input, context);
   return {
-    ...file,
-    referencePath: relative(base, file.target).replaceAll('\\', '/'),
+    rootPath,
+    roots: sessionRoots(store, home, sessionId, rootPath, context),
+    ...binding,
   };
+}
+
+function findDirectoryContextMatch(
+  roots: readonly SessionRoot[],
+  home: string,
+  sessionId: string,
+  directories: readonly string[],
+  input: string,
+): RootLookup | undefined {
+  const matches = new Map<string, RootMatch>();
+  const candidates = new Set<string>();
+  for (const directory of directories) {
+    const separator = directory.endsWith('/') || directory.endsWith('\\') ? '' : '/';
+    const combined = directory + separator + input;
+    const lookup = findEntryInRoots(roots, home, sessionId, combined, { filesOnly: true });
+    if (lookup.status === 'found' && lookup.match.kind === 'file') {
+      matches.set(comparableFilePath(lookup.match.target), lookup.match);
+    } else if (lookup.status === 'ambiguous') {
+      for (const candidate of lookup.candidates) candidates.add(candidate);
+    }
+  }
+  for (const match of matches.values()) candidates.add(match.target);
+  if (candidates.size === 1 && matches.size === 1) {
+    return { status: 'found', match: [...matches.values()][0] };
+  }
+  if (candidates.size > 1) return { status: 'ambiguous', candidates: [...candidates] };
+  return undefined;
+}
+
+/** 先校验同轮目录组合与直接路径，再按需进入会话产物清单查找。 */
+function resolveBeforeCatalog(
+  prepared: PreparedResolution,
+  store: Store,
+  home: string,
+  sessionId: string,
+): ResolvedDeliverable | undefined {
+  const { roots, effectiveInput, boundFromMessage, directoryContexts, rootPath } = prepared;
+  const bare = isBareFileName(effectiveInput.trim());
+  // 回复明确给出的目录上下文优先于工作区根目录的同名文件，避免误开旧构建产物；
+  // 多个目录都能匹配时必须让用户选择。
+  if (!boundFromMessage && bare && directoryContexts.length) {
+    const combined = findDirectoryContextMatch(roots, home, sessionId, directoryContexts, effectiveInput.trim());
+    if (combined?.status === 'found') return resolvedDeliverable(combined.match);
+    if (combined?.status === 'ambiguous') {
+      throw new DeliverableError(40901, '同一轮任务中存在多个同名文件，请选择具体路径', {
+        reason: 'ambiguous',
+        candidates: combined.candidates,
+      });
+    }
+    // 回复已经给出明确的目录上下文，但目录中不存在该文件：不能静默回退到根目录或产物清单里的同名旧文件。
+    throw new DeliverableError(40401, '回复指定的目录中没有找到该文件，请重新选择', {
+      reason: 'unresolved',
+      canSelectFile: true,
+    });
+  }
+  const direct = findEntryInRoots(roots, home, sessionId, effectiveInput);
+  if (direct.status === 'found') return resolvedDeliverable(direct.match);
+  if (direct.status === 'ambiguous') {
+    throw new DeliverableError(40901, '会话中存在多个同名文件，请选择具体路径', {
+      reason: 'ambiguous',
+      candidates: direct.candidates,
+    });
+  }
+  if (direct.status === 'denied') throwBoundaryDenied(effectiveInput, home);
+  if (isAbsoluteDeliverablePath(effectiveInput)) {
+    const absolute = resolve(effectiveInput);
+    const insideSession = roots.some(root => within(root.root, absolute));
+    if (!insideSession) throwBoundaryDenied(effectiveInput, home);
+    throwMissingError(store, rootPath, home, sessionId, effectiveInput);
+  }
+  if (boundFromMessage) {
+    throwMissingError(store, rootPath, home, sessionId, effectiveInput);
+  }
+  return undefined;
+}
+
+function unresolvedOrMissing(
+  store: Store,
+  prepared: PreparedResolution,
+  home: string,
+  sessionId: string,
+): never {
+  if (isBareFileName(prepared.effectiveInput.trim())) {
+    throw new DeliverableError(40401, '未能确定文件位置', {
+      reason: 'unresolved',
+      canSelectFile: true,
+    });
+  }
+  throwMissingError(store, prepared.rootPath, home, sessionId, prepared.effectiveInput);
+}
+
+function resolveFromCatalog(
+  prepared: PreparedResolution,
+  store: Store,
+  home: string,
+  sessionId: string,
+  lookup: SessionFileLookupDetailed | undefined,
+): ResolvedDeliverable {
+  const resolvedPath = lookup ? resolveSessionLookup(lookup) : undefined;
+  if (!resolvedPath) unresolvedOrMissing(store, prepared, home, sessionId);
+  const currentRootPath = store.workspace(store.session(sessionId).workspaceId).rootPath;
+  if (currentRootPath !== prepared.rootPath) {
+    throw new DeliverableError(40901, '会话工作区已变动，请重新打开文件', { reason: 'changed' });
+  }
+  const baseRoot: SessionRoot = currentRootPath
+    ? { root: currentRootPath, kind: 'workspace', contextTurn: false }
+    : { root: join(home, 'exports', sessionId), kind: 'exports', contextTurn: false };
+  const match = findEntryInRoots([baseRoot], home, sessionId, resolvedPath, { filesOnly: true });
+  if (match.status === 'found') return resolvedDeliverable(match.match);
+  if (match.status === 'ambiguous') {
+    throw new DeliverableError(40901, '会话中存在多个同名文件，请选择具体路径', {
+      reason: 'ambiguous',
+      candidates: match.candidates,
+    });
+  }
+  if (match.status === 'denied') throwBoundaryDenied(resolvedPath, home);
+  return unresolvedOrMissing(store, prepared, home, sessionId);
 }
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
@@ -266,32 +551,16 @@ export function resolveDeliverable(
   input: string,
   context?: DeliverableContext,
 ): ResolvedDeliverable {
-  const session = store.session(sessionId);
-  const rootPath = store.workspace(session.workspaceId).rootPath;
-  const { effectiveInput, boundFromMessage } = resolveMessageBinding(store, sessionId, input, context);
-  let file: ReturnType<typeof resolveSessionFile>;
-  try {
-    file = resolveSessionFile(rootPath, home, sessionId, effectiveInput);
-  } catch (error) {
-    if (!(error instanceof ApiError)) throw error;
-    if (error.code === 40301) throwBoundaryDenied(effectiveInput, home);
-    if (error.code !== 40401) throw error;
-    if (boundFromMessage || isAbsoluteDeliverablePath(effectiveInput)) {
-      throwMissingError(store, rootPath, home, sessionId, effectiveInput);
-    }
-    const resolved = resolveCatalogSessionFile(store, home, sessionId, effectiveInput);
-    if (!resolved) {
-      if (isBareFileName(effectiveInput.trim())) {
-        throw new DeliverableError(40401, '未能确定文件位置', {
-          reason: 'unresolved',
-          canSelectFile: true,
-        });
-      }
-      throwMissingError(store, rootPath, home, sessionId, effectiveInput);
-    }
-    file = resolveSessionFile(rootPath, home, sessionId, resolved);
-  }
-  return resolvedDeliverable(rootPath, home, sessionId, file);
+  const prepared = prepareResolution(store, home, sessionId, input, context);
+  const resolved = resolveBeforeCatalog(prepared, store, home, sessionId);
+  if (resolved) return resolved;
+  return resolveFromCatalog(
+    prepared,
+    store,
+    home,
+    sessionId,
+    lookupCatalogSessionFile(store, home, sessionId, prepared.effectiveInput),
+  );
 }
 
 /**
@@ -306,41 +575,15 @@ export async function resolveDeliverableWithJobs(
   jobs: DeliverableLookupJobs,
   context?: DeliverableContext,
 ): Promise<ResolvedDeliverable> {
-  const session = store.session(sessionId);
-  const rootPath = store.workspace(session.workspaceId).rootPath;
-  const { effectiveInput, boundFromMessage } = resolveMessageBinding(store, sessionId, input, context);
-  let file;
-  try {
-    file = resolveSessionFile(rootPath, home, sessionId, effectiveInput);
-  } catch (error) {
-    if (!(error instanceof ApiError)) throw error;
-    if (error.code === 40301) throwBoundaryDenied(effectiveInput, home);
-    if (error.code !== 40401) throw error;
-    if (boundFromMessage || isAbsoluteDeliverablePath(effectiveInput)) {
-      throwMissingError(store, rootPath, home, sessionId, effectiveInput);
-    }
-    if (!isSessionFileLookupInput(effectiveInput)) {
-      throwMissingError(store, rootPath, home, sessionId, effectiveInput);
-    }
-    const lookedUp = await jobs.run({ type: 'deliverableLookup', sessionId, input: effectiveInput });
-    if (!isSessionFileLookup(lookedUp)) throw new Error('数据库工作线程返回了无效的产物查找结果');
-    const resolved = resolveSessionLookup(normalizeLookupResult(lookedUp));
-    if (!resolved) {
-      if (isBareFileName(effectiveInput.trim())) {
-        throw new DeliverableError(40401, '未能确定文件位置', {
-          reason: 'unresolved',
-          canSelectFile: true,
-        });
-      }
-      throwMissingError(store, rootPath, home, sessionId, effectiveInput);
-    }
-    const currentRootPath = store.workspace(store.session(sessionId).workspaceId).rootPath;
-    if (currentRootPath !== rootPath) {
-      throw new DeliverableError(40901, '会话工作区已变动，请重新打开文件', { reason: 'changed' });
-    }
-    file = resolveSessionFile(currentRootPath, home, sessionId, resolved);
+  const prepared = prepareResolution(store, home, sessionId, input, context);
+  const resolved = resolveBeforeCatalog(prepared, store, home, sessionId);
+  if (resolved) return resolved;
+  if (!isSessionFileLookupInput(prepared.effectiveInput)) {
+    return resolveFromCatalog(prepared, store, home, sessionId, undefined);
   }
-  return resolvedDeliverable(rootPath, home, sessionId, file);
+  const lookedUp = await jobs.run({ type: 'deliverableLookup', sessionId, input: prepared.effectiveInput });
+  if (!isSessionFileLookup(lookedUp)) throw new Error('数据库工作线程返回了无效的产物查找结果');
+  return resolveFromCatalog(prepared, store, home, sessionId, normalizeLookupResult(lookedUp));
 }
 
 const textLimit = 64 * 1024;
@@ -373,20 +616,30 @@ function officePreview(buffer: Buffer, ext: string, sheet?: string) {
   });
 }
 
-export async function inspectDeliverable(
-  { target, stat, referencePath, externalGrantId, externalReadOnly }: ResolvedDeliverable,
-  sheet?: string,
-): Promise<DeliverableInfo> {
-  const info: DeliverableInfo = {
+/** 只返回路径、类型、大小与时间等元数据，不读取文件内容。 */
+export function describeDeliverable({
+  target, stat, kind, referencePath, externalGrantId, externalReadOnly,
+}: ResolvedDeliverable): DeliverableInfo {
+  return {
     name: basename(target),
     path: target,
+    kind,
     ...(referencePath !== undefined ? { referencePath } : {}),
     ...(externalGrantId ? { externalGrantId } : {}),
     ...(externalReadOnly ? { externalReadOnly: true } : {}),
-    bytes: stat.size,
+    bytes: kind === 'directory' ? 0 : stat.size,
     modified: stat.mtimeMs,
     revision: deliverableFileRevision(stat),
   };
+}
+
+export async function inspectDeliverable(
+  resolved: ResolvedDeliverable,
+  sheet?: string,
+): Promise<DeliverableInfo> {
+  const { target, stat, kind } = resolved;
+  const info = describeDeliverable(resolved);
+  if (kind === 'directory') return info;
   const ext = extname(target).toLowerCase();
   const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);
   const pdf = ext === '.pdf';
@@ -395,6 +648,10 @@ export async function inspectDeliverable(
   const maxSize = image ? imageLimit : (pdf ? 12 : ext === '.csv' ? 1 : 8) * 1024 * 1024;
   if (!stat.size) return { ...info, notice: '这是一个空文件。' };
   if (video) return { ...info, video };
+  // 固件、镜像、动态库等二进制产物只展示元数据，不读取内容，也不自动运行。
+  if (/^\.(bin|elf|hex|uf2|img|rom|fw|efi|axf|out|srec|s19|mot|o|a|so|dylib|dll|wasm|dat|db|sqlite3?)$/iu.test(ext)) {
+    return info;
+  }
   if (image || pdf || office) {
     if (stat.size > maxSize) return { ...info, notice: '文件超过 ' + maxSize / 1048576 + ' MiB 的预览上限，可使用其他应用打开。' };
   } else if (!textType.test(ext)) return info;

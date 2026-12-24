@@ -42,7 +42,12 @@ test('超长会话（24 轮 × 250 个工具步）首屏受字节预算保护且
 
     // 2. 延后轮次统计准确（每轮 250 步，其中 5 步失败，共 500 条工具事件）
     const latestMeta = page.deferredActivityTurns['turn-24'];
-    assert.deepEqual(latestMeta, { totalSteps: 250, failedSteps: 5, totalEvents: 500 });
+    assert.deepEqual(latestMeta, {
+      totalSteps: 250,
+      failedSteps: 5,
+      totalEvents: 500,
+      capabilities: { mcps: [], engineSkills: [], coveredCallIds: [] },
+    });
 
     // 3. 通过 turnActivityPage 分批完整拉取某轮全部 500 条工具事件（250 步）
     const collected = [];

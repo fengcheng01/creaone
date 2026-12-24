@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
-import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import { agentCliEnvironment, cliCandidateEntries, resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import type { HarnessInfo, HarnessUpgradeInfo, HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
+import { classifyCliLaunchFailure, cliLaunchFailureDescription } from './cli-launch.ts';
 import { cliVersion } from './cli-version.ts';
 import { agentPackage } from './install.ts';
 
@@ -58,7 +59,18 @@ function registryUrl(packageName: string): string {
   return 'https://registry.npmjs.org/' + encoded;
 }
 
-function upgradePlan(h: HarnessInfo, packageName: string | null) {
+export interface HarnessUpgradePlan {
+  method: 'npm' | 'brew' | 'native';
+  command: string;
+  url?: string;
+  formula?: string;
+  formulaType?: 'formula' | 'cask';
+}
+
+export function detectHarnessUpgradePlan(
+  h: Pick<HarnessInfo, 'id' | 'executablePath'>,
+  packageName: string | null,
+): HarnessUpgradePlan | null {
   const path = h.executablePath;
   if (!path || h.id.startsWith('acp-')) return null;
   const normalized = path.replaceAll('\\', '/');
@@ -71,7 +83,7 @@ function upgradePlan(h: HarnessInfo, packageName: string | null) {
     if (!formula || !normalized.includes('/' + formula + '/')) return null;
     const type = normalized.includes('/Caskroom/') ? 'cask' : 'formula';
     return { method: 'brew', command: 'brew upgrade --' + type + ' ' + formula,
-      url: 'https://formulae.brew.sh/api/' + type + '/' + formula + '.json' };
+      url: 'https://formulae.brew.sh/api/' + type + '/' + formula + '.json', formula, formulaType: type };
   }
   if (h.id === 'antigravity') return { method: 'native', command: 'agy update' };
   if (h.id === 'qoder') return { method: 'native', command: 'qoder update' };
@@ -79,6 +91,74 @@ function upgradePlan(h: HarnessInfo, packageName: string | null) {
   if (h.id === 'claude-code') return { method: 'native', command: 'claude update' };
   if (h.id === 'opencode') return { method: 'native', command: 'opencode upgrade' };
   return null;
+}
+
+function npmPackagePath(path: string, packageName: string) {
+  const normalized = path.replaceAll('\\', '/');
+  const marker = '/node_modules/' + packageName + '/';
+  const at = normalized.indexOf(marker);
+  return at < 0 ? null : normalized.slice(0, at + '/node_modules/'.length + packageName.length);
+}
+
+function sameUpgradeChannel(
+  originalPath: string,
+  verifiedPath: string,
+  plan: HarnessUpgradePlan,
+  packageName: string | null,
+  npmRoot: string | null,
+) {
+  const original = originalPath.replaceAll('\\', '/');
+  const verified = verifiedPath.replaceAll('\\', '/');
+  if (plan.method === 'npm') {
+    if (!packageName) return false;
+    if (npmRoot) {
+      const root = npmRoot.replaceAll('\\', '/').replace(/\/$/u, '');
+      if (process.platform === 'win32' && /\.cmd$/iu.test(verified)) {
+        return verified.startsWith(root + '/') && !verified.slice(root.length + 1).includes('/');
+      }
+      return verified.startsWith(root + '/') && verified.includes('/node_modules/' + packageName + '/');
+    }
+    return npmPackagePath(original, packageName) !== null &&
+      npmPackagePath(original, packageName) === npmPackagePath(verified, packageName);
+  }
+  if (plan.method === 'brew') {
+    const root = plan.formulaType === 'cask' ? '/Caskroom/' : '/Cellar/';
+    const marker = root + plan.formula + '/';
+    const originalAt = original.indexOf(marker);
+    const verifiedAt = verified.indexOf(marker);
+    return originalAt >= 0 && verifiedAt >= 0 && original.slice(0, originalAt) === verified.slice(0, verifiedAt);
+  }
+  return original === verified;
+}
+
+function stableUpgradeExecutablePath(harness: HarnessInfo, plan: HarnessUpgradePlan) {
+  if (!harness.executablePath || plan.method !== 'brew') return harness.executablePath ?? '';
+  let target: string;
+  try {
+    target = realpathSync.native(harness.executablePath);
+  } catch {
+    return '';
+  }
+  const normalized = target.replaceAll('\\', '/');
+  const marker = (plan.formulaType === 'cask' ? '/Caskroom/' : '/Cellar/') + plan.formula + '/';
+  const at = normalized.indexOf(marker);
+  if (at < 0) return '';
+  const prefix = normalized.slice(0, at);
+  const name = normalized.slice(normalized.lastIndexOf('/') + 1);
+  if (!name) return '';
+  const candidates = [
+    `${prefix}/bin/${name}`,
+    ...cliCandidateEntries(name, process.env),
+  ];
+  for (const candidate of candidates) {
+    if (/\/(?:Cellar|Caskroom)\//u.test(candidate.replaceAll('\\', '/'))) continue;
+    try {
+      if (realpathSync.native(candidate) === target) return candidate;
+    } catch {
+      // 继续寻找仍在 PATH 中且指向已验证目标的稳定渠道入口。
+    }
+  }
+  return '';
 }
 
 function releaseUrl(packageName: string | null) {
@@ -107,7 +187,7 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
     const packageName = agentPackage(id);
     if (!packageName && id !== 'antigravity' && id !== 'zcode') continue;
     const currentVersion = cliVersion(h.version);
-    const plan = upgradePlan(h, packageName);
+    const plan = detectHarnessUpgradePlan(h, packageName);
     const base = { id: h.id, name: h.name, currentVersion, packageName, hasUpdate: false, canUpgrade: false,
       latestVersion: null, upgradeCommand: null };
     if (!currentVersion || id === 'zcode') {
@@ -134,13 +214,14 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
 // 升级时重新判定安装渠道，命令及参数只从本地固定清单产生，不接受客户端命令或远端版本作为参数。
 export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprobe: () => Promise<HarnessInfo>) {
   const [info] = await checkHarnessUpdates([h], signal);
-  const plan = info && upgradePlan(h, info.packageName);
+  const plan = info && detectHarnessUpgradePlan(h, info.packageName);
   if (!info?.canUpgrade || !plan || !info.latestVersion || !h.executablePath) {
     throw new ApiError(40001, info?.note || '当前没有可一键升级的版本，请重新检查');
   }
   const [bin, ...args] = plan.command.split(' ');
   const executable = plan.method === 'native' ? h.executablePath : resolveCliExecutable(bin);
   if (!executable) throw new ApiError(40001, '未找到 ' + bin + '，请检查原安装渠道');
+  let npmRoot: string | null = null;
   if (plan.method === 'npm') {
     const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
       agentCliEnvironment(process.env));
@@ -163,19 +244,72 @@ export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprob
       }
     }
     if (prefix.exitCode !== 0 || !root || !matches) throw new ApiError(40001, '当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道');
+    npmRoot = root;
   }
   const execArgs = plan.method === 'npm' ? [...args, '--ignore-scripts'] : args;
-  const result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
-    agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
-  const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
-  if (result.timedOut || result.exitCode !== 0) {
-    throw new ApiError(50001, result.timedOut ? '升级超时，请重新检查版本' : '升级失败：' + (output || result.exitCode));
+  let result;
+  try {
+    result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
+      agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
+  } catch (error) {
+    signal.throwIfAborted();
+    const failure = classifyCliLaunchFailure({ error }) ?? {
+      kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
+    };
+    throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
   }
-  const harness = await reprobe();
+  const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
+  if (result.timedOut) throw new ApiError(50001, '升级超时，请重新检查版本');
+  if (result.exitCode !== 0) {
+    const failure = classifyCliLaunchFailure(result);
+    if (failure && failure.kind !== 'unknown') {
+      throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
+    }
+    throw new ApiError(50001, '升级失败：' + (output || result.exitCode));
+  }
+  if (plan.method === 'npm') {
+    const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
+      agentCliEnvironment(process.env));
+    npmRoot = prefix.exitCode === 0
+      ? prefix.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).at(-1) ?? npmRoot
+      : npmRoot;
+  }
+  let harness: HarnessInfo;
+  try {
+    harness = await reprobe();
+  } catch (error) {
+    signal.throwIfAborted();
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ApiError(50001, '升级命令已完成，但升级后启动检查失败：' + detail);
+  }
+  const sameChannel = Boolean(harness.executablePath) &&
+    sameUpgradeChannel(h.executablePath, harness.executablePath!, plan, info.packageName, npmRoot);
+  const healthyFallback = harness.available && Boolean(harness.executablePath) &&
+    !sameChannel && harness.executablePath !== h.executablePath;
+  const fallbackNote = healthyFallback
+    ? `原渠道升级未生效，但另一入口仍可用：${harness.executablePath}` +
+      (harness.version ? `（${harness.version}）` : '')
+    : '';
+  if (harness.available === false) {
+    throw new ApiError(50001, '升级后启动检查失败（原渠道）：' +
+      (harness.reason || '升级后的入口无法启动') +
+      (healthyFallback ? `。${fallbackNote}` : ''));
+  }
+  if (!sameChannel) {
+    throw new ApiError(50001, fallbackNote || '升级后运行了另一份安装入口，无法确认原渠道升级成功');
+  }
   const version = cliVersion(harness.version);
   if (!version || compareVersions(version, info.latestVersion) < 0) {
-    throw new ApiError(50001, '升级后仍未检测到目标版本 ' + info.latestVersion + '，请核对实际启动路径和安装渠道');
+    throw new ApiError(50001,
+      '升级后原渠道仍未检测到目标版本 ' + info.latestVersion +
+      (harness.version ? '（实际启动版本 ' + harness.version + '）' : '') +
+      '，入口为 ' + (harness.executablePath || h.executablePath) +
+      (healthyFallback ? `；${fallbackNote}` : ''));
   }
   const installed: HarnessInstallResult = { installed: true, command: plan.command, output, executablePath: harness.executablePath };
-  return { result: installed, harness };
+  return {
+    result: installed,
+    harness,
+    configuredExecutablePath: stableUpgradeExecutablePath(harness, plan),
+  };
 }
