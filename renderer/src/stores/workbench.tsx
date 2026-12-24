@@ -4569,7 +4569,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
       // 只在用户主动发送的纯文本任务上做本地规则初筛。附件、快捷重试/续跑、Worker 回复和运行报告不会触发另一次编排。
       // 普通消息未命中时继续原有发送流程，不增加模型分类调用。
-      if (!isolated && trimmedContent && currentDrafts.length === 0) {
+      // 显式选择 Skill 时首版直接走普通会话，避免自动编排只拿文本、静默丢弃本轮已选技能。
+      if (!isolated && !selectedSkillAtSend && trimmedContent && currentDrafts.length === 0) {
         const messageId = crypto.randomUUID();
         const trigger = await apiClient.checkDagTrigger(targetSessionId, messageId, content).catch(() => null);
         if (trigger && ["started", "already_claimed", "in_progress"].includes(trigger.action)) {

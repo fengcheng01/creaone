@@ -6,41 +6,47 @@ import { ApiError } from '../shared/errors.ts';
 export const UI_DESIGN_PLUGIN_ID = 'ui-design-craft';
 export const SKILL_PROMPT_BUDGET_CHARS = 32_000;
 
-const uiTargetZh = '(?:页面|页|界面|组件|弹窗|对话框|表单|侧栏|导航栏|按钮|图标|图表|卡片|列表|工作台|布局|间距|圆角|动效|主题|字体|视觉|样式|外观|交互|配色)';
-const uiTargetEn = '(?:ui|ux|page|screen|dashboard|component|modal|dialog|form|sidebar|navbar|button|card|layout|theme|typography|icon|chart)';
+const uiTargetZhBody = '页面|(?:设置|登录|注册|首页|主页|详情|列表|管理|仪表盘|后台|前台|个人中心)页|界面|组件|弹窗|对话框|表单|侧栏|导航栏|按钮|图标|图表|卡片|列表|工作台|布局|间距|圆角|动效|主题|字体|视觉|样式|外观|交互|配色|\\bUI\\b|\\bUX\\b';
+const uiTargetEnBody = 'ui|ux|page|screen|dashboard|component|modal|dialog|form|sidebar|navbar|button|card|layout|theme|typography|icon|chart';
+const uiTargetZh = '(?:' + uiTargetZhBody + ')';
+const uiTargetEn = '(?:' + uiTargetEnBody + ')';
 const creationActionZh = '(?:创建|新建|新增|实现|搭建|开发|制作|做|写)';
 const creationActionEn = '(?:build|create|make|implement|develop)';
 const visualDesignActionZh = '(?:设计|重构|改版|改造|美化|精修|打磨|重做)';
 const visualDesignActionEn = '(?:design|redesign|refactor|restyle|polish|beautify)';
 const genericUiActionZh = '(?:调整|优化|改进|提升|统一|清理|检查|审查|评审|验收|修复)';
 const genericUiActionEn = '(?:adjust|improve|refresh|clean[- ]?up|review|audit|inspect|check|fix)';
-const clauseGap = '[^。！？，,；;.\\n]{0,24}';
+const clauseGap = '(?:(?!并且|同时|以及|然后|接着|并|且|而|但)[^。！？，,；;.\\n]){0,16}';
+const englishTargetModifier = '(?:\\s+[a-z][a-z0-9-]{0,14}){0,4}\\s+';
 function actionTargetPairs(actionZh: string, actionEn: string): RegExp[] {
   return [
     new RegExp(actionZh + clauseGap + uiTargetZh, 'iu'),
     new RegExp(uiTargetZh + clauseGap + actionZh, 'iu'),
-    new RegExp('\\b' + actionEn + '\\b' + clauseGap + '\\b' + uiTargetEn + '\\b', 'iu'),
-    new RegExp('\\b' + uiTargetEn + '\\b' + clauseGap + '\\b' + actionEn + '\\b', 'iu'),
+    new RegExp('\\b' + actionEn + '\\b' + englishTargetModifier + '\\b' + uiTargetEn + '\\b', 'iu'),
+    new RegExp('\\b' + uiTargetEn + '\\b(?:\\s+(?:needs?|requires?|to\\s+be|should\\s+be|must\\s+be))?(?:\\s+(?:a|an|the))?\\s+\\b' + actionEn + '\\b', 'iu'),
   ];
 }
 const creationActionPairs = actionTargetPairs(creationActionZh, creationActionEn);
 const visualDesignActionPairs = actionTargetPairs(visualDesignActionZh, visualDesignActionEn);
-const genericUiPairs = [
-  new RegExp(genericUiActionZh + clauseGap + uiTargetZh, 'iu'),
-  new RegExp(uiTargetZh + clauseGap + genericUiActionZh, 'iu'),
-  new RegExp('\\b' + genericUiActionEn + '\\b' + clauseGap + '\\b' + uiTargetEn + '\\b', 'iu'),
-  new RegExp('\\b' + uiTargetEn + '\\b' + clauseGap + '\\b' + genericUiActionEn + '\\b', 'iu'),
-];
+const genericUiPairs = actionTargetPairs(genericUiActionZh, genericUiActionEn);
 const strongUiDesign = /(?:用户界面|界面设计|界面视觉|界面样式|界面布局|界面美化|界面精修|界面重构|界面改版|界面评审|界面审查|界面优化|视觉设计|视觉风格|视觉层次|视觉降噪|样式设计|样式优化|样式精修|样式重构|排版|设计系统|交互设计|交互优化|配色|可访问性|设计稿|设计语言|视觉验收|visual\s+design|design\s+system|typography|accessibility|design\s+tokens?)/iu;
 const aestheticIntent = /(?:精致|高级感|质感|美观|好看|塑料感|廉价)/iu;
 const aestheticObject = /(?:页面|界面|组件|\bUI\b|\bUX\b|视觉|样式|前端|设计)/iu;
 const uiReview = /(?:评审|审查|验收|检查)[^。！？\n]{0,12}(?:界面|页面?|\bUI\b|\bUX\b)|(?:界面|页面?|\bUI\b|\bUX\b)[^。！？\n]{0,12}(?:评审|审查|验收|检查)|\b(?:review|audit|inspect)\b[^.\n]{0,24}\b(?:ui|ux|page|screen|component)\b|\b(?:ui|ux|page|screen|component)\b[^.\n]{0,24}\b(?:review|audit|inspect)\b/iu;
-const nonVisualConcern = /(?:权限|审批|业务逻辑|代码逻辑|登录接口|登录逻辑|认证|接口|\bAPI\b|数据库|安全漏洞|性能|加载速度|响应速度|查询耗时|后端|命令行|轮询|点击逻辑|状态逻辑|权限逻辑|permission|authentication|backend|business\s+logic|loading\s+speed|response\s+time|query\s+time)/iu;
-const nonVisualUiTarget = /(?:页面|页|界面|组件|弹窗|对话框|表单|按钮|列表|工作台|page|screen|dashboard|component|modal|dialog|form|button|list)[^。！？，,；;.\\n并]{0,8}(?:查询|登录|鉴权|权限|业务|状态|点击|接口|\bAPI\b|数据库|性能|加载速度|响应速度|查询耗时|逻辑|permission|backend|api|database|performance)/iu;
+// 视觉目标紧邻非视觉关切（权限、接口、查询、性能等）时，按业务/接口任务处理，不自动加载 UI Skill。
+// 分句后只在同一分句内判定，避免“build a dashboard and fix the backend API”被后半句拖累。
+const nonVisualZh = '(?:权限|审批|业务逻辑|代码逻辑|登录接口|登录逻辑|认证|鉴权|接口|查询|分页|数据库|性能|加载速度|响应速度|查询耗时|内存|并发|点击逻辑|状态逻辑|逻辑|业务|状态|校验)';
+const nonVisualEn = '(?:permissions?|authentication|authorization|auth|backend|business\\s+logic|loading\\s+speed|response\\s+time|query\\s+time|pagination|apis?|endpoints?|database|sql|queries|query|performance|logic|state|validation)';
+const nonVisualTargetZh = new RegExp(uiTargetZh + '[^。！？，,；;.\\n]{0,8}' + nonVisualZh, 'iu');
+const nonVisualTargetEn = new RegExp(
+  '\\b' + uiTargetEn + '\\b[^.!?;,\\n]{0,12}\\b' + nonVisualEn + '\\b' +
+  '|\\b' + nonVisualEn + '\\b\\s+(?:for|of|to|behind|used\\s+(?:by|for))\\s+(?:the\\s+|a\\s+|an\\s+|this\\s+|our\\s+)?\\b' + uiTargetEn + '\\b',
+  'iu'
+);
 const visualCraftCue = /(?:样式|视觉|布局|交互|外观|间距|配色|圆角|动效|字体|图标|主题|排版|可访问性|style|styling|visual|layout|spacing|color|motion|font|icon|theme|typography)/iu;
 const negatedActionZh = '(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|关注|检查|审查|评审|修复|改|动|碰|弄|换)';
 const negatedActionEn = '(?:chang(?:e|ing)|modif(?:y|ying)|touch(?:ing)?|redesign(?:ing)?|restyl(?:e|ing)|polish(?:ing)?|adjust(?:ing)?|alter(?:ing)?|improv(?:e|ing)|review(?:ing)?|audit(?:ing)?|inspect(?:ing)?|fix(?:ing)?)';
-const negatedTailZh = '(?:(?!(?:但|不过|而是|只|[，,。；;.!?\\n])).)*';
+const negatedTailZh = '(?:(?!(?:但|不过|而是|而|只|[，,。；;.!?\\n])).)*';
 const negatedTailEn = '(?:(?!(?:\\bbut\\b|\\binstead\\b|\\bwhile\\b|[,.!?;\\n])).)*';
 const negatedUiScope = new RegExp(
   '(?:(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|改|动|碰|弄|换))' +
@@ -58,16 +64,28 @@ function withoutNegatedUiScopes(value: string): string {
   return value.replace(negatedUiScope, ' ');
 }
 
+const clauseBoundary = /[。！？，,；;.!?\n]+|\s+(?:and|but|or|then|while|whereas)\s+|(?:并且|同时|以及|然后|接着|(?<![合兼吞])并|且|而|但)/iu;
+
+function splitClauses(value: string): string[] {
+  return value.split(clauseBoundary).map(part => part.trim()).filter(Boolean);
+}
+
+/** 单个分句是否在请求界面设计：动作与视觉对象需同句，且不能被同句的权限/接口/查询等业务关切覆盖。 */
+function clauseRequestsUiDesign(clause: string): boolean {
+  if (/(?:去\s*AI\s*味|\bde-?ai\s+ui\b)/iu.test(clause)) return true;
+  if (strongUiDesign.test(clause)) return true;
+  if (aestheticIntent.test(clause) && aestheticObject.test(clause)) return true;
+  const hasUiAction = creationActionPairs.some(pattern => pattern.test(clause)) ||
+    visualDesignActionPairs.some(pattern => pattern.test(clause)) ||
+    genericUiPairs.some(pattern => pattern.test(clause)) ||
+    uiReview.test(clause);
+  if (!hasUiAction) return false;
+  if (visualCraftCue.test(clause)) return true;
+  return !nonVisualTargetZh.test(clause) && !nonVisualTargetEn.test(clause);
+}
+
 function matchesUiTask(value: string): boolean {
-  if (/(?:去\s*AI\s*味|\bde-?ai\s+ui\b)/iu.test(value)) return true;
-  if (strongUiDesign.test(value)) return true;
-  if (aestheticIntent.test(value) && aestheticObject.test(value)) return true;
-  const uiTaskAllowed = !nonVisualConcern.test(value) || visualCraftCue.test(value) ||
-    !nonVisualUiTarget.test(value);
-  if (creationActionPairs.some(pattern => pattern.test(value)) && uiTaskAllowed) return true;
-  if (visualDesignActionPairs.some(pattern => pattern.test(value)) && uiTaskAllowed) return true;
-  if (!uiReview.test(value) && !genericUiPairs.some(pattern => pattern.test(value))) return false;
-  return uiTaskAllowed;
+  return splitClauses(value).some(clauseRequestsUiDesign);
 }
 
 /** 只有明确的界面创建、重构、视觉精修或 UI 评审才自动加载；不凭“代码”“前端”等宽泛词触发。 */

@@ -102,6 +102,7 @@ test('UI Skill 仅在明确的界面任务中自动触发，不因前端或普�
     '帮我做一个设置页面，界面更精致', '把设置页美化一下', '重构这个 React 组件的布局和视觉样式',
     '优化这个弹窗的间距和视觉层次', '评审这个界面的可访问性', 'redesign the settings page', 'review this UI',
     '创建一个设置页面', '实现登录页面', 'build a dashboard',
+    '新建仪表盘页面', '创建一个查询页面', 'create a query page', '请审查 UI 的配色',
     '不要改 UI，但需要创建设置页面', "don't change the UI, build a dashboard",
     '不要改 UI 但要创建页面', "don't touch the UI but build a dashboard",
     '创建一个登录页面并修复后端接口', "build a dashboard and fix the backend API",
@@ -113,6 +114,9 @@ test('UI Skill 仅在明确的界面任务中自动触发，不因前端或普�
     '不要改 UI，只修复后端登录接口', '不改页面样式，只处理接口',
     '不要改 UI 视觉风格', '不要修复按钮的可访问性', '重构这个组件的权限逻辑',
     '实现页面查询接口',
+    '请审查 UI 的权限逻辑', '实现分页查询', 'create an API for the dashboard',
+    '实现列表分页查询', '审查登录页的鉴权逻辑', '修复弹窗的关闭逻辑',
+    'implement an API for the settings page',
     "don't change the UI, only fix the backend login API", 'without changing the page, fix the permission logic',
     "don't fix UI accessibility",
   ]) assert.equal(shouldAutoActivateUiDesign(text), false, text);
@@ -331,6 +335,16 @@ test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选�
     turnId: disabled.turnId,
     skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],
   });
+  // 后台会话切回历史时，未加载提示必须来自落库轮次事件，而不是只依赖实时 SSE。
+  const persistedUnavailable = (await api('/sessions/' + session.id + '/events')).filter(event =>
+    event.type === 'skill_unavailable' && event.payload?.turnId === disabled.turnId);
+  assert.equal(persistedUnavailable.length, 1);
+  assert.equal(persistedUnavailable[0].role, 'system');
+  assert.deepEqual(persistedUnavailable[0].payload, {
+    sessionId: session.id,
+    turnId: disabled.turnId,
+    skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],
+  });
   await disabledStream.close();
 
   const plugin = await raw('/extensions/plugins/' + UI_DESIGN_PLUGIN_ID, 'PATCH', { enabled: false });
@@ -461,6 +475,15 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
     if (!unavailable) await new Promise(resolveDelay => setTimeout(resolveDelay, 20));
   }
   assert.deepEqual(unavailable?.data, {
+    sessionId: session.id,
+    turnId: denied.turnId,
+    skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],
+  });
+  const persistedDenied = (await api('/sessions/' + session.id + '/events')).filter(event =>
+    event.type === 'skill_unavailable' && event.payload?.turnId === denied.turnId);
+  assert.equal(persistedDenied.length, 1);
+  assert.equal(persistedDenied[0].role, 'system');
+  assert.deepEqual(persistedDenied[0].payload, {
     sessionId: session.id,
     turnId: denied.turnId,
     skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],

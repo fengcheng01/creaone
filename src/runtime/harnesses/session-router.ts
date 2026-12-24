@@ -1338,7 +1338,9 @@ export class SessionRouter {
     const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
     this.publish('turn_started', started, undefined, startedEventId);
     if (options.skillUnavailable.length) {
-      this.publish('skill_unavailable', { ...scope, skills: options.skillUnavailable });
+      const unavailable = { ...scope, skills: options.skillUnavailable };
+      const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
+      this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
     }
     try {
       request.handoffPrefix = await before();

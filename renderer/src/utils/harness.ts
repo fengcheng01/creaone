@@ -18,14 +18,38 @@ import type {
   SessionEventRecord,
   SessionHandoffOption,
   SessionStats,
+  StreamEvents,
   SceneType,
   WorkspaceKind
 } from "../types/contract.ts";
 import { isClaudeCodeInternalTranscriptMessage } from "../../../common/claude-transcript.ts";
 import { isWorkerApproval, settleEndedTurnApprovals } from "./approvals.ts";
 import { settleEndedTurnTraces } from "./chatUi.ts";
+import { formatSkillUnavailableMessage } from "./skillFeedback.ts";
 
 export { settleEndedTurnApprovals, settleEndedTurnTraces };
+
+const skillUnavailableReasons = new Set(["missing", "disabled", "plugin-disabled", "project-scope"]);
+
+type SkillUnavailableNotice = StreamEvents["skill_unavailable"]["skills"][number];
+
+/** 历史事件里的未加载技能提示同样来自结构化事件，不依赖实时 SSE 或模型转述。 */
+function normalizeSkillUnavailableNotices(value: unknown): SkillUnavailableNotice[] {
+  if (!Array.isArray(value)) return [];
+  const notices: SkillUnavailableNotice[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.id !== "string" || !item.id) continue;
+    if (typeof item.reason !== "string" || !skillUnavailableReasons.has(item.reason)) continue;
+    notices.push({
+      id: item.id,
+      ...(typeof item.name === "string" && item.name ? { name: item.name } : {}),
+      reason: item.reason as SkillUnavailableNotice["reason"]
+    });
+  }
+  return notices;
+}
 
 export function harnessResumeFallbackEntry(
   turnId: string,
@@ -1433,6 +1457,28 @@ export function projectEventsToChatEntries(
     if (ev.type === "harness_resume_fallback" && turnId) {
       const entry = { ...harnessResumeFallbackEntry(turnId, ev.createdAt), eventSeq: ev.seq };
       const turnIndex = entries.findIndex((item) => item.role === "assistant" && item.turnId === turnId);
+      if (turnIndex < 0) entries.push(entry);
+      else entries.splice(turnIndex, 0, entry);
+      continue;
+    }
+
+    if (ev.type === "skill_unavailable") {
+      const skills = normalizeSkillUnavailableNotices(p.skills);
+      if (!skills.length) continue;
+      const entry: ChatEntry = {
+        id: ev.id,
+        role: "system",
+        type: "skill_unavailable",
+        ...(turnId ? { turnId } : {}),
+        content: formatSkillUnavailableMessage(skills),
+        toolCalls: [],
+        approvals: [],
+        eventSeq: ev.seq,
+        createdAt: ev.createdAt
+      };
+      const turnIndex = turnId
+        ? entries.findIndex((item) => item.role === "assistant" && item.turnId === turnId)
+        : -1;
       if (turnIndex < 0) entries.push(entry);
       else entries.splice(turnIndex, 0, entry);
       continue;

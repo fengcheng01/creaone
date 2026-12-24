@@ -360,3 +360,49 @@ test("用户消息记录显式选择的 Skill，重试来源复用同一技能",
   assert.ok(assistant);
   assert.deepEqual(retry.get(assistant.id)?.skillIds, ["ui-skill"]);
 });
+
+test("历史投影把未加载 Skill 事件呈现为轮次内系统提示，实时 SSE 缺失时仍可见", () => {
+  const events = [
+    {
+      id: "u1", seq: 1, role: "user", type: "user_message",
+      payload: { turnId: "turn-1", content: "精修设置页", attachedFiles: [], attachments: [], skillIds: ["ui-craft"] },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "e1", seq: 2, role: "system", type: "turn_started",
+      payload: { sessionId: "s1", turnId: "turn-1", scene: "coding", modelId: "m", harnessId: "creaone-native" },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "e2", seq: 3, role: "system", type: "skill_unavailable",
+      payload: {
+        sessionId: "s1", turnId: "turn-1",
+        skills: [{ id: "ui-craft", name: "UI 设计与精修", reason: "disabled" }]
+      },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "a1", seq: 4, role: "assistant", type: "assistant_message",
+      payload: { turnId: "turn-1", content: "验收完成" }, createdAt: "2026-12-23T01:00:01Z"
+    }
+  ];
+  const entries = projectEventsToChatEntries(events, []);
+  const notice = entries.find((entry) => entry.type === "skill_unavailable");
+  assert.ok(notice);
+  assert.equal(notice.role, "system");
+  assert.equal(notice.turnId, "turn-1");
+  assert.equal(notice.content, "技能未加载：UI 设计与精修（已在设置中禁用）");
+  const assistantIndex = entries.findIndex((entry) => entry.role === "assistant");
+  const noticeIndex = entries.indexOf(notice);
+  assert.ok(noticeIndex >= 0 && noticeIndex < assistantIndex);
+
+  // 非法/缺失原因不产生空提示，避免污染历史。
+  const invalid = projectEventsToChatEntries([
+    {
+      id: "e3", seq: 1, role: "system", type: "skill_unavailable",
+      payload: { sessionId: "s1", turnId: "turn-1", skills: [{ id: "x", reason: "bogus" }] },
+      createdAt: "2026-12-23T01:00:00Z"
+    }
+  ], []);
+  assert.equal(invalid.length, 0);
+});

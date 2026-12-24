@@ -758,7 +758,9 @@ export class AgentLoop {
         userText: content,
       });
       if (skillPrompt.unavailable.length) {
-        this.publish('skill_unavailable', { ...scope, skills: skillPrompt.unavailable });
+        const unavailable = { ...scope, skills: skillPrompt.unavailable };
+        const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
+        this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
       }
       const model = this.models.connect(selection);
       let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
