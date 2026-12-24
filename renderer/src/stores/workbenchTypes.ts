@@ -188,6 +188,7 @@ export interface WorkbenchContextValue {
     mode: "resume" | "history";
   }) => Promise<ExternalSessionImportResult | null>;
   renameSession: (sessionId: string, title: string) => Promise<Session | null>;
+  togglePinSession: (sessionId: string) => Promise<Session | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   switchScene: (scene: SceneType) => Promise<void>;
   switchPermissionMode: (mode: PermissionMode) => Promise<void>;

@@ -119,7 +119,9 @@ function promptExcerpt(value: string | null): string {
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
-  's.permission_mode AS permissionMode, s.prefer_work_browser AS preferWorkBrowser, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
+  's.permission_mode AS permissionMode, s.prefer_work_browser AS preferWorkBrowser, ' +
+  's.pinned AS pinned, s.pinned_at AS pinnedAt, ' +
+  's.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider, ' +
   's.active_model_source AS activeModelSource';
@@ -168,7 +170,11 @@ type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trus
 type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools' | 'lastSuccessAt'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
-type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser'> & { statsJson: string; preferWorkBrowser: number };
+type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned'> & {
+  statsJson: string;
+  preferWorkBrowser: number;
+  pinned: number;
+};
 export type SessionHarnessBinding = {
   externalSessionId: string | null;
   lastSyncedSeq: number;
@@ -387,7 +393,7 @@ export type LoadedSkill = Omit<Skill, 'enabled' | 'always'>;
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
   'lastContextTokens', 'contextWindow', 'tokensPerSec', 'cacheHitRate'] as const;
 
-function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, ...row }: SessionRow): Session {
+function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
     lastContextTokens: 0, contextWindow: DEFAULT_CONTEXT_WINDOW, tokensPerSec: 0, cacheHitRate: 0,
@@ -408,6 +414,7 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, ...row 
   const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
     ? activeModelSource : undefined;
   return { ...row, ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
+    ...(pinned === 1 ? { pinned: true, ...(pinnedAt ? { pinnedAt } : {}) } : {}),
     ...(modelSource ? { activeModelSource: modelSource } : {}), stats };
 }
 
@@ -573,12 +580,23 @@ export class Store extends DatabaseConnection {
 
   updateSession(id: string, update: Input<'sessionUpdate'>) {
     this.session(id);
+    const hasContentChange = update.scene !== undefined || update.permissionMode !== undefined
+      || update.title !== undefined || update.preferWorkBrowser !== undefined;
+    const pinnedFlag = update.pinned === undefined ? null : Number(update.pinned);
+    const timestamp = now();
+    const pinnedAtValue = update.pinned === true ? timestamp : null;
     this.run('UPDATE sessions SET scene=coalesce(?,scene), permission_mode=coalesce(?,permission_mode), title=coalesce(?,title), ' +
       'prefer_work_browser=coalesce(?,prefer_work_browser), ' +
-      'title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, updated_at=? WHERE id=?',
+      'pinned=coalesce(?,pinned), ' +
+      'pinned_at=CASE WHEN ? IS NULL THEN pinned_at WHEN ?=1 THEN ? ELSE NULL END, ' +
+      'title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, ' +
+      'updated_at=CASE WHEN ?=1 THEN ? ELSE updated_at END WHERE id=?',
       update.scene ?? null, update.permissionMode ?? null, update.title ?? null,
       update.preferWorkBrowser === undefined ? null : Number(update.preferWorkBrowser),
-      update.title ?? null, now(), id);
+      pinnedFlag,
+      pinnedFlag, pinnedFlag, pinnedAtValue,
+      update.title ?? null,
+      Number(hasContentChange), timestamp, id);
     return this.session(id);
   }
 

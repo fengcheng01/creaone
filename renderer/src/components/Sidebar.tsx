@@ -7,7 +7,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { resolveSceneMeta, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
-  ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Plus,
+  ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Pin, PinOff, Plus,
   History, Search, Settings2, Trash2, UserRound, X
 } from "lucide-react";
 
@@ -32,7 +32,7 @@ import {
   updateTaskView
 } from "../utils/browserUpdate";
 import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
-import { previewSessionGroup, SESSION_GROUP_PREVIEW_LIMIT } from "../utils/sessionGroups";
+import { partitionPinnedSessions, previewSessionGroup, SESSION_GROUP_PREVIEW_LIMIT } from "../utils/sessionGroups";
 import {
   hasWorkspaceDragMoved,
   moveWorkspaceByOffset,
@@ -89,19 +89,23 @@ interface SessionRowProps {
   isActive: boolean;
   sceneShortLabel: string;
   showWorkspaceName?: boolean;
+  inPinnedSection?: boolean;
   onSelect: (sessionId: string) => void;
   onRename: (sessionId: string, title: string) => Promise<Session | null>;
+  onTogglePin: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
 }
 
-/** 复用会话列表行组件：支持悬停重命名按钮与双击标题内联编辑 */
+/** 复用会话列表行组件：支持悬停置顶、重命名按钮与双击标题内联编辑 */
 const SessionRow: React.FC<SessionRowProps> = React.memo(function SessionRow({
   session,
   isActive,
   sceneShortLabel,
   showWorkspaceName = false,
+  inPinnedSection = false,
   onSelect,
   onRename,
+  onTogglePin,
   onDelete
 }: SessionRowProps) {
   const rowRef = useRef<HTMLButtonElement>(null);
@@ -200,7 +204,9 @@ const SessionRow: React.FC<SessionRowProps> = React.memo(function SessionRow({
         className={`session-item ${isActive ? "active" : ""}`}
         ref={rowRef}
         aria-current={isActive ? "page" : undefined}
-        title={`${session.title} · ${sceneShortLabel} · ${formatRelativeTime(session.updatedAt)}`}
+        title={inPinnedSection
+          ? `${session.title} · ${session.workspaceName} · ${sceneShortLabel} · ${formatRelativeTime(session.updatedAt)}`
+          : `${session.title} · ${sceneShortLabel} · ${formatRelativeTime(session.updatedAt)}`}
         onClick={() => onSelect(session.id)}
       >
         <div
@@ -217,6 +223,19 @@ const SessionRow: React.FC<SessionRowProps> = React.memo(function SessionRow({
         {showWorkspaceName && <span className="session-meta">{session.workspaceName} · {sceneShortLabel}</span>}
       </button>
       <div className="session-item-actions">
+        <button
+          type="button"
+          className={`tiny-pin-btn ${session.pinned ? "is-pinned" : ""}`}
+          title={session.pinned ? "取消置顶" : "置顶会话"}
+          aria-label={session.pinned ? "取消置顶会话" : "置顶会话"}
+          aria-pressed={Boolean(session.pinned)}
+          onClick={(e) => {
+            e.stopPropagation();
+            onTogglePin(session.id);
+          }}
+        >
+          {session.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+        </button>
         <button
           type="button"
           className="tiny-edit-btn"
@@ -269,6 +288,7 @@ export const Sidebar: React.FC = () => {
     selectSession,
     createSession,
     renameSession,
+    togglePinSession,
     deleteSession,
     openSettings,
     pushToast,
@@ -416,15 +436,19 @@ export const Sidebar: React.FC = () => {
   const sessions = useMemo(() => query
     ? allSessions.filter((s) => matches?.query === query && matches.ids.has(s.id))
     : allSessions, [allSessions, query, matches]);
+  const { pinned: pinnedSessions, unpinned: unpinnedSessions } = useMemo(
+    () => partitionPinnedSessions(sessions),
+    [sessions]
+  );
   const groups = useMemo(() => {
     const map = new Map<string, Session[]>();
-    for (const s of sessions) {
+    for (const s of unpinnedSessions) {
       const group = map.get(s.workspaceId) ?? [];
       group.push(s);
       map.set(s.workspaceId, group);
     }
     return map;
-  }, [sessions]);
+  }, [unpinnedSessions]);
   const bySpace = sessionGroupMode === "space";
   const canReorderWorkspaces = bySpace && !query && workspaces.length > 1 && runtimeStatus === "online";
   const orderedWorkspaces = useMemo(() => {
@@ -764,13 +788,15 @@ export const Sidebar: React.FC = () => {
   };
   const newSessionShortcut = shortcutDisplayText(appShortcuts.newSession, osStyle);
   const searchShortcut = shortcutDisplayText(appShortcuts.searchSessions, osStyle);
-  const renderSession = (session: Session) => (
+  const renderSession = (session: Session, inPinnedSection = false) => (
     <SessionRow key={session.id} session={session}
       isActive={activeSession?.id === session.id}
       sceneShortLabel={resolveSceneMeta(session.scene, scenes).shortLabel}
-      showWorkspaceName={!bySpace}
+      showWorkspaceName={!inPinnedSection && !bySpace}
+      inPinnedSection={inPinnedSection}
       onSelect={(id) => void selectSession(id)}
       onRename={renameSession}
+      onTogglePin={(id) => void togglePinSession(id)}
       onDelete={(id) => {
         setPendingDelete({ kind: "session", id, title: session.title });
       }}
@@ -805,24 +831,34 @@ export const Sidebar: React.FC = () => {
           </button>
         </div>
         <TaskButton />
-        <div className="nav-group-title">
-          <span>{query ? "搜索结果" : bySpace ? "工作空间" : "最近会话"}</span>
-          <button title={bySpace ? "按时间排序" : "按空间分组"} aria-label={bySpace ? "按时间排序" : "按空间分组"}
-            onClick={() => setSessionGroupMode(bySpace ? "time" : "space")}>
-            {bySpace ? <ArrowDownWideNarrow size={15} /> : <Folders size={15} />}
-          </button>
-          <button title="新建工作空间" aria-label="新建工作空间" onClick={() => setSpaceModalOpen(true)}>
-            <FolderPlus size={16} />
-          </button>
-        </div>
         <div className="sidebar-scroll" ref={sidebarScrollRef}>
           <span className="sidebar-order-status" role="status" aria-live="polite">
             {workspaceOrderAnnouncement}
           </span>
+          {pinnedSessions.length > 0 && (
+            <section className="pinned-sessions-section" aria-label="置顶会话">
+              <div className="pinned-section-title">置顶</div>
+              <div className="pinned-sessions-list">
+                {pinnedSessions.map((session) => renderSession(session, true))}
+              </div>
+            </section>
+          )}
+          <div className="nav-group-title">
+            <span>{query ? "搜索结果" : bySpace ? "工作空间" : "最近会话"}</span>
+            <button title={bySpace ? "按时间排序" : "按空间分组"} aria-label={bySpace ? "按时间排序" : "按空间分组"}
+              onClick={() => setSessionGroupMode(bySpace ? "time" : "space")}>
+              {bySpace ? <ArrowDownWideNarrow size={15} /> : <Folders size={15} />}
+            </button>
+            <button title="新建工作空间" aria-label="新建工作空间" onClick={() => setSpaceModalOpen(true)}>
+              <FolderPlus size={16} />
+            </button>
+          </div>
           {query && !sessions.length ? (
             <p className="nav-empty">{matches?.query === query ? "没有匹配的会话" : "正在搜索…"}</p>
           ) : !bySpace ? (
-            sessions.length ? sessions.map(renderSession) : <p className="nav-empty">暂无会话</p>
+            unpinnedSessions.length
+              ? unpinnedSessions.map((session) => renderSession(session))
+              : (!pinnedSessions.length ? <p className="nav-empty">暂无会话</p> : null)
           ) : orderedWorkspaces.map((ws) => {
             const items = groups.get(ws.id) ?? [];
             if (query && !items.length) return null;
@@ -894,7 +930,7 @@ export const Sidebar: React.FC = () => {
                   </button>
                 </div>
                 {!dragging && !collapsed && preview.visible.length > 0 && (
-                  <div className="session-group-list">{preview.visible.map(renderSession)}</div>
+                  <div className="session-group-list">{preview.visible.map((session) => renderSession(session))}</div>
                 )}
                 {!dragging && !collapsed && preview.canToggle && (
                   <button

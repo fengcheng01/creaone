@@ -1497,9 +1497,10 @@ export const schemas = {
     mode: z.enum(['resume', 'history']),
   }),
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(),
-    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional() })
+    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional(),
+    pinned: z.boolean().optional() })
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined ||
-      input.preferWorkBrowser !== undefined, '至少提供一个待更新字段'),
+      input.preferWorkBrowser !== undefined || input.pinned !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('supplement'), id, turnId: id }),
@@ -1691,6 +1692,10 @@ export interface Session {
   summaryText?: string | null;
   /** 用户选择的提示偏好，不是工具权限。 */
   preferWorkBrowser?: boolean;
+  /** 是否置顶到侧边栏顶部。 */
+  pinned?: boolean;
+  /** 置顶时间戳（ISO 8601），取消置顶时为空。 */
+  pinnedAt?: string | null;
   compactedBeforeSeq?: number;
   activeHarness?: HarnessId;
   activeModel?: string;

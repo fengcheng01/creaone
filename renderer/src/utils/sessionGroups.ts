@@ -47,3 +47,23 @@ export function previewSessionGroup<T extends { id: string }>(
     hiddenCount: total - visible.length,
   };
 }
+
+/** 将会话拆分为置顶区（按置顶时间倒序）与常规区（保留原始顺序）。 */
+export function partitionPinnedSessions<
+  T extends { pinned?: boolean; pinnedAt?: string | null; updatedAt?: string }
+>(sessions: readonly T[]): { pinned: T[]; unpinned: T[] } {
+  const pinned: T[] = [];
+  const unpinned: T[] = [];
+  for (const session of sessions) {
+    if (session.pinned) pinned.push(session);
+    else unpinned.push(session);
+  }
+  const timestamp = (value?: string | null) => {
+    const parsed = value ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  pinned.sort((a, b) => (
+    timestamp(b.pinnedAt || b.updatedAt) - timestamp(a.pinnedAt || a.updatedAt)
+  ));
+  return { pinned, unpinned };
+}

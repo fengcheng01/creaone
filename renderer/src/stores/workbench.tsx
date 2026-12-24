@@ -3656,6 +3656,42 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  const pinningSessionIdsRef = useRef<Set<string>>(new Set());
+
+  /** 切换会话置顶状态：先乐观更新侧栏分组，失败时回滚至原状态。 */
+  const togglePinSession = useCallback(
+    async (sessionId: string): Promise<Session | null> => {
+      if (pinningSessionIdsRef.current.has(sessionId)) return null;
+      const target = sessionsRef.current.find((s) => s.id === sessionId);
+      if (!target) return null;
+      const nextPinned = !target.pinned;
+      const previous = target;
+      const optimisticAt = nextPinned ? new Date().toISOString() : null;
+      pinningSessionIdsRef.current.add(sessionId);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? { ...s, pinned: nextPinned, pinnedAt: optimisticAt }
+            : s
+        )
+      );
+      try {
+        const updated = await apiClient.updateSession(sessionId, { pinned: nextPinned });
+        setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        pushToast(nextPinned ? "已置顶会话" : "已取消置顶");
+        return updated;
+      } catch (err) {
+        setSessions((prev) => prev.map((s) => (s.id === previous.id ? previous : s)));
+        const msg = err instanceof Error ? err.message : (nextPinned ? "置顶会话失败" : "取消置顶失败");
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        pinningSessionIdsRef.current.delete(sessionId);
+      }
+    },
+    [pushToast]
+  );
+
   /** 删除会话 */
   const deleteSession = useCallback(
     async (sessionId: string) => {
@@ -7341,6 +7377,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     createSession,
     importExternalSession,
     renameSession,
+    togglePinSession,
     deleteSession,
     switchScene,
     switchPermissionMode,

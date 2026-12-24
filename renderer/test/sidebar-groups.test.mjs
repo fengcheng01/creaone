@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   SESSION_GROUP_PREVIEW_LIMIT,
+  partitionPinnedSessions,
   previewSessionGroup
 } from "../src/utils/sessionGroups.ts";
 import {
@@ -242,4 +243,39 @@ test("工作空间重排先乐观更新、串行提交并在连续失败时恢�
   assert.match(source, /workspaceRollbackOrder\(/);
   assert.match(source, /apiClient\.listWorkspaces\(\)/);
   assert.match(source, /调整工作空间顺序失败/);
+});
+
+test("partitionPinnedSessions 按置顶时间倒序拆分置顶会话并保留常规会话顺序", () => {
+  const list = [
+    { id: "s1", pinned: false, updatedAt: "2026-12-24T10:00:00.000Z" },
+    { id: "s2", pinned: true, pinnedAt: "2026-12-24T09:00:00.000Z", updatedAt: "2026-12-24T08:00:00.000Z" },
+    { id: "s3", updatedAt: "2026-12-24T07:00:00.000Z" },
+    { id: "s4", pinned: true, pinnedAt: "2026-12-24T11:00:00.000Z", updatedAt: "2026-12-24T06:00:00.000Z" },
+    { id: "s5", pinned: true, updatedAt: "2026-12-24T10:30:00.000Z" },
+  ];
+  const result = partitionPinnedSessions(list);
+  assert.deepEqual(result.pinned.map((item) => item.id), ["s4", "s5", "s2"]);
+  assert.deepEqual(result.unpinned.map((item) => item.id), ["s1", "s3"]);
+});
+
+test("侧栏与 Store 正确接入会话置顶分区、乐观切换与失败回滚", () => {
+  const sidebar = read("../src/components/Sidebar.tsx");
+  const workbench = read("../src/stores/workbench.tsx");
+  const css = read("../src/styles/navigation.css");
+
+  assert.match(sidebar, /partitionPinnedSessions\(sessions\)/);
+  assert.match(sidebar, /className="pinned-sessions-section"/);
+  assert.match(sidebar, /pinned-section-title">置顶</);
+  assert.match(sidebar, /tiny-pin-btn/);
+  assert.match(sidebar, /PinOff/);
+  assert.match(sidebar, /togglePinSession\(id\)/);
+
+  assert.match(workbench, /const togglePinSession = useCallback/);
+  assert.match(workbench, /apiClient\.updateSession\(sessionId, \{ pinned: nextPinned \}\)/);
+  assert.match(workbench, /pinningSessionIdsRef/);
+  assert.match(workbench, /已置顶会话/);
+  assert.match(workbench, /已取消置顶/);
+
+  assert.match(css, /\.pinned-sessions-section/);
+  assert.match(css, /\.tiny-pin-btn\.is-pinned/);
 });

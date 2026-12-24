@@ -302,8 +302,20 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   font-size: 12px;
   color: var(--text-muted);
 }
+.sidebar-scroll > .nav-group-title:first-of-type { margin-top: 6px; }
+.pinned-sessions-section { margin: 6px 0 12px; }
+.pinned-section-title {
+  padding: 0 9px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.pinned-sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
 .nav-group-title span { margin-right: auto; }
-.nav-group-title button, .search-box button, .group-add-btn, .group-collapse, .group-drag-handle, .tiny-del-btn, .tiny-edit-btn {
+.nav-group-title button, .search-box button, .group-add-btn, .group-collapse, .group-drag-handle, .tiny-pin-btn, .tiny-del-btn, .tiny-edit-btn {
   display: grid;
   place-items: center;
   width: 24px;
@@ -407,7 +419,7 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
 .group-collapse:disabled { visibility: hidden; }
 .session-group-head.active .group-name { color: var(--text-primary); }
 .session-group-head.active .group-name svg { color: var(--accent); }
-.sidebar :is(.nav-group-title button, .session-group-head, .group-add-btn, .group-collapse, .group-drag-handle, .session-group-expand-btn, .tiny-edit-btn, .sidebar-settings-link, .session-item, .search-box:not(:focus-within)):hover {
+.sidebar :is(.nav-group-title button, .session-group-head, .group-add-btn, .group-collapse, .group-drag-handle, .session-group-expand-btn, .tiny-pin-btn, .tiny-edit-btn, .sidebar-settings-link, .session-item, .search-box:not(:focus-within)):hover {
   background-color: var(--bg-hover);
 }
 .group-drag-handle {
@@ -459,8 +471,10 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   transform: translateX(0);
   pointer-events: auto;
 }
+.tiny-pin-btn.is-pinned { color: var(--accent); }
+.sidebar .tiny-pin-btn:hover { background: var(--accent-soft); color: var(--accent); }
 .tiny-del-btn:hover { background: var(--red-soft); color: var(--red); }
-.sidebar :is(.tiny-edit-btn, .tiny-del-btn, .group-add-btn, .sidebar-settings-link):active:not(:disabled) {
+.sidebar :is(.tiny-pin-btn, .tiny-edit-btn, .tiny-del-btn, .group-add-btn, .sidebar-settings-link):active:not(:disabled) {
   transform: scale(0.92);
 }
 @media (hover: none) {
