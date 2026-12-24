@@ -654,6 +654,8 @@ export class SessionRouter {
     let botAllowed: string[] | undefined;
     let botMaxConcurrency: number | undefined;
     let botForceSingle = false;
+    let primaryBotMode: 'auto' | 'single' | 'parallel' | undefined;
+    const primaryBotId = exactRun?.botId ?? botContext?.botId;
     for (const guardBotId of guardBotIds) {
       const botRow = this.store.get<{
         permissionCap: 'read_only' | 'standard'; enabled: number; allowedHarnessesJson: string;
@@ -676,6 +678,7 @@ export class SessionRouter {
       botMaxConcurrency = botMaxConcurrency === undefined
         ? botRow.maxConcurrency : Math.min(botMaxConcurrency, botRow.maxConcurrency);
       if (botRow.collaborationMode === 'single') botForceSingle = true;
+      if (guardBotId === primaryBotId) primaryBotMode = botRow.collaborationMode;
       if (botRow.permissionCap === 'read_only') isReadOnly = true;
     }
     if (isReadOnly) {
@@ -687,12 +690,29 @@ export class SessionRouter {
     const permissionCap = isReadOnly ? 'read_only' as const : undefined;
     const effectiveBotId = exactRun?.botId ?? botContext?.botId ?? session.botId;
     // 自主协同快照融入 Bot 约束（单调收紧）：模式、引擎池与并发都不能越过 Bot 的授权边界。
-    const baseSnapshot = input.autonomousSnapshot ?? this.freezeAutonomousSnapshot(input.collaborationMode);
+    // 本轮未显式指定模式时，主 Bot 的 collaborationMode 优先于全局默认模式；显式快照原样保留，再由下方约束收紧。
+    const effectiveMode = input.collaborationMode ?? (input.autonomousSnapshot ? undefined : primaryBotMode);
+    const baseSnapshot = input.autonomousSnapshot ?? this.freezeAutonomousSnapshot(effectiveMode);
     let autonomySnapshot = baseSnapshot;
-    if (botAllowed !== undefined || botForceSingle || botMaxConcurrency !== undefined) {
-      let enabledHarnesses = botAllowed === undefined
-        ? baseSnapshot.enabledHarnesses
-        : baseSnapshot.enabledHarnesses.filter(harness => botAllowed!.includes(harness));
+    const hasBotPool = botAllowed !== undefined;
+    if (hasBotPool || isReadOnly || botForceSingle || botMaxConcurrency !== undefined) {
+      let enabledHarnesses = baseSnapshot.enabledHarnesses;
+      let harnessPolicy = baseSnapshot.harnessPolicy;
+      if (hasBotPool) {
+        // auto_all 下基准池直接取 Bot 授权池（全局 enabledHarnesses 为空时不误清空）；
+        // manual 下取全局启用池与 Bot 授权池的交集，并统一收敛为 manual，避免 poolAllows 忽略授权池。
+        enabledHarnesses = baseSnapshot.harnessPolicy === 'auto_all'
+          ? [...botAllowed!]
+          : baseSnapshot.enabledHarnesses.filter(harness => botAllowed!.includes(harness));
+        harnessPolicy = 'manual';
+      } else if (isReadOnly) {
+        // 无 Bot 授权池但处于只读模式（如无人值守）：auto_all 需枚举已注册引擎再做正向只读过滤。
+        const candidatePool = baseSnapshot.harnessPolicy === 'auto_all'
+          ? (this.registry.ids?.() ?? [])
+          : baseSnapshot.enabledHarnesses;
+        enabledHarnesses = [...candidatePool];
+        harnessPolicy = 'manual';
+      }
       if (isReadOnly) {
         enabledHarnesses = enabledHarnesses.filter(harness => {
           const info = this.registry.cachedInfo?.(harness);
@@ -703,6 +723,7 @@ export class SessionRouter {
       autonomySnapshot = {
         ...baseSnapshot,
         mode: botForceSingle ? 'single' : baseSnapshot.mode,
+        harnessPolicy,
         enabledHarnesses,
         maxConcurrency: botMaxConcurrency === undefined
           ? baseSnapshot.maxConcurrency : Math.min(baseSnapshot.maxConcurrency, botMaxConcurrency),

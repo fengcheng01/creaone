@@ -173,7 +173,7 @@ import type {
 } from "../types/contract";
 import type {
   AcceptProjectTaskInput, AssignProjectTaskInput, BotMemory, BotProfile, BotSchedule, BotScheduleInput,
-  CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, ExecutionRun, ProjectTask, UpdateBotInput,
+  CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, ExecutionRun, MemoryBudgetSnapshot, ProjectTask, UpdateBotInput,
 } from "../types/contract";
 import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
 import { SseFrameParser } from "../utils/sseParser.ts";
@@ -363,6 +363,10 @@ class CreaOneApiClient {
     );
   }
 
+  public async botMemoryBudget(id: string): Promise<MemoryBudgetSnapshot> {
+    return this.request<MemoryBudgetSnapshot>(`/bots/${encodeURIComponent(id)}/memory-budget`);
+  }
+
   public async botSchedules(id: string): Promise<BotSchedule[]> {
     return this.request<BotSchedule[]>(`/bots/${encodeURIComponent(id)}/schedules`);
   }
@@ -373,7 +377,7 @@ class CreaOneApiClient {
     });
   }
 
-  public async updateBotSchedule(id: string, scheduleId: string, input: Partial<BotScheduleInput>): Promise<BotSchedule> {
+  public async updateBotSchedule(id: string, scheduleId: string, input: Partial<BotScheduleInput> & { resetCursor?: boolean }): Promise<BotSchedule> {
     return this.request<BotSchedule>(
       `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}`,
       { method: "PATCH", body: JSON.stringify(input) },

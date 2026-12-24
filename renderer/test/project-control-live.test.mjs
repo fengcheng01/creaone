@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS,
+  collectProjectTaskPages,
+  createLiveOpenHandler,
   isCurrentLiveResponse,
+  memoryBudgetPercent,
   pickLiveTaskDetail,
   resolveBotSelection,
   resolveTaskSelection,
+  scheduleCursorSensitiveChange,
   updateEntityDraft,
 } from "../src/utils/projectControlLive.ts";
 import { nextScheduleDuePreview } from "../src/utils/schedulePreview.ts";
@@ -96,4 +100,55 @@ test("组合校验：切换选中后旧实体响应与低修订号响应均不�
   assert.equal(detail.id, "task-b");
   apply(task("task-a", 6), "task-b", 4, 4);
   assert.equal(detail.id, "task-b", "切到 B 后 A 的晚到响应必须丢弃");
+});
+
+test("SSE 首次建连不重复刷新，断线重连后的再次 onOpen 必刷新一次", () => {
+  let refreshes = 0;
+  const handleOpen = createLiveOpenHandler(() => { refreshes += 1; });
+  handleOpen();
+  assert.equal(refreshes, 0, "首次建连由页面初始化拉取，不应重复刷新");
+  handleOpen();
+  assert.equal(refreshes, 1, "重连成功必须兜底刷新");
+  handleOpen();
+  assert.equal(refreshes, 2);
+});
+
+test("实时刷新沿新游标补齐已加载任务页，不截断第 2、3 页", async () => {
+  const pages = new Map([
+    [undefined, { items: [task("t1", 1), task("t2", 1)], total: 6, nextBefore: "p2" }],
+    ["p2", { items: [task("t3", 1), task("t4", 1)], total: 6, nextBefore: "p3" }],
+    ["p3", { items: [task("t5", 1), task("t6", 1)], total: 6 }],
+  ]);
+  const calls = [];
+  const result = await collectProjectTaskPages(async before => {
+    calls.push(before);
+    return pages.get(before);
+  }, 6);
+  assert.deepEqual(calls, [undefined, "p2", "p3"]);
+  assert.deepEqual(result.items.map(item => item.id), ["t1", "t2", "t3", "t4", "t5", "t6"]);
+  assert.equal(result.nextBefore, undefined);
+});
+
+test("记忆预算进度按单桶上限计算且封顶 100%，上限为零时返回 0", () => {
+  assert.equal(memoryBudgetPercent(1000, 2000), 50);
+  assert.equal(memoryBudgetPercent(2500, 2000), 100);
+  assert.equal(memoryBudgetPercent(100, 0), 0);
+});
+
+test("计划编辑仅在存在旧游标且目标分支或审查类型变化时要求确认重置", () => {
+  const schedule = {
+    jobKind: "incremental_review", targetRef: "main", lastSuccessfulCursor: "a".repeat(40),
+  };
+  assert.equal(scheduleCursorSensitiveChange(schedule, {
+    jobKind: "incremental_review", targetRef: "release",
+  }), true);
+  assert.equal(scheduleCursorSensitiveChange(schedule, {
+    jobKind: "regression", targetRef: "main",
+  }), true);
+  assert.equal(scheduleCursorSensitiveChange(schedule, {
+    jobKind: "incremental_review", targetRef: "main",
+  }), false, "只改时间或提示词时保留游标");
+  assert.equal(scheduleCursorSensitiveChange({ ...schedule, lastSuccessfulCursor: null }, {
+    jobKind: "regression", targetRef: "release",
+  }), false, "没有旧游标时无需重置询问");
 });

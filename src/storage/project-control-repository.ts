@@ -35,7 +35,7 @@ const json = <T>(value: string | null | undefined, fallback: T): T => {
 const bool = (value: number | null | undefined) => value === 1;
 
 type BotRow = Omit<BotProfile,
-  'skillIds' | 'allowedHarnesses' | 'autoCreateTaskCards' | 'enabled'
+  'skillIds' | 'allowedHarnesses' | 'autoCreateTaskCards' | 'enabled' | 'workspaceLocked'
 > & {
   skillIdsJson: string;
   allowedHarnessesJson: string;
@@ -196,7 +196,8 @@ export class ProjectControlRepository {
   bots(workspaceId?: string): BotProfile[] {
     const where = workspaceId ? ' WHERE b.workspace_id=? AND b.archived_at IS NULL' : ' WHERE b.archived_at IS NULL';
     const rows = this.store.all<BotRow & {
-      workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState']; activeRunCount: number;
+      workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState'];
+      activeRunCount: number; workspaceLocked: number;
     }>(
       `SELECT b.id, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
         b.preferred_harness_id AS preferredHarnessId, b.provider_id AS providerId, b.model_id AS modelId,
@@ -210,14 +211,19 @@ export class ProjectControlRepository {
         CASE WHEN EXISTS(SELECT 1 FROM bot_schedules s WHERE s.bot_id=b.id AND s.enabled=1) THEN 'enabled'
           WHEN EXISTS(SELECT 1 FROM bot_schedules s WHERE s.bot_id=b.id) THEN 'paused' ELSE 'none' END AS scheduleState,
         (SELECT count(*) FROM execution_runs r WHERE r.bot_id=b.id
-          AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')) AS activeRunCount
+          AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')) AS activeRunCount,
+        (CASE WHEN EXISTS(SELECT 1 FROM bot_sessions bs WHERE bs.bot_id=b.id)
+          OR EXISTS(SELECT 1 FROM bot_memories bm WHERE bm.bot_id=b.id)
+          OR EXISTS(SELECT 1 FROM execution_runs r WHERE r.bot_id=b.id
+            AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign'))
+          THEN 1 ELSE 0 END) AS workspaceLocked
         FROM bot_profiles b JOIN workspaces w ON w.id=b.workspace_id${where}
         ORDER BY b.updated_at DESC, b.name COLLATE NOCASE`,
       ...(workspaceId ? [workspaceId] : []),
     );
     return rows.map(row => ({ ...botValue(row), workspaceName: row.workspaceName,
       homeSessionId: row.homeSessionId ?? undefined, scheduleState: row.scheduleState,
-      activeRunCount: Number(row.activeRunCount) }));
+      activeRunCount: Number(row.activeRunCount), workspaceLocked: bool(row.workspaceLocked) }));
   }
 
   bot(id: string): BotProfile {
@@ -308,7 +314,8 @@ export class ProjectControlRepository {
         WHERE bot_id=?`, timestamp, id);
     });
     const row = this.store.get<BotRow & {
-      workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState']; activeRunCount: number;
+      workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState'];
+      activeRunCount: number; workspaceLocked: number;
     }>(
       `SELECT b.id, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
         b.preferred_harness_id AS preferredHarnessId, b.provider_id AS providerId, b.model_id AS modelId,
@@ -321,12 +328,18 @@ export class ProjectControlRepository {
         (SELECT bs.session_id FROM bot_sessions bs WHERE bs.bot_id=b.id AND bs.kind='home' LIMIT 1) AS homeSessionId,
         'none' AS scheduleState,
         (SELECT count(*) FROM execution_runs r WHERE r.bot_id=b.id
-          AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')) AS activeRunCount
+          AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')) AS activeRunCount,
+        (CASE WHEN EXISTS(SELECT 1 FROM bot_sessions bs WHERE bs.bot_id=b.id)
+          OR EXISTS(SELECT 1 FROM bot_memories bm WHERE bm.bot_id=b.id)
+          OR EXISTS(SELECT 1 FROM execution_runs r WHERE r.bot_id=b.id
+            AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign'))
+          THEN 1 ELSE 0 END) AS workspaceLocked
        FROM bot_profiles b JOIN workspaces w ON w.id=b.workspace_id WHERE b.id=?`, id,
     );
     if (!row) throw new ApiError(40401, 'Bot 不存在');
     return { ...botValue(row), workspaceName: row.workspaceName, homeSessionId: row.homeSessionId ?? undefined,
-      scheduleState: row.scheduleState, activeRunCount: Number(row.activeRunCount) };
+      scheduleState: row.scheduleState, activeRunCount: Number(row.activeRunCount),
+      workspaceLocked: bool(row.workspaceLocked) };
   }
 
   botSession(botId: string, kind?: BotSessionBinding['kind']): BotSessionBinding | undefined {
@@ -940,12 +953,27 @@ export class ProjectControlRepository {
     return row ? outboxValue(row) : undefined;
   }
 
-  pendingOutbox(limit = 50): ExecutionOutboxItem[] {
+  pendingOutbox(limit = 50, after?: { createdAt: string; id: string }): ExecutionOutboxItem[] {
+    const cursor = after ? ' AND (created_at > ? OR (created_at = ? AND id > ?))' : '';
+    const values: SQLInputValue[] = after
+      ? [after.createdAt, after.createdAt, after.id, limit]
+      : [limit];
     return this.store.all<OutboxRow>(
       `SELECT id, run_id AS runId, request_id AS requestId, payload_json AS payloadJson, state,
         attempts, last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
-       FROM execution_outbox WHERE state IN ('pending','dispatching') ORDER BY created_at LIMIT ?`, limit,
+       FROM execution_outbox WHERE state IN ('pending','dispatching')${cursor}
+       ORDER BY created_at, id LIMIT ?`, ...values,
     ).map(outboxValue);
+  }
+
+  pendingOutboxByRun(runId: string): ExecutionOutboxItem | undefined {
+    const row = this.store.get<OutboxRow>(
+      `SELECT id, run_id AS runId, request_id AS requestId, payload_json AS payloadJson, state,
+        attempts, last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
+       FROM execution_outbox WHERE run_id=? AND state IN ('pending','dispatching')
+       ORDER BY created_at, id LIMIT 1`, runId,
+    );
+    return row ? outboxValue(row) : undefined;
   }
 
   /** 领取待投递记录；如绑定 Bot，在同一事务内预留并发额度（含尚未真正启动的 pending/queued Run）。 */

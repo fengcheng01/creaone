@@ -9,7 +9,10 @@ import type { AcceptanceCriterion, BotProfile, ProjectTask, ProjectTaskStatus } 
 import "../styles/project-control.css";
 import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
 import { confirmAction } from "../utils/appDialog";
-import { PROJECT_CONTROL_LIVE_DEBOUNCE_MS, isCurrentLiveResponse, pickLiveTaskDetail, resolveTaskSelection, updateEntityDraft } from "../utils/projectControlLive";
+import {
+  PROJECT_CONTROL_LIVE_DEBOUNCE_MS, collectProjectTaskPages, createLiveOpenHandler, isCurrentLiveResponse,
+  pickLiveTaskDetail, resolveTaskSelection, updateEntityDraft,
+} from "../utils/projectControlLive";
 import { rememberBotFocus } from "../utils/botFocus";
 
 const statusLabel: Record<ProjectTaskStatus, string> = {
@@ -342,6 +345,9 @@ export function ProjectTasksPane() {
   const detailRequestRef = useRef(0);
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
+  const itemsRef = useRef<ProjectTask[]>(items);
+  itemsRef.current = items;
+  const refreshRef = useRef<(append?: boolean, preserveLoaded?: boolean) => Promise<void>>(async () => {});
   const pendingFocusRef = useRef<string | null>(peekTaskFocus());
   const resolutions = selectedId ? resolutionsByTask[selectedId] ?? EMPTY_RESOLUTIONS : EMPTY_RESOLUTIONS;
   const setResolutions = useCallback((updater: CriterionResolutionMap | ((prev: CriterionResolutionMap) => CriterionResolutionMap)) => {
@@ -354,18 +360,21 @@ export function ProjectTasksPane() {
     }));
   }, [selectedId]);
 
-  const refresh = useCallback(async (append = false) => {
+  const refresh = useCallback(async (append = false, preserveLoaded = false) => {
     const request = ++requestRef.current;
     setLoading(true);
     setError("");
     try {
-      const page = await apiClient.projectTasks({
+      const loadPage = (before?: string) => apiClient.projectTasks({
         workspaceId: workspaceId || undefined,
         status: status === "all" ? undefined : status,
         q: query.trim() || undefined,
         limit: 30,
-        ...(append && nextBefore ? { before: nextBefore } : {}),
+        ...(before ? { before } : {}),
       });
+      const page = preserveLoaded && !append
+        ? await collectProjectTaskPages(loadPage, itemsRef.current.length)
+        : await loadPage(append ? nextBefore : undefined);
       if (request !== requestRef.current) return;
       setItems(prev => append ? [...prev, ...page.items.filter(item => !prev.some(old => old.id === item.id))] : page.items);
       setTotal(page.total);
@@ -386,6 +395,7 @@ export function ProjectTasksPane() {
       if (request === requestRef.current) setLoading(false);
     }
   }, [workspaceId, status, query, nextBefore]);
+  refreshRef.current = refresh;
 
   useEffect(() => {
     const timer = window.setTimeout(() => { void refresh(false); }, query ? 180 : 0);
@@ -429,7 +439,7 @@ export function ProjectTasksPane() {
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
-        void refresh(false);
+        void refreshRef.current(false, true);
         const requestedId = selectedIdRef.current;
         if (requestedId) {
           const request = ++detailRequestRef.current;
@@ -441,8 +451,9 @@ export function ProjectTasksPane() {
         }
       }, PROJECT_CONTROL_LIVE_DEBOUNCE_MS);
     };
+    const handleOpen = createLiveOpenHandler(schedule);
     const unsubscribe = apiClient.subscribeSessionStream(null, {
-      onOpen: () => { setLive(true); schedule(); },
+      onOpen: () => { setLive(true); handleOpen(); },
       onReconnect: () => setLive(false),
       onProjectControlUpdated: () => schedule(),
     });
@@ -450,7 +461,7 @@ export function ProjectTasksPane() {
       unsubscribe();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [refresh, selectedId]);
+  }, []);
 
   useEffect(() => {
     const focus = (event: Event) => {

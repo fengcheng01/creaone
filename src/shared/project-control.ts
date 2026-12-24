@@ -319,6 +319,8 @@ export interface BotProfile {
   homeSessionId?: string;
   scheduleState: 'none' | 'enabled' | 'paused';
   activeRunCount: number;
+  /** 只读投影：已有会话/记忆或活跃执行时，工作空间不可再修改。 */
+  workspaceLocked?: boolean;
   createdAt: string;
   updatedAt: string;
   archivedAt?: string | null;
@@ -350,6 +352,24 @@ export interface BotMemory {
   obsolete: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MemoryBudgetBucket {
+  used: number;
+  cap: number;
+}
+
+/** 记忆注入预算快照：used 为按后端实际裁剪规则注入后的字节数，经验桶 cap 是动态剩余额度。 */
+export interface MemoryBudgetSnapshot {
+  totalBudget: number;
+  totalUsed: number;
+  headerBytes: number;
+  buckets: {
+    user: MemoryBudgetBucket;
+    project: MemoryBudgetBucket;
+    botRule: MemoryBudgetBucket;
+    botExperience: MemoryBudgetBucket;
+  };
 }
 
 export interface BotSchedule {

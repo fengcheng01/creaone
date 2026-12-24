@@ -60,6 +60,10 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       send(res, await projectControl.updateBot(id, await readBody(req, botProfilePatchSchema)));
       return true;
     }
+    if (count === 3 && id && action === 'memory-budget' && method === 'GET') {
+      send(res, projectControl.botMemoryBudget(id));
+      return true;
+    }
     if (count === 3 && id && action === 'archive' && method === 'POST') {
       const input = await readBody(req, botArchiveSchema);
       send(res, await projectControl.archiveBot(id, input.expectedRevision));

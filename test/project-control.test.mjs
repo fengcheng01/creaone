@@ -597,6 +597,7 @@ test('回归 1（P1）：只读 Bot 关联普通会话强制继承 read_only，�
     snapshots: { trackCheckpoint: () => () => {}, settleCheckpoint: () => {}, watchExternal: () => ({ dispose() {} }) },
     gate: { pending: () => false, wait: async () => true },
     publish: () => {},
+    orchestrator: {},
   });
 
   // 未验证只读引擎即使在普通会话上也必须被拒绝
@@ -2514,4 +2515,346 @@ test('旧库迁移：collaboration_mode manual 收敛为 single，空字符串�
   assert.equal(repository.bot(botId).collaborationMode, 'single');
   const row = reopened.get('SELECT last_successful_cursor AS cursor FROM bot_schedules WHERE id=?', scheduleId);
   assert.equal(row.cursor, null);
+});
+
+test('Bot 授权池优先于全局 auto_all：快照收敛为 manual，未授权引擎不得标记为可自主派单', async t => {
+  const { service, store, workspace } = makeService(t);
+  store.patchOrchestrationProfile({
+    autonomous: { defaultMode: 'auto', harnessPolicy: 'auto_all', enabledHarnesses: [], maxConcurrency: 4 },
+  });
+  const bot = await service.createBot({
+    name: '只读池', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only', collaborationMode: 'parallel',
+  });
+  const session = await service.openBotChat(bot.id);
+  const captured = [];
+  const fakeNative = {
+    id: 'creaone-native',
+    capabilities: { enforcedReadOnly: true, canBeMaster: true, canInjectMcp: true, supportsSteering: true },
+    loop: { isActive: () => false, usage: undefined },
+    select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://localhost' } }),
+    contextWindow: () => 32000,
+    run(request, _callbacks, options) {
+      captured.push({ request, options });
+      options?.onAccept?.({ turnId: request.turnId, content: request.input.content, attachedFiles: [], attachments: [] });
+      return Promise.resolve();
+    },
+  };
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const router = new SessionRouter({
+    store,
+    native: fakeNative,
+    registry: {
+      has: id => ['creaone-native', 'codex', 'claude-code'].includes(id),
+      ids: () => ['creaone-native', 'codex', 'claude-code'],
+      get: id => id === 'creaone-native' ? fakeNative : {
+        id, capabilities: { enforcedReadOnly: false, canBeMaster: true },
+      },
+      cachedInfo: id => id === 'creaone-native'
+        ? { id, name: id, available: true, authenticated: true, defaultModel: 'm1', capabilities: fakeNative.capabilities }
+        : { id, name: id, available: true, authenticated: true, defaultModel: 'm1',
+          capabilities: { enforcedReadOnly: false, canBeMaster: true } },
+      modelContextWindow: () => ({ modelId: 'm1', tokens: 32000 }),
+    },
+    checkpoints: { captureBefore: async () => undefined, captureAfter: async () => undefined, coversPath: () => false },
+    snapshots: { trackCheckpoint: () => () => {}, settleCheckpoint: () => {}, watchExternal: () => ({ dispose() {} }) },
+    gate: { pending: () => false, wait: async () => true },
+    publish: () => {},
+    orchestrator: {},
+  });
+  const started = router.start(session.id, { content: '检查当前提交' });
+  await started.ready;
+  const context = captured[0].options.orchestration.context;
+  assert.equal(context.autonomousSnapshot.harnessPolicy, 'manual');
+  assert.deepEqual(context.autonomousSnapshot.enabledHarnesses, ['creaone-native']);
+  assert.deepEqual(context.allowedHarnesses, ['creaone-native']);
+  assert.equal(context.collaborationMode, 'parallel', 'Bot 的协作模式应覆盖全局默认 auto');
+
+  const engine = new OrchestratorEngine({
+    home: workspace.rootPath,
+    store,
+    isMasterActive: () => true,
+    registry: {
+      list: async () => ['creaone-native', 'codex', 'claude-code'].map(id => ({
+        id, name: id, available: true, authenticated: true,
+        capabilities: id === 'creaone-native'
+          ? { enforcedReadOnly: true, canBeMaster: true }
+          : { enforcedReadOnly: false, canBeMaster: true },
+      })),
+    },
+  });
+  t.after(() => engine.close().catch(() => {}));
+  const agents = await engine.listAgents(context);
+  assert.deepEqual(agents.filter(agent => agent.enabledForAutonomous).map(agent => agent.id), ['creaone-native']);
+});
+
+test('deliverPending 排空超过单页 200 条：前面的额度等待任务不遮住后面的可运行 Bot', async t => {
+  const { service, repository, store, workspace, startedTurns } = makeService(t);
+  const botA = await service.createBot({
+    name: '饱和Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 1,
+  });
+  const botB = await service.createBot({
+    name: '空闲Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 1,
+  });
+  const sessionA = await service.openBotChat(botA.id);
+  const sessionB = await service.openBotChat(botB.id);
+  const activeA = createRun(repository, runFor({
+    botId: botA.id, workspaceId: workspace.id, sessionId: sessionA.id,
+  }), 'page-active-a');
+  repository.finishRun({ type: 'finishRun', runId: activeA.id, status: 'running' });
+  for (const item of repository.pendingOutbox(200)) {
+    if (item.runId !== activeA.id) continue;
+    repository.claimOutbox(item.id);
+    repository.finishOutbox({ type: 'finishOutbox', id: item.id, state: 'dispatched',
+      run: { sessionId: sessionA.id, status: 'running', turnId: 'turn-active-a' } });
+  }
+
+  const waitingA = [];
+  for (let index = 0; index < 201; index += 1) {
+    const run = runFor({ botId: botA.id, workspaceId: workspace.id, sessionId: sessionA.id });
+    createRun(repository, run, `page-wait-a-${index}`);
+    waitingA.push(run);
+  }
+  const runnableB = runFor({ botId: botB.id, workspaceId: workspace.id, sessionId: sessionB.id });
+  createRun(repository, runnableB, 'page-runnable-b');
+  store.run('UPDATE execution_outbox SET created_at=? WHERE run_id IN (' +
+    waitingA.map(() => '?').join(',') + ')', '2000-01-01T00:00:00.000Z', ...waitingA.map(run => run.id));
+  store.run('UPDATE execution_outbox SET created_at=? WHERE run_id=?', '2030-01-01T00:00:00.000Z', runnableB.id);
+
+  await service.deliverPending();
+  for (let attempt = 0; attempt < 100 && repository.run(runnableB.id).status !== 'running'; attempt += 1) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(repository.run(runnableB.id).status, 'running',
+    '第 201 条之后的空闲 Bot 必须被扫描并派发，不能被前 200 条额度等待永久遮挡');
+  assert.ok(startedTurns.some(item => item.sessionId === sessionB.id));
+});
+
+test('deliverPending 扫描期间收到额度释放唤醒会再扫一轮，不漏掉已越过的等待 Run', async t => {
+  const { service, repository, store, workspace, startedTurns } = makeService(t);
+  const bot = await service.createBot({
+    name: '唤醒Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 1,
+  });
+  const session = await service.openBotChat(bot.id);
+  const firstTask = await service.createTask({ workspaceId: workspace.id, title: '占用额度' });
+  const first = await service.assignTask(firstTask.id, {
+    requestId: 'wake-first', expectedRevision: firstTask.revision, assigneeKind: 'bot', assigneeId: bot.id,
+  });
+  const runB = runFor({ botId: bot.id, workspaceId: workspace.id, sessionId: session.id });
+  const runC = runFor({ botId: bot.id, workspaceId: workspace.id, sessionId: session.id });
+  createRun(repository, runB, 'wake-b');
+  createRun(repository, runC, 'wake-c');
+  store.run('UPDATE execution_outbox SET created_at=? WHERE run_id=?', '2000-01-01T00:00:00.000Z', runB.id);
+  store.run('UPDATE execution_outbox SET created_at=? WHERE run_id=?', '2000-01-02T00:00:00.000Z', runC.id);
+
+  const original = service.deliverOutbox.bind(service);
+  let released = false;
+  service.deliverOutbox = async runId => {
+    if (!released && runId === runC.id) {
+      released = true;
+      await service.reconcileTurn(startedTurns[0].turnId, 'succeeded');
+      return;
+    }
+    return original(runId);
+  };
+  await service.deliverPending();
+  for (let attempt = 0; attempt < 100 && repository.run(runB.id).status !== 'running'; attempt += 1) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(released, true);
+  assert.equal(repository.run(first.activeRunId).status, 'succeeded');
+  assert.equal(repository.run(runB.id).status, 'running', '重入唤醒必须触发第二轮扫描并启动此前被跳过的 Run B');
+  assert.equal(repository.run(runC.id).status, 'pending');
+});
+
+test('workspaceLocked 投影覆盖记忆、非 home 会话与活跃执行', async t => {
+  const { service, repository, workspace } = makeService(t);
+  const fresh = await service.createBot({
+    name: '未使用', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+  });
+  assert.equal(repository.bot(fresh.id).workspaceLocked, false);
+
+  const withMemory = await service.createBot({
+    name: '有记忆', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+  });
+  await service.createBotMemory(withMemory.id, {
+    workspaceId: workspace.id, kind: 'fact', title: '事实', content: '内容',
+  });
+  assert.equal(repository.bot(withMemory.id).workspaceLocked, true);
+  assert.equal(repository.bots().find(bot => bot.id === withMemory.id)?.workspaceLocked, true);
+
+  const withSession = await service.createBot({
+    name: '有会话', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+  });
+  await service.newBotChat(withSession.id);
+  assert.equal(repository.bot(withSession.id).workspaceLocked, true);
+
+  const withRun = await service.createBot({
+    name: '有任务', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+  });
+  const task = await service.createTask({ workspaceId: workspace.id, title: '活跃任务' });
+  await service.assignTask(task.id, {
+    requestId: 'lock-run', expectedRevision: task.revision, assigneeKind: 'bot', assigneeId: withRun.id,
+  });
+  assert.equal(repository.bot(withRun.id).workspaceLocked, true);
+});
+
+test('计划编辑：普通配置保留旧游标，只有显式 resetCursor 才清空基准', async t => {
+  const { service, repository, workspace } = makeService(t);
+  const bot = await service.createBot({
+    name: '游标Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查', targetRef: 'main',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  const cursor = 'a'.repeat(40);
+  repository.advanceSchedule(schedule.id, schedule.revision, cursor, null);
+  const promptUpdated = await service.updateSchedule(schedule.id, { prompt: '新的提示词' }, bot.id);
+  assert.equal(promptUpdated.lastSuccessfulCursor, cursor, '修改提示词必须保留旧游标');
+  const targetUpdated = await service.updateSchedule(schedule.id, {
+    targetRef: 'release', resetCursor: true,
+  }, bot.id);
+  assert.equal(targetUpdated.lastSuccessfulCursor, null, '用户明确确认后重置游标');
+  assert.equal(targetUpdated.targetRef, 'release');
+});
+
+test('记忆预算快照与真实注入逐字节一致，Bot 经验上限为扣除其他桶后的动态剩余值', async t => {
+  const { service, store, repository, workspace } = makeService(t);
+  const bot = await service.createBot({
+    name: '预算Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+  });
+  const empty = service.botMemoryBudget(bot.id);
+  assert.equal(empty.totalUsed, 0);
+  assert.equal(empty.buckets.botExperience.used, 0);
+  assert.equal(empty.buckets.botExperience.cap, 12_000 - Buffer.byteLength('会话记忆：'));
+  assert.equal(buildMemoryContext(store, workspace.id, bot.id), '');
+
+  store.createMemory({ scope: 'user', title: '用户规则', content: '用户规则内容' });
+  store.createMemory({ scope: 'project', workspaceId: workspace.id, title: '项目规则', content: '项目规则内容' });
+  repository.createBotMemory(crypto.randomUUID(), bot.id, {
+    workspaceId: workspace.id, kind: 'rule', title: 'Bot 规则', content: '只读审查',
+  });
+  for (let index = 0; index < 5; index += 1) {
+    repository.createBotMemory(crypto.randomUUID(), bot.id, {
+      workspaceId: workspace.id, kind: 'experience', title: `经验${index}`, content: '经验内容'.repeat(80),
+    });
+  }
+  const context = buildMemoryContext(store, workspace.id, bot.id);
+  const snapshot = service.botMemoryBudget(bot.id);
+  assert.equal(snapshot.totalUsed, Buffer.byteLength(context), '总用量必须是实际注入文本的字节数');
+  assert.equal(
+    snapshot.totalUsed,
+    snapshot.headerBytes + Object.values(snapshot.buckets).reduce((sum, bucket) => sum + bucket.used, 0),
+  );
+  const { user, project, botRule, botExperience } = snapshot.buckets;
+  assert.equal(botExperience.cap, 12_000 - snapshot.headerBytes - user.used - project.used - botRule.used);
+  assert.equal(botExperience.used, Buffer.byteLength(context) - snapshot.headerBytes - user.used - project.used - botRule.used);
+  assert.ok(botExperience.cap < 12_000 && botExperience.cap > 3_500,
+    'Bot 经验额度应随实际已注入内容动态变化，而不是固定 3.5KB');
+});
+
+test('复验创建隔离工作树后校验 HEAD：检出提交不一致时清理工作树且不创建 Run', async t => {
+  const appHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-review-verify-')));
+  t.after(() => rmSync(appHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const { service, repository, workspace } = makeService(t, { home: appHome });
+  const repo = realpathSync.native(workspace.rootPath);
+  const gitSync = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  gitSync(['init', '-b', 'main']);
+  gitSync(['config', 'user.email', 'test@example.com']);
+  gitSync(['config', 'user.name', 'Test']);
+  gitSync(['commit', '--allow-empty', '-m', 'base']);
+  const baseSha = gitSync(['rev-parse', 'HEAD']);
+  gitSync(['commit', '--allow-empty', '-m', 'target']);
+  const targetSha = gitSync(['rev-parse', 'HEAD']);
+  const bot = await service.createBot({
+    name: '复验Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const task = await service.createTask({ workspaceId: workspace.id, title: '待复验' });
+  const initial = createRun(repository, runFor({ taskId: task.id, workspaceId: workspace.id }), 'verify-init-run');
+  repository.finishRun({ type: 'finishRun', runId: initial.id, status: 'succeeded' });
+  const pending = repository.taskDetail(task.id);
+
+  let wrongWorktree = null;
+  service.worktrees.createDetachedWorktree = async (_repo, sessionId, worktreeId) => {
+    wrongWorktree = join(service.worktrees.pool, sessionId, worktreeId);
+    mkdirSync(join(wrongWorktree, '..'), { recursive: true });
+    gitSync(['worktree', 'add', '--detach', '--', wrongWorktree, baseSha]);
+    return { worktreePath: wrongWorktree, worktreeBranch: '', baseTree: baseSha };
+  };
+  await assert.rejects(() => service.verifyTask(task.id, {
+    requestId: 'verify-wrong-commit', expectedRevision: pending.revision,
+    assigneeKind: 'bot', assigneeId: bot.id, targetSha,
+  }), /未检出目标提交/u);
+  assert.equal(repository.runs({ taskId: task.id }).items.length, 1, '检出校验失败不得落库新的复验 Run');
+  assert.equal(existsSync(wrongWorktree), false, '校验失败必须清理刚创建的隔离工作树');
+});
+
+test('支持内置引擎的 NATIVE Worker 只注入一次 Bot 身份，不重复追加身份上下文', async t => {
+  const { store, repository, workspace } = setup(t);
+  const bot = repository.createBot(crypto.randomUUID(), {
+    name: '去重Bot', purpose: '只读审查', workspaceId: workspace.id,
+    preferredHarnessId: 'creaone-native', allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const session = store.createSession({
+    workspaceId: workspace.id, title: 'Worker 身份', harnessId: 'creaone-native', permissionMode: 'standard',
+  });
+  const systemAppends = [];
+  const native = {
+    id: 'creaone-native', capabilities: { enforcedReadOnly: true, canBeMaster: true },
+    async run(request) { systemAppends.push(request.systemAppend); },
+  };
+  const engine = new OrchestratorEngine({
+    home: workspace.rootPath,
+    store,
+    publish: () => {},
+    registry: {
+      has: id => id === 'creaone-native' || id === 'codex',
+      get: id => id === 'creaone-native' ? native : { id, capabilities: { enforcedReadOnly: true } },
+      cachedInfo: id => ({ id, available: true, authenticated: true,
+        capabilities: id === 'creaone-native' ? native.capabilities : { enforcedReadOnly: true } }),
+    },
+    isMasterActive: () => true,
+  });
+  t.after(() => engine.close().catch(() => {}));
+  engine.dispatchTask({
+    sessionId: session.id, turnId: 'turn-native-identity', masterHarness: 'creaone-native', depth: 0,
+    permissionCap: 'read_only', allowedHarnesses: ['creaone-native'], botId: bot.id,
+  }, { workerHarness: 'creaone-native', role: 'reviewer', taskPrompt: '检查', mode: 'read_only' });
+  for (let attempt = 0; attempt < 200 && systemAppends.length === 0; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(systemAppends.length, 1);
+  assert.equal((systemAppends[0].match(/当前 Bot 身份：/gu) ?? []).length, 1,
+    '内置引擎 Worker 的身份上下文不得被重复拼接');
+});
+
+test('定时计划同事务提交后投递异常直接返回，不重复清理或覆盖已推进的计划状态', async t => {
+  const { service, repository, store, workspace } = makeService(t);
+  const bot = await service.createBot({
+    name: '提交隔离Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'weekly_report', enabled: true, prompt: '周报', timezone: 'Asia/Shanghai',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  store.run('UPDATE bot_schedules SET next_due_at=? WHERE id=?', '2026-12-20T01:00:00.000Z', schedule.id);
+  const originalDeliver = service.deliverOutbox.bind(service);
+  service.deliverOutbox = async () => { throw new Error('投递阶段故障'); };
+  await service.runDueSchedules();
+  const runs = repository.runs({ scheduleId: schedule.id }).items;
+  assert.equal(runs.length, 1, '已提交的定时 Run 不得因后续投递异常被重复创建或清理');
+  assert.equal(runs[0].status, 'pending');
+  const updated = repository.schedule(schedule.id);
+  assert.ok(Date.parse(updated.nextDueAt) > Date.parse('2026-12-20T01:00:00.000Z'));
+  assert.equal(updated.lastSuccessfulCursor ?? null, null);
+  assert.equal(repository.runs({ scheduleId: schedule.id }).items.some(run => run.status === 'skipped'), false,
+    '提交后异常不得再写一条重复的 skip 记录');
+  service.deliverOutbox = originalDeliver;
 });

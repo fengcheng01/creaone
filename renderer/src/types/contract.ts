@@ -3,7 +3,7 @@ import type * as Wire from "../../../src/shared/contract.ts";
 export type {
   AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotMemory, BotMemoryKind, BotProfile,
   BotSchedule, BotScheduleInput, BotSessionBinding, CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput,
-  ExecutionRun, ExecutionRunStatus, ExecutionTrigger, JobKind, PermissionCap, ProjectTask, ProjectTaskEvent,
+  ExecutionRun, ExecutionRunStatus, ExecutionTrigger, JobKind, MemoryBudgetSnapshot, PermissionCap, ProjectTask, ProjectTaskEvent,
   ProjectTaskStatus, ScheduleRule, UpdateBotInput,
 } from "../../../src/shared/project-control.ts";
 import type {

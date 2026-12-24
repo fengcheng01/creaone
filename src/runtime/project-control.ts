@@ -7,6 +7,7 @@ import type { DatabaseWriteOp } from '../storage/database-write-worker.ts';
 import { ProjectControlRepository, type ProjectControlWriteOp } from '../storage/project-control-repository.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { nextScheduleDue } from '../shared/project-control.ts';
+import { buildMemoryBudgetSnapshot } from './memory-context.ts';
 import type {
   AcceptProjectTaskInput,
   AssignProjectTaskInput,
@@ -83,6 +84,7 @@ export class ProjectControlService {
   private scheduleRunning = false;
   /** 投递串行锁：避免 deliverPending 与单条投递重入，造成同一 Outbox 并发领取或额度竞争抖动。 */
   private delivering = false;
+  private deliverAgain = false;
   private readonly deliveringIds = new Set<string>();
 
   constructor(options: ProjectControlOptions) {
@@ -265,6 +267,11 @@ export class ProjectControlService {
   async newBotChat(botId: string, title?: string): Promise<Session> {
     const bot = this.bot(botId);
     return this.createBotSession(bot, 'extra', title?.trim() || `${bot.name} · 新对话`);
+  }
+
+  botMemoryBudget(botId: string) {
+    const bot = this.bot(botId);
+    return buildMemoryBudgetSnapshot(this.store, bot.workspaceId, bot.id);
   }
 
   botMemories(botId: string, workspaceId?: string, includeDisabled = false) {
@@ -806,6 +813,12 @@ export class ProjectControlService {
         else targetSha = baseSha;
         worktreeId = randomUUID();
         worktreePath = (await this.worktrees.createDetachedWorktree(repo, session.id, worktreeId, targetSha)).worktreePath;
+        try {
+          await this.assertWorktreeCommit(worktreePath, targetSha, 'manual');
+        } catch (error) {
+          await this.cleanupWorktree(task.workspaceId, worktreePath);
+          throw error;
+        }
       }
     }
     const run = this.buildRun({
@@ -846,14 +859,30 @@ export class ProjectControlService {
   }
 
   private async deliverPending() {
-    if (this.delivering || this.signal.aborted) return;
+    if (this.signal.aborted) return;
+    if (this.delivering) {
+      // 扫描期间的额度释放/新提交唤醒不能丢：标记后由外层循环再扫一轮。
+      this.deliverAgain = true;
+      return;
+    }
     this.delivering = true;
     try {
-      for (const item of this.repository.pendingOutbox(200)) {
-        if (this.signal.aborted) return;
-        if (item.state !== 'pending' || this.deliveringIds.has(item.runId)) continue;
-        await this.deliverOutbox(item.runId).catch(() => {});
-      }
+      do {
+        this.deliverAgain = false;
+        // 分页扫完所有 pending：单次 200 条上限前的等待任务不能遮住后面的可运行任务。
+        let after: { createdAt: string; id: string } | undefined;
+        while (!this.signal.aborted) {
+          const page = this.repository.pendingOutbox(200, after);
+          for (const item of page) {
+            if (this.signal.aborted) return;
+            if (item.state !== 'pending' || this.deliveringIds.has(item.runId)) continue;
+            await this.deliverOutbox(item.runId).catch(() => {});
+          }
+          const last = page.at(-1);
+          if (!last || page.length < 200) break;
+          after = { createdAt: last.createdAt, id: last.id };
+        }
+      } while (this.deliverAgain && !this.signal.aborted);
     } finally {
       this.delivering = false;
     }
@@ -878,8 +907,8 @@ export class ProjectControlService {
   }
 
   private async deliverOutboxOnce(runId: string) {
-    const outbox = this.repository.pendingOutbox(200).find(item => item.runId === runId && item.state === 'pending');
-    if (!outbox) return;
+    const outbox = this.repository.pendingOutboxByRun(runId);
+    if (!outbox || outbox.state !== 'pending') return;
     const run = this.repository.run(runId);
     let bot: BotProfile | undefined;
     if (run.botId) {
@@ -1543,7 +1572,9 @@ export class ProjectControlService {
       this.notify('run', 'created', run.id, { botId: bot.id, workspaceId: bot.workspaceId });
       await this.deliverOutbox(run.id);
     } catch (error) {
-      if (!committed && worktreePath) await this.cleanupWorktree(bot.workspaceId, worktreePath);
+      // Run/Outbox/计划推进已同事务提交时，后续投递异常不能回滚或改写计划，也不能重复记录 skip。
+      if (committed) return;
+      if (worktreePath) await this.cleanupWorktree(bot.workspaceId, worktreePath);
       const failure = apiError(error);
       // 并发编辑冲突已整笔回滚：不写 skip（避免覆盖用户修改，也避免 requestId 唯一冲突）。
       if (failure.code === 40901 && failure.message.includes('定时计划已变化')) return;
