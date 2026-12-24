@@ -262,3 +262,16 @@ test('同版本自动发布串行化，防止两个 SHA 并发抢占正式发布
   assert.doesNotMatch(workflow, /group: release-auto-.*inputs\.sha/u);
   assert.match(workflow, /cancel-in-progress: false/u);
 });
+
+test('非生产演练只用一次性密钥、临时 Draft 且不读取正式发布 secret', () => {
+  const workflow = readFileSync(
+    new URL('../.github/workflows/pipeline-rehearsal.yml', import.meta.url), 'utf8',
+  );
+  assert.doesNotMatch(workflow, /\$\{\{\s*secrets\./u);
+  assert.match(workflow, /openssl genpkey -algorithm ED25519/u);
+  assert.match(workflow, /pipeline-rehearsal-\$\{GITHUB_RUN_ID\}/u);
+  assert.match(workflow, /-F draft=true/u);
+  assert.match(workflow, /gh api -X DELETE.*releases/u);
+  assert.match(workflow, /gh api -X DELETE.*git\/refs\/tags/u);
+  assert.doesNotMatch(workflow, /releases\/latest|refs\/tags\/v\$|tag="v\$/u);
+});

@@ -60,7 +60,7 @@ test('PowerShell 5.1 快速门禁拦截编码、错误续行与悬空参数，�
   assert.equal(ci.jobs.platform.steps.some(step => step.run === 'node scripts/check-powershell-syntax.mjs'), true);
   const validation = workflow('release-validation.yml');
   assert.equal(
-    validation.jobs.full.steps.some(step => step.run === 'node scripts/check-powershell-syntax.mjs'),
+    validation.jobs.platform.steps.some(step => step.run === 'node scripts/check-powershell-syntax.mjs'),
     true,
   );
   assert.equal(validation.jobs.rehearsal.steps.some(step => step.run === 'node scripts/rehearse-release.mjs'), true);
