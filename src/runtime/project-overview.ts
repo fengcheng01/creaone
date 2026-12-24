@@ -1,12 +1,13 @@
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { open, readdir, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 
 /**
  * 轻量项目概览扫描器（仅用于提示词润色上下文）。
  * 设计参考：https://github.com/suntianc/formicand（MIT 许可）。
  * 约束：
  * - 个人办公空间（无 rootPath）直接跳过扫盘；
- * - 最多 2 层浅层白名单目录扫描，跳过依赖/构建产物/隐藏目录；
+ * - 最多 2 层浅层白名单目录扫描，跳过依赖/构建产物/隐藏目录/符号链接；
+ * - 清单文件读取严格限制大小（64 KB）并通过 realpath 校验不跟随指向工作区外的符号链接；
  * - 仅从常见清单提取固定技术栈枚举标签，绝不输出依赖版本号、scripts、URL 或源码内容；
  * - 60 秒 TTL + LRU 32 条内存缓存。
  */
@@ -21,7 +22,7 @@ const CACHE_MAX_ENTRIES = 32;
 const MAX_STACK_ITEMS = 12;
 const MAX_STRUCTURE_ITEMS = 10;
 const MAX_STRUCTURE_CHARS = 180;
-const MAX_MANIFEST_BYTES = 128 * 1024;
+export const MAX_PROJECT_MANIFEST_BYTES = 64 * 1024;
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -107,27 +108,55 @@ function addTag(list: string[], seen: Set<string>, tag: string, max: number): vo
   list.push(tag);
 }
 
-async function fileExistsInSet(fileSet: Set<string>, name: string): Promise<boolean> {
-  return fileSet.has(name);
+/** 校验真实路径是否严格位于工作区根目录内部（兼容 Windows 大小写不敏感对比）。 */
+export function isPathInsideRoot(realRoot: string, realTarget: string): boolean {
+  const normRoot = process.platform === 'win32' ? resolve(realRoot).toLowerCase() : resolve(realRoot);
+  const normTarget = process.platform === 'win32' ? resolve(realTarget).toLowerCase() : resolve(realTarget);
+  const rel = relative(normRoot, normTarget);
+  if (!rel) return true;
+  return !rel.startsWith('..') && !isAbsolute(rel);
 }
 
-async function readManifestText(rootPath: string, fileName: string): Promise<string | null> {
+/**
+ * 安全读取工作区根目录下的清单文件：
+ * 1. 先校验 realpath 仍在工作区真实根目录内，绝不跟随指向工作区外的符号链接；
+ * 2. 打开句柄后校验 isFile() 且体积不超过 MAX_PROJECT_MANIFEST_BYTES（64 KB），超限直接跳过。
+ */
+async function readManifestText(realRoot: string, fileName: string): Promise<string | null> {
+  const candidate = join(realRoot, fileName);
+  let targetReal: string;
   try {
-    const content = await readFile(join(rootPath, fileName), 'utf8');
-    return content.length > MAX_MANIFEST_BYTES ? content.slice(0, MAX_MANIFEST_BYTES) : content;
+    targetReal = await realpath(candidate);
   } catch {
     return null;
   }
+  if (!isPathInsideRoot(realRoot, targetReal)) {
+    return null;
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(targetReal, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PROJECT_MANIFEST_BYTES) {
+      return null;
+    }
+    const content = await handle.readFile({ encoding: 'utf8' });
+    return content;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
-async function detectStack(rootPath: string, topFiles: Set<string>): Promise<string[]> {
+async function detectStack(realRoot: string, topFiles: Set<string>): Promise<string[]> {
   const stack: string[] = [];
   const seen = new Set<string>();
 
-  if (await fileExistsInSet(topFiles, 'package.json')) {
-    addTag(stack, seen, 'Node.js', MAX_STACK_ITEMS);
-    const raw = await readManifestText(rootPath, 'package.json');
-    if (raw) {
+  if (topFiles.has('package.json')) {
+    const raw = await readManifestText(realRoot, 'package.json');
+    if (raw !== null) {
+      addTag(stack, seen, 'Node.js', MAX_STACK_ITEMS);
       try {
         const pkg = JSON.parse(raw) as {
           dependencies?: Record<string, unknown>;
@@ -190,7 +219,6 @@ export async function getProjectOverview(rootPath: string | null | undefined): P
   const now = Date.now();
   const cached = overviewCache.get(normalized);
   if (cached && cached.expiresAt > now) {
-    // 命中时刷新 LRU 顺序
     overviewCache.delete(normalized);
     overviewCache.set(normalized, cached);
     return cached.value;
@@ -198,12 +226,20 @@ export async function getProjectOverview(rootPath: string | null | undefined): P
   if (cached) overviewCache.delete(normalized);
 
   try {
-    const level1 = await readdir(normalized, { withFileTypes: true });
+    const realRoot = await realpath(normalized);
+    const level1 = await readdir(realRoot, { withFileTypes: true });
     const topFiles = new Set<string>();
     const preferredDirs: string[] = [];
     const otherDirs: string[] = [];
 
     for (const entry of level1) {
+      if (entry.isSymbolicLink()) {
+        // 清单文件单独允许在 readManifestText 内做 realpath 边界核对；目录符号链接一律跳过
+        if (/^(?:package\.json|tsconfig\.json|pyproject\.toml|requirements\.txt|Cargo\.toml|go\.mod|pom\.xml|build\.gradle(?:\.kts)?|vite\.config\..+|electron-builder\..+)$/iu.test(entry.name)) {
+          topFiles.add(entry.name);
+        }
+        continue;
+      }
       if (entry.isFile()) {
         topFiles.add(entry.name);
       } else if (entry.isDirectory() && shouldKeepDirName(entry.name)) {
@@ -215,18 +251,20 @@ export async function getProjectOverview(rootPath: string | null | undefined): P
     preferredDirs.sort((a, b) => a.localeCompare(b));
     otherDirs.sort((a, b) => a.localeCompare(b));
 
-    const stack = await detectStack(normalized, topFiles);
+    const stack = await detectStack(realRoot, topFiles);
     const dirCandidates: string[] = [];
     const topDirs = [...preferredDirs, ...otherDirs];
 
     for (const dir of topDirs) {
       dirCandidates.push(dir);
-      // 仅对白名单核心目录再展开一层，严格控制在 2 层以内
+      // 仅对白名单核心目录再展开一层，严格控制在 2 层以内且校验 realpath 仍在工作区内
       if (PREFERRED_TOP_DIRS.has(dir.toLowerCase()) && dirCandidates.length < MAX_STRUCTURE_ITEMS * 2) {
         try {
-          const level2 = await readdir(join(normalized, dir), { withFileTypes: true });
+          const dirReal = await realpath(join(realRoot, dir));
+          if (!isPathInsideRoot(realRoot, dirReal)) continue;
+          const level2 = await readdir(dirReal, { withFileTypes: true });
           const subDirs = level2
-            .filter(sub => sub.isDirectory() && shouldKeepDirName(sub.name))
+            .filter(sub => !sub.isSymbolicLink() && sub.isDirectory() && shouldKeepDirName(sub.name))
             .map(sub => sub.name)
             .sort((a, b) => a.localeCompare(b));
           for (const sub of subDirs) {
@@ -235,7 +273,7 @@ export async function getProjectOverview(rootPath: string | null | undefined): P
             }
           }
         } catch {
-          // 单个子目录无权限时忽略，不影响整体概览
+          // 单个子目录无权限或越界时忽略
         }
       }
     }

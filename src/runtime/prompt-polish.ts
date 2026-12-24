@@ -1,11 +1,14 @@
+import { createHash } from 'node:crypto';
 import { streamText } from 'ai';
 import type { LanguageModel } from 'ai';
 import {
   PROMPT_POLISH_MAX_PREV_USER_CHARS,
   PROMPT_POLISH_TIMEOUT_MS,
+  detectObviousDraftCredentials,
   estimatePolishTokens,
   extractDraftFileMentions,
   sanitizePreviousAssistantText,
+  shouldIncludeProjectContext,
   validatePolishedOutput,
 } from '../../common/prompt-polish.ts';
 import {
@@ -13,10 +16,12 @@ import {
   isLoopbackUrl,
   type HostBridge,
   type ModelProvider,
+  type PromptPolishConfirmedFallback,
   type PromptPolishFallbackCandidate,
   type PromptPolishRequest,
   type PromptPolishResult,
   type PromptPolishRoute,
+  type PromptPolishUsageCompleteness,
   type UtilityUsageStatus,
   type Workspace,
 } from '../shared/contract.ts';
@@ -35,7 +40,8 @@ import type { SharedModelRouter } from './shared-model-router.ts';
 /**
  * 提示词润色后端核心服务。
  * 设计参考：https://github.com/suntianc/formicand（MIT 许可）。
- * 原则：轻量无状态文本转换 · 显式三层模型路由 · streamText 内部消费 · 独立用量表落库 · 零敏感日志。
+ * 原则：轻量无状态文本转换 · 显式绑定模型与连接版本的回退确认 · streamText 内部消费 ·
+ *       按需项目上下文 · 独立用量表（仅记录已发出上游请求，未知/部分用量不记成 0）· 零敏感日志。
  */
 
 export const UTILITY_USAGE_KIND_POLISH = 'prompt_polish';
@@ -61,6 +67,49 @@ export interface PromptPolishDeps {
   timeoutMs?: number;
   /** 可选项目概览读取函数（供单测注入） */
   getProjectOverviewImpl?: (rootPath: string | null | undefined) => Promise<ProjectOverview | null>;
+}
+
+/** 计算直连供应商的配置版本哈希（协议或 baseUrl 变更后必变）。 */
+export function providerConfigRevision(provider: Pick<ModelProvider, 'id' | 'apiType' | 'baseUrl'>): string {
+  return createHash('sha256').update(JSON.stringify([
+    'direct-provider',
+    provider.id,
+    provider.apiType,
+    provider.baseUrl.replace(/\/+$/u, ''),
+  ])).digest('hex').slice(0, 32);
+}
+
+/** 计算回退模型确认绑定键（绑定会话、供应商/共享连接、模型 ID 与连接版本）。 */
+export function buildFallbackConfirmationKey(params: {
+  sessionId?: string;
+  providerId: string;
+  connectionId?: string;
+  modelId: string;
+  connectionRevision: string;
+}): string {
+  return createHash('sha256').update(JSON.stringify([
+    'polish-fallback-confirm',
+    params.sessionId ?? '__new__',
+    params.providerId,
+    params.connectionId ?? '',
+    params.modelId,
+    params.connectionRevision,
+  ])).digest('hex').slice(0, 32);
+}
+
+/** 校验请求携带的确认对象是否严格匹配当前实时候选模型。 */
+function matchesConfirmedFallback(
+  confirmed: PromptPolishConfirmedFallback | undefined,
+  candidate: PromptPolishFallbackCandidate,
+): boolean {
+  if (!confirmed) return false;
+  return (
+    confirmed.providerId === candidate.providerId
+    && confirmed.modelId === candidate.modelId
+    && (confirmed.connectionId ?? '') === (candidate.connectionId ?? '')
+    && confirmed.connectionRevision === candidate.connectionRevision
+    && confirmed.confirmationKey === candidate.confirmationKey
+  );
 }
 
 /** 校验供应商是否可直接发起 SDK 请求（有密钥或为本机回环地址）。 */
@@ -102,12 +151,16 @@ function findDirectProviderSelection(
  * 显式三层润色模型路由（绝不静默回退，绝不启动外部 CLI）：
  * 1. 存在 isUtility === true 且有可用模型的供应商 → 直接使用（route='utility'）；
  * 2. 无辅助模型时，若当前会话模型可 SDK 直连（内置引擎 或 外部引擎 modelSource==='creaone'）：
- *    - 未携带 confirmSessionFallback 时返回 confirm_fallback；
- *    - 已携带时返回 ready（route='session_fallback'）；
+ *    - 绝不单独信任 confirmSessionFallback=true；
+ *    - 仅当 confirmedFallback 严格匹配当前会话、供应商/共享连接、模型 ID 与连接版本时才放行；
+ *    - 否则返回 confirm_fallback 与最新候选信息触发重新确认；
  * 3. 无辅助模型且当前为外部引擎原生模型（或共享连接已失效）→ 返回 blocked。
  */
 export function resolvePolishModel(
-  input: Pick<PromptPolishRequest, 'sessionId' | 'harnessId' | 'providerId' | 'modelId' | 'modelSource' | 'confirmSessionFallback'>,
+  input: Pick<
+    PromptPolishRequest,
+    'sessionId' | 'harnessId' | 'providerId' | 'modelId' | 'modelSource' | 'confirmSessionFallback' | 'confirmedFallback'
+  >,
   store: Store,
   sharedModels: SharedModelRouter,
 ): PolishRouteResolution {
@@ -121,7 +174,6 @@ export function resolvePolishModel(
     };
   }
 
-  // 结合已落库会话补全未显式传入的路由字段
   let session: ReturnType<Store['session']> | undefined;
   if (input.sessionId) {
     try {
@@ -141,18 +193,23 @@ export function resolvePolishModel(
     if (!direct) {
       return { kind: 'blocked', harnessId, modelId };
     }
-    if (input.confirmSessionFallback) {
+    const connectionRevision = providerConfigRevision(direct.provider);
+    const candidate: PromptPolishFallbackCandidate = {
+      providerId: direct.provider.id,
+      providerName: direct.provider.name,
+      modelId: direct.id,
+      connectionRevision,
+      confirmationKey: buildFallbackConfirmationKey({
+        sessionId: input.sessionId,
+        providerId: direct.provider.id,
+        modelId: direct.id,
+        connectionRevision,
+      }),
+    };
+    if (matchesConfirmedFallback(input.confirmedFallback, candidate)) {
       return { kind: 'ready', route: 'session_fallback', selection: direct };
     }
-    return {
-      kind: 'confirm_fallback',
-      selection: direct,
-      candidate: {
-        providerId: direct.provider.id,
-        providerName: direct.provider.name,
-        modelId: direct.id,
-      },
-    };
+    return { kind: 'confirm_fallback', selection: direct, candidate };
   }
 
   // 优先级 2B：外部引擎且使用 CreaOne 共享直连模型
@@ -174,18 +231,24 @@ export function resolvePolishModel(
       return { kind: 'blocked', harnessId, modelId: sharedModelId };
     }
     const selection: PolishModelSelection = { id: resolved.modelId, provider: resolved.provider };
-    if (input.confirmSessionFallback) {
+    const candidate: PromptPolishFallbackCandidate = {
+      providerId: resolved.provider.id,
+      providerName: resolved.provider.name,
+      modelId: resolved.modelId,
+      connectionId: resolved.connectionId,
+      connectionRevision: resolved.connectionRevision,
+      confirmationKey: buildFallbackConfirmationKey({
+        sessionId: input.sessionId,
+        providerId: resolved.provider.id,
+        connectionId: resolved.connectionId,
+        modelId: resolved.modelId,
+        connectionRevision: resolved.connectionRevision,
+      }),
+    };
+    if (matchesConfirmedFallback(input.confirmedFallback, candidate)) {
       return { kind: 'ready', route: 'session_fallback', selection };
     }
-    return {
-      kind: 'confirm_fallback',
-      selection,
-      candidate: {
-        providerId: resolved.provider.id,
-        providerName: resolved.provider.name,
-        modelId: resolved.modelId,
-      },
-    };
+    return { kind: 'confirm_fallback', selection, candidate };
   }
 
   // 优先级 3：外部引擎原生 / default 模型，直接阻断
@@ -205,7 +268,6 @@ export function polishProviderOptions(
     return undefined;
   }
   if (selection.provider.apiType === 'anthropic') {
-    // 明确不传 thinking 字段，避免消耗无谓思考 Token 与增加首包延迟
     return undefined;
   }
   if (selection.provider.apiType === 'openai-compatible') {
@@ -257,9 +319,9 @@ function extractCachedInputTokens(
   usage: { cachedInputTokens?: number; inputTokenDetails?: { cacheReadTokens?: number } } | undefined,
   totalUsage: { cachedInputTokens?: number; inputTokenDetails?: { cacheReadTokens?: number } } | undefined,
   metadata: Record<string, Record<string, unknown>> | undefined,
-): number {
+): number | null {
   const routerUsage = metadata?.openrouter?.usage as { prompt_tokens_details?: { cached_tokens?: unknown } } | undefined;
-  return [
+  const found = [
     usage?.cachedInputTokens,
     usage?.inputTokenDetails?.cacheReadTokens,
     metadata?.anthropic?.cacheReadInputTokens,
@@ -268,10 +330,24 @@ function extractCachedInputTokens(
     routerUsage?.prompt_tokens_details?.cached_tokens,
     totalUsage?.cachedInputTokens,
     totalUsage?.inputTokenDetails?.cacheReadTokens,
-  ].find((value): value is number => validTokenCount(value) && value > 0) ?? 0;
+  ].find((value): value is number => validTokenCount(value));
+  return found ?? null;
 }
 
-/** 构造发往模型的有界 JSON 用户载荷（只包含必要字段，绝不含附件内容或源码）。 */
+function resolveUsageCompleteness(
+  inputTokens: number | null,
+  outputTokens: number | null,
+  cachedInputTokens: number | null,
+  firstTokenMs: number | null,
+): PromptPolishUsageCompleteness {
+  if (inputTokens !== null && outputTokens !== null) return 'complete';
+  if (inputTokens !== null || outputTokens !== null || cachedInputTokens !== null || firstTokenMs !== null) {
+    return 'partial';
+  }
+  return 'unknown';
+}
+
+/** 构造发往模型的有界 JSON 用户载荷（项目上下文按需读取，绝不含附件内容或源码）。 */
 async function buildBoundedUserPayload(
   deps: PromptPolishDeps,
   input: PromptPolishRequest,
@@ -312,8 +388,17 @@ async function buildBoundedUserPayload(
     context.previousTurn = previousTurn;
   }
 
-  // 2. 项目浅层概览（个人办公空间跳过扫盘）
-  if (workspace && workspace.kind !== 'personal' && workspace.rootPath) {
+  // 2. 文件路径（合并显式传入与草稿字面量引用，仅传路径字符串）
+  const mergedFiles = [...new Set([...(input.files ?? []), ...extractDraftFileMentions(input.draft)])].slice(0, 32);
+  if (mergedFiles.length > 0) context.files = mergedFiles;
+
+  // 3. 项目浅层概览：仅在草稿确实需要项目术语/目录时按需读取（个人办公空间与通用文案跳过扫盘）
+  if (
+    workspace
+    && workspace.kind !== 'personal'
+    && workspace.rootPath
+    && shouldIncludeProjectContext(input.draft, mergedFiles)
+  ) {
     const overviewFn = deps.getProjectOverviewImpl ?? getProjectOverview;
     const overview = await overviewFn(workspace.rootPath);
     const project: Record<string, unknown> = {};
@@ -322,10 +407,6 @@ async function buildBoundedUserPayload(
     if (overview?.structure.length) project.structure = overview.structure;
     if (Object.keys(project).length > 0) context.project = project;
   }
-
-  // 3. 文件路径（合并显式传入与草稿字面量引用，仅传路径字符串）
-  const mergedFiles = [...new Set([...(input.files ?? []), ...extractDraftFileMentions(input.draft)])].slice(0, 32);
-  if (mergedFiles.length > 0) context.files = mergedFiles;
 
   // 4. 附件文件名（仅 basename，绝不读取内容）
   if (input.attachments?.length) {
@@ -345,11 +426,10 @@ async function buildBoundedUserPayload(
 
 /**
  * 执行一次提示词润色请求：
- * - 显式路由判定（无静默回退、无外部 CLI）
- * - 输入预算校验（绝不截断草稿）
- * - 后台请求槽位保护（主对话始终保留 1 槽位）
- * - streamText 内部消费流，精确采集首包/总耗时与缓存命中 Token，支持工具调用与长度超限立刻止损
- * - 确定性校验并写入独立表 utility_usage_logs
+ * - 草稿明显凭据前置拦截（不发请求、不写用量日志）
+ * - 显式绑定模型与连接版本的回退确认（不单独信任布尔值、不静默回退、不启动外部 CLI）
+ * - 按需项目上下文与输入预算校验（绝不截断草稿）
+ * - 仅在真实发出上游请求后记录 utility_usage_logs，未上报用量保留 null（不记成 0）
  */
 export async function polishPrompt(
   deps: PromptPolishDeps,
@@ -360,23 +440,20 @@ export async function polishPrompt(
   const runStreamText = deps.streamTextImpl ?? streamText;
   const timeoutMs = deps.timeoutMs ?? PROMPT_POLISH_TIMEOUT_MS;
 
+  // 草稿凭据前置检查：未发上游请求，不写用量日志
+  const credentialLabel = detectObviousDraftCredentials(input.draft);
+  if (credentialLabel) {
+    throw new ApiError(
+      40001,
+      `检测到草稿包含疑似敏感凭据（${credentialLabel}），请先移除后再润色`,
+      'draft_contains_credentials',
+    );
+  }
+
   const resolution = resolvePolishModel(input, store, sharedModels);
 
+  // 未发出上游请求的阻断 / 确认均不记入 utility_usage_logs
   if (resolution.kind === 'blocked') {
-    store.recordUtilityUsage({
-      kind: UTILITY_USAGE_KIND_POLISH,
-      sessionId: input.sessionId ?? null,
-      workspaceId: input.workspaceId ?? null,
-      providerId: resolution.harnessId || 'external',
-      modelId: resolution.modelId || 'native',
-      route: 'blocked',
-      status: 'blocked',
-      inputTokens: null,
-      outputTokens: null,
-      cachedInputTokens: null,
-      firstTokenMs: null,
-      latencyMs: 0,
-    });
     throw new ApiError(
       40910,
       '当前为外部引擎原生模型，请先前往「设置 → 模型服务」配置辅助小模型，或切换为 CreaOne 直连模型',
@@ -396,7 +473,7 @@ export async function polishPrompt(
   const { route, selection } = resolution;
   const { payloadText, files, workspaceId } = await buildBoundedUserPayload(deps, input);
 
-  // 输入预算校验（严禁截断草稿）
+  // 输入预算校验（严禁截断草稿；未发上游请求不记用量）
   const contextWindow = models.contextWindow(selection);
   const estimatedInputTokens = estimatePolishTokens(PROMPT_POLISH_SYSTEM_PROMPT) + estimatePolishTokens(payloadText);
   if (contextWindow > 0 && estimatedInputTokens > Math.floor(contextWindow * 0.6)) {
@@ -419,7 +496,8 @@ export async function polishPrompt(
   const guardAbort = new AbortController();
   const requestSignal = AbortSignal.any([signal, timeoutSignal, guardAbort.signal]);
 
-  const startedAt = Date.now();
+  let requestDispatched = false;
+  let startedAt = Date.now();
   let firstTokenMs: number | null = null;
   let sawToolCall = false;
   let overflowed = false;
@@ -441,6 +519,7 @@ export async function polishPrompt(
     : undefined;
 
   const logUsage = (status: UtilityUsageStatus) => {
+    if (!requestDispatched) return;
     try {
       store.recordUtilityUsage({
         kind: UTILITY_USAGE_KIND_POLISH,
@@ -467,6 +546,8 @@ export async function polishPrompt(
     const languageModel: LanguageModel = models.connect(selection);
     const providerOptions = polishProviderOptions(selection);
 
+    startedAt = Date.now();
+    requestDispatched = true;
     const stream = runStreamText({
       model: languageModel,
       system: PROMPT_POLISH_SYSTEM_PROMPT,
@@ -478,7 +559,7 @@ export async function polishPrompt(
         ? { providerOptions: providerOptions as Parameters<typeof streamText>[0]['providerOptions'] }
         : {}),
       onError: () => {
-        // 原始供应商错误可能包含敏感信息，统一通过下述脱敏逻辑处理
+        // 原始供应商错误可能包含敏感信息，统一通过脱敏逻辑处理
       },
     });
 
@@ -508,7 +589,7 @@ export async function polishPrompt(
       }
     }
 
-    // 尝试提取完整用量与缓存命中（仅在非止损/非异常情况下等待）
+    // 仅在流正常完成且未止损/未中止时读取用量；取消/超时等未知情况保留 null，绝不记成 0
     if (!sawToolCall && !overflowed && !streamError && !requestSignal.aborted) {
       try {
         const [usage, totalUsage, providerMetadata] = await Promise.all([
@@ -526,7 +607,7 @@ export async function polishPrompt(
           providerMetadata as Record<string, Record<string, unknown>> | undefined,
         );
       } catch {
-        // 部分兼容模型不返回完整用量对象时降级为空
+        // 部分兼容模型不返回完整用量对象时保留 null
       }
     }
   } catch (error) {
@@ -595,11 +676,12 @@ export async function polishPrompt(
     providerName: selection.provider.name,
     modelId: selection.id,
     usage: {
-      inputTokens: inputTokens ?? 0,
-      outputTokens: outputTokens ?? 0,
-      cachedInputTokens: cachedInputTokens ?? 0,
-      firstTokenMs: firstTokenMs ?? latencyMs,
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      firstTokenMs,
       latencyMs,
+      usageCompleteness: resolveUsageCompleteness(inputTokens, outputTokens, cachedInputTokens, firstTokenMs),
     },
   };
 }

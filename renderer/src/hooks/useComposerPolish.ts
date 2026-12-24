@@ -5,6 +5,7 @@ import {
   PROMPT_POLISH_MAX_DRAFT_CHARS,
   PROMPT_POLISH_MAX_FILES,
   PROMPT_POLISH_MAX_PREV_USER_CHARS,
+  detectObviousDraftCredentials,
   extractDraftFileMentions,
   sanitizePreviousAssistantText,
   validatePolishedOutput,
@@ -14,6 +15,7 @@ import type {
   ChatEntry,
   DraftAttachment,
   HarnessId,
+  PromptPolishConfirmedFallback,
   PromptPolishFallbackCandidate,
   PromptPolishRequest,
   ToolGroupId,
@@ -166,7 +168,7 @@ export function extractPreviousTurnContext(
   };
 }
 
-/** 从错误载荷提取回退候选模型信息（用于 40911 确认浮层） */
+/** 从错误载荷提取完整绑定的回退候选模型信息（用于 40911 确认浮层） */
 export function parseFallbackCandidate(data: unknown): PromptPolishFallbackCandidate | null {
   if (!data || typeof data !== "object") return null;
   const candidate = (data as { candidate?: unknown }).candidate;
@@ -175,15 +177,46 @@ export function parseFallbackCandidate(data: unknown): PromptPolishFallbackCandi
   if (
     typeof rec.providerId === "string" &&
     typeof rec.providerName === "string" &&
-    typeof rec.modelId === "string"
+    typeof rec.modelId === "string" &&
+    typeof rec.connectionRevision === "string" &&
+    typeof rec.confirmationKey === "string"
   ) {
     return {
       providerId: rec.providerId,
       providerName: rec.providerName,
       modelId: rec.modelId,
+      ...(typeof rec.connectionId === "string" ? { connectionId: rec.connectionId } : {}),
+      connectionRevision: rec.connectionRevision,
+      confirmationKey: rec.confirmationKey,
     };
   }
   return null;
+}
+
+/** 构造提交给后端的确认绑定对象（仅包含路由核对所需标识）。 */
+export function toConfirmedFallback(
+  candidate: PromptPolishFallbackCandidate,
+): PromptPolishConfirmedFallback {
+  return {
+    providerId: candidate.providerId,
+    modelId: candidate.modelId,
+    ...(candidate.connectionId ? { connectionId: candidate.connectionId } : {}),
+    connectionRevision: candidate.connectionRevision,
+    confirmationKey: candidate.confirmationKey,
+  };
+}
+
+/** 判定当前焦点是否允许安全恢复至输入框（用户已切到其他控件时绝不抢焦点）。 */
+export function shouldRestoreComposerFocus(
+  activeElement: Element | null | undefined,
+  bodyElement: Element | null | undefined,
+  textarea: Element | null | undefined,
+  polishContainers: ReadonlyArray<Element | null | undefined>,
+): boolean {
+  if (!textarea) return false;
+  if (!activeElement || activeElement === bodyElement) return true;
+  if (activeElement === textarea) return true;
+  return polishContainers.some((container) => Boolean(container && container.contains(activeElement)));
 }
 
 /** 构造润色请求载荷（不含附件字节、不含回复引用卡片、不含 Skill 正文） */
@@ -197,7 +230,7 @@ export function buildPolishRequestPayload(params: {
   externalProviderId?: string;
   externalModelId?: string;
   externalModelSource?: "default" | "native" | "creaone";
-  confirmSessionFallback?: boolean;
+  confirmedFallback?: PromptPolishConfirmedFallback;
   attachments: readonly Pick<DraftAttachment, "name">[];
   chatEntries: readonly Pick<ChatEntry, "role" | "content" | "type" | "imported">[];
 }): PromptPolishRequest {
@@ -222,7 +255,7 @@ export function buildPolishRequestPayload(params: {
           ...(params.externalModelId ? { modelId: params.externalModelId } : {}),
           modelSource: params.externalModelSource ?? "default",
         }),
-    ...(params.confirmSessionFallback ? { confirmSessionFallback: true } : {}),
+    ...(params.confirmedFallback ? { confirmedFallback: params.confirmedFallback } : {}),
     ...(previousTurn ? { previousTurn } : {}),
     attachments,
     files,
@@ -298,7 +331,8 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
   const prevInputRef = useRef(inputText);
   const abortRef = useRef<AbortController | null>(null);
   const activeSnapshotRef = useRef<PolishSnapshot | null>(null);
-  const sessionFallbackApprovedRef = useRef<Map<string, boolean>>(new Map());
+  const sessionFallbackApprovedRef = useRef<Map<string, PromptPolishFallbackCandidate>>(new Map());
+  const fallbackCacheKey = `${draftKey}::${modelKey}`;
   const floatAutoTimerRef = useRef<number | null>(null);
   const floatFadeTimerRef = useRef<number | null>(null);
   const sameTimerRef = useRef<number | null>(null);
@@ -519,15 +553,33 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     prevInputRef.current = targetText;
     draftVersionRef.current += 1;
     setInputText(targetText);
-    textareaRef.current?.focus();
-    window.setTimeout(() => {
-      const el = textareaRef.current;
-      if (el) el.setSelectionRange(targetText.length, targetText.length);
-    }, 0);
+    const focusIfAllowed = () => {
+      const textarea = textareaRef.current;
+      if (
+        shouldRestoreComposerFocus(
+          document.activeElement,
+          document.body,
+          textarea,
+          [wrapRef.current, popoverHostRef.current],
+        )
+      ) {
+        textarea?.focus();
+        return true;
+      }
+      return false;
+    };
+    if (focusIfAllowed()) {
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el && document.activeElement === el) {
+          el.setSelectionRange(targetText.length, targetText.length);
+        }
+      }, 0);
+    }
     return true;
   }, [clearFloatTimers, clearSameTimer, setInputText, textareaRef, undoEntry, undoMatchesCurrent]);
 
-  const startPolish = useCallback(async (forceFallback = false) => {
+  const startPolish = useCallback(async (explicitCandidate?: PromptPolishFallbackCandidate) => {
     if (disabled || composing) return;
     clearSameTimer();
 
@@ -545,7 +597,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     }
 
     // 确认浮层开启时再次点击按钮 → 关闭浮层
-    if (explicitMode === "confirm_fallback" && !forceFallback) {
+    if (explicitMode === "confirm_fallback" && !explicitCandidate) {
       setFallbackCandidate(null);
       setExplicitMode("idle");
       dismissFloat(false);
@@ -564,8 +616,19 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       return;
     }
 
-    const approvedInSession = sessionFallbackApprovedRef.current.get(draftKey) === true;
-    const confirmSessionFallback = forceFallback || approvedInSession;
+    // 草稿明显凭据前置检查：不发出网络请求，直接提示用户移除
+    const credentialLabel = detectObviousDraftCredentials(originalDraft);
+    if (credentialLabel) {
+      setErrorBlocked(false);
+      setErrorReason(`检测到草稿包含疑似敏感凭据（${credentialLabel}），请先移除后再润色`);
+      setExplicitMode("error");
+      showFloat(ERROR_FLOAT_AUTO_CLOSE_MS);
+      return;
+    }
+
+    const cachedCandidate = sessionFallbackApprovedRef.current.get(fallbackCacheKey);
+    const activeCandidate = explicitCandidate ?? cachedCandidate;
+    const confirmedFallback = activeCandidate ? toConfirmedFallback(activeCandidate) : undefined;
 
     const requestId = `polish-${Date.now()}-${++nextRequestSeq}`;
     const snapshot: PolishSnapshot = {
@@ -603,7 +666,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
         externalProviderId,
         externalModelId,
         externalModelSource,
-        confirmSessionFallback,
+        confirmedFallback,
         attachments,
         chatEntries,
       });
@@ -683,7 +746,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       setExplicitMode("idle");
       showFloat(UNDO_FLOAT_AUTO_CLOSE_MS);
 
-      // 触发 700ms 柔光脉冲并聚焦输入框（绝不自动发送）
+      // 触发克制脉冲并在用户未切到其他控件时才恢复焦点（绝不抢焦点，绝不自动发送）
       setAppliedPulse(false);
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
       window.requestAnimationFrame(() => {
@@ -693,7 +756,16 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
           pulseTimerRef.current = null;
         }, APPLIED_PULSE_MS);
       });
-      textareaRef.current?.focus();
+      if (
+        shouldRestoreComposerFocus(
+          document.activeElement,
+          document.body,
+          textareaRef.current,
+          [wrapRef.current, popoverHostRef.current],
+        )
+      ) {
+        textareaRef.current?.focus();
+      }
     } catch (err) {
       if (abortRef.current !== controller || activeSnapshotRef.current?.requestId !== requestId) {
         return;
@@ -708,6 +780,8 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       }
 
       if (err instanceof ApiError && (err.code === 40911 || err.reason === "polish_fallback_confirmation")) {
+        // 后端要求重新确认时清除旧的绑定缓存，避免失效连接版本继续复用
+        sessionFallbackApprovedRef.current.delete(fallbackCacheKey);
         const candidate = parseFallbackCandidate(err.data);
         setFallbackCandidate(candidate);
         setExplicitMode("confirm_fallback");
@@ -736,6 +810,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     externalModelId,
     externalModelSource,
     externalProviderId,
+    fallbackCacheKey,
     inputText,
     mode,
     modelKey,
@@ -753,13 +828,15 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
   ]);
 
   const confirmFallbackOnce = useCallback(() => {
-    void startPolish(true);
-  }, [startPolish]);
+    if (!fallbackCandidate) return;
+    void startPolish(fallbackCandidate);
+  }, [fallbackCandidate, startPolish]);
 
   const confirmFallbackForSession = useCallback(() => {
-    sessionFallbackApprovedRef.current.set(draftKey, true);
-    void startPolish(true);
-  }, [draftKey, startPolish]);
+    if (!fallbackCandidate) return;
+    sessionFallbackApprovedRef.current.set(fallbackCacheKey, fallbackCandidate);
+    void startPolish(fallbackCandidate);
+  }, [fallbackCacheKey, fallbackCandidate, startPolish]);
 
   const dismissFallback = useCallback(() => {
     setFallbackCandidate(null);

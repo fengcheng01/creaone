@@ -1027,6 +1027,7 @@ export async function startRuntime({
     // 停止当前轮并发送：重启前没有提交的操作转为待核对，不自动补发；终态记录按保留期清理。
     turnInputOperations.recoverInterrupted();
     turnInputOperations.prune();
+    store.pruneUtilityUsageLogs();
     store.recoverInterruptedWorkflowRuns();
     pipeline.recoverWorkflowChatDeliveries();
     dag.recoverInterrupted();

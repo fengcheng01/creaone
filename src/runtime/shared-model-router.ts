@@ -231,13 +231,13 @@ export class SharedModelRouter {
   }
 
   /**
-   * 仅解析共享模型连接背后的直连供应商与模型 ID（用于提示词润色显式回退确认）。
+   * 仅解析共享模型连接背后的直连供应商、模型 ID 与综合连接版本（用于提示词润色显式回退确认）。
    * 不签发 lease、不启动转发器，也不校验外部 CLI 版本。
    */
   resolveDirectProvider(
     connectionId: string,
     modelId: string,
-  ): { provider: ModelProvider; modelId: string } | null {
+  ): { provider: ModelProvider; modelId: string; connectionId: string; connectionRevision: string } | null {
     const connection = this.resolveConnection(connectionId);
     if (!connection) return null;
     let provider: ModelProvider;
@@ -249,7 +249,15 @@ export class SharedModelRouter {
     const targetModel = modelId.trim() || provider.models[0] || '';
     if (!targetModel || !provider.models.includes(targetModel)) return null;
     if (!provider.keyCipher && !isLoopbackUrl(connection.baseUrl)) return null;
-    return { provider, modelId: targetModel };
+    const connectionRevision = createHash('sha256').update(JSON.stringify([
+      'shared-polish-route',
+      connection.id,
+      connection.revision,
+      provider.id,
+      provider.apiType,
+      provider.baseUrl.replace(/\/+$/u, ''),
+    ])).digest('hex').slice(0, 32);
+    return { provider, modelId: targetModel, connectionId: connection.id, connectionRevision };
   }
 
   /** 预检与派单共用：把角色三态选择解析成可冻结的实际模型来源。 */

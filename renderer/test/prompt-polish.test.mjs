@@ -4,8 +4,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  detectObviousDraftCredentials,
   extractDraftFileMentions,
   sanitizePreviousAssistantText,
+  shouldIncludeProjectContext,
   validatePolishedOutput,
 } from "../../common/prompt-polish.ts";
 import {
@@ -18,6 +20,8 @@ import {
   isPlainUndoKeyEvent,
   isPolishSnapshotMatching,
   parseFallbackCandidate,
+  shouldRestoreComposerFocus,
+  toConfirmedFallback,
 } from "../src/hooks/useComposerPolish.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -25,12 +29,18 @@ const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8
 const polishCss = readFileSync(join(root, "src/styles/prompt-polish.css"), "utf8");
 const mainTsx = readFileSync(join(root, "src/main.tsx"), "utf8");
 
-test("跨端字面量抽取与上轮助手回复清洗", () => {
+test("跨端字面量抽取、按需项目上下文、凭据检测与上轮回复清洗", () => {
   const draft = "帮我看下 @src/runtime/models.ts 跟 ChatStage.tsx:1446-1460，顺便别碰 user@example.com";
   const mentions = extractDraftFileMentions(draft);
   assert.ok(mentions.includes("src/runtime/models.ts"));
   assert.ok(mentions.includes("ChatStage.tsx"));
   assert.ok(!mentions.includes("example.com"));
+
+  assert.equal(shouldIncludeProjectContext("帮我写一段英文邮件，语气礼貌一点", []), false);
+  assert.equal(shouldIncludeProjectContext("排查下 src/runtime/models.ts 的超时逻辑", []), true);
+
+  assert.ok(detectObviousDraftCredentials("测试密钥 sk-proj1234567890abcdefghij"));
+  assert.equal(detectObviousDraftCredentials("使用 process.env.API_KEY 注入凭据"), null);
 
   const cleaned = sanitizePreviousAssistantText(
     "<think>秘密思考</think><analysis>内部步骤</analysis><details>折叠日志</details>\n\n正文第一段\n\n\n正文第二段"
@@ -74,7 +84,7 @@ test("快照绑定与并发失配检测：任一字段变化均丢弃过期响�
   assert.equal(isPolishSnapshotMatching(base, { ...base, toolGroupsHash: "office" }), false);
 });
 
-test("请求载荷组装：仅传附件 basename、剔除系统切换事件、支持回退候选解析", () => {
+test("绑定型回退确认解析、请求载荷组装与附件 basename 清洗", () => {
   const basenames = extractAttachmentBasenames([
     { name: "/Users/demo/Desktop/error.log" },
     { name: "C:\\tmp\\shot.png" },
@@ -89,29 +99,51 @@ test("请求载荷组装：仅传附件 basename、剔除系统切换事件、�
   ]);
   assert.deepEqual(prev, { user: "第一轮问题", assistant: "第一轮回答" });
 
+  // 缺少 connectionRevision 或 confirmationKey 时拒收旧格式候选
+  assert.equal(parseFallbackCandidate({ candidate: { providerId: "p1", providerName: "OpenAI", modelId: "gpt-5" } }), null);
+  const candidate = parseFallbackCandidate({
+    candidate: {
+      providerId: "p1",
+      providerName: "OpenAI",
+      modelId: "gpt-5",
+      connectionId: "automatic:codex:p1",
+      connectionRevision: "rev-abc",
+      confirmationKey: "key-xyz",
+    },
+  });
+  assert.ok(candidate);
+  const confirmedFallback = toConfirmedFallback(candidate);
+
   const payload = buildPolishRequestPayload({
     draft: "请看下 @src/runtime/models.ts 的问题",
     sessionId: "sess-1",
     workspaceId: "ws-1",
     activeHarness: "codex",
-    externalProviderId: "conn-1",
+    externalProviderId: "automatic:codex:p1",
     externalModelId: "gpt-5",
     externalModelSource: "creaone",
-    confirmSessionFallback: true,
+    confirmedFallback,
     attachments: [{ name: "/path/to/bug.png" }],
     chatEntries: [{ role: "user", content: "上轮提问" }],
   });
   assert.equal(payload.harnessId, "codex");
   assert.equal(payload.modelSource, "creaone");
-  assert.equal(payload.confirmSessionFallback, true);
+  assert.deepEqual(payload.confirmedFallback, confirmedFallback);
   assert.deepEqual(payload.attachments, ["bug.png"]);
   assert.deepEqual(payload.files, ["src/runtime/models.ts"]);
+});
 
-  assert.deepEqual(
-    parseFallbackCandidate({ candidate: { providerId: "p1", providerName: "OpenAI", modelId: "gpt-5" } }),
-    { providerId: "p1", providerName: "OpenAI", modelId: "gpt-5" },
-  );
-  assert.equal(parseFallbackCandidate({ candidate: { modelId: "missing" } }), null);
+test("焦点保护：用户已切到其他控件时不强行抢回输入框焦点", () => {
+  const body = { contains: () => false };
+  const textarea = { contains: () => false };
+  const otherInput = { contains: () => false };
+  const polishBtn = { contains: () => false };
+  const wrap = { contains: (node) => node === polishBtn };
+
+  assert.equal(shouldRestoreComposerFocus(body, body, textarea, [wrap]), true);
+  assert.equal(shouldRestoreComposerFocus(textarea, body, textarea, [wrap]), true);
+  assert.equal(shouldRestoreComposerFocus(polishBtn, body, textarea, [wrap]), true);
+  assert.equal(shouldRestoreComposerFocus(otherInput, body, textarea, [wrap]), false);
 });
 
 test("Ctrl/Cmd+Z 撤销键判断（跳过 Shift/Alt 与 IME 组合态）", () => {
@@ -122,17 +154,21 @@ test("Ctrl/Cmd+Z 撤销键判断（跳过 Shift/Alt 与 IME 组合态）", () =>
   assert.equal(isPlainUndoKeyEvent({ key: "z", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, isComposing: true }), false);
 });
 
-test("ChatStage 与独立样式表契约：0px 高度变化、无障碍与减弱动态效果降级", () => {
-  assert.ok(mainTsx.includes('./styles/prompt-polish.css'), "main.tsx 必须引入 prompt-polish.css");
+test("ChatStage 与克制样式表契约：去扫光与降透明、保留旋转细环与 320/360/500px 窄容器", () => {
+  assert.ok(mainTsx.includes("./styles/prompt-polish.css"), "main.tsx 必须引入 prompt-polish.css");
   assert.ok(chatStage.includes("useComposerPolish"), "ChatStage 必须接入 useComposerPolish");
   assert.ok(chatStage.includes("polish-popover-host"), "ChatStage 必须挂载外部右上角浮动提示容器");
-  assert.ok(chatStage.includes("polish-shimmer-overlay"), "ChatStage 必须包含不遮挡输入的扫光层");
+  assert.ok(!chatStage.includes("polish-shimmer-overlay"), "已按评审要求移除输入区扫光层 DOM");
   assert.ok(chatStage.includes("aria-busy={polish.mode === \"busy\"}"), "润色按钮必须提供 aria-busy");
   assert.ok(chatStage.includes("onCompositionStart={polish.onCompositionStart}"), "必须监听 IME compositionstart");
   assert.ok(chatStage.includes("onKeyDownCapture={polish.onTextareaKeyDownCapture}"), "必须在捕获阶段支持 Ctrl/Cmd+Z 撤销");
 
+  assert.ok(!polishCss.includes("polish-shimmer-overlay"), "样式表不得再包含输入区扫光规则");
+  assert.ok(!polishCss.includes("opacity: 0.78"), "润色中不得降低输入区文字透明度");
   assert.match(polishCss, /\.polish-btn\s*\{[^}]*width:\s*30px;[^}]*height:\s*30px;/su);
   assert.match(polishCss, /\.polish-popover-host\s*\{[^}]*position:\s*absolute;[^}]*bottom:\s*calc\(100% \+ 8px\);/su);
-  assert.match(polishCss, /\.polish-shimmer-overlay\s*\{[^}]*pointer-events:\s*none;/su);
+  assert.match(polishCss, /@container composer \(max-width:\s*500px\)/u);
+  assert.match(polishCss, /@container composer \(max-width:\s*360px\)/u);
+  assert.match(polishCss, /@container composer \(max-width:\s*320px\)/u);
   assert.match(polishCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/u);
 });

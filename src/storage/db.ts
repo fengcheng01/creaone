@@ -4420,9 +4420,38 @@ export class Store extends DatabaseConnection {
     if (!this.run('DELETE FROM memories WHERE id=?', id).changes) throw new ApiError(40401, '记忆不存在');
   }
 
+  private utilityPruneLastAt = 0;
+  private utilityWritesSincePrune = 0;
+
+  /**
+   * 清理过期或超出上限的辅助小模型用量记录。
+   * 默认保留 30 天、最多保留 5,000 条。
+   */
+  pruneUtilityUsageLogs(options: { retentionDays?: number; maxRows?: number; nowMs?: number } = {}): number {
+    const retentionDays = Math.max(1, Math.floor(options.retentionDays ?? 30));
+    const maxRows = Math.max(1, Math.floor(options.maxRows ?? 5_000));
+    const nowMs = options.nowMs ?? Date.now();
+    const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
+
+    const deletedExpired = this.run('DELETE FROM utility_usage_logs WHERE created_at < ?', cutoffIso).changes;
+    const deletedOverflow = this.run(
+      `DELETE FROM utility_usage_logs
+       WHERE id IN (
+         SELECT id FROM utility_usage_logs
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT -1 OFFSET ?
+       )`,
+      maxRows,
+    ).changes;
+
+    this.utilityPruneLastAt = nowMs;
+    this.utilityWritesSincePrune = 0;
+    return Number(deletedExpired) + Number(deletedOverflow);
+  }
+
   /**
    * 写入一条辅助小模型用量记录（独立于 task_usage / events / sessionStats）。
-   * 隐私约束：绝不存储草稿原文、上下文历史或模型密钥。
+   * 仅在真实发出上游模型请求后调用；绝不存储草稿原文、上下文历史或模型密钥。
    */
   recordUtilityUsage(entry: Omit<UtilityUsageLogEntry, 'id' | 'createdAt'>): UtilityUsageLogEntry {
     const id = randomUUID();
@@ -4466,10 +4495,19 @@ export class Store extends DatabaseConnection {
       record.latencyMs,
       record.createdAt,
     );
+    this.utilityWritesSincePrune += 1;
+    const nowMs = Date.now();
+    if (this.utilityWritesSincePrune >= 50 || nowMs - this.utilityPruneLastAt >= 3_600_000) {
+      try {
+        this.pruneUtilityUsageLogs({ nowMs });
+      } catch {
+        // 后台节流清理失败不阻断当前记录返回
+      }
+    }
     return record;
   }
 
-  /** 查询辅助小模型用量聚合与最近 N 条明细（默认 50，上限 200）。 */
+  /** 查询辅助小模型用量聚合与最近 N 条明细（默认 50，上限 200），明确区分未知与部分用量。 */
   utilityUsageSummary(options: { kind?: string; limit?: number } = {}): UtilityUsageSummary {
     const kindFilter = typeof options.kind === 'string' && options.kind.trim() ? options.kind.trim() : null;
     const rawLimit = Number(options.limit ?? 50);
@@ -4482,6 +4520,8 @@ export class Store extends DatabaseConnection {
       totalInputTokens: number;
       totalOutputTokens: number;
       totalCachedInputTokens: number;
+      unknownUsageCount: number;
+      partialUsageCount: number;
       avgLatencyMs: number;
     }>(
       `SELECT
@@ -4489,6 +4529,8 @@ export class Store extends DatabaseConnection {
         COALESCE(SUM(input_tokens), 0) AS totalInputTokens,
         COALESCE(SUM(output_tokens), 0) AS totalOutputTokens,
         COALESCE(SUM(cached_input_tokens), 0) AS totalCachedInputTokens,
+        COALESCE(SUM(CASE WHEN input_tokens IS NULL AND output_tokens IS NULL THEN 1 ELSE 0 END), 0) AS unknownUsageCount,
+        COALESCE(SUM(CASE WHEN (input_tokens IS NULL) != (output_tokens IS NULL) THEN 1 ELSE 0 END), 0) AS partialUsageCount,
         COALESCE(AVG(latency_ms), 0) AS avgLatencyMs
        FROM utility_usage_logs ${whereSql}`,
       ...params,
@@ -4539,6 +4581,8 @@ export class Store extends DatabaseConnection {
       totalInputTokens: Number(agg?.totalInputTokens ?? 0),
       totalOutputTokens: Number(agg?.totalOutputTokens ?? 0),
       totalCachedInputTokens: Number(agg?.totalCachedInputTokens ?? 0),
+      unknownUsageCount: Number(agg?.unknownUsageCount ?? 0),
+      partialUsageCount: Number(agg?.partialUsageCount ?? 0),
       avgLatencyMs: Math.round(Number(agg?.avgLatencyMs ?? 0)),
       lastLatencyMs: recent.length > 0 ? recent[0].latencyMs : null,
       recent,

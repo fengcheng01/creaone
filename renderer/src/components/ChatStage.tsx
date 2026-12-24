@@ -2224,8 +2224,8 @@ export const ChatStage: React.FC = () => {
                 <span className="polish-float-text">润色中…</span>
                 <button
                   type="button"
-                  className="polish-float-act subtle"
-                  onClick={() => void polish.startPolish(false)}
+                  className="polish-float-act"
+                  onClick={() => void polish.startPolish()}
                 >
                   取消
                 </button>
@@ -2272,7 +2272,7 @@ export const ChatStage: React.FC = () => {
                   <button
                     type="button"
                     className="polish-float-act"
-                    onClick={() => void polish.startPolish(false)}
+                    onClick={() => void polish.startPolish()}
                   >
                     重试
                   </button>
@@ -2759,7 +2759,6 @@ export const ChatStage: React.FC = () => {
                   : "描述任务，拖入文件，或输入 / 使用命令"
               }
             />
-            <div className="polish-shimmer-overlay" aria-hidden="true" />
           </div>
 
           <div className="composer-bar">
@@ -3581,7 +3580,7 @@ export const ChatStage: React.FC = () => {
                   aria-label={polish.buttonLabel}
                   title={polish.buttonLabel}
                   disabled={polish.buttonDisabled}
-                  onClick={() => void polish.startPolish(false)}
+                  onClick={() => void polish.startPolish()}
                 >
                   <span>
                     {polish.mode === "busy" ? (

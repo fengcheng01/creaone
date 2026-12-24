@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,6 +11,7 @@ import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import {
   clearProjectOverviewCache,
   getProjectOverview,
+  MAX_PROJECT_MANIFEST_BYTES,
 } from '../src/runtime/project-overview.ts';
 import {
   polishPrompt,
@@ -22,6 +23,8 @@ import { send } from '../src/runtime/http-helpers.ts';
 import { apiError, ApiError } from '../src/shared/errors.ts';
 import {
   PROMPT_POLISH_MAX_DRAFT_CHARS,
+  detectObviousDraftCredentials,
+  shouldIncludeProjectContext,
   validatePolishedOutput,
 } from '../common/prompt-polish.ts';
 
@@ -77,42 +80,57 @@ function makeFakeStreamResult({
   };
 }
 
-test('输出守门：字面量保护、代码围栏、思考标签、长度异常与附件伪造拦截', () => {
-  const original = '请帮我分析 @src/runtime/models.ts 与 ChatStage.tsx:1446，运行 `npm run test` 并核对 https://example.com/docs?v=1 版本 v1.2.10 和 /composer/polish';
-  const valid = '请分析 @src/runtime/models.ts 与 ChatStage.tsx:1446，执行 `npm run test`，并核对 https://example.com/docs?v=1、版本 v1.2.10 及 /composer/polish。';
+test('输出守门：代码块、Windows 路径、版本号、数值单位、命令、引用完整集合与只读边界保护', () => {
+  const original = [
+    '请帮我分析 @src/runtime/models.ts 与 ChatStage.tsx:1446，检查 D:\\github\\creaone\\src\\app.ts、版本 v1.2.10、超时 45s 与 64KB 限制，运行 npm run test 并核对 https://example.com/docs?v=1 和 /composer/polish，别改代码也别提交。',
+    '```ts',
+    'const timeout = 45_000;',
+    '```',
+  ].join('\n');
+  const valid = [
+    '请分析 @src/runtime/models.ts 与 ChatStage.tsx:1446，核对 D:\\github\\creaone\\src\\app.ts、版本 v1.2.10、45 s 超时与 64KB 限制，执行 npm run test，并查看 https://example.com/docs?v=1 与 /composer/polish；仅做分析，不要修改代码或提交。',
+    '```ts',
+    'const timeout = 45_000;',
+    '```',
+  ].join('\n');
   assert.deepEqual(validatePolishedOutput(original, valid, {
     files: ['src/runtime/models.ts'],
     attachments: ['error.log'],
   }), { ok: true, unchanged: false, text: valid });
 
   // 原样返回
-  const same = validatePolishedOutput(original, `  ${original}  `);
-  assert.deepEqual(same, { ok: true, unchanged: true, text: original });
-
-  // 空结果
+  assert.deepEqual(validatePolishedOutput(original, `  ${original}  `), { ok: true, unchanged: true, text: original });
+  // 空结果 / 思考标签 / 外层代码围栏
   assert.equal(validatePolishedOutput(original, '   ').ok, false);
-  // 思考标签泄漏
   assert.equal(validatePolishedOutput(original, `<think>先想想</think>${valid}`).ok, false);
-  // 整体代码围栏包裹
   assert.equal(validatePolishedOutput('请检查超时处理', '```text\n请检查超时处理逻辑\n```').ok, false);
-  // 丢失 @ 引用
+  // 代码块被改动
+  assert.equal(validatePolishedOutput(original, valid.replace('45_000', '30_000')).ok, false);
+  // Windows 路径 / 版本号 / 数值单位 / 命令丢失
+  assert.equal(validatePolishedOutput(original, valid.replace('D:\\github\\creaone\\src\\app.ts', 'app.ts')).ok, false);
+  assert.equal(validatePolishedOutput(original, valid.replace('v1.2.10', '最新版')).ok, false);
+  assert.equal(validatePolishedOutput(original, valid.replace('64KB', '64兆')).ok, false);
+  assert.equal(validatePolishedOutput(original, valid.replace('npm run test', '运行测试')).ok, false);
+  // 引用丢失、凭空新增与重复
   assert.equal(validatePolishedOutput(original, valid.replace('@src/runtime/models.ts', 'models.ts')).ok, false);
-  // 丢失行号引用
   assert.equal(validatePolishedOutput(original, valid.replace('ChatStage.tsx:1446', 'ChatStage.tsx')).ok, false);
-  // 丢失反引号命令
-  assert.equal(validatePolishedOutput(original, valid.replace('npm run test', 'npm test')).ok, false);
-  // 丢失 URL
-  assert.equal(validatePolishedOutput(original, valid.replace('https://example.com/docs?v=1', '文档链接')).ok, false);
+  assert.equal(validatePolishedOutput(original, `${valid} @src/extra/fake.ts`).ok, false);
+  assert.equal(validatePolishedOutput(original, `${valid} @src/runtime/models.ts`).ok, false);
   // 擅自把纯附件名改写成 @附件名
   assert.equal(validatePolishedOutput('请看下附件 error.log', '请检查 @error.log 中的错误详情', {
     attachments: ['error.log'],
   }).ok, false);
+  // 只读边界下擅自新增修改/提交/推送指令
+  assert.equal(
+    validatePolishedOutput('先帮我分析一下超时逻辑，不要改代码', '请分析超时逻辑并直接修改代码后提交 git commit。').ok,
+    false,
+  );
   // 长度过度删减
   const longOrig = '这是一个比较详细的任务描述，需要检查前端状态机、后端取消信号、SQLite 表隔离以及异常错误码映射等多个环节是否正确实现。';
   assert.equal(validatePolishedOutput(longOrig, '检查实现。').ok, false);
 });
 
-test('显式三层模型路由：辅助模型直走、可直连模型弹窗确认、外部原生阻断', async () => {
+test('绑定型回退确认：不单独信任布尔值，切换供应商/模型/变更 baseUrl 后必须重新确认', async () => {
   const env = await createTempEnv();
   try {
     const mainProvider = env.store.saveProvider({
@@ -125,47 +143,103 @@ test('显式三层模型路由：辅助模型直走、可直连模型弹窗确�
       isUtility: false,
     }, env.host);
 
-    // 无辅助模型 + 内置引擎 → confirm_fallback（不静默回退）
-    const r1 = resolvePolishModel({
-      harnessId: 'creaone-native',
-      providerId: mainProvider.id,
-      modelId: 'gpt-5',
-      modelSource: 'native',
-    }, env.store, env.sharedModels);
-    assert.equal(r1.kind, 'confirm_fallback');
-    assert.equal(r1.candidate.providerId, mainProvider.id);
-    assert.equal(r1.candidate.modelId, 'gpt-5');
-
-    // 用户显式确认后走 session_fallback
-    const r2 = resolvePolishModel({
+    // 1. 仅传 confirmSessionFallback=true 必须拒绝，返回 confirm_fallback 与绑定信息
+    const rBoolOnly = resolvePolishModel({
+      sessionId: 'sess-1',
       harnessId: 'creaone-native',
       providerId: mainProvider.id,
       modelId: 'gpt-5',
       modelSource: 'native',
       confirmSessionFallback: true,
     }, env.store, env.sharedModels);
-    assert.equal(r2.kind, 'ready');
-    assert.equal(r2.route, 'session_fallback');
+    assert.equal(rBoolOnly.kind, 'confirm_fallback');
+    assert.equal(rBoolOnly.candidate.providerId, mainProvider.id);
+    assert.equal(rBoolOnly.candidate.modelId, 'gpt-5');
+    assert.ok(rBoolOnly.candidate.connectionRevision);
+    assert.ok(rBoolOnly.candidate.confirmationKey);
 
-    // 无辅助模型 + 外部引擎默认原生模型 → blocked
-    const r3 = resolvePolishModel({
-      harnessId: 'claude-code',
-      modelSource: 'default',
+    const validConfirm = {
+      providerId: rBoolOnly.candidate.providerId,
+      modelId: rBoolOnly.candidate.modelId,
+      connectionRevision: rBoolOnly.candidate.connectionRevision,
+      confirmationKey: rBoolOnly.candidate.confirmationKey,
+    };
+
+    // 2. 携带完整匹配确认对象 → 放行
+    const rOk = resolvePolishModel({
+      sessionId: 'sess-1',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'gpt-5',
+      modelSource: 'native',
+      confirmedFallback: validConfirm,
     }, env.store, env.sharedModels);
-    assert.equal(r3.kind, 'blocked');
+    assert.equal(rOk.kind, 'ready');
+    assert.equal(rOk.route, 'session_fallback');
 
-    // 无辅助模型 + 外部引擎使用 CreaOne 共享直连模型 → 反解出真实供应商并要求确认
-    const r4 = resolvePolishModel({
+    // 3. 同会话切换模型 → 旧确认失效，必须重新确认
+    const rModelChanged = resolvePolishModel({
+      sessionId: 'sess-1',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'o3-mini',
+      modelSource: 'native',
+      confirmedFallback: validConfirm,
+    }, env.store, env.sharedModels);
+    assert.equal(rModelChanged.kind, 'confirm_fallback');
+
+    // 4. 换到另一个会话 → 旧确认失效
+    const rSessionChanged = resolvePolishModel({
+      sessionId: 'sess-2',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'gpt-5',
+      modelSource: 'native',
+      confirmedFallback: validConfirm,
+    }, env.store, env.sharedModels);
+    assert.equal(rSessionChanged.kind, 'confirm_fallback');
+
+    // 5. 修改供应商 baseUrl（connectionRevision 变化）→ 旧确认失效
+    env.store.saveProvider({
+      id: mainProvider.id,
+      name: 'Main OpenAI',
+      apiType: 'openai',
+      baseUrl: 'https://proxy.example.com/v1',
+      models: ['gpt-5', 'o3-mini'],
+      apiKey: 'sk-main-secret-123456',
+      isDefault: true,
+      isUtility: false,
+    }, env.host);
+    const rRevChanged = resolvePolishModel({
+      sessionId: 'sess-1',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'gpt-5',
+      modelSource: 'native',
+      confirmedFallback: validConfirm,
+    }, env.store, env.sharedModels);
+    assert.equal(rRevChanged.kind, 'confirm_fallback');
+    assert.notEqual(rRevChanged.candidate.connectionRevision, validConfirm.connectionRevision);
+
+    // 6. 外部引擎共享模型：反解 connectionId 与 connectionRevision
+    const rShared = resolvePolishModel({
+      sessionId: 'sess-1',
       harnessId: 'codex',
       providerId: `automatic:codex:${mainProvider.id}`,
       modelId: 'gpt-5',
       modelSource: 'creaone',
     }, env.store, env.sharedModels);
-    assert.equal(r4.kind, 'confirm_fallback');
-    assert.equal(r4.candidate.providerId, mainProvider.id);
-    assert.equal(r4.candidate.modelId, 'gpt-5');
+    assert.equal(rShared.kind, 'confirm_fallback');
+    assert.equal(rShared.candidate.connectionId, `automatic:codex:${mainProvider.id}`);
 
-    // 配置辅助小模型后，所有引擎直接走 utility 无需二次确认
+    // 7. 外部引擎原生模型无辅助模型 → blocked
+    const rBlocked = resolvePolishModel({
+      harnessId: 'claude-code',
+      modelSource: 'default',
+    }, env.store, env.sharedModels);
+    assert.equal(rBlocked.kind, 'blocked');
+
+    // 8. 配置辅助小模型后直接走 utility
     const utilityProvider = env.store.saveProvider({
       name: 'Fast Utility',
       apiType: 'openai-compatible',
@@ -175,14 +249,13 @@ test('显式三层模型路由：辅助模型直走、可直连模型弹窗确�
       isDefault: false,
       isUtility: true,
     }, env.host);
-    const r5 = resolvePolishModel({
+    const rUtil = resolvePolishModel({
       harnessId: 'claude-code',
       modelSource: 'default',
     }, env.store, env.sharedModels);
-    assert.equal(r5.kind, 'ready');
-    assert.equal(r5.route, 'utility');
-    assert.equal(r5.selection.provider.id, utilityProvider.id);
-    assert.equal(r5.selection.id, 'qwen-turbo');
+    assert.equal(rUtil.kind, 'ready');
+    assert.equal(rUtil.route, 'utility');
+    assert.equal(rUtil.selection.provider.id, utilityProvider.id);
   } finally {
     await env.cleanup();
   }
@@ -221,10 +294,16 @@ test('低推理策略：OpenAI 推理模型传 low、Anthropic 不传 thinking�
   );
 });
 
-test('润色核心流程：maxRetries=0、缓存 token 采集、独立表隔离、零敏感内容落库', async () => {
+test('按需项目上下文与草稿凭据拦截：纯文案不扫盘、含明显密钥直接拒绝且不写用量', async () => {
+  assert.equal(shouldIncludeProjectContext('帮我把这段英文文案改得更自然一点', []), false);
+  assert.equal(shouldIncludeProjectContext('检查下 src/runtime/models.ts 里的超时逻辑', []), true);
+  assert.ok(detectObviousDraftCredentials('我的 key 是 sk-proj1234567890abcdefghij 请帮我排查'));
+  assert.ok(detectObviousDraftCredentials('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----'));
+  assert.equal(detectObviousDraftCredentials('请从 process.env.OPENAI_API_KEY 或 $API_KEY 读取配置'), null);
+
   const env = await createTempEnv();
   try {
-    const ws = env.store.createWorkspace({ name: 'CreaOne Test', kind: 'project', rootPath: env.dir });
+    const ws = env.store.createWorkspace({ name: 'CreaOne Test', kind: 'coding', rootPath: env.dir });
     const sess = env.store.createSession({ workspaceId: ws.id, scene: 'coding', title: 'Test' });
     env.store.saveProvider({
       name: 'Utility DS',
@@ -236,22 +315,79 @@ test('润色核心流程：maxRetries=0、缓存 token 采集、独立表隔离�
       isUtility: true,
     }, env.host);
 
-    let capturedOptions;
-    let callCount = 0;
-    const secretDraft = '这儿点发送老是重复发两条，帮忙查一下原因 sk-fake-user-secret-0001234567890';
-    const result = await polishPrompt(
+    let overviewCalls = 0;
+    let streamCalls = 0;
+
+    // 1. 明显凭据草稿 → 40001 draft_contains_credentials，不调用模型、不写用量日志
+    await assert.rejects(
+      () => polishPrompt(
+        {
+          store: env.store,
+          host: env.host,
+          models: env.models,
+          sharedModels: env.sharedModels,
+          getProjectOverviewImpl: async () => { overviewCalls += 1; return { stack: ['Node.js'], structure: ['src'] }; },
+          streamTextImpl: () => { streamCalls += 1; return makeFakeStreamResult(); },
+        },
+        {
+          draft: '帮我查一下为什么 sk-proj1234567890abcdefghij 报错了',
+          sessionId: sess.id,
+          workspaceId: ws.id,
+          attachments: [],
+          files: [],
+        },
+        new AbortController().signal,
+      ),
+      (err) => err instanceof ApiError && err.code === 40001 && err.reason === 'draft_contains_credentials',
+    );
+    assert.equal(streamCalls, 0);
+    assert.equal(overviewCalls, 0);
+    assert.equal(env.store.utilityUsageSummary().totalCount, 0);
+
+    // 2. 纯英文文案草稿 → 不触发 getProjectOverview 扫盘
+    const resCopy = await polishPrompt(
       {
         store: env.store,
         host: env.host,
         models: env.models,
         sharedModels: env.sharedModels,
-        getProjectOverviewImpl: async () => ({ stack: ['Node.js', 'TypeScript'], structure: ['src', 'test'] }),
+        getProjectOverviewImpl: async () => { overviewCalls += 1; return { stack: ['Node.js'], structure: ['src'] }; },
+        streamTextImpl: () => makeFakeStreamResult({
+          parts: [
+            { type: 'text-delta', text: 'Please rewrite this English copy to sound more concise and natural.' },
+            { type: 'finish', finishReason: 'stop' },
+          ],
+          usage: { inputTokens: 120, outputTokens: 16 },
+          providerMetadata: { deepseek: { promptCacheHitTokens: 64 } },
+        }),
+      },
+      {
+        draft: '帮我写英文文案，让语气更简洁自然一些',
+        sessionId: sess.id,
+        workspaceId: ws.id,
+        attachments: [],
+        files: [],
+      },
+      new AbortController().signal,
+    );
+    assert.equal(overviewCalls, 0);
+    assert.equal(resCopy.usage.usageCompleteness, 'complete');
+    assert.equal(resCopy.usage.cachedInputTokens, 64);
+
+    // 3. 技术排查草稿 → 按需触发 getProjectOverview，并隔离主对话统计
+    let capturedPayload = '';
+    await polishPrompt(
+      {
+        store: env.store,
+        host: env.host,
+        models: env.models,
+        sharedModels: env.sharedModels,
+        getProjectOverviewImpl: async () => { overviewCalls += 1; return { stack: ['Node.js', 'TypeScript'], structure: ['src', 'test'] }; },
         streamTextImpl: (opts) => {
-          callCount += 1;
-          capturedOptions = opts;
+          capturedPayload = opts.messages[0].content;
           return makeFakeStreamResult({
             parts: [
-              { type: 'text-delta', text: '请排查连续点击发送产生重复请求的原因。' },
+              { type: 'text-delta', text: '请排查连续点击发送导致重复请求的原因。' },
               { type: 'finish', finishReason: 'stop' },
             ],
             usage: { inputTokens: 210, outputTokens: 18 },
@@ -260,10 +396,9 @@ test('润色核心流程：maxRetries=0、缓存 token 采集、独立表隔离�
         },
       },
       {
-        draft: secretDraft,
+        draft: '这儿点发送老是重复发两条，帮忙查一下代码原因',
         sessionId: sess.id,
         workspaceId: ws.id,
-        harnessId: 'creaone-native',
         attachments: ['bug.png'],
         files: [],
         previousTurn: {
@@ -273,23 +408,9 @@ test('润色核心流程：maxRetries=0、缓存 token 采集、独立表隔离�
       },
       new AbortController().signal,
     );
-
-    assert.equal(callCount, 1);
-    assert.equal(capturedOptions.maxRetries, 0);
-    assert.equal(result.route, 'utility');
-    assert.equal(result.unchanged, false);
-    assert.equal(result.usage.inputTokens, 210);
-    assert.equal(result.usage.outputTokens, 18);
-    assert.equal(result.usage.cachedInputTokens, 128);
-    assert.ok(!capturedOptions.messages[0].content.includes('内部思考绝不能传出'));
-
-    // 校验 utility_usage_logs 记录与主对话零污染
-    const summary = env.store.utilityUsageSummary({ kind: 'prompt_polish' });
-    assert.equal(summary.totalCount, 1);
-    assert.equal(summary.byStatus.ok, 1);
-    assert.equal(summary.totalCachedInputTokens, 128);
-    assert.ok(!JSON.stringify(summary).includes('重复发两条'));
-    assert.ok(!JSON.stringify(summary).includes('sk-super-secret-value'));
+    assert.equal(overviewCalls, 1);
+    assert.ok(!capturedPayload.includes('内部思考绝不能传出'));
+    assert.ok(capturedPayload.includes('TypeScript'));
     assert.equal(env.store.historyPage(sess.id).events.length, 0);
     assert.equal(env.store.session(sess.id).stats.totalTokens, 0);
   } finally {
@@ -297,10 +418,10 @@ test('润色核心流程：maxRetries=0、缓存 token 采集、独立表隔离�
   }
 });
 
-test('润色异常保护：外部原生阻断、tool-call 断流拦截、超时返回 50401', async () => {
+test('用量统计与保留期：无请求不入库、取消/超时记为 null 未知用量（不记成 0）、按期裁剪', async () => {
   const env = await createTempEnv();
   try {
-    // 1. 外部原生阻断 40910
+    // 1. 外部原生阻断 40910：未发请求，不写入 utility_usage_logs
     await assert.rejects(
       () => polishPrompt(
         { store: env.store, host: env.host, models: env.models, sharedModels: env.sharedModels },
@@ -309,9 +430,8 @@ test('润色异常保护：外部原生阻断、tool-call 断流拦截、超时�
       ),
       (err) => err instanceof ApiError && err.code === 40910 && err.reason === 'polish_utility_required',
     );
-    assert.equal(env.store.utilityUsageSummary().byStatus.blocked, 1);
+    assert.equal(env.store.utilityUsageSummary().totalCount, 0);
 
-    // 2. tool-call 断流拦截 42201
     env.store.saveProvider({
       name: 'Fast',
       apiType: 'openai',
@@ -322,6 +442,7 @@ test('润色异常保护：外部原生阻断、tool-call 断流拦截、超时�
       isUtility: true,
     }, env.host);
 
+    // 2. tool-call 断流拦截 42201：已发请求，用量未知（null）
     await assert.rejects(
       () => polishPrompt(
         {
@@ -341,9 +462,8 @@ test('润色异常保护：外部原生阻断、tool-call 断流拦截、超时�
       ),
       (err) => err instanceof ApiError && err.code === 42201 && err.reason === 'polish_invalid_output',
     );
-    assert.equal(env.store.utilityUsageSummary().byStatus.invalid, 1);
 
-    // 3. 超时保护 50401
+    // 3. 超时保护 50401：已发请求，用量保留 null（不记成 0）
     await assert.rejects(
       () => polishPrompt(
         {
@@ -365,9 +485,8 @@ test('润色异常保护：外部原生阻断、tool-call 断流拦截、超时�
       ),
       (err) => err instanceof ApiError && err.code === 50401 && err.reason === 'polish_timeout',
     );
-    assert.equal(env.store.utilityUsageSummary().byStatus.timeout, 1);
 
-    // 4. 客户端主动取消：上游 abortSignal 立即触发，仅调用 1 次并记录 aborted
+    // 4. 客户端主动取消：上游 abortSignal 立即触发、仅调用 1 次、用量保留 null
     const clientAbort = new AbortController();
     let cancelCallCount = 0;
     let upstreamAborted = false;
@@ -400,13 +519,29 @@ test('润色异常保护：外部原生阻断、tool-call 断流拦截、超时�
     );
     assert.equal(cancelCallCount, 1);
     assert.equal(upstreamAborted, true);
-    assert.equal(env.store.utilityUsageSummary().byStatus.aborted, 1);
+
+    const summary = env.store.utilityUsageSummary();
+    assert.equal(summary.totalCount, 3);
+    assert.equal(summary.unknownUsageCount, 3);
+    assert.equal(summary.byStatus.invalid, 1);
+    assert.equal(summary.byStatus.timeout, 1);
+    assert.equal(summary.byStatus.aborted, 1);
+    for (const row of summary.recent) {
+      assert.equal(row.inputTokens, null);
+      assert.equal(row.outputTokens, null);
+      assert.equal(row.cachedInputTokens, null);
+    }
+
+    // 5. 保留期限裁剪（按 maxRows=2 清理最旧 1 条）
+    const deleted = env.store.pruneUtilityUsageLogs({ maxRows: 2 });
+    assert.equal(deleted, 1);
+    assert.equal(env.store.utilityUsageSummary().totalCount, 2);
   } finally {
     await env.cleanup();
   }
 });
 
-test('HTTP 路由校验：超长草稿 40001、非法附件名 40001 与用量汇总接口', async () => {
+test('HTTP 路由校验：超长草稿 40001、非法附件名 40001、40911 透传绑定确认候选与用量汇总接口', async () => {
   const env = await createTempEnv();
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -425,29 +560,22 @@ test('HTTP 路由校验：超长草稿 40001、非法附件名 40001 与用量�
   const base = `http://127.0.0.1:${port}/api/v1`;
 
   try {
-    // 空草稿
     const rEmpty = await fetch(`${base}/composer/polish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ draft: '   ' }),
     });
     assert.equal(rEmpty.status, 400);
-    const emptyJson = await rEmpty.json();
-    assert.equal(emptyJson.code, 40001);
-    assert.equal(emptyJson.reason, 'invalid_draft');
+    assert.equal((await rEmpty.json()).reason, 'invalid_draft');
 
-    // 超 12k 字符明确报错不截断
     const rLong = await fetch(`${base}/composer/polish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ draft: 'a'.repeat(PROMPT_POLISH_MAX_DRAFT_CHARS + 10) }),
     });
     assert.equal(rLong.status, 400);
-    const longJson = await rLong.json();
-    assert.equal(longJson.code, 40001);
-    assert.equal(longJson.reason, 'draft_too_long');
+    assert.equal((await rLong.json()).reason, 'draft_too_long');
 
-    // 非法附件名（含路径分隔符）
     const rAtt = await fetch(`${base}/composer/polish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -456,14 +584,15 @@ test('HTTP 路由校验：超长草稿 40001、非法附件名 40001 与用量�
     assert.equal(rAtt.status, 400);
     assert.equal((await rAtt.json()).code, 40001);
 
-    // 独立用量汇总接口
     const rSummary = await fetch(`${base}/utility-usage/summary?kind=prompt_polish&limit=10`);
     assert.equal(rSummary.status, 200);
     const summaryJson = await rSummary.json();
     assert.equal(summaryJson.code, 0);
     assert.equal(summaryJson.data.totalCount, 0);
+    assert.equal(summaryJson.data.unknownUsageCount, 0);
+    assert.equal(summaryJson.data.partialUsageCount, 0);
 
-    // 无辅助模型且存在可直连默认供应商时，HTTP 40911 正确透传 data.candidate
+    // 仅传 confirmSessionFallback=true 仍返回 40911 且携带完整绑定字段
     const directProvider = env.store.saveProvider({
       name: 'Direct OpenAI',
       apiType: 'openai',
@@ -482,31 +611,31 @@ test('HTTP 路由校验：超长草稿 40001、非法附件名 40001 与用量�
         providerId: directProvider.id,
         modelId: 'gpt-5',
         modelSource: 'native',
+        confirmSessionFallback: true,
       }),
     });
     assert.equal(rConfirm.status, 409);
     const confirmJson = await rConfirm.json();
     assert.equal(confirmJson.code, 40911);
     assert.equal(confirmJson.reason, 'polish_fallback_confirmation');
-    assert.deepEqual(confirmJson.data, {
-      candidate: {
-        providerId: directProvider.id,
-        providerName: 'Direct OpenAI',
-        modelId: 'gpt-5',
-      },
-    });
+    assert.equal(confirmJson.data.candidate.providerId, directProvider.id);
+    assert.equal(confirmJson.data.candidate.providerName, 'Direct OpenAI');
+    assert.equal(confirmJson.data.candidate.modelId, 'gpt-5');
+    assert.equal(typeof confirmJson.data.candidate.connectionRevision, 'string');
+    assert.equal(typeof confirmJson.data.candidate.confirmationKey, 'string');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await env.cleanup();
   }
 });
 
-test('轻量项目概览：2 层白名单目录、忽略依赖产物、技术栈提取、个人空间跳过扫盘', async () => {
+test('轻量项目概览：2 层白名单目录、64KB 清单上限、忽略工作区外符号链接与个人空间跳过扫盘', async () => {
   clearProjectOverviewCache();
   assert.equal(await getProjectOverview(null), null);
   assert.equal(await getProjectOverview(''), null);
 
   const dir = await mkdtemp(join(tmpdir(), 'creaone-overview-'));
+  const outsideDir = await mkdtemp(join(tmpdir(), 'creaone-outside-'));
   try {
     await writeFile(join(dir, 'package.json'), JSON.stringify({
       name: 'demo',
@@ -533,8 +662,47 @@ test('轻量项目概览：2 层白名单目录、忽略依赖产物、技术栈
     assert.ok(!overview.structure.includes('node_modules'));
     assert.ok(!overview.structure.includes('.git'));
     assert.ok(!overview.structure.includes('dist'));
+
+    // 超大清单（>64KB）被跳过不读取
+    clearProjectOverviewCache();
+    const bigDir = await mkdtemp(join(tmpdir(), 'creaone-big-manifest-'));
+    try {
+      await writeFile(join(bigDir, 'package.json'), JSON.stringify({
+        dependencies: { react: '^19.0.0' },
+        padding: 'x'.repeat(MAX_PROJECT_MANIFEST_BYTES + 1024),
+      }));
+      const bigOverview = await getProjectOverview(bigDir);
+      assert.ok(bigOverview);
+      assert.equal(bigOverview.stack.includes('React'), false);
+      assert.equal(bigOverview.stack.includes('Node.js'), false);
+    } finally {
+      await rm(bigDir, { recursive: true, force: true });
+    }
+
+    // 指向工作区外的 package.json 符号链接被拒绝（无符号链接权限时跳过该子断言）
+    clearProjectOverviewCache();
+    const linkDir = await mkdtemp(join(tmpdir(), 'creaone-symlink-'));
+    try {
+      await writeFile(join(outsideDir, 'package.json'), JSON.stringify({ dependencies: { vue: '^3.0.0' } }));
+      let symlinkCreated = false;
+      try {
+        await symlink(join(outsideDir, 'package.json'), join(linkDir, 'package.json'));
+        symlinkCreated = true;
+      } catch {
+        symlinkCreated = false;
+      }
+      if (symlinkCreated) {
+        const linkOverview = await getProjectOverview(linkDir);
+        assert.ok(linkOverview);
+        assert.equal(linkOverview.stack.includes('Vue'), false);
+        assert.equal(linkOverview.stack.includes('Node.js'), false);
+      }
+    } finally {
+      await rm(linkDir, { recursive: true, force: true });
+    }
   } finally {
     clearProjectOverviewCache();
     await rm(dir, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
   }
 });

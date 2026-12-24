@@ -1592,7 +1592,16 @@ export const schemas = {
     providerId: z.string().trim().min(1).max(200).optional(),
     modelId: z.string().trim().min(1).max(256).optional(),
     modelSource: sessionModelSourceSchema.optional(),
+    /** 仅作历史字段兼容保留，后端绝不单独信任该布尔值 */
     confirmSessionFallback: z.boolean().optional(),
+    /** 绑定具体会话、供应商/共享连接、模型 ID 与连接版本的显式确认信息 */
+    confirmedFallback: z.object({
+      providerId: z.string().trim().min(1).max(200),
+      modelId: z.string().trim().min(1).max(256),
+      connectionId: z.string().trim().min(1).max(200).optional(),
+      connectionRevision: z.string().trim().min(1).max(128),
+      confirmationKey: z.string().trim().min(1).max(256),
+    }).optional(),
     previousTurn: z.object({
       user: z.string().max(2_048).refine(t => !t.includes('\0')).optional(),
       assistant: z.string().max(4_096).refine(t => !t.includes('\0')).optional(),
@@ -2585,6 +2594,7 @@ export type TurnInputReasonCode = (typeof turnInputReasonCodes)[number];
 export const promptPolishReasonCodes = [
   'invalid_draft',
   'draft_too_long',
+  'draft_contains_credentials',
   'polish_utility_required',
   'polish_fallback_confirmation',
   'polish_invalid_output',
@@ -2594,20 +2604,27 @@ export const promptPolishReasonCodes = [
 export type PromptPolishReasonCode = (typeof promptPolishReasonCodes)[number];
 
 export type PromptPolishRequest = z.infer<typeof promptPolishSchema>;
+export type PromptPolishConfirmedFallback = NonNullable<PromptPolishRequest['confirmedFallback']>;
 export type PromptPolishRoute = 'utility' | 'session_fallback';
 
 export interface PromptPolishFallbackCandidate {
   providerId: string;
   providerName: string;
   modelId: string;
+  connectionId?: string;
+  connectionRevision: string;
+  confirmationKey: string;
 }
 
+export type PromptPolishUsageCompleteness = 'complete' | 'partial' | 'unknown';
+
 export interface PromptPolishUsage {
-  inputTokens: number;
-  outputTokens: number;
-  cachedInputTokens: number;
-  firstTokenMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  firstTokenMs: number | null;
   latencyMs: number;
+  usageCompleteness: PromptPolishUsageCompleteness;
 }
 
 export interface PromptPolishResult {
@@ -2620,7 +2637,8 @@ export interface PromptPolishResult {
   usage: PromptPolishUsage;
 }
 
-export type UtilityUsageStatus = 'ok' | 'same' | 'invalid' | 'aborted' | 'timeout' | 'error' | 'blocked';
+/** 仅记录真实发出上游模型请求的记录（未发请求的阻断/拦截/确认不入库）。 */
+export type UtilityUsageStatus = 'ok' | 'same' | 'invalid' | 'aborted' | 'timeout' | 'error';
 
 export interface UtilityUsageLogEntry {
   id: string;
@@ -2646,6 +2664,8 @@ export interface UtilityUsageSummary {
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCachedInputTokens: number;
+  unknownUsageCount: number;
+  partialUsageCount: number;
   avgLatencyMs: number;
   lastLatencyMs: number | null;
   recent: UtilityUsageLogEntry[];
