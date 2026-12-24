@@ -51,9 +51,11 @@ export async function createManifest({
   privateKeyPem,
   publicKeyPem,
   publishedAt = new Date().toISOString(),
+  allowRehearsalTag = false,
 }) {
   if (!repository || !/^[^/\s]+\/[^/\s]+$/u.test(repository)) throw new Error('GitHub 仓库标识无效');
-  if (!version || tag !== 'v' + version) throw new Error('清单版本与发布标签不一致');
+  const rehearsalTag = allowRehearsalTag && /^pipeline-rehearsal-\d+-\d+$/u.test(tag);
+  if (!version || (tag !== 'v' + version && !rehearsalTag)) throw new Error('清单版本与发布标签不一致');
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(publishedAt)) {
     throw new Error('清单 publishedAt 必须是 UTC ISO 时间');
   }
@@ -108,6 +110,7 @@ async function main() {
     notes: await readFile(notesPath, 'utf8'),
     privateKeyPem,
     publicKeyPem: process.env.CREAONE_UPDATE_PUBLIC_KEY,
+    allowRehearsalTag: process.env.CREAONE_RELEASE_REHEARSAL === '1',
   });
   console.log(`已生成签名更新清单：${result.output}`);
 }

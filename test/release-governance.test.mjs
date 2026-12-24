@@ -332,6 +332,36 @@ test('专用测试密钥与隔离清单源：签名通过，篡改哈希或签�
   }), /签名无效/u);
 });
 
+test('演练标签仅接受 pipeline-rehearsal-<run>-<attempt>，正式清单仍强制 v 前缀', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-rehearsal-tag-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const names = assetNames(VERSION);
+  writeFileSync(join(dir, names.win32), `win bytes ${VERSION}\n`);
+  writeFileSync(join(dir, names['darwin-arm64']), `mac bytes ${VERSION}\n`);
+  const keys = generateKeyPairSync('ed25519');
+  const common = {
+    directory: dir,
+    version: VERSION,
+    repository: REPOSITORY,
+    notes: 'rehearsal',
+    privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    publishedAt: '2026-12-24T00:00:00.000Z',
+  };
+  await assert.rejects(createManifest({ ...common, tag: 'pipeline-rehearsal-51548922369-1' }),
+    /清单版本与发布标签不一致/u);
+  await assert.rejects(createManifest({
+    ...common, tag: 'v' + VERSION + '-rehearsal', allowRehearsalTag: true,
+  }), /清单版本与发布标签不一致/u);
+  await assert.rejects(createManifest({
+    ...common, tag: 'pipeline-rehearsal-latest-1', allowRehearsalTag: true,
+  }), /清单版本与发布标签不一致/u);
+  const rehearsal = await createManifest({
+    ...common, tag: 'pipeline-rehearsal-51548922369-1', allowRehearsalTag: true,
+  });
+  assert.match(rehearsal.manifest.downloads.win32.url, /\/releases\/download\/pipeline-rehearsal-51548922369-1\//u);
+});
+
 test('签名清单只允许 Windows 与 macOS ARM64，额外通用 darwin 或 darwin-x64 键会被拒绝', async t => {
   const value = await signedFixture(t, { localSource: true });
   const manifestPath = join(value.assets, 'latest.json');
@@ -1177,4 +1207,10 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   const assembleNames = candidateWorkflow.jobs.assemble.steps.map(step => step.name);
   assert.ok(assembleNames.indexOf('等待同一冻结 SHA 的全部门禁证据完成并通过')
     < assembleNames.indexOf('冻结不可变候选证据并自校验'));
+
+  const rehearsal = workflowText('pipeline-rehearsal.yml');
+  assert.match(rehearsal, /CREAONE_RELEASE_REHEARSAL=1/u);
+  assert.doesNotMatch(rehearsal, /\$\{\{\s*secrets\./u);
+  assert.doesNotMatch(release, /CREAONE_RELEASE_REHEARSAL/u);
+  assert.doesNotMatch(candidate, /CREAONE_RELEASE_REHEARSAL/u);
 });
