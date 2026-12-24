@@ -100,6 +100,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 演练清单的标签必须匹配 `pipeline-rehearsal-<run>-<attempt>`。`release-manifest.mjs` 只在 `CREAONE_RELEASE_REHEARSAL=1` 且标签满足该格式时才接受非 `v<版本>` 标签；该变量只在演练工作流设置，正式发布与候选工作流不得设置（有静态测试约束）。改造前后真实 CI 记录见 `docs/CI-RELEASE-REFACTOR.md`。
 
+演练按治理变更触发，不作为普通功能或文档改动的合并门槛。只有打包、签名、发布脚本、依赖或工作流治理路径变更时才重新执行并保留记录；正式发版仍按上文对每个平台的新版本候选包构建一次、验证一次并复用原产物。
+
 ## 可观测性
 
 `run-stage.mjs` 记录每个阶段的平台、命令、开始/结束时间、退出码和首个错误。`release-timing.mjs` 从 Actions API 补记 Runner 排队时间，将排队、测试、打包和其他耗时分开，并标记 success、software、cancelled、infrastructure、skipped、pending。CI、发版验证、候选、正式发布和演练均保留 timing artifact；这些记录用于验证 10–20 分钟目标，而不是用理论估算代替。
