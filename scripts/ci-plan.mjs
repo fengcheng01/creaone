@@ -18,10 +18,12 @@ const platformSuite = [
   'test/release-rehearsal.test.mjs',
   'test/acceptance-timeout.test.mjs',
   'test/macos-compatibility.test.mjs',
+  'test/fastsh-acceleration.test.mjs',
+  'test/ui-design-skill.test.mjs',
 ];
 const rules = [
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill)\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },

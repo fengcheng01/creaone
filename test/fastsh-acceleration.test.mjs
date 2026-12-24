@@ -698,7 +698,7 @@ test('fastsh 自动路由与显式只读 Git 查询复用原生仓库元数据�
   assert.equal(mock.calls.length, 0);
 
   // 真实临时仓库：危险或越界的 .git 配置被拒绝，普通仓库通过；原生 runShell 同样拒绝。
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-fastsh-git-')));
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-fastsh-git-')));
   const repo = join(base, 'repo');
   mkdirSync(join(repo, '.git'), { recursive: true });
   const protectedHome = join(base, 'protected-home');
