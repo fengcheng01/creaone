@@ -1,0 +1,605 @@
+import { streamText } from 'ai';
+import type { LanguageModel } from 'ai';
+import {
+  PROMPT_POLISH_MAX_PREV_USER_CHARS,
+  PROMPT_POLISH_TIMEOUT_MS,
+  estimatePolishTokens,
+  extractDraftFileMentions,
+  sanitizePreviousAssistantText,
+  validatePolishedOutput,
+} from '../../common/prompt-polish.ts';
+import {
+  NATIVE_HARNESS,
+  isLoopbackUrl,
+  type HostBridge,
+  type ModelProvider,
+  type PromptPolishFallbackCandidate,
+  type PromptPolishRequest,
+  type PromptPolishResult,
+  type PromptPolishRoute,
+  type UtilityUsageStatus,
+  type Workspace,
+} from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import { redactSensitiveText } from '../shared/redaction.ts';
+import {
+  normalizeExplicitReasoningLevels,
+  supportedOpenAiReasoningLevels,
+} from '../shared/reasoning-capabilities.ts';
+import type { Store } from '../storage/db.ts';
+import type { Models } from './models.ts';
+import { getProjectOverview, type ProjectOverview } from './project-overview.ts';
+import { PROMPT_POLISH_SYSTEM_PROMPT } from './prompt-polish-prompt.ts';
+import type { SharedModelRouter } from './shared-model-router.ts';
+
+/**
+ * 提示词润色后端核心服务。
+ * 设计参考：https://github.com/suntianc/formicand（MIT 许可）。
+ * 原则：轻量无状态文本转换 · 显式三层模型路由 · streamText 内部消费 · 独立用量表落库 · 零敏感日志。
+ */
+
+export const UTILITY_USAGE_KIND_POLISH = 'prompt_polish';
+
+export interface PolishModelSelection {
+  id: string;
+  provider: ModelProvider;
+}
+
+export type PolishRouteResolution =
+  | { kind: 'ready'; route: PromptPolishRoute; selection: PolishModelSelection }
+  | { kind: 'confirm_fallback'; candidate: PromptPolishFallbackCandidate; selection: PolishModelSelection }
+  | { kind: 'blocked'; harnessId: string; modelId: string };
+
+export interface PromptPolishDeps {
+  store: Store;
+  host: HostBridge;
+  models: Models;
+  sharedModels: SharedModelRouter;
+  /** 可选注入，便于单测隔离外部网络 */
+  streamTextImpl?: typeof streamText;
+  /** 可选超时覆盖（默认 45s） */
+  timeoutMs?: number;
+  /** 可选项目概览读取函数（供单测注入） */
+  getProjectOverviewImpl?: (rootPath: string | null | undefined) => Promise<ProjectOverview | null>;
+}
+
+/** 校验供应商是否可直接发起 SDK 请求（有密钥或为本机回环地址）。 */
+function canDirectConnect(provider: ModelProvider): boolean {
+  return Boolean(provider.keyCipher || isLoopbackUrl(provider.baseUrl) || provider.id === 'magpie-router');
+}
+
+/** 尝试按 providerId / modelId 解析直连供应商与模型。 */
+function findDirectProviderSelection(
+  store: Store,
+  providerId?: string,
+  modelId?: string,
+): PolishModelSelection | null {
+  const providers = providerId
+    ? (() => {
+        try {
+          return [store.provider(providerId)];
+        } catch {
+          return [];
+        }
+      })()
+    : store.providers();
+
+  if (!providers.length) return null;
+  const trimmedModel = modelId?.trim() || '';
+  const matched = trimmedModel
+    ? providers.find(item => item.models.includes(trimmedModel) && canDirectConnect(item))
+    : providers.find(item => item.isDefault && item.models.length > 0 && canDirectConnect(item))
+      ?? providers.find(item => !item.isUtility && item.models.length > 0 && canDirectConnect(item))
+      ?? providers.find(item => item.models.length > 0 && canDirectConnect(item));
+
+  if (!matched) return null;
+  const resolvedModel = trimmedModel || matched.models[0] || '';
+  if (!resolvedModel) return null;
+  return { id: resolvedModel, provider: matched };
+}
+
+/**
+ * 显式三层润色模型路由（绝不静默回退，绝不启动外部 CLI）：
+ * 1. 存在 isUtility === true 且有可用模型的供应商 → 直接使用（route='utility'）；
+ * 2. 无辅助模型时，若当前会话模型可 SDK 直连（内置引擎 或 外部引擎 modelSource==='creaone'）：
+ *    - 未携带 confirmSessionFallback 时返回 confirm_fallback；
+ *    - 已携带时返回 ready（route='session_fallback'）；
+ * 3. 无辅助模型且当前为外部引擎原生模型（或共享连接已失效）→ 返回 blocked。
+ */
+export function resolvePolishModel(
+  input: Pick<PromptPolishRequest, 'sessionId' | 'harnessId' | 'providerId' | 'modelId' | 'modelSource' | 'confirmSessionFallback'>,
+  store: Store,
+  sharedModels: SharedModelRouter,
+): PolishRouteResolution {
+  // 优先级 1：显式配置的辅助小模型
+  const utilityProvider = store.providers().find(item => item.isUtility && item.models.length > 0 && canDirectConnect(item));
+  if (utilityProvider) {
+    return {
+      kind: 'ready',
+      route: 'utility',
+      selection: { id: utilityProvider.models[0], provider: utilityProvider },
+    };
+  }
+
+  // 结合已落库会话补全未显式传入的路由字段
+  let session: ReturnType<Store['session']> | undefined;
+  if (input.sessionId) {
+    try {
+      session = store.session(input.sessionId);
+    } catch {
+      session = undefined;
+    }
+  }
+
+  const harnessId = input.harnessId || session?.activeHarness || NATIVE_HARNESS;
+  const modelId = input.modelId ?? (harnessId === session?.activeHarness ? session?.activeModel : undefined) ?? '';
+
+  // 优先级 2A：内置引擎可直连模型
+  if (harnessId === NATIVE_HARNESS) {
+    const providerId = input.providerId ?? (harnessId === session?.activeHarness ? session?.activeProvider || undefined : undefined);
+    const direct = findDirectProviderSelection(store, providerId, modelId);
+    if (!direct) {
+      return { kind: 'blocked', harnessId, modelId };
+    }
+    if (input.confirmSessionFallback) {
+      return { kind: 'ready', route: 'session_fallback', selection: direct };
+    }
+    return {
+      kind: 'confirm_fallback',
+      selection: direct,
+      candidate: {
+        providerId: direct.provider.id,
+        providerName: direct.provider.name,
+        modelId: direct.id,
+      },
+    };
+  }
+
+  // 优先级 2B：外部引擎且使用 CreaOne 共享直连模型
+  const modelSource = input.modelSource
+    ?? (harnessId === session?.activeHarness ? session?.activeModelSource : undefined)
+    ?? 'default';
+  if (modelSource === 'creaone') {
+    const harnessConfig = store.harnessConfig(harnessId) as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
+    const connectionId = input.providerId
+      ?? (harnessId === session?.activeHarness && session?.activeModelSource === 'creaone' ? session.activeProvider : undefined)
+      ?? harnessConfig?.sharedConnectionId
+      ?? '';
+    const sharedModelId = input.modelId
+      ?? (harnessId === session?.activeHarness && session?.activeProvider === connectionId ? session.activeModel : undefined)
+      ?? (harnessConfig?.sharedConnectionId === connectionId ? harnessConfig.sharedModelId : undefined)
+      ?? '';
+    const resolved = connectionId ? sharedModels.resolveDirectProvider(connectionId, sharedModelId) : null;
+    if (!resolved) {
+      return { kind: 'blocked', harnessId, modelId: sharedModelId };
+    }
+    const selection: PolishModelSelection = { id: resolved.modelId, provider: resolved.provider };
+    if (input.confirmSessionFallback) {
+      return { kind: 'ready', route: 'session_fallback', selection };
+    }
+    return {
+      kind: 'confirm_fallback',
+      selection,
+      candidate: {
+        providerId: resolved.provider.id,
+        providerName: resolved.provider.name,
+        modelId: resolved.modelId,
+      },
+    };
+  }
+
+  // 优先级 3：外部引擎原生 / default 模型，直接阻断
+  return { kind: 'blocked', harnessId, modelId };
+}
+
+/**
+ * 专用低推理 / 关闭扩展思考参数（不改动主对话 reasoningProviderOptions）。
+ */
+export function polishProviderOptions(
+  selection: PolishModelSelection,
+): Record<string, Record<string, unknown>> | undefined {
+  if (selection.provider.apiType === 'openai') {
+    if (supportedOpenAiReasoningLevels(selection.id, 'openai-chat-completions').includes('low')) {
+      return { openai: { reasoningEffort: 'low' } };
+    }
+    return undefined;
+  }
+  if (selection.provider.apiType === 'anthropic') {
+    // 明确不传 thinking 字段，避免消耗无谓思考 Token 与增加首包延迟
+    return undefined;
+  }
+  if (selection.provider.apiType === 'openai-compatible') {
+    const levels = normalizeExplicitReasoningLevels(selection.provider.reasoningModels?.[selection.id]?.levels);
+    if (levels.includes('low')) {
+      return { creaone: { reasoningEffort: 'low' } };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function validTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: unknown };
+  return err.name === 'AbortError';
+}
+
+function isTimeoutError(error: unknown, timeoutSignal: AbortSignal): boolean {
+  if (timeoutSignal.aborted) return true;
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: unknown; code?: unknown };
+  return err.name === 'TimeoutError'
+    || err.code === 'ETIMEDOUT'
+    || err.code === 'UND_ERR_HEADERS_TIMEOUT'
+    || err.code === 'UND_ERR_BODY_TIMEOUT';
+}
+
+function sanitizeProviderErrorMessage(error: unknown, secret?: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const masked = secret ? raw.split(secret).join('***') : raw;
+  if (/401|403|unauthori[sz]ed|api[_ ]?key/iu.test(masked)) {
+    return '润色模型鉴权失败，请检查模型服务 API Key 配置';
+  }
+  if (/429|rate[_ ]?limit|quota/iu.test(masked)) {
+    return '润色模型触发限流或额度不足，请稍后重试';
+  }
+  if (/context[_ ]?(?:length|window|limit)|too many tokens/iu.test(masked)) {
+    return '草稿或上下文超出润色模型上下文上限，请精简后重试';
+  }
+  return '润色模型请求失败，请稍后重试';
+}
+
+function extractCachedInputTokens(
+  usage: { cachedInputTokens?: number; inputTokenDetails?: { cacheReadTokens?: number } } | undefined,
+  totalUsage: { cachedInputTokens?: number; inputTokenDetails?: { cacheReadTokens?: number } } | undefined,
+  metadata: Record<string, Record<string, unknown>> | undefined,
+): number {
+  const routerUsage = metadata?.openrouter?.usage as { prompt_tokens_details?: { cached_tokens?: unknown } } | undefined;
+  return [
+    usage?.cachedInputTokens,
+    usage?.inputTokenDetails?.cacheReadTokens,
+    metadata?.anthropic?.cacheReadInputTokens,
+    metadata?.openai?.cachedPromptTokens,
+    metadata?.deepseek?.promptCacheHitTokens,
+    routerUsage?.prompt_tokens_details?.cached_tokens,
+    totalUsage?.cachedInputTokens,
+    totalUsage?.inputTokenDetails?.cacheReadTokens,
+  ].find((value): value is number => validTokenCount(value) && value > 0) ?? 0;
+}
+
+/** 构造发往模型的有界 JSON 用户载荷（只包含必要字段，绝不含附件内容或源码）。 */
+async function buildBoundedUserPayload(
+  deps: PromptPolishDeps,
+  input: PromptPolishRequest,
+): Promise<{ payloadText: string; files: string[]; workspaceId: string | null }> {
+  const { store } = deps;
+  let workspaceId: string | null = input.workspaceId ?? null;
+  let workspace: Workspace | undefined;
+  if (!workspaceId && input.sessionId) {
+    try {
+      workspaceId = store.session(input.sessionId).workspaceId;
+    } catch {
+      workspaceId = null;
+    }
+  }
+  if (workspaceId) {
+    try {
+      workspace = store.workspace(workspaceId);
+    } catch {
+      workspace = undefined;
+    }
+  }
+
+  const context: Record<string, unknown> = {};
+
+  // 1. 最近一轮可见对话（脱敏 + 严格截断）
+  const prevUserRaw = input.previousTurn?.user;
+  const prevAsstRaw = input.previousTurn?.assistant;
+  const previousTurn: Record<string, string> = {};
+  if (prevUserRaw && prevUserRaw.trim()) {
+    const trimmed = prevUserRaw.trim().slice(-PROMPT_POLISH_MAX_PREV_USER_CHARS);
+    previousTurn.user = redactSensitiveText(trimmed);
+  }
+  if (prevAsstRaw && prevAsstRaw.trim()) {
+    const cleaned = sanitizePreviousAssistantText(prevAsstRaw);
+    if (cleaned) previousTurn.assistant = redactSensitiveText(cleaned);
+  }
+  if (Object.keys(previousTurn).length > 0) {
+    context.previousTurn = previousTurn;
+  }
+
+  // 2. 项目浅层概览（个人办公空间跳过扫盘）
+  if (workspace && workspace.kind !== 'personal' && workspace.rootPath) {
+    const overviewFn = deps.getProjectOverviewImpl ?? getProjectOverview;
+    const overview = await overviewFn(workspace.rootPath);
+    const project: Record<string, unknown> = {};
+    if (workspace.name?.trim()) project.name = workspace.name.trim().slice(0, 100);
+    if (overview?.stack.length) project.stack = overview.stack;
+    if (overview?.structure.length) project.structure = overview.structure;
+    if (Object.keys(project).length > 0) context.project = project;
+  }
+
+  // 3. 文件路径（合并显式传入与草稿字面量引用，仅传路径字符串）
+  const mergedFiles = [...new Set([...(input.files ?? []), ...extractDraftFileMentions(input.draft)])].slice(0, 32);
+  if (mergedFiles.length > 0) context.files = mergedFiles;
+
+  // 4. 附件文件名（仅 basename，绝不读取内容）
+  if (input.attachments?.length) {
+    context.attachments = input.attachments.slice(0, 32);
+  }
+
+  const envelope = Object.keys(context).length > 0
+    ? { draft: input.draft, context }
+    : { draft: input.draft };
+
+  return {
+    payloadText: JSON.stringify(envelope),
+    files: mergedFiles,
+    workspaceId,
+  };
+}
+
+/**
+ * 执行一次提示词润色请求：
+ * - 显式路由判定（无静默回退、无外部 CLI）
+ * - 输入预算校验（绝不截断草稿）
+ * - 后台请求槽位保护（主对话始终保留 1 槽位）
+ * - streamText 内部消费流，精确采集首包/总耗时与缓存命中 Token，支持工具调用与长度超限立刻止损
+ * - 确定性校验并写入独立表 utility_usage_logs
+ */
+export async function polishPrompt(
+  deps: PromptPolishDeps,
+  input: PromptPolishRequest,
+  signal: AbortSignal,
+): Promise<PromptPolishResult> {
+  const { store, host, models, sharedModels } = deps;
+  const runStreamText = deps.streamTextImpl ?? streamText;
+  const timeoutMs = deps.timeoutMs ?? PROMPT_POLISH_TIMEOUT_MS;
+
+  const resolution = resolvePolishModel(input, store, sharedModels);
+
+  if (resolution.kind === 'blocked') {
+    store.recordUtilityUsage({
+      kind: UTILITY_USAGE_KIND_POLISH,
+      sessionId: input.sessionId ?? null,
+      workspaceId: input.workspaceId ?? null,
+      providerId: resolution.harnessId || 'external',
+      modelId: resolution.modelId || 'native',
+      route: 'blocked',
+      status: 'blocked',
+      inputTokens: null,
+      outputTokens: null,
+      cachedInputTokens: null,
+      firstTokenMs: null,
+      latencyMs: 0,
+    });
+    throw new ApiError(
+      40910,
+      '当前为外部引擎原生模型，请先前往「设置 → 模型服务」配置辅助小模型，或切换为 CreaOne 直连模型',
+      'polish_utility_required',
+    );
+  }
+
+  if (resolution.kind === 'confirm_fallback') {
+    throw new ApiError(
+      40911,
+      '尚未配置辅助小模型，是否临时使用当前会话直连模型进行润色？',
+      'polish_fallback_confirmation',
+      { candidate: resolution.candidate },
+    );
+  }
+
+  const { route, selection } = resolution;
+  const { payloadText, files, workspaceId } = await buildBoundedUserPayload(deps, input);
+
+  // 输入预算校验（严禁截断草稿）
+  const contextWindow = models.contextWindow(selection);
+  const estimatedInputTokens = estimatePolishTokens(PROMPT_POLISH_SYSTEM_PROMPT) + estimatePolishTokens(payloadText);
+  if (contextWindow > 0 && estimatedInputTokens > Math.floor(contextWindow * 0.6)) {
+    throw new ApiError(
+      40001,
+      '草稿或上下文超出润色模型输入上限，请精简后重试',
+      'draft_too_long',
+    );
+  }
+
+  const draftTokens = estimatePolishTokens(input.draft);
+  const modelMaxOutput = models.maxOutputTokens(selection);
+  const maxOutputTokens = Math.min(
+    modelMaxOutput ?? 4096,
+    Math.max(512, Math.min(4096, Math.ceil(draftTokens * 2.5) + 256)),
+  );
+  const hardOutputCharLimit = Math.max(input.draft.length * 4 + 2_500, 16_000);
+
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const guardAbort = new AbortController();
+  const requestSignal = AbortSignal.any([signal, timeoutSignal, guardAbort.signal]);
+
+  const startedAt = Date.now();
+  let firstTokenMs: number | null = null;
+  let sawToolCall = false;
+  let overflowed = false;
+  let finishReason: string | undefined;
+  let collected = '';
+  let streamError: unknown;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let cachedInputTokens: number | null = null;
+
+  const secret = selection.provider.keyCipher
+    ? (() => {
+        try {
+          return host.decrypt(selection.provider.keyCipher);
+        } catch {
+          return undefined;
+        }
+      })()
+    : undefined;
+
+  const logUsage = (status: UtilityUsageStatus) => {
+    try {
+      store.recordUtilityUsage({
+        kind: UTILITY_USAGE_KIND_POLISH,
+        sessionId: input.sessionId ?? null,
+        workspaceId,
+        providerId: selection.provider.id,
+        modelId: selection.id,
+        route,
+        status,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        firstTokenMs,
+        latencyMs: Math.max(0, Date.now() - startedAt),
+      });
+    } catch {
+      // 用量日志写入失败不掩盖主流程结果
+    }
+  };
+
+  let releaseSlot: (() => void) | undefined;
+  try {
+    releaseSlot = await models.acquireRequestSlot(selection.provider.id, 'background', requestSignal);
+    const languageModel: LanguageModel = models.connect(selection);
+    const providerOptions = polishProviderOptions(selection);
+
+    const stream = runStreamText({
+      model: languageModel,
+      system: PROMPT_POLISH_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: payloadText }],
+      maxOutputTokens,
+      maxRetries: 0,
+      abortSignal: requestSignal,
+      ...(providerOptions
+        ? { providerOptions: providerOptions as Parameters<typeof streamText>[0]['providerOptions'] }
+        : {}),
+      onError: () => {
+        // 原始供应商错误可能包含敏感信息，统一通过下述脱敏逻辑处理
+      },
+    });
+
+    for await (const part of stream.fullStream) {
+      if (part.type === 'text-delta') {
+        if (firstTokenMs === null) firstTokenMs = Math.max(0, Date.now() - startedAt);
+        collected += part.text;
+        if (collected.length > hardOutputCharLimit) {
+          overflowed = true;
+          guardAbort.abort(new Error('polish_output_overflow'));
+          break;
+        }
+      } else if (part.type === 'reasoning-delta') {
+        if (firstTokenMs === null) firstTokenMs = Math.max(0, Date.now() - startedAt);
+      } else if (part.type === 'tool-call' || part.type === 'tool-input-start') {
+        sawToolCall = true;
+        guardAbort.abort(new Error('polish_unexpected_tool_call'));
+        break;
+      } else if (part.type === 'finish') {
+        finishReason = part.finishReason;
+      } else if (part.type === 'error') {
+        streamError = part.error;
+        break;
+      } else if (part.type === 'abort') {
+        if (!streamError) streamError = new DOMException('Aborted', 'AbortError');
+        break;
+      }
+    }
+
+    // 尝试提取完整用量与缓存命中（仅在非止损/非异常情况下等待）
+    if (!sawToolCall && !overflowed && !streamError && !requestSignal.aborted) {
+      try {
+        const [usage, totalUsage, providerMetadata] = await Promise.all([
+          stream.usage,
+          stream.totalUsage,
+          stream.providerMetadata,
+        ]);
+        const inTok = [usage?.inputTokens, totalUsage?.inputTokens].find(validTokenCount);
+        const outTok = [usage?.outputTokens, totalUsage?.outputTokens].find(validTokenCount);
+        inputTokens = inTok ?? null;
+        outputTokens = outTok ?? null;
+        cachedInputTokens = extractCachedInputTokens(
+          usage,
+          totalUsage,
+          providerMetadata as Record<string, Record<string, unknown>> | undefined,
+        );
+      } catch {
+        // 部分兼容模型不返回完整用量对象时降级为空
+      }
+    }
+  } catch (error) {
+    if (sawToolCall || overflowed) {
+      // 主动止损中断，交给下方输出校验统一返回 42201
+    } else if (isTimeoutError(error, timeoutSignal)) {
+      logUsage('timeout');
+      throw new ApiError(50401, '润色请求超时（45s），已保留原草稿，请稍后重试', 'polish_timeout');
+    } else if (signal.aborted || isAbortError(error)) {
+      logUsage('aborted');
+      throw new DOMException('润色请求已取消', 'AbortError');
+    } else {
+      logUsage('error');
+      throw new ApiError(50201, sanitizeProviderErrorMessage(error, secret), 'polish_provider_error');
+    }
+  } finally {
+    releaseSlot?.();
+  }
+
+  if (sawToolCall) {
+    logUsage('invalid');
+    throw new ApiError(42201, '润色模型返回了异常工具调用，已保留原草稿', 'polish_invalid_output');
+  }
+  if (overflowed) {
+    logUsage('invalid');
+    throw new ApiError(42201, '润色结果异常偏长，已保留原草稿', 'polish_invalid_output');
+  }
+  if (timeoutSignal.aborted) {
+    logUsage('timeout');
+    throw new ApiError(50401, '润色请求超时（45s），已保留原草稿，请稍后重试', 'polish_timeout');
+  }
+  if (signal.aborted) {
+    logUsage('aborted');
+    throw new DOMException('润色请求已取消', 'AbortError');
+  }
+  if (streamError) {
+    if (isTimeoutError(streamError, timeoutSignal)) {
+      logUsage('timeout');
+      throw new ApiError(50401, '润色请求超时（45s），已保留原草稿，请稍后重试', 'polish_timeout');
+    }
+    logUsage('error');
+    throw new ApiError(50201, sanitizeProviderErrorMessage(streamError, secret), 'polish_provider_error');
+  }
+  if (finishReason !== undefined && finishReason !== 'stop') {
+    logUsage('invalid');
+    throw new ApiError(42201, '润色结果未正常结束，已保留原草稿', 'polish_invalid_output');
+  }
+
+  const validation = validatePolishedOutput(input.draft, collected, {
+    files,
+    attachments: input.attachments,
+  });
+  if (!validation.ok) {
+    logUsage('invalid');
+    throw new ApiError(42201, validation.reason, 'polish_invalid_output');
+  }
+
+  const latencyMs = Math.max(0, Date.now() - startedAt);
+  logUsage(validation.unchanged ? 'same' : 'ok');
+
+  return {
+    text: validation.text,
+    unchanged: validation.unchanged,
+    route,
+    providerId: selection.provider.id,
+    providerName: selection.provider.name,
+    modelId: selection.id,
+    usage: {
+      inputTokens: inputTokens ?? 0,
+      outputTokens: outputTokens ?? 0,
+      cachedInputTokens: cachedInputTokens ?? 0,
+      firstTokenMs: firstTokenMs ?? latencyMs,
+      latencyMs,
+    },
+  };
+}

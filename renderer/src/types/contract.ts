@@ -69,6 +69,8 @@ export type {
   MessageQueueMessageItem, SavedReview, SessionActivity, StreamEvents, TaskHistoryRecord,
   TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage, TurnActivityPage,
   TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
+  PromptPolishFallbackCandidate, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult,
+  PromptPolishRoute, PromptPolishUsage, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
 } from "../../../src/shared/contract.ts";
 
 export type ActBrowserInput = Wire.BrowserAction;

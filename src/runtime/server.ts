@@ -11,6 +11,7 @@ import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
 import { handleIdeaRoutes } from './routes/idea-routes.ts';
 import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
+import { handleComposerRoutes } from './routes/composer-routes.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 export { parseByteRange };
@@ -985,6 +986,12 @@ export async function startRuntime({
       store, host, models, sharedModels, magpie,
       shutdownSignal: shutdown.signal,
       syncContextWindowSessions,
+    })) return;
+
+    if (await handleComposerRoutes({
+      req, res, url, method, resource, id, count,
+      store, host, models, sharedModels,
+      shutdownSignal: shutdown.signal,
     })) return;
 
     if (method === 'GET' && resource === 'mcp' && id === 'stream' && count === 2) {

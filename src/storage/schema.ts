@@ -579,6 +579,25 @@ const schema = /* sql */ `
   CREATE UNIQUE INDEX IF NOT EXISTS turn_input_operations_unresolved ON turn_input_operations(session_id)
     WHERE kind='stop_and_send' AND state IN (${unresolvedStopAndSend.map(state => `'${state}'`).join(',')});
   CREATE INDEX IF NOT EXISTS turn_input_operations_updated ON turn_input_operations(updated_at);
+  -- 辅助小模型独立用量表（与主对话 task_usage / events / sessionStats 完全隔离；绝不存草稿正文或密钥）。
+  CREATE TABLE IF NOT EXISTS utility_usage_logs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    session_id TEXT,
+    workspace_id TEXT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    route TEXT NOT NULL,
+    status TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    first_token_ms INTEGER,
+    latency_ms INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_utility_usage_created ON utility_usage_logs(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_utility_usage_kind ON utility_usage_logs(kind, created_at DESC);
 `;
 
 const plugins = [

@@ -15,7 +15,7 @@ export function send(res: ServerResponse, data: unknown, error?: ApiError, statu
   if (res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   const response: ApiResponse<unknown> = {
-    code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? null,
+    code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? error?.data ?? null,
     ...(error?.reason ? { reason: error.reason } : {}),
   };
   res.end(JSON.stringify(response));

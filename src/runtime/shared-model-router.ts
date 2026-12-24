@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
-  AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, OrchestrationModelSource,
-  PublicAgentModelConnection, WorkflowModelBinding,
+  AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, ModelProvider,
+  OrchestrationModelSource, PublicAgentModelConnection, WorkflowModelBinding,
 } from '../shared/contract.ts';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -228,6 +228,28 @@ export class SharedModelRouter {
 
   canUse(harness: HarnessId, connectionId: string, modelId: string) {
     return this.sharedProblem(harness, connectionId, modelId) === null;
+  }
+
+  /**
+   * 仅解析共享模型连接背后的直连供应商与模型 ID（用于提示词润色显式回退确认）。
+   * 不签发 lease、不启动转发器，也不校验外部 CLI 版本。
+   */
+  resolveDirectProvider(
+    connectionId: string,
+    modelId: string,
+  ): { provider: ModelProvider; modelId: string } | null {
+    const connection = this.resolveConnection(connectionId);
+    if (!connection) return null;
+    let provider: ModelProvider;
+    try {
+      provider = this.store.provider(connection.providerId);
+    } catch {
+      return null;
+    }
+    const targetModel = modelId.trim() || provider.models[0] || '';
+    if (!targetModel || !provider.models.includes(targetModel)) return null;
+    if (!provider.keyCipher && !isLoopbackUrl(connection.baseUrl)) return null;
+    return { provider, modelId: targetModel };
   }
 
   /** 预检与派单共用：把角色三态选择解析成可冻结的实际模型来源。 */

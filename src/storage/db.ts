@@ -15,6 +15,7 @@ import type {
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint, TaskUsage,
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
+  UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { aggregateToolCallCapabilities } from '../shared/mcp-tool-meta.ts';
@@ -4417,5 +4418,130 @@ export class Store extends DatabaseConnection {
 
   deleteMemory(id: string) {
     if (!this.run('DELETE FROM memories WHERE id=?', id).changes) throw new ApiError(40401, '记忆不存在');
+  }
+
+  /**
+   * 写入一条辅助小模型用量记录（独立于 task_usage / events / sessionStats）。
+   * 隐私约束：绝不存储草稿原文、上下文历史或模型密钥。
+   */
+  recordUtilityUsage(entry: Omit<UtilityUsageLogEntry, 'id' | 'createdAt'>): UtilityUsageLogEntry {
+    const id = randomUUID();
+    const createdAt = now();
+    const safeInt = (value: number | null | undefined): number | null =>
+      typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+    const latencyMs = Math.max(0, Math.round(Number.isFinite(entry.latencyMs) ? entry.latencyMs : 0));
+    const record: UtilityUsageLogEntry = {
+      id,
+      kind: entry.kind,
+      sessionId: entry.sessionId ?? null,
+      workspaceId: entry.workspaceId ?? null,
+      providerId: entry.providerId,
+      modelId: entry.modelId,
+      route: entry.route,
+      status: entry.status,
+      inputTokens: safeInt(entry.inputTokens),
+      outputTokens: safeInt(entry.outputTokens),
+      cachedInputTokens: safeInt(entry.cachedInputTokens),
+      firstTokenMs: safeInt(entry.firstTokenMs),
+      latencyMs,
+      createdAt,
+    };
+    this.run(
+      `INSERT INTO utility_usage_logs (
+        id, kind, session_id, workspace_id, provider_id, model_id, route, status,
+        input_tokens, output_tokens, cached_input_tokens, first_token_ms, latency_ms, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      record.id,
+      record.kind,
+      record.sessionId,
+      record.workspaceId,
+      record.providerId,
+      record.modelId,
+      record.route,
+      record.status,
+      record.inputTokens,
+      record.outputTokens,
+      record.cachedInputTokens,
+      record.firstTokenMs,
+      record.latencyMs,
+      record.createdAt,
+    );
+    return record;
+  }
+
+  /** 查询辅助小模型用量聚合与最近 N 条明细（默认 50，上限 200）。 */
+  utilityUsageSummary(options: { kind?: string; limit?: number } = {}): UtilityUsageSummary {
+    const kindFilter = typeof options.kind === 'string' && options.kind.trim() ? options.kind.trim() : null;
+    const rawLimit = Number(options.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
+    const whereSql = kindFilter ? 'WHERE kind = ?' : '';
+    const params: SQLInputValue[] = kindFilter ? [kindFilter] : [];
+
+    const agg = this.get<{
+      totalCount: number;
+      totalInputTokens: number;
+      totalOutputTokens: number;
+      totalCachedInputTokens: number;
+      avgLatencyMs: number;
+    }>(
+      `SELECT
+        COUNT(*) AS totalCount,
+        COALESCE(SUM(input_tokens), 0) AS totalInputTokens,
+        COALESCE(SUM(output_tokens), 0) AS totalOutputTokens,
+        COALESCE(SUM(cached_input_tokens), 0) AS totalCachedInputTokens,
+        COALESCE(AVG(latency_ms), 0) AS avgLatencyMs
+       FROM utility_usage_logs ${whereSql}`,
+      ...params,
+    );
+
+    const statusRows = this.all<{ status: UtilityUsageStatus; count: number }>(
+      `SELECT status, COUNT(*) AS count FROM utility_usage_logs ${whereSql} GROUP BY status`,
+      ...params,
+    );
+    const byStatus: Partial<Record<UtilityUsageStatus, number>> = {};
+    for (const row of statusRows) {
+      byStatus[row.status] = Number(row.count);
+    }
+
+    const recent = this.all<{
+      id: string;
+      kind: string;
+      sessionId: string | null;
+      workspaceId: string | null;
+      providerId: string;
+      modelId: string;
+      route: string;
+      status: UtilityUsageStatus;
+      inputTokens: number | null;
+      outputTokens: number | null;
+      cachedInputTokens: number | null;
+      firstTokenMs: number | null;
+      latencyMs: number;
+      createdAt: string;
+    }>(
+      `SELECT
+        id, kind, session_id AS sessionId, workspace_id AS workspaceId,
+        provider_id AS providerId, model_id AS modelId, route, status,
+        input_tokens AS inputTokens, output_tokens AS outputTokens,
+        cached_input_tokens AS cachedInputTokens, first_token_ms AS firstTokenMs,
+        latency_ms AS latencyMs, created_at AS createdAt
+       FROM utility_usage_logs ${whereSql}
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`,
+      ...params,
+      limit,
+    );
+
+    return {
+      kind: kindFilter,
+      totalCount: Number(agg?.totalCount ?? 0),
+      byStatus,
+      totalInputTokens: Number(agg?.totalInputTokens ?? 0),
+      totalOutputTokens: Number(agg?.totalOutputTokens ?? 0),
+      totalCachedInputTokens: Number(agg?.totalCachedInputTokens ?? 0),
+      avgLatencyMs: Math.round(Number(agg?.avgLatencyMs ?? 0)),
+      lastLatencyMs: recent.length > 0 ? recent[0].latencyMs : null,
+      recent,
+    };
   }
 }
