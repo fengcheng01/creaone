@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.head_ref || github.ref_name }}
+  group: ci-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'push' }}
   cancel-in-progress: true
 
 env:
