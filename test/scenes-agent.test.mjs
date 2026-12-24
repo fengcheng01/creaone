@@ -63,7 +63,7 @@ test('场景 CRUD 与默认权限配置按契约校验并跨重启保存', async
   const builtins = await api('/scenes');
   assert.deepEqual(new Set(builtins.map(scene => scene.id)), new Set(['coding', 'triage', 'review', 'office']));
   assert.ok(builtins.every(scene => scene.isBuiltin && scene.instruction));
-  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
 
   const create = { id: ' report_2 ', label: '报告整理', instruction: '梳理关键证据。' };
   const report = await api('/scenes', 'POST', create);
@@ -94,17 +94,17 @@ test('场景 CRUD 与默认权限配置按契约校验并跨重启保存', async
   await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'workspace', unexpected: true });
   await expectError(400, 40001, config, 'PATCH', {});
   assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'full' }),
-    { defaultPermissionMode: 'full', defaultHarnessId: '', backgroundSummaryEnabled: false });
+    { defaultPermissionMode: 'full', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
   const fullWorkspace = await api('/workspaces', 'POST', { name: '完整访问默认值', kind: 'coding', rootPath: env.home });
   const fullDefaultSession = await api('/sessions', 'POST', { workspaceId: fullWorkspace.id });
   assert.equal(fullDefaultSession.permissionMode, 'full');
   await expectError(400, 40001, config, 'PATCH', { defaultHarnessId: '\u0000' });
   assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }),
-    { defaultPermissionMode: 'workspace', defaultHarnessId: '', backgroundSummaryEnabled: false });
+    { defaultPermissionMode: 'workspace', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
   assert.deepEqual(await api(config, 'PATCH', { defaultHarnessId: 'codex' }),
-    { defaultPermissionMode: 'workspace', defaultHarnessId: 'codex', backgroundSummaryEnabled: false });
+    { defaultPermissionMode: 'workspace', defaultHarnessId: 'codex', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
   await restart();
-  assert.deepEqual(await api(config), { defaultPermissionMode: 'workspace', defaultHarnessId: 'codex', backgroundSummaryEnabled: false });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'workspace', defaultHarnessId: 'codex', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
   const saved = await api('/scenes');
   assert.deepEqual(saved.find(scene => scene.id === 'coding'), coding);
   assert.deepEqual(saved.find(scene => scene.id === report.id), updated);

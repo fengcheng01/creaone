@@ -917,7 +917,7 @@ test('外部会话宿主向 MCP 传递真实会话和 workspace 根目录', asyn
     sessionId: session.id, turnId: 'turn-1', masterHarness: 'codex', depth: 0,
     signal: new AbortController().signal, stillActive: () => true,
   });
-  assert.deepEqual(seenContext, { sessionId: session.id, workspaceRoot });
+  assert.deepEqual(seenContext, { sessionId: session.id, turnId: 'turn-1', workspaceRoot });
   assert.equal(shared.length, 1);
   assert.equal((await shared[0].run({})).content[0].text, '{}');
 });

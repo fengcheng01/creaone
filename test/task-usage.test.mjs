@@ -147,7 +147,7 @@ test('主对话合并只读子代理用量，历史与导出保持同一份任�
 
   await f.restart();
   assert.deepEqual(await f.usage(), [done]);
-  assert.deepEqual(await f.api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false });
+  assert.deepEqual(await f.api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
   await f.api(f.path + '/messages', { content: '下一轮' });
   const all = await until(f.usage, rows => rows.length === 2 && rows.every(row => !row.running));
   assert.ok(all.every(row => row.tokenLimit === 0 && row.timeLimitMs === 0));
@@ -169,7 +169,7 @@ test('旧版本保存的预算和步数限制被忽略，长链路任务继续�
         defaultPermissionMode: 'standard',
       }));
   });
-  assert.deepEqual(await f.api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false });
+  assert.deepEqual(await f.api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
   await f.api(f.path + '/messages', { content: '旧限制回归' });
   const [done] = await until(f.usage, rows => rows.length === 1 && !rows[0].running);
   assert.equal(done.calls, 9);

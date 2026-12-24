@@ -73,6 +73,7 @@ import { Models } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
+import { FastshRuntime } from './fastsh.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
@@ -264,6 +265,7 @@ export async function startRuntime({
     store.close();
     throw error;
   }
+  const fastsh = new FastshRuntime({ mcp, store });
   const idea = new IdeaIntegration({ store, host, manager: mcp });
   try {
     const sessions = new Set(store.sessions().map(session => session.id));
@@ -456,6 +458,8 @@ export async function startRuntime({
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
+    fastshGuidance: context => sessionHostTools.fastshGuidance(context),
+    releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
@@ -963,6 +967,7 @@ export async function startRuntime({
     if (await handleSystemRoutes({
       req, res, method, resource, id, action, count,
       store, writer, agent, browser, checkAppUpdate,
+      fastsh,
       onUpdateConfigChanged: feedChanged => {
         if (feedChanged) {
           updateFeedGeneration++;

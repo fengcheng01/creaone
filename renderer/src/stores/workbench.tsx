@@ -2203,6 +2203,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                         summary: p.summary,
                         output: p.output,
                         outputRef: p.outputRef,
+                        execution: p.execution,
                         durationMs: p.durationMs
                       }
                     : t
@@ -2219,6 +2220,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     summary: p.summary,
                     output: p.output,
                     outputRef: p.outputRef,
+                    execution: p.execution,
                     durationMs: p.durationMs
                   }
                 ];

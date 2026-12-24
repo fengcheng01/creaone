@@ -65,6 +65,7 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
     defaultPermissionMode: 'workspace',
     defaultHarnessId: '',
     backgroundSummaryEnabled: false,
+    fastshAccelerationEnabled: true,
   });
   assert.equal(store.createSession({ workspaceId: workspace.id }).permissionMode, 'workspace');
   assert.equal(store.updateSession(session.id, { permissionMode: 'full' }).permissionMode, 'full');

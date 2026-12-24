@@ -6,7 +6,8 @@
 
 import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AcpHarnessPreset, HarnessId, HarnessInfo, HarnessUpgradeInfo } from "../../types/contract";
+import type { AcpHarnessPreset, FastshAccelerationStatus, HarnessId, HarnessInfo, HarnessUpgradeInfo } from "../../types/contract";
+import { apiClient } from "../../api/client";
 import {
   DEFAULT_ACP_PRESETS,
   formatHarnessArgsInput,
@@ -130,7 +131,9 @@ export const HarnessesTab: React.FC = () => {
     createAcpHarness,
     deleteAcpHarness,
     switchSessionHarness,
-    pushToast
+    pushToast,
+    agentConfig,
+    saveAgentConfig
   } = useWorkbench();
 
   const [drafts, setDrafts] = useState<Record<string, HarnessDraftState>>({});
@@ -165,6 +168,8 @@ export const HarnessesTab: React.FC = () => {
   // 删除二次确认与执行中状态
   const [confirmDeleteId, setConfirmDeleteId] = useState<HarnessId | null>(null);
   const [deletingId, setDeletingId] = useState<HarnessId | null>(null);
+  const [fastshStatus, setFastshStatus] = useState<FastshAccelerationStatus | null>(null);
+  const [savingFastsh, setSavingFastsh] = useState(false);
 
   const presetOptions = useMemo(
     () => (acpPresets.length > 0 ? acpPresets : DEFAULT_ACP_PRESETS),
@@ -175,6 +180,36 @@ export const HarnessesTab: React.FC = () => {
   useEffect(() => {
     void Promise.all([refreshHarnesses(), refreshAcpPresets()]);
   }, [refreshHarnesses, refreshAcpPresets]);
+
+  useEffect(() => {
+    let timer: number | undefined;
+    const refresh = () => {
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void apiClient.getFastshStatus().then(setFastshStatus).catch(() => undefined);
+      }, 80);
+    };
+    refresh();
+    const unsubscribe = apiClient.subscribeSessionStream(null, { onOpen: refresh, onMcpServersUpdated: refresh });
+    return () => {
+      window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, []);
+
+  const handleToggleFastsh = async (enabled: boolean) => {
+    if (savingFastsh || enabled === (agentConfig.fastshAccelerationEnabled !== false)) return;
+    setSavingFastsh(true);
+    try {
+      await saveAgentConfig({ fastshAccelerationEnabled: enabled });
+      setFastshStatus(await apiClient.getFastshStatus());
+    } catch {
+      // 全局 toast 已展示保存失败；状态保持服务端下一次返回值。
+    } finally {
+      setSavingFastsh(false);
+    }
+  };
 
   useEffect(() => {
     if (!harnesses.length) return;
@@ -556,6 +591,43 @@ export const HarnessesTab: React.FC = () => {
           </div>
         )}
       </section>
+
+      {fastshStatus?.supported && (
+        <section className="ext-card" aria-label="Windows fastsh 终端加速">
+          <div className="ext-top">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <strong>优先使用 fastsh 加速终端</strong>
+              <span className={`source-tag ${fastshStatus.state === "available" ? "builtin" : ""}`}>
+                {fastshStatus.state === "available" ? "可用"
+                  : fastshStatus.state === "disabled" ? "已关闭"
+                    : fastshStatus.state === "error" ? "连接异常"
+                      : fastshStatus.state === "unconfigured" ? "未启用" : "不可用"}
+              </span>
+            </div>
+            <span className="source-tag">{savingFastsh ? "保存中…" : "仅 Windows"}</span>
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+            复用已在 CreaOne 中配置并连接的 fastsh MCP，不安装程序、不修改外部 Agent 全局配置，也不会重复启动服务。
+            只有工具定义通过官方协议校验、当前权限和工作目录范围可验证时才用于兼容的只读查询；PowerShell 专用命令和写入命令继续走原生终端。
+          </div>
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 7 }}>
+            {fastshStatus.state === "available" && fastshStatus.serverName
+              ? `已验证服务「${fastshStatus.serverName}」的 run / run_batch / session 定义。`
+              : fastshStatus.reason}
+            {fastshStatus.state === "available" ? " 不会宣称固定加速倍数，耗时以实际调用记录为准。" : ""}
+          </div>
+          <label className="about-checkbox-row" style={{ marginTop: 10 }}>
+            <input
+              type="checkbox"
+              checked={fastshStatus.state === "unconfigured" ? false : agentConfig.fastshAccelerationEnabled !== false}
+              disabled={savingFastsh || fastshStatus.state === "unconfigured"}
+              onChange={(event) => void handleToggleFastsh(event.target.checked)}
+              style={{ accentColor: "var(--accent)" }}
+            />
+            <span>内置 Agent 与共享 MCP 的第三方 Agent 优先使用 fastsh</span>
+          </label>
+        </section>
+      )}
 
       {/* 折叠/展开：添加自定义本地 ACP 引擎表单区 */}
       {addFormOpen && (

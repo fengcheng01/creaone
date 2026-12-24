@@ -50,6 +50,11 @@ const nonWrapperCommands = new Set([
 const runtimeReason = '运行时数据目录受保护，禁止通过终端访问或修改';
 const credentialReason = '本机敏感凭据路径受保护，禁止通过终端访问或修改';
 const destructReason = '禁止执行可能破坏系统或磁盘的命令';
+const fastshAutoReadCommands = new Set([
+  'rg', 'grep', 'fd', 'find', 'ls', 'cat', 'head', 'tail', 'wc', 'sort', 'cut', 'tr',
+  'jq', 'diff', 'stat', 'du', 'pwd',
+]);
+const fastshAutoGitReads = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'describe']);
 
 type Assessment = {
   riskLevel: Risk;
@@ -1005,6 +1010,45 @@ export function assessShellCommand(command: string, root: string, protectedHome:
 
 export function shellRisk(command: string, root = process.cwd(), protectedHome = dataHome()): Risk {
   return assessShellCommand(command, root, protectedHome).riskLevel;
+}
+
+/**
+ * 仅自动路由能由静态白名单确认只读、无动态展开、无可写重定向的 POSIX 查询。
+ * 这是 fastsh 兼容性的保守选择器，不替代统一风险评估，也不会把未命中项判为更高或更低风险。
+ */
+export function fastshReadOnlyEligibility(command: string, root: string, protectedHome: string, worktreeRoot?: string) {
+  if (/[\r\n\0]/u.test(command)) return { eligible: false as const, reason: '多行或控制字符命令继续使用原生终端' };
+  if (/[<>]/u.test(command)) return { eligible: false as const, reason: '带重定向的命令继续使用原生终端' };
+  if (hasDynamicShellSyntax(command) || stripSafeShellRedirects(command) === undefined) {
+    return { eligible: false as const, reason: '动态或无法解析的命令继续使用原生终端' };
+  }
+  const syntax = inspectSyntax(command);
+  if (syntax.compound || syntax.scripts.length || syntax.stageProcSub.some(Boolean) ||
+      syntax.stageHereInput.some(Boolean) || syntax.stageCmdSubWords.some(words => words.size > 0) ||
+      syntax.stages.some(words => words.length === 0)) {
+    return { eligible: false as const, reason: '复合或动态命令继续使用原生终端' };
+  }
+  const stagesAllowed = syntax.stages.every(words => {
+    const [executable = '', ...args] = words;
+    const name = commandName(executable);
+    if (/[\\/]/u.test(executable)) return false;
+    if (name === 'git') {
+      const verb = args.find(arg => !arg.startsWith('-'))?.toLowerCase() ?? '';
+      return fastshAutoGitReads.has(verb) &&
+        !args.some(arg => /^--(?:output|ext-diff|textconv|open-files-in-pager)(?:=|$)/u.test(arg)) &&
+        !args.some(arg => /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/u.test(arg)) &&
+        readOnlyCommand(words);
+    }
+    return fastshAutoReadCommands.has(name) && readOnlyCommand(words);
+  });
+  if (!stagesAllowed || syntax.stages.some(words => commandName(words[0] ?? '') === 'git') && syntax.stages.length > 1) {
+    return { eligible: false as const, reason: '命令不在已确认兼容的只读白名单中' };
+  }
+  const assessment = assessShellCommand(command, root, protectedHome, worktreeRoot);
+  if (assessment.guardrail !== 'none' || assessment.outsideWorkspace || assessment.riskLevel !== 'L1') {
+    return { eligible: false as const, reason: '统一命令风险评估未确认其为安全只读查询' };
+  }
+  return { eligible: true as const };
 }
 
 function usesReadOnlyGit(command: string): boolean {

@@ -19,6 +19,7 @@ import type {
   SessionHandoffOption,
   SessionStats,
   SceneType,
+  ToolExecutionTrace,
   WorkspaceKind
 } from "../types/contract.ts";
 import { isClaudeCodeInternalTranscriptMessage } from "../../../common/claude-transcript.ts";
@@ -26,6 +27,20 @@ import { isWorkerApproval, settleEndedTurnApprovals } from "./approvals.ts";
 import { settleEndedTurnTraces } from "./chatUi.ts";
 
 export { settleEndedTurnApprovals, settleEndedTurnTraces };
+
+function toolExecution(value: unknown): ToolExecutionTrace | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Partial<ToolExecutionTrace>;
+  if (candidate.backend !== "fastsh" && candidate.backend !== "native") return undefined;
+  return {
+    backend: candidate.backend,
+    ...(typeof candidate.durationMs === "number" ? { durationMs: candidate.durationMs } : {}),
+    ...(typeof candidate.commandCount === "number" ? { commandCount: candidate.commandCount } : {}),
+    ...(typeof candidate.fallbackReason === "string" ? { fallbackReason: candidate.fallbackReason } : {}),
+    ...(typeof candidate.failedCount === "number" ? { failedCount: candidate.failedCount } : {}),
+    ...(typeof candidate.skippedCount === "number" ? { skippedCount: candidate.skippedCount } : {})
+  };
+}
 
 export function harnessResumeFallbackEntry(
   turnId: string,
@@ -1535,6 +1550,7 @@ export function projectEventsToChatEntries(
         target.output = p.output;
         target.outputRef = typeof p.outputRef === "string" ? p.outputRef : undefined;
         target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+        target.execution = toolExecution(p.execution);
       } else {
         entry.toolCalls.push({
           callId: callId || ev.id,
@@ -1546,7 +1562,8 @@ export function projectEventsToChatEntries(
           summary: typeof p.summary === "string" ? p.summary : "",
           output: p.output,
           outputRef: typeof p.outputRef === "string" ? p.outputRef : undefined,
-          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
+          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined,
+          execution: toolExecution(p.execution)
         });
       }
       continue;

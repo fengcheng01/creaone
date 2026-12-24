@@ -59,6 +59,7 @@ import type {
   ExtensionSkill,
   ExtensionsData,
   ExplicitReasoningLevel,
+  FastshAccelerationStatus,
   FileSnapshot,
   GitCheckpoint,
   GuidanceResult,
@@ -1336,6 +1337,10 @@ class CreaOneApiClient {
 
   public getAgentConfig(): Promise<AgentRuntimeConfig> {
     return this.request<AgentRuntimeConfig>("/app/agent/config");
+  }
+
+  public getFastshStatus(): Promise<FastshAccelerationStatus> {
+    return this.request<FastshAccelerationStatus>("/app/fastsh/status");
   }
 
   public saveAgentConfig(input: Partial<AgentRuntimeConfig>): Promise<AgentRuntimeConfig> {

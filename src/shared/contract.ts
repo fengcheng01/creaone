@@ -243,6 +243,7 @@ const agentConfigFields = {
   defaultPermissionMode: defaultPermissionModeSchema,
   defaultHarnessId: defaultHarnessIdSchema,
   backgroundSummaryEnabled: z.boolean(),
+  fastshAccelerationEnabled: z.boolean(),
 };
 // 保留普通对象读取，旧版本写入的预算与步数字段会被忽略，不再影响执行。
 export const agentConfigSchema = z.object({
@@ -250,6 +251,7 @@ export const agentConfigSchema = z.object({
   defaultPermissionMode: defaultPermissionModeSchema.default('standard'),
   defaultHarnessId: defaultHarnessIdSchema.default(''),
   backgroundSummaryEnabled: z.boolean().default(false),
+  fastshAccelerationEnabled: z.boolean().default(true),
 });
 export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
   .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
@@ -257,6 +259,7 @@ export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = {
   defaultPermissionMode: 'standard',
   defaultHarnessId: '',
   backgroundSummaryEnabled: false,
+  fastshAccelerationEnabled: true,
 };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class', 'npm_ci', 'npm_build', 'npm_test']);
@@ -1630,6 +1633,14 @@ export type Input<K extends keyof typeof schemas> = z.infer<(typeof schemas)[K]>
  */
 export type MessageInput = Input<'message'> & { autonomousSnapshot?: AutonomousTurnSnapshot };
 export type Risk = z.infer<typeof risk>;
+export type ToolExecutionTrace = {
+  backend: 'fastsh' | 'native';
+  durationMs?: number;
+  commandCount?: number;
+  fallbackReason?: string;
+  failedCount?: number;
+  skippedCount?: number;
+};
 export type Role = 'user' | 'assistant' | 'tool' | 'system';
 
 /** 可选的首屏，仅供展示。页数、索引和图表以最终响应为准。 */
@@ -1958,6 +1969,16 @@ export interface McpServer {
 }
 
 export type PublicMcpServer = Omit<McpServer, 'connectionCipher'> & Pick<McpConnection, 'command' | 'args' | 'url'>;
+
+export type FastshAccelerationState = 'available' | 'unconfigured' | 'disabled' | 'error' | 'unsupported';
+export interface FastshAccelerationStatus {
+  supported: boolean;
+  enabled: boolean;
+  state: FastshAccelerationState;
+  serverName?: string;
+  reason?: string;
+  tools?: string[];
+}
 
 export interface Memory {
   id: string;
@@ -2684,7 +2705,10 @@ export interface StreamEvents {
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
   tool_call: Turn & ToolPosition & { callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk };
-  tool_result: Turn & ToolPosition & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
+  tool_result: Turn & ToolPosition & {
+    callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string;
+    durationMs: number; code?: number; execution?: ToolExecutionTrace;
+  };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };

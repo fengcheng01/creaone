@@ -253,6 +253,25 @@ test("手动停止后收敛仍在运行的步骤，不继续显示正在执行",
   assert.doesNotMatch(`${trace.label} ${trace.details}`, /正在执行|项进行中/u);
 });
 
+test("工具结果投影保留 fastsh/原生终端执行轨迹与实测耗时", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const execution = {
+    backend: "fastsh", durationMs: 57, commandCount: 3, fallbackReason: "明确未开始",
+    failedCount: 1, skippedCount: 0
+  };
+  const [entry] = projectEventsToChatEntries([
+    ["turn_started", {}],
+    ["tool_call", { callId: "batch", toolName: "run_batch" }],
+    ["tool_result", { callId: "batch", toolName: "run_batch", ok: true, durationMs: 80, execution }],
+    ["turn_completed", {}]
+  ].map(([type, payload], seq) => ({
+    type, id: String(seq), seq, role: "system", payload: { turnId: "turn", ...payload },
+    createdAt: "2026-12-24T00:00:00Z"
+  })), []);
+  assert.deepEqual(entry.toolCalls[0].execution, execution);
+  assert.equal(entry.toolCalls[0].durationMs, 80);
+});
+
 test("终态收敛保留成功步骤，并同时覆盖普通错误与未返回结果的子代理", () => {
   const entry = {
     role: "assistant",

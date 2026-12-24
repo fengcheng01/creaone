@@ -8,6 +8,7 @@ import type { DatabaseJobs } from '../../storage/database-jobs.ts';
 import type { Store } from '../../storage/db.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { AgentLoop } from '../agent-loop.ts';
+import type { FastshRuntime } from '../fastsh.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { readBody, send } from '../http-helpers.ts';
 import type { OrchestratorEngine } from '../orchestrator.ts';
@@ -153,6 +154,7 @@ export interface SystemRouteContext {
   checkAppUpdate: (feedUrl?: string) => Promise<UpdateCheckResult>;
   onUpdateConfigChanged: (feedChanged: boolean) => void;
   disableBackgroundSummaries?: () => void;
+  fastsh?: FastshRuntime;
 }
 
 /** 处理场景、应用配置、更新检查、审批裁决与快照撤销路由。 */
@@ -191,6 +193,10 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
       send(res, updated);
       return true;
     }
+  }
+  if (resource === 'app' && count === 3 && id === 'fastsh' && action === 'status' && method === 'GET') {
+    send(res, ctx.fastsh?.status() ?? { supported: false, enabled: false, state: 'unsupported' });
+    return true;
   }
   if (resource === 'browser' && count === 3 && id === 'work' && action === 'clear' && method === 'POST') {
     await readBody(req, emptyBodySchema);

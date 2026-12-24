@@ -132,6 +132,8 @@ export class SessionRouter {
   private readonly shutdown = new AbortController();
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
+  private readonly fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
+  private readonly releaseFastshSession?: (sessionId: string) => Promise<void> | void;
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
   private readonly sharedModels?: SharedModelRouter;
@@ -146,6 +148,8 @@ export class SessionRouter {
     store: Store; writer?: DatabaseWriter; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
+    fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
+    releaseFastshSession?: (sessionId: string) => Promise<void> | void;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
     onBackgroundStop?: (id: string, masterRunning: boolean) => void;
@@ -165,6 +169,8 @@ export class SessionRouter {
     this.gate = options.gate;
     this.orchestrator = options.orchestrator;
     this.orchestratorMcp = options.orchestratorMcp;
+    this.fastshGuidance = options.fastshGuidance;
+    this.releaseFastshSession = options.releaseFastshSession;
     this.attachments = options.attachments;
     this.titles = options.titles ?? new SessionTitleService({
       store: options.store, writer: options.writer, publish: options.publish, signal: this.shutdown.signal,
@@ -648,7 +654,7 @@ export class SessionRouter {
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy) : '';
+      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy, turnId) : '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
@@ -1115,7 +1121,7 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan) {
+    autonomy?: AutonomousTurnPlan, turnId?: string) {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
     const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
@@ -1136,6 +1142,7 @@ export class SessionRouter {
       selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
+      orchestrated && depth === 0 && turnId && this.fastshGuidance?.({ sessionId: session.id, turnId }),
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
@@ -1346,7 +1353,8 @@ export class SessionRouter {
         };
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
-            request.systemAppend = [request.systemAppend, guidance].filter(Boolean).join('\n\n');
+            request.systemAppend = [request.systemAppend, guidance,
+              this.fastshGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
             return enableMcp();
           };
         } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {
@@ -1758,6 +1766,7 @@ export class SessionRouter {
       }
       for (const session of sessions) {
         await this.orchestrator?.cleanupSession(session.id);
+        await this.releaseFastshSession?.(session.id);
         const root = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
         await this.checkpoints.cleanupSession(session.id, root);
       }

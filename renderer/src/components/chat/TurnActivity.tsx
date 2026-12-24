@@ -343,6 +343,7 @@ export const TurnActivity = memo(function TurnActivity({
             tool.callId.startsWith("creaone-work-browser:");
           const isWorkBrowser = isWorkBrowserHostTrace ||
             (harnessId === "creaone-native" && /^browser_(?:open|observe|read|scroll_to|act|request_human_handoff)$/u.test(tool.toolName));
+          const isFastshHostTrace = tool.toolName === "creaone_fastsh_trace";
           const browserOutcomeUnknown = isWorkBrowserHostTrace && tool.summary?.endsWith(" · 结果待确认");
           const badgeClass = browserOutcomeUnknown ? "badge" :
             tool.status === "running"
@@ -359,6 +360,10 @@ export const TurnActivity = memo(function TurnActivity({
           const hasArgs = tool.argsRef || Object.keys(tool.args).length > 0;
           const argsExpanded = detail?.callId === tool.callId && detail.field === "args";
           const outputExpanded = detail?.callId === tool.callId && detail.field === "output";
+          const execution = isResult ? tool.execution : undefined;
+          const displayDurationMs = isResult && typeof execution?.durationMs === "number"
+            ? execution.durationMs
+            : tool.durationMs;
           return (
             <div
               key={row.key}
@@ -368,11 +373,21 @@ export const TurnActivity = memo(function TurnActivity({
                 {number}
                 <span className={badgeClass}>{statusLabel}</span>
                 {isSubagentTool && <span className="badge sub">Subagent</span>}
+                {execution && (
+                  <span
+                    className={`badge ${execution.backend === "fastsh" ? "sub" : ""}`}
+                    title={typeof execution.durationMs === "number"
+                      ? `${execution.backend === "fastsh" ? "fastsh 报告的执行耗时" : "终端执行耗时"}：${execution.durationMs} ms`
+                      : undefined}
+                  >
+                    {execution.backend === "fastsh" ? "fastsh" : "原生终端"}
+                  </span>
+                )}
                 <strong
                   style={{ color: "var(--text-primary)" }}
                   title={tool.toolName}
                 >
-                  {isWorkBrowser ? "CreaOne 工作浏览器" : toolAction(tool.toolName)}
+                  {isWorkBrowser ? "CreaOne 工作浏览器" : isFastshHostTrace ? "fastsh 终端" : toolAction(tool.toolName)}
                 </strong>
                 {!isCall && <span>返回结果</span>}
                 {isResult && tool.summary && tool.summary !== "操作完成" && <span>{tool.summary}</span>}
@@ -380,6 +395,12 @@ export const TurnActivity = memo(function TurnActivity({
                   <span className="trace-args-preview" title={argPreview}>
                     {argPreview}
                   </span>
+                )}
+                {execution?.commandCount ? <span>{execution.commandCount} 条命令</span> : null}
+                {execution?.failedCount ? <span>{execution.failedCount} 项失败</span> : null}
+                {execution?.skippedCount ? <span>{execution.skippedCount} 项跳过</span> : null}
+                {execution?.fallbackReason && (
+                  <span title={execution.fallbackReason}>回退：{execution.fallbackReason}</span>
                 )}
                 {(["args", "output"] as const).map(field => {
                   if (field === "args" ? !isCall : !isResult) return null;
@@ -393,8 +414,8 @@ export const TurnActivity = memo(function TurnActivity({
                     </button>
                   );
                 })}
-                {isResult && typeof tool.durationMs === "number" && (
-                  <span className="time">{formatStepTime(tool.durationMs)}</span>
+                {isResult && typeof displayDurationMs === "number" && (
+                  <span className="time">{formatStepTime(displayDurationMs)}</span>
                 )}
               </div>
               {detail?.callId === tool.callId && (argsExpanded ? isCall : isResult) && (

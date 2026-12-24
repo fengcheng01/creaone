@@ -112,7 +112,7 @@ test('旧会话迁移后保留历史摘要，忽略旧执行限制并还原压�
   try {
     const session = initial.session('old-session');
     assert.equal(session.permissionMode, 'standard');
-    assert.deepEqual(initial.agentConfig(), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false });
+    assert.deepEqual(initial.agentConfig(), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
     assert.equal(session.summaryText, '旧摘要');
     assert.equal(session.compactedBeforeSeq, 0);
     assert.deepEqual(session.stats, {

@@ -4,6 +4,7 @@ import type {
   AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode,
   HarnessHandoffResultPayload, HarnessId,
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
+  ToolExecutionTrace,
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
@@ -29,7 +30,7 @@ export type {
   ExternalSessionRef, ExternalSessionSummary,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
-  MagpieStatusData, McpStatus,
+  FastshAccelerationStatus, MagpieStatusData, McpStatus, ToolExecutionTrace,
   ProcessMemoryDiagnostic,
   MergeTaskInput, MergeTaskResult, MessageInput, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
   ModelCheckPhaseResult, ModelCheckReport, ModelCheckTarget, ModelCheckVerdict, ModelContextWindowItem,
@@ -195,7 +196,8 @@ export type SettingsTabType =
 export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
   defaultPermissionMode: "standard",
   defaultHarnessId: "",
-  backgroundSummaryEnabled: false
+  backgroundSummaryEnabled: false,
+  fastshAccelerationEnabled: true
 };
 
 /** 默认全局唤起快捷键，与运行时契约保持一致 */
@@ -334,6 +336,7 @@ export interface ToolTraceItem {
   summary?: string;
   output?: unknown;
   durationMs?: number;
+  execution?: ToolExecutionTrace;
 }
 
 /** 单个 Subagent 只读子代理调度状态条目 */
