@@ -278,8 +278,29 @@ export function resolvePolishModel(
     return { kind: 'confirm_fallback', selection, candidate };
   }
 
-  // 优先级 3：外部引擎原生 / default 模型，直接阻断
-  return { kind: 'blocked', harnessId, modelId };
+  // 优先级 3：外部引擎原生 / default 模型（无辅助模型时，绝不启动外部 CLI；
+  // 若 CreaOne 已配置可直连供应商，返回 confirm_fallback 让用户显式确认回退；完全无直连供应商时才阻断）
+  const fallbackDirect = findDirectProviderSelection(store);
+  if (!fallbackDirect) {
+    return { kind: 'blocked', harnessId, modelId };
+  }
+  const connectionRevision = providerConfigRevision(fallbackDirect.provider, host);
+  const candidate: PromptPolishFallbackCandidate = {
+    providerId: fallbackDirect.provider.id,
+    providerName: fallbackDirect.provider.name,
+    modelId: fallbackDirect.id,
+    connectionRevision,
+    confirmationKey: buildFallbackConfirmationKey({
+      sessionId: input.sessionId,
+      providerId: fallbackDirect.provider.id,
+      modelId: fallbackDirect.id,
+      connectionRevision,
+    }),
+  };
+  if (matchesConfirmedFallback(input.confirmedFallback, candidate)) {
+    return { kind: 'ready', route: 'session_fallback', selection: fallbackDirect };
+  }
+  return { kind: 'confirm_fallback', selection: fallbackDirect, candidate };
 }
 
 /**
@@ -500,7 +521,7 @@ export async function polishPrompt(
   if (resolution.kind === 'blocked') {
     throw new ApiError(
       40910,
-      '当前为外部引擎原生模型，请先前往「设置 → 模型服务」配置辅助小模型，或切换为 CreaOne 直连模型',
+      '当前为外部引擎原生模型且尚未配置可用的 CreaOne 直连模型，请先前往「设置 → 模型服务」添加模型服务或配置辅助小模型',
       'polish_utility_required',
     );
   }

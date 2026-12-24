@@ -377,12 +377,42 @@ test('绑定型回退确认：不单独信任布尔值，切换供应商/模型/
     assert.equal(rShared.kind, 'confirm_fallback');
     assert.equal(rShared.candidate.connectionId, `automatic:codex:${mainProvider.id}`);
 
-    // 7. 外部引擎原生模型无辅助模型 → blocked
-    const rBlocked = resolvePolishModel({
+    // 7. 外部引擎原生模型 + 无辅助模型 + 已有 CreaOne 默认直连供应商 → confirm_fallback（不静默调用，不启动外部 CLI）
+    const rNativeFallback = resolvePolishModel({
+      sessionId: 'sess-ext-native',
       harnessId: 'claude-code',
       modelSource: 'default',
-    }, env.store, env.sharedModels);
-    assert.equal(rBlocked.kind, 'blocked');
+      confirmSessionFallback: true,
+    }, env.store, env.sharedModels, env.host);
+    assert.equal(rNativeFallback.kind, 'confirm_fallback');
+    assert.equal(rNativeFallback.candidate.providerId, mainProvider.id);
+    assert.equal(rNativeFallback.candidate.modelId, 'gpt-5');
+
+    const rNativeConfirmed = resolvePolishModel({
+      sessionId: 'sess-ext-native',
+      harnessId: 'claude-code',
+      modelSource: 'default',
+      confirmedFallback: {
+        providerId: rNativeFallback.candidate.providerId,
+        modelId: rNativeFallback.candidate.modelId,
+        connectionRevision: rNativeFallback.candidate.connectionRevision,
+        confirmationKey: rNativeFallback.candidate.confirmationKey,
+      },
+    }, env.store, env.sharedModels, env.host);
+    assert.equal(rNativeConfirmed.kind, 'ready');
+    assert.equal(rNativeConfirmed.route, 'session_fallback');
+
+    // 7b. 完全没有任何 CreaOne 直连供应商时，外部原生模型才 blocked
+    const emptyEnv = await createTempEnv();
+    try {
+      const rBlocked = resolvePolishModel({
+        harnessId: 'claude-code',
+        modelSource: 'default',
+      }, emptyEnv.store, emptyEnv.sharedModels, emptyEnv.host);
+      assert.equal(rBlocked.kind, 'blocked');
+    } finally {
+      await emptyEnv.cleanup();
+    }
 
     // 8. 配置辅助小模型后直接走 utility
     const utilityProvider = env.store.saveProvider({

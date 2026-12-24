@@ -750,6 +750,24 @@ export const ModelsSecurityTab: React.FC = () => {
     }
   };
 
+  const handleToggleUtilityModel = async (provider: ModelProvider) => {
+    if (savingCardId === provider.id || (!provider.isUtility && provider.models.length === 0)) return;
+    setSavingCardId(provider.id);
+    try {
+      await upsertModel({
+        id: provider.id,
+        name: provider.name,
+        apiType: provider.apiType,
+        baseUrl: provider.baseUrl,
+        models: provider.models,
+        isDefault: provider.isDefault,
+        isUtility: !provider.isUtility
+      });
+    } finally {
+      setSavingCardId(null);
+    }
+  };
+
   const handleSetProviderReasoningLevels = async (
     providerId: string,
     modelId: string,
@@ -1224,7 +1242,7 @@ export const ModelsSecurityTab: React.FC = () => {
                   checked={isUtilityModel}
                   onChange={(e) => setIsUtilityModel(e.target.checked)}
                 />
-                <span>设为辅助小模型（用于异步生成会话标题）</span>
+                <span>设为辅助小模型（用于提示词润色、会话标题与摘要）</span>
               </label>
             </div>
           </div>
@@ -1235,6 +1253,15 @@ export const ModelsSecurityTab: React.FC = () => {
             </button>
           </div>
         </form>
+      )}
+
+      {models.length > 0 && !models.some((m) => m.isUtility) && (
+        <div
+          className="phase-placeholder"
+          style={{ padding: "8px 12px", textAlign: "left", fontSize: 12, color: "var(--text-secondary)" }}
+        >
+          当前尚未指定辅助小模型：可在下方任意供应商卡片点击「设为辅助小模型」，用于提示词润色、异步生成会话标题与上下文摘要。
+        </div>
       )}
 
       {models.length === 0 ? (
@@ -1509,6 +1536,24 @@ export const ModelsSecurityTab: React.FC = () => {
                 </button>
                 <button
                   type="button"
+                  className={`btn ${m.isUtility ? "btn-accent" : "btn-subtle"}`}
+                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  disabled={savingCardId === m.id || (!m.isUtility && m.models.length === 0)}
+                  title={
+                    m.isUtility
+                      ? "当前用于提示词润色、会话标题与摘要；点击取消"
+                      : "设为辅助小模型，用于提示词润色、会话标题与摘要"
+                  }
+                  onClick={() => void handleToggleUtilityModel(m)}
+                >
+                  {savingCardId === m.id
+                    ? "保存中…"
+                    : m.isUtility
+                      ? "✓ 辅助小模型"
+                      : "✦ 设为辅助小模型"}
+                </button>
+                <button
+                  type="button"
                   className="btn btn-subtle"
                   style={{ padding: "4px 10px", fontSize: 11.5 }}
                   onClick={() => openEditModelForm(m)}
@@ -1716,7 +1761,7 @@ export const ModelsSecurityTab: React.FC = () => {
                     checked={magpieIsUtility}
                     onChange={(e) => setMagpieIsUtility(e.target.checked)}
                   />
-                  <span>设为辅助小模型</span>
+                  <span>设为辅助小模型（用于提示词润色、会话标题与摘要）</span>
                 </label>
               </div>
               <button

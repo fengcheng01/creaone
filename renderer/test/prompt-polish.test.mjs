@@ -28,6 +28,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
 const polishCss = readFileSync(join(root, "src/styles/prompt-polish.css"), "utf8");
 const mainTsx = readFileSync(join(root, "src/main.tsx"), "utf8");
+const modelsTab = readFileSync(join(root, "src/components/settings/ModelsSecurityTab.tsx"), "utf8");
 
 test("跨端字面量抽取、按需项目上下文、凭据检测与上轮回复清洗", () => {
   const draft = "帮我看下 @src/runtime/models.ts 跟 ChatStage.tsx:1446-1460，顺便别碰 user@example.com";
@@ -206,6 +207,9 @@ test("ChatStage 与克制样式表契约：去扫光与降透明、保留旋转�
   assert.ok(chatStage.includes("aria-busy={polish.mode === \"busy\"}"), "润色按钮必须提供 aria-busy");
   assert.ok(chatStage.includes("onCompositionStart={polish.onCompositionStart}"), "必须监听 IME compositionstart");
   assert.ok(chatStage.includes("onKeyDownCapture={polish.onTextareaKeyDownCapture}"), "必须在捕获阶段支持 Ctrl/Cmd+Z 撤销");
+  assert.ok(modelsTab.includes("handleToggleUtilityModel"), "模型设置卡片必须提供辅助小模型快捷切换入口");
+  assert.ok(modelsTab.includes("设为辅助小模型"), "模型设置卡片必须显式展示设为辅助小模型按钮");
+  assert.ok(modelsTab.includes("提示词润色"), "辅助小模型说明文案必须包含提示词润色");
 
   assert.ok(!polishCss.includes("polish-shimmer-overlay"), "样式表不得再包含输入区扫光规则");
   assert.ok(!polishCss.includes("opacity: 0.78"), "润色中不得降低输入区文字透明度");

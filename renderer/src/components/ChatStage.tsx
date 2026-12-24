@@ -2292,13 +2292,15 @@ export const ChatStage: React.FC = () => {
               <div className="fallback-popover" role="dialog" aria-label="确认回退模型">
                 <div className="fallback-title">尚未配置辅助小模型</div>
                 <div className="fallback-desc">
-                  是否临时使用当前会话直连模型{" "}
+                  {activeHarness !== "creaone-native" && selectedHarnessModelSource !== "creaone" ? "当前为外部引擎原生模型，是否临时使用 CreaOne 已配置直连模型 " : "是否临时使用当前会话直连模型 "}
                   <code>
                     {polish.fallbackCandidate
                       ? `${polish.fallbackCandidate.providerName} · ${polish.fallbackCandidate.modelId}`
                       : "当前模型"}
                   </code>{" "}
-                  进行本次润色？（不会静默切换其他供应商）
+                  {activeHarness !== "creaone-native" && selectedHarnessModelSource !== "creaone"
+                    ? "进行本次润色？（不启动外部 CLI，不会静默切换）"
+                    : "进行本次润色？（不会静默切换其他供应商）"}
                 </div>
                 <div className="fallback-actions">
                   <button
