@@ -83,13 +83,15 @@ export const IdeaMcpCard: React.FC<IdeaMcpCardProps> = ({ onConfigurationChanged
     if (busy) return;
     await run(
       "toggle",
-      enabled ? apiClient.enableIdeaIntegration : apiClient.disableIdeaIntegration,
+      enabled
+        ? () => apiClient.enableIdeaIntegration()
+        : () => apiClient.disableIdeaIntegration(),
       enabled ? "开启 IDEA MCP 失败" : "关闭 IDEA MCP 失败",
       true,
     );
   };
 
-  const scan = () => run("scan", apiClient.scanIdeaIntegration, "扫描 IDEA 环境失败");
+  const scan = () => run("scan", () => apiClient.scanIdeaIntegration(), "扫描 IDEA 环境失败");
 
   const state = view ? ideaAppearance(view) : null;
   const needsPlugin = view ? hasMissingRequiredPlugin(view) : false;

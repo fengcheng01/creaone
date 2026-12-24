@@ -187,4 +187,7 @@ test("渲染端不保留安装操作、设置页选区测试、安装状态或�
   assert.doesNotMatch(contract, /IdeaSelectionVerification|restart_required|managed\??:/);
   assert.match(card, /apiClient\.getIdeaIntegration\(\)/);
   assert.match(card, /apiClient\.scanIdeaIntegration/);
+  for (const action of ["enableIdeaIntegration", "disableIdeaIntegration", "scanIdeaIntegration"]) {
+    assert.match(card, new RegExp(`\\(\\) => apiClient\\.${action}\\(\\)`));
+  }
 });
