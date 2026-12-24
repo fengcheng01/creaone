@@ -808,8 +808,8 @@ test("前端只读展示切换结果，菜单文案自然且 SSE 已接入结果
   assert.match(workbench, /onHarnessHandoffResult:/u);
   assert.match(workbench, /applyHarnessHandoffResult\(prev, p/u);
 
-  const menuStart = chatStage.indexOf('className="composer-harness-popover"');
-  const menuEnd = chatStage.indexOf("composer-scene-wrap", menuStart);
+  const menuStart = chatStage.indexOf('className="dual-em-left"');
+  const menuEnd = chatStage.indexOf("dual-em-right", menuStart);
   assert.ok(menuStart >= 0 && menuEnd > menuStart);
   const menuSource = chatStage.slice(menuStart, menuEnd);
   assert.match(menuSource, />\s*选择 Agent\s*</u);

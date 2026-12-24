@@ -578,7 +578,7 @@ export class McpManager {
             bridgeName: 'mcp__' + createHash('sha256').update(JSON.stringify([server.id, name])).digest('hex').slice(0, 12) +
               '__' + summary.name.replace(/[^a-zA-Z0-9_]/gu, '_').slice(0, 18),
             description: summary.description, inputSchema,
-            serverId: server.id, rawName: name, current: () => this.connections.get(server.id) === entry,
+            serverId: server.id, serverName: entry.redact(server.name), rawName: name, current: () => this.connections.get(server.id) === entry,
             riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact, fastsh,
             execute: (args: Record<string, unknown>) => {
               if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');

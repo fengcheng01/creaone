@@ -304,6 +304,7 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
     explicitSkillIds: ['release-check'], userText: '你好',
   });
   assert.deepEqual(crossScene.includedIds, ['release-check']);
+  assert.deepEqual(crossScene.included, [{ id: 'release-check', name: release.name, trigger: 'explicit', status: 'prepared' }]);
   assert.match(crossScene.prompt, /发布检查正文/u);
 
   // 显式常驻：在候选场景内每轮加载正文，不需要点名或手动选择。
@@ -311,6 +312,7 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
     skills: [{ ...release, always: true }], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '你好',
   });
   assert.deepEqual(resident.includedIds, ['release-check']);
+  assert.deepEqual(resident.included, [{ id: 'release-check', name: release.name, trigger: 'always', status: 'prepared' }]);
   assert.deepEqual(resident.catalogIds, []);
   assert.match(resident.prompt, /发布检查正文/u);
 
@@ -319,6 +321,7 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
     catalogBudgetChars: 8,
   });
   assert.deepEqual(catalogBudget.catalogIds, []);
+  assert.deepEqual(catalogBudget.included, []);
   assert.match(catalogBudget.prompt, /因目录预算未列出/u);
   assert.doesNotMatch(catalogBudget.prompt, /发布检查正文/u);
 });

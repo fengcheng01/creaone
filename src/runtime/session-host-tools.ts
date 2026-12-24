@@ -6,7 +6,7 @@ import { fastshBatchOutcome, fastshReportedDurationMs } from '../tools/fastsh-pr
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
-import type { ArtifactPreviewPayload, Publish, Snapshot } from '../shared/contract.ts';
+import type { ArtifactPreviewPayload, Publish, Snapshot, ToolMcpMeta } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
@@ -60,6 +60,10 @@ export class SessionHostTools {
   private readonly publish: Publish;
   /** 同轮次被拒操作登记处；与主 Agent、Worker 的审批共用同一份拒绝事实。 */
   private readonly denials?: OperationDenials;
+  /** 记录 Host Bridge 转发的共享 MCP 真实元数据（精确名、扁平化名、12 位哈希三索引）。 */
+  private readonly bridgeMcpMeta = new Map<string, ToolMcpMeta>();
+  private readonly bridgeMcpFlatMeta = new Map<string, ToolMcpMeta>();
+  private readonly bridgeMcpHashMeta = new Map<string, ToolMcpMeta | null>();
 
   constructor(options: {
     store: Store;
@@ -215,6 +219,18 @@ export class SessionHostTools {
     });
   }
 
+  /** 按 Host Bridge 工具名（支持标准名、扁平化名与唯一 12 位哈希前缀）反查真实共享 MCP 元数据。 */
+  resolveBridgeMcp(bridgeName: string): ToolMcpMeta | undefined {
+    const exact = this.bridgeMcpMeta.get(bridgeName);
+    if (exact) return exact;
+    const flatKey = bridgeName.toLowerCase().replace(/__+/gu, '_');
+    const flat = this.bridgeMcpFlatMeta.get(flatKey);
+    if (flat) return flat;
+    const hash = /^mcp__?([a-f0-9]{12})__?/iu.exec(bridgeName)?.[1]?.toLowerCase();
+    if (!hash) return undefined;
+    return this.bridgeMcpHashMeta.get(hash) ?? undefined;
+  }
+
   async sharedTools(context: HostToolContext & { stillActive: () => boolean }) {
     if (context.depth !== 0 || !this.mcp) return [];
     const session = this.store.session(context.sessionId);
@@ -225,8 +241,27 @@ export class SessionHostTools {
       turnId: context.turnId,
       ...(sessionRoot ? { workspaceRoot: sessionRoot } : {}),
     });
-    return remote.map(tool => ({
+    return remote.map(tool => {
+      const mcp: ToolMcpMeta = {
+        source: 'bridge',
+        serverId: tool.serverId,
+        serverName: tool.serverName,
+        toolName: tool.rawName,
+      };
+      this.bridgeMcpMeta.set(tool.bridgeName, mcp);
+      this.bridgeMcpFlatMeta.set(tool.bridgeName.toLowerCase().replace(/__+/gu, '_'), mcp);
+      const hash = /^mcp__?([a-f0-9]{12})__?/iu.exec(tool.bridgeName)?.[1]?.toLowerCase();
+      if (hash) {
+        const prev = this.bridgeMcpHashMeta.get(hash);
+        if (prev === undefined) {
+          this.bridgeMcpHashMeta.set(hash, mcp);
+        } else if (prev !== null && (prev.serverId !== mcp.serverId || prev.toolName !== mcp.toolName)) {
+          this.bridgeMcpHashMeta.set(hash, null);
+        }
+      }
+      return {
       name: tool.bridgeName, description: tool.target + ' — ' + tool.description, inputSchema: tool.inputSchema,
+      mcp,
       run: async (input: Record<string, unknown>) => {
         const assess = () => assessRemoteMcp(tool.rawName, tool.riskLevel, tool.target, input, root, this.snapshots.home,
           tool.fastsh && this.fastsh ? {
@@ -266,7 +301,8 @@ export class SessionHostTools {
           throw error;
         }
       },
-    }));
+    };
+    });
   }
 
   fastshGuidance(context: Pick<HostToolContext, 'sessionId' | 'turnId'>) {

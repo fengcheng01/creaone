@@ -108,6 +108,9 @@ import type { DeliveryCardState } from "../utils/deliveryCard";
 import type { TurnInputAction } from "../utils/turnInput";
 import type { AppShortcutConfig } from "../../../common/shortcuts.ts";
 
+import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
+export type { SwitchSessionHarnessOptions };
+
 export interface WorkbenchContextValue {
   // 界面与主题状态
   theme: "light" | "dark";
@@ -336,7 +339,11 @@ export interface WorkbenchContextValue {
   updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
   createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
   deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
-  switchSessionHarness: (harnessId: HarnessId, modelId?: string) => Promise<boolean>;
+  switchSessionHarness: (
+    harnessId: HarnessId,
+    modelId?: string,
+    options?: SwitchSessionHarnessOptions
+  ) => Promise<boolean>;
 
   // 内置多 Agent 闭环编排流水线与可视化图文档
   orchestrationPresets: OrchestrationPreset[];

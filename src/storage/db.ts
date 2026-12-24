@@ -17,6 +17,7 @@ import type {
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { aggregateToolCallCapabilities } from '../shared/mcp-tool-meta.ts';
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES, TASK_HISTORY_EXPORT_MAX_RECORDS, TASK_HISTORY_PAGE_SIZE,
   encodeTaskHistoryCursor, isTaskHistoryIssue, isTaskHistoryStatus, normalizeTaskHistoryQuery,
@@ -3278,7 +3279,44 @@ export class Store extends DatabaseConnection {
         }
       }
       deferredTurnIds = Object.keys(filteredDeferred);
-      if (deferredTurnIds.length > 0) deferredActivityTurns = filteredDeferred;
+      if (deferredTurnIds.length > 0) {
+        // 一次轻量查询汇总所有延后轮次的全部 tool_call 能力，并记录已覆盖 callId 供运行中轮次增量合并。
+        const capabilityRows = this.all<{ turnId: string; eventId: string; payloadJson: string }>(
+          `SELECT i.turn_id AS turnId, e.id AS eventId, e.payload_json AS payloadJson
+           FROM event_turn_index i
+           JOIN events e ON e.id = i.event_id
+           WHERE i.session_id = ? AND i.type = 'tool_call'
+             AND i.turn_id IN (${deferredTurnIds.map(() => '?').join(',')})
+           ORDER BY i.seq ASC`,
+          id, ...deferredTurnIds,
+        );
+        const serverNameMap = new Map(this.mcpServers().map(server => [server.id, server.name]));
+        const grouped = new Map<string, { callId: string; toolName: string; args?: Record<string, unknown>; mcp?: unknown }[]>();
+        for (const row of capabilityRows) {
+          let payload: Record<string, unknown> | undefined;
+          try {
+            const parsed = JSON.parse(row.payloadJson);
+            if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (!payload || typeof payload.toolName !== 'string') continue;
+          const callId = typeof payload.callId === 'string' && payload.callId.trim() ? payload.callId.trim() : row.eventId;
+          const list = grouped.get(row.turnId) ?? [];
+          list.push({
+            callId,
+            toolName: payload.toolName,
+            args: payload.args && typeof payload.args === 'object' ? payload.args as Record<string, unknown> : undefined,
+            mcp: payload.mcp,
+          });
+          grouped.set(row.turnId, list);
+        }
+        const resolveName = (serverId: string) => serverNameMap.get(serverId);
+        for (const turnId of deferredTurnIds) {
+          filteredDeferred[turnId].capabilities = aggregateToolCallCapabilities(grouped.get(turnId) ?? [], resolveName);
+        }
+        deferredActivityTurns = filteredDeferred;
+      }
     }
 
     const excludeCondition = deferredTurnIds.length > 0

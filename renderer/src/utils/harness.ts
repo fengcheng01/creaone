@@ -27,6 +27,7 @@ import { isClaudeCodeInternalTranscriptMessage } from "../../../common/claude-tr
 import { isWorkerApproval, settleEndedTurnApprovals } from "./approvals.ts";
 import { settleEndedTurnTraces } from "./chatUi.ts";
 import { formatSkillUnavailableMessage } from "./skillFeedback.ts";
+import { mergeLoadedSkills } from "./turnCapabilities.ts";
 
 export { settleEndedTurnApprovals, settleEndedTurnTraces };
 
@@ -42,6 +43,52 @@ function toolExecution(value: unknown): ToolExecutionTrace | undefined {
     ...(typeof candidate.failedCount === "number" ? { failedCount: candidate.failedCount } : {}),
     ...(typeof candidate.skippedCount === "number" ? { skippedCount: candidate.skippedCount } : {})
   };
+}
+
+const loadedSkillTriggers = new Set(["explicit", "always", "matched"]);
+const loadedSkillStatuses = new Set(["prepared", "delivered", "invoked"]);
+const validMcpSources = new Set(["native", "bridge", "external"]);
+
+type LoadedSkillNotice = StreamEvents["skills_loaded"]["skills"][number];
+type ToolMcpMeta = NonNullable<StreamEvents["tool_call"]["mcp"]>;
+
+/** 校验并归一化事件负载中的结构化 MCP 元数据。 */
+function normalizeToolMcpMeta(value: unknown): ToolMcpMeta | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.source !== "string" || !validMcpSources.has(item.source)) return undefined;
+  if (typeof item.serverName !== "string" || !item.serverName.trim()) return undefined;
+  if (typeof item.toolName !== "string" || !item.toolName.trim()) return undefined;
+  const serverId = typeof item.serverId === "string" && item.serverId.trim() ? item.serverId.trim() : undefined;
+  return {
+    source: item.source as ToolMcpMeta["source"],
+    ...(serverId ? { serverId } : {}),
+    serverName: item.serverName.trim(),
+    toolName: item.toolName.trim()
+  };
+}
+
+/** 历史事件里的已加载技能同样来自结构化事件，实时与回放保持一致。 */
+function normalizeLoadedSkillNotices(value: unknown): LoadedSkillNotice[] {
+  if (!Array.isArray(value)) return [];
+  const notices: LoadedSkillNotice[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.id !== "string" || !item.id) continue;
+    if (typeof item.name !== "string" || !item.name.trim()) continue;
+    if (typeof item.trigger !== "string" || !loadedSkillTriggers.has(item.trigger)) continue;
+    const status = typeof item.status === "string" && loadedSkillStatuses.has(item.status)
+      ? (item.status as LoadedSkillNotice["status"])
+      : undefined;
+    notices.push({
+      id: item.id,
+      name: item.name.trim(),
+      trigger: item.trigger as LoadedSkillNotice["trigger"],
+      ...(status ? { status } : {})
+    });
+  }
+  return notices;
 }
 
 const skillUnavailableReasons = new Set(["missing", "disabled", "plugin-disabled", "project-scope"]);
@@ -1331,7 +1378,7 @@ function normalizeHarnessHandoffResult(
 export function projectEventsToChatEntries(
   events: readonly SessionEventRecord[],
   harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST,
-  deferredActivityTurns?: Record<string, { totalSteps: number; failedSteps: number; totalEvents: number }>
+  deferredActivityTurns?: Record<string, import("../types/contract").DeferredTurnActivitySummary>
 ): ChatEntry[] {
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const entries: ChatEntry[] = [];
@@ -1499,6 +1546,14 @@ export function projectEventsToChatEntries(
       continue;
     }
 
+    if (ev.type === "skills_loaded" && turnId) {
+      const skills = normalizeLoadedSkillNotices(p.skills);
+      if (!skills.length) continue;
+      const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
+      entry.loadedSkills = mergeLoadedSkills(entry.loadedSkills, skills);
+      continue;
+    }
+
     if (ev.type === "turn_started") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       if (typeof p.modelId === "string") entry.modelId = p.modelId;
@@ -1573,6 +1628,7 @@ export function projectEventsToChatEntries(
     if (ev.type === "tool_call") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : ev.id;
+      const mcp = normalizeToolMcpMeta(p.mcp);
       if (!entry.toolCalls.some((t) => t.callId === callId)) {
         (entry.activity ??= []).push(activityPoint(entry, callId, false, p, "history"));
         entry.toolCalls.push({
@@ -1581,6 +1637,7 @@ export function projectEventsToChatEntries(
           argsRef: typeof p.argsRef === "string" ? p.argsRef : undefined,
           args: (typeof p.args === "object" && p.args !== null ? p.args : {}) as Record<string, unknown>,
           riskLevel: (p.riskLevel === "L2" || p.riskLevel === "L3" ? p.riskLevel : "L1"),
+          ...(mcp ? { mcp } : {}),
           status: "running"
         });
       }
@@ -1590,6 +1647,7 @@ export function projectEventsToChatEntries(
     if (ev.type === "tool_result") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const callId = typeof p.callId === "string" ? p.callId : "";
+      const mcp = normalizeToolMcpMeta(p.mcp);
       (entry.activity ??= []).push(activityPoint(entry, callId || ev.id, true, p, "history"));
       const target = entry.toolCalls.find((t) => t.callId === callId);
       const ok = Boolean(p.ok);
@@ -1601,6 +1659,7 @@ export function projectEventsToChatEntries(
         target.outputRef = typeof p.outputRef === "string" ? p.outputRef : undefined;
         target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
         target.execution = toolExecution(p.execution);
+        if (mcp && !target.mcp) target.mcp = mcp;
       } else {
         entry.toolCalls.push({
           callId: callId || ev.id,
@@ -1613,7 +1672,8 @@ export function projectEventsToChatEntries(
           output: p.output,
           outputRef: typeof p.outputRef === "string" ? p.outputRef : undefined,
           durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined,
-          execution: toolExecution(p.execution)
+          execution: toolExecution(p.execution),
+          ...(mcp ? { mcp } : {})
         });
       }
       continue;

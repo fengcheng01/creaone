@@ -1,6 +1,8 @@
 import { dirname } from 'node:path';
 import { within } from '../platform/paths.ts';
-import type { Skill, SkillMatchRules, SkillUnavailableNotice, SkillUnavailableReason } from '../shared/contract.ts';
+import type {
+  LoadedSkillNotice, LoadedSkillTrigger, Skill, SkillMatchRules, SkillUnavailableNotice, SkillUnavailableReason,
+} from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 export const UI_DESIGN_PLUGIN_ID = 'ui-design-craft';
@@ -82,6 +84,8 @@ export interface SkillPromptResult {
   prompt: string;
   /** 实际注入的技能 ID，显式选择排在自动技能之前。 */
   includedIds: string[];
+  /** 实际注入正文的技能详情及触发来源（仅包含完整装入预算并注入正文的技能）。 */
+  included: LoadedSkillNotice[];
   /** 仅出现在目录简介、未加载正文的技能 ID。 */
   catalogIds: string[];
   omitted: { id: string; name: string; reason: Exclude<SkillRejectionReason, 'missing'> }[];
@@ -92,6 +96,7 @@ export interface SkillPromptResult {
 interface Candidate {
   skill: Skill;
   explicit: boolean;
+  trigger: LoadedSkillTrigger;
 }
 
 function eligibility(skill: Skill, enabledPluginIds: ReadonlySet<string>, projectRoot: string | null):
@@ -157,7 +162,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
       continue;
     }
     seen.add(id);
-    candidates.push({ skill, explicit: true });
+    candidates.push({ skill, explicit: true, trigger: 'explicit' });
   }
 
   const eligible = input.skills.filter(skill => !eligibility(skill, input.enabledPluginIds, input.projectRoot));
@@ -166,7 +171,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   for (const skill of eligible) {
     if (seen.has(skill.id) || !skill.always || !isCandidate(skill, input.scene)) continue;
     seen.add(skill.id);
-    candidates.push({ skill, explicit: false });
+    candidates.push({ skill, explicit: false, trigger: 'always' });
   }
 
   // 明确匹配：通用确定性规则（名称点名或匹配元数据）命中才加载正文，不依赖场景直接注入。
@@ -174,15 +179,16 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     if (seen.has(skill.id) || !isCandidate(skill, input.scene)) continue;
     if (!matchesSkillIntent(skill, input.userText)) continue;
     seen.add(skill.id);
-    candidates.push({ skill, explicit: false });
+    candidates.push({ skill, explicit: false, trigger: 'matched' });
   }
 
   const budget = input.budgetChars ?? SKILL_PROMPT_BUDGET_CHARS;
   const includedIds: string[] = [];
+  const included: LoadedSkillNotice[] = [];
   const omitted: SkillPromptResult['omitted'] = [];
   const entries: string[] = [];
   let used = 0;
-  for (const { skill, explicit } of candidates) {
+  for (const { skill, explicit, trigger } of candidates) {
     const entry = skillEntry(skill);
     if (used + entry.length > budget) {
       if (explicit) {
@@ -194,6 +200,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     }
     used += entry.length;
     includedIds.push(skill.id);
+    included.push({ id: skill.id, name: skill.name, trigger, status: 'prepared' });
     entries.push(entry);
   }
 
@@ -232,6 +239,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   return {
     prompt: sections.join('\n\n'),
     includedIds,
+    included,
     catalogIds,
     omitted,
     unavailable,

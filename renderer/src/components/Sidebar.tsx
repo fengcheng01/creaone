@@ -8,8 +8,18 @@ import { createPortal } from "react-dom";
 import { resolveSceneMeta, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
   ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Plus,
-  History, Search, Settings2, SquarePen, Trash2, UserRound, X
+  History, Search, Settings2, Trash2, UserRound, X
 } from "lucide-react";
+
+const WORKSPACE_DOT_COLORS = ["#8b95ff", "#38c990", "#e7aa4c", "#65b8e8", "#c084fc", "#f472b6"];
+
+function workspaceDotColor(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  }
+  return WORKSPACE_DOT_COLORS[hash % WORKSPACE_DOT_COLORS.length];
+}
 import { TaskButton, SessionStatus } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
@@ -770,34 +780,29 @@ export const Sidebar: React.FC = () => {
   return (
     <>
       <aside className={`sidebar ${workspaceDragView ? "is-workspace-dragging" : ""}`}>
-        <div className="sidebar-primary-split">
-          <button className="new-chat-btn" disabled={runtimeStatus !== "online"}
-            onClick={() => void startChat()}
-            title={`在当前空间新建对话${newSessionShortcut ? `（${newSessionShortcut}）` : ""}`}>
-            <SquarePen size={16} /> 新建对话 {newSessionShortcut && <kbd>{newSessionShortcut}</kbd>}
-          </button>
+        <div className="sidebar-top-row">
+          <div className="search-box">
+            <Search size={15} />
+            <input id="session-search" type="text" value={searchQuery} maxLength={512}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && !e.nativeEvent.isComposing) setSearchQuery("");
+              }}
+              placeholder="搜索会话…" aria-label="搜索会话标题或内容" />
+            {searchQuery ? (
+              <button onClick={() => setSearchQuery("")} aria-label="清空搜索"><X size={14} /></button>
+            ) : searchShortcut ? <kbd>{searchShortcut}</kbd> : null}
+          </div>
           <button
             type="button"
-            className="sidebar-import-btn"
+            className="new-chat-btn"
             disabled={runtimeStatus !== "online"}
-            onClick={() => setImportDialogOpen(true)}
-            aria-label="导入 Agent 会话"
-            title="导入 Claude Code 或 Codex 的本机会话"
+            onClick={() => void startChat()}
+            aria-label="新建对话"
+            title={`在当前空间新建对话${newSessionShortcut ? `（${newSessionShortcut}）` : ""}`}
           >
-            <History size={15} />
+            <Plus size={16} strokeWidth={2.2} />
           </button>
-        </div>
-        <div className="search-box">
-          <Search size={16} />
-          <input id="session-search" type="text" value={searchQuery} maxLength={512}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && !e.nativeEvent.isComposing) setSearchQuery("");
-            }}
-            placeholder="搜索会话" aria-label="搜索会话标题或内容" />
-          {searchQuery ? (
-            <button onClick={() => setSearchQuery("")} aria-label="清空搜索"><X size={14} /></button>
-          ) : searchShortcut ? <kbd>{searchShortcut}</kbd> : null}
         </div>
         <TaskButton />
         <div className="nav-group-title">
@@ -858,7 +863,9 @@ export const Sidebar: React.FC = () => {
                       }
                       void selectWorkspace(ws.id);
                     }}>
-                    {ws.kind === "coding" ? <Folder size={15} /> : <UserRound size={15} />}
+                    {ws.kind === "coding"
+                      ? <span className="workspace-color-dot" style={{ background: workspaceDotColor(ws.id) }} aria-hidden="true" />
+                      : <UserRound size={14} />}
                     <span>{ws.name}</span>
                   </button>
                   {!query && (
@@ -1027,9 +1034,21 @@ export const Sidebar: React.FC = () => {
             </div>
           )}
 
-          <button className="sidebar-settings-link" onClick={() => openSettings("models")} title="打开设置中心">
-            <Settings2 size={16} />设置
-          </button>
+          <div className="sidebar-footer-row">
+            <button className="sidebar-settings-link" onClick={() => openSettings("models")} title="打开设置中心">
+              <Settings2 size={16} />设置
+            </button>
+            <button
+              type="button"
+              className="sidebar-import-btn"
+              disabled={runtimeStatus !== "online"}
+              onClick={() => setImportDialogOpen(true)}
+              aria-label="导入 Agent 会话"
+              title="导入 Claude Code 或 Codex 的本机会话"
+            >
+              <History size={15} />
+            </button>
+          </div>
         </div>
       </aside>
 

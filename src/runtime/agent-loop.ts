@@ -13,7 +13,7 @@ import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } f
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
-  ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
+  ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta, WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -788,6 +788,7 @@ export class AgentLoop {
         const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
         this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
       }
+      // 技能正文此时仅为“已准备”，待模型请求实际送达（confirmDelivered）后再落库并发布 skills_loaded。
       const model = this.models.connect(selection);
       let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
@@ -851,6 +852,14 @@ export class AgentLoop {
       const confirmDelivered = () => {
         if (deliveredConfirmed) return;
         deliveredConfirmed = true;
+        if (skillPrompt.included.length) {
+          const loaded = {
+            ...scope,
+            skills: skillPrompt.included.map(skill => ({ ...skill, status: 'delivered' as const })),
+          };
+          const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
+          this.publish('skills_loaded', loaded, undefined, loadedEventId);
+        }
         options.onDelivered?.();
       };
       const maxSteps = agentSafetyStepLimit;
@@ -1367,6 +1376,7 @@ export class AgentLoop {
       assess: (input: I) => ToolAssessment,
       redact?: (input: I) => object,
       mcpServerId?: string,
+      mcpMeta?: ToolMcpMeta,
     ) => tool({
       description, inputSchema,
       execute: (input, { toolCallId: callId }) => trackTool(callId, async () => {
@@ -1389,7 +1399,8 @@ export class AgentLoop {
           try {
             assessment = assess(input);
           } finally {
-            const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
+            const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input,
+              riskLevel: assessment?.riskLevel ?? 'L3' as const, ...(mcpMeta ? { mcp: mcpMeta } : {}) };
             if (worker) worker.callbacks.emit('tool_call', call);
             else {
               const callEventId = this.appendEvent(session.id, 'tool', 'tool_call', call);
@@ -1637,7 +1648,7 @@ export class AgentLoop {
         const failure = code === undefined ? {} : { code };
         const execution = outputExecution(output);
         const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
-          ...(execution ? { execution } : {}), durationMs: Date.now() - started };
+          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: Date.now() - started };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
           const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
@@ -1906,7 +1917,12 @@ export class AgentLoop {
                 protectedHome: this.snapshots.home, sessionId: session.id, turnId,
               },
             } : undefined),
-          remote.redact, remote.serverId);
+          remote.redact, remote.serverId, {
+            source: 'native',
+            serverId: remote.serverId,
+            serverName: remote.serverName,
+            toolName: remote.rawName,
+          });
       }
     }
     return tools;

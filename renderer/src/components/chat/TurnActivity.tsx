@@ -1,5 +1,5 @@
 import React, { memo, useMemo } from "react";
-import { CircleCheck, CircleAlert, CirclePause, LoaderCircle, ChevronDown, ShieldAlert } from "lucide-react";
+import { CircleCheck, CircleAlert, CirclePause, LoaderCircle, ChevronDown, Plug, ShieldAlert, TriangleAlert, Zap } from "lucide-react";
 import { ToolDetail } from "../ArtifactDetail";
 import { FileLink } from "../Deliverable";
 import { MarkdownRenderer } from "../MarkdownRenderer";
@@ -7,7 +7,7 @@ import { Elapsed } from "./Elapsed";
 import { useHistoryState } from "./HistoryState";
 import { ReasoningText } from "./ReasoningText";
 import { apiClient } from "../../api/client";
-import type { ChatEntry, DeliverableContext, SessionEventRecord } from "../../types/contract";
+import type { ChatEntry, DeliverableContext, LoadedSkillNotice, SessionEventRecord } from "../../types/contract";
 import { projectEventsToChatEntries } from "../../utils/harness";
 import { resolveActivityPagination } from "../../utils/activityPagination";
 import {
@@ -15,7 +15,14 @@ import {
   formatStepTime, toolAction, summarizeToolArgs, type PartitionedApprovals
 } from "../../utils/chatUi";
 import { shouldFollowChatBottom } from "../../utils/chatScroll";
-import { activityRows, latestActivity } from "../../utils/turnActivity";
+import { activityRows } from "../../utils/turnActivity";
+import {
+  describeMcpCapabilitySource,
+  describeSkillCapabilityOrigin,
+  resolveLiveActivityPreview,
+  resolveStepCapability,
+  summarizeTurnCapabilities
+} from "../../utils/turnCapabilities";
 import { useThrottledValue } from "../../hooks/useThrottledValue";
 
 interface Props {
@@ -29,6 +36,7 @@ interface Props {
   points: ChatEntry["activity"];
   approvals: PartitionedApprovals;
   deferredActivity?: ChatEntry["deferredActivity"];
+  loadedSkills?: LoadedSkillNotice[];
   start?: string;
   end?: string;
   live: boolean;
@@ -128,12 +136,13 @@ class ActivityPanel extends React.Component<PanelProps, { first: number; count: 
 }
 
 export const TurnActivity = memo(function TurnActivity({
-  id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, deferredActivity, start, end,
+  id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, deferredActivity, loadedSkills, start, end,
   live, failed, stopping, answering, fileContext, onLinkError, onDraftRecovery
 }: Props) {
   const panelId = React.useId();
   const [expanded, setExpanded] = useHistoryState(id + ":activity", !!sourceCall);
   const [issuesOnly, setIssuesOnly] = useHistoryState(id + ":issues", false);
+  const [capOnly, setCapOnly] = useHistoryState(id + ":capOnly", false);
   const [limit, setLimit] = useHistoryState(id + ":limit", pageSize);
   const [detail, setDetail] = useHistoryState<{ callId: string; field: "args" | "output" } | null>(id + ":detail", null);
   const [wasLive, setWasLive] = React.useState(live);
@@ -179,8 +188,10 @@ export const TurnActivity = memo(function TurnActivity({
   const { rejected, timedOut, cancelled } = approvals.counts;
   const denied = rejected + timedOut + cancelled;
   const state = waiting ? "waiting" : failed ? "error" : live ? "running" : effectiveTrace?.state ?? (deferredActivity?.failedSteps ? "done" : "done");
+  const hasIssues = Boolean(effectiveTrace?.issues || deferredActivity?.failedSteps);
   const StateIcon = state === "running" ? LoaderCircle : state === "waiting" ? ShieldAlert
-    : state === "error" ? CircleAlert : state === "interrupted" ? CirclePause : CircleCheck;
+    : state === "error" ? CircleAlert : state === "interrupted" ? CirclePause
+    : hasIssues ? TriangleAlert : CircleCheck;
   const label = waiting ? "等待审批" : stopping ? "正在停止" : failed ? "执行异常"
     : effectiveTrace?.state === "running" ? effectiveTrace.label : live ? answering ? "正在生成回复" : "思考中"
     : (effectiveTrace?.issues || deferredActivity?.failedSteps) ? "执行有异常" : (effectiveTrace || deferredActivity) ? "执行结束" : "活动记录";
@@ -189,13 +200,37 @@ export const TurnActivity = memo(function TurnActivity({
   const displayErrorCount = counts?.error ?? (deferredActivity?.failedSteps ?? 0);
   const recent = live && !sourceCall;
   const filtering = issuesOnly && !!(effectiveTrace?.issues);
+  const capabilitySteps = useMemo(() => {
+    const base = effectiveTrace?.steps ?? [];
+    if (!hasDeferred || loadedEvents.length === 0 || !trace?.steps?.length) return base;
+    const seen = new Set(base.map(s => "callId" in s ? s.callId : s.subagentId));
+    const extra = trace.steps.filter(s => !seen.has("callId" in s ? s.callId : s.subagentId));
+    return extra.length > 0 ? [...base, ...extra] : base;
+  }, [effectiveTrace?.steps, hasDeferred, loadedEvents.length, trace?.steps]);
+  const capabilities = useMemo(
+    () => summarizeTurnCapabilities(
+      capabilitySteps,
+      loadedSkills,
+      deferredActivity?.capabilities,
+      { live: live && loadedEvents.length === 0 }
+    ),
+    [capabilitySteps, loadedSkills, deferredActivity?.capabilities, live, loadedEvents.length]
+  );
+  const hasCapabilitySteps = useMemo(
+    () => (effectiveTrace?.steps ?? []).some(step => resolveStepCapability(step) !== null),
+    [effectiveTrace?.steps]
+  );
+  const filterCapOnly = capOnly && hasCapabilitySteps;
   const preview = recent && !expanded && !waiting && !stopping
-    ? latestActivity(effectiveTrace?.steps ?? [], points, reasoning, progress) : undefined;
+    ? resolveLiveActivityPreview(effectiveTrace?.steps ?? [], points, reasoning, progress) : null;
   const visiblePreview = useThrottledValue(preview);
   const grouped = expanded && !live && !!effectiveTrace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
-  const rows = useMemo(() => expanded
-    ? activityRows(effectiveTrace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering)
-    : [], [expanded, effectiveTrace, points, reasoning, progress, approvals.resolved, filtering, grouped]);
+  const rows = useMemo(() => {
+    if (!expanded) return [];
+    const base = activityRows(effectiveTrace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering);
+    if (!filterCapOnly) return base;
+    return base.filter(row => row.kind === "step" && resolveStepCapability(row.step) !== null);
+  }, [expanded, effectiveTrace, points, reasoning, progress, approvals.resolved, filtering, filterCapOnly, grouped]);
   const sourceIndex = sourceCall ? rows.findIndex(row =>
     row.kind === "step" && "callId" in row.step && row.step.callId === sourceCall) : -1;
   const pagination = resolveActivityPagination(
@@ -204,10 +239,14 @@ export const TurnActivity = memo(function TurnActivity({
   const deferredRemaining = pagination.remaining;
   const canLoadMore = pagination.canLoadMore;
   const displayedStepCount = pagination.steps;
+  const isPartialCapabilities = Boolean(
+    hasDeferred && !deferredActivity?.capabilities && (canLoadMore || loadedEvents.length === 0)
+  );
+  const showPartialCapabilitiesHint = isPartialCapabilities && (capabilities.hasAny || expanded);
   return (
     <div className="activity-group">
       <div className="activity-buttons">
-        <button type="button" className={`trace-summary ${state}${recent ? " is-status-bar" : ""}`} aria-expanded={expanded}
+        <button type="button" className={`trace-summary ${state}${state === "done" && hasIssues ? " has-issues" : ""}${recent ? " is-status-bar" : ""}`} aria-expanded={expanded}
           aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
           <span className="activity-state">
             <StateIcon className="activity-icon" size={15} />
@@ -220,7 +259,17 @@ export const TurnActivity = memo(function TurnActivity({
             <Elapsed start={start} end={end} live={live} />
           </span>
           {recent && <span className="activity-preview" aria-hidden={expanded || !preview || !visiblePreview}>
-            {!expanded && preview ? visiblePreview : ""}
+            {!expanded && preview && visiblePreview ? (
+              <>
+                {visiblePreview.badgeKind && visiblePreview.badgeLabel && (
+                  <span className={`cap-src-chip ${visiblePreview.badgeKind}`}>
+                    {visiblePreview.badgeKind === "mcp" ? <Plug size={11} /> : <Zap size={11} />}
+                    {visiblePreview.badgeLabel}
+                  </span>
+                )}
+                <span className="activity-preview-text">{visiblePreview.text}</span>
+              </>
+            ) : ""}
           </span>}
           {recent ? <span className="activity-expand">
             {expanded ? "收起" : "展开"}
@@ -228,15 +277,93 @@ export const TurnActivity = memo(function TurnActivity({
           </span> : <ChevronDown className="activity-chevron" size={14} />}
         </button>
       </div>
+      {(capabilities.hasAny || showPartialCapabilitiesHint) && (
+        <div className="turn-capabilities" aria-label="本轮使用的 MCP 与技能">
+          {capabilities.mcps.map(mcp => {
+            const sourceText = describeMcpCapabilitySource(mcp.source);
+            const summary = mcp.tools.map(t => `${t.name} ×${t.count}`).join("、");
+            return (
+              <span
+                key={`mcp:${mcp.key}`}
+                className={`turn-cap-pill mcp${mcp.active && live ? " is-active" : ""}`}
+                title={`${sourceText}：${mcp.server}（共 ${mcp.totalCount} 次）· ${summary}`}
+              >
+                <Plug size={11} aria-hidden="true" />
+                <span>MCP · {mcp.server}</span>
+                {mcp.totalCount > 1 && <span className="turn-cap-count">×{mcp.totalCount}</span>}
+                <span className="turn-cap-tooltip" role="tooltip">
+                  <span className="turn-cap-tt-head">
+                    <span>{mcp.server}</span>
+                    <span>共 {mcp.totalCount} 次</span>
+                  </span>
+                  <span className="turn-cap-tt-desc">{sourceText}</span>
+                  {mcp.tools.map(tool => (
+                    <span className="turn-cap-tt-row" key={tool.name}>
+                      <span className="mono">{tool.name}</span>
+                      <span>×{tool.count}</span>
+                    </span>
+                  ))}
+                </span>
+              </span>
+            );
+          })}
+          {capabilities.skills.map(skill => {
+            const originText = describeSkillCapabilityOrigin(skill);
+            return (
+              <span
+                key={skill.key}
+                className={`turn-cap-pill skill${skill.active && live ? " is-active" : ""}`}
+                title={`Skill：${skill.name}${skill.id ? ` (${skill.id})` : ""} · ${originText}`}
+              >
+                <Zap size={11} aria-hidden="true" />
+                <span>Skill · {skill.name}</span>
+                {skill.disambiguator && <span className="turn-cap-id">#{skill.disambiguator}</span>}
+                {skill.status === "prepared" && <span className="turn-cap-count">已准备</span>}
+                {skill.count > 1 && <span className="turn-cap-count">×{skill.count}</span>}
+                <span className="turn-cap-tooltip" role="tooltip">
+                  <span className="turn-cap-tt-head">
+                    <span>{skill.name}</span>
+                    <span>{skill.origin === "creaone" ? "CreaOne" : "外部引擎"}</span>
+                  </span>
+                  <span className="turn-cap-tt-desc">{originText}</span>
+                  {skill.id && <span className="turn-cap-tt-desc mono">ID: {skill.id}</span>}
+                </span>
+              </span>
+            );
+          })}
+          {showPartialCapabilitiesHint && (
+            <span
+              className="turn-cap-partial"
+              title="本轮历史活动记录尚未全部加载，当前仅统计已加载部分"
+            >
+              已加载部分
+            </span>
+          )}
+        </div>
+      )}
       {expanded && <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
         recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
         {effectiveTrace && <>
           <div className="trace-heading">
             <strong>执行时间线 · {displayedStepCount} 步</strong>
-            {effectiveTrace.issues > 0 && (
-              <button type="button" aria-pressed={issuesOnly}
-                onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {effectiveTrace.issues}</button>
-            )}
+            <div className="trace-heading-actions">
+              {hasCapabilitySteps && (
+                <button type="button" aria-pressed={filterCapOnly}
+                  onClick={() => {
+                    const next = !capOnly;
+                    setCapOnly(next);
+                    if (next) setIssuesOnly(false);
+                  }}>仅 MCP &amp; Skill</button>
+              )}
+              {effectiveTrace.issues > 0 && (
+                <button type="button" aria-pressed={issuesOnly}
+                  onClick={() => {
+                    const next = !issuesOnly;
+                    setIssuesOnly(next);
+                    if (next) setCapOnly(false);
+                  }}>只看异常 · {effectiveTrace.issues}</button>
+              )}
+            </div>
           </div>
           {(effectiveTrace.timing || (effectiveTrace.issues > 0 && onDraftRecovery)) && (
             <div className="trace-analysis">
@@ -344,6 +471,7 @@ export const TurnActivity = memo(function TurnActivity({
           const isWorkBrowser = isWorkBrowserHostTrace ||
             (harnessId === "creaone-native" && /^browser_(?:open|observe|read|scroll_to|act|request_human_handoff)$/u.test(tool.toolName));
           const isFastshHostTrace = tool.toolName === "creaone_fastsh_trace";
+          const stepCap = resolveStepCapability(tool);
           const browserOutcomeUnknown = isWorkBrowserHostTrace && tool.summary?.endsWith(" · 结果待确认");
           const badgeClass = browserOutcomeUnknown ? "badge" :
             tool.status === "running"
@@ -373,6 +501,21 @@ export const TurnActivity = memo(function TurnActivity({
                 {number}
                 <span className={badgeClass}>{statusLabel}</span>
                 {isSubagentTool && <span className="badge sub">Subagent</span>}
+                {stepCap?.kind === "mcp" && (
+                  <span
+                    className="badge cap-mcp"
+                    title={`${describeMcpCapabilitySource(stepCap.source)}：${stepCap.server}`}
+                  >
+                    <Plug size={10} aria-hidden="true" />
+                    {stepCap.badge}
+                  </span>
+                )}
+                {stepCap?.kind === "skill" && (
+                  <span className="badge cap-skill" title="外部引擎 Skill 工具调用">
+                    <Zap size={10} aria-hidden="true" />
+                    {stepCap.badge}
+                  </span>
+                )}
                 {execution && (
                   <span
                     className={`badge ${execution.backend === "fastsh" ? "sub" : ""}`}
@@ -387,7 +530,15 @@ export const TurnActivity = memo(function TurnActivity({
                   style={{ color: "var(--text-primary)" }}
                   title={tool.toolName}
                 >
-                  {isWorkBrowser ? "CreaOne 工作浏览器" : isFastshHostTrace ? "fastsh 终端" : toolAction(tool.toolName)}
+                  {isWorkBrowser
+                    ? "CreaOne 工作浏览器"
+                    : isFastshHostTrace
+                      ? "fastsh 终端"
+                      : stepCap?.kind === "mcp"
+                        ? stepCap.tool
+                        : stepCap?.kind === "skill"
+                          ? stepCap.name
+                          : toolAction(tool.toolName)}
                 </strong>
                 {!isCall && <span>返回结果</span>}
                 {isResult && tool.summary && tool.summary !== "操作完成" && <span>{tool.summary}</span>}

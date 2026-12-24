@@ -58,9 +58,10 @@ dialog.message-finder { width: min(500px, calc(100vw - 32px)); }
   gap: 6px;
 }
 .history-jumps button {
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(8px);
 }
 .history-earlier:hover { color: var(--accent); background: var(--bg-hover); }
 .history-jumps button:is(:hover, :focus-visible) { color: var(--accent); background: var(--bg-muted); }
