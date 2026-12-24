@@ -1888,7 +1888,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ...e,
                     content: p.content || e.content,
                     ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
-                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {}),
+                    ...(p.skillIds?.length ? { skillIds: p.skillIds } : {})
                   }
                 : e
             );
@@ -1911,7 +1912,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ...e,
                     turnId: p.turnId,
                     ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
-                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {}),
+                    ...(p.skillIds?.length ? { skillIds: p.skillIds } : {})
                   }
                 : e
             );
@@ -1925,6 +1927,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               content: p.content,
               ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
               attachedFiles: p.attachedFiles,
+              ...(p.skillIds?.length ? { skillIds: p.skillIds } : {}),
               toolCalls: [],
               approvals: [],
               createdAt: new Date().toISOString()
@@ -4394,6 +4397,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isolated?: boolean;
         /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
         attachments?: readonly DraftAttachment[];
+        /** 仅在 isolated 为 true 时生效，用于重试等场景复用原轮次显式选择的技能。 */
+        skillIds?: readonly string[];
         /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
         collaborationMode?: CollaborationMode;
       }
@@ -4570,7 +4575,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ({ status: _status, error: _error, ...meta }) => meta
       );
       const skillObj = isolated ? undefined : skills.find((s) => s.id === selectedSkillId && s.enabled);
-      const skillIds = skillObj ? [skillObj.id] : undefined;
+      const skillIds = isolated
+        ? (options?.skillIds?.length ? [...options.skillIds] : undefined)
+        : (skillObj ? [skillObj.id] : undefined);
+      const skillNames = skillIds
+        ?.map((id) => skills.find((s) => s.id === id)?.name)
+        .filter((name): name is string => Boolean(name));
       // 全局已启用的插件本来就会加载，不重复带上门；独立发送不消耗当前草稿的按需工具组。
       const toolGroups = isolated ? undefined : requestedToolGroups(pendingToolGroups, onDemandToolGroupOptions(plugins));
 
@@ -4584,7 +4594,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           content,
           attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
           attachedFiles: legacyFilePaths.length > 0 ? legacyFilePaths : undefined,
-          skillNames: skillObj ? [skillObj.name] : undefined,
+          skillNames: skillNames?.length ? skillNames : undefined,
+          skillIds,
           toolCalls: [],
           approvals: [],
           createdAt: new Date().toISOString()

@@ -1352,6 +1352,9 @@ export function projectEventsToChatEntries(
         ? p.attachedFiles.filter((x): x is string => typeof x === "string")
         : undefined;
       const attachments = normalizeEventAttachments(p.attachments, attachedFiles);
+      const skillIds = Array.isArray(p.skillIds)
+        ? p.skillIds.filter((x): x is string => typeof x === "string")
+        : undefined;
       const imported = p.imported === true;
       const importSource = normalizeImportSource(p.importSource);
       if (imported && importSource?.harnessId === "claude-code" &&
@@ -1362,6 +1365,7 @@ export function projectEventsToChatEntries(
         turnId,
         content,
         ...(attachments ? { attachments } : {}),
+        ...(skillIds?.length ? { skillIds } : {}),
         attachedFiles,
         ...(imported ? { imported: true } : {}),
         ...(importSource ? { importSource } : {}),

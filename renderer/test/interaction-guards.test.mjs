@@ -110,7 +110,7 @@ test("重试与继续生成走独立发送入口，支持恢复原附件且不�
   );
   assert.match(chatStageSource, /apiClient\.checkAttachments\(/);
   assert.match(chatStageSource, /visibleSession\.current !== sessionId \|\| isStreamingRef\.current/);
-  assert.match(chatStageSource, /sendMessage\(source\.content, \{ isolated: true, attachments: availableDrafts \}\);/);
+  assert.match(chatStageSource, /sendMessage\(source\.content, \{ isolated: true, attachments: availableDrafts, skillIds: source\.skillIds \}\);/);
 });
 
 test("buildRetrySourceMap 按 turnId 精确匹配并兼容跨系统卡片、无 turnId 兜底及纯附件消息", () => {

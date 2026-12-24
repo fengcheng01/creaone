@@ -17,8 +17,10 @@ import {
   summarizeTrace,
   formatStepTime,
   recoveryDraft,
+  buildRetrySourceMap,
   summarizeToolArgs
 } from "../src/utils/chatUi.ts";
+import { projectEventsToChatEntries } from "../src/utils/harness.ts";
 
 function makeApproval(overrides = {}) {
   return {
@@ -337,4 +339,24 @@ test("Claude Code 导入历史隐藏内部任务通知，但保留普通人话�
     "已经修复并完成验证",
     "请解释 <task-notification> 标签"
   ]);
+});
+
+test("用户消息记录显式选择的 Skill，重试来源复用同一技能", () => {
+  const events = [
+    {
+      id: "u1", seq: 1, role: "user", type: "user_message",
+      payload: { turnId: "turn-1", content: "精修设置页", attachedFiles: [], attachments: [], skillIds: ["ui-skill"] },
+      createdAt: "2026-12-23T01:00:00Z"
+    },
+    {
+      id: "a1", seq: 2, role: "assistant", type: "assistant_message",
+      payload: { turnId: "turn-1", content: "已完成" }, createdAt: "2026-12-23T01:00:01Z"
+    }
+  ];
+  const entries = projectEventsToChatEntries(events, []);
+  assert.deepEqual(entries[0].skillIds, ["ui-skill"]);
+  const retry = buildRetrySourceMap(entries);
+  const assistant = entries.find((entry) => entry.role === "assistant");
+  assert.ok(assistant);
+  assert.deepEqual(retry.get(assistant.id)?.skillIds, ["ui-skill"]);
 });

@@ -2674,7 +2674,7 @@ export interface StreamEvents {
   task_draft_submitted: TaskDraftSubmittedPayload;
   /** Worker 完成时真实 Diff 超出声明 fileScope：记录已标记越界，采纳默认被阻断。 */
   task_out_of_scope: TaskOutOfScopePayload;
-  user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
+  user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[]; skillIds?: string[] };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;

@@ -42,6 +42,7 @@ import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
+import { resolveSkillPrompt } from './skill-prompt.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
@@ -408,7 +409,10 @@ export class AgentLoop {
         });
       }
     }
-    const message = { turnId, content, attachedFiles, attachments: attachmentMetas };
+    const message = {
+      turnId, content, attachedFiles, attachments: attachmentMetas,
+      ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
+    };
     if (options.precommitted) {
       session = options.precommitted.session;
     } else {
@@ -505,7 +509,8 @@ export class AgentLoop {
           model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
-          system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
+          system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [],
+            request.depth, true, request.input.content), request.systemAppend]
             .filter(Boolean).join('\n\n'),
           prompt: request.input.content,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
@@ -754,7 +759,7 @@ export class AgentLoop {
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
-        turn.orchestration?.context.collaborationMode !== 'single') +
+        turn.orchestration?.context.collaborationMode !== 'single', content) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
@@ -1262,12 +1267,11 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true) {
-    const selected = new Set(skillIds);
-    const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
-      (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
-      .sort((a, b) => Number(selected.has(b.id)) - Number(selected.has(a.id)))
-      .map(skill => skill.name + '\n' + skill.contentMd).join('\n\n').slice(0, 48_000);
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '') {
+    const skillText = resolveSkillPrompt({
+      skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
+      explicitSkillIds: skillIds, userText,
+    }).prompt;
     const codingNote = !enabledPlugins.has('coding-essentials')
       ? '当前工作空间未启用「编码基础」插件，本地文件读写和终端工具不可用。若任务需要操作代码或命令，请提示用户在设置中启用该插件。'
       : !root
@@ -1282,7 +1286,7 @@ export class AgentLoop {
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildMemoryContext(this.store, session.workspaceId),
-      skillText ? '已启用的技能：\n' + skillText : '',
+      skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n');

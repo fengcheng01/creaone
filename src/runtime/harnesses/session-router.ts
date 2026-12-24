@@ -27,6 +27,7 @@ import type { PermissionGate } from '../permission-gate.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { buildMemoryContext } from '../memory-context.ts';
+import { resolveSkillPrompt } from '../skill-prompt.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { operationFingerprint, pathKey, planAutonomousTurn, treePathKey } from '../autonomous-collaboration.ts';
@@ -648,7 +649,8 @@ export class SessionRouter {
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy) : '';
+      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
+      input.skillIds ?? [], effectiveContent) : '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
@@ -904,7 +906,10 @@ export class SessionRouter {
     void readiness.promise.catch(() => {});
     const commitUserMessage = () => {
       const next = this.store.transaction(() => {
-        const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
+        const message = {
+          turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
+          ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
+        };
         onAccept(message);
         this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
         const updated = input.scene || input.permissionMode
@@ -1115,13 +1120,13 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan) {
+    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '') {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
-    const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
-      (!skill.pluginId || ready.has(skill.pluginId)) &&
-      (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
-      .map(skill => skill.name + '\n' + (skill.description || skill.contentMd)).join('\n\n').slice(0, 2000);
+    const selectedSkills = resolveSkillPrompt({
+      skills, enabledPluginIds: ready, scene: session.scene, projectRoot: root,
+      explicitSkillIds: skillIds, userText,
+    }).prompt;
     // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
     const orchestration = depth !== 0 ? ''
@@ -1133,7 +1138,7 @@ export class SessionRouter {
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       buildMemoryContext(this.store, session.workspaceId),
-      selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
+      selectedSkills,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
