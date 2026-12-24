@@ -749,6 +749,17 @@ export class AgentLoop {
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       // 按需加载的工具组只在本轮并入：工具定义照常经过同一套风险分级与审批，不放宽任何权限。
       for (const group of resolveToolGroups(extensions.plugins, input.toolGroups)) enabledPlugins.add(group);
+      const skillPrompt = resolveSkillPrompt({
+        skills: extensions.skills,
+        enabledPluginIds: enabledPlugins,
+        scene: session.scene,
+        projectRoot: root,
+        explicitSkillIds: input.skillIds ?? [],
+        userText: content,
+      });
+      if (skillPrompt.unavailable.length) {
+        this.publish('skill_unavailable', { ...scope, skills: skillPrompt.unavailable });
+      }
       const model = this.models.connect(selection);
       let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
@@ -759,7 +770,7 @@ export class AgentLoop {
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
-        turn.orchestration?.context.collaborationMode !== 'single', content) +
+        turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
@@ -1267,8 +1278,9 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '') {
-    const skillText = resolveSkillPrompt({
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
+    resolvedSkillText?: string) {
+    const skillText = resolvedSkillText ?? resolveSkillPrompt({
       skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
     }).prompt;

@@ -11,6 +11,7 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 import { PluginLoader } from '../src/tools/plugin-loader.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
+import { stream } from '../scripts/verify-smoke.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pluginDir = join(repoRoot, 'assets', 'builtin', 'plugins', UI_DESIGN_PLUGIN_ID);
@@ -100,11 +101,20 @@ test('UI Skill 仅在明确的界面任务中自动触发，不因前端或普�
   for (const text of [
     '帮我做一个设置页面，界面更精致', '把设置页美化一下', '重构这个 React 组件的布局和视觉样式',
     '优化这个弹窗的间距和视觉层次', '评审这个界面的可访问性', 'redesign the settings page', 'review this UI',
+    '创建一个设置页面', '实现登录页面', 'build a dashboard',
+    '不要改 UI，但需要创建设置页面', "don't change the UI, build a dashboard",
+    '不要改 UI 但要创建页面', "don't touch the UI but build a dashboard",
+    '创建一个登录页面并修复后端接口', "build a dashboard and fix the backend API",
   ]) assert.equal(shouldAutoActivateUiDesign(text), true, text);
   for (const text of [
     '', '前端开发', '修复后端代码的登录接口', '查看这个项目的代码', '优化 API 响应速度',
     '设计数据库表结构', '审查这个 React 组件的权限逻辑', '优化这个页面的加载速度',
     'fix the backend API', 'review the component permission logic',
+    '不要改 UI，只修复后端登录接口', '不改页面样式，只处理接口',
+    '不要改 UI 视觉风格', '不要修复按钮的可访问性', '重构这个组件的权限逻辑',
+    '实现页面查询接口',
+    "don't change the UI, only fix the backend login API", 'without changing the page, fix the permission logic',
+    "don't fix UI accessibility",
   ]) assert.equal(shouldAutoActivateUiDesign(text), false, text);
 });
 
@@ -234,7 +244,24 @@ async function startApi(t, options = {}) {
     }
     assert.fail('轮次未结束');
   };
-  return { runtime, api, raw, waitTurn };
+  const openStream = async sessionId => {
+    const controller = new AbortController();
+    const response = await fetch(runtime.config.baseUrl + '/sessions/' + sessionId + '/stream', {
+      headers: { Authorization: 'Bearer ' + runtime.config.token },
+      signal: controller.signal,
+    });
+    const events = [];
+    const collected = (async () => {
+      for await (const event of stream(response)) events.push(event);
+    })().catch(() => {});
+    const close = async () => {
+      controller.abort();
+      await collected;
+    };
+    t.after(close);
+    return { events, close };
+  };
+  return { runtime, api, raw, waitTurn, openStream };
 }
 
 const SKILL_MARKER = 'UI 设计与精修';
@@ -246,7 +273,7 @@ test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选�
     return true;
   } });
   t.after(() => fake.close());
-  const { api, raw, waitTurn } = await startApi(t);
+  const { api, raw, waitTurn, openStream } = await startApi(t);
   await api('/models', 'POST', {
     name: '模拟', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'magpie',
     models: ['group/test'], isDefault: true,
@@ -285,6 +312,7 @@ test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选�
 
   await api('/extensions/skills/' + uiSkill.id, 'PATCH', { enabled: false });
   const disabledText = '禁用技能后的显式选择';
+  const disabledStream = await openStream(session.id);
   const disabled = await api('/sessions/' + session.id + '/messages', 'POST', {
     content: disabledText, skillIds: [uiSkill.id],
   });
@@ -292,6 +320,18 @@ test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选�
   assert.match(systemFor(disabledText), /未加载/u);
   assert.match(systemFor(disabledText), /禁用/u);
   assert.doesNotMatch(systemFor(disabledText), new RegExp(RULE_MARKER, 'u'));
+  let unavailable;
+  for (let attempt = 0; attempt < 100 && !unavailable; attempt++) {
+    unavailable = disabledStream.events.find(event => event.type === 'skill_unavailable' &&
+      event.data.turnId === disabled.turnId);
+    if (!unavailable) await new Promise(resolveDelay => setTimeout(resolveDelay, 20));
+  }
+  assert.deepEqual(unavailable?.data, {
+    sessionId: session.id,
+    turnId: disabled.turnId,
+    skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],
+  });
+  await disabledStream.close();
 
   const plugin = await raw('/extensions/plugins/' + UI_DESIGN_PLUGIN_ID, 'PATCH', { enabled: false });
   assert.equal(plugin.code, 0, plugin.message);
@@ -368,7 +408,7 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
     },
   });
   const adapters = [fake('claude-code'), fake('codex'), fake('opencode', 'acp'), fake('pi')];
-  const { api, waitTurn } = await startApi(t, { externalHarnesses: adapters });
+  const { api, waitTurn, openStream } = await startApi(t, { externalHarnesses: adapters });
   for (const adapter of adapters) {
     await api('/harnesses/' + adapter.id + '/config', 'PATCH', { executablePath: process.execPath, defaultModel: 'fake' });
   }
@@ -405,6 +445,7 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
 
   await api('/extensions/skills/' + uiSkill.id, 'PATCH', { enabled: false });
   const disabledExternal = '禁用技能后的外部发送';
+  const disabledStream = await openStream(session.id);
   const denied = await api('/sessions/' + session.id + '/messages', 'POST', {
     harnessId: 'codex', content: disabledExternal, skillIds: [uiSkill.id],
   });
@@ -413,4 +454,16 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
   assert.match(deniedPrompt, /未加载/u);
   assert.match(deniedPrompt, /禁用/u);
   assert.doesNotMatch(deniedPrompt, new RegExp(RULE_MARKER, 'u'));
+  let unavailable;
+  for (let attempt = 0; attempt < 100 && !unavailable; attempt++) {
+    unavailable = disabledStream.events.find(event => event.type === 'skill_unavailable' &&
+      event.data.turnId === denied.turnId);
+    if (!unavailable) await new Promise(resolveDelay => setTimeout(resolveDelay, 20));
+  }
+  assert.deepEqual(unavailable?.data, {
+    sessionId: session.id,
+    turnId: denied.turnId,
+    skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],
+  });
+  await disabledStream.close();
 });

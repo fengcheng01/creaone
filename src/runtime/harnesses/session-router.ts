@@ -10,7 +10,7 @@ import type {
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   Publish, ReasoningLevel, Role, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
-  SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
+  SkillUnavailableNotice, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../../shared/orchestration-profile.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
@@ -648,9 +648,10 @@ export class SessionRouter {
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
-    const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
+    const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent) : '';
+      input.skillIds ?? [], effectiveContent) : { text: undefined, unavailable: [] };
+    const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
@@ -892,7 +893,7 @@ export class SessionRouter {
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
-        onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
+        onDelivered: emitHandoffResult, autonomy, autonomyPrompt, skillUnavailable: externalPrompt.unavailable,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -1120,13 +1121,14 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '') {
+    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = ''):
+    { text: string | undefined; unavailable: SkillUnavailableNotice[] } {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
-    const selectedSkills = resolveSkillPrompt({
+    const skillPrompt = resolveSkillPrompt({
       skills, enabledPluginIds: ready, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
-    }).prompt;
+    });
     // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
     const orchestration = depth !== 0 ? ''
@@ -1134,16 +1136,17 @@ export class SessionRouter {
         ? singleAgentInstructions + '（如引擎自身带有原生子代理能力，请本轮不要使用，与用户保持单 Agent 执行。）'
         : hostToolInstructions)
       : orchestrated && orchestrationInstructions;
-    return [
+    const text = [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
       buildMemoryContext(this.store, session.workspaceId),
-      selectedSkills,
+      skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
+    return { text, unavailable: skillPrompt.unavailable };
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
@@ -1167,6 +1170,7 @@ export class SessionRouter {
       autonomy: AutonomousTurnPlan;
       /** 主 Agent 的协同指引全文；ACP 引擎在建会话后才知道能否注入 MCP，届时再并入 systemAppend。 */
       autonomyPrompt: string;
+      skillUnavailable: SkillUnavailableNotice[];
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -1333,6 +1337,9 @@ export class SessionRouter {
     let token: string | undefined;
     const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
     this.publish('turn_started', started, undefined, startedEventId);
+    if (options.skillUnavailable.length) {
+      this.publish('skill_unavailable', { ...scope, skills: options.skillUnavailable });
+    }
     try {
       request.handoffPrefix = await before();
       signal.throwIfAborted();

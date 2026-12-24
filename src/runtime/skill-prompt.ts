@@ -1,40 +1,83 @@
 import { dirname } from 'node:path';
 import { within } from '../platform/paths.ts';
-import type { Skill } from '../shared/contract.ts';
+import type { Skill, SkillUnavailableNotice, SkillUnavailableReason } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 export const UI_DESIGN_PLUGIN_ID = 'ui-design-craft';
 export const SKILL_PROMPT_BUDGET_CHARS = 32_000;
 
-const uiWork = /(?:设计|美化|精修|重构|改版|评审|审查|验收|检查|优化|调整|统一|打磨|重做|创建|实现|搭建|开发|制作|做|改|弄|修复|清理|改进|提升|redesign|refactor|polish|review|audit|design|build|create|implement|improve|clean[- ]?up|restyle)/iu;
-const strongUiDesign = /(?:\bUI\b|\bUX\b|用户界面|界面设计|界面视觉|界面样式|界面布局|界面美化|界面精修|界面重构|界面改版|界面评审|界面审查|界面优化|视觉设计|视觉风格|视觉层次|视觉降噪|样式设计|样式优化|样式精修|样式重构|排版|设计系统|交互设计|交互优化|配色|可访问性|设计稿|设计语言|视觉验收|visual\s+design|design\s+system|typography|accessibility|design\s+tokens?)/iu;
-const uiTarget = '(?:页面?|界面|组件|弹窗|对话框|表单|侧栏|导航栏?|按钮|图标|图表|卡片|列表|工作台|布局|间距|圆角|动效|主题|font|typography)';
-const uiTargetEnglish = '(?:page|screen|dashboard|component|modal|dialog|form|sidebar|navbar|button|card|layout|theme|typography|icon|chart)';
-const uiAction = '(?:设计|重构|改版|美化|精修|样式|视觉|布局|交互|排版|外观|间距|配色|圆角|动效|质感|精致|高级感|风格|主题|打磨|统一|调整|redesign|restyle|polish|beautify|style|styling|visual|layout|design|refresh)';
-const targetThenAction = new RegExp(uiTarget + '[^。！？\\n]{0,12}' + uiAction, 'iu');
-const actionThenTarget = new RegExp(uiAction + '[^。！？\\n]{0,12}' + uiTarget, 'iu');
-const englishTargetThenAction = new RegExp('\\b' + uiTargetEnglish + '\\b[^.\\n]{0,24}\\b' + uiAction + '\\b', 'iu');
-const englishActionThenTarget = new RegExp('\\b' + uiAction + '\\b[^.\\n]{0,24}\\b' + uiTargetEnglish + '\\b', 'iu');
+const uiTargetZh = '(?:页面|页|界面|组件|弹窗|对话框|表单|侧栏|导航栏|按钮|图标|图表|卡片|列表|工作台|布局|间距|圆角|动效|主题|字体|视觉|样式|外观|交互|配色)';
+const uiTargetEn = '(?:ui|ux|page|screen|dashboard|component|modal|dialog|form|sidebar|navbar|button|card|layout|theme|typography|icon|chart)';
+const creationActionZh = '(?:创建|新建|新增|实现|搭建|开发|制作|做|写)';
+const creationActionEn = '(?:build|create|make|implement|develop)';
+const visualDesignActionZh = '(?:设计|重构|改版|改造|美化|精修|打磨|重做)';
+const visualDesignActionEn = '(?:design|redesign|refactor|restyle|polish|beautify)';
+const genericUiActionZh = '(?:调整|优化|改进|提升|统一|清理|检查|审查|评审|验收|修复)';
+const genericUiActionEn = '(?:adjust|improve|refresh|clean[- ]?up|review|audit|inspect|check|fix)';
+const clauseGap = '[^。！？，,；;.\\n]{0,24}';
+function actionTargetPairs(actionZh: string, actionEn: string): RegExp[] {
+  return [
+    new RegExp(actionZh + clauseGap + uiTargetZh, 'iu'),
+    new RegExp(uiTargetZh + clauseGap + actionZh, 'iu'),
+    new RegExp('\\b' + actionEn + '\\b' + clauseGap + '\\b' + uiTargetEn + '\\b', 'iu'),
+    new RegExp('\\b' + uiTargetEn + '\\b' + clauseGap + '\\b' + actionEn + '\\b', 'iu'),
+  ];
+}
+const creationActionPairs = actionTargetPairs(creationActionZh, creationActionEn);
+const visualDesignActionPairs = actionTargetPairs(visualDesignActionZh, visualDesignActionEn);
+const genericUiPairs = [
+  new RegExp(genericUiActionZh + clauseGap + uiTargetZh, 'iu'),
+  new RegExp(uiTargetZh + clauseGap + genericUiActionZh, 'iu'),
+  new RegExp('\\b' + genericUiActionEn + '\\b' + clauseGap + '\\b' + uiTargetEn + '\\b', 'iu'),
+  new RegExp('\\b' + uiTargetEn + '\\b' + clauseGap + '\\b' + genericUiActionEn + '\\b', 'iu'),
+];
+const strongUiDesign = /(?:用户界面|界面设计|界面视觉|界面样式|界面布局|界面美化|界面精修|界面重构|界面改版|界面评审|界面审查|界面优化|视觉设计|视觉风格|视觉层次|视觉降噪|样式设计|样式优化|样式精修|样式重构|排版|设计系统|交互设计|交互优化|配色|可访问性|设计稿|设计语言|视觉验收|visual\s+design|design\s+system|typography|accessibility|design\s+tokens?)/iu;
 const aestheticIntent = /(?:精致|高级感|质感|美观|好看|塑料感|廉价)/iu;
-const aestheticObject = /(?:页面|界面|组件|\bUI\b|视觉|样式|前端|设计)/iu;
-const uiReview = /(?:评审|审查|验收|检查)[^。！？\n]{0,12}(?:界面|页面?|UI|UX)|(?:界面|页面?|UI|UX)[^。！？\n]{0,12}(?:评审|审查|验收|检查)/iu;
-const nonVisualConcern = /(?:权限|审批|业务逻辑|代码逻辑|登录|接口|\bAPI\b|数据库|安全漏洞|性能|加载速度|响应速度|查询耗时|后端|命令行|轮询)/iu;
+const aestheticObject = /(?:页面|界面|组件|\bUI\b|\bUX\b|视觉|样式|前端|设计)/iu;
+const uiReview = /(?:评审|审查|验收|检查)[^。！？\n]{0,12}(?:界面|页面?|\bUI\b|\bUX\b)|(?:界面|页面?|\bUI\b|\bUX\b)[^。！？\n]{0,12}(?:评审|审查|验收|检查)|\b(?:review|audit|inspect)\b[^.\n]{0,24}\b(?:ui|ux|page|screen|component)\b|\b(?:ui|ux|page|screen|component)\b[^.\n]{0,24}\b(?:review|audit|inspect)\b/iu;
+const nonVisualConcern = /(?:权限|审批|业务逻辑|代码逻辑|登录接口|登录逻辑|认证|接口|\bAPI\b|数据库|安全漏洞|性能|加载速度|响应速度|查询耗时|后端|命令行|轮询|点击逻辑|状态逻辑|权限逻辑|permission|authentication|backend|business\s+logic|loading\s+speed|response\s+time|query\s+time)/iu;
+const nonVisualUiTarget = /(?:页面|页|界面|组件|弹窗|对话框|表单|按钮|列表|工作台|page|screen|dashboard|component|modal|dialog|form|button|list)[^。！？，,；;.\\n并]{0,8}(?:查询|登录|鉴权|权限|业务|状态|点击|接口|\bAPI\b|数据库|性能|加载速度|响应速度|查询耗时|逻辑|permission|backend|api|database|performance)/iu;
+const visualCraftCue = /(?:样式|视觉|布局|交互|外观|间距|配色|圆角|动效|字体|图标|主题|排版|可访问性|style|styling|visual|layout|spacing|color|motion|font|icon|theme|typography)/iu;
+const negatedActionZh = '(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|关注|检查|审查|评审|修复|改|动|碰|弄|换)';
+const negatedActionEn = '(?:chang(?:e|ing)|modif(?:y|ying)|touch(?:ing)?|redesign(?:ing)?|restyl(?:e|ing)|polish(?:ing)?|adjust(?:ing)?|alter(?:ing)?|improv(?:e|ing)|review(?:ing)?|audit(?:ing)?|inspect(?:ing)?|fix(?:ing)?)';
+const negatedTailZh = '(?:(?!(?:但|不过|而是|只|[，,。；;.!?\\n])).)*';
+const negatedTailEn = '(?:(?!(?:\\bbut\\b|\\binstead\\b|\\bwhile\\b|[,.!?;\\n])).)*';
+const negatedUiScope = new RegExp(
+  '(?:(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|改|动|碰|弄|换))' +
+  '(?:去|再|擅自|随便)?\\s*(?:' + negatedActionZh + '\\s*)?' +
+  '(?:(?:这个|该|当前|现有)(?:的)?\\s*)?' +
+  '(?:' + uiTargetZh.slice(3, -1) + '|界面样式|页面样式|UI\\s*(?:样式|视觉风格|布局)|UI|UX|用户界面|设计系统)' +
+  negatedTailZh +
+  '|\\b(?:do\\s+not|don\'t|never|without|avoid)\\s+(?:' + negatedActionEn + '\\s+)?' +
+  '(?:the\\s+|any\\s+)?(?:ui|ux|page|screen|styles?|visuals?|layout|theme|font|component)\\b' +
+  negatedTailEn + ')',
+  'giu'
+);
+
+function withoutNegatedUiScopes(value: string): string {
+  return value.replace(negatedUiScope, ' ');
+}
+
+function matchesUiTask(value: string): boolean {
+  if (/(?:去\s*AI\s*味|\bde-?ai\s+ui\b)/iu.test(value)) return true;
+  if (strongUiDesign.test(value)) return true;
+  if (aestheticIntent.test(value) && aestheticObject.test(value)) return true;
+  const uiTaskAllowed = !nonVisualConcern.test(value) || visualCraftCue.test(value) ||
+    !nonVisualUiTarget.test(value);
+  if (creationActionPairs.some(pattern => pattern.test(value)) && uiTaskAllowed) return true;
+  if (visualDesignActionPairs.some(pattern => pattern.test(value)) && uiTaskAllowed) return true;
+  if (!uiReview.test(value) && !genericUiPairs.some(pattern => pattern.test(value))) return false;
+  return uiTaskAllowed;
+}
 
 /** 只有明确的界面创建、重构、视觉精修或 UI 评审才自动加载；不凭“代码”“前端”等宽泛词触发。 */
 export function shouldAutoActivateUiDesign(text: string): boolean {
-  const value = text.trim();
+  const value = withoutNegatedUiScopes(text.trim());
   if (!value) return false;
-  if (/(?:去\s*AI\s*味|\bde-?ai\s+ui\b)/iu.test(value)) return true;
-  if (!uiWork.test(value)) return false;
-  if (strongUiDesign.test(value)) return true;
-  if (nonVisualConcern.test(value)) return false;
-  if (targetThenAction.test(value) || actionThenTarget.test(value) ||
-      englishTargetThenAction.test(value) || englishActionThenTarget.test(value)) return true;
-  if (aestheticIntent.test(value) && aestheticObject.test(value)) return true;
-  return uiReview.test(value);
+  return matchesUiTask(value);
 }
 
-export type SkillRejectionReason = 'missing' | 'disabled' | 'plugin-disabled' | 'project-scope' | 'budget';
+export type SkillRejectionReason = SkillUnavailableReason | 'budget';
 
 export interface SkillPromptInput {
   skills: readonly Skill[];
@@ -52,8 +95,8 @@ export interface SkillPromptResult {
   /** 实际注入的技能 ID，显式选择排在自动技能之前。 */
   includedIds: string[];
   omitted: { id: string; name: string; reason: Exclude<SkillRejectionReason, 'missing'> }[];
-  /** 显式选择但未加载的技能；不阻断本轮，通过提示词要求模型如实反馈。 */
-  unavailable: { id: string; name?: string; reason: Exclude<SkillRejectionReason, 'budget'> }[];
+  /** 显式选择但未加载的技能；不阻断本轮，由运行时直接向界面反馈。 */
+  unavailable: SkillUnavailableNotice[];
 }
 
 interface Candidate {
@@ -150,7 +193,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   if (unavailable.length) {
     const details = unavailable.map(item => `${item.name ?? item.id}（${rejectionText[item.reason]}）`);
     sections.push('以下显式选择的技能未加载，未注入其正文：' + details.join('；') +
-      '。请在回复中如实告知用户原因，不要假装已应用这些技能。');
+      '。界面会直接提示用户原因；不要假装已应用这些技能。');
   }
   return {
     prompt: sections.join('\n\n'),

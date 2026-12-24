@@ -1276,7 +1276,6 @@ export const ChatStage: React.FC = () => {
     setSlashSubView(null);
     setSlashDismissed(false);
     setSlashActiveIndex(0);
-    void switchScene(skill.scene);
     textareaRef.current?.focus();
   };
 

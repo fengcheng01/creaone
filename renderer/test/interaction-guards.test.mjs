@@ -90,6 +90,7 @@ test("重试与继续生成走独立发送入口，支持恢复原附件且不�
   const typesSource = read("../src/stores/workbenchTypes.ts");
   const workbenchSource = read("../src/stores/workbench.tsx");
   const chatStageSource = read("../src/components/ChatStage.tsx");
+  const apiClientSource = read("../src/api/client.ts");
 
   assert.match(typesSource, /sendMessage:[\s\S]*isolated\?: boolean;[\s\S]*attachments\?: readonly DraftAttachment\[\];/);
   assert.match(workbenchSource, /const isolated = Boolean\(options\?\.isolated\);/);
@@ -98,7 +99,14 @@ test("重试与继续生成走独立发送入口，支持恢复原附件且不�
     /const currentDrafts = isolated\s*\?\s*\[\.\.\.\(options\?\.attachments \?\? EMPTY_ATTACHMENTS\)\]\s*:\s*\[\.\.\.\(attachmentDraftsRef\.current\[initialDraftKey\] \?\? EMPTY_ATTACHMENTS\)\];/
   );
   assert.match(workbenchSource, /if \(!isolated && trimmedContent && currentDrafts\.length === 0\)/);
-  assert.match(workbenchSource, /const skillObj = isolated \? undefined : skills\.find/);
+  assert.match(workbenchSource, /selectedSkillAtSend \? \[selectedSkillAtSend\] : undefined/);
+  assert.match(workbenchSource, /skillDraftFor\(selectedSkillDraftsRef\.current, initialDraftKey\)/);
+  assert.match(workbenchSource, /consumeSkillDraft\(prev, draftKey, selectedSkillAtSend\)/);
+  assert.match(workbenchSource, /else if \(accepted\) \{\s*consumeSelectedSkill\(effectiveDraftKey\);/);
+  assert.doesNotMatch(chatStageSource, /handlePickSlashSkill[\s\S]{0,500}switchScene\(skill\.scene\)/);
+  assert.match(apiClientSource, /bind\("skill_unavailable", handlers\.onSkillUnavailable\)/);
+  assert.match(workbenchSource, /formatSkillUnavailableMessage\(firstNotice\)/);
+  assert.match(workbenchSource, /onSkillUnavailable: \(p\) =>/);
   assert.match(workbenchSource, /const toolGroups = isolated \? undefined : requestedToolGroups/);
   assert.match(workbenchSource, /if \(!isolated\) \{\s*commitAttachmentDrafts\(/);
   assert.match(workbenchSource, /if \(!isolated\) \{\s*setPendingToolGroups\(\[\]\);/);

@@ -2655,6 +2655,14 @@ export interface SessionHandoffCard {
   pending: SessionHandoffSelection[];
 }
 
+export type SkillUnavailableReason = 'missing' | 'disabled' | 'plugin-disabled' | 'project-scope';
+
+export interface SkillUnavailableNotice {
+  id: string;
+  name?: string;
+  reason: SkillUnavailableReason;
+}
+
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
@@ -2689,6 +2697,8 @@ export interface StreamEvents {
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
+  /** 本轮显式选择的技能未能加载；由界面直接提示，不依赖模型转述。 */
+  skill_unavailable: Turn & { skills: SkillUnavailableNotice[] };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;
