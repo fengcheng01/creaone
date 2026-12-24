@@ -79,11 +79,18 @@ test("跨端字面量抽取、按需项目上下文、凭据检测与上轮回�
     false,
   );
   assert.equal(validatePolishedOutput("仅审查，给出修复建议", "审查并修复问题").ok, false);
+  assert.equal(validatePolishedOutput("仅审查，给出修复建议", "仅审查，并修复问题").ok, false);
+  const suggestToFix = validatePolishedOutput("Review the logic and suggest a fix.", "Review the logic and fix it.");
+  assert.ok(suggestToFix.ok === false || suggestToFix.requiresConfirmation === true);
+  assert.equal(validatePolishedOutput("禁止提交和推送", "禁止推送").ok, false);
   assert.equal(validatePolishedOutput("检查代码，不要修改文件", "请检查代码。").ok, false);
-  assert.equal(
-    validatePolishedOutput("仅审查，给出修复建议", "请仅进行代码审查并给出修复建议，不要修改代码。").ok,
-    true,
-  );
+  const safeReview = validatePolishedOutput("仅审查，给出修复建议", "请仅进行代码审查并给出修复建议，不要修改代码。");
+  assert.equal(safeReview.ok, true);
+  assert.equal(safeReview.requiresConfirmation, true);
+  // 普通润色继续直接替换（不触发对比确认）
+  const normalPolish = validatePolishedOutput("把按钮间距调得更舒服一点", "请优化按钮间距，使布局更协调。");
+  assert.equal(normalPolish.ok, true);
+  assert.equal(normalPolish.requiresConfirmation, undefined);
   const confirmRisk = validatePolishedOutput("帮我看看超时逻辑有没有问题", "请检查超时逻辑并修复潜在问题。");
   assert.equal(confirmRisk.ok, true);
   assert.equal(confirmRisk.requiresConfirmation, true);

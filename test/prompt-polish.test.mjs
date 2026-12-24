@@ -96,7 +96,13 @@ test('输出守门：代码块、Windows 路径、版本号、数值单位、命
   assert.deepEqual(validatePolishedOutput(original, valid, {
     files: ['src/runtime/models.ts'],
     attachments: ['error.log'],
-  }), { ok: true, unchanged: false, text: valid });
+  }), {
+    ok: true,
+    unchanged: false,
+    text: valid,
+    requiresConfirmation: true,
+    confirmationReason: '原文包含明确限制、只读审查或建议性要求，请对比原文与润色结果后确认替换',
+  });
 
   // 原样返回
   assert.deepEqual(validatePolishedOutput(original, `  ${original}  `), { ok: true, unchanged: true, text: original });
@@ -183,18 +189,29 @@ test('输出守门：代码块、Windows 路径、版本号、数值单位、命
     false,
   );
   assert.equal(
+    validatePolishedOutput('仅审查，给出修复建议', '仅审查，并修复问题').ok,
+    false,
+  );
+  const suggestToFix = validatePolishedOutput(
+    'Review the logic and suggest a fix.',
+    'Review the logic and fix it.',
+  );
+  assert.ok(suggestToFix.ok === false || suggestToFix.requiresConfirmation === true);
+  assert.equal(
+    validatePolishedOutput('禁止提交和推送', '禁止推送').ok,
+    false,
+  );
+  assert.equal(
     validatePolishedOutput('检查代码，不要修改文件', '请检查代码。').ok,
     false,
   );
-  // 合法场景不误杀
-  assert.deepEqual(
-    validatePolishedOutput('仅审查，给出修复建议', '请仅进行代码审查并给出修复建议，不要修改代码。'),
-    { ok: true, unchanged: false, text: '请仅进行代码审查并给出修复建议，不要修改代码。' },
-  );
-  assert.deepEqual(
-    validatePolishedOutput('检查代码，不要修改文件', '请检查代码，不要修改任何文件。'),
-    { ok: true, unchanged: false, text: '请检查代码，不要修改任何文件。' },
-  );
+  // 受限/审查/建议草稿的合法改写统一走对比确认（不自动替换，也不硬拦截）
+  const safeReview = validatePolishedOutput('仅审查，给出修复建议', '请仅进行代码审查并给出修复建议，不要修改代码。');
+  assert.equal(safeReview.ok, true);
+  assert.equal(safeReview.requiresConfirmation, true);
+  const safeNoModify = validatePolishedOutput('检查代码，不要修改文件', '请检查代码，不要修改任何文件。');
+  assert.equal(safeNoModify.ok, true);
+  assert.equal(safeNoModify.requiresConfirmation, true);
   // 未命中硬拦截具体短语但新增高危词根时，必须走对比确认（不自动替换）
   const vagueRisk = validatePolishedOutput(
     '请整理一下弹窗说明文字',

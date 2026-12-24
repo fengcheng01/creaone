@@ -421,23 +421,44 @@ export function extractPreservedLiterals(draft: string, explicitFiles?: readonly
   return literals;
 }
 
-export type ProhibitionConstraint = 'no_modify' | 'no_commit_push' | 'no_publish_release';
+export type ProhibitionConstraint =
+  | 'no_modify'
+  | 'no_commit'
+  | 'no_push'
+  | 'no_merge'
+  | 'no_publish_release'
+  | 'no_delete';
 
 const PROHIBITION_PATTERNS: ReadonlyArray<{ kind: ProhibitionConstraint; label: string; pattern: RegExp }> = [
   {
     kind: 'no_modify',
     label: '禁止修改/只读约束',
-    pattern: /(?:仅(?:做|进行)?(?:分析|排查|评估|审查|检查|阅读|说明|总结|评审)|只(?:做|进行)?(?:分析|排查|评估|审查|检查|看|读|评审)|先(?:别|不要)[^。；;！!?\n]{0,16}(?:改|修改|动|动手|修|修复)|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}(?:修改|改动|改写|改代码|改文件|改源码|动代码|动文件|写代码|修复|编辑|删除|动手改|改(?=[，。；！？、\s]|$))|只看不改|\bread[- ]?only\b|\breview[- ]?only\b|\bonly\s+(?:analyze|analyse|review|check|explain)\b|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\b(?:modify|edit|change|fix|touch|write)\b)/iu,
+    pattern: /(?:仅(?:做|进行)?(?:分析|排查|评估|审查|检查|阅读|说明|总结|评审)|只(?:做|进行)?(?:分析|排查|评估|审查|检查|看|读|评审)|先(?:别|不要)[^。；;！!?\n]{0,16}(?:改|修改|动|动手|修|修复)|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}(?:修改|改动|改写|改代码|改文件|改源码|动代码|动文件|写代码|修复|编辑|动手改|改(?=[，。；！？、\s]|$))|只看不改|\bread[- ]?only\b|\breview[- ]?only\b|\bonly\s+(?:analyze|analyse|review|check|explain)\b|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\b(?:modify|edit|change|fix|touch|write)\b)/iu,
   },
   {
-    kind: 'no_commit_push',
-    label: '禁止提交/推送约束',
-    pattern: /(?:先(?:别|不要)[^。；;！!?\n]{0,16}(?:提交|推送|合并)|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}(?:提交|推送|合并)|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\b(?:commit|push|merge)\b)/iu,
+    kind: 'no_commit',
+    label: '禁止提交约束',
+    pattern: /(?:先(?:别|不要)[^。；;！!?\n]{0,16}提交|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}提交|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\bcommit\b)/iu,
+  },
+  {
+    kind: 'no_push',
+    label: '禁止推送约束',
+    pattern: /(?:先(?:别|不要)[^。；;！!?\n]{0,16}推送|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}推送|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\bpush\b)/iu,
+  },
+  {
+    kind: 'no_merge',
+    label: '禁止合并约束',
+    pattern: /(?:先(?:别|不要)[^。；;！!?\n]{0,16}合并|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}合并|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\bmerge\b)/iu,
   },
   {
     kind: 'no_publish_release',
     label: '禁止发布/部署约束',
     pattern: /(?:先(?:别|不要)[^。；;！!?\n]{0,16}(?:发布|发版|上线|部署)|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}(?:发布|发版|上线|部署)|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\b(?:publish|release|deploy)\b)/iu,
+  },
+  {
+    kind: 'no_delete',
+    label: '禁止删除约束',
+    pattern: /(?:先(?:别|不要)[^。；;！!?\n]{0,16}删除|(?:不要|不得|禁止|别|勿|无需|不必)[^。；;！!?\n]{0,16}删除|\b(?:do\s+not|don'?t|never)\b[^.;!?\n]{0,32}\b(?:delete|remove)\b)/iu,
   },
 ];
 
@@ -472,8 +493,10 @@ const READ_ONLY_FORBIDDEN_MUTATIONS: ReadonlyArray<{ label: string; pattern: Reg
 ];
 
 const NEGATION_PREFIX_PATTERN = /(?:不要|不得|禁止|无需|不必|不用|别|勿|不可|避免|未授权|不涉及|不包括|不含|do\s+not|don'?t|never|without|not\s+to)\s{0,6}[^。；;！!?\n]{0,12}$/iu;
-// 后随建议/方案类名词时视为纯讨论而非执行授权（如「修复建议」「修改方案」「fix suggestions」）
-const ADVISORY_SUFFIX_PATTERN = /^\s*(?:建议|方案|思路|意见|清单|说明|计划|指南|报告|proposal|proposals|suggestion|suggestions|plan|plans|recommendation|recommendations|advice)\b/iu;
+// 建议/方案语境识别：修复中文后缀不能接 `\b` 的问题，并覆盖前导 suggest a fix / 给出 等表达
+const ADVISORY_SUFFIX_PATTERN = /^\s*(?:建议|方案|思路|意见|清单|说明|计划|指南|报告|(?:\b(?:proposals?|suggestions?|plans?|recommendations?|advice)\b))/iu;
+const ADVISORY_PREFIX_PATTERN = /(?:suggest(?:ing)?\s+(?:a\s+|an\s+|the\s+|some\s+)?|propos(?:e|ing)\s+(?:a\s+|an\s+|the\s+)?|recommend(?:ing)?\s+(?:a\s+|an\s+|the\s+)?|advis(?:e|ing)\s+|给出|提供)\s*$/iu;
+const SENSITIVE_SCOPE_PATTERN = /(?:建议|方案|思路|意见|评审|审查|\b(?:suggest(?:ions?)?|propos(?:e|als?)|recommend(?:ations?)?|advice|review)\b)/iu;
 
 const EXPLICIT_IMPLEMENTATION_PATTERN = /(?:帮我改|修改|修复|实现|新增|添加|补充|重构|删除|调整|优化|改进|完善|改掉|\bfix\b|\bimplement\b|\badd\b|\brefactor\b|\bupdate\b|\bchange\b|\bremove\b|\bdelete\b|\bwrite\b|\bimprove\b|\badjust\b|\bpolish\b|\brefine\b)/iu;
 const SCOPE_EXPANSION_VERB_PATTERN = /(?:修复|修改|改写|重构|改造|调整实现|优化代码|编写代码|补齐实现|\bfix\b|\brefactor\b|\bmodify\b|\bimplement\b|\brewrite\b|\bpatch\b)/giu;
@@ -495,12 +518,19 @@ export function hasReadOnlyBoundary(draft: string): boolean {
   return extractProhibitionConstraints(draft).has('no_modify');
 }
 
+/** 判断草稿是否带明确限制、只读审查或建议性质（改写后统一走对比确认，不自动替换）。 */
+export function hasSensitiveScopeDraft(draft: string): boolean {
+  if (extractProhibitionConstraints(draft).size > 0) return true;
+  return SENSITIVE_SCOPE_PATTERN.test(draft);
+}
+
 function hasPositiveMatch(text: string, pattern: RegExp): boolean {
   pattern.lastIndex = 0;
   for (const m of text.matchAll(pattern)) {
     const idx = m.index ?? 0;
     const before = text.slice(Math.max(0, idx - 24), idx);
     if (NEGATION_PREFIX_PATTERN.test(before)) continue;
+    if (ADVISORY_PREFIX_PATTERN.test(before)) continue;
     const after = text.slice(idx + m[0].length, idx + m[0].length + 24);
     if (ADVISORY_SUFFIX_PATTERN.test(after)) continue;
     return true;
@@ -691,7 +721,18 @@ export function validatePolishedOutput(
     return { ok: false, reason: `返回结果新增了未授权操作（${unauthorized}），已保留原草稿` };
   }
 
-  // 8. 语义边界可疑时返回需对比确认标记，由前端展示原文与润色结果对比后让用户决定
+  // 8. 机制级兜底：带明确限制、只读审查或建议性质的改写统一进入对比确认界面（普通润色继续直接替换）
+  if (hasSensitiveScopeDraft(trimmedOriginal)) {
+    return {
+      ok: true,
+      unchanged: false,
+      text: trimmedPolished,
+      requiresConfirmation: true,
+      confirmationReason: '原文包含明确限制、只读审查或建议性要求，请对比原文与润色结果后确认替换',
+    };
+  }
+
+  // 9. 语义边界可疑时返回需对比确认标记，由前端展示原文与润色结果对比后让用户决定
   const expansionReason = detectScopeExpansionRisk(trimmedOriginal, trimmedPolished);
   if (expansionReason) {
     return {
