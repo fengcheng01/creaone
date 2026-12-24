@@ -681,6 +681,9 @@ test('自动路由仅使用 L1 fastsh 服务；L2/L3 立即交回原生终端且
 });
 
 test('fastsh 自动路由与显式只读 Git 查询复用原生仓库元数据检查', async () => {
+  if (process.env.CREAONE_PLATFORM_FAILURE_DRILL === 'failure-fastsh') {
+    throw new Error('1.3.9 回归模拟：Windows fastsh 工作空间边界校验失效');
+  }
   const signal = new AbortController().signal;
   const worktree = String.raw`C:\Worktrees\feature`;
   const worktreeScope = scope({

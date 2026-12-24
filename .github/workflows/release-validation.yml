@@ -30,8 +30,16 @@ env:
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      run_linuxFull: ${{ steps.evidence.outputs.run_linuxFull }}
+      run_winFull: ${{ steps.evidence.outputs.run_winFull }}
+      run_macFull: ${{ steps.evidence.outputs.run_macFull }}
+      run_winStability: ${{ steps.evidence.outputs.run_winStability }}
+      run_macStability: ${{ steps.evidence.outputs.run_macStability }}
+      platforms: ${{ steps.evidence.outputs.platforms }}
+      needs_platform: ${{ steps.evidence.outputs.needs_platform }}
     steps:
       - name: 在检出前校验输入格式
         shell: bash
@@ -64,10 +72,41 @@ jobs:
           git fetch origin main
           node scripts/release-policy.mjs candidate \
             --version "$TARGET_VERSION" --sha "$TARGET_SHA" --main-ref origin/main
+      - name: 查询未过期且指纹相符的同 SHA 或稳定性证据
+        id: evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p reusable-evidence
+          node scripts/resolve-release-evidence.mjs \
+            --sha "$TARGET_SHA" --repository "$GITHUB_REPOSITORY" \
+            --node-version "$NODE_VERSION" --download-dir reusable-evidence \
+            --output evidence-plan.json
+      - name: 保存复用证据选择与原始来源
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-reusable-${{ github.run_id }}-${{ github.run_attempt }}
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            evidence-plan.json
+            reusable-evidence/
+      - name: 为无新增证据的全复用运行保存下载标记
+        run: printf 'fresh marker\n' > validation-new-marker.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validation-new-marker
+          retention-days: 1
+          path: validation-new-marker.txt
 
   linux-full:
+    if: needs.preflight.outputs.run_linuxFull == 'true'
     needs: preflight
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
@@ -85,8 +124,8 @@ jobs:
         run: |
           node scripts/run-stage.mjs --stage install --platform linux-x64 \
             --report qa-tmp/reports/stage-install-linux-x64.json -- npm ci
-          node scripts/run-stage.mjs --stage install --platform linux-x64 \
-            --report qa-tmp/reports/stage-install-renderer-linux-x64.json -- npm ci --prefix renderer
+          node scripts/run-stage.mjs --stage install --platform linux-renderer \
+            --report qa-tmp/reports/stage-install-renderer.json -- npm ci --prefix renderer
       - name: TypeScript
         run: node scripts/run-stage.mjs --stage typecheck --platform linux-x64 --report qa-tmp/reports/stage-typecheck-linux-x64.json -- npm run typecheck
       - name: Lint
@@ -100,28 +139,64 @@ jobs:
             --report qa-tmp/reports/full-test-diagnostics-linux-x64.json
           node scripts/run-stage.mjs --stage renderer-test --platform linux-renderer \
             --report qa-tmp/reports/stage-renderer-test.json -- npm run test:renderer
+      - name: 生成冻结 Linux 全量证据
+        shell: bash
+        env:
+          CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
+          CREAONE_EVIDENCE_JOB_NAME: linux-full
+        run: |
+          set -euo pipefail
+          evidence_dir=qa-tmp/validation-new/linuxFull
+          mkdir -p "$evidence_dir"
+          cp qa-tmp/reports/stage-install-linux-x64.json \
+            qa-tmp/reports/stage-install-renderer.json \
+            qa-tmp/reports/stage-lint-linux-x64.json \
+            qa-tmp/reports/stage-typecheck-linux-x64.json \
+            qa-tmp/reports/stage-test-linux-x64.json \
+            qa-tmp/reports/stage-renderer-test.json \
+            qa-tmp/reports/full-test-diagnostics-linux-x64.json \
+            "$evidence_dir/"
+          (
+            cd "$evidence_dir"
+            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
+              --suite full --gate-id linuxFull --platform linux --arch x64 \
+              --node-version "$NODE_VERSION" --runner-image ubuntu-24.04 \
+              --workflow .github/workflows/release-validation.yml \
+              --files "$(printf '%s\n' *.json)" --output evidence.json
+          )
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: validation-full-linux-x64
-          overwrite: true
+          name: validation-new-linuxFull
           retention-days: 14
-          if-no-files-found: ignore
-          path: qa-tmp/reports/*.json
+          if-no-files-found: error
+          path: qa-tmp/validation-new/linuxFull/
 
-  full:
-    name: full (${{ matrix.key }})
+  platform:
+    if: needs.preflight.outputs.needs_platform == 'true'
     needs: preflight
     strategy:
       fail-fast: false
       matrix:
+        platform: ${{ fromJSON(needs.preflight.outputs.platforms) }}
         include:
-          - key: win32-x64
-            os: windows-latest
-          - key: darwin-arm64
+          - platform: win32-x64
+            os: windows-2025
+            os_name: win32
+            arch: x64
+            full_gate: winFull
+            stability_gate: winStability
+            full_output: run_winFull
+            stability_output: run_winStability
+          - platform: darwin-arm64
             os: macos-15
+            os_name: darwin
+            arch: arm64
+            full_gate: macFull
+            stability_gate: macStability
+            full_output: run_macFull
+            stability_output: run_macStability
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v5
         with:
@@ -133,85 +208,116 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             renderer/package-lock.json
-      - name: 安装依赖
+      - name: 平台依赖只安装一次
         shell: bash
         run: |
-          node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
-            --report "qa-tmp/reports/stage-install-${{ matrix.key }}.json" -- npm ci
-          node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
-            --report "qa-tmp/reports/stage-install-renderer-${{ matrix.key }}.json" -- npm ci --prefix renderer
+          node scripts/run-stage.mjs --stage install --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-install-${{ matrix.platform }}.json" -- npm ci
+          if [[ "${{ needs.preflight.outputs[matrix.full_output] }}" == "true" ]]; then
+            node scripts/run-stage.mjs --stage install --platform "${{ matrix.platform }}-renderer" \
+              --report "qa-tmp/reports/stage-install-renderer-${{ matrix.platform }}.json" -- npm ci --prefix renderer
+          fi
       - name: Windows PowerShell 5.1 语法检查
-        if: matrix.key == 'win32-x64'
+        if: matrix.os_name == 'win32'
         shell: bash
         run: node scripts/check-powershell-syntax.mjs
       - name: TypeScript
+        if: needs.preflight.outputs[matrix.full_output] == 'true'
         shell: bash
-        run: node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-typecheck-${{ matrix.key }}.json" -- npm run typecheck
+        run: |
+          node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-typecheck-${{ matrix.platform }}.json" -- npm run typecheck
       - name: Lint
-        shell: bash
-        run: node scripts/run-stage.mjs --stage lint --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-lint-${{ matrix.key }}.json" -- npm run lint
-      - name: 全量单元测试
+        if: needs.preflight.outputs[matrix.full_output] == 'true'
         shell: bash
         run: |
-          node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" \
-            --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- \
+          node scripts/run-stage.mjs --stage lint --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-lint-${{ matrix.platform }}.json" -- npm run lint
+      - name: 平台全量单元测试
+        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage test --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-test-${{ matrix.platform }}.json" -- \
             node scripts/run-full-tests.mjs --timeout-ms 180000 --concurrency 4 --heartbeat-ms 15000 \
-            --report "qa-tmp/reports/full-test-diagnostics-${{ matrix.key }}.json"
-          node scripts/run-stage.mjs --stage renderer-test --platform "${{ matrix.key }}" \
-            --report "qa-tmp/reports/stage-renderer-test-${{ matrix.key }}.json" -- npm run test:renderer
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: validation-full-${{ matrix.key }}
-          overwrite: true
-          retention-days: 14
-          if-no-files-found: ignore
-          path: qa-tmp/reports/*.json
-
-  stability:
-    name: stability (${{ matrix.key }})
-    needs: preflight
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - key: win32-x64
-            os: windows-latest
-          - key: darwin-arm64
-            os: macos-15
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.sha }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            renderer/package-lock.json
-      - name: 安装依赖
+            --report "qa-tmp/reports/full-test-diagnostics-${{ matrix.platform }}.json"
+          node scripts/run-stage.mjs --stage renderer-test --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-renderer-test-${{ matrix.platform }}.json" -- npm run test:renderer
+      - name: 平台高风险用例连续 10 次
+        if: needs.preflight.outputs[matrix.stability_output] == 'true'
         shell: bash
         run: |
-          npm ci
-          npm ci --prefix renderer
-      - name: 高风险用例连续 10 次
+          node scripts/run-stage.mjs --stage stability --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-stability-${{ matrix.platform }}.json" -- \
+            node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.platform }}.json"
+      - name: 生成冻结平台全量证据
+        if: needs.preflight.outputs[matrix.full_output] == 'true'
         shell: bash
-        run: node scripts/run-stage.mjs --stage stability --platform "${{ matrix.key }}" --report "qa-tmp/reports/stage-stability-${{ matrix.key }}.json" -- node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.key }}.json"
+        env:
+          CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
+          CREAONE_EVIDENCE_JOB_NAME: platform
+        run: |
+          set -euo pipefail
+          evidence_dir="qa-tmp/validation-new/${{ matrix.full_gate }}"
+          mkdir -p "$evidence_dir"
+          cp "qa-tmp/reports/stage-install-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/stage-install-renderer-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/stage-typecheck-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/stage-lint-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/stage-test-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/stage-renderer-test-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/full-test-diagnostics-${{ matrix.platform }}.json" \
+            "$evidence_dir/"
+          (
+            cd "$evidence_dir"
+            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
+              --suite full --gate-id "${{ matrix.full_gate }}" \
+              --platform "${{ matrix.os_name }}" --arch "${{ matrix.arch }}" \
+              --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+              --workflow .github/workflows/release-validation.yml \
+              --files "$(printf '%s\n' *.json)" --output evidence.json
+          )
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: needs.preflight.outputs[matrix.full_output] == 'true'
         with:
-          name: validation-stability-${{ matrix.key }}
-          overwrite: true
+          name: validation-new-${{ matrix.full_gate }}
           retention-days: 14
-          if-no-files-found: ignore
-          path: qa-tmp/reports/*.json
+          if-no-files-found: error
+          path: qa-tmp/validation-new/${{ matrix.full_gate }}/
+      - name: 生成冻结平台稳定性证据
+        if: needs.preflight.outputs[matrix.stability_output] == 'true'
+        shell: bash
+        env:
+          CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
+          CREAONE_EVIDENCE_JOB_NAME: platform
+        run: |
+          set -euo pipefail
+          evidence_dir="qa-tmp/validation-new/${{ matrix.stability_gate }}"
+          mkdir -p "$evidence_dir"
+          cp "qa-tmp/reports/stage-stability-${{ matrix.platform }}.json" \
+            "qa-tmp/reports/stability-${{ matrix.platform }}.json" \
+            "$evidence_dir/"
+          cp "qa-tmp/reports/stability-${{ matrix.platform }}-"*.json "$evidence_dir/"
+          (
+            cd "$evidence_dir"
+            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
+              --suite stability --gate-id "${{ matrix.stability_gate }}" \
+              --platform "${{ matrix.os_name }}" --arch "${{ matrix.arch }}" \
+              --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+              --workflow .github/workflows/release-validation.yml \
+              --files "$(printf '%s\n' *.json)" --output evidence.json
+          )
+      - uses: actions/upload-artifact@v4
+        if: needs.preflight.outputs[matrix.stability_output] == 'true'
+        with:
+          name: validation-new-${{ matrix.stability_gate }}
+          retention-days: 14
+          if-no-files-found: error
+          path: qa-tmp/validation-new/${{ matrix.stability_gate }}/
 
   rehearsal:
     needs: preflight
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -225,9 +331,9 @@ jobs:
 
   finalize:
     if: always() && needs.preflight.result == 'success'
-    needs: [preflight, linux-full, full, stability, rehearsal]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    needs: [preflight, linux-full, platform, rehearsal]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
@@ -235,22 +341,40 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: 校验同 SHA 可复用作业并冻结验证证据
-        shell: bash
+      - uses: actions/download-artifact@v4
+        with:
+          name: validation-reusable-${{ github.run_id }}-${{ github.run_attempt }}
+          path: finalize-inputs/reused
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: validation-new-*
+          path: finalize-inputs/fresh
+      - name: 审计同 SHA attempt，禁止重跑已成功作业
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/verify-run-attempts.mjs \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output attempt-audit.json
+      - name: 合并复用与补跑证据，冻结最终发布 SHA 清单
+        env:
           TARGET_VERSION: ${{ inputs.version }}
           TARGET_SHA: ${{ inputs.sha }}
-          TARGET_REPOSITORY: ${{ github.repository }}
         run: |
-          node scripts/verify-release-validation.mjs finalize \
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+          node scripts/finalize-validation-evidence.mjs \
+            --plan finalize-inputs/reused/evidence-plan.json \
+            --reused-root finalize-inputs/reused/reusable-evidence \
+            --new-root finalize-inputs/fresh \
+            --attempt-audit attempt-audit.json \
             --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
-            --repository "$TARGET_REPOSITORY" --output validation-manifest.json
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output validation-bundle
       - uses: actions/upload-artifact@v4
         with:
           name: creaone-validation-${{ inputs.version }}-${{ inputs.sha }}
           overwrite: true
           retention-days: 14
           if-no-files-found: error
-          path: validation-manifest.json
+          path: validation-bundle/

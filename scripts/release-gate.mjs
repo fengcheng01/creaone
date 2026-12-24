@@ -52,6 +52,32 @@ export async function verifyCandidateBundle({
   assert.equal(report.validation.runUrl, validationManifest.runUrl, '候选验证证据 URL 不一致');
   assert.deepEqual(report.validation.requiredJobs, validationManifest.requiredJobs,
     '候选验证证据作业清单不一致');
+  if (validationManifest.files) {
+    assert.deepEqual(report.validation.files, validationManifest.files,
+      '候选中的验证文件摘要清单不一致');
+    for (const file of validationManifest.files) {
+      const locations = [
+        join(directory, 'evidence', 'validation', file.path),
+        join(directory, 'evidence', 'stages', file.path),
+        join(directory, 'evidence', 'stability', file.path),
+      ];
+      let verified = false;
+      for (const path of locations) {
+        try {
+          const info = await stat(path);
+          if (info.size !== file.size) continue;
+          if (await sha256File(path) !== file.sha256) {
+            assert.fail(`候选中的验证文件被篡改：${file.path}`);
+          }
+          verified = true;
+          break;
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error;
+        }
+      }
+      assert.equal(verified, true, `候选缺少验证证据文件：${file.path}`);
+    }
+  }
   assert.equal(Array.isArray(report.acceptance), true, '候选缺少验收记录');
 
   const required = [
@@ -153,6 +179,7 @@ export function verifyCandidateRun({
 }) {
   assert.equal(String(run.id), String(runId), 'API 返回的 run ID 不一致');
   assert.equal(run.head_sha, sha, '候选 run 的 SHA 与请求不一致');
+  assert.equal(run.head_branch, 'main', '候选 run 不是从 main 触发');
   assert.equal(run.path, '.github/workflows/release-candidate.yml', '候选 run 不是 release-candidate 工作流');
   assert.equal(run.event, 'workflow_dispatch', '候选 run 不是人工触发');
   assert.equal(run.status, 'completed', '候选 run 尚未完成');

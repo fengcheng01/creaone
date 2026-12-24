@@ -1,0 +1,362 @@
+name: CreaOne Pipeline Rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: pipeline-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 24.14.0
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: rehearsal-npm-${{ runner.os }}-${{ hashFiles('package-lock.json', 'renderer/package-lock.json') }}
+      - name: 安装发布治理测试依赖
+        run: npm ci
+      - name: 验证证据复用、失败注入与 Draft 恢复契约
+        run: node --test test/release-evidence.test.mjs test/release-governance.test.mjs
+      - name: 运行隔离标签、Draft 与上传恢复演练
+        run: node scripts/rehearse-release.mjs
+      - name: 生成仅用于本次演练的一次性 Ed25519 密钥
+        run: |
+          openssl genpkey -algorithm ED25519 -out rehearsal-private.pem
+          openssl pkey -in rehearsal-private.pem -pubout -out rehearsal-public.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-public-key
+          retention-days: 1
+          path: rehearsal-public.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-private-key
+          retention-days: 1
+          path: rehearsal-private.pem
+
+  package:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: win32-x64
+            os: windows-2025
+            platform: win32
+            arch: x64
+            target: win
+            report_key: win-x64
+          - key: darwin-arm64
+            os: macos-15
+            platform: darwin
+            arch: arm64
+            target: mac
+            report_key: mac-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PLATFORM_KEY: ${{ matrix.key }}
+      PLATFORM_ARCH: ${{ matrix.arch }}
+      REPORT_KEY: ${{ matrix.report_key }}
+      PACKAGE_TARGET: ${{ matrix.target }}
+      PREVIOUS_VERSION: 1.3.8
+      PREVIOUS_TAG: v1.3.8
+      REHEARSAL_VERSION: 1.3.9
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            renderer/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-public-key
+      - name: 注入一次性验签公钥
+        shell: bash
+        run: |
+          {
+            echo 'CREAONE_UPDATE_PUBLIC_KEY<<CREAONE_PUBLIC_KEY_EOF'
+            cat rehearsal-public.pem
+            echo 'CREAONE_PUBLIC_KEY_EOF'
+          } >> "$GITHUB_ENV"
+      - name: 安装依赖
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage package-install --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-package-install-$PLATFORM_KEY.json" -- npm ci
+          node scripts/run-stage.mjs --stage package-install-renderer --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-package-install-renderer-$PLATFORM_KEY.json" -- npm ci --prefix renderer
+      - name: 构建
+        shell: bash
+        run: |
+          node scripts/run-stage.mjs --stage icons --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-icons-$PLATFORM_KEY.json" -- npm run generate:icons
+          node scripts/run-stage.mjs --stage build --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-build-$PLATFORM_KEY.json" -- npm run build
+          node scripts/run-stage.mjs --stage reader --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-reader-$PLATFORM_KEY.json" -- npm run verify:reader
+          node scripts/run-stage.mjs --stage smoke --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-smoke-$PLATFORM_KEY.json" -- npm run verify:smoke
+      - name: 构建真实候选包
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          node scripts/embed-update-key.mjs --require
+          if [[ "$PACKAGE_TARGET" == "win" ]]; then
+            command=(node scripts/package-windows.mjs --win nsis --x64 --publish never)
+          else
+            command=(node node_modules/electron-builder/cli.js --mac dmg "--$PLATFORM_ARCH" --publish never)
+          fi
+          node scripts/run-stage.mjs --stage package --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-package-$PLATFORM_KEY.json" -- "${command[@]}"
+      - name: 校验包内公钥、ASAR、Worker 与原生库
+        shell: bash
+        env:
+          CREAONE_EXPECTED_MACOS_ARCH: ${{ matrix.arch }}
+          CREAONE_PACKAGE_VERIFY_REPORT: qa-tmp/reports/package-verify-${{ matrix.key }}.json
+        run: |
+          resources=$(node scripts/release-package-layout.mjs resources \
+            --release-dir build/release --target "$PACKAGE_TARGET" --arch "$PLATFORM_ARCH")
+          node scripts/run-stage.mjs --stage package-verify --platform "$PLATFORM_KEY" \
+            --report "qa-tmp/reports/stage-package-verify-$PLATFORM_KEY.json" -- \
+            node scripts/verify-package.mjs "$resources"
+      - name: 下载上一正式版用于升级验收
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p previous
+          if [[ "$PACKAGE_TARGET" == "win" ]]; then
+            pattern="CreaOne-$PREVIOUS_VERSION-win-x64.exe"
+          else
+            pattern="CreaOne-$PREVIOUS_VERSION-mac-$PLATFORM_ARCH.dmg"
+          fi
+          gh release download "$PREVIOUS_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$pattern" --dir previous
+      - name: 准备隔离 macOS 验收钥匙串
+        if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          keychain="$RUNNER_TEMP/creaone-rehearsal-keychain.keychain-db"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security default-keychain -d user -s "$keychain"
+          echo "CREAONE_ACCEPTANCE_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+      - name: Windows 安装上一版并原位升级候选包
+        if: matrix.target == 'win'
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'creaone-rehearsal'
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $oldInstaller = Get-ChildItem previous -Filter '*.exe' | Select-Object -First 1
+          Start-Process -Wait -FilePath $oldInstaller.FullName -ArgumentList '/S',("/D=" + $installDir)
+          $oldExe = Join-Path $installDir 'CreaOne.exe'
+          if (-not (Test-Path $oldExe)) { throw '演练旧版安装失败' }
+          $legacy = Join-Path $env:RUNNER_TEMP 'creaone-rehearsal-legacy'
+          node scripts/verify-packaged-app.mjs --executable $oldExe --version $env:PREVIOUS_VERSION --data-dir $legacy --seed-only --report qa-tmp/reports/seed-old-win32-x64.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $newInstaller = Get-ChildItem build/release -Filter '*.exe' | Select-Object -First 1
+          Start-Process -Wait -FilePath $newInstaller.FullName -ArgumentList '/S',("/D=" + $installDir)
+          $fresh = Join-Path $env:RUNNER_TEMP 'creaone-rehearsal-first'
+          node scripts/verify-packaged-app.mjs --executable $oldExe --version $env:REHEARSAL_VERSION --data-dir $fresh --seed-only --report qa-tmp/reports/first-start-win32-x64.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 --report qa-tmp/reports/stage-acceptance-win32-x64.json -- node scripts/verify-packaged-app.mjs --executable $oldExe --version $env:REHEARSAL_VERSION --data-dir $legacy --expect-legacy $env:PREVIOUS_VERSION --upgrade-from-version $env:PREVIOUS_VERSION --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
+      - name: macOS 读取旧版数据并启动候选包
+        if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p previous-app candidate-app
+          old_dmg=$(find previous -name '*.dmg' -print -quit)
+          mount_old="$RUNNER_TEMP/rehearsal-old"
+          mkdir -p "$mount_old"
+          hdiutil attach "$old_dmg" -nobrowse -readonly -mountpoint "$mount_old"
+          ditto "$mount_old/CreaOne.app" "$GITHUB_WORKSPACE/previous-app/CreaOne.app"
+          hdiutil detach "$mount_old"
+          dmg=$(find build/release -maxdepth 1 -name "CreaOne-$REHEARSAL_VERSION-mac-$PLATFORM_ARCH.dmg" -print -quit)
+          mount_new="$RUNNER_TEMP/rehearsal-new"
+          mkdir -p "$mount_new"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_new"
+          ditto "$mount_new/CreaOne.app" "$GITHUB_WORKSPACE/candidate-app/CreaOne.app"
+          hdiutil detach "$mount_new"
+          legacy="$RUNNER_TEMP/creaone-rehearsal-legacy"
+          node scripts/verify-packaged-app.mjs --executable "$GITHUB_WORKSPACE/previous-app/CreaOne.app/Contents/MacOS/CreaOne" --version "$PREVIOUS_VERSION" --data-dir "$legacy" --seed-only --report "qa-tmp/reports/seed-old-$PLATFORM_KEY.json"
+          exe="$GITHUB_WORKSPACE/candidate-app/CreaOne.app/Contents/MacOS/CreaOne"
+          fresh="$RUNNER_TEMP/creaone-rehearsal-first"
+          node scripts/verify-packaged-app.mjs --executable "$exe" --version "$REHEARSAL_VERSION" --data-dir "$fresh" --seed-only --report "qa-tmp/reports/first-start-$PLATFORM_KEY.json"
+          node scripts/run-stage.mjs --stage packaged-acceptance --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-acceptance-$PLATFORM_KEY.json" -- node scripts/verify-packaged-app.mjs --executable "$exe" --version "$REHEARSAL_VERSION" --data-dir "$legacy" --expect-legacy "$PREVIOUS_VERSION" --first-start-report "qa-tmp/reports/first-start-$PLATFORM_KEY.json" --report "qa-tmp/reports/acceptance-$REPORT_KEY.json"
+      - name: 清理隔离 macOS 验收钥匙串
+        if: always() && matrix.target == 'mac'
+        shell: bash
+        run: |
+          if [[ -n "${CREAONE_ACCEPTANCE_KEYCHAIN:-}" ]]; then
+            security default-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db"
+            security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
+            security delete-keychain "$CREAONE_ACCEPTANCE_KEYCHAIN"
+          fi
+      - name: 整理演练安装包与验收证据
+        if: always()
+        shell: bash
+        run: |
+          node scripts/release-package-layout.mjs stage \
+            --release-dir build/release --reports-dir qa-tmp/reports --output rehearsal-stage \
+            --target "$PACKAGE_TARGET" --arch "$PLATFORM_ARCH" --version "$REHEARSAL_VERSION"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rehearsal-input-${{ matrix.key }}
+          retention-days: 2
+          if-no-files-found: error
+          path: rehearsal-stage/
+
+  sign:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rehearsal-input-*
+          path: installers
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-public-key
+          path: keys
+      - uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-private-key
+          path: keys
+      - name: 用一次性密钥签发演练清单并逐字节验签
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="pipeline-rehearsal-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'CreaOne %s isolated pipeline rehearsal\n' "$version" > rehearsal-notes.md
+          CREAONE_RELEASE_VERSION="$version" CREAONE_RELEASE_TAG="$tag" \
+            CREAONE_UPDATE_SIGNING_PRIVATE_KEY="$(cat keys/rehearsal-private.pem)" \
+            CREAONE_UPDATE_PUBLIC_KEY="$(cat keys/rehearsal-public.pem)" \
+            node scripts/release-manifest.mjs installers/assets rehearsal-notes.md
+          node scripts/verify-release-manifest.mjs --manifest installers/assets/latest.json \
+            --directory installers/assets --version "$version" \
+            --repository "$GITHUB_REPOSITORY" --tag "$tag" \
+            --public-key keys/rehearsal-public.pem
+          cp rehearsal-notes.md installers/assets/release-notes.md
+          echo "$tag" > rehearsal-tag.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-signed
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            installers/assets/
+            rehearsal-tag.txt
+
+  draft:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-signed
+      - uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-public-key
+          path: keys
+      - name: 创建临时 Draft、上传、重新下载验签并删除
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(cat rehearsal-tag.txt)
+          release_id=''
+          cleanup() {
+            if [[ -n "$release_id" ]]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id" >/dev/null 2>&1 || true
+            fi
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          release_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$tag" -f name="CreaOne pipeline rehearsal $GITHUB_RUN_ID" \
+            -f body="一次性流水线演练，使用测试密钥，不是正式更新。" -F draft=true --jq .id)
+          version=$(node -p "require('./package.json').version")
+          while IFS= read -r asset; do
+            gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+          done < <(find installers/assets -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dmg' -o -name 'latest.json' \) -print)
+          mkdir -p downloaded-draft
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir downloaded-draft
+          node scripts/verify-release-manifest.mjs --manifest downloaded-draft/latest.json \
+            --directory downloaded-draft --version "$version" \
+            --repository "$GITHUB_REPOSITORY" --tag "$tag" \
+            --public-key keys/rehearsal-public.pem
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id" >/dev/null
+          release_id=''
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" >/dev/null 2>&1 || true
+          printf '{"ok":true,"draft":"%s","temporaryTag":"%s","productionTouched":false}\n' \
+            "$tag" "$tag" > draft-verification.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-draft-verification
+          retention-days: 14
+          path: draft-verification.json
+
+  timing:
+    if: always()
+    needs: [prepare, package, sign, draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 记录真实 Runner 排队、执行和打包耗时
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          mkdir -p attempts
+          for attempt in $(seq 1 "$GITHUB_RUN_ATTEMPT"); do
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/$attempt/jobs?per_page=100" > "attempts/attempt-$attempt.json"
+          done
+          node scripts/release-timing.mjs --workflow pipeline-rehearsal --run jobs.json \
+            --attempts-dir attempts --output rehearsal-timing.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-timing-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: rehearsal-timing.json

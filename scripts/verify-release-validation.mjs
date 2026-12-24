@@ -22,13 +22,7 @@ export const requiredReleaseValidationJobs = [
   'rehearsal',
 ];
 
-export const requiredValidationEvidenceArtifacts = [
-  'validation-full-linux-x64',
-  'validation-full-win32-x64',
-  'validation-full-darwin-arm64',
-  'validation-stability-win32-x64',
-  'validation-stability-darwin-arm64',
-];
+export const requiredValidationEvidenceArtifacts = [];
 
 export function expectedValidationArtifactName(version, sha) {
   return `creaone-validation-${version}-${sha}`;
@@ -96,17 +90,6 @@ export function verifyReleaseValidationRun({
   if (artifact.workflow_run?.id !== undefined) {
     assert.equal(String(artifact.workflow_run.id), String(run.id), '验证证据不属于所选验证 run');
   }
-  for (const evidenceName of requiredValidationEvidenceArtifacts) {
-    const evidence = artifacts.artifacts?.find(item => item.name === evidenceName);
-    assert.ok(evidence, `验证 run #${run.id} 缺少平台证据 ${evidenceName}`);
-    assert.equal(evidence.expired, false, `平台验证证据 ${evidenceName} 已过期，必须重新验证`);
-    assert.ok(Date.parse(evidence.expires_at) > now.getTime(),
-      `平台验证证据 ${evidenceName} 已过期，必须重新验证`);
-    assert.ok(evidence.size_in_bytes > 0, `平台验证证据 ${evidenceName} 为空`);
-    if (evidence.workflow_run?.id !== undefined) {
-      assert.equal(String(evidence.workflow_run.id), String(run.id), '平台验证证据不属于所选验证 run');
-    }
-  }
   return {
     ok: true,
     version,
@@ -168,6 +151,49 @@ export function verifyValidationManifest({
   runId,
 }) {
   assertReleaseInputs({ version, sha, repository });
+  if (manifest.schemaVersion === 2) {
+    assert.equal(manifest.kind, 'creaone-release-validation', '验证证据类型不符');
+    assert.equal(manifest.status, 'passed', '验证证据未处于 passed 状态');
+    assert.equal(manifest.version, version, '验证证据版本不符');
+    assert.equal(manifest.sha, sha, '验证证据 SHA 不符');
+    assert.equal(manifest.repository, repository, '验证证据仓库不符');
+    assert.match(String(manifest.runId), positiveInteger, '验证证据 run ID 无效');
+    if (runId !== undefined) assert.equal(String(manifest.runId), String(runId), '验证证据 run ID 不一致');
+    assert.ok(Number.isInteger(manifest.runAttempt) && manifest.runAttempt >= 1,
+      '验证证据 run attempt 无效');
+    assert.ok(!Number.isNaN(Date.parse(manifest.createdAt)), '验证证据创建时间无效');
+    assert.match(manifest.fingerprint?.value, /^[a-f0-9]{64}$/u, '验证证据源码指纹无效');
+    const gateIds = ['linuxFull', 'winFull', 'macFull', 'winStability', 'macStability'];
+    assert.ok(Array.isArray(manifest.gates), '验证证据缺少门禁列表');
+    assert.deepEqual(manifest.gates.map(gate => gate.id).sort(), [...gateIds].sort(),
+      '验证证据门禁集合不完整');
+    for (const gate of manifest.gates) {
+      assert.equal(gate.status, 'passed', `验证证据门禁未通过：${gate.id}`);
+      assert.equal(gate.releaseSha, sha, `验证证据 release SHA 不一致：${gate.id}`);
+      assert.match(gate.sourceSha, fullSha, `验证证据 source SHA 无效：${gate.id}`);
+      assert.equal(gate.basis, gate.sourceSha === sha ? 'same-sha' : 'content-fingerprint',
+        `验证证据复用依据不一致：${gate.id}`);
+      if (gate.sourceSha !== sha) {
+        assert.equal(gate.suite, 'stability', `非稳定性证据不得跨 SHA 复用：${gate.id}`);
+        assert.equal(gate.fingerprint?.value, manifest.fingerprint.value,
+          `跨 SHA 稳定性证据指纹不一致：${gate.id}`);
+      }
+      assert.ok(gate.workflow && gate.runId && gate.jobKey, `验证证据缺少来源记录：${gate.id}`);
+    }
+    assert.ok(Array.isArray(manifest.files), '验证证据缺少文件摘要列表');
+    const paths = new Set();
+    for (const file of manifest.files) {
+      assert.equal(paths.has(file.path), false, `验证证据文件重复：${file.path}`);
+      paths.add(file.path);
+      assert.match(file.sha256, /^[a-f0-9]{64}$/u, `验证证据文件摘要无效：${file.path}`);
+      assert.ok(Number.isInteger(file.size) && file.size > 0, `验证证据文件大小无效：${file.path}`);
+    }
+    assert.equal(manifest.timing?.attemptAudit?.ok, true,
+      '验证证据缺少通过的同 SHA attempt 重跑审计');
+    assert.deepEqual(manifest.timing.attemptAudit.violations || [], [],
+      '验证证据包含无故重跑记录');
+    return manifest;
+  }
   assert.equal(manifest.schemaVersion, 1, '验证证据 schema 不受支持');
   assert.equal(manifest.kind, 'creaone-release-validation', '验证证据类型不符');
   assert.equal(manifest.status, 'passed', '验证证据未处于 passed 状态');
@@ -245,17 +271,40 @@ export async function fetchReleaseValidationResult({
   fetchImpl = fetch,
   apiBase = 'https://api.github.com',
   now = new Date(),
+  waitMs = 0,
+  pollMs = 10_000,
+  sleepImpl = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
 }) {
   assertReleaseInputs({ version, sha, repository });
   if (!token) throw new Error('缺少 GH_TOKEN，无法验证发布前验证证据');
   const repo = encodeRepository(repository);
-  const runs = await allPages(
-    `${apiBase}/repos/${repo}/actions/workflows/release-validation.yml/runs?head_sha=${encodeURIComponent(sha)}`,
-    'workflow_runs',
-    token,
-    fetchImpl,
-  );
-  const run = selectReleaseValidationRun(runs, { sha, repository });
+  const deadline = Date.now() + waitMs;
+  let run;
+  for (;;) {
+    const runs = await allPages(
+      `${apiBase}/repos/${repo}/actions/workflows/release-validation.yml/runs?head_sha=${encodeURIComponent(sha)}`,
+      'workflow_runs',
+      token,
+      fetchImpl,
+    );
+    try {
+      run = selectReleaseValidationRun(runs, { sha, repository });
+      break;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await sleepImpl(pollMs);
+    }
+  }
+  while ((run.status !== 'completed' || run.conclusion !== 'success') && Date.now() < deadline) {
+    await sleepImpl(pollMs);
+    const refreshed = await allPages(
+      `${apiBase}/repos/${repo}/actions/workflows/release-validation.yml/runs?head_sha=${encodeURIComponent(sha)}`,
+      'workflow_runs',
+      token,
+      fetchImpl,
+    );
+    run = selectReleaseValidationRun(refreshed, { sha, repository });
+  }
   if (run.status !== 'completed' || run.conclusion !== 'success') {
     return verifyReleaseValidationRun({
       run, artifacts: { artifacts: [] }, version, sha, repository, now,
@@ -347,6 +396,8 @@ async function main() {
       sha: values.sha,
       repository,
       token,
+      waitMs: Number(values['wait-seconds'] || 0) * 1000,
+      pollMs: 15_000,
     });
   } else if (command === 'finalize') {
     result = await buildReleaseValidationManifest({

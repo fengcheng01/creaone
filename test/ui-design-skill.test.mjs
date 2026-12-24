@@ -88,6 +88,9 @@ test('内置 UI Skill 资产保留四步流程、关键工程约束、MIT 许可
 });
 
 test('新装与旧库升级都能发现内置 Skill，重复扫描不重复，禁用后重启仍保留', t => {
+  if (process.env.CREAONE_PLATFORM_FAILURE_DRILL === 'failure-ui-skill') {
+    throw new Error('1.3.9 回归模拟：Windows 重启后内置 UI Skill 丢失');
+  }
   const root = tempDir(t, 'creaone-ui-skill-loader-');
   const home = join(root, 'data');
   mkdirSync(home);

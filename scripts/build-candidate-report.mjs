@@ -58,6 +58,15 @@ const validation = verifyValidationManifest({
   repository: values.repository,
   runId: values['validation-run-id'],
 });
+for (const file of validation.files || []) {
+  const source = files.get(file.path);
+  assert.ok(source, `候选合并缺少验证证据文件：${file.path}`);
+  const info = await stat(source);
+  assert.equal(info.size, file.size, `验证证据文件大小被篡改：${file.path}`);
+  assert.equal(await sha256File(source), file.sha256, `验证证据文件摘要被篡改：${file.path}`);
+  await mkdir(join(output, 'evidence', 'validation'), { recursive: true });
+  await copyFile(source, join(output, 'evidence', 'validation', file.path));
+}
 await copyFile(validationSource, join(output, 'evidence', 'validation-manifest.json'));
 
 for (const name of requiredFiles) {
@@ -192,6 +201,7 @@ const candidate = {
     runAttempt: validation.runAttempt,
     runUrl: validation.runUrl,
     requiredJobs: validation.requiredJobs,
+    ...(validation.files ? { files: validation.files } : {}),
   },
   ...(timing ? { timing } : {}),
 };
