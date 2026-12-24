@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
-import { resolveSkillPrompt, shouldAutoActivateUiDesign, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
+import { matchesSkillIntent, resolveSkillPrompt, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
 import { turnPrompt } from '../src/runtime/harnesses/types.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
@@ -26,8 +26,13 @@ function tempDir(t, prefix) {
 function skill(overrides = {}) {
   return {
     id: 'skill', pluginId: null, source: 'builtin', scene: 'coding', name: '技能',
-    description: '', installPath: null, contentMd: '技能正文', enabled: true, ...overrides,
+    description: '', installPath: null, contentMd: '技能正文', enabled: true, always: false, ...overrides,
   };
+}
+
+function uiManifestSkill() {
+  const manifest = JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8'));
+  return manifest.skills[0];
 }
 
 test('内置 UI Skill 资产保留四步流程、关键工程约束、MIT 许可与固定来源', () => {
@@ -79,6 +84,8 @@ test('新装与旧库升级都能发现内置 Skill，重复扫描不重复，�
   assert.equal(found.length, 1);
   const skillId = found[0].id;
   assert.equal(found[0].enabled, true);
+  assert.equal(found[0].always, false);
+  assert.equal(found[0].match.anyScene, true);
   assert.match(found[0].contentMd, /UI 设计与精修/u);
 
   loader.reload();
@@ -88,16 +95,20 @@ test('新装与旧库升级都能发现内置 Skill，重复扫描不重复，�
   assert.equal(repeated.skills.find(item => item.id === skillId).id, skillId);
   assert.equal(repeated.skills.find(item => item.id === local.id).contentMd, '不要覆盖我');
 
-  store.setSkillEnabled(skillId, false);
+  // 常驻与启用状态属于用户设置：重复加载插件不得把它们重置回默认值。
+  store.setSkillEnabled(skillId, false, undefined, true);
   store.close();
   store = new Store(home);
   loader = new PluginLoader(store, host, home, repoRoot);
   const restarted = loader.reload();
   assert.equal(restarted.skills.find(item => item.id === skillId).enabled, false);
+  assert.equal(restarted.skills.find(item => item.id === skillId).always, true);
   assert.equal(restarted.skills.filter(item => item.pluginId === UI_DESIGN_PLUGIN_ID).length, 1);
+  assert.equal(store.extensions().skills.find(item => item.id === local.id).always, false);
 });
 
-test('UI Skill 仅在明确的界面任务中自动触发，不因前端或普通代码任务触发', () => {
+test('UI Skill 通过插件清单声明的通用匹配规则自动触发，不因前端、业务或普通代码任务触发', () => {
+  const ui = uiManifestSkill();
   for (const text of [
     '帮我做一个设置页面，界面更精致', '把设置页美化一下', '重构这个 React 组件的布局和视觉样式',
     '优化这个弹窗的间距和视觉层次', '评审这个界面的可访问性', 'redesign the settings page', 'review this UI',
@@ -106,7 +117,7 @@ test('UI Skill 仅在明确的界面任务中自动触发，不因前端或普�
     '不要改 UI，但需要创建设置页面', "don't change the UI, build a dashboard",
     '不要改 UI 但要创建页面', "don't touch the UI but build a dashboard",
     '创建一个登录页面并修复后端接口', "build a dashboard and fix the backend API",
-  ]) assert.equal(shouldAutoActivateUiDesign(text), true, text);
+  ]) assert.equal(matchesSkillIntent(ui, text), true, text);
   for (const text of [
     '', '前端开发', '修复后端代码的登录接口', '查看这个项目的代码', '优化 API 响应速度',
     '设计数据库表结构', '审查这个 React 组件的权限逻辑', '优化这个页面的加载速度',
@@ -119,19 +130,23 @@ test('UI Skill 仅在明确的界面任务中自动触发，不因前端或普�
     'implement an API for the settings page',
     "don't change the UI, only fix the backend login API", 'without changing the page, fix the permission logic',
     "don't fix UI accessibility",
-  ]) assert.equal(shouldAutoActivateUiDesign(text), false, text);
+    '审查分页查询', '优化分页查询的响应速度',
+  ]) assert.equal(matchesSkillIntent(ui, text), false, text);
 });
 
-test('统一解析器按显式优先、场景自动、去重与完整条目预算构建提示词', () => {
-  const alpha = skill({ id: 'alpha', scene: 'review', name: 'Alpha', contentMd: 'ALPHA_RULE' });
-  const beta = skill({ id: 'beta', scene: 'office', name: 'Beta', contentMd: 'BETA_RULE' });
-  const sceneSkill = skill({ id: 'scene', scene: 'coding', name: 'Scene', contentMd: 'SCENE_RULE' });
-  const ui = skill({ id: 'ui', pluginId: UI_DESIGN_PLUGIN_ID, scene: 'coding', name: 'UI', contentMd: 'UI_RULE' });
+test('统一解析器：目录简介常驻上下文，仅显式选择、明确匹配或常驻加载正文', () => {
+  const alpha = skill({ id: 'alpha', scene: 'review', name: 'Alpha', description: 'Alpha 简介', contentMd: 'ALPHA_RULE' });
+  const beta = skill({ id: 'beta', scene: 'office', name: 'Beta', description: 'Beta 简介', contentMd: 'BETA_RULE' });
+  const sceneSkill = skill({ id: 'scene', scene: 'coding', name: 'Scene', description: 'Scene 简介', contentMd: 'SCENE_RULE' });
+  const ui = skill({
+    id: 'ui', pluginId: UI_DESIGN_PLUGIN_ID, scene: 'coding', name: 'UI 设计与精修', description: '界面设计与精修',
+    contentMd: 'UI_RULE', match: uiManifestSkill().match,
+  });
   const disabledUi = { ...ui, id: 'ui-off', enabled: false };
   const projectRoot = join(repoRoot, '.tmp-project');
-  const inside = skill({ id: 'project-in', source: 'project', scene: 'coding', name: '项目内',
+  const inside = skill({ id: 'project-in', source: 'project', scene: 'coding', name: '项目内', description: '项目内简介',
     installPath: join(projectRoot, '.creaone', 'skills', 'in', 'SKILL.md'), contentMd: 'PROJECT_IN' });
-  const outside = skill({ id: 'project-out', source: 'project', scene: 'coding', name: '项目外',
+  const outside = skill({ id: 'project-out', source: 'project', scene: 'coding', name: '项目外', description: '项目外简介',
     installPath: join(repoRoot, 'other-project', 'skills', 'out', 'SKILL.md'), contentMd: 'PROJECT_OUT' });
   const all = [alpha, beta, sceneSkill, ui, disabledUi, inside, outside];
   const enabled = new Set([UI_DESIGN_PLUGIN_ID]);
@@ -143,26 +158,35 @@ test('统一解析器按显式优先、场景自动、去重与完整条目预�
   assert.deepEqual(explicit.includedIds, ['beta', 'alpha']);
   assert.ok(explicit.prompt.indexOf('BETA_RULE') < explicit.prompt.indexOf('ALPHA_RULE'));
   assert.doesNotMatch(explicit.prompt, /SCENE_RULE|UI_RULE/u);
+  assert.deepEqual(explicit.catalogIds, ['ui']);
 
+  // 场景只筛选候选：coding 场景的普通后端任务不加载任何正文，只注入相关候选的目录简介。
   const auto = resolveSkillPrompt({
     skills: all, enabledPluginIds: enabled, scene: 'coding', projectRoot, userText: '修复后端 API 的登录接口',
   });
-  assert.deepEqual(auto.includedIds, ['scene', 'project-in']);
-  assert.doesNotMatch(auto.prompt, /UI_RULE|PROJECT_OUT/u);
+  assert.deepEqual(auto.includedIds, []);
+  assert.deepEqual(auto.omitted, []);
+  assert.deepEqual([...auto.catalogIds].sort(), ['project-in', 'scene', 'ui']);
+  assert.match(auto.prompt, /Scene 简介/u);
+  assert.match(auto.prompt, /项目内简介/u);
+  assert.doesNotMatch(auto.prompt, /SCENE_RULE|PROJECT_IN|UI_RULE|PROJECT_OUT/u);
 
   const uiAuto = resolveSkillPrompt({
     skills: all, enabledPluginIds: enabled, scene: 'office', projectRoot,
     userText: '重构这个设置页面的布局和视觉样式',
   });
-  assert.deepEqual(uiAuto.includedIds, ['beta', 'ui']);
+  assert.deepEqual(uiAuto.includedIds, ['ui']);
+  assert.deepEqual(uiAuto.catalogIds, ['beta']);
   assert.match(uiAuto.prompt, /UI_RULE/u);
+  assert.doesNotMatch(uiAuto.prompt, /BETA_RULE/u);
 
   const uiExplicit = resolveSkillPrompt({
     skills: all, enabledPluginIds: enabled, scene: 'office', projectRoot,
     explicitSkillIds: ['ui'], userText: '普通后端任务',
   });
-  assert.deepEqual(uiExplicit.includedIds, ['ui', 'beta']);
+  assert.deepEqual(uiExplicit.includedIds, ['ui']);
   assert.match(uiExplicit.prompt, /不能绕过审批/u);
+  assert.doesNotMatch(uiExplicit.prompt, /BETA_RULE/u);
 
   const disabledResult = resolveSkillPrompt({
     skills: all, enabledPluginIds: enabled, scene: 'coding', projectRoot,
@@ -195,8 +219,8 @@ test('统一解析器按显式优先、场景自动、去重与完整条目预�
   assert.match(outsideProject.prompt, /项目范围/u);
   assert.doesNotMatch(outsideProject.prompt, /PROJECT_OUT/u);
 
-  const first = skill({ id: 'first', name: 'First', contentMd: 'A'.repeat(80) });
-  const second = skill({ id: 'second', name: 'Second', contentMd: 'B'.repeat(80) });
+  const first = skill({ id: 'first', name: 'First', contentMd: 'A'.repeat(80), always: true });
+  const second = skill({ id: 'second', name: 'Second', contentMd: 'B'.repeat(80), always: true });
   const budget = resolveSkillPrompt({
     skills: [first, second], enabledPluginIds: new Set(), scene: 'coding', projectRoot,
     userText: '', budgetChars: 100,
@@ -216,6 +240,66 @@ test('统一解析器按显式优先、场景自动、去重与完整条目预�
   });
   assert.deepEqual(explicitWins.includedIds, ['first']);
   assert.deepEqual(explicitWins.omitted.map(item => item.id), ['second']);
+});
+
+test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点名匹配或显式常驻才加载', () => {
+  const body = '发布检查正文-' + 'x'.repeat(11_000);
+  const release = skill({
+    id: 'release-check', scene: 'coding', name: '发布前检查', description: '发布前逐项检查清单', contentMd: body,
+  });
+  const enabled = new Set();
+
+  for (const text of ['你好', '修复后端 API', '解释 Java 方法']) {
+    const result = resolveSkillPrompt({
+      skills: [release], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: text,
+    });
+    assert.deepEqual(result.includedIds, [], text);
+    assert.deepEqual(result.catalogIds, ['release-check'], text);
+    assert.match(result.prompt, /- 发布前检查：发布前逐项检查清单/u);
+    assert.doesNotMatch(result.prompt, /发布检查正文/u);
+  }
+
+  const mentioned = resolveSkillPrompt({
+    skills: [release], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '写一份发布前检查清单',
+  });
+  assert.deepEqual(mentioned.includedIds, ['release-check']);
+  assert.deepEqual(mentioned.catalogIds, []);
+  assert.match(mentioned.prompt, /发布检查正文/u);
+
+  const negated = resolveSkillPrompt({
+    skills: [release], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '不要使用发布前检查',
+  });
+  assert.deepEqual(negated.includedIds, []);
+  assert.doesNotMatch(negated.prompt, /发布检查正文/u);
+
+  // 场景只筛选候选：非候选场景既不自动加载，也不进入目录；显式选择仍可跨场景加载。
+  const otherScene = resolveSkillPrompt({
+    skills: [release], enabledPluginIds: enabled, scene: 'office', projectRoot: null, userText: '写一份发布前检查清单',
+  });
+  assert.deepEqual(otherScene.includedIds, []);
+  assert.deepEqual(otherScene.catalogIds, []);
+  const crossScene = resolveSkillPrompt({
+    skills: [release], enabledPluginIds: enabled, scene: 'office', projectRoot: null,
+    explicitSkillIds: ['release-check'], userText: '你好',
+  });
+  assert.deepEqual(crossScene.includedIds, ['release-check']);
+  assert.match(crossScene.prompt, /发布检查正文/u);
+
+  // 显式常驻：在候选场景内每轮加载正文，不需要点名或手动选择。
+  const resident = resolveSkillPrompt({
+    skills: [{ ...release, always: true }], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '你好',
+  });
+  assert.deepEqual(resident.includedIds, ['release-check']);
+  assert.deepEqual(resident.catalogIds, []);
+  assert.match(resident.prompt, /发布检查正文/u);
+
+  const catalogBudget = resolveSkillPrompt({
+    skills: [release], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '你好',
+    catalogBudgetChars: 8,
+  });
+  assert.deepEqual(catalogBudget.catalogIds, []);
+  assert.match(catalogBudget.prompt, /因目录预算未列出/u);
+  assert.doesNotMatch(catalogBudget.prompt, /发布检查正文/u);
 });
 
 async function startApi(t, options = {}) {
@@ -268,7 +352,7 @@ async function startApi(t, options = {}) {
   return { runtime, api, raw, waitTurn, openStream };
 }
 
-const SKILL_MARKER = 'UI 设计与精修';
+const SKILL_MARKER = '把界面任务收敛为';
 const RULE_MARKER = '不得改变业务逻辑';
 
 test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选择优先，关闭后不注入并给出反馈', { timeout: 40_000 }, async t => {
@@ -489,4 +573,45 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
     skills: [{ id: uiSkill.id, name: uiSkill.name, reason: 'disabled' }],
   });
   await disabledStream.close();
+});
+
+test('通用 Skill 经真实会话默认按需加载，仅明确点名或显式常驻时注入正文', { timeout: 40_000 }, async t => {
+  const fake = await startFakeModel({ respond({ write }) {
+    write({ content: '已完成' }, 'stop');
+    return true;
+  } });
+  t.after(() => fake.close());
+  const { api, waitTurn } = await startApi(t);
+  await api('/models', 'POST', {
+    name: '模拟', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'magpie',
+    models: ['group/test'], isDefault: true,
+  });
+  const bodyMarker = '发布检查正文标记';
+  const created = await api('/extensions/skills', 'POST', {
+    name: '发布前检查', scene: 'coding', contentMd: `${bodyMarker}\n${'x'.repeat(11_000)}`,
+  });
+  assert.deepEqual([created.enabled, created.always], [true, false]);
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'coding' });
+  const systemFor = content => fake.contexts.findLast(body =>
+    body.messages.some(message => message.role === 'user' && message.content === content))
+    ?.messages.find(message => message.role === 'system')?.content ?? '';
+
+  for (const text of ['你好', '修复后端 API', '解释 Java 方法']) {
+    const turn = await api('/sessions/' + session.id + '/messages', 'POST', { content: text });
+    await waitTurn(session.id, turn.turnId);
+    const system = systemFor(text);
+    assert.doesNotMatch(system, new RegExp(bodyMarker, 'u'), text);
+    assert.match(system, /发布前检查/u, text);
+    assert.match(system, /目录参考/u, text);
+  }
+
+  const matched = await api('/sessions/' + session.id + '/messages', 'POST', { content: '执行发布前检查' });
+  await waitTurn(session.id, matched.turnId);
+  assert.match(systemFor('执行发布前检查'), new RegExp(bodyMarker, 'u'));
+
+  const updated = await api('/extensions/skills/' + created.id, 'PATCH', { always: true });
+  assert.equal(updated.always, true);
+  const resident = await api('/sessions/' + session.id + '/messages', 'POST', { content: '常驻后的普通问候' });
+  await waitTurn(session.id, resident.turnId);
+  assert.match(systemFor('常驻后的普通问候'), new RegExp(bodyMarker, 'u'));
 });

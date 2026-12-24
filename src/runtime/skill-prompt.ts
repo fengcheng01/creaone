@@ -1,98 +1,66 @@
 import { dirname } from 'node:path';
 import { within } from '../platform/paths.ts';
-import type { Skill, SkillUnavailableNotice, SkillUnavailableReason } from '../shared/contract.ts';
+import type { Skill, SkillMatchRules, SkillUnavailableNotice, SkillUnavailableReason } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 export const UI_DESIGN_PLUGIN_ID = 'ui-design-craft';
 export const SKILL_PROMPT_BUDGET_CHARS = 32_000;
-
-const uiTargetZhBody = '页面|(?:设置|登录|注册|首页|主页|详情|列表|管理|仪表盘|后台|前台|个人中心)页|界面|组件|弹窗|对话框|表单|侧栏|导航栏|按钮|图标|图表|卡片|列表|工作台|布局|间距|圆角|动效|主题|字体|视觉|样式|外观|交互|配色|\\bUI\\b|\\bUX\\b';
-const uiTargetEnBody = 'ui|ux|page|screen|dashboard|component|modal|dialog|form|sidebar|navbar|button|card|layout|theme|typography|icon|chart';
-const uiTargetZh = '(?:' + uiTargetZhBody + ')';
-const uiTargetEn = '(?:' + uiTargetEnBody + ')';
-const creationActionZh = '(?:创建|新建|新增|实现|搭建|开发|制作|做|写)';
-const creationActionEn = '(?:build|create|make|implement|develop)';
-const visualDesignActionZh = '(?:设计|重构|改版|改造|美化|精修|打磨|重做)';
-const visualDesignActionEn = '(?:design|redesign|refactor|restyle|polish|beautify)';
-const genericUiActionZh = '(?:调整|优化|改进|提升|统一|清理|检查|审查|评审|验收|修复)';
-const genericUiActionEn = '(?:adjust|improve|refresh|clean[- ]?up|review|audit|inspect|check|fix)';
-const clauseGap = '(?:(?!并且|同时|以及|然后|接着|并|且|而|但)[^。！？，,；;.\\n]){0,16}';
-const englishTargetModifier = '(?:\\s+[a-z][a-z0-9-]{0,14}){0,4}\\s+';
-function actionTargetPairs(actionZh: string, actionEn: string): RegExp[] {
-  return [
-    new RegExp(actionZh + clauseGap + uiTargetZh, 'iu'),
-    new RegExp(uiTargetZh + clauseGap + actionZh, 'iu'),
-    new RegExp('\\b' + actionEn + '\\b' + englishTargetModifier + '\\b' + uiTargetEn + '\\b', 'iu'),
-    new RegExp('\\b' + uiTargetEn + '\\b(?:\\s+(?:needs?|requires?|to\\s+be|should\\s+be|must\\s+be))?(?:\\s+(?:a|an|the))?\\s+\\b' + actionEn + '\\b', 'iu'),
-  ];
-}
-const creationActionPairs = actionTargetPairs(creationActionZh, creationActionEn);
-const visualDesignActionPairs = actionTargetPairs(visualDesignActionZh, visualDesignActionEn);
-const genericUiPairs = actionTargetPairs(genericUiActionZh, genericUiActionEn);
-const strongUiDesign = /(?:用户界面|界面设计|界面视觉|界面样式|界面布局|界面美化|界面精修|界面重构|界面改版|界面评审|界面审查|界面优化|视觉设计|视觉风格|视觉层次|视觉降噪|样式设计|样式优化|样式精修|样式重构|排版|设计系统|交互设计|交互优化|配色|可访问性|设计稿|设计语言|视觉验收|visual\s+design|design\s+system|typography|accessibility|design\s+tokens?)/iu;
-const aestheticIntent = /(?:精致|高级感|质感|美观|好看|塑料感|廉价)/iu;
-const aestheticObject = /(?:页面|界面|组件|\bUI\b|\bUX\b|视觉|样式|前端|设计)/iu;
-const uiReview = /(?:评审|审查|验收|检查)[^。！？\n]{0,12}(?:界面|页面?|\bUI\b|\bUX\b)|(?:界面|页面?|\bUI\b|\bUX\b)[^。！？\n]{0,12}(?:评审|审查|验收|检查)|\b(?:review|audit|inspect)\b[^.\n]{0,24}\b(?:ui|ux|page|screen|component)\b|\b(?:ui|ux|page|screen|component)\b[^.\n]{0,24}\b(?:review|audit|inspect)\b/iu;
-// 视觉目标紧邻非视觉关切（权限、接口、查询、性能等）时，按业务/接口任务处理，不自动加载 UI Skill。
-// 分句后只在同一分句内判定，避免“build a dashboard and fix the backend API”被后半句拖累。
-const nonVisualZh = '(?:权限|审批|业务逻辑|代码逻辑|登录接口|登录逻辑|认证|鉴权|接口|查询|分页|数据库|性能|加载速度|响应速度|查询耗时|内存|并发|点击逻辑|状态逻辑|逻辑|业务|状态|校验)';
-const nonVisualEn = '(?:permissions?|authentication|authorization|auth|backend|business\\s+logic|loading\\s+speed|response\\s+time|query\\s+time|pagination|apis?|endpoints?|database|sql|queries|query|performance|logic|state|validation)';
-const nonVisualTargetZh = new RegExp(uiTargetZh + '[^。！？，,；;.\\n]{0,8}' + nonVisualZh, 'iu');
-const nonVisualTargetEn = new RegExp(
-  '\\b' + uiTargetEn + '\\b[^.!?;,\\n]{0,12}\\b' + nonVisualEn + '\\b' +
-  '|\\b' + nonVisualEn + '\\b\\s+(?:for|of|to|behind|used\\s+(?:by|for))\\s+(?:the\\s+|a\\s+|an\\s+|this\\s+|our\\s+)?\\b' + uiTargetEn + '\\b',
-  'iu'
-);
-const visualCraftCue = /(?:样式|视觉|布局|交互|外观|间距|配色|圆角|动效|字体|图标|主题|排版|可访问性|style|styling|visual|layout|spacing|color|motion|font|icon|theme|typography)/iu;
-const negatedActionZh = '(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|关注|检查|审查|评审|修复|改|动|碰|弄|换)';
-const negatedActionEn = '(?:chang(?:e|ing)|modif(?:y|ying)|touch(?:ing)?|redesign(?:ing)?|restyl(?:e|ing)|polish(?:ing)?|adjust(?:ing)?|alter(?:ing)?|improv(?:e|ing)|review(?:ing)?|audit(?:ing)?|inspect(?:ing)?|fix(?:ing)?)';
-const negatedTailZh = '(?:(?!(?:但|不过|而是|而|只|[，,。；;.!?\\n])).)*';
-const negatedTailEn = '(?:(?!(?:\\bbut\\b|\\binstead\\b|\\bwhile\\b|[,.!?;\\n])).)*';
-const negatedUiScope = new RegExp(
-  '(?:(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|改|动|碰|弄|换))' +
-  '(?:去|再|擅自|随便)?\\s*(?:' + negatedActionZh + '\\s*)?' +
-  '(?:(?:这个|该|当前|现有)(?:的)?\\s*)?' +
-  '(?:' + uiTargetZh.slice(3, -1) + '|界面样式|页面样式|UI\\s*(?:样式|视觉风格|布局)|UI|UX|用户界面|设计系统)' +
-  negatedTailZh +
-  '|\\b(?:do\\s+not|don\'t|never|without|avoid)\\s+(?:' + negatedActionEn + '\\s+)?' +
-  '(?:the\\s+|any\\s+)?(?:ui|ux|page|screen|styles?|visuals?|layout|theme|font|component)\\b' +
-  negatedTailEn + ')',
-  'giu'
-);
-
-function withoutNegatedUiScopes(value: string): string {
-  return value.replace(negatedUiScope, ' ');
-}
+export const SKILL_CATALOG_BUDGET_CHARS = 2_000;
+const SKILL_CATALOG_DESCRIPTION_CHARS = 160;
 
 const clauseBoundary = /[。！？，,；;.!?\n]+|\s+(?:and|but|or|then|while|whereas)\s+|(?:并且|同时|以及|然后|接着|(?<![合兼吞])并|且|而|但)/iu;
+const clauseNegation = /(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不得|勿|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|关注|改|动|碰|弄|换)|\bdo\s+not\b|\bdon't\b|\bnever\b|\bwithout\b|\bavoid\b)/iu;
 
 function splitClauses(value: string): string[] {
   return value.split(clauseBoundary).map(part => part.trim()).filter(Boolean);
 }
 
-/** 单个分句是否在请求界面设计：动作与视觉对象需同句，且不能被同句的权限/接口/查询等业务关切覆盖。 */
-function clauseRequestsUiDesign(clause: string): boolean {
-  if (/(?:去\s*AI\s*味|\bde-?ai\s+ui\b)/iu.test(clause)) return true;
-  if (strongUiDesign.test(clause)) return true;
-  if (aestheticIntent.test(clause) && aestheticObject.test(clause)) return true;
-  const hasUiAction = creationActionPairs.some(pattern => pattern.test(clause)) ||
-    visualDesignActionPairs.some(pattern => pattern.test(clause)) ||
-    genericUiPairs.some(pattern => pattern.test(clause)) ||
-    uiReview.test(clause);
-  if (!hasUiAction) return false;
-  if (visualCraftCue.test(clause)) return true;
-  return !nonVisualTargetZh.test(clause) && !nonVisualTargetEn.test(clause);
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-function matchesUiTask(value: string): boolean {
-  return splitClauses(value).some(clauseRequestsUiDesign);
+const termPatterns = new Map<string, RegExp>();
+
+/** ASCII 词条按词边界匹配，避免 “ui” 命中 “build”；中文词条按子串匹配并忽略空白差异。 */
+function termMatches(text: string, term: string): boolean {
+  const normalized = term.trim();
+  if (!normalized) return false;
+  let pattern = termPatterns.get(normalized);
+  if (!pattern) {
+    const prefix = /^[a-z0-9]/iu.test(normalized) ? '(?:^|[^a-z0-9])' : '';
+    const suffix = /[a-z0-9]$/iu.test(normalized) ? '(?:$|[^a-z0-9])' : '';
+    pattern = new RegExp(prefix + escapeRegExp(normalized) + suffix, 'iu');
+    if (termPatterns.size >= 1024) termPatterns.clear();
+    termPatterns.set(normalized, pattern);
+  }
+  if (pattern.test(text)) return true;
+  if (!/[^\x00-\x7f]/u.test(normalized)) return false;
+  const compact = normalized.replace(/\s+/gu, '');
+  return compact.length > 0 && text.replace(/\s+/gu, '').toLowerCase().includes(compact.toLowerCase());
 }
 
-/** 只有明确的界面创建、重构、视觉精修或 UI 评审才自动加载；不凭“代码”“前端”等宽泛词触发。 */
-export function shouldAutoActivateUiDesign(text: string): boolean {
-  const value = withoutNegatedUiScopes(text.trim());
+function anyTermMatches(text: string, terms: readonly string[] | undefined): boolean {
+  return Boolean(terms?.some(term => termMatches(text, term)));
+}
+
+function clauseRequestsSkill(clause: string, rules: SkillMatchRules): boolean {
+  if (!clause || clauseNegation.test(clause)) return false;
+  if (anyTermMatches(clause, rules.exclude)) return false;
+  if (anyTermMatches(clause, rules.triggers)) return true;
+  return anyTermMatches(clause, rules.actions) && anyTermMatches(clause, rules.targets);
+}
+
+/**
+ * 通用、确定性的 Skill 明确匹配，不调用模型：
+ * 技能名称被点名，或插件/团队声明的规则在同一分句命中动作与对象，且该分句没有否定或业务排除语境。
+ */
+export function matchesSkillIntent(skill: Pick<Skill, 'name' | 'match'>, text: string): boolean {
+  const value = text.trim();
   if (!value) return false;
-  return matchesUiTask(value);
+  const clauses = splitClauses(value);
+  if (clauses.some(clause => !clauseNegation.test(clause) && termMatches(clause, skill.name))) return true;
+  const rules = skill.match;
+  return Boolean(rules) && clauses.some(clause => clauseRequestsSkill(clause, rules!));
 }
 
 export type SkillRejectionReason = SkillUnavailableReason | 'budget';
@@ -106,12 +74,16 @@ export interface SkillPromptInput {
   explicitSkillIds?: readonly string[];
   userText: string;
   budgetChars?: number;
+  /** 仅注入目录简介的预算（字符）；未加载正文的候选技能以名称+简介列出。 */
+  catalogBudgetChars?: number;
 }
 
 export interface SkillPromptResult {
   prompt: string;
   /** 实际注入的技能 ID，显式选择排在自动技能之前。 */
   includedIds: string[];
+  /** 仅出现在目录简介、未加载正文的技能 ID。 */
+  catalogIds: string[];
   omitted: { id: string; name: string; reason: Exclude<SkillRejectionReason, 'missing'> }[];
   /** 显式选择但未加载的技能；不阻断本轮，由运行时直接向界面反馈。 */
   unavailable: SkillUnavailableNotice[];
@@ -146,10 +118,23 @@ function skillEntry(skill: Skill): string {
   return [`### ${skill.name}`, reference, skill.contentMd.trim()].filter(Boolean).join('\n');
 }
 
+function isCandidate(skill: Skill, scene: string): boolean {
+  return skill.scene === scene || skill.match?.anyScene === true;
+}
+
+function catalogLine(skill: Skill): string {
+  const description = skill.description.replace(/\s+/gu, ' ').trim();
+  const clipped = description.length > SKILL_CATALOG_DESCRIPTION_CHARS
+    ? description.slice(0, SKILL_CATALOG_DESCRIPTION_CHARS) + '…'
+    : description;
+  return clipped ? `- ${skill.name}：${clipped}` : `- ${skill.name}`;
+}
+
 /**
- * 内置 Agent 与外部 Agent 共用的 Skill 解析：显式选择优先且不受场景限制；
- * 自动技能按场景匹配，内置 UI Skill 仅在明确的界面任务中触发。预算按完整条目分配，
- * 显式技能无法完整放入时直接反馈，绝不截断正文或关键规则。
+ * 内置 Agent 与外部 Agent 共用的 Skill 解析：
+ * - 显式选择优先且不受场景限制；
+ * - 场景只筛选候选；候选技能仅在显式常驻或明确匹配时才加载完整正文；
+ * - 其余候选只注入名称与简介目录，不注入正文；预算按完整条目分配，绝不截断关键规则。
  */
 export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   const byId = new Map(input.skills.map(skill => [skill.id, skill]));
@@ -175,11 +160,19 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     candidates.push({ skill, explicit: true });
   }
 
-  for (const skill of input.skills) {
-    if (seen.has(skill.id) || eligibility(skill, input.enabledPluginIds, input.projectRoot)) continue;
-    if (skill.pluginId === UI_DESIGN_PLUGIN_ID) {
-      if (!shouldAutoActivateUiDesign(input.userText)) continue;
-    } else if (skill.scene !== input.scene) continue;
+  const eligible = input.skills.filter(skill => !eligibility(skill, input.enabledPluginIds, input.projectRoot));
+
+  // 显式常驻：用户为某个技能开启了“每轮加载”，在候选场景内每轮加载正文。
+  for (const skill of eligible) {
+    if (seen.has(skill.id) || !skill.always || !isCandidate(skill, input.scene)) continue;
+    seen.add(skill.id);
+    candidates.push({ skill, explicit: false });
+  }
+
+  // 明确匹配：通用确定性规则（名称点名或匹配元数据）命中才加载正文，不依赖场景直接注入。
+  for (const skill of eligible) {
+    if (seen.has(skill.id) || !isCandidate(skill, input.scene)) continue;
+    if (!matchesSkillIntent(skill, input.userText)) continue;
     seen.add(skill.id);
     candidates.push({ skill, explicit: false });
   }
@@ -203,10 +196,33 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     includedIds.push(skill.id);
     entries.push(entry);
   }
+
+  const catalogBudget = input.catalogBudgetChars ?? SKILL_CATALOG_BUDGET_CHARS;
+  const catalogIds: string[] = [];
+  const catalogLines: string[] = [];
+  let catalogUsed = 0;
+  let catalogSkipped = 0;
+  for (const skill of eligible) {
+    if (seen.has(skill.id) || !isCandidate(skill, input.scene)) continue;
+    const line = catalogLine(skill);
+    if (catalogUsed + line.length + 1 > catalogBudget) {
+      catalogSkipped += 1;
+      continue;
+    }
+    catalogUsed += line.length + 1;
+    catalogIds.push(skill.id);
+    catalogLines.push(line);
+  }
+
   const sections: string[] = [];
   if (entries.length) {
     sections.push('本轮加载的技能指导如下。技能只提供任务方法，不授予权限，也不能绕过审批、工作区范围、密钥保护或第三方 Agent 的本地配置。\n\n' +
       entries.join('\n\n'));
+  }
+  if (catalogLines.length || catalogSkipped) {
+    sections.push('以下技能与本轮场景相关，但仅提供名称与简介作为目录参考，其正文尚未加载，不要假装已经应用。' +
+      '用户可在输入框显式选择技能，或任务明确匹配时自动加载正文：\n' + catalogLines.join('\n') +
+      (catalogSkipped ? `\n（另有 ${catalogSkipped} 个技能因目录预算未列出）` : ''));
   }
   if (unavailable.length) {
     const details = unavailable.map(item => `${item.name ?? item.id}（${rejectionText[item.reason]}）`);
@@ -216,6 +232,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   return {
     prompt: sections.join('\n\n'),
     includedIds,
+    catalogIds,
     omitted,
     unavailable,
   };

@@ -6544,6 +6544,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  /** 切换单个 Skill 的常驻状态：常驻时在绑定场景中每轮加载正文，关闭后按需加载 */
+  const updateSkillAlways = useCallback(
+    async (id: string, always: boolean) => {
+      try {
+        const updated = await apiClient.updateSkillState(id, { always });
+        setSkills((prev) => prev.map((s) => (s.id === id ? updated : s)));
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(always
+          ? `Skill「${updated.name}」已设为常驻，所属场景每轮加载正文`
+          : `Skill「${updated.name}」已改为按需加载`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "更新 Skill 加载方式失败";
+        pushToast(msg, "error");
+      }
+    },
+    [chatEntries.length, pushToast]
+  );
+
   /** 新增两级记忆 */
   const createMemory = useCallback(
     async (input: CreateMemoryInput): Promise<boolean> => {
@@ -7434,6 +7452,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     scanSkills,
     toggleSkill,
     updateSkillScene,
+    updateSkillAlways,
     memories,
     createMemory,
     deleteMemory,

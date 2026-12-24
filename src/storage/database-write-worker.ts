@@ -117,7 +117,7 @@ export type DatabaseWriteOp =
   | { type: 'saveHarnessConfig'; id: HarnessId; patch: Pick<UpdateHarnessConfigInput, 'executablePath' | 'defaultModel' | 'sharedConnectionId' | 'sharedModelId'> }
   | { type: 'saveInstalledHarnessExecutable'; id: HarnessId; executablePath: string }
   | { type: 'saveSkill'; input: Input<'skill'> }
-  | { type: 'setSkillEnabled'; id: string; enabled?: boolean; scene?: string }
+  | { type: 'setSkillEnabled'; id: string; enabled?: boolean; scene?: string; always?: boolean }
   | { type: 'createMemory'; input: Input<'memory'> }
   | { type: 'updateMemory'; id: string; input: MemoryPatch }
   | { type: 'deleteMemory'; id: string }
@@ -320,7 +320,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'saveSkill':
       return db.saveSkill(op.input);
     case 'setSkillEnabled':
-      return db.setSkillEnabled(op.id, op.enabled, op.scene);
+      return db.setSkillEnabled(op.id, op.enabled, op.scene, op.always);
     case 'createMemory':
       return db.createMemory(op.input);
     case 'updateMemory':

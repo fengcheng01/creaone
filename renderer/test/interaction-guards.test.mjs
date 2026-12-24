@@ -123,6 +123,16 @@ test("重试与继续生成走独立发送入口，支持恢复原附件且不�
   assert.match(chatStageSource, /sendMessage\(source\.content, \{ isolated: true, attachments: availableDrafts, skillIds: source\.skillIds \}\);/);
 });
 
+test("Skill 常驻开关接入设置界面与更新接口，默认按需加载", () => {
+  const workbenchSource = read("../src/stores/workbench.tsx");
+  const typesSource = read("../src/stores/workbenchTypes.ts");
+  const pluginsSource = read("../src/components/settings/PluginsSkillsTab.tsx");
+  assert.match(typesSource, /updateSkillAlways: \(id: string, always: boolean\) => Promise<void>/);
+  assert.match(workbenchSource, /apiClient\.updateSkillState\(id, \{ always \}\)/);
+  assert.match(pluginsSource, /updateSkillAlways\(sk\.id, !sk\.always\)/);
+  assert.match(pluginsSource, /切换 Skill \$\{sk\.name\} 常驻状态/);
+});
+
 test("buildRetrySourceMap 按 turnId 精确匹配并兼容跨系统卡片、无 turnId 兜底及纯附件消息", () => {
   const imgId = "a".repeat(24);
   const entries = [

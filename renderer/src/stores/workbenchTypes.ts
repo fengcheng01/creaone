@@ -415,6 +415,7 @@ export interface WorkbenchContextValue {
   scanSkills: (workspaceId?: string) => Promise<ScanSkillsResult | null>;
   toggleSkill: (id: string, enabled: boolean) => Promise<void>;
   updateSkillScene: (id: string, scene: SceneType) => Promise<void>;
+  updateSkillAlways: (id: string, always: boolean) => Promise<void>;
   memories: MemoryItem[];
   createMemory: (input: CreateMemoryInput) => Promise<boolean>;
   deleteMemory: (id: string) => Promise<void>;
