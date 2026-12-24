@@ -61,6 +61,7 @@ export function auditReleaseAttempts(attempts, {
   const violations = [];
   const governed = governedNames ? new Set(governedNames) : null;
   const ignored = new Set(ignoredNames);
+  const isIgnored = name => ignored.has(name) || name === 'timing' || name.endsWith(' / timing');
   for (const attempt of ordered) {
     const seen = new Set();
     for (const job of attempt.jobs || []) {
@@ -75,7 +76,7 @@ export function auditReleaseAttempts(attempts, {
         if (previous.fingerprint === fingerprint) {
           action = 'reused';
         } else if (previous.job.conclusion === 'success'
-          && !ignored.has(name)
+          && !isIgnored(name)
           && (!governed || governed.has(name))) {
           action = 'unapproved-rerun';
           violations.push({

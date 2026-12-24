@@ -862,6 +862,26 @@ test('同 SHA attempt 审计只允许重跑未成功作业，GitHub 克隆的成
   ]), /已成功.*再次执行/u);
 });
 
+test('复用工作流前缀的 timing 汇总作业可在后续 attempt 重算而不算违规', () => {
+  const timingJob = (id, startedAt, runnerName) => ({
+    id,
+    name: 'rehearsal-release / timing',
+    status: 'completed',
+    conclusion: 'success',
+    runner_name: runnerName,
+    created_at: '2026-12-23T04:00:00Z',
+    started_at: startedAt,
+    completed_at: '2026-12-23T04:03:00Z',
+    steps: [],
+  });
+  const audit = auditReleaseAttempts([
+    { attempt: 1, jobs: [timingJob(1, '2026-12-23T04:01:00Z', 'runner-1')] },
+    { attempt: 2, jobs: [timingJob(2, '2026-12-23T04:10:00Z', 'runner-2')] },
+  ]);
+  assert.equal(audit.ok, true);
+  assert.equal(audit.events.find(event => event.attempt === 2).action, 'rerun-meta');
+});
+
 test('发布前验证清单冻结跨 attempt 作业并校验必需平台集合', async () => {
   const run = {
     id: 9200,
