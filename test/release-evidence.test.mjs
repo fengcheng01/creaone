@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { planCi } from '../scripts/ci-plan.mjs';
+import { computeStabilityFingerprint } from '../scripts/stability-fingerprint.mjs';
 import {
   EVIDENCE_SCHEMA_VERSION,
   selectReusableEvidence,
@@ -27,6 +29,28 @@ const ENVIRONMENT = {
 };
 const FINGERPRINT = { algorithm: 'sha256', scopeVersion: 1, value: '1'.repeat(64) };
 const FINGERPRINT_CHANGED = { ...FINGERPRINT, value: '2'.repeat(64) };
+
+test('稳定性指纹在仓库子目录内执行仍覆盖完整仓库路径', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-fingerprint-'));
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'qa-tmp', 'ci-evidence', 'linux-x64-full'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'lifecycle.ts'), 'export const value = 1;\n');
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'ci@example.invalid'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'CI'], { cwd: dir });
+    execFileSync('git', ['add', 'src/lifecycle.ts'], { cwd: dir });
+    execFileSync('git', ['commit', '-q', '-m', 'fixture'], { cwd: dir });
+    const root = computeStabilityFingerprint({ cwd: dir });
+    const nested = computeStabilityFingerprint({
+      cwd: join(dir, 'qa-tmp', 'ci-evidence', 'linux-x64-full'),
+    });
+    assert.equal(nested.value, root.value);
+    assert.deepEqual(nested.files.map(file => file.path), ['src/lifecycle.ts']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function evidence({
   sourceSha = SHA_A,

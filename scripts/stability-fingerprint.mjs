@@ -37,7 +37,7 @@ export function stabilityContentFingerprint(entries) {
 }
 
 export function gitTreeEntries(cwd = process.cwd(), revision = 'HEAD') {
-  const output = execFileSync('git', ['ls-tree', '-r', revision], {
+  const output = execFileSync('git', ['ls-tree', '-r', '--full-tree', revision], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
