@@ -312,6 +312,8 @@ test('SessionRouter 外部轮次未送达时不发布 skills_loaded，仅在 del
     native: { id: 'creaone-native', name: '内置', capabilities: {}, loop: { isActive: () => false, close: async () => {} } },
     registry: {
       get: id => (id === 'codex' ? fakeExternal : undefined),
+      resolveExecutable: () => process.execPath,
+      resolveExecutableAsync: async () => process.execPath,
       modelContextWindow: () => undefined,
       rememberContextWindow: () => {},
       close: async () => {},
