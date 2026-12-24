@@ -130,7 +130,7 @@ test("显式跳转优先于首个待审批自动选中，每次点击带新请�
     /if \(initialNodeId && awaitingApprovalNodes\.some\(node => node\.id === initialNodeId\)\) return initialNodeId;/
   );
   assert.match(source, /savingPromiseRef\.current/);
-  assert.match(source, /if \(savedOk && !dirtyRef\.current\)/);
+  assert.match(source, /if \(savedOk && !isDirtyNow\(\)\)/);
 });
 
 test("连线几何同时覆盖正向曲线与绕行回折曲线，且端口坐标严格对齐卡片边缘", () => {

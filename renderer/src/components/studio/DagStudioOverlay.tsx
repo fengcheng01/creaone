@@ -267,8 +267,21 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const [roles, setRoles] = useState<DagRolePreset[]>([]);
   const [modules, setModules] = useState<DagModule[]>([]);
   const [record, setRecord] = useState<DagWorkflowRecord | null>(null);
-  const [workflow, setWorkflow] = useState<DagWorkflow>(() => blankWorkflow());
-  const [baseline, setBaseline] = useState(() => JSON.stringify(workflow));
+  const [workflow, setWorkflowState] = useState<DagWorkflow>(() => blankWorkflow());
+  const workflowRef = useRef(workflow);
+  // 同步登记编辑，避免保存回调早于 React 提交渲染时读取到过期草稿。
+  const setWorkflow = useCallback((update: React.SetStateAction<DagWorkflow>) => {
+    const next = typeof update === "function" ? update(workflowRef.current) : update;
+    workflowRef.current = next;
+    setWorkflowState(next);
+  }, []);
+  const [baseline, setBaselineState] = useState(() => JSON.stringify(workflow));
+  const baselineRef = useRef(baseline);
+  const setBaseline = useCallback((next: string) => {
+    baselineRef.current = next;
+    setBaselineState(next);
+  }, []);
+  const isDirtyNow = useCallback(() => JSON.stringify(workflowRef.current) !== baselineRef.current, []);
   const dirty = useMemo(() => JSON.stringify(workflow) !== baseline, [workflow, baseline]);
   const [pending, setPending] = useState<Destination | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(workflow.nodes[0]?.id);
@@ -328,8 +341,6 @@ export const DagStudioOverlay: React.FC<Props> = ({
   panRef.current = pan;
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
-  const workflowRef = useRef(workflow);
-  workflowRef.current = workflow;
   const connectingRef = useRef(connecting);
   connectingRef.current = connecting;
   const lastApprovalAttentionRef = useRef("");
@@ -509,8 +520,6 @@ export const DagStudioOverlay: React.FC<Props> = ({
   };
 
   const savingPromiseRef = useRef<Promise<boolean> | null>(null);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
 
   const requestNavigation = (target: Destination) => {
     if (pending) {
@@ -522,7 +531,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       if (isCloseDestination(target) && typeof target === "object" && savingPromiseRef.current) {
         const pendingSave = savingPromiseRef.current;
         void pendingSave.then((savedOk) => {
-          if (savedOk && !dirtyRef.current) {
+          if (savedOk && !isDirtyNow()) {
             navigate(target);
           } else {
             target.afterCancel?.();
@@ -533,7 +542,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       if (isCloseDestination(target) && typeof target === "object") target.afterCancel?.();
       return;
     }
-    if (dirty) setPending(target);
+    if (isDirtyNow()) setPending(target);
     else navigate(target);
   };
 
@@ -582,7 +591,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
         return;
       }
       event.preventDefault();
-      if (dirty) setPending("close");
+      if (isDirtyNow()) setPending("close");
       else onClose();
     };
     const onKeyUp = (event: KeyboardEvent) => {
@@ -597,7 +606,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onWindowBlur);
     };
-  }, [onClose, pending, busy, dirty, tab, selectedEdgeId, workflow]);
+  }, [onClose, pending, busy, isDirtyNow, tab, selectedEdgeId, workflow]);
 
   const patchNode = (id: string, patch: Partial<DagNode>) => {
     setWorkflow(current => ({ ...current, nodes: current.nodes.map(node => node.id === id ? { ...node, ...patch } : node) }));
@@ -746,7 +755,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
     setEdgeTo("");
     setNotice(`已连接：${from?.title ?? fromId} → ${to?.title ?? toId}`);
     return true;
-  }, [evaluateConnection]);
+  }, [evaluateConnection, setWorkflow]);
 
   const addEdge = () => {
     connectNodes(edgeFrom, edgeTo);
@@ -814,8 +823,10 @@ export const DagStudioOverlay: React.FC<Props> = ({
   };
 
   const save = async (copy: boolean, destination?: Destination): Promise<boolean> => {
-    if (busy) return false;
-    if (!validation.ok) { setNotice("请先修复校验问题"); return false; }
+    if (busy || savingPromiseRef.current || deletingTemplate) return false;
+    const submitted = cloneWorkflow(workflowRef.current);
+    if (!validateDag(submitted).ok) { setNotice("请先修复校验问题"); return false; }
+    const submittedBaseline = JSON.stringify(submitted);
     setBusy(true);
     let resolveSaving!: (ok: boolean) => void;
     const savingPromise = new Promise<boolean>((resolve) => {
@@ -825,12 +836,20 @@ export const DagStudioOverlay: React.FC<Props> = ({
     let savedOk = false;
     try {
       const saved = record && !copy
-        ? await apiClient.updateDagTemplate(record.graphId, record.revision, workflow)
-        : await apiClient.saveDagTemplate(workflow);
+        ? await apiClient.updateDagTemplate(record.graphId, record.revision, submitted)
+        : await apiClient.saveDagTemplate(submitted);
       savedOk = true;
-      dirtyRef.current = false;
       setTemplates(current => [saved, ...current.filter(item => item.graphId !== saved.graphId)]);
+      if (JSON.stringify(workflowRef.current) !== submittedBaseline) {
+        // 服务端只保存了提交时的快照。推进版本和保存基线，但绝不能覆盖较新的草稿或自动离开。
+        setRecord(saved);
+        setBaseline(JSON.stringify(saved.workflow));
+        cancelPendingNavigation();
+        setNotice(`已保存 ${saved.workflow.name} · v${saved.revision}，保存期间的修改已保留${isDirtyNow() ? "（未保存）" : ""}`);
+        return true;
+      }
       if (destination) {
+        setBaseline(JSON.stringify(submitted));
         navigate(typeof destination === "object" && "graphId" in destination && destination.graphId === saved.graphId ? saved : destination);
         return true;
       }
@@ -850,7 +869,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
 
   const deleteSavedTemplate = async () => {
     const target = templateToDelete;
-    if (!target || deletingTemplate) return;
+    if (!target || deletingTemplate || busy || savingPromiseRef.current) return;
     setDeletingTemplate(true);
     try {
       await apiClient.deleteDagTemplate(target.graphId);
@@ -1539,7 +1558,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
                         <ChevronRight size={14} className="dag-row-arrow" />
                       </button>
                       {!BUILTIN_TEMPLATE_IDS.has(item.graphId) && <button type="button" className="dag-row-delete"
-                        title={`删除${item.workflow.name}`} aria-label={`删除模板 ${item.workflow.name}`}
+                        title={`删除${item.workflow.name}`} aria-label={`删除模板 ${item.workflow.name}`} disabled={busy || deletingTemplate}
                         onClick={() => setTemplateToDelete(item)}><Trash2 size={14} /></button>}
                     </div>
                   ))}
