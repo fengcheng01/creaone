@@ -2,10 +2,12 @@ import { ApiError } from '../shared/errors.ts';
 import type { FastshAccelerationStatus, Risk } from '../shared/contract.ts';
 import type { McpManager } from '../tools/mcp-manager.ts';
 import {
-  countFastshCommands, fastshReportedDurationMs, isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath,
-  parseFastshToolCall, resolveFastshCwd, type FastshRootConfiguration,
+  countFastshCommands, fastshKillConfirmed, fastshReportedDurationMs, isWindowsPathWithin, normalizeFastshInput,
+  normalizeWindowsPath, parseFastshRunResult, parseFastshToolCall, resolveFastshCwd, type FastshRootConfiguration,
 } from '../tools/fastsh-protocol.ts';
-import { assessShellCommand, fastshReadOnlyEligibility } from '../tools/shell-tool.ts';
+import {
+  assessShellCommand, fastshReadOnlyEligibility, usesReadOnlyGit, verifyGitRepositoryMetadata,
+} from '../tools/shell-tool.ts';
 import type { Store } from '../storage/db.ts';
 import { realHostPath } from '../platform/paths.ts';
 
@@ -17,6 +19,8 @@ export type FastshScope = {
   /** 明确的编码工作区根；个人空间的用户 HOME 必须传 null，不能被当作项目自动授权。 */
   workspaceRoot: string | null;
   worktreeRoot?: string;
+  /** 隔离 Worktree 对应的主仓库根，用于校验 gitdir/commondir；主工作区为空。 */
+  repoRoot?: string;
   protectedHome: string;
   sessionId?: string;
   turnId?: string;
@@ -212,8 +216,8 @@ export class FastshRuntime {
     if (!parsed.ok) {
       return {
         riskLevel: 'L3', commandOrPath: `${toolName}（fastsh 参数无法验证）`,
-        guardrail: 'force_confirm', allowSession: false,
-        guardrailReason: parsed.reason, commandCount: 0, normalizedInput: effective,
+        allowSession: false, blockedReason: `fastsh 参数与官方协议不匹配，调用已拒绝：${parsed.reason}`,
+        commandCount: 0, normalizedInput: effective,
       };
     }
     const call = parsed.call;
@@ -247,6 +251,7 @@ export class FastshRuntime {
     let guardrailReason: string | undefined;
     let blockedReason: string | undefined;
     let outsideWorkspace = false;
+    let gitCheckRequired = false;
     const descriptions: string[] = [];
     const resolvedCwds = new Map<number, string>();
     if (call.kind === 'run_batch') {
@@ -292,6 +297,7 @@ export class FastshRuntime {
         break;
       }
       const shell = assessShellCommand(unit.command, canonicalCwd, scope.protectedHome, scope.worktreeRoot);
+      if (shell.guardrail === 'none' && shell.riskLevel === 'L1' && usesReadOnlyGit(unit.command)) gitCheckRequired = true;
       descriptions.push(`${unit.label} @ ${canonicalCwd}: ${unit.command}`);
       outsideWorkspace ||= shell.outsideWorkspace;
       const rank: Record<Risk, number> = { L1: 1, L2: 2, L3: 3 };
@@ -308,6 +314,21 @@ export class FastshRuntime {
       // 用户 HOME 不是项目根：个人空间即使命令静态只读，也不能仅凭“只读”自动免审。
       if (!scope.workspaceRoot && risk === 'L1') risk = 'L2';
       if (call.kind === 'session' && risk === 'L1') risk = 'L2';
+    }
+    if (!blockedReason && gitCheckRequired) {
+      // 与原生只读 Git 查询共用仓库元数据检查；不通过时拒绝调用，而不是降级为审批。
+      const gitCwd = normalized?.cwd ?? canonicalWindowsPath(scope.cwd);
+      const worktreeRoot = scope.worktreeRoot ? canonicalWindowsPath(scope.worktreeRoot) : undefined;
+      const repoRoot = scope.repoRoot ? canonicalWindowsPath(scope.repoRoot) : undefined;
+      if (!gitCwd) blockedReason = 'Git 仓库根目录无法验证';
+      else {
+        try {
+          verifyGitRepositoryMetadata(gitCwd, scope.protectedHome,
+            worktreeRoot && repoRoot ? { worktreeRoot, repoRoot } : undefined);
+        } catch (error) {
+          blockedReason = error instanceof ApiError ? error.message : 'Git 仓库元数据未通过安全检查';
+        }
+      }
     }
     let normalizedInput = effective;
     const normalizesCwd = call.kind !== 'session' || call.action === 'start';
@@ -330,7 +351,7 @@ export class FastshRuntime {
       }
     }
     return {
-      riskLevel: risk,
+      riskLevel: blockedReason ? 'L3' : risk,
       commandOrPath: descriptions.length ? `fastsh ${descriptions.join(' ; ')}` : `fastsh ${toolName}`,
       ...(guardrail ? { guardrail } : {}),
       ...(guardrailReason ? { guardrailReason } : {}),
@@ -359,9 +380,23 @@ export class FastshRuntime {
     const projectRoot = canonicalWorktree ?? canonicalWorkspace;
     const compatibility = fastshReadOnlyEligibility(command, canonicalCwd, scope.protectedHome, canonicalWorktree);
     if (!compatibility.eligible) return { attempted: false as const, fallbackReason: compatibility.reason };
-    const providers = this.providersForScope({ ...scope, cwd: canonicalCwd });
-    const provider = providers.find(item => configuredRootAllows(item.root, canonicalCwd));
+    if (usesReadOnlyGit(command)) {
+      // 原生 L1 只读 Git 的元数据检查必须在自动路由前执行；未通过时交回原生终端（同样会拒绝）。
+      const canonicalRepo = scope.repoRoot ? canonicalWindowsPath(scope.repoRoot) : undefined;
+      try {
+        verifyGitRepositoryMetadata(projectRoot, scope.protectedHome,
+          canonicalWorktree && canonicalRepo ? { worktreeRoot: canonicalWorktree, repoRoot: canonicalRepo } : undefined);
+      } catch {
+        return { attempted: false as const, fallbackReason: 'Git 仓库元数据未通过安全检查，交回原生终端' };
+      }
+    }
+    const providers = this.providersForScope({ ...scope, cwd: canonicalCwd })
+      .filter(item => configuredRootAllows(item.root, canonicalCwd));
+    const provider = providers.find(item => item.riskLevel === 'L1');
     if (!provider) {
+      if (providers.length) {
+        return { attempted: false as const, fallbackReason: 'fastsh 服务风险等级不是 L1，交回原生终端执行' };
+      }
       const root = this.mcp.fastshProviders()[0]?.root;
       return { attempted: false as const, fallbackReason: root ? rootReason(root) : 'fastsh 当前不可用' };
     }
@@ -382,24 +417,32 @@ export class FastshRuntime {
       }
       throw error;
     }
-    const record = result as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
-    const text = (record.content ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('\n');
-    if (record.isError && /(?:^|\n)shell parse error:/iu.test(text)) {
+    const isError = (result as { isError?: boolean } | null)?.isError === true;
+    const parsed = parseFastshRunResult(result);
+    const text = parsed.text;
+    if (isError && /(?:^|\n)shell parse error:/iu.test(text)) {
       return { attempted: true as const, fallback: true as const, fallbackReason: 'fastsh 明确返回 shell parse error，命令未开始' };
     }
     const durationMs = fastshReportedDurationMs(result) ?? Date.now() - started;
-    const session = /still running as session (s\d+)/iu.exec(text)?.[1];
-    if (session) {
-      // 自动路由只接受可立即结束的短查询；若 fastsh 已把手尾转成会话，立刻终止，避免遗留进程。
-      void this.mcp.callFastsh(provider.serverId, 'session', { action: 'kill', id: session },
-        AbortSignal.timeout(5_000), { sessionId: scope.sessionId, turnId: scope.turnId, workspaceRoot: scope.workspaceRoot })
-        .catch(() => {});
+    let cleanupFailed = false;
+    if (parsed.sessionId) {
+      // 自动路由只接受可立即结束的短查询；若 fastsh 已把手尾转成会话，立即终止并等待清理回执。
+      try {
+        const killed = await this.mcp.callFastsh(provider.serverId, 'session', { action: 'kill', id: parsed.sessionId },
+          AbortSignal.timeout(5_000), { sessionId: scope.sessionId, turnId: scope.turnId, workspaceRoot: scope.workspaceRoot });
+        cleanupFailed = !fastshKillConfirmed(killed, parsed.sessionId);
+      } catch {
+        cleanupFailed = true;
+      }
     }
     return {
       attempted: true as const, fallback: false as const,
       output: {
-        stdout: text, stderr: '', exitCode: record.isError ? 1 : 0, signal: null,
-        timedOut: false, truncated: false,
+        stdout: cleanupFailed && parsed.sessionId
+          ? `${text}\n[creaone: fastsh session ${parsed.sessionId} 未确认终止，请在 fastsh 中检查]`
+          : text,
+        stderr: '', exitCode: parsed.exitCode, signal: null,
+        timedOut: parsed.timedOut, truncated: parsed.truncated,
       },
       execution: { backend: 'fastsh' as const, durationMs, commandCount: 1 },
     };

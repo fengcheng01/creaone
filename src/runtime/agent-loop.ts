@@ -1678,6 +1678,7 @@ export class AgentLoop {
         async input => {
           const routed = this.fastsh?.executeReadOnlyShell(input.command, input.timeoutMs ?? 15_000, {
             cwd: shellRoot, workspaceRoot: root, ...(worktreeRoot ? { worktreeRoot } : {}),
+            ...(worker?.repoRoot ? { repoRoot: worker.repoRoot } : {}),
             protectedHome: this.snapshots.home, sessionId: session.id, turnId,
           }, signal);
           const result = routed ? await routed : { attempted: false as const, fallbackReason: '' };
@@ -1901,6 +1902,7 @@ export class AgentLoop {
               fastsh: this.fastsh,
               fastshScope: {
                 cwd: shellRoot, workspaceRoot: root, ...(worktreeRoot ? { worktreeRoot } : {}),
+                ...(worker?.repoRoot ? { repoRoot: worker.repoRoot } : {}),
                 protectedHome: this.snapshots.home, sessionId: session.id, turnId,
               },
             } : undefined),

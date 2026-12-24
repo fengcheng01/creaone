@@ -443,11 +443,16 @@ export function countFastshCommands(call: ParsedFastshCall): number {
   return call.action === 'start' ? 1 : 0;
 }
 
+/** 提取 fastsh MCP 结果中的正文文本。 */
+export function fastshResultText(result: unknown): string {
+  const content = (result as { content?: Array<{ type?: string; text?: string }> } | null)?.content;
+  if (!Array.isArray(content)) return '';
+  return content.filter(item => item?.type === 'text').map(item => item.text ?? '').join('\n');
+}
+
 /** fastsh 在每次工具结果尾部报告内部执行耗时；取最后一个标记以覆盖批量的汇总行。 */
 export function fastshReportedDurationMs(result: unknown): number | undefined {
-  const content = (result as { content?: Array<{ type?: string; text?: string }> } | null)?.content;
-  if (!Array.isArray(content)) return undefined;
-  const text = content.filter(item => item?.type === 'text').map(item => item.text ?? '').join('\n');
+  const text = fastshResultText(result);
   let duration: number | undefined;
   for (const match of text.matchAll(/\[(\d+(?:\.\d+)?)ms\s+·/giu)) {
     duration = Math.round(Number(match[1]));
@@ -459,9 +464,7 @@ export function fastshReportedDurationMs(result: unknown): number | undefined {
 export function fastshBatchOutcome(result: unknown): {
   totalCount: number; failedCount: number; skippedCount: number;
 } | undefined {
-  const content = (result as { content?: Array<{ type?: string; text?: string }> } | null)?.content;
-  if (!Array.isArray(content)) return undefined;
-  const text = content.filter(item => item?.type === 'text').map(item => item.text ?? '').join('\n');
+  const text = fastshResultText(result);
   const matches = [...text.matchAll(/\[(\d+(?:\.\d+)?)ms\s+·\s+(\d+)\s+jobs([^\]]*)\]/giu)];
   const match = matches.at(-1);
   if (!match) return undefined;
@@ -471,4 +474,52 @@ export function fastshBatchOutcome(result: unknown): {
     failedCount: Number(/(?:^|\s·\s)(\d+)\s+failed(?=\s·|$)/iu.exec(tail)?.[1] ?? 0),
     skippedCount: Number(/(?:^|\s·\s)(\d+)\s+skipped(?=\s·|$)/iu.exec(tail)?.[1] ?? 0),
   };
+}
+
+/** 输出被截断、裁剪或转存到溢出文件时 fastsh 会写入的标记。 */
+const fastshTruncatedMarker =
+  /\[(?:truncated|showing lines|capped:|batch output capped|output capped|full (?:output|batch) saved to:|slice output truncated)/iu;
+
+/**
+ * 按官方 v2.x 回执解析 run 结果：
+ * - 尾部 `[<ms>ms · ... · exit N]` 给出真实退出码；`isError=false` 也可能是 `rg` 无匹配的 exit 1。
+ * - `timed out` 表示被超时终止，此时不伪造退出码。
+ * - `still running as session sN` 表示命令被转交为后台会话，本次调用未完成。
+ * - 无法确认的状态一律保留为 null / 未知，不默认成功。
+ */
+export function parseFastshRunResult(result: unknown): {
+  text: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  truncated: boolean;
+  sessionId?: string;
+} {
+  const text = fastshResultText(result);
+  const isError = (result as { isError?: boolean } | null)?.isError === true;
+  const sessionId = /still running as session (s\d+)\b/iu.exec(text)?.[1];
+  const truncated = fastshTruncatedMarker.test(text);
+  let footer: string | undefined;
+  for (const match of text.matchAll(/\[\d+(?:\.\d+)?ms\s+·([^\]]*)\]/gu)) footer = match[1].trim();
+  const timedOutFooter = footer !== undefined && /(?:^|\s·\s)timed out(?=\s·|$)/u.test(footer);
+  const exit = footer !== undefined ? /(?:^|\s·\s)exit (\d+)(?=\s·|$)/u.exec(footer) : undefined;
+  const errorFooter = footer !== undefined && /(?:^|\s·\s)error(?=\s·|$)/u.test(footer);
+  let exitCode: number | null;
+  if (exit) exitCode = Number(exit[1]);
+  else if (timedOutFooter || sessionId || isError) exitCode = null;
+  else if (footer !== undefined && !errorFooter) exitCode = 0;
+  else exitCode = null;
+  return {
+    text, exitCode, timedOut: timedOutFooter || Boolean(sessionId), truncated,
+    ...(sessionId ? { sessionId } : {}),
+  };
+}
+
+/** 官方 session kill 回执包含 `session <id> (pid N) killed` 或 `[<ms>ms · session <id> killed...]`。 */
+export function fastshKillConfirmed(result: unknown, sessionId: string): boolean {
+  if (!/^s\d+$/u.test(sessionId)) return false;
+  const text = fastshResultText(result);
+  const head = new RegExp(`^session ${sessionId}\\b[^\\n]*\\bkilled\\b`, 'mu');
+  const notKilled = new RegExp(`^session ${sessionId}\\b[^\\n]*\\bnot killed\\b`, 'mu');
+  const footer = new RegExp(`\\[\\d+(?:\\.\\d+)?ms\\s+·\\s+session ${sessionId} killed(?:\\s·[^\\]]*)?\\]`, 'u');
+  return (head.test(text) && !notKilled.test(text)) || footer.test(text);
 }

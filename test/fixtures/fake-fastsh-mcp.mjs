@@ -104,22 +104,40 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     if (command.includes('__SLOW_SESSION__')) {
       return { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1 after 1.0 s\n[3ms · error]' }] };
     }
+    if (command.includes('__TIMED_OUT__')) {
+      return { isError: true, content: [{ type: 'text', text: 'partial output\n[5001ms · external · timed out]' }] };
+    }
+    if (command.includes('__TRUNCATED__')) {
+      return { isError: false, content: [{ type: 'text', text: 'many lines\n[full output saved to: C:\\Temp\\fastsh-out.txt]\n[12ms · built-in]' }] };
+    }
+    if (command.includes('__MISS__')) {
+      return { isError: false, content: [{ type: 'text', text: '[12ms · built-in · exit 1]' }] };
+    }
     if (command.includes('__PARTIAL_BATCH__')) {
       return { isError: false, content: [{ type: 'text', text: '#1 ok\n#2 failed\n[57ms · partial]' }] };
     }
     return { isError: false, content: [{ type: 'text', text: 'ok\n[12ms · ok]' }] };
   }
   if (params.name === 'run_batch') {
+    const cmds = Array.isArray(params.arguments?.cmds) ? params.arguments.cmds : [];
+    if (cmds.some(cmd => String(cmd).includes('__SLOW_BATCH__'))) {
+      return { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running: #1 as session s2, #2 as session s4 after 2.0 s\n[9ms · 2 jobs]' }] };
+    }
     return { isError: false, content: [{ type: 'text', text: '=== [1] rg needle src ===\n#1 ok\n[8ms · built-in]\n\n'
       + '=== [2] jq . data.json ===\n#2 failed\n[11ms · built-in · exit 1]\n\n'
       + '[57ms · 2 jobs · 2 built-in · 1 failed]' }] };
   }
   if (params.name === 'session') {
     if (params.arguments?.action === 'start') {
-      return { content: [{ type: 'text', text: 'session s9 started (pid 123)\n[5ms · ok]' }] };
+      const id = String(params.arguments?.id ?? 's9');
+      return { content: [{ type: 'text', text: `session ${id} started (pid 123)\n[5ms · ok]` }] };
     }
     if (params.arguments?.action === 'kill') {
-      return { content: [{ type: 'text', text: 'session s9 (pid 123) killed\n[6ms · session s9 killed]' }] };
+      const id = String(params.arguments?.id ?? 's9');
+      if (mode().killConfirmed === false) {
+        return { content: [{ type: 'text', text: `session ${id} (pid 123) not killed\n[6ms · session ${id} · still ending]` }] };
+      }
+      return { content: [{ type: 'text', text: `session ${id} (pid 123) killed\n[6ms · session ${id} killed]` }] };
     }
     return { content: [{ type: 'text', text: 'session output\n[7ms · ok]' }] };
   }

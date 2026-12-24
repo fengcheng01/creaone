@@ -45,12 +45,24 @@ function mcpCommandTexts(input: unknown) {
 }
 
 function unverifiedFastshCall(toolName: string, input: unknown) {
+  // 名称本身带 fastsh 语义时始终按未验证终端调用处理。
+  if (/fastsh/iu.test(toolName)) return true;
   const exact = toolName.toLowerCase().split(/[.:/]/u).at(-1);
-  if (exact === 'run_batch' || exact === 'session') return true;
-  if (exact !== 'run' || !input || typeof input !== 'object' || Array.isArray(input)) return false;
-  // 普通 `run` MCP 可能承载工作流。只有出现命令参数，或带 fastsh 常见参数时才按终端调用处理。
-  return Object.keys(input as Record<string, unknown>).some(key =>
-    /^(?:cmd|cwd|timeout_ms|compact|max_output_bytes)$/iu.test(key));
+  if (exact !== 'run' && exact !== 'run_batch' && exact !== 'session') return false;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const args = input as Record<string, unknown>;
+  const keys = Object.keys(args);
+  const hasAny = (pattern: RegExp) => keys.some(key => pattern.test(key));
+  // 普通 `run` / `run_batch` MCP 可能承载工作流；只有出现命令或 fastsh 常见参数时才按终端调用处理。
+  if (exact === 'run') return hasAny(/^(?:cmd|cwd|timeout_ms|compact|max_output_bytes)$/iu);
+  if (exact === 'run_batch') {
+    return hasAny(/^(?:cmds|jobs|cwd|timeout_ms|max_concurrency|max_output_bytes|compact|fail_fast)$/iu);
+  }
+  // `session` 很常见：只有带终端会话字段，或 action 属于 fastsh 官方动作且指明会话 id 时才升级；
+  // 普通 MCP 的会话查询（例如只做 list）保持原有风险等级。
+  if (hasAny(/^(?:cmd|cwd|input|wait_for|wait_ms|timeout_ms|max_output_bytes)$/iu)) return true;
+  const action = typeof args.action === 'string' ? args.action : undefined;
+  return action !== undefined && ['start', 'read', 'write', 'kill'].includes(action) && hasAny(/^id$/iu);
 }
 
 export function assessRemoteMcp(rawName: string, riskLevel: Risk, commandOrPath: string, input: unknown,

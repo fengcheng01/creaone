@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,11 +14,12 @@ import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import {
-  countFastshCommands, extractFastshRootConfiguration, fastshBatchOutcome, fastshReportedDurationMs, identifyFastshTools,
-  isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath, parseFastshToolCall,
+  countFastshCommands, extractFastshRootConfiguration, fastshBatchOutcome, fastshKillConfirmed, fastshReportedDurationMs,
+  identifyFastshTools, isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath, parseFastshRunResult,
+  parseFastshToolCall,
 } from '../src/tools/fastsh-protocol.ts';
 import { McpManager } from '../src/tools/mcp-manager.ts';
-import { fastshReadOnlyEligibility } from '../src/tools/shell-tool.ts';
+import { fastshReadOnlyEligibility, runShell, verifyGitRepositoryMetadata } from '../src/tools/shell-tool.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-fastsh-mcp.mjs', import.meta.url));
 const workspace = String.raw`C:\Dev Space\仓库 A`;
@@ -76,14 +77,14 @@ async function eventually(check, timeout = 8000) {
   }
 }
 
-function fakeProvider(root = { kind: 'none' }) {
-  return { serverId: 'fastsh-test', serverName: '与 fastsh 名称无关', root, tools: officialTools() };
+function fakeProvider(root = { kind: 'none' }, riskLevel = 'L1') {
+  return { serverId: 'fastsh-test', serverName: '与 fastsh 名称无关', riskLevel, root, tools: officialTools() };
 }
 
 function mockRuntime(options = {}) {
   let enabled = options.enabled ?? true;
   const calls = [];
-  const providers = options.providers ?? [fakeProvider(options.root)];
+  const providers = options.providers ?? [fakeProvider(options.root, options.riskLevel)];
   const resultFor = options.call ?? (async (serverId, toolName, args) => ({
     content: [{ type: 'text', text: `${toolName} ok\n[12ms · ok]` }],
   }));
@@ -416,18 +417,35 @@ test('解析失败回退一次；超时或执行状态不明确时绝不重试',
   assert.equal(cancelled.calls.length, 1);
 });
 
-test('自动查询意外转成后台 session 时立即 kill，并保留原执行失败结果', async () => {
+test('自动查询意外转成后台 session 时等待官方 kill 回执，未确认清理时明确提示', async () => {
+  let killFinished = false;
   const mock = mockRuntime({
-    call: async (serverId, toolName) => toolName === 'run'
-      ? { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1' }] }
-      : { isError: false, content: [{ type: 'text', text: 'killed' }] },
+    call: async (serverId, toolName) => {
+      if (toolName === 'run') {
+        return { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1 after 1.0 s\n[3ms · external · still running as session s1]' }] };
+      }
+      await delay(10);
+      killFinished = true;
+      return { isError: false, content: [{ type: 'text', text: 'session s1 (pid 123) killed\n[6ms · session s1 killed]' }] };
+    },
   });
   const result = await mock.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), new AbortController().signal);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(result.output.exitCode, 1);
+  assert.equal(killFinished, true);
+  assert.equal(result.output.exitCode, null);
+  assert.equal(result.output.timedOut, true);
+  assert.doesNotMatch(result.output.stdout, /未确认终止/u);
   assert.equal(mock.calls[0].toolName, 'run');
   assert.equal(mock.calls[1].toolName, 'session');
   assert.deepEqual(mock.calls[1].args, { action: 'kill', id: 's1' });
+
+  const unconfirmed = mockRuntime({
+    call: async (serverId, toolName) => toolName === 'run'
+      ? { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1 after 1.0 s' }] }
+      : { isError: false, content: [{ type: 'text', text: 'session s1 (pid 123) not killed\n[6ms · session s1 · still ending]' }] },
+  });
+  const held = await unconfirmed.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), new AbortController().signal);
+  assert.equal(held.output.exitCode, null);
+  assert.match(held.output.stdout, /未确认终止/u);
 });
 
 test('MCP 管理器复用单连接发现官方 schema，按 Windows/开关/项目/root 门控并动态刷新身份', { timeout: 20_000 }, async t => {
@@ -582,4 +600,270 @@ test('第三方 MCP 共享调用复用审批、规范化 cwd，并记录可区�
   assert.equal(audit.payload.execution.skippedCount, 0);
   assert.match(audit.payload.summary, /2 条命令 · 1 项失败/u);
   assert.match(hostTools.fastshGuidance(context), /run_batch/u);
+});
+
+test('fastsh 参数越界或含未知字段时评估阶段直接拒绝，不退化为普通审批', () => {
+  const mock = mockRuntime();
+  const base = scope();
+  const assess = input => assessRemoteMcp('run', 'L1', 'remote target', input, base.cwd, base.protectedHome,
+    { fastsh: mock.runtime, fastshScope: base });
+
+  for (const input of [
+    { cmd: 'rg needle src', timeout_ms: 999_999_999 },
+    { cmd: 'rg needle src', unknown: true },
+    { cmd: 'format C:', timeout_ms: -1 },
+  ]) {
+    const blocked = assess(input);
+    assert.match(blocked.blockedReason ?? '', /参数与官方协议不匹配/u);
+    assert.equal(blocked.riskLevel, 'L3');
+  }
+  const invalidCwd = assess({ cmd: 'rg needle src', cwd: 'C:relative' });
+  assert.match(invalidCwd.blockedReason ?? '', /cwd 无法验证/u);
+  assert.equal(invalidCwd.riskLevel, 'L3');
+  const sessionBlocked = assessRemoteMcp('session', 'L1', 'remote target',
+    { action: 'read', id: 's9', wait_ms: 999_999_999 }, base.cwd, base.protectedHome,
+    { fastsh: mock.runtime, fastshScope: base });
+  assert.match(sessionBlocked.blockedReason ?? '', /参数与官方协议不匹配/u);
+});
+
+test('McpManager 在发送前再次拒绝非法 fastsh 参数与越权 session，不触达服务', { timeout: 20_000 }, async t => {
+  const { home, store, host, manager } = setupManager(t);
+  const { server, state } = configureFakeFastsh(store, host, home);
+  const context = { sessionId: 'owner-a', turnId: 'turn-a', workspaceRoot: workspace };
+  await manager.tools(AbortSignal.timeout(8000), context);
+  await eventually(() => manager.fastshProviders().length === 1);
+  const signal = AbortSignal.timeout(5000);
+
+  await assert.rejects(manager.callFastsh(server.id, 'run',
+    { cmd: 'rg needle src', cwd: workspace, timeout_ms: 999_999_999 }, signal, context),
+  error => error instanceof ApiError && error.code === 40301);
+  await assert.rejects(manager.callFastsh(server.id, 'run',
+    { cmd: 'format C:', cwd: workspace, extra: 'bypass' }, signal, context),
+  error => error instanceof ApiError && error.code === 40301);
+  await assert.rejects(manager.callFastsh(server.id, 'session',
+    { action: 'read', id: 's9', wait_ms: 999_999_999 }, signal, context),
+  error => error instanceof ApiError && error.code === 40301);
+  assert.deepEqual(loggedCalls(state), []);
+
+  // 无 sessionId 的上下文也不能读取不属于它的会话（包括 list 不得泄露全局会话）。
+  await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id: 's9' }, signal,
+    { turnId: 'turn-a', workspaceRoot: workspace }), error => error instanceof ApiError && error.code === 40301);
+  const empty = await manager.callFastsh(server.id, 'session', { action: 'list' }, signal,
+    { turnId: 'turn-a', workspaceRoot: workspace });
+  assert.match(empty.content[0].text, /0 个由当前轮次拥有的会话/u);
+  await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id: 's9' }, signal),
+    error => error instanceof ApiError && error.code === 40301);
+  const noContextList = await manager.callFastsh(server.id, 'session', { action: 'list' }, signal);
+  assert.match(noContextList.content[0].text, /0 个由当前轮次拥有的会话/u);
+  assert.deepEqual(loggedCalls(state), []);
+});
+
+test('自动路由仅使用 L1 fastsh 服务；L2/L3 立即交回原生终端且不调用 MCP', async () => {
+  const signal = new AbortController().signal;
+  for (const riskLevel of ['L2', 'L3']) {
+    const mock = mockRuntime({ riskLevel });
+    const result = await mock.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
+    assert.equal(result.attempted, false);
+    assert.match(result.fallbackReason, /风险等级/u);
+    assert.equal(mock.calls.length, 0);
+  }
+  const l1 = mockRuntime({ riskLevel: 'L1' });
+  const ok = await l1.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
+  assert.equal(ok.attempted, true);
+  assert.equal(ok.fallback, false);
+});
+
+test('fastsh 自动路由与显式只读 Git 查询复用原生仓库元数据检查', async () => {
+  const signal = new AbortController().signal;
+  const worktree = String.raw`C:\Worktrees\feature`;
+  const worktreeScope = scope({
+    cwd: worktree, workspaceRoot: worktree, worktreeRoot: worktree, repoRoot: String.raw`C:\Repo`,
+  });
+  const mock = mockRuntime();
+  const routed = await mock.runtime.executeReadOnlyShell('git status --short', 5000, worktreeScope, signal);
+  assert.equal(routed.attempted, false);
+  assert.match(routed.fallbackReason, /Git 仓库元数据/u);
+  assert.equal(mock.calls.length, 0);
+
+  const assessed = assessRemoteMcp('run', 'L1', 'remote target', { cmd: 'git status --short' },
+    worktree, homeDirectory, { fastsh: mock.runtime, fastshScope: worktreeScope });
+  assert.match(assessed.blockedReason ?? '', /Git 元数据|工作空间路径未授权/u);
+  assert.equal(mock.calls.length, 0);
+
+  // 真实临时仓库：危险或越界的 .git 配置被拒绝，普通仓库通过；原生 runShell 同样拒绝。
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-fastsh-git-')));
+  const repo = join(base, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  const protectedHome = join(base, 'protected-home');
+  try {
+    writeFileSync(join(repo, '.git', 'config'),
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tsshCommand = evil.exe\n');
+    assert.throws(() => verifyGitRepositoryMetadata(repo, protectedHome), error =>
+      error instanceof ApiError && error.code === 40301);
+    await assert.rejects(runShell({ command: 'git status', timeoutMs: 5000 }, repo, protectedHome, undefined, signal),
+      error => error instanceof ApiError && error.code === 40301);
+
+    writeFileSync(join(repo, '.git', 'config'),
+      '[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote "origin"]\n\turl = https://example.com/repo.git\n');
+    assert.ok(verifyGitRepositoryMetadata(repo, protectedHome).ceilingDirectory);
+
+    writeFileSync(join(repo, '.git', 'config'), '[include]\n\tpath = ../../outside.gitconfig\n');
+    assert.throws(() => verifyGitRepositoryMetadata(repo, protectedHome), error =>
+      error instanceof ApiError && error.code === 40301);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('MCP Manager 登记 run 与 run_batch 转出的会话，仅在确认 kill 回执后移除', { timeout: 25_000 }, async t => {
+  const { home, store, host, manager } = setupManager(t);
+  const { server, mode, state } = configureFakeFastsh(store, host, home);
+  const context = { sessionId: 'owner-a', turnId: 'turn-a', workspaceRoot: workspace };
+  const other = { sessionId: 'owner-b', turnId: 'turn-b', workspaceRoot: workspace };
+  await manager.tools(AbortSignal.timeout(8000), context);
+  await eventually(() => manager.fastshProviders().length === 1);
+  const signal = AbortSignal.timeout(5000);
+
+  const run = await manager.callFastsh(server.id, 'run',
+    { cmd: 'rg __SLOW_SESSION__ src', cwd: workspace }, signal, context);
+  assert.match(run.content[0].text, /still running as session s1/u);
+  const read = await manager.callFastsh(server.id, 'session', { action: 'read', id: 's1' }, signal, context);
+  assert.match(read.content[0].text, /session output/u);
+  await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id: 's1' }, signal, other),
+    error => error instanceof ApiError && error.code === 40301);
+  await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'kill', id: 's1' }, signal, other),
+    error => error instanceof ApiError && error.code === 40301);
+
+  await manager.releaseFastshTurn('owner-a', 'turn-a');
+  assert.ok(loggedCalls(state).some(call => call.name === 'session' && call.arguments.action === 'kill' &&
+    call.arguments.id === 's1'));
+  await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id: 's1' }, signal, context),
+    error => error instanceof ApiError && error.code === 40301);
+
+  const batch = await manager.callFastsh(server.id, 'run_batch',
+    { cmds: ['rg __SLOW_BATCH__ a.txt', 'jq . data.json'], cwd: workspace }, signal, context);
+  assert.match(batch.content[0].text, /#1 as session s2/u);
+  assert.match(batch.content[0].text, /#2 as session s4/u);
+  for (const id of ['s2', 's4']) {
+    const result = await manager.callFastsh(server.id, 'session', { action: 'read', id }, signal, context);
+    assert.match(result.content[0].text, /session output/u);
+    await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id }, signal, other),
+      error => error instanceof ApiError && error.code === 40301);
+  }
+
+  // kill 回执未确认时保留归属记录，下一轮 release 仍会再次发送 kill。
+  writeFileSync(mode, JSON.stringify({ spoof: false, killConfirmed: false }));
+  await manager.releaseFastshTurn('owner-a', 'turn-a');
+  const killsAfterFirst = loggedCalls(state).filter(call => call.name === 'session' && call.arguments.action === 'kill');
+  assert.deepEqual(killsAfterFirst.map(call => call.arguments.id).sort(), ['s1', 's2', 's4']);
+  const retained = await manager.callFastsh(server.id, 'session', { action: 'read', id: 's2' }, signal, context);
+  assert.match(retained.content[0].text, /session output/u);
+
+  writeFileSync(mode, JSON.stringify({ spoof: false, killConfirmed: true }));
+  await manager.releaseFastshTurn('owner-a', 'turn-a');
+  const allKills = loggedCalls(state).filter(call => call.name === 'session' && call.arguments.action === 'kill');
+  assert.equal(allKills.filter(call => call.arguments.id === 's2').length, 2);
+  assert.equal(allKills.filter(call => call.arguments.id === 's4').length, 2);
+  for (const id of ['s2', 's4']) {
+    await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id }, signal, context),
+      error => error instanceof ApiError && error.code === 40301);
+  }
+});
+
+test('普通 MCP 的 session/run 工具不被当作 fastsh 升级，带终端语义的调用仍强制确认', () => {
+  const plainList = assessRemoteMcp('session', 'L1', 'remote target', { action: 'list' }, workspace, homeDirectory);
+  assert.equal(plainList.riskLevel, 'L1');
+  assert.equal(plainList.guardrail, undefined);
+  const plainGet = assessRemoteMcp('session', 'L1', 'remote target', { action: 'get', id: 'other' }, workspace, homeDirectory);
+  assert.equal(plainGet.riskLevel, 'L1');
+
+  const fastshRead = assessRemoteMcp('session', 'L1', 'remote target', { action: 'read', id: 's3' }, workspace, homeDirectory);
+  assert.equal(fastshRead.riskLevel, 'L3');
+  assert.equal(fastshRead.guardrail, 'force_confirm');
+  const fastshStart = assessRemoteMcp('session', 'L1', 'remote target', { action: 'start', cmd: 'echo hi' }, workspace, homeDirectory);
+  assert.equal(fastshStart.riskLevel, 'L3');
+  assert.equal(fastshStart.guardrail, 'force_confirm');
+  const named = assessRemoteMcp('fastsh_session', 'L1', 'remote target', { action: 'list' }, workspace, homeDirectory);
+  assert.equal(named.riskLevel, 'L3');
+  assert.equal(named.guardrail, 'force_confirm');
+  const plainBatch = assessRemoteMcp('run_batch', 'L1', 'remote target', { workflowId: 'w1' }, workspace, homeDirectory);
+  assert.equal(plainBatch.riskLevel, 'L1');
+});
+
+test('fastsh run 结果按官方回执解析退出码、超时与截断，无法确认时不伪造成功', async () => {
+  const runText = text => ({ isError: false, content: [{ type: 'text', text }] });
+  const miss = parseFastshRunResult(runText('[12ms · built-in · exit 1]'));
+  assert.equal(miss.exitCode, 1);
+  assert.equal(miss.timedOut, false);
+  assert.equal(miss.truncated, false);
+
+  const success = parseFastshRunResult(runText('ok\n[12ms · built-in]'));
+  assert.equal(success.exitCode, 0);
+
+  const timedOut = parseFastshRunResult(runText('partial\n[5001ms · external · timed out]'));
+  assert.equal(timedOut.timedOut, true);
+  assert.equal(timedOut.exitCode, null);
+
+  const spilled = parseFastshRunResult(runText('many lines\n[full output saved to: C:\\Temp\\out.txt]\n[12ms · built-in]'));
+  assert.equal(spilled.truncated, true);
+  assert.equal(spilled.exitCode, 0);
+  const capped = parseFastshRunResult(runText('... [output capped: 900 bytes total, 100 bytes omitted] ...\n[12ms · built-in]'));
+  assert.equal(capped.truncated, true);
+  const truncated = parseFastshRunResult(runText('x\n[truncated at line 10/20 (+10 more lines)]\n[12ms · built-in]'));
+  assert.equal(truncated.truncated, true);
+  const batchSpill = parseFastshRunResult(runText('[batch output capped at 400B from 900B, 12 lines · file: C:\\Temp\\b.txt]\n[12ms · 2 jobs]'));
+  assert.equal(batchSpill.truncated, true);
+
+  const unknown = parseFastshRunResult(runText('ok'));
+  assert.equal(unknown.exitCode, null);
+  const errorFooter = parseFastshRunResult(runText('boom\n[2ms · error]'));
+  assert.equal(errorFooter.exitCode, null);
+  const handedOver = parseFastshRunResult({ isError: true, content: [{ type: 'text', text: 'still running as session s1 after 1.0 s' }] });
+  assert.equal(handedOver.sessionId, 's1');
+  assert.equal(handedOver.timedOut, true);
+  assert.equal(handedOver.exitCode, null);
+
+  assert.equal(fastshKillConfirmed({ content: [{ type: 'text', text: 'session s1 (pid 123) killed\n[6ms · session s1 killed]' }] }, 's1'), true);
+  assert.equal(fastshKillConfirmed({ content: [{ type: 'text', text: 'session s1 (pid 123) not killed\n[6ms · session s1 · still ending]' }] }, 's1'), false);
+  assert.equal(fastshKillConfirmed({ content: [{ type: 'text', text: 'session s1 (pid 123) killed' }] }, 's2'), false);
+
+  const signal = new AbortController().signal;
+  const missRuntime = mockRuntime({ call: async () => runText('[12ms · built-in · exit 1]') });
+  const missResult = await missRuntime.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
+  assert.equal(missResult.output.exitCode, 1);
+  assert.equal(missResult.output.timedOut, false);
+
+  const timeoutRuntime = mockRuntime({ call: async () => ({ isError: true, content: [{ type: 'text', text: 'partial\n[5001ms · external · timed out]' }] }) });
+  const timeoutResult = await timeoutRuntime.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
+  assert.equal(timeoutResult.output.timedOut, true);
+  assert.equal(timeoutResult.output.exitCode, null);
+
+  const truncatedRuntime = mockRuntime({ call: async () =>
+    runText('many lines\n[full output saved to: C:\\Temp\\out.txt]\n[12ms · built-in]') });
+  const truncatedResult = await truncatedRuntime.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
+  assert.equal(truncatedResult.output.truncated, true);
+  assert.equal(truncatedResult.output.exitCode, 0);
+});
+
+test('真实 McpManager 集成：自动路由转出的 session 被登记并确认清理', { timeout: 20_000 }, async t => {
+  const { home, store, host, manager } = setupManager(t);
+  const { state } = configureFakeFastsh(store, host, home);
+  const runtime = new FastshRuntime({ mcp: manager, store, platform: 'win32' });
+  const context = { sessionId: 'session-a', turnId: 'turn-a', workspaceRoot: workspace };
+  await manager.tools(AbortSignal.timeout(8000), context);
+  await eventually(() => manager.fastshProviders().length === 1);
+
+  const result = await runtime.executeReadOnlyShell('rg __SLOW_SESSION__ src', 5000, scope(), new AbortController().signal);
+  assert.equal(result.attempted, true);
+  assert.equal(result.output.exitCode, null);
+  assert.equal(result.output.timedOut, true);
+  assert.doesNotMatch(result.output.stdout, /未确认终止/u);
+  const calls = loggedCalls(state);
+  assert.equal(calls.filter(call => call.name === 'run').length, 1);
+  const kill = calls.find(call => call.name === 'session' && call.arguments.action === 'kill');
+  assert.ok(kill);
+  assert.equal(kill.arguments.id, 's1');
+  const serverId = manager.fastshProviders()[0].serverId;
+  await assert.rejects(manager.callFastsh(serverId, 'session', { action: 'read', id: 's1' },
+    AbortSignal.timeout(5000), context), error => error instanceof ApiError && error.code === 40301);
 });

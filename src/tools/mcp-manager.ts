@@ -6,15 +6,15 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ToolListChangedNotificationSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { VERSION } from '../shared/contract.ts';
-import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer } from '../shared/contract.ts';
+import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { isEnablingManualIdeaMcp } from '../integrations/idea/detection.ts';
 import { IDEA_BUILTIN_MCP_ID } from '../integrations/idea/types.ts';
 import {
-  extractFastshRootConfiguration, identifyFastshTools, isWindowsPathWithin, normalizeFastshInput,
-  normalizeWindowsPath, parseFastshToolCall,
-  type FastshRootConfiguration, type FastshToolDefinition,
+  extractFastshRootConfiguration, fastshKillConfirmed, fastshResultText, identifyFastshTools, isWindowsPathWithin,
+  normalizeFastshInput, normalizeWindowsPath, parseFastshToolCall,
+  type FastshRootConfiguration, type FastshToolDefinition, type ParsedFastshCall,
 } from './fastsh-protocol.ts';
 
 const cacheMs = 5 * 60_000;
@@ -180,6 +180,7 @@ export interface McpToolContext {
 export type FastshMcpProvider = {
   serverId: string;
   serverName: string;
+  riskLevel: Risk;
   root: FastshRootConfiguration;
   tools: FastshToolDefinition[];
 };
@@ -268,7 +269,7 @@ export class McpManager {
   private readonly queue: Array<() => void> = [];
   private readonly identifiedFastsh = new Set<string>();
   private readonly fastshSessions = new Map<string, {
-    owner: string; serverId: string; sessionId: string; cwd: string; startedAt: number;
+    owner: string; serverId: string; sessionId: string; cwd: string; startedAt: number; context: McpToolContext;
   }>();
 
   constructor(store: Store, host: HostBridge, options: DiscoveryOptions = {}) {
@@ -336,8 +337,7 @@ export class McpManager {
   }
 
   private resultText(result: unknown) {
-    const content = (result as { content?: Array<{ type?: string; text?: string }> } | null)?.content;
-    return Array.isArray(content) ? content.filter(item => item?.type === 'text').map(item => item.text ?? '').join('\n') : '';
+    return fastshResultText(result);
   }
 
   private fastshSessionResult(text: string) {
@@ -346,16 +346,15 @@ export class McpManager {
 
   private async releaseFastshOwner(ownerKey: string, signal?: AbortSignal) {
     const owned = [...this.fastshSessions.entries()].filter(([, record]) => record.owner === ownerKey);
-    for (const [, record] of owned) {
-      this.fastshSessions.delete(JSON.stringify([ownerKey, record.serverId, record.sessionId]));
+    await Promise.all(owned.map(async ([, record]) => {
       try {
         await this.callFastsh(record.serverId, 'session', {
           action: 'kill', id: record.sessionId,
-        }, signal ?? AbortSignal.timeout(5_000));
+        }, signal ?? AbortSignal.timeout(5_000), record.context);
       } catch {
-        // 连接已断时 fastsh stdio 子进程随之结束；其余失败不会阻塞会话收尾。
+        // 未收到确认回执时保留归属记录：连接断开或应用关闭时由 MCP 子进程结束兜底，其余失败不阻塞会话收尾。
       }
-    }
+    }));
   }
 
   /** 结束某一轮的全部 fastsh session；应用关闭时 disconnect 会终止 MCP 子进程及其中所有会话。 */
@@ -409,7 +408,7 @@ export class McpManager {
       try { connection = this.store.mcpConnection(server, this.host); }
       catch { continue; }
       providers.push({
-        serverId: server.id, serverName: server.name,
+        serverId: server.id, serverName: server.name, riskLevel: server.riskLevel,
         root: extractFastshRootConfiguration(connection.args ?? [], connection.env),
         tools: tools.map(tool => ({ name: tool.name, description: tool.summary.description, inputSchema: tool.inputSchema })),
       });
@@ -637,23 +636,25 @@ export class McpManager {
     }))));
     let effectiveArgs = args;
     let fastshOwner: string | undefined;
-    let fastshAction: string | undefined;
-    if (fastsh && context) {
-      if (context.workspaceRoot) effectiveArgs = normalizeFastshInput(toolName, args, context.workspaceRoot);
+    let parsedFastsh: ParsedFastshCall | undefined;
+    if (fastsh) {
+      if (context?.workspaceRoot) effectiveArgs = normalizeFastshInput(toolName, args, context.workspaceRoot);
       const parsed = parseFastshToolCall(toolName, effectiveArgs);
-      if (parsed.ok && parsed.call.kind === 'session') {
-        fastshAction = parsed.call.action;
-        fastshOwner = this.ownerKey(context);
-        if (parsed.call.action === 'list' && context.sessionId) {
-          const owned = [...this.fastshSessions.values()]
-            .filter(record => record.owner === fastshOwner && record.serverId === serverId);
+      // 参数无法通过官方 schema 校验时一律拒绝：不能退化为普通审批后再把原始参数发给 MCP。
+      if (!parsed.ok) throw new ApiError(40301, 'fastsh 工具参数与官方协议不匹配，调用已拒绝');
+      parsedFastsh = parsed.call;
+      fastshOwner = context ? this.ownerKey(context) : undefined;
+      if (parsed.call.kind === 'session') {
+        if (parsed.call.action === 'list') {
+          const owned = fastshOwner ? [...this.fastshSessions.values()]
+            .filter(record => record.owner === fastshOwner && record.serverId === serverId) : [];
           const text = owned.length
             ? owned.map(record => `${record.sessionId} · ${record.cwd}`).join('\n') + `\n[${owned.length} 个由当前轮次拥有的会话]`
             : '[0 个由当前轮次拥有的会话]';
           return this.fastshSessionResult(text);
         }
         if ((parsed.call.action === 'read' || parsed.call.action === 'write' || parsed.call.action === 'kill') &&
-            context.sessionId && !this.fastshSessions.has(JSON.stringify([fastshOwner, serverId, parsed.call.id]))) {
+            (!fastshOwner || !this.fastshSessions.has(JSON.stringify([fastshOwner, serverId, parsed.call.id])))) {
           throw new ApiError(40301, '该 fastsh session 不属于当前会话与工作目录');
         }
       }
@@ -669,25 +670,41 @@ export class McpManager {
         } } : {}),
       }, undefined, { signal: requestSignal, timeout: timeoutMs });
       const redacted = entry.redact(result);
-      if (fastsh && fastshOwner && fastshAction === 'start') {
-        const started = /(?:^|\n)session (s\d+) started\b/iu.exec(this.resultText(redacted))?.[1];
-        if (started) {
-          const parsed = parseFastshToolCall(toolName, effectiveArgs);
-          const cwd = parsed.ok && parsed.call.kind === 'session' ? parsed.call.cwd ?? context?.workspaceRoot ?? '' : '';
-          this.fastshSessions.set(JSON.stringify([fastshOwner, serverId, started]), {
-            owner: fastshOwner, serverId, sessionId: started, cwd, startedAt: Date.now(),
-          });
-        }
-      } else if (fastsh && fastshOwner && fastshAction === 'kill') {
-        const parsed = parseFastshToolCall(toolName, effectiveArgs);
-        if (parsed.ok && parsed.call.kind === 'session' && parsed.call.id) {
-          this.fastshSessions.delete(JSON.stringify([fastshOwner, serverId, parsed.call.id]));
-        }
+      if (fastsh && fastshOwner && parsedFastsh && context) {
+        this.trackFastshSessions(fastshOwner, serverId, parsedFastsh, redacted, context);
       }
       return redacted;
     } catch {
       signal.throwIfAborted();
       throw new ApiError(50001, 'MCP 工具调用失败或超时');
+    }
+  }
+
+  /** 登记 run、run_batch、session start 回执里转交/创建的会话，并在确认 kill 后移除。 */
+  private trackFastshSessions(owner: string, serverId: string, parsed: ParsedFastshCall,
+    result: unknown, context: McpToolContext) {
+    const text = this.resultText(result);
+    const register = (sessionId: string | undefined, cwd: string) => {
+      if (!sessionId || !/^s\d+$/u.test(sessionId)) return;
+      this.fastshSessions.set(JSON.stringify([owner, serverId, sessionId]), {
+        owner, serverId, sessionId, cwd, startedAt: Date.now(), context,
+      });
+    };
+    const defaultCwd = parsed.cwd ?? context.workspaceRoot ?? '';
+    if (parsed.kind === 'session') {
+      if (parsed.action === 'start') {
+        register(/(?:^|\n)session (s\d+) started\b/iu.exec(text)?.[1], defaultCwd);
+      } else if (parsed.action === 'kill' && parsed.id && fastshKillConfirmed(result, parsed.id)) {
+        this.fastshSessions.delete(JSON.stringify([owner, serverId, parsed.id]));
+      }
+      return;
+    }
+    if (parsed.kind === 'run') {
+      register(/still running as session (s\d+)\b/iu.exec(text)?.[1], defaultCwd);
+      return;
+    }
+    for (const match of text.matchAll(/#(\d+) as session (s\d+)\b/gu)) {
+      register(match[2], parsed.jobs[Number(match[1]) - 1]?.cwd ?? defaultCwd);
     }
   }
 

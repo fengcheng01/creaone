@@ -1051,11 +1051,35 @@ export function fastshReadOnlyEligibility(command: string, root: string, protect
   return { eligible: true as const };
 }
 
-function usesReadOnlyGit(command: string): boolean {
+export function usesReadOnlyGit(command: string): boolean {
   const { stages } = inspectSyntax(stripSafeShellRedirects(command) ?? command);
   if (stages.some(words => commandName(words[0] ?? '') === 'git' && words[1] !== '--version')) return true;
   const script = stages.length === 1 ? staticInterpreterScript(command, stages[0]) : undefined;
   return script !== undefined && usesReadOnlyGit(script);
+}
+
+/**
+ * 只读 Git 查询执行前必须通过的仓库元数据检查：扫描 `.git` 目录与配置白名单，
+ * Worktree 还要校验 gitdir/commondir 指回主仓库且不存在 config.worktree。
+ * 原生终端与 fastsh 自动路由共用这一检查，任何一边都不能放宽。
+ */
+export function verifyGitRepositoryMetadata(root: string, protectedHome: string,
+  worktree?: { worktreeRoot: string; repoRoot: string }): { ceilingDirectory: string } {
+  if (worktree) {
+    const { worktreeRoot, repoRoot } = worktree;
+    checkGitRepository(repoRoot, protectedHome);
+    const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();
+    const gitDir = marker?.startsWith('gitdir: ') && resolve(worktreeRoot, marker.slice(8));
+    if (!gitDir || !within(join(repoRoot, '.git', 'worktrees'), gitDir) ||
+        workspacePath(repoRoot, gitDir) !== gitDir) throw new ApiError(40301, '工作树 Git 元数据已变化');
+    const common = readFileState(workspacePath(repoRoot, join(gitDir, 'commondir')), 4096)?.bytes.toString('utf8').trim();
+    if (!common || resolve(gitDir, common) !== join(repoRoot, '.git') || fileInfo(join(gitDir, 'config.worktree'))) {
+      throw new ApiError(40301, '工作树 Git 元数据已变化');
+    }
+    return { ceilingDirectory: dirname(worktreeRoot) };
+  }
+  checkGitRepository(root, protectedHome);
+  return { ceilingDirectory: dirname(root) };
 }
 
 export async function runShell(
@@ -1068,18 +1092,8 @@ export async function runShell(
   if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
   const env = shellEnvironment(root, protectedHome);
   if ((assessment.riskLevel === 'L1' || assessment.workerSafeCompound === 'read_only') && usesReadOnlyGit(command)) {
-    if (worktreeRoot && repoRoot) {
-      checkGitRepository(repoRoot, protectedHome);
-      const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();
-      const gitDir = marker?.startsWith('gitdir: ') && resolve(worktreeRoot, marker.slice(8));
-      if (!gitDir || !within(join(repoRoot, '.git', 'worktrees'), gitDir) ||
-          workspacePath(repoRoot, gitDir) !== gitDir) throw new ApiError(40301, '工作树 Git 元数据已变化');
-      const common = readFileState(workspacePath(repoRoot, join(gitDir, 'commondir')), 4096)?.bytes.toString('utf8').trim();
-      if (!common || resolve(gitDir, common) !== join(repoRoot, '.git') || fileInfo(join(gitDir, 'config.worktree'))) {
-        throw new ApiError(40301, '工作树 Git 元数据已变化');
-      }
-      env.GIT_CEILING_DIRECTORIES = dirname(worktreeRoot);
-    } else checkGitRepository(root, protectedHome);
+    env.GIT_CEILING_DIRECTORIES = verifyGitRepositoryMetadata(root, protectedHome,
+      worktreeRoot && repoRoot ? { worktreeRoot, repoRoot } : undefined).ceilingDirectory;
     Object.assign(env, {
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat',
