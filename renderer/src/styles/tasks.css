@@ -15,6 +15,27 @@
 .task-state.pending, .task-state.paused { color: var(--amber); }
 .task-state.running { color: var(--accent); }
 .task-state.failed, .task-state.interrupted { color: var(--red); }
+.session-time.task-state.failed,
+.session-time.task-state.interrupted {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--red-soft);
+  border: 1px solid color-mix(in srgb, var(--red) 28%, transparent);
+  font-size: 10px;
+  font-weight: 500;
+}
+.session-time.task-state.failed::before,
+.session-time.task-state.interrupted::before {
+  content: "";
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 50%;
+  background: var(--red);
+  flex: none;
+}
 .task-state.completed { color: var(--green); }
 .task-dialog {
   margin: auto;

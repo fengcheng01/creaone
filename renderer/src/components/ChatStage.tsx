@@ -5,11 +5,10 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
-import { Select } from "./ui/Select";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
-  Quote, ShieldCheck, ShieldAlert, Square, Users, Workflow, X
+  Plus, Quote, ShieldCheck, ShieldAlert, Square, Workflow, Wrench, X
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import {
@@ -19,6 +18,7 @@ import {
   type CollaborationMode,
   type DraftAttachment,
   type ExtensionSkill,
+  type HarnessId,
   type OrchestrationPreflightResult,
   type PendingApprovalRecord,
   type PublicAgentModelConnection,
@@ -54,7 +54,15 @@ import {
 import { resolveOutgoingMessageMode } from "../utils/messageQueue";
 import { pendingStopAndSend, resolveStopAndSendGate } from "../utils/turnInput";
 import { contextStatusLabel, contextStatusLines, contextStatusTone } from "../utils/contextStatus";
-import { ToolGroupPicker } from "./ToolGroupPicker";
+import { ToolGroupOptionsList } from "./ToolGroupPicker";
+import { toolGroupLabels } from "../utils/toolGroups";
+import {
+  commitEngineModelSelection,
+  nextInputAfterSlashBack,
+  nextInputAfterSlashPick,
+  resolveSlashMenuState,
+  type SwitchSessionHarnessOptions
+} from "../utils/harnessModelSelection";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -354,6 +362,8 @@ export const ChatStage: React.FC = () => {
     retryAttachment,
     enqueueAttachmentFiles,
     setSelectedSkillId,
+    pendingToolGroups,
+    togglePendingToolGroup,
     refreshContextCache,
     openSettings,
     openOrchestratorStudio,
@@ -400,14 +410,16 @@ export const ChatStage: React.FC = () => {
   }, [record, sourceTask]);
   const historyStart = history.before !== null && chatEntries[0]?.createdAt ? Date.parse(chatEntries[0].createdAt) : 0;
   const activeDraftSessionId = activeSession?.id ?? null;
+  const activeSessionIdRef = useRef<string | null>(activeDraftSessionId);
+  activeSessionIdRef.current = activeDraftSessionId;
   const visibleSession = useRef(activeDraftSessionId);
   visibleSession.current = activeDraftSessionId;
   const [inputText, setInputText] = useComposerText(activeDraftSessionId);
   const replyQuotes = useComposerQuotes(activeDraftSessionId);
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
-  const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
-  const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
+  const [plusPopoverOpen, setPlusPopoverOpen] = useState(false);
+  const [browsingHarnessId, setBrowsingHarnessId] = useState<string>(activeHarness);
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
@@ -415,14 +427,12 @@ export const ChatStage: React.FC = () => {
   const [collabChoice, setCollabChoice] = useState<CollaborationMode | undefined>(() =>
     activeDraftSessionId ? readCollaborationModes()[activeDraftSessionId] : undefined
   );
-  const [collabPopoverOpen, setCollabPopoverOpen] = useState(false);
   const collabCarryOverRef = useRef(false);
   const collabSessionRef = useRef<string | null>(activeDraftSessionId);
   useEffect(() => {
     if (collabSessionRef.current === activeDraftSessionId) return;
     const fromDraft = collabSessionRef.current === null;
     collabSessionRef.current = activeDraftSessionId;
-    setCollabPopoverOpen(false);
     // 首条消息创建了新会话：草稿期选择的模式随之写入新会话，之后切换会话则读取各自的记忆。
     if (fromDraft && activeDraftSessionId && collabCarryOverRef.current && collabChoice) {
       rememberCollaborationMode(localStorage, activeDraftSessionId, collabChoice);
@@ -432,18 +442,23 @@ export const ChatStage: React.FC = () => {
     collabCarryOverRef.current = false;
   }, [activeDraftSessionId, collabChoice]);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
-  const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [stoppingAndSending, setStoppingAndSending] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
 
   useEffect(() => {
-    if (!modelPopoverOpen || activeHarness === "creaone-native") return;
-    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
+    if (!modelPopoverOpen) return;
+    setBrowsingHarnessId(activeHarness);
   }, [modelPopoverOpen, activeHarness]);
+
+  useEffect(() => {
+    if (!modelPopoverOpen || browsingHarnessId === "creaone-native") return;
+    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
+  }, [modelPopoverOpen, browsingHarnessId]);
   const [slashSubView, setSlashSubView] = useState<"skill" | null>(null);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashManualOpen, setSlashManualOpen] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const slashListRef = useRef<HTMLDivElement | null>(null);
   const [sending, setSending] = useState(false);
@@ -497,7 +512,6 @@ export const ChatStage: React.FC = () => {
   const [orchestrateBarOpen, setOrchestrateBarOpen] = useState(false);
   const collaborationMode = resolveComposerCollaborationMode(collabChoice, orchestrationProfile.autonomous?.defaultMode);
   const collabMeta = resolveCollaborationModeMeta(collaborationMode);
-  const collabDefaultMode = resolveCollaborationModeMeta(orchestrationProfile.autonomous?.defaultMode).id;
   // 打开固定编排栏或任务发送中时弱化禁用，避免与 /orchestrate 的概念冲突。
   const collabDisabled = orchestrateBarOpen || isStreaming || sending;
   // 主 Agent 已结束而后台 Worker 仍在运行：计数取自服务端任务记录，不由前端自行推测。
@@ -680,12 +694,9 @@ export const ChatStage: React.FC = () => {
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const scenePopoverWrapRef = useRef<HTMLDivElement | null>(null);
-  const harnessPopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const plusPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
-  const collabPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
-  const reasoningPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -745,7 +756,7 @@ export const ChatStage: React.FC = () => {
     setPreflightBlocker(null);
     setPendingFullConfirm(false);
     setPermPopoverOpen(false);
-    setCollabPopoverOpen(false);
+    setSlashManualOpen(false);
   }, [activeSession?.id]);
 
   useEffect(() => {
@@ -882,24 +893,15 @@ export const ChatStage: React.FC = () => {
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (scenePopoverWrapRef.current && !scenePopoverWrapRef.current.contains(target)) {
-        setScenePopoverOpen(false);
-      }
-      if (harnessPopoverWrapRef.current && !harnessPopoverWrapRef.current.contains(target)) {
-        setHarnessPopoverOpen(false);
+      if (plusPopoverWrapRef.current && !plusPopoverWrapRef.current.contains(target)) {
+        setPlusPopoverOpen(false);
       }
       if (permPopoverWrapRef.current && !permPopoverWrapRef.current.contains(target)) {
         setPermPopoverOpen(false);
         setPendingFullConfirm(false);
       }
-      if (collabPopoverWrapRef.current && !collabPopoverWrapRef.current.contains(target)) {
-        setCollabPopoverOpen(false);
-      }
       if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
         setModelPopoverOpen(false);
-      }
-      if (reasoningPopoverWrapRef.current && !reasoningPopoverWrapRef.current.contains(target)) {
-        setReasoningPopoverOpen(false);
       }
       if (moreMenuWrapRef.current && !moreMenuWrapRef.current.contains(target)) {
         setMoreMenuOpen(false);
@@ -909,9 +911,9 @@ export const ChatStage: React.FC = () => {
     return () => document.removeEventListener("click", handleClickOutside);
   }, []);
 
-  /** 打开引擎菜单时读取当前会话各目标引擎的真实交接模式。 */
+  /** 打开双栏引擎/模型菜单时读取当前会话各目标引擎的真实交接模式。 */
   useEffect(() => {
-    if (!harnessPopoverOpen || !activeSession?.id) return;
+    if (!modelPopoverOpen || !activeSession?.id) return;
     let cancelled = false;
     apiClient.listSessionHandoffOptions(activeSession.id).then((options) => {
       if (!cancelled) setSessionHandoffOptions(options);
@@ -921,7 +923,7 @@ export const ChatStage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [harnessPopoverOpen, activeSession?.id]);
+  }, [modelPopoverOpen, activeSession?.id]);
 
   useEffect(() => {
     setSessionHandoffOptions(null);
@@ -966,36 +968,6 @@ export const ChatStage: React.FC = () => {
     [activeWorkspace?.kind, activeHarness, harnesses]
   );
 
-  const externalHarnessModels = useMemo(() => {
-    if (activeHarness === "creaone-native") return [];
-    const q = modelSearchQuery.trim().toLowerCase();
-    const list = activeHarnessInfo.models ?? [];
-    if (!q) return list;
-    return list.filter(
-      (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q)
-    );
-  }, [activeHarness, activeHarnessInfo.models, modelSearchQuery]);
-
-  const openCodeSharedVersionBlocked = activeHarness === "opencode" &&
-    Boolean(activeHarnessInfo.version) &&
-    !isSupportedOpenCodeSharedModelVersion(activeHarnessInfo.version);
-  const openCodeSharedVersionError = openCodeSharedVersionBlocked
-    ? openCodeSharedModelVersionError(activeHarnessInfo.version)
-    : "";
-
-  const sharedHarnessConnections = useMemo(() => {
-    const q = modelSearchQuery.trim().toLowerCase();
-    return agentModelConnections.filter(connection =>
-      connection.supportedHarnesses.includes(activeHarness) &&
-      (!q || connection.name.toLowerCase().includes(q) || connection.providerName.toLowerCase().includes(q) ||
-        connection.models.some(model => model.toLowerCase().includes(q)))
-    ).map(connection => ({
-      connection,
-      models: connection.models.filter(model => !q || model.toLowerCase().includes(q) ||
-        connection.name.toLowerCase().includes(q) || connection.providerName.toLowerCase().includes(q)),
-    })).filter(item => item.models.length > 0);
-  }, [activeHarness, agentModelConnections, modelSearchQuery]);
-
   const selectedSharedConnection = useMemo(
     () => agentModelConnections.find(connection => connection.id === selectedHarnessProviderId) ?? null,
     [agentModelConnections, selectedHarnessProviderId]
@@ -1006,6 +978,43 @@ export const ChatStage: React.FC = () => {
     const list = activeHarnessInfo.models ?? [];
     return list.find((m) => m.id === selectedHarnessModelId) ?? null;
   }, [activeHarness, activeHarnessInfo.models, selectedHarnessModelId]);
+
+  const browsingHarnessInfo = useMemo(
+    () => harnesses.find((h) => h.id === browsingHarnessId) ?? activeHarnessInfo,
+    [harnesses, browsingHarnessId, activeHarnessInfo]
+  );
+  const browsingHarnessMeta = useMemo(
+    () => resolveHarnessDisplayMeta(browsingHarnessId, harnesses),
+    [browsingHarnessId, harnesses]
+  );
+  const browsingExternalModels = useMemo(() => {
+    if (browsingHarnessId === "creaone-native") return [];
+    const q = modelSearchQuery.trim().toLowerCase();
+    const list = browsingHarnessInfo.models ?? [];
+    if (!q) return list;
+    return list.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q)
+    );
+  }, [browsingHarnessId, browsingHarnessInfo.models, modelSearchQuery]);
+  const browsingOpenCodeSharedVersionBlocked = browsingHarnessId === "opencode" &&
+    Boolean(browsingHarnessInfo.version) &&
+    !isSupportedOpenCodeSharedModelVersion(browsingHarnessInfo.version);
+  const browsingOpenCodeSharedVersionError = browsingOpenCodeSharedVersionBlocked
+    ? openCodeSharedModelVersionError(browsingHarnessInfo.version)
+    : "";
+  const browsingSharedConnections = useMemo(() => {
+    if (browsingHarnessId === "creaone-native") return [];
+    const q = modelSearchQuery.trim().toLowerCase();
+    return agentModelConnections.filter(connection =>
+      connection.supportedHarnesses.includes(browsingHarnessId) &&
+      (!q || connection.name.toLowerCase().includes(q) || connection.providerName.toLowerCase().includes(q) ||
+        connection.models.some(model => model.toLowerCase().includes(q)))
+    ).map(connection => ({
+      connection,
+      models: connection.models.filter(model => !q || model.toLowerCase().includes(q) ||
+        connection.name.toLowerCase().includes(q) || connection.providerName.toLowerCase().includes(q)),
+    })).filter(item => item.models.length > 0);
+  }, [browsingHarnessId, agentModelConnections, modelSearchQuery]);
   const selectedNativeModelMissing = activeHarness !== "creaone-native"
     && selectedHarnessModelSource === "native"
     && Boolean(selectedHarnessModelId)
@@ -1092,18 +1101,17 @@ export const ChatStage: React.FC = () => {
     return groups;
   }, [modelOptions, modelSearchQuery]);
 
-  /** 解析斜杠命令触发状态与过滤结果 */
-  const slashPopoverVisible =
-    !slashDismissed && inputText.startsWith("/") && !inputText.includes("\n");
-
-  const skillPrefixMatch = inputText.match(/^\/skill(?:\s+(.*))?$/i);
-  const inSkillSubView =
-    slashPopoverVisible &&
-    (slashSubView === "skill" || Boolean(inputText.match(/^\/skill\s+/i)));
+  /** 解析斜杠命令触发状态与过滤结果（支持 + 菜单手动打开并保留已有草稿） */
+  const slashMenuState = useMemo(
+    () => resolveSlashMenuState({ inputText, slashDismissed, slashManualOpen, slashSubView }),
+    [inputText, slashDismissed, slashManualOpen, slashSubView]
+  );
+  const slashPopoverVisible = slashMenuState.visible;
+  const inSkillSubView = slashMenuState.inSkillSubView;
 
   const filteredSlashCommands = useMemo(() => {
     if (!slashPopoverVisible || inSkillSubView) return [];
-    const q = inputText.slice(1).trim().toLowerCase();
+    const q = slashMenuState.commandQuery;
     if (!q) return SLASH_COMMANDS;
     return SLASH_COMMANDS.filter(
       (cmd) =>
@@ -1112,18 +1120,18 @@ export const ChatStage: React.FC = () => {
         cmd.desc.toLowerCase().includes(q) ||
         cmd.keywords.some((kw) => kw.toLowerCase().includes(q))
     );
-  }, [slashPopoverVisible, inSkillSubView, inputText]);
+  }, [slashPopoverVisible, inSkillSubView, slashMenuState.commandQuery]);
 
   const filteredSlashSkills = useMemo(() => {
     if (!slashPopoverVisible || !inSkillSubView) return [];
-    return filterSlashSkills(enabledSkills, scenes, skillPrefixMatch?.[1] ?? "");
-  }, [slashPopoverVisible, inSkillSubView, skillPrefixMatch, enabledSkills, scenes]);
+    return filterSlashSkills(enabledSkills, scenes, slashMenuState.skillQuery);
+  }, [slashPopoverVisible, inSkillSubView, slashMenuState.skillQuery, enabledSkills, scenes]);
 
   /** 一级斜杠菜单中直接列出的已启用 Skill（输入 /grill 等名称即可直达） */
   const directSlashSkills = useMemo(() => {
     if (!slashPopoverVisible || inSkillSubView) return [];
-    return filterSlashSkills(enabledSkills, scenes, inputText.slice(1));
-  }, [slashPopoverVisible, inSkillSubView, inputText, enabledSkills, scenes]);
+    return filterSlashSkills(enabledSkills, scenes, slashMenuState.commandQuery);
+  }, [slashPopoverVisible, inSkillSubView, slashMenuState.commandQuery, enabledSkills, scenes]);
 
   const activeSlashCount = inSkillSubView
     ? filteredSlashSkills.length
@@ -1221,40 +1229,41 @@ export const ChatStage: React.FC = () => {
     }
   };
 
-  /** 执行一级斜杠命令 */
+  /** 执行一级斜杠命令（按触发来源决定是否清理斜杠输入与引用，手动打开保留草稿） */
   const executeSlashCommand = (cmdId: SlashCommandId) => {
-    composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
-    if (cmdId === "/orchestrate") {
-      setInputText("");
-      setSlashSubView(null);
+    const fromInput = slashMenuState.source === "input";
+    if (cmdId === "/skill") {
+      setSlashSubView("skill");
+      if (fromInput) {
+        setInputText("/skill ");
+      } else {
+        setSlashManualOpen(true);
+      }
       setSlashDismissed(false);
       setSlashActiveIndex(0);
+      textareaRef.current?.focus();
+      return;
+    }
+
+    const nextText = nextInputAfterSlashPick(inputText, slashMenuState.source);
+    if (nextText !== inputText) setInputText(nextText);
+    if (fromInput) {
+      composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
+    }
+    setSlashManualOpen(false);
+    setSlashSubView(null);
+    setSlashDismissed(false);
+    setSlashActiveIndex(0);
+
+    if (cmdId === "/orchestrate") {
       setOrchestrateBarOpen(true);
       textareaRef.current?.focus();
       return;
     }
     if (cmdId === "/flow") {
-      setInputText("");
-      setSlashSubView(null);
-      setSlashDismissed(false);
-      setSlashActiveIndex(0);
       openDagStudio();
       return;
     }
-    if (cmdId === "/skill") {
-      setSlashSubView("skill");
-      setInputText("/skill ");
-      setSlashDismissed(false);
-      setSlashActiveIndex(0);
-      textareaRef.current?.focus();
-      return;
-    }
-
-    setInputText("");
-    setSlashSubView(null);
-    setSlashDismissed(false);
-    setSlashActiveIndex(0);
-
     if (cmdId === "/compact") {
       void compactCurrentSession();
     } else if (cmdId === "/new") {
@@ -1268,19 +1277,45 @@ export const ChatStage: React.FC = () => {
     }
   };
 
-  /** 从斜杠命令菜单选用并挂载 Skill */
+  /** 从斜杠命令菜单选用并挂载 Skill（按触发来源决定是否清理斜杠输入与引用，保留原有草稿） */
   const handlePickSlashSkill = (skill: ExtensionSkill) => {
+    const fromInput = slashMenuState.source === "input";
     setSelectedSkillId(skill.id);
-    setInputText("");
-    composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
+    const nextText = nextInputAfterSlashPick(inputText, slashMenuState.source);
+    if (nextText !== inputText) setInputText(nextText);
+    if (fromInput) {
+      composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
+    }
+    setSlashManualOpen(false);
     setSlashSubView(null);
     setSlashDismissed(false);
     setSlashActiveIndex(0);
     textareaRef.current?.focus();
   };
 
+  /** 原子提交引擎与模型选择：跨引擎切换失败或异步切走会话时绝不覆盖本地模型 */
+  const selectEngineAndModel = (input: {
+    targetHarnessId: HarnessId;
+    modelId?: string;
+    options?: SwitchSessionHarnessOptions;
+    applyLocalModel: () => void;
+  }) => {
+    const originSessionId = activeSessionIdRef.current;
+    setModelPopoverOpen(false);
+    void commitEngineModelSelection({
+      targetHarnessId: input.targetHarnessId,
+      currentHarnessId: activeHarness,
+      originSessionId,
+      getActiveSessionId: () => activeSessionIdRef.current,
+      switchSessionHarness: () => switchSessionHarness(input.targetHarnessId, input.modelId, input.options),
+      applyLocalModel: input.applyLocalModel
+    });
+    textareaRef.current?.focus();
+  };
+
   const handleInputChange = (nextValue: string) => {
     setInputText(nextValue);
+    setSlashManualOpen(false);
     setSlashDismissed(false);
     setSlashActiveIndex(0);
     if (!nextValue.startsWith("/")) {
@@ -1540,6 +1575,7 @@ export const ChatStage: React.FC = () => {
       preview: summarizeEditTargetPreview(entry.content)
     });
     setSlashSubView(null);
+    setSlashManualOpen(false);
     setSlashDismissed(true);
     setSlashActiveIndex(0);
     window.setTimeout(() => {
@@ -1595,9 +1631,10 @@ export const ChatStage: React.FC = () => {
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        if (inSkillSubView && !inputText.match(/^\/skill\s+/i)) {
+        if (inSkillSubView && (slashMenuState.source === "manual" || !inputText.match(/^\/skill\s+/i))) {
           setSlashSubView(null);
         } else {
+          setSlashManualOpen(false);
           setSlashDismissed(true);
         }
         return;
@@ -1698,9 +1735,6 @@ export const ChatStage: React.FC = () => {
   const usageEstimated = sessionStats.usageEstimated;
   const contextEstimated = sessionStats.contextEstimated || currentModelContextResolution?.source === "fallback";
   const percentLabel = contextPercentLabel(contextTokens, safeContextWindow);
-  const ringRadius = 6;
-  const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringOffset = ringCircumference * (1 - contextPercent / 100);
   const telemetrySourceLine = currentModelContextResolution
     ? formatContextWindowTooltip(currentModelContextResolution, {
         offlineEstimated: activeHarness === "creaone-native" && !modelContextWindowsLoaded
@@ -2160,7 +2194,8 @@ export const ChatStage: React.FC = () => {
                       className="slash-back-btn"
                       onClick={() => {
                         setSlashSubView(null);
-                        setInputText("/");
+                        const nextText = nextInputAfterSlashBack(inputText, slashMenuState.source);
+                        if (nextText !== inputText) setInputText(nextText);
                         setSlashActiveIndex(0);
                         textareaRef.current?.focus();
                       }}
@@ -2435,18 +2470,31 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
-          {selectedSkill && (
+          {(selectedSkill || pendingToolGroups.length > 0) && (
             <div className="composer-tags">
-              <span className="tag-chip skill">
-                ⚡ {selectedSkill.name}
-                <button type="button" onClick={() => setSelectedSkillId(null)} title="取消该 Skill">
-                  ✕
-                </button>
-              </span>
+              {selectedSkill && (
+                <span className="tag-chip skill">
+                  ⚡ {selectedSkill.name}
+                  <button type="button" onClick={() => setSelectedSkillId(null)} title="取消该 Skill">
+                    ✕
+                  </button>
+                </span>
+              )}
+              {pendingToolGroups.map((id) => (
+                <span key={id} className="tag-chip toolgroup" title="只在下一次发送时加载">
+                  🧰 {toolGroupLabels[id]}
+                  <button
+                    type="button"
+                    disabled={isStreaming}
+                    aria-label={`取消按需加载${toolGroupLabels[id]}`}
+                    onClick={() => togglePendingToolGroup(id)}
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
             </div>
           )}
-
-          <ToolGroupPicker disabled={isStreaming} />
 
           {/* Agent 回复引用卡片：独立于正文，不把选区写成输入框里的原始 Markdown */}
           {hasReplyQuotes && (
@@ -2555,41 +2603,153 @@ export const ChatStage: React.FC = () => {
 
           <div className="composer-bar">
             <div className="composer-tools">
-              {/* 输入框左下角：添加附件按钮（与下方工具行同行） */}
-              <button
-                type="button"
-                className="composer-attach-btn"
-                aria-label="添加附件"
-                title={
-                  attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
-                    ? `最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`
-                    : "添加附件（图片 / 文档，支持拖拽与粘贴）"
-                }
-                disabled={attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Paperclip size={17} />
-              </button>
-              {/* 输入框左下角：Agent 引擎切换选择器 */}
-              <div className="composer-harness-wrap" ref={harnessPopoverWrapRef}>
+              {/* 触点 1：「+」聚合菜单（附件 / 按需工具 / 协同编排 / 快捷命令） */}
+              <div className="composer-plus-wrap" ref={plusPopoverWrapRef}>
                 <button
                   type="button"
-                  className={`composer-harness-trigger tone-${activeHarnessMeta.badgeTone} ${
-                    harnessPopoverOpen ? "open" : ""
-                  }`}
-                  disabled={switchingHarness}
+                  className={`composer-attach-btn composer-plus-btn ${plusPopoverOpen ? "open" : ""}`}
+                  aria-label="添加附件或按需工具"
+                  aria-haspopup="menu"
+                  aria-expanded={plusPopoverOpen}
+                  title="添加附件、挂载按需工具组、发起协同编排或使用斜杠命令"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setScenePopoverOpen(false);
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setModelPopoverOpen(false);
-                    setReasoningPopoverOpen(false);
-                    setHarnessPopoverOpen((v) => !v);
+                    setPlusPopoverOpen((v) => !v);
                   }}
-                  title={`当前执行引擎：${activeHarnessMeta.name}${
-                    activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""
-                  }${activeHarnessInfo.reason ? `\n状态说明：${activeHarnessInfo.reason}` : ""}`}
+                >
+                  <Plus size={16} strokeWidth={2} />
+                  {(pendingToolGroups.length > 0 || orchestrateBarOpen) && (
+                    <span className="composer-plus-indicator" aria-hidden="true" />
+                  )}
+                </button>
+
+                {plusPopoverOpen && (
+                  <div
+                    className="composer-plus-popover"
+                    role="menu"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setPlusPopoverOpen(false);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-plus-item"
+                      disabled={attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+                      onClick={() => {
+                        setPlusPopoverOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                    >
+                      <span className="composer-plus-item-l">
+                        <Paperclip size={14} />
+                        <span>{attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE ? `最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件` : "添加文件或截图"}</span>
+                      </span>
+                      <span className="composer-plus-hint">拖拽/粘贴</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={`composer-plus-item ${orchestrateBarOpen ? "active" : ""}`}
+                      aria-expanded={orchestrateBarOpen}
+                      onClick={() => {
+                        setPlusPopoverOpen(false);
+                        setOrchestrateBarOpen((v) => !v);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <span className="composer-plus-item-l">
+                        <Workflow size={14} />
+                        <span>{orchestrateBarOpen ? "关闭协同编排" : "开启协同编排"}</span>
+                      </span>
+                      <span className="composer-plus-hint">/orchestrate</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-plus-item"
+                      onClick={() => {
+                        setPlusPopoverOpen(false);
+                        setSlashDismissed(false);
+                        setSlashSubView(null);
+                        setSlashActiveIndex(0);
+                        setSlashManualOpen(true);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <span className="composer-plus-item-l">
+                        <CodeXml size={14} />
+                        <span>斜杠命令与技能</span>
+                      </span>
+                      <span className="composer-plus-hint">/</span>
+                    </button>
+
+                    <div className="composer-plus-divider" />
+                    <div className="composer-plus-section-head">
+                      <Wrench size={12} />
+                      <span>按需工具组</span>
+                      {pendingToolGroups.length > 0 && (
+                        <span className="composer-plus-count">{pendingToolGroups.length}</span>
+                      )}
+                    </div>
+                    <ToolGroupOptionsList disabled={isStreaming} />
+                  </div>
+                )}
+              </div>
+
+              {/* 触点 2：「引擎 · 模型」合一触发器（点击弹出左引擎 / 右模型双栏联动浮层） */}
+              <div className="composer-model-wrap" ref={modelPopoverWrapRef}>
+                <button
+                  type="button"
+                  className={`composer-model-trigger composer-engine-model-trigger tone-${activeHarnessMeta.badgeTone} ${modelPopoverOpen ? "open" : ""}`}
+                  disabled={switchingHarness}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPlusPopoverOpen(false);
+                    setPermPopoverOpen(false);
+                    setPendingFullConfirm(false);
+                    if (needsModel && activeHarness === "creaone-native" && harnesses.length <= 1) {
+                      openSettings("models");
+                    } else {
+                      setModelPopoverOpen((v) => !v);
+                    }
+                  }}
+                  title={
+                    activeHarness !== "creaone-native"
+                      ? [
+                          `当前引擎：${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`,
+                          `模型：${selectedHarnessModelId || "默认模型"}`,
+                          supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
+                          currentModelContextResolution
+                            ? formatContextWindowTooltip(currentModelContextResolution)
+                            : ""
+                        ]
+                          .filter(Boolean)
+                          .join("\n")
+                      : selectedModelMeta
+                        ? [
+                            `当前引擎：${activeHarnessMeta.name}`,
+                            `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})`,
+                            `供应商：${selectedModelMeta.providerName}`,
+                            supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
+                            formatContextWindowTooltip(selectedModelMeta.contextResolution, {
+                              offlineEstimated: selectedModelMeta.offlineEstimated
+                            })
+                          ]
+                            .filter(Boolean)
+                            .join("\n")
+                        : "点击切换 Agent 引擎或配置模型"
+                  }
                 >
                   <span
                     className={`harness-dot ${
@@ -2600,491 +2760,20 @@ export const ChatStage: React.FC = () => {
                         : "offline"
                     }`}
                   />
-                  <span className="harness-trigger-name">{activeHarness === "creaone-native" ? "内置" : activeHarnessMeta.shortLabel}</span>
-                  <ChevronDown className="model-trigger-caret" size={12} />
-                </button>
-
-                {harnessPopoverOpen && (
-                  <div
-                    className="composer-harness-popover"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setHarnessPopoverOpen(false);
-                        textareaRef.current?.focus();
-                      }
-                    }}
-                  >
-                    <div className="scene-popover-head">
-                      选择 Agent
-                    </div>
-                    <div className="scene-popover-list">
-                      {harnessChoiceGroups.map((group) => (
-                        <React.Fragment key={group.key}>
-                          <div className="harness-choice-group-label">{group.label}</div>
-                          {group.items.map((h) => {
-                            const isCur = h.id === activeHarness;
-                            const canSelect = h.available && h.capabilities.canBeMaster && !isStreaming && !switchingHarness;
-                            const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
-                            const handoffMode = sessionHandoffMap.get(h.id);
-                            const handoff = !isCur && sessionHandoffOptions
-                              ? resolveHandoffModeLabel(handoffMode ?? "none")
-                              : null;
-                            const statusText = !h.available
-                              ? "不可用"
-                              : !h.authenticated
-                                ? "未登录"
-                                : h.version && h.version !== "builtin"
-                                  ? `v${h.version}`
-                                  : "就绪";
-
-                            return (
-                              <button
-                                key={h.id}
-                                type="button"
-                                disabled={!canSelect && !isCur}
-                                className={`composer-scene-opt composer-harness-opt ${isCur ? "active" : ""} ${
-                                  !h.available ? "disabled" : ""
-                                }`}
-                                onClick={() => {
-                                  setHarnessPopoverOpen(false);
-                                  if (!isCur && canSelect) {
-                                    void switchSessionHarness(h.id);
-                                  }
-                                  textareaRef.current?.focus();
-                                }}
-                              >
-                                <div className="scene-opt-main">
-                                  <div className="scene-opt-title">
-                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                      <span className={`harness-dot ${dotCls}`} />
-                                      <span>{h.name}</span>
-                                      {(h.kind === "acp" || h.id.startsWith("acp-")) && (
-                                        <span className="harness-badge tone-acp">ACP</span>
-                                      )}
-                                      {handoff && (
-                                        <span
-                                          className={`harness-handoff-tag mode-${handoffMode ?? "none"}`}
-                                          title={handoff.desc}
-                                        >
-                                          {handoff.label}
-                                        </span>
-                                      )}
-                                    </span>
-                                    <span
-                                      className={`source-tag ${
-                                        !h.available ? "" : h.authenticated ? "builtin" : "local"
-                                      }`}
-                                    >
-                                      {statusText}
-                                    </span>
-                                  </div>
-                                  <div className="scene-opt-desc">
-                                    {!h.available || !h.authenticated
-                                      ? h.reason || "请前往设置中心检测 CLI 路径或完成登录认证"
-                                      : h.id === "creaone-native"
-                                        ? "支持全部内置办公导出、双会话工作浏览器与快照回滚"
-                                        : "支持代码读写、命令执行、审批穿透与 Git Checkpoint 回滚"}
-                                  </div>
-                                </div>
-                                {isCur && <span className="model-check">✓</span>}
-                              </button>
-                            );
-                          })}
-                        </React.Fragment>
-                      ))}
-                    </div>
-                    <div className="model-popover-foot">
-                      <button
-                        type="button"
-                        className="model-manage-link"
-                        onClick={() => {
-                          setHarnessPopoverOpen(false);
-                          openSettings("harnesses");
-                        }}
-                      >
-                        ⚙ 管理 Agent 引擎路径、认证与重新检测
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 输入框左下角：场景下拉选择器（含自定义入口） */}
-              <div className="composer-scene-wrap" ref={scenePopoverWrapRef}>
-                <button
-                  type="button"
-                  className={`composer-scene-trigger ${scenePopoverOpen ? "open" : ""}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setHarnessPopoverOpen(false);
-                    setPermPopoverOpen(false);
-                    setPendingFullConfirm(false);
-                    setModelPopoverOpen(false);
-                    setReasoningPopoverOpen(false);
-                    setScenePopoverOpen((v) => !v);
-                  }}
-                  title={`当前工作场景：${activeSceneMeta.label}\n${activeSceneMeta.description || ""}\n${activeSceneMeta.toolsBadge}`}
-                >
-                  <span className="scene-trigger-name">{activeSceneMeta.shortLabel}</span>
-                  <ChevronDown className="model-trigger-caret" size={12} />
-                </button>
-
-                {scenePopoverOpen && (
-                  <div
-                    className="composer-scene-popover"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setScenePopoverOpen(false);
-                        textareaRef.current?.focus();
-                      }
-                    }}
-                  >
-                    <div className="scene-popover-head">选择工作场景（同步切换右栏与系统指令）</div>
-                    <div className="scene-popover-list">
-                      {scenes.map((sc) => {
-                        const isCur = sc.id === activeSceneMeta.id;
-                        return (
-                          <button
-                            key={sc.id}
-                            type="button"
-                            className={`composer-scene-opt ${isCur ? "active" : ""}`}
-                            onClick={() => {
-                              setScenePopoverOpen(false);
-                              void switchScene(sc.id);
-                              textareaRef.current?.focus();
-                            }}
-                          >
-                            <div className="scene-opt-main">
-                              <div className="scene-opt-title">
-                                <span>{sc.label}</span>
-                                <span className={`source-tag ${sc.isBuiltin ? "builtin" : "local"}`}>
-                                  {sc.isBuiltin ? "内置" : "自定义"}
-                                </span>
-                              </div>
-                              {sc.description && <div className="scene-opt-desc">{sc.description}</div>}
-                            </div>
-                            {isCur && <span className="model-check">✓</span>}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="model-popover-foot">
-                      <button
-                        type="button"
-                        className="model-manage-link"
-                        onClick={() => {
-                          setScenePopoverOpen(false);
-                          openSettings("scenes");
-                        }}
-                      >
-                        ＋ 自定义工作场景
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 输入框左下角：会话级权限模式开关（标准 / 工作区自动 / 完整访问） */}
-              <div className="composer-perm-wrap" ref={permPopoverWrapRef}>
-                <button
-                  type="button"
-                  className={`composer-perm-trigger mode-${activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setHarnessPopoverOpen(false);
-                    setScenePopoverOpen(false);
-                    setModelPopoverOpen(false);
-                    setReasoningPopoverOpen(false);
-                    setPendingFullConfirm(false);
-                    setPermPopoverOpen((v) => !v);
-                  }}
-                  title={`当前会话权限策略：${activePermMeta.label}\n${activePermMeta.guardrailSummary}`}
-                >
-                  {activePermissionMode === "full" ? <ShieldAlert size={15} /> : <ShieldCheck size={15} />}
-                  <span className="perm-trigger-name">{activePermMeta.shortLabel}</span>
-                  {activePermissionMode === "full" && (
-                    <span className="perm-trigger-warn">护栏</span>
-                  )}
-                  <ChevronDown className="model-trigger-caret" size={12} />
-                </button>
-
-                {permPopoverOpen && (
-                  <div
-                    className="composer-perm-popover"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setPermPopoverOpen(false);
-                        setPendingFullConfirm(false);
-                        textareaRef.current?.focus();
-                      }
-                    }}
-                  >
-                    <div className="scene-popover-head">
-                      当前会话权限策略（仅对本会话生效，新建会话恢复默认）
-                    </div>
-
-                    {pendingFullConfirm ? (
-                      <div className="perm-confirm-box">
-                        <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
-                        <div className="perm-confirm-desc">
-                          开启后仅对当前会话生效。除下方<strong>绝对红线</strong>外，工具与命令将直接执行，
-                          不再逐次弹出审批，包括跨目录文件访问、依赖缓存、临时目录、复合命令、构建测试、网络、Git 与已启用 MCP（当前为本机非沙箱执行环境）：
-                        </div>
-                        <ul className="perm-confirm-list">
-                          <li>
-                            <strong>绝对红线（直接拒绝）：</strong>
-                            {HARD_DENY_GUARDRAILS[0]}；{HARD_DENY_GUARDRAILS[1]}
-                          </li>
-                        </ul>
-                        <div className="perm-confirm-actions">
-                          <button
-                            type="button"
-                            className="btn btn-accent"
-                            onClick={() => {
-                              setPendingFullConfirm(false);
-                              setPermPopoverOpen(false);
-                              void switchPermissionMode("full");
-                              textareaRef.current?.focus();
-                            }}
-                          >
-                            确认开启完整访问
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-subtle"
-                            onClick={() => setPendingFullConfirm(false)}
-                          >
-                            暂不开启
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="scene-popover-list">
-                        {PERMISSION_MODE_OPTIONS.map((opt) => {
-                          const isCur = opt.id === activePermissionMode;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              className={`composer-scene-opt ${isCur ? "active" : ""} ${
-                                opt.id === "full" ? "perm-opt-full" : ""
-                              }`}
-                              onClick={() => {
-                                if (opt.id === "full" && activePermissionMode !== "full") {
-                                  setPendingFullConfirm(true);
-                                  return;
-                                }
-                                setPermPopoverOpen(false);
-                                setPendingFullConfirm(false);
-                                if (!isCur) {
-                                  void switchPermissionMode(opt.id);
-                                }
-                                textareaRef.current?.focus();
-                              }}
-                            >
-                              <div className="scene-opt-main">
-                                <div className="scene-opt-title">
-                                  <span>
-                                    {opt.icon} {opt.label}
-                                  </span>
-                                  <span
-                                    className={`source-tag ${
-                                      opt.id === "full" ? "perm-full-badge" : "builtin"
-                                    }`}
-                                  >
-                                    {opt.badge}
-                                  </span>
-                                </div>
-                                <div className="scene-opt-desc">{opt.description}</div>
-                              </div>
-                              {isCur && <span className="model-check">✓</span>}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <div className="model-popover-foot">
-                      <button
-                        type="button"
-                        className="model-manage-link"
-                        onClick={() => {
-                          setPermPopoverOpen(false);
-                          setPendingFullConfirm(false);
-                          openSettings("preferences");
-                        }}
-                      >
-                        设置默认权限与查看护栏
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 输入框左下角：自主协同三态开关（自动 / 单 Agent / 优先并行） */}
-              <div className="composer-collab-wrap" ref={collabPopoverWrapRef}>
-                <button
-                  type="button"
-                  className={`composer-collab-trigger tone-${collabMeta.tone} ${collabPopoverOpen ? "open" : ""}`}
-                  disabled={collabDisabled}
-                  aria-haspopup="listbox"
-                  aria-expanded={collabPopoverOpen}
-                  aria-label={`自主协同：${collabMeta.label}`}
-                  data-testid="collab-trigger"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setHarnessPopoverOpen(false);
-                    setScenePopoverOpen(false);
-                    setModelPopoverOpen(false);
-                    setReasoningPopoverOpen(false);
-                    setPermPopoverOpen(false);
-                    setPendingFullConfirm(false);
-                    setCollabPopoverOpen((v) => !v);
-                  }}
-                  title={`自主协同：${collabMeta.label}\n${collabMeta.description}${collabDisabled ? "\n（编排栏打开或任务发送中暂不可切换）" : ""}`}
-                >
-                  <Users size={14} />
-                  <span className="perm-trigger-name">{collabMeta.shortLabel}</span>
-                  <ChevronDown className="model-trigger-caret" size={12} />
-                </button>
-
-                {collabPopoverOpen && (
-                  <div
-                    className="composer-perm-popover composer-collab-popover"
-                    role="listbox"
-                    aria-label="自主协同模式"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setCollabPopoverOpen(false);
-                        textareaRef.current?.focus();
-                      }
-                    }}
-                  >
-                    <div className="scene-popover-head">
-                      自主协同（仅对本会话生效，新建会话回到设置默认）
-                    </div>
-                    <div className="scene-popover-list">
-                      {COLLABORATION_MODE_OPTIONS.map((opt) => {
-                        const isCur = opt.id === collaborationMode;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            role="option"
-                            aria-selected={isCur}
-                            data-testid={`collab-option-${opt.id}`}
-                            className={`composer-scene-opt collab-opt tone-${opt.tone} ${isCur ? "active" : ""}`}
-                            onClick={() => {
-                              setCollabPopoverOpen(false);
-                              if (isCur) return;
-                              setCollabChoice(opt.id);
-                              if (activeDraftSessionId) {
-                                rememberCollaborationMode(localStorage, activeDraftSessionId, opt.id);
-                              }
-                              textareaRef.current?.focus();
-                            }}
-                          >
-                            <div className="scene-opt-main">
-                              <div className="scene-opt-title">
-                                <span>{opt.label}</span>
-                                {opt.id === collabDefaultMode && <span className="source-tag builtin">默认</span>}
-                              </div>
-                              <div className="scene-opt-desc">{opt.description}</div>
-                            </div>
-                            {isCur && <span className="model-check">✓</span>}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="model-popover-foot">
-                      <button
-                        type="button"
-                        className="model-manage-link"
-                        onClick={() => {
-                          setCollabPopoverOpen(false);
-                          openSettings("orchestration");
-                        }}
-                      >
-                        配置可用引擎与并发上限 →
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="button"
-                className={`btn btn-subtle orch-composer-trigger ${orchestrateBarOpen ? "active" : ""}`}
-                style={{ padding: "4px 9px", fontSize: 12 }}
-                onClick={() => {
-                  setOrchestrateBarOpen((v) => !v);
-                  textareaRef.current?.focus();
-                }}
-                aria-label="协同编排"
-                aria-expanded={orchestrateBarOpen}
-                title="协同编排（/orchestrate）"
-              >
-                <Workflow size={16} />
-              </button>
-            </div>
-
-            {/* 右侧操作组：右下角可搜索模型选择器 + 发送/停止按钮 */}
-            <div className="composer-actions">
-              <div className="composer-model-wrap" ref={modelPopoverWrapRef}>
-                <button
-                  type="button"
-                  className={`composer-model-trigger ${modelPopoverOpen ? "open" : ""}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setHarnessPopoverOpen(false);
-                    setScenePopoverOpen(false);
-                    setPermPopoverOpen(false);
-                    setReasoningPopoverOpen(false);
-                    setPendingFullConfirm(false);
-                    if (needsModel) openSettings("models");
-                    else setModelPopoverOpen((v) => !v);
-                  }}
-                  title={
-                    activeHarness !== "creaone-native"
-                      ? [
-                          `当前引擎：${activeHarnessMeta.name}`,
-                          `模型：${selectedHarnessModelId || "默认模型"}`,
-                          currentModelContextResolution
-                            ? formatContextWindowTooltip(currentModelContextResolution)
-                            : ""
-                        ]
-                          .filter(Boolean)
-                          .join("\n")
-                      : selectedModelMeta
-                        ? [
-                            `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})`,
-                            `供应商：${selectedModelMeta.providerName}`,
-                            formatContextWindowTooltip(selectedModelMeta.contextResolution, {
-                              offlineEstimated: selectedModelMeta.offlineEstimated
-                            })
-                          ].join("\n")
-                        : "尚未配置模型，点击查看或前往设置"
-                  }
-                >
+                  <span className="engine-model-engine">
+                    {activeHarness === "creaone-native" ? "内置" : activeHarnessMeta.shortLabel}
+                  </span>
+                  <span className="engine-model-sep" aria-hidden="true">·</span>
                   {activeHarness !== "creaone-native" ? (
                     <>
-                      <span className={`harness-dot ${activeHarnessInfo.available ? "ready" : "offline"}`} />
                       <span className="model-trigger-name">
                         {selectedNativeModelMissing
-                          ? "固定模型已不可用 · 重选"
+                          ? "模型不可用"
                           : selectedSharedModelMissing
-                            ? "共享模型已不可用 · 重选"
+                            ? "共享模型不可用"
                             : selectedSharedConnection
-                          ? `${selectedSharedConnection.name} · ${selectedHarnessModelId}`
-                          : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
+                              ? `${selectedSharedConnection.name} · ${selectedHarnessModelId}`
+                              : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
                       </span>
                       <span className="model-trigger-ctx">
                         {formatContextWindowTag(
@@ -3094,7 +2783,6 @@ export const ChatStage: React.FC = () => {
                     </>
                   ) : selectedModelMeta ? (
                     <>
-                      <span className={`model-dot ${selectedModelMeta.isRoutingGroup ? "routing" : ""}`} />
                       <span className="model-trigger-name">{selectedModelMeta.triggerLabel}</span>
                       <span className="model-trigger-ctx">
                         {selectedModelMeta.contextWindowTag}
@@ -3109,7 +2797,9 @@ export const ChatStage: React.FC = () => {
 
                 {modelPopoverOpen && (
                   <div
-                    className="composer-model-popover"
+                    className="composer-model-popover dual-pane"
+                    role="dialog"
+                    aria-label="选择 Agent 引擎与模型"
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
                       if (e.key === "Escape") {
@@ -3119,82 +2809,90 @@ export const ChatStage: React.FC = () => {
                       }
                     }}
                   >
-                    <div className="model-popover-head">
-                      <input
-                        ref={modelSearchInputRef}
-                        type="text"
-                        className="form-input model-popover-search"
-                        value={modelSearchQuery}
-                        onChange={(e) => setModelSearchQuery(e.target.value)}
-                        placeholder={
-                          activeHarness !== "creaone-native"
-                            ? `搜索 CreaOne 或 ${activeHarnessMeta.shortLabel} 模型…`
-                            : "搜索模型名称、路由组或供应商…"
-                        }
-                      />
-                    </div>
-
-                    {supportedReasoningLevels.length > 0 && (
-                      <div className="model-popover-reasoning">
-                        <span className="model-popover-reasoning-label">思考等级</span>
-                        <Select
-                          aria-label="思考等级"
-                          className="form-select model-popover-reasoning-select"
-                          value={reasoningLevel}
-                          onChange={(e) => setReasoningLevel(e.target.value as ReasoningLevel)}
-                        >
-                          <Select.Option value="auto">{REASONING_OPTION_LABELS.auto}</Select.Option>
-                          {supportedReasoningLevels.map((level) => (
-                            <Select.Option key={level} value={level}>{REASONING_OPTION_LABELS[level]}</Select.Option>
-                          ))}
-                        </Select>
+                    <div className="dual-em-body">
+                      {/* 左栏：Agent 引擎列表 */}
+                      <div className="dual-em-left" data-testid="dual-em-left">
+                        <div className="dual-em-caption">选择 Agent</div>
+                        {harnessChoiceGroups.map((group) => (
+                          <React.Fragment key={group.key}>
+                            <div className="harness-choice-group-label">{group.label}</div>
+                            {group.items.map((h) => {
+                              const isCur = h.id === activeHarness;
+                              const isBrowsing = h.id === browsingHarnessId;
+                              const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
+                              const statusText = !h.available
+                                ? "不可用"
+                                : !h.authenticated
+                                  ? "未登录"
+                                  : h.version && h.version !== "builtin"
+                                    ? `v${h.version}`
+                                    : "就绪";
+                              return (
+                                <button
+                                  key={h.id}
+                                  type="button"
+                                  className={`dual-em-engine-item ${isBrowsing ? "browsing" : ""} ${!h.available ? "disabled" : ""}`}
+                                  onClick={() => setBrowsingHarnessId(h.id)}
+                                >
+                                  <span className="dual-em-engine-row">
+                                    <span className="dual-em-engine-name">
+                                      <span className={`harness-dot ${dotCls}`} />
+                                      <span>{h.id === "creaone-native" ? "CreaOne 内置" : h.name}</span>
+                                    </span>
+                                    {isCur && <span className="dual-em-cur-badge">当前</span>}
+                                  </span>
+                                  <span className="dual-em-engine-sub">{statusText}</span>
+                                </button>
+                              );
+                            })}
+                          </React.Fragment>
+                        ))}
                       </div>
-                    )}
 
-                    {activeHarness !== "creaone-native" ? (
-                      <>
-                        <button
-                          type="button"
-                          className={`composer-model-opt composer-model-follow-default ${
-                            selectedHarnessModelSource === "default" ? "active" : ""
-                          }`}
-                          onClick={() => {
-                            setSelectedHarnessModelId(activeHarness, "", "", "default");
-                            setModelPopoverOpen(false);
-                            textareaRef.current?.focus();
-                          }}
-                        >
-                          <div className="model-opt-left">
-                            <div className="model-opt-title">
-                              <span className="model-opt-name">跟随 Agent 默认</span>
-                            </div>
-                            <div className="model-opt-sub">
-                              由 {activeHarnessMeta.shortLabel} 原生配置决定，下一轮自动使用最新模型
-                            </div>
-                          </div>
-                          <div className="model-opt-right">
-                            {selectedHarnessModelSource === "default" && <span className="model-check">✓</span>}
-                          </div>
-                        </button>
-                        {selectedNativeModelMissing && (
-                          <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
-                              固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
+                      {/* 右栏：联动模型列表 */}
+                      <div className="dual-em-right">
+                        <div className="model-popover-head">
+                          <input
+                            ref={modelSearchInputRef}
+                            type="text"
+                            className="form-input model-popover-search"
+                            value={modelSearchQuery}
+                            onChange={(e) => setModelSearchQuery(e.target.value)}
+                            placeholder={
+                              browsingHarnessId !== "creaone-native"
+                                ? `搜索 CreaOne 或 ${browsingHarnessMeta.shortLabel} 模型…`
+                                : "搜索模型名称、路由组或供应商…"
+                            }
+                          />
+                        </div>
+
+                        {browsingHarnessId === activeHarness && supportedReasoningLevels.length > 0 && (
+                          <div className="model-popover-reasoning" role="group" aria-label="思考等级">
+                            <span className="model-popover-reasoning-label">思考等级</span>
+                            <div className="model-popover-reasoning-pills">
+                              {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
+                                const active = reasoningLevel === level;
+                                return (
+                                  <button
+                                    key={level}
+                                    type="button"
+                                    aria-pressed={active}
+                                    className={`model-popover-reasoning-pill ${active ? "active" : ""}`}
+                                    title={REASONING_OPTION_LABELS[level]}
+                                    onClick={() => setReasoningLevel(level)}
+                                  >
+                                    {REASONING_LABELS[level]}
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
                         )}
-                        {selectedSharedModelMissing && (
+
+                        {!browsingHarnessInfo.available || !browsingHarnessInfo.authenticated ? (
                           <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
-                              共享模型「{selectedHarnessModelId}」已不在所选连接的清单中。请重选模型或连接。
-                            </div>
-                          </div>
-                        )}
-                        {(activeHarnessInfo.models ?? []).length === 0 && sharedHarnessConnections.length === 0 ? (
-                          <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                              未检测到 {activeHarnessMeta.shortLabel} 预置模型清单，将使用默认配置
-                              {selectedHarnessModelId ? `（${selectedHarnessModelId}）` : ""}。
+                            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                              {browsingHarnessInfo.reason || `尚未检测到可用的 ${browsingHarnessMeta.shortLabel}，请前往设置安装并完成认证。`}
                             </div>
                             <button
                               type="button"
@@ -3208,144 +2906,199 @@ export const ChatStage: React.FC = () => {
                               前往设置 → Agent 引擎
                             </button>
                           </div>
-                        ) : externalHarnessModels.length === 0 && sharedHarnessConnections.length === 0 ? (
-                          <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                              未匹配到相关模型，请尝试其他关键词。
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="model-popover-list">
-                            {sharedHarnessConnections.length > 0 && (
-                              <section
-                                className="model-source-section"
-                                data-model-source="creaone"
-                                aria-label="CreaOne 模型"
-                              >
-                                <div className="model-source-head">
-                                  <span className="model-source-title">CreaOne 模型</span>
-                                  <span className="model-source-hint">来自模型服务，密钥留在本机</span>
+                        ) : browsingHarnessId !== "creaone-native" ? (
+                          <>
+                            <button
+                              type="button"
+                              className={`composer-model-opt composer-model-follow-default ${
+                                activeHarness === browsingHarnessId && selectedHarnessModelSource === "default" ? "active" : ""
+                              }`}
+                              disabled={isStreaming || switchingHarness}
+                              onClick={() => {
+                                const targetId = browsingHarnessId;
+                                selectEngineAndModel({
+                                  targetHarnessId: targetId,
+                                  options: { modelSource: "default" },
+                                  applyLocalModel: () => setSelectedHarnessModelId(targetId, "", "", "default")
+                                });
+                              }}
+                            >
+                              <div className="model-opt-left">
+                                <div className="model-opt-title">
+                                  <span className="model-opt-name">跟随 Agent 默认</span>
                                 </div>
-                                {openCodeSharedVersionBlocked && (
-                                  <div className="model-popover-empty" style={{ padding: "4px 8px" }}>
-                                    <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
-                                      {openCodeSharedVersionError}
-                                    </div>
-                                  </div>
+                                <div className="model-opt-sub">
+                                  由 {browsingHarnessMeta.shortLabel} 原生配置决定，下一轮自动使用最新模型
+                                </div>
+                              </div>
+                              <div className="model-opt-right">
+                                {activeHarness === browsingHarnessId && selectedHarnessModelSource === "default" && (
+                                  <span className="model-check">✓</span>
                                 )}
-                                {sharedHarnessConnections.map(({ connection, models: connectionModels }) => (
-                                  <div className="model-group" key={connection.id}>
-                                    <div className="model-group-label">
-                                      {connection.automatic
-                                        ? `${connection.providerName} · ${connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol ? "自动转换" : "直连"}`
-                                        : `${connection.name} · ${connection.providerName}`}
-                                    </div>
-                                    {connectionModels.map(modelId => {
-                                      const active = selectedHarnessModelSource === "creaone" &&
-                                        selectedHarnessProviderId === connection.id &&
-                                        selectedHarnessModelId === modelId;
-                                      return (
-                                        <button
-                                          key={connection.id + ":" + modelId}
-                                          type="button"
-                                          disabled={openCodeSharedVersionBlocked}
-                                          className={`composer-model-opt ${active ? "active" : ""}`}
-                                          title={openCodeSharedVersionBlocked
-                                            ? openCodeSharedVersionError
-                                            : connection.automatic && connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol
-                                              ? "CreaOne 会自动转换协议并以短期本机票据转发，真实 API Key 不会进入 Agent 进程"
-                                              : "使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"}
-                                          onClick={() => {
-                                            if (openCodeSharedVersionBlocked) return;
-                                            setSelectedHarnessModelId(activeHarness, modelId, connection.id, "creaone");
-                                            setModelPopoverOpen(false);
-                                            textareaRef.current?.focus();
-                                          }}
-                                        >
-                                          <div className="model-opt-left">
-                                            <div className="model-opt-title">
-                                              <span className="routing-badge">CreaOne</span>
-                                              <span className="model-opt-name">{modelId}</span>
-                                            </div>
-                                            <div className="model-opt-sub">
-                                              {connection.automatic ? "由模型服务提供" : connection.name}
-                                            </div>
-                                          </div>
-                                          <div className="model-opt-right">{active && <span className="model-check">✓</span>}</div>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                ))}
-                              </section>
-                            )}
-                            {externalHarnessModels.length > 0 && (
-                              <section
-                                className="model-source-section"
-                                data-model-source="native"
-                                aria-label={`${activeHarnessMeta.name} 原生模型`}
-                              >
-                                <div className="model-source-head">
-                                  <span className="model-source-title">{activeHarnessMeta.name} 原生模型</span>
-                                  <span className="model-source-hint">由 Agent 自己的配置提供</span>
-                                </div>
-                                <div className="model-group">
-                                  {externalHarnessModels.map((opt) => {
-                                    const active = selectedHarnessModelSource === "native"
-                                      && selectedHarnessModelId === opt.id;
-                                    return (
-                                      <button
-                                        key={opt.id}
-                                        type="button"
-                                        className={`composer-model-opt ${active ? "active" : ""}`}
-                                        onClick={() => {
-                                          setSelectedHarnessModelId(activeHarness, opt.id, "", "native");
-                                          setModelPopoverOpen(false);
-                                          textareaRef.current?.focus();
-                                        }}
-                                      >
-                                        <div className="model-opt-left">
-                                          <div className="model-opt-title">
-                                            {opt.isDefault && <span className="routing-badge">默认</span>}
-                                            <span className="model-opt-name">{opt.label || opt.id}</span>
-                                          </div>
-                                          {opt.label && opt.label !== opt.id && (
-                                            <div className="model-opt-sub">{opt.id}</div>
-                                          )}
-                                        </div>
-                                        <div className="model-opt-right">
-                                          {typeof opt.contextWindow === "number" && opt.contextWindow > 0 && (
-                                            <span className="model-ctx-tag">
-                                              {formatContextWindowTag(opt.contextWindow)}
-                                            </span>
-                                          )}
-                                          {active && <span className="model-check">✓</span>}
-                                        </div>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              </section>
-                            )}
-                          </div>
-                        )}
+                              </div>
+                            </button>
 
-                        <div className="model-popover-foot">
-                          <button
-                            type="button"
-                            className="model-manage-link"
-                            onClick={() => {
-                              setModelPopoverOpen(false);
-                              openSettings("harnesses");
-                            }}
-                          >
-                            ⚙ 配置 {activeHarnessMeta.shortLabel} 路径与默认模型
-                          </button>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        {modelOptions.length === 0 ? (
+                            {activeHarness === browsingHarnessId && selectedNativeModelMissing && (
+                              <div className="model-popover-empty">
+                                <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                  固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
+                                </div>
+                              </div>
+                            )}
+                            {activeHarness === browsingHarnessId && selectedSharedModelMissing && (
+                              <div className="model-popover-empty">
+                                <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                  共享模型「{selectedHarnessModelId}」已不在所选连接的清单中。请重选模型或连接。
+                                </div>
+                              </div>
+                            )}
+
+                            {(browsingHarnessInfo.models ?? []).length === 0 && browsingSharedConnections.length === 0 ? (
+                              <div className="model-popover-empty">
+                                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                  未检测到 {browsingHarnessMeta.shortLabel} 预置模型清单，可直接使用默认配置。
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-accent"
+                                  style={{ padding: "5px 10px", fontSize: 12 }}
+                                  onClick={() => {
+                                    setModelPopoverOpen(false);
+                                    openSettings("harnesses");
+                                  }}
+                                >
+                                  配置 {browsingHarnessMeta.shortLabel}
+                                </button>
+                              </div>
+                            ) : browsingExternalModels.length === 0 && browsingSharedConnections.length === 0 ? (
+                              <div className="model-popover-empty">
+                                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                                  未匹配到相关模型，请尝试其他关键词。
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="model-popover-list">
+                                {browsingSharedConnections.length > 0 && (
+                                  <section
+                                    className="model-source-section"
+                                    data-model-source="creaone"
+                                    aria-label="CreaOne 模型"
+                                  >
+                                    <div className="model-source-head">
+                                      <span className="model-source-title">CreaOne 模型</span>
+                                      <span className="model-source-hint">密钥留在本机</span>
+                                    </div>
+                                    {browsingOpenCodeSharedVersionBlocked && (
+                                      <div className="model-popover-empty" style={{ padding: "4px 8px" }}>
+                                        <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                          {browsingOpenCodeSharedVersionError}
+                                        </div>
+                                      </div>
+                                    )}
+                                    {browsingSharedConnections.map(({ connection, models: connectionModels }) => (
+                                      <div className="model-group" key={connection.id}>
+                                        <div className="model-group-label">
+                                          {connection.automatic
+                                            ? `${connection.providerName} · ${connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol ? "自动转换" : "直连"}`
+                                            : `${connection.name} · ${connection.providerName}`}
+                                        </div>
+                                        {connectionModels.map(modelId => {
+                                          const active = activeHarness === browsingHarnessId &&
+                                            selectedHarnessModelSource === "creaone" &&
+                                            selectedHarnessProviderId === connection.id &&
+                                            selectedHarnessModelId === modelId;
+                                          return (
+                                            <button
+                                              key={connection.id + ":" + modelId}
+                                              type="button"
+                                              disabled={browsingOpenCodeSharedVersionBlocked || (browsingHarnessId !== activeHarness && (isStreaming || switchingHarness))}
+                                              className={`composer-model-opt ${active ? "active" : ""}`}
+                                              onClick={() => {
+                                                if (browsingOpenCodeSharedVersionBlocked) return;
+                                                const targetId = browsingHarnessId;
+                                                selectEngineAndModel({
+                                                  targetHarnessId: targetId,
+                                                  modelId,
+                                                  options: { providerId: connection.id, modelSource: "creaone" },
+                                                  applyLocalModel: () => setSelectedHarnessModelId(targetId, modelId, connection.id, "creaone")
+                                                });
+                                              }}
+                                            >
+                                              <div className="model-opt-left">
+                                                <div className="model-opt-title">
+                                                  <span className="routing-badge">CreaOne</span>
+                                                  <span className="model-opt-name">{modelId}</span>
+                                                </div>
+                                                <div className="model-opt-sub">
+                                                  {connection.automatic ? "由模型服务提供" : connection.name}
+                                                </div>
+                                              </div>
+                                              <div className="model-opt-right">{active && <span className="model-check">✓</span>}</div>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ))}
+                                  </section>
+                                )}
+                                {browsingExternalModels.length > 0 && (
+                                  <section
+                                    className="model-source-section"
+                                    data-model-source="native"
+                                    aria-label={`${browsingHarnessMeta.name} 原生模型`}
+                                  >
+                                    <div className="model-source-head">
+                                      <span className="model-source-title">{browsingHarnessMeta.name} 原生模型</span>
+                                      <span className="model-source-hint">由 Agent 配置提供</span>
+                                    </div>
+                                    <div className="model-group">
+                                      {browsingExternalModels.map((opt) => {
+                                        const active = activeHarness === browsingHarnessId &&
+                                          selectedHarnessModelSource === "native" &&
+                                          selectedHarnessModelId === opt.id;
+                                        return (
+                                          <button
+                                            key={opt.id}
+                                            type="button"
+                                            disabled={browsingHarnessId !== activeHarness && (isStreaming || switchingHarness)}
+                                            className={`composer-model-opt ${active ? "active" : ""}`}
+                                            onClick={() => {
+                                              const targetId = browsingHarnessId;
+                                              selectEngineAndModel({
+                                                targetHarnessId: targetId,
+                                                modelId: opt.id,
+                                                options: { modelSource: "native" },
+                                                applyLocalModel: () => setSelectedHarnessModelId(targetId, opt.id, "", "native")
+                                              });
+                                            }}
+                                          >
+                                            <div className="model-opt-left">
+                                              <div className="model-opt-title">
+                                                {opt.isDefault && <span className="routing-badge">默认</span>}
+                                                <span className="model-opt-name">{opt.label || opt.id}</span>
+                                              </div>
+                                              {opt.label && opt.label !== opt.id && (
+                                                <div className="model-opt-sub">{opt.id}</div>
+                                              )}
+                                            </div>
+                                            <div className="model-opt-right">
+                                              {typeof opt.contextWindow === "number" && opt.contextWindow > 0 && (
+                                                <span className="model-ctx-tag">
+                                                  {formatContextWindowTag(opt.contextWindow)}
+                                                </span>
+                                              )}
+                                              {active && <span className="model-check">✓</span>}
+                                            </div>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </section>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        ) : modelOptions.length === 0 ? (
                           <div className="model-popover-empty">
                             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                               {showMagpie ? "尚未配置可用模型或 Magpie 本地路由。" : "尚未配置可用模型。"}
@@ -3374,7 +3127,7 @@ export const ChatStage: React.FC = () => {
                               <div key={grp.providerId} className="model-group">
                                 <div className="model-group-label">{grp.providerName}</div>
                                 {grp.items.map((opt) => {
-                                  const active = selectedModelMeta?.key === opt.key;
+                                  const active = activeHarness === "creaone-native" && selectedModelMeta?.key === opt.key;
                                   const sourceBadge = formatContextWindowBadge(
                                     opt.contextResolution.source
                                   );
@@ -3382,14 +3135,18 @@ export const ChatStage: React.FC = () => {
                                     <button
                                       key={opt.key}
                                       type="button"
+                                      disabled={activeHarness !== "creaone-native" && (isStreaming || switchingHarness)}
                                       className={`composer-model-opt ${active ? "active" : ""}`}
                                       title={formatContextWindowTooltip(opt.contextResolution, {
                                         offlineEstimated: opt.offlineEstimated
                                       })}
                                       onClick={() => {
-                                        setSelectedModelKey(opt.key);
-                                        setModelPopoverOpen(false);
-                                        textareaRef.current?.focus();
+                                        selectEngineAndModel({
+                                          targetHarnessId: "creaone-native",
+                                          modelId: opt.modelId,
+                                          options: { providerId: opt.providerId, nativeModelKey: opt.key },
+                                          applyLocalModel: () => setSelectedModelKey(opt.key)
+                                        });
                                       }}
                                     >
                                       <div className="model-opt-left">
@@ -3427,86 +3184,231 @@ export const ChatStage: React.FC = () => {
                             ))}
                           </div>
                         )}
+                      </div>
+                    </div>
 
-                        <div className="model-popover-foot">
-                          <button
-                            type="button"
-                            className="model-manage-link"
-                            onClick={() => {
-                              setModelPopoverOpen(false);
-                              openSettings("models");
-                            }}
-                          >
-                            {showMagpie ? "⚙ 管理模型供应商与 Magpie 路由" : "⚙ 管理模型供应商"}
-                          </button>
-                        </div>
-                      </>
-                    )}
+                    <div className="model-popover-foot dual-em-foot">
+                      <span className={`dual-em-foot-note ${browsingHarnessId !== activeHarness ? "handoff" : ""}`}>
+                        {browsingHarnessId !== activeHarness
+                          ? (() => {
+                              const mode = sessionHandoffMap.get(browsingHarnessId) ?? "none";
+                              const h = resolveHandoffModeLabel(mode);
+                              return `⇄ 切换将${h.label}`;
+                            })()
+                          : "仅对当前会话生效"}
+                      </span>
+                      <button
+                        type="button"
+                        className="model-manage-link"
+                        onClick={() => {
+                          setModelPopoverOpen(false);
+                          openSettings(browsingHarnessId === "creaone-native" ? "models" : "harnesses");
+                        }}
+                      >
+                        ⚙ 管理引擎与模型 ›
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
+            </div>
 
-              {supportedReasoningLevels.length > 0 && (
-                <div className="composer-reasoning-wrap" ref={reasoningPopoverWrapRef}>
-                  <button
-                    type="button"
-                    className={`composer-reasoning-trigger ${reasoningPopoverOpen ? "open" : ""}`}
-                    aria-haspopup="listbox"
-                    aria-expanded={reasoningPopoverOpen}
-                    aria-label={`思考等级：${REASONING_LABELS[reasoningLevel]}`}
-                    title={`思考等级：${REASONING_OPTION_LABELS[reasoningLevel]}（仅影响此后发送的消息）`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setHarnessPopoverOpen(false);
-                      setScenePopoverOpen(false);
-                      setPermPopoverOpen(false);
-                      setModelPopoverOpen(false);
-                      setPendingFullConfirm(false);
-                      setReasoningPopoverOpen((v) => !v);
+            {/* 右侧操作组：聚合运行策略浮层 + 发送/停止按钮 */}
+            <div className="composer-actions">
+              {/* 触点 3：聚合「运行策略」浮层（场景 / 权限 / 自主协同） */}
+              <div className="composer-perm-wrap" ref={permPopoverWrapRef}>
+                <button
+                  type="button"
+                  className={`composer-perm-trigger mode-${activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPlusPopoverOpen(false);
+                    setModelPopoverOpen(false);
+                    setPendingFullConfirm(false);
+                    setPermPopoverOpen((v) => !v);
+                  }}
+                  title={`场景：${activeSceneMeta.label} · 权限：${activePermMeta.label} · 协同：${collabMeta.label}\n${activePermMeta.guardrailSummary}`}
+                >
+                  {activePermissionMode === "full" ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
+                  <span className="perm-trigger-name">{activePermMeta.shortLabel}</span>
+                  <ChevronDown className="model-trigger-caret" size={12} />
+                </button>
+
+                {permPopoverOpen && (
+                  <div
+                    className="composer-perm-popover policy-hub"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setPermPopoverOpen(false);
+                        setPendingFullConfirm(false);
+                        textareaRef.current?.focus();
+                      }
                     }}
                   >
-                    <span className="reasoning-trigger-label">思考：{REASONING_LABELS[reasoningLevel]}</span>
-                    <ChevronDown className="model-trigger-caret" size={12} />
-                  </button>
-
-                  {reasoningPopoverOpen && (
-                    <div
-                      className="composer-reasoning-popover"
-                      role="listbox"
-                      aria-label="选择思考等级"
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                          e.stopPropagation();
-                          setReasoningPopoverOpen(false);
-                          textareaRef.current?.focus();
-                        }
-                      }}
-                    >
-                      {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
-                        const active = reasoningLevel === level;
-                        return (
+                    {pendingFullConfirm ? (
+                      <div className="perm-confirm-box">
+                        <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
+                        <div className="perm-confirm-desc">
+                          开启后仅对当前会话生效。除下方<strong>绝对红线</strong>外，工具与命令将直接执行，
+                          不再逐次弹出审批，包括跨目录文件访问、依赖缓存、临时目录、复合命令、构建测试、网络、Git 与已启用 MCP（当前为本机非沙箱执行环境）：
+                        </div>
+                        <ul className="perm-confirm-list">
+                          <li>
+                            <strong>绝对红线（直接拒绝）：</strong>
+                            {HARD_DENY_GUARDRAILS[0]}；{HARD_DENY_GUARDRAILS[1]}
+                          </li>
+                        </ul>
+                        <div className="perm-confirm-actions">
                           <button
-                            key={level}
                             type="button"
-                            role="option"
-                            aria-selected={active}
-                            className={`composer-reasoning-opt ${active ? "active" : ""}`}
+                            className="btn btn-accent"
                             onClick={() => {
-                              setReasoningLevel(level);
-                              setReasoningPopoverOpen(false);
+                              setPendingFullConfirm(false);
+                              setPermPopoverOpen(false);
+                              void switchPermissionMode("full");
                               textareaRef.current?.focus();
                             }}
                           >
-                            <span>{REASONING_OPTION_LABELS[level]}</span>
-                            {active && <span className="model-check">✓</span>}
+                            确认开启完整访问
                           </button>
-                        );
-                      })}
+                          <button
+                            type="button"
+                            className="btn btn-subtle"
+                            onClick={() => setPendingFullConfirm(false)}
+                          >
+                            暂不开启
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="policy-hub-body">
+                        <div className="policy-hub-section">
+                          <div className="policy-hub-label">
+                            <span>工作场景</span>
+                            <button
+                              type="button"
+                              className="policy-hub-mini-link"
+                              onClick={() => {
+                                setPermPopoverOpen(false);
+                                openSettings("scenes");
+                              }}
+                            >
+                              + 自定义
+                            </button>
+                          </div>
+                          <div className="policy-hub-grid">
+                            {scenes.map((sc) => {
+                              const isCur = sc.id === activeSceneMeta.id;
+                              return (
+                                <button
+                                  key={sc.id}
+                                  type="button"
+                                  className={`policy-hub-opt ${isCur ? "active" : ""}`}
+                                  title={sc.description || sc.label}
+                                  onClick={() => {
+                                    void switchScene(sc.id);
+                                  }}
+                                >
+                                  {sc.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="policy-hub-section">
+                          <div className="policy-hub-label">
+                            <span>权限审批</span>
+                            <span className="policy-hub-safe-note">硬护栏始终生效</span>
+                          </div>
+                          <div className="policy-hub-stack">
+                            {PERMISSION_MODE_OPTIONS.map((opt) => {
+                              const isCur = opt.id === activePermissionMode;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  title={opt.description}
+                                  className={`policy-hub-opt ${isCur ? (opt.id === "full" ? "warn-active" : "active") : ""}`}
+                                  onClick={() => {
+                                    if (opt.id === "full" && activePermissionMode !== "full") {
+                                      setPendingFullConfirm(true);
+                                      return;
+                                    }
+                                    if (!isCur) {
+                                      void switchPermissionMode(opt.id);
+                                    }
+                                  }}
+                                >
+                                  {opt.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="policy-hub-section">
+                          <div className="policy-hub-label">
+                            <span>自主协同</span>
+                            <button
+                              type="button"
+                              className="policy-hub-mini-link"
+                              onClick={() => {
+                                setPermPopoverOpen(false);
+                                openSettings("orchestration");
+                              }}
+                            >
+                              配置引擎池 ›
+                            </button>
+                          </div>
+                          <div className="policy-hub-stack" role="listbox" aria-label="自主协同模式">
+                            {COLLABORATION_MODE_OPTIONS.map((opt) => {
+                              const isCur = opt.id === collaborationMode;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isCur}
+                                  disabled={collabDisabled}
+                                  data-testid={`collab-option-${opt.id}`}
+                                  title={opt.description}
+                                  className={`policy-hub-opt ${isCur ? "active" : ""}`}
+                                  onClick={() => {
+                                    if (isCur) return;
+                                    setCollabChoice(opt.id);
+                                    if (activeDraftSessionId) {
+                                      rememberCollaborationMode(localStorage, activeDraftSessionId, opt.id);
+                                    }
+                                  }}
+                                >
+                                  {opt.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="model-popover-foot">
+                      <button
+                        type="button"
+                        className="model-manage-link"
+                        onClick={() => {
+                          setPermPopoverOpen(false);
+                          setPendingFullConfirm(false);
+                          openSettings("preferences");
+                        }}
+                      >
+                        设置默认权限与查看护栏
+                      </button>
                     </div>
-                  )}
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
 
               {isStreaming && !isStopping && hasComposerContent && !hasActiveWorkflow && (
                 <span className="composer-key-hint" aria-hidden="true">
@@ -3657,17 +3559,12 @@ export const ChatStage: React.FC = () => {
               onClick={() => setCompactConfirmOpen(true)}
               title={telemetryDetailTooltip + "\n点击确认后压缩历史（也可使用 /compact）"}
             >
-              <svg className="context-ring" viewBox="0 0 18 18" aria-hidden="true">
-                <circle className="context-ring-track" cx="9" cy="9" r={ringRadius} />
-                <circle
-                  className="context-ring-fill"
-                  cx="9"
-                  cy="9"
-                  r={ringRadius}
-                  strokeDasharray={ringCircumference}
-                  strokeDashoffset={ringOffset}
+              <span className="telemetry-ctx-bar" aria-hidden="true">
+                <i
+                  className={isContextCritical ? "danger" : isContextHigh ? "warn" : ""}
+                  style={{ width: `${Math.max(contextTokens ? 3 : 0, Math.min(100, hasValidContextWindow ? Math.round((contextTokens / safeContextWindow) * 100) : 0))}%` }}
                 />
-              </svg>
+              </span>
               <span>
                 {contextOrganizing
                   ? contextStatusLabel(contextStatus)

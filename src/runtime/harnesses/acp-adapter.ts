@@ -420,7 +420,8 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   const { effectiveCwd, cwdOutsideWorkspace, cwdProtected } = resolveNormalizedDirectory(defaultCwd, rawCwd, worktreeRoot);
   const worktreeReal = worktreeRoot ? (safeRealPath(resolve(worktreeRoot)) ?? resolve(worktreeRoot)) : undefined;
   const unknownWrite = write && !shell && paths.length === 0;
-  const server = string(raw.serverName) || string(raw.mcpServerName) || string(meta.serverName) || string(meta.mcpServerName) ||
+  const metaServer = string(meta.serverName) || string(meta.mcpServerName);
+  const server = string(raw.serverName) || string(raw.mcpServerName) || metaServer ||
     /^mcp__(.+?)__/u.exec(named)?.[1] ||
     (named.startsWith(ORCHESTRATOR_MCP_NAME + '_') ? ORCHESTRATOR_MCP_NAME : '');
   const read = !server && !shell && !write && !requestedSandboxPermission && ['read', 'search'].includes(kind);
@@ -485,7 +486,13 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   }
   return {
     name: named || (shell ? 'run_shell' : toolKindNames.get(kind) ?? name),
-    args: { ...raw, ...(paths[0] && { path: paths[0] }), ...(command && { command }), ...(rawCwd && effectiveCwd ? { cwd: effectiveCwd } : {}) },
+    args: {
+      ...raw,
+      ...(metaServer && !string(raw.serverName) && !string(raw.mcpServerName) ? { serverName: metaServer } : {}),
+      ...(paths[0] && { path: paths[0] }),
+      ...(command && { command }),
+      ...(rawCwd && effectiveCwd ? { cwd: effectiveCwd } : {}),
+    },
     hardDeny,
     approval: {
       toolName: shell ? 'run_shell' : named || (write ? 'apply_patch' : name),

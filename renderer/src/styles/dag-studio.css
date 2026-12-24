@@ -551,36 +551,63 @@ button.dag-resource-row:hover,
   min-width: 0;
   min-height: 0;
   flex: 1;
-  overflow: auto;
   overscroll-behavior: contain;
   background-color: var(--dag-canvas);
-  background-image: radial-gradient(var(--dag-grid-dot) 1px, transparent 1px);
+  background-image: radial-gradient(var(--dag-grid-dot) 1.05px, transparent 1.05px);
   background-size: 18px 18px;
 }
-.dag-canvas-stage { position: relative; flex: none; margin: 34px 40px 58px; }
+.dag-canvas-viewport {
+  overflow: hidden;
+  user-select: none;
+  cursor: grab;
+  touch-action: none;
+}
+.dag-canvas-viewport.is-space-pan { cursor: grab; }
+.dag-canvas-viewport.is-panning { cursor: grabbing; }
+.dag-canvas-viewport.is-connecting { cursor: crosshair; }
+.dag-canvas-viewport.is-drop-active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.dag-run-canvas-viewport {
+  overflow: auto;
+  cursor: grab;
+}
+.dag-run-canvas-viewport.is-panning {
+  cursor: grabbing;
+  user-select: none;
+}
+.dag-canvas-stage {
+  position: absolute;
+  left: 40px;
+  top: 34px;
+  margin: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
 .dag-canvas-surface {
   position: absolute;
   inset: 0 auto auto 0;
-  border: 1px solid color-mix(in srgb, var(--dag-line) 76%, transparent);
-  border-radius: 18px;
-  background-color: color-mix(in srgb, var(--dag-surface) 72%, transparent);
-  background-image: radial-gradient(var(--dag-grid-dot) 1px, transparent 1px);
-  background-size: 18px 18px;
-  box-shadow: 0 16px 36px -30px var(--dag-shadow-strong);
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   transform-origin: 0 0;
 }
 .dag-canvas-hint {
-  position: sticky;
+  position: absolute;
   left: 16px;
   bottom: 12px;
+  z-index: 15;
   width: max-content;
   max-width: calc(100% - 32px);
-  padding: 5px 9px;
+  padding: 5px 10px;
   border-radius: 8px;
   background: color-mix(in srgb, var(--dag-surface) 90%, transparent);
   color: var(--text-muted);
   box-shadow: 0 0 0 1px var(--dag-line);
   font-size: 10px;
+  pointer-events: none;
   backdrop-filter: blur(8px);
 }
 .dag-edge-selection {
@@ -610,19 +637,93 @@ button.dag-resource-row:hover,
   font-weight: 680;
 }
 .dag-edge-selection button:hover { background: color-mix(in srgb, var(--red) 16%, transparent); }
-.dag-edge-layer { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
-.dag-edge-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; vector-effect: non-scaling-stroke; }
-.dag-edge { fill: none; stroke: var(--border-strong); stroke-width: 1.8; pointer-events: none; vector-effect: non-scaling-stroke; transition: stroke 0.16s, stroke-width 0.16s, filter 0.16s; }
-.dag-edge.is-selected { stroke: var(--accent); stroke-width: 3; filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 35%, transparent)); }
-.dag-edge.is-conflict { stroke: var(--red); stroke-width: 3.2; stroke-dasharray: 8 4; filter: drop-shadow(0 0 4px color-mix(in srgb, var(--red) 40%, transparent)); }
-.dag-edge.is-rework { stroke: var(--red); stroke-dasharray: 7 6; opacity: 0.8; }
+.dag-edge-layer { position: absolute; inset: 0; overflow: visible; pointer-events: none; z-index: 2; }
+.dag-edge-preview-layer { position: absolute; inset: 0; overflow: visible; pointer-events: none; z-index: 30; }
+.dag-edge-hit { fill: none; stroke: transparent; stroke-width: 18; pointer-events: stroke; cursor: pointer; vector-effect: non-scaling-stroke; }
+.dag-edge { fill: none; stroke: var(--border-strong); stroke-width: 2.1; pointer-events: none; vector-effect: non-scaling-stroke; transition: stroke 0.16s, stroke-width 0.16s, filter 0.16s; }
+.dag-edge.is-hovered { stroke: var(--accent); stroke-width: 2.8; }
+.dag-edge.is-selected { stroke: var(--accent); stroke-width: 3; filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 42%, transparent)); }
+.dag-edge.is-conflict { stroke: var(--red); stroke-width: 3.2; stroke-dasharray: 8 4; filter: drop-shadow(0 0 4px color-mix(in srgb, var(--red) 42%, transparent)); }
+.dag-edge.is-rework { stroke: var(--red); stroke-dasharray: 7 6; opacity: 0.85; }
 .dag-edge.is-active { stroke: var(--accent); }
+.dag-edge-preview {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.4;
+  stroke-dasharray: 7 5;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 36%, transparent));
+  animation: dag-edge-dash 0.55s linear infinite;
+}
+.dag-edge-preview.is-snapped {
+  stroke-dasharray: none;
+  stroke-width: 2.8;
+  animation: none;
+}
+.dag-edge-preview.is-invalid {
+  stroke: var(--red);
+  stroke-dasharray: 6 4;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--red) 40%, transparent));
+  animation: none;
+}
+@keyframes dag-edge-dash {
+  to { stroke-dashoffset: -24; }
+}
 #dag-arrow path { fill: var(--border-strong); }
+#dag-arrow-selected path,
+#dag-arrow-preview path { fill: var(--accent); }
+#dag-arrow-conflict path,
+#dag-arrow-preview-invalid path,
 #dag-arrow-rework path { fill: var(--red); }
 #dag-run-arrow path { fill: var(--accent); }
 
+.dag-edge-disconnect {
+  position: absolute;
+  z-index: 28;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--dag-line-strong);
+  border-radius: 50%;
+  background: var(--dag-surface-raised);
+  color: var(--text-secondary);
+  box-shadow: 0 2px 8px var(--dag-shadow-strong);
+  transform: translate(-50%, -50%);
+  transition: color 0.14s, background-color 0.14s, border-color 0.14s, transform 0.14s var(--ease);
+}
+.dag-edge-disconnect:hover {
+  border-color: var(--red);
+  background: var(--red);
+  color: #fff;
+  transform: translate(-50%, -50%) scale(1.14);
+}
+.dag-connect-badge {
+  position: absolute;
+  z-index: 35;
+  padding: 3px 8px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 4px 14px -4px var(--dag-shadow-strong);
+}
+.dag-connect-badge.is-valid {
+  background: var(--accent);
+  color: #fff;
+}
+html[data-theme="dark"] .dag-connect-badge.is-valid { color: #101935; }
+.dag-connect-badge.is-invalid {
+  background: var(--red);
+  color: #fff;
+}
+
 .dag-node {
   position: absolute;
+  z-index: 4;
   width: 208px;
   height: 86px;
   display: flex;
@@ -631,12 +732,95 @@ button.dag-resource-row:hover,
   border-radius: 14px;
   background: var(--dag-surface);
   box-shadow: 0 1px 2px var(--dag-shadow), 0 10px 24px -20px var(--dag-shadow-strong);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
   transition: border-color 0.18s, box-shadow 0.22s var(--ease), transform 0.22s var(--ease);
 }
 .dag-node:hover { border-color: var(--dag-line-strong); transform: translateY(-1px); }
 .dag-node.is-selected { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 12px 24px -20px var(--accent); }
+.dag-node.is-dragging {
+  z-index: 25;
+  cursor: grabbing;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), 0 18px 34px -18px var(--dag-shadow-strong);
+  transform: scale(1.015);
+  transition: none;
+}
+.dag-node.is-connect-source { border-color: var(--accent); }
+.dag-node.is-connect-target-valid {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft), 0 14px 28px -18px var(--accent);
+}
+.dag-node.is-connect-target-invalid {
+  border-color: var(--red);
+  box-shadow: 0 0 0 4px var(--red-soft);
+}
 .dag-node.is-module-selected { outline: 2px dashed var(--accent); outline-offset: 3px; }
-.dag-node-main { min-width: 0; height: 61px; flex: none; display: flex; align-items: center; gap: 9px; padding: 9px 10px 7px; text-align: left; }
+.dag-node-main { min-width: 0; height: 61px; flex: none; display: flex; align-items: center; gap: 9px; padding: 9px 10px 7px; text-align: left; cursor: inherit; }
+.dag-canvas-viewport.is-space-pan .dag-node,
+.dag-canvas-viewport.is-space-pan .dag-node-main { cursor: grab; }
+.dag-canvas-viewport.is-panning .dag-node,
+.dag-canvas-viewport.is-panning .dag-node-main { cursor: grabbing; }
+.dag-port {
+  position: absolute;
+  top: 50%;
+  z-index: 6;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 2px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--dag-surface-raised);
+  transform: translateY(-50%);
+  cursor: crosshair;
+  touch-action: none;
+  box-shadow: 0 1px 4px var(--dag-shadow);
+  transition: border-color 0.14s, background-color 0.14s, box-shadow 0.14s, transform 0.14s var(--ease);
+}
+.dag-port::before {
+  content: "";
+  position: absolute;
+  inset: -9px;
+  border-radius: 50%;
+}
+.dag-port.is-input { left: -7px; }
+.dag-port.is-output { right: -7px; }
+.dag-node:hover .dag-port,
+.dag-node.is-selected .dag-port {
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--border-strong));
+}
+.dag-port:hover,
+.dag-port.is-active {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+  transform: translateY(-50%) scale(1.25);
+}
+.dag-port.is-candidate {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--dag-surface-raised));
+  box-shadow: 0 0 0 4px var(--accent-soft);
+  animation: dag-port-pulse 1.3s ease-in-out infinite;
+}
+.dag-port.is-valid {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 0 5px var(--accent-soft);
+  transform: translateY(-50%) scale(1.3);
+  animation: none;
+}
+.dag-port.is-invalid {
+  border-color: var(--red);
+  background: var(--red);
+  box-shadow: 0 0 0 5px var(--red-soft);
+  transform: translateY(-50%) scale(1.3);
+  animation: none;
+}
+@keyframes dag-port-pulse {
+  0%, 100% { box-shadow: 0 0 0 3px var(--accent-soft); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 24%, transparent); }
+}
 .dag-node-icon {
   width: 32px;
   height: 32px;
@@ -668,11 +852,9 @@ button.dag-resource-row:hover,
   gap: 2px;
   margin-left: auto;
   border-radius: 6px;
-  cursor: grab !important;
-  touch-action: none;
+  opacity: 0.72;
 }
-.dag-node-grip:hover { background: var(--bg-muted); }
-.dag-node-grip:active { cursor: grabbing !important; }
+.dag-node:hover .dag-node-grip { opacity: 1; }
 .dag-node-grip span { width: 3px; height: 3px; border-radius: 50%; background: var(--text-muted); }
 .dag-canvas-empty { position: absolute; left: 50%; top: 50%; width: 240px; display: grid; justify-items: center; gap: 7px; color: var(--text-muted); text-align: center; transform: translate(-50%, -50%); }
 .dag-canvas-empty strong { color: var(--text-secondary); }

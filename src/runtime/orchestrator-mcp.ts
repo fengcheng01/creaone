@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { listenLoopback } from '../platform/loopback.ts';
 import { emptyBodySchema } from '../shared/contract.ts';
+import type { ToolMcpMeta } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { dispatchTaskSchema, taskIdSchema, waitTasksSchema } from './orchestrator.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
@@ -219,6 +220,11 @@ export class OrchestratorMcpServer {
     } finally {
       await server.close();
     }
+  }
+
+  /** 按桥接工具名反查真实的 CreaOne 共享 MCP 元数据。 */
+  resolveBridgeMcp(bridgeName: string): ToolMcpMeta | undefined {
+    return this.hostTools?.resolveBridgeMcp(bridgeName);
   }
 
   async close() {

@@ -10,8 +10,9 @@ import type {
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   Publish, ReasoningLevel, Role, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
-  SkillUnavailableNotice, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
+  LoadedSkillNotice, SkillUnavailableNotice, SwitchSessionHarnessInput, SwitchSessionHarnessResult, ToolMcpMeta, TurnInputTurnState,
 } from '../../shared/contract.ts';
+import { resolveToolMcpMeta } from '../../shared/mcp-tool-meta.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../../shared/orchestration-profile.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
@@ -656,7 +657,7 @@ export class SessionRouter {
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId) : { text: undefined, unavailable: [] };
+      input.skillIds ?? [], effectiveContent, turnId) : { text: undefined, unavailable: [], loaded: [] };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
@@ -899,7 +900,9 @@ export class SessionRouter {
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
-        onDelivered: emitHandoffResult, autonomy, autonomyPrompt, skillUnavailable: externalPrompt.unavailable,
+        onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
+        skillUnavailable: externalPrompt.unavailable,
+        skillsLoaded: externalPrompt.loaded,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -1128,7 +1131,7 @@ export class SessionRouter {
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string):
-    { text: string | undefined; unavailable: SkillUnavailableNotice[] } {
+    { text: string | undefined; unavailable: SkillUnavailableNotice[]; loaded: LoadedSkillNotice[] } {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
     const skillPrompt = resolveSkillPrompt({
@@ -1153,7 +1156,7 @@ export class SessionRouter {
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
-    return { text, unavailable: skillPrompt.unavailable };
+    return { text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included };
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
@@ -1178,6 +1181,7 @@ export class SessionRouter {
       /** 主 Agent 的协同指引全文；ACP 引擎在建会话后才知道能否注入 MCP，届时再并入 systemAppend。 */
       autonomyPrompt: string;
       skillUnavailable: SkillUnavailableNotice[];
+      skillsLoaded: LoadedSkillNotice[];
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -1206,11 +1210,35 @@ export class SessionRouter {
     };
     const approvals = new AbortController();
     const watched = new Map<string, ReturnType<Snapshots['watchExternal']>>();
+    const mcpByCallId = new Map<string, ToolMcpMeta>();
+    let serverNameCache = new Map(this.store.mcpServers().map(server => [server.id, server.name]));
+    const resolveServerName = (serverId: string) => {
+      const cached = serverNameCache.get(serverId);
+      if (cached) return cached;
+      serverNameCache = new Map(this.store.mcpServers().map(server => [server.id, server.name]));
+      return serverNameCache.get(serverId);
+    };
     const emit = <K extends TurnSignal>(
       type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>,
     ) => {
       const tool = type === 'tool_call' || type === 'tool_result';
+      let mcpMeta: ToolMcpMeta | undefined;
+      if (type === 'tool_call') {
+        const callData = data as Omit<StreamEvents['tool_call'], 'sessionId' | 'turnId'>;
+        mcpMeta = resolveToolMcpMeta({
+          toolName: callData.toolName,
+          args: (callData.args && typeof callData.args === 'object' ? callData.args : undefined) as Record<string, unknown> | undefined,
+          existing: callData.mcp,
+          resolveBridge: bridgeName => this.orchestratorMcp?.resolveBridgeMcp(bridgeName),
+          resolveServerName,
+        });
+        if (mcpMeta) mcpByCallId.set(callData.callId, mcpMeta);
+      } else if (type === 'tool_result') {
+        const resultData = data as Omit<StreamEvents['tool_result'], 'sessionId' | 'turnId'>;
+        mcpMeta = resultData.mcp ?? mcpByCallId.get(resultData.callId);
+      }
       const payload = { ...scope, ...data,
+        ...(mcpMeta ? { mcp: mcpMeta } : {}),
         ...(tool && (text || reasoning) ? { textOffset: text.length, reasoningOffset: reasoning.length } : {}),
       };
       if (type === 'text_delta' && 'delta' in data) {
@@ -1305,6 +1333,15 @@ export class SessionRouter {
         delivered = true;
         updateSteering(active.steer);
         deliveredExternalId ||= externalId || request.externalSessionId || '';
+        // 确认请求真正送达外部引擎后，才把已准备的 Skill 正文标记为已送达并落库发布。
+        if (options.skillsLoaded.length) {
+          const loaded = {
+            ...scope,
+            skills: options.skillsLoaded.map(skill => ({ ...skill, status: 'delivered' as const })),
+          };
+          const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
+          this.publish('skills_loaded', loaded, undefined, loadedEventId);
+        }
         emitFallback();
         emitContextStatus();
         options.onDelivered?.(fallbackNotice?.reason);

@@ -4,15 +4,15 @@
   color-scheme: light;
 
   /* 背景层级令牌（浅色主题） */
-  --bg-shell: #f6f7f9;
+  --bg-shell: #eef1f6;
   --bg-panel: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-muted: #eceff3;
+  --bg-muted: #e6eaf1;
   --bg-hover: rgba(24, 23, 21, 0.045);
 
   /* 边框令牌 */
-  --border-hairline: #e5e7ec;
-  --border-strong: #d3d7de;
+  --border-hairline: #e2e6ee;
+  --border-strong: #ced4de;
 
   /* 文本层级令牌 */
   --text-primary: #20232b;
@@ -47,30 +47,30 @@
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* 石墨暗色主题令牌 */
+/* 石墨暗色主题令牌（精密曜石三阶表面） */
 html[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-shell: #17191e;
-  --bg-panel: #1c1e24;
-  --bg-elevated: #242730;
-  --bg-muted: #2d3039;
-  --bg-hover: rgba(236, 234, 228, 0.06);
-  --border-hairline: #30343d;
-  --border-strong: #474d5a;
-  --text-primary: #e9ecf4;
-  --text-secondary: #b5bbca;
-  --text-muted: #959cb0;
-  --accent: #91abff;
-  --accent-soft: rgba(126, 154, 255, 0.14);
-  --accent-hover: #708ef1;
-  --green: #38a87c;
-  --green-soft: rgba(56, 168, 124, 0.14);
-  --amber: #e29d38;
-  --amber-soft: rgba(226, 157, 56, 0.15);
-  --red: #e2584d;
-  --red-soft: rgba(226, 88, 77, 0.15);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
-  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.56);
+  --bg-shell: #0c0e13;
+  --bg-panel: #141720;
+  --bg-elevated: #1b1f2b;
+  --bg-muted: #242937;
+  --bg-hover: rgba(236, 240, 250, 0.06);
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --text-primary: #eef1f8;
+  --text-secondary: #b1b9cb;
+  --text-muted: #828ca3;
+  --accent: #7a9cff;
+  --accent-soft: rgba(122, 156, 255, 0.14);
+  --accent-hover: #6389f5;
+  --green: #38c990;
+  --green-soft: rgba(56, 201, 144, 0.14);
+  --amber: #e7aa4c;
+  --amber-soft: rgba(231, 170, 76, 0.14);
+  --red: #ef6a67;
+  --red-soft: rgba(239, 106, 103, 0.14);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.30);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.44);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.66);
 }

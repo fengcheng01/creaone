@@ -4,7 +4,7 @@ import type {
   AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode,
   HarnessHandoffResultPayload, HarnessId,
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
-  ToolExecutionTrace,
+  ToolExecutionTrace, ToolMcpMeta,
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
@@ -64,7 +64,8 @@ export type {
   WorkflowTraceEntry, WorkflowTraceLane,
   WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
-  ArtifactPreview, DatabaseStats, DeferredTurnActivitySummary, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
+  ArtifactPreview, DatabaseStats, DeferredTurnActivitySummary, DeferredTurnCapabilitiesSummary, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
+  LoadedSkillStatus, ToolMcpMeta, ToolMcpSource, TurnMcpCapabilityTotal, TurnSkillToolCapabilityTotal,
   MessageQueueMessageItem, SavedReview, SessionActivity, StreamEvents, TaskHistoryRecord,
   TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage, TurnActivityPage,
   TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
@@ -140,6 +141,8 @@ export type ResolveApprovalInput = Wire.Input<"approval">;
 export type ReviewChecklistItem = Wire.ReviewChecklistPayload["items"][number];
 export type ReviewItemLevel = ReviewChecklistItem["level"];
 export type RiskLevel = Wire.Risk;
+export type LoadedSkillTrigger = Wire.LoadedSkillTrigger;
+export type LoadedSkillNotice = Wire.LoadedSkillNotice;
 export type ScanSkillsInput = Wire.Input<"skillScan">;
 export type SendMessageInput = Wire.Input<"message">;
 export type SessionEventRecord = Wire.HistoryEvent;
@@ -337,6 +340,8 @@ export interface ToolTraceItem {
   output?: unknown;
   durationMs?: number;
   execution?: ToolExecutionTrace;
+  /** 后端上报的结构化 MCP 元数据；存在时优先展示真实服务名与原始工具名。 */
+  mcp?: ToolMcpMeta;
 }
 
 /** 单个 Subagent 只读子代理调度状态条目 */
@@ -387,6 +392,8 @@ export interface ChatEntry {
   attachedFiles?: string[];
   skillNames?: string[];
   skillIds?: string[];
+  /** 本轮实际注入正文的 CreaOne 技能清单（不含仅放入目录简介的候选技能）。 */
+  loadedSkills?: LoadedSkillNotice[];
   reasoning?: string;
   modelId?: string;
   harnessId?: HarnessId;

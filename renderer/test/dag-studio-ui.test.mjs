@@ -4,9 +4,13 @@ import test from "node:test";
 import {
   DAG_NODE_HEIGHT,
   DAG_NODE_WIDTH,
+  buildDagConnectorGeometry,
   calculateDagFit,
+  computeDagZoomAroundPoint,
   findDagNodePosition,
+  findSnapConnectionTarget,
   getDagNodeBounds,
+  getDagPortPosition,
 } from "../src/utils/dagGeometry.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -127,4 +131,82 @@ test("显式跳转优先于首个待审批自动选中，每次点击带新请�
   );
   assert.match(source, /savingPromiseRef\.current/);
   assert.match(source, /if \(savedOk && !dirtyRef\.current\)/);
+});
+
+test("连线几何同时覆盖正向曲线与绕行回折曲线，且端口坐标严格对齐卡片边缘", () => {
+  const from = { x: 100, y: 120 };
+  const to = { x: 420, y: 200 };
+  const outPort = getDagPortPosition(from, "out");
+  const inPort = getDagPortPosition(to, "in");
+  assert.deepEqual(outPort, { x: 100 + DAG_NODE_WIDTH, y: 120 + DAG_NODE_HEIGHT / 2 });
+  assert.deepEqual(inPort, { x: 420, y: 200 + DAG_NODE_HEIGHT / 2 });
+
+  const forward = buildDagConnectorGeometry(outPort.x, outPort.y, inPort.x, inPort.y);
+  assert.match(forward.path, /^M /);
+  assert.equal((forward.path.match(/C /g) ?? []).length, 1);
+  assert.ok(Number.isFinite(forward.midX) && Number.isFinite(forward.midY));
+  assert.ok(forward.midX > outPort.x && forward.midX < inPort.x);
+
+  // 目标位于起点左侧且垂直距离很近时，必须走上下绕行的两段曲线，不能反折穿透卡片
+  const backward = buildDagConnectorGeometry(500, 160, 120, 150);
+  assert.equal((backward.path.match(/C /g) ?? []).length, 2);
+  assert.ok(Number.isFinite(backward.midX) && Number.isFinite(backward.midY));
+  assert.ok(backward.midY < 150 - 40);
+});
+
+test("端口连线吸附优先命中节点卡片，排除源节点并在半径外返回 null", () => {
+  const nodes = [
+    { id: "a", x: 0, y: 0 },
+    { id: "b", x: 320, y: 0 },
+    { id: "c", x: 320, y: 220 },
+  ];
+  // 落在源节点自身上不吸附
+  assert.equal(findSnapConnectionTarget({ x: 50, y: 40 }, nodes, "a", "out"), null);
+  // 落在目标卡片内部直接吸附
+  assert.equal(findSnapConnectionTarget({ x: 400, y: 40 }, nodes, "a", "out"), "b");
+  // 落在目标输入端口附近半径内吸附
+  const cIn = getDagPortPosition(nodes[2], "in");
+  assert.equal(findSnapConnectionTarget({ x: cIn.x - 20, y: cIn.y + 10 }, nodes, "a", "out"), "c");
+  // 远离所有节点返回 null
+  assert.equal(findSnapConnectionTarget({ x: 220, y: 140 }, nodes, "a", "out"), null);
+});
+
+test("围绕光标缩放保持光标所指的世界坐标不变", () => {
+  const stageOffset = { x: 40, y: 34 };
+  const pan = { x: 20, y: -15 };
+  const zoom = 1;
+  const cursorX = 360;
+  const cursorY = 240;
+  const worldBefore = {
+    x: (cursorX - stageOffset.x - pan.x) / zoom,
+    y: (cursorY - stageOffset.y - pan.y) / zoom,
+  };
+  const next = computeDagZoomAroundPoint(pan, zoom, 1.5, cursorX, cursorY, stageOffset);
+  const worldAfter = {
+    x: (cursorX - stageOffset.x - next.pan.x) / next.zoom,
+    y: (cursorY - stageOffset.y - next.pan.y) / next.zoom,
+  };
+  assert.ok(Math.abs(worldAfter.x - worldBefore.x) < 1e-9);
+  assert.ok(Math.abs(worldAfter.y - worldBefore.y) < 1e-9);
+});
+
+test("自由编排画布支持整卡拖拽、空白平移、端口直连、滚轮缩放、快捷断线与取消连线", () => {
+  assert.match(source, /data-port="in"/);
+  assert.match(source, /data-port="out"/);
+  assert.match(source, /className="dag-edge-preview-layer"/);
+  assert.match(source, /dag-edge-preview/);
+  assert.match(source, /dag-edge-disconnect/);
+  assert.match(source, /is-panning/);
+  assert.match(source, /is-dragging/);
+  assert.match(source, /addEventListener\("wheel", onNativeWheel, \{ passive: false \}\)/);
+  assert.match(source, /if \(connectingRef\.current\)/);
+  assert.match(source, /event\.key === "Delete" \|\| event\.key === "Backspace"/);
+  assert.match(source, /onDrop=\{handleCanvasDrop\}/);
+
+  assert.match(css, /\.dag-canvas-viewport \{[^}]*overflow: hidden;[^}]*cursor: grab;/);
+  assert.match(css, /\.dag-canvas-viewport\.is-panning \{ cursor: grabbing; \}/);
+  assert.match(css, /\.dag-node \{[\s\S]*cursor: grab;/);
+  assert.match(css, /\.dag-node\.is-dragging \{[\s\S]*cursor: grabbing;/);
+  assert.match(css, /\.dag-port \{[\s\S]*cursor: crosshair;/);
+  assert.match(css, /\.dag-edge-disconnect \{/);
 });

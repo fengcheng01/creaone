@@ -197,6 +197,13 @@ function safeRealpath(target: string): string {
   }
 }
 
+function builtinPluginsPath(appPath: string): string {
+  const root = basename(appPath).toLowerCase() === 'app.asar'
+    ? join(dirname(appPath), 'app.asar.unpacked')
+    : appPath;
+  return safeRealpath(join(root, 'assets', 'builtin', 'plugins'));
+}
+
 export class PluginLoader {
   private readonly store: Store;
   private readonly host: HostBridge;
@@ -215,7 +222,7 @@ export class PluginLoader {
     const override = process.env.CREAONE_PLUGIN_DIRS;
     const paths = override?.split(delimiter).map(part => part.trim()).filter(Boolean).map(part => safeRealpath(resolve(part))) ?? [local];
     return [
-      { path: safeRealpath(join(this.appPath, 'assets', 'builtin', 'plugins')), source: 'builtin' },
+      { path: builtinPluginsPath(this.appPath), source: 'builtin' },
       ...[...new Set(paths)].map(path => ({ path, source: 'local' as const })),
       // 启用目录覆盖时，仍可重载通过本机安装接口写入固定位置的插件。
       ...(!paths.includes(local) ? [{ path: local, source: 'local' as const, installedOnly: true }] : []),

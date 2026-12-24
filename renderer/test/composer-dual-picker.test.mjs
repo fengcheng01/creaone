@@ -1,0 +1,215 @@
+/**
+ * 覆盖 v4 四触点输入舱与双栏引擎/模型选择器的关键回归测试：
+ * 1. 「+」菜单打开「斜杠命令与技能」不丢失已有草稿；
+ * 2. 双栏引擎列表左栏不使用绝对定位旧类名，防止脱离布局被裁剪；
+ * 3. 预览其他 Agent 模型时隔离当前 Agent 的思考等级；
+ * 4. 引擎与模型切换原子化：失败保留旧状态，异步跨会话不污染目标会话。
+ */
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  commitEngineModelSelection,
+  nextInputAfterSlashBack,
+  nextInputAfterSlashPick,
+  resolveAtomicHarnessSwitchPayload,
+  resolveSlashMenuState
+} from "../src/utils/harnessModelSelection.ts";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
+const workbench = readFileSync(join(root, "src/stores/workbench.tsx"), "utf8");
+const css = readFileSync(join(root, "src/styles/app.css"), "utf8");
+
+test("从 + 菜单打开斜杠命令与技能保留已有草稿（含 / 开头多行与返回命令），仅在用户输入单行斜杠命令时清理", () => {
+  const manualWithDraft = resolveSlashMenuState({
+    inputText: "帮我排查登录超时",
+    slashDismissed: false,
+    slashManualOpen: true,
+    slashSubView: null
+  });
+  assert.equal(manualWithDraft.source, "manual");
+  assert.equal(manualWithDraft.visible, true);
+  assert.equal(manualWithDraft.triggeredByInput, false);
+  assert.equal(manualWithDraft.inSkillSubView, false);
+  assert.equal(manualWithDraft.commandQuery, "");
+  assert.equal(nextInputAfterSlashPick("帮我排查登录超时", manualWithDraft.source), "帮我排查登录超时");
+  assert.equal(nextInputAfterSlashBack("帮我排查登录超时", manualWithDraft.source), "帮我排查登录超时");
+
+  // 以 "/" 开头的多行草稿通过 + 手动打开菜单、进入 Skill 子菜单、返回命令或选中 Skill 均不得清空或改写
+  const multilineDraft = "/api/v1/login\n排查为什么 502";
+  const manualMultiline = resolveSlashMenuState({
+    inputText: multilineDraft,
+    slashDismissed: false,
+    slashManualOpen: true,
+    slashSubView: "skill"
+  });
+  assert.equal(manualMultiline.source, "manual");
+  assert.equal(manualMultiline.visible, true);
+  assert.equal(manualMultiline.inSkillSubView, true);
+  assert.equal(nextInputAfterSlashBack(multilineDraft, manualMultiline.source), multilineDraft);
+  assert.equal(nextInputAfterSlashPick(multilineDraft, manualMultiline.source), multilineDraft);
+
+  const typedSlash = resolveSlashMenuState({
+    inputText: "/skill review",
+    slashDismissed: false,
+    slashManualOpen: false,
+    slashSubView: null
+  });
+  assert.equal(typedSlash.source, "input");
+  assert.equal(typedSlash.visible, true);
+  assert.equal(typedSlash.triggeredByInput, true);
+  assert.equal(typedSlash.inSkillSubView, true);
+  assert.equal(typedSlash.skillQuery, "review");
+  assert.equal(nextInputAfterSlashBack("/skill review", typedSlash.source), "/");
+  assert.equal(nextInputAfterSlashPick("/skill review", typedSlash.source), "");
+
+  // ChatStage 中「斜杠命令与技能」按钮不得调用 handleInputChange("/") 覆盖草稿
+  const btnIndex = chatStage.indexOf("斜杠命令与技能");
+  assert.ok(btnIndex > 0);
+  const btnSlice = chatStage.slice(Math.max(0, btnIndex - 420), btnIndex);
+  assert.match(btnSlice, /setSlashManualOpen\(true\)/u);
+  assert.doesNotMatch(btnSlice, /handleInputChange\(\s*["']\/["']\s*\)/u);
+
+  // 「← 返回命令」按钮必须按触发来源处理，不得无条件 setInputText("/")
+  const backIdx = chatStage.indexOf("slash-back-btn");
+  assert.ok(backIdx > 0);
+  const backSlice = chatStage.slice(backIdx, backIdx + 360);
+  assert.match(backSlice, /nextInputAfterSlashBack\(inputText,\s*slashMenuState\.source\)/u);
+  assert.doesNotMatch(backSlice, /setInputText\(\s*["']\/["']\s*\)/u);
+});
+
+test("双栏引擎列表左栏不使用旧绝对定位类名，显式留在 flex 流内", () => {
+  assert.match(chatStage, /<div className="dual-em-left" data-testid="dual-em-left">/u);
+  assert.doesNotMatch(chatStage, /dual-em-left[^"]*composer-harness-popover/u);
+  const leftStart = css.indexOf(".dual-em-left {");
+  assert.ok(leftStart >= 0, "缺少 .dual-em-left 规则");
+  const leftBody = css.slice(leftStart, css.indexOf("}", leftStart));
+  assert.match(leftBody, /position:\s*static/u);
+  assert.match(leftBody, /flex:\s*0 0 184px/u);
+});
+
+test("双栏选择器仅在浏览当前激活 Agent 时展示思考等级设置，且运行策略浮层不包含思考等级", () => {
+  assert.match(
+    chatStage,
+    /browsingHarnessId === activeHarness && supportedReasoningLevels\.length > 0/u
+  );
+  const policyIdx = chatStage.indexOf("composer-perm-popover policy-hub");
+  assert.ok(policyIdx >= 0, "缺少运行策略浮层");
+  const policyEnd = chatStage.indexOf("设置默认权限与查看护栏", policyIdx);
+  const policySlice = chatStage.slice(policyIdx, policyEnd);
+  assert.doesNotMatch(policySlice, /思考等级/u, "运行策略/权限浮层不应混入思考等级");
+});
+
+test("resolveAtomicHarnessSwitchPayload 正确组装默认、共享、原生与内置四种切换载荷", () => {
+  assert.deepEqual(
+    resolveAtomicHarnessSwitchPayload({
+      harnessId: "codex",
+      options: { modelSource: "default" },
+      defaultFollowNative: true
+    }),
+    { harnessId: "codex", modelSource: "default" }
+  );
+
+  assert.deepEqual(
+    resolveAtomicHarnessSwitchPayload({
+      harnessId: "claude-code",
+      modelId: "qwen3-coder",
+      options: { providerId: "conn-1", modelSource: "creaone" },
+      defaultFollowNative: true
+    }),
+    { harnessId: "claude-code", modelId: "qwen3-coder", providerId: "conn-1", modelSource: "creaone" }
+  );
+
+  assert.deepEqual(
+    resolveAtomicHarnessSwitchPayload({
+      harnessId: "codex",
+      modelId: "gpt-5.3-codex",
+      options: { modelSource: "native" },
+      defaultFollowNative: true
+    }),
+    { harnessId: "codex", modelId: "gpt-5.3-codex", modelSource: "native" }
+  );
+
+  assert.deepEqual(
+    resolveAtomicHarnessSwitchPayload({
+      harnessId: "creaone-native",
+      modelId: "gpt-4.1",
+      options: { providerId: "prov-1", nativeModelKey: "prov-1::gpt-4.1" },
+      defaultFollowNative: false
+    }),
+    { harnessId: "creaone-native", modelId: "gpt-4.1", providerId: "prov-1" }
+  );
+});
+
+test("commitEngineModelSelection：失败不写模型，异步切走会话不污染目标会话", async () => {
+  // 1. 跨引擎切换失败时不得写入本地模型
+  let localApplied = 0;
+  let activeSid = "s1";
+  const failed = await commitEngineModelSelection({
+    targetHarnessId: "codex",
+    currentHarnessId: "claude-code",
+    originSessionId: "s1",
+    getActiveSessionId: () => activeSid,
+    switchSessionHarness: async () => false,
+    applyLocalModel: () => { localApplied += 1; }
+  });
+  assert.equal(failed, false);
+  assert.equal(localApplied, 0);
+
+  // 2. 异步切换期间用户切到另一个会话时，不执行当前态回调
+  let committed = 0;
+  const stale = await commitEngineModelSelection({
+    targetHarnessId: "codex",
+    currentHarnessId: "claude-code",
+    originSessionId: "s1",
+    getActiveSessionId: () => activeSid,
+    switchSessionHarness: async () => {
+      activeSid = "s2";
+      return true;
+    },
+    applyLocalModel: () => { localApplied += 1; },
+    onCommitted: () => { committed += 1; }
+  });
+  assert.equal(stale, false);
+  assert.equal(localApplied, 0);
+  assert.equal(committed, 0);
+
+  // 3. 仍在原会话且切换成功时返回 true
+  activeSid = "s1";
+  const ok = await commitEngineModelSelection({
+    targetHarnessId: "codex",
+    currentHarnessId: "claude-code",
+    originSessionId: "s1",
+    getActiveSessionId: () => activeSid,
+    switchSessionHarness: async () => true,
+    applyLocalModel: () => { localApplied += 1; },
+    onCommitted: () => { committed += 1; }
+  });
+  assert.equal(ok, true);
+  assert.equal(localApplied, 0);
+  assert.equal(committed, 1);
+
+  // 4. 同引擎直接应用本地模型
+  const same = await commitEngineModelSelection({
+    targetHarnessId: "codex",
+    currentHarnessId: "codex",
+    originSessionId: "s1",
+    getActiveSessionId: () => activeSid,
+    switchSessionHarness: async () => {
+      throw new Error("同引擎不应触发跨引擎切换");
+    },
+    applyLocalModel: () => { localApplied += 1; }
+  });
+  assert.equal(same, true);
+  assert.equal(localApplied, 1);
+});
+
+test("workbench 与 ChatStage 不再存在切换失败仍写入模型或跨会话覆写路径", () => {
+  assert.match(workbench, /if \(activeSessionIdRef\.current !== originSessionId\)/u);
+  assert.doesNotMatch(chatStage, /await\s+switchSessionHarness\([^)]*\);\s*setSelectedHarnessModelId/su);
+  assert.doesNotMatch(chatStage, /switchSessionHarness\([^)]*\)\.then\(\(\)\s*=>\s*setSelectedModelKey/su);
+});

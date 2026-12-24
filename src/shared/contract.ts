@@ -1497,9 +1497,10 @@ export const schemas = {
     mode: z.enum(['resume', 'history']),
   }),
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(),
-    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional() })
+    permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional(),
+    pinned: z.boolean().optional() })
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined ||
-      input.preferWorkBrowser !== undefined, '至少提供一个待更新字段'),
+      input.preferWorkBrowser !== undefined || input.pinned !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('supplement'), id, turnId: id }),
@@ -1691,6 +1692,10 @@ export interface Session {
   summaryText?: string | null;
   /** 用户选择的提示偏好，不是工具权限。 */
   preferWorkBrowser?: boolean;
+  /** 是否置顶到侧边栏顶部。 */
+  pinned?: boolean;
+  /** 置顶时间戳（ISO 8601），取消置顶时为空。 */
+  pinnedAt?: string | null;
   compactedBeforeSeq?: number;
   activeHarness?: HarnessId;
   activeModel?: string;
@@ -1751,10 +1756,42 @@ export interface SessionStats extends HarnessContextStats {
   cacheHitRate: number;
 }
 
+export type ToolMcpSource = 'native' | 'bridge' | 'external';
+
+/** 工具调用对应的结构化 MCP 来源元数据（避免前端仅靠工具名猜测）。 */
+export interface ToolMcpMeta {
+  source: ToolMcpSource;
+  serverId?: string;
+  serverName: string;
+  toolName: string;
+}
+
+export interface TurnMcpCapabilityTotal {
+  serverId?: string;
+  serverName: string;
+  source?: ToolMcpSource;
+  totalCount: number;
+  tools: { name: string; count: number }[];
+}
+
+export interface TurnSkillToolCapabilityTotal {
+  name: string;
+  count: number;
+}
+
+export interface DeferredTurnCapabilitiesSummary {
+  mcps: TurnMcpCapabilityTotal[];
+  engineSkills: TurnSkillToolCapabilityTotal[];
+  /** 已计入上述汇总的 MCP / 外部引擎 Skill 调用 callId；用于运行中轮次在快照后增量合并新调用且避免展开分页重复计数。 */
+  coveredCallIds?: string[];
+}
+
 export interface DeferredTurnActivitySummary {
   totalSteps: number;
   failedSteps: number;
   totalEvents: number;
+  /** 该延后轮次全量 tool_call 事件聚合出的 MCP 与外部引擎 Skill 调用总量。 */
+  capabilities?: DeferredTurnCapabilitiesSummary;
 }
 
 export interface TurnActivityPage {
@@ -2704,6 +2741,17 @@ export interface SkillUnavailableNotice {
   reason: SkillUnavailableReason;
 }
 
+export type LoadedSkillTrigger = 'explicit' | 'always' | 'matched';
+export type LoadedSkillStatus = 'prepared' | 'delivered' | 'invoked';
+
+export interface LoadedSkillNotice {
+  id: string;
+  name: string;
+  trigger: LoadedSkillTrigger;
+  /** 技能在本轮中的真实状态：prepared=已准备正文，delivered=已随请求送达引擎/模型，invoked=被工具显式调用。 */
+  status?: LoadedSkillStatus;
+}
+
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
@@ -2732,10 +2780,12 @@ export interface StreamEvents {
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
-  tool_call: Turn & ToolPosition & { callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk };
+  tool_call: Turn & ToolPosition & {
+    callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk; mcp?: ToolMcpMeta;
+  };
   tool_result: Turn & ToolPosition & {
     callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string;
-    durationMs: number; code?: number; execution?: ToolExecutionTrace;
+    durationMs: number; code?: number; execution?: ToolExecutionTrace; mcp?: ToolMcpMeta;
   };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
@@ -2743,6 +2793,8 @@ export interface StreamEvents {
   session_title_updated: { sessionId: string; title: string };
   /** 本轮显式选择的技能未能加载；由界面直接提示，不依赖模型转述。 */
   skill_unavailable: Turn & { skills: SkillUnavailableNotice[] };
+  /** 本轮实际注入正文的技能清单（不含仅放进目录简介的候选技能）。 */
+  skills_loaded: Turn & { skills: LoadedSkillNotice[] };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;

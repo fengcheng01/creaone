@@ -46,6 +46,31 @@ test('初始化 WAL、种子数据并同步索引标题和事件', async t => {
   assert.equal(store.sessions(undefined, '登录').length, 0);
 });
 
+test('会话置顶与取消置顶持久化状态和时间戳，且不修改 updatedAt', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  let store;
+  store = new Store(fixture(t, () => store?.close()));
+  const workspace = store.workspaces()[0];
+  const session = store.createSession({ workspaceId: workspace.id, title: '常看会话' });
+  const originalUpdatedAt = session.updatedAt;
+  assert.equal(session.pinned, undefined);
+
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const pinned = store.updateSession(session.id, { pinned: true });
+  assert.equal(pinned.pinned, true);
+  assert.ok(pinned.pinnedAt && Number.isFinite(Date.parse(pinned.pinnedAt)));
+  assert.equal(pinned.updatedAt, originalUpdatedAt);
+  assert.equal(store.sessions()[0].pinned, true);
+  assert.equal(store.sessions()[0].pinnedAt, pinned.pinnedAt);
+
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const unpinned = store.updateSession(session.id, { pinned: false });
+  assert.equal(unpinned.pinned, undefined);
+  assert.equal(unpinned.pinnedAt, undefined);
+  assert.equal(unpinned.updatedAt, originalUpdatedAt);
+  assert.equal(store.session(session.id).pinned, undefined);
+});
+
 test('会话最近轮次取自最新一条带 turnId 的事件', async t => {
   const { Store } = await import('../src/storage/db.ts');
   let store;

@@ -152,6 +152,7 @@ import {
 } from "../utils/permissions";
 import { refreshSkillsAfterScan } from "../utils/skills";
 import { formatSkillUnavailableMessage } from "../utils/skillFeedback";
+import { mergeLoadedSkills } from "../utils/turnCapabilities";
 import {
   consumeSkillDraft,
   dropSkillDrafts,
@@ -207,6 +208,10 @@ import {
   resolveHarnessEffectiveModel,
   resolveSelectedHarnessModel
 } from "../utils/harness";
+import {
+  resolveAtomicHarnessSwitchPayload,
+  type SwitchSessionHarnessOptions
+} from "../utils/harnessModelSelection";
 import {
   applyTaskCompleted,
   applyTaskDiscarded,
@@ -1989,6 +1994,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           pushToast(formatSkillUnavailableMessage(firstNotice), "info");
         }
       },
+      onSkillsLoaded: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId || !p.skills.length) return;
+        setChatEntries((prev) => {
+          const exists = prev.some((e) => e.turnId === p.turnId && e.role === "assistant");
+          if (exists) {
+            return prev.map((e) =>
+              e.turnId === p.turnId && e.role === "assistant"
+                ? { ...e, loadedSkills: mergeLoadedSkills(e.loadedSkills, p.skills) }
+                : e
+            );
+          }
+          return [
+            ...prev,
+            {
+              id: `assistant-${p.turnId}`,
+              role: "assistant",
+              turnId: p.turnId,
+              content: "",
+              loadedSkills: mergeLoadedSkills(undefined, p.skills),
+              toolCalls: [],
+              approvals: [],
+              isStreaming: true,
+              createdAt: new Date().toISOString()
+            }
+          ];
+        });
+      },
       onTurnInstruction: ({ sessionId, turnId, id, content }) => {
         if (activeSessionIdRef.current !== sessionId) return;
         appendTurnInstruction(turnId, id, content);
@@ -2207,6 +2239,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   args: { ...p.args },
                   argsRef: p.argsRef,
                   riskLevel: p.riskLevel,
+                  ...(p.mcp ? { mcp: p.mcp } : {}),
                   status: "running" as const
                 }
               ]
@@ -2261,7 +2294,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                         output: p.output,
                         outputRef: p.outputRef,
                         execution: p.execution,
-                        durationMs: p.durationMs
+                        durationMs: p.durationMs,
+                        ...(p.mcp && !t.mcp ? { mcp: p.mcp } : {})
                       }
                     : t
                 )
@@ -2278,7 +2312,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     output: p.output,
                     outputRef: p.outputRef,
                     execution: p.execution,
-                    durationMs: p.durationMs
+                    durationMs: p.durationMs,
+                    ...(p.mcp ? { mcp: p.mcp } : {})
                   }
                 ];
             return { ...e, toolCalls: nextCalls, activity: [...(e.activity ?? []), activityPoint(e, p.callId, true, p, "live")] };
@@ -3616,6 +3651,42 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const msg = err instanceof Error ? err.message : "重命名会话失败";
         pushToast(msg, "error");
         return null;
+      }
+    },
+    [pushToast]
+  );
+
+  const pinningSessionIdsRef = useRef<Set<string>>(new Set());
+
+  /** 切换会话置顶状态：先乐观更新侧栏分组，失败时回滚至原状态。 */
+  const togglePinSession = useCallback(
+    async (sessionId: string): Promise<Session | null> => {
+      if (pinningSessionIdsRef.current.has(sessionId)) return null;
+      const target = sessionsRef.current.find((s) => s.id === sessionId);
+      if (!target) return null;
+      const nextPinned = !target.pinned;
+      const previous = target;
+      const optimisticAt = nextPinned ? new Date().toISOString() : null;
+      pinningSessionIdsRef.current.add(sessionId);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? { ...s, pinned: nextPinned, pinnedAt: optimisticAt }
+            : s
+        )
+      );
+      try {
+        const updated = await apiClient.updateSession(sessionId, { pinned: nextPinned });
+        setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        pushToast(nextPinned ? "已置顶会话" : "已取消置顶");
+        return updated;
+      } catch (err) {
+        setSessions((prev) => prev.map((s) => (s.id === previous.id ? previous : s)));
+        const msg = err instanceof Error ? err.message : (nextPinned ? "置顶会话失败" : "取消置顶失败");
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        pinningSessionIdsRef.current.delete(sessionId);
       }
     },
     [pushToast]
@@ -5459,49 +5530,59 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
-  /** 切换当前会话 Master 执行引擎 */
+  /** 切换当前会话 Master 执行引擎（支持原子化携带模型与来源，失败不落盘、异步跨会话不污染） */
   const switchSessionHarness = useCallback(
-    async (harnessId: HarnessId, modelId?: string): Promise<boolean> => {
+    async (
+      harnessId: HarnessId,
+      modelId?: string,
+      options?: SwitchSessionHarnessOptions
+    ): Promise<boolean> => {
       if (streamingTurnId !== null) {
         pushToast("当前轮次正在执行中，请先停止生成后再切换引擎", "error");
         return false;
       }
 
+      const originSessionId = activeSessionIdRef.current;
       const targetInfo = harnesses.find((h) => h.id === harnessId);
-      const parsedNative = parseModelKey(selectedModelKey);
-      const currentKey = activeSessionId ?? "__new_session__";
+      const parsedNative =
+        harnessId === "creaone-native" && options?.nativeModelKey
+          ? parseModelKey(options.nativeModelKey)
+          : parseModelKey(selectedModelKey);
+      const currentKey = originSessionId ?? "__new_session__";
       const explicitRoute = harnessProvidersMap[harnessId]?.sessionId === currentKey
         ? harnessProvidersMap[harnessId] : undefined;
       const explicitModel = harnessModelsMap[harnessId]?.sessionId === currentKey
         ? harnessModelsMap[harnessId]?.modelId : undefined;
-      const resolvedModelSource = harnessId === "creaone-native" ? undefined
-        : explicitRoute?.modelSource ??
-          (explicitRoute?.providerId ? "creaone" as const
-            : explicitModel || modelId ? "native" as const
-            : targetInfo?.sharedConnectionId ? "creaone" as const
-            : ["claude-code", "codex", "opencode", "mimo-code", "omp", "deepseek-harness"].includes(harnessId)
-              || !targetInfo?.defaultModel ? "default" as const : "native" as const);
-      const resolvedProviderId = harnessId === "creaone-native"
-        ? parsedNative?.providerId
-        : resolvedModelSource === "creaone"
-          ? explicitRoute?.providerId || targetInfo?.sharedConnectionId
-          : undefined;
-      const resolvedModelId =
-        modelId ??
-        (harnessId === "creaone-native"
-          ? parsedNative?.modelId
-          : resolvedModelSource === "default"
-            ? undefined
-            : explicitModel ??
-              (resolvedModelSource === "creaone" && targetInfo?.sharedConnectionId === resolvedProviderId
-                ? targetInfo?.sharedModelId
-                : resolvedModelSource === "native" ? resolveHarnessEffectiveModel(targetInfo) : undefined));
+      const defaultFollowNative = [
+        "claude-code",
+        "codex",
+        "opencode",
+        "mimo-code",
+        "omp",
+        "deepseek-harness"
+      ].includes(harnessId);
+      const payload = resolveAtomicHarnessSwitchPayload({
+        harnessId,
+        modelId,
+        options,
+        parsedNative,
+        explicitRoute,
+        explicitModel,
+        targetInfo,
+        defaultFollowNative,
+        resolveNativeDefaultModel: () => resolveHarnessEffectiveModel(targetInfo)
+      });
+      const resolvedModelSource = payload.modelSource;
+      const resolvedProviderId = payload.providerId;
+      const resolvedModelId = payload.modelId;
 
-      if (!activeSessionId) {
+      if (!originSessionId) {
         draftHarnessManualRef.current = true;
         draftHarnessIdRef.current = harnessId;
         setDraftHarnessId(harnessId);
-        if (harnessId !== "creaone-native" && resolvedModelSource) {
+        if (harnessId === "creaone-native" && options?.nativeModelKey) {
+          setSelectedModelKey(options.nativeModelKey);
+        } else if (harnessId !== "creaone-native" && resolvedModelSource) {
           setHarnessModelsMap((prev) => ({
             ...prev,
             [harnessId]: { sessionId: currentKey, modelId: resolvedModelSource === "default" ? "" : resolvedModelId ?? "" }
@@ -5522,16 +5603,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       setSwitchingHarness(true);
       try {
-        const res = await apiClient.switchSessionHarness(activeSessionId, {
-          harnessId,
-          ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
-          ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
-          ...(resolvedModelSource ? { modelSource: resolvedModelSource } : {})
-        });
+        const res = await apiClient.switchSessionHarness(originSessionId, payload);
+        // 仅更新原会话记录本身，避免串写其他会话。
         setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
         setSessionStatsMap(prev => ({ ...prev, [res.session.id]: res.session.stats }));
+        // 异步返回时若用户已切换至其他会话，绝不覆写当前活跃会话的引擎/模型选择态。
+        if (activeSessionIdRef.current !== originSessionId) {
+          return true;
+        }
         setDraftHarnessId(harnessId);
-        if (harnessId !== "creaone-native" && resolvedModelSource) {
+        if (harnessId === "creaone-native" && options?.nativeModelKey) {
+          setSelectedModelKey(options.nativeModelKey);
+        } else if (harnessId !== "creaone-native" && resolvedModelSource) {
           setHarnessModelsMap((prev) => ({
             ...prev,
             [harnessId]: { sessionId: currentKey, modelId: resolvedModelSource === "default" ? "" : resolvedModelId ?? "" }
@@ -5554,7 +5637,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSwitchingHarness(false);
       }
     },
-    [activeSessionId, harnessModelsMap, harnessProvidersMap, harnesses, pushToast, selectedModelKey, streamingTurnId]
+    [harnessModelsMap, harnessProvidersMap, harnesses, pushToast, selectedModelKey, setSelectedModelKey, streamingTurnId]
   );
 
   /** 刷新编排预设、全局配置、可视化图集合与引擎最新探测状态 */
@@ -7294,6 +7377,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     createSession,
     importExternalSession,
     renameSession,
+    togglePinSession,
     deleteSession,
     switchScene,
     switchPermissionMode,
