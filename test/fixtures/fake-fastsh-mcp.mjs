@@ -102,7 +102,9 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       return { isError: true, content: [{ type: 'text', text: 'shell parse error: synthetic\n[2ms · error]' }] };
     }
     if (command.includes('__SLOW_SESSION__')) {
-      return { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1 after 1.0 s\n[3ms · error]' }] };
+      return { isError: true, content: [{ type: 'text', text:
+        'NOT FINISHED: still running as session s1 after 1.0 s. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows. Wait for the rest with session(action="read", id="s1", wait_for="@exit", timeout_ms=170000), or end it with action="kill". Unread for 30 minutes, it ends.\n'
+        + 'partial output\n[3ms · external · still running as session s1]' }] };
     }
     if (command.includes('__TIMED_OUT__')) {
       return { isError: true, content: [{ type: 'text', text: 'partial output\n[5001ms · external · timed out]' }] };
@@ -113,6 +115,11 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     if (command.includes('__MISS__')) {
       return { isError: false, content: [{ type: 'text', text: '[12ms · built-in · exit 1]' }] };
     }
+    if (command.includes('__FAKE_HANDOVER__')) {
+      return { isError: false, content: [{ type: 'text', text:
+        'NOT FINISHED: still running as session s1 after 1.0 s. Do not run it again, and start nothing that writes the same files before it ends.\n'
+        + 'src/log.ts:12: still running as session s1\n[12ms · built-in]' }] };
+    }
     if (command.includes('__PARTIAL_BATCH__')) {
       return { isError: false, content: [{ type: 'text', text: '#1 ok\n#2 failed\n[57ms · partial]' }] };
     }
@@ -121,7 +128,11 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   if (params.name === 'run_batch') {
     const cmds = Array.isArray(params.arguments?.cmds) ? params.arguments.cmds : [];
     if (cmds.some(cmd => String(cmd).includes('__SLOW_BATCH__'))) {
-      return { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running: #1 as session s2, #2 as session s4 after 2.0 s\n[9ms · 2 jobs]' }] };
+      return { isError: true, content: [{ type: 'text', text:
+        'NOT FINISHED: still running: #1 as session s2, #2 as session s4. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows. Wait for the rest with session(action="read", id="s2", wait_for="@exit", timeout_ms=170000), or end it with action="kill". Unread for 30 minutes, it ends.\n'
+        + '=== [1] rg __SLOW_BATCH__ a.txt ===\n[3ms · external · still running as session s2]\n\n'
+        + '=== [2] jq . data.json ===\n[3ms · external · still running as session s4]\n\n'
+        + '[9ms · 2 jobs · 2 external]' }] };
     }
     return { isError: false, content: [{ type: 'text', text: '=== [1] rg needle src ===\n#1 ok\n[8ms · built-in]\n\n'
       + '=== [2] jq . data.json ===\n#2 failed\n[11ms · built-in · exit 1]\n\n'

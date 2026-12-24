@@ -450,6 +450,31 @@ export function fastshResultText(result: unknown): string {
   return content.filter(item => item?.type === 'text').map(item => item.text ?? '').join('\n');
 }
 
+/** 取 fastsh 追加在结果末尾的最后一个计时页脚（`[<ms>ms · ...]`）的内容。 */
+function fastshLastTimingFooter(text: string): string | undefined {
+  let footer: string | undefined;
+  for (const match of text.matchAll(/\[\d+(?:\.\d+)?ms\s+·([^\]]*)\]/gu)) footer = match[1].trim();
+  return footer;
+}
+
+/** 官方 v2.x 的 `run` 转交通知，只出现在结果最前面（命令输出之前）。 */
+const fastshRunHandoverNotice =
+  /^NOT FINISHED: still running as session (s\d+) after \d+(?:\.\d+)? s\. Do not run it again, and start nothing that writes the same files before it ends\./u;
+
+/** 官方 v2.x 的 `run_batch` 转交通知，同样只出现在结果最前面。 */
+const fastshBatchHandoverNotice =
+  /^NOT FINISHED: still running: ((?:#\d+ as session s\d+)(?:, #\d+ as session s\d+)*)(?: \(jobs:[^\n]*?\))?\. Do not run it again, and start nothing that writes the same files before it ends\./u;
+
+/**
+ * 只有「官方转交通知前缀」与「fastsh 追加的最后一个计时页脚里的转交提示」同时成立时才算后台会话。
+ * 命令输出（例如检索结果或读出的历史日志）里出现的同类文字不会同时占据这两个协议位置。
+ */
+function fastshHandoverSession(text: string, footer: string | undefined) {
+  const id = fastshRunHandoverNotice.exec(text)?.[1];
+  if (!id || !footer) return undefined;
+  return new RegExp(`(?:^|\\s·\\s)still running as session ${id}(?=\\s·|$)`, 'u').test(footer) ? id : undefined;
+}
+
 /** fastsh 在每次工具结果尾部报告内部执行耗时；取最后一个标记以覆盖批量的汇总行。 */
 export function fastshReportedDurationMs(result: unknown): number | undefined {
   const text = fastshResultText(result);
@@ -496,10 +521,9 @@ export function parseFastshRunResult(result: unknown): {
 } {
   const text = fastshResultText(result);
   const isError = (result as { isError?: boolean } | null)?.isError === true;
-  const sessionId = /still running as session (s\d+)\b/iu.exec(text)?.[1];
+  const footer = fastshLastTimingFooter(text);
+  const sessionId = fastshHandoverSession(text, footer);
   const truncated = fastshTruncatedMarker.test(text);
-  let footer: string | undefined;
-  for (const match of text.matchAll(/\[\d+(?:\.\d+)?ms\s+·([^\]]*)\]/gu)) footer = match[1].trim();
   const timedOutFooter = footer !== undefined && /(?:^|\s·\s)timed out(?=\s·|$)/u.test(footer);
   const exit = footer !== undefined ? /(?:^|\s·\s)exit (\d+)(?=\s·|$)/u.exec(footer) : undefined;
   const errorFooter = footer !== undefined && /(?:^|\s·\s)error(?=\s·|$)/u.test(footer);
@@ -514,12 +538,34 @@ export function parseFastshRunResult(result: unknown): {
   };
 }
 
-/** 官方 session kill 回执包含 `session <id> (pid N) killed` 或 `[<ms>ms · session <id> killed...]`。 */
+/**
+ * 从 `run_batch` 回执中提取被转交为后台会话的任务。
+ * 复核官方批量页脚（最后一个计时页脚是 `[<ms>ms · N jobs · ...]`），避免把普通输出里的同名文字当成回执。
+ */
+export function fastshBatchSessions(result: unknown): Array<{ index: number; sessionId: string }> {
+  const text = fastshResultText(result);
+  const notice = fastshBatchHandoverNotice.exec(text);
+  if (!notice) return [];
+  const footer = fastshLastTimingFooter(text);
+  if (!footer || !/^\d+ jobs(?:\s·\s|$)/u.test(footer)) return [];
+  const sessions: Array<{ index: number; sessionId: string }> = [];
+  for (const match of notice[1].matchAll(/#(\d+) as session (s\d+)/gu)) {
+    sessions.push({ index: Number(match[1]), sessionId: match[2] });
+  }
+  return sessions;
+}
+
+/**
+ * 官方 session kill 回执把确认信息作为最后一块页脚追加在结果末尾：
+ * `session <id> (pid N) killed\n[<ms>ms · session <id> killed...]`。
+ * 只认结尾的完整页脚，避免会话输出、历史日志或错误文本里的同名句子被当成清理确认。
+ */
 export function fastshKillConfirmed(result: unknown, sessionId: string): boolean {
   if (!/^s\d+$/u.test(sessionId)) return false;
-  const text = fastshResultText(result);
-  const head = new RegExp(`^session ${sessionId}\\b[^\\n]*\\bkilled\\b`, 'mu');
-  const notKilled = new RegExp(`^session ${sessionId}\\b[^\\n]*\\bnot killed\\b`, 'mu');
-  const footer = new RegExp(`\\[\\d+(?:\\.\\d+)?ms\\s+·\\s+session ${sessionId} killed(?:\\s·[^\\]]*)?\\]`, 'u');
-  return (head.test(text) && !notKilled.test(text)) || footer.test(text);
+  const text = fastshResultText(result).trimEnd();
+  return new RegExp(
+    `(?:^|\\n)session ${sessionId} \\(pid \\d+\\) killed\\n` +
+    `\\[\\d+(?:\\.\\d+)?ms\\s+·\\s+session ${sessionId} killed(?:\\s·[^\\]]*)?\\]$`,
+    'u',
+  ).test(text);
 }

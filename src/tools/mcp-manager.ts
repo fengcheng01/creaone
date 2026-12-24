@@ -12,8 +12,8 @@ import type { Store } from '../storage/db.ts';
 import { isEnablingManualIdeaMcp } from '../integrations/idea/detection.ts';
 import { IDEA_BUILTIN_MCP_ID } from '../integrations/idea/types.ts';
 import {
-  extractFastshRootConfiguration, fastshKillConfirmed, fastshResultText, identifyFastshTools, isWindowsPathWithin,
-  normalizeFastshInput, normalizeWindowsPath, parseFastshToolCall,
+  extractFastshRootConfiguration, fastshBatchSessions, fastshKillConfirmed, fastshResultText, identifyFastshTools,
+  isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath, parseFastshRunResult, parseFastshToolCall,
   type FastshRootConfiguration, type FastshToolDefinition, type ParsedFastshCall,
 } from './fastsh-protocol.ts';
 
@@ -683,7 +683,6 @@ export class McpManager {
   /** 登记 run、run_batch、session start 回执里转交/创建的会话，并在确认 kill 后移除。 */
   private trackFastshSessions(owner: string, serverId: string, parsed: ParsedFastshCall,
     result: unknown, context: McpToolContext) {
-    const text = this.resultText(result);
     const register = (sessionId: string | undefined, cwd: string) => {
       if (!sessionId || !/^s\d+$/u.test(sessionId)) return;
       this.fastshSessions.set(JSON.stringify([owner, serverId, sessionId]), {
@@ -693,18 +692,19 @@ export class McpManager {
     const defaultCwd = parsed.cwd ?? context.workspaceRoot ?? '';
     if (parsed.kind === 'session') {
       if (parsed.action === 'start') {
-        register(/(?:^|\n)session (s\d+) started\b/iu.exec(text)?.[1], defaultCwd);
+        // 官方 start 回执以 `session sN started (pid N)` 头部开头。
+        register(/^session (s\d+) started \(pid \d+\)\n/u.exec(this.resultText(result))?.[1], defaultCwd);
       } else if (parsed.action === 'kill' && parsed.id && fastshKillConfirmed(result, parsed.id)) {
         this.fastshSessions.delete(JSON.stringify([owner, serverId, parsed.id]));
       }
       return;
     }
     if (parsed.kind === 'run') {
-      register(/still running as session (s\d+)\b/iu.exec(text)?.[1], defaultCwd);
+      register(parseFastshRunResult(result).sessionId, defaultCwd);
       return;
     }
-    for (const match of text.matchAll(/#(\d+) as session (s\d+)\b/gu)) {
-      register(match[2], parsed.jobs[Number(match[1]) - 1]?.cwd ?? defaultCwd);
+    for (const { index, sessionId } of fastshBatchSessions(result)) {
+      register(sessionId, parsed.jobs[index - 1]?.cwd ?? defaultCwd);
     }
   }
 

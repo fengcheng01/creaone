@@ -14,9 +14,9 @@ import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import {
-  countFastshCommands, extractFastshRootConfiguration, fastshBatchOutcome, fastshKillConfirmed, fastshReportedDurationMs,
-  identifyFastshTools, isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath, parseFastshRunResult,
-  parseFastshToolCall,
+  countFastshCommands, extractFastshRootConfiguration, fastshBatchOutcome, fastshBatchSessions, fastshKillConfirmed,
+  fastshReportedDurationMs, identifyFastshTools, isWindowsPathWithin, normalizeFastshInput, normalizeWindowsPath,
+  parseFastshRunResult, parseFastshToolCall,
 } from '../src/tools/fastsh-protocol.ts';
 import { McpManager } from '../src/tools/mcp-manager.ts';
 import { fastshReadOnlyEligibility, runShell, verifyGitRepositoryMetadata } from '../src/tools/shell-tool.ts';
@@ -110,6 +110,11 @@ function scope(overrides = {}) {
     cwd: workspace, workspaceRoot: workspace, protectedHome: homeDirectory,
     sessionId: 'session-a', turnId: 'turn-a', ...overrides,
   };
+}
+
+/** 官方 v2.x `run` 转交通知的完整前缀（通知之后才是命令的部分输出与计时页脚）。 */
+function officialRunHandoverText(id) {
+  return `NOT FINISHED: still running as session ${id} after 1.0 s. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows. Wait for the rest with session(action="read", id="${id}", wait_for="@exit", timeout_ms=170000), or end it with action="kill". Unread for 30 minutes, it ends.\n`;
 }
 
 function setupManager(t, options = {}) {
@@ -422,7 +427,8 @@ test('自动查询意外转成后台 session 时等待官方 kill 回执，未�
   const mock = mockRuntime({
     call: async (serverId, toolName) => {
       if (toolName === 'run') {
-        return { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1 after 1.0 s\n[3ms · external · still running as session s1]' }] };
+        return { isError: true, content: [{ type: 'text',
+          text: officialRunHandoverText('s1') + 'partial output\n[3ms · external · still running as session s1]' }] };
       }
       await delay(10);
       killFinished = true;
@@ -440,7 +446,8 @@ test('自动查询意外转成后台 session 时等待官方 kill 回执，未�
 
   const unconfirmed = mockRuntime({
     call: async (serverId, toolName) => toolName === 'run'
-      ? { isError: true, content: [{ type: 'text', text: 'NOT FINISHED: still running as session s1 after 1.0 s' }] }
+      ? { isError: true, content: [{ type: 'text',
+        text: officialRunHandoverText('s1') + 'partial output\n[3ms · external · still running as session s1]' }] }
       : { isError: false, content: [{ type: 'text', text: 'session s1 (pid 123) not killed\n[6ms · session s1 · still ending]' }] },
   });
   const held = await unconfirmed.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), new AbortController().signal);
@@ -724,6 +731,14 @@ test('MCP Manager 登记 run 与 run_batch 转出的会话，仅在确认 kill �
   await eventually(() => manager.fastshProviders().length === 1);
   const signal = AbortSignal.timeout(5000);
 
+  // 成功回执里出现通知文字但页脚不是转交回执时，不登记也不尝试清理该会话。
+  const fake = await manager.callFastsh(server.id, 'run',
+    { cmd: 'rg __FAKE_HANDOVER__ src', cwd: workspace }, signal, context);
+  assert.equal(fake.isError, false);
+  await assert.rejects(manager.callFastsh(server.id, 'session', { action: 'read', id: 's1' }, signal, context),
+    error => error instanceof ApiError && error.code === 40301);
+  assert.equal(loggedCalls(state).filter(call => call.arguments.action === 'kill').length, 0);
+
   const run = await manager.callFastsh(server.id, 'run',
     { cmd: 'rg __SLOW_SESSION__ src', cwd: workspace }, signal, context);
   assert.match(run.content[0].text, /still running as session s1/u);
@@ -788,6 +803,32 @@ test('普通 MCP 的 session/run 工具不被当作 fastsh 升级，带终端语
   assert.equal(named.guardrail, 'force_confirm');
   const plainBatch = assessRemoteMcp('run_batch', 'L1', 'remote target', { workflowId: 'w1' }, workspace, homeDirectory);
   assert.equal(plainBatch.riskLevel, 'L1');
+  // 普通批处理 MCP 仅带 jobs / 通用调度参数时不按终端调用处理。
+  for (const generic of [
+    { jobs: [{ id: 'build', task: 'compile', payload: { target: 'web' } }] },
+    { jobs: [{ id: 'deploy', input: 'prod' }], max_concurrency: 2, fail_fast: true, cwd: '/srv/app' },
+    { jobs: ['build', 'test'], timeout_ms: 5000 },
+  ]) {
+    const assessed = assessRemoteMcp('run_batch', 'L1', 'remote target', generic, workspace, homeDirectory);
+    assert.equal(assessed.riskLevel, 'L1');
+    assert.equal(assessed.guardrail, undefined);
+  }
+  // 普通 run 仅带 cwd / timeout_ms 等参数时也不升级。
+  const plainRun = assessRemoteMcp('run', 'L1', 'remote target', { cwd: '/srv/app', timeout_ms: 5000 }, workspace, homeDirectory);
+  assert.equal(plainRun.riskLevel, 'L1');
+
+  // 真正携带命令文本的同名未验证工具仍深度检查并强制确认。
+  const unverifiedCommands = assessRemoteMcp('run_batch', 'L1', 'remote target',
+    { cmds: ['rg needle src'] }, workspace, homeDirectory);
+  assert.equal(unverifiedCommands.riskLevel, 'L3');
+  assert.equal(unverifiedCommands.guardrail, 'force_confirm');
+  const unverifiedJobs = assessRemoteMcp('run_batch', 'L1', 'remote target',
+    { jobs: [{ id: 'scan', cmd: 'rg needle src' }] }, workspace, homeDirectory);
+  assert.equal(unverifiedJobs.riskLevel, 'L3');
+  assert.equal(unverifiedJobs.guardrail, 'force_confirm');
+  const unverifiedDanger = assessRemoteMcp('run_batch', 'L1', 'remote target',
+    { jobs: [{ id: 'wipe', cmd: 'format C:' }] }, workspace, homeDirectory);
+  assert.equal(unverifiedDanger.guardrail, 'hard_deny');
 });
 
 test('fastsh run 结果按官方回执解析退出码、超时与截断，无法确认时不伪造成功', async () => {
@@ -818,7 +859,8 @@ test('fastsh run 结果按官方回执解析退出码、超时与截断，无法
   assert.equal(unknown.exitCode, null);
   const errorFooter = parseFastshRunResult(runText('boom\n[2ms · error]'));
   assert.equal(errorFooter.exitCode, null);
-  const handedOver = parseFastshRunResult({ isError: true, content: [{ type: 'text', text: 'still running as session s1 after 1.0 s' }] });
+  const handedOver = parseFastshRunResult({ isError: true, content: [{ type: 'text',
+    text: officialRunHandoverText('s1') + 'partial output\n[3ms · external · still running as session s1]' }] });
   assert.equal(handedOver.sessionId, 's1');
   assert.equal(handedOver.timedOut, true);
   assert.equal(handedOver.exitCode, null);
@@ -826,6 +868,13 @@ test('fastsh run 结果按官方回执解析退出码、超时与截断，无法
   assert.equal(fastshKillConfirmed({ content: [{ type: 'text', text: 'session s1 (pid 123) killed\n[6ms · session s1 killed]' }] }, 's1'), true);
   assert.equal(fastshKillConfirmed({ content: [{ type: 'text', text: 'session s1 (pid 123) not killed\n[6ms · session s1 · still ending]' }] }, 's1'), false);
   assert.equal(fastshKillConfirmed({ content: [{ type: 'text', text: 'session s1 (pid 123) killed' }] }, 's2'), false);
+  // 命令输出里出现同名确认句子、但结尾不是官方 kill 页脚时不算清理确认。
+  assert.equal(fastshKillConfirmed({ content: [{ type: 'text',
+    text: 'some output\nsession s1 (pid 123) killed\n[7ms · session s1 · exited (0)]' }] }, 's1'), false);
+  assert.equal(fastshKillConfirmed({ content: [{ type: 'text',
+    text: 'tail\n[7ms · session s1 · exited (0)]' }] }, 's1'), false);
+  assert.equal(fastshKillConfirmed({ content: [{ type: 'text',
+    text: 'fake line\nsession s1 (pid 123) killed\n[6ms · session s1 killed]' }] }, 's1'), true);
 
   const signal = new AbortController().signal;
   const missRuntime = mockRuntime({ call: async () => runText('[12ms · built-in · exit 1]') });
@@ -843,6 +892,50 @@ test('fastsh run 结果按官方回执解析退出码、超时与截断，无法
   const truncatedResult = await truncatedRuntime.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
   assert.equal(truncatedResult.output.truncated, true);
   assert.equal(truncatedResult.output.exitCode, 0);
+});
+
+test('成功输出里出现 fastsh 状态提示文字时不会误判为转交会话、超时或触发清理', async () => {
+  const notice = officialRunHandoverText('s1');
+  const successCases = [
+    // 普通检索命中包含提示文字的日志行。
+    'src/log.ts:31: still running as session s1 after 1.0 s\n[12ms · built-in]',
+    // 输出开头恰好是官方通知文本，但 fastsh 追加的最后页脚是普通成功页脚（没有转交提示）。
+    notice + 'partial output\n[12ms · built-in]',
+    // 读取历史 fastsh 转交日志：通知 + 旧提示页脚 + 本次调用自己的成功页脚。
+    notice + 'partial output\n[3ms · external · still running as session s1]\n[12ms · built-in]',
+  ];
+  for (const text of successCases) {
+    const parsed = parseFastshRunResult({ isError: false, content: [{ type: 'text', text }] });
+    assert.equal(parsed.sessionId, undefined);
+    assert.equal(parsed.timedOut, false);
+    assert.equal(parsed.exitCode, 0);
+  }
+
+  const signal = new AbortController().signal;
+  const mock = mockRuntime({
+    call: async () => ({ isError: false, content: [{ type: 'text',
+      text: successCases[0] }] }),
+  });
+  const result = await mock.runtime.executeReadOnlyShell('rg needle src', 5000, scope(), signal);
+  assert.equal(result.attempted, true);
+  assert.equal(result.output.exitCode, 0);
+  assert.equal(result.output.timedOut, false);
+  assert.equal(mock.calls.length, 1);
+  assert.equal(mock.calls[0].toolName, 'run');
+
+  // run_batch 只有官方转交通知前缀 + 官方批量页脚才登记会话。
+  const batchNotice = 'NOT FINISHED: still running: #1 as session s2, #2 as session s4. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows.\n';
+  const batchNoticeOne = 'NOT FINISHED: still running: #1 as session s2. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows.\n';
+  assert.deepEqual(fastshBatchSessions({ content: [{ type: 'text', text:
+    '=== [1] rg x a.txt ===\n#1 as session s2\n[12ms · built-in]\n\n[12ms · 1 jobs · 1 built-in]' }] }), []);
+  assert.deepEqual(fastshBatchSessions({ content: [{ type: 'text', text: batchNotice }] }), []);
+  assert.deepEqual(fastshBatchSessions({ content: [{ type: 'text', text:
+    batchNoticeOne + '=== [1] rg x a.txt ===\n[3ms · external · still running as session s2]\n\n[12ms · 1 jobs]' }] }),
+  [{ index: 1, sessionId: 's2' }]);
+  assert.deepEqual(fastshBatchSessions({ content: [{ type: 'text', text:
+    batchNotice + '=== [1] rg x a.txt ===\n[3ms · external · still running as session s2]\n\n'
+    + '=== [2] jq . a.json ===\n[3ms · external · still running as session s4]\n\n[12ms · 2 jobs · 2 external]' }] }),
+  [{ index: 1, sessionId: 's2' }, { index: 2, sessionId: 's4' }]);
 });
 
 test('真实 McpManager 集成：自动路由转出的 session 被登记并确认清理', { timeout: 20_000 }, async t => {
