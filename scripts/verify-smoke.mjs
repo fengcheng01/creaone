@@ -230,11 +230,21 @@ async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, tok
   const firstSkillTurn = await runTurn('鉴别技能：未启用', { skillIds: [skill.id] });
   assert.equal(firstSkillTurn.findLast(event => event.type === 'turn_metrics').data.stats.cacheHitRate, 75);
   assert.ok(!JSON.stringify(fake.contexts.at(-1).messages).includes('发现技能标记'));
-  assert.equal((await api(`/extensions/skills/${skill.id}`, 'PATCH', { enabled: true, scene: 'office' })).enabled, true);
   writeSkill('更新描述', '发现技能标记（更新）');
   const rescan = await api('/extensions/skills/scan', 'POST', {});
   assert.deepEqual([rescan.added, rescan.updated], [0, 1]);
-  assert.deepEqual(rescan.skills.map(item => [item.id, item.enabled, item.scene]), [[skill.id, true, 'office']]);
+  const enabled = await api(`/extensions/skills/${skill.id}`, 'PATCH', { enabled: true, scene: 'office' });
+  assert.deepEqual([enabled.enabled, enabled.always, enabled.scene], [true, false, 'office']);
+  // 按需加载：普通任务只注入目录简介，不注入技能正文。
+  await runTurn('鉴别技能：按需启用');
+  const onDemandPrompt = JSON.stringify(fake.contexts.at(-1).messages);
+  assert.ok(!onDemandPrompt.includes('发现技能标记（更新）'));
+  assert.ok(onDemandPrompt.includes('更新描述'));
+  // 显式常驻后才每轮注入正文；重新扫描不得重置用户设置。
+  const resident = await api(`/extensions/skills/${skill.id}`, 'PATCH', { always: true });
+  assert.equal(resident.always, true);
+  const again = await api('/extensions/skills/scan', 'POST', {});
+  assert.deepEqual(again.skills.map(item => [item.id, item.enabled, item.scene, item.always]), [[skill.id, true, 'office', true]]);
   await runTurn('鉴别技能：已启用');
   assert.ok(JSON.stringify(fake.contexts.at(-1).messages).includes('发现技能标记（更新）'));
 

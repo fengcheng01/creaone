@@ -151,6 +151,16 @@ import {
   resolvePermissionModeMeta
 } from "../utils/permissions";
 import { refreshSkillsAfterScan } from "../utils/skills";
+import { formatSkillUnavailableMessage } from "../utils/skillFeedback";
+import {
+  consumeSkillDraft,
+  dropSkillDrafts,
+  moveSkillDraft,
+  removeSkillFromDrafts,
+  setSkillDraft,
+  skillDraftFor,
+  type SkillDraftMap
+} from "../utils/skillDraft";
 import {
   extractDiscoveredContextMap,
   resolveContextWindow,
@@ -416,7 +426,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
   const activeDraftKey = draftKeyForSession(activeSessionId);
   const attachments = attachmentDrafts[activeDraftKey] ?? EMPTY_ATTACHMENTS;
-  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+  const [selectedSkillDrafts, setSelectedSkillDrafts] = useState<SkillDraftMap>({});
+  const selectedSkillDraftsRef = useRef<SkillDraftMap>({});
+  const selectedSkillId = skillDraftFor(selectedSkillDrafts, activeDraftKey);
+  const commitSelectedSkillDrafts = useCallback(
+    (updater: (prev: SkillDraftMap) => SkillDraftMap) => {
+      const next = updater(selectedSkillDraftsRef.current);
+      if (next === selectedSkillDraftsRef.current) return;
+      selectedSkillDraftsRef.current = next;
+      setSelectedSkillDrafts(next);
+    },
+    []
+  );
+  const setSelectedSkillId = useCallback(
+    (skillId: string | null) => {
+      const draftKey = draftKeyForSession(activeSessionIdRef.current);
+      commitSelectedSkillDrafts((prev) => setSkillDraft(prev, draftKey, skillId));
+    },
+    [commitSelectedSkillDrafts]
+  );
   const [cacheDirty, setCacheDirty] = useState(false);
 
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
@@ -526,6 +554,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false);
   const [savingTrayLowMemory, setSavingTrayLowMemory] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const skillUnavailableNoticeKeysRef = useRef(new Set<string>());
 
   const startupUpdateCheckedRef = useRef(false);
   const updateReadyAcknowledgedRef = useRef(false);
@@ -743,12 +772,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     []
   );
 
-  /** 将新建前草稿（文本 + 附件）迁移至新创建的会话 ID */
+  /** 将新建前草稿（文本 + 附件 + Skill 选择）迁移至新创建的会话 ID */
   const moveDraftsForNewSession = useCallback(
     (fromKey: string, toSessionId: string) => {
       if (!fromKey || !toSessionId || fromKey === toSessionId) return;
       composerTextStore.move(fromKey, toSessionId);
       persistReasoningMap((prev) => migrateDraftSessionReasoning(prev, toSessionId, fromKey));
+      commitSelectedSkillDrafts((prev) => moveSkillDraft(prev, fromKey, toSessionId));
       commitAttachmentDrafts((prev) => {
         const source = prev[fromKey];
         if (!source || source.length === 0) return prev;
@@ -764,7 +794,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return next;
       });
     },
-    [commitAttachmentDrafts, persistReasoningMap]
+    [commitAttachmentDrafts, commitSelectedSkillDrafts, persistReasoningMap]
   );
 
   /** 清理单个已删除会话的草稿（文本 + 附件 + objectURL） */
@@ -772,6 +802,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     (sessionId: string) => {
       if (!sessionId) return;
       composerTextStore.drop(sessionId);
+      commitSelectedSkillDrafts((prev) => dropSkillDrafts(prev, [sessionId]));
       const removed = attachmentDraftsRef.current[sessionId];
       if (removed && removed.length > 0) {
         for (const item of removed) {
@@ -786,13 +817,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return next;
       });
     },
-    [commitAttachmentDrafts]
+    [commitAttachmentDrafts, commitSelectedSkillDrafts]
   );
 
   /** 按当前全量有效会话 ID 裁剪已失效的持久化草稿 */
   const pruneAllDrafts = useCallback(
     (validSessionIds: ReadonlySet<string>) => {
       composerTextStore.prune(validSessionIds);
+      const staleSkillKeys = Object.keys(selectedSkillDraftsRef.current).filter(
+        (key) => !validSessionIds.has(key)
+      );
+      if (staleSkillKeys.length > 0) {
+        commitSelectedSkillDrafts((prev) => dropSkillDrafts(prev, staleSkillKeys));
+      }
       const staleKeys = Object.keys(attachmentDraftsRef.current).filter(
         (key) => key !== NEW_SESSION_DRAFT_KEY && !validSessionIds.has(key)
       );
@@ -818,7 +855,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return changed ? next : prev;
       });
     },
-    [commitAttachmentDrafts]
+    [commitAttachmentDrafts, commitSelectedSkillDrafts]
   );
 
   /** 清空全部本机草稿（文本 + 附件 + localStorage） */
@@ -830,6 +867,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     pendingAttachmentFilesRef.current.clear();
     attachmentDraftsRef.current = {};
     setAttachmentDrafts({});
+    selectedSkillDraftsRef.current = {};
+    setSelectedSkillDrafts({});
     try {
       localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
     } catch {
@@ -1888,7 +1927,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ...e,
                     content: p.content || e.content,
                     ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
-                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {}),
+                    ...(p.skillIds?.length ? { skillIds: p.skillIds } : {})
                   }
                 : e
             );
@@ -1911,7 +1951,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ...e,
                     turnId: p.turnId,
                     ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
-                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {}),
+                    ...(p.skillIds?.length ? { skillIds: p.skillIds } : {})
                   }
                 : e
             );
@@ -1925,12 +1966,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               content: p.content,
               ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
               attachedFiles: p.attachedFiles,
+              ...(p.skillIds?.length ? { skillIds: p.skillIds } : {}),
               toolCalls: [],
               approvals: [],
               createdAt: new Date().toISOString()
             }
           ];
         });
+      },
+      onSkillUnavailable: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        if (skillUnavailableNoticeKeysRef.current.size >= 512) {
+          skillUnavailableNoticeKeysRef.current.clear();
+        }
+        const firstNotice = p.skills.filter((skill) => {
+          const key = `${p.sessionId}:${p.turnId}:${skill.id}:${skill.reason}`;
+          if (skillUnavailableNoticeKeysRef.current.has(key)) return false;
+          skillUnavailableNoticeKeysRef.current.add(key);
+          return true;
+        });
+        if (firstNotice.length > 0) {
+          pushToast(formatSkillUnavailableMessage(firstNotice), "info");
+        }
       },
       onTurnInstruction: ({ sessionId, turnId, id, content }) => {
         if (activeSessionIdRef.current !== sessionId) return;
@@ -4396,12 +4453,23 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isolated?: boolean;
         /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
         attachments?: readonly DraftAttachment[];
+        /** 仅在 isolated 为 true 时生效，用于重试等场景复用原轮次显式选择的技能。 */
+        skillIds?: readonly string[];
         /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
         collaborationMode?: CollaborationMode;
       }
     ): Promise<boolean> => {
       const isolated = Boolean(options?.isolated);
       const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
+      const selectedSkillAtSend = isolated
+        ? null
+        : skillDraftFor(selectedSkillDraftsRef.current, initialDraftKey);
+      const consumeSelectedSkill = (draftKey: string) => {
+        if (!selectedSkillAtSend) return;
+        commitSelectedSkillDrafts((prev) =>
+          consumeSkillDraft(prev, draftKey, selectedSkillAtSend)
+        );
+      };
       const restoreTextIfNeeded = (targetKey: string) => {
         if (options?.restoreTextOnFailure) {
           composerTextStore.restore(targetKey, {
@@ -4503,10 +4571,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
       // 只在用户主动发送的纯文本任务上做本地规则初筛。附件、快捷重试/续跑、Worker 回复和运行报告不会触发另一次编排。
       // 普通消息未命中时继续原有发送流程，不增加模型分类调用。
-      if (!isolated && trimmedContent && currentDrafts.length === 0) {
+      // 显式选择 Skill 时首版直接走普通会话，避免自动编排只拿文本、静默丢弃本轮已选技能。
+      if (!isolated && !selectedSkillAtSend && trimmedContent && currentDrafts.length === 0) {
         const messageId = crypto.randomUUID();
         const trigger = await apiClient.checkDagTrigger(targetSessionId, messageId, content).catch(() => null);
         if (trigger && ["started", "already_claimed", "in_progress"].includes(trigger.action)) {
+          consumeSelectedSkill(effectiveDraftKey);
           pushToast(trigger.action === "started" ? "已按匹配规则启动自由编排" : "这条任务已经进入自由编排，未重复启动", "info");
           return true;
         }
@@ -4536,6 +4606,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               targetSessionId, messageId, content, chosen.graphId, chosen.revision
             ).catch(() => null);
             if (confirmed) {
+              consumeSelectedSkill(effectiveDraftKey);
               pushToast(confirmed.action === "started" ? "已启动确认的自由编排" : "已处理这条自由编排任务", "info");
               return true;
             }
@@ -4571,8 +4642,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const optimisticAttachments: ChatAttachment[] = currentDrafts.map(
         ({ status: _status, error: _error, ...meta }) => meta
       );
-      const skillObj = isolated ? undefined : skills.find((s) => s.id === selectedSkillId && s.enabled);
-      const skillIds = skillObj ? [skillObj.id] : undefined;
+      const skillIds = isolated
+        ? (options?.skillIds?.length ? [...options.skillIds] : undefined)
+        : (selectedSkillAtSend ? [selectedSkillAtSend] : undefined);
+      const skillNames = skillIds
+        ?.map((id) => skills.find((s) => s.id === id)?.name)
+        .filter((name): name is string => Boolean(name));
       // 全局已启用的插件本来就会加载，不重复带上门；独立发送不消耗当前草稿的按需工具组。
       const toolGroups = isolated ? undefined : requestedToolGroups(pendingToolGroups, onDemandToolGroupOptions(plugins));
 
@@ -4586,7 +4661,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           content,
           attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
           attachedFiles: legacyFilePaths.length > 0 ? legacyFilePaths : undefined,
-          skillNames: skillObj ? [skillObj.name] : undefined,
+          skillNames: skillNames?.length ? skillNames : undefined,
+          skillIds,
           toolCalls: [],
           approvals: [],
           createdAt: new Date().toISOString()
@@ -4621,6 +4697,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // 已受理或已排队：按需工具组只对这一次草稿发送生效，独立发送不清空草稿配置。
         if (!isolated) {
           setPendingToolGroups([]);
+          consumeSelectedSkill(effectiveDraftKey);
         }
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (res && activeSessionIdRef.current === targetSessionId) {
@@ -4689,8 +4766,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (!isolated && currentDrafts.length > 0) {
             addAttachmentsForKey(effectiveDraftKey, currentDrafts);
           }
-        } else if (!isolated && currentDrafts.length > 0) {
-          revokeAttachmentPreviewUrls(currentDrafts);
+        } else if (accepted) {
+          consumeSelectedSkill(effectiveDraftKey);
+          if (!isolated && currentDrafts.length > 0) {
+            revokeAttachmentPreviewUrls(currentDrafts);
+          }
         }
         return false;
       }
@@ -4703,6 +4783,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activePermissionMode,
       addAttachmentsForKey,
       commitAttachmentDrafts,
+      commitSelectedSkillDrafts,
       createSession,
       moveDraftsForNewSession,
       pushToast,
@@ -4714,7 +4795,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selectedHarnessModelSource,
       selectedHarnessProviderId,
       selectedModelKey,
-      selectedSkillId,
       pendingToolGroups,
       plugins,
       applyQueue,
@@ -6412,12 +6492,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (outcome.plugins) {
           setPlugins(outcome.plugins);
         }
-        // 仅当当前选中的 Skill 已不存在或被停用时才清理选择态，保留内置/自定义 Skill 选中状态
-        setSelectedSkillId((prev) => {
-          if (!prev) return null;
-          const kept = outcome.skills.find((s) => s.id === prev && s.enabled);
-          return kept ? prev : null;
-        });
+        // 只清理本轮扫描前已知、现在被移除或停用的 Skill；其它工作空间的项目级选择不随本次扫描丢失。
+        const scanned = new Set(outcome.skills.map((skill) => skill.id));
+        const invalid = new Set(outcome.skills.filter((skill) => !skill.enabled).map((skill) => skill.id));
+        for (const skill of skillsRef.current) {
+          if (!scanned.has(skill.id)) invalid.add(skill.id);
+        }
+        commitSelectedSkillDrafts((prev) => removeSkillFromDrafts(prev, invalid));
         pushToast(
           `扫描完成：新增 ${outcome.scanResult.added} 个、更新 ${outcome.scanResult.updated} 个本机 Skill（默认未启用，可按需开启）`
         );
@@ -6428,7 +6509,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [activeWorkspaceId, pushToast]
+    [activeWorkspaceId, commitSelectedSkillDrafts, pushToast]
   );
 
   /** 切换单个 Skill 的启用状态 */
@@ -6437,8 +6518,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const updated = await apiClient.updateSkillState(id, { enabled });
         setSkills((prev) => prev.map((s) => (s.id === id ? updated : s)));
-        if (!enabled && selectedSkillId === id) {
-          setSelectedSkillId(null);
+        if (!enabled) {
+          commitSelectedSkillDrafts((prev) => removeSkillFromDrafts(prev, [id]));
         }
         if (chatEntries.length > 0) setCacheDirty(true);
         pushToast(`${enabled ? "已启用" : "已停用"} Skill：${updated.name}`);
@@ -6447,7 +6528,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [chatEntries.length, pushToast, selectedSkillId]
+    [chatEntries.length, commitSelectedSkillDrafts, pushToast]
   );
 
   /** 修改单个 Skill 的默认绑定场景 */
@@ -6463,6 +6544,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     },
     [pushToast]
+  );
+
+  /** 切换单个 Skill 的常驻状态：常驻时在绑定场景中每轮加载正文，关闭后按需加载 */
+  const updateSkillAlways = useCallback(
+    async (id: string, always: boolean) => {
+      try {
+        const updated = await apiClient.updateSkillState(id, { always });
+        setSkills((prev) => prev.map((s) => (s.id === id ? updated : s)));
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(always
+          ? `Skill「${updated.name}」已设为常驻，所属场景每轮加载正文`
+          : `Skill「${updated.name}」已改为按需加载`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "更新 Skill 加载方式失败";
+        pushToast(msg, "error");
+      }
+    },
+    [chatEntries.length, pushToast]
   );
 
   /** 新增两级记忆 */
@@ -7355,6 +7454,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     scanSkills,
     toggleSkill,
     updateSkillScene,
+    updateSkillAlways,
     memories,
     createMemory,
     deleteMemory,

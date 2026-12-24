@@ -1662,6 +1662,7 @@ class CreaOneApiClient {
       onTurnInputCapabilitiesChanged?: (p: StreamEvents["turn_input_capabilities_changed"]) => void;
       onTurnInputChanged?: (p: StreamEvents["turn_input_changed"]) => void;
       onUserMessage?: (p: SseUserMessagePayload) => void;
+      onSkillUnavailable?: (p: StreamEvents["skill_unavailable"]) => void;
       onTurnInstruction?: (p: StreamEvents["turn_instruction"]) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
@@ -1725,6 +1726,7 @@ class CreaOneApiClient {
     bind("turn_input_capabilities_changed", handlers.onTurnInputCapabilitiesChanged);
     bind("turn_input_changed", handlers.onTurnInputChanged);
     bind("user_message", handlers.onUserMessage);
+    bind("skill_unavailable", handlers.onSkillUnavailable);
     bind("turn_instruction", handlers.onTurnInstruction);
     bind("turn_started", handlers.onTurnStarted);
     bind("harness_switched", handlers.onHarnessSwitched);
