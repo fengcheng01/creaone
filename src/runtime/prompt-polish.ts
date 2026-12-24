@@ -32,7 +32,7 @@ import {
   supportedOpenAiReasoningLevels,
 } from '../shared/reasoning-capabilities.ts';
 import type { Store } from '../storage/db.ts';
-import type { Models } from './models.ts';
+import type { Models, ModelSelection as RuntimeModelSelection, ModelTransportOverride } from './models.ts';
 import { getProjectOverview, type ProjectOverview } from './project-overview.ts';
 import { PROMPT_POLISH_SYSTEM_PROMPT } from './prompt-polish-prompt.ts';
 import type { SharedModelRouter } from './shared-model-router.ts';
@@ -46,9 +46,10 @@ import type { SharedModelRouter } from './shared-model-router.ts';
 
 export const UTILITY_USAGE_KIND_POLISH = 'prompt_polish';
 
-export interface PolishModelSelection {
+export interface PolishModelSelection extends RuntimeModelSelection {
   id: string;
   provider: ModelProvider;
+  transport?: ModelTransportOverride;
 }
 
 export type PolishRouteResolution =
@@ -69,13 +70,34 @@ export interface PromptPolishDeps {
   getProjectOverviewImpl?: (rootPath: string | null | undefined) => Promise<ProjectOverview | null>;
 }
 
-/** 计算直连供应商的配置版本哈希（协议或 baseUrl 变更后必变）。 */
-export function providerConfigRevision(provider: Pick<ModelProvider, 'id' | 'apiType' | 'baseUrl'>): string {
+/** 计算供应商凭据配置指纹（更换同一供应商 API Key 后指纹必变，绝不输出明文）。 */
+export function credentialConfigRevision(
+  provider: Pick<ModelProvider, 'keyCipher'>,
+  host?: Pick<HostBridge, 'decrypt'>,
+): string {
+  if (!provider.keyCipher) return 'no-key';
+  if (host) {
+    try {
+      const plain = host.decrypt(provider.keyCipher);
+      return createHash('sha256').update(JSON.stringify(['cred-plain', plain])).digest('hex').slice(0, 32);
+    } catch {
+      // 解密失败时回退到密文指纹，仍能感知密文变化
+    }
+  }
+  return createHash('sha256').update(JSON.stringify(['cred-cipher', provider.keyCipher])).digest('hex').slice(0, 32);
+}
+
+/** 计算直连供应商的配置版本哈希（协议、baseUrl 或 API Key 变更后必变）。 */
+export function providerConfigRevision(
+  provider: Pick<ModelProvider, 'id' | 'apiType' | 'baseUrl' | 'keyCipher'>,
+  host?: Pick<HostBridge, 'decrypt'>,
+): string {
   return createHash('sha256').update(JSON.stringify([
     'direct-provider',
     provider.id,
     provider.apiType,
     provider.baseUrl.replace(/\/+$/u, ''),
+    credentialConfigRevision(provider, host),
   ])).digest('hex').slice(0, 32);
 }
 
@@ -163,6 +185,7 @@ export function resolvePolishModel(
   >,
   store: Store,
   sharedModels: SharedModelRouter,
+  host?: Pick<HostBridge, 'decrypt'>,
 ): PolishRouteResolution {
   // 优先级 1：显式配置的辅助小模型
   const utilityProvider = store.providers().find(item => item.isUtility && item.models.length > 0 && canDirectConnect(item));
@@ -193,7 +216,7 @@ export function resolvePolishModel(
     if (!direct) {
       return { kind: 'blocked', harnessId, modelId };
     }
-    const connectionRevision = providerConfigRevision(direct.provider);
+    const connectionRevision = providerConfigRevision(direct.provider, host);
     const candidate: PromptPolishFallbackCandidate = {
       providerId: direct.provider.id,
       providerName: direct.provider.name,
@@ -230,10 +253,14 @@ export function resolvePolishModel(
     if (!resolved) {
       return { kind: 'blocked', harnessId, modelId: sharedModelId };
     }
-    const selection: PolishModelSelection = { id: resolved.modelId, provider: resolved.provider };
+    const selection: PolishModelSelection = {
+      id: resolved.modelId,
+      provider: resolved.provider,
+      transport: resolved.transport,
+    };
     const candidate: PromptPolishFallbackCandidate = {
       providerId: resolved.provider.id,
-      providerName: resolved.provider.name,
+      providerName: resolved.connectionName || resolved.provider.name,
       modelId: resolved.modelId,
       connectionId: resolved.connectionId,
       connectionRevision: resolved.connectionRevision,
@@ -261,6 +288,23 @@ export function resolvePolishModel(
 export function polishProviderOptions(
   selection: PolishModelSelection,
 ): Record<string, Record<string, unknown>> | undefined {
+  if (selection.transport) {
+    if (selection.transport.protocol === 'anthropic-messages') return undefined;
+    if (selection.transport.protocol === 'openai-responses') {
+      if (supportedOpenAiReasoningLevels(selection.id, 'openai-responses').includes('low')) {
+        return { openai: { reasoningEffort: 'low' } };
+      }
+      return undefined;
+    }
+    if (selection.transport.protocol === 'openai-chat-completions') {
+      const levels = normalizeExplicitReasoningLevels(selection.provider.reasoningModels?.[selection.id]?.levels);
+      if (levels.includes('low')) {
+        return { creaone: { reasoningEffort: 'low' } };
+      }
+      return undefined;
+    }
+    return undefined;
+  }
   if (selection.provider.apiType === 'openai') {
     if (supportedOpenAiReasoningLevels(selection.id, 'openai-chat-completions').includes('low')) {
       return { openai: { reasoningEffort: 'low' } };
@@ -450,7 +494,7 @@ export async function polishPrompt(
     );
   }
 
-  const resolution = resolvePolishModel(input, store, sharedModels);
+  const resolution = resolvePolishModel(input, store, sharedModels, host);
 
   // 未发出上游请求的阻断 / 确认均不记入 utility_usage_logs
   if (resolution.kind === 'blocked') {
@@ -543,8 +587,44 @@ export async function polishPrompt(
   let releaseSlot: (() => void) | undefined;
   try {
     releaseSlot = await models.acquireRequestSlot(selection.provider.id, 'background', requestSignal);
-    const languageModel: LanguageModel = models.connect(selection);
-    const providerOptions = polishProviderOptions(selection);
+
+    // 实际发请求前二次核验：防止等待槽位或上下文准备期间 API Key、协议、地址或共享连接已变更
+    let activeSelection: PolishModelSelection = selection;
+    if (route === 'session_fallback') {
+      const recheck = resolvePolishModel(input, store, sharedModels, host);
+      if (recheck.kind === 'blocked') {
+        throw new ApiError(
+          40910,
+          '当前模型连接已变更或不再支持直连润色，请先前往「设置 → 模型服务」配置辅助小模型',
+          'polish_utility_required',
+        );
+      }
+      if (recheck.kind === 'confirm_fallback') {
+        throw new ApiError(
+          40911,
+          '当前模型连接配置或凭据已变更，请重新确认后润色',
+          'polish_fallback_confirmation',
+          { candidate: recheck.candidate },
+        );
+      }
+      if (
+        recheck.selection.provider.id !== selection.provider.id
+        || recheck.selection.id !== selection.id
+        || recheck.selection.transport?.baseUrl !== selection.transport?.baseUrl
+        || recheck.selection.transport?.protocol !== selection.transport?.protocol
+        || recheck.selection.transport?.authMode !== selection.transport?.authMode
+      ) {
+        throw new ApiError(
+          40910,
+          '当前模型路由已变化，本次润色已中止，请重试',
+          'polish_utility_required',
+        );
+      }
+      activeSelection = recheck.selection;
+    }
+
+    const languageModel: LanguageModel = models.connect(activeSelection);
+    const providerOptions = polishProviderOptions(activeSelection);
 
     startedAt = Date.now();
     requestDispatched = true;
@@ -611,6 +691,9 @@ export async function polishPrompt(
       }
     }
   } catch (error) {
+    if (error instanceof ApiError) {
+      throw error;
+    }
     if (sawToolCall || overflowed) {
       // 主动止损中断，交给下方输出校验统一返回 42201
     } else if (isTimeoutError(error, timeoutSignal)) {
@@ -683,5 +766,11 @@ export async function polishPrompt(
       latencyMs,
       usageCompleteness: resolveUsageCompleteness(inputTokens, outputTokens, cachedInputTokens, firstTokenMs),
     },
+    ...(validation.requiresConfirmation
+      ? {
+          requiresConfirmation: true,
+          confirmationReason: validation.confirmationReason,
+        }
+      : {}),
   };
 }

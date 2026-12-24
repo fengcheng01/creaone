@@ -2332,6 +2332,38 @@ export const ChatStage: React.FC = () => {
                 </div>
               </div>
             )}
+            {polish.mode === "confirm_replace" && polish.pendingReplace && (
+              <div className="fallback-popover polish-compare-popover" role="dialog" aria-label="确认润色替换">
+                <div className="fallback-title">请确认润色结果</div>
+                <div className="fallback-desc">{polish.pendingReplace.reason}</div>
+                <div className="polish-compare-grid">
+                  <div className="polish-compare-box">
+                    <span className="polish-compare-label">原文</span>
+                    <div className="polish-compare-text">{polish.pendingReplace.originalDraft}</div>
+                  </div>
+                  <div className="polish-compare-box candidate">
+                    <span className="polish-compare-label">润色后</span>
+                    <div className="polish-compare-text">{polish.pendingReplace.candidateText}</div>
+                  </div>
+                </div>
+                <div className="fallback-actions">
+                  <button
+                    type="button"
+                    className="polish-btn-sm primary"
+                    onClick={() => polish.confirmPendingReplace()}
+                  >
+                    确认替换
+                  </button>
+                  <button
+                    type="button"
+                    className="polish-btn-sm"
+                    onClick={() => polish.dismissPendingReplace()}
+                  >
+                    保留原文
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
           {isDraggingFiles && (
             <div className="drop-overlay" aria-hidden="true">

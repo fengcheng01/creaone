@@ -27,10 +27,18 @@ export type PolishMode =
   | "rest"
   | "ready"
   | "confirm_fallback"
+  | "confirm_replace"
   | "busy"
   | "undo"
   | "same"
   | "error";
+
+/** 语义边界存在扩大风险时的待确认替换预览 */
+export interface PolishPendingReplace {
+  originalDraft: string;
+  candidateText: string;
+  reason: string;
+}
 
 /** 发起润色请求瞬间冻结的上下文快照（用于过期响应丢弃与并发保护） */
 export interface PolishSnapshot {
@@ -317,8 +325,9 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
   const quotesHash = useMemo(() => computeQuotesHash(replyQuotes), [replyQuotes]);
   const toolGroupsHash = useMemo(() => computeToolGroupsHash(pendingToolGroups), [pendingToolGroups]);
 
-  const [explicitMode, setExplicitMode] = useState<"idle" | "confirm_fallback" | "busy" | "same" | "error">("idle");
+  const [explicitMode, setExplicitMode] = useState<"idle" | "confirm_fallback" | "confirm_replace" | "busy" | "same" | "error">("idle");
   const [undoEntry, setUndoEntry] = useState<PolishUndoEntry | null>(null);
+  const [pendingReplace, setPendingReplace] = useState<PolishPendingReplace | null>(null);
   const [errorReason, setErrorReason] = useState("");
   const [errorBlocked, setErrorBlocked] = useState(false);
   const [fallbackCandidate, setFallbackCandidate] = useState<PromptPolishFallbackCandidate | null>(null);
@@ -441,6 +450,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     clearSameTimer();
     abortInFlight();
     setFallbackCandidate(null);
+    setPendingReplace(null);
     setErrorReason("");
     setErrorBlocked(false);
     setExplicitMode("idle");
@@ -531,15 +541,17 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       ? "busy"
       : explicitMode === "confirm_fallback"
         ? "confirm_fallback"
-        : explicitMode === "error"
-          ? "error"
-          : explicitMode === "same"
-            ? "same"
-            : undoMatchesCurrent
-              ? "undo"
-              : inputText.trim()
-                ? "ready"
-                : "rest";
+        : explicitMode === "confirm_replace"
+          ? "confirm_replace"
+          : explicitMode === "error"
+            ? "error"
+            : explicitMode === "same"
+              ? "same"
+              : undoMatchesCurrent
+                ? "undo"
+                : inputText.trim()
+                  ? "ready"
+                  : "rest";
 
   const performUndo = useCallback(() => {
     if (!undoMatchesCurrent || !undoEntry) return false;
@@ -579,6 +591,76 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     return true;
   }, [clearFloatTimers, clearSameTimer, setInputText, textareaRef, undoEntry, undoMatchesCurrent]);
 
+  const applyPolishedText = useCallback((originalDraft: string, nextText: string) => {
+    prevInputRef.current = nextText;
+    draftVersionRef.current += 1;
+    setInputText(nextText);
+    setPendingReplace(null);
+    setUndoEntry({
+      draftKey,
+      sessionId,
+      originalDraft,
+      polishedDraft: nextText,
+      harnessId: activeHarness,
+      modelKey,
+      attachmentsHash,
+      quotesHash,
+      skillId: selectedSkillId,
+      toolGroupsHash,
+    });
+    setExplicitMode("idle");
+    showFloat(UNDO_FLOAT_AUTO_CLOSE_MS);
+
+    // 触发克制脉冲并在用户未切到其他控件时才恢复焦点（绝不抢焦点，绝不自动发送）
+    setAppliedPulse(false);
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    window.requestAnimationFrame(() => {
+      setAppliedPulse(true);
+      pulseTimerRef.current = window.setTimeout(() => {
+        setAppliedPulse(false);
+        pulseTimerRef.current = null;
+      }, APPLIED_PULSE_MS);
+    });
+    if (
+      shouldRestoreComposerFocus(
+        document.activeElement,
+        document.body,
+        textareaRef.current,
+        [wrapRef.current, popoverHostRef.current],
+      )
+    ) {
+      textareaRef.current?.focus();
+    }
+  }, [
+    activeHarness,
+    attachmentsHash,
+    draftKey,
+    modelKey,
+    quotesHash,
+    selectedSkillId,
+    sessionId,
+    setInputText,
+    showFloat,
+    textareaRef,
+    toolGroupsHash,
+  ]);
+
+  const confirmPendingReplace = useCallback(() => {
+    if (!pendingReplace || pendingReplace.originalDraft !== inputText) {
+      setPendingReplace(null);
+      setExplicitMode("idle");
+      dismissFloat(false);
+      return;
+    }
+    applyPolishedText(pendingReplace.originalDraft, pendingReplace.candidateText);
+  }, [applyPolishedText, dismissFloat, inputText, pendingReplace]);
+
+  const dismissPendingReplace = useCallback(() => {
+    setPendingReplace(null);
+    setExplicitMode("idle");
+    dismissFloat(false);
+  }, [dismissFloat]);
+
   const startPolish = useCallback(async (explicitCandidate?: PromptPolishFallbackCandidate) => {
     if (disabled || composing) return;
     clearSameTimer();
@@ -601,6 +683,10 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       setFallbackCandidate(null);
       setExplicitMode("idle");
       dismissFloat(false);
+      return;
+    }
+    if (explicitMode === "confirm_replace" && !explicitCandidate) {
+      dismissPendingReplace();
       return;
     }
 
@@ -728,44 +814,21 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       }
 
       const nextText = clientCheck.text;
-      prevInputRef.current = nextText;
-      draftVersionRef.current += 1;
-      setInputText(nextText);
-      setUndoEntry({
-        draftKey,
-        sessionId,
-        originalDraft,
-        polishedDraft: nextText,
-        harnessId: activeHarness,
-        modelKey,
-        attachmentsHash,
-        quotesHash,
-        skillId: selectedSkillId,
-        toolGroupsHash,
-      });
-      setExplicitMode("idle");
-      showFloat(UNDO_FLOAT_AUTO_CLOSE_MS);
-
-      // 触发克制脉冲并在用户未切到其他控件时才恢复焦点（绝不抢焦点，绝不自动发送）
-      setAppliedPulse(false);
-      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
-      window.requestAnimationFrame(() => {
-        setAppliedPulse(true);
-        pulseTimerRef.current = window.setTimeout(() => {
-          setAppliedPulse(false);
-          pulseTimerRef.current = null;
-        }, APPLIED_PULSE_MS);
-      });
-      if (
-        shouldRestoreComposerFocus(
-          document.activeElement,
-          document.body,
-          textareaRef.current,
-          [wrapRef.current, popoverHostRef.current],
-        )
-      ) {
-        textareaRef.current?.focus();
+      if (result.requiresConfirmation || clientCheck.requiresConfirmation) {
+        setPendingReplace({
+          originalDraft,
+          candidateText: nextText,
+          reason:
+            result.confirmationReason
+            ?? clientCheck.confirmationReason
+            ?? "润色结果可能扩大了操作范围，请对比原文后确认是否替换",
+        });
+        setExplicitMode("confirm_replace");
+        showFloat(0);
+        return;
       }
+
+      applyPolishedText(originalDraft, nextText);
     } catch (err) {
       if (abortRef.current !== controller || activeSnapshotRef.current?.requestId !== requestId) {
         return;
@@ -798,6 +861,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
   }, [
     abortInFlight,
     activeHarness,
+    applyPolishedText,
     attachments,
     attachmentsHash,
     chatEntries,
@@ -805,6 +869,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     composing,
     disabled,
     dismissFloat,
+    dismissPendingReplace,
     draftKey,
     explicitMode,
     externalModelId,
@@ -820,9 +885,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     quotesHash,
     selectedSkillId,
     sessionId,
-    setInputText,
     showFloat,
-    textareaRef,
     toolGroupsHash,
     workspaceId,
   ]);
@@ -904,22 +967,25 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
 
   // Esc 关闭气泡或回退确认浮层；点击外部关闭回退确认浮层
   useEffect(() => {
-    if (!floatVisible && mode !== "confirm_fallback") return;
+    if (!floatVisible && mode !== "confirm_fallback" && mode !== "confirm_replace") return;
     const onDocKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.isComposing) return;
       if (mode === "confirm_fallback") {
         dismissFallback();
+      } else if (mode === "confirm_replace") {
+        dismissPendingReplace();
       } else if (floatVisible && (mode === "undo" || mode === "same" || mode === "error")) {
         dismissFloat(true);
       }
     };
     const onDocPointerDown = (e: PointerEvent) => {
-      if (mode !== "confirm_fallback") return;
+      if (mode !== "confirm_fallback" && mode !== "confirm_replace") return;
       const target = e.target as Node | null;
       if (target && (popoverHostRef.current?.contains(target) || wrapRef.current?.contains(target))) {
         return;
       }
-      dismissFallback();
+      if (mode === "confirm_fallback") dismissFallback();
+      else dismissPendingReplace();
     };
     document.addEventListener("keydown", onDocKeyDown);
     document.addEventListener("pointerdown", onDocPointerDown);
@@ -927,7 +993,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
       document.removeEventListener("keydown", onDocKeyDown);
       document.removeEventListener("pointerdown", onDocPointerDown);
     };
-  }, [dismissFallback, dismissFloat, floatVisible, mode]);
+  }, [dismissFallback, dismissFloat, dismissPendingReplace, floatVisible, mode]);
 
   const buttonLabel =
     mode === "rest"
@@ -940,9 +1006,11 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
             ? "原文已清晰，无需修改"
             : mode === "confirm_fallback"
               ? "选择润色使用的模型"
-              : mode === "error"
-                ? `润色失败，点击重试：${errorReason}`
-                : "润色提示词";
+              : mode === "confirm_replace"
+                ? "对比并确认是否替换草稿"
+                : mode === "error"
+                  ? `润色失败，点击重试：${errorReason}`
+                  : "润色提示词";
 
   return {
     mode,
@@ -954,6 +1022,7 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     errorReason,
     errorBlocked,
     fallbackCandidate,
+    pendingReplace,
     wrapRef,
     popoverHostRef,
     startPolish,
@@ -962,6 +1031,8 @@ export function useComposerPolish(options: UseComposerPolishOptions) {
     confirmFallbackOnce,
     confirmFallbackForSession,
     dismissFallback,
+    confirmPendingReplace,
+    dismissPendingReplace,
     openModelSettings,
     cancelAll,
     onUserEdit,

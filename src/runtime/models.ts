@@ -4,7 +4,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
-  AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelCheckReport,
+  AgentModelAuthMode, AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelCheckReport,
   ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
@@ -22,9 +22,18 @@ export function publicProvider({ keyCipher, ...provider }: ModelProvider): Publi
   return { ...provider, hasApiKey: Boolean(keyCipher), maskedKey: keyCipher ? '••••••••' : '' };
 }
 
-interface ModelSelection {
+/** 共享模型连接的实际传输参数覆写（严格按用户确认的地址、协议与认证方式直连）。 */
+export interface ModelTransportOverride {
+  baseUrl: string;
+  protocol: AgentModelProtocol;
+  authMode: AgentModelAuthMode;
+}
+
+export interface ModelSelection {
   id: string;
   provider: ModelProvider;
+  /** 若存在则覆盖供应商的 baseUrl 与 apiType，绝不静默改走关联供应商地址或换协议。 */
+  transport?: ModelTransportOverride;
 }
 
 export type ModelRequestSlotKind = 'foreground' | 'background';
@@ -346,7 +355,34 @@ export class Models {
     return resolved === undefined ? undefined : Math.min(resolved, this.contextWindow(selection));
   }
 
-  connect({ id, provider }: ModelSelection): LanguageModel {
+  connect({ id, provider, transport }: ModelSelection): LanguageModel {
+    if (transport) {
+      const baseURL = transport.baseUrl.replace(/\/+$/u, '');
+      const apiKey = provider.keyCipher ? this.host.decrypt(provider.keyCipher)
+        : isLoopbackUrl(transport.baseUrl) || provider.id === 'magpie-router' ? 'magpie' : undefined;
+      if (transport.protocol === 'anthropic-messages') {
+        if (transport.authMode === 'bearer') {
+          return createAnthropic({ baseURL, authToken: apiKey ?? 'local-no-key' })(id);
+        }
+        return createAnthropic({ baseURL, apiKey: apiKey ?? 'local-no-key' })(id);
+      }
+      if (transport.protocol === 'openai-responses') {
+        if (transport.authMode !== 'bearer') {
+          throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置辅助小模型或更换兼容连接', 'polish_utility_required');
+        }
+        return createOpenAI({ baseURL, apiKey: apiKey ?? 'local-no-key' }).responses(id);
+      }
+      if (transport.protocol === 'openai-chat-completions') {
+        if (transport.authMode !== 'bearer') {
+          throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置辅助小模型或更换兼容连接', 'polish_utility_required');
+        }
+        return createOpenAICompatible({
+          name: 'creaone', baseURL, apiKey, includeUsage: true, metadataExtractor: compatibleMetadata,
+        }).chatModel(id);
+      }
+      throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置辅助小模型或更换兼容连接', 'polish_utility_required');
+    }
+
     const baseURL = provider.baseUrl.replace(/\/+$/u, '');
     const apiKey = provider.keyCipher ? this.host.decrypt(provider.keyCipher)
       : isLoopbackUrl(provider.baseUrl) || provider.id === 'magpie-router' ? 'magpie' : undefined;

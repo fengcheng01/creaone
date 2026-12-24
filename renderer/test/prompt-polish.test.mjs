@@ -54,6 +54,19 @@ test("跨端字面量抽取、按需项目上下文、凭据检测与上轮回�
     unchanged: true,
     text: analyzePrompt,
   });
+
+  // 字面量边界与操作意图回归
+  assert.equal(validatePolishedOutput("超时 45s", "超时 145s").ok, false);
+  assert.equal(validatePolishedOutput("版本 v1.2.10", "版本 v1.2.100").ok, false);
+  assert.equal(validatePolishedOutput("超时45s后重试", "超时60s后重试").ok, false);
+  assert.equal(
+    validatePolishedOutput("检查 C:\\Program Files\\CreaOne\\app.exe", "检查 C:\\Program Files\\Other\\app.exe").ok,
+    false,
+  );
+  assert.equal(validatePolishedOutput("仅审查，不要修改代码。", "审查并修复问题。").ok, false);
+  const confirmRisk = validatePolishedOutput("帮我看看超时逻辑有没有问题", "请检查超时逻辑并修复潜在问题。");
+  assert.equal(confirmRisk.ok, true);
+  assert.equal(confirmRisk.requiresConfirmation, true);
 });
 
 test("快照绑定与并发失配检测：任一字段变化均丢弃过期响应", () => {
@@ -157,6 +170,7 @@ test("Ctrl/Cmd+Z 撤销键判断（跳过 Shift/Alt 与 IME 组合态）", () =>
 test("ChatStage 与克制样式表契约：去扫光与降透明、保留旋转细环与 320/360/500px 窄容器", () => {
   assert.ok(mainTsx.includes("./styles/prompt-polish.css"), "main.tsx 必须引入 prompt-polish.css");
   assert.ok(chatStage.includes("useComposerPolish"), "ChatStage 必须接入 useComposerPolish");
+  assert.ok(chatStage.includes("polish-compare-popover"), "ChatStage 必须包含语义扩大风险对比确认卡片");
   assert.ok(chatStage.includes("polish-popover-host"), "ChatStage 必须挂载外部右上角浮动提示容器");
   assert.ok(!chatStage.includes("polish-shimmer-overlay"), "已按评审要求移除输入区扫光层 DOM");
   assert.ok(chatStage.includes("aria-busy={polish.mode === \"busy\"}"), "润色按钮必须提供 aria-busy");

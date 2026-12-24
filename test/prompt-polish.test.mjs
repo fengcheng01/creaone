@@ -125,6 +125,44 @@ test('输出守门：代码块、Windows 路径、版本号、数值单位、命
     validatePolishedOutput('先帮我分析一下超时逻辑，不要改代码', '请分析超时逻辑并直接修改代码后提交 git commit。').ok,
     false,
   );
+  // P2-1 回归：字面量完整边界匹配（禁止子串误放行与含空格 Windows 路径被改）
+  assert.equal(validatePolishedOutput('请检查 45s 超时逻辑', '请检查 145s 超时逻辑').ok, false);
+  assert.equal(validatePolishedOutput('请核对版本 v1.2.10 的变更', '请核对版本 v1.2.100 的变更').ok, false);
+  assert.equal(validatePolishedOutput('接口超时45s后返回错误', '接口超时60s后返回错误').ok, false);
+  assert.equal(
+    validatePolishedOutput(
+      '检查 "C:\\Program Files\\CreaOne\\app.exe" 的启动参数',
+      '检查 "C:\\Program Files\\OtherApp\\app.exe" 的启动参数',
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput(
+      '查看 D:\\My Workspace\\demo file.ts 是否存在',
+      '查看 D:\\My Workspace\\other file.ts 是否存在',
+    ).ok,
+    false,
+  );
+  // P2-2 回归：只读审查→修复问题硬拦截、普通 UI 优化追加提交硬拦截、询问草稿→修复动作标 requiresConfirmation
+  assert.equal(
+    validatePolishedOutput('仅审查，不要修改代码。', '审查并修复问题。').ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput('把按钮间距调得更舒服一点', '优化按钮间距并提交代码。').ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput('把按钮间距调得更舒服一点', '优化按钮间距并执行 git commit。').ok,
+    false,
+  );
+  const scopeRisk = validatePolishedOutput(
+    '帮我看看超时逻辑有没有问题',
+    '请检查超时逻辑并修复潜在问题。',
+  );
+  assert.equal(scopeRisk.ok, true);
+  assert.equal(scopeRisk.requiresConfirmation, true);
+  assert.ok(scopeRisk.confirmationReason);
   // 长度过度删减
   const longOrig = '这是一个比较详细的任务描述，需要检查前端状态机、后端取消信号、SQLite 表隔离以及异常错误码映射等多个环节是否正确实现。';
   assert.equal(validatePolishedOutput(longOrig, '检查实现。').ok, false);
@@ -199,14 +237,60 @@ test('绑定型回退确认：不单独信任布尔值，切换供应商/模型/
     }, env.store, env.sharedModels);
     assert.equal(rSessionChanged.kind, 'confirm_fallback');
 
-    // 5. 修改供应商 baseUrl（connectionRevision 变化）→ 旧确认失效
+    // 5. 更换同一供应商 API Key（baseUrl/协议均未变）→ connectionRevision 必变，旧确认失效（P2-3）
+    const beforeKeyRotate = resolvePolishModel({
+      sessionId: 'sess-1',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'gpt-5',
+      modelSource: 'native',
+      confirmedFallback: validConfirm,
+    }, env.store, env.sharedModels, env.host);
+    assert.equal(beforeKeyRotate.kind, 'confirm_fallback');
+    const confirmWithHost = {
+      providerId: beforeKeyRotate.candidate.providerId,
+      modelId: beforeKeyRotate.candidate.modelId,
+      connectionRevision: beforeKeyRotate.candidate.connectionRevision,
+      confirmationKey: beforeKeyRotate.candidate.confirmationKey,
+    };
+    assert.equal(resolvePolishModel({
+      sessionId: 'sess-1',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'gpt-5',
+      modelSource: 'native',
+      confirmedFallback: confirmWithHost,
+    }, env.store, env.sharedModels, env.host).kind, 'ready');
+
+    env.store.saveProvider({
+      id: mainProvider.id,
+      name: 'Main OpenAI',
+      apiType: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      models: ['gpt-5', 'o3-mini'],
+      apiKey: 'sk-main-rotated-key-999999',
+      isDefault: true,
+      isUtility: false,
+    }, env.host);
+    const rKeyRotated = resolvePolishModel({
+      sessionId: 'sess-1',
+      harnessId: 'creaone-native',
+      providerId: mainProvider.id,
+      modelId: 'gpt-5',
+      modelSource: 'native',
+      confirmedFallback: confirmWithHost,
+    }, env.store, env.sharedModels, env.host);
+    assert.equal(rKeyRotated.kind, 'confirm_fallback');
+    assert.notEqual(rKeyRotated.candidate.connectionRevision, confirmWithHost.connectionRevision);
+
+    // 6. 修改供应商 baseUrl（connectionRevision 变化）→ 旧确认失效
     env.store.saveProvider({
       id: mainProvider.id,
       name: 'Main OpenAI',
       apiType: 'openai',
       baseUrl: 'https://proxy.example.com/v1',
       models: ['gpt-5', 'o3-mini'],
-      apiKey: 'sk-main-secret-123456',
+      apiKey: 'sk-main-rotated-key-999999',
       isDefault: true,
       isUtility: false,
     }, env.host);
@@ -216,10 +300,10 @@ test('绑定型回退确认：不单独信任布尔值，切换供应商/模型/
       providerId: mainProvider.id,
       modelId: 'gpt-5',
       modelSource: 'native',
-      confirmedFallback: validConfirm,
-    }, env.store, env.sharedModels);
+      confirmedFallback: confirmWithHost,
+    }, env.store, env.sharedModels, env.host);
     assert.equal(rRevChanged.kind, 'confirm_fallback');
-    assert.notEqual(rRevChanged.candidate.connectionRevision, validConfirm.connectionRevision);
+    assert.notEqual(rRevChanged.candidate.connectionRevision, confirmWithHost.connectionRevision);
 
     // 6. 外部引擎共享模型：反解 connectionId 与 connectionRevision
     const rShared = resolvePolishModel({
@@ -625,6 +709,171 @@ test('HTTP 路由校验：超长草稿 40001、非法附件名 40001、40911 透
     assert.equal(typeof confirmJson.data.candidate.confirmationKey, 'string');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    await env.cleanup();
+  }
+});
+
+test('P1 回归：手动共享连接按自身地址、协议与认证建连，不兼容组合阻断；P2-3 发请求前二次核验', async () => {
+  const env = await createTempEnv();
+  try {
+    const providerB = env.store.saveProvider({
+      name: 'Provider B',
+      apiType: 'openai',
+      baseUrl: 'https://provider-b.example.com/v1',
+      models: ['gpt-5'],
+      apiKey: 'sk-provider-b-key-111111',
+      isDefault: true,
+      isUtility: false,
+    }, env.host);
+
+    // 手动共享连接使用地址 A（openai-responses + bearer）
+    const connA = env.store.saveAgentModelConnection({
+      providerId: providerB.id,
+      name: 'Manual Conn A',
+      protocol: 'openai-responses',
+      baseUrl: 'https://custom-a.example.com/v1',
+      authMode: 'bearer',
+    });
+
+    const resolvedA = env.sharedModels.resolveDirectProvider(connA.id, 'gpt-5');
+    assert.ok(resolvedA);
+    assert.equal(resolvedA.transport.baseUrl, 'https://custom-a.example.com/v1');
+    assert.equal(resolvedA.transport.protocol, 'openai-responses');
+    assert.equal(resolvedA.transport.authMode, 'bearer');
+
+    // 验证 Models.connect 真实使用地址 A（而非关联供应商地址 B）
+    const originalConnect = env.models.connect.bind(env.models);
+    let capturedSelection = null;
+    let capturedUrl = '';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      capturedUrl = String(url);
+      throw new Error('stop_before_network');
+    };
+    env.models.connect = (sel) => {
+      capturedSelection = sel;
+      return originalConnect(sel);
+    };
+
+    const initial = resolvePolishModel({
+      sessionId: 'sess-p1',
+      harnessId: 'codex',
+      providerId: connA.id,
+      modelId: 'gpt-5',
+      modelSource: 'creaone',
+    }, env.store, env.sharedModels, env.host);
+    assert.equal(initial.kind, 'confirm_fallback');
+    const confirmA = {
+      providerId: initial.candidate.providerId,
+      modelId: initial.candidate.modelId,
+      connectionId: initial.candidate.connectionId,
+      connectionRevision: initial.candidate.connectionRevision,
+      confirmationKey: initial.candidate.confirmationKey,
+    };
+
+    try {
+      await assert.rejects(
+        () => polishPrompt(
+          { store: env.store, host: env.host, models: env.models, sharedModels: env.sharedModels },
+          {
+            draft: '请帮忙检查接口请求地址',
+            sessionId: 'sess-p1',
+            harnessId: 'codex',
+            providerId: connA.id,
+            modelId: 'gpt-5',
+            modelSource: 'creaone',
+            confirmedFallback: confirmA,
+            attachments: [],
+            files: [],
+          },
+          new AbortController().signal,
+        ),
+        (err) => err instanceof ApiError && err.code === 50201,
+      );
+      assert.equal(capturedSelection?.transport?.baseUrl, 'https://custom-a.example.com/v1');
+      assert.equal(capturedSelection?.transport?.protocol, 'openai-responses');
+      assert.ok(capturedUrl.startsWith('https://custom-a.example.com/v1/responses'), `实际请求 URL 必须命中地址 A: ${capturedUrl}`);
+    } finally {
+      globalThis.fetch = originalFetch;
+      env.models.connect = originalConnect;
+    }
+
+    // 不兼容的协议/认证组合（openai-responses + x-api-key）必须明确阻断，不改走地址 B
+    const badConn = env.store.saveAgentModelConnection({
+      providerId: providerB.id,
+      name: 'Incompatible Conn',
+      protocol: 'openai-responses',
+      baseUrl: 'https://custom-bad.example.com/v1',
+      authMode: 'x-api-key',
+    });
+    assert.equal(env.sharedModels.resolveDirectProvider(badConn.id, 'gpt-5'), null);
+    await assert.rejects(
+      () => polishPrompt(
+        { store: env.store, host: env.host, models: env.models, sharedModels: env.sharedModels },
+        {
+          draft: '请测试不兼容连接阻断',
+          sessionId: 'sess-p1',
+          harnessId: 'codex',
+          providerId: badConn.id,
+          modelId: 'gpt-5',
+          modelSource: 'creaone',
+          attachments: [],
+          files: [],
+        },
+        new AbortController().signal,
+      ),
+      (err) => err instanceof ApiError && err.code === 40910 && err.reason === 'polish_utility_required',
+    );
+
+    // P2-3：等待请求槽位期间修改同一供应商 API Key，实际发请求前二次核验拦截，streamCalls=0 且不写用量日志
+    const beforeCount = env.store.utilityUsageSummary().totalCount;
+    let streamCalls = 0;
+    const origAcquire = env.models.acquireRequestSlot.bind(env.models);
+    env.models.acquireRequestSlot = async (providerId, kind, signal) => {
+      const release = await origAcquire(providerId, kind, signal);
+      env.store.saveProvider({
+        id: providerB.id,
+        name: 'Provider B',
+        apiType: 'openai',
+        baseUrl: 'https://provider-b.example.com/v1',
+        models: ['gpt-5'],
+        apiKey: 'sk-provider-b-rotated-222222',
+        isDefault: true,
+        isUtility: false,
+      }, env.host);
+      return release;
+    };
+    try {
+      await assert.rejects(
+        () => polishPrompt(
+          {
+            store: env.store,
+            host: env.host,
+            models: env.models,
+            sharedModels: env.sharedModels,
+            streamTextImpl: () => { streamCalls += 1; return makeFakeStreamResult(); },
+          },
+          {
+            draft: '测试发请求前二次核验',
+            sessionId: 'sess-p1',
+            harnessId: 'codex',
+            providerId: connA.id,
+            modelId: 'gpt-5',
+            modelSource: 'creaone',
+            confirmedFallback: confirmA,
+            attachments: [],
+            files: [],
+          },
+          new AbortController().signal,
+        ),
+        (err) => err instanceof ApiError && err.code === 40911 && err.reason === 'polish_fallback_confirmation',
+      );
+      assert.equal(streamCalls, 0);
+      assert.equal(env.store.utilityUsageSummary().totalCount, beforeCount);
+    } finally {
+      env.models.acquireRequestSlot = origAcquire;
+    }
+  } finally {
     await env.cleanup();
   }
 });

@@ -228,7 +228,8 @@
   border-color: color-mix(in srgb, var(--amber) 30%, transparent);
 }
 
-.polish-btn[data-mode="confirm_fallback"] {
+.polish-btn[data-mode="confirm_fallback"],
+.polish-btn[data-mode="confirm_replace"] {
   color: var(--accent);
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 26%, transparent);
@@ -395,6 +396,48 @@ html[data-theme="dark"] .polish-btn-sm.primary {
 
 .polish-btn-sm.primary:hover {
   filter: brightness(1.06);
+}
+
+/* 语义边界可疑时的原文/润色对比确认卡片 */
+.polish-compare-popover {
+  width: min(396px, calc(100cqi - 16px));
+}
+
+.polish-compare-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.polish-compare-box {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.polish-compare-box.candidate {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-shell));
+}
+
+.polish-compare-label {
+  font-size: 10px;
+  font-weight: 650;
+  color: var(--text-muted);
+}
+
+.polish-compare-text {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  max-height: 84px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 @keyframes polishPopUp {

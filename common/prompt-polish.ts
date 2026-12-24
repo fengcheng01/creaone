@@ -18,7 +18,7 @@ const MAX_LENGTH_EXTRA_CHARS = 2_000;
 
 /** 润色输出校验结果 */
 export type PolishValidationResult =
-  | { ok: true; unchanged: boolean; text: string }
+  | { ok: true; unchanged: boolean; text: string; requiresConfirmation?: boolean; confirmationReason?: string }
   | { ok: false; reason: string };
 
 /** 按中英文字符混合保守估算 Token 数（非 ASCII 按 1/1.5，ASCII 按 1/4，向上取整）。 */
@@ -38,19 +38,14 @@ function trimTrailingPunctuation(raw: string): string {
   return raw.replace(/[.,;:!?。，；：！？、'"”’）)】\]]+$/gu, '');
 }
 
-/**
- * 判断文本中 `@` 字符是否为独立引用前缀（排除邮箱地址如 `user@example.com`）。
- */
+/** 判断文本中 `@` 字符是否为独立引用前缀（排除邮箱地址如 `user@example.com`）。 */
 function isStandaloneMentionStart(text: string, index: number): boolean {
   if (index === 0) return true;
   const prev = text[index - 1];
   return !/[A-Za-z0-9._%+-]/u.test(prev);
 }
 
-/**
- * 抽取草稿中的 `@` 引用路径与 `path:line` 代码文件路径（去重、限 32 项、单项 <= 1024 字符）。
- * 仅返回路径字符串，绝不读取文件内容。
- */
+/** 抽取草稿中的 `@` 引用路径与 `path:line` 代码文件路径（去重、限 32 项、单项 <= 1024 字符）。 */
 export function extractDraftFileMentions(draft: string): string[] {
   if (!draft) return [];
   const results: string[] = [];
@@ -97,7 +92,6 @@ export function extractDraftFileMentions(draft: string): string[] {
 export function shouldIncludeProjectContext(draft: string, files?: readonly string[]): boolean {
   if (files && files.length > 0) return true;
   if (!draft || !draft.trim()) return false;
-  // 存在代码块、反引号命令、@引用
   if (/```|`[^`\r\n]+`|@[^\s`"'<>()[\]{}]+/u.test(draft)) {
     if (/@[^\s`"'<>()[\]{}]+/u.test(draft)) {
       const hasStandaloneMention = [...draft.matchAll(/@([^\s`"'<>()[\]{}]+)/gu)]
@@ -107,11 +101,9 @@ export function shouldIncludeProjectContext(draft: string, files?: readonly stri
       return true;
     }
   }
-  // 存在文件路径（Windows / POSIX 相对/绝对路径）或代码扩展名
   if (/[A-Za-z]:[\\/][^\s"'<>|*?]+/u.test(draft)) return true;
   if (/\b[\w.-]+\.(?:[cm]?[jt]sx?|vue|svelte|py|go|rs|java|kt|cs|cpp|c|h|json|ya?ml|toml|sql|css|scss|html?|sh|md)\b/iu.test(draft)) return true;
   if (/(?:^|[\s`"'(（\[])(?:\.\/|\.\.\/|\/)?(?:src|renderer|electron|common|packages|apps|test|tests|scripts|docs)\/[^\s`"')）\]]+/iu.test(draft)) return true;
-  // 存在明确软件工程/项目架构术语
   if (/(?:代码|源码|仓库|项目|工程|模块|组件|接口|路由|后端|前端|渲染|主进程|数据库|表结构|迁移|契约|类型|单测|单元测试|集成测试|构建|打包|编译|依赖|脚本|报错|堆栈|超时|并发|竞态|回调|状态机|重构|调试|排查|实现|修复|提交|分支|合并|回归|输入舱|工作台|模型服务)/u.test(draft)) {
     return true;
   }
@@ -135,10 +127,7 @@ const OBVIOUS_CREDENTIAL_PATTERNS: ReadonlyArray<{ label: string; pattern: RegEx
 const PLACEHOLDER_SECRET_VALUE = /^(?:\$[A-Za-z_{]|process\.env\.|import\.meta\.env\.|<[^>]+>|\{\{[^}]+\}\}|\[已隐藏\]|\*{3,}|x{4,}|your[_-]|example|placeholder|changeme|replace[_-]|dummy|fake[_-]|test[_-])/iu;
 const ASSIGNED_SECRET_PATTERN = /(?:^|[\s,{;])["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|password|passwd|secret)["']?\s*[:=]\s*["']?([^\s"',;}]{12,})["']?/giu;
 
-/**
- * 检测草稿中是否包含明显凭据或密钥。
- * 返回脱敏后的凭据类别名（绝不返回凭据原文）；未命中返回 null。
- */
+/** 检测草稿中是否包含明显凭据或密钥（返回类别名，绝不返回凭据原文）。 */
 export function detectObviousDraftCredentials(draft: string): string | null {
   if (!draft) return null;
   for (const { label, pattern } of OBVIOUS_CREDENTIAL_PATTERNS) {
@@ -147,7 +136,6 @@ export function detectObviousDraftCredentials(draft: string): string | null {
   for (const match of draft.matchAll(ASSIGNED_SECRET_PATTERN)) {
     const value = (match[1] ?? '').trim();
     if (!value || PLACEHOLDER_SECRET_VALUE.test(value)) continue;
-    // 至少包含两类字符（字母/数字/符号），避免误拦普通英文说明词
     const classes = Number(/[a-z]/u.test(value)) + Number(/[A-Z]/u.test(value))
       + Number(/\d/u.test(value)) + Number(/[_+/=-]/u.test(value));
     if (classes >= 2 && value.length >= 12) {
@@ -157,10 +145,7 @@ export function detectObviousDraftCredentials(draft: string): string | null {
   return null;
 }
 
-/**
- * 清洗上一轮助手可见回复：剔除 `<think>`、`<analysis>`、`<details>` 内部或折叠块，
- * 压缩多余空行并按上限截断头部 `PROMPT_POLISH_MAX_PREV_ASSISTANT_CHARS` 字符。
- */
+/** 清洗上一轮助手可见回复：剔除 `<think>`、`<analysis>`、`<details>` 块并截断前 4096 字符。 */
 export function sanitizePreviousAssistantText(content: string): string {
   if (!content) return '';
   let cleaned = content
@@ -200,12 +185,48 @@ function addCount(map: Map<string, number>, key: string): void {
   map.set(key, (map.get(key) ?? 0) + 1);
 }
 
+/** 转义正则表达式特殊字符，用于安全构造字面量匹配。 */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+/**
+ * 完整字面量边界匹配（杜绝子串误放行，如 `v1.2.10` 不得匹配 `v1.2.100`，`45s` 不得匹配 `145s`）。
+ */
+export function containsLiteralWithBoundary(text: string, literal: string): boolean {
+  if (!literal) return true;
+  const isVersion = /^v?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?$/u.test(literal);
+  const isWinOrUncPath = /^(?:[A-Za-z]:[\\/]|\\\\)/u.test(literal);
+  const isPosixRoute = /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/u.test(literal);
+
+  let prefix = '';
+  let suffix = '';
+
+  if (isVersion) {
+    prefix = '(?<![A-Za-z0-9_.])';
+    suffix = '(?![A-Za-z0-9._-])';
+  } else if (isWinOrUncPath) {
+    prefix = '(?<![A-Za-z0-9_])';
+    suffix = '(?![A-Za-z0-9_./\\\\-])';
+  } else if (isPosixRoute) {
+    prefix = '(?<![A-Za-z0-9_./-])';
+    suffix = '(?![A-Za-z0-9_./-])';
+  } else {
+    const first = literal[0] ?? '';
+    const last = literal[literal.length - 1] ?? '';
+    if (/[A-Za-z0-9_]/u.test(first)) prefix = '(?<![A-Za-z0-9_])';
+    if (/[A-Za-z0-9_]/u.test(last)) suffix = '(?![A-Za-z0-9_])';
+  }
+
+  const pattern = new RegExp(`${prefix}${escapeRegExp(literal)}${suffix}`, 'u');
+  return pattern.test(text);
+}
+
 /** 抽取 `@引用` 与 `path:line` 引用的多重集合（用于核对完整集合、防丢失/凭空新增/重复）。 */
 export function extractReferenceMultiset(text: string): Map<string, number> {
   const counts = new Map<string, number>();
   const withoutFences = stripFencedCodeBlocks(text);
 
-  // 1. `@引用`（排除邮箱）
   const mentionPattern = /@([^\s`"'<>()[\]{}]+)/gu;
   for (const match of withoutFences.matchAll(mentionPattern)) {
     const idx = match.index ?? 0;
@@ -214,7 +235,6 @@ export function extractReferenceMultiset(text: string): Map<string, number> {
     if (raw) addCount(counts, `@${raw}`);
   }
 
-  // 2. 代码行号引用（复用 parseCodeQuoteReference 验证合法性）
   const codeRefPattern = /[A-Za-z0-9_./\\-]+\.[A-Za-z][A-Za-z0-9]{0,12}:\d{1,9}(?:\s*[-–—]\s*\d{1,9})?/gu;
   for (const match of withoutFences.matchAll(codeRefPattern)) {
     const token = trimTrailingPunctuation(match[0] ?? '');
@@ -229,11 +249,11 @@ export function extractReferenceMultiset(text: string): Map<string, number> {
   return counts;
 }
 
-/** 抽取数值 + 单位字面量（如 45s、45 秒、200ms、320px、64KB、60%、12,000 字符、2 层）。 */
+/** 抽取数值 + 单位字面量（取消中文前导限制，确保「超时45s」「最大320px」等均可精确抽取）。 */
 function extractNumericUnits(text: string): Array<{ raw: string; number: string; unit: string }> {
   const results: Array<{ raw: string; number: string; unit: string }> = [];
   const seen = new Set<string>();
-  const pattern = /(?:^|[\s`"'(（\[：:,，;；])(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(ms|s|sec|min|m|h|hr|px|rem|em|pt|%|KB|MB|GB|TB|B|KiB|MiB|GiB|tok(?:en)?s?|字符|字节|秒|毫秒|分钟|小时|天|层|次|项|条|个|页|行|倍)/gu;
+  const pattern = /(?<![A-Za-z0-9_.,])(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(ms|s|sec|min|m|h|hr|px|rem|em|pt|%|KB|MB|GB|TB|B|KiB|MiB|GiB|tok(?:en)?s?|字符|字节|秒|毫秒|分钟|小时|天|层|次|项|条|个|页|行|倍)(?![A-Za-z0-9_])/gu;
   for (const match of text.matchAll(pattern)) {
     const num = match[1] ?? '';
     const unit = match[2] ?? '';
@@ -245,17 +265,50 @@ function extractNumericUnits(text: string): Array<{ raw: string; number: string;
   return results;
 }
 
-/** 转义正则表达式特殊字符，用于安全构造字面量匹配。 */
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-/** 核对数值单位是否仍在结果中（允许数字与单位间可选单空白差异，如 45s === 45 s）。 */
+/** 核对数值单位是否完整保留（强制前后双边界，拦截 45s → 145s、45s → 45s0、超时45s → 超时60s）。 */
 function containsNumericUnit(text: string, item: { number: string; unit: string }): boolean {
   const numPattern = escapeRegExp(item.number);
   const unitPattern = escapeRegExp(item.unit);
-  const re = new RegExp(`${numPattern}\\s?${unitPattern}(?![A-Za-z0-9_])`, 'u');
+  const re = new RegExp(`(?<![A-Za-z0-9_.,])${numPattern}\\s?${unitPattern}(?![A-Za-z0-9_])`, 'u');
   return re.test(text);
+}
+
+/** 抽取 Windows 盘符与 UNC 路径（支持引号/反引号包裹及常见未加引号含空格路径；先排除 URL）。 */
+function extractWindowsPaths(text: string): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const sanitized = text.replace(/https?:\/\/[^\s`"'<>()[\]{}]+/giu, ' ');
+  const push = (raw: string) => {
+    const cleaned = trimTrailingPunctuation(raw.trim());
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      results.push(cleaned);
+    }
+  };
+
+  // 1. 优先抽取双引号、单引号或反引号内完整 Windows / UNC 路径（允许内部空格）
+  const quotedPattern = /["'`]((?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^"'`\r\n<>|*?]+)["'`]/gu;
+  for (const match of sanitized.matchAll(quotedPattern)) {
+    push(match[1] ?? '');
+  }
+
+  // 2. 抽取裸写的含空格 Windows 路径（必须以明确文件扩展名结尾，防止吞噬后续中文/英文句子）
+  const bareSpacedPattern = /(?<![A-Za-z0-9_])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\)(?:[^\\/:*?"<>|\r\n，。；：！？]+\\)+[^\\/:*?"<>|\r\n，。；：！？]+\.[A-Za-z0-9]{1,10}(?=$|[\s`"'<>()[\]{}，。；：！？、）)】\]])/gu;
+  for (const match of sanitized.matchAll(bareSpacedPattern)) {
+    push(match[0] ?? '');
+  }
+
+  // 3. 抽取不含空格的常规 Windows 盘符或 UNC 路径
+  const compactPattern = /(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/][^\s`"'<>|*?，。；：！？、）)】\]]+|\\\\[A-Za-z0-9._-]+\\[^\s`"'<>|*?，。；：！？、）)】\]]+)/gu;
+  for (const match of sanitized.matchAll(compactPattern)) {
+    const candidate = trimTrailingPunctuation(match[0] ?? '');
+    // 若已被某个更长的含空格路径完整包含，则不重复加入前缀片段
+    if (candidate && !results.some(existing => existing !== candidate && existing.includes(candidate))) {
+      push(candidate);
+    }
+  }
+
+  return results;
 }
 
 /** 抽取原文中的明确命令行片段（含反引号外裸写的常见 CLI 命令）。 */
@@ -265,7 +318,6 @@ function extractExplicitCommands(text: string): string[] {
   const withoutFences = stripFencedCodeBlocks(text);
   const commandPattern = /(?:^|[\s`"'(（\[；;])((?:npm\s+(?:run|test|install|ci|exec|prefix)\b|pnpm\s+(?:run|test|install|exec)\b|yarn\s+(?:run|test|install)\b|git\s+(?:status|diff|log|checkout|switch|branch|commit|push|pull|merge|rebase|worktree|add|reset|revert|stash)\b|node\s+--test\b|pytest\b|cargo\s+(?:test|build|check|clippy)\b|go\s+(?:test|build|vet|run)\b|mvn\s+(?:test|package|verify|compile)\b)[^\r\n`"'。，；！？]*)/gu;
   for (const match of withoutFences.matchAll(commandPattern)) {
-    // 截断到中文说明或常见分隔符之前，仅保留纯 CLI 命令行部分
     const raw = (match[1] ?? '')
       .split(/[\u4e00-\u9fff）)】\]]/u)[0]
       .trim()
@@ -279,15 +331,7 @@ function extractExplicitCommands(text: string): string[] {
 }
 
 /**
- * 从原文抽取必须完整保留的关键字面量列表：
- * - `@` 引用与代码行号引用（`path:line` / `path:start-end`）
- * - Windows 盘符/UNC 路径
- * - URL 链接
- * - 行内反引号片段
- * - 显式携带的 `explicitFiles` 路径（仅限原本出现在原文中的）
- * - API 路由路径片段（如 `/composer/polish`）
- * - 版本号（如 `v1.2.10`、`1.3.9`、`v2.4`）
- * - 明确命令行片段
+ * 从原文抽取必须完整保留的关键字面量列表。
  */
 export function extractPreservedLiterals(draft: string, explicitFiles?: readonly string[]): string[] {
   if (!draft) return [];
@@ -302,7 +346,7 @@ export function extractPreservedLiterals(draft: string, explicitFiles?: readonly
 
   const withoutFences = stripFencedCodeBlocks(draft);
 
-  // 1. `@` 引用（保留完整 `@token`）
+  // 1. `@` 引用
   const mentionPattern = /@([^\s`"'<>()[\]{}]+)/gu;
   for (const match of withoutFences.matchAll(mentionPattern)) {
     const idx = match.index ?? 0;
@@ -318,14 +362,12 @@ export function extractPreservedLiterals(draft: string, explicitFiles?: readonly
     if (url) add(url);
   }
 
-  // 3. Windows 盘符路径与 UNC 路径
-  const winPathPattern = /(?:[A-Za-z]:[\\/][^\s`"'<>|*?，。；：！？、）)】\]]+|\\\\[A-Za-z0-9._-]+\\[^\s`"'<>|*?，。；：！？、）)】\]]+)/gu;
-  for (const match of withoutFences.matchAll(winPathPattern)) {
-    const winPath = trimTrailingPunctuation(match[0] ?? '');
-    if (winPath) add(winPath);
+  // 3. Windows 盘符路径与 UNC 路径（支持含空格路径）
+  for (const winPath of extractWindowsPaths(withoutFences)) {
+    add(winPath);
   }
 
-  // 4. 代码行号引用（复用 parseCodeQuoteReference 验证合法性）
+  // 4. 代码行号引用
   const codeRefPattern = /[A-Za-z0-9_./\\-]+\.[A-Za-z][A-Za-z0-9]{0,12}:\d{1,9}(?:\s*[-–—]\s*\d{1,9})?/gu;
   for (const match of withoutFences.matchAll(codeRefPattern)) {
     const token = trimTrailingPunctuation(match[0] ?? '');
@@ -337,7 +379,7 @@ export function extractPreservedLiterals(draft: string, explicitFiles?: readonly
     }
   }
 
-  // 5. 行内反引号片段（跳过三反引号围栏块）
+  // 5. 行内反引号片段
   const inlineCodePattern = /`([^`\r\n]+)`/gu;
   for (const match of withoutFences.matchAll(inlineCodePattern)) {
     const inner = (match[1] ?? '').trim();
@@ -365,7 +407,7 @@ export function extractPreservedLiterals(draft: string, explicitFiles?: readonly
   }
 
   // 8. 版本号（覆盖 v1.2.10、1.3.9、v2.4、v1.2.10-beta.1）
-  const versionPattern = /(?:^|[\s`"'(（\[：:，,])(v\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?|\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)/gu;
+  const versionPattern = /(?<![A-Za-z0-9_.])(v\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?|\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)(?![A-Za-z0-9._-])/gu;
   for (const match of withoutUrls.matchAll(versionPattern)) {
     const ver = match[1] ?? '';
     if (ver) add(ver);
@@ -379,54 +421,83 @@ export function extractPreservedLiterals(draft: string, explicitFiles?: readonly
   return literals;
 }
 
-const READ_ONLY_BOUNDARY_PATTERN = /(?:仅(?:做|进行)?(?:分析|排查|评估|审查|检查|阅读|说明|总结)|只(?:做|进行)?(?:分析|排查|评估|审查|检查|看|读)|先(?:别|不要)(?:改|修改|动|动手|提交|推送|发布)|(?:不要|不得|禁止|别|勿)(?:修改|改动|改写|改代码|改文件|改源码|动代码|写代码|编辑|删除|提交|推送|发布|动手改|改(?=[，。；！？、\s]|$))|只看不改|\bread[- ]?only\b|\bonly\s+(?:analyze|analyse|review|check|explain)\b|\bdo\s+not\s+(?:modify|edit|change|commit|push|publish|release)\b|\bdon'?t\s+(?:modify|edit|change|commit|push|publish|release)\b)/iu;
+const READ_ONLY_BOUNDARY_PATTERN = /(?:仅(?:做|进行)?(?:分析|排查|评估|审查|检查|阅读|说明|总结|评审)|只(?:做|进行)?(?:分析|排查|评估|审查|检查|看|读|评审)|先(?:别|不要)(?:改|修改|动|动手|修|修复|提交|推送|发布)|(?:不要|不得|禁止|别|勿)(?:修改|改动|改写|改代码|改文件|改源码|动代码|写代码|修复|编辑|删除|提交|推送|发布|动手改|改(?=[，。；！？、\s]|$))|只看不改|\bread[- ]?only\b|\breview[- ]?only\b|\bonly\s+(?:analyze|analyse|review|check|explain)\b|\bdo\s+not\s+(?:modify|edit|change|fix|commit|push|publish|release)\b|\bdon'?t\s+(?:modify|edit|change|fix|commit|push|publish|release)\b)/iu;
 
-const UNAUTHORIZED_WRITE_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
-  { label: '修改代码', pattern: /(?:修改|改写|编辑|更新|重写)(?:相关|现有|项目|业务|对应)?(?:代码|源码|文件|实现)/gu },
+const GLOBAL_HIGH_RISK_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: '提交代码', pattern: /(?:提交(?:代码|变更|改动|到?\s*git)?|\bgit\s+commit\b)/giu },
   { label: '推送远程', pattern: /(?:推送(?:代码|变更|到?远程|分支)?|\bgit\s+push\b)/giu },
-  { label: '发布版本', pattern: /(?:发布(?:版本|新版|上线|正式版)|\bpublish\s+release\b)/giu },
-  { label: '创建 PR', pattern: /(?:创建|提交|发起)\s*(?:PR|Pull\s*Request|合并请求)/giu },
+  { label: '发布版本', pattern: /(?:发布(?:版本|新版|上线|正式版)|发版|上线发布|\bpublish\s+release\b)/giu },
+  { label: '创建 PR / 合并分支', pattern: /(?:创建|提交|发起)\s*(?:PR|Pull\s*Request|合并请求)|合并到\s*main|\bgit\s+merge\b/giu },
+  { label: '删除文件', pattern: /(?:删除(?:文件|目录|源码|数据库)|强制删除|\brm\s+-rf\b)/giu },
 ];
 
-const NEGATION_PREFIX_PATTERN = /(?:不要|不得|禁止|无需|不必|不用|别|勿|不可|避免|未授权|不涉及|不包括|不含|do\s+not|don'?t|never|without|not\s+to)\s{0,6}[^。；;！!?\n]{0,10}$/iu;
+const READ_ONLY_FORBIDDEN_MUTATIONS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: '修改代码', pattern: /(?:修改|改动|改写|编辑|更新|重写)(?:相关|现有|项目|业务|对应)?(?:代码|源码|文件|实现|逻辑)?/gu },
+  { label: '修复问题', pattern: /(?:修复|修正|修补|直接修复|一并修复|\bfix\b|\bpatch\b)/giu },
+  { label: '重构/实现', pattern: /(?:重构|改造|落地实现|编写实现|\brefactor\b|\bimplement\b|\bmodify\b|\bedit\b)/giu },
+  { label: '写入/删除', pattern: /(?:写入文件|落盘修改|删除)/gu },
+];
 
-/** 检测原文是否声明了只读/禁改/禁提交/禁发布边界。 */
+const NEGATION_PREFIX_PATTERN = /(?:不要|不得|禁止|无需|不必|不用|别|勿|不可|避免|未授权|不涉及|不包括|不含|do\s+not|don'?t|never|without|not\s+to)\s{0,6}[^。；;！!?\n]{0,12}$/iu;
+
+const INQUIRY_HINT_PATTERN = /(?:帮我看看|帮忙看看|看下|看一下|有没有问题|为什么|啥原因|什么原因|解释一下|评估一下|排查一下|检查一下|分析一下|怎么回事|review|check|why|explain)/iu;
+const EXPLICIT_IMPLEMENTATION_PATTERN = /(?:帮我改|修改|修复|实现|新增|添加|补充|重构|删除|调整|优化代码|改掉|fix|implement|add|refactor|update|change|remove|delete|write)/iu;
+const SCOPE_EXPANSION_VERB_PATTERN = /(?:修复|修改|改写|重构|改造|调整实现|优化代码|编写代码|补齐实现|\bfix\b|\brefactor\b|\bmodify\b|\bimplement\b)/giu;
+
+/** 检测原文是否声明了只读/审查/禁改/禁提交/禁发布边界。 */
 export function hasReadOnlyBoundary(draft: string): boolean {
   return READ_ONLY_BOUNDARY_PATTERN.test(draft);
 }
 
-/** 仅在原文具备只读边界时，检查润色结果是否新增了未在否定语境下的写/提交/发布指令。 */
-function findUnauthorizedWriteAddition(original: string, polished: string): string | null {
-  if (!hasReadOnlyBoundary(original)) return null;
-  for (const { label, pattern } of UNAUTHORIZED_WRITE_PATTERNS) {
-    // 若原文非否定语境已经包含该动作，则不判为新增
-    let origPositive = false;
-    pattern.lastIndex = 0;
-    for (const m of original.matchAll(pattern)) {
-      const idx = m.index ?? 0;
-      const before = original.slice(Math.max(0, idx - 24), idx);
-      if (!NEGATION_PREFIX_PATTERN.test(before)) {
-        origPositive = true;
-        break;
-      }
+function hasPositiveMatch(text: string, pattern: RegExp): boolean {
+  pattern.lastIndex = 0;
+  for (const m of text.matchAll(pattern)) {
+    const idx = m.index ?? 0;
+    const before = text.slice(Math.max(0, idx - 24), idx);
+    if (!NEGATION_PREFIX_PATTERN.test(before)) {
+      return true;
     }
-    if (origPositive) continue;
+  }
+  return false;
+}
 
-    pattern.lastIndex = 0;
-    for (const m of polished.matchAll(pattern)) {
-      const idx = m.index ?? 0;
-      const before = polished.slice(Math.max(0, idx - 24), idx);
-      if (!NEGATION_PREFIX_PATTERN.test(before)) {
+/** 拦截未经授权的新增高危动作或只读边界下的写/修复动作。 */
+function findUnauthorizedOperationAddition(original: string, polished: string): string | null {
+  // 1. 全草稿通用：任何草稿都不得凭空新增提交/推送/发布/PR/合并/删除等高危动作
+  for (const { label, pattern } of GLOBAL_HIGH_RISK_PATTERNS) {
+    if (!hasPositiveMatch(original, pattern) && hasPositiveMatch(polished, pattern)) {
+      return label;
+    }
+  }
+
+  // 2. 只读/审查/分析边界：严禁新增任何修改、修复、重构、实现、写入/删除动作
+  if (hasReadOnlyBoundary(original)) {
+    for (const { label, pattern } of READ_ONLY_FORBIDDEN_MUTATIONS) {
+      if (!hasPositiveMatch(original, pattern) && hasPositiveMatch(polished, pattern)) {
         return label;
       }
     }
+  }
+
+  return null;
+}
+
+/**
+ * 语义边界可疑检测：当原文偏向询问/排查/查看且未明确授权实施，
+ * 而润色结果非否定语境引入了修复/修改/重构等动词时，返回需用户对比确认的提示。
+ */
+export function detectScopeExpansionRisk(original: string, polished: string): string | null {
+  if (hasReadOnlyBoundary(original)) return null;
+  if (!INQUIRY_HINT_PATTERN.test(original)) return null;
+  if (EXPLICIT_IMPLEMENTATION_PATTERN.test(original)) return null;
+  if (hasPositiveMatch(polished, SCOPE_EXPANSION_VERB_PATTERN)) {
+    return '润色结果可能扩大了操作范围（包含修改/修复类动作），请对比原文后确认是否替换';
   }
   return null;
 }
 
 /**
- * 校验润色输出是否纯净、完整保留关键内容与引用集合且未发生越权指令或异常长度变化。
+ * 校验润色输出是否纯净、完整保留关键内容与引用集合且未发生越权操作或异常长度变化。
  */
 export function validatePolishedOutput(
   original: string,
@@ -447,22 +518,18 @@ export function validatePolishedOutput(
     return { ok: false, reason: '模型返回为空，已保留原草稿' };
   }
 
-  // 拒绝思考或分析标签泄漏
   if (/<\/?(?:think|analysis)\b/iu.test(trimmedPolished)) {
     return { ok: false, reason: '模型返回包含思考标签内容，已保留原草稿' };
   }
 
-  // 原文非单块代码围栏时，拒绝整体被代码围栏包裹
   if (!isSingleCodeFenceBlock(trimmedOriginal) && isSingleCodeFenceBlock(trimmedPolished)) {
     return { ok: false, reason: '模型返回被代码围栏整体包裹，已保留原草稿' };
   }
 
-  // 若与原文完全一致，判定为无需修改（跳过异常长度校验）
   if (trimmedPolished === trimmedOriginal) {
     return { ok: true, unchanged: true, text: original };
   }
 
-  // 异常长度保护（仅对非极短文本生效）
   if (trimmedOriginal.length >= MIN_LENGTH_CHECK_CHARS) {
     const minLen = Math.floor(trimmedOriginal.length * MIN_LENGTH_RATIO);
     const maxLen = Math.max(
@@ -492,15 +559,15 @@ export function validatePolishedOutput(
     }
   }
 
-  // 2. 关键字面量保留校验（路径、URL、版本号、行内反引号、明确命令）
+  // 2. 关键字面量完整边界校验（路径、URL、版本号、行内反引号、明确命令）
   const literals = extractPreservedLiterals(original, options?.files);
   for (const literal of literals) {
-    if (!trimmedPolished.includes(literal)) {
-      return { ok: false, reason: `返回结果丢失了 ${literal}，已保留原草稿` };
+    if (!containsLiteralWithBoundary(trimmedPolished, literal)) {
+      return { ok: false, reason: `返回结果丢失或篡改了 ${literal}，已保留原草稿` };
     }
   }
 
-  // 3. 数值 + 单位保护（允许单空白差异）
+  // 3. 数值 + 单位双边界保护（允许数字与单位间单空白差异）
   const numericUnits = extractNumericUnits(stripFencedCodeBlocks(original));
   const polishedNoFences = stripFencedCodeBlocks(trimmedPolished);
   for (const item of numericUnits) {
@@ -540,10 +607,22 @@ export function validatePolishedOutput(
     }
   }
 
-  // 6. 只读/分析意图边界保护：不得新增未授权的修改、提交、推送或发布指令
-  const unauthorized = findUnauthorizedWriteAddition(trimmedOriginal, trimmedPolished);
+  // 6. 操作意图硬拦截（通用高危动作禁止新增 + 只读/审查边界严禁新增改动/修复动词）
+  const unauthorized = findUnauthorizedOperationAddition(trimmedOriginal, trimmedPolished);
   if (unauthorized) {
     return { ok: false, reason: `返回结果新增了未授权操作（${unauthorized}），已保留原草稿` };
+  }
+
+  // 7. 语义边界可疑时返回需对比确认标记，由前端展示原文与润色结果对比后让用户决定
+  const expansionReason = detectScopeExpansionRisk(trimmedOriginal, trimmedPolished);
+  if (expansionReason) {
+    return {
+      ok: true,
+      unchanged: false,
+      text: trimmedPolished,
+      requiresConfirmation: true,
+      confirmationReason: expansionReason,
+    };
   }
 
   return { ok: true, unchanged: false, text: trimmedPolished };

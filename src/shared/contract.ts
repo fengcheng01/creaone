@@ -2635,6 +2635,9 @@ export interface PromptPolishResult {
   providerName: string;
   modelId: string;
   usage: PromptPolishUsage;
+  /** 语义边界存在扩大风险时返回 true，前端应展示原文/润色对比由用户确认替换。 */
+  requiresConfirmation?: boolean;
+  confirmationReason?: string;
 }
 
 /** 仅记录真实发出上游模型请求的记录（未发请求的阻断/拦截/确认不入库）。 */
