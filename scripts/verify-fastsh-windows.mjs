@@ -42,10 +42,6 @@ function text(result) {
   return (result?.content ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('\n');
 }
 
-function quotePosix(value) {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 async function timeNative(command, cwd) {
   const started = performance.now();
   const { stdout, stderr } = await execFileAsync(powershell, powershellCommand(command), {
@@ -57,8 +53,11 @@ async function timeNative(command, cwd) {
 function fixture(root) {
   mkdirSync(join(root, 'src'));
   for (let index = 0; index < 160; index++) {
-    const lines = Array.from({ length: 80 }, (_, line) =>
-      line % 17 === 0 ? `needle-token file=${index} line=${line}` : `ordinary content ${index}:${line}`);
+    const lines = Array.from({ length: 80 }, (_, line) => {
+      // 只有每 16 个文件的一行包含 needle-target，便于双方用同一条件核对完整结果集。
+      if (index % 16 === 0 && line === 42) return `needle-target file=${index} line=${line}`;
+      return line % 17 === 0 ? `needle-token file=${index} line=${line}` : `ordinary content ${index}:${line}`;
+    });
     writeFileSync(join(root, 'src', `sample-${String(index).padStart(3, '0')}.txt`), lines.join('\n'));
   }
   const events = Array.from({ length: 4000 }, (_, index) => ({
@@ -70,13 +69,39 @@ function fixture(root) {
   writeFileSync(join(root, 'dirty.txt'), 'uncommitted benchmark fixture\n');
 }
 
+const expectedFileSearchResults = Array.from({ length: 10 }, (_, nth) => {
+  const index = nth * 16;
+  return `src/sample-${String(index).padStart(3, '0')}.txt:43:needle-target file=${index} line=42`;
+}).sort();
+const expectedJsonIds = Array.from({ length: 50 }, (_, nth) => `event-${nth * 11}`);
+
+/** fastsh 会把计时页脚追加在结果末尾；核对命令输出时先去掉它，避免页脚被算作结果行。 */
+function stripFastshFooter(output) {
+  return output.replace(/(?:\r?\n)?\[\d+(?:\.\d+)?ms\s+·[^\]]*\]\s*$/u, '');
+}
+
+/** 原生输出绝对路径、fastsh 输出相对路径；统一成 `src/...` 并按行排序后比较实际结果。 */
+function normalizeSearchResults(output) {
+  return output
+    .split(/\r?\n/u)
+    .map(line => line.trimEnd())
+    .filter(Boolean)
+    .map(line => {
+      const portable = line.replaceAll('\\', '/');
+      const index = portable.lastIndexOf('/src/');
+      return index >= 0 ? portable.slice(index + 1) : portable;
+    })
+    .sort();
+}
+
 const scenarios = [
   {
     name: 'file-search',
-    native: "Get-ChildItem -Recurse -File | Select-String -SimpleMatch 'needle-token' | "
-      + "Select-Object -First 40 | ForEach-Object { \"$($_.Path):$($_.LineNumber)\" }",
-    fastsh: 'rg -n -m 1 needle-token src | head -n 40',
-    validate: output => output.trim().split(/\r?\n/u).length === 40,
+    native: "Get-ChildItem -Recurse -File src | Select-String -SimpleMatch 'needle-target' | "
+      + "Select-Object -First 40 | ForEach-Object { \"$($_.Path):$($_.LineNumber):$($_.Line)\" }",
+    fastsh: 'rg -n needle-target src | head -n 40',
+    validate: output =>
+      JSON.stringify(normalizeSearchResults(output)) === JSON.stringify(expectedFileSearchResults),
   },
   {
     name: 'json-analysis',
@@ -85,13 +110,20 @@ const scenarios = [
       + "$events | Where-Object { $_.level -eq 'error' } | Select-Object -First 50 | "
       + "ForEach-Object { $_.id }",
     fastsh: "jq -r '.[] | select(.level == \"error\") | .id' events.json | head -n 50",
-    validate: output => output.trim().split(/\r?\n/u).length === 50,
+    validate: output => {
+      const lines = output.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+      return lines.length === expectedJsonIds.length &&
+        lines.every((line, index) => line === expectedJsonIds[index]);
+    },
   },
   {
     name: 'git-status',
     native: 'git status --short',
     fastsh: 'git status --short',
-    validate: output => output.includes('?? dirty.txt'),
+    validate: output => {
+      const lines = output.split(/\r?\n/u).map(line => line.trimEnd()).filter(Boolean);
+      return lines.includes(' M dirty.txt') && !lines.includes('?? dirty.txt');
+    },
   },
 ];
 
@@ -108,7 +140,7 @@ try {
     store: { agentConfig: () => ({ fastshAccelerationEnabled: true }) },
     mcp: {
       fastshProviders: () => [{
-        serverId: 'verify-guard', serverName: 'verify-guard', root: { kind: 'none' }, tools: [],
+        serverId: 'verify-guard', serverName: 'verify-guard', riskLevel: 'L1', root: { kind: 'none' }, tools: [],
       }],
       fastshConnectionErrors: () => [],
       callFastsh: async () => {
@@ -178,7 +210,7 @@ try {
     const started = performance.now();
     for (const scenario of scenarios) {
       const result = await call('run', { cmd: scenario.fastsh, cwd: root, timeout_ms: 60_000 });
-      const output = text(result);
+      const output = stripFastshFooter(text(result));
       if (result.isError || !scenario.validate(output)) throw new Error(`fastsh run 输出不符合预期：${scenario.name}`);
       samples.push({
         name: scenario.name, durationMs: fastshReportedDurationMs(result),
@@ -203,7 +235,8 @@ try {
     const jobHeaders = scenarios.map((scenario, index) =>
       `=== [${index + 1} · ${scenario.name.replaceAll('-', '_')}]`);
     if (result.isError || jobHeaders.some(header => !output.includes(header)) ||
-        !/\[[^\]]+\d+ jobs[^\]]*\]/u.test(output)) {
+        !/\[[^\]]+\d+ jobs[^\]]*\]/u.test(output) ||
+        !output.includes('needle-target file=0 line=42') || !output.includes('event-539')) {
       throw new Error('fastsh run_batch 未返回可解析的逐项状态');
     }
     batchRuns.push({
@@ -212,16 +245,20 @@ try {
     });
   }
 
-  const sessionCommand = `${quotePosix(resolve(process.execPath))} -e "console.log('session-ready'); setTimeout(() => {}, 500)"`;
+  // fastsh --root 会拒绝执行测试根目录之外的绝对路径，使用 PATH 中已安装的 node。
+  const sessionCommand = `node -e "console.log('session-ready'); setTimeout(() => {}, 500)"`;
   const sessionStartedAt = performance.now();
   const sessionStart = await call('session', { action: 'start', cmd: sessionCommand, cwd: root });
+  if (sessionStart.isError) throw new Error('fastsh session start 返回错误');
   const startText = text(sessionStart);
-  sessionId = /session (s\d+) started\b/iu.exec(startText)?.[1];
+  sessionId = /^session (s\d+) started \(pid \d+\)/iu.exec(startText)?.[1];
   if (!sessionId) throw new Error('fastsh session start 未返回会话 ID');
   const sessionRead = await call('session', {
     action: 'read', id: sessionId, wait_for: '@exit', timeout_ms: 10_000,
   });
-  const sessionOutput = text(sessionRead);
+  if (sessionRead.isError) throw new Error('fastsh session read 返回错误');
+  // 初始输出可能已随 start 回执返回，合并 start/read 两份输出再验收。
+  const sessionOutput = `${startText}\n${text(sessionRead)}`;
   if (!sessionOutput.includes('session-ready')) throw new Error('fastsh session 未返回预期输出');
   const sessionDurationMs = Math.round(performance.now() - sessionStartedAt);
 
