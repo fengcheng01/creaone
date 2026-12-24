@@ -5,7 +5,7 @@ import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
   DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
-  PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, updateConfigSchema, workflowGraphsStateSchema,
+  PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, skillMatchSchema, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
@@ -126,7 +126,7 @@ const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
 const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
-const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
+const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled, always_load AS always, match_json AS matchJson';
 const pluginColumns = 'id, name, version, source, description, enabled, status, last_error AS lastError';
 const providerColumns = 'id, name, api_type AS apiType, base_url AS baseUrl, models_json AS modelsJson, key_cipher AS keyCipher, is_default AS isDefault, is_utility AS isUtility, reasoning_models_json AS reasoningModelsJson';
 const mcpColumns = 'id, plugin_id AS pluginId, name, transport, config_json AS configJson, enabled, status, last_error AS lastError, updated_at AS updatedAt';
@@ -162,7 +162,7 @@ function parseProviderReasoningModels(raw: string, models: readonly string[], ap
   }
 }
 type PluginRow = Omit<Plugin, 'enabled'> & { enabled: number };
-type SkillRow = Omit<Skill, 'enabled'> & { enabled: number };
+type SkillRow = Omit<Skill, 'enabled' | 'always' | 'match'> & { enabled: number; always: number; matchJson: string | null };
 type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trusted: number };
 type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools' | 'lastSuccessAt'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
@@ -380,7 +380,8 @@ export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | '
   installPath: string | null;
   installedFromZip?: boolean;
 };
-export type LoadedSkill = Omit<Skill, 'enabled'>;
+/** 插件加载/团队同步只写技能元数据；enabled 与 always 属于用户设置，重载不得覆盖。 */
+export type LoadedSkill = Omit<Skill, 'enabled' | 'always'>;
 
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
   'lastContextTokens', 'contextWindow', 'tokensPerSec', 'cacheHitRate'] as const;
@@ -409,8 +410,17 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, ...row 
     ...(modelSource ? { activeModelSource: modelSource } : {}), stats };
 }
 
-function skillValue({ enabled, ...row }: SkillRow): Skill {
-  return { ...row, enabled: Boolean(enabled) };
+function skillValue({ enabled, always, matchJson, ...row }: SkillRow): Skill {
+  let match: Skill['match'];
+  if (matchJson) {
+    try {
+      const parsed = skillMatchSchema.safeParse(JSON.parse(matchJson));
+      if (parsed.success) match = parsed.data;
+    } catch {
+      // 损坏的匹配规则不影响技能本身，回退为只按技能名称点名匹配。
+    }
+  }
+  return { ...row, enabled: Boolean(enabled), always: Boolean(always), ...(match ? { match } : {}) };
 }
 
 function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
@@ -3992,14 +4002,17 @@ export class Store extends DatabaseConnection {
 
   saveLoadedSkill(skill: LoadedSkill) {
     const { id, pluginId, source, scene, name, description, installPath, contentMd } = skill;
-    const saved = this.run(`INSERT INTO skills(id,plugin_id,source,scene,name,description,install_path,content_md,enabled,scanned_at)
-      VALUES (?,?,?,?,?,?,?,?,1,?)
+    const matchJson = skill.match ? JSON.stringify(skill.match) : null;
+    const saved = this.run(`INSERT INTO skills(id,plugin_id,source,scene,name,description,install_path,content_md,enabled,scanned_at,match_json)
+      VALUES (?,?,?,?,?,?,?,?,1,?,?)
       ON CONFLICT(id) DO UPDATE SET plugin_id=excluded.plugin_id,scene=excluded.scene,name=excluded.name,
-        description=excluded.description,install_path=excluded.install_path,content_md=excluded.content_md,scanned_at=excluded.scanned_at
+        description=excluded.description,install_path=excluded.install_path,content_md=excluded.content_md,scanned_at=excluded.scanned_at,
+        match_json=excluded.match_json
       WHERE skills.source=excluded.source AND (skills.plugin_id IS NOT excluded.plugin_id OR skills.scene IS NOT excluded.scene
         OR skills.name IS NOT excluded.name OR skills.description IS NOT excluded.description
-        OR skills.install_path IS NOT excluded.install_path OR skills.content_md IS NOT excluded.content_md)`,
-    id, pluginId, source, scene, name, description, installPath, contentMd, now());
+        OR skills.install_path IS NOT excluded.install_path OR skills.content_md IS NOT excluded.content_md
+        OR skills.match_json IS NOT excluded.match_json)`,
+    id, pluginId, source, scene, name, description, installPath, contentMd, now(), matchJson);
     return Boolean(saved.changes);
   }
 
@@ -4171,9 +4184,9 @@ export class Store extends DatabaseConnection {
     return skillValue(row);
   }
 
-  setSkillEnabled(id: string, enabled?: boolean, scene?: Scene) {
-    this.run('UPDATE skills SET enabled=coalesce(?,enabled), scene=coalesce(?,scene) WHERE id=?',
-      enabled === undefined ? null : Number(enabled), scene ?? null, id);
+  setSkillEnabled(id: string, enabled?: boolean, scene?: Scene, always?: boolean) {
+    this.run('UPDATE skills SET enabled=coalesce(?,enabled), scene=coalesce(?,scene), always_load=coalesce(?,always_load) WHERE id=?',
+      enabled === undefined ? null : Number(enabled), scene ?? null, always === undefined ? null : Number(always), id);
     return this.skill(id);
   }
 

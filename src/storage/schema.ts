@@ -305,7 +305,8 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS skills (
     id TEXT PRIMARY KEY, plugin_id TEXT REFERENCES plugins(id) ON DELETE CASCADE, source TEXT NOT NULL,
     scene TEXT NOT NULL, name TEXT NOT NULL, content_md TEXT NOT NULL, enabled INTEGER NOT NULL,
-    description TEXT NOT NULL DEFAULT '', install_path TEXT, scanned_at TEXT
+    description TEXT NOT NULL DEFAULT '', install_path TEXT, scanned_at TEXT,
+    always_load INTEGER NOT NULL DEFAULT 0, match_json TEXT
   );
   CREATE TABLE IF NOT EXISTS mcp_servers (
     id TEXT PRIMARY KEY, plugin_id TEXT REFERENCES plugins(id) ON DELETE CASCADE,
@@ -722,7 +723,10 @@ export function migrate(db: DatabaseSync): void {
       active_harness: "TEXT NOT NULL DEFAULT 'creaone-native'", active_model: "TEXT NOT NULL DEFAULT ''",
       active_provider: "TEXT NOT NULL DEFAULT ''", active_model_source: "TEXT NOT NULL DEFAULT ''",
     });
-    addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
+    addMissingColumns(db, 'skills', {
+      description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT',
+      always_load: 'INTEGER NOT NULL DEFAULT 0', match_json: 'TEXT',
+    });
     addMissingColumns(db, 'agent_tasks', {
       draft_json: 'TEXT',
       // 自主协同：单任务用量、声明范围、越界文件、审批次数与用户拒绝终态。

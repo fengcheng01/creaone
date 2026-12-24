@@ -241,6 +241,8 @@ export interface WorkbenchContextValue {
       isolated?: boolean;
       /** 仅在 isolated 为 true 时生效，用于重试等场景携带原轮次已校验可用的附件而不读取或修改当前草稿。 */
       attachments?: readonly DraftAttachment[];
+      /** 仅在 isolated 为 true 时生效，用于重试等场景复用原轮次显式选择的技能。 */
+      skillIds?: readonly string[];
       /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
       collaborationMode?: CollaborationMode;
     }
@@ -413,6 +415,7 @@ export interface WorkbenchContextValue {
   scanSkills: (workspaceId?: string) => Promise<ScanSkillsResult | null>;
   toggleSkill: (id: string, enabled: boolean) => Promise<void>;
   updateSkillScene: (id: string, scene: SceneType) => Promise<void>;
+  updateSkillAlways: (id: string, always: boolean) => Promise<void>;
   memories: MemoryItem[];
   createMemory: (input: CreateMemoryInput) => Promise<boolean>;
   deleteMemory: (id: string) => Promise<void>;

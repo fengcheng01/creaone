@@ -120,8 +120,10 @@ export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promi
       return true;
     }
     if (count === 3 && id === 'skills' && action && method === 'PATCH') {
-      const { enabled, scene } = await readBody(req, schemas.skillUpdate);
-      send(res, writer ? await writer.run({ type: 'setSkillEnabled', id: action, enabled, scene }) : store.setSkillEnabled(action, enabled, scene));
+      const { enabled, scene, always } = await readBody(req, schemas.skillUpdate);
+      send(res, writer
+        ? await writer.run({ type: 'setSkillEnabled', id: action, enabled, scene, always })
+        : store.setSkillEnabled(action, enabled, scene, always));
       return true;
     }
   }

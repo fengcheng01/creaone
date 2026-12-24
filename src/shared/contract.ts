@@ -94,8 +94,24 @@ export const reviewChecklistSchema = z.object({
 export const zipBytesLimit = 20 * 1024 * 1024;
 export const teamBundleBytesLimit = 4 * 1024 * 1024;
 const extensionId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u);
+const skillMatchTerm = z.string().trim().min(1).max(64);
+/** Skill 自动匹配规则：分句后按“触发词 / 动作+对象 / 排除语境”判定，规则由插件清单或团队包声明。 */
+export const skillMatchSchema = z.object({
+  /** 单独出现即可说明任务适用的强特征词（如“设计系统”“accessibility”）。 */
+  triggers: z.array(skillMatchTerm).max(64).optional(),
+  /** 需要与 targets 同时出现才表示在操作界面对象的动作词。 */
+  actions: z.array(skillMatchTerm).max(96).optional(),
+  /** 动作作用的对象词（页面、组件、dashboard 等）。 */
+  targets: z.array(skillMatchTerm).max(128).optional(),
+  /** 同分句出现即视为业务/接口等非本技能语境的排除词。 */
+  exclude: z.array(skillMatchTerm).max(128).optional(),
+  /** 任何场景下都作为候选（默认仅在与绑定场景一致的会话中候选）。 */
+  anyScene: z.boolean().optional(),
+}).strict();
+export type SkillMatchRules = z.infer<typeof skillMatchSchema>;
 const extensionSkill = z.object({
   id: id.optional(), name: label, scene, description: z.string().max(4096).default(''), contentMd: content,
+  match: skillMatchSchema.optional(),
 });
 const manifestSkill = extensionSkill.omit({ contentMd: true }).extend({
   contentMd: content.optional(), path: z.string().min(1).max(4096).optional(),
@@ -1557,8 +1573,8 @@ export const schemas = {
   exportWord: z.object({ ...reviewFields, items: z.array(reviewItem).max(500), fileName }),
   skill: z.object({ id: id.optional(), name: label, scene, contentMd: content }),
   skillScan: z.object({ workspaceId: id.optional() }),
-  skillUpdate: z.object({ enabled: z.boolean().optional(), scene: scene.optional() })
-    .refine(input => input.enabled !== undefined || input.scene !== undefined),
+  skillUpdate: z.object({ enabled: z.boolean().optional(), scene: scene.optional(), always: z.boolean().optional() })
+    .refine(input => input.enabled !== undefined || input.scene !== undefined || input.always !== undefined),
   mcp,
   mcpToggle: z.object({ enabled: z.boolean() }),
   memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content, pinned: z.boolean().optional() }),
@@ -1929,6 +1945,10 @@ export interface Skill {
   installPath: string | null;
   contentMd: string;
   enabled: boolean;
+  /** 显式常驻：在候选场景中每轮加载完整正文；默认 false 表示按需加载。 */
+  always: boolean;
+  /** 可选的确定性自动匹配规则（插件清单/团队包声明），缺省时仅按技能名称点名匹配。 */
+  match?: SkillMatchRules;
 }
 
 export type ExtensionsData = { plugins: Plugin[]; skills: Skill[] };
@@ -2655,6 +2675,14 @@ export interface SessionHandoffCard {
   pending: SessionHandoffSelection[];
 }
 
+export type SkillUnavailableReason = 'missing' | 'disabled' | 'plugin-disabled' | 'project-scope';
+
+export interface SkillUnavailableNotice {
+  id: string;
+  name?: string;
+  reason: SkillUnavailableReason;
+}
+
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
@@ -2674,7 +2702,7 @@ export interface StreamEvents {
   task_draft_submitted: TaskDraftSubmittedPayload;
   /** Worker 完成时真实 Diff 超出声明 fileScope：记录已标记越界，采纳默认被阻断。 */
   task_out_of_scope: TaskOutOfScopePayload;
-  user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
+  user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[]; skillIds?: string[] };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;
@@ -2689,6 +2717,8 @@ export interface StreamEvents {
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
+  /** 本轮显式选择的技能未能加载；由界面直接提示，不依赖模型转述。 */
+  skill_unavailable: Turn & { skills: SkillUnavailableNotice[] };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;

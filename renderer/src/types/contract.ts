@@ -383,6 +383,7 @@ export interface ChatEntry {
   attachments?: ChatAttachment[];
   attachedFiles?: string[];
   skillNames?: string[];
+  skillIds?: string[];
   reasoning?: string;
   modelId?: string;
   harnessId?: HarnessId;

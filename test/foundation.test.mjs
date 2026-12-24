@@ -80,6 +80,7 @@ test('旧技能与 MCP 表迁移后保留已有记录并支持重复初始化', 
       store.initializeMcp(host);
       const skill = store.extensions().skills.find(item => item.id === 'old-skill');
       assert.deepEqual([skill.description, skill.installPath, skill.enabled, skill.contentMd], ['', null, false, '既有内容']);
+      assert.deepEqual([skill.always, skill.match], [false, undefined]);
       const server = store.mcpServer('old-server');
       assert.deepEqual([server.riskLevel, server.status, server.lastError, server.enabled], ['L3', 'idle', null, false]);
       assert.ok(Number.isFinite(Date.parse(server.updatedAt)));

@@ -243,6 +243,7 @@ const EMPTY_TASKS: AgentTaskRecord[] = [];
 interface ComposerEditDraft {
   text: string;
   quotes: readonly ComposerReplyQuote[];
+  skillId: string | null;
 }
 
 function createReplyQuoteId(): string {
@@ -1275,7 +1276,6 @@ export const ChatStage: React.FC = () => {
     setSlashSubView(null);
     setSlashDismissed(false);
     setSlashActiveIndex(0);
-    void switchScene(skill.scene);
     textareaRef.current?.focus();
   };
 
@@ -1494,9 +1494,11 @@ export const ChatStage: React.FC = () => {
     if (!editingMessageMeta) {
       setDraftBeforeEdit({
         text: inputText,
-        quotes: [...replyQuotes]
+        quotes: [...replyQuotes],
+        skillId: selectedSkillId
       });
     }
+    setSelectedSkillId(entry.skillIds?.[0] ?? null);
     const parsed = parseMessageQuoteBlocks(entry.content);
     const draftKey = draftKeyForSession(activeDraftSessionId);
     setInputText(parsed.body);
@@ -1558,6 +1560,7 @@ export const ChatStage: React.FC = () => {
       draftKeyForSession(activeDraftSessionId),
       previous?.quotes ?? []
     );
+    setSelectedSkillId(previous?.skillId ?? null);
     setEditingMessageMeta(null);
     setDraftBeforeEdit(null);
     setSlashDismissed(false);
@@ -1752,7 +1755,7 @@ export const ChatStage: React.FC = () => {
       (id) => attachmentImageUrls[id]
     );
     if (candidates.length === 0 && unavailableNames.length === 0) {
-      await sendMessage(source.content, { isolated: true });
+      await sendMessage(source.content, { isolated: true, skillIds: source.skillIds });
       return;
     }
     const sessionId = activeSession?.id;
@@ -1794,7 +1797,7 @@ export const ChatStage: React.FC = () => {
       if (missingNames.length > 0) {
         pushToast(`部分原附件已不可用，已跳过：${missingNames.join("、")}`, "info");
       }
-      await sendMessage(source.content, { isolated: true, attachments: availableDrafts });
+      await sendMessage(source.content, { isolated: true, attachments: availableDrafts, skillIds: source.skillIds });
     } finally {
       retryingRef.current = false;
     }

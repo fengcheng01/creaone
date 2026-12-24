@@ -52,6 +52,7 @@ export const PluginsSkillsTab: React.FC = () => {
     scanSkills,
     toggleSkill,
     updateSkillScene,
+    updateSkillAlways,
     pushToast
   } = useWorkbench();
 
@@ -433,12 +434,29 @@ export const PluginsSkillsTab: React.FC = () => {
                   <span className={`source-tag ${sk.enabled ? "builtin" : ""}`}>
                     {sk.enabled ? "已启用" : "未启用"}
                   </span>
+                  {sk.always && (
+                    <span className="source-tag builtin">常驻</span>
+                  )}
                   {parentDisabled && (
                     <span className="risk-pill no">所属插件已停用</span>
                   )}
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  <span
+                    title={sk.always
+                      ? "在所属场景中每轮自动加载此 Skill 正文；关闭后仅在选择或任务明确匹配时加载"
+                      : "按需加载：选择或任务明确匹配时才加载正文；开启后在所属场景中每轮常驻"}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-muted)" }}
+                  >
+                    <span>常驻</span>
+                    <Switch
+                      checked={sk.always}
+                      label={`切换 Skill ${sk.name} 常驻状态`}
+                      disabled={!sk.enabled}
+                      onClick={() => void updateSkillAlways(sk.id, !sk.always)}
+                    />
+                  </span>
                   {sk.source === "local" && (
                     <button
                       type="button"
