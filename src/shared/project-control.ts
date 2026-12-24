@@ -142,9 +142,9 @@ function zonedDate(year: number, month: number, day: number, time: string, timeZ
 
 /** 计算 IANA 时区下的下一次本地计划时间；不依赖服务器本地时区。 */
 export function nextScheduleDue(rule: ScheduleRule, timeZone: string, after: Date): string {
-  for (let offset = 0; offset <= 9; offset += 1) {
-    const local = zonedParts(new Date(after.getTime() + offset * 86_400_000), timeZone);
-    const date = new Date(Date.UTC(local.year, local.month - 1, local.day + 1));
+  const base = zonedParts(after, timeZone);
+  for (let offset = 0; offset <= 10; offset += 1) {
+    const date = new Date(Date.UTC(base.year, base.month - 1, base.day + offset));
     const year = date.getUTCFullYear();
     const month = date.getUTCMonth() + 1;
     const day = date.getUTCDate();
@@ -366,6 +366,8 @@ export interface ExecutionRun {
   workspaceId: string;
   sessionId: string | null;
   turnId: string | null;
+  queueItemId?: string | null;
+  stopRequestedAt?: string | null;
   workflowRunId: string | null;
   dagRunId: string | null;
   worktreeId: string | null;

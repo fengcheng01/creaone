@@ -141,7 +141,7 @@ export class SessionRouter {
   private readonly onCapabilitiesChanged?: (id: string, turnId: string) => void;
   private readonly onSettled?: (id: string) => void;
   /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
-  private readonly onBackgroundStop?: (id: string, masterRunning: boolean) => void;
+  private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -150,7 +150,7 @@ export class SessionRouter {
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
-    onBackgroundStop?: (id: string, masterRunning: boolean) => void;
+    onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
   }) {
@@ -523,7 +523,7 @@ export class SessionRouter {
   }
 
   start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
-    expectedRoute?: string) {
+    expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string }) {
     this.ensureIdle(id);
     // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
     const input: MessageInput = rawInput;
@@ -532,34 +532,81 @@ export class SessionRouter {
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
+    type ExecutionRunGuardRow = {
+      id: string;
+      botId: string | null;
+      trigger: string;
+      status: string;
+      configSnapshotJson: string;
+      worktreePath: string | null;
+    };
+    const exactRun = execution?.executionRunId
+      ? this.store.get<ExecutionRunGuardRow>(
+        `SELECT id, bot_id AS botId, trigger, status, config_snapshot_json AS configSnapshotJson,
+          worktree_path AS worktreePath
+         FROM execution_runs WHERE id=? AND session_id=? LIMIT 1`,
+        execution.executionRunId, id,
+      )
+      : undefined;
+    if (execution?.executionRunId) {
+      if (!exactRun) throw new ApiError(40901, '关联的执行记录不存在或不属于当前会话');
+      if (!['pending', 'queued'].includes(exactRun.status)) {
+        throw new ApiError(40901, '关联的执行记录已停止或已进入终态，拒绝启动');
+      }
+    }
+    const activeRuns = this.store.all<ExecutionRunGuardRow>(
+      `SELECT id, bot_id AS botId, trigger, status, config_snapshot_json AS configSnapshotJson,
+        worktree_path AS worktreePath
+       FROM execution_runs
+       WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
+       ORDER BY created_at DESC`, id);
     const botContext = this.store.get<{
       botId: string; permissionCap: 'read_only' | 'standard'; enabled: number; allowedHarnessesJson: string;
     }>(`SELECT bs.bot_id AS botId, bp.permission_cap AS permissionCap, bp.enabled,
           bp.allowed_harnesses_json AS allowedHarnessesJson
         FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`, id);
-    if (botContext) {
-      if (!botContext.enabled) throw new ApiError(40301, '该 Bot 已停用，不能启动新的执行');
-      const allowed = (() => { try { return JSON.parse(botContext.allowedHarnessesJson) as string[]; } catch { return []; } })();
-      if (allowed.length && !allowed.includes(target)) throw new ApiError(40301, '目标引擎不在该 Bot 授权的引擎池内');
-      const activeRun = this.store.get<{ configSnapshotJson: string }>(
-        `SELECT config_snapshot_json AS configSnapshotJson FROM execution_runs
-         WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
-         ORDER BY created_at DESC LIMIT 1`, id);
-      let frozenReadOnly = false;
-      try { frozenReadOnly = JSON.parse(activeRun?.configSnapshotJson ?? '{}').permissionCap === 'read_only'; }
-      catch { frozenReadOnly = botContext.permissionCap === 'read_only'; }
-      if (botContext.permissionCap === 'read_only' || frozenReadOnly) {
-        const info = this.registry.cachedInfo?.(target);
-        const enforced = info ? info.capabilities.enforcedReadOnly === true : this.registry.get(target).capabilities.enforcedReadOnly === true;
-        if (!enforced) throw new ApiError(40301, '该引擎尚未通过完整的只读保护验证，只读 Bot 不能使用它');
+    // 权限上限取会话绑定 Bot、精确执行 Run 及其 Bot、以及当前会话未终态 Run 的更严交集，
+    // 避免只读 Bot 关联普通会话后绕过权限上限。
+    const guardRuns = exactRun ? [exactRun] : activeRuns;
+    const guardBotIds = new Set<string>();
+    if (botContext?.botId) guardBotIds.add(botContext.botId);
+    for (const run of guardRuns) {
+      if (run.botId) guardBotIds.add(run.botId);
+    }
+    let isReadOnly = botContext?.permissionCap === 'read_only';
+    for (const run of guardRuns) {
+      if (run.trigger === 'scheduled') isReadOnly = true;
+      try {
+        if (JSON.parse(run.configSnapshotJson || '{}').permissionCap === 'read_only') isReadOnly = true;
+      } catch {
+        // 快照损坏时保守按只读处理，防止权限被意外放宽。
+        isReadOnly = true;
       }
     }
-    const activeReadOnlyRun = botContext ? this.store.get<{ readOnly: number }>(
-      `SELECT CASE WHEN json_extract(config_snapshot_json, '$.permissionCap')='read_only' THEN 1 ELSE 0 END AS readOnly
-       FROM execution_runs WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
-       ORDER BY created_at DESC LIMIT 1`, id)?.readOnly === 1 : false;
-    const permissionCap = botContext?.permissionCap === 'read_only' || activeReadOnlyRun
-      ? 'read_only' as const : undefined;
+    for (const guardBotId of guardBotIds) {
+      const botRow = this.store.get<{
+        permissionCap: 'read_only' | 'standard'; enabled: number; allowedHarnessesJson: string;
+      }>(`SELECT permission_cap AS permissionCap, enabled, allowed_harnesses_json AS allowedHarnessesJson
+          FROM bot_profiles WHERE id=? LIMIT 1`, guardBotId);
+      if (!botRow) {
+        if (exactRun?.botId === guardBotId || botContext?.botId === guardBotId) {
+          throw new ApiError(40301, '关联的 Bot 已归档或不存在，不能启动新的执行');
+        }
+        continue;
+      }
+      if (!botRow.enabled) throw new ApiError(40301, '该 Bot 已停用，不能启动新的执行');
+      const allowed = (() => { try { return JSON.parse(botRow.allowedHarnessesJson) as string[]; } catch { return []; } })();
+      if (allowed.length && !allowed.includes(target)) throw new ApiError(40301, '目标引擎不在该 Bot 授权的引擎池内');
+      if (botRow.permissionCap === 'read_only') isReadOnly = true;
+    }
+    if (isReadOnly) {
+      const info = this.registry.cachedInfo?.(target);
+      const capabilities = info?.capabilities ?? this.registry.get(target).capabilities;
+      const enforced = capabilities.enforcedReadOnly === true && capabilities.writesBypassApproval !== true;
+      if (!enforced) throw new ApiError(40301, '该引擎尚未通过完整的只读保护验证，只读 Bot 或无人值守计划不能使用它');
+    }
+    const permissionCap = isReadOnly ? 'read_only' as const : undefined;
+    const effectiveBotId = exactRun?.botId ?? botContext?.botId ?? session.botId;
     const same = target === session.activeHarness;
     const adapter = this.registry.get(target);
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -575,10 +622,8 @@ export class SessionRouter {
     };
     verifyRoute?.();
     const workspaceRoot = this.store.workspace(session.workspaceId).rootPath;
-    const executionRun = this.store.get<{ worktreePath: string }>(
-      `SELECT worktree_path AS worktreePath FROM execution_runs
-       WHERE session_id=? AND worktree_path IS NOT NULL AND status IN ('pending','queued','running','waiting_approval')
-       ORDER BY created_at DESC LIMIT 1`, id);
+    // 仅当精确绑定到某个 executionRunId 时才映射其临时 worktree，防止无关普通轮次误用其他任务的 worktree。
+    const executionRun = exactRun?.worktreePath ? { worktreePath: exactRun.worktreePath } : undefined;
     let rootPath = executionRun?.worktreePath ?? workspaceRoot;
     if (executionRun?.worktreePath && workspaceRoot) {
       const workspaceCanonical = canonicalDirectory(workspaceRoot);
@@ -715,7 +760,7 @@ export class SessionRouter {
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy) : '';
+      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy, effectiveBotId) : '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
@@ -859,6 +904,15 @@ export class SessionRouter {
 
     let queuedMessage: StreamEvents['user_message'] | undefined;
     const onAccept = (message: Omit<StreamEvents['user_message'], 'sessionId'>) => {
+      if (exactRun) {
+        // 在写入 user_message 的同一事务内绑定 turnId/queueItemId（覆盖内置与外部引擎），保证 turn_started 前归属已落库。
+        const timestamp = new Date().toISOString();
+        this.store.run(`UPDATE execution_runs SET turn_id=?, queue_item_id=coalesce(?, queue_item_id),
+          status=CASE WHEN status IN ('pending','queued') THEN 'running' ELSE status END,
+          started_at=coalesce(started_at, ?), updated_at=?
+          WHERE id=? AND session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+        turnId, execution?.queueItemId ?? null, timestamp, timestamp, exactRun.id, id);
+      }
       if (acceptQueued) {
         // 在写入用户消息的同一事务内回调：调用方借此把操作标记为已提交，失败时整笔回滚。
         acceptQueued(turnId);
@@ -879,6 +933,7 @@ export class SessionRouter {
       ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
       permissionMode: input.permissionMode ?? session.permissionMode,
       ...(permissionCap ? { permissionCap } : {}),
+      ...(effectiveBotId ? { botId: effectiveBotId } : {}),
       externalSessionId,
       depth: 0,
     };
@@ -1023,8 +1078,8 @@ export class SessionRouter {
       committed = true;
       return result.session;
     };
-    // 外部引擎附件元数据已在路由层解析完成，直发路径走写入 Worker；内置引擎仍由 AgentLoop.start 解析附件后提交。
-    const useAsyncUserCommit = Boolean(external && this.writer && !acceptQueued);
+    // 外部引擎附件元数据已在路由层解析完成，直发路径走写入 Worker；受管 ExecutionRun 必须走同步同事务绑定。
+    const useAsyncUserCommit = Boolean(external && this.writer && !acceptQueued && !exactRun);
     let publishedSwitchInTask = false;
     try {
       releaseWorkspace = workspaceKey
@@ -1182,7 +1237,7 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan) {
+    autonomy?: AutonomousTurnPlan, botId?: string) {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
     const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
@@ -1199,7 +1254,7 @@ export class SessionRouter {
     return [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
-      buildMemoryContext(this.store, session.workspaceId, session.botId),
+      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
       selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
@@ -1737,11 +1792,12 @@ export class SessionRouter {
     // 指定的轮次已没有运行中的主 Agent：它的后台 Worker 仍在时照样停止。
     if (turnId && !turn && !this.orchestrator?.hasActiveTasks(id, turnId)) return false;
     const masterRunning = Boolean(turn && !turn.controller.signal.aborted);
-    const aborted = masterRunning || this.hasBackgroundTasks(id);
+    const hasTasks = this.hasBackgroundTasks(id, turnId);
+    const aborted = masterRunning || hasTasks;
     if (turn && masterRunning) this.native.loop.usage?.markStopping(id, turn.turnId);
     turn?.controller.abort();
-    if (this.hasBackgroundTasks(id)) this.onBackgroundStop?.(id, masterRunning);
-    await this.orchestrator?.abortSessionTasks(id);
+    if (hasTasks) this.onBackgroundStop?.(id, masterRunning, turnId);
+    await this.orchestrator?.abortSessionTasks(id, turnId);
     return aborted;
   }
 

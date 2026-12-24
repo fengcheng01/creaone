@@ -53,13 +53,22 @@ function BotEditor({ bot, onClose, onSaved }: {
   onClose: () => void;
   onSaved: (bot: BotProfile) => void;
 }) {
-  const { workspaces, activeWorkspace, pushToast } = useWorkbench();
+  const { workspaces, activeWorkspace, harnesses, pushToast } = useWorkbench();
   const existing = bot === "new" ? null : bot;
+  const readOnlySupported = (id: string) => {
+    const info = harnesses.find(item => item.id === id);
+    if (!info) return id === "creaone-native" || id === "codex";
+    return info.capabilities?.enforcedReadOnly === true && info.capabilities?.writesBypassApproval !== true;
+  };
+  const availableHarnessOptions: Array<[string, string, boolean]> = (harnesses.length
+    ? harnesses.map(item => [item.id, item.name, item.capabilities?.enforcedReadOnly === true && item.capabilities?.writesBypassApproval !== true] as [string, string, boolean])
+    : harnessOptions.map(([id, label]) => [id, label, id === "creaone-native" || id === "codex"] as [string, string, boolean]));
   const [name, setName] = useState(existing?.name ?? "");
   const [purpose, setPurpose] = useState(existing?.purpose ?? "");
   const [workspaceId, setWorkspaceId] = useState(existing?.workspaceId ?? activeWorkspace?.id ?? workspaces[0]?.id ?? "");
   const [harnessId, setHarnessId] = useState(existing?.preferredHarnessId ?? "creaone-native");
   const [permissionCap, setPermissionCap] = useState<"read_only" | "standard">(existing?.permissionCap ?? "read_only");
+  const [allowedHarnesses, setAllowedHarnesses] = useState<string[]>(existing?.allowedHarnesses?.length ? existing.allowedHarnesses : [existing?.preferredHarnessId ?? "creaone-native"]);
   const [modelId, setModelId] = useState(existing?.modelId ?? "");
   const [reasoning, setReasoning] = useState(existing?.reasoning ?? "auto");
   const [collaborationMode, setCollaborationMode] = useState(existing?.collaborationMode ?? "auto");
@@ -68,14 +77,18 @@ function BotEditor({ bot, onClose, onSaved }: {
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
   const [busy, setBusy] = useState(false);
 
+  const selectedReadOnlyInvalid = permissionCap === "read_only" && !readOnlySupported(harnessId);
+
   const submit = async () => {
-    if (!name.trim() || !workspaceId || busy) return;
+    if (!name.trim() || !workspaceId || busy || selectedReadOnlyInvalid) return;
     setBusy(true);
     try {
+      const mergedAllowed = [...new Set([harnessId, ...allowedHarnesses])]
+        .filter(id => permissionCap !== "read_only" || readOnlySupported(id));
       const input: CreateBotInput = {
         name: name.trim(), purpose: purpose.trim(), workspaceId, preferredHarnessId: harnessId,
         permissionCap, modelId: modelId.trim(), reasoning, collaborationMode, maxConcurrency,
-        autoCreateTaskCards: autoCreate, enabled, allowedHarnesses: [harnessId],
+        autoCreateTaskCards: autoCreate, enabled, allowedHarnesses: mergedAllowed,
       };
       const saved = existing ? await apiClient.updateBot(existing.id, input) : await apiClient.createBot(input);
       onSaved(saved);
@@ -118,13 +131,31 @@ function BotEditor({ bot, onClose, onSaved }: {
         <div className="pc-row">
           <label className="pc-field">
             <span>默认引擎</span>
-            <select value={harnessId} onChange={event => setHarnessId(event.target.value)}>
-              {harnessOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            <select value={harnessId} onChange={event => {
+              const nextId = event.target.value;
+              setHarnessId(nextId);
+              setAllowedHarnesses(prev => prev.includes(nextId) ? prev : [...prev, nextId]);
+            }}>
+              {availableHarnessOptions.map(([value, label, canReadOnly]) => {
+                const blocked = permissionCap === "read_only" && !canReadOnly;
+                return (
+                  <option key={value} value={value} disabled={blocked}>
+                    {label}{blocked ? "（未通过只读验证）" : ""}
+                  </option>
+                );
+              })}
             </select>
           </label>
           <label className="pc-field">
             <span>权限上限</span>
-            <select value={permissionCap} onChange={event => setPermissionCap(event.target.value as typeof permissionCap)}>
+            <select value={permissionCap} onChange={event => {
+              const nextCap = event.target.value as typeof permissionCap;
+              setPermissionCap(nextCap);
+              if (nextCap === "read_only" && !readOnlySupported(harnessId)) {
+                const fallback = availableHarnessOptions.find(([, , ok]) => ok)?.[0] ?? "creaone-native";
+                setHarnessId(fallback);
+              }
+            }}>
               <option value="read_only">只读保护（推荐）</option>
               <option value="standard">标准审批</option>
             </select>
@@ -156,6 +187,22 @@ function BotEditor({ bot, onClose, onSaved }: {
               onChange={event => setMaxConcurrency(Math.max(1, Math.min(16, Number(event.target.value) || 1)))} />
           </label>
         </div>
+        <div className="pc-check-row" style={{ flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>授权协同池：</span>
+          {availableHarnessOptions.map(([value, label, canReadOnly]) => {
+            const blocked = permissionCap === "read_only" && !canReadOnly;
+            const checked = allowedHarnesses.includes(value) || value === harnessId;
+            return (
+              <label key={value} style={{ opacity: blocked ? 0.55 : 1 }}>
+                <input type="checkbox" disabled={blocked || value === harnessId} checked={checked && !blocked}
+                  onChange={event => setAllowedHarnesses(prev => event.target.checked
+                    ? [...new Set([...prev, value])]
+                    : prev.filter(item => item !== value))} />
+                {label}
+              </label>
+            );
+          })}
+        </div>
         <div className="pc-check-row">
           <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} />可用</label>
           <label><input type="checkbox" checked={autoCreate} onChange={event => setAutoCreate(event.target.checked)} />审查后自动生成任务卡（默认关闭，建议人工确认）</label>
@@ -167,7 +214,7 @@ function BotEditor({ bot, onClose, onSaved }: {
         </p>
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
-          <button type="button" className="primary" disabled={busy || !name.trim() || !workspaceId} onClick={() => void submit()}>
+          <button type="button" className="primary" disabled={busy || !name.trim() || !workspaceId || selectedReadOnlyInvalid} onClick={() => void submit()}>
             {busy ? "正在保存…" : existing ? "保存修改" : "创建 Bot"}
           </button>
         </footer>

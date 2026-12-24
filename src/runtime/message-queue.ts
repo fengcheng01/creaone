@@ -6,6 +6,7 @@ import type {
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../shared/orchestration-profile.ts';
 import { ApiError, apiError, rpcDeliveryUnknown } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import { ProjectControlRepository } from '../storage/project-control-repository.ts';
 import type { TurnInputOperationPatch } from '../storage/turn-input-operations.ts';
 import type { SessionRouter } from './harnesses/session-router.ts';
 import { turnInputView } from './turn-input.ts';
@@ -24,6 +25,8 @@ interface Options {
   /** 在当前事务内同步 DAG 需求与历史正文；返回的函数在事务提交后广播运行变更。 */
   editDagPrompt?: (runId: string, prompt: string) => (() => void) | void;
   cancelQueuedDag?: (runId: string) => void;
+  /** 手动撤回队列中绑定了执行记录的任务卡/Bot 消息时同步取消对应 Run 并释放任务卡。 */
+  cancelQueuedExecutionRun?: (runId: string, reason: string) => void;
   /** 已登记未了结的「停止当前轮并发送」时由优先操作接管推进，普通队列保持暂停。 */
   priority?: { pending(id: string): boolean; settle(id: string): void };
   /** 带请求标识的外部引擎引导：登记并了结真实进度，受理不等于送达。 */
@@ -111,13 +114,14 @@ export class MessageQueues {
     return this.starting.has(id) || this.options.isBusy(id);
   }
 
-  add(id: string, input: MessageInput) {
+  add(id: string, input: MessageInput, options?: { executionRunId?: string }) {
     const q = this.get(id);
     const { store, hasPending } = this.options;
     if (hasPending(id)) q.paused = approval;
     else if (!this.isBusy(id)) q.paused ??= '当前轮已结束，请确认后继续';
     q.items.push({
       id: randomUUID(), kind: 'message',
+      ...(options?.executionRunId ? { executionRunId: options.executionRunId } : {}),
       // 入队瞬间冻结协同快照：之后改设置只影响后续新提交的消息；队列文本编辑只改正文，不替换快照。
       // 已带快照的输入（如从“停止当前轮并发送”转为排队）沿用原快照。
       input: {
@@ -289,7 +293,7 @@ export class MessageQueues {
   takeInstruction(sessionId: string, turnId: string) {
     const q = this.get(sessionId);
     if (q.paused) return;
-    const index = q.items.findIndex(item => item.kind === 'message' && item.targetTurnId === turnId);
+    const index = q.items.findIndex(item => item.kind === 'message' && item.targetTurnId === turnId && !item.executionRunId);
     if (index < 0) return;
     const item = q.items[index] as MessageQueueMessageItem;
     const { id, input } = item;
@@ -342,6 +346,7 @@ export class MessageQueues {
     }
     let retiredStep: { id: string; message: string } | undefined;
     let dagEdit: { runId: string; content: string } | null = null;
+    let removedExecutionRunId: string | null = null;
     if (change.op === 'pause') q.paused = '已手动暂停';
     else {
       const i = q.items.findIndex(item => item.id === change.id);
@@ -349,6 +354,9 @@ export class MessageQueues {
       const item = q.items[i];
       if (change.op === 'supplement') {
         if (item.kind !== 'message') throw new ApiError(40001, '编排任务不能用于本轮补充');
+        if (item.executionRunId) {
+          throw new ApiError(40301, '任务卡或 Bot 的独立执行消息不能转为当前轮次的补充指令');
+        }
         const { input } = item;
         if (q.paused || q.items.some(entry => entry.kind === 'message' && entry.targetTurnId)) {
           throw new ApiError(40301, '请先处理队列中的暂停或补充指令');
@@ -382,6 +390,7 @@ export class MessageQueues {
       }
       if (change.op === 'remove') {
         if (item.kind === 'dag') this.options.cancelQueuedDag?.(item.runId);
+        if (item.kind === 'message' && item.executionRunId) removedExecutionRunId = item.executionRunId;
         q.items.splice(i, 1);
       }
       if (change.op === 'move') {
@@ -390,13 +399,29 @@ export class MessageQueues {
         [q.items[i], q.items[j]] = [q.items[j], q.items[i]];
       }
     }
-    // 先完成容量预检，再让队列、DAG 需求与入队历史在同一事务里一起生效。
+    // 先完成容量预检，再让队列、DAG 需求、入队历史及关联执行取消在同一事务里一起生效。
     this.checkCapacity(q);
-    if (dagEdit || retiredStep) {
+    if (dagEdit || retiredStep || removedExecutionRunId) {
       const notifyChange = this.options.store.transaction(() => {
         const notify = dagEdit
           ? this.options.editDagPrompt?.(dagEdit.runId, dagEdit.content)
-          : this.options.guidance?.retireStep(id, retiredStep!.id, retiredStep!.message);
+          : retiredStep
+            ? this.options.guidance?.retireStep(id, retiredStep.id, retiredStep.message)
+            : undefined;
+        if (removedExecutionRunId) {
+          const reason = '已在会话队列中手动撤回';
+          if (this.options.cancelQueuedExecutionRun) {
+            this.options.cancelQueuedExecutionRun(removedExecutionRunId, reason);
+          } else {
+            new ProjectControlRepository(this.options.store).finishRun({
+              type: 'finishRun',
+              runId: removedExecutionRunId,
+              status: 'cancelled',
+              reason,
+              eventMessage: '已在会话队列中手动撤回，任务已取消',
+            });
+          }
+        }
         this.save(q, false);
         return notify;
       });
@@ -463,7 +488,7 @@ export class MessageQueues {
         // 避免本轮结束后自动推进又把必然失败的请求连续重试。
         const current = this.get(id);
         if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
-      });
+      }, undefined, head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : undefined);
       // 续接最终核对失败时由 reject 回调暂停队首；这里消费同一 Promise，并保持 starting 保护至落定。
       void started.ready.catch(() => {}).finally(() => {
         this.starting.delete(id);
@@ -541,5 +566,18 @@ export class MessageQueues {
     } else {
       this.pause(id, '自由编排启动后未消费队列项，请核对后重试');
     }
+  }
+
+  /** 转派或取消任务时静默移除对应执行记录的残留队列项，不额外触发取消回调。 */
+  removeExecutionRun(sessionId: string, runId: string, queueItemId?: string | null): boolean {
+    const q = this.get(sessionId);
+    const next = q.items.filter(item => !(
+      item.kind === 'message'
+      && (item.executionRunId === runId || (Boolean(queueItemId) && item.id === queueItemId))
+    ));
+    if (next.length === q.items.length) return false;
+    q.items = next;
+    this.save(q);
+    return true;
   }
 }

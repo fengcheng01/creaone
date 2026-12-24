@@ -34,8 +34,17 @@ export function buildMemoryContext(store: Pick<Store, 'memories' | 'all'>, works
     botId, workspaceId,
   ) : [];
   if (!active.length && !botMemories.length) return '';
-  const projectUsed = take(lines, make('project'), bucketBudgets.project, separator);
-  const userUsed = take(lines, make('user'), bucketBudgets.user, separator);
+  // 有 Bot 身份时遵循定稿方案顺序（用户硬规则 > 项目共享 > Bot 规则 > Bot 经验）；
+  // 普通会话与无 Bot 的编排 Worker 保留既有契约顺序（工作空间规则优先于个人记忆）。
+  let userUsed = 0;
+  let projectUsed = 0;
+  if (botId) {
+    userUsed = take(lines, make('user'), bucketBudgets.user, separator);
+    projectUsed = take(lines, make('project'), bucketBudgets.project, separator);
+  } else {
+    projectUsed = take(lines, make('project'), bucketBudgets.project, separator);
+    userUsed = take(lines, make('user'), bucketBudgets.user, separator);
+  }
   const rules = botMemories.filter(item => item.kind === 'rule').map(item => ({
     label: 'Bot 规则', title: item.title, content: item.content,
   }));

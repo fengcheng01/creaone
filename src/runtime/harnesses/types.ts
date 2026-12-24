@@ -114,6 +114,8 @@ export interface HarnessTurnRequest {
   permissionMode?: PermissionMode;
   /** Bot 会话的权限上限；与普通权限、工作空间和引擎能力取更严交集。 */
   permissionCap?: 'read_only';
+  /** 仅服务端内部传入：当前执行 Run 关联的 Bot ID，用于精准注入记忆而不依赖会话静态绑定。 */
+  botId?: string;
   /** 宿主生成的短期回环路由；真实上游密钥不会传给 Adapter 或子进程。 */
   modelRoute?: {
     baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';

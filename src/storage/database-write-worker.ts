@@ -359,6 +359,10 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'acceptTask':
     case 'reworkTask':
     case 'advanceSchedule':
+    case 'bindRunTurn':
+    case 'cancelQueuedRun':
+    case 'markSessionStopRequested':
+    case 'reconcileAfterRestart':
     case 'recoverAmbiguousOutbox':
       return new ProjectControlRepository(db).execute(op);
     case 'execTransaction':

@@ -382,7 +382,8 @@ class CodexConnection {
     let method: 'thread/resume' | 'thread/start' = externalSessionId ? 'thread/resume' : 'thread/start';
     const worker = request.worker ?? ((request.depth ?? 0) > 0 ? { mode: 'read_only' as const, hasWorkspace: true } : undefined);
     const readOnly = request.permissionCap === 'read_only' || worker?.mode === 'read_only';
-    const mcp = !worker && !readOnly ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
+    // 只读主会话允许挂载受 CreaOne 控制的编排 MCP，同时仍关闭本地外部 MCP 与原生多代理插件。
+    const mcp = !worker ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
     const route = request.modelRoute;
     if (route && route.protocol !== 'openai-responses') {
       throw new ApiError(40001, 'Codex 需要 OpenAI Responses 协议连接');
@@ -399,9 +400,16 @@ class CodexConnection {
         env_key: routeEnvKey!, requires_openai_auth: false,
       } },
     } : {};
-    const baseMcp = mcp ? { mcp_servers: { [ORCHESTRATOR_MCP_NAME]: {
+    const isolation = worker || readOnly ? await this.workerConfig(cwd, signal) : undefined;
+    const mcpEntry = mcp ? { [ORCHESTRATOR_MCP_NAME]: {
       url: mcp.url, http_headers: mcp.headers, default_tools_approval_mode: 'approve', required: false, tool_timeout_sec: 130,
-    } } } : worker || readOnly ? await this.workerConfig(cwd, signal) : undefined;
+    } } : undefined;
+    const baseMcp = isolation
+      ? {
+        ...isolation,
+        ...(mcpEntry ? { mcp_servers: { ...(isolation.mcp_servers ?? {}), ...mcpEntry } } : {}),
+      }
+      : mcpEntry ? { mcp_servers: mcpEntry } : undefined;
     const threadParameters = (threadId?: string) => ({
       cwd, model: (route?.modelId ?? modelId) || undefined, ...(threadId ? { threadId } : {}), sandbox: 'read-only',
       approvalPolicy: readOnly ? 'never' : 'on-request',
@@ -423,8 +431,9 @@ class CodexConnection {
       } catch (error) {
         if (!mcp || signal.aborted || !this.alive || codexThreadUnavailable(error)) throw error;
         orchestratorMcp = false;
+        const fallbackConfig = { ...(isolation ?? {}), ...routeConfig };
         return await this.rpc.request(threadMethod, {
-          ...parameters, ...(route ? { config: routeConfig } : {}),
+          ...parameters, ...(Object.keys(fallbackConfig).length ? { config: fallbackConfig } : {}),
         }, signal);
       }
     };

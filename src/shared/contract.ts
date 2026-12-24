@@ -2320,6 +2320,8 @@ export interface MessageQueueMessageItem {
   /** 入队瞬间已冻结协同快照；队列文本编辑只改正文，不替换快照。 */
   input: MessageInput;
   targetTurnId?: string;
+  /** 仅服务端内部绑定：该队列项对应的执行记录 ID，绝不接受外部客户端传入。 */
+  executionRunId?: string;
 }
 
 export interface MessageQueueWorkflowItem {

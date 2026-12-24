@@ -246,11 +246,12 @@ export async function startRuntime({
   let projectControl: ProjectControlService | undefined;
   const publishAll: Publish = (type, data, replayTurnId, eventId) => {
     streams.publish(type, data, replayTurnId, eventId);
+    let taskResult: TaskResultSignal | undefined;
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
       const approvalsChanged = type === 'dag_workflow_updated'
         ? syncDagPendingSignature((data as StreamEvents['dag_workflow_updated']).run)
         : type === 'approval_required' || type === 'approval_resolved';
-      let taskResult = taskResults.accept(type, data);
+      taskResult = taskResults.accept(type, data);
       if (taskResult && projectControl) {
         const turnId = taskResult.key.startsWith('turn:') ? taskResult.key.slice(5) : undefined;
         const run = turnId ? projectControl.runForTurn(turnId) : undefined;
@@ -264,7 +265,11 @@ export async function startRuntime({
       }
       emitActivity(approvalsChanged, taskResult);
     }
-    projectControl?.observeEvent(type, data);
+    if (type === 'turn_completed' || type === 'turn_error' || type === 'task_dispatched' || type === 'task_completed') {
+      projectControl?.observeEvent(type, data, { authoritative: true, taskResult });
+    } else {
+      projectControl?.observeEvent(type, data);
+    }
   };
   const snapshots = new Snapshots(store, home);
   const checkpoints = new GitCheckpoints(store, home);
@@ -475,8 +480,9 @@ export async function startRuntime({
     onSettled: id => advanceSession(id),
     // 停止后台 Worker 前先登记停止意图：落定后不发完成通知。主 Agent 仍在运行时，队列由它的
     // “轮次已中止”事件暂停；只有主 Agent 已结束、没有这个事件时才在这里先暂停队列，落定后不自动推进。
-    onBackgroundStop: (id, masterRunning) => {
+    onBackgroundStop: (id, masterRunning, turnId) => {
       taskResults.stopSession(id);
+      projectControl?.requestBackgroundStop(id, masterRunning, turnId);
       if (!masterRunning) queues.pause(id, '后台子 Agent 已停止，请手动继续');
     },
   });
@@ -574,6 +580,7 @@ export async function startRuntime({
     },
     editDagPrompt: (runId, prompt) => dag?.editQueuedPrompt(runId, prompt),
     cancelQueuedDag: runId => { dag?.cancelQueued(runId); },
+    cancelQueuedExecutionRun: (runId, reason) => { projectControl?.cancelQueuedExecutionRun(runId, reason); },
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,
   });
@@ -628,6 +635,7 @@ export async function startRuntime({
   /** 主轮、协同任务与流水线收尾后的唯一调度入口：未了结的优先操作先接管，空闲时才推进普通队列。 */
   function advanceSession(id: string) {
     if (shutdown.signal.aborted) return;
+    void projectControl?.settleStoppedRuns(id);
     turnInput.capabilitiesChanged(id);
     if (!turnInput.advance(id)) queues.advance(id);
   }

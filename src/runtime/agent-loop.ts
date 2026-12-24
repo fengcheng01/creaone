@@ -130,6 +130,7 @@ interface Turn {
   projectActions: Set<Promise<unknown>>;
   orchestration?: NativeTurnOptions['orchestration'];
   permissionCap?: 'read_only';
+  botId?: string;
   worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
   /** 当前主模型请求占用供应商名额；工具等待后台结果时主动归还，下一步再重新获取。 */
   releaseModelSlot?: () => void;
@@ -164,6 +165,8 @@ export interface NativeTurnOptions {
   /** 普通聊天的编排上下文；guidance 是按本轮冻结快照组装的协同指引（单 Agent 模式为边界说明）。 */
   orchestration?: { engine: OrchestratorEngine; context: OrchestratorContext; guidance?: string };
   permissionCap?: 'read_only';
+  /** 仅服务端内部传入：当前执行 Run 关联的 Bot ID，优先于会话静态绑定。 */
+  botId?: string;
 }
 
 type ToolAssessment = {
@@ -430,6 +433,7 @@ export class AgentLoop {
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
       orchestration: options.orchestration,
       permissionCap: options.permissionCap,
+      botId: options.botId,
     };
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
@@ -465,6 +469,7 @@ export class AgentLoop {
       session, turnId, controller, executionController, executionSignal, worker: { ...worker, callbacks },
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
       permissionCap: worker.mode === 'read_only' || request.permissionCap === 'read_only' ? 'read_only' : undefined,
+      botId: request.botId,
     };
     executionSignal.throwIfAborted();
     try {
@@ -510,7 +515,7 @@ export class AgentLoop {
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
           system: [this.systemPrompt(session, root, skills, enabled, [], request.depth,
-            worker.mode !== 'workspace_write', request.permissionCap), request.systemAppend]
+            worker.mode !== 'workspace_write', request.permissionCap, request.botId), request.systemAppend]
             .filter(Boolean).join('\n\n'),
           prompt: request.input.content,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
@@ -759,7 +764,7 @@ export class AgentLoop {
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
-        turn.orchestration?.context.collaborationMode !== 'single', turn.permissionCap) +
+        turn.orchestration?.context.collaborationMode !== 'single', turn.permissionCap, turn.botId) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
@@ -1267,7 +1272,8 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, permissionCap?: 'read_only') {
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, permissionCap?: 'read_only',
+    botId?: string) {
     const selected = new Set(skillIds);
     const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
@@ -1286,7 +1292,7 @@ export class AgentLoop {
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      buildMemoryContext(this.store, session.workspaceId, session.botId),
+      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
       skillText ? '已启用的技能：\n' + skillText : '',
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
@@ -1660,7 +1666,7 @@ export class AgentLoop {
     const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
       enabledPlugins.has('coding-essentials') &&
       (!worker
-        ? this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt
+        ? turn.permissionCap !== 'read_only' && this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt
         : worker.mode === 'workspace_write' && Boolean(worker.validationGrants?.length));
     if (projectActionEnabled) {
       tools.run_project_action = tool({
@@ -1752,6 +1758,9 @@ export class AgentLoop {
     }
     if (worker?.mode === 'read_only') {
       for (const name of ['patch_file', 'write_file', 'run_shell', 'office_export_spreadsheet', 'office_export_word', 'browser_act']) delete tools[name];
+    } else if (!worker && turn.permissionCap === 'read_only') {
+      // 只读主会话直接移除写盘与项目动作工具，保留受 decideWorkerApproval 约束的只读终端能力。
+      for (const name of ['patch_file', 'write_file', 'office_export_spreadsheet', 'office_export_word', 'browser_act', 'run_project_action']) delete tools[name];
     }
     if (worker?.taskId && this.attachments) {
       const attachmentStore = this.attachments;

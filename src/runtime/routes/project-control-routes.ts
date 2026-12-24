@@ -75,7 +75,7 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
         return true;
       }
       if (count === 4 && nested && method === 'PATCH') {
-        send(res, await projectControl.updateBotMemory(nested, await readBody(req, botMemoryPatchSchema)));
+        send(res, await projectControl.updateBotMemory(nested, await readBody(req, botMemoryPatchSchema), id));
         return true;
       }
     }
@@ -89,15 +89,15 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
         return true;
       }
       if (count === 4 && nested && method === 'PATCH') {
-        send(res, await projectControl.updateSchedule(nested, await readBody(req, botSchedulePatchSchema)));
+        send(res, await projectControl.updateSchedule(nested, await readBody(req, botSchedulePatchSchema), id));
         return true;
       }
       if (count === 5 && nested && method === 'POST' && operation === 'run-now') {
-        send(res, await projectControl.runScheduleNow(nested));
+        send(res, await projectControl.runScheduleNow(nested, id));
         return true;
       }
       if (count === 5 && nested && method === 'POST' && (operation === 'pause' || operation === 'resume')) {
-        send(res, await projectControl.updateSchedule(nested, { enabled: operation === 'resume' }));
+        send(res, await projectControl.updateSchedule(nested, { enabled: operation === 'resume' }, id));
         return true;
       }
     }

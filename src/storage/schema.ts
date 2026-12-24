@@ -701,6 +701,8 @@ const schema = /* sql */ `
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
     turn_id TEXT,
+    queue_item_id TEXT,
+    stop_requested_at TEXT,
     workflow_run_id TEXT,
     dag_run_id TEXT,
     worktree_id TEXT,
@@ -720,6 +722,8 @@ const schema = /* sql */ `
   );
   CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_task ON execution_runs(task_id)
     WHERE task_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');
+  CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_schedule ON execution_runs(schedule_id)
+    WHERE schedule_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');
   CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_schedule_slot ON execution_runs(schedule_id, scheduled_for)
     WHERE schedule_id IS NOT NULL AND scheduled_for IS NOT NULL;
   CREATE INDEX IF NOT EXISTS execution_runs_task ON execution_runs(task_id, created_at DESC);
@@ -940,6 +944,11 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''", acknowledged_at: 'TEXT' });
+    // 兼容旧版 execution_runs：先补列再建索引，避免老库执行 schema 时报缺列。
+    addMissingColumns(db, 'execution_runs', { queue_item_id: 'TEXT', stop_requested_at: 'TEXT' });
+    db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_schedule ON execution_runs(schedule_id)
+        WHERE schedule_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');`);
     if (upgradeQueueWorkflowCount) {
       db.exec(`UPDATE session_queues SET workflow_count = CASE
         WHEN item_count > 0 AND json_valid(items_json)

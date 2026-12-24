@@ -383,6 +383,11 @@ export class OrchestratorEngine {
     const autonomous = snapshot && !authorization ? snapshot : undefined;
     let modelId = requestedModelId;
     const adapter = this.options.registry.get(workerHarness);
+    if (ctx.permissionCap === 'read_only') {
+      if (adapter.capabilities?.enforcedReadOnly !== true || adapter.capabilities?.writesBypassApproval === true) {
+        throw new ApiError(40301, `引擎「${workerHarness}」尚未通过五维只读保护验证，只读 Bot 禁止向其派单`);
+      }
+    }
     if (mode === 'workspace_write' && adapter.capabilities?.writesBypassApproval === true) {
       throw new ApiError(40301, '该引擎的写入工具不经过 CreaOne 审批，不能承担写入型 Worker；请改用受限启动参数，或以只读模式派单');
     }

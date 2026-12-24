@@ -26,6 +26,9 @@ import { botMemoryPatchSchema, botSchedulePatchSchema, projectTaskPatchSchema } 
 import type { Store } from './db.ts';
 
 const now = () => new Date().toISOString();
+const TERMINAL_RUN_STATUSES: ReadonlySet<ExecutionRunStatus> = new Set([
+  'succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review',
+]);
 const json = <T>(value: string | null | undefined, fallback: T): T => {
   try { return value ? JSON.parse(value) as T : fallback; } catch { return fallback; }
 };
@@ -109,29 +112,38 @@ export type ProjectControlWriteOp =
   | { type: 'updateBot'; id: string; input: UpdateBotInput }
   | { type: 'bindBotSession'; binding: BotSessionBinding }
   | { type: 'createBotMemory'; id: string; botId: string; input: CreateBotMemoryInput }
-  | { type: 'updateBotMemory'; id: string; input: Record<string, unknown> }
+  | { type: 'updateBotMemory'; id: string; input: Record<string, unknown>; expectedBotId?: string }
   | { type: 'createSchedule'; id: string; botId: string; input: BotScheduleInput }
-  | { type: 'updateSchedule'; id: string; input: Record<string, unknown> }
+  | { type: 'updateSchedule'; id: string; input: Record<string, unknown>; expectedBotId?: string }
   | { type: 'createProjectTask'; id: string; input: CreateProjectTaskInput }
   | { type: 'updateProjectTask'; id: string; input: Record<string, unknown>; expectedRevision: number }
   | { type: 'createExecution'; run: ExecutionRun; outboxRequestId: string; payload: Record<string, unknown>;
-      expectedTaskRevision?: number; taskStatus?: ProjectTaskStatus; taskActiveRunId?: string | null; eventMessage?: string }
+      expectedTaskRevision?: number; taskStatus?: ProjectTaskStatus; taskActiveRunId?: string | null;
+      assigneeKind?: 'agent' | 'bot'; assigneeId?: string | null; linkedSessionId?: string | null;
+      eventMessage?: string }
   | { type: 'beginReassign'; taskId: string; expectedRevision: number; expectedRunId: string }
-  | { type: 'abortReassign'; taskId: string; revision: number; previousStatus: ProjectTaskStatus; reason: string }
+  | { type: 'abortReassign'; taskId: string; revision: number; previousStatus: ProjectTaskStatus; reason: string;
+      previousRunId?: string }
   | { type: 'finishReassign'; taskId: string; revision: number; previousRunId: string; run: ExecutionRun;
+      assigneeKind?: 'agent' | 'bot'; assigneeId?: string | null; linkedSessionId?: string | null;
       outboxRequestId: string; payload: Record<string, unknown> }
   | { type: 'claimOutbox'; id: string }
   | { type: 'finishOutbox'; id: string; state: 'dispatched' | 'failed' | 'ambiguous'; receipt?: Record<string, unknown>;
-      error?: string; run?: Partial<ExecutionRun> }
+      error?: string; run?: Partial<ExecutionRun>; eventMessage?: string }
   | { type: 'finishRun'; runId: string; status: ExecutionRunStatus; reason?: string; evidenceRefs?: string[];
-      turnId?: string; sessionId?: string; eventMessage?: string }
+      turnId?: string; sessionId?: string; eventMessage?: string;
+      allowCursorAdvance?: boolean; expectedCursor?: string | null }
+  | { type: 'bindRunTurn'; runId: string; turnId: string; sessionId: string; queueItemId?: string | null }
+  | { type: 'cancelQueuedRun'; runId: string; reason: string }
+  | { type: 'markSessionStopRequested'; sessionId: string; reason: string; turnId?: string }
   | { type: 'recordSkippedRun'; run: ExecutionRun }
   | { type: 'clearWorktree'; runId: string }
   | { type: 'cancelIdleTask'; taskId: string; expectedRevision: number; reason: string }
   | { type: 'acceptTask'; taskId: string; input: AcceptProjectTaskInput }
   | { type: 'reworkTask'; taskId: string; expectedRevision: number; reason: string }
   | { type: 'advanceSchedule'; scheduleId: string; expectedRevision: number; cursor: string; nextDueAt: string | null }
-  | { type: 'recoverAmbiguousOutbox' };
+  | { type: 'recoverAmbiguousOutbox' }
+  | { type: 'reconcileAfterRestart' };
 
 export class ProjectControlRepository {
   private readonly store: Store;
@@ -146,18 +158,21 @@ export class ProjectControlRepository {
       case 'updateBot': return this.updateBot(op.id, op.input);
       case 'bindBotSession': return this.bindBotSession(op.binding);
       case 'createBotMemory': return this.createBotMemory(op.id, op.botId, op.input);
-      case 'updateBotMemory': return this.updateBotMemory(op.id, op.input);
+      case 'updateBotMemory': return this.updateBotMemory(op.id, op.input, op.expectedBotId);
       case 'createSchedule': return this.createSchedule(op.id, op.botId, op.input);
-      case 'updateSchedule': return this.updateSchedule(op.id, op.input);
+      case 'updateSchedule': return this.updateSchedule(op.id, op.input, op.expectedBotId);
       case 'createProjectTask': return this.createProjectTask(op.id, op.input);
       case 'updateProjectTask': return this.updateProjectTask(op.id, op.input, op.expectedRevision);
       case 'createExecution': return this.createExecution(op);
       case 'beginReassign': return this.beginReassign(op.taskId, op.expectedRevision, op.expectedRunId);
-      case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason);
+      case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason, op.previousRunId);
       case 'finishReassign': return this.finishReassign(op);
       case 'claimOutbox': return this.claimOutbox(op.id);
       case 'finishOutbox': return this.finishOutbox(op);
       case 'finishRun': return this.finishRun(op);
+      case 'bindRunTurn': return this.bindRunTurn(op.runId, op.turnId, op.sessionId, op.queueItemId);
+      case 'cancelQueuedRun': return this.cancelQueuedRun(op.runId, op.reason);
+      case 'markSessionStopRequested': return this.markSessionStopRequested(op.sessionId, op.reason, op.turnId);
       case 'recordSkippedRun': return this.recordSkippedRun(op.run);
       case 'clearWorktree': return this.clearWorktree(op.runId);
       case 'cancelIdleTask': return this.cancelIdleTask(op.taskId, op.expectedRevision, op.reason);
@@ -165,6 +180,7 @@ export class ProjectControlRepository {
       case 'reworkTask': return this.reworkTask(op.taskId, op.expectedRevision, op.reason);
       case 'advanceSchedule': return this.advanceSchedule(op.scheduleId, op.expectedRevision, op.cursor, op.nextDueAt);
       case 'recoverAmbiguousOutbox': return this.recoverAmbiguousOutbox();
+      case 'reconcileAfterRestart': return this.reconcileAfterRestart();
     }
   }
 
@@ -220,14 +236,29 @@ export class ProjectControlRepository {
   }
 
   updateBot(id: string, input: UpdateBotInput): BotProfile {
-    this.bot(id);
+    const current = this.bot(id);
     const columns: string[] = [];
     const values: SQLInputValue[] = [];
     const add = (column: string, value: SQLInputValue) => { columns.push(column + '=?'); values.push(value); };
     if (input.name !== undefined) add('name', input.name);
     if (input.avatar !== undefined) add('avatar', input.avatar ?? '');
     if (input.purpose !== undefined) add('purpose', input.purpose ?? '');
-    if (input.workspaceId !== undefined) { this.store.workspace(input.workspaceId); add('workspace_id', input.workspaceId); }
+    if (input.workspaceId !== undefined) {
+      this.store.workspace(input.workspaceId);
+      if (input.workspaceId !== current.workspaceId) {
+        if ((current.activeRunCount ?? 0) > 0) {
+          throw new ApiError(40901, '该 Bot 存在活跃执行，不能更换工作空间');
+        }
+        const boundSessions = this.store.get<{ count: number }>(
+          'SELECT count(*) AS count FROM bot_sessions WHERE bot_id=?', id)?.count ?? 0;
+        const boundMemories = this.store.get<{ count: number }>(
+          'SELECT count(*) AS count FROM bot_memories WHERE bot_id=?', id)?.count ?? 0;
+        if (boundSessions > 0 || boundMemories > 0) {
+          throw new ApiError(40301, '已存在绑定会话或记忆的 Bot 不能直接更改工作空间');
+        }
+      }
+      add('workspace_id', input.workspaceId);
+    }
     if (input.preferredHarnessId !== undefined) add('preferred_harness_id', input.preferredHarnessId ?? 'creaone-native');
     if (input.providerId !== undefined) add('provider_id', input.providerId ?? '');
     if (input.modelId !== undefined) add('model_id', input.modelId ?? '');
@@ -313,10 +344,17 @@ export class ProjectControlRepository {
     return this.botMemories(botId, undefined, true).find(item => item.id === id)!;
   }
 
-  updateBotMemory(id: string, raw: Record<string, unknown>): BotMemory {
+  updateBotMemory(id: string, raw: Record<string, unknown>, expectedBotId?: string): BotMemory {
     const input = botMemoryPatchSchema.parse(raw);
-    const current = this.store.get<{ botId: string }>('SELECT bot_id AS botId FROM bot_memories WHERE id=?', id);
-    if (!current) throw new ApiError(40401, 'Bot 记忆不存在');
+    const current = this.store.get<{ botId: string; workspaceId: string }>(
+      'SELECT bot_id AS botId, workspace_id AS workspaceId FROM bot_memories WHERE id=?', id);
+    if (!current || (expectedBotId && current.botId !== expectedBotId)) {
+      throw new ApiError(40401, 'Bot 记忆不存在');
+    }
+    const bot = this.bot(current.botId);
+    if (input.workspaceId !== undefined && input.workspaceId !== bot.workspaceId) {
+      throw new ApiError(40301, 'Bot 记忆不能跨工作空间');
+    }
     const columns: string[] = [];
     const values: SQLInputValue[] = [];
     const add = (column: string, value: SQLInputValue) => { columns.push(column + '=?'); values.push(value); };
@@ -374,9 +412,12 @@ export class ProjectControlRepository {
     return this.schedule(id);
   }
 
-  updateSchedule(id: string, raw: Record<string, unknown>): BotSchedule {
+  updateSchedule(id: string, raw: Record<string, unknown>, expectedBotId?: string): BotSchedule {
     const input = botSchedulePatchSchema.parse(raw);
     const current = this.schedule(id);
+    if (expectedBotId && current.botId !== expectedBotId) {
+      throw new ApiError(40401, '定时计划不存在');
+    }
     const rule = input.rule ?? current.normalizedRule;
     const timezone = input.timezone ?? current.timezone;
     const enabled = input.enabled ?? current.enabled;
@@ -474,6 +515,13 @@ export class ProjectControlRepository {
     if (input.linkedSessionId) {
       const session = this.store.session(input.linkedSessionId);
       if (session.workspaceId !== input.workspaceId) throw new ApiError(40301, '关联会话不属于该任务的工作空间');
+      const existingBinding = this.botSessionContext(input.linkedSessionId);
+      if (input.assigneeKind === 'bot' && existingBinding && existingBinding.botId !== input.assigneeId) {
+        throw new ApiError(40301, '关联会话已属于其他 Bot，禁止跨 Bot 关联');
+      }
+      if (input.assigneeKind === 'agent' && existingBinding) {
+        throw new ApiError(40301, '普通 Agent 任务不能关联 Bot 专属会话');
+      }
     }
     const timestamp = now();
     this.store.transaction(() => {
@@ -535,7 +583,7 @@ export class ProjectControlRepository {
       `SELECT id, task_id AS taskId, bot_id AS botId, schedule_id AS scheduleId, scheduled_for AS scheduledFor,
         trigger, job_kind AS jobKind, idempotency_key AS idempotencyKey, assignment_revision AS assignmentRevision,
         config_snapshot_json AS configSnapshotJson, workspace_id AS workspaceId, session_id AS sessionId,
-        turn_id AS turnId, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
+        turn_id AS turnId, queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
         worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral, base_sha AS baseSha, target_sha AS targetSha,
         updates_schedule_cursor AS updatesScheduleCursor, status, reason, evidence_refs_json AS evidenceRefsJson,
         notify_state AS notifyState, started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
@@ -551,7 +599,7 @@ export class ProjectControlRepository {
       `SELECT id, task_id AS taskId, bot_id AS botId, schedule_id AS scheduleId, scheduled_for AS scheduledFor,
         trigger, job_kind AS jobKind, idempotency_key AS idempotencyKey, assignment_revision AS assignmentRevision,
         config_snapshot_json AS configSnapshotJson, workspace_id AS workspaceId, session_id AS sessionId,
-        turn_id AS turnId, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
+        turn_id AS turnId, queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
         worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral, base_sha AS baseSha, target_sha AS targetSha,
         updates_schedule_cursor AS updatesScheduleCursor, status, reason, evidence_refs_json AS evidenceRefsJson,
         notify_state AS notifyState, started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
@@ -564,6 +612,36 @@ export class ProjectControlRepository {
   runByTurnId(turnId: string): ExecutionRun | undefined {
     const id = this.store.get<{ id: string }>('SELECT id FROM execution_runs WHERE turn_id=? LIMIT 1', turnId);
     return id ? this.run(id.id) : undefined;
+  }
+
+  runByQueueItemId(queueItemId: string): ExecutionRun | undefined {
+    const id = this.store.get<{ id: string }>('SELECT id FROM execution_runs WHERE queue_item_id=? LIMIT 1', queueItemId);
+    return id ? this.run(id.id) : undefined;
+  }
+
+  activeRunForSchedule(scheduleId: string): ExecutionRun | undefined {
+    const row = this.store.get<{ id: string }>(
+      `SELECT id FROM execution_runs WHERE schedule_id=?
+       AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
+       ORDER BY created_at DESC LIMIT 1`, scheduleId,
+    );
+    return row ? this.run(row.id) : undefined;
+  }
+
+  bindRunTurn(runId: string, turnId: string, sessionId: string, queueItemId?: string | null): ExecutionRun | undefined {
+    const timestamp = now();
+    const result = this.store.run(`UPDATE execution_runs SET turn_id=?, queue_item_id=coalesce(?, queue_item_id),
+      status=CASE WHEN status IN ('pending','queued') THEN 'running' ELSE status END,
+      started_at=coalesce(started_at, ?), updated_at=?
+      WHERE id=? AND session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+    turnId, queueItemId ?? null, timestamp, timestamp, runId, sessionId);
+    if (!Number(result.changes)) return undefined;
+    const run = this.run(runId);
+    if (run.taskId && run.trigger !== 'scheduled' && run.status === 'running') {
+      this.store.run(`UPDATE project_tasks SET status='in_progress', revision=revision+1, updated_at=?
+        WHERE id=? AND active_run_id=? AND status='queued'`, timestamp, run.taskId, run.id);
+    }
+    return run;
   }
 
   activeRunsForSession(sessionId: string): ExecutionRun[] {
@@ -601,7 +679,7 @@ export class ProjectControlRepository {
       `SELECT id, task_id AS taskId, bot_id AS botId, schedule_id AS scheduleId, scheduled_for AS scheduledFor,
         trigger, job_kind AS jobKind, idempotency_key AS idempotencyKey, assignment_revision AS assignmentRevision,
         config_snapshot_json AS configSnapshotJson, workspace_id AS workspaceId, session_id AS sessionId,
-        turn_id AS turnId, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
+        turn_id AS turnId, queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
         worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral, base_sha AS baseSha, target_sha AS targetSha,
         updates_schedule_cursor AS updatesScheduleCursor, status, reason, evidence_refs_json AS evidenceRefsJson,
         notify_state AS notifyState, started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
@@ -622,24 +700,34 @@ export class ProjectControlRepository {
           throw new ApiError(40901, '任务卡状态已变化，请先刷新');
         }
       }
-      this.store.run(`INSERT INTO execution_runs(id,task_id,bot_id,schedule_id,scheduled_for,trigger,job_kind,
-          idempotency_key,assignment_revision,config_snapshot_json,workspace_id,session_id,worktree_id,worktree_path,
-          worktree_ephemeral,base_sha,target_sha,updates_schedule_cursor,status,reason,evidence_refs_json,notify_state,
-          created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      run.id, run.taskId, run.botId, run.scheduleId, run.scheduledFor, run.trigger, run.jobKind,
-      run.idempotencyKey, run.assignmentRevision, JSON.stringify(run.configSnapshot), run.workspaceId, run.sessionId,
-      run.worktreeId, run.worktreePath, run.worktreeEphemeral ? 1 : 0, run.baseSha, run.targetSha,
-      run.updatesScheduleCursor ? 1 : 0, run.status, run.reason, JSON.stringify(run.evidenceRefs), run.notifyState,
-      timestamp, timestamp);
+      try {
+        this.store.run(`INSERT INTO execution_runs(id,task_id,bot_id,schedule_id,scheduled_for,trigger,job_kind,
+            idempotency_key,assignment_revision,config_snapshot_json,workspace_id,session_id,worktree_id,worktree_path,
+            worktree_ephemeral,base_sha,target_sha,updates_schedule_cursor,status,reason,evidence_refs_json,notify_state,
+            created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        run.id, run.taskId, run.botId, run.scheduleId, run.scheduledFor, run.trigger, run.jobKind,
+        run.idempotencyKey, run.assignmentRevision, JSON.stringify(run.configSnapshot), run.workspaceId, run.sessionId,
+        run.worktreeId, run.worktreePath, run.worktreeEphemeral ? 1 : 0, run.baseSha, run.targetSha,
+        run.updatesScheduleCursor ? 1 : 0, run.status, run.reason, JSON.stringify(run.evidenceRefs), run.notifyState,
+        timestamp, timestamp);
+      } catch (error) {
+        if (String(error).includes('UNIQUE')) {
+          throw new ApiError(40901, run.scheduleId ? '同一计划已有活跃执行或该计划时间点已登记' : '存在冲突的活跃执行记录');
+        }
+        throw error;
+      }
       if (run.taskId && op.taskActiveRunId !== undefined) {
         const status = op.taskStatus ?? 'queued';
+        const setParts = ['active_run_id=?', 'status=?', 'revision=revision+1', 'updated_at=?'];
+        const setValues: SQLInputValue[] = [op.taskActiveRunId, status, timestamp];
+        if (op.assigneeKind !== undefined) { setParts.push('assignee_kind=?'); setValues.push(op.assigneeKind); }
+        if (op.assigneeId !== undefined) { setParts.push('assignee_id=?'); setValues.push(op.assigneeId); }
+        if (op.linkedSessionId !== undefined) { setParts.push('linked_session_id=?'); setValues.push(op.linkedSessionId); }
         const result = op.expectedTaskRevision === undefined
-          ? this.store.run(`UPDATE project_tasks SET active_run_id=?, status=?, revision=revision+1, updated_at=? WHERE id=?`,
-            op.taskActiveRunId, status, timestamp, run.taskId)
-          : this.store.run(`UPDATE project_tasks SET active_run_id=?, status=?, revision=revision+1, updated_at=?
-              WHERE id=? AND revision=? AND active_run_id IS NULL`, op.taskActiveRunId, status, timestamp, run.taskId,
-            op.expectedTaskRevision);
+          ? this.store.run(`UPDATE project_tasks SET ${setParts.join(', ')} WHERE id=?`, ...setValues, run.taskId)
+          : this.store.run(`UPDATE project_tasks SET ${setParts.join(', ')}
+              WHERE id=? AND revision=? AND active_run_id IS NULL`, ...setValues, run.taskId, op.expectedTaskRevision);
         if (!Number(result.changes)) throw new ApiError(40901, '任务卡状态已变化，请先刷新');
       }
       if (run.taskId) {
@@ -668,12 +756,23 @@ export class ProjectControlRepository {
     return this.taskDetail(taskId);
   }
 
-  abortReassign(taskId: string, revision: number, previousStatus: ProjectTaskStatus, reason: string): ProjectTask {
+  abortReassign(taskId: string, revision: number, previousStatus: ProjectTaskStatus, reason: string,
+    previousRunId?: string): ProjectTask {
+    const timestamp = now();
     this.store.transaction(() => {
+      const task = this.task(taskId);
+      const targetRunId = previousRunId ?? task.activeRunId;
       const result = this.store.run(`UPDATE project_tasks SET status=?, revision=revision+1, updated_at=?
-        WHERE id=? AND revision=? AND status='stopping_for_reassign'`, previousStatus, now(), taskId, revision);
+        WHERE id=? AND revision=? AND status='stopping_for_reassign'`, previousStatus, timestamp, taskId, revision);
       if (!Number(result.changes)) throw new ApiError(40901, '任务卡转派状态已变化');
-      this.event(taskId, 'failed', `转派已中止：${reason}`, { reason });
+      if (targetRunId) {
+        const restoredRunStatus: ExecutionRunStatus = previousStatus === 'waiting_approval' ? 'waiting_approval'
+          : previousStatus === 'queued' ? 'queued' : 'running';
+        this.store.run(`UPDATE execution_runs SET status=?, updated_at=?
+          WHERE id=? AND task_id=? AND status='stopping_for_reassign'`,
+        restoredRunStatus, timestamp, targetRunId, taskId);
+      }
+      this.event(taskId, 'failed', `转派已中止：${reason}`, { reason, runId: targetRunId ?? undefined });
     });
     return this.taskDetail(taskId);
   }
@@ -685,10 +784,17 @@ export class ProjectControlRepository {
       if (task.revision !== op.revision || task.status !== 'stopping_for_reassign') {
         throw new ApiError(40901, '任务卡转派状态已变化');
       }
-      const stopped = this.store.run(`UPDATE execution_runs SET status='cancelled', reason=?, ended_at=?, updated_at=?
-        WHERE id=? AND task_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
-      '因转派已停止原执行', timestamp, timestamp, op.previousRunId, op.taskId);
-      if (!Number(stopped.changes)) throw new ApiError(40901, '原执行未能确认退出，不能启动新执行');
+      const previousRun = this.store.get<{ status: ExecutionRunStatus }>(
+        'SELECT status FROM execution_runs WHERE id=? AND task_id=?', op.previousRunId, op.taskId,
+      );
+      if (!previousRun) throw new ApiError(40901, '原执行记录不存在，不能启动新执行');
+      const terminalStates: readonly ExecutionRunStatus[] = ['succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review'];
+      if (!terminalStates.includes(previousRun.status)) {
+        const stopped = this.store.run(`UPDATE execution_runs SET status='cancelled', reason=?, ended_at=?, updated_at=?
+          WHERE id=? AND task_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+        '因转派已停止原执行', timestamp, timestamp, op.previousRunId, op.taskId);
+        if (!Number(stopped.changes)) throw new ApiError(40901, '原执行未能确认退出，不能启动新执行');
+      }
       this.store.run(`INSERT INTO execution_runs(id,task_id,bot_id,schedule_id,scheduled_for,trigger,job_kind,
           idempotency_key,assignment_revision,config_snapshot_json,workspace_id,session_id,worktree_id,worktree_path,
           worktree_ephemeral,base_sha,target_sha,updates_schedule_cursor,status,reason,evidence_refs_json,notify_state,
@@ -698,8 +804,13 @@ export class ProjectControlRepository {
       op.run.idempotencyKey, op.run.assignmentRevision, JSON.stringify(op.run.configSnapshot), op.run.workspaceId,
       op.run.sessionId, op.run.worktreeId, op.run.worktreePath, op.run.worktreeEphemeral ? 1 : 0, op.run.baseSha,
       op.run.targetSha, op.run.updatesScheduleCursor ? 1 : 0, op.run.reason, timestamp, timestamp);
-      this.store.run(`UPDATE project_tasks SET active_run_id=?, status='queued', revision=revision+1, updated_at=?
-        WHERE id=? AND revision=? AND status='stopping_for_reassign'`, op.run.id, timestamp, op.taskId, op.revision);
+      const setParts = ['active_run_id=?', "status='queued'", 'revision=revision+1', 'updated_at=?'];
+      const setValues: SQLInputValue[] = [op.run.id, timestamp];
+      if (op.assigneeKind !== undefined) { setParts.push('assignee_kind=?'); setValues.push(op.assigneeKind); }
+      if (op.assigneeId !== undefined) { setParts.push('assignee_id=?'); setValues.push(op.assigneeId); }
+      if (op.linkedSessionId !== undefined) { setParts.push('linked_session_id=?'); setValues.push(op.linkedSessionId); }
+      this.store.run(`UPDATE project_tasks SET ${setParts.join(', ')}
+        WHERE id=? AND revision=? AND status='stopping_for_reassign'`, ...setValues, op.taskId, op.revision);
       this.store.run(`INSERT INTO execution_outbox(id,run_id,request_id,payload_json,state,attempts,receipt_json,created_at,updated_at)
         VALUES(?,?,?,?,'pending',0,'{}',?,?)`, randomUUID(), op.run.id, op.outboxRequestId,
       JSON.stringify(op.payload), timestamp, timestamp);
@@ -748,32 +859,70 @@ export class ProjectControlRepository {
       this.store.run(`UPDATE execution_outbox SET state=?, last_error=?, receipt_json=?, updated_at=? WHERE id=?`,
         op.state, op.error ?? null, JSON.stringify(op.receipt ?? {}), timestamp, op.id);
       const item = this.outbox(op.id);
-      if (op.run) {
-        const columns: string[] = [];
-        const values: SQLInputValue[] = [];
-        const add = (column: string, value: SQLInputValue) => { columns.push(column + '=?'); values.push(value); };
-        if (op.run.sessionId !== undefined) add('session_id', op.run.sessionId);
-        if (op.run.turnId !== undefined) add('turn_id', op.run.turnId);
-        if (op.run.status !== undefined) add('status', op.run.status);
-        if (op.run.reason !== undefined) add('reason', op.run.reason);
-        if (op.run.worktreeId !== undefined) add('worktree_id', op.run.worktreeId);
-        if (op.run.worktreePath !== undefined) add('worktree_path', op.run.worktreePath);
-        if (op.run.baseSha !== undefined) add('base_sha', op.run.baseSha);
-        if (op.run.targetSha !== undefined) add('target_sha', op.run.targetSha);
-        add('updated_at', timestamp);
-        if (columns.length > 1) this.store.run(`UPDATE execution_runs SET ${columns.join(', ')} WHERE id=?`, ...values, item.runId);
+      const current = this.run(item.runId);
+      if (op.state === 'failed') {
+        // 失败状态与任务卡活跃指针清理必须在同一事务内原子完成。
+        if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          this.finishRun({
+            type: 'finishRun',
+            runId: item.runId,
+            status: 'failed',
+            reason: op.error ?? op.run?.reason ?? '执行启动失败',
+            ...(op.run?.sessionId ? { sessionId: op.run.sessionId } : {}),
+            eventMessage: op.eventMessage ?? (op.error ? `执行启动失败：${op.error}` : '执行启动失败'),
+          });
+        }
+        return;
       }
       if (op.state === 'ambiguous') {
-        this.store.run(`UPDATE execution_runs SET status='needs_review', reason=?, ended_at=?, updated_at=? WHERE id=?`,
-          op.error ?? '派发状态无法确认，已停止自动重试', timestamp, timestamp, item.runId);
-        const run = this.run(item.runId);
-        if (run.taskId) {
-          const result = this.store.run(`UPDATE project_tasks SET status='failed', active_run_id=NULL,
-            revision=revision+1, updated_at=? WHERE id=? AND active_run_id=?`,
-          timestamp, run.taskId, run.id);
-          if (Number(result.changes)) {
-            this.event(run.taskId, 'failed', '执行投递状态无法确认，已停止自动重试，请人工核对',
-              { runId: run.id });
+        if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          this.finishRun({
+            type: 'finishRun',
+            runId: item.runId,
+            status: 'needs_review',
+            reason: op.error ?? '派发状态无法确认，已停止自动重试',
+            eventMessage: op.eventMessage ?? '执行投递状态无法确认，已停止自动重试，请人工核对',
+          });
+        }
+        return;
+      }
+      if (op.run) {
+        // 第一步：仅补齐缺失的元数据字段，不修改终态、ended_at，也不覆写已有 turn_id / queue_item_id。
+        const metaColumns: string[] = [];
+        const metaValues: SQLInputValue[] = [];
+        const addMeta = (column: string, value: SQLInputValue) => {
+          metaColumns.push(column);
+          metaValues.push(value);
+        };
+        if (op.run.sessionId) addMeta('session_id=coalesce(session_id, ?)', op.run.sessionId);
+        if (op.run.turnId) addMeta('turn_id=coalesce(turn_id, ?)', op.run.turnId);
+        if (op.run.queueItemId) addMeta('queue_item_id=coalesce(queue_item_id, ?)', op.run.queueItemId);
+        if (op.run.worktreeId !== undefined) addMeta('worktree_id=?', op.run.worktreeId);
+        if (op.run.worktreePath !== undefined) addMeta('worktree_path=?', op.run.worktreePath);
+        if (op.run.baseSha !== undefined) addMeta('base_sha=?', op.run.baseSha);
+        if (op.run.targetSha !== undefined) addMeta('target_sha=?', op.run.targetSha);
+        if (metaColumns.length) {
+          metaColumns.push('updated_at=?');
+          metaValues.push(timestamp);
+          this.store.run(`UPDATE execution_runs SET ${metaColumns.join(', ')} WHERE id=?`, ...metaValues, item.runId);
+        }
+        // 第二步：仅在非终态时按单调条件推进状态，终态绝不能被迟到投递回执回退或覆盖。
+        if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          if (op.run.status === 'queued') {
+            this.store.run(`UPDATE execution_runs
+              SET status='queued', reason=coalesce(?, reason), updated_at=?
+              WHERE id=? AND status='pending'`,
+            op.run.reason ?? null, timestamp, item.runId);
+          } else if (op.run.status === 'running') {
+            const promoted = this.store.run(`UPDATE execution_runs
+              SET status='running', started_at=coalesce(started_at, ?), updated_at=?
+              WHERE id=? AND status IN ('pending','queued')`,
+            timestamp, timestamp, item.runId);
+            if (Number(promoted.changes) === 1 && current.taskId && current.trigger !== 'scheduled') {
+              this.store.run(`UPDATE project_tasks SET status='in_progress', revision=revision+1, updated_at=?
+                WHERE id=? AND active_run_id=? AND status='queued'`,
+              timestamp, current.taskId, item.runId);
+            }
           }
         }
       }
@@ -794,31 +943,195 @@ export class ProjectControlRepository {
     });
   }
 
+  /** 软件重启后对齐持久化轮次、队列与执行状态，释放挂起的活跃指针。 */
+  reconcileAfterRestart(): {
+    ambiguousOutbox: number;
+    reconciledRuns: number;
+    cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }>;
+  } {
+    const timestamp = now();
+    const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }> = [];
+    const seenWorktrees = new Set<string>();
+    const collectWorktree = (run: ExecutionRun) => {
+      if (run.worktreeEphemeral && run.worktreePath && !seenWorktrees.has(run.id)) {
+        seenWorktrees.add(run.id);
+        cleanupWorktrees.push({ runId: run.id, workspaceId: run.workspaceId, worktreePath: run.worktreePath });
+      }
+    };
+    const reconcileTurnState = (run: ExecutionRun): { status: ExecutionRunStatus; reason: string; eventMessage: string } => {
+      if (run.stopRequestedAt) {
+        return {
+          status: 'cancelled',
+          reason: run.reason || '应用重启前已请求停止，任务已取消',
+          eventMessage: '重启恢复确认停止意图，执行已取消',
+        };
+      }
+      if (run.turnId && run.sessionId) {
+        const terminalEvent = this.store.get<{ type: string; payloadJson: string }>(
+          `SELECT type, payload_json AS payloadJson FROM events
+           WHERE session_id=? AND type IN ('turn_completed', 'turn_error')
+             AND json_extract(payload_json, '$.turnId')=?
+           ORDER BY seq DESC LIMIT 1`,
+          run.sessionId, run.turnId,
+        );
+        if (terminalEvent) {
+          const payload = json<Record<string, unknown>>(terminalEvent.payloadJson, {});
+          if (terminalEvent.type === 'turn_completed') {
+            if (payload.finishReason === 'aborted') {
+              return { status: 'cancelled', reason: '应用重启前已取消', eventMessage: '应用重启前执行已取消' };
+            }
+            if (payload.stepLimitReached === true) {
+              return {
+                status: 'failed',
+                reason: '模型达到最大步数上限，任务未完成',
+                eventMessage: '重启恢复确认执行失败：模型达到最大步数上限',
+              };
+            }
+            const unfinishedTasks = this.store.get<{ count: number }>(
+              `SELECT count(*) AS count FROM agent_tasks
+               WHERE session_id=? AND parent_turn_id=? AND status IN ('queued', 'running')`,
+              run.sessionId, run.turnId,
+            )?.count ?? 0;
+            if (unfinishedTasks > 0) {
+              return {
+                status: 'interrupted',
+                reason: '应用重启时后台协作任务尚未完成，请核对后继续',
+                eventMessage: '应用重启时后台协作任务尚未完成，执行已中断',
+              };
+            }
+            if (payload.awaitingWorkers === true) {
+              const failedWorkers = this.store.get<{ count: number }>(
+                `SELECT count(*) AS count FROM agent_tasks
+                 WHERE session_id=? AND parent_turn_id=? AND status='failed'`,
+                run.sessionId, run.turnId,
+              )?.count ?? 0;
+              if (failedWorkers > 0) {
+                return {
+                  status: 'failed',
+                  reason: '后台协作者执行失败，任务未完成',
+                  eventMessage: '重启恢复确认执行失败：后台协作者未成功完成',
+                };
+              }
+            }
+            return { status: 'succeeded', reason: '重启恢复确认已完成', eventMessage: '重启恢复确认执行已完成，等待验收' };
+          }
+          if (payload.recoverable !== true) {
+            const message = typeof payload.message === 'string' && payload.message.trim()
+              ? payload.message : '执行失败';
+            return { status: 'failed', reason: message, eventMessage: `重启恢复确认执行失败：${message}` };
+          }
+        }
+        if (run.status === 'stopping_for_reassign') {
+          return {
+            status: 'failed',
+            reason: '应用重启，转派前原执行停止状态未完成，请核对后重新指派',
+            eventMessage: '应用重启，转派停止未完成',
+          };
+        }
+        return {
+          status: 'interrupted',
+          reason: '应用重启，本轮执行已中断',
+          eventMessage: '应用重启，本轮执行已中断',
+        };
+      }
+      return {
+        status: 'needs_review',
+        reason: '应用重启，执行缺少轮次绑定，已转人工核对',
+        eventMessage: '应用重启，执行缺少轮次绑定，请人工核对',
+      };
+    };
+
+    return this.store.transaction(() => {
+      const ambiguousRows = this.store.all<{ runId: string }>(
+        "SELECT run_id AS runId FROM execution_outbox WHERE state='dispatching'",
+      );
+      const ambiguousOutbox = this.recoverAmbiguousOutbox();
+      for (const row of ambiguousRows) {
+        try { collectWorktree(this.run(row.runId)); } catch { /* 忽略已删除记录 */ }
+      }
+      let reconciledRuns = 0;
+      const activeRows = this.store.all<{ id: string }>(
+        `SELECT id FROM execution_runs
+         WHERE status IN ('queued','running','waiting_approval','stopping_for_reassign')
+         ORDER BY created_at ASC`,
+      );
+      for (const row of activeRows) {
+        const run = this.run(row.id);
+        let outcome: { status: ExecutionRunStatus; reason: string; eventMessage: string } | undefined;
+        if (run.status === 'queued') {
+          const outbox = this.store.get<{ state: string }>(
+            'SELECT state FROM execution_outbox WHERE run_id=? ORDER BY created_at DESC LIMIT 1', run.id,
+          );
+          if (outbox?.state === 'pending') continue;
+          if (outbox?.state === 'dispatched' && run.sessionId) {
+            const queueRow = this.store.get<{ itemsJson: string }>(
+              'SELECT items_json AS itemsJson FROM session_queues WHERE session_id=?', run.sessionId,
+            );
+            const items = json<Array<{ id?: string; executionRunId?: string }>>(queueRow?.itemsJson, []);
+            const stillQueued = items.some(item =>
+              item.executionRunId === run.id || (Boolean(run.queueItemId) && item.id === run.queueItemId));
+            if (stillQueued) continue;
+          }
+          outcome = run.turnId
+            ? reconcileTurnState(run)
+            : {
+              status: 'needs_review',
+              reason: '应用重启，排队记录已丢失且无对应执行轮次，已转人工核对',
+              eventMessage: '应用重启，排队记录已丢失，请人工核对',
+            };
+        } else {
+          outcome = reconcileTurnState(run);
+        }
+        const wasStopping = run.status === 'stopping_for_reassign';
+        this.finishRun({
+          type: 'finishRun',
+          runId: run.id,
+          status: outcome.status,
+          reason: outcome.reason,
+          eventMessage: outcome.eventMessage,
+        });
+        if (wasStopping && run.taskId) {
+          const result = this.store.run(`UPDATE project_tasks SET status='failed', active_run_id=NULL,
+            revision=revision+1, updated_at=? WHERE id=? AND active_run_id=? AND status='stopping_for_reassign'`,
+          timestamp, run.taskId, run.id);
+          if (Number(result.changes)) {
+            this.event(run.taskId, 'failed', outcome.eventMessage, { runId: run.id });
+          }
+        }
+        collectWorktree(run);
+        reconciledRuns += 1;
+      }
+      return { ambiguousOutbox, reconciledRuns, cleanupWorktrees };
+    });
+  }
+
   finishRun(op: Extract<ProjectControlWriteOp, { type: 'finishRun' }>): ExecutionRun | undefined {
     const timestamp = now();
     this.store.transaction(() => {
       const current = this.run(op.runId);
-      if (['succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review'].includes(current.status)) return;
+      if (TERMINAL_RUN_STATUSES.has(current.status)) return;
       const columns: string[] = ['status=?', 'reason=?', 'updated_at=?'];
       const values: SQLInputValue[] = [op.status, op.reason ?? current.reason, timestamp];
       if (op.turnId) { columns.push('turn_id=?'); values.push(op.turnId); }
       if (op.sessionId) { columns.push('session_id=?'); values.push(op.sessionId); }
       if (op.evidenceRefs) { columns.push('evidence_refs_json=?'); values.push(JSON.stringify(op.evidenceRefs)); }
       if (op.status === 'running') columns.push('started_at=coalesce(started_at,?)'), values.push(timestamp);
-      if (['succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review'].includes(op.status)) {
+      if (TERMINAL_RUN_STATUSES.has(op.status)) {
         columns.push('ended_at=?'); values.push(timestamp);
       }
       this.store.run(`UPDATE execution_runs SET ${columns.join(', ')} WHERE id=?`, ...values, op.runId);
       if (current.taskId && current.trigger !== 'scheduled') {
         const taskStatus: ProjectTaskStatus | undefined = op.status === 'running' ? 'in_progress'
-          : op.status === 'succeeded' ? 'pending_acceptance'
-            : op.status === 'cancelled' ? 'cancelled'
-              : op.status === 'failed' || op.status === 'interrupted' || op.status === 'needs_review' ? 'failed'
-                : undefined;
+          : op.status === 'waiting_approval' ? 'waiting_approval'
+            : op.status === 'succeeded' ? 'pending_acceptance'
+              : op.status === 'cancelled' ? 'cancelled'
+                : op.status === 'failed' || op.status === 'interrupted' || op.status === 'needs_review' ? 'failed'
+                  : undefined;
         if (taskStatus) {
           const terminal = taskStatus === 'pending_acceptance' || taskStatus === 'cancelled' || taskStatus === 'failed';
+          // 转派等待旧执行退出期间，旧 Run 终态只能更新自身记录，不能覆写任务卡转派状态。
           const result = this.store.run(`UPDATE project_tasks SET status=?, active_run_id=?,
-            revision=revision+1, updated_at=? WHERE id=? AND active_run_id=?`,
+            revision=revision+1, updated_at=? WHERE id=? AND active_run_id=? AND status <> 'stopping_for_reassign'`,
           taskStatus, terminal ? null : op.runId, timestamp, current.taskId, op.runId);
           if (Number(result.changes) && op.eventMessage) {
             this.event(current.taskId, taskStatus === 'pending_acceptance' ? 'verification'
@@ -828,9 +1141,12 @@ export class ProjectControlRepository {
         }
       }
       if (op.status === 'succeeded' && current.updatesScheduleCursor && current.scheduleId && current.targetSha
-          && current.jobKind === 'incremental_review') {
+          && current.jobKind === 'incremental_review' && op.allowCursorAdvance === true) {
+        const expected = op.expectedCursor ?? null;
         this.store.run(`UPDATE bot_schedules SET last_successful_cursor=?, updated_at=?,
-          revision=revision+1 WHERE id=? AND enabled=1`, current.targetSha, timestamp, current.scheduleId);
+          revision=revision+1 WHERE id=? AND enabled=1
+          AND ((? IS NULL AND last_successful_cursor IS NULL) OR last_successful_cursor = ?)`,
+        current.targetSha, timestamp, current.scheduleId, expected, expected);
       }
     });
     return this.run(op.runId);
@@ -853,6 +1169,72 @@ export class ProjectControlRepository {
   clearWorktree(runId: string): ExecutionRun {
     this.store.run(`UPDATE execution_runs SET worktree_path=NULL, updated_at=? WHERE id=?`, now(), runId);
     return this.run(runId);
+  }
+
+  /** 持久化会话停止意图：避免主 Agent 结束后仅取消后台 Worker 时 Run 永久停留在 running。 */
+  markSessionStopRequested(sessionId: string, reason: string, turnId?: string): ExecutionRun[] {
+    const timestamp = now();
+    return this.store.transaction(() => {
+      const rows = turnId
+        ? this.store.all<{ id: string }>(
+          `SELECT id FROM execution_runs
+           WHERE session_id=? AND turn_id=? AND status IN ('running','waiting_approval')`,
+          sessionId, turnId,
+        )
+        : this.store.all<{ id: string }>(
+          `SELECT id FROM execution_runs
+           WHERE session_id=? AND turn_id IS NOT NULL AND status IN ('running','waiting_approval')`,
+          sessionId,
+        );
+      for (const row of rows) {
+        this.store.run(
+          `UPDATE execution_runs
+           SET stop_requested_at=coalesce(stop_requested_at, ?),
+               reason=coalesce(reason, ?),
+               updated_at=?
+           WHERE id=? AND status IN ('running','waiting_approval')`,
+          timestamp, reason, timestamp, row.id,
+        );
+      }
+      return rows.map(row => this.run(row.id));
+    });
+  }
+
+  stoppingRunsForSession(sessionId: string, turnId?: string): ExecutionRun[] {
+    const rows = turnId
+      ? this.store.all<{ id: string }>(
+        `SELECT id FROM execution_runs
+         WHERE session_id=? AND turn_id=? AND stop_requested_at IS NOT NULL
+           AND status IN ('running','waiting_approval')`,
+        sessionId, turnId,
+      )
+      : this.store.all<{ id: string }>(
+        `SELECT id FROM execution_runs
+         WHERE session_id=? AND stop_requested_at IS NOT NULL
+           AND status IN ('running','waiting_approval')`,
+        sessionId,
+      );
+    return rows.map(row => this.run(row.id));
+  }
+
+  /** 仅在 Run 尚未绑定轮次且仍处于 pending/queued 时原子取消，绝不触碰已启动或已终态的执行。 */
+  cancelQueuedRun(runId: string, reason: string): boolean {
+    return this.store.transaction(() => {
+      const current = this.store.get<{ turnId: string | null; status: ExecutionRunStatus }>(
+        'SELECT turn_id AS turnId, status FROM execution_runs WHERE id=?', runId,
+      );
+      if (!current || current.turnId !== null || (current.status !== 'pending' && current.status !== 'queued')) {
+        return false;
+      }
+      this.finishRun({
+        type: 'finishRun',
+        runId,
+        status: 'cancelled',
+        reason,
+        eventMessage: '任务已取消',
+      });
+      return true;
+    });
   }
 
   cancelIdleTask(taskId: string, expectedRevision: number, reason: string): ProjectTask {
