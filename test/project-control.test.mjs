@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
 import { ProjectControlRepository } from '../src/storage/project-control-repository.ts';
 import { ProjectControlService } from '../src/runtime/project-control.ts';
-import { buildMemoryContext } from '../src/runtime/memory-context.ts';
+import { buildBotIdentityContext, buildMemoryContext } from '../src/runtime/memory-context.ts';
 import { nextScheduleDue } from '../src/shared/project-control.ts';
 import { handleProjectControlRoutes } from '../src/runtime/routes/project-control-routes.ts';
 import { NativeAdapter } from '../src/runtime/harnesses/native-adapter.ts';
@@ -296,7 +297,7 @@ function makeService(t, opts = {}) {
   let active = opts.active ?? false;
   let abortOk = opts.abortOk ?? true;
   const service = new ProjectControlService({
-    home: ctx.workspace.rootPath,
+    home: opts.home ?? ctx.workspace.rootPath,
     store: ctx.store,
     agent: {
       isActive: () => active,
@@ -316,6 +317,8 @@ function makeService(t, opts = {}) {
     publish: () => {},
     isBusy: () => opts.busy ?? false,
     signal: controller.signal,
+    writer: opts.writer,
+    broadcast: opts.broadcast,
   });
   return {
     ...ctx, service, startedTurns,
@@ -520,7 +523,8 @@ test('triggerSchedule 在目标分支不存在时记录跳过并推进 nextDueAt
   const runs = repository.runs({ scheduleId: sched.id }).items;
   assert.equal(runs.length, 1);
   assert.equal(runs[0].status, 'skipped');
-  assert.match(runs[0].reason ?? '', /定时触发失败/);
+  assert.match(runs[0].reason ?? '', /无法解析目标引用/);
+  assert.equal(updated.lastSuccessfulCursor ?? null, null, '目标引用无法解析时绝不能推进游标');
 });
 
 test('回归 1（P1）：只读 Bot 关联普通会话强制继承 read_only，且禁止跨 Bot 或普通 Agent 错关 Bot 会话', async t => {
@@ -1867,4 +1871,610 @@ test('回归 19（P1）：模拟 Orchestrator 先发 task_completed 再微任务
   assert.equal(ctx.repository.taskDetail(taskOk.id).status, 'pending_acceptance');
   assert.equal(ctx.repository.run(runFail.id).status, 'failed');
   assert.equal(ctx.repository.taskDetail(taskFail.id).status, 'failed');
+});
+
+test('内置引擎使用冻结工作树 cwd，replyTo 结构化持久化且引用模板不污染用户正文', { timeout: 20_000 }, async t => {
+  const { MockLanguageModelV3, simulateReadableStream } = await import('ai/test');
+  const { AgentLoop } = await import('../src/runtime/agent-loop.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { resolveDefaultMaxOutputTokens } = await import('../src/runtime/models.ts');
+  const { store, workspace } = setup(t);
+  const worktree = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-frozen-wt-')));
+  t.after(() => rmSync(worktree, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  writeFileSync(join(worktree, 'only-in-worktree.txt'), 'frozen-version-content');
+  store.togglePlugin('coding-essentials', true);
+  const usage = { inputTokens: { total: 10 }, outputTokens: { total: 5 } };
+  const toolResponse = () => ({ stream: simulateReadableStream({ chunks: [
+    { type: 'tool-call', toolCallId: 'call-read', toolName: 'read_file',
+      input: JSON.stringify({ path: 'only-in-worktree.txt', startLine: 1, endLine: 5 }) },
+    { type: 'finish', finishReason: { unified: 'tool-calls' }, usage },
+  ] }) });
+  const textResponse = () => ({ stream: simulateReadableStream({ chunks: [
+    { type: 'text-start', id: 't' }, { type: 'text-delta', id: 't', delta: '完成' }, { type: 'text-end', id: 't' },
+    { type: 'finish', finishReason: { unified: 'stop' }, usage },
+  ] }) });
+  const model = new MockLanguageModelV3({ doStream: [toolResponse(), textResponse(), textResponse()] });
+  const events = [];
+  const agent = new AgentLoop(store, new Snapshots(store, workspace.rootPath), {
+    select: () => ({ id: model.modelId, provider: { apiType: 'openai-compatible' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    utility: selection => selection,
+    connect: () => model,
+  }, (type, data) => events.push({ type, data }));
+  t.after(async () => { await agent.close(); });
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'standard', scene: 'coding' });
+  const waitTurn = async (before) => {
+    for (let attempt = 0; attempt < 500; attempt++) {
+      const ended = events.slice(before).find(event => event.type === 'turn_completed' || event.type === 'turn_error');
+      if (ended) {
+        assert.equal(ended.type, 'turn_completed', JSON.stringify(ended.data));
+        return events.slice(before);
+      }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  const firstStart = events.length;
+  agent.start(session.id, { content: '读一下冻结版本' }, { cwd: worktree });
+  const first = await waitTurn(firstStart);
+  const toolResult = first.find(event => event.type === 'tool_result' && event.data.callId === 'call-read');
+  assert.equal(toolResult?.data.ok, true, JSON.stringify(toolResult?.data));
+  assert.match(JSON.stringify(toolResult?.data.output), /frozen-version-content/u,
+    '内置引擎必须从传入的隔离工作树读取，而不是原工作区');
+
+  const replyTo = { messageId: 'msg-1', role: 'assistant', excerpt: '旧结论', createdAt: new Date().toISOString() };
+  const secondStart = events.length;
+  agent.start(session.id, { content: '继续审查' }, { replyTo, replyContext: '以下是引用上下文：\n<quoted-message>旧结论</quoted-message>\n\n' });
+  const second = await waitTurn(secondStart);
+  assert.ok(second.length > 0, '第二轮应有事件');
+  const userMessage = store.events(session.id).filter(event => event.type === 'user_message').at(-1);
+  assert.equal(userMessage?.payload.content, '继续审查', '数据库与界面中的用户正文必须保持纯净');
+  assert.equal(userMessage?.payload.replyTo?.messageId, 'msg-1');
+  assert.doesNotMatch(String(userMessage?.payload.content), /<quoted-message>/u);
+  const lastPrompt = JSON.stringify(model.doStreamCalls.at(-1).prompt);
+  assert.match(lastPrompt, /<quoted-message>旧结论<\/quoted-message>/u, '发给模型的输入必须包含引用上下文');
+  assert.match(lastPrompt, /继续审查/u);
+});
+
+test('createExecution 与计划推进同事务：修订冲突整笔回滚，游标保持 NULL 而非空串', t => {
+  const { repository, workspace } = setup(t);
+  const bot = repository.createBot(crypto.randomUUID(), {
+    name: '原子计划', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    collaborationMode: 'single', allowedHarnesses: ['creaone-native'],
+  });
+  const schedule = repository.createSchedule(crypto.randomUUID(), bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查', targetRef: 'main',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  assert.equal(schedule.lastSuccessfulCursor, null);
+  const run = runFor({
+    botId: bot.id, scheduleId: schedule.id, workspaceId: workspace.id,
+    jobKind: 'incremental_review', updatesScheduleCursor: true,
+  });
+  assert.throws(() => repository.createExecution({
+    type: 'createExecution', run, outboxRequestId: 'atomic-conflict', payload: { prompt: '审查' },
+    advanceSchedule: {
+      scheduleId: schedule.id, expectedRevision: schedule.revision + 1,
+      cursor: null, nextDueAt: '2030-01-01T00:00:00.000Z',
+    },
+  }), /定时计划已变化/);
+  assert.equal(repository.runs({ scheduleId: schedule.id }).items.length, 0, '冲突必须整笔回滚，不残留 Run');
+  assert.equal(repository.outboxByRequest('atomic-conflict'), undefined, '冲突必须整笔回滚，不残留 Outbox');
+  assert.equal(repository.schedule(schedule.id).nextDueAt, schedule.nextDueAt);
+  assert.equal(repository.schedule(schedule.id).lastSuccessfulCursor, null, '未建立游标必须保持 SQL NULL');
+
+  const committed = repository.createExecution({
+    type: 'createExecution', run, outboxRequestId: 'atomic-ok', payload: { prompt: '审查' },
+    advanceSchedule: {
+      scheduleId: schedule.id, expectedRevision: schedule.revision,
+      cursor: null, nextDueAt: '2030-01-01T00:00:00.000Z',
+    },
+  });
+  assert.ok(committed.id);
+  assert.equal(repository.schedule(schedule.id).lastSuccessfulCursor, null);
+  assert.equal(repository.schedule(schedule.id).nextDueAt, '2030-01-01T00:00:00.000Z');
+});
+
+test('runScheduleNow 对非 HEAD 分支做隔离审查：创建 detached worktree、注入 base..target 摘要且不推进游标', async t => {
+  const { store, repository, workspace } = setup(t);
+  const appHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-app-home-')));
+  t.after(() => rmSync(appHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const repo = realpathSync.native(workspace.rootPath);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const startedTurns = [];
+  const service = new ProjectControlService({
+    home: appHome,
+    store,
+    agent: {
+      isActive: () => false,
+      hasBackgroundTasks: () => false,
+      abort: async () => {},
+      start: (sessionId, message) => {
+        const turnId = 'turn-' + (startedTurns.length + 1);
+        startedTurns.push({ sessionId, message, turnId });
+        return { turnId, ready: Promise.resolve() };
+      },
+    },
+    queues: { get: () => ({ items: [], revision: 1, paused: null }), add: () => ({ revision: 2, paused: null }) },
+    registry: fakeRegistry(),
+    publish: () => {},
+    isBusy: () => false,
+    signal: controller.signal,
+  });
+  const gitSync = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  gitSync(['init', '-b', 'main']);
+  gitSync(['config', 'user.email', 'test@example.com']);
+  gitSync(['config', 'user.name', 'Test']);
+  writeFileSync(join(repo, 'a.txt'), 'base\n');
+  gitSync(['add', 'a.txt']);
+  gitSync(['commit', '-m', 'base commit']);
+  const baseSha = gitSync(['rev-parse', 'HEAD']);
+  gitSync(['checkout', '-b', 'feature']);
+  writeFileSync(join(repo, 'b.txt'), 'feature change\n');
+  gitSync(['add', 'b.txt']);
+  gitSync(['commit', '-m', 'feature change']);
+  const featureSha = gitSync(['rev-parse', 'HEAD']);
+  gitSync(['checkout', 'main']);
+
+  const bot = await service.createBot({
+    name: '分支审查', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '请审查这段变更', targetRef: 'feature',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  repository.advanceSchedule(schedule.id, schedule.revision, baseSha, '2030-01-01T00:00:00.000Z');
+  const run = await service.runScheduleNow(schedule.id);
+  assert.equal(run.trigger, 'scheduled');
+  assert.equal(run.configSnapshot.manual, true);
+  assert.equal(run.updatesScheduleCursor, false);
+  assert.equal(run.baseSha, baseSha);
+  assert.equal(run.targetSha, featureSha);
+  assert.ok(run.worktreePath && existsSync(run.worktreePath), '非 HEAD 目标必须创建隔离工作树');
+  assert.equal(gitSync(['-C', run.worktreePath, 'rev-parse', 'HEAD']), featureSha);
+  assert.equal(repository.schedule(schedule.id).lastSuccessfulCursor, baseSha, '手动运行不得推进计划游标');
+  assert.equal(startedTurns.length, 1);
+  const prompt = startedTurns[0].message.content;
+  assert.match(prompt, /手动立即运行/u);
+  assert.match(prompt, new RegExp(baseSha, 'u'));
+  assert.match(prompt, new RegExp(featureSha, 'u'));
+  assert.match(prompt, /feature change/u, '必须注入提交摘要');
+  assert.match(prompt, /b\.txt/u, '必须注入 diff stat');
+  assert.match(prompt, /全程只读/u);
+});
+
+test('Git 拉取失败与目标分支历史重写：明确跳过、不误报最新代码且不推进游标', async t => {
+  const { service, repository, store, workspace } = makeService(t);
+  const repo = workspace.rootPath;
+  const gitSync = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  gitSync(['init', '-b', 'main']);
+  gitSync(['config', 'user.email', 'test@example.com']);
+  gitSync(['config', 'user.name', 'Test']);
+  gitSync(['commit', '--allow-empty', '-m', 'init']);
+  const baseSha = gitSync(['rev-parse', 'HEAD']);
+  const bot = await service.createBot({
+    name: 'Git守门', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+
+  // 1) fetchBeforeRun + 不可达远端：拉取失败必须跳过，游标保持原值。
+  gitSync(['remote', 'add', 'origin', join(workspace.rootPath, 'missing-remote')]);
+  const fetchSchedule = await service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查', targetRef: 'origin/main',
+    fetchBeforeRun: true, timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  repository.advanceSchedule(fetchSchedule.id, fetchSchedule.revision, baseSha, '2026-12-23T00:00:00.000Z');
+  store.run('UPDATE bot_schedules SET next_due_at=? WHERE id=?', '2026-12-23T00:00:00.000Z', fetchSchedule.id);
+  await service.runDueSchedules();
+  const fetchSkipped = repository.runs({ scheduleId: fetchSchedule.id }).items;
+  assert.equal(fetchSkipped.length, 1);
+  assert.equal(fetchSkipped[0].status, 'skipped');
+  assert.match(fetchSkipped[0].reason ?? '', /Git 拉取失败/u);
+  assert.equal(repository.schedule(fetchSchedule.id).lastSuccessfulCursor, baseSha);
+
+  // 2) 历史重写：游标不在目标提交的祖先链上，必须跳过并保留游标等待用户重置。
+  gitSync(['checkout', '--orphan', 'rewritten']);
+  gitSync(['commit', '--allow-empty', '-m', 'rewritten history']);
+  const rewrittenSha = gitSync(['rev-parse', 'HEAD']);
+  gitSync(['checkout', 'main']);
+  const rewriteSchedule = await service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查', targetRef: 'main',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  repository.advanceSchedule(rewriteSchedule.id, rewriteSchedule.revision, rewrittenSha, '2026-12-23T00:00:00.000Z');
+  store.run('UPDATE bot_schedules SET next_due_at=? WHERE id=?', '2026-12-23T00:00:00.000Z', rewriteSchedule.id);
+  await service.runDueSchedules();
+  const rewriteSkipped = repository.runs({ scheduleId: rewriteSchedule.id }).items;
+  assert.equal(rewriteSkipped.length, 1);
+  assert.equal(rewriteSkipped[0].status, 'skipped');
+  assert.match(rewriteSkipped[0].reason ?? '', /历史已被重写/u);
+  assert.equal(repository.schedule(rewriteSchedule.id).lastSuccessfulCursor, rewrittenSha, '历史重写不得自动推进游标');
+});
+
+test('Bot purpose 注入身份上下文；Bot 会话继承默认模型/思考/技能，协同快照按 single 与授权池单调收紧', async t => {
+  const { service, store, repository, workspace } = makeService(t);
+  const bot = await service.createBot({
+    name: '守护一号', purpose: '持续审查 main 分支并给出可核验证据', workspaceId: workspace.id,
+    preferredHarnessId: 'creaone-native', allowedHarnesses: ['creaone-native'],
+    permissionCap: 'read_only', collaborationMode: 'single', maxConcurrency: 2,
+    modelId: 'm-bot', modelSource: 'native', reasoning: 'high', skillIds: ['skill-bot'],
+  });
+  const identity = buildBotIdentityContext(store, workspace.id, bot.id);
+  assert.match(identity, /守护一号/u);
+  assert.match(identity, /只读保护/u);
+  assert.match(identity, /持续审查 main 分支/u);
+  assert.ok(Buffer.byteLength(identity, 'utf8') <= 2048);
+
+  const session = await service.openBotChat(bot.id);
+  const captured = [];
+  const fakeNative = {
+    id: 'creaone-native',
+    capabilities: { enforcedReadOnly: true, canBeMaster: true, canInjectMcp: true, supportsSteering: true },
+    loop: { isActive: () => false, usage: undefined },
+    select: (_providerId, modelId) => ({
+      id: modelId || 'm-default',
+    provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://localhost',
+        reasoningModels: { 'm-bot': { levels: ['low', 'medium', 'high'] } } },
+    }),
+    contextWindow: () => 32000,
+    run(request, _callbacks, options) {
+      captured.push({ request, options });
+      options?.onAccept?.({ turnId: request.turnId, content: request.input.content, attachedFiles: [], attachments: [] });
+      return Promise.resolve();
+    },
+  };
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const router = new SessionRouter({
+    store,
+    native: fakeNative,
+    registry: {
+      has: id => id === 'creaone-native',
+      get: () => fakeNative,
+      cachedInfo: () => ({ id: 'creaone-native', available: true, capabilities: fakeNative.capabilities }),
+      modelContextWindow: () => ({ modelId: 'm-bot', tokens: 32000 }),
+    },
+    checkpoints: { captureBefore: async () => undefined, captureAfter: async () => undefined, coversPath: () => false },
+    snapshots: { trackCheckpoint: () => () => {}, settleCheckpoint: () => {}, watchExternal: () => ({ dispose() {} }) },
+    gate: { pending: () => false, wait: async () => true },
+    publish: () => {},
+    orchestrator: {},
+  });
+  const started = router.start(session.id, { content: '开始审查' });
+  await started.ready;
+  assert.equal(captured.length, 1);
+  const { request, options } = captured[0];
+  assert.equal(request.input.modelId, 'm-bot');
+  assert.equal(request.input.reasoning, 'high');
+  assert.ok(request.input.skillIds.includes('skill-bot'));
+  assert.equal(options.orchestration.context.collaborationMode, 'single');
+  assert.deepEqual(options.orchestration.context.allowedHarnesses, ['creaone-native']);
+  assert.equal(options.orchestration.context.botId, bot.id);
+  assert.equal(options.orchestration.context.workspaceRoot, workspace.rootPath);
+
+  // 授权引擎池为空（显式 []）不是“无限制”：Bot 会话直接拒绝启动。
+  const emptyBot = await service.createBot({
+    name: '空池Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: [], permissionCap: 'standard',
+  });
+  const emptySession = await service.openBotChat(emptyBot.id);
+  assert.throws(() => router.start(emptySession.id, { content: '禁止派单' }), /未授权任何引擎/);
+  // 库表迁移语义：历史 'manual' 收敛为 'single'，空字符串游标清洗为 NULL。
+  assert.equal(repository.bot(bot.id).collaborationMode, 'single');
+});
+
+test('OrchestratorEngine.dispatchTask 强制校验 Bot 授权引擎池：空数组表示一个都不允许', async t => {
+  const { store, workspace } = setup(t);
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'standard' });
+  const workerCwds = [];
+  const native = {
+    id: 'creaone-native', capabilities: { enforcedReadOnly: true, canBeMaster: true },
+    async run(request) { workerCwds.push(request.cwd); },
+  };
+  const engine = new OrchestratorEngine({
+    home: workspace.rootPath,
+    store,
+    publish: () => {},
+    registry: {
+      has: id => id === 'creaone-native' || id === 'codex',
+      get: id => id === 'creaone-native' ? native
+        : { id, capabilities: { enforcedReadOnly: true } },
+      cachedInfo: id => ({ id, available: true, capabilities: id === 'creaone-native'
+        ? native.capabilities : { enforcedReadOnly: true } }),
+    },
+    isMasterActive: () => true,
+  });
+  t.after(() => engine.close().catch(() => {}));
+  const base = { sessionId: session.id, turnId: 'turn-guard', masterHarness: 'creaone-native', depth: 0 };
+  assert.throws(() => engine.dispatchTask({ ...base, permissionCap: 'read_only', allowedHarnesses: ['creaone-native'] },
+    { workerHarness: 'codex', role: 'r', taskPrompt: 'p', mode: 'read_only' }), /授权协同池/u);
+  assert.throws(() => engine.dispatchTask({ ...base, allowedHarnesses: [] },
+    { workerHarness: 'creaone-native', role: 'r', taskPrompt: 'p', mode: 'read_only' }), /未授权任何引擎/u);
+  // 冻结工作目录贯穿 Worker：传入隔离目录时以它为根，而不是原工作空间根。
+  const frozen = join(workspace.rootPath, 'frozen-review');
+  mkdirSync(frozen, { recursive: true });
+  const task = engine.dispatchTask({ ...base, turnId: 'turn-frozen', permissionCap: 'read_only',
+    allowedHarnesses: ['creaone-native'], workspaceRoot: frozen },
+  { workerHarness: 'creaone-native', role: 'r', taskPrompt: 'p', mode: 'read_only' });
+  assert.ok(task.id);
+  for (let attempt = 0; attempt < 200 && workerCwds.length === 0; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(workerCwds[0], frozen, '冻结审查目录必须贯穿主 Agent 与所有 Worker');
+});
+
+test('maxConcurrency Bot 级限流原子预留额度：第 2 个 Run 保持 pending，第 1 个终态后自动唤醒', async t => {
+  const { service, repository, workspace, startedTurns } = makeService(t);
+  const bot = await service.createBot({
+    name: '限流Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 1,
+  });
+  const taskA = await service.createTask({ workspaceId: workspace.id, title: '任务A' });
+  const assignedA = await service.assignTask(taskA.id, {
+    requestId: 'limit-a', expectedRevision: taskA.revision, assigneeKind: 'bot', assigneeId: bot.id,
+  });
+  assert.equal(startedTurns.length, 1);
+  const taskB = await service.createTask({ workspaceId: workspace.id, title: '任务B' });
+  const assignedB = await service.assignTask(taskB.id, {
+    requestId: 'limit-b', expectedRevision: taskB.revision, assigneeKind: 'bot', assigneeId: bot.id,
+  });
+  assert.equal(repository.run(assignedB.activeRunId).status, 'pending', '额度不足时保持 pending 而不是失败');
+  assert.equal(repository.pendingOutbox().length, 1, 'Outbox 保持 pending 等待额度释放');
+  assert.equal(startedTurns.length, 1);
+
+  await service.reconcileTurn(startedTurns[0].turnId, 'succeeded');
+  for (let attempt = 0; attempt < 200 && startedTurns.length < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(startedTurns.length, 2, '第 1 个 Run 终态后必须自动唤醒第 2 个待投递执行');
+  assert.equal(repository.run(assignedA.activeRunId).status, 'succeeded');
+  assert.equal(repository.run(assignedB.activeRunId).status, 'running');
+});
+
+test('requestBackgroundStop 与 reconcileTurn 的 markSessionStopRequested 统一经 DatabaseWriter 单通道写入', async t => {
+  const ops = [];
+  let repoRef;
+  const writer = { run: async op => { ops.push(op); return repoRef.execute(op); } };
+  const { service, repository, store, workspace } = makeService(t, { active: true, writer });
+  repoRef = repository;
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'standard' });
+  const run = runFor({ workspaceId: workspace.id, sessionId: session.id });
+  createRun(repository, run, 'writer-1');
+  repository.finishRun({ type: 'finishRun', runId: run.id, status: 'running', turnId: 'turn-writer', sessionId: session.id });
+  service.requestBackgroundStop(session.id, true, 'turn-writer');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(ops.some(op => op.type === 'markSessionStopRequested'), '停止意图必须经 DatabaseWriter 写入');
+  await service.reconcileTurn('turn-writer', 'cancelled', '用户停止');
+  const opsAfterFirst = ops.filter(op => op.type === 'markSessionStopRequested').length;
+  const secondRun = runFor({ workspaceId: workspace.id, sessionId: session.id });
+  createRun(repository, secondRun, 'writer-2');
+  repository.finishRun({ type: 'finishRun', runId: secondRun.id, status: 'running', turnId: 'turn-writer-2', sessionId: session.id });
+  await service.reconcileTurn('turn-writer-2', 'cancelled', '用户停止');
+  assert.ok(ops.filter(op => op.type === 'markSessionStopRequested').length > opsAfterFirst,
+    '主轮仍活跃时的取消也必须经 DatabaseWriter');
+});
+
+test('SSE project_control_updated 广播覆盖 Bot/计划/记忆/任务/Run 的创建、更新、归档与删除', async t => {
+  const events = [];
+  const { service, workspace, startedTurns } = makeService(t, { broadcast: payload => events.push(payload) });
+  const pairs = () => events.map(event => `${event.entity}:${event.action}`);
+  const bot = await service.createBot({
+    name: '广播Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 2,
+  });
+  await service.updateBot(bot.id, { purpose: '长期职责' });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'weekly_report', enabled: false, prompt: '周报', timezone: 'Asia/Shanghai',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  await service.updateSchedule(schedule.id, { resetCursor: true }, bot.id);
+  await service.deleteSchedule(schedule.id, bot.id);
+  const memory = await service.createBotMemory(bot.id, {
+    workspaceId: workspace.id, kind: 'rule', title: '规则', content: '内容',
+  });
+  await service.updateBotMemory(memory.id, { title: '规则2' }, bot.id);
+  await service.deleteBotMemory(memory.id, bot.id);
+  const task = await service.createTask({ workspaceId: workspace.id, title: '任务' });
+  await service.updateTask(task.id, { description: '更新描述' }, task.revision);
+  const fresh = await service.task(task.id);
+  const assigned = await service.assignTask(task.id, {
+    requestId: 'broadcast-1', expectedRevision: fresh.revision, assigneeKind: 'agent', assigneeId: 'creaone-native',
+    harnessId: 'creaone-native',
+  });
+  assert.equal(startedTurns.length, 1);
+  await service.reconcileTurn(startedTurns[0].turnId, 'succeeded');
+  const afterRun = await service.task(task.id);
+  await service.archiveTask(task.id, afterRun.revision);
+  await service.archiveBot(bot.id);
+
+  for (const expected of [
+    'bot:created', 'bot:updated', 'bot:archived',
+    'schedule:created', 'schedule:updated', 'schedule:deleted',
+    'memory:created', 'memory:updated', 'memory:deleted',
+    'task:created', 'task:updated', 'task:archived',
+    'run:created', 'run:status_changed',
+  ]) {
+    assert.ok(pairs().includes(expected), `缺少 SSE 广播 ${expected}（实际：${pairs().join(', ')}）`);
+  }
+  assert.equal(assigned.id, task.id);
+});
+
+test('管理闭环：归档 Bot 活跃时 40901、成功后暂停定时；删除记忆/计划校验归属；execution-runs 按 sessionId 精确过滤', async t => {
+  const { service, repository, store, workspace, startedTurns } = makeService(t);
+  const bot = await service.createBot({
+    name: '管理Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 2,
+  });
+  const otherBot = await service.createBot({
+    name: '另一个Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'],
+  });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'weekly_report', enabled: true, prompt: '周报', timezone: 'Asia/Shanghai',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  const memory = await service.createBotMemory(bot.id, {
+    workspaceId: workspace.id, kind: 'rule', title: '规则', content: '内容',
+  });
+  const task = await service.createTask({ workspaceId: workspace.id, title: '活跃任务' });
+  const assigned = await service.assignTask(task.id, {
+    requestId: 'manage-1', expectedRevision: task.revision, assigneeKind: 'bot', assigneeId: bot.id,
+  });
+  const scheduleRun = await service.runScheduleNow(schedule.id);
+  await assert.rejects(() => service.archiveBot(bot.id), /活跃执行/u);
+  await assert.rejects(() => service.deleteSchedule(schedule.id, bot.id), /活跃执行/u);
+  await service.reconcileTurn(startedTurns[0].turnId, 'succeeded');
+  await service.reconcileTurn(startedTurns[1].turnId, 'succeeded');
+  assert.ok(scheduleRun.id);
+
+  const callRoute = async (urlPath, method, resource, id, action, nested, body, count = 1) => {
+    const req = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []);
+    req.method = method;
+    req.headers = { 'content-type': 'application/json' };
+    let payload;
+    const res = { statusCode: 200, setHeader() {}, writeHead(code) { this.statusCode = code; }, end(chunk) { if (chunk) payload = chunk; } };
+    await handleProjectControlRoutes({
+      req, res, url: new URL('http://localhost' + urlPath), method, resource, id, action, nested,
+      operation: undefined, count, projectControl: service,
+    });
+    return payload ? JSON.parse(String(payload)).data : undefined;
+  };
+  const page = await callRoute(`/execution-runs?sessionId=${assigned.linkedSessionId}&limit=10`, 'GET', 'execution-runs', undefined, undefined, undefined, undefined);
+  assert.ok(page.items.length >= 1);
+  assert.ok(page.items.every(run => run.sessionId === assigned.linkedSessionId), '必须按 sessionId 精确过滤');
+  await assert.rejects(() => service.deleteBotMemory(memory.id, otherBot.id), /不存在/u);
+  await service.deleteBotMemory(memory.id, bot.id);
+  await service.deleteSchedule(schedule.id, bot.id);
+  const archivedTask = await callRoute(`/project-tasks/${task.id}/archive`, 'POST', 'project-tasks', task.id, 'archive',
+    undefined, { expectedRevision: (await service.task(task.id)).revision }, 3);
+  assert.ok(archivedTask.archivedAt);
+  assert.equal((await service.tasks({ workspaceId: workspace.id })).items.some(item => item.id === task.id), false);
+  const keepSchedule = await service.createSchedule(bot.id, {
+    jobKind: 'weekly_report', enabled: true, prompt: '归档后应暂停', timezone: 'Asia/Shanghai',
+    rule: { scheduleType: 'daily', time: '10:00' },
+  });
+  const archived = await callRoute(`/bots/${bot.id}/archive`, 'POST', 'bots', bot.id, 'archive',
+    undefined, { expectedRevision: (await service.bot(bot.id)).revision }, 3);
+  assert.ok(archived.archivedAt);
+  const archivedSchedules = store.all('SELECT id, enabled FROM bot_schedules WHERE bot_id=?', bot.id);
+  assert.deepEqual(archivedSchedules.map(row => row.id), [keepSchedule.id]);
+  assert.ok(archivedSchedules.every(row => Number(row.enabled) === 0), '归档 Bot 后其计划必须暂停');
+  assert.equal((await service.bots(workspace.id)).some(item => item.id === bot.id), false, '归档 Bot 不出现在列表');
+});
+
+test('增量审查目标恰为当前干净 HEAD 时仍创建 detached worktree 固定提交，不随主工作区后续提交漂移', async t => {
+  const appHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-app-home-')));
+  t.after(() => rmSync(appHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const { service, repository, workspace } = makeService(t, { home: appHome });
+  const repo = realpathSync.native(workspace.rootPath);
+  const gitSync = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  gitSync(['init', '-b', 'main']);
+  gitSync(['config', 'user.email', 'test@example.com']);
+  gitSync(['config', 'user.name', 'Test']);
+  writeFileSync(join(repo, 'a.txt'), 'one\n');
+  gitSync(['add', 'a.txt']);
+  gitSync(['commit', '-m', 'one']);
+  const baseSha = gitSync(['rev-parse', 'HEAD']);
+  writeFileSync(join(repo, 'a.txt'), 'two\n');
+  gitSync(['add', 'a.txt']);
+  gitSync(['commit', '-m', 'two']);
+  const targetSha = gitSync(['rev-parse', 'HEAD']);
+  const bot = await service.createBot({
+    name: 'HEAD冻结', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查最新提交', targetRef: 'main',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  repository.advanceSchedule(schedule.id, schedule.revision, baseSha, '2030-01-01T00:00:00.000Z');
+  const run = await service.runScheduleNow(schedule.id);
+  assert.equal(run.targetSha, targetSha);
+  assert.ok(run.worktreePath && existsSync(run.worktreePath), '目标等于当前 HEAD 且工作区干净时也必须使用隔离 worktree');
+  assert.notEqual(realpathSync(run.worktreePath), repo);
+  assert.equal(gitSync(['-C', run.worktreePath, 'rev-parse', 'HEAD']), targetSha);
+
+  writeFileSync(join(repo, 'a.txt'), 'three\n');
+  gitSync(['add', 'a.txt']);
+  gitSync(['commit', '-m', 'three']);
+  assert.equal(gitSync(['-C', run.worktreePath, 'rev-parse', 'HEAD']), targetSha,
+    '主工作区继续提交后，已创建的审查 worktree 仍停在冻结提交');
+});
+
+test('手动立即运行遇到历史重写：40901 拒绝、不创建 Run、不推进游标', async t => {
+  const { service, repository, store, workspace } = makeService(t);
+  const repo = workspace.rootPath;
+  const gitSync = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  gitSync(['init', '-b', 'main']);
+  gitSync(['config', 'user.email', 'test@example.com']);
+  gitSync(['config', 'user.name', 'Test']);
+  gitSync(['commit', '--allow-empty', '-m', 'init']);
+  gitSync(['checkout', '--orphan', 'rewritten']);
+  gitSync(['commit', '--allow-empty', '-m', 'rewritten']);
+  const orphanSha = gitSync(['rev-parse', 'HEAD']);
+  gitSync(['checkout', 'main']);
+  const bot = await service.createBot({
+    name: '手动重写守门', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查', targetRef: 'main',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  repository.advanceSchedule(schedule.id, schedule.revision, orphanSha, '2030-01-01T00:00:00.000Z');
+  await assert.rejects(() => service.runScheduleNow(schedule.id), error => {
+    assert.equal(error.code, 40901);
+    assert.match(error.message, /历史已被重写/u);
+    return true;
+  });
+  assert.equal(repository.runs({ scheduleId: schedule.id }).items.length, 0, '历史重写时不得创建手工 Run');
+  assert.equal(repository.schedule(schedule.id).lastSuccessfulCursor, orphanSha, '拒绝派发后游标保持原值');
+});
+
+test('Bot 会话创建时即写入 Bot 默认模型、供应商与模型来源', async t => {
+  const { service, store, workspace } = makeService(t);
+  const bot = await service.createBot({
+    name: '模型默认', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+    modelId: 'm-bot', providerId: 'p-bot', modelSource: 'native',
+  });
+  const session = await service.openBotChat(bot.id);
+  const stored = store.session(session.id);
+  assert.equal(stored.activeModel, 'm-bot');
+  assert.equal(stored.activeProvider, 'p-bot');
+  assert.equal(stored.activeModelSource, 'native');
+});
+
+test('旧库迁移：collaboration_mode manual 收敛为 single，空字符串游标恢复为 NULL', t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-project-control-migrate-')));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  let botId;
+  let scheduleId;
+  {
+    const store = new Store(home);
+    const repository = new ProjectControlRepository(store);
+    const workspace = store.createWorkspace({ name: 'legacy', kind: 'coding', rootPath: home });
+    const bot = repository.createBot(crypto.randomUUID(), {
+      name: '旧库 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+      allowedHarnesses: ['creaone-native'], collaborationMode: 'single',
+    });
+    botId = bot.id;
+    const schedule = repository.createSchedule(crypto.randomUUID(), bot.id, {
+      jobKind: 'incremental_review', enabled: true, prompt: '审查', timezone: 'Asia/Shanghai',
+      rule: { scheduleType: 'daily', time: '03:00' },
+    });
+    scheduleId = schedule.id;
+    store.run("UPDATE bot_profiles SET collaboration_mode='manual' WHERE id=?", botId);
+    store.run("UPDATE bot_schedules SET last_successful_cursor='' WHERE id=?", scheduleId);
+    store.close();
+  }
+  const reopened = new Store(home);
+  t.after(() => reopened.close());
+  const repository = new ProjectControlRepository(reopened);
+  assert.equal(repository.bot(botId).collaborationMode, 'single');
+  const row = reopened.get('SELECT last_successful_cursor AS cursor FROM bot_schedules WHERE id=?', scheduleId);
+  assert.equal(row.cursor, null);
 });

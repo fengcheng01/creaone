@@ -443,7 +443,8 @@ export const ChatStage: React.FC = () => {
       if (cancelled) return;
       setBoundBot(bot);
       if (!bot) { setBoundBotTaskId(null); return; }
-      void apiClient.executionRuns({ botId: bot.id, limit: 10 }).then(page => {
+      // 精确按当前会话查询绑定的执行记录，避免跳到同 Bot 其他会话的任务卡。
+      void apiClient.executionRuns({ sessionId: activeSession.id, limit: 10 }).then(page => {
         if (!cancelled) setBoundBotTaskId(page.items.find(run => run.taskId)?.taskId ?? null);
       }).catch(() => { if (!cancelled) setBoundBotTaskId(null); });
     }).catch(() => { if (!cancelled) { setBoundBot(null); setBoundBotTaskId(null); } });

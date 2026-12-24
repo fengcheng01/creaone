@@ -2953,6 +2953,8 @@ export interface StreamEvents {
   mcp_servers_updated: { at: string };
   /** 后台异步复检发现引擎可用性、登录态、版本或模型清单变化时广播。 */
   harnesses_updated: { at: string; harnessIds: HarnessId[] };
+  /** 项目守护 Bot / 任务卡 / 定时计划 / 执行记录的轻量变更通知，前端按选中项局部刷新。 */
+  project_control_updated: import('./project-control.ts').ProjectControlUpdatedPayload;
   heartbeat: { ts: number; replayGap?: boolean };
 }
 

@@ -596,6 +596,7 @@ export async function startRuntime({
     home, store, writer, agent, queues, registry, publish: publishAll, signal: shutdown.signal,
     isBusy: sessionId => agent.isActive(sessionId) || pipeline.hasActiveRun(sessionId) ||
       dag?.hasActiveRun(sessionId) === true || orchestrator.hasActiveTasks(sessionId),
+    broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
   });
   void projectControl.start().catch(() => {});
   const enqueueDag = async (

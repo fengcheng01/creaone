@@ -13,7 +13,8 @@ import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } f
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
-  ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta, WorkspaceProjectActionsConfig,
+  MessageReplyReference, ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta,
+  WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -44,7 +45,7 @@ import {
 } from './attachment-prompt.ts';
 import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
-import { buildMemoryContext } from './memory-context.ts';
+import { buildBotIdentityContext, buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import { resolveSkillPrompt } from './skill-prompt.ts';
 import { resolveToolGroups } from './tool-groups.ts';
@@ -185,6 +186,12 @@ export interface NativeTurnOptions {
   permissionCap?: 'read_only';
   /** 仅服务端内部传入：当前执行 Run 关联的 Bot ID，优先于会话静态绑定。 */
   botId?: string;
+  /** 冻结的隔离工作树目录（复验/定时审查）；省略时沿用工作空间根路径。 */
+  cwd?: string;
+  /** 本轮用户引用的历史消息，随 user_message 持久化用于 UI 引用条与后续回放。 */
+  replyTo?: MessageReplyReference;
+  /** 引用上下文模板，仅在本轮模型输入前前置，不写入事件正文。 */
+  replyContext?: string;
 }
 
 type ToolAssessment = {
@@ -388,7 +395,7 @@ export class AgentLoop {
     const past = filterCurrentWorkflowReports(projectedHistory, this.store.workflowReportOrigins(sessionId));
     const turnId = options.turnId ?? randomUUID();
     const controller = options.controller ?? new AbortController();
-    const root = this.store.workspace(session.workspaceId).rootPath;
+    const root = options.cwd ?? this.store.workspace(session.workspaceId).rootPath;
     const workspaceFiles = new FileTools(root, this.snapshots, sessionId, turnId,
       snapshot => this.recordSnapshot(sessionId, turnId, snapshot), true);
     const attachmentFiles = workspaceFiles.forWorkspace();
@@ -439,6 +446,7 @@ export class AgentLoop {
     const message = {
       turnId, content, attachedFiles, attachments: attachmentMetas,
       ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
+      ...(options.replyTo ? { replyTo: options.replyTo } : {}),
     };
     if (options.precommitted) {
       session = options.precommitted.session;
@@ -707,6 +715,8 @@ export class AgentLoop {
     options: NativeTurnOptions,
   ) {
     const { content, textBlocks, imageAttachments } = resolvedAttachments;
+    // 展示正文保持纯净；引用模板仅在发送给模型的本轮输入前前置。
+    const modelContent = (options.replyContext ?? '') + content;
     const { session, turnId, controller, executionSignal: signal } = turn;
     const sessionId = session.id;
     const scope = { sessionId, turnId };
@@ -808,11 +818,11 @@ export class AgentLoop {
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet');
-      const fastshGuidance = this.fastsh?.guidance({
+      const fastshGuidance = turn.permissionCap !== 'read_only' ? this.fastsh?.guidance({
         cwd: root ?? hostHomeDirectory(), workspaceRoot: root,
         ...(turn.worker?.worktreeRoot ? { worktreeRoot: turn.worker.worktreeRoot } : {}),
         protectedHome: this.snapshots.home, sessionId: turn.session.id, turnId: turn.turnId,
-      }) ?? '';
+      }) ?? '' : '';
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
         turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
         turn.permissionCap, turn.botId) +
@@ -820,7 +830,7 @@ export class AgentLoop {
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
       const fullHistory = uncompressedMessages(past, cursor);
-      const promptText = buildPromptText(content, textBlocks, imageAttachments);
+      const promptText = buildPromptText(modelContent, textBlocks, imageAttachments);
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
       const contextWindow = stats.contextWindow;
       if (contextWindow > 0) {
@@ -1117,7 +1127,7 @@ export class AgentLoop {
               imageFallbackApplied = true;
               messages[currentUserMessageIndex] = {
                 role: 'user',
-                content: buildPromptText(content, textBlocks, imageAttachments.map(({ meta }) => ({ meta }))) +
+                content: buildPromptText(modelContent, textBlocks, imageAttachments.map(({ meta }) => ({ meta }))) +
                   '\n\n（注：' + unsupportedImagePrompt + '）',
               };
               emitText('> ' + unsupportedImagePrompt + '\n\n', false);
@@ -1351,6 +1361,7 @@ export class AgentLoop {
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
+      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
       skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。

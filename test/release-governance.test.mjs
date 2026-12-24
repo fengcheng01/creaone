@@ -1108,6 +1108,7 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(router.platform, true);
   assert.deepEqual(router.platformTests, [
     'test/autonomous-collaboration-runtime.test.mjs',
+    'test/project-control.test.mjs',
     'test/session-router.test.mjs',
   ]);
   assert.equal(planCi(['test/release-governance.test.mjs']).platform, true);

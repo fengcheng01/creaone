@@ -13,6 +13,7 @@ const platformSuite = [
   'test/autonomous-collaboration-runtime.test.mjs',
   'test/autonomous-orchestrator.test.mjs',
   'test/task-reminders.test.mjs',
+  'test/project-control.test.mjs',
   'test/session-router.test.mjs',
   'test/release-governance.test.mjs',
   'test/release-rehearsal.test.mjs',
@@ -33,12 +34,12 @@ const platformSuite = [
 ];
 const rules = [
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler)\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },
   {
-    pattern: /^test\/(?:database-writer|write-recovery|package-cancel-cleanup|windows-stability|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator)\.test\.mjs$/u,
+    pattern: /^test\/(?:database-writer|write-recovery|package-cancel-cleanup|windows-stability|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control)\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
     stability: true,
@@ -66,7 +67,7 @@ const rules = [
   },
   {
     pattern: /^src\/storage\/(?:database-writer|database-write-worker|database-connection)\./u,
-    tests: () => ['test/database-writer.test.mjs', 'test/write-recovery.test.mjs'],
+    tests: () => ['test/database-writer.test.mjs', 'test/write-recovery.test.mjs', 'test/project-control.test.mjs'],
     platform: true,
     stability: true,
   },
@@ -79,6 +80,7 @@ const rules = [
       'test/autonomous-orchestrator.test.mjs',
       'test/autonomous-collaboration-runtime.test.mjs',
       'test/task-reminders.test.mjs',
+      'test/project-control.test.mjs',
     ],
     platform: true,
     stability: true,
@@ -88,8 +90,15 @@ const rules = [
     tests: () => [
       'test/session-router.test.mjs',
       'test/autonomous-collaboration-runtime.test.mjs',
+      'test/project-control.test.mjs',
     ],
     platform: true,
+  },
+  {
+    pattern: /^(?:src\/runtime\/project-control\.|src\/runtime\/routes\/project-control-routes\.|src\/storage\/project-control-repository\.|src\/shared\/project-control\.)/u,
+    tests: () => ['test/project-control.test.mjs', 'test/task-navigation.test.mjs', 'test/task-reminders.test.mjs'],
+    platform: true,
+    stability: true,
   },
   {
     pattern: /^electron\/window-restore\./u,

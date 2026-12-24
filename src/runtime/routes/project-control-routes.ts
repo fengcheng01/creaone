@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  botArchiveSchema,
   botMemoryPatchSchema,
   botMemorySchema,
   botProfilePatchSchema,
@@ -7,6 +8,7 @@ import {
   botSchedulePatchSchema,
   botScheduleSchema,
   projectTaskAcceptSchema,
+  projectTaskArchiveSchema,
   projectTaskAssignSchema,
   projectTaskCancelSchema,
   projectTaskCreateSchema,
@@ -58,6 +60,11 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       send(res, await projectControl.updateBot(id, await readBody(req, botProfilePatchSchema)));
       return true;
     }
+    if (count === 3 && id && action === 'archive' && method === 'POST') {
+      const input = await readBody(req, botArchiveSchema);
+      send(res, await projectControl.archiveBot(id, input.expectedRevision));
+      return true;
+    }
     if (count === 4 && id && action === 'chat' && method === 'POST') {
       if (nested === 'open') send(res, await projectControl.openBotChat(id));
       else if (nested === 'new') send(res, await projectControl.newBotChat(id));
@@ -78,6 +85,10 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
         send(res, await projectControl.updateBotMemory(nested, await readBody(req, botMemoryPatchSchema), id));
         return true;
       }
+      if (count === 4 && nested && method === 'DELETE') {
+        send(res, await projectControl.deleteBotMemory(nested, id));
+        return true;
+      }
     }
     if (id && action === 'schedules') {
       if (count === 3 && method === 'GET') {
@@ -90,6 +101,10 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       }
       if (count === 4 && nested && method === 'PATCH') {
         send(res, await projectControl.updateSchedule(nested, await readBody(req, botSchedulePatchSchema), id));
+        return true;
+      }
+      if (count === 4 && nested && method === 'DELETE') {
+        send(res, await projectControl.deleteSchedule(nested, id));
         return true;
       }
       if (count === 5 && nested && method === 'POST' && operation === 'run-now') {
@@ -159,6 +174,11 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
         send(res, await projectControl.verifyTask(id, await readBody(req, projectTaskVerifySchema)));
         return true;
       }
+      if (action === 'archive') {
+        const input = await readBody(req, projectTaskArchiveSchema);
+        send(res, await projectControl.archiveTask(id, input.expectedRevision));
+        return true;
+      }
       if (action === 'accept') {
         send(res, await projectControl.acceptTask(id, await readBody(req, projectTaskAcceptSchema)));
         return true;
@@ -184,6 +204,7 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       botId: url.searchParams.get('botId') || undefined,
       taskId: url.searchParams.get('taskId') || undefined,
       scheduleId: url.searchParams.get('scheduleId') || undefined,
+      sessionId: url.searchParams.get('sessionId') || undefined,
       status: url.searchParams.get('status') || undefined,
       workspaceId: url.searchParams.get('workspaceId') || undefined,
       limit,

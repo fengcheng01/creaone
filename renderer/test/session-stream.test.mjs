@@ -74,6 +74,51 @@ test("会话流用请求头鉴权和最后收到的 ID 重连，忽略重复帧�
   assert.deepEqual(deltas, ["甲", "乙", "丙"]);
 });
 
+test("全局流分发 project_control_updated，断线重连后重新 onOpen 以兜底刷新列表", async (t) => {
+  let reconnect;
+  const connections = installStreamFetch(t);
+  const originalSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    if (delay >= 1000) { reconnect = callback; return 1; }
+    return originalSetTimeout(callback, delay);
+  });
+  t.mock.method(globalThis, "clearTimeout", () => {});
+  globalThis.window = globalThis;
+  let unsubscribe;
+  t.after(() => {
+    unsubscribe?.();
+    delete globalThis.window;
+    apiClient.setConfig({ baseUrl: "", token: "" });
+  });
+
+  apiClient.setConfig({ baseUrl: "http://localhost:47123", token: "t" });
+  const updates = [];
+  const lifecycle = [];
+  unsubscribe = apiClient.subscribeSessionStream(null, {
+    onOpen: () => lifecycle.push("open"),
+    onReconnect: () => lifecycle.push("reconnect"),
+    onProjectControlUpdated: (payload) => updates.push(payload),
+  });
+  await flush();
+  assert.equal(connections.length, 1);
+  assert.deepEqual(lifecycle, ["open"]);
+  connections[0].push("project_control_updated", "1", { resource: "bot", action: "created", id: "bot-1" });
+  await flush();
+  assert.deepEqual(updates, [{ resource: "bot", action: "created", id: "bot-1" }]);
+
+  connections[0].close();
+  await flush();
+  await flush();
+  assert.deepEqual(lifecycle, ["open", "reconnect"]);
+  reconnect();
+  await flush();
+  assert.equal(connections.length, 2);
+  assert.deepEqual(lifecycle, ["open", "reconnect", "open"], "每次重连成功都要重新触发 onOpen 兜底刷新");
+  connections[1].push("project_control_updated", "2", { resource: "run", action: "status_changed", id: "run-1" });
+  await flush();
+  assert.equal(updates.at(-1).id, "run-1");
+});
+
 test("历史补拉保留进行中的增量，结束后以已保存的输出为准", () => {
   const live = { role: "assistant", turnId: "t", isStreaming: true, content: "已接收", reasoning: "思考" };
   const placeholder = { role: "assistant", turnId: "t", isStreaming: true, content: "" };

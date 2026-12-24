@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Play, Plus,
+  AlertTriangle, Archive, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
   RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square, User, X,
 } from "lucide-react";
 import { apiClient } from "../api/client";
@@ -8,6 +8,9 @@ import { useWorkbench } from "../stores/workbench";
 import type { AcceptanceCriterion, BotProfile, ProjectTask, ProjectTaskStatus } from "../types/contract";
 import "../styles/project-control.css";
 import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
+import { confirmAction } from "../utils/appDialog";
+import { PROJECT_CONTROL_LIVE_DEBOUNCE_MS, pickLiveTaskDetail, resolveTaskSelection } from "../utils/projectControlLive";
+import { rememberBotFocus } from "../utils/botFocus";
 
 const statusLabel: Record<ProjectTaskStatus, string> = {
   todo: "待处理", queued: "排队中", in_progress: "进行中", waiting_approval: "待审批",
@@ -61,6 +64,7 @@ type CriterionResolution = {
   status: "verified" | "waived";
   evidence: string;
   reason: string;
+  operator: string;
 };
 
 function AssignDialog({ task, bots, busy, onClose, onSubmit }: {
@@ -218,6 +222,89 @@ function CreateTaskDialog({ defaultWorkspaceId, onClose, onCreated }: {
   );
 }
 
+function EditTaskDialog({ task, onClose, onSaved }: {
+  task: ProjectTask;
+  onClose: () => void;
+  onSaved: (task: ProjectTask) => void;
+}) {
+  const { pushToast } = useWorkbench();
+  const [title, setTitle] = useState(task.title);
+  const [description, setDescription] = useState(task.description);
+  const [priority, setPriority] = useState(task.priority);
+  const [dueAt, setDueAt] = useState(task.dueAt ? task.dueAt.slice(0, 16) : "");
+  const [criteriaText, setCriteriaText] = useState(task.acceptanceCriteria.map(item => item.text).join("\n"));
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (!title.trim() || busy) return;
+    setBusy(true);
+    try {
+      const existing = new Map(task.acceptanceCriteria.map(item => [item.text, item] as const));
+      const criteria = criteriaText.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).map((line, index) => {
+        const previous = existing.get(line);
+        return previous ?? {
+          id: `criterion-${index + 1}-${Date.now().toString(36)}`, text: line, required: true,
+          status: "unverified" as const, evidenceRefs: [],
+        };
+      });
+      const saved = await apiClient.updateProjectTask(task.id, {
+        title: title.trim(), description: description.trim(), priority,
+        dueAt: dueAt ? new Date(dueAt).toISOString() : null,
+        acceptanceCriteria: criteria,
+      }, task.revision);
+      onSaved(saved);
+      pushToast("任务卡已更新");
+      onClose();
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "更新任务失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pc-modal-backdrop" role="presentation" onMouseDown={event => {
+      if (event.target === event.currentTarget && !busy) onClose();
+    }}>
+      <div className="pc-modal pc-modal-wide" role="dialog" aria-modal="true" aria-label="编辑任务卡">
+        <header>
+          <h3>编辑任务卡</h3>
+          <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
+        </header>
+        <label className="pc-field">
+          <span>标题 <em>*</em></span>
+          <input autoFocus maxLength={256} value={title} onChange={event => setTitle(event.target.value)} />
+        </label>
+        <label className="pc-field">
+          <span>需求与约束</span>
+          <textarea rows={4} maxLength={100000} value={description} onChange={event => setDescription(event.target.value)} />
+        </label>
+        <div className="pc-row">
+          <label className="pc-field">
+            <span>优先级</span>
+            <select value={priority} onChange={event => setPriority(event.target.value as typeof priority)}>
+              <option value="low">低</option><option value="normal">普通</option>
+              <option value="high">高</option><option value="urgent">紧急</option>
+            </select>
+          </label>
+          <label className="pc-field">
+            <span>截止时间（可选）</span>
+            <input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} />
+          </label>
+        </div>
+        <label className="pc-field">
+          <span>验收条件（每行一条；保留原文本的条目会保留既有证据状态）</span>
+          <textarea rows={3} value={criteriaText} onChange={event => setCriteriaText(event.target.value)} />
+        </label>
+        <footer>
+          <button type="button" disabled={busy} onClick={onClose}>取消</button>
+          <button type="button" className="primary" disabled={busy || !title.trim()} onClick={() => void submit()}>
+            {busy ? "正在保存…" : "保存修改"}
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
 function criterionBadge(criterion: AcceptanceCriterion) {
   if (criterion.status === "verified") return <span className="pc-chip pc-chip-green"><CheckCircle2 size={12} />实测通过</span>;
   if (criterion.status === "waived") return <span className="pc-chip pc-chip-amber"><ShieldCheck size={12} />显式豁免</span>;
@@ -242,6 +329,8 @@ export function ProjectTasksPane() {
   const [busy, setBusy] = useState(false);
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
+  const [editTask, setEditTask] = useState<ProjectTask | null>(null);
+  const [live, setLive] = useState(true);
   const [assignTask, setAssignTask] = useState<ProjectTask | null>(null);
   const [reassignTask, setReassignTask] = useState<ProjectTask | null>(null);
   const [resolutions, setResolutions] = useState<Record<string, CriterionResolution>>({});
@@ -271,10 +360,8 @@ export function ProjectTasksPane() {
         setSelectedId(pending);
         return;
       }
-      setSelectedId(previous => {
-        if (previous && (append || page.items.some(item => item.id === previous))) return previous;
-        return page.items[0]?.id ?? null;
-      });
+      const ids = page.items.map(item => item.id);
+      setSelectedId(previous => resolveTaskSelection(previous, ids, { append }));
     } catch (err) {
       if (request !== requestRef.current) return;
       setError(err instanceof Error ? err.message : "读取任务失败");
@@ -314,6 +401,33 @@ export function ProjectTasksPane() {
   useEffect(() => {
     void apiClient.bots().then(setBots).catch(() => {});
   }, []);
+
+  // 全局 SSE：150ms 防抖局部刷新列表与当前详情；不清空验收草稿（resolutions），
+  // 避免实时更新覆盖用户尚未提交的编辑；重连后由 onOpen 兜底刷新一次。
+  useEffect(() => {
+    let timer: number | null = null;
+    const schedule = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void refresh(false);
+        if (selectedId) {
+          void apiClient.projectTask(selectedId).then(task => {
+            setDetail(previous => pickLiveTaskDetail(previous, task));
+          }).catch(() => {});
+        }
+      }, PROJECT_CONTROL_LIVE_DEBOUNCE_MS);
+    };
+    const unsubscribe = apiClient.subscribeSessionStream(null, {
+      onOpen: () => { setLive(true); schedule(); },
+      onReconnect: () => setLive(false),
+      onProjectControlUpdated: () => schedule(),
+    });
+    return () => {
+      unsubscribe();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [refresh, selectedId]);
 
   useEffect(() => {
     const focus = (event: Event) => {
@@ -386,11 +500,39 @@ export function ProjectTasksPane() {
     }
   };
 
+  const archiveTask = async (task: ProjectTask) => {
+    if (busy) return;
+    if (!(await confirmAction({
+      title: `归档任务卡「${task.title}」？`, description: "归档后不再出现在任务清单中。",
+      confirmLabel: "归档", tone: "danger",
+    }))) return;
+    setBusy(true);
+    try {
+      await apiClient.archiveProjectTask(task.id, task.revision);
+      setItems(prev => prev.filter(item => item.id !== task.id));
+      if (selectedId === task.id) { setSelectedId(null); setDetail(null); }
+      pushToast("任务卡已归档");
+      await refresh(false);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "归档任务卡失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const accept = (task: ProjectTask) => {
     const unresolved = task.acceptanceCriteria.filter(item => item.required && item.status === "unverified"
       && !resolutions[item.id]);
     if (unresolved.length) {
       pushToast(`仍有 ${unresolved.length} 项必需验收未验证，请补充证据或显式豁免`, "error");
+      return;
+    }
+    const incomplete = Object.values(resolutions).find(value =>
+      value.status === "verified"
+        ? !value.evidence.trim()
+        : !value.reason.trim() || !value.operator.trim());
+    if (incomplete) {
+      pushToast("实测通过需要填写证据引用；显式豁免需要填写豁免理由与操作人", "error");
       return;
     }
     void runAction("任务已确认完成", () => apiClient.acceptProjectTask(task.id, {
@@ -399,7 +541,8 @@ export function ProjectTasksPane() {
         id, status: value.status,
         evidenceRefs: value.status === "verified"
           ? value.evidence.split(/[\n,]+/u).map(item => item.trim()).filter(Boolean) : [],
-        ...(value.status === "waived" ? { waivedReason: value.reason.trim(), waivedBy: "当前用户" } : {}),
+        ...(value.status === "waived"
+          ? { waivedReason: value.reason.trim(), waivedBy: value.operator.trim() } : {}),
       })),
     }));
   };
@@ -410,6 +553,7 @@ export function ProjectTasksPane() {
   };
 
   const openBot = (botId: string) => {
+    rememberBotFocus(botId);
     window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId } }));
     setMainView("bots");
   };
@@ -433,6 +577,9 @@ export function ProjectTasksPane() {
           </button>
         </div>
         <div className="pc-toolbar-actions">
+          <span className={`pc-live-indicator ${live ? "on" : ""}`} aria-live="polite">
+            <span className="pc-live-dot" />{live ? "实时同步" : "重连中…"}
+          </span>
           <button type="button" className="pc-ghost" onClick={() => void refresh(false)} disabled={loading}>
             <RefreshCw size={14} className={loading ? "pc-spin" : ""} />刷新
           </button>
@@ -518,6 +665,14 @@ export function ProjectTasksPane() {
                     <small>{task.workspaceName ?? ""} · 更新于 {timeLabel(task.updatedAt)}</small>
                   </div>
                   <div className="pc-detail-actions">
+                    <button type="button" disabled={busy} onClick={() => setEditTask(task)}>
+                      <Pencil size={13} />编辑
+                    </button>
+                    {!task.activeRunId && task.status !== "stopping_for_reassign" && (
+                      <button type="button" disabled={busy} onClick={() => void archiveTask(task)}>
+                        <Archive size={13} />归档
+                      </button>
+                    )}
                     {["todo", "failed", "cancelled"].includes(task.status) && (
                       <button type="button" className="primary" disabled={busy} onClick={() => setAssignTask(task)}>
                         <Send size={14} />{task.assigneeId ? "指派 / 开始执行" : "指派 Agent / Bot"}
@@ -587,30 +742,52 @@ export function ProjectTasksPane() {
                           )}
                           {awaiting && criterion.status === "unverified" && (
                             <div className="pc-criterion-resolve">
-                              <input type="text" placeholder="证据引用（逗号分隔）" aria-label={`${criterion.text} 的证据引用`}
-                                value={resolution?.status === "verified" ? resolution.evidence : ""}
-                                onChange={event => setResolutions(prev => ({
-                                  ...prev,
-                                  [criterion.id]: { status: "verified", evidence: event.target.value, reason: prev[criterion.id]?.reason ?? "" },
-                                }))} />
-                              <button type="button" onClick={() => setResolutions(prev => ({
-                                ...prev,
-                                [criterion.id]: { status: "verified", evidence: prev[criterion.id]?.evidence ?? "", reason: "" },
-                              }))}>实测通过</button>
-                              <input type="text" placeholder="豁免理由（需用户明确签字）" aria-label={`${criterion.text} 的豁免理由`}
-                                value={resolution?.status === "waived" ? resolution.reason : ""}
-                                onChange={event => setResolutions(prev => ({
-                                  ...prev,
-                                  [criterion.id]: { status: "waived", reason: event.target.value, evidence: prev[criterion.id]?.evidence ?? "" },
-                                }))} />
-                              <button type="button" onClick={() => setResolutions(prev => ({
-                                ...prev,
-                                [criterion.id]: { status: "waived", reason: prev[criterion.id]?.reason ?? "", evidence: "" },
-                              }))}>签字豁免</button>
-                              {resolution && <button type="button" className="pc-ghost"
-                                onClick={() => setResolutions(prev => {
-                                  const next = { ...prev }; delete next[criterion.id]; return next;
-                                })}>清除</button>}
+                              <div className="pc-segmented" role="group" aria-label={`${criterion.text} 的验收结论`}>
+                                {([
+                                  ["unverified", "未处理"], ["verified", "实测通过"], ["waived", "签字豁免"],
+                                ] as const).map(([value, label]) => (
+                                  <button key={value} type="button" aria-pressed={(resolution?.status ?? "unverified") === value}
+                                    className={(resolution?.status ?? "unverified") === value ? "active" : ""}
+                                    onClick={() => setResolutions(prev => {
+                                      if (value === "unverified") {
+                                        const next = { ...prev }; delete next[criterion.id]; return next;
+                                      }
+                                      const previous = prev[criterion.id];
+                                      return {
+                                        ...prev,
+                                        [criterion.id]: {
+                                          status: value, evidence: previous?.evidence ?? "",
+                                          reason: previous?.reason ?? "", operator: previous?.operator ?? "",
+                                        },
+                                      };
+                                    })}>{label}</button>
+                                ))}
+                              </div>
+                              {resolution?.status === "verified" && (
+                                <input type="text" placeholder="证据引用（逗号分隔，例如 test:xxx、文件:行号 或提交 SHA）"
+                                  aria-label={`${criterion.text} 的证据引用`} aria-invalid={!resolution.evidence.trim()}
+                                  value={resolution.evidence}
+                                  onChange={event => setResolutions(prev => ({
+                                    ...prev,
+                                    [criterion.id]: { ...resolution, evidence: event.target.value },
+                                  }))} />
+                              )}
+                              {resolution?.status === "waived" && (
+                                <>
+                                  <input type="text" placeholder="豁免理由（需用户明确签字）" aria-label={`${criterion.text} 的豁免理由`}
+                                    aria-invalid={!resolution.reason.trim()} value={resolution.reason}
+                                    onChange={event => setResolutions(prev => ({
+                                      ...prev,
+                                      [criterion.id]: { ...resolution, reason: event.target.value },
+                                    }))} />
+                                  <input type="text" placeholder="操作人（签字人）" aria-label={`${criterion.text} 的豁免操作人`}
+                                    aria-invalid={!resolution.operator.trim()} value={resolution.operator}
+                                    onChange={event => setResolutions(prev => ({
+                                      ...prev,
+                                      [criterion.id]: { ...resolution, operator: event.target.value },
+                                    }))} />
+                                </>
+                              )}
                             </div>
                           )}
                         </div>
@@ -692,6 +869,11 @@ export function ProjectTasksPane() {
         onClose={() => setAssignTask(null)} onSubmit={draft => void assign(assignTask, draft, false)} />}
       {reassignTask && <AssignDialog task={reassignTask} bots={bots} busy={busy}
         onClose={() => setReassignTask(null)} onSubmit={draft => void assign(reassignTask, draft, true)} />}
+      {editTask && <EditTaskDialog task={editTask} onClose={() => setEditTask(null)} onSaved={saved => {
+        setDetail(saved);
+        setItems(prev => prev.map(item => item.id === saved.id ? { ...item, ...saved } : item));
+        void refresh(false);
+      }} />}
     </div>
   );
 }

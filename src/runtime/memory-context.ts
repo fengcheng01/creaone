@@ -17,6 +17,24 @@ function take(lines: string[], entries: Array<{ label: string; title: string; co
   return used;
 }
 
+/** Bot 身份与长期职责提示（上限 2KB）。只作行为指引，不放宽运行时权限上限。 */
+export function buildBotIdentityContext(
+  store: Pick<Store, 'get'>, workspaceId: string, botId?: string,
+): string {
+  if (!botId) return '';
+  const bot = store.get<{ name: string; purpose: string; permissionCap: string }>(
+    `SELECT name, purpose, permission_cap AS permissionCap FROM bot_profiles
+      WHERE id=? AND workspace_id=? AND archived_at IS NULL`, botId, workspaceId,
+  );
+  if (!bot) return '';
+  const capLabel = bot.permissionCap === 'read_only' ? '只读保护' : '标准审批';
+  const purpose = bot.purpose.trim();
+  const text = purpose
+    ? `当前 Bot 身份：${bot.name}（权限上限：${capLabel}）\n长期职责与边界：${purpose}`
+    : `当前 Bot 身份：${bot.name}（权限上限：${capLabel}）`;
+  return clipContextText(text, 2_048, true);
+}
+
 /** Select workspace rules first and read from storage on each new turn or Worker. */
 export function buildMemoryContext(store: Pick<Store, 'memories' | 'all'>, workspaceId: string, botId?: string) {
   const memories = store.memories(workspaceId);

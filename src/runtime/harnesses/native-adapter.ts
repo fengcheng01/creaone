@@ -56,7 +56,7 @@ export class NativeAdapter implements HarnessAdapter {
     let delivered = false;
     this.loop.start(sessionId, request.input, {
       ...options, turnId: request.turnId, handoffPrefix: request.handoffPrefix, permissionCap: request.permissionCap,
-      botId: request.botId,
+      botId: request.botId, cwd: request.frozenRoot, replyTo: request.replyTo, replyContext: request.replyContext,
       onDelivered: () => {
         if (delivered) return;
         delivered = true;

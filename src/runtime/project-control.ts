@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { detectGitRepo, git, gitStatus } from '../storage/git-checkpoints.ts';
+import { detectGitRepo, git } from '../storage/git-checkpoints.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import type { Store } from '../storage/db.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
@@ -19,6 +19,7 @@ import type {
   ExecutionRun,
   JobKind,
   ProjectTask,
+  ProjectControlUpdatedPayload,
   UpdateBotInput,
 } from '../shared/project-control.ts';
 import type { Input, Publish, Session, StreamEvents } from '../shared/contract.ts';
@@ -37,6 +38,8 @@ interface ProjectControlOptions {
   publish: Publish;
   isBusy: (sessionId: string) => boolean;
   signal: AbortSignal;
+  /** 全局 SSE 轻量变更广播（project_control_updated）；缺省时静默，便于单元测试独立构造。 */
+  broadcast?: (payload: ProjectControlUpdatedPayload) => void;
 }
 
 type DeliveryPayload = {
@@ -62,6 +65,7 @@ export class ProjectControlService {
   private readonly registry: HarnessRegistry;
   private readonly isBusy: (sessionId: string) => boolean;
   private readonly signal: AbortSignal;
+  private readonly broadcast?: (payload: ProjectControlUpdatedPayload) => void;
   private readonly worktrees: GitWorktrees;
   private readonly sessionLocks = new Map<string, Promise<Session>>();
   private readonly taskResults = new TaskResultTracker();
@@ -77,6 +81,9 @@ export class ProjectControlService {
   private readonly finishedMainTurns = new Set<string>();
   private scheduleTimer: NodeJS.Timeout | undefined;
   private scheduleRunning = false;
+  /** 投递串行锁：避免 deliverPending 与单条投递重入，造成同一 Outbox 并发领取或额度竞争抖动。 */
+  private delivering = false;
+  private readonly deliveringIds = new Set<string>();
 
   constructor(options: ProjectControlOptions) {
     this.store = options.store;
@@ -86,8 +93,22 @@ export class ProjectControlService {
     this.registry = options.registry;
     this.isBusy = options.isBusy;
     this.signal = options.signal;
+    this.broadcast = options.broadcast;
     this.repository = new ProjectControlRepository(options.store);
     this.worktrees = new GitWorktrees(options.home);
+  }
+
+  private notify(
+    entity: ProjectControlUpdatedPayload['entity'],
+    action: ProjectControlUpdatedPayload['action'],
+    id: string,
+    extra?: Omit<ProjectControlUpdatedPayload, 'entity' | 'action' | 'id' | 'at'>,
+  ) {
+    try {
+      this.broadcast?.({ entity, action, id, ...extra, at: now() });
+    } catch {
+      // 通知失败不能影响已提交的业务状态。
+    }
   }
 
   async start() {
@@ -127,12 +148,20 @@ export class ProjectControlService {
 
   private validateBotCapabilities(profile: Pick<BotProfile, 'permissionCap' | 'preferredHarnessId' | 'allowedHarnesses'>) {
     if (profile.permissionCap !== 'read_only') return;
+    // 明确的空授权池允许保存（表示暂停一切派单），但绝不退回首选引擎或全局池；派单入口会拒绝。
+    if (profile.allowedHarnesses.length === 0) return;
+    if (!profile.allowedHarnesses.includes(profile.preferredHarnessId)) {
+      throw new ApiError(40301, '首选引擎必须包含在当前 Bot 的授权引擎池内');
+    }
     this.validateUnattendedCapabilities(profile);
   }
 
   /** 无人值守计划独立核验正向只读能力，不受普通聊天 standard 模式影响。 */
   private validateUnattendedCapabilities(profile: Pick<BotProfile, 'preferredHarnessId' | 'allowedHarnesses'>) {
-    const harnesses = new Set([profile.preferredHarnessId, ...profile.allowedHarnesses]);
+    if (profile.allowedHarnesses.length === 0) {
+      throw new ApiError(40301, '当前 Bot 未授权任何引擎，禁止派发执行；请先在「配置与边界」中配置授权引擎池');
+    }
+    const harnesses = new Set(profile.allowedHarnesses);
     for (const harnessId of harnesses) {
       if (!this.harnessCapability(harnessId).enforcedReadOnly) {
         throw new ApiError(40301, `引擎「${harnessId}」尚未通过五维只读保护验证，不能用于只读 Bot 或无人值守计划`);
@@ -160,14 +189,17 @@ export class ProjectControlService {
 
   async createBot(input: CreateBotInput): Promise<BotProfile> {
     const preferredHarnessId = input.preferredHarnessId ?? 'creaone-native';
-    const allowedHarnesses = input.allowedHarnesses?.length ? [...new Set(input.allowedHarnesses)] : [preferredHarnessId];
+    // 只有缺省授权池才落到首选引擎；显式传 [] 表示不授权任何引擎，不能视为“无限制”。
+    const allowedHarnesses = input.allowedHarnesses === undefined ? [preferredHarnessId] : [...new Set(input.allowedHarnesses)];
     const normalized = { ...input, preferredHarnessId, allowedHarnesses };
     this.validateBotCapabilities({
       permissionCap: input.permissionCap ?? 'read_only',
       preferredHarnessId,
       allowedHarnesses,
     });
-    return this.write<BotProfile>({ type: 'createBot', id: randomUUID(), input: normalized });
+    const created = await this.write<BotProfile>({ type: 'createBot', id: randomUUID(), input: normalized });
+    this.notify('bot', 'created', created.id, { workspaceId: created.workspaceId });
+    return created;
   }
 
   async updateBot(id: string, input: UpdateBotInput): Promise<BotProfile> {
@@ -178,7 +210,17 @@ export class ProjectControlService {
       allowedHarnesses: input.allowedHarnesses ?? current.allowedHarnesses,
     };
     this.validateBotCapabilities(next);
-    return this.write<BotProfile>({ type: 'updateBot', id, input });
+    const updated = await this.write<BotProfile>({ type: 'updateBot', id, input });
+    this.notify('bot', 'updated', id, { workspaceId: updated.workspaceId });
+    // 调大并发额度或重新启用后，唤醒等待中的待投递执行。
+    if (input.enabled !== false) void this.deliverPending();
+    return updated;
+  }
+
+  async archiveBot(id: string, expectedRevision?: number): Promise<BotProfile> {
+    const archived = await this.write<BotProfile>({ type: 'archiveBot', id, expectedRevision });
+    this.notify('bot', 'archived', id, { workspaceId: archived.workspaceId });
+    return archived;
   }
 
   private async createBotSession(bot: BotProfile, kind: BotSessionKind, title: string): Promise<Session> {
@@ -230,11 +272,25 @@ export class ProjectControlService {
   }
 
   async createBotMemory(botId: string, input: CreateBotMemoryInput) {
-    return this.write({ type: 'createBotMemory', id: randomUUID(), botId, input });
+    const created = await this.write<{ id: string; workspaceId?: string }>({
+      type: 'createBotMemory', id: randomUUID(), botId, input,
+    });
+    this.notify('memory', 'created', created.id, { botId, workspaceId: created.workspaceId ?? input.workspaceId });
+    return created;
   }
 
   async updateBotMemory(id: string, input: Record<string, unknown>, expectedBotId?: string) {
-    return this.write({ type: 'updateBotMemory', id, input, expectedBotId });
+    const updated = await this.write<{ id: string; botId?: string; workspaceId?: string }>({
+      type: 'updateBotMemory', id, input, expectedBotId,
+    });
+    this.notify('memory', 'updated', id, { botId: updated?.botId, workspaceId: updated?.workspaceId });
+    return updated;
+  }
+
+  async deleteBotMemory(id: string, expectedBotId?: string) {
+    const deleted = await this.write<{ id: string }>({ type: 'deleteBotMemory', id, expectedBotId });
+    this.notify('memory', 'deleted', id, { botId: expectedBotId });
+    return deleted;
   }
 
   schedules(botId: string) {
@@ -246,6 +302,7 @@ export class ProjectControlService {
     if (input.enabled) this.validateUnattendedCapabilities(bot);
     else this.validateBotCapabilities(bot);
     const schedule = await this.write<BotSchedule>({ type: 'createSchedule', id: randomUUID(), botId, input });
+    this.notify('schedule', 'created', schedule.id, { workspaceId: bot.workspaceId, botId });
     this.scheduleNext();
     return schedule;
   }
@@ -258,8 +315,16 @@ export class ProjectControlService {
     if (nextEnabled) this.validateUnattendedCapabilities(bot);
     else this.validateBotCapabilities(bot);
     const schedule = await this.write<BotSchedule>({ type: 'updateSchedule', id, input, expectedBotId });
+    this.notify('schedule', 'updated', id, { workspaceId: bot.workspaceId, botId: bot.id });
     this.scheduleNext();
     return schedule;
+  }
+
+  async deleteSchedule(id: string, expectedBotId?: string) {
+    const deleted = await this.write<{ id: string }>({ type: 'deleteSchedule', id, expectedBotId });
+    this.notify('schedule', 'deleted', id, { botId: expectedBotId });
+    this.scheduleNext();
+    return deleted;
   }
 
   async runScheduleNow(scheduleId: string, expectedBotId?: string): Promise<ExecutionRun> {
@@ -270,27 +335,51 @@ export class ProjectControlService {
     if (this.repository.activeRunForSchedule(scheduleId)) {
       throw new ApiError(40901, '该定时计划已有活跃执行，请等待完成后再触发');
     }
+    const prepared = await this.prepareScheduleContext(schedule, bot, 'manual');
+    if (prepared.kind === 'skip') throw new ApiError(40901, prepared.reason);
     const session = await this.createBotSession(bot, 'run', `${bot.name} · 手动执行 ${schedule.jobKind}`);
     const requestId = `schedule-now:${scheduleId}:${randomUUID()}`;
     const timestamp = now();
-    const run: ExecutionRun = {
-      id: randomUUID(), taskId: null, botId: bot.id, scheduleId: schedule.id, scheduledFor: null,
-      trigger: 'scheduled', jobKind: schedule.jobKind, idempotencyKey: requestId,
-      assignmentRevision: schedule.revision, configSnapshot: { botRevision: bot.revision, permissionCap: 'read_only' },
-      workspaceId: bot.workspaceId, sessionId: session.id, turnId: null, workflowRunId: null, dagRunId: null,
-      worktreeId: null, worktreePath: null, worktreeEphemeral: false, baseSha: null, targetSha: null,
-      updatesScheduleCursor: false, status: 'pending', reason: null, evidenceRefs: [], notifyState: 'pending',
-      startedAt: null, endedAt: null, createdAt: timestamp, updatedAt: timestamp,
-    };
-    const payload: DeliveryPayload = {
-      prompt: schedule.prompt,
-      permissionCap: 'read_only',
-      harnessId: bot.preferredHarnessId, modelId: bot.modelId || undefined, providerId: bot.providerId || undefined,
-      modelSource: bot.modelSource, reasoning: bot.reasoning,
-    };
-    await this.write({ type: 'createExecution', run, outboxRequestId: requestId, payload });
-    await this.deliverOutbox(run.id);
-    return this.repository.run(run.id);
+    let worktreeId: string | null = null;
+    let worktreePath: string | null = null;
+    let repoRoot: string | null = null;
+    let committed = false;
+    try {
+      repoRoot = prepared.repo;
+      if (repoRoot && prepared.needsWorktree && prepared.targetSha) {
+        worktreeId = randomUUID();
+        worktreePath = (await this.worktrees.createDetachedWorktree(repoRoot, session.id, worktreeId, prepared.targetSha)).worktreePath;
+        await this.assertWorktreeCommit(worktreePath, prepared.targetSha, 'manual');
+      }
+      const run: ExecutionRun = {
+        id: randomUUID(), taskId: null, botId: bot.id, scheduleId: schedule.id, scheduledFor: null,
+        trigger: 'scheduled', jobKind: schedule.jobKind, idempotencyKey: requestId,
+        assignmentRevision: schedule.revision, configSnapshot: {
+          botRevision: bot.revision, permissionCap: 'read_only', workspaceId: bot.workspaceId,
+          harnessId: bot.preferredHarnessId, modelSource: bot.modelSource, modelId: bot.modelId,
+          providerId: bot.providerId, reasoning: bot.reasoning, targetRef: schedule.targetRef, manual: true,
+        },
+        workspaceId: bot.workspaceId, sessionId: session.id, turnId: null, workflowRunId: null, dagRunId: null,
+        worktreeId, worktreePath, worktreeEphemeral: Boolean(worktreePath), baseSha: prepared.baseSha,
+        targetSha: prepared.targetSha, updatesScheduleCursor: false, status: 'pending', reason: null,
+        evidenceRefs: [], notifyState: 'pending', startedAt: null, endedAt: null, createdAt: timestamp, updatedAt: timestamp,
+      };
+      const payload: DeliveryPayload = {
+        prompt: prepared.prompt,
+        permissionCap: 'read_only',
+        harnessId: bot.preferredHarnessId, modelId: bot.modelId || undefined, providerId: bot.providerId || undefined,
+        modelSource: bot.modelSource, reasoning: bot.reasoning,
+      };
+      await this.write({ type: 'createExecution', run, outboxRequestId: requestId, payload });
+      committed = true;
+      this.notify('run', 'created', run.id, { botId: bot.id, workspaceId: bot.workspaceId });
+      await this.deliverOutbox(run.id);
+      return this.repository.run(run.id);
+    } catch (error) {
+      // 手动运行失败时清理本次创建但未提交的执行工作树；不写跳过记录，也不推进游标。
+      if (!committed && worktreePath) await this.cleanupWorktree(bot.workspaceId, worktreePath);
+      throw error;
+    }
   }
 
   tasks(filters: Parameters<ProjectControlRepository['tasks']>[0]) {
@@ -307,6 +396,7 @@ export class ProjectControlService {
 
   async createTask(input: CreateProjectTaskInput): Promise<ProjectTask> {
     const task = await this.write<ProjectTask>({ type: 'createProjectTask', id: randomUUID(), input });
+    this.notify('task', 'created', task.id, { workspaceId: task.workspaceId, taskId: task.id });
     if (!input.assigneeKind || input.assigneeKind === 'none') return task;
     return this.assignTask(task.id, {
       requestId: `create:${task.id}`,
@@ -323,7 +413,15 @@ export class ProjectControlService {
   }
 
   async updateTask(id: string, input: Record<string, unknown>, expectedRevision: number) {
-    return this.write<ProjectTask>({ type: 'updateProjectTask', id, input, expectedRevision });
+    const updated = await this.write<ProjectTask>({ type: 'updateProjectTask', id, input, expectedRevision });
+    this.notify('task', 'updated', id, { workspaceId: updated.workspaceId, taskId: id });
+    return updated;
+  }
+
+  async archiveTask(id: string, expectedRevision: number): Promise<ProjectTask> {
+    const archived = await this.write<ProjectTask>({ type: 'archiveProjectTask', id, expectedRevision });
+    this.notify('task', 'archived', id, { workspaceId: archived.workspaceId, taskId: id });
+    return archived;
   }
 
   private validateAssignee(task: ProjectTask, input: AssignProjectTaskInput) {
@@ -480,6 +578,8 @@ export class ProjectControlService {
       eventMessage: `已指派${bot ? ' Bot「' + bot.name + '」' : ' Agent「' + harnessId + '」'}`,
     });
     await this.deliverOutbox(run.id);
+    this.notify('task', 'updated', task.id, { workspaceId: task.workspaceId, taskId: task.id });
+    this.notify('run', 'created', run.id, { botId: bot?.id, taskId: task.id, workspaceId: task.workspaceId });
     return this.repository.taskDetail(task.id);
   }
 
@@ -567,15 +667,21 @@ export class ProjectControlService {
     }
     await this.releaseEphemeralWorktree(freshOldRun);
     await this.deliverOutbox(newRunId);
+    this.notify('task', 'updated', updated.id, { workspaceId: updated.workspaceId, taskId: updated.id });
+    this.notify('run', 'created', newRunId, { botId: bot?.id, taskId: updated.id, workspaceId: updated.workspaceId });
     return this.repository.taskDetail(updated.id);
   }
 
   async acceptTask(taskId: string, input: AcceptProjectTaskInput): Promise<ProjectTask> {
-    return this.write<ProjectTask>({ type: 'acceptTask', taskId, input });
+    const accepted = await this.write<ProjectTask>({ type: 'acceptTask', taskId, input });
+    this.notify('task', 'updated', taskId, { workspaceId: accepted.workspaceId, taskId });
+    return accepted;
   }
 
   async reworkTask(taskId: string, expectedRevision: number, reason: string): Promise<ProjectTask> {
-    return this.write<ProjectTask>({ type: 'reworkTask', taskId, expectedRevision, reason });
+    const reworked = await this.write<ProjectTask>({ type: 'reworkTask', taskId, expectedRevision, reason });
+    this.notify('task', 'updated', taskId, { workspaceId: reworked.workspaceId, taskId });
+    return reworked;
   }
 
   /** 队列项被用户手动撤回时同步取消对应执行记录并释放任务卡（可在外层事务内以 SAVEPOINT 原子运行）。 */
@@ -590,13 +696,21 @@ export class ProjectControlService {
     if (cancelled?.worktreeEphemeral && cancelled.worktreePath) {
       void this.releaseEphemeralWorktree(cancelled).catch(() => {});
     }
+    if (cancelled) {
+      this.notify('run', 'status_changed', runId, {
+        botId: cancelled.botId ?? undefined, taskId: cancelled.taskId ?? undefined, workspaceId: cancelled.workspaceId,
+      });
+      this.wakePending();
+    }
   }
 
   async cancelTask(taskId: string, expectedRevision: number, reason: string): Promise<ProjectTask> {
     const task = this.repository.task(taskId);
     if (task.revision !== expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
     if (!task.activeRunId) {
-      return this.write<ProjectTask>({ type: 'cancelIdleTask', taskId, expectedRevision, reason });
+      const cancelledIdle = await this.write<ProjectTask>({ type: 'cancelIdleTask', taskId, expectedRevision, reason });
+      this.notify('task', 'updated', taskId, { workspaceId: cancelledIdle.workspaceId, taskId });
+      return cancelledIdle;
     }
     let run = this.repository.run(task.activeRunId);
     if (!run.turnId && (run.status === 'pending' || run.status === 'queued')) {
@@ -607,6 +721,10 @@ export class ProjectControlService {
           this.queues.removeExecutionRun?.(run.sessionId, run.id, run.queueItemId);
         }
         await this.releaseEphemeralWorktree(run);
+        this.notify('run', 'status_changed', run.id, {
+          botId: run.botId ?? undefined, taskId: run.taskId ?? undefined, workspaceId: run.workspaceId,
+        });
+        this.wakePending();
         return this.repository.taskDetail(taskId);
       }
       run = this.repository.run(run.id);
@@ -622,6 +740,11 @@ export class ProjectControlService {
       this.queues.removeExecutionRun?.(run.sessionId, run.id, run.queueItemId);
     }
     await this.releaseEphemeralWorktree(run);
+    this.notify('task', 'updated', taskId, { workspaceId: task.workspaceId, taskId });
+    this.notify('run', 'status_changed', run.id, {
+      botId: run.botId ?? undefined, taskId: run.taskId ?? undefined, workspaceId: run.workspaceId,
+    });
+    this.wakePending();
     return this.repository.taskDetail(taskId);
   }
 
@@ -681,11 +804,8 @@ export class ProjectControlService {
         if (input.targetSha) targetSha = await this.resolveCommit(repo, input.targetSha);
         else if (input.targetRef) targetSha = await this.resolveCommit(repo, input.targetRef);
         else targetSha = baseSha;
-        const dirty = Boolean(await gitStatus(repo));
-        if (targetSha !== baseSha || dirty) {
-          worktreeId = randomUUID();
-          worktreePath = (await this.worktrees.createDetachedWorktree(repo, session.id, worktreeId, targetSha)).worktreePath;
-        }
+        worktreeId = randomUUID();
+        worktreePath = (await this.worktrees.createDetachedWorktree(repo, session.id, worktreeId, targetSha)).worktreePath;
       }
     }
     const run = this.buildRun({
@@ -708,6 +828,8 @@ export class ProjectControlService {
       throw error;
     }
     await this.deliverOutbox(run.id);
+    this.notify('task', 'updated', task.id, { workspaceId: task.workspaceId, taskId: task.id });
+    this.notify('run', 'created', run.id, { botId: bot?.id, taskId: task.id, workspaceId: task.workspaceId });
     return this.repository.taskDetail(task.id);
   }
 
@@ -724,21 +846,66 @@ export class ProjectControlService {
   }
 
   private async deliverPending() {
-    for (const item of this.repository.pendingOutbox()) {
-      if (item.state === 'pending') await this.deliverOutbox(item.runId);
+    if (this.delivering || this.signal.aborted) return;
+    this.delivering = true;
+    try {
+      for (const item of this.repository.pendingOutbox(200)) {
+        if (this.signal.aborted) return;
+        if (item.state !== 'pending' || this.deliveringIds.has(item.runId)) continue;
+        await this.deliverOutbox(item.runId).catch(() => {});
+      }
+    } finally {
+      this.delivering = false;
     }
   }
 
+  /** 调度器/终态收尾触发的异步唤醒；等待中的 Outbox 保持 pending 直到额度释放。 */
+  private wakePending() {
+    if (this.signal.aborted) return;
+    queueMicrotask(() => {
+      if (!this.signal.aborted) void this.deliverPending();
+    });
+  }
+
   private async deliverOutbox(runId: string) {
+    if (this.deliveringIds.has(runId)) return;
+    this.deliveringIds.add(runId);
+    try {
+      await this.deliverOutboxOnce(runId);
+    } finally {
+      this.deliveringIds.delete(runId);
+    }
+  }
+
+  private async deliverOutboxOnce(runId: string) {
     const outbox = this.repository.pendingOutbox(200).find(item => item.runId === runId && item.state === 'pending');
     if (!outbox) return;
+    const run = this.repository.run(runId);
+    let bot: BotProfile | undefined;
+    if (run.botId) {
+      try { bot = this.bot(run.botId); } catch { bot = undefined; }
+    }
+    // 已停用 / 授权池不含目标引擎的 Bot 必须立即失败，不能被并发额度阻塞成“等待中”。
+    const outboxPayload = outbox.payload as unknown as DeliveryPayload;
+    let bypassQuota = !bot && Boolean(run.botId);
+    if (bot) {
+      const harnessId = outboxPayload.harnessId ?? bot.preferredHarnessId;
+      if (!bot.enabled || bot.allowedHarnesses.length === 0 || !bot.allowedHarnesses.includes(harnessId)) {
+        bypassQuota = true;
+      }
+    }
     let claimed;
     try {
-      claimed = await this.write<ReturnType<ProjectControlRepository['outbox']>>({ type: 'claimOutbox', id: outbox.id });
-    } catch {
+      // 在同一事务内领取 Outbox 并预留 Bot 并发额度：额度不足时抛 42901 且事务回滚，
+      // Outbox 保持 pending（不记失败、不推进状态），等待任一执行进入终态后唤醒。
+      claimed = await this.write<ReturnType<ProjectControlRepository['outbox']>>({
+        type: 'claimOutbox', id: outbox.id,
+        ...(bot && !bypassQuota ? { botId: bot.id, maxConcurrency: bot.maxConcurrency } : {}),
+      });
+    } catch (error) {
+      if (apiError(error).code === 42901) return;
       return;
     }
-    const run = this.repository.run(runId);
     if (['succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review', 'stopping_for_reassign'].includes(run.status)) {
       await this.write({
         type: 'finishOutbox',
@@ -746,6 +913,7 @@ export class ProjectControlService {
         state: 'failed',
         error: `执行已处于「${run.status}」状态，跳过派发`,
       });
+      this.wakePending();
       return;
     }
     if (!run.sessionId) {
@@ -756,11 +924,14 @@ export class ProjectControlService {
     const payload = claimed.payload as unknown as DeliveryPayload;
     const isScheduledRun = run.trigger === 'scheduled';
     if (run.botId) {
-      let bot: BotProfile;
-      try { bot = this.bot(run.botId); } catch { await this.failOutbox(claimed.id, runId, 'Bot 已归档或不存在'); return; }
+      if (!bot) { await this.failOutbox(claimed.id, runId, 'Bot 已归档或不存在'); return; }
       if (!bot.enabled) { await this.failOutbox(claimed.id, runId, 'Bot 已停用，出队被阻止'); return; }
       const harnessId = payload.harnessId ?? bot.preferredHarnessId;
-      const allowed = bot.allowedHarnesses.length ? bot.allowedHarnesses : [bot.preferredHarnessId];
+      const allowed = bot.allowedHarnesses;
+      if (allowed.length === 0) {
+        await this.failOutbox(claimed.id, runId, 'Bot 未授权任何引擎，禁止派发执行');
+        return;
+      }
       if (!allowed.includes(harnessId)) {
         await this.failOutbox(claimed.id, runId, '目标引擎已不在 Bot 当前授权池内，出队被阻止');
         return;
@@ -804,6 +975,7 @@ export class ProjectControlService {
             reason: queue.paused ?? undefined,
           },
         });
+        this.notifyRun(run);
         return;
       }
       const started = this.agent.start(run.sessionId, message, undefined, undefined, undefined, { executionRunId: run.id });
@@ -813,6 +985,7 @@ export class ProjectControlService {
         receipt: { mode: 'started', sessionId: run.sessionId, turnId: started.turnId },
         run: { sessionId: run.sessionId, turnId: started.turnId, status: 'running' },
       });
+      this.notifyRun(run);
     } catch (error) {
       const failure = apiError(error);
       // 单次事务同时落库 outbox failed、run failed 与任务卡活跃指针清理，杜绝中间态不一致。
@@ -824,7 +997,9 @@ export class ProjectControlService {
         run: { sessionId: run.sessionId },
         eventMessage: `执行启动失败：${failure.message}`,
       });
+      this.notifyRun(run);
       await this.releaseEphemeralWorktree(run);
+      this.wakePending();
     }
   }
 
@@ -843,19 +1018,27 @@ export class ProjectControlService {
       eventMessage: reason,
     });
     const run = this.repository.run(runId);
+    this.notifyRun(run);
     await this.releaseEphemeralWorktree(run);
+    this.wakePending();
+  }
+
+  /** 统一的 Run 状态广播：携带 Bot / 任务 / 工作区，前端据此做局部刷新而不重建编辑草稿。 */
+  private notifyRun(run: Pick<ExecutionRun, 'id' | 'botId' | 'taskId' | 'workspaceId'>, action: 'created' | 'status_changed' = 'status_changed') {
+    this.notify('run', action, run.id, {
+      botId: run.botId ?? undefined, taskId: run.taskId ?? undefined, workspaceId: run.workspaceId,
+    });
   }
 
   /** 会话界面停止后台 Worker 时同步持久化停止意图；主轮已结束时立即检查并收尾。 */
   requestBackgroundStop(sessionId: string, masterRunning: boolean, turnId?: string) {
-    const affected = this.repository.markSessionStopRequested(
-      sessionId,
-      '用户从会话界面停止了后台执行',
-      turnId,
-    );
-    if (!masterRunning && affected.length > 0) {
-      void this.settleStoppedRuns(sessionId, turnId);
-    }
+    // 统一经 DatabaseWriter 单通道写入，主线程不再直写 SQLite。
+    void this.write<ExecutionRun[]>({
+      type: 'markSessionStopRequested', sessionId,
+      reason: '用户从会话界面停止了后台执行', turnId,
+    }).then(affected => {
+      if (!masterRunning && affected?.length) void this.settleStoppedRuns(sessionId, turnId);
+    }).catch(() => {});
   }
 
   private rememberFinishedMainTurn(turnId: string) {
@@ -900,6 +1083,10 @@ export class ProjectControlService {
           eventMessage: '执行已取消',
         });
         await this.releaseEphemeralWorktree(run);
+        this.notify('run', 'status_changed', run.id, {
+          botId: run.botId ?? undefined, taskId: run.taskId ?? undefined, workspaceId: run.workspaceId,
+        });
+        this.wakePending();
       }
       settled += 1;
     }
@@ -933,7 +1120,8 @@ export class ProjectControlService {
         try { run = this.repository.run(executionRunId); } catch { return; }
       }
       if (run && (!sessionId || run.sessionId === sessionId)) {
-        void this.write({ type: 'finishRun', runId: run.id, status: 'running', turnId, sessionId });
+        void this.write({ type: 'finishRun', runId: run.id, status: 'running', turnId, sessionId })
+          .then(() => this.notifyRun(run));
       }
       return;
     }
@@ -944,7 +1132,7 @@ export class ProjectControlService {
           type: 'finishRun', runId: run.id, status: 'waiting_approval',
           turnId, ...(sessionId ? { sessionId } : {}),
           eventMessage: typeof data.title === 'string' ? `等待审批：${data.title}` : '等待人工审批',
-        });
+        }).then(() => this.notifyRun(run));
       }
       return;
     }
@@ -955,7 +1143,7 @@ export class ProjectControlService {
           type: 'finishRun', runId: run.id, status: 'running',
           turnId, ...(sessionId ? { sessionId } : {}),
           eventMessage: data.decision === 'reject' ? '审批已拒绝，继续收尾' : '审批已处理，恢复执行',
-        });
+        }).then(() => this.notifyRun(run));
       }
       return;
     }
@@ -1027,7 +1215,9 @@ export class ProjectControlService {
     const { masterActive, workersActive } = this.hasPendingExecution(run.sessionId, turnId);
     if (masterActive || workersActive) {
       if (outcome === 'cancelled' && !run.stopRequestedAt) {
-        this.repository.markSessionStopRequested(run.sessionId, reason ?? '执行已中止', turnId);
+        await this.write({
+          type: 'markSessionStopRequested', sessionId: run.sessionId, reason: reason ?? '执行已中止', turnId,
+        });
       }
       this.pendingTurnOutcomes.set(turnId, { sessionId: run.sessionId, outcome, reason });
       const sessionId = run.sessionId;
@@ -1064,7 +1254,11 @@ export class ProjectControlService {
       eventMessage: outcome === 'succeeded' ? '执行已完成，等待用户验收'
         : outcome === 'failed' ? `执行失败：${reason ?? '未知错误'}` : '执行已取消',
     });
+    this.notify('run', 'status_changed', run.id, {
+      botId: run.botId ?? undefined, taskId: run.taskId ?? undefined, workspaceId: run.workspaceId,
+    });
     await this.releaseEphemeralWorktree(run);
+    this.wakePending();
   }
 
   private scheduleNext() {
@@ -1094,6 +1288,152 @@ export class ProjectControlService {
     }
   }
 
+  /** 解析引用，非提交或不存在时返回 null，不抛出底层 git 错误。 */
+  private async revParse(repo: string, ref: string): Promise<string | null> {
+    try {
+      const value = (await git(repo, ['rev-parse', '--verify', `${ref}^{commit}`], { allowFailure: true }))
+        .toString('utf8').trim();
+      return fullSha.test(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async isAncestor(repo: string, ancestor: string, descendant: string): Promise<boolean> {
+    return git(repo, ['merge-base', '--is-ancestor', ancestor, descendant]).then(() => true).catch(() => false);
+  }
+
+  private async assertWorktreeCommit(worktreePath: string, expected: string, mode: 'scheduled' | 'manual') {
+    const actual = await this.revParse(worktreePath, 'HEAD');
+    if (actual !== expected) {
+      throw new ApiError(40901, mode === 'manual'
+        ? `隔离工作树未检出目标提交 ${expected}（实际 ${actual ?? '未知'}），已中止本次手动执行`
+        : `隔离工作树未检出目标提交 ${expected}（实际 ${actual ?? '未知'}），本次跳过且不推进游标`);
+    }
+  }
+
+  private clipSummary(value: string, max: number) {
+    const trimmed = value.trim();
+    if (trimmed.length <= max) return trimmed;
+    return trimmed.slice(0, max) + '\n…（已截断，请使用只读命令查看完整范围）';
+  }
+
+  private async buildSchedulePrompt(schedule: BotSchedule, mode: 'scheduled' | 'manual', context: {
+    repo: string | null; targetRef: string; baseSha: string | null; targetSha: string | null; nonFastForward: boolean;
+  }): Promise<string> {
+    const modeLabel = mode === 'manual' ? '手动立即运行，不推进计划游标' : '定时增量审查';
+    const incremental = schedule.jobKind === 'incremental_review';
+    if (!context.repo && !incremental) return schedule.prompt;
+    let logText = '';
+    let statText = '';
+    if (context.repo && context.baseSha && context.targetSha && context.baseSha !== context.targetSha) {
+      logText = await git(context.repo, ['log', '--oneline', '-n', '50', `${context.baseSha}..${context.targetSha}`], {
+        allowFailure: true, timeoutMs: 15_000,
+      }).then(buffer => buffer.toString('utf8')).catch(() => '');
+      statText = await git(context.repo, ['diff', '--stat', `${context.baseSha}..${context.targetSha}`], {
+        allowFailure: true, timeoutMs: 15_000,
+      }).then(buffer => buffer.toString('utf8')).catch(() => '');
+    }
+    const header = [
+      `[审查范围] 模式：${modeLabel}`,
+      `目标引用：${context.targetRef}`,
+      `基准提交：${context.baseSha ?? '未建立'}`,
+      `目标提交：${context.targetSha ?? '未解析'}`,
+      context.nonFastForward
+        ? '注意：基准提交不是目标提交的祖先（目标分支历史可能已被重写），请按当前完整差异审查，本次不会自动推进游标。'
+        : '',
+      '提交摘要（上限 4KB）：\n' + (this.clipSummary(logText, 2048) || '（无）'),
+      '变更统计（上限 4KB）：\n' + (this.clipSummary(statText, 2048) || '（无）'),
+      '要求：全程只读，禁止修改仓库文件；结论必须附可核验的文件路径与行号或提交证据。',
+    ].filter(Boolean).join('\n');
+    const template = schedule.template.trim();
+    if (template) {
+      const variables: Record<string, string> = {
+        targetRef: context.targetRef,
+        baseSha: context.baseSha ?? '未建立',
+        targetSha: context.targetSha ?? '未解析',
+        prompt: schedule.prompt,
+        mode: modeLabel,
+      };
+      const rendered = template.replace(/\{\{(targetRef|baseSha|targetSha|prompt|mode)\}\}/gu,
+        (_, key: string) => variables[key] ?? '');
+      const body = template.includes('{{prompt}}') ? rendered : rendered + '\n\n' + schedule.prompt;
+      return `${body}\n\n${header}`;
+    }
+    return `${header}\n\n${schedule.prompt}`;
+  }
+
+  /**
+   * 定时与手动立即运行共用的 Git 准备：
+   * 拉取失败 / 目标引用无法解析 / 历史重写，在定时模式下返回明确的 skip（绝不推进游标），
+   * 手动模式下抛出可读错误（不写 skip、不改游标）；并统一产出隔离工作树判定与审查提示。
+   */
+  private async prepareScheduleContext(schedule: BotSchedule, bot: BotProfile, mode: 'scheduled' | 'manual'): Promise<
+    | { kind: 'skip'; reason: string; nextCursor?: string | null; targetSha?: string | null }
+    | {
+      kind: 'run'; repo: string | null; needsWorktree: boolean; baseSha: string | null;
+      targetSha: string | null; prompt: string;
+    }
+  > {
+    const rootPath = this.store.workspace(bot.workspaceId).rootPath;
+    const repo = rootPath ? detectGitRepo(rootPath) : null;
+    const targetRef = schedule.targetRef.trim() || 'HEAD';
+    const incremental = schedule.jobKind === 'incremental_review';
+    const cursor = schedule.lastSuccessfulCursor ?? null;
+    const failOrSkip = (message: string, targetSha?: string | null) => {
+      if (mode === 'manual') throw new ApiError(40901, message);
+      return { kind: 'skip' as const, reason: message, targetSha };
+    };
+    if (incremental && !repo) return failOrSkip('增量审查需要 Git 编码工作空间');
+    if (repo && schedule.fetchBeforeRun) {
+      try {
+        await git(repo, ['fetch', '--quiet', '--prune'], { timeoutMs: 15_000, env: this.noInteractiveGitEnv() });
+      } catch {
+        return failOrSkip('Git 拉取失败，无法确认远端最新代码，本次跳过且不推进游标；请检查远端连接后重试');
+      }
+    }
+    const headSha = repo ? await this.revParse(repo, 'HEAD') : null;
+    let targetSha: string | null = null;
+    if (repo) {
+      targetSha = targetRef === 'HEAD' ? headSha : await this.revParse(repo, targetRef);
+      if (!targetSha) return failOrSkip(`无法解析目标引用「${targetRef}」，本次跳过且不推进游标；请确认分支或提交存在`);
+    }
+    let baseSha: string | null = null;
+    let nonFastForward = false;
+    if (incremental && repo && targetSha) {
+      if (!cursor) {
+        if (mode === 'scheduled') {
+          return {
+            kind: 'skip',
+            reason: `首次运行仅记录审查基准 ${targetSha}；全量审查需手动发起`,
+            nextCursor: targetSha,
+            targetSha,
+          };
+        }
+      } else {
+        baseSha = cursor;
+        if (cursor === targetSha && mode === 'scheduled') {
+          return { kind: 'skip', reason: '无新提交，未唤醒模型', targetSha };
+        }
+        nonFastForward = cursor !== targetSha && !(await this.isAncestor(repo, cursor, targetSha));
+        if (nonFastForward) {
+          const reason = '目标分支历史已被重写或不是快进，已停止增量并等待用户重置基准';
+          if (mode === 'scheduled') return { kind: 'skip', reason, targetSha };
+          throw new ApiError(40901, reason);
+        }
+      }
+    } else if (!incremental) {
+      baseSha = headSha;
+    }
+    // 审查始终固定在独立 detached worktree 的目标提交上，即使目标恰好等于当前干净 HEAD，
+    // 也避免审查期间主工作区分支切换或新提交改变实际读取的内容。
+    const needsWorktree = Boolean(repo && targetSha);
+    const prompt = await this.buildSchedulePrompt(schedule, mode, {
+      repo, targetRef, baseSha: incremental ? cursor : null, targetSha, nonFastForward,
+    });
+    return { kind: 'run', repo, needsWorktree, baseSha, targetSha, prompt };
+  }
+
   private async triggerSchedule(schedule: BotSchedule & { permissionCap: 'read_only' | 'standard' }) {
     const nowDate = new Date();
     const scheduledFor = schedule.nextDueAt ?? nowDate.toISOString();
@@ -1116,16 +1456,17 @@ export class ProjectControlService {
     const isCatchUp = missedCount > 1 || lateMs > graceMs;
     const effectiveScheduledFor = isCatchUp ? latestMissedSlot : scheduledFor;
     const requestId = `schedule:${schedule.id}:${effectiveScheduledFor}`;
+    const currentCursor = schedule.lastSuccessfulCursor ?? null;
     if (this.repository.outboxByRequest(requestId)) {
       await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-        cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt });
+        cursor: currentCursor, nextDueAt: futureNextDueAt });
       return;
     }
     if (isCatchUp && schedule.catchUpPolicy === 'skip') {
       await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor,
         `错过计划时间（累计 ${missedCount} 次），策略为 skip 不补跑，已推进至下次计划`);
       await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-        cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt });
+        cursor: currentCursor, nextDueAt: futureNextDueAt });
       return;
     }
     const bot = this.bot(schedule.botId);
@@ -1135,69 +1476,39 @@ export class ProjectControlService {
       await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor,
         `无人值守只读校验未通过：${apiError(error).message}`);
       await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-        cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt });
+        cursor: currentCursor, nextDueAt: futureNextDueAt });
       return;
     }
     if (this.repository.activeRunForSchedule(schedule.id)) {
       await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor,
         '同一计划仍有活跃执行，本次跳过以避免并发冲突');
       await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-        cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt });
+        cursor: currentCursor, nextDueAt: futureNextDueAt });
       return;
     }
-    const rootPath = this.store.workspace(bot.workspaceId).rootPath;
-    const repo = rootPath ? detectGitRepo(rootPath) : null;
-    let targetSha: string | null = null;
     let worktreePath: string | null = null;
     let worktreeId: string | null = null;
-    let baseSha: string | null = schedule.jobKind === 'incremental_review' ? schedule.lastSuccessfulCursor : null;
+    let committed = false;
     try {
-      if (schedule.jobKind === 'incremental_review') {
-        if (!repo) {
-          await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor, '增量审查需要 Git 编码工作空间');
-          await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-            cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt });
-          return;
-        }
-        if (schedule.fetchBeforeRun) {
-          await git(repo, ['fetch', '--quiet', '--prune'], {
-            timeoutMs: 15_000, env: this.noInteractiveGitEnv(), allowFailure: true,
-          });
-        }
-        targetSha = await this.resolveCommit(repo, schedule.targetRef || 'HEAD');
-        if (!schedule.lastSuccessfulCursor) {
-          await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor,
-            `首次运行仅记录审查基准 ${targetSha}；全量审查需手动发起`, targetSha);
-          await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-            cursor: targetSha, nextDueAt: futureNextDueAt });
-          return;
-        }
-        if (schedule.lastSuccessfulCursor === targetSha) {
-          await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor, '无新提交，未唤醒模型', targetSha);
-          await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-            cursor: schedule.lastSuccessfulCursor, nextDueAt: futureNextDueAt });
-          return;
-        }
-        const ancestor = await git(repo, ['merge-base', '--is-ancestor', schedule.lastSuccessfulCursor, targetSha])
-          .then(() => true).catch(() => false);
-        if (!ancestor) {
-          await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor,
-            '目标分支历史已被重写或不是快进，已停止增量并等待用户重置基准', targetSha);
-          await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-            cursor: schedule.lastSuccessfulCursor, nextDueAt: futureNextDueAt });
-          return;
-        }
-      } else if (repo && schedule.targetRef) {
-        targetSha = await this.resolveCommit(repo, schedule.targetRef);
+      const prepared = await this.prepareScheduleContext(schedule, bot, 'scheduled');
+      if (prepared.kind === 'skip') {
+        await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor, prepared.reason,
+          prepared.targetSha ?? undefined).catch(() => {});
+        await this.write({
+          type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
+          cursor: prepared.nextCursor !== undefined ? prepared.nextCursor : currentCursor,
+          nextDueAt: futureNextDueAt,
+        });
+        return;
       }
       const session = await this.createBotSession(bot, 'run', `${bot.name} · ${schedule.jobKind}`);
-      if (repo && targetSha) {
-        const headSha = await this.resolveCommit(repo, 'HEAD');
-        if (schedule.jobKind !== 'incremental_review') baseSha = headSha;
-        if (targetSha !== headSha || Boolean(await gitStatus(repo))) {
-          worktreeId = randomUUID();
-          worktreePath = (await this.worktrees.createDetachedWorktree(repo, session.id, worktreeId, targetSha)).worktreePath;
-        }
+      if (prepared.repo && prepared.needsWorktree && prepared.targetSha) {
+        worktreeId = randomUUID();
+        worktreePath = (await this.worktrees.createDetachedWorktree(
+          prepared.repo, session.id, worktreeId, prepared.targetSha)).worktreePath;
+      }
+      if (worktreePath && prepared.targetSha) {
+        await this.assertWorktreeCommit(worktreePath, prepared.targetSha, 'scheduled');
       }
       const timestamp = now();
       const run: ExecutionRun = {
@@ -1209,37 +1520,48 @@ export class ProjectControlService {
           providerId: bot.providerId, reasoning: bot.reasoning, targetRef: schedule.targetRef,
         },
         workspaceId: bot.workspaceId, sessionId: session.id, turnId: null, workflowRunId: null, dagRunId: null,
-        worktreeId, worktreePath, worktreeEphemeral: Boolean(worktreePath), baseSha, targetSha,
+        worktreeId, worktreePath, worktreeEphemeral: Boolean(worktreePath), baseSha: prepared.baseSha,
+        targetSha: prepared.targetSha,
         updatesScheduleCursor: schedule.jobKind === 'incremental_review', status: 'pending', reason: null,
         evidenceRefs: [], notifyState: 'pending', startedAt: null, endedAt: null, createdAt: timestamp, updatedAt: timestamp,
       };
       const payload: DeliveryPayload = {
-        prompt: schedule.prompt,
+        prompt: prepared.prompt,
         permissionCap: 'read_only',
         harnessId: bot.preferredHarnessId, modelId: bot.modelId || undefined, providerId: bot.providerId || undefined,
         modelSource: bot.modelSource, reasoning: bot.reasoning,
       };
-      await this.write({ type: 'createExecution', run, outboxRequestId: requestId, payload });
-      await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-        cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt });
+      // Run/Outbox 与计划 nextDueAt 在同一事务提交；修订号冲突时整笔回滚，不残留 Run。
+      await this.write({
+        type: 'createExecution', run, outboxRequestId: requestId, payload,
+        advanceSchedule: {
+          scheduleId: schedule.id, expectedRevision: schedule.revision,
+          cursor: currentCursor, nextDueAt: futureNextDueAt,
+        },
+      });
+      committed = true;
+      this.notify('run', 'created', run.id, { botId: bot.id, workspaceId: bot.workspaceId });
       await this.deliverOutbox(run.id);
     } catch (error) {
-      await this.cleanupWorktree(bot.workspaceId, worktreePath);
+      if (!committed && worktreePath) await this.cleanupWorktree(bot.workspaceId, worktreePath);
       const failure = apiError(error);
+      // 并发编辑冲突已整笔回滚：不写 skip（避免覆盖用户修改，也避免 requestId 唯一冲突）。
+      if (failure.code === 40901 && failure.message.includes('定时计划已变化')) return;
       await this.recordScheduleSkip(schedule, requestId, effectiveScheduledFor,
-        `定时触发失败，已推进至下次计划避免重复重试：${failure.message}`, targetSha ?? undefined).catch(() => {});
+        `定时触发失败，已推进至下次计划避免重复重试：${failure.message}`).catch(() => {});
       await this.write({ type: 'advanceSchedule', scheduleId: schedule.id, expectedRevision: schedule.revision,
-        cursor: schedule.lastSuccessfulCursor ?? '', nextDueAt: futureNextDueAt }).catch(() => {});
+        cursor: currentCursor, nextDueAt: futureNextDueAt }).catch(() => {});
     }
   }
 
   private async recordScheduleSkip(schedule: BotSchedule, requestId: string, scheduledFor: string,
     reason: string, targetSha?: string) {
     const timestamp = now();
+    const skipRunId = randomUUID();
     await this.write({
       type: 'recordSkippedRun',
       run: {
-        id: randomUUID(), taskId: null, botId: schedule.botId, scheduleId: schedule.id, scheduledFor,
+        id: skipRunId, taskId: null, botId: schedule.botId, scheduleId: schedule.id, scheduledFor,
         trigger: 'scheduled', jobKind: schedule.jobKind, idempotencyKey: requestId,
         assignmentRevision: schedule.revision, configSnapshot: { targetRef: schedule.targetRef },
         workspaceId: this.bot(schedule.botId).workspaceId, sessionId: null, turnId: null,
@@ -1249,6 +1571,9 @@ export class ProjectControlService {
         evidenceRefs: [], notifyState: 'silent', startedAt: timestamp, endedAt: timestamp,
         createdAt: timestamp, updatedAt: timestamp,
       },
+    });
+    this.notify('run', 'created', skipRunId, {
+      botId: schedule.botId, workspaceId: this.bot(schedule.botId).workspaceId,
     });
   }
 }

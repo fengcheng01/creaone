@@ -29,7 +29,7 @@ import type { PermissionGate } from '../permission-gate.ts';
 import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
-import { buildMemoryContext } from '../memory-context.ts';
+import { buildBotIdentityContext, buildMemoryContext } from '../memory-context.ts';
 import { resolveSkillPrompt } from '../skill-prompt.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
@@ -119,6 +119,35 @@ function externalModelSelection(
     (source === 'creaone' && providerId && providerId === shared?.sharedConnectionId ? shared.sharedModelId : undefined) ??
     config?.defaultModel ?? '';
   return { source, modelId, providerId };
+}
+
+type BotMessageDefaults = {
+  modelId: string; providerId: string; modelSource: 'default' | 'native' | 'creaone';
+  reasoning: 'auto' | 'low' | 'medium' | 'high'; skillIdsJson: string;
+};
+
+function parseStringList(raw: string): string[] {
+  try {
+    const value = JSON.parse(raw);
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Bot 默认模型 / 思考等级 / 技能继承：只在本轮未显式覆盖时生效，供路由身份与真正派发共用。 */
+function withBotMessageDefaults<T extends { modelId?: string; providerId?: string; modelSource?: string;
+  reasoning?: string; skillIds?: string[] }>(input: T, bot: BotMessageDefaults | undefined | null): T {
+  if (!bot) return input;
+  const mergedSkills = [...new Set([...(input.skillIds ?? []), ...parseStringList(bot.skillIdsJson)])].slice(0, 64);
+  return {
+    ...input,
+    ...(!input.modelId && bot.modelId ? { modelId: bot.modelId } : {}),
+    ...(!input.providerId && bot.providerId ? { providerId: bot.providerId } : {}),
+    ...(input.modelSource ? {} : bot.modelSource ? { modelSource: bot.modelSource } : {}),
+    ...(!input.reasoning && bot.reasoning !== 'auto' ? { reasoning: bot.reasoning } : {}),
+    ...(mergedSkills.length ? { skillIds: mergedSkills } : {}),
+  };
 }
 
 export class SessionRouter {
@@ -502,7 +531,19 @@ export class SessionRouter {
    */
   routeIdentity(id: string, input: Input<'message'>): string {
     const session = this.store.session(id);
-    const route = this.resolveRoute(session, input);
+    const bot = this.store.get<{
+      revision: number; permissionCap: string; enabled: number; archivedAt: string | null;
+      collaborationMode: string; allowedHarnessesJson: string; maxConcurrency: number;
+      modelId: string; providerId: string; modelSource: 'default' | 'native' | 'creaone';
+      reasoning: 'auto' | 'low' | 'medium' | 'high'; skillIdsJson: string;
+    }>(
+      `SELECT bp.revision, bp.permission_cap AS permissionCap, bp.enabled, bp.archived_at AS archivedAt,
+         bp.collaboration_mode AS collaborationMode, bp.allowed_harnesses_json AS allowedHarnessesJson,
+         bp.max_concurrency AS maxConcurrency, bp.model_id AS modelId, bp.provider_id AS providerId,
+         bp.model_source AS modelSource, bp.reasoning, bp.skill_ids_json AS skillIdsJson
+       FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`, id);
+    const effectiveInput = withBotMessageDefaults(input, bot);
+    const route = this.resolveRoute(session, effectiveInput);
     const { target, modelId, providerId } = route;
     let connection: string;
     if (target === NATIVE_HARNESS) {
@@ -522,24 +563,22 @@ export class SessionRouter {
       // 引擎自带模型：连接就是它的原生配置（可执行文件、默认模型等），只取摘要，不含配置正文。
       connection = JSON.stringify([route.config ?? null, this.registry.get(target).nativeConfigRevision?.(route.config ?? {}) ?? null]);
     }
-    const bot = this.store.get<{ revision: number; permissionCap: string; enabled: number }>(
-      `SELECT bp.revision, bp.permission_cap AS permissionCap, bp.enabled
-       FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`, id);
-    return payloadDigest([target, modelId, route.modelSource, connection, input.reasoning ?? 'auto',
-      input.scene ?? session.scene, input.permissionMode ?? session.permissionMode,
-      bot ? [bot.revision, bot.permissionCap, bot.enabled] : null]);
+    return payloadDigest([target, modelId, route.modelSource, connection, effectiveInput.reasoning ?? 'auto',
+      effectiveInput.scene ?? session.scene, effectiveInput.permissionMode ?? session.permissionMode,
+      bot ? [bot.revision, bot.permissionCap, bot.enabled, bot.archivedAt, bot.collaborationMode,
+        bot.allowedHarnessesJson, bot.maxConcurrency, bot.modelId, bot.providerId, bot.modelSource,
+        bot.reasoning, bot.skillIdsJson] : null]);
   }
 
   start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
     expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string }) {
     this.ensureIdle(id);
-    // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
-    const input: MessageInput = rawInput;
-    const autonomy = this.resolveAutonomousTurn(input.autonomousSnapshot ?? this.freezeAutonomousSnapshot(input.collaborationMode));
     const session = this.store.session(id);
+    // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
+    let input: MessageInput = rawInput;
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
-    const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
+    let target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     type ExecutionRunGuardRow = {
       id: string;
       botId: string | null;
@@ -568,11 +607,31 @@ export class SessionRouter {
        FROM execution_runs
        WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
        ORDER BY created_at DESC`, id);
-    const botContext = this.store.get<{
-      botId: string; permissionCap: 'read_only' | 'standard'; enabled: number; allowedHarnessesJson: string;
-    }>(`SELECT bs.bot_id AS botId, bp.permission_cap AS permissionCap, bp.enabled,
-          bp.allowed_harnesses_json AS allowedHarnessesJson
+    type BotGuardRow = {
+      botId: string; name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
+      allowedHarnessesJson: string; preferredHarnessId: string; providerId: string; modelId: string;
+      modelSource: 'default' | 'native' | 'creaone'; reasoning: 'auto' | 'low' | 'medium' | 'high';
+      skillIdsJson: string; collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number;
+      revision: number; archivedAt: string | null;
+    };
+    const botContext = this.store.get<BotGuardRow>(
+      `SELECT bs.bot_id AS botId, bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
+          bp.allowed_harnesses_json AS allowedHarnessesJson, bp.preferred_harness_id AS preferredHarnessId,
+          bp.provider_id AS providerId, bp.model_id AS modelId, bp.model_source AS modelSource,
+          bp.reasoning, bp.skill_ids_json AS skillIdsJson, bp.collaboration_mode AS collaborationMode,
+          bp.max_concurrency AS maxConcurrency, bp.revision, bp.archived_at AS archivedAt
         FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`, id);
+    const parseList = (raw: string): string[] => {
+      try {
+        const value = JSON.parse(raw);
+        return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+      } catch {
+        return [];
+      }
+    };
+    // Bot 主对话默认模型 / 思考等级 / 技能继承：仅在本轮未显式覆盖时生效（与 routeIdentity 共用同一套计算）。
+    input = withBotMessageDefaults(rawInput, botContext);
+    target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     // 权限上限取会话绑定 Bot、精确执行 Run 及其 Bot、以及当前会话未终态 Run 的更严交集，
     // 避免只读 Bot 关联普通会话后绕过权限上限。
     const guardRuns = exactRun ? [exactRun] : activeRuns;
@@ -591,10 +650,16 @@ export class SessionRouter {
         isReadOnly = true;
       }
     }
+    // 多个约束来源（会话绑定 Bot / 执行 Run 归属 Bot）取最严交集：授权池取交、并发取下界、任一方 single 即 single。
+    let botAllowed: string[] | undefined;
+    let botMaxConcurrency: number | undefined;
+    let botForceSingle = false;
     for (const guardBotId of guardBotIds) {
       const botRow = this.store.get<{
         permissionCap: 'read_only' | 'standard'; enabled: number; allowedHarnessesJson: string;
-      }>(`SELECT permission_cap AS permissionCap, enabled, allowed_harnesses_json AS allowedHarnessesJson
+        collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number; archivedAt: string | null;
+      }>(`SELECT permission_cap AS permissionCap, enabled, allowed_harnesses_json AS allowedHarnessesJson,
+            collaboration_mode AS collaborationMode, max_concurrency AS maxConcurrency, archived_at AS archivedAt
           FROM bot_profiles WHERE id=? LIMIT 1`, guardBotId);
       if (!botRow) {
         if (exactRun?.botId === guardBotId || botContext?.botId === guardBotId) {
@@ -602,9 +667,15 @@ export class SessionRouter {
         }
         continue;
       }
+      if (botRow.archivedAt) throw new ApiError(40301, '该 Bot 已归档，不能启动新的执行');
       if (!botRow.enabled) throw new ApiError(40301, '该 Bot 已停用，不能启动新的执行');
-      const allowed = (() => { try { return JSON.parse(botRow.allowedHarnessesJson) as string[]; } catch { return []; } })();
-      if (allowed.length && !allowed.includes(target)) throw new ApiError(40301, '目标引擎不在该 Bot 授权的引擎池内');
+      const allowed = parseList(botRow.allowedHarnessesJson);
+      if (allowed.length === 0) throw new ApiError(40301, '该 Bot 未授权任何引擎，禁止启动执行');
+      if (!allowed.includes(target)) throw new ApiError(40301, '目标引擎不在该 Bot 授权的引擎池内');
+      botAllowed = botAllowed === undefined ? allowed : botAllowed.filter(item => allowed.includes(item));
+      botMaxConcurrency = botMaxConcurrency === undefined
+        ? botRow.maxConcurrency : Math.min(botMaxConcurrency, botRow.maxConcurrency);
+      if (botRow.collaborationMode === 'single') botForceSingle = true;
       if (botRow.permissionCap === 'read_only') isReadOnly = true;
     }
     if (isReadOnly) {
@@ -615,6 +686,29 @@ export class SessionRouter {
     }
     const permissionCap = isReadOnly ? 'read_only' as const : undefined;
     const effectiveBotId = exactRun?.botId ?? botContext?.botId ?? session.botId;
+    // 自主协同快照融入 Bot 约束（单调收紧）：模式、引擎池与并发都不能越过 Bot 的授权边界。
+    const baseSnapshot = input.autonomousSnapshot ?? this.freezeAutonomousSnapshot(input.collaborationMode);
+    let autonomySnapshot = baseSnapshot;
+    if (botAllowed !== undefined || botForceSingle || botMaxConcurrency !== undefined) {
+      let enabledHarnesses = botAllowed === undefined
+        ? baseSnapshot.enabledHarnesses
+        : baseSnapshot.enabledHarnesses.filter(harness => botAllowed!.includes(harness));
+      if (isReadOnly) {
+        enabledHarnesses = enabledHarnesses.filter(harness => {
+          const info = this.registry.cachedInfo?.(harness);
+          const capabilities = info?.capabilities ?? (this.registry.has(harness) ? this.registry.get(harness).capabilities : undefined);
+          return capabilities?.enforcedReadOnly === true && capabilities?.writesBypassApproval !== true;
+        });
+      }
+      autonomySnapshot = {
+        ...baseSnapshot,
+        mode: botForceSingle ? 'single' : baseSnapshot.mode,
+        enabledHarnesses,
+        maxConcurrency: botMaxConcurrency === undefined
+          ? baseSnapshot.maxConcurrency : Math.min(baseSnapshot.maxConcurrency, botMaxConcurrency),
+      };
+    }
+    const autonomy = this.resolveAutonomousTurn(autonomySnapshot);
     const same = target === session.activeHarness;
     const adapter = this.registry.get(target);
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -727,7 +821,7 @@ export class SessionRouter {
       : (refs.length ? defaultAttachmentPrompt : input.content);
     const turnInput: Input<'message'> = {
       ...inputBase,
-      content: replyContext + effectiveContent,
+      content: effectiveContent,
       modelId: modelId || undefined,
       providerId,
       reasoning: effectiveReasoning,
@@ -944,6 +1038,9 @@ export class SessionRouter {
       permissionMode: input.permissionMode ?? session.permissionMode,
       ...(permissionCap ? { permissionCap } : {}),
       ...(effectiveBotId ? { botId: effectiveBotId } : {}),
+      ...(rootPath ? { frozenRoot: rootPath } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(replyContext ? { replyContext } : {}),
       externalSessionId,
       depth: 0,
     };
@@ -983,7 +1080,9 @@ export class SessionRouter {
     };
     // 本轮冻结的协同快照随编排上下文透传：MCP 令牌与内置编排工具都只认这一份。
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal, permissionCap,
-      autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode };
+      autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode, workspaceRoot: rootPath,
+      ...(effectiveBotId ? { botId: effectiveBotId } : {}),
+      ...(botAllowed !== undefined ? { allowedHarnesses: botAllowed } : {}) };
     // 主 Agent 的协同指引：单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     const autonomyPrompt = autonomy.guidance + '\n' + (autonomy.mode === 'single' ? singleAgentInstructions : hostToolInstructions);
     const orchestration = this.orchestrator && adapter.capabilities?.canBeMaster
@@ -1273,6 +1372,7 @@ export class SessionRouter {
     const text = [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && workBrowserPreference(session.preferWorkBrowser),
+      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
@@ -1553,7 +1653,11 @@ export class SessionRouter {
               event => meter.metric(event));
             request.modelRoute = modelLease;
           }
-          const completedSource = await adapter.run(request, callbacks);
+          // 外部引擎收到引用上下文模板；本地事件与 UI 永远只保存纯净用户正文 + 结构化 replyTo。
+          const adapterRequest = request.replyContext
+            ? { ...request, input: { ...request.input, content: request.replyContext + request.input.content } }
+            : request;
+          const completedSource = await adapter.run(adapterRequest, callbacks);
           if (completedSource) sourceEvidence = completedSource;
         } finally {
           if (modelLease) this.sharedModels?.revoke(modelLease);

@@ -34,7 +34,7 @@ import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
 import type { IslandBridge } from './island-bridge.ts';
-import { buildMemoryContext } from './memory-context.ts';
+import { buildBotIdentityContext, buildMemoryContext } from './memory-context.ts';
 import { PausableTimeout } from './pausable-timeout.ts';
 import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
@@ -64,6 +64,12 @@ export interface OrchestratorContext {
   collaborationMode?: CollaborationMode;
   /** 只读 Bot 的单调权限上限：任何子任务只能继承或进一步收紧。 */
   permissionCap?: 'read_only';
+  /** 本轮的冻结工作目录（如隔离审查 worktree）。主 Agent 与全部 Worker 都以它为工作空间根，禁止回落到原工作区。 */
+  workspaceRoot?: string | null;
+  /** Bot 授权引擎池；空数组表示一个引擎都不允许，绝不能当作“无限制”。 */
+  allowedHarnesses?: string[];
+  /** 本轮关联的 Bot：Worker 继承其只读上限、身份职责与记忆归属。 */
+  botId?: string;
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -102,6 +108,8 @@ type Work = {
   cwd: string;
   workspaceRoot: string | null;
   repo: string | null;
+  /** 本轮所属 Bot（来自冻结的编排上下文），Worker 继承其身份与只读边界。 */
+  botId?: string;
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
   resolveExecutable?: (signal: AbortSignal) => Promise<string | null>;
@@ -390,6 +398,11 @@ export class OrchestratorEngine {
         throw new ApiError(40301, `引擎「${workerHarness}」尚未通过五维只读保护验证，只读 Bot 禁止向其派单`);
       }
     }
+    if (ctx.allowedHarnesses !== undefined && !ctx.allowedHarnesses.includes(workerHarness)) {
+      throw new ApiError(40301, ctx.allowedHarnesses.length
+        ? `引擎「${workerHarness}」不在当前 Bot 的授权协同池内`
+        : '当前 Bot 未授权任何引擎，禁止派单');
+    }
     if (mode === 'workspace_write' && adapter.capabilities?.writesBypassApproval === true) {
       throw new ApiError(40301, '该引擎的写入工具不经过 CreaOne 审批，不能承担写入型 Worker；请改用受限启动参数，或以只读模式派单');
     }
@@ -404,7 +417,9 @@ export class OrchestratorEngine {
         : '本轮没有选择任何可用引擎，自主协同已降级为单 Agent 模式，禁止自动派单');
     }
     const session = this.store.session(ctx.sessionId);
-    const { rootPath } = this.store.workspace(session.workspaceId);
+    // 冻结版本必须贯穿主 Agent 与所有 Worker：优先使用本轮冻结的工作目录（隔离 worktree），
+    // 只有未提供冻结目录时才回落到工作空间根；绝不因后续分支变化改读原工作区。
+    const rootPath = ctx.workspaceRoot ?? this.store.workspace(session.workspaceId).rootPath;
     const cwd = rootPath ?? hostHomeDirectory();
     const preferWorktree = !autonomous || autonomous.preferWorktreeForWrites;
     const repo = mode === 'workspace_write' && useWorktree !== false && preferWorktree && session.workspaceKind === 'coding'
@@ -466,7 +481,8 @@ export class OrchestratorEngine {
       return record;
     });
     const controller = new AbortController();
-    const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, executablePath: executablePath ?? undefined,
+    const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, botId: ctx.botId,
+      executablePath: executablePath ?? undefined,
       resolveExecutable,
       providerId, modelBinding: frozenBinding,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
@@ -981,6 +997,7 @@ export class OrchestratorEngine {
       })();
       const request: HarnessTurnRequest = {
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
+        ...(work.botId ? { botId: work.botId } : {}),
         worker: { taskId: id, role, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
           validationGrants: [...(work.validationGrants ?? [])], denials: this },
@@ -995,7 +1012,8 @@ export class OrchestratorEngine {
               '隔离工作树中的静态只读命令与普通文件写入可按安全策略自动放行。构建和测试会执行项目代码，只有本次计划勾选并原样匹配的验证预设可免重复确认；避免变量拼接、命令替换、解释器注入和高危开关。'),
           '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
           validationGuidance,
-          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId, work.session.botId),
+          buildBotIdentityContext(this.store, work.session.workspaceId, work.botId ?? work.session.botId),
+          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId, work.botId ?? work.session.botId),
         ].filter(Boolean).join('\n\n'),
       };
       const run = async () => {

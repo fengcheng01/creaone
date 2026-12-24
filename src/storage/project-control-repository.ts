@@ -110,24 +110,29 @@ const outboxValue = ({ payloadJson, receiptJson, ...row }: OutboxRow): Execution
 export type ProjectControlWriteOp =
   | { type: 'createBot'; id: string; input: CreateBotInput }
   | { type: 'updateBot'; id: string; input: UpdateBotInput }
+  | { type: 'archiveBot'; id: string; expectedRevision?: number }
   | { type: 'bindBotSession'; binding: BotSessionBinding }
   | { type: 'createBotMemory'; id: string; botId: string; input: CreateBotMemoryInput }
   | { type: 'updateBotMemory'; id: string; input: Record<string, unknown>; expectedBotId?: string }
+  | { type: 'deleteBotMemory'; id: string; expectedBotId?: string }
   | { type: 'createSchedule'; id: string; botId: string; input: BotScheduleInput }
   | { type: 'updateSchedule'; id: string; input: Record<string, unknown>; expectedBotId?: string }
+  | { type: 'deleteSchedule'; id: string; expectedBotId?: string }
   | { type: 'createProjectTask'; id: string; input: CreateProjectTaskInput }
   | { type: 'updateProjectTask'; id: string; input: Record<string, unknown>; expectedRevision: number }
+  | { type: 'archiveProjectTask'; id: string; expectedRevision: number }
   | { type: 'createExecution'; run: ExecutionRun; outboxRequestId: string; payload: Record<string, unknown>;
       expectedTaskRevision?: number; taskStatus?: ProjectTaskStatus; taskActiveRunId?: string | null;
       assigneeKind?: 'agent' | 'bot'; assigneeId?: string | null; linkedSessionId?: string | null;
-      eventMessage?: string }
+      eventMessage?: string;
+      advanceSchedule?: { scheduleId: string; expectedRevision: number; cursor: string | null; nextDueAt: string | null } }
   | { type: 'beginReassign'; taskId: string; expectedRevision: number; expectedRunId: string }
   | { type: 'abortReassign'; taskId: string; revision: number; previousStatus: ProjectTaskStatus; reason: string;
       previousRunId?: string }
   | { type: 'finishReassign'; taskId: string; revision: number; previousRunId: string; run: ExecutionRun;
       assigneeKind?: 'agent' | 'bot'; assigneeId?: string | null; linkedSessionId?: string | null;
       outboxRequestId: string; payload: Record<string, unknown> }
-  | { type: 'claimOutbox'; id: string }
+  | { type: 'claimOutbox'; id: string; botId?: string; maxConcurrency?: number }
   | { type: 'finishOutbox'; id: string; state: 'dispatched' | 'failed' | 'ambiguous'; receipt?: Record<string, unknown>;
       error?: string; run?: Partial<ExecutionRun>; eventMessage?: string }
   | { type: 'finishRun'; runId: string; status: ExecutionRunStatus; reason?: string; evidenceRefs?: string[];
@@ -141,7 +146,7 @@ export type ProjectControlWriteOp =
   | { type: 'cancelIdleTask'; taskId: string; expectedRevision: number; reason: string }
   | { type: 'acceptTask'; taskId: string; input: AcceptProjectTaskInput }
   | { type: 'reworkTask'; taskId: string; expectedRevision: number; reason: string }
-  | { type: 'advanceSchedule'; scheduleId: string; expectedRevision: number; cursor: string; nextDueAt: string | null }
+  | { type: 'advanceSchedule'; scheduleId: string; expectedRevision: number; cursor: string | null; nextDueAt: string | null }
   | { type: 'recoverAmbiguousOutbox' }
   | { type: 'reconcileAfterRestart' };
 
@@ -156,18 +161,22 @@ export class ProjectControlRepository {
     switch (op.type) {
       case 'createBot': return this.createBot(op.id, op.input);
       case 'updateBot': return this.updateBot(op.id, op.input);
+      case 'archiveBot': return this.archiveBot(op.id, op.expectedRevision);
       case 'bindBotSession': return this.bindBotSession(op.binding);
       case 'createBotMemory': return this.createBotMemory(op.id, op.botId, op.input);
       case 'updateBotMemory': return this.updateBotMemory(op.id, op.input, op.expectedBotId);
+      case 'deleteBotMemory': return this.deleteBotMemory(op.id, op.expectedBotId);
       case 'createSchedule': return this.createSchedule(op.id, op.botId, op.input);
       case 'updateSchedule': return this.updateSchedule(op.id, op.input, op.expectedBotId);
+      case 'deleteSchedule': return this.deleteSchedule(op.id, op.expectedBotId);
       case 'createProjectTask': return this.createProjectTask(op.id, op.input);
       case 'updateProjectTask': return this.updateProjectTask(op.id, op.input, op.expectedRevision);
+      case 'archiveProjectTask': return this.archiveProjectTask(op.id, op.expectedRevision);
       case 'createExecution': return this.createExecution(op);
       case 'beginReassign': return this.beginReassign(op.taskId, op.expectedRevision, op.expectedRunId);
       case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason, op.previousRunId);
       case 'finishReassign': return this.finishReassign(op);
-      case 'claimOutbox': return this.claimOutbox(op.id);
+      case 'claimOutbox': return this.claimOutbox(op.id, op.botId, op.maxConcurrency);
       case 'finishOutbox': return this.finishOutbox(op);
       case 'finishRun': return this.finishRun(op);
       case 'bindRunTurn': return this.bindRunTurn(op.runId, op.turnId, op.sessionId, op.queueItemId);
@@ -279,6 +288,47 @@ export class ProjectControlRepository {
     return this.bot(id);
   }
 
+  archiveBot(id: string, expectedRevision?: number): BotProfile {
+    const timestamp = now();
+    this.store.transaction(() => {
+      const current = this.store.get<{ revision: number }>('SELECT revision FROM bot_profiles WHERE id=? AND archived_at IS NULL', id);
+      if (!current) throw new ApiError(40401, 'Bot 不存在');
+      if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+        throw new ApiError(40901, 'Bot 配置已变化，请刷新后重试');
+      }
+      const active = this.store.get<{ count: number }>(
+        `SELECT count(*) AS count FROM execution_runs WHERE bot_id=?
+          AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`, id,
+      )?.count ?? 0;
+      if (active > 0) throw new ApiError(40901, '该 Bot 仍有活跃执行，请等待完成或停止后再归档');
+      this.store.run(`UPDATE bot_profiles SET archived_at=?, revision=revision+1, updated_at=? WHERE id=?`,
+        timestamp, timestamp, id);
+      // 归档同一事务暂停全部定时计划，避免归档后仍有到期计划被调度。
+      this.store.run(`UPDATE bot_schedules SET enabled=0, next_due_at=NULL, revision=revision+1, updated_at=?
+        WHERE bot_id=?`, timestamp, id);
+    });
+    const row = this.store.get<BotRow & {
+      workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState']; activeRunCount: number;
+    }>(
+      `SELECT b.id, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
+        b.preferred_harness_id AS preferredHarnessId, b.provider_id AS providerId, b.model_id AS modelId,
+        b.model_source AS modelSource, b.reasoning, b.skill_ids_json AS skillIdsJson,
+        b.collaboration_mode AS collaborationMode, b.allowed_harnesses_json AS allowedHarnessesJson,
+        b.max_concurrency AS maxConcurrency, b.permission_cap AS permissionCap,
+        b.auto_create_task_cards AS autoCreateTaskCards, b.tool_policy_id AS toolPolicyId, b.enabled,
+        b.revision, b.archived_at AS archivedAt, b.created_at AS createdAt, b.updated_at AS updatedAt,
+        w.name AS workspaceName,
+        (SELECT bs.session_id FROM bot_sessions bs WHERE bs.bot_id=b.id AND bs.kind='home' LIMIT 1) AS homeSessionId,
+        'none' AS scheduleState,
+        (SELECT count(*) FROM execution_runs r WHERE r.bot_id=b.id
+          AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')) AS activeRunCount
+       FROM bot_profiles b JOIN workspaces w ON w.id=b.workspace_id WHERE b.id=?`, id,
+    );
+    if (!row) throw new ApiError(40401, 'Bot 不存在');
+    return { ...botValue(row), workspaceName: row.workspaceName, homeSessionId: row.homeSessionId ?? undefined,
+      scheduleState: row.scheduleState, activeRunCount: Number(row.activeRunCount) };
+  }
+
   botSession(botId: string, kind?: BotSessionBinding['kind']): BotSessionBinding | undefined {
     const row = this.store.get<BotSessionBinding>(
       `SELECT bot_id AS botId, session_id AS sessionId, kind, workspace_id AS workspaceId,
@@ -305,7 +355,7 @@ export class ProjectControlRepository {
   }
 
   bindBotSession(binding: BotSessionBinding) {
-    this.bot(binding.botId);
+    const bot = this.bot(binding.botId);
     this.store.session(binding.sessionId);
     this.store.transaction(() => {
       if (binding.kind === 'home') {
@@ -315,6 +365,11 @@ export class ProjectControlRepository {
         VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,session_id) DO UPDATE SET kind=excluded.kind,
         workspace_id=excluded.workspace_id, profile_revision=excluded.profile_revision`,
       binding.botId, binding.sessionId, binding.kind, binding.workspaceId, binding.profileRevision, binding.createdAt);
+      // Bot 会话创建即带上 Bot 的默认模型，避免首屏/路由身份在首次发送前回退到引擎默认值。
+      if (bot.modelId || bot.providerId) {
+        this.store.run('UPDATE sessions SET active_model=?, active_provider=?, active_model_source=? WHERE id=?',
+          bot.modelId, bot.providerId, bot.modelSource, binding.sessionId);
+      }
     });
     return this.botSession(binding.botId, binding.kind);
   }
@@ -373,6 +428,16 @@ export class ProjectControlRepository {
     columns.push('updated_at=?'); values.push(now(), id);
     this.store.run(`UPDATE bot_memories SET ${columns.join(', ')} WHERE id=?`, ...values);
     return this.botMemories(current.botId, undefined, true).find(item => item.id === id)!;
+  }
+
+  deleteBotMemory(id: string, expectedBotId?: string): { id: string } {
+    const current = this.store.get<{ botId: string }>(
+      'SELECT bot_id AS botId FROM bot_memories WHERE id=?', id);
+    if (!current || (expectedBotId && current.botId !== expectedBotId)) {
+      throw new ApiError(40401, 'Bot 记忆不存在');
+    }
+    this.store.run('DELETE FROM bot_memories WHERE id=?', id);
+    return { id };
   }
 
   schedules(botId: string): BotSchedule[] {
@@ -439,11 +504,22 @@ export class ProjectControlRepository {
     if (input.catchUpPolicy !== undefined) add('catch_up_policy', input.catchUpPolicy);
     if (input.jobKind !== undefined) add('job_kind', jobKind);
     if (input.rule !== undefined) add('normalized_rule_json', JSON.stringify(rule));
+    if (input.resetCursor === true) add('last_successful_cursor', null);
     add('next_due_at', nextDueAt);
     columns.push('revision=revision+1', 'updated_at=?');
     values.push(now(), id);
     this.store.run(`UPDATE bot_schedules SET ${columns.join(', ')} WHERE id=?`, ...values);
     return this.schedule(id);
+  }
+
+  deleteSchedule(id: string, expectedBotId?: string): { id: string } {
+    const current = this.schedule(id);
+    if (expectedBotId && current.botId !== expectedBotId) throw new ApiError(40401, '定时计划不存在');
+    if (this.activeRunForSchedule(id)) {
+      throw new ApiError(40901, '该定时计划仍有活跃执行，请等待完成或停止后再删除');
+    }
+    this.store.run('DELETE FROM bot_schedules WHERE id=?', id);
+    return { id };
   }
 
   tasks(filters: { workspaceId?: string; status?: string; query?: string; limit?: number; before?: string } = {}): {
@@ -568,13 +644,31 @@ export class ProjectControlRepository {
     return this.taskDetail(id);
   }
 
-  runs(filters: { botId?: string; taskId?: string; scheduleId?: string; status?: string; workspaceId?: string;
+  archiveProjectTask(id: string, expectedRevision: number): ProjectTask {
+    const timestamp = now();
+    this.store.transaction(() => {
+      const current = this.task(id);
+      if (current.revision !== expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+      if (current.activeRunId || current.status === 'stopping_for_reassign') {
+        throw new ApiError(40901, '仍有活跃执行的任务卡不能归档，请先等待或取消执行');
+      }
+      const result = this.store.run(`UPDATE project_tasks SET archived_at=?, revision=revision+1, updated_at=?
+        WHERE id=? AND revision=? AND active_run_id IS NULL AND status <> 'stopping_for_reassign'`,
+      timestamp, timestamp, id, expectedRevision);
+      if (Number(result.changes) !== 1) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+      this.event(id, 'comment', '任务卡已归档');
+    });
+    return this.taskDetail(id);
+  }
+
+  runs(filters: { botId?: string; taskId?: string; scheduleId?: string; sessionId?: string; status?: string; workspaceId?: string;
     limit?: number; before?: string } = {}): { items: ExecutionRun[]; nextBefore?: string } {
     const where: string[] = [];
     const values: SQLInputValue[] = [];
     if (filters.botId) { where.push('bot_id=?'); values.push(filters.botId); }
     if (filters.taskId) { where.push('task_id=?'); values.push(filters.taskId); }
     if (filters.scheduleId) { where.push('schedule_id=?'); values.push(filters.scheduleId); }
+    if (filters.sessionId) { where.push('session_id=?'); values.push(filters.sessionId); }
     if (filters.status) { where.push('status=?'); values.push(filters.status); }
     if (filters.workspaceId) { where.push('workspace_id=?'); values.push(filters.workspaceId); }
     if (filters.before) { where.push('created_at < ?'); values.push(filters.before); }
@@ -738,6 +832,14 @@ export class ProjectControlRepository {
       this.store.run(`INSERT INTO execution_outbox(id,run_id,request_id,payload_json,state,attempts,receipt_json,created_at,updated_at)
         VALUES(?,?,?,?,'pending',0,'{}',?,?)`, randomUUID(), run.id, op.outboxRequestId,
       JSON.stringify(op.payload), timestamp, timestamp);
+      if (op.advanceSchedule) {
+        // 与 Run/Outbox 同事务推进计划：修订号已变化则整笔回滚，绝不残留未对应的执行记录。
+        const advanced = this.store.run(`UPDATE bot_schedules SET last_successful_cursor=?, next_due_at=?,
+          revision=revision+1, updated_at=? WHERE id=? AND revision=? AND enabled=1`,
+        op.advanceSchedule.cursor, op.advanceSchedule.nextDueAt, timestamp,
+        op.advanceSchedule.scheduleId, op.advanceSchedule.expectedRevision);
+        if (Number(advanced.changes) !== 1) throw new ApiError(40901, '定时计划已变化，本次触发已回滚');
+      }
     });
     return this.run(run.id);
   }
@@ -846,11 +948,33 @@ export class ProjectControlRepository {
     ).map(outboxValue);
   }
 
-  claimOutbox(id: string): ExecutionOutboxItem {
-    const result = this.store.run(`UPDATE execution_outbox SET state='dispatching', attempts=attempts+1, updated_at=?
-      WHERE id=? AND state='pending'`, now(), id);
-    if (Number(result.changes) !== 1) throw new ApiError(40901, '投递记录已被领取');
-    return this.outbox(id);
+  /** 领取待投递记录；如绑定 Bot，在同一事务内预留并发额度（含尚未真正启动的 pending/queued Run）。 */
+  claimOutbox(id: string, botId?: string, maxConcurrency?: number): ExecutionOutboxItem {
+    const timestamp = now();
+    return this.store.transaction(() => {
+      if (botId && maxConcurrency !== undefined) {
+        const row = this.store.get<{ runId: string }>(
+          `SELECT run_id AS runId FROM execution_outbox WHERE id=? AND state='pending'`, id);
+        if (!row) throw new ApiError(40901, '投递记录已被领取');
+        const occupied = this.store.get<{ count: number }>(
+          `SELECT count(*) AS count FROM execution_runs WHERE bot_id=? AND id<>?
+            AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+          botId, row.runId,
+        )?.count ?? 0;
+        if (occupied >= maxConcurrency) throw new ApiError(42901, 'Bot 并发额度已满，等待空闲额度');
+      }
+      const result = this.store.run(`UPDATE execution_outbox SET state='dispatching', attempts=attempts+1, updated_at=?
+        WHERE id=? AND state='pending'`, timestamp, id);
+      if (Number(result.changes) !== 1) throw new ApiError(40901, '投递记录已被领取');
+      return this.outbox(id);
+    });
+  }
+
+  occupiedRunCountForBot(botId: string): number {
+    return this.store.get<{ count: number }>(
+      `SELECT count(*) AS count FROM execution_runs WHERE bot_id=?
+        AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`, botId,
+    )?.count ?? 0;
   }
 
   finishOutbox(op: Extract<ProjectControlWriteOp, { type: 'finishOutbox' }>): ExecutionOutboxItem {
@@ -1293,7 +1417,7 @@ export class ProjectControlRepository {
     return this.taskDetail(taskId);
   }
 
-  advanceSchedule(scheduleId: string, expectedRevision: number, cursor: string, nextDueAt: string | null): BotSchedule {
+  advanceSchedule(scheduleId: string, expectedRevision: number, cursor: string | null, nextDueAt: string | null): BotSchedule {
     const result = this.store.run(`UPDATE bot_schedules SET last_successful_cursor=?, next_due_at=?,
       revision=revision+1, updated_at=? WHERE id=? AND revision=? AND enabled=1`,
     cursor, nextDueAt, now(), scheduleId, expectedRevision);

@@ -5,6 +5,17 @@ const text = (max: number) => z.string().trim().min(1).max(max);
 const isoDate = z.string().datetime({ offset: true });
 const stringList = z.array(id).max(128).default([]);
 
+/** 全局 SSE 轻量通知：仅带实体标识与动作，前端据此做防抖局部刷新，不携带配置正文。 */
+export interface ProjectControlUpdatedPayload {
+  entity: 'bot' | 'schedule' | 'memory' | 'task' | 'run';
+  action: 'created' | 'updated' | 'archived' | 'deleted' | 'status_changed';
+  id: string;
+  workspaceId?: string;
+  botId?: string;
+  taskId?: string;
+  at: string;
+}
+
 export const permissionCapSchema = z.enum(['read_only', 'standard']);
 export type PermissionCap = z.infer<typeof permissionCapSchema>;
 
@@ -62,7 +73,7 @@ export const botProfileSchema = z.object({
   modelSource: z.enum(['default', 'native', 'creaone']).default('default'),
   reasoning: z.enum(['auto', 'low', 'medium', 'high']).default('auto'),
   skillIds: stringList,
-  collaborationMode: z.enum(['auto', 'single', 'manual']).default('auto'),
+  collaborationMode: z.enum(['auto', 'single', 'parallel']).default('auto'),
   allowedHarnesses: stringList,
   maxConcurrency: z.number().int().min(1).max(16).default(1),
   permissionCap: permissionCapSchema.default('read_only'),
@@ -191,6 +202,8 @@ export const botSchedulePatchSchema = z.object({
   catchUpPolicy: z.enum(['latest', 'skip']).optional(),
   jobKind: jobKindSchema.optional(),
   rule: scheduleRuleSchema.optional(),
+  /** 重写基准：将 last_successful_cursor 显式置回 NULL，下次增量审查重新建立基准。 */
+  resetCursor: z.boolean().optional(),
 }).refine(value => Object.values(value).some(item => item !== undefined), '至少提供一个待更新字段');
 
 export const projectTaskCreateSchema = z.object({
@@ -258,6 +271,12 @@ export const projectTaskCancelSchema = z.object({
   ...requestFields,
   reason: z.string().trim().max(4_000).default('用户取消'),
 });
+export const projectTaskArchiveSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+});
+export const botArchiveSchema = z.object({
+  expectedRevision: z.number().int().positive().optional(),
+});
 export const projectTaskAcceptSchema = z.object({
   ...requestFields,
   resolutions: z.array(z.object({
@@ -289,7 +308,7 @@ export interface BotProfile {
   modelSource: 'default' | 'native' | 'creaone';
   reasoning: 'auto' | 'low' | 'medium' | 'high';
   skillIds: string[];
-  collaborationMode: 'auto' | 'single' | 'manual';
+  collaborationMode: 'auto' | 'single' | 'parallel';
   allowedHarnesses: string[];
   maxConcurrency: number;
   permissionCap: PermissionCap;

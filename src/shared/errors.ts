@@ -2,7 +2,7 @@ import type { PromptPolishReasonCode, TurnInputReasonCode } from './contract.ts'
 
 const statuses = {
   40001: 400, 40100: 401, 40301: 403, 40302: 403, 40401: 404, 40901: 409, 40902: 409,
-  40910: 409, 40911: 409, 42201: 422, 50001: 500, 50201: 502, 50401: 504,
+  40910: 409, 40911: 409, 42201: 422, 42901: 429, 50001: 500, 50201: 502, 50401: 504,
 } as const;
 
 export class ApiError extends Error {

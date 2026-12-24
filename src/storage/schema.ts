@@ -972,6 +972,9 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''", acknowledged_at: 'TEXT' });
     // 兼容旧版 execution_runs：先补列再建索引，避免老库执行 schema 时报缺列。
     addMissingColumns(db, 'execution_runs', { queue_item_id: 'TEXT', stop_requested_at: 'TEXT' });
+    // Bot 定时计划：旧枚举 manual 收敛为 single；空字符串游标代表从未建立基准，恢复为 NULL。
+    db.exec("UPDATE bot_profiles SET collaboration_mode='single' WHERE collaboration_mode='manual'");
+    db.exec("UPDATE bot_schedules SET last_successful_cursor=NULL WHERE last_successful_cursor=''");
     db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_schedule ON execution_runs(schedule_id)
         WHERE schedule_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');`);

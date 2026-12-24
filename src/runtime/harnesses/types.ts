@@ -1,7 +1,8 @@
 import type {
   AgentTaskMode, ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, ExternalSessionSummary,
   HarnessCapabilities, HarnessId,
-  HarnessInfo, Input, PermissionMode, ProjectActionId, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
+  HarnessInfo, Input, MessageReplyReference, PermissionMode, ProjectActionId, ReasoningLevel, StreamEvents,
+  UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { OperationDenials, WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
@@ -116,6 +117,12 @@ export interface HarnessTurnRequest {
   permissionCap?: 'read_only';
   /** 仅服务端内部传入：当前执行 Run 关联的 Bot ID，用于精准注入记忆而不依赖会话静态绑定。 */
   botId?: string;
+  /** 冻结的审查工作树根目录（仅当需要覆盖工作空间默认根时传入；个人空间不得误传主目录）。 */
+  frozenRoot?: string;
+  /** 本轮用户显式引用的历史消息；纯净正文落库，引用正文仅随本轮模型输入发送。 */
+  replyTo?: MessageReplyReference;
+  /** 已组装好的引用上下文模板，只用于模型输入，绝不写入用户消息事件正文。 */
+  replyContext?: string;
   /** 宿主生成的短期回环路由；真实上游密钥不会传给 Adapter 或子进程。 */
   modelRoute?: {
     baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';

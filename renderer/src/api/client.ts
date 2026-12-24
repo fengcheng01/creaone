@@ -319,6 +319,12 @@ class CreaOneApiClient {
     });
   }
 
+  public async archiveBot(id: string, expectedRevision?: number): Promise<BotProfile> {
+    return this.request<BotProfile>(`/bots/${encodeURIComponent(id)}/archive`, {
+      method: "POST", body: JSON.stringify(expectedRevision ? { expectedRevision } : {}),
+    });
+  }
+
   public async botBySession(sessionId: string): Promise<BotProfile | null> {
     return this.request<BotProfile | null>(`/bots/by-session/${encodeURIComponent(sessionId)}`);
   }
@@ -351,6 +357,12 @@ class CreaOneApiClient {
     });
   }
 
+  public async deleteBotMemory(id: string, memoryId: string): Promise<{ id: string }> {
+    return this.request<{ id: string }>(
+      `/bots/${encodeURIComponent(id)}/memories/${encodeURIComponent(memoryId)}`, { method: "DELETE" },
+    );
+  }
+
   public async botSchedules(id: string): Promise<BotSchedule[]> {
     return this.request<BotSchedule[]>(`/bots/${encodeURIComponent(id)}/schedules`);
   }
@@ -365,6 +377,12 @@ class CreaOneApiClient {
     return this.request<BotSchedule>(
       `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}`,
       { method: "PATCH", body: JSON.stringify(input) },
+    );
+  }
+
+  public async deleteBotSchedule(id: string, scheduleId: string): Promise<{ id: string }> {
+    return this.request<{ id: string }>(
+      `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}`, { method: "DELETE" },
     );
   }
 
@@ -398,6 +416,12 @@ class CreaOneApiClient {
   public async updateProjectTask(id: string, input: Record<string, unknown>, expectedRevision: number): Promise<ProjectTask> {
     return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}`, {
       method: "PATCH", headers: { "If-Match": String(expectedRevision) }, body: JSON.stringify(input),
+    });
+  }
+
+  public async archiveProjectTask(id: string, expectedRevision: number): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/project-tasks/${encodeURIComponent(id)}/archive`, {
+      method: "POST", body: JSON.stringify({ expectedRevision }),
     });
   }
 
@@ -444,7 +468,7 @@ class CreaOneApiClient {
   }
 
   public async executionRuns(query: {
-    botId?: string; taskId?: string; scheduleId?: string; status?: string; workspaceId?: string;
+    botId?: string; taskId?: string; scheduleId?: string; sessionId?: string; status?: string; workspaceId?: string;
     limit?: number; before?: string;
   } = {}): Promise<{ items: ExecutionRun[]; nextBefore?: string }> {
     const params = new URLSearchParams();
@@ -1868,6 +1892,7 @@ class CreaOneApiClient {
       onSessionTitleUpdated?: (p: SseSessionTitleUpdatedPayload) => void;
       onMcpServersUpdated?: () => void;
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
+      onProjectControlUpdated?: (p: StreamEvents["project_control_updated"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
@@ -1933,6 +1958,7 @@ class CreaOneApiClient {
     bind("session_title_updated", handlers.onSessionTitleUpdated);
     bind("mcp_servers_updated", handlers.onMcpServersUpdated);
     bind("harnesses_updated", handlers.onHarnessesUpdated);
+    bind("project_control_updated", handlers.onProjectControlUpdated);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
     bind("task_usage", handlers.onTaskUsage);

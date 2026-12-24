@@ -895,6 +895,13 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     setVisible(false);
     setMainView("tasks");
   }, [setMainView]);
+  // 通知深链 / 外部跳转聚焦某个任务卡时，必须切回「任务清单」页签；
+  // 否则用户停留在「最近任务」或「历史与趋势」时看不到目标任务卡。
+  useEffect(() => {
+    const focusTask = () => { setView("cards"); setVisible(false); setMainView("tasks"); };
+    window.addEventListener("creaone:focus-task", focusTask);
+    return () => window.removeEventListener("creaone:focus-task", focusTask);
+  }, [setMainView]);
   const page = (
     <div className="task-page-body">
           <header>
