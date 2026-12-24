@@ -16,10 +16,31 @@ import { stream } from '../scripts/verify-smoke.mjs';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pluginDir = join(repoRoot, 'assets', 'builtin', 'plugins', UI_DESIGN_PLUGIN_ID);
 const host = { encrypt: value => Buffer.from(value).toString('base64'), decrypt: value => Buffer.from(value, 'base64').toString() };
+const cleanupQueues = new WeakMap();
+
+function after(t, cleanup) {
+  let queue = cleanupQueues.get(t);
+  if (!queue) {
+    queue = [];
+    cleanupQueues.set(t, queue);
+    t.after(async () => {
+      let firstError;
+      for (const callback of queue.splice(0).reverse()) {
+        try {
+          await callback();
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+      if (firstError) throw firstError;
+    });
+  }
+  queue.push(cleanup);
+}
 
 function tempDir(t, prefix) {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  after(t, () => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
@@ -71,7 +92,7 @@ test('新装与旧库升级都能发现内置 Skill，重复扫描不重复，�
   const home = join(root, 'data');
   mkdirSync(home);
   let store = new Store(home);
-  t.after(() => store.close());
+  after(t, () => store.close());
   assert.equal(store.extensions().plugins.some(plugin => plugin.id === UI_DESIGN_PLUGIN_ID), false);
   const local = store.saveSkill({ name: '我的自定义技能', scene: 'coding', contentMd: '不要覆盖我' });
   let loader = new PluginLoader(store, host, home, repoRoot);
@@ -305,7 +326,7 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
 async function startApi(t, options = {}) {
   const home = tempDir(t, 'creaone-ui-skill-runtime-');
   const runtime = await startRuntime({ host: createKeychain(), home, ...options });
-  t.after(() => runtime.close());
+  after(t, () => runtime.close());
   const api = async (path, method = 'GET', body) => {
     const response = await fetch(runtime.config.baseUrl + path, {
       method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
@@ -346,7 +367,7 @@ async function startApi(t, options = {}) {
       controller.abort();
       await collected;
     };
-    t.after(close);
+    after(t, close);
     return { events, close };
   };
   return { runtime, api, raw, waitTurn, openStream };
@@ -360,7 +381,7 @@ test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选�
     write({ content: '已完成' }, 'stop');
     return true;
   } });
-  t.after(() => fake.close());
+  after(t, () => fake.close());
   const { api, raw, waitTurn, openStream } = await startApi(t);
   await api('/models', 'POST', {
     name: '模拟', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'magpie',
@@ -451,7 +472,7 @@ test('排队发送保留本轮 skillIds，注入后不会污染后续未选择�
     write({ content: '已完成' }, 'stop');
     return true;
   } });
-  t.after(async () => {
+  after(t, async () => {
     hold.resolve();
     await fake.close();
   });
@@ -580,7 +601,7 @@ test('通用 Skill 经真实会话默认按需加载，仅明确点名或显式�
     write({ content: '已完成' }, 'stop');
     return true;
   } });
-  t.after(() => fake.close());
+  after(t, () => fake.close());
   const { api, waitTurn } = await startApi(t);
   await api('/models', 'POST', {
     name: '模拟', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'magpie',
