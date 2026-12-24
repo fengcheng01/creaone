@@ -11,10 +11,31 @@ import { PluginLoader } from '../src/tools/plugin-loader.ts';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sourcePlugin = join(repoRoot, 'assets', 'builtin', 'plugins', UI_DESIGN_PLUGIN_ID);
 const host = { encrypt: value => Buffer.from(value).toString('base64'), decrypt: value => Buffer.from(value, 'base64').toString() };
+const cleanupQueues = new WeakMap();
+
+function after(t, cleanup) {
+  let queue = cleanupQueues.get(t);
+  if (!queue) {
+    queue = [];
+    cleanupQueues.set(t, queue);
+    t.after(async () => {
+      let firstError;
+      for (const callback of queue.splice(0).reverse()) {
+        try {
+          await callback();
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+      if (firstError) throw firstError;
+    });
+  }
+  queue.push(cleanup);
+}
 
 function tempDir(t, prefix) {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  after(t, () => rmSync(directory, { recursive: true, force: true }));
   return directory;
 }
 
@@ -39,7 +60,7 @@ function packagedApp(t, withUnpacked) {
 test('正式打包环境从 app.asar.unpacked 加载内置 Skill，并保留禁用状态', t => {
   const { home, archive, unpacked } = packagedApp(t, true);
   let store = new Store(home);
-  t.after(() => store.close());
+  after(t, () => store.close());
   let loader = new PluginLoader(store, host, home, archive);
   const first = loader.reload();
   const plugin = first.plugins.find(item => item.id === UI_DESIGN_PLUGIN_ID);
@@ -68,7 +89,7 @@ test('正式打包环境从 app.asar.unpacked 加载内置 Skill，并保留禁�
 test('正式打包环境缺少 app.asar.unpacked 时不会回退读取 ASAR 虚拟路径', t => {
   const { home, archive, unpacked } = packagedApp(t, true);
   const store = new Store(home);
-  t.after(() => store.close());
+  after(t, () => store.close());
   const loader = new PluginLoader(store, host, home, archive);
   assert.equal(loader.reload().plugins.find(item => item.id === UI_DESIGN_PLUGIN_ID).status, 'ready');
 
