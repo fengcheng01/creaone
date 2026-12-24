@@ -9,6 +9,7 @@ import "./styles/lucian-uxui.css";
 import "./styles/app.css";
 import "./styles/navigation.css";
 import "./styles/select.css";
+import "./styles/prompt-polish.css";
 import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { installRendererJankMonitor } from "./utils/jankMonitor";

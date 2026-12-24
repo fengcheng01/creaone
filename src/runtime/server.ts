@@ -11,6 +11,7 @@ import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
 import { handleIdeaRoutes } from './routes/idea-routes.ts';
 import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
+import { handleComposerRoutes } from './routes/composer-routes.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 export { parseByteRange };
@@ -987,6 +988,12 @@ export async function startRuntime({
       syncContextWindowSessions,
     })) return;
 
+    if (await handleComposerRoutes({
+      req, res, url, method, resource, id, count,
+      store, host, models, sharedModels,
+      shutdownSignal: shutdown.signal,
+    })) return;
+
     if (method === 'GET' && resource === 'mcp' && id === 'stream' && count === 2) {
       streams.connect('', res);
       return;
@@ -1020,6 +1027,7 @@ export async function startRuntime({
     // 停止当前轮并发送：重启前没有提交的操作转为待核对，不自动补发；终态记录按保留期清理。
     turnInputOperations.recoverInterrupted();
     turnInputOperations.prune();
+    store.pruneUtilityUsageLogs();
     store.recoverInterruptedWorkflowRuns();
     pipeline.recoverWorkflowChatDeliveries();
     dag.recoverInterrupted();

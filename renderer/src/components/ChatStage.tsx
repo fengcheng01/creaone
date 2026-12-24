@@ -114,6 +114,7 @@ import {
   useComposerQuotes,
   useComposerText
 } from "../stores/composerDrafts";
+import { useComposerPolish } from "../hooks/useComposerPolish";
 import {
   resolveFollowOnNewContent,
   shouldCaptureChatScroll,
@@ -1064,6 +1065,34 @@ export const ChatStage: React.FC = () => {
     () => modelOptions.find((m) => m.key === selectedModelKey) ?? modelOptions[0] ?? null,
     [modelOptions, selectedModelKey]
   );
+
+  // 提示词润色状态机（独立于主对话流与草稿附带态，0px 高度变化）
+  const polishModelKey =
+    activeHarness === "creaone-native"
+      ? `native:${selectedModelMeta?.providerId ?? ""}:${selectedModelMeta?.modelId ?? selectedModelKey}`
+      : `${activeHarness}:${selectedHarnessModelSource ?? "default"}:${selectedHarnessProviderId ?? ""}:${selectedHarnessModelId ?? ""}`;
+  const polish = useComposerPolish({
+    sessionId: activeDraftSessionId,
+    workspaceId: activeWorkspace?.id ?? null,
+    activeHarness,
+    nativeProviderId: selectedModelMeta?.providerId,
+    nativeModelId: selectedModelMeta?.modelId,
+    externalProviderId: selectedHarnessProviderId ?? undefined,
+    externalModelId: selectedHarnessModelId ?? undefined,
+    externalModelSource: selectedHarnessModelSource,
+    modelKey: polishModelKey,
+    inputText,
+    setInputText,
+    attachments,
+    replyQuotes,
+    selectedSkillId,
+    pendingToolGroups,
+    editingMessageActive: Boolean(editingMessageMeta),
+    chatEntries,
+    textareaRef,
+    openSettings,
+    disabled: runtimeStatus !== "online" || sessionInteractionBlocked || sending || orchestrating || guiding || stoppingAndSending
+  });
   const hasSavedMagpieProvider = useMemo(
     () => models.some(isMagpieModelProvider),
     [models]
@@ -1164,6 +1193,7 @@ export const ChatStage: React.FC = () => {
     fallbackUnavailableToNative = false
   ): Promise<boolean> => {
     if (orchestrating || sending) return false;
+    polish.cancelAll(true);
 
     let prompt = rawPrompt.trim();
     if (!prompt && mode === "review_only") {
@@ -1314,6 +1344,7 @@ export const ChatStage: React.FC = () => {
   };
 
   const handleInputChange = (nextValue: string) => {
+    polish.onUserEdit();
     setInputText(nextValue);
     setSlashManualOpen(false);
     setSlashDismissed(false);
@@ -1357,6 +1388,7 @@ export const ChatStage: React.FC = () => {
   const handleGuide = async () => {
     if (guiding) return;
     if (!isStreaming || !streamingTurnId) return;
+    polish.cancelAll(true);
     if (hasAttachments || selectedSkillId) {
       pushToast("实时引导仅支持纯文本，附件和技能请排到下一轮", "info");
       return;
@@ -1415,6 +1447,7 @@ export const ChatStage: React.FC = () => {
   /** 停止当前轮并发送只从「更多」菜单显式选择，不绑定快捷键，也不占主按钮。 */
   const handleStopAndSend = async () => {
     setMoreMenuOpen(false);
+    polish.cancelAll(true);
     if (!stopAndSendGate.allowed) {
       pushToast(stopAndSendHint, "info");
       return;
@@ -1445,6 +1478,7 @@ export const ChatStage: React.FC = () => {
 
   const handleSend = async () => {
     if (sending || orchestrating || guiding) return;
+    polish.cancelAll(true);
     const cmdMatch = parseOrchestrateCommand(inputText);
     if (cmdMatch.matched) {
       if (!cmdMatch.prompt && orchestrateMode !== "review_only") {
@@ -1590,6 +1624,7 @@ export const ChatStage: React.FC = () => {
   /** 取消编辑历史消息并按需恢复原有草稿 */
   const handleCancelEditMessage = () => {
     if (!editingMessageMeta) return;
+    polish.cancelAll(true);
     const previous = draftBeforeEdit;
     setInputText(previous?.text ?? "");
     composerTextStore.setQuotes(
@@ -2176,7 +2211,160 @@ export const ChatStage: React.FC = () => {
             <ShieldAlert size={15} /> {pendingApprovals.length} 项操作等待确认 · 查看
           </button>
         )}
-        <div className={`composer-box ${isDraggingFiles ? "dragging" : ""}`}>
+        <div className={`composer-box ${isDraggingFiles ? "dragging" : ""} ${polish.mode === "busy" ? "is-polishing" : ""} ${polish.appliedPulse ? "polish-applied" : ""}`}>
+          {/* 润色浮动状态提示与无辅助模型确认浮层（锚定输入舱外部右上方，0px 高度变化） */}
+          <div
+            className="polish-popover-host"
+            ref={polish.popoverHostRef}
+            onPointerEnter={polish.onFloatPointerEnter}
+            onPointerLeave={polish.onFloatPointerLeave}
+          >
+            {polish.mode === "busy" && polish.floatVisible && (
+              <div className="polish-float tone-ok" role="status" aria-live="polite">
+                <span className="polish-float-text">润色中…</span>
+                <button
+                  type="button"
+                  className="polish-float-act"
+                  onClick={() => void polish.startPolish()}
+                >
+                  取消
+                </button>
+              </div>
+            )}
+            {polish.mode === "undo" && polish.floatVisible && (
+              <div className={`polish-float tone-ok ${polish.floatClosing ? "is-closing" : ""}`} role="status" aria-live="polite">
+                <span className="polish-float-text">已润色，原文已保留</span>
+                <button
+                  type="button"
+                  className="polish-float-act"
+                  onClick={() => polish.performUndo()}
+                >
+                  撤销
+                </button>
+                <button
+                  type="button"
+                  className="polish-float-close"
+                  aria-label="关闭提示"
+                  title="关闭（仍可点击撤销图标或按 Ctrl/Cmd+Z）"
+                  onClick={() => polish.dismissFloat()}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            {polish.mode === "same" && polish.floatVisible && (
+              <div className={`polish-float tone-same ${polish.floatClosing ? "is-closing" : ""}`} role="status" aria-live="polite">
+                <span className="polish-float-text">✓ 原文已清晰，无需修改</span>
+              </div>
+            )}
+            {polish.mode === "error" && polish.floatVisible && (
+              <div className={`polish-float tone-error ${polish.floatClosing ? "is-closing" : ""}`} role="status" aria-live="polite">
+                <span className="polish-float-text">{polish.errorReason}</span>
+                {polish.errorBlocked ? (
+                  <button
+                    type="button"
+                    className="polish-float-act"
+                    onClick={() => polish.openModelSettings()}
+                  >
+                    去配置
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="polish-float-act"
+                    onClick={() => void polish.startPolish()}
+                  >
+                    重试
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="polish-float-close"
+                  aria-label="关闭提示"
+                  title="关闭提示"
+                  onClick={() => polish.dismissFloat()}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            {polish.mode === "confirm_fallback" && (
+              <div className="fallback-popover" role="dialog" aria-label="确认回退模型">
+                <div className="fallback-title">尚未配置辅助小模型</div>
+                <div className="fallback-desc">
+                  是否临时使用当前会话直连模型{" "}
+                  <code>
+                    {polish.fallbackCandidate
+                      ? `${polish.fallbackCandidate.providerName} · ${polish.fallbackCandidate.modelId}`
+                      : "当前模型"}
+                  </code>{" "}
+                  进行本次润色？（不会静默切换其他供应商）
+                </div>
+                <div className="fallback-actions">
+                  <button
+                    type="button"
+                    className="polish-btn-sm primary"
+                    onClick={() => polish.confirmFallbackOnce()}
+                  >
+                    仅本次使用
+                  </button>
+                  <button
+                    type="button"
+                    className="polish-btn-sm"
+                    onClick={() => polish.confirmFallbackForSession()}
+                  >
+                    本会话使用
+                  </button>
+                  <button
+                    type="button"
+                    className="polish-btn-sm"
+                    onClick={() => polish.openModelSettings()}
+                  >
+                    配置辅助模型
+                  </button>
+                  <button
+                    type="button"
+                    className="polish-btn-sm"
+                    onClick={() => polish.dismissFallback()}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+            {polish.mode === "confirm_replace" && polish.pendingReplace && (
+              <div className="fallback-popover polish-compare-popover" role="dialog" aria-label="确认润色替换">
+                <div className="fallback-title">请确认润色结果</div>
+                <div className="fallback-desc">{polish.pendingReplace.reason}</div>
+                <div className="polish-compare-grid">
+                  <div className="polish-compare-box">
+                    <span className="polish-compare-label">原文</span>
+                    <div className="polish-compare-text">{polish.pendingReplace.originalDraft}</div>
+                  </div>
+                  <div className="polish-compare-box candidate">
+                    <span className="polish-compare-label">润色后</span>
+                    <div className="polish-compare-text">{polish.pendingReplace.candidateText}</div>
+                  </div>
+                </div>
+                <div className="fallback-actions">
+                  <button
+                    type="button"
+                    className="polish-btn-sm primary"
+                    onClick={() => polish.confirmPendingReplace()}
+                  >
+                    确认替换
+                  </button>
+                  <button
+                    type="button"
+                    className="polish-btn-sm"
+                    onClick={() => polish.dismissPendingReplace()}
+                  >
+                    保留原文
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
           {isDraggingFiles && (
             <div className="drop-overlay" aria-hidden="true">
               <span>松开以添加附件（图片 / 文档）</span>
@@ -2583,7 +2771,11 @@ export const ChatStage: React.FC = () => {
               }
               value={inputText}
               onChange={(e) => handleInputChange(e.target.value)}
+              onKeyDownCapture={polish.onTextareaKeyDownCapture}
               onKeyDown={handleKeyDown}
+              onCompositionStart={polish.onCompositionStart}
+              onCompositionEnd={polish.onCompositionEnd}
+              onPointerDown={polish.onTextareaPointerDown}
               onPaste={handlePaste}
               placeholder={
                 orchestrateBarOpen
@@ -3408,6 +3600,62 @@ export const ChatStage: React.FC = () => {
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* 触点 4（辅助）：提示词润色图标按钮（30×30px 幽灵态，0px 高度变化） */}
+              <div className="polish-wrap" ref={polish.wrapRef}>
+                <button
+                  type="button"
+                  className="polish-btn"
+                  data-mode={polish.mode}
+                  aria-busy={polish.mode === "busy"}
+                  aria-label={polish.buttonLabel}
+                  title={polish.buttonLabel}
+                  disabled={polish.buttonDisabled}
+                  onClick={() => void polish.startPolish()}
+                >
+                  <span>
+                    {polish.mode === "busy" ? (
+                      <>
+                        <svg className="icon-trio polish-trio" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true">
+                          <path className="star-a" d="M11.6 3.5c.35 3.1 1.75 4.5 4.85 4.85-3.1.35-4.5 1.75-4.85 4.85-.35-3.1-1.75-4.5-4.85-4.85 3.1-.35 4.5-1.75 4.85-4.85Z" />
+                          <path className="star-b" d="M18.5 12.6c.22 1.9 1.08 2.76 2.98 2.98-1.9.22-2.76 1.08-2.98 2.98-.22-1.9-1.08-2.76-2.98-2.98 1.9-.22 2.76-1.08 2.98-2.98Z" />
+                          <path className="star-c" d="M6.4 14.5c.18 1.5.85 2.18 2.35 2.35-1.5.18-2.18.85-2.35 2.35-.18-1.5-.85-2.18-2.35-2.35 1.5-.18 2.18-.85 2.35-2.35Z" />
+                        </svg>
+                        <svg className="icon-cancel" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+                          <path d="M18 6 6 18" />
+                          <path d="m6 6 12 12" />
+                        </svg>
+                      </>
+                    ) : polish.mode === "undo" ? (
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M4 8.5v4.5h4.5" />
+                        <path d="M4.6 12.6A7.6 7.6 0 1 1 7.2 18" />
+                        <path fill="currentColor" stroke="none" d="M12.2 9.4c.12 1 .56 1.44 1.56 1.56-1 .12-1.44.56-1.56 1.56-.12-1-.56-1.44-1.56-1.56 1-.12 1.44-.56 1.56-1.56Z" />
+                      </svg>
+                    ) : polish.mode === "same" ? (
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="8.8" strokeOpacity="0.28" />
+                        <path className="polish-check-path" d="m8.2 12.2 2.6 2.6 5.1-5.2" />
+                      </svg>
+                    ) : polish.mode === "error" ? (
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9.2" />
+                        <line x1="12" x2="12" y1="8" y2="12.2" />
+                        <circle cx="12" cy="15.8" r="0.6" fill="currentColor" />
+                      </svg>
+                    ) : (
+                      <svg className="polish-wand" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <g className="wand-body">
+                          <path d="m14.8 9.2-9.2 9.2a1.75 1.75 0 0 0 2.48 2.48l9.2-9.2Z" />
+                          <path d="M12.3 11.7 14.8 14.2" />
+                        </g>
+                        <path className="wand-star-main" fill="currentColor" stroke="none" d="M18.2 1.8c.2 1.9 1.1 2.8 3 3-1.9.2-2.8 1.1-3 3-.2-1.9-1.1-2.8-3-3 1.9-.2 2.8-1.1 3-3Z" />
+                        <path className="wand-star-sub" fill="currentColor" stroke="none" d="M6.8 3.2c.15 1.2.7 1.75 1.9 1.9-1.2.15-1.75.7-1.9 1.9-.15-1.2-.7-1.75-1.9-1.9 1.2-.15 1.75-.7 1.9-1.9Z" />
+                      </svg>
+                    )}
+                  </span>
+                </button>
               </div>
 
               {isStreaming && !isStopping && hasComposerContent && !hasActiveWorkflow && (

@@ -1584,7 +1584,33 @@ export const schemas = {
   memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content, pinned: z.boolean().optional() }),
   memoryPatch: z.object({ title: label.optional(), content: content.optional(), enabled: z.boolean().optional(),
     pinned: z.boolean().optional() }).strict().refine(patch => Object.keys(patch).length > 0, '至少提供一项修改'),
+  promptPolish: z.object({
+    draft: z.string().min(1).max(12_000).refine(t => !t.includes('\0') && Boolean(t.trim())),
+    sessionId: z.string().trim().min(1).max(200).optional(),
+    workspaceId: z.string().trim().min(1).max(200).optional(),
+    harnessId: z.string().trim().min(1).max(100).optional(),
+    providerId: z.string().trim().min(1).max(200).optional(),
+    modelId: z.string().trim().min(1).max(256).optional(),
+    modelSource: sessionModelSourceSchema.optional(),
+    /** 仅作历史字段兼容保留，后端绝不单独信任该布尔值 */
+    confirmSessionFallback: z.boolean().optional(),
+    /** 绑定具体会话、供应商/共享连接、模型 ID 与连接版本的显式确认信息 */
+    confirmedFallback: z.object({
+      providerId: z.string().trim().min(1).max(200),
+      modelId: z.string().trim().min(1).max(256),
+      connectionId: z.string().trim().min(1).max(200).optional(),
+      connectionRevision: z.string().trim().min(1).max(128),
+      confirmationKey: z.string().trim().min(1).max(256),
+    }).optional(),
+    previousTurn: z.object({
+      user: z.string().max(2_048).refine(t => !t.includes('\0')).optional(),
+      assistant: z.string().max(4_096).refine(t => !t.includes('\0')).optional(),
+    }).optional(),
+    attachments: z.array(z.string().trim().min(1).max(255).refine(n => !/[\\/\r\n\0]/u.test(n))).max(32).default([]),
+    files: z.array(z.string().trim().min(1).max(1_024).refine(p => !/[\r\n\0]/u.test(p))).max(32).default([]),
+  }),
 };
+export const promptPolishSchema = schemas.promptPolish;
 export type MemoryPatch = z.input<typeof schemas.memoryPatch>;
 
 export type SceneType = z.infer<typeof scene>;
@@ -1667,8 +1693,8 @@ export interface ApiResponse<T> {
   code: number;
   message: string;
   data: T;
-  /** 轮次输入类接口的稳定原因码，界面据此给出可执行的下一步；其他接口省略。 */
-  reason?: TurnInputReasonCode;
+  /** 轮次输入与提示词润色等接口的稳定原因码，界面据此给出可执行的下一步；其他接口省略。 */
+  reason?: TurnInputReasonCode | PromptPolishReasonCode;
 }
 
 export interface Workspace {
@@ -2563,6 +2589,90 @@ export const turnInputReasonCodes = [
   'SETTLEMENT_BLOCKED', 'ROUTE_CHANGED', 'DELIVERY_UNKNOWN', 'UNSUPPORTED_INPUT', 'RESTART_INTERRUPTED', 'START_FAILED',
 ] as const;
 export type TurnInputReasonCode = (typeof turnInputReasonCodes)[number];
+
+/** 提示词润色接口的稳定原因码。 */
+export const promptPolishReasonCodes = [
+  'invalid_draft',
+  'draft_too_long',
+  'draft_contains_credentials',
+  'polish_utility_required',
+  'polish_fallback_confirmation',
+  'polish_invalid_output',
+  'polish_timeout',
+  'polish_provider_error',
+] as const;
+export type PromptPolishReasonCode = (typeof promptPolishReasonCodes)[number];
+
+export type PromptPolishRequest = z.infer<typeof promptPolishSchema>;
+export type PromptPolishConfirmedFallback = NonNullable<PromptPolishRequest['confirmedFallback']>;
+export type PromptPolishRoute = 'utility' | 'session_fallback';
+
+export interface PromptPolishFallbackCandidate {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  connectionId?: string;
+  connectionRevision: string;
+  confirmationKey: string;
+}
+
+export type PromptPolishUsageCompleteness = 'complete' | 'partial' | 'unknown';
+
+export interface PromptPolishUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  firstTokenMs: number | null;
+  latencyMs: number;
+  usageCompleteness: PromptPolishUsageCompleteness;
+}
+
+export interface PromptPolishResult {
+  text: string;
+  unchanged: boolean;
+  route: PromptPolishRoute;
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  usage: PromptPolishUsage;
+  /** 语义边界存在扩大风险时返回 true，前端应展示原文/润色对比由用户确认替换。 */
+  requiresConfirmation?: boolean;
+  confirmationReason?: string;
+}
+
+/** 仅记录真实发出上游模型请求的记录（未发请求的阻断/拦截/确认不入库）。 */
+export type UtilityUsageStatus = 'ok' | 'same' | 'invalid' | 'aborted' | 'timeout' | 'error';
+
+export interface UtilityUsageLogEntry {
+  id: string;
+  kind: string;
+  sessionId: string | null;
+  workspaceId: string | null;
+  providerId: string;
+  modelId: string;
+  route: string;
+  status: UtilityUsageStatus;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  firstTokenMs: number | null;
+  latencyMs: number;
+  createdAt: string;
+}
+
+export interface UtilityUsageSummary {
+  kind: string | null;
+  totalCount: number;
+  byStatus: Partial<Record<UtilityUsageStatus, number>>;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedInputTokens: number;
+  unknownUsageCount: number;
+  partialUsageCount: number;
+  avgLatencyMs: number;
+  lastLatencyMs: number | null;
+  recent: UtilityUsageLogEntry[];
+}
 
 export type TurnInputOperationKind = 'stop_and_send' | 'guidance';
 /**
