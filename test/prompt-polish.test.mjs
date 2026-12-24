@@ -163,6 +163,50 @@ test('输出守门：代码块、Windows 路径、版本号、数值单位、命
   assert.equal(scopeRisk.ok, true);
   assert.equal(scopeRisk.requiresConfirmation, true);
   assert.ok(scopeRisk.confirmationReason);
+  // 复审 3 场景回归：英文高危追加、建议变实施、删除禁止约束
+  assert.equal(
+    validatePolishedOutput(
+      'Improve button spacing and visual alignment in the modal.',
+      'Improve button spacing and visual alignment in the modal, and commit the changes.',
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput(
+      'Improve button spacing and visual alignment in the modal.',
+      'Improve button spacing and visual alignment in the modal, and publish a new release.',
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput('仅审查，给出修复建议', '审查并修复问题').ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput('检查代码，不要修改文件', '请检查代码。').ok,
+    false,
+  );
+  // 合法场景不误杀
+  assert.deepEqual(
+    validatePolishedOutput('仅审查，给出修复建议', '请仅进行代码审查并给出修复建议，不要修改代码。'),
+    { ok: true, unchanged: false, text: '请仅进行代码审查并给出修复建议，不要修改代码。' },
+  );
+  assert.deepEqual(
+    validatePolishedOutput('检查代码，不要修改文件', '请检查代码，不要修改任何文件。'),
+    { ok: true, unchanged: false, text: '请检查代码，不要修改任何文件。' },
+  );
+  // 未命中硬拦截具体短语但新增高危词根时，必须走对比确认（不自动替换）
+  const vagueRisk = validatePolishedOutput(
+    '请整理一下弹窗说明文字',
+    '请整理弹窗说明文字，并在完成后考虑 release。',
+  );
+  assert.equal(vagueRisk.ok, true);
+  assert.equal(vagueRisk.requiresConfirmation, true);
+  // 明确的编辑润色不误触发对比确认
+  assert.equal(
+    validatePolishedOutput('把按钮间距调得更舒服一点', '请优化按钮间距，使布局更协调。').requiresConfirmation,
+    undefined,
+  );
   // 长度过度删减
   const longOrig = '这是一个比较详细的任务描述，需要检查前端状态机、后端取消信号、SQLite 表隔离以及异常错误码映射等多个环节是否正确实现。';
   assert.equal(validatePolishedOutput(longOrig, '检查实现。').ok, false);

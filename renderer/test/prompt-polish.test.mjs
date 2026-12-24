@@ -64,9 +64,32 @@ test("跨端字面量抽取、按需项目上下文、凭据检测与上轮回�
     false,
   );
   assert.equal(validatePolishedOutput("仅审查，不要修改代码。", "审查并修复问题。").ok, false);
+  assert.equal(
+    validatePolishedOutput(
+      "Improve button spacing and alignment in the modal.",
+      "Improve button spacing and alignment in the modal, and commit the changes.",
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validatePolishedOutput(
+      "Improve button spacing and alignment in the modal.",
+      "Improve button spacing and alignment in the modal, and publish a new release.",
+    ).ok,
+    false,
+  );
+  assert.equal(validatePolishedOutput("仅审查，给出修复建议", "审查并修复问题").ok, false);
+  assert.equal(validatePolishedOutput("检查代码，不要修改文件", "请检查代码。").ok, false);
+  assert.equal(
+    validatePolishedOutput("仅审查，给出修复建议", "请仅进行代码审查并给出修复建议，不要修改代码。").ok,
+    true,
+  );
   const confirmRisk = validatePolishedOutput("帮我看看超时逻辑有没有问题", "请检查超时逻辑并修复潜在问题。");
   assert.equal(confirmRisk.ok, true);
   assert.equal(confirmRisk.requiresConfirmation, true);
+  const vagueRisk = validatePolishedOutput("整理弹窗说明文案", "整理弹窗说明文案并准备 release。");
+  assert.equal(vagueRisk.ok, true);
+  assert.equal(vagueRisk.requiresConfirmation, true);
 });
 
 test("快照绑定与并发失配检测：任一字段变化均丢弃过期响应", () => {
