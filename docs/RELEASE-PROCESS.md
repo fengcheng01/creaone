@@ -98,6 +98,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 演练 artifact 和 timing 保留真实 Runner 的排队、执行、依赖安装与构建记录，作为容量和关键路径调整依据。
 
+演练清单的标签必须匹配 `pipeline-rehearsal-<run>-<attempt>`。`release-manifest.mjs` 只在 `CREAONE_RELEASE_REHEARSAL=1` 且标签满足该格式时才接受非 `v<版本>` 标签；该变量只在演练工作流设置，正式发布与候选工作流不得设置（有静态测试约束）。改造前后真实 CI 记录见 `docs/CI-RELEASE-REFACTOR.md`。
+
 ## 可观测性
 
 `run-stage.mjs` 记录每个阶段的平台、命令、开始/结束时间、退出码和首个错误。`release-timing.mjs` 从 Actions API 补记 Runner 排队时间，将排队、测试、打包和其他耗时分开，并标记 success、software、cancelled、infrastructure、skipped、pending。CI、发版验证、候选、正式发布和演练均保留 timing artifact；这些记录用于验证 10–20 分钟目标，而不是用理论估算代替。

@@ -9,6 +9,7 @@
 - 改造后同平台 full 与 stability 合并在一个作业共享安装与 Runner；证据 artifact 按 SHA、环境、内容指纹与文件摘要冻结；发版前只补缺失门禁；候选构建与验证并行且只构建一次；恢复时只重跑未成功作业。
 - 1.3.9 的 Windows fastsh 与 UI Skill 两类失败已在合并 CI 的真实 Windows Runner 上复现并拦截（run `51535007608`、`51535009193`），不再等到发版。
 - 真实 Windows 2025 x64 + macOS 15 ARM64 非生产整链演练覆盖构建、安装、旧版本原位升级、真实启动验收、一次性 Ed25519 签名、临时 Draft 上传下载验签与清理，不读取任何正式发布 secret，不触碰正式版本。
+- 实测：演练 run `51550220385` 整链成功，不计 Runner 排队的有效执行关键路径约 **4m42s**，依赖安装 3 次、每平台候选包只构建 1 次；合并 CI run `51538562155` 有效关键路径约 **9m40s**，Windows fastsh / UI Skill 平台专项在合并阶段即可拦截。
 
 ## 一、改造前审计
 
@@ -103,7 +104,7 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - 成功作业排队合计 5m18s，执行合计 24m05s（各作业相加），测试耗时 12m24s。
 - 依赖安装：主依赖 3 次（quick、Windows、macOS 各 1 次）+ renderer 依赖 2 次（Windows、macOS 各 1 次）；full 与 stability 不再各装一次。
 - 恢复：只重跑被取消的 macOS 平台作业，quick、Windows 与 plan 复用；`timing` 汇总作业重算不视为违规。
-- 证据 artifact：`ci-evidence-linux-x64-full-4960a15f2b607ac6`（88,514 B）、`ci-evidence-win32-x64-full-4960a15f2b607ac6`（87,117 B）、`ci-evidence-win32-x64-stability-4960a15f2b607ac6`（40,985 B），macOS 证据在同 run 重跑成功后上传。
+- 证据 artifact：`ci-evidence-linux-x64-full-4960a15f2b607ac6`（88,514 B）、`ci-evidence-win32-x64-full-4960a15f2b607ac6`（87,117 B）、`ci-evidence-win32-x64-stability-4960a15f2b607ac6`（40,985 B）、`ci-evidence-darwin-arm64-full-4960a15f2b607ac6`（87,774 B）、`ci-evidence-darwin-arm64-stability-4960a15f2b607ac6`（41,352 B）；macOS 两份证据在 attempt 2 重跑成功后上传，fingerprint 与 Linux/Windows 一致。
 
 ### 3.2 证据查询实测
 
@@ -111,18 +112,33 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 
 ### 3.3 非生产整链演练
 
-<!-- REHEARSAL_RESULTS -->
+演练 run `51550220385`（`scope=rehearsal-release`，SHA `e9b3a0e9e6a50800da9c0d60678e9c193eae398e`）在真实 Windows 2025 x64 与 macOS 15 ARM64 Runner 上完成整链：
+
+| 作业 | 排队 | 执行 | 结论 | 关键步骤 |
+| --- | --- | --- | --- | --- |
+| rehearsal-release / prepare | 0s | 27s | success | 发布治理测试、隔离标签/Draft 演练、生成一次性 Ed25519 密钥 |
+| package Windows x64 | 0s | 3m28s | success | 安装 26s、构建 38s、打包 73s、安装上一版并原位升级候选包 30s |
+| package macOS 15 ARM64 attempt 1 | 15m01s | 0s | cancelled | 未获 Runner（基础设施） |
+| package macOS 15 ARM64 attempt 2 | 5m04s | 2m48s | success | 安装 15s、构建 46s、打包 62s、读取旧版数据并启动候选包 21s |
+| rehearsal-release / sign | 3s | 34s | success | 一次性密钥签发演练清单并逐字节验签 |
+| rehearsal-release / draft | 2s | 50s | success | 创建临时 Draft、上传、重新下载验签、删除 Draft 与临时标签 |
+| rehearsal-release / timing | 3s | 14s | success | attempt 审计 `ok=true` |
+
+- 演练 run 墙钟 **25m46s**（08:56:07 → 09:21:53），其中 attempt 1 的 macOS 15m01s 容量取消与 attempt 2 的 5m04s 排队共 20m05s；attempt 2 自身 9m46s，不计排队的有效执行关键路径约 **4m42s**（prepare 27s → 平台并行 max(3m28s, 2m48s) → sign 34s → draft 50s 及调度间隙）。
+- 依赖安装 3 次（prepare、Windows、macOS 各 1 次）；候选包每个平台只构建 1 次（Windows `rehearsal-input-win32-x64` 127,360,680 B；macOS `rehearsal-input-darwin-arm64` 145,029,347 B；签名输入 `rehearsal-signed` 272,380,027 B）。
+- 恢复：容量取消后 `gh run rerun --failed` 只重跑 macOS 作业及下游 sign/draft/timing，attempt 1 已成功的 prepare、Windows 包、quick 等由 GitHub 复用；attempt 审计确认没有重新执行已成功业务作业。
+- `rehearsal-draft-verification`：`{"ok":true,"draft":"pipeline-rehearsal-51550220385-2","temporaryTag":"pipeline-rehearsal-51550220385-2","productionTouched":false}`。全程未读取任何 `secrets.*`，未使用 SemVer 标签，未触碰正式 Release。
 
 ## 四、改造前后对比
 
 | 指标 | 改造前 v1.3.8 | 改造前 v1.3.9 | 改造后（真实 CI / 演练） |
 | --- | --- | --- | --- |
-| 端到端墙钟（含 Runner 排队） | 42m41s | 48m19s | <!-- AFTER_WALL --> |
-| 依赖安装次数 | 7（验证 5 + 候选 2） | 7（验证 5 + 候选 2） | <!-- AFTER_INSTALLS --> |
-| 候选构建 / 打包次数 | 2 平台各 1 次，且仅在验证后 | 2 平台各 1 次，且仅在验证后 | <!-- AFTER_BUILDS --> |
+| 端到端墙钟（含 Runner 排队） | 42m41s | 48m19s | 演练 25m46s（macOS 容量取消 15m01s + 排队 5m04s）；合并 CI 31m46s（容量取消 15m01s + 排队 5m03s） |
+| 依赖安装次数 | 7（验证 5 + 候选 2） | 7（验证 5 + 候选 2） | 演练 3（prepare + Windows + macOS）；合并 CI 主依赖 3 + renderer 2，full 与 stability 共享安装 |
+| 候选构建 / 打包次数 | 2 平台各 1 次，且仅在验证后 | 2 平台各 1 次，且仅在验证后 | 演练 2 平台各 1 次，与验证并行（Windows 3m28s / macOS 2m48s） |
 | 平台 full 与 stability | 每平台 2 个作业，各自排队、各自安装 | 同左 | 每平台 1 个作业共享安装与 Runner |
-| 重试 / 取消 | candidate 1 次 macOS 15m01s 取消 | validation 3 次 attempt、3 次 macOS 15m01s 取消 | <!-- AFTER_RETRY --> |
-| 关键路径 | 验证 11m → 候选 28m → 发布 2m31s 串行 | 验证 37m44s → 候选 6m13s → 发布 2m40s 串行 | <!-- AFTER_CRITICAL --> |
+| 重试 / 取消 | candidate 1 次 macOS 15m01s 取消 | validation 3 次 attempt、3 次 macOS 15m01s 取消 | 演练/CI 各 1 次 macOS 15m01s 容量取消，只重跑 macOS 作业及下游 |
+| 关键路径 | 验证 11m → 候选 28m → 发布 2m31s 串行 | 验证 37m44s → 候选 6m13s → 发布 2m40s 串行 | 演练有效执行 ≈ 4m42s（prepare 27s → 平台并行 → sign 34s → draft 50s）；合并 CI 不计排队 ≈ 9m40s |
 | 发版前证据复用 | 无，整体重跑 | 无，整体重跑 | 同 SHA 复用；跨 SHA 仅限指纹一致的稳定性；缺失/过期/篡改回退执行 |
 | 合并 CI 平台专项 | 不覆盖 fastsh / UI Skill 等 | 同左 | 显式映射并在 Windows 真实 Runner 拦截 1.3.9 两类回归 |
 
@@ -139,10 +155,11 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 | 真实失败不可掩盖 | `release-governance.test.mjs`：稳定性失败保留首个断言与输出尾部、模式未命中 fail-closed；失败注入 run `51535007608`、`51535009193` |
 | 候选包 SHA 不一致拒绝发布 | `release-governance.test.mjs`：候选门禁拒绝缺资产、哈希不符、伪造验收、旧 SHA 与已存在 Release |
 | 1.3.9 Windows fastsh / UI Skill 在合并 CI 发现 | 同上计划测试 + 真实失败注入 run `51535007608`、`51535009193` |
-| 非正式整链演练 | run `51548922369`（见 3.3） |
+| 非正式整链演练 | run `51550220385`（见 3.3） |
 
 ## 六、边界说明
 
 - macOS 15 ARM64 托管 Runner 容量不足时，GitHub 会在作业入队 15m01s 后以 `The job was not acquired by Runner of type hosted even after multiple attempts` 取消作业；这是基础设施事件，记录中与软件失败分开统计，但被取消的作业绝不能作为通过证据，只能重跑。
 - 10–20 分钟目标以不计 Runner 排队的关键路径衡量；本文同时给出包含排队的真实墙钟，便于区分流程改造收益与平台容量波动。
 - 演练使用一次性测试密钥与临时 Draft，不读取正式签名私钥，不发布正式版本，不修改 `latest.json` 正式地址。
+- 验证期间 run `51550220244` attempt 1 的 Windows 全量测试出现一个与本次改动无关的既有间歇失败（`test/workflow-pipeline-worktree.test.mjs` 的“返工时最新改动文件排在审测优先清单前面”，本分支未修改该测试及对应源码）；按“不自动重试掩盖失败”的原则保留记录并人工重跑失败作业，未修改该无关测试。
