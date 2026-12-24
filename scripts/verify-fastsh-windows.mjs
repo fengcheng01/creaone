@@ -80,8 +80,10 @@ const scenarios = [
   },
   {
     name: 'json-analysis',
-    native: "Get-Content events.json -Raw | ConvertFrom-Json | Where-Object { $_.level -eq 'error' } | "
-      + "Select-Object -First 50 | ForEach-Object { $_.id }",
+    // Windows PowerShell 5.1 的 ConvertFrom-Json 不会把数组逐项管道输出，先赋值给变量再过滤。
+    native: "$events = Get-Content events.json -Raw | ConvertFrom-Json; "
+      + "$events | Where-Object { $_.level -eq 'error' } | Select-Object -First 50 | "
+      + "ForEach-Object { $_.id }",
     fastsh: "jq -r '.[] | select(.level == \"error\") | .id' events.json | head -n 50",
     validate: output => output.trim().split(/\r?\n/u).length === 50,
   },
