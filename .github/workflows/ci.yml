@@ -11,7 +11,7 @@ on:
       scope:
         description: full、nightly-stability 或平台失败注入演练
         type: choice
-        options: [full, nightly-stability, failure-fastsh, failure-ui-skill]
+        options: [full, nightly-stability, failure-fastsh, failure-ui-skill, rehearsal-release]
         default: full
 
 permissions:
@@ -80,6 +80,20 @@ jobs:
               echo "platform_tests=$selected"
               echo "node_tests=[]"
               echo "renderer_tests=[]"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$CI_SCOPE" == "rehearsal-release" ]]; then
+            {
+              echo "scheduled=false"
+              echo "docs_only=true"
+              echo "full=false"
+              echo "stability=false"
+              echo "platform=false"
+              echo "platform_tests=[]"
+              echo "node_tests=[]"
+              echo "renderer_tests=[]"
+              echo "changed_files=[]"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -399,3 +413,10 @@ jobs:
           path: qa-tmp/reports/ci-timing.json
           if-no-files-found: ignore
           retention-days: 14
+
+  rehearsal-release:
+    if: inputs.scope == 'rehearsal-release'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/pipeline-rehearsal.yml

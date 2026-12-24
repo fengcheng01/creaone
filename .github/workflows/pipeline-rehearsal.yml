@@ -1,6 +1,7 @@
 name: CreaOne Pipeline Rehearsal
 
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
