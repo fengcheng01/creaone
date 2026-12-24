@@ -80,6 +80,40 @@ function stripFastshFooter(output) {
   return output.replace(/(?:\r?\n)?\[\d+(?:\.\d+)?ms\s+·[^\]]*\]\s*$/u, '');
 }
 
+/** 按官方 run_batch 回执拆分每个 job，并去掉各自的计时页脚与批次汇总页脚。 */
+function parseFastshBatchOutput(output) {
+  const jobs = [];
+  let batchFooter;
+  let current;
+  for (const line of output.split(/\r?\n/u)) {
+    const summary = /^\[\d+(?:\.\d+)?ms\s+·\s+(\d+)\s+jobs(?:\s+·[^\]]*)?\]$/u.exec(line);
+    if (summary) {
+      batchFooter = { text: line, jobCount: Number(summary[1]) };
+      current = undefined;
+      continue;
+    }
+    const header = /^=== \[(\d+) · ([^\]]+)\] .* ===$/u.exec(line);
+    if (header) {
+      current = { index: Number(header[1]), id: header[2], lines: [] };
+      jobs.push(current);
+      continue;
+    }
+    current?.lines.push(line);
+  }
+  return {
+    jobs: jobs.map(job => {
+      const lines = [...job.lines];
+      while (lines.at(-1) === '') lines.pop();
+      const footer = lines.pop();
+      const matched = footer !== undefined && /^\[\d+(?:\.\d+)?ms\s+·[^\]]+\]$/u.test(footer);
+      if (!matched) return { index: job.index, id: job.id, footer, output: null };
+      while (lines.at(-1) === '') lines.pop();
+      return { index: job.index, id: job.id, footer, output: lines.join('\n') };
+    }),
+    batchFooter,
+  };
+}
+
 /** 原生输出绝对路径、fastsh 输出相对路径；统一成 `src/...` 并按行排序后比较实际结果。 */
 function normalizeSearchResults(output) {
   return output
@@ -232,12 +266,18 @@ try {
       timeout_ms: 60_000,
     });
     const output = text(result);
-    const jobHeaders = scenarios.map((scenario, index) =>
-      `=== [${index + 1} · ${scenario.name.replaceAll('-', '_')}]`);
-    if (result.isError || jobHeaders.some(header => !output.includes(header)) ||
-        !/\[[^\]]+\d+ jobs[^\]]*\]/u.test(output) ||
-        !output.includes('needle-target file=0 line=42') || !output.includes('event-539')) {
-      throw new Error('fastsh run_batch 未返回可解析的逐项状态');
+    const parsedBatch = parseFastshBatchOutput(output);
+    if (result.isError || parsedBatch.jobs.length !== scenarios.length ||
+        parsedBatch.batchFooter?.jobCount !== scenarios.length) {
+      throw new Error('fastsh run_batch 未返回完整的逐项回执');
+    }
+    for (const [index, scenario] of scenarios.entries()) {
+      const job = parsedBatch.jobs[index];
+      const expectedId = scenario.name.replaceAll('-', '_');
+      if (job.index !== index + 1 || job.id !== expectedId || job.output === null ||
+          !scenario.validate(job.output)) {
+        throw new Error(`fastsh run_batch 的逐项结果不符合预期：${scenario.name}`);
+      }
     }
     batchRuns.push({
       iteration: iteration + 1, toolCalls: 1, totalMs: Math.round(performance.now() - started),
