@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS,
+  isCurrentLiveResponse,
   pickLiveTaskDetail,
   resolveBotSelection,
   resolveTaskSelection,
+  updateEntityDraft,
 } from "../src/utils/projectControlLive.ts";
 import { nextScheduleDuePreview } from "../src/utils/schedulePreview.ts";
 import { nextScheduleDue } from "../../src/shared/project-control.ts";
@@ -48,4 +50,50 @@ test("渲染端计划预览与后端 nextScheduleDue 在主要规则上保持一
       nextScheduleDue(rule, "Asia/Shanghai", after),
     );
   }
+});
+
+test("异步详情响应按选中 ID、请求代次与修订号拒绝过期结果", () => {
+  assert.equal(isCurrentLiveResponse("t1", "t1", 3, 3), true);
+  assert.equal(isCurrentLiveResponse("t0", "t1", 3, 3), false, "切到 B 后 A 的晚到响应必须丢弃");
+  assert.equal(isCurrentLiveResponse("t1", "t1", 2, 3), false, "被更新请求取代的旧代次必须丢弃");
+  assert.equal(isCurrentLiveResponse("t1", null, 3, 3), false);
+});
+
+test("晚到低修订号不覆盖高修订号，高修订号仍可更新", () => {
+  const current = task("t1", 5);
+  assert.equal(pickLiveTaskDetail(current, task("t1", 4)), current, "revision 4 不得覆盖 revision 5");
+  assert.equal(pickLiveTaskDetail(current, task("t1", 5)), current);
+  const newer = task("t1", 6);
+  assert.equal(pickLiveTaskDetail(current, newer), newer);
+  const other = task("t2", 1);
+  assert.equal(pickLiveTaskDetail(current, other), other, "切换实体后的新详情应正常接收");
+});
+
+test("实体草稿按任务独立保留：刷新/更新 B 不影响 A 未提交的验收编辑，清除仅影响对应实体", () => {
+  const draftA = { c1: { status: "verified", evidence: "证据A", reason: "", operator: "" } };
+  const draftB = { c1: { status: "waived", evidence: "", reason: "理由B", operator: "张三" } };
+  let drafts = updateEntityDraft({}, "task-a", () => draftA);
+  drafts = updateEntityDraft(drafts, "task-b", () => draftB);
+  assert.deepEqual(drafts["task-a"], draftA);
+  assert.deepEqual(drafts["task-b"], draftB);
+
+  const unchanged = updateEntityDraft(drafts, "task-a", current => current);
+  assert.equal(unchanged, drafts, "相同草稿对象不应触发重建");
+  const afterClearB = updateEntityDraft(drafts, "task-b", () => undefined);
+  assert.equal("task-b" in afterClearB, false);
+  assert.equal(afterClearB["task-a"], draftA, "清除 B 的草稿必须保留 A 的编辑");
+});
+
+test("组合校验：切换选中后旧实体响应与低修订号响应均不覆盖当前详情草稿状态", () => {
+  let detail = task("task-a", 5);
+  const apply = (incoming, selectedId, generation, latest) => {
+    if (!isCurrentLiveResponse(incoming.id, selectedId, generation, latest)) return;
+    detail = pickLiveTaskDetail(detail, incoming);
+  };
+  apply(task("task-a", 4), "task-a", 2, 2);
+  assert.equal(detail.revision, 5, "晚到的 revision 4 不得覆盖 revision 5");
+  apply(task("task-b", 1), "task-b", 3, 3);
+  assert.equal(detail.id, "task-b");
+  apply(task("task-a", 6), "task-b", 4, 4);
+  assert.equal(detail.id, "task-b", "切到 B 后 A 的晚到响应必须丢弃");
 });

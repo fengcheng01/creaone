@@ -2234,6 +2234,43 @@ test('maxConcurrency Bot 级限流原子预留额度：第 2 个 Run 保持 pend
   assert.equal(repository.run(assignedB.activeRunId).status, 'running');
 });
 
+test('maxConcurrency=1 且有 3 个任务时依次运行：未领取的 pending 等待者不得互相占用额度卡死', async t => {
+  const { service, repository, workspace, startedTurns } = makeService(t);
+  const bot = await service.createBot({
+    name: '三任务限流Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], maxConcurrency: 1,
+  });
+  const assigned = [];
+  for (const title of ['任务A', '任务B', '任务C']) {
+    const task = await service.createTask({ workspaceId: workspace.id, title });
+    assigned.push(await service.assignTask(task.id, {
+      requestId: `limit3-${title}`, expectedRevision: task.revision, assigneeKind: 'bot', assigneeId: bot.id,
+    }));
+  }
+  assert.equal(startedTurns.length, 1, '仅任务 A 启动');
+  assert.equal(repository.run(assigned[1].activeRunId).status, 'pending', '任务 B 等待额度');
+  assert.equal(repository.run(assigned[2].activeRunId).status, 'pending', '任务 C 等待额度');
+  assert.equal(repository.pendingOutbox().length, 2, 'B/C 的 Outbox 均保持 pending');
+
+  await service.reconcileTurn(startedTurns[0].turnId, 'succeeded');
+  for (let attempt = 0; attempt < 200 && startedTurns.length < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(startedTurns.length, 2, 'A 终态后 B 必须被唤醒并启动，不能被 C 的 pending 卡住');
+  assert.equal(repository.run(assigned[1].activeRunId).status, 'running');
+  assert.equal(repository.run(assigned[2].activeRunId).status, 'pending', 'B 运行期间 C 继续等待');
+
+  await service.reconcileTurn(startedTurns[1].turnId, 'succeeded');
+  for (let attempt = 0; attempt < 200 && startedTurns.length < 3; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(startedTurns.length, 3, 'B 终态后 C 必须启动');
+  assert.equal(repository.run(assigned[2].activeRunId).status, 'running');
+  await service.reconcileTurn(startedTurns[2].turnId, 'succeeded');
+  assert.equal(repository.run(assigned[2].activeRunId).status, 'succeeded');
+  assert.equal(repository.pendingOutbox().length, 0);
+});
+
 test('requestBackgroundStop 与 reconcileTurn 的 markSessionStopRequested 统一经 DatabaseWriter 单通道写入', async t => {
   const ops = [];
   let repoRef;

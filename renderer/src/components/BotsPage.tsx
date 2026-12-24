@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot, ChevronRight, Clock3, History, Pause, Pencil, Play, Plus, Send, Settings2, ShieldCheck, X,
 } from "lucide-react";
@@ -11,7 +11,7 @@ import { nextScheduleDuePreview } from "../utils/schedulePreview";
 import { confirmAction } from "../utils/appDialog";
 import "../styles/project-control.css";
 import { clearBotFocus, peekBotFocus } from "../utils/botFocus";
-import { PROJECT_CONTROL_LIVE_DEBOUNCE_MS, resolveBotSelection } from "../utils/projectControlLive";
+import { PROJECT_CONTROL_LIVE_DEBOUNCE_MS, isCurrentLiveResponse, resolveBotSelection } from "../utils/projectControlLive";
 
 const jobKindLabel: Record<string, string> = {
   incremental_review: "增量代码审查", regression: "回归检查", weekly_report: "周报", general: "通用任务",
@@ -479,11 +479,17 @@ export function BotsPage() {
   const [live, setLive] = useState(true);
   const [busy, setBusy] = useState(false);
   const [focusRun, setFocusRun] = useState<ExecutionRun | null>(null);
+  const botsRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
 
   const loadBots = useCallback(async () => {
+    const request = ++botsRequestRef.current;
     setLoading(true);
     try {
       const list = await apiClient.bots(workspaceFilter || undefined);
+      if (request !== botsRequestRef.current) return;
       setBots(list);
       setSelectedId(previous => {
         const focused = peekBotFocus();
@@ -492,9 +498,11 @@ export function BotsPage() {
         return next;
       });
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : "读取 Bot 列表失败", "error");
+      if (request === botsRequestRef.current) {
+        pushToast(error instanceof Error ? error.message : "读取 Bot 列表失败", "error");
+      }
     } finally {
-      setLoading(false);
+      if (request === botsRequestRef.current) setLoading(false);
     }
   }, [workspaceFilter, pushToast]);
 
@@ -512,22 +520,30 @@ export function BotsPage() {
   const selected = useMemo(() => bots.find(bot => bot.id === selectedId) ?? null, [bots, selectedId]);
 
   const loadDetail = useCallback(async (botId: string) => {
+    const request = ++detailRequestRef.current;
     try {
       const [nextSchedules, nextMemories, nextRuns] = await Promise.all([
         apiClient.botSchedules(botId),
         apiClient.botMemories(botId, undefined, true),
         apiClient.executionRuns({ botId, limit: 20 }),
       ]);
+      // 切换 Bot 或已有更新请求时，迟到的旧详情不得覆盖当前选中项。
+      if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
       setSchedules(nextSchedules);
       setMemories(nextMemories);
       setRuns(nextRuns.items);
     } catch (error) {
+      if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
       pushToast(error instanceof Error ? error.message : "读取 Bot 详情失败", "error");
     }
   }, [pushToast]);
 
   useEffect(() => {
-    if (!selectedId) { setSchedules([]); setMemories([]); setRuns([]); return; }
+    if (!selectedId) {
+      detailRequestRef.current += 1;
+      setSchedules([]); setMemories([]); setRuns([]);
+      return;
+    }
     setFocusRun(null);
     void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
@@ -541,7 +557,8 @@ export function BotsPage() {
       timer = window.setTimeout(() => {
         timer = null;
         void loadBots();
-        if (selectedId) void loadDetail(selectedId);
+        const currentId = selectedIdRef.current;
+        if (currentId) void loadDetail(currentId);
       }, PROJECT_CONTROL_LIVE_DEBOUNCE_MS);
     };
     const unsubscribe = apiClient.subscribeSessionStream(null, {
@@ -553,7 +570,7 @@ export function BotsPage() {
       unsubscribe();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [loadBots, loadDetail, selectedId]);
+  }, [loadBots, loadDetail]);
 
   const openChat = async (bot: BotProfile) => {
     try {

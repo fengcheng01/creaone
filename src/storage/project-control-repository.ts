@@ -956,9 +956,14 @@ export class ProjectControlRepository {
         const row = this.store.get<{ runId: string }>(
           `SELECT run_id AS runId FROM execution_outbox WHERE id=? AND state='pending'`, id);
         if (!row) throw new ApiError(40901, '投递记录已被领取');
+        // 只统计已经预留（Outbox 已领取/投递中）或已经启动的执行；
+        // 尚未领取的 pending Run 必须保持为等待者，否则多个等待者会互相计入额度导致永久卡死。
         const occupied = this.store.get<{ count: number }>(
-          `SELECT count(*) AS count FROM execution_runs WHERE bot_id=? AND id<>?
-            AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+          `SELECT count(*) AS count FROM execution_runs r WHERE r.bot_id=? AND r.id<>?
+            AND r.status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
+            AND (r.status<>'pending' OR EXISTS (
+              SELECT 1 FROM execution_outbox o WHERE o.run_id=r.id AND o.state='dispatching'
+            ))`,
           botId, row.runId,
         )?.count ?? 0;
         if (occupied >= maxConcurrency) throw new ApiError(42901, 'Bot 并发额度已满，等待空闲额度');

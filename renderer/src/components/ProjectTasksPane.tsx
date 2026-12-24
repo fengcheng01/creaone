@@ -9,7 +9,7 @@ import type { AcceptanceCriterion, BotProfile, ProjectTask, ProjectTaskStatus } 
 import "../styles/project-control.css";
 import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
 import { confirmAction } from "../utils/appDialog";
-import { PROJECT_CONTROL_LIVE_DEBOUNCE_MS, pickLiveTaskDetail, resolveTaskSelection } from "../utils/projectControlLive";
+import { PROJECT_CONTROL_LIVE_DEBOUNCE_MS, isCurrentLiveResponse, pickLiveTaskDetail, resolveTaskSelection, updateEntityDraft } from "../utils/projectControlLive";
 import { rememberBotFocus } from "../utils/botFocus";
 
 const statusLabel: Record<ProjectTaskStatus, string> = {
@@ -66,6 +66,9 @@ type CriterionResolution = {
   reason: string;
   operator: string;
 };
+
+type CriterionResolutionMap = Record<string, CriterionResolution>;
+const EMPTY_RESOLUTIONS: CriterionResolutionMap = {};
 
 function AssignDialog({ task, bots, busy, onClose, onSubmit }: {
   task: ProjectTask;
@@ -333,9 +336,23 @@ export function ProjectTasksPane() {
   const [live, setLive] = useState(true);
   const [assignTask, setAssignTask] = useState<ProjectTask | null>(null);
   const [reassignTask, setReassignTask] = useState<ProjectTask | null>(null);
-  const [resolutions, setResolutions] = useState<Record<string, CriterionResolution>>({});
+  // 验收草稿按任务 ID 独立保存：切换任务或收到 SSE 局部刷新都不丢失对应实体尚未提交的编辑。
+  const [resolutionsByTask, setResolutionsByTask] = useState<Record<string, CriterionResolutionMap>>({});
   const requestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
   const pendingFocusRef = useRef<string | null>(peekTaskFocus());
+  const resolutions = selectedId ? resolutionsByTask[selectedId] ?? EMPTY_RESOLUTIONS : EMPTY_RESOLUTIONS;
+  const setResolutions = useCallback((updater: CriterionResolutionMap | ((prev: CriterionResolutionMap) => CriterionResolutionMap)) => {
+    const taskId = selectedId;
+    if (!taskId) return;
+    setResolutionsByTask(previous => updateEntityDraft(previous, taskId, current => {
+      const base = current ?? EMPTY_RESOLUTIONS;
+      const next = typeof updater === "function" ? updater(base) : updater;
+      return Object.keys(next).length === 0 ? undefined : next;
+    }));
+  }, [selectedId]);
 
   const refresh = useCallback(async (append = false) => {
     const request = ++requestRef.current;
@@ -384,12 +401,13 @@ export function ProjectTasksPane() {
   }, [items, selectedId, loading]);
 
   useEffect(() => {
-    if (!selectedId) { setDetail(null); return; }
+    const request = ++detailRequestRef.current;
+    if (!selectedId) { setDetail(null); setDetailLoading(false); return; }
     let cancelled = false;
     setDetailLoading(true);
-    setResolutions({});
     apiClient.projectTask(selectedId).then(task => {
-      if (!cancelled) setDetail(task);
+      if (cancelled || !isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
+      setDetail(previous => pickLiveTaskDetail(previous, task));
     }).catch(err => {
       if (!cancelled) pushToast(err instanceof Error ? err.message : "读取任务详情失败", "error");
     }).finally(() => {
@@ -404,6 +422,7 @@ export function ProjectTasksPane() {
 
   // 全局 SSE：150ms 防抖局部刷新列表与当前详情；不清空验收草稿（resolutions），
   // 避免实时更新覆盖用户尚未提交的编辑；重连后由 onOpen 兜底刷新一次。
+  // 每次详情请求带请求代次，响应必须仍对应当前选中任务且未被更新请求取代。
   useEffect(() => {
     let timer: number | null = null;
     const schedule = () => {
@@ -411,9 +430,13 @@ export function ProjectTasksPane() {
       timer = window.setTimeout(() => {
         timer = null;
         void refresh(false);
-        if (selectedId) {
-          void apiClient.projectTask(selectedId).then(task => {
+        const requestedId = selectedIdRef.current;
+        if (requestedId) {
+          const request = ++detailRequestRef.current;
+          void apiClient.projectTask(requestedId).then(task => {
+            if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
             setDetail(previous => pickLiveTaskDetail(previous, task));
+            setDetailLoading(false);
           }).catch(() => {});
         }
       }, PROJECT_CONTROL_LIVE_DEBOUNCE_MS);
@@ -442,10 +465,18 @@ export function ProjectTasksPane() {
     return () => window.removeEventListener("creaone:focus-task", focus);
   }, []);
 
+  const applyTaskSnapshot = useCallback((task: ProjectTask) => {
+    setItems(prev => prev.map(item => item.id === task.id ? { ...item, ...task } : item));
+    if (task.id !== selectedIdRef.current) return;
+    setDetail(previous => pickLiveTaskDetail(previous, task));
+  }, []);
+
   const reloadDetail = useCallback(async (id: string) => {
+    const request = ++detailRequestRef.current;
     const task = await apiClient.projectTask(id);
-    setDetail(task);
     setItems(prev => prev.map(item => item.id === id ? { ...item, ...task } : item));
+    if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
+    setDetail(previous => pickLiveTaskDetail(previous, task));
   }, []);
 
   const groupedItems = useMemo(() => {
@@ -471,10 +502,9 @@ export function ProjectTasksPane() {
       };
       const updated = reassign ? await apiClient.reassignProjectTask(task.id, input)
         : await apiClient.assignProjectTask(task.id, input);
-      setDetail(updated);
+      applyTaskSnapshot(updated);
       setAssignTask(null);
       setReassignTask(null);
-      setItems(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item));
       pushToast(reassign ? "已停止旧执行并转派" : "已指派并开始执行");
       void reloadDetail(updated.id);
     } catch (err) {
@@ -489,8 +519,7 @@ export function ProjectTasksPane() {
     setBusy(true);
     try {
       const updated = await action();
-      setDetail(updated);
-      setItems(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item));
+      applyTaskSnapshot(updated);
       pushToast(label);
       void refresh(false);
     } catch (err) {
@@ -535,16 +564,20 @@ export function ProjectTasksPane() {
       pushToast("实测通过需要填写证据引用；显式豁免需要填写豁免理由与操作人", "error");
       return;
     }
-    void runAction("任务已确认完成", () => apiClient.acceptProjectTask(task.id, {
-      requestId: crypto.randomUUID(), expectedRevision: task.revision,
-      resolutions: Object.entries(resolutions).map(([id, value]) => ({
-        id, status: value.status,
-        evidenceRefs: value.status === "verified"
-          ? value.evidence.split(/[\n,]+/u).map(item => item.trim()).filter(Boolean) : [],
-        ...(value.status === "waived"
-          ? { waivedReason: value.reason.trim(), waivedBy: value.operator.trim() } : {}),
-      })),
-    }));
+    void runAction("任务已确认完成", async () => {
+      const updated = await apiClient.acceptProjectTask(task.id, {
+        requestId: crypto.randomUUID(), expectedRevision: task.revision,
+        resolutions: Object.entries(resolutions).map(([id, value]) => ({
+          id, status: value.status,
+          evidenceRefs: value.status === "verified"
+            ? value.evidence.split(/[\n,]+/u).map(item => item.trim()).filter(Boolean) : [],
+          ...(value.status === "waived"
+            ? { waivedReason: value.reason.trim(), waivedBy: value.operator.trim() } : {}),
+        })),
+      });
+      setResolutionsByTask(previous => updateEntityDraft(previous, task.id, () => undefined));
+      return updated;
+    });
   };
 
   const openSession = async (sessionId: string) => {
@@ -803,7 +836,7 @@ export function ProjectTasksPane() {
                         <summary><RefreshCw size={14} />发起复验（不推进定时计划）</summary>
                         <VerifyForm task={task} busy={busy} onSubmit={input => void runAction("已发起复验（不推进定时计划）", () => apiClient.verifyProjectTask(task.id, {
                           requestId: crypto.randomUUID(), expectedRevision: task.revision, ...input,
-                        }).then(updated => { setDetail(updated); return updated; }))} />
+                        }).then(updated => { applyTaskSnapshot(updated); return updated; }))} />
                       </details>
                       <details>
                         <summary><AlertTriangle size={14} />退回返工</summary>
@@ -870,8 +903,7 @@ export function ProjectTasksPane() {
       {reassignTask && <AssignDialog task={reassignTask} bots={bots} busy={busy}
         onClose={() => setReassignTask(null)} onSubmit={draft => void assign(reassignTask, draft, true)} />}
       {editTask && <EditTaskDialog task={editTask} onClose={() => setEditTask(null)} onSaved={saved => {
-        setDetail(saved);
-        setItems(prev => prev.map(item => item.id === saved.id ? { ...item, ...saved } : item));
+        applyTaskSnapshot(saved);
         void refresh(false);
       }} />}
     </div>
