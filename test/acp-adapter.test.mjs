@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -28,6 +28,11 @@ const fixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url
 const mcpServers = { 'creaone-orchestrator': {
   type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' },
 } };
+
+function restoreProcessEnv(name, value) {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
 
 function adapter(t, flags = [], presetId) {
   const exits = [];
@@ -1157,7 +1162,7 @@ test('OMP 入口解析：优先 PATH 的 omp；只认 omp 安装目录里的 pi 
   delete process.env.LOCALAPPDATA;
   t.after(() => {
     process.env.PATH = saved.PATH;
-    process.env.HOME = saved.HOME;
+    restoreProcessEnv('HOME', saved.HOME);
     if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
     delete process.env.FAKE_OMP_VERSION;
@@ -1208,7 +1213,7 @@ import(pathToFileURL(${JSON.stringify(fixture)}).href).catch(error => {
   process.env.HOME = home;
   t.after(() => {
     process.env.PATH = saved.PATH;
-    process.env.HOME = saved.HOME;
+    restoreProcessEnv('HOME', saved.HOME);
     rmSync(home, { recursive: true, force: true });
   });
   const engine = new AcpAdapter({
@@ -1282,7 +1287,7 @@ test('内置 omp 与旧 acp-* 实例并存：无 CLI 时 OMP 卡片仍在，配�
   t.after(async () => {
     await runtime?.close();
     process.env.PATH = saved.PATH;
-    process.env.HOME = saved.HOME;
+    restoreProcessEnv('HOME', saved.HOME);
     if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
     rmSync(home, { recursive: true, force: true });
@@ -1436,7 +1441,7 @@ test('AGY 默认安装路径回退（%LOCALAPPDATA%/agy/bin/agy.exe），且保�
   const saved = { PATH: process.env.PATH, HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
   t.after(() => {
     process.env.PATH = saved.PATH;
-    process.env.HOME = saved.HOME;
+    restoreProcessEnv('HOME', saved.HOME);
     if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
     rmSync(home, { recursive: true, force: true });
@@ -1601,7 +1606,7 @@ rl.on('line', line => {
   assert.equal(roLink.text, 'reject-once');
 
   // 4. 受保护目录（~/.creaone）作为 workdir 须直接 hardDeny
-  const protectedDir = join(process.env.CREAONE_HOME || join(process.env.HOME || root, '.creaone'));
+  const protectedDir = join(process.env.CREAONE_HOME || join(homedir(), '.creaone'));
   const hitProtected = await runWithWorkdir(protectedDir);
   assert.equal(hitProtected.approvals.length, 0);
   assert.equal(hitProtected.text, 'reject-once');
