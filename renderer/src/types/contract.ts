@@ -90,6 +90,48 @@ export type InstallPluginZipInput = Wire.Input<"pluginInstall">;
 export type McpServer = Wire.PublicMcpServer;
 export type McpToolInfo = Wire.McpToolSummary;
 export type McpTransport = Wire.McpServer["transport"];
+/** 内置 IDEA 集成由后端统一管理，状态值保留为可扩展字符串以兼容后续版本。 */
+export type IdeaIntegrationStatus =
+  | "disabled"
+  | "scanning"
+  | "needs_setup"
+  | "waiting_for_ide"
+  | "limited"
+  | "ready"
+  | "error";
+
+export interface IdeaInstallationView {
+  id: string;
+  name: string;
+  version: string;
+  build?: string;
+  configDir?: string;
+  installedPath?: string;
+  installDir?: string | null;
+  guidance?: string;
+  mcpPlugin?: {
+    installed?: boolean;
+    version?: string | null;
+    compatible?: boolean;
+    kind?: string;
+  };
+  consolePlugin?: {
+    installed?: boolean;
+    version?: string | null;
+    compatible?: boolean;
+  };
+}
+
+export interface IdeaIntegrationView {
+  enabled: boolean;
+  status: IdeaIntegrationStatus;
+  nativeSelection?: boolean;
+  console?: boolean;
+  message?: string;
+  lastError?: string | null;
+  existingManual?: boolean;
+  installations: IdeaInstallationView[];
+}
 export type MemoryItem = Wire.Memory;
 export type MemoryPatch = Wire.MemoryPatch;
 export type ModelProvider = Wire.PublicModelProvider;

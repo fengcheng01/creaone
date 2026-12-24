@@ -183,12 +183,16 @@ export class SessionHostTools {
 
   async sharedTools(context: HostToolContext & { stillActive: () => boolean }) {
     if (context.depth !== 0 || !this.mcp) return [];
-    const remote = await this.mcp.tools(context.signal);
+    const session = this.store.session(context.sessionId);
+    const sessionRoot = this.store.workspace(session.workspaceId).rootPath;
+    const root = sessionRoot ?? hostHomeDirectory();
+    const remote = await this.mcp.tools(context.signal, {
+      sessionId: session.id,
+      ...(sessionRoot ? { workspaceRoot: sessionRoot } : {}),
+    });
     return remote.map(tool => ({
       name: tool.bridgeName, description: tool.target + ' — ' + tool.description, inputSchema: tool.inputSchema,
       run: async (input: Record<string, unknown>) => {
-        const session = this.store.session(context.sessionId);
-        const root = this.store.workspace(session.workspaceId).rootPath ?? hostHomeDirectory();
         const assess = () => assessRemoteMcp(tool.rawName, tool.riskLevel, tool.target, input, root, this.snapshots.home);
         const assessment = assess();
         const { guardrail, ...request } = assessment;

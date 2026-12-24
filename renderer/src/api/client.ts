@@ -74,6 +74,7 @@ import type {
   ListModelContextWindowsResult,
   MagpieStatusData,
   McpServer,
+  IdeaIntegrationView,
   MemoryItem,
   MemoryPatch,
   MergeTaskInput,
@@ -1125,6 +1126,23 @@ class CreaOneApiClient {
     return this.request<TestMcpServerResult>(`/mcp/${encodeURIComponent(id)}/test`, {
       method: "POST"
     });
+  }
+
+  /* -------------------- 内置 IDEA MCP -------------------- */
+  public getIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea");
+  }
+
+  public enableIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea/enable", { method: "POST" });
+  }
+
+  public disableIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea/disable", { method: "POST" });
+  }
+
+  public scanIdeaIntegration(): Promise<IdeaIntegrationView> {
+    return this.request<IdeaIntegrationView>("/idea/scan", { method: "POST" });
   }
 
   /* -------------------- 接口 14：Magpie 本地模型路由 -------------------- */

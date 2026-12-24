@@ -4256,27 +4256,43 @@ export class Store extends DatabaseConnection {
   }
 
   saveMcpServer(input: Input<'mcp'>, host: HostBridge) {
+    if (input.id === 'builtin-idea') throw new ApiError(40301, '内置 IDEA 服务请通过专用开关管理');
     return this.transaction(() => {
-      const old = input.id ? this.mcpServer(input.id) : undefined;
-      const previous = old?.transport === input.transport ? this.mcpConnection(old, host) : {};
-      let url = input.url;
-      if (url && previous.url) {
-        const previousUrl = new URL(previous.url);
-        const hasPrivateQuery = Boolean(previousUrl.search);
-        previousUrl.search = '';
-        if (hasPrivateQuery && previousUrl.href === new URL(url).href) url = previous.url;
-      }
-      const connection: McpConnection = input.transport === 'stdio'
-        ? { command: input.command, args: input.args ?? previous.args, env: input.env ?? previous.env }
-        : { url, headers: input.headers ?? previous.headers };
-      const id = old?.id ?? randomUUID();
-      const config: McpConfig = { connectionCipher: host.encrypt(JSON.stringify(connection)), riskLevel: input.riskLevel ?? old?.riskLevel ?? 'L3', tools: [] };
-      this.run(`INSERT INTO mcp_servers(id,name,transport,config_json,enabled,status,updated_at) VALUES (?,?,?,?,?,'idle',?)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,config_json=excluded.config_json,
-        enabled=excluded.enabled,status='idle',last_error=NULL,updated_at=excluded.updated_at`,
-      id, input.name, input.transport, JSON.stringify(config), Number(input.enabled ?? old?.enabled ?? true), now());
-      return this.mcpServer(id);
+      return this.writeMcpServer(input, host, input.id ? this.mcpServer(input.id) : undefined);
     });
+  }
+
+  /** 仅供 CreaOne 内置集成在用户首次启用时创建固定 ID 的记录。 */
+  ensureBuiltinMcpServer(input: Input<'mcp'>, host: HostBridge) {
+    if (input.id !== 'builtin-idea') throw new ApiError(40301, '内置服务标识无效');
+    const id = input.id;
+    return this.transaction(() => {
+      let old: McpServer | undefined;
+      try { old = this.mcpServer(id); }
+      catch (error) { if (!(error instanceof ApiError) || error.code !== 40401) throw error; }
+      return this.writeMcpServer(input, host, old, 'builtin-idea');
+    });
+  }
+
+  private writeMcpServer(input: Input<'mcp'>, host: HostBridge, old: McpServer | undefined, preferredId?: string) {
+    const previous = old?.transport === input.transport ? this.mcpConnection(old, host) : {};
+    let url = input.url;
+    if (url && previous.url) {
+      const previousUrl = new URL(previous.url);
+      const hasPrivateQuery = Boolean(previousUrl.search);
+      previousUrl.search = '';
+      if (hasPrivateQuery && previousUrl.href === new URL(url).href) url = previous.url;
+    }
+    const connection: McpConnection = input.transport === 'stdio'
+      ? { command: input.command, args: input.args ?? previous.args, env: input.env ?? previous.env }
+      : { url, headers: input.headers ?? previous.headers };
+    const id = old?.id ?? preferredId ?? randomUUID();
+    const config: McpConfig = { connectionCipher: host.encrypt(JSON.stringify(connection)), riskLevel: input.riskLevel ?? old?.riskLevel ?? 'L3', tools: [] };
+    this.run(`INSERT INTO mcp_servers(id,name,transport,config_json,enabled,status,updated_at) VALUES (?,?,?,?,?,'idle',?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,config_json=excluded.config_json,
+      enabled=excluded.enabled,status='idle',last_error=NULL,updated_at=excluded.updated_at`,
+    id, input.name, input.transport, JSON.stringify(config), Number(input.enabled ?? old?.enabled ?? true), now());
+    return this.mcpServer(id);
   }
 
   toggleMcpServer(id: string, enabled: boolean) {
@@ -4286,6 +4302,7 @@ export class Store extends DatabaseConnection {
   }
 
   deleteMcpServer(id: string) {
+    if (id === 'builtin-idea') throw new ApiError(40301, '内置 IDEA 服务不可删除，可以关闭');
     if (!this.run('DELETE FROM mcp_servers WHERE id=?', id).changes) throw new ApiError(40401, 'MCP 服务不存在');
   }
 

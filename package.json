@@ -13,7 +13,7 @@
     "start": "electron .",
     "lint": "eslint --no-inline-config --quiet eslint.config.mjs common src electron scripts test renderer/src renderer/test renderer/vite.config.ts",
     "typecheck": "tsc --noEmit && npm --prefix renderer run typecheck",
-    "build:main": "tsc && node scripts/build-reader.mjs",
+    "build:main": "tsc && node scripts/prune-stale-main-build.mjs && node scripts/build-reader.mjs",
     "test:renderer": "npm --prefix renderer test",
     "test": "node --test --test-concurrency=4 test/*.test.mjs && npm run test:renderer",
     "test:stability": "node scripts/run-stability.mjs qa-tmp/reports/stability.json",

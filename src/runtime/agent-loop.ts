@@ -1792,7 +1792,10 @@ export class AgentLoop {
             guardrailReason: '新增或更新 MCP 服务可能引入外部进程或网络调用，须逐次审批',
           };
         }, redactMcpInput);
-      for (const remote of await mcp.tools(signal)) {
+      for (const remote of await mcp.tools(signal, {
+        sessionId: session.id,
+        ...(root ? { workspaceRoot: root } : {}),
+      })) {
         tools[remote.name] = define(remote.name, remote.description, jsonSchema<Record<string, unknown>>(remote.inputSchema),
           remote.execute,
           input => assessRemoteMcp(remote.rawName ?? remote.name, remote.riskLevel, remote.target, input, shellRoot, this.snapshots.home),

@@ -4810,6 +4810,172 @@ html[data-theme="dark"] .model-source-badge.builtin {
   white-space: nowrap;
 }
 
+/* 内置 IDEA 集成 */
+.idea-card {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border-hairline));
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--accent) 5%, transparent), transparent 52%),
+    var(--bg-panel);
+}
+
+.idea-title-row,
+.idea-actions,
+.idea-verification-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.idea-title-row svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.idea-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.idea-state-ok { color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, var(--border-hairline)); }
+.idea-state-warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, var(--border-hairline)); }
+.idea-state-error { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, var(--border-hairline)); }
+.idea-state-muted { color: var(--text-muted); }
+
+.idea-description {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.idea-status-panel,
+.idea-preserved-note,
+.idea-prerequisite-note,
+.idea-disabled-note,
+.idea-empty,
+.idea-tip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.idea-status-panel svg { flex: none; margin-top: 2px; }
+.idea-status-ok { color: var(--green); background: var(--green-soft); }
+.idea-status-warn { color: var(--amber); background: var(--amber-soft); }
+.idea-status-error { color: var(--red); background: var(--red-soft); }
+.idea-status-muted, .idea-disabled-note, .idea-empty { color: var(--text-muted); background: var(--bg-shell); }
+.idea-preserved-note { color: var(--text-secondary); background: var(--bg-shell); border: 1px solid var(--border-hairline); }
+.idea-prerequisite-note {
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-shell));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-hairline));
+}
+.idea-prerequisite-note strong { color: var(--text-primary); flex: none; }
+.idea-prerequisite-note span { min-width: min(100%, 240px); flex: 1; }
+.idea-loading { padding: 10px 2px; color: var(--text-muted); font-size: 12px; }
+.idea-empty, .idea-tip { margin: 0; }
+.idea-tip { color: var(--text-secondary); background: var(--bg-shell); }
+
+.idea-actions { gap: 8px; }
+.idea-actions .btn { display: inline-flex; align-items: center; gap: 5px; }
+.idea-installations {
+  display: grid;
+  gap: 8px;
+}
+
+.idea-installation {
+  display: grid;
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-shell);
+}
+
+.idea-installation-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.idea-installation-head > span:not(.source-tag) {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.idea-plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.idea-check-ok { color: var(--green); }
+.idea-check-warn { color: var(--amber); }
+.idea-plugin-kind, .idea-path { color: var(--text-muted); font-size: 11px; }
+.idea-path { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.idea-guidance {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-line;
+}
+.idea-guidance strong { display: block; color: var(--text-primary); margin-bottom: 3px; }
+
+.idea-verification {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+.idea-verification-ok {
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid color-mix(in srgb, var(--green) 32%, var(--border-hairline));
+}
+.idea-verification-head strong { display: inline-flex; align-items: center; gap: 5px; }
+.idea-verification-head span { color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; }
+.idea-selection-text {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font: 11.5px/1.6 var(--font-mono);
+  white-space: pre;
+}
+
+@keyframes idea-spin { to { transform: rotate(360deg); } }
+.idea-spin { animation: idea-spin 900ms linear infinite; }
+
+@media (max-width: 620px) {
+  .idea-plugin-grid { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .idea-spin { animation: none; }
+}
+
 /* ============================================================
    7. Wave 1 扩展样式：Subagent 轨迹、自动压缩、表格/ECharts 图表、评审清单与团队配置包
    ============================================================ */

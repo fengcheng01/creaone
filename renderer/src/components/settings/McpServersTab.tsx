@@ -14,6 +14,7 @@ import type {
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import { Switch } from "../ui/Switch";
+import { IdeaMcpCard } from "./IdeaMcpCard";
 import {
   parseArgsText,
   validateMcpServerForm,
@@ -65,6 +66,7 @@ export const McpServersTab: React.FC = () => {
     syncTeamBundle,
     pushToast
   } = useWorkbench();
+  const [ideaRefreshVersion, setIdeaRefreshVersion] = useState(0);
 
   useEffect(() => {
     let timer: number | undefined;
@@ -73,6 +75,8 @@ export const McpServersTab: React.FC = () => {
       timer = window.setTimeout(() => {
         timer = undefined;
         void syncMcpServersList();
+        // 内置桥接发现完成也会推送同一条 MCP 更新事件，让状态卡片无需手动重扫。
+        setIdeaRefreshVersion(version => version + 1);
       }, 80);
     };
     // 设置可在尚无会话时打开，断线重连后也需要补齐最新状态。
@@ -286,8 +290,16 @@ export const McpServersTab: React.FC = () => {
     }
   };
 
+  // 内置 IDEA 服务使用专用卡片管理；保留在 MCP 列表里会导致重复开关和误删。
+  const visibleMcpServers = mcpServers.filter((srv) => srv.id !== "builtin-idea");
+
   return (
     <>
+      <IdeaMcpCard
+        onConfigurationChanged={syncMcpServersList}
+        refreshVersion={ideaRefreshVersion}
+      />
+
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
           支持标准 <code>stdio</code> / <code>Streamable HTTP</code> / <code>SSE</code> MCP 服务；启用后工具将以 <code>mcp__*</code> 挂载并受风险策略管控
@@ -500,7 +512,7 @@ export const McpServersTab: React.FC = () => {
         </form>
       )}
 
-      {mcpServers.length === 0 ? (
+      {visibleMcpServers.length === 0 ? (
         <div className="phase-placeholder">
           <strong style={{ color: "var(--text-primary)" }}>尚未配置外部 MCP 服务</strong>
           <span>
@@ -509,7 +521,7 @@ export const McpServersTab: React.FC = () => {
           </span>
         </div>
       ) : (
-        mcpServers.map((srv) => {
+        visibleMcpServers.map((srv) => {
           const toolsOpen = Boolean(expandedToolsMap[srv.id]);
           const statusClass =
             srv.status === "connected" ? "ok" : srv.status === "error" ? "no" : "";

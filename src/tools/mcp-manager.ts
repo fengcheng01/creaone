@@ -9,6 +9,8 @@ import { VERSION } from '../shared/contract.ts';
 import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import { isEnablingManualIdeaMcp } from '../integrations/idea/detection.ts';
+import { IDEA_BUILTIN_MCP_ID } from '../integrations/idea/types.ts';
 
 const cacheMs = 5 * 60_000;
 const parallelLimit = 4;
@@ -162,6 +164,10 @@ type RemoteTool = {
   contentDigest: string;
 };
 type ToolBinding = { configurationDigest: string; definitionDigest: string };
+export interface McpToolContext {
+  sessionId?: string;
+  workspaceRoot?: string | null;
+}
 type Connection = {
   connectionCipher: McpServer['connectionCipher'];
   controller: AbortController; ready: Promise<RemoteTool[]>; refresh?: Promise<RemoteTool[]>; established: boolean;
@@ -286,7 +292,7 @@ export class McpManager {
   }
 
   private failed(id: string, message: string) {
-    void this.disconnect(id);
+    const closing = this.disconnect(id);
     this.store.updateMcpDiscovery(id, 'error', [], message);
     const count = (this.failures.get(id)?.count ?? 0) + 1;
     const delay = count <= 3 ? (this.options.retryMs ?? 2000) * 4 ** (count - 1) : cacheMs;
@@ -294,6 +300,7 @@ export class McpManager {
     this.failures.set(id, { count, until });
     if (count <= 3) this.schedule(id, until);
     this.options.updated?.();
+    return closing;
   }
 
   publicServer({ connectionCipher, ...server }: McpServer): PublicMcpServer {
@@ -321,6 +328,12 @@ export class McpManager {
 
   async upsertAndMaybeTest(input: Input<'mcp'>, testConnection = true, signal?: AbortSignal) {
     signal?.throwIfAborted();
+    let builtinEnabled = false;
+    try { builtinEnabled = this.store.mcpServer(IDEA_BUILTIN_MCP_ID).enabled; }
+    catch { /* 尚未主动启用过内置服务。 */ }
+    if (builtinEnabled && isEnablingManualIdeaMcp(this.store, this.host, input)) {
+      throw new ApiError(40901, '内置 IntelliJ IDEA 服务正在启用。请先关闭内置服务，再启用或保存这份手动 IDEA MCP 配置。');
+    }
     const saved = this.store.saveMcpServer(input, this.host);
     this.failures.delete(saved.id);
     await this.disconnect(saved.id);
@@ -382,8 +395,10 @@ export class McpManager {
     }
   }
 
-  async tools(signal: AbortSignal) {
+  async tools(signal: AbortSignal, context?: McpToolContext) {
     signal.throwIfAborted();
+    const invocation = context ? { ...(context.sessionId ? { sessionId: context.sessionId } : {}),
+      ...(context.workspaceRoot ? { workspaceRoot: context.workspaceRoot } : {}) } : undefined;
     // 列表请求只等待有限时间，较慢的服务继续在后台连接，下一轮自动纳入。
     const deadline = AbortSignal.timeout(4_000);
     const tools = await waitWithSignal(Promise.all(this.store.enabledMcpServers().map(async server => {
@@ -407,7 +422,7 @@ export class McpManager {
             riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
             execute: (args: Record<string, unknown>) => {
               if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新审批后调用');
-              return this.callTool(server.id, name, args, signal, binding);
+              return this.callTool(server.id, name, args, signal, binding, invocation);
             },
           };
         });
@@ -421,7 +436,7 @@ export class McpManager {
   }
 
   async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal,
-    binding: ToolBinding) {
+    binding: ToolBinding, context?: McpToolContext) {
     signal.throwIfAborted();
     const server = this.store.mcpServer(serverId);
     if (!server.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
@@ -456,7 +471,15 @@ export class McpManager {
       throw new ApiError(40901, 'MCP 工具定义已变化，请重新审批后调用');
     }
     try {
-      const result = await entry.client.callTool({ name: toolName, arguments: args }, undefined, { signal: requestSignal, timeout: 120_000 });
+      // 会话与工作区上下文只用于内置 IDEA 的实例选择，不能泄露给任意第三方 MCP 服务。
+      const scopedContext = serverId === IDEA_BUILTIN_MCP_ID ? context : undefined;
+      const result = await entry.client.callTool({
+        name: toolName, arguments: args,
+        ...(scopedContext?.sessionId || scopedContext?.workspaceRoot ? { _meta: {
+          ...(scopedContext.sessionId ? { sessionId: scopedContext.sessionId } : {}),
+          ...(scopedContext.workspaceRoot ? { workspaceRoot: scopedContext.workspaceRoot } : {}),
+        } } : {}),
+      }, undefined, { signal: requestSignal, timeout: 120_000 });
       return entry.redact(result);
     } catch {
       signal.throwIfAborted();
@@ -587,7 +610,7 @@ export class McpManager {
       return result;
     } catch (error) {
       const message = deadline.aborted ? 'MCP 连接或工具列表请求超时' : discoveryError(error);
-      if (this.connections.get(id) === entry) this.failed(id, message);
+      if (this.connections.get(id) === entry) await this.failed(id, message);
       throw new ApiError(50001, message);
     } finally {
       const next = this.queue.shift();
