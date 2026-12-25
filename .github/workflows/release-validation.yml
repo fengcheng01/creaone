@@ -403,6 +403,7 @@ jobs:
             --output attempt-audit.json
       - name: 合并复用与补跑证据，冻结最终发布 SHA 清单
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.version }}
           TARGET_SHA: ${{ inputs.sha }}
         run: |

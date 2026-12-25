@@ -60,7 +60,7 @@
 - `winStability`、`macStability` 按目标独立决定复用或补跑；同 SHA 直接复用，跨 SHA 仅在目标指纹与运行环境完全一致时复用。
 - Windows/macOS 的全量与缺失稳定性目标合并在同一个平台 Runner 上，依赖只安装一次；稳定性步骤通过目标列表只执行缺失项。一个平台失败不会重跑另一个已经成功的平台。
 - 全量证据在通过全量测试后、稳定性测试之前立即独立上传。稳定性证据按通过的目标分别保存，artifact 名称绑定真实 `run_attempt`；平台作业续跑前通过 `resume-stability-targets.mjs` 校验并复用同一 run 上一 attempt 已通过的目标，只补缺失或失败目标，且不会重新运行已保存的全量证据。
-- 所有新执行和复用记录由 `finalize-validation-evidence.mjs` 冻结为 schema 2 清单。清单包含门禁来源 SHA、最终发布 SHA、复用依据、目标指纹、环境、真实 artifact ID/名称、原始 run/attempt/job 以及每个证据文件（含原始门禁清单）的 SHA256。
+- 所有新执行和复用记录由 `finalize-validation-evidence.mjs` 冻结为 schema 2 清单。清单包含门禁来源 SHA、最终发布 SHA、复用依据、目标指纹、环境、真实 artifact ID/名称、原始 run/attempt/job 以及每个证据文件（含原始门禁清单）的 SHA256。来源作业 ID 必须按证据记录的 run/attempt 读取该 attempt 的真实作业列表解析并核对成功状态；缺失、歧义、失败或与清单记录冲突时阻断汇总。
 - `release-validation` 自身出现同 SHA 成功且未过期的完整证据时，自动发布直接复用该 run，不再创建重复验证。
 
 证据只能通过匹配 SHA、来源、环境、指纹、有效期和文件摘要进入清单。修改报告但不更新清单、修改清单摘要、缺失逐轮记录、失败或取消作业都不能通过。

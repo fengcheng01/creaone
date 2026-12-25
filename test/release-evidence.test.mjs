@@ -19,7 +19,10 @@ import {
   verifyEvidenceManifest,
   verifyStabilityEvidenceManifest,
 } from '../scripts/evidence-ledger.mjs';
-import { finalizeValidationEvidence } from '../scripts/finalize-validation-evidence.mjs';
+import {
+  finalizeValidationEvidence,
+  selectEvidenceJobId,
+} from '../scripts/finalize-validation-evidence.mjs';
 import {
   assertNoBlockingFailures,
   buildFailureBarriers,
@@ -1404,4 +1407,157 @@ test('跨 attempt 续跑按真实 artifact ID 逐目标复用，汇总后篡改�
     runAttempt: 3,
     now: NOW,
   }), /被篡改/u);
+});
+
+test('验证汇总按来源 run/attempt 解析真实作业 ID，缺失、歧义、失败或冲突均拒绝', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'creaone-source-job-evidence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fingerprints = releaseFingerprints();
+  const winJobName = 'platform (windows-2025, win32-x64, win32, x64, '
+    + 'stability_win32, stability_targets_win32)';
+  const macJobName = 'platform (macos-15, darwin-arm64, darwin, arm64, '
+    + 'stability_mac, stability_targets_darwin)';
+  const setSourceJob = (candidate, { jobId = null, jobKey, jobName }) => {
+    candidate.manifest = { ...candidate.manifest, jobId, jobKey, jobName };
+    writeFileSync(join(candidate.directory, 'evidence.json'),
+      JSON.stringify(candidate.manifest, null, 2) + '\n');
+    return candidate;
+  };
+  const candidates = {
+    linuxFull: [setSourceJob(await fullEvidence({
+      root, name: 'linux', gateId: 'linuxFull', platform: 'linux',
+      fingerprint: fingerprints.full, runId: 700, id: 71,
+    }), { jobKey: 'quick', jobName: 'quick' })],
+    winFull: [setSourceJob(await fullEvidence({
+      root, name: 'win', gateId: 'winFull', platform: 'win32',
+      fingerprint: fingerprints.full, runId: 701, id: 72, runAttempt: 2,
+    }), { jobKey: 'platform', jobName: 'platform' })],
+    macFull: [setSourceJob(await fullEvidence({
+      root, name: 'mac', gateId: 'macFull', platform: 'darwin',
+      fingerprint: fingerprints.full, runId: 702, id: 73,
+    }), { jobKey: 'platform', jobName: 'platform' })],
+    winStability: [setSourceJob(await stabilityEvidence({
+      root, name: 'win-stable', platform: 'win32', fingerprints, runId: 710, id: 80,
+      targetIds: stabilityTargets('win32').map(target => target.id),
+    }), { jobKey: 'platform', jobName: 'platform' })],
+    macStability: [setSourceJob(await stabilityEvidence({
+      root, name: 'mac-stable', platform: 'darwin', fingerprints, runId: 720,
+      runAttempt: 3, id: 90,
+      targetIds: stabilityTargets('darwin').map(target => target.id),
+    }), { jobKey: 'platform', jobName: 'platform' })],
+  };
+  const plan = buildEvidencePlan({
+    releaseSha: SHA_A,
+    repository: REPOSITORY,
+    nodeVersion: '24.14.0',
+    fingerprints,
+    candidatesByGate: candidates,
+    now: NOW,
+  });
+  const reusedRoot = join(root, 'reused');
+  for (const gateId of ['linuxFull', 'winFull', 'macFull']) {
+    const selected = plan.gates[gateId].selection;
+    const source = candidates[gateId].find(item =>
+      Number(item.artifact.id) === Number(selected.artifact.id));
+    const destination = join(reusedRoot, gateId);
+    cpSync(source.directory, destination, { recursive: true });
+    const manifestPath = join(destination, 'evidence.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    writeFileSync(manifestPath, JSON.stringify({
+      ...manifest,
+      sourceArtifact: { id: Number(source.artifact.id), name: source.artifact.name },
+    }, null, 2) + '\n');
+  }
+  for (const [gateId, platform] of [['winStability', 'win32'], ['macStability', 'darwin']]) {
+    for (const target of stabilityTargets(platform)) {
+      const selected = plan.gates[gateId].targets[target.id].selection;
+      const source = candidates[gateId].find(item =>
+        Number(item.artifact.id) === Number(selected.artifact.id));
+      stageReusedTargetEvidence({
+        destinationRoot: reusedRoot,
+        gateId,
+        targetId: target.id,
+        candidate: source,
+        artifact: source.artifact,
+      });
+    }
+  }
+  const jobsByAttempt = new Map([
+    ['700/1', [{ id: 7001, name: 'quick', status: 'completed', conclusion: 'success' }]],
+    ['701/2', [{ id: 7012, name: winJobName, status: 'completed', conclusion: 'success' }]],
+    ['702/1', [{ id: 7021, name: macJobName, status: 'completed', conclusion: 'success' }]],
+    ['710/1', [{ id: 7110, name: winJobName, status: 'completed', conclusion: 'success' }]],
+    ['720/3', [{ id: 7220, name: macJobName, status: 'completed', conclusion: 'success' }]],
+  ]);
+  const jobsForRun = (runId, attempt) => jobsByAttempt.get(`${runId}/${attempt}`) || [];
+  const baseInput = {
+    plan,
+    newRoot: join(root, 'empty-new'),
+    reusedRoot,
+    attemptAudit: { ok: true, violations: [] },
+    version: '1.3.30',
+    sha: SHA_A,
+    repository: REPOSITORY,
+    runId: 900,
+    runAttempt: 3,
+    now: NOW,
+  };
+  const manifest = await finalizeValidationEvidence({
+    ...baseInput,
+    output: join(root, 'validation'),
+    jobsForRun,
+  });
+  const byName = new Map(manifest.requiredJobs.map(job => [job.name, job]));
+  assert.equal(byName.get('linuxFull').id, 7001);
+  assert.equal(byName.get('winFull').id, 7012);
+  assert.equal(byName.get('macFull').id, 7021);
+  for (const target of stabilityTargets('win32')) {
+    assert.equal(byName.get(`winStability:${target.id}`).id, 7110);
+  }
+  for (const target of stabilityTargets('darwin')) {
+    assert.equal(byName.get(`macStability:${target.id}`).id, 7220);
+  }
+  assert.ok(manifest.requiredJobs.every(job => /^[1-9]\d*$/u.test(String(job.id))));
+  verifyValidationManifest({
+    manifest,
+    version: '1.3.30',
+    sha: SHA_A,
+    repository: REPOSITORY,
+    runId: 900,
+  });
+
+  await assert.rejects(() => finalizeValidationEvidence({
+    ...baseInput,
+    output: join(root, 'validation-without-jobs'),
+  }), /验证证据缺少真实作业 ID：linuxFull/u);
+  await assert.rejects(() => finalizeValidationEvidence({
+    ...baseInput,
+    output: join(root, 'validation-missing-job'),
+    jobsForRun: (runId, attempt) => runId === 701 ? [] : jobsForRun(runId, attempt),
+  }), /缺少验证证据来源作业：winFull/u);
+  await assert.rejects(() => finalizeValidationEvidence({
+    ...baseInput,
+    output: join(root, 'validation-failed-job'),
+    jobsForRun: (runId, attempt) => runId === 701
+      ? [{ id: 7012, name: winJobName, status: 'completed', conclusion: 'failure' }]
+      : jobsForRun(runId, attempt),
+  }), /验证证据来源作业未通过：winFull/u);
+  await assert.rejects(() => finalizeValidationEvidence({
+    ...baseInput,
+    output: join(root, 'validation-ambiguous-job'),
+    jobsForRun: (runId, attempt) => runId === 701
+      ? [
+        { id: 7012, name: winJobName, status: 'completed', conclusion: 'success' },
+        { id: 7013, name: winJobName, status: 'completed', conclusion: 'success' },
+      ]
+      : jobsForRun(runId, attempt),
+  }), /验证证据来源作业不唯一：winFull/u);
+  assert.throws(() => selectEvidenceJobId({
+    manifest: {
+      runId: 701, runAttempt: 2, platform: 'win32', arch: 'x64',
+      jobKey: 'platform', jobId: 12345,
+    },
+    label: 'winFull',
+    jobs: [{ id: 7012, name: winJobName, status: 'completed', conclusion: 'success' }],
+  }), /验证证据作业 ID 与来源不一致：winFull/u);
 });
