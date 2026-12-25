@@ -46,6 +46,15 @@ export function validateWorkflowText(text, file = 'workflow.yml') {
   }
   const steps = workflowSteps(workflow, file);
   for (const step of steps) validatePowerShellRun(step.run, file, step.label);
+  for (const [jobName, job] of Object.entries(workflow.jobs || {})) {
+    for (const [index, step] of (job?.steps || []).entries()) {
+      const script = String(step?.run || '');
+      if (String(step?.shell || '').toLowerCase() === 'pwsh') continue;
+      const match = /\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7F])/u.exec(script);
+      assert.ok(!match,
+        `${file} / ${jobName} / ${step.name || `step ${index + 1}`} 的 shell 变量紧跟非 ASCII 字符（如 $${match?.[0]?.slice(1)}），请写成 \${VAR} 避免被 Bash 并入变量名`);
+    }
+  }
   return { file, powershellSteps: steps.length };
 }
 

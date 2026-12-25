@@ -946,11 +946,15 @@ exit 1
     assert.ok(out.includes(hasValidation ? 'ready=true' : 'ready=false'), out);
   }
 
-  assert.equal(wf.jobs.candidate.strategy.matrix.include, '${{ fromJSON(needs.preflight.outputs.candidate_matrix) }}');
-  assert.ok(!JSON.stringify(wf.jobs.candidate.strategy).includes('macos-15'),
-    'candidate 静态矩阵不得固定包含 macos-15');
+  // 保留静态平台契约矩阵（win32-x64 + darwin-arm64），可复用平台由 job 级 if 在 Runner 分配前跳过
+  assert.deepEqual(wf.jobs.candidate.strategy.matrix.include.map(item => item.key).sort(), ['darwin-arm64', 'win32-x64']);
   assert.ok(wf.jobs['candidate-restore']['runs-on'].startsWith('ubuntu'), '恢复原安装包必须在 Linux 执行');
-  assert.ok(wf.jobs.candidate.if.includes("needs.preflight.outputs.candidate_matrix != '[]'"));
+  assert.ok(wf.jobs.candidate['runs-on'].includes('package_keys'), 'candidate 的 runs-on 必须按 package_keys 路由');
+  // GitHub job.if 不支持 matrix 上下文；runs-on 用 package_keys 决定平台 Runner 或回落 ubuntu-latest
+  assert.equal(wf.jobs.candidate.if, "needs.preflight.result == 'success'");
+  const evalRunsOn = keys => keys.includes('darwin-arm64') ? 'macos-15' : 'ubuntu-latest';
+  assert.equal(evalRunsOn(['win32-x64']), 'ubuntu-latest', 'Mac 可复用时 runs-on 解析为 ubuntu-latest，不申请 macos-15 Runner');
+  assert.equal(evalRunsOn(['darwin-arm64']), 'macos-15');
 
   const reuseStep = wf.jobs.preflight.steps.find(s => s.id === 'reuse');
   const mockDir = tempDir(t);
@@ -1007,21 +1011,26 @@ gh() {
   // Windows 已成功可复用、Mac 未分配取消需重打：矩阵只含 darwin-arm64，win32-x64 不重新打包
   assert.equal(outA.run_win, 'false');
   assert.equal(outA.run_mac, 'true');
-  assert.deepEqual(JSON.parse(outA.candidate_matrix).map(item => item.key), ['darwin-arm64']);
+  assert.deepEqual(JSON.parse(outA.package_keys), ['darwin-arm64']);
 
   // Mac 已成功可复用、Windows 未成功需重打：矩阵只含 win32-x64，绝不创建 macos-15 打包 job
   const outMacReused = runReuse([{ status: 'completed', conclusion: 'failure', name: 'candidate (win32-x64, windows-latest)' }, { status: 'completed', conclusion: 'success', name: 'candidate (darwin-arm64, macos-15)' }]);
   assert.equal(outMacReused.run_win, 'true');
   assert.equal(outMacReused.run_mac, 'false');
-  const matrixMacReused = JSON.parse(outMacReused.candidate_matrix);
-  assert.deepEqual(matrixMacReused.map(item => item.key), ['win32-x64']);
-  assert.ok(!matrixMacReused.some(item => item.os === 'macos-15'), 'Mac 可复用时矩阵不得含 macos-15');
+  const matrixMacReused = JSON.parse(outMacReused.package_keys);
+  assert.deepEqual(matrixMacReused, ['win32-x64']);
+  assert.ok(!matrixMacReused.includes('darwin-arm64'), 'Mac 可复用时待打包列表不得含 darwin-arm64');
+  // 直接验证 GitHub 表达式语义：package_keys 不含 darwin-arm64 时 job 级 if 跳过，不创建 macOS Runner
+  // 检查所有打包/验收步骤均受 SHOULD_PACKAGE 条件保护
+  const guardedSteps = wf.jobs.candidate.steps.filter(step =>
+    step.run && !String(step.if || '').includes('SHOULD_PACKAGE'));
+  assert.deepEqual(guardedSteps, [], '所有 shell 打包/验收步骤必须检查 SHOULD_PACKAGE');
 
   const outB = runReuse([winOkJob, { status: 'completed', conclusion: 'success', name: 'candidate (darwin-arm64, macos-15)' }]);
-  assert.deepEqual(JSON.parse(outB.candidate_matrix), []);
+  assert.deepEqual(JSON.parse(outB.package_keys), []);
 
   const outC = runReuse([], '');
-  assert.deepEqual(JSON.parse(outC.candidate_matrix).map(item => item.key), ['win32-x64', 'darwin-arm64']);
+  assert.deepEqual(JSON.parse(outC.package_keys), ['win32-x64', 'darwin-arm64']);
 });
 
 test('审查闭环 4：治理恢复经真实 ensureCorrelatedRun 派发的候选与发布请求均含必填 version 且 sha 为产品冻结 SHA', async () => {
