@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +8,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
+import { handleActivityWorkspaceRoutes } from '../src/runtime/routes/activity-workspace-routes.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
@@ -62,6 +64,58 @@ async function fixture(t, respond, prepare) {
 }
 
 const config = '/app/agent/config';
+
+test('任务历史与 CSV 导出在读取前等待用量写入 Worker 落盘', async t => {
+  const events = [];
+  const writer = {
+    async flush() {
+      events.push('flush-start');
+      await delay(25);
+      events.push('flush-end');
+    },
+  };
+  const store = {
+    taskHistory() {
+      events.push('history');
+      return {
+        range: '24h', from: '', generatedAt: '', query: '', status: 'all', issue: 'all',
+        counts: { all: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0 },
+        summary: {
+          total: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0,
+          successRate: null, measured: 0, calls: 0, tokens: 0, partial: false, medianMs: null,
+        },
+        trend: [], records: [], truncated: false,
+      };
+    },
+    taskHistoryCsv() {
+      events.push('export');
+      return { records: 0, truncated: false, generatedAt: '2026-01-01T00:00:00.000Z', csv: 'ok' };
+    },
+  };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const parts = url.pathname.replace(/^\/api\/v1\//u, '').split('/');
+    void handleActivityWorkspaceRoutes({
+      req, res, url, method: req.method, resource: parts[0], id: parts[1],
+      action: parts[2], nested: parts[3], count: parts.length,
+      store, writer, taskUsage: {},
+    }).catch(error => {
+      res.statusCode = 500;
+      res.end(String(error));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}/api/v1/activity/history`;
+
+  assert.equal((await fetch(`${base}?range=24h`)).status, 200);
+  assert.deepEqual(events.splice(0), ['flush-start', 'flush-end', 'history']);
+  const exported = await fetch(`${base}/export?range=24h`);
+  assert.equal(exported.status, 200);
+  assert.equal(await exported.text(), 'ok');
+  assert.deepEqual(events, ['flush-start', 'flush-end', 'export']);
+});
 
 test('主对话合并只读子代理用量，历史与导出保持同一份任务统计', async t => {
   const f = await fixture(t, ({ task, toolCount, write }) => {
