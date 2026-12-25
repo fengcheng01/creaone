@@ -165,7 +165,7 @@ export async function ensureCorrelatedRun({
     '--ref', 'main',
   ];
   const fields = dispatchInputs
-    ? { automation_run_id: automationRunId, ...dispatchInputs }
+    ? { version, sha, automation_run_id: automationRunId, ...dispatchInputs }
     : { version, sha, automation_run_id: automationRunId, ...extraInputs };
   for (const [name, value] of Object.entries(fields)) {
     args.push('-f', `${name}=${value}`);
@@ -350,7 +350,6 @@ export async function runAutomatedRelease({
     extraInputs: {
       candidate_run_id: candidate.databaseId,
       product_sha: sha,
-      governance_sha: sha,
       dry_run: "false",
     },
   });
@@ -398,8 +397,6 @@ export async function resumeGovernanceDelivery({
   // 不要求同 SHA 验证 run；若确实需要重跑验证，release-candidate 会并行等待。
   const sourceCandidateRunId = Number(reuseCandidateRunId)
     || (deps.findSourceCandidateRun || defaultFindSourceCandidateRun)({ version, sha: productSha });
-  assert.ok(Number.isInteger(Number(sourceCandidateRunId)) && Number(sourceCandidateRunId) > 0,
-    `未找到冻结产品 ${productSha} 的已成功候选 run，禁止凭空复用候选`);
   assert.ok(Number.isInteger(Number(sourceCandidateRunId)) && Number(sourceCandidateRunId) > 0,
     `未找到冻结产品 ${productSha} 的已成功候选 run，禁止凭空复用候选`);
 

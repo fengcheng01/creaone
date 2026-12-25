@@ -45,6 +45,7 @@ jobs:
       previous_version: ${{ steps.release.outputs.previous_version }}
       run_win: ${{ steps.reuse.outputs.run_win }}
       run_mac: ${{ steps.reuse.outputs.run_mac }}
+      candidate_matrix: ${{ steps.reuse.outputs.candidate_matrix }}
     steps:
       - name: 在检出候选前校验输入格式
         shell: bash
@@ -81,7 +82,7 @@ jobs:
           git fetch origin main
           checkout_sha="$TARGET_SHA"
           echo "product_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-          if [[ -n "$GOVERNANCE_SHA" ]]; then
+          if [[ -n "$GOVERNANCE_SHA" && "$GOVERNANCE_SHA" != "$TARGET_SHA" ]]; then
             git fetch --no-tags origin "$GOVERNANCE_SHA"
             node scripts/release-policy.mjs governance-delta \
               --product "$TARGET_SHA" --governance "$GOVERNANCE_SHA" --main-ref origin/main
@@ -127,9 +128,14 @@ jobs:
           REUSE_RUN_ID: ${{ steps.governance.outputs.reuse_run_id }}
         run: |
           set -euo pipefail
-          echo "run_win=true" >> "$GITHUB_OUTPUT"
-          echo "run_mac=true" >> "$GITHUB_OUTPUT"
-          [[ -n "$REUSE_RUN_ID" ]] || exit 0
+          run_win="true"
+          run_mac="true"
+          if [[ -z "$REUSE_RUN_ID" ]]; then
+            echo "run_win=$run_win" >> "$GITHUB_OUTPUT"
+            echo "run_mac=$run_mac" >> "$GITHUB_OUTPUT"
+            echo 'candidate_matrix=[{"key":"win32-x64","os":"windows-latest","platform":"win32","arch":"x64","target":"win","report_key":"win-x64"},{"key":"darwin-arm64","os":"macos-15","platform":"darwin","arch":"arm64","target":"mac","report_key":"mac-arm64"}]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_RUN_ID" > reuse-run.json
           reuse_sha=$(jq -r '.head_sha' reuse-run.json)
           test "$reuse_sha" = "$TARGET_SHA" || { echo "原候选 run 的产品 SHA 不一致：$reuse_sha" >&2; exit 1; }
@@ -144,17 +150,96 @@ jobs:
             ext=$([[ "$key" == "win32-x64" ]] && echo exe || echo dmg)
             job_ok=$(jq --arg key "$key" '[.jobs[] | select(.status == "completed" and .conclusion == "success" and (.name | startswith("candidate (")) and (.name | contains($key)))] | length > 0' reuse-jobs.json)
             if [[ "$job_ok" == "true" && -d "$dir/assets" && -d "$dir/reports" ]] && ls "$dir"/assets/*."$ext" >/dev/null 2>&1; then
-              echo "复用已通过的 $key 原始安装包与报告（来源 run $REUSE_RUN_ID）"
-              echo "run_$flag=false" >> "$GITHUB_OUTPUT"
+              echo "复用已通过的 $key 原始安装包与报告（来源 run ${REUSE_RUN_ID}）"
+              if [[ "$flag" == "win" ]]; then run_win="false"; else run_mac="false"; fi
             else
               echo "来源 run $REUSE_RUN_ID 的平台 $key 未通过或缺少完整产物，将重新打包该平台"
             fi
           done
+          echo "run_win=$run_win" >> "$GITHUB_OUTPUT"
+          echo "run_mac=$run_mac" >> "$GITHUB_OUTPUT"
+          matrix_json="["
+          if [[ "$run_win" == "true" ]]; then
+            matrix_json+='{"key":"win32-x64","os":"windows-latest","platform":"win32","arch":"x64","target":"win","report_key":"win-x64"}'
+          fi
+          if [[ "$run_mac" == "true" ]]; then
+            [[ "$matrix_json" == "[" ]] || matrix_json+=","
+            matrix_json+='{"key":"darwin-arm64","os":"macos-15","platform":"darwin","arch":"arm64","target":"mac","report_key":"mac-arm64"}'
+          fi
+          matrix_json+="]"
+          echo "candidate_matrix=$matrix_json" >> "$GITHUB_OUTPUT"
+          echo "恢复后待打包平台矩阵：$matrix_json"
+
+  candidate-restore:
+    if: needs.preflight.result == 'success' && (needs.preflight.outputs.run_win != 'true' || needs.preflight.outputs.run_mac != 'true')
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REUSE_RUN_ID: ${{ inputs.reuse_candidate_run_id }}
+      RUN_WIN: ${{ needs.preflight.outputs.run_win }}
+      RUN_MAC: ${{ needs.preflight.outputs.run_mac }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.governance_sha || inputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 恢复原 Windows x64 安装包与报告
+        if: env.RUN_WIN != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name candidate-input-win32-x64 --dir restored-win
+          test -d restored-win/assets && test -d restored-win/reports
+          mkdir -p stage-win/assets stage-win/reports
+          cp -R restored-win/assets/. stage-win/assets/
+          cp -R restored-win/reports/. stage-win/reports/
+      - uses: actions/upload-artifact@v4
+        if: env.RUN_WIN != 'true'
+        with:
+          name: candidate-input-win32-x64
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+          path: stage-win/
+      - name: 恢复原 macOS ARM64 安装包与报告
+        if: env.RUN_MAC != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name candidate-input-darwin-arm64 --dir restored-mac
+          test -d restored-mac/assets && test -d restored-mac/reports
+          mkdir -p stage-mac/assets stage-mac/reports
+          cp -R restored-mac/assets/. stage-mac/assets/
+          cp -R restored-mac/reports/. stage-mac/reports/
+      - uses: actions/upload-artifact@v4
+        if: env.RUN_MAC != 'true'
+        with:
+          name: candidate-input-darwin-arm64
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+          path: stage-mac/
 
   validation-preflight:
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      TARGET_VERSION: ${{ inputs.version }}
+      TARGET_SHA: ${{ inputs.sha }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
     permissions:
       contents: read
       actions: read
@@ -205,29 +290,17 @@ jobs:
           path: validation-run.json
 
   candidate:
-    needs: preflight
+    if: needs.preflight.result == 'success' && needs.preflight.outputs.candidate_matrix != '[]'
+    needs: [preflight, candidate-restore]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - key: win32-x64
-            os: windows-latest
-            platform: win32
-            arch: x64
-            target: win
-            report_key: win-x64
-          - key: darwin-arm64
-            os: macos-15
-            platform: darwin
-            arch: arm64
-            target: mac
-            report_key: mac-arm64
+        include: ${{ fromJSON(needs.preflight.outputs.candidate_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       CANDIDATE_VERSION: ${{ inputs.version }}
       CANDIDATE_SHA: ${{ inputs.sha }}
-      RUN_PLATFORM: ${{ matrix.key == 'win32-x64' && needs.preflight.outputs.run_win || needs.preflight.outputs.run_mac }}
       REUSE_RUN_ID: ${{ inputs.reuse_candidate_run_id }}
       PLATFORM_KEY: ${{ matrix.key }}
       PLATFORM_ARCH: ${{ matrix.arch }}
@@ -249,18 +322,7 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             renderer/package-lock.json
-      - name: 恢复已通过平台的原始安装包与报告（不重新打包）
-        if: env.RUN_PLATFORM != 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p candidate-stage-restored
-          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name "candidate-input-$PLATFORM_KEY" --dir candidate-stage-restored
       - name: 安装依赖
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage package-install --platform "$PLATFORM_KEY" \
@@ -268,23 +330,18 @@ jobs:
           node scripts/run-stage.mjs --stage package-install-renderer --platform "$PLATFORM_KEY" \
             --report "qa-tmp/reports/stage-package-install-renderer-$PLATFORM_KEY.json" -- npm ci --prefix renderer
       - name: 生成打包图标
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage icons --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-icons-$PLATFORM_KEY.json" -- npm run generate:icons
       - name: 构建
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage build --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-build-$PLATFORM_KEY.json" -- npm run build
       - name: Reader 验证
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage reader --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-reader-$PLATFORM_KEY.json" -- npm run verify:reader
       - name: Smoke 验证
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage smoke --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-smoke-$PLATFORM_KEY.json" -- npm run verify:smoke
       - name: 打包候选
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
@@ -300,7 +357,6 @@ jobs:
           node scripts/run-stage.mjs --stage package --platform "$PLATFORM_KEY" \
             --report "qa-tmp/reports/stage-package-$PLATFORM_KEY.json" -- "${command[@]}"
       - name: 校验 ASAR、Worker、原生库和内置更新公钥
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
@@ -313,7 +369,6 @@ jobs:
             --report "qa-tmp/reports/stage-package-verify-$PLATFORM_KEY.json" -- \
             node scripts/verify-package.mjs "$resources"
       - name: 下载上一正式版用于迁移与升级验收
-        if: env.RUN_PLATFORM == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -327,7 +382,7 @@ jobs:
           fi
           gh release download "$PREVIOUS_TAG" --pattern "$pattern" --dir previous
       - name: 准备隔离 macOS 验收钥匙串
-        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'mac')
+        if: matrix.target == 'mac'
         shell: bash
         run: |
           set -euo pipefail
@@ -341,7 +396,7 @@ jobs:
           security default-keychain -d user -s "$keychain"
           echo "CREAONE_ACCEPTANCE_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: 安装上一正式版并生成旧版数据
-        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'win')
+        if: matrix.target == 'win'
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
@@ -352,7 +407,7 @@ jobs:
           if (-not (Test-Path $oldExe)) { throw '上一正式版静默安装后未找到 CreaOne.exe' }
           node scripts/verify-packaged-app.mjs --executable $oldExe --version $env:PREVIOUS_VERSION --data-dir (Join-Path $env:RUNNER_TEMP 'creaone-legacy-data') --seed-only --report qa-tmp/reports/seed-old-win32-x64.json
       - name: 提取应用并生成旧版数据
-        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'mac')
+        if: matrix.target == 'mac'
         shell: bash
         run: |
           set -euo pipefail
@@ -373,7 +428,7 @@ jobs:
             --version "$PREVIOUS_VERSION" --data-dir "$RUNNER_TEMP/creaone-legacy-data" \
             --seed-only --report "qa-tmp/reports/seed-old-$PLATFORM_KEY.json"
       - name: Windows 原位升级候选版
-        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'win')
+        if: matrix.target == 'win'
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
@@ -387,7 +442,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 --report qa-tmp/reports/stage-acceptance-win32-x64.json -- node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION --data-dir $legacy --expect-legacy $env:PREVIOUS_VERSION --upgrade-from-version $env:PREVIOUS_VERSION --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
       - name: macOS 真实启动候选包
-        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'mac')
+        if: matrix.target == 'mac'
         shell: bash
         run: |
           set -euo pipefail
@@ -402,7 +457,7 @@ jobs:
             --first-start-report "qa-tmp/reports/first-start-$PLATFORM_KEY.json" \
             --report "qa-tmp/reports/acceptance-$REPORT_KEY.json"
       - name: 清理隔离 macOS 验收钥匙串
-        if: always() && env.RUN_PLATFORM == 'true' && matrix.target == 'mac'
+        if: always() && matrix.target == 'mac'
         shell: bash
         run: |
           if [[ -n "${CREAONE_ACCEPTANCE_KEYCHAIN:-}" ]]; then
@@ -411,19 +466,14 @@ jobs:
             security delete-keychain "$CREAONE_ACCEPTANCE_KEYCHAIN"
           fi
       - name: 整理候选安装包与报告
-        if: success() || (always() && env.RUN_PLATFORM != 'true')
+        if: success()
         shell: bash
         run: |
-          if [[ "$RUN_PLATFORM" != "true" ]]; then
-            rm -rf candidate-stage
-            cp -R candidate-stage-restored candidate-stage
-            exit 0
-          fi
           node scripts/release-package-layout.mjs stage \
             --release-dir build/release --reports-dir qa-tmp/reports --output candidate-stage \
             --target "$PACKAGE_TARGET" --arch "$PLATFORM_ARCH" --version "$CANDIDATE_VERSION"
       - name: 统一验收报告文件名
-        if: env.RUN_PLATFORM == 'true' && matrix.target == 'win'
+        if: matrix.target == 'win'
         shell: bash
         run: test -s qa-tmp/reports/acceptance-win-x64.json
       - uses: actions/upload-artifact@v4
@@ -436,8 +486,8 @@ jobs:
           path: candidate-stage/
 
   sign-candidate-manifest:
-    if: needs.candidate.result == 'success'
-    needs: [preflight, candidate]
+    if: always() && needs.preflight.result == 'success' && (needs.candidate.result == 'success' || needs.candidate.result == 'skipped') && (needs.candidate-restore.result == 'success' || needs.candidate-restore.result == 'skipped') && (needs.candidate.result == 'success' || needs.candidate-restore.result == 'success')
+    needs: [preflight, candidate, candidate-restore]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-signing
@@ -480,8 +530,8 @@ jobs:
           if-no-files-found: error
 
   assemble:
-    if: always() && needs.preflight.result == 'success' && needs.validation-preflight.result == 'success' && (needs.candidate.result == 'success' || needs.candidate.result == 'skipped') && needs.sign-candidate-manifest.result == 'success'
-    needs: [preflight, sign-candidate-manifest, candidate, validation-preflight]
+    if: always() && needs.preflight.result == 'success' && needs.validation-preflight.result == 'success' && (needs.candidate.result == 'success' || needs.candidate.result == 'skipped') && (needs.candidate-restore.result == 'success' || needs.candidate-restore.result == 'skipped') && needs.sign-candidate-manifest.result == 'success'
+    needs: [preflight, sign-candidate-manifest, candidate, candidate-restore, validation-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

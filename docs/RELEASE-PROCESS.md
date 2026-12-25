@@ -166,7 +166,7 @@ Schema 2 的 `validation-manifest.json` 在生产、候选、最终发布三端�
 信任边界与核验规则：
 
 1. `verifyGovernanceRecovery`（`release-policy.mjs governance-delta`）校验 `governanceSha` 在 `origin/main` 可追溯历史中、`productSha` 是 `governanceSha` 的祖先，且两提交 diff 完全落在白名单（`release.yml`、`build-candidate-report.mjs`、`release-gate.mjs`、`release-draft.mjs`、`release-policy.mjs`、`release-notes.mjs`、`release-timing.mjs`、`verify-online-release.mjs`、`verify-release-manifest.mjs`、`verify-run-attempts.mjs` 与 `docs/*.md`）内。**刻意排除** `release-validation.yml`、`finalize-validation-evidence.mjs`、`verify-validation-bundle.mjs`、`verify-release-validation.mjs` 以及任何产品/打包/测试文件，防止改变验证判定的代码复用旧证明。
-2. 原始候选平台产物来自原 `productSha` 的候选 run 中**单个平台 `candidate (...)` 成功**的 `candidate-input-<platform>`（不要求整个候选 run 成功，适配“Windows 成功、macOS 排队或 assemble 失败”场景）。只有来源 run 的 `head_sha === productSha` 且平台 job 成功、安装包和验收报告目录齐全时才跳过该平台重新打包；缺哪个平台就重打哪个。
+2. 原始候选平台产物来自原 `productSha` 的候选 run 中**单个平台 `candidate (...)` 成功**的 `candidate-input-<platform>`（不要求整个候选 run 成功，适配“Windows 成功、macOS 排队或 assemble 失败”场景）。只有来源 run 的 `head_sha === productSha` 且平台 job 成功、安装包和验收报告目录齐全时才复用该平台；通过 `candidate_matrix` 动态矩阵只创建真正需要重打平台的打包 job，已复用平台（包括 `macos-15`）完全不申请对应 Runner，由 Linux `candidate-restore` 作业原样下载并重新上传其 `candidate-input-<platform>`。
 3. 身份分离：`candidate.json.sha` 与安装包名、`creaone-candidate-<version>-<productSha>` artifact 名、正式 Tag `v<version>` 全部保持 `productSha`；恢复实际执行治理代码的 `governanceSha` 单独记录在 `candidate.json.delivery`（`mode: governance-recovery`、`productSha`、`governanceSha`）和 run 输入中。`release.yml` 校验 `candidate-run` 的 `head_sha` 等于治理候选 run SHA，同时校验安装包/验证证据与产品冻结 SHA 一致，执行治理白名单 delta 后正常走签名、Draft、上传与线上更新复验。
 4. 签名、安装包 SHA256、系统架构、真实安装升级、Tag 精确指向、Draft ID 与线上更新门禁一律不削弱；该模式仅用于治理提交已合入 `main` 后的受控恢复，严禁用于未受信任分支或替换安装包内容。
 

@@ -22,7 +22,7 @@ import { assertCandidateStageCoverage, verifyCandidateBundle, verifyCandidateRun
 import { isGovernanceRecoveryPath, verifyGovernanceRecovery } from '../scripts/release-policy.mjs';
 import { verifyReleaseAttempts } from '../scripts/release-timing.mjs';
 import {
-  buildEvidencePlan, extractValidationTargetCandidates, gateEnvironment,
+  buildEvidencePlan, extractValidationTargetCandidates, findStagedCandidate, gateEnvironment,
   releaseGates, stageReusedTargetEvidence,
 } from '../scripts/resolve-release-evidence.mjs';
 import { classifyRunFailure } from '../scripts/run-failure.mjs';
@@ -684,7 +684,7 @@ test('P1 自动续跑与治理恢复状态机：同 SHA 已有成功候选则复
   assert.equal(dispatched.length, 1);
   assert.equal(dispatched[0].workflow, 'release.yml');
   assert.deepEqual(tags, [{ tag: `v${VERSION}`, sha: SHA_RUN3 }]);
-  assert.deepEqual(dispatched[0].extraInputs, { candidate_run_id: 51771916341, product_sha: SHA_RUN3, governance_sha: SHA_RUN3, dry_run: 'false' });
+  assert.deepEqual(dispatched[0].extraInputs, { candidate_run_id: 51771916341, product_sha: SHA_RUN3, dry_run: 'false' });
 
   // 治理恢复：安全边界检查（只允许发布末端治理脚本/文档变更）
   const allowedRoot = mkdtempSync(join(tmpdir(), 'gov-repo-'));
@@ -805,4 +805,263 @@ test('P1 候选 run/bundle 的来源身份：治理恢复不冒充新 SHA，错�
     run: { ...runOk, head_sha: SHA_RUN2 }, artifacts: arts, version: VERSION, sha: SHA_RUN3,
     productSha: SHA_RUN2, governanceSha: SHA_RUN3, runId: 51800000001, repository: REPO,
   }), /构建 SHA 与请求不一致/u);
+});
+
+test('审查闭环 1：真实 ensureCorrelatedRun 普通发布参数 + release.yml 输入校验 Bash 不误判治理恢复', async t => {
+  const { parse } = await import('yaml');
+  const { ensureCorrelatedRun } = await import('../scripts/release-auto.mjs');
+  const capturedArgs = [];
+  const mainSha = execFileSync('git', ['ls-remote', 'origin', 'refs/heads/main'], { encoding: 'utf8' }).trim().split(/\s+/)[0];
+  await ensureCorrelatedRun({
+    workflow: 'release.yml', version: VERSION, sha: mainSha, automationRunId: 8888,
+    extraInputs: { candidate_run_id: 51771916341, product_sha: mainSha, dry_run: 'false' },
+    dispatchRun: args => { capturedArgs.push(args); },
+    sleepImpl: async () => {},
+    listRunsImpl: async () => (capturedArgs.length ? [{
+      databaseId: 12345, headSha: mainSha, status: 'in_progress',
+      displayTitle: `Release v${VERSION} @ ${mainSha} [auto-8888]`,
+    }] : []),
+  });
+  assert.equal(capturedArgs.length, 1);
+  const flags = {};
+  for (let i = 0; i < capturedArgs[0].length; i += 1) {
+    if (capturedArgs[0][i] === '-f') {
+      const [k, ...rest] = capturedArgs[0][i + 1].split('=');
+      flags[k] = rest.join('=');
+    }
+  }
+  assert.equal(flags.version, VERSION);
+  assert.equal(flags.sha, mainSha);
+  assert.equal(flags.automation_run_id, '8888');
+  assert.equal(flags.governance_sha, undefined, '普通发布不得传 governance_sha');
+
+  const releaseWf = parse(readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
+  const checkStep = releaseWf.jobs.verify.steps.find(step => step.name === '校验工作流输入后开始读取标签');
+  const work = tempDir(t);
+  mkdirSync(join(work, 'scripts'), { recursive: true });
+  writeFileSync(join(work, 'scripts/release-policy.mjs'), `
+const args = process.argv.slice(2);
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.CALL_LOG, JSON.stringify(args) + '\\n');
+if (args[0] === 'governance-delta') {
+  console.error('治理恢复模式要求 governanceSha 与冻结 productSha 不同');
+  process.exit(1);
+}
+console.log('{}');
+`);
+  for (const inputGov of ['', SHA_RUN3]) {
+    const callLog = join(work, `calls-${inputGov || 'empty'}.log`);
+    writeFileSync(callLog, '');
+    execFileSync('bash', ['-euo', 'pipefail', '-c', checkStep.run], {
+      cwd: work,
+      env: {
+        ...process.env,
+        TARGET_VERSION: VERSION,
+        TARGET_SHA: SHA_RUN3,
+        PRODUCT_SHA: SHA_RUN3,
+        GOVERNANCE_SHA: inputGov || SHA_RUN3,
+        GOVERNANCE_INPUT: inputGov,
+        CANDIDATE_RUN_ID: '51790630917',
+        CALL_LOG: callLog,
+      },
+    });
+    const calls = readFileSync(callLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    assert.deepEqual(calls.map(c => c[0]), ['inputs'], `inputGov=${inputGov || '(empty)'} 不应调用 governance-delta`);
+  }
+});
+
+test('审查闭环 2：真实验证包 51765932581 选出的 10 个跨 SHA 目标全部经 findStagedCandidate 找到并成功暂存', t => {
+  const val2 = readValidation(51765932581, t);
+  const jobsForRun = loadJobsMap(t);
+  const fingerprints = historicalFingerprints(SHA_RUN3);
+  const bundleArtifact = { id: 17841074883, name: `creaone-validation-${VERSION}-${SHA_RUN2}` };
+  const candidatesByGate = { linuxFull: [], winFull: [], macFull: [] };
+  for (const gate of releaseGates.filter(g => g.suite === 'stability')) {
+    candidatesByGate[gate.id] = extractValidationTargetCandidates({
+      bundleDirectory: val2.dir, bundleManifest: val2.manifest, bundleRunId: 51765932581,
+      bundleArtifact, gate, environment: gateEnvironment(gate, '24.14.0'),
+      repository: REPO, now: new Date('2026-12-25T10:40:00Z'), jobsForRun,
+    });
+  }
+  const now = new Date('2026-12-25T10:40:00Z');
+  const plan = buildEvidencePlan({
+    releaseSha: SHA_RUN3, repository: REPO, nodeVersion: '24.14.0', fingerprints, candidatesByGate, now,
+  });
+  const downloadRoot = join(tempDir(t), 'staged-out');
+  let stagedCount = 0;
+  for (const gate of releaseGates.filter(g => g.suite === 'stability')) {
+    for (const target of Object.values(plan.gates[gate.id].targets)) {
+      assert.equal(target.action, 'reuse');
+      // 这些 candidate 只有 rootDirectory、没有 directory，与 resolveOnline 中的 staged[gate.id] 结构一致
+      assert.equal(candidatesByGate[gate.id].every(item => !item.directory), true);
+      const found = findStagedCandidate(
+        candidatesByGate[gate.id], target.selection, `${gate.id}/${target.id}`, target.id,
+      );
+      assert.ok(found?.candidate, `应找到候选 ${gate.id}/${target.id}`);
+      const staged = stageReusedTargetEvidence({
+        destinationRoot: downloadRoot, gateId: gate.id, targetId: target.id,
+        candidate: found.candidate, artifact: found.artifact,
+      });
+      assert.ok(existsSync(join(downloadRoot, staged.directory, 'evidence.json')));
+      stagedCount += 1;
+    }
+  }
+  assert.equal(stagedCount, 10);
+});
+
+test('审查闭环 3 与 P2：validation-preflight 在 set -u 下执行真实 Bash 脚本；可复用 Mac 时动态矩阵不申请 macos-15', async t => {
+  const { parse } = await import('yaml');
+  const wf = parse(readFileSync(new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8'));
+  const vp = wf.jobs['validation-preflight'];
+  assert.ok(vp.env?.TARGET_VERSION, 'validation-preflight job 必须定义 TARGET_VERSION');
+  assert.ok(vp.env?.TARGET_SHA, 'validation-preflight job 必须定义 TARGET_SHA');
+  const checkScript = vp.steps.find(s => s.name === '检查是否已有可复用的冻结验证证据').run;
+
+  for (const hasValidation of [false, true]) {
+    const work = tempDir(t);
+    const bin = join(work, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'node'), `#!/usr/bin/env bash
+if [[ -n "\${HAS_VAL}" ]]; then
+  echo '{"runId":51765932581,"artifactName":"creaone-validation"}' > validation-run.json
+  exit 0
+fi
+exit 1
+`, { mode: 0o755 });
+    const outFile = join(work, 'github-output');
+    writeFileSync(outFile, '');
+    execFileSync('bash', ['-euo', 'pipefail', '-c', checkScript], {
+      cwd: work,
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        HAS_VAL: hasValidation ? '1' : '',
+        GITHUB_OUTPUT: outFile,
+        GITHUB_REPOSITORY: REPO,
+        TARGET_VERSION: VERSION,
+        TARGET_SHA: SHA_RUN3,
+      },
+    });
+    const out = readFileSync(outFile, 'utf8');
+    assert.ok(out.includes(hasValidation ? 'ready=true' : 'ready=false'), out);
+  }
+
+  assert.equal(wf.jobs.candidate.strategy.matrix.include, '${{ fromJSON(needs.preflight.outputs.candidate_matrix) }}');
+  assert.ok(!JSON.stringify(wf.jobs.candidate.strategy).includes('macos-15'),
+    'candidate 静态矩阵不得固定包含 macos-15');
+  assert.ok(wf.jobs['candidate-restore']['runs-on'].startsWith('ubuntu'), '恢复原安装包必须在 Linux 执行');
+  assert.ok(wf.jobs.candidate.if.includes("needs.preflight.outputs.candidate_matrix != '[]'"));
+
+  const reuseStep = wf.jobs.preflight.steps.find(s => s.id === 'reuse');
+  const mockDir = tempDir(t);
+  const runReuse = (jobsList, reuseRunId = '51756321982') => {
+    const outFile = join(mockDir, `out-${Math.random().toString(36).slice(2)}`);
+    writeFileSync(outFile, '');
+    const mockGhFn = `
+gh() {
+  if [[ "$1" == "api" ]]; then
+    if [[ "$2" == *jobs* ]]; then
+      echo "{\\"jobs\\":$MOCK_JOBS_JSON}"
+    else
+      echo "{\\"head_sha\\":\\"$TARGET_SHA\\",\\"path\\":\\".github/workflows/release-candidate.yml\\",\\"head_branch\\":\\"main\\"}"
+    fi
+    return 0
+  fi
+  if [[ "$1" == "run" && "$2" == "download" ]]; then
+    local dir=""
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "--dir" ]]; then dir="$2"; shift; fi
+      shift
+    done
+    mkdir -p "$dir/candidate-input-win32-x64/assets" "$dir/candidate-input-win32-x64/reports"
+    mkdir -p "$dir/candidate-input-darwin-arm64/assets" "$dir/candidate-input-darwin-arm64/reports"
+    touch "$dir/candidate-input-win32-x64/assets/a.exe" "$dir/candidate-input-darwin-arm64/assets/a.dmg"
+    return 0
+  fi
+  return 0
+}
+`;
+    execFileSync('bash', ['-euo', 'pipefail', '-c', `${mockGhFn}\n${reuseStep.run}`], {
+      cwd: mockDir,
+      env: {
+        ...process.env,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_REPOSITORY: REPO,
+        TARGET_SHA: SHA_RUN1,
+        TARGET_VERSION: VERSION,
+        REUSE_RUN_ID: reuseRunId,
+        MOCK_JOBS_JSON: JSON.stringify(jobsList),
+      },
+    });
+    const outputs = {};
+    for (const line of readFileSync(outFile, 'utf8').trim().split('\n')) {
+      const [k, ...rest] = line.split('=');
+      outputs[k] = rest.join('=');
+    }
+    return outputs;
+  };
+  const winOkJob = { status: 'completed', conclusion: 'success', name: 'candidate (win32-x64, windows-latest)' };
+  const macCancelJob = { status: 'completed', conclusion: 'cancelled', name: 'candidate (darwin-arm64, macos-15)' };
+
+  const outA = runReuse([winOkJob, macCancelJob]);
+  // Windows 已成功可复用、Mac 未分配取消需重打：矩阵只含 darwin-arm64，win32-x64 不重新打包
+  assert.equal(outA.run_win, 'false');
+  assert.equal(outA.run_mac, 'true');
+  assert.deepEqual(JSON.parse(outA.candidate_matrix).map(item => item.key), ['darwin-arm64']);
+
+  // Mac 已成功可复用、Windows 未成功需重打：矩阵只含 win32-x64，绝不创建 macos-15 打包 job
+  const outMacReused = runReuse([{ status: 'completed', conclusion: 'failure', name: 'candidate (win32-x64, windows-latest)' }, { status: 'completed', conclusion: 'success', name: 'candidate (darwin-arm64, macos-15)' }]);
+  assert.equal(outMacReused.run_win, 'true');
+  assert.equal(outMacReused.run_mac, 'false');
+  const matrixMacReused = JSON.parse(outMacReused.candidate_matrix);
+  assert.deepEqual(matrixMacReused.map(item => item.key), ['win32-x64']);
+  assert.ok(!matrixMacReused.some(item => item.os === 'macos-15'), 'Mac 可复用时矩阵不得含 macos-15');
+
+  const outB = runReuse([winOkJob, { status: 'completed', conclusion: 'success', name: 'candidate (darwin-arm64, macos-15)' }]);
+  assert.deepEqual(JSON.parse(outB.candidate_matrix), []);
+
+  const outC = runReuse([], '');
+  assert.deepEqual(JSON.parse(outC.candidate_matrix).map(item => item.key), ['win32-x64', 'darwin-arm64']);
+});
+
+test('审查闭环 4：治理恢复经真实 ensureCorrelatedRun 派发的候选与发布请求均含必填 version 且 sha 为产品冻结 SHA', async () => {
+  const { ensureCorrelatedRun } = await import('../scripts/release-auto.mjs');
+  const mainSha = execFileSync('git', ['ls-remote', 'origin', 'refs/heads/main'], { encoding: 'utf8' }).trim().split(/\s+/)[0];
+  const govSha = mainSha;
+  const productSha = SHA_RUN2;
+  const parsedDispatches = [];
+  for (const [wf, dispatchInputs] of [
+    ['release-candidate.yml', { sha: productSha, governance_sha: govSha, reuse_candidate_run_id: '51756321982' }],
+    ['release.yml', { sha: productSha, product_sha: productSha, governance_sha: govSha, candidate_run_id: 51790630917, dry_run: 'false' }],
+  ]) {
+    let rawArgs = null;
+    await ensureCorrelatedRun({
+      workflow: wf, version: VERSION, sha: govSha, automationRunId: 7777,
+      dispatchInputs,
+      listRunsImpl: async () => (rawArgs ? [{
+        databaseId: 990001, headSha: govSha, status: 'in_progress',
+        displayTitle: `[auto-7777] ${wf}`,
+      }] : []),
+      dispatchRun: args => {
+        rawArgs = args;
+        parsedDispatches.push(args);
+      },
+      sleepImpl: async () => {},
+    });
+  }
+  assert.equal(parsedDispatches.length, 2);
+  for (const args of parsedDispatches) {
+    const fields = {};
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === '-f') {
+        const [k, ...rest] = args[i + 1].split('=');
+        assert.equal(Object.hasOwn(fields, k), false, `重复 -f 字段会导致歧义：${k}`);
+        fields[k] = rest.join('=');
+      }
+    }
+    assert.equal(fields.version, VERSION, `派发缺少必填 version：${JSON.stringify(fields)}`);
+    assert.equal(fields.sha, productSha);
+    assert.equal(fields.governance_sha, govSha);
+    assert.equal(fields.automation_run_id, '7777');
+  }
 });

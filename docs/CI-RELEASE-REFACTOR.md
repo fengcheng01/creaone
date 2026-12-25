@@ -273,3 +273,12 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - **最终通过轮次 `51790630917`（SHA `89ae0d1ee163c8b78c81b3dbd64b4849d3a2a44d`）**：`conclusion: success`，三端真实 Runner 全部通过且稳定性目标为 0：
   - `plan` 11s；Linux `quick` **4m40s**（全量单元测试、lint、typecheck）；macOS `platform` **5m13s**（全量测试、typecheck、lint）；Windows `platform` **6m44s**（全量测试、typecheck、lint）；`timing` 11s。
   - 整个普通 CI 从 `plan` 开始到三端通过总耗时 **7m22s**（实测，无稳定性目标重跑、无失败自动重试）。这直接实证了“治理脚本变更不触发十轮无关稳定性，但仍完整执行三端全量回归”的裁剪规则。
+
+
+### 8.6 审查后入口连接修复（对应 4 个 P1 与 1 个 P2）
+
+- **P1-1 普通发版误判治理恢复**：`runAutomatedRelease` 普通模式不再向 `release.yml` 传 `governance_sha`；`release.yml` 仅当 `governance_sha` 非空且不同于 `product_sha` 时才执行 `governance-delta`。闭环测试通过真实 `ensureCorrelatedRun` 捕获派发参数，并在 `bash -euo pipefail` 下直接执行 `release.yml` 的真实校验步骤。
+- **P1-2 跨 SHA 暂存断链**：`findStagedCandidate` 匹配条件改为接受 `candidate.directory || candidate.rootDirectory`（提取自验证包的目标只有 `rootDirectory`）。闭环测试对真实 `51765932581` 验证包提取出的 10 个目标逐一调用 `findStagedCandidate` 与 `stageReusedTargetEvidence`，10/10 成功暂存。
+- **P1-3 `validation-preflight` 环境变量缺失**：补充 job 级 `TARGET_VERSION`、`TARGET_SHA`（并移除对非默认 `GITHUB_REPOSITORY` 的隐式依赖覆盖问题）。闭环测试在 `set -u` 下用 mock `node` 执行真实预检 Bash 脚本，覆盖有/无已完成验证两种路径。
+- **P1-4 治理恢复派发遗漏 `version`**：`ensureCorrelatedRun` 的 `dispatchInputs` 分支改为 `{ version, sha, automation_run_id, ...dispatchInputs }`，同时清理了 `resumeGovernanceDelivery` 中重复的一行断言。闭环测试捕获原始 `-f` 参数并断言无重复键、`version` 必填、`sha` 为产品冻结 SHA。
+- **P2 恢复流程仍申请 Mac Runner**：`release-candidate.yml` 的 `candidate` 改为按 `candidate_matrix` 动态矩阵生成（只包含待重打平台），已复用平台完全跳过；新增 `candidate-restore`（`ubuntu-latest`）在 Linux 上下载原平台 `candidate-input-*` 并以同名 artifact 供签名与 `assemble` 消费。闭环测试真实执行 `preflight` 的 `reuse` Bash 脚本，验证“Mac 已成功而 Win 需重打”时矩阵仅含 `win32-x64`，不含 `macos-15`。测试过程中还发现并修复了该脚本在 UTF-8 locale 下 `$REUSE_RUN_ID）` 全角括号被 Bash 并入变量名的隐患（统一改为 `${REUSE_RUN_ID}`）。

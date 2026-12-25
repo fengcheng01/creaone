@@ -631,10 +631,10 @@ function sourceArtifact(artifact) {
   return { id: Number(artifact.id), name: String(artifact.name) };
 }
 
-function findStagedCandidate(candidates, selection, label, targetId = null) {
+export function findStagedCandidate(candidates, selection, label, targetId = null) {
   const expected = sourceArtifact(selection.artifact);
   const matches = candidates.filter(candidate =>
-    candidate.directory && Number(candidate.artifact?.id) === expected.id
+    (candidate.directory || candidate.rootDirectory) && Number(candidate.artifact?.id) === expected.id
     && candidate.artifact?.name === expected.name
     && (targetId === null || Object.hasOwn(candidate.manifest.targets || {}, targetId)));
   assert.equal(matches.length, 1, `缺少唯一已选稳定性证据源：${label}`);

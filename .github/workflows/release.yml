@@ -89,11 +89,12 @@ jobs:
           set -euo pipefail
           node scripts/release-policy.mjs inputs \
             --version "$TARGET_VERSION" --sha "$PRODUCT_SHA" --run-id "$CANDIDATE_RUN_ID"
-          if [[ -n "$GOVERNANCE_INPUT" ]]; then
+          if [[ -n "$GOVERNANCE_INPUT" && "$GOVERNANCE_INPUT" != "$PRODUCT_SHA" ]]; then
             git fetch --no-tags origin "$GOVERNANCE_SHA"
             node scripts/release-policy.mjs governance-delta \
               --product "$PRODUCT_SHA" --governance "$GOVERNANCE_SHA" --main-ref origin/main
           else
+            test -z "$GOVERNANCE_INPUT" || test "$GOVERNANCE_INPUT" = "$PRODUCT_SHA"
             test "$GOVERNANCE_SHA" = "$PRODUCT_SHA"
           fi
       - name: 验证标签精确指向候选 SHA
