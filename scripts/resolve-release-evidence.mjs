@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { planCi } from './ci-plan.mjs';
 import {
   evidenceArtifactName,
   selectReusableEvidence,
@@ -14,6 +15,7 @@ import {
   verifyEvidenceManifest,
   verifyStabilityEvidenceManifest,
 } from './evidence-ledger.mjs';
+import { classifyRunFailure } from './run-failure.mjs';
 import { stabilityTargets } from './stability-evidence.mjs';
 import {
   computeReleaseFingerprints,
@@ -168,6 +170,22 @@ function runArtifacts(repository, runId) {
   throw new Error(`稳定性 artifact 分页超过安全上限：run ${runId}`);
 }
 
+function runJobs(repository, runId) {
+  const jobs = [];
+  for (let page = 1; page <= 30; page += 1) {
+    const payload = githubJson(
+      `repos/${repository}/actions/runs/${runId}/jobs?per_page=100&page=${page}`,
+    );
+    const pageJobs = payload.jobs || [];
+    jobs.push(...pageJobs);
+    const total = Number(payload.total_count);
+    if (pageJobs.length < 100 || (Number.isFinite(total) && jobs.length >= total)) {
+      return jobs;
+    }
+  }
+  throw new Error(`失败作业分页超过安全上限：run ${runId}`);
+}
+
 const failedConclusions = new Set([
   'failure', 'timed_out', 'startup_failure', 'action_required',
 ]);
@@ -179,11 +197,30 @@ function runIdentity(run) {
   };
 }
 
+function classifyFailedRun(run, jobsForRun) {
+  try {
+    if (typeof jobsForRun !== 'function') {
+      throw new Error('没有可用的作业读取器');
+    }
+    const jobs = jobsForRun(run.id);
+    assert.ok(Array.isArray(jobs), '失败作业列表格式无效');
+    return classifyRunFailure({ ...run, jobs });
+  } catch (error) {
+    return {
+      kind: 'unknown',
+      reason: `无法读取并归因失败作业，保守阻断：${error.message}`,
+      failedJobs: [],
+      failedSteps: [],
+    };
+  }
+}
+
 export function buildFailureBarriers({
   workflowRuns,
   releaseSha,
   currentFingerprints,
   fingerprintsForRevision,
+  jobsForRun,
   now = new Date(),
 }) {
   const oldest = now.getTime() - 14 * 86_400_000;
@@ -206,27 +243,84 @@ export function buildFailureBarriers({
       headSha: run.head_sha,
       conclusion: run.conclusion,
     };
+    let affectedTargetKeys = [];
     if (run.head_sha === releaseSha) {
-      barriers.full.push(barrier);
-      for (const entries of Object.values(barriers.targets)) entries.push(barrier);
-      continue;
-    }
-    let revisionFingerprints;
-    try {
-      revisionFingerprints = fingerprintsForRevision(run.head_sha);
-    } catch {
-      revisionFingerprints = null;
-    }
-    for (const platform of ['win32', 'darwin']) {
-      for (const target of stabilityTargets(platform)) {
-        const key = `${platform}/${target.id}`;
-        const expected = currentFingerprints?.stability?.[platform]?.[target.id]?.value;
-        const failed = revisionFingerprints?.[platform]?.[target.id]?.value;
-        if (!revisionFingerprints || failed === expected) barriers.targets[key].push(barrier);
+      affectedTargetKeys = Object.keys(barriers.targets);
+    } else {
+      let revisionFingerprints;
+      try {
+        revisionFingerprints = fingerprintsForRevision(run.head_sha);
+      } catch {
+        revisionFingerprints = null;
+      }
+      for (const platform of ['win32', 'darwin']) {
+        for (const target of stabilityTargets(platform)) {
+          const key = `${platform}/${target.id}`;
+          const expected = currentFingerprints?.stability?.[platform]?.[target.id]?.value;
+          const failed = revisionFingerprints?.[platform]?.[target.id]?.value;
+          if (!revisionFingerprints || failed === expected) affectedTargetKeys.push(key);
+        }
       }
     }
+    if (!affectedTargetKeys.length) continue;
+    const classification = classifyFailedRun(run, jobsForRun);
+    Object.assign(barrier, {
+      failureKind: classification.kind,
+      failureReason: classification.reason,
+      failedJobs: classification.failedJobs,
+      failedSteps: classification.failedSteps,
+    });
+    if (run.head_sha === releaseSha) barriers.full.push(barrier);
+    for (const key of affectedTargetKeys) barriers.targets[key].push(barrier);
   }
   return barriers;
+}
+
+export function assertNoBlockingFailures(barriers, { releaseSha } = {}) {
+  const unique = new Set([
+    ...(barriers?.full || []),
+    ...Object.values(barriers?.targets || {}).flat(),
+  ]);
+  for (const barrier of unique) {
+    if (barrier.failureKind === 'infrastructure') continue;
+    if (releaseSha && barrier.headSha !== releaseSha) continue;
+    const kind = barrier.failureKind === 'product'
+      ? '真实产品验证失败'
+      : '无法确认仅为基础设施失败';
+    const steps = Array.isArray(barrier.failedSteps) && barrier.failedSteps.length
+      ? `；失败步骤：${barrier.failedSteps
+        .map(step => `${step.job || 'unknown'}/${step.step || 'unknown'}`).join('、')}`
+      : '';
+    throw new Error(
+      `CI run ${barrier.id}（attempt ${barrier.attempt}，SHA ${barrier.headSha}）${kind}，禁止自动补跑或复用旧证据：${barrier.failureReason || barrier.conclusion}${steps}`,
+    );
+  }
+}
+
+export function stabilityReuseBlockedTargets({
+  sourceSha,
+  releaseSha,
+  platform,
+  changedPathsForRevisions,
+  fingerprintsForRevision,
+  releaseFingerprints,
+}) {
+  const allTargetIds = stabilityTargets(platform).map(target => target.id);
+  if (sourceSha === releaseSha) return [];
+  try {
+    const sourceFingerprints = fingerprintsForRevision(sourceSha);
+    const changedPaths = changedPathsForRevisions(sourceSha, releaseSha);
+    assert.ok(Array.isArray(changedPaths), '来源 SHA 与冻结 SHA 的变更文件列表格式无效');
+    const plan = planCi(changedPaths, {
+      baseFingerprints: sourceFingerprints,
+      headFingerprints: releaseFingerprints,
+    });
+    return plan.stabilityTargets
+      .filter(target => target.platform === platform)
+      .map(target => target.id);
+  } catch {
+    return allTargetIds;
+  }
 }
 
 export function candidateBlockedByBarriers({ runId, runAttempt, barriers }) {
@@ -425,6 +519,15 @@ function fingerprintsForRevision(sha) {
   }
 }
 
+function changedPathsForRevisions(sourceSha, releaseSha) {
+  return execFileSync('git', [
+    'diff', '--name-only', '--no-renames', sourceSha, releaseSha, '--',
+  ], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).split(/\r?\n/u).map(path => path.trim()).filter(Boolean);
+}
+
 async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir, now = new Date() }) {
   if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) {
     throw new Error('解析发布证据需要 GH_TOKEN');
@@ -447,10 +550,27 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     releaseSha,
     currentFingerprints: fingerprints,
     fingerprintsForRevision,
+    jobsForRun: runId => runJobs(repository, runId),
     now,
   });
+  assertNoBlockingFailures(failureBarriers, { releaseSha });
   const candidatesByGate = {};
   const staged = {};
+  const stabilityReuseGuardCache = new Map();
+  const stabilityReuseBlocked = (sourceSha, platform) => {
+    const key = `${sourceSha}/${platform}`;
+    if (!stabilityReuseGuardCache.has(key)) {
+      stabilityReuseGuardCache.set(key, stabilityReuseBlockedTargets({
+        sourceSha,
+        releaseSha,
+        platform,
+        changedPathsForRevisions,
+        fingerprintsForRevision,
+        releaseFingerprints: fingerprints.stability,
+      }));
+    }
+    return stabilityReuseGuardCache.get(key);
+  };
   try {
     for (const gate of releaseGates) {
       const environment = gateEnvironment(gate, nodeVersion);
@@ -515,7 +635,10 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
               manifest: loaded.manifest,
               artifact: artifactWithRunId,
               directory: loaded.directory,
-              blockedTargets: failure.targets,
+              blockedTargets: [...new Set([
+                ...failure.targets,
+                ...stabilityReuseBlocked(loaded.manifest.sourceSha, gate.platform),
+              ])],
             }
             : { error: loaded.error, artifact: artifactWithRunId });
         }

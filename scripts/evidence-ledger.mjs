@@ -442,7 +442,7 @@ export function selectReusableStabilityTargets({
           ? candidate.blockedTargets.has(id)
           : candidate.blockedTargets?.includes?.(id) === true;
         assert.equal(blocked, false,
-          `存在更新的相同指纹失败 CI 记录，禁止复用旧稳定性证据：${id}`);
+          `存在失败 CI 记录或来源 SHA 变更阻断，禁止复用旧稳定性证据：${id}`);
         assert.equal(candidate.artifact?.name, stabilityEvidenceArtifactName(
           platform, arch, manifest.runId, manifest.runAttempt,
         ), `稳定性目标 ${id} artifact 名称与来源不一致`);

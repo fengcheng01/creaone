@@ -21,10 +21,12 @@ import {
 } from '../scripts/evidence-ledger.mjs';
 import { finalizeValidationEvidence } from '../scripts/finalize-validation-evidence.mjs';
 import {
+  assertNoBlockingFailures,
   buildFailureBarriers,
   buildEvidencePlan,
   candidateFailureBlocks,
   stageReusedTargetEvidence,
+  stabilityReuseBlockedTargets,
 } from '../scripts/resolve-release-evidence.mjs';
 import { resumeStabilityTargets } from '../scripts/resume-stability-targets.mjs';
 import {
@@ -421,6 +423,73 @@ test('CI 风险计划只运行受影响目标；公共依赖、未知与无法�
   );
 });
 
+test('跨 SHA 稳定性复用沿用 planCi 的未知依赖保守回退', () => {
+  const base = releaseFingerprints({
+    targetPaths: {
+      'win32/database-writer': 'src/storage/database-writer.ts',
+      'darwin/database-writer': 'src/storage/database-writer.ts',
+    },
+  });
+  const blocked = (platform, changedPaths, releaseFingerprintsValue = base) =>
+    stabilityReuseBlockedTargets({
+      sourceSha: SHA_B,
+      releaseSha: SHA_A,
+      platform,
+      changedPathsForRevisions: () => changedPaths,
+      fingerprintsForRevision: () => structuredClone(base.stability),
+      releaseFingerprints: releaseFingerprintsValue.stability,
+    });
+
+  assert.deepEqual(
+    blocked('win32', ['src/shared/desktop-processes.ts']),
+    stabilityTargets('win32').map(target => target.id),
+    '未知路径即使没有指纹变化，也必须沿用 planCi 回退到该平台全部稳定性目标',
+  );
+  assert.deepEqual(
+    blocked('win32', ['renderer/src/ui.css']),
+    [],
+    '指纹未变化的纯 UI/CSS 变更不得阻断无关稳定性证据',
+  );
+
+  const databaseHead = changeTargets(
+    base, 'win32', ['database-writer'], 'src/storage/database-writer.ts',
+  );
+  assert.deepEqual(
+    blocked('win32', ['src/storage/database-writer.ts'], databaseHead),
+    ['database-writer'],
+    '可识别的高风险变更只阻断受影响目标',
+  );
+
+  let lookups = 0;
+  assert.deepEqual(stabilityReuseBlockedTargets({
+    sourceSha: SHA_A,
+    releaseSha: SHA_A,
+    platform: 'win32',
+    changedPathsForRevisions: () => {
+      lookups += 1;
+      return [];
+    },
+    fingerprintsForRevision: () => {
+      lookups += 1;
+      return base.stability;
+    },
+    releaseFingerprints: base.stability,
+  }), [], '同 SHA 不执行跨 SHA 来源变更判定');
+  assert.equal(lookups, 0);
+
+  assert.deepEqual(stabilityReuseBlockedTargets({
+    sourceSha: SHA_B,
+    releaseSha: SHA_A,
+    platform: 'darwin',
+    changedPathsForRevisions: () => {
+      throw new Error('来源提交不可读取');
+    },
+    fingerprintsForRevision: () => base.stability,
+    releaseFingerprints: base.stability,
+  }), stabilityTargets('darwin').map(target => target.id),
+  '无法比较来源变更时必须保守阻断该平台全部稳定性目标');
+});
+
 test('较新的失败 CI 记录阻断旧证据复用，未知失败来源保守阻断全部目标', () => {
   const current = releaseFingerprints();
   const failedRun = (overrides = {}) => ({
@@ -516,6 +585,133 @@ test('较新的失败 CI 记录阻断旧证据复用，未知失败来源保守�
     }).targets.length,
     1,
     '无法计算失败提交指纹时保守阻断该平台全部稳定性目标',
+  );
+});
+
+test('真实产品测试失败在生成发版计划前阻断，仅基础设施失败允许自动补跑', () => {
+  const current = releaseFingerprints();
+  const failedRun = {
+    id: 200,
+    run_attempt: 2,
+    path: '.github/workflows/ci.yml',
+    head_branch: 'main',
+    head_sha: SHA_A,
+    status: 'completed',
+    conclusion: 'failure',
+    created_at: new Date(NOW.getTime() - 60_000).toISOString(),
+  };
+  const product = buildFailureBarriers({
+    workflowRuns: [failedRun],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => {
+      throw new Error('同 SHA 失败不需要读取其他提交指纹');
+    },
+    jobsForRun: () => [{
+      name: 'platform (windows-2025)',
+      conclusion: 'failure',
+      steps: [
+        { name: '平台全量单元测试', conclusion: 'failure' },
+        { name: '平台高风险用例连续 10 次', conclusion: 'skipped' },
+      ],
+    }],
+    now: NOW,
+  });
+  assert.equal(product.full[0].failureKind, 'product');
+  assert.match(product.full[0].failureReason, /真实产品验证失败/u);
+  assert.throws(() => assertNoBlockingFailures(product, { releaseSha: SHA_A }),
+    /run 200.*真实产品验证失败.*禁止自动补跑或复用旧证据/u,
+    '真实产品测试失败必须在 buildEvidencePlan 之前终止自动发版');
+
+  const infrastructure = buildFailureBarriers({
+    workflowRuns: [failedRun],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => {
+      throw new Error('同 SHA 失败不需要读取其他提交指纹');
+    },
+    jobsForRun: () => [{
+      name: 'platform (windows-2025)',
+      conclusion: 'failure',
+      steps: [{ name: '保存可复用全量证据', conclusion: 'failure' }],
+    }],
+    now: NOW,
+  });
+  assert.equal(infrastructure.full[0].failureKind, 'infrastructure');
+  assert.doesNotThrow(() => assertNoBlockingFailures(infrastructure, { releaseSha: SHA_A }));
+  assert.equal(candidateFailureBlocks({
+    runId: 100,
+    runAttempt: 1,
+    barriers: infrastructure,
+  }).full, true, '基础设施失败仍须使更早证据失效，由计划补跑缺失门禁');
+
+  const unknown = buildFailureBarriers({
+    workflowRuns: [failedRun],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => {
+      throw new Error('同 SHA 失败不需要读取其他提交指纹');
+    },
+    jobsForRun: () => {
+      throw new Error('Actions jobs API 暂不可用');
+    },
+    now: NOW,
+  });
+  assert.equal(unknown.full[0].failureKind, 'unknown');
+  assert.throws(() => assertNoBlockingFailures(unknown, { releaseSha: SHA_A }),
+    /无法确认仅为基础设施失败.*禁止自动补跑/u,
+    '无法归因的失败不得按基础设施失败自动续跑');
+});
+
+test('旧 SHA 产品失败保留旧证据屏障，新 SHA 通过证据可解除硬阻断', () => {
+  const current = releaseFingerprints();
+  const oldFailure = buildFailureBarriers({
+    workflowRuns: [{
+      id: 200,
+      run_attempt: 1,
+      path: '.github/workflows/ci.yml',
+      head_branch: 'main',
+      head_sha: SHA_B,
+      status: 'completed',
+      conclusion: 'failure',
+      created_at: new Date(NOW.getTime() - 120_000).toISOString(),
+    }],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => structuredClone(current.stability),
+    jobsForRun: () => [{
+      name: 'platform (windows-2025)',
+      conclusion: 'failure',
+      steps: [{ name: '平台全量单元测试', conclusion: 'failure' }],
+    }],
+    now: NOW,
+  });
+
+  assert.doesNotThrow(
+    () => assertNoBlockingFailures(oldFailure, { releaseSha: SHA_A }),
+    '旧 SHA 的产品失败不得永久阻断已冻结的新 SHA',
+  );
+  assert.deepEqual(
+    candidateFailureBlocks({
+      runId: 100,
+      runAttempt: 1,
+      barriers: oldFailure,
+      platform: 'win32',
+      targetIds: ['acp-adapter'],
+    }).targets,
+    ['acp-adapter'],
+    '失败前的旧稳定性证据仍必须拒绝复用',
+  );
+  assert.deepEqual(
+    candidateFailureBlocks({
+      runId: 300,
+      runAttempt: 1,
+      barriers: oldFailure,
+      platform: 'win32',
+      targetIds: ['acp-adapter'],
+    }).targets,
+    [],
+    '失败后新 SHA 的同一受影响门禁通过证据必须可以解除旧屏障',
   );
 });
 
