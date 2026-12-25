@@ -13,7 +13,7 @@ export function terminalEndedAt(value: unknown) {
 
 /**
  * 只取本轮终态时间。流式回复及未记录结束事件的历史消息不推算时间。
- * 当天显示时分，昨天/前天显示相对日，更早显示日期，悬停标签始终精确到秒。
+ * 当天显示时分，昨天/前天显示相对日加时分，更早显示日期加时分，悬停标签始终精确到秒。
  */
 export function replyEndTime(
   { endedAt, isStreaming }: Pick<ChatEntry, "endedAt" | "isStreaming">,
@@ -29,12 +29,11 @@ export function replyEndTime(
   const dayNumber = (value: Date) => Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / 86_400_000;
   const dayDiff = dayNumber(now) - dayNumber(date);
   let clock = time;
-  if (dayDiff === 1) clock = "昨天";
-  else if (dayDiff === 2) clock = "前天";
+  if (dayDiff === 1) clock = `昨天 ${time}`;
+  else if (dayDiff === 2) clock = `前天 ${time}`;
   else if (dayDiff > 2) {
-    clock = dayDiff <= 6 && now.getFullYear() === date.getFullYear()
-      ? `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-      : day;
+    const shortDay = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    clock = `${dayDiff <= 6 && now.getFullYear() === date.getFullYear() ? shortDay : day} ${time}`;
   }
   return { clock, label: `回复结束于 ${day} ${time}:${pad(date.getSeconds())}` };
 }
