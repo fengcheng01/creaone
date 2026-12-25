@@ -557,8 +557,11 @@ export class DagWorkflowEngine {
       ORDER BY created_at`, ...(runId ? [runId] : []));
     for (const row of rows) {
       let appended = false;
+      let terminalEventId: string | undefined;
+      let terminalCreatedAt: string | undefined;
       try {
         const run = this.run(row.runId);
+        const stats = this.store.session(row.sessionId).stats;
         this.store.transaction(() => {
           const pending = this.store.get<{ found: number }>(
             `SELECT 1 AS found FROM dag_report_deliveries WHERE run_id=? AND status='pending'`, row.runId);
@@ -573,6 +576,22 @@ export class DagWorkflowEngine {
             });
             appended = true;
           }
+          const ended = this.store.get<{ id: string; createdAt: string }>(
+            `SELECT id, created_at AS createdAt FROM events
+             WHERE session_id=? AND type='turn_completed' AND json_extract(payload_json,'$.turnId')=?
+             ORDER BY seq DESC LIMIT 1`, row.sessionId, row.turnId);
+          const terminal = {
+            sessionId: row.sessionId, turnId: row.turnId,
+            stats, finishReason: 'stop' as const,
+          };
+          if (ended) {
+            terminalEventId = ended.id;
+            terminalCreatedAt = ended.createdAt;
+          } else {
+            terminalCreatedAt = now();
+            terminalEventId = this.store.append(row.sessionId, 'system', 'turn_completed',
+              { ...terminal, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+          }
           const at = now();
           this.store.run(`UPDATE dag_report_deliveries SET status='delivered',attempts=attempts+1,
             updated_at=?,delivered_at=? WHERE run_id=? AND status='pending'`, at, at, row.runId);
@@ -583,14 +602,15 @@ export class DagWorkflowEngine {
           WHERE run_id=? AND status='pending'`, at, row.runId);
         continue;
       }
-      if (!appended) continue;
-      this.options.publish('text_delta', {
-        sessionId: row.sessionId, turnId: row.turnId, delta: row.content,
-      }, row.turnId);
+      if (appended) {
+        this.options.publish('text_delta', {
+          sessionId: row.sessionId, turnId: row.turnId, delta: row.content,
+        }, row.turnId);
+      }
       this.options.publish('turn_completed', {
         sessionId: row.sessionId, turnId: row.turnId,
         stats: this.store.session(row.sessionId).stats, finishReason: 'stop',
-      }, row.turnId, undefined, new Date().toISOString());
+      }, row.turnId, terminalEventId, terminalCreatedAt);
     }
   }
 
