@@ -3,9 +3,15 @@ import test from "node:test";
 import { replyEndTime, terminalEndedAt } from "../src/utils/chatUi.ts";
 import { isRegularDateSeries, isolatedValue } from "../src/utils/chartDisplay.ts";
 
-test("回复使用本轮本地结束时间，悬停内容精确到秒", () => {
+test("回复按相对日期显示结束时间，悬停内容始终精确到秒", () => {
+  const now = new Date(2026, 11, 25, 0, 5, 0).getTime();
   const endedAt = new Date(2026, 11, 25, 8, 3, 7).toISOString();
-  assert.deepEqual(replyEndTime({ endedAt }), { clock: "08:03", label: "回复结束于 2026-12-25 08:03:07" });
+  assert.deepEqual(replyEndTime({ endedAt }, now), { clock: "08:03", label: "回复结束于 2026-12-25 08:03:07" });
+  assert.equal(replyEndTime({ endedAt: new Date(2026, 11, 24, 23, 59, 10).toISOString() }, now).clock, "昨天");
+  assert.equal(replyEndTime({ endedAt: new Date(2026, 11, 23, 12, 30, 0).toISOString() }, now).clock, "前天");
+  assert.equal(replyEndTime({ endedAt: new Date(2026, 11, 19, 12, 30, 0).toISOString() }, now).clock, "12-19");
+  assert.equal(replyEndTime({ endedAt: new Date(2026, 11, 18, 12, 30, 0).toISOString() }, now).clock, "2026-12-18");
+  assert.equal(replyEndTime({ endedAt: new Date(2025, 11, 24, 12, 30, 0).toISOString() }, now).clock, "2025-12-24");
   assert.equal(replyEndTime({ endedAt, isStreaming: true }), null);
   assert.equal(replyEndTime({ endedAt: "invalid" }), null);
   assert.equal(replyEndTime({}), null);
