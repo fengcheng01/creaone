@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -7,9 +8,14 @@ import { pathToFileURL } from 'node:url';
 import {
   evidenceArtifactName,
   selectReusableEvidence,
+  selectReusableStabilityTargets,
+  stabilityEvidenceArtifactName,
+  stabilityEvidenceArtifactPrefix,
   verifyEvidenceManifest,
+  verifyStabilityEvidenceManifest,
 } from './evidence-ledger.mjs';
-import { computeStabilityFingerprint } from './stability-fingerprint.mjs';
+import { stabilityTargets } from './stability-evidence.mjs';
+import { computeReleaseFingerprints } from './stability-fingerprint.mjs';
 
 export const releaseGates = [
   { id: 'linuxFull', suite: 'full', platform: 'linux', arch: 'x64', runnerImage: 'ubuntu-24.04' },
@@ -28,43 +34,95 @@ export function gateEnvironment(gate, nodeVersion) {
   };
 }
 
+function expectedStabilityTargets(fingerprints, platform) {
+  return Object.fromEntries(stabilityTargets(platform).map(target => [target.id, {
+    file: target.file,
+    pattern: target.pattern,
+    fingerprint: fingerprints?.stability?.[platform]?.[target.id],
+  }]));
+}
+
+function assertReleaseFingerprints(fingerprints) {
+  assert.ok(fingerprints?.full?.value, '发布指纹缺少全量证据指纹');
+  for (const platform of ['win32', 'darwin']) {
+    for (const target of stabilityTargets(platform)) {
+      assert.ok(fingerprints?.stability?.[platform]?.[target.id]?.value,
+        `发布指纹缺少稳定性目标：${platform}/${target.id}`);
+    }
+  }
+}
+
 export function buildEvidencePlan({
   releaseSha,
   repository,
   nodeVersion,
-  fingerprint,
+  fingerprints,
   candidatesByGate,
   now = new Date(),
 }) {
+  assertReleaseFingerprints(fingerprints);
   const gates = {};
   for (const gate of releaseGates) {
     const environment = gateEnvironment(gate, nodeVersion);
-    const selected = selectReusableEvidence({
+    if (gate.suite === 'full') {
+      const selected = selectReusableEvidence({
+        releaseSha,
+        suite: gate.suite,
+        platform: gate.platform,
+        arch: gate.arch,
+        environment,
+        fingerprint: fingerprints.full,
+        candidates: candidatesByGate[gate.id] || [],
+        repository,
+        now,
+      });
+      gates[gate.id] = {
+        ...gate,
+        environment,
+        fingerprint: fingerprints.full,
+        action: selected.selected ? 'reuse' : 'run',
+        selection: selected.selected,
+        rejected: selected.rejected,
+      };
+      continue;
+    }
+    const expected = expectedStabilityTargets(fingerprints, gate.platform);
+    const selections = selectReusableStabilityTargets({
       releaseSha,
-      suite: gate.suite,
       platform: gate.platform,
       arch: gate.arch,
       environment,
-      fingerprint,
+      targets: expected,
       candidates: candidatesByGate[gate.id] || [],
       repository,
       now,
     });
+    const targets = {};
+    for (const target of stabilityTargets(gate.platform)) {
+      const result = selections[target.id];
+      targets[target.id] = {
+        ...target,
+        fingerprint: expected[target.id].fingerprint,
+        action: result.action,
+        selection: result.selection,
+        rejected: result.rejected,
+      };
+    }
+    const allReused = Object.values(targets).every(target => target.action === 'reuse');
     gates[gate.id] = {
       ...gate,
       environment,
-      action: selected.selected ? 'reuse' : 'run',
-      selection: selected.selected,
-      rejected: selected.rejected,
+      action: allReused ? 'reuse' : 'run',
+      targets,
     };
   }
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     kind: 'creaone-release-evidence-plan',
     releaseSha,
     repository,
     createdAt: now.toISOString(),
-    fingerprint,
+    fingerprints,
     gates,
   };
 }
@@ -81,49 +139,95 @@ function githubJson(path) {
   return JSON.parse(gh(['api', path]) || '{}');
 }
 
-function discoverArtifacts(repository, workflowRuns, platform, arch, suite, fingerprint, now) {
-  const name = evidenceArtifactName(platform, arch, suite, fingerprint);
+function eligibleRuns(workflowRuns, now) {
   const oldest = now.getTime() - 14 * 86_400_000;
-  const eligibleRuns = new Map(workflowRuns
+  return new Map(workflowRuns
     .filter(run => run.status === 'completed' && run.conclusion === 'success'
       && run.head_branch === 'main'
+      && run.path === '.github/workflows/ci.yml'
       && Date.parse(run.created_at) >= oldest)
     .map(run => [Number(run.id), run]));
-  const artifacts = githubJson(
-    `repos/${repository}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`,
-  ).artifacts || [];
-  return artifacts
-    .filter(item => !item.expired && Date.parse(item.expires_at) > now.getTime()
-      && eligibleRuns.has(Number(item.workflow_run?.id)))
-    .map(artifact => ({
-      run: eligibleRuns.get(Number(artifact.workflow_run.id)),
-      artifact,
-      name,
-    }));
 }
 
-async function loadCandidate({
-  repository,
-  artifact,
-  name,
-  gate,
-  environment,
-  fingerprint,
-  now,
-  expectedSourceSha,
+function runArtifacts(repository, runId) {
+  const artifacts = [];
+  for (let page = 1; page <= 30; page += 1) {
+    const payload = githubJson(
+      `repos/${repository}/actions/runs/${runId}/artifacts?per_page=100&page=${page}`,
+    );
+    const pageArtifacts = payload.artifacts || [];
+    artifacts.push(...pageArtifacts);
+    const total = Number(payload.total_count);
+    if (pageArtifacts.length < 100 || (Number.isFinite(total) && artifacts.length >= total)) {
+      return artifacts;
+    }
+  }
+  throw new Error(`稳定性 artifact 分页超过安全上限：run ${runId}`);
+}
+
+function cachedRunArtifacts(repository, runId, cache) {
+  const key = `${repository}:${runId}`;
+  if (!cache.has(key)) cache.set(key, runArtifacts(repository, runId));
+  return cache.get(key);
+}
+
+function discoverFullArtifacts({
+  repository, workflowRuns, releaseSha, platform, arch, fingerprint, now, artifactCache,
+}) {
+  const name = evidenceArtifactName(platform, arch, 'full', fingerprint);
+  const eligible = eligibleRuns(workflowRuns, now);
+  const discovered = [];
+  for (const run of [...eligible.values()]
+    .filter(item => item.head_sha === releaseSha)
+    .sort((left, right) => Number(right.id) - Number(left.id))) {
+    for (const artifact of cachedRunArtifacts(repository, run.id, artifactCache)) {
+      if (artifact.name !== name || !/^[1-9]\d*$/u.test(String(artifact.id))
+        || artifact.expired || !(Date.parse(artifact.expires_at) > now.getTime())) continue;
+      discovered.push({ run, artifact, name });
+    }
+  }
+  return discovered;
+}
+
+function discoverStabilityArtifacts(
+  repository, workflowRuns, platform, arch, now, artifactCache,
+) {
+  const prefix = stabilityEvidenceArtifactPrefix(platform, arch);
+  const eligible = eligibleRuns(workflowRuns, now);
+  const discovered = [];
+  const seen = new Set();
+  for (const run of [...eligible.values()]
+    .sort((left, right) => Number(right.id) - Number(left.id))) {
+    const artifacts = cachedRunArtifacts(repository, run.id, artifactCache);
+    for (const artifact of artifacts) {
+      if (!String(artifact.name || '').startsWith(prefix)) continue;
+      if (artifact.expired || !(Date.parse(artifact.expires_at) > now.getTime())) continue;
+      if (seen.has(Number(artifact.id))) continue;
+      seen.add(Number(artifact.id));
+      discovered.push({ run, artifact, name: artifact.name });
+    }
+  }
+  return discovered;
+}
+
+async function loadFullCandidate({
+  repository, artifact, run, gate, environment, fingerprint, now,
 }) {
   const temporary = await mkdtemp(join(tmpdir(), 'creaone-evidence-'));
   try {
     gh([
-      'run', 'download', String(artifact.workflow_run?.id || artifact.runId || ''),
-      '--repo', repository, '--name', name, '--dir', temporary,
+      'run', 'download', String(run.id),
+      '--repo', repository, '--name', artifact.name, '--dir', temporary,
     ]);
     const manifest = JSON.parse(readFileSync(join(temporary, 'evidence.json'), 'utf8'));
-    assert.equal(manifest.sourceSha, expectedSourceSha, '证据 source SHA 与所属运行不一致');
+    assert.equal(manifest.sourceSha, run.head_sha, '证据 source SHA 与所属运行不一致');
+    assert.equal(Number(manifest.runId), Number(run.id), '全量证据 run ID 与所属运行不一致');
     assert.equal(manifest.workflow, '.github/workflows/ci.yml', '证据不是由 CreaOne CI 生成');
-    await verifyEvidenceManifest({
+    assert.equal(artifact.name, evidenceArtifactName(gate.platform, gate.arch, 'full', fingerprint),
+      '全量证据 artifact 名称与当前指纹不一致');
+    verifyEvidenceManifest({
       manifest,
-      suite: gate.suite,
+      suite: 'full',
       platform: gate.platform,
       arch: gate.arch,
       environment,
@@ -139,70 +243,206 @@ async function loadCandidate({
   }
 }
 
+async function loadStabilityCandidate({
+  repository, artifact, run, gate, environment, now,
+}) {
+  const temporary = await mkdtemp(join(tmpdir(), 'creaone-stability-evidence-'));
+  try {
+    gh([
+      'run', 'download', String(run.id),
+      '--repo', repository, '--name', artifact.name, '--dir', temporary,
+    ]);
+    const manifest = JSON.parse(readFileSync(join(temporary, 'evidence.json'), 'utf8'));
+    assert.equal(manifest.sourceSha, run.head_sha, '稳定性证据 source SHA 与所属运行不一致');
+    assert.equal(Number(manifest.runId), Number(run.id), '稳定性证据 run ID 与所属运行不一致');
+    assert.equal(manifest.workflow, '.github/workflows/ci.yml', '稳定性证据不是由 CreaOne CI 生成');
+    assert.equal(artifact.name, stabilityEvidenceArtifactName(
+      gate.platform, gate.arch, manifest.runId, manifest.runAttempt,
+    ), '稳定性证据 artifact 名称与真实 run/attempt 不一致');
+    verifyStabilityEvidenceManifest({
+      manifest,
+      platform: gate.platform,
+      arch: gate.arch,
+      environment,
+      repository,
+      directory: temporary,
+      now,
+    });
+    return { manifest, artifact, directory: temporary };
+  } catch (error) {
+    rmSync(temporary, { recursive: true, force: true });
+    return { error: error.message, artifact };
+  }
+}
+
+function sourceArtifact(artifact) {
+  assert.match(String(artifact?.id), /^[1-9]\d*$/u, '复用证据缺少真实 artifact ID');
+  assert.ok(String(artifact?.name || '').trim(), '复用证据缺少真实 artifact 名称');
+  return { id: Number(artifact.id), name: String(artifact.name) };
+}
+
+function findStagedCandidate(candidates, selection, label) {
+  const expected = sourceArtifact(selection.artifact);
+  const matches = candidates.filter(candidate =>
+    candidate.directory && Number(candidate.artifact?.id) === expected.id
+    && candidate.artifact?.name === expected.name);
+  assert.equal(matches.length, 1, `缺少唯一已选稳定性证据源：${label}`);
+  const candidate = matches[0];
+  assert.equal(Number(candidate.manifest.runId), Number(selection.runId),
+    `复用证据 run ID 与选择不一致：${label}`);
+  assert.equal(Number(candidate.manifest.runAttempt), Number(selection.runAttempt),
+    `复用证据 attempt 与选择不一致：${label}`);
+  assert.equal(candidate.manifest.sourceSha, selection.sourceSha,
+    `复用证据 source SHA 与选择不一致：${label}`);
+  return { candidate, artifact: expected };
+}
+
+export function stageReusedTargetEvidence({
+  destinationRoot,
+  gateId,
+  targetId,
+  candidate,
+  artifact,
+}) {
+  const entry = candidate.manifest.targets?.[targetId];
+  assert.ok(entry, `复用稳定性证据缺少目标：${gateId}/${targetId}`);
+  const reference = sourceArtifact(artifact);
+  const relative = `${gateId}/artifact-${reference.id}-${targetId}`;
+  const destination = join(resolve(destinationRoot), relative);
+  mkdirSync(destination, { recursive: true });
+  for (const file of entry.files) {
+    cpSync(join(candidate.directory, file.path), join(destination, file.path));
+  }
+  const manifest = {
+    ...candidate.manifest,
+    sourceArtifact: reference,
+    targets: { [targetId]: entry },
+  };
+  writeFileSync(join(destination, 'evidence.json'), JSON.stringify(manifest, null, 2) + '\n');
+  return { directory: relative, manifest };
+}
+
 async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir, now = new Date() }) {
   if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) {
     throw new Error('解析发布证据需要 GH_TOKEN');
   }
-  const fingerprint = computeStabilityFingerprint();
-  const workflowRuns = githubJson(
-    `repos/${repository}/actions/workflows/ci.yml/runs?per_page=40`,
-  ).workflow_runs || [];
+  const fingerprints = computeReleaseFingerprints();
+  const workflowRuns = [];
+  const artifactCache = new Map();
+  const oldestReusableRun = now.getTime() - 14 * 86_400_000;
+  for (let page = 1; page <= 20; page += 1) {
+    const payload = githubJson(
+      `repos/${repository}/actions/workflows/ci.yml/runs?per_page=100&page=${page}`,
+    );
+    const pageRuns = payload.workflow_runs || [];
+    workflowRuns.push(...pageRuns);
+    const oldest = pageRuns.at(-1)?.created_at;
+    if (pageRuns.length < 100 || (oldest && Date.parse(oldest) < oldestReusableRun)) break;
+  }
   const candidatesByGate = {};
   const staged = {};
-  for (const gate of releaseGates) {
-    const discovered = discoverArtifacts(
-      repository, workflowRuns, gate.platform, gate.arch, gate.suite, fingerprint, now,
-    );
-    const environment = gateEnvironment(gate, nodeVersion);
-    const candidates = [];
-    for (const item of discovered) {
-      const artifactWithRunId = {
-        ...item.artifact,
-        workflow_run: { id: item.run.id },
-      };
-      const loaded = await loadCandidate({
-        repository,
-        artifact: artifactWithRunId,
-        name: item.name,
-        gate,
-        environment,
-        fingerprint,
-        now,
-        expectedSourceSha: item.run.head_sha,
-      });
-      if (loaded.manifest) {
-        candidates.push({ manifest: loaded.manifest, artifact: artifactWithRunId, directory: loaded.directory });
+  try {
+    for (const gate of releaseGates) {
+      const environment = gateEnvironment(gate, nodeVersion);
+      const candidates = [];
+      if (gate.suite === 'full') {
+        for (const item of discoverFullArtifacts({
+          repository,
+          workflowRuns,
+          releaseSha,
+          platform: gate.platform,
+          arch: gate.arch,
+          fingerprint: fingerprints.full,
+          now,
+          artifactCache,
+        })) {
+          const artifactWithRunId = { ...item.artifact, workflow_run: { id: item.run.id } };
+          const loaded = await loadFullCandidate({
+            repository,
+            artifact: artifactWithRunId,
+            run: item.run,
+            gate,
+            environment,
+            fingerprint: fingerprints.full,
+            now,
+          });
+          candidates.push(loaded.manifest
+            ? { manifest: loaded.manifest, artifact: artifactWithRunId, directory: loaded.directory }
+            : { error: loaded.error, artifact: artifactWithRunId });
+        }
       } else {
-        candidates.push({ error: loaded.error, artifact: artifactWithRunId });
+        for (const item of discoverStabilityArtifacts(
+          repository, workflowRuns, gate.platform, gate.arch, now, artifactCache,
+        )) {
+          const artifactWithRunId = { ...item.artifact, workflow_run: { id: item.run.id } };
+          const loaded = await loadStabilityCandidate({
+            repository,
+            artifact: artifactWithRunId,
+            run: item.run,
+            gate,
+            environment,
+            now,
+          });
+          candidates.push(loaded.manifest
+            ? { manifest: loaded.manifest, artifact: artifactWithRunId, directory: loaded.directory }
+            : { error: loaded.error, artifact: artifactWithRunId });
+        }
+      }
+      candidatesByGate[gate.id] = candidates.filter(item => item.manifest);
+      staged[gate.id] = candidates;
+    }
+    const plan = buildEvidencePlan({
+      releaseSha,
+      repository,
+      nodeVersion,
+      fingerprints,
+      candidatesByGate,
+      now,
+    });
+    for (const gate of releaseGates) {
+      const planned = plan.gates[gate.id];
+      const destinationRoot = join(resolve(downloadDir), gate.id);
+      rmSync(destinationRoot, { recursive: true, force: true });
+      if (gate.suite === 'full') {
+        if (!planned.selection) continue;
+        const { candidate, artifact } = findStagedCandidate(
+          staged[gate.id], planned.selection, gate.id,
+        );
+        mkdirSync(destinationRoot, { recursive: true });
+        cpSync(candidate.directory, destinationRoot, { recursive: true });
+        const manifestPath = join(destinationRoot, 'evidence.json');
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        writeFileSync(manifestPath, JSON.stringify({
+          ...manifest,
+          sourceArtifact: artifact,
+        }, null, 2) + '\n');
+        planned.directory = gate.id;
+        continue;
+      }
+      if (planned.action === 'reuse') planned.directory = gate.id;
+      for (const target of Object.values(planned.targets)) {
+        if (target.action !== 'reuse') continue;
+        const { candidate, artifact } = findStagedCandidate(
+          staged[gate.id], target.selection, `${gate.id}/${target.id}`,
+        );
+        const stagedTarget = stageReusedTargetEvidence({
+          destinationRoot: downloadDir,
+          gateId: gate.id,
+          targetId: target.id,
+          candidate,
+          artifact,
+        });
+        target.directory = stagedTarget.directory;
       }
     }
-    candidatesByGate[gate.id] = candidates.filter(item => item.manifest);
-    staged[gate.id] = candidates;
-  }
-  const plan = buildEvidencePlan({
-    releaseSha,
-    repository,
-    nodeVersion,
-    fingerprint,
-    candidatesByGate,
-    now,
-  });
-  for (const gate of releaseGates) {
-    const selection = plan.gates[gate.id].selection;
-    if (!selection) continue;
-    const candidate = staged[gate.id].find(item => item.manifest?.runId === selection.runId);
-    const destination = join(resolve(downloadDir), gate.id);
-    rmSync(destination, { recursive: true, force: true });
-    mkdirSync(dirname(destination), { recursive: true });
-    cpSync(candidate.directory, destination, { recursive: true });
-    plan.gates[gate.id].directory = destination;
-  }
-  for (const gate of releaseGates) {
-    for (const candidate of staged[gate.id]) {
-      if (candidate.directory) rmSync(candidate.directory, { recursive: true, force: true });
+    return plan;
+  } finally {
+    for (const gate of releaseGates) {
+      for (const candidate of staged[gate.id] || []) {
+        if (candidate.directory) rmSync(candidate.directory, { recursive: true, force: true });
+      }
     }
   }
-  return plan;
 }
 
 function options(argv) {
@@ -225,7 +465,15 @@ async function main() {
   await writeFile(resolve(values.output), JSON.stringify(plan, null, 2) + '\n');
   if (process.env.GITHUB_OUTPUT) {
     const outputs = {};
-    for (const gate of releaseGates) outputs[`run_${gate.id}`] = String(plan.gates[gate.id].action === 'run');
+    for (const gate of releaseGates) {
+      outputs[`run_${gate.id}`] = String(plan.gates[gate.id].action === 'run');
+    }
+    for (const [gateId, platform] of [['winStability', 'win32'], ['macStability', 'darwin']]) {
+      const targets = Object.values(plan.gates[gateId].targets)
+        .filter(target => target.action === 'run')
+        .map(target => target.id);
+      outputs[`stability_targets_${platform}`] = JSON.stringify(targets);
+    }
     const platforms = [];
     if (plan.gates.winFull.action === 'run' || plan.gates.winStability.action === 'run') {
       platforms.push('win32-x64');

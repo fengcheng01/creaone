@@ -38,6 +38,8 @@ jobs:
       run_macFull: ${{ steps.evidence.outputs.run_macFull }}
       run_winStability: ${{ steps.evidence.outputs.run_winStability }}
       run_macStability: ${{ steps.evidence.outputs.run_macStability }}
+      stability_targets_win32: ${{ steps.evidence.outputs.stability_targets_win32 }}
+      stability_targets_darwin: ${{ steps.evidence.outputs.stability_targets_darwin }}
       platforms: ${{ steps.evidence.outputs.platforms }}
       needs_platform: ${{ steps.evidence.outputs.needs_platform }}
     steps:
@@ -144,6 +146,7 @@ jobs:
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
           CREAONE_EVIDENCE_JOB_NAME: linux-full
+          TARGET_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           evidence_dir=qa-tmp/validation-new/linuxFull
@@ -162,7 +165,7 @@ jobs:
               --suite full --gate-id linuxFull --platform linux --arch x64 \
               --node-version "$NODE_VERSION" --runner-image ubuntu-24.04 \
               --workflow .github/workflows/release-validation.yml \
-              --files "$(printf '%s\n' *.json)" --output evidence.json
+              --sha "$TARGET_SHA" --files "$(printf '%s\n' *.json)" --output evidence.json
           )
       - uses: actions/upload-artifact@v4
         with:
@@ -187,6 +190,7 @@ jobs:
             stability_gate: winStability
             full_output: run_winFull
             stability_output: run_winStability
+            stability_targets_output: stability_targets_win32
           - platform: darwin-arm64
             os: macos-15
             os_name: darwin
@@ -195,6 +199,7 @@ jobs:
             stability_gate: macStability
             full_output: run_macFull
             stability_output: run_macStability
+            stability_targets_output: stability_targets_darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     steps:
@@ -246,6 +251,8 @@ jobs:
       - name: 平台高风险用例连续 10 次
         if: needs.preflight.outputs[matrix.stability_output] == 'true'
         shell: bash
+        env:
+          CREAONE_STABILITY_TARGET_IDS: ${{ needs.preflight.outputs[matrix.stability_targets_output] }}
         run: |
           node scripts/run-stage.mjs --stage stability --platform "${{ matrix.platform }}" \
             --report "qa-tmp/reports/stage-stability-${{ matrix.platform }}.json" -- \
@@ -256,6 +263,7 @@ jobs:
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
           CREAONE_EVIDENCE_JOB_NAME: platform
+          TARGET_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           evidence_dir="qa-tmp/validation-new/${{ matrix.full_gate }}"
@@ -275,7 +283,7 @@ jobs:
               --platform "${{ matrix.os_name }}" --arch "${{ matrix.arch }}" \
               --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
               --workflow .github/workflows/release-validation.yml \
-              --files "$(printf '%s\n' *.json)" --output evidence.json
+              --sha "$TARGET_SHA" --files "$(printf '%s\n' *.json)" --output evidence.json
           )
       - uses: actions/upload-artifact@v4
         if: needs.preflight.outputs[matrix.full_output] == 'true'
@@ -290,23 +298,17 @@ jobs:
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
           CREAONE_EVIDENCE_JOB_NAME: platform
+          TARGET_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           evidence_dir="qa-tmp/validation-new/${{ matrix.stability_gate }}"
-          mkdir -p "$evidence_dir"
-          cp "qa-tmp/reports/stage-stability-${{ matrix.platform }}.json" \
-            "qa-tmp/reports/stability-${{ matrix.platform }}.json" \
-            "$evidence_dir/"
-          cp "qa-tmp/reports/stability-${{ matrix.platform }}-"*.json "$evidence_dir/"
-          (
-            cd "$evidence_dir"
-            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
-              --suite stability --gate-id "${{ matrix.stability_gate }}" \
-              --platform "${{ matrix.os_name }}" --arch "${{ matrix.arch }}" \
-              --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
-              --workflow .github/workflows/release-validation.yml \
-              --files "$(printf '%s\n' *.json)" --output evidence.json
-          )
+          node scripts/collect-stability-evidence.mjs \
+            --report "qa-tmp/reports/stability-${{ matrix.platform }}.json" \
+            --platform "${{ matrix.os_name }}" --arch "${{ matrix.arch }}" \
+            --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+            --gate-id "${{ matrix.stability_gate }}" \
+            --workflow .github/workflows/release-validation.yml \
+            --sha "$TARGET_SHA" --output-root "$evidence_dir"
       - uses: actions/upload-artifact@v4
         if: needs.preflight.outputs[matrix.stability_output] == 'true'
         with:

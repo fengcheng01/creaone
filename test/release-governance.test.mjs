@@ -1087,7 +1087,7 @@ test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 
 test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或构建配置回退全量', () => {
   assert.deepEqual(planCi(['docs/RELEASE.md']), {
     docsOnly: true, full: false, platform: false, tests: [], platformTests: [],
-    stability: false,
+    stability: false, stabilityTargets: [],
     changed: ['docs/RELEASE.md'], reason: '仅文档变更',
   });
   const adapter = planCi(['src/runtime/harnesses/pi-adapter.ts']);
@@ -1281,4 +1281,50 @@ test('续跑三 attempt 回归：候选合并只下载白名单证据，验证�
     assert.deepEqual(uploadedByAttempt.get(downloadName), { attempt: 1, artifactId: 9001 },
       `attempt ${attempt} 的验证汇总必须复用 attempt 1 成功作业的原始证据`);
   }
+});
+
+test('稳定性证据按平台目标执行和冻结，夜间仍覆盖全部十轮且真实失败不自动重试', () => {
+  const ciText = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const ci = parse(ciText);
+  for (const name of [
+    'stability_targets_win32', 'stability_targets_darwin',
+    'stability_win32', 'stability_mac',
+  ]) {
+    assert.match(ci.jobs.plan.outputs[name], new RegExp(`steps\\.plan\\.outputs\\.${name}`, 'u'));
+  }
+  const planRun = ci.jobs.plan.steps.find(step => step.id === 'plan').run;
+  assert.match(planRun, /stability_targets_win32=\$\(node --input-type=module -e 'import/u);
+  assert.match(planRun, /stability_targets_darwin=\$\(node --input-type=module -e 'import/u);
+  const platform = ci.jobs.platform;
+  const stability = platform.steps.find(step => step.name === '高风险用例连续 10 次');
+  assert.match(stability.env.CREAONE_STABILITY_TARGET_IDS,
+    /needs\.plan\.outputs\[matrix\.stability_targets_output\]/u);
+  assert.match(stability.run, /run-stability\.mjs/u);
+  assert.match(ciText, /collect-stability-evidence\.mjs/u);
+  assert.doesNotMatch(ciText, /--suite stability/u);
+  assert.match(ciText, /name: ci-evidence-\$\{\{ matrix\.key \}\}-stability-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/u);
+
+  const validationText = readFileSync(
+    new URL('../.github/workflows/release-validation.yml', import.meta.url), 'utf8',
+  );
+  const validation = parse(validationText);
+  assert.match(validation.jobs.preflight.outputs.stability_targets_win32,
+    /steps\.evidence\.outputs\.stability_targets_win32/u);
+  assert.match(validation.jobs.preflight.outputs.stability_targets_darwin,
+    /steps\.evidence\.outputs\.stability_targets_darwin/u);
+  const platformValidation = validation.jobs.platform;
+  const targetStep = platformValidation.steps.find(step => step.name === '平台高风险用例连续 10 次');
+  assert.match(targetStep.env.CREAONE_STABILITY_TARGET_IDS,
+    /needs\.preflight\.outputs\[matrix\.stability_targets_output\]/u);
+  assert.match(validationText, /collect-stability-evidence\.mjs/u);
+  assert.doesNotMatch(validationText, /--suite stability/u);
+  assert.match(validationText, /TARGET_SHA: \$\{\{ inputs\.sha \}\}/u);
+  assert.match(validationText, /--sha "\$TARGET_SHA"/u);
+
+  const stabilitySource = readFileSync(
+    new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8',
+  );
+  assert.match(stabilitySource, /if \(exitCode !== 0\) \{[\s\S]*break;/u);
+  assert.match(stabilitySource, /不会|不重试|未自动重跑/u);
+  assert.doesNotMatch(stabilitySource, /for \(let retry/u);
 });

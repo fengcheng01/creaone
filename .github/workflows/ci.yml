@@ -37,6 +37,10 @@ jobs:
       renderer_tests: ${{ steps.plan.outputs.renderer_tests }}
       platform_tests: ${{ steps.plan.outputs.platform_tests }}
       stability: ${{ steps.plan.outputs.stability }}
+      stability_win32: ${{ steps.plan.outputs.stability_win32 }}
+      stability_mac: ${{ steps.plan.outputs.stability_mac }}
+      stability_targets_win32: ${{ steps.plan.outputs.stability_targets_win32 }}
+      stability_targets_darwin: ${{ steps.plan.outputs.stability_targets_darwin }}
       changed_files: ${{ steps.plan.outputs.changed_files }}
       scheduled: ${{ steps.plan.outputs.scheduled }}
     steps:
@@ -58,6 +62,10 @@ jobs:
               echo "docs_only=false"
               echo "full=true"
               echo "stability=true"
+              echo "stability_win32=true"
+              echo "stability_mac=true"
+              echo "stability_targets_win32=$(node --input-type=module -e 'import { stabilityTargetIds } from "./scripts/stability-evidence.mjs"; console.log(JSON.stringify(stabilityTargetIds("win32")))')"
+              echo "stability_targets_darwin=$(node --input-type=module -e 'import { stabilityTargetIds } from "./scripts/stability-evidence.mjs"; console.log(JSON.stringify(stabilityTargetIds("darwin")))')"
               echo "platform=true"
               echo "platform_tests=[]"
               echo "node_tests=[]"
@@ -76,6 +84,10 @@ jobs:
               echo "docs_only=false"
               echo "full=false"
               echo "stability=false"
+              echo "stability_win32=false"
+              echo "stability_mac=false"
+              echo "stability_targets_win32=[]"
+              echo "stability_targets_darwin=[]"
               echo "platform=true"
               echo "platform_tests=$selected"
               echo "node_tests=[]"
@@ -89,6 +101,10 @@ jobs:
               echo "docs_only=true"
               echo "full=false"
               echo "stability=false"
+              echo "stability_win32=false"
+              echo "stability_mac=false"
+              echo "stability_targets_win32=[]"
+              echo "stability_targets_darwin=[]"
               echo "platform=false"
               echo "platform_tests=[]"
               echo "node_tests=[]"
@@ -98,16 +114,26 @@ jobs:
             exit 0
           fi
           echo "scheduled=false" >> "$GITHUB_OUTPUT"
+          base_rev=""
+          head_rev=""
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             : > changed.txt
           elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
             git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > changed.txt
+            base_rev="${{ github.event.pull_request.base.sha }}"
+            head_rev="${{ github.event.pull_request.head.sha }}"
           elif [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
             git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" > changed.txt
+            base_rev="${{ github.event.before }}"
+            head_rev="${{ github.sha }}"
           else
             git diff-tree --no-commit-id --name-only -r "${{ github.sha }}" > changed.txt
           fi
-          node scripts/ci-plan.mjs changed.txt
+          if [[ -n "$base_rev" && -n "$head_rev" ]]; then
+            node scripts/ci-plan.mjs changed.txt --base "$base_rev" --head "$head_rev"
+          else
+            node scripts/ci-plan.mjs changed.txt
+          fi
           cat changed.txt
 
   quick:
@@ -193,6 +219,7 @@ jobs:
               --suite full --gate-id linuxFull --platform linux --arch x64 \
               --node-version "$NODE_VERSION" --runner-image ubuntu-24.04 \
               --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
+              --sha "$GITHUB_SHA" \
               --output evidence.json
           )
       - name: 保存可复用 Linux 全量证据
@@ -222,10 +249,14 @@ jobs:
             key: win32-x64
             platform: win32
             arch: x64
+            stability_output: stability_win32
+            stability_targets_output: stability_targets_win32
           - os: macos-15
             key: darwin-arm64
             platform: darwin
             arch: arm64
+            stability_output: stability_mac
+            stability_targets_output: stability_targets_darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -295,9 +326,11 @@ jobs:
           node scripts/run-stage.mjs --stage renderer-test --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-renderer-test-${{ matrix.key }}.json" -- npm run test:renderer
       - name: 高风险用例连续 10 次
-        if: needs.plan.outputs.stability == 'true'
+        if: needs.plan.outputs[matrix.stability_output] == 'true'
         timeout-minutes: 25
         shell: bash
+        env:
+          CREAONE_STABILITY_TARGET_IDS: ${{ needs.plan.outputs[matrix.stability_targets_output] }}
         run: |
           node scripts/run-stage.mjs --stage stability --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-stability-${{ matrix.key }}.json" -- \
@@ -329,6 +362,7 @@ jobs:
               --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
               --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
               --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
+              --sha "$GITHUB_SHA" \
               --output evidence.json
           )
       - name: 保存可复用全量证据
@@ -340,8 +374,7 @@ jobs:
           if-no-files-found: error
           path: qa-tmp/ci-evidence/${{ matrix.key }}-full/
       - name: 生成可复用稳定性证据
-        id: stability_evidence
-        if: needs.plan.outputs.stability == 'true'
+        if: needs.plan.outputs[matrix.stability_output] == 'true'
         shell: bash
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/ci.yml
@@ -349,24 +382,18 @@ jobs:
         run: |
           set -euo pipefail
           evidence_dir="qa-tmp/ci-evidence/${{ matrix.key }}-stability"
-          mkdir -p "$evidence_dir"
-          cp qa-tmp/reports/stability-${{ matrix.key }}.json "$evidence_dir/"
-          cp qa-tmp/reports/stability-${{ matrix.key }}-*.json "$evidence_dir/"
-          (
-            cd "$evidence_dir"
-            node "$GITHUB_WORKSPACE/scripts/create-ci-evidence.mjs" \
-              --suite stability \
-              --gate-id "${{ matrix.key == 'win32-x64' && 'winStability' || 'macStability' }}" \
-              --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
-              --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
-              --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
-              --output evidence.json
-          )
+          node scripts/collect-stability-evidence.mjs \
+            --report "qa-tmp/reports/stability-${{ matrix.key }}.json" \
+            --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
+            --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+            --gate-id "${{ matrix.key == 'win32-x64' && 'winStability' || 'macStability' }}" \
+            --workflow .github/workflows/ci.yml --sha "$GITHUB_SHA" \
+            --output-root "$evidence_dir"
       - name: 保存可复用稳定性证据
-        if: needs.plan.outputs.stability == 'true'
+        if: needs.plan.outputs[matrix.stability_output] == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ci-evidence-${{ matrix.key }}-stability-${{ steps.stability_evidence.outputs.fingerprint_short }}
+          name: ci-evidence-${{ matrix.key }}-stability-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
           if-no-files-found: error
           path: qa-tmp/ci-evidence/${{ matrix.key }}-stability/

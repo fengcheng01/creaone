@@ -1,5 +1,7 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { stabilityTargetIds } from './stability-evidence.mjs';
+import { computeStabilityTargetFingerprints } from './stability-fingerprint.mjs';
 
 const docsPattern = /^(?:docs\/.*\.(?:md|markdown)$|README(?:\.[^/]+)?$|CHANGELOG(?:\.[^/]+)?$|LICENSE(?:\.[^/]+)?$|SECURITY\.md$|CONTRIBUTING\.md$)/iu;
 const platformSuite = [
@@ -38,10 +40,10 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^test\/(?:database-writer|write-recovery|package-cancel-cleanup|windows-stability|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|windows-stability|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator)\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
-    stability: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^test\/[^/]+\.test\.mjs$/u,
@@ -51,24 +53,26 @@ const rules = [
     pattern: /^src\/runtime\/harnesses\/(?:pi-adapter|omp-acp)\./u,
     tests: () => ['test/pi-adapter.test.mjs', 'test/acp-adapter.test.mjs'],
     platform: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^src\/runtime\/harnesses\/(?:acp-adapter|jsonrpc-stdio)\./u,
     tests: () => ['test/acp-adapter.test.mjs', 'test/jsonrpc-stdio.test.mjs', 'test/pi-adapter.test.mjs'],
     platform: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^src\/platform\/process\./u,
     tests: () => ['test/agent-cli-environment.test.mjs', 'test/acp-adapter.test.mjs', 'test/pi-adapter.test.mjs',
       'test/package-cancel-cleanup.test.mjs'],
     platform: true,
-    stability: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^src\/storage\/(?:database-writer|database-write-worker|database-connection)\./u,
     tests: () => ['test/database-writer.test.mjs', 'test/write-recovery.test.mjs'],
     platform: true,
-    stability: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^src\/runtime\/(?:orchestrator|orchestrator-mcp|activity-results|message-queue)\./u,
@@ -81,7 +85,7 @@ const rules = [
       'test/task-reminders.test.mjs',
     ],
     platform: true,
-    stability: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^src\/runtime\/harnesses\/session-router\./u,
@@ -95,7 +99,7 @@ const rules = [
     pattern: /^electron\/window-restore\./u,
     tests: () => ['test/tray-low-memory.test.mjs', 'test/window-appearance.test.mjs'],
     platform: true,
-    stability: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^(?:src\/runtime\/fastsh\.|src\/tools\/fastsh-protocol\.|src\/runtime\/mcp-risk\.|src\/tools\/mcp-manager\.|src\/tools\/shell-tool\.)/u,
@@ -138,7 +142,7 @@ const rules = [
     pattern: /^(?:src\/runtime\/browser-host|src\/platform\/browser-|electron\/browser-)/u,
     tests: () => ['test/browser-host-lifecycle.test.mjs'],
     platform: true,
-    stability: true,
+    stabilityFallback: true,
   },
   {
     pattern: /^(?:scripts\/(?:package-windows|packaging-instrumentation|release-policy|release-package-layout)\.|src\/update\/|electron\/update)/u,
@@ -159,59 +163,107 @@ const rules = [
 
 const alwaysFull = /^(?:package(?:-lock)?\.json|renderer\/package(?:-lock)?\.json|electron-builder\.yml|tsconfig[^/]*\.json|eslint\.config\.[^/]+|\.github\/|scripts\/|build\/|renderer\/vite\.config\.|renderer\/package\.json)/u;
 
-/**
- * 只对边界明确的模块做裁剪；任何无法证明影响面的变化都回退全量。
- * 依赖、构建配置、共享契约和脚本始终跑全量，避免“影响分析比测试更不可靠”。
- */
-export function planCi(paths) {
+export function allStabilityTargets() {
+  return ['win32', 'darwin'].flatMap(platform =>
+    stabilityTargetIds(platform).map(id => ({ platform, id })));
+}
+
+function stabilityFingerprintMap(fingerprints) {
+  return fingerprints?.stability?.win32 && fingerprints?.stability?.darwin
+    ? fingerprints.stability
+    : fingerprints;
+}
+
+export function affectedStabilityTargets({ base, head }) {
+  const baseMap = stabilityFingerprintMap(base);
+  const headMap = stabilityFingerprintMap(head);
+  const affected = [];
+  for (const platform of ['win32', 'darwin']) {
+    for (const id of stabilityTargetIds(platform)) {
+      if (baseMap?.[platform]?.[id]?.value !== headMap?.[platform]?.[id]?.value) {
+        affected.push({ platform, id });
+      }
+    }
+  }
+  return affected;
+}
+
+function fingerprintFileDigest(fingerprint, path) {
+  return fingerprint?.files?.find(file => file.path === path)?.digest;
+}
+
+function targetChangedForPath(base, head, target, path) {
+  const before = stabilityFingerprintMap(base)?.[target.platform]?.[target.id];
+  const after = stabilityFingerprintMap(head)?.[target.platform]?.[target.id];
+  if (!before || !after || before.value === after.value) return false;
+  return fingerprintFileDigest(before, path) !== fingerprintFileDigest(after, path);
+}
+
+function formatStabilityTargets(targets) {
+  const byPlatform = { win32: [], darwin: [] };
+  for (const target of targets) byPlatform[target.platform].push(target.id);
+  return byPlatform;
+}
+
+export function planCi(paths, options = {}) {
   const changed = [...new Set(paths.map(path => path.trim().replaceAll('\\', '/')).filter(Boolean))].sort();
+  const hasFingerprintDiff = Boolean(options.baseFingerprints && options.headFingerprints);
+  const stabilityTargets = hasFingerprintDiff
+    ? affectedStabilityTargets({ base: options.baseFingerprints, head: options.headFingerprints })
+    : [];
+  const allTargets = allStabilityTargets();
+  const conservativelyDetectedTargets = () => (hasFingerprintDiff ? stabilityTargets : allTargets);
+  const withStability = (plan, targets) => ({
+    ...plan,
+    stability: targets.length > 0,
+    stabilityTargets: targets,
+  });
   if (!changed.length) {
-    return {
+    return withStability({
       docsOnly: false, full: true, platform: true, tests: [], platformTests: platformSuite,
-      stability: true,
+      changed,
       reason: '没有可识别的变更文件',
-    };
+    }, conservativelyDetectedTargets());
   }
   if (changed.every(path => docsPattern.test(path))) {
-    return {
+    return withStability({
       docsOnly: true, full: false, platform: false, tests: [], platformTests: [], changed,
-      stability: false,
       reason: '仅文档变更',
-    };
+    }, []);
   }
   if (changed.some(path => alwaysFull.test(path))) {
-    return {
+    return withStability({
       docsOnly: false, full: true, platform: true, tests: [], platformTests: platformSuite,
-      stability: true,
+      changed,
       reason: '依赖、构建配置、工作流或共享基础设施变化',
-    };
+    }, conservativelyDetectedTargets());
   }
   if (changed.every(path => docsPattern.test(path) || /^renderer\//u.test(path))
     && !changed.some(path => /^renderer\/src\/utils\/orchestration\./u.test(path))) {
-    return {
+    return withStability({
       docsOnly: false,
       full: true,
       platform: false,
-      stability: false,
       tests: [],
       platformTests: [],
       changed,
       reason: '仅 renderer UI 变化：Linux 回退全量，但不重复稳定性或可选平台全量',
-    };
+    }, stabilityTargets);
   }
   const selected = new Set();
   const selectedPlatform = new Set();
   let platform = false;
-  let stability = false;
+  let staticStability = false;
+  let conservativeFallback = false;
   for (const path of changed) {
     if (docsPattern.test(path)) continue;
     const matched = rules.filter(rule => rule.pattern.test(path));
     if (!matched.length) {
-      return {
+      return withStability({
         docsOnly: false, full: true, platform: true, tests: [], platformTests: platformSuite,
-        stability: true,
+        changed,
         reason: `无法可靠判断影响范围：${path}`,
-      };
+      }, allTargets);
     }
     for (const rule of matched) {
       for (const file of rule.tests(path)) {
@@ -219,28 +271,59 @@ export function planCi(paths) {
         if (rule.platform) selectedPlatform.add(file);
       }
       platform ||= rule.platform === true;
-      stability ||= rule.stability === true;
+      staticStability ||= rule.stabilityFallback === true;
+      if (hasFingerprintDiff && rule.stabilityFallback && !path.startsWith('test/')
+        && !allTargets.some(target =>
+          targetChangedForPath(options.baseFingerprints, options.headFingerprints, target, path))) {
+        conservativeFallback = true;
+      }
     }
   }
-  return {
+  const targetedStability = hasFingerprintDiff
+    ? (conservativeFallback ? allTargets : stabilityTargets)
+    : (staticStability ? allTargets : []);
+  return withStability({
     docsOnly: false,
     full: false,
     platform,
-    stability,
     tests: [...selected].sort(),
     platformTests: [...selectedPlatform].sort(),
+    changed,
     reason: '仅运行明确映射的受影响模块测试',
-  };
+  }, conservativeFallback ? allTargets : targetedStability);
+}
+
+function options(argv) {
+  return Object.fromEntries(argv.reduce((pairs, value, index, all) => {
+    if (value.startsWith('--')) pairs.push([value.slice(2), all[index + 1]]);
+    return pairs;
+  }, []));
+}
+
+function readFingerprints(revision) {
+  try {
+    return computeStabilityTargetFingerprints({ revision });
+  } catch {
+    return null;
+  }
 }
 
 function main() {
-  const source = process.argv[2];
+  const [source, ...rest] = process.argv.slice(2);
   if (!source) throw new Error('需要变更文件清单路径');
+  const values = options(rest);
   const paths = source === '-' ? process.stdin.read() : readFileSync(source, 'utf8');
-  const plan = planCi(String(paths).split(/\r?\n/u));
+  let baseFingerprints = null;
+  let headFingerprints = null;
+  if (values.base && values.head && !values.base.startsWith('0000000')) {
+    baseFingerprints = readFingerprints(values.base);
+    headFingerprints = readFingerprints(values.head);
+  }
+  const plan = planCi(String(paths).split(/\r?\n/u), { baseFingerprints, headFingerprints });
   const nodeTests = plan.tests.filter(path => !path.startsWith('renderer/'));
   const rendererTests = plan.tests.filter(path => path.startsWith('renderer/'));
-  const values = {
+  const stabilityByPlatform = formatStabilityTargets(plan.stabilityTargets);
+  const valuesOut = {
     docs_only: String(plan.docsOnly),
     full: String(plan.full),
     platform: String(plan.platform),
@@ -250,10 +333,14 @@ function main() {
     node_tests: JSON.stringify(nodeTests),
     renderer_tests: JSON.stringify(rendererTests),
     changed_files: JSON.stringify(plan.docsOnly ? plan.changed : []),
+    stability_targets_win32: JSON.stringify(stabilityByPlatform.win32),
+    stability_targets_darwin: JSON.stringify(stabilityByPlatform.darwin),
+    stability_win32: String(stabilityByPlatform.win32.length > 0),
+    stability_mac: String(stabilityByPlatform.darwin.length > 0),
     reason: plan.reason,
   };
   if (process.env.GITHUB_OUTPUT) {
-    appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(values).map(([key, value]) => `${key}=${value}\n`).join(''));
+    appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(valuesOut).map(([key, value]) => `${key}=${value}\n`).join(''));
   }
   console.log(JSON.stringify(plan));
 }

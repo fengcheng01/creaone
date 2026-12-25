@@ -13,32 +13,52 @@
 - 无法证明影响范围、依赖、锁文件、构建/测试工具链或共享配置变化时自动回退 Linux 全量；跨平台平台作业也执行完整测试，禁止把空测试集视为通过。
 - fastsh、UI Skill、MCP、ACP、IDEA、安装/升级、更新调度、打包、窗口与进程生命周期有显式平台映射。新增未知平台模块不会静默跳过。
 - 普通 renderer UI 变更在 Linux 回退全量，但不重复稳定性检查，也不无条件让两个可选平台各跑一遍全量。
-- 仅数据库、并发调度、进程生命周期、取消恢复、窗口恢复及其直接依赖触发双平台连续 10 次稳定性测试。
+- 数据库、队列、ACP/Pi 取消恢复、进程生命周期、窗口恢复及打包取消等高风险改动，按各目标真实依赖闭包只补对应目标的连续 10 次稳定性测试。
+- 公共依赖、锁文件、测试工具链、工作流或无法可靠归因的变更回退到相应平台全部稳定性目标；未知源码路径同时回退完整测试。
 - 夜间任务执行 Linux、Windows、macOS 全量测试和双平台稳定性检查。
 
-稳定性和全量测试共享同一平台 Runner、依赖安装和构建环境，不拆成重复排队的作业。每次成功检查会生成 `creaone-ci-evidence` artifact，记录工作流、run、job、源 SHA、固定 Runner image、Node 版本、源码范围指纹及逐文件 SHA256。
+稳定性和全量测试共享同一平台 Runner、依赖安装和构建环境，不拆成重复排队的作业。每次成功检查会生成 `creaone-ci-evidence` artifact，记录工作流、run、job、源 SHA、固定 Runner image、Node 版本、源码范围指纹及逐文件 SHA256。稳定性证据按 `win32`/`darwin`、`run ID` 与 `attempt` 分 artifact，内部按目标分别记录。
 
 ### 2. 稳定性证据
 
-稳定性指纹覆盖 `src/`、`common/`、`electron/`、稳定性目标及其测试 fixture/helper、测试运行脚本、依赖锁文件和构建配置；renderer 与文档不在该指纹内。只有以下条件全部满足时，稳定性结果才能跨 SHA 复用：
+稳定性指纹 schema 2 以每个目标测试文件和 `--test-name-pattern` 为根，递归解析本地 `import`、`export ... from`、动态 `import()` 与 `require()`，只纳入该目标真实依赖闭包。目标是稳定 ID，而不是容易错配的元组：
+
+- Windows x64：`windows-stability`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`。
+- macOS ARM64：`package-cancel-cleanup`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`。
+
+每个目标指纹绑定目标 ID、测试文件、测试模式、平台、架构和依赖文件的 git blob/规范摘要。公共依赖、`package.json`、`package-lock.json`、renderer 依赖、TypeScript/打包/Vite 配置、发布兼容性配置、CI 工作流及稳定性运行/收集脚本参与全部目标判定。`package.json` 只规范化排除顶层 `version`；根锁文件还只排除顶层和 `packages[""]` 的 `version`，依赖、锁定包版本、脚本和原生模块仍参与；`src/shared/contract.ts` 只规范化 `VERSION` 字面量，其余契约变更正常失效。纯 UI、CSS、文案和设计文档不在运行稳定性目标的闭包内。
+
+只有以下条件全部满足时，单个稳定性目标才能跨 SHA 复用：
 
 1. 平台、架构、Node 版本和固定 Runner image 完全一致；
-2. 稳定性指纹完全一致；
-3. 证据来自成功完成的生产 CI run，状态为 passed 且未过期；
-4. 汇总报告、十轮逐次报告及清单中的文件大小、SHA256 全部一致。
+2. 该目标指纹、测试文件、测试模式及完整依赖摘要完全一致；
+3. 证据来自成功完成的生产 CI run；artifact ID 与名称对应真实 run/attempt，状态为 passed 且未过期；
+4. 该目标的十轮报告及清单中的文件大小、SHA256 全部一致。
 
-任何源码或配置指纹变化、证据缺失/过期、清单与文件不一致、环境不一致都会重新执行，不允许用缓存命中代替测试结果。跨 SHA 记录同时保留 `sourceSha` 与 `releaseSha`，并标明 `basis=content-fingerprint`。
+任何目标指纹变化、证据缺失/过期、清单与文件不一致、环境或工具链不一致都会只补跑缺失目标，不允许用缓存命中代替测试结果。跨 SHA 记录同时保留 `sourceSha` 与 `releaseSha`，并标明 `basis=content-fingerprint`。旧 schema 1 的整包稳定性证据不会冒充 schema 2 的目标证据。
 
-普通 UI、文档、无关测试修改不触发常态稳定性；若 CI 影响分析无法证明变更与高风险范围无关，则回退全量并保守触发稳定性。
+普通 UI、文档、版本号和无关测试修改不触发常态稳定性；依赖、工具链、工作流或无法证明影响范围的变更回退到完整稳定性。高风险文件若未落入任何目标的真实依赖闭包，也按解析不确定性回退完整稳定性。
+
+| 变更范围 | 验证策略 |
+| --- | --- |
+| renderer UI、CSS、文案、设计文档 | 相关前端/文档检查；不使运行稳定性证据失效 |
+| 单纯版本号 | 仍执行冻结 SHA 所需全量验证；规范化后的稳定性指纹不变时复用全部目标 |
+| 数据库 Writer、锁竞争与恢复 | 依赖闭包命中的目标，通常含 `database-writer` 及其调用方 |
+| 消息/编排队列、自主编排 | 依赖闭包命中的 ACP、Pi、工作流队列等目标 |
+| ACP/Pi 停止、取消与进程生命周期 | 真实引用这些模块的目标；生命周期公共模块可扩大到一个平台的全部目标 |
+| 打包取消/超时 | `package-cancel-cleanup` 及其真实依赖目标 |
+| 依赖、锁文件、公共工具链、工作流或稳定性脚本 | 全部目标；规范化后确无变化时除外 |
+| 未知路径、高风险文件未命中任何闭包 | 全部正式目标，必要时再加完整平台测试 |
+| 夜间 `schedule` / `nightly-stability` | Windows x64 与 macOS ARM64 全目标各十轮 |
 
 ### 3. 发版验证
 
 `CreaOne Release Validation` 先查询当前冻结 SHA 的成功验证以及可复用 CI 证据，再只补跑缺失门禁：
 
 - `linuxFull`、`winFull`、`macFull` 只接受同 SHA 证据。
-- `winStability`、`macStability` 接受同 SHA 证据，或满足上述内容指纹规则的跨 SHA 证据。
-- Windows/macOS 的全量与稳定性缺失项合并在同一个平台 Runner 上，依赖只安装一次；一个平台失败不会重跑另一个已经成功的平台。
-- 所有新执行和复用记录由 `finalize-validation-evidence.mjs` 冻结为 schema 2 清单。清单包含门禁来源 SHA、最终发布 SHA、复用依据、环境与源码指纹、原始 run/job 以及每个证据文件的 SHA256。
+- `winStability`、`macStability` 按目标独立决定复用或补跑；同 SHA 直接复用，跨 SHA 仅在目标指纹与运行环境完全一致时复用。
+- Windows/macOS 的全量与缺失稳定性目标合并在同一个平台 Runner 上，依赖只安装一次；稳定性步骤通过目标列表只执行缺失项。一个平台失败不会重跑另一个已经成功的平台。
+- 所有新执行和复用记录由 `finalize-validation-evidence.mjs` 冻结为 schema 2 清单。清单包含门禁来源 SHA、最终发布 SHA、复用依据、目标指纹、环境、真实 artifact ID/名称、原始 run/attempt/job 以及每个证据文件（含原始门禁清单）的 SHA256。
 - `release-validation` 自身出现同 SHA 成功且未过期的完整证据时，自动发布直接复用该 run，不再创建重复验证。
 
 证据只能通过匹配 SHA、来源、环境、指纹、有效期和文件摘要进入清单。修改报告但不更新清单、修改清单摘要、缺失逐轮记录、失败或取消作业都不能通过。
@@ -83,7 +103,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 
 - 同一 run 失败后使用 `gh run rerun <id> --failed`；成功作业由 GitHub 克隆复用，不重新排队或执行。
 - 候选汇总按白名单下载 `candidate-input-*` 与 `candidate-manifest`，不下载各 attempt 的历史 `candidate-timing-*`；真正证据的同名文件冲突仍会阻断汇总。
-- 验证汇总的可复用证据 artifact 名称不绑定 attempt，续跑时复用原始成功 preflight 作业上传的同一 artifact，不按当前 attempt 重新拼名称。
+- 验证汇总的可复用证据 artifact 名称不绑定 attempt，续跑时复用原始成功 preflight 作业上传的同一 artifact，不按当前 attempt 重新拼名称。preflight 按真实 artifact ID/名称从成功 CI run 选择目标证据，复制时只保留已选目标，并把原始 artifact 身份写入派生清单。
+- 第 1、2、3 次 attempt 可由不同目标分别复用；最终清单逐目标保留真实 `sourceSha`、run、attempt、job 与 artifact 身份。失败、缺失、过期或被篡改的目标单独补跑，不把旧成功回退成新失败，也不改写来源 SHA。
 - attempt 审计把相同执行指纹识别为复用；已成功业务作业若出现新的开始时间和 Runner，会被视为无故重跑并在冻结前阻断。
 - 测试真实失败记录首次断言和输出尾部，稳定性运行不自动重试。基础设施取消与软件失败分开统计，但都不能作为通过证据。
 - Draft 已创建但上传或回验失败时保留同一 Draft ID；后续只补缺失、确认仍为空的 starter 资产，不覆盖正常资产。

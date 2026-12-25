@@ -1,37 +1,216 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { stabilityTargets } from './stability-evidence.mjs';
 
-export const STABILITY_FINGERPRINT_VERSION = 1;
+export const STABILITY_FINGERPRINT_VERSION = 2;
 
-const stabilityInputs = [
-  /^(?:src|common|electron)\//u,
-  /^test\/(?:windows-stability|acp-adapter|pi-adapter|database-writer|workflow-queue|package-cancel-cleanup)\.test\.mjs$/u,
-  /^test\/(?:fixtures|helpers)\//u,
-  /^scripts\/(?:run-stability|stability-evidence|run-stage|acceptance-timeout)\.mjs$/u,
-  /^(?:package(?:-lock)?\.json|tsconfig[^/]*\.json|electron-builder\.yml|release-compatibility\.json)$/u,
+const sharedTestInputs = [
+  /^scripts\/(?:run-stability|stability-evidence|run-stage|acceptance-timeout|stability-fingerprint|collect-stability-evidence)\.mjs$/u,
 ];
 
-export function isStabilityInput(path) {
-  const normalized = String(path).replaceAll('\\', '/');
-  return stabilityInputs.some(pattern => pattern.test(normalized));
+const toolchainInputs = [
+  /^\.github\/workflows\/[^/]+\.ya?ml$/u,
+  /^package\.json$/u,
+  /^package-lock\.json$/u,
+  /^renderer\/package\.json$/u,
+  /^renderer\/package-lock\.json$/u,
+  /^tsconfig[^/]*\.json$/u,
+  /^electron-builder\.yml$/u,
+  /^renderer\/vite\.config\.[^/]+$/u,
+  /^release-compatibility\.json$/u,
+];
+
+const packageJsonPath = /(?:^|\/)package\.json$/u;
+const packageLockPath = /(?:^|\/)package-lock\.json$/u;
+const contractPath = /^src\/shared\/contract\.ts$/u;
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  }
+  return value;
 }
 
-export function stabilityContentFingerprint(entries) {
-  const files = [...entries]
-    .map(({ path, oid }) => ({
-      path: String(path).replaceAll('\\', '/'),
-      oid: String(oid),
-    }))
-    .filter(({ path }) => isStabilityInput(path))
+function canonicalJson(value) {
+  return JSON.stringify(canonical(value));
+}
+
+export function normalizePackageJsonContent(content) {
+  const parsed = JSON.parse(content);
+  delete parsed.version;
+  return canonicalJson(parsed);
+}
+
+export function normalizePackageLockContent(content) {
+  const parsed = JSON.parse(content);
+  delete parsed.version;
+  if (parsed.packages && typeof parsed.packages === 'object') {
+    const root = parsed.packages[''];
+    if (root && typeof root === 'object') {
+      const { version: _version, ...rest } = root;
+      parsed.packages[''] = rest;
+    }
+  }
+  return canonicalJson(parsed);
+}
+
+export function normalizeContractContent(content) {
+  return String(content).replace(
+    /(export\s+const\s+VERSION\s*=\s*)(['"`])[^'"`]*\2/u,
+    "$1'<version>'",
+  );
+}
+
+export function normalizedContentFor(path, content) {
+  if (packageJsonPath.test(path)) return normalizePackageJsonContent(content);
+  if (packageLockPath.test(path)) return normalizePackageLockContent(content);
+  if (contractPath.test(path)) return normalizeContractContent(content);
+  return null;
+}
+
+function sha256Text(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function parseLocalSpecifiers(content) {
+  const specifiers = new Set();
+  const patterns = [
+    /\bfrom\s+['"]([^'"]+)['"]/gu,
+    /\bimport\s+['"]([^'"]+)['"]/gu,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/gu,
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/gu,
+  ];
+  for (const pattern of patterns) {
+    for (const match of String(content).matchAll(pattern)) {
+      if (match[1].startsWith('.')) specifiers.add(match[1]);
+    }
+  }
+  return specifiers;
+}
+
+function resolveLocalSpecifier(specifier, fromPath, known) {
+  const base = posix.normalize(posix.join(posix.dirname(fromPath), specifier));
+  const candidates = [base];
+  if (/\.(?:mjs|cjs|js)$/u.test(base)) {
+    candidates.push(base.replace(/\.(?:mjs|cjs|js)$/u, '.ts'));
+    candidates.push(base.replace(/\.(?:mjs|cjs|js)$/u, '.tsx'));
+  }
+  for (const extension of ['.ts', '.tsx', '.mts', '.mjs', '.cjs', '.js', '.json']) {
+    candidates.push(`${base}${extension}`);
+    candidates.push(`${base}/index${extension}`);
+  }
+  return candidates.find(candidate => known.has(candidate)) || null;
+}
+
+function dependencyClosure({ targetFile, entries, readContent }) {
+  const byPath = new Map(entries.map(entry => [entry.path, entry.oid]));
+  const known = new Set(byPath.keys());
+  const seen = new Set();
+  const queue = [targetFile];
+  while (queue.length) {
+    const path = queue.shift();
+    if (seen.has(path) || !byPath.has(path)) continue;
+    seen.add(path);
+    const content = readContent(byPath.get(path));
+    for (const specifier of parseLocalSpecifiers(content)) {
+      const resolved = resolveLocalSpecifier(specifier, path, known);
+      if (resolved && !seen.has(resolved)) queue.push(resolved);
+    }
+  }
+  return seen;
+}
+
+function needsNormalizedContent(path) {
+  return packageJsonPath.test(path) || packageLockPath.test(path) || contractPath.test(path);
+}
+
+function digestFor(path, oid, readContent) {
+  if (needsNormalizedContent(path)) {
+    const content = readContent(oid);
+    const normalized = normalizedContentFor(path, content);
+    return `sha256:${sha256Text(normalized)}`;
+  }
+  return oid;
+}
+
+function platformArch(platform) {
+  if (platform === 'win32') return 'x64';
+  if (platform === 'darwin') return 'arm64';
+  throw new Error(`未知稳定性平台：${platform}`);
+}
+
+function buildFingerprint({ platform, target, digestByPath }) {
+  const arch = platformArch(platform);
+  const files = [...digestByPath.entries()]
+    .map(([path, digest]) => ({ path, digest }))
     .sort((left, right) => left.path.localeCompare(right.path));
-  if (!files.length) throw new Error('稳定性指纹没有覆盖任何源码或配置');
+  const value = sha256Text(canonicalJson({
+    scopeVersion: STABILITY_FINGERPRINT_VERSION,
+    platform,
+    arch,
+    target: { id: target.id, file: target.file, pattern: target.pattern },
+    files,
+  }));
   return {
     algorithm: 'sha256',
     scopeVersion: STABILITY_FINGERPRINT_VERSION,
-    value: createHash('sha256')
-      .update(JSON.stringify({ scopeVersion: STABILITY_FINGERPRINT_VERSION, files }))
-      .digest('hex'),
+    scope: 'dependency-closure',
+    targetId: target.id,
+    platform,
+    arch,
+    testSpec: { file: target.file, pattern: target.pattern },
+    value,
+    files,
+  };
+}
+
+function stabilityFingerprintsFromEntries({ entries, readContent }) {
+  const result = {};
+  for (const platform of ['win32', 'darwin']) {
+    result[platform] = {};
+    for (const target of stabilityTargets(platform)) {
+      const closure = dependencyClosure({ targetFile: target.file, entries, readContent });
+      if (!closure.has(target.file)) {
+        throw new Error(`稳定性目标测试文件不存在：${target.file}`);
+      }
+      const paths = new Set(closure);
+      for (const entry of entries) {
+        if (sharedTestInputs.some(pattern => pattern.test(entry.path))
+          || toolchainInputs.some(pattern => pattern.test(entry.path))) {
+          paths.add(entry.path);
+        }
+      }
+      const byPath = new Map(entries.map(entry => [entry.path, entry.oid]));
+      const digestByPath = new Map();
+      for (const path of paths) digestByPath.set(path, digestFor(path, byPath.get(path), readContent));
+      result[platform][target.id] = buildFingerprint({ platform, target, digestByPath });
+    }
+  }
+  return result;
+}
+
+function fullFingerprintFromEntries({ entries, readContent }) {
+  const digestByPath = new Map();
+  for (const entry of entries) {
+    if (entry.path.startsWith('docs/') || entry.path === 'README.md') continue;
+    digestByPath.set(entry.path, digestFor(entry.path, entry.oid, readContent));
+  }
+  const files = [...digestByPath.entries()]
+    .map(([path, digest]) => ({ path, digest }))
+    .sort((left, right) => left.path.localeCompare(right.path));
+  const value = sha256Text(canonicalJson({
+    scopeVersion: STABILITY_FINGERPRINT_VERSION,
+    scope: 'repository',
+    files,
+  }));
+  return {
+    algorithm: 'sha256',
+    scopeVersion: STABILITY_FINGERPRINT_VERSION,
+    scope: 'repository',
+    value,
     files,
   };
 }
@@ -49,8 +228,48 @@ export function gitTreeEntries(cwd = process.cwd(), revision = 'HEAD') {
   });
 }
 
+function gitBlobReader(cwd) {
+  const cache = new Map();
+  return oid => {
+    if (!cache.has(oid)) {
+      cache.set(oid, execFileSync('git', ['cat-file', 'blob', oid], {
+        cwd,
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+      }));
+    }
+    return cache.get(oid);
+  };
+}
+
+export function computeStabilityTargetFingerprints({ cwd = process.cwd(), revision = 'HEAD' } = {}) {
+  const entries = gitTreeEntries(cwd, revision);
+  return stabilityFingerprintsFromEntries({ entries, readContent: gitBlobReader(cwd) });
+}
+
+export function computeFullEvidenceFingerprint({ cwd = process.cwd(), revision = 'HEAD' } = {}) {
+  const entries = gitTreeEntries(cwd, revision);
+  return fullFingerprintFromEntries({ entries, readContent: gitBlobReader(cwd) });
+}
+
+export function computeReleaseFingerprints({ cwd = process.cwd(), revision = 'HEAD' } = {}) {
+  const entries = gitTreeEntries(cwd, revision);
+  const readContent = gitBlobReader(cwd);
+  return {
+    full: fullFingerprintFromEntries({ entries, readContent }),
+    stability: stabilityFingerprintsFromEntries({ entries, readContent }),
+  };
+}
+
+export function stabilityContentFingerprint(entries) {
+  return fullFingerprintFromEntries({
+    entries,
+    readContent: () => { throw new Error('该入口不支持规范化内容，请使用 computeReleaseFingerprints'); },
+  });
+}
+
 export function computeStabilityFingerprint({ cwd = process.cwd(), revision = 'HEAD' } = {}) {
-  return stabilityContentFingerprint(gitTreeEntries(cwd, revision));
+  return computeFullEvidenceFingerprint({ cwd, revision });
 }
 
 export function evidenceEnvironment({
@@ -81,14 +300,14 @@ function options(argv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const values = options(process.argv.slice(2));
-  const fingerprint = computeStabilityFingerprint({
+  const fingerprints = computeReleaseFingerprints({
     cwd: values.cwd || process.cwd(),
     revision: values.revision || 'HEAD',
   });
   if (values.output) {
     const { writeFileSync } = await import('node:fs');
-    writeFileSync(values.output, JSON.stringify(fingerprint, null, 2) + '\n');
+    writeFileSync(values.output, JSON.stringify(fingerprints, null, 2) + '\n');
   } else {
-    console.log(JSON.stringify(fingerprint));
+    console.log(JSON.stringify(fingerprints));
   }
 }
