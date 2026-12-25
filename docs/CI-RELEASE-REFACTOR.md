@@ -210,3 +210,107 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - 本轮只修改治理脚本与回归测试；Linux `quick` 284s（Lint 11s、TypeScript 21s、全量单元测试 217s），`plan`/`timing` 各 12s。
 - Windows 作业 553s：安装后 TypeScript 21s、Lint 14s、全量测试 449s；`ci-plan.mjs` 不在任何稳定性目标的依赖闭包内，按风险规则未执行稳定性步骤。
 - macOS 作业 302s：TypeScript 21s、Lint 14s、全量测试 223s，稳定性步骤同样按风险规则跳过；本轮真实 Windows x64 与 macOS ARM64 Runner 均成功，未再遭遇容量取消。
+
+## 8. 1.3.30 发版复盘与可恢复交付收敛（feat/release-resumable-delivery，基线 aea0595）
+
+### 8.1 已核实的真实根因与保留的既有修复
+
+1. **第一轮自动发布 `51756256490` → Validation `51756304416` / Candidate `51756321982`**
+   - Validation 全部复用（run `51749278300`），Candidate 双端打包与签名成功，Windows 打包 4m23s、macOS 打包 3m33s。
+   - `assemble` 失败：验证清单中 `requiredJobs[*].id` 为 `"source-51749278300"`，非真实数字 Job ID。根因是 `f62299d` 前 `jobId: manifest.jobId || 'source-' + runId` 把缺字段写成了 `source-<runId>`。
+   - 原始 `validation-manifest.json` 单行紧凑 JSON 为 694,845 字节（包含完整 `fingerprints` 222KB 与目标报告索引 371KB）。失败直到候选打包完成后才暴露。
+2. **第二轮自动发布 `51765890228` → Validation `51765932581` / Candidate `51765949488`**
+   - Validation 13m55s 全部新跑并产出 Schema 2 十个稳定性目标及 144 个证据文件；Candidate 双端打包与签名成功（macOS 排队 10m02s 后打包 3m38s）。
+   - `assemble` 失败：旧 `build-candidate-report.mjs` 在 Schema 2 之外仍要求冗余的平台级 `win32/x64 stability` 计时报告，报 `缺少 win32/x64 的 stability 验收记录`。`aea0595` 已修复并由 47 项专项测试覆盖，本分支完整保留未回退。
+3. **第三轮自动发布 `51771866215` / Validation `51771900590` / Candidate `51771916341` / Release `51782770893`**
+   - macOS `candidate` 三次 `cancelled`，`runner_id: 0`、`runner_name: ""`、`steps: []`，annotation 为 `The job was not acquired by Runner of type hosted` 与 capacity constraints，三次各 15 分钟未分配机器（约 45 分钟外部容量等待）。
+   - attempt 4 恢复时 `verifyReleaseAttempts` 判定 Windows 与 preflight 的跨 attempt 指纹一致为 `reused`，审计 `ok=true`；macOS 实际打包验收 3m38s、签名 19s、assemble 33s、最终 Release 3m16s，恢复后 8m22s 公开。正式 Tag 指向 `aea05951003a8bb474ec43a07b36e32b567afa79`。
+   - Validation `51771900590` 的 `evidence-plan.json`：3 个 full 与 2 个 `workflow-queue` 复用，其余 **8 个稳定性目标 `action=run`**。核对真实 `evidence-plan` 的 `rejected` 原因：这 8 个目标在普通 CI run `51759526830` 的 artifact 中不存在或仅部分存在，且 `51749278300` 被 `blockedTargets` 阻断；`resolve-release-evidence.mjs` 原先只查 `ci.yml` 的 `ci-evidence-*`，完全不检索已成功的 `release-validation.yml` 验证包。
+   - 离线比对 `32addda` 与 `aea0595` 的 10 个稳定性目标指纹：**10/10 完全一致**。因此 8 个目标重跑纯属证据来源检索缺口，不是风险要求。
+4. **保留的同步修复**：`f62299d`（真实 Job ID 解析）、`5b47fc5`（task-usage `writer.flush`）、`32addda`（workflow-queue 等待真实首次请求）与 `aea0595`（Schema 2 逐目标证明）均未回退，也未增加超时、扩大重试或删除断言。
+
+### 8.2 本次最小改动与实测/离线回归证据
+
+- **P0 证据校验前移**：新增 `scripts/verify-validation-bundle.mjs` 作为生产方（`finalize-validation-evidence.mjs` 上传前自检，失败删除 manifest）、候选方（`validation-preflight` 并行预检 + `assemble` 独立 `validation-input` 交叉校验）与发布方（`release-gate.mjs verifyCandidateBundle`）共用的内容级验证器。`release-error.mjs` 保证错误日志不超过 600 字符。
+- **P1 精确跨 SHA 复用**：`resolve-release-evidence.mjs` 纳入成功的 `release-validation.yml` 验证包，`extractValidationTargetCandidates` 按单目标提取并保留原始 `runId/runAttempt/jobId/createdAt/expiresAt/workflow` 与原始内嵌 CI 身份；`stageReusedTargetEvidence` 只暂存选中目标。`ci-plan.mjs` 补齐 `activity-workspace-routes` 精确映射，治理脚本/历史夹具改动不天然触发十轮稳定性（仍走常规三层 CI，未知路径与公共构建配置保持保守回退）。
+- **P1 分阶段恢复与治理恢复**：`run-failure.mjs` / `release-auto.mjs` 将 `runnerUnassigned` 与真实测试失败分离；独立入口 `.github/workflows/release-governance-recovery.yml` 配合 `release-policy.mjs governance-delta` 白名单（不含任何验证判定脚本）与 `productSha`/`governanceSha` 分离记录复用已通过平台安装包，`release-auto.yml` 原契约未变。
+
+离线验证实测结果（不含网络下载）：
+
+- 56 项治理与证据测试（原 47 项 + 新增 9 项 `test/release-resumable.test.mjs`）全部通过，`eslint`、`npm run typecheck`、`node scripts/workflow-safety.mjs` 通过。
+- 真实安装包离线全链路（第二轮真实 139MB DMG + 121MB EXE + 生产 Ed25519 签名 `latest.json` + `51765932581` 验证包，不替换任何字节）：`buildCandidateReport` → `verifyCandidateBundle`（含生产公钥 Ed25519 验签与包 SHA256）总耗时 **864ms** 通过。
+- `32addda → aea0595` 从 `51765932581` 验证包提取 10 个稳定性目标并生成复用计划的离线计算耗时 **1,781ms**，结果 **10/10 全部 `reuse`**（其中 `workflow-queue` 保留原始 CI run `51759526830` 的来源身份与原始有效期）；指纹单目标变化、环境不符、过期、来源 Job 失败均只拒绝对应目标。
+
+### 8.3 原实际阶段耗时 / 改造后可实测耗时 / 节省原因 / Runner 排队对比
+
+下表中“实测”来自真实 run/jobs 时间戳或本次离线命令计时；“估计”是根据已测子阶段拼合的预期值，需下一次真实发版 timing artifact 验证。Runner 排队属于外部容量因素，不计入脚本执行时间。
+
+| 阶段 | 原实际耗时（实测） | 改造后可实测耗时（标注性质） | 节省原因 | Runner 排队 |
+| --- | --- | --- | --- | --- |
+| 1.3.30 端到端准备至公开 | **约 4h45m**（15:27 准备 → 20:12:24 公开，含两轮打包后 assemble 失败与三次 macOS 未分配） | 正常无治理返工发版：估计 **10–20m**（不含外部排队） | 消除校验格式不兼容导致的整轮重打；稳定性跨 SHA 精确复用 | 不计入脚本耗时；macOS 容量不足仍可能 45m+ |
+| 首轮验证 `51756304416` | 2m21s（全复用），随后候选白跑 6m02s 在 assemble 15s 失败 | 验证包 `finalize` 同 job 内自检估计 **+1–3s**；离线内容级交叉校验实测 **<0.3s**（不下载） | 不合格验证在上传前阻断；预检与打包并行暴露，不再白打两端包 | 预检在 ubuntu 上秒级排队 |
+| 第二轮验证 `51765932581` | 13m55s（fresh 全量+10 目标稳定性） | 治理修复跨 SHA 且目标指纹未变时：8 个稳定性目标重跑降为 **0**；离线检索判定实测 **1.78s**，线上估计解析+下载 **1–2m**（估计） | 新增从已成功 Release Validation 包提取单目标复用 | 复用不占用 Windows/macOS 稳定性 Runner |
+| 第三轮验证 `51771900590` | 7m57s（3 full + 2 目标复用，8 目标重跑） | 若命中上述同指纹验证包，估计 **2–3m**（full 仍按现有规则同 SHA/闭包复用） | 同上 | 不计排队 |
+| 候选打包 Windows / macOS | Windows 实测 **4m18s**（attempt 1 与恢复均保留），macOS 实测 **3m38s** | 新冻结产品首次候选：仍各打一次，实测基准 **4m18s / 3m38s**；纯治理恢复复用平台候选时该平台打包为 **0m**（直接下载原产物，估计数十秒） | 已完成平台产物原样复用，不重新安装/构建/打包 | macOS 三次未分配各 **15m（共约 45m 外部排队，不承诺也不计入脚本耗时）**；attempt 4 实测排队 **3s** |
+| 候选签名 + assemble | 实测 **19s + 33s**（assemble 失败时分别为 14s + 18s） | 不变：签名约 **20s**、assemble 约 **33s**（治理恢复仅重跑这两步而非重打包） | 治理恢复只重跑失败的 assemble/签名 | 秒级至分钟级，单列 |
+| 最终 Release `51782770893` | 实测 **3m16s**（verify 21s、sign 1m23s、publish 47s） | 不变：实测基准 **3m16s**，线上验签复验保留 | 无（保留安全门禁） | 单列 |
+| 治理修复后末端恢复（复用冻结产品候选） | 1.3.30 因治理修复产生新 SHA，整链重跑 | 估计 **4–6m**（不含 Runner 排队）：候选 run 内 delta 校验 + 原产物恢复/重新 assemble（约 33s）+ Release（约 3m16s）；新治理恢复入口端到端尚未在真实发版执行 | 跳过双端重新打包（节省约 4–8m 执行 + 排队），Tag 仍指向原产品 SHA | macOS 若某平台仍需重打则另计；纯末端恢复不触发 macOS 打包 Runner |
+
+### 8.4 已通过、未验收与外部限制边界
+
+- **已通过（本地离线）**：历史三轮真实验证包、计划、候选报告与 4 attempt 作业快照离线回归；两次历史失败根因复现并证明当前链路通过；全复用、混合复用、全新跑、跨 attempt 保留成功作业、缺文件、错 Job ID、目标缺失、哈希篡改、跨目标路径挪用、同名冲突拒绝；真实生产公钥与双端安装包验签通过。
+- **已通过（正常 CI 记录）**：见本分支推送/PR 触发的常规 CI run 记录（run `51790630917`，SHA `89ae0d1`，Linux quick 4m40s / macOS 5m13s / Windows 6m44s 三端全绿，稳定性目标 0 个；仅普通 CI，不发版、不打候选包、不建正式 Release）。
+- **真实未验收**：本次刻意**不触发**新的正式发版、双端候选打包演练或十轮全量稳定性演练。`release-governance-recovery.yml`、`validation-preflight` 在 GitHub Actions 上的端到端表现及 10–20 分钟目标，需在下一次真实业务发版或经授权的治理恢复时验收并记录 timing。
+- **无法解决的外部限制**：GitHub 托管 `macos-15` ARM64 容量不足是平台容量问题，代码无法承诺分配时间。本分支未在任何个人 Mac 上安装自托管 Runner，未改变 Windows x64 / macOS 15+ ARM64 支持目标。
+
+### 8.5 本分支普通 CI 失败轮次与修复记录（不自动重试掩盖）
+
+- **首轮普通 CI `51787585115`（SHA `ff12d9dd`）**：`plan` 成功，`rehearsal-release` 跳过。`plan` 对首次分支 push（`before` 全零、无指纹输入）保守选择了全量+10 稳定性目标。
+  - Linux `quick`（job `160101321936`）与 macOS `platform`（job `160101321910`）失败轮次为各自全量测试的第 1 轮：失败首个错误均为 `Command failed: git ls-tree -r --full-tree aea05951003a8bb474ec43a07b36e32b567afa79` / `fatal: not a tree object`。原因是 `ci.yml` 的 `quick` 与 `platform` job 默认浅克隆（`fetch-depth: 1`），测试直接对历史提交 `32addda`/`aea0595` 计算指纹时本地缺少 git tree 对象。输出尾部同时显示 `pass 5, fail 3` 等真实失败计数，无掩盖。
+  - Windows `platform`（job `160101321952`）失败轮次（全量第 1 轮）：除上述 `not a tree object` 外，`release-resumable.test.mjs` 在 Windows 还报 `tar (child): Cannot connect to \D: resolve failed`（`new URL(...).pathname` 产生 `/D:/...` 前导斜杠与盘符冒号被 bsdtar 当作远程主机）；另有一个未改动的业务测试 `test/workflow-pipeline-worktree.test.mjs:311`（`返工时最新改动文件排在审测优先清单前面`）报 `[TypeError: fetch failed] cause: Error: read ECONNRESET`，保留真实错误供新 SHA 复验。
+  - **修复（不增加超时、不放宽断言）**：测试内对历史提交指纹计算先尝试本地 git，缺少对象时按 `resolve-release-evidence.mjs` 既有方式 `git fetch --no-tags --depth=1 origin <sha>` 补齐；夹具目录改用 `fileURLToPath` 并统一以 `cwd: FIXTURES` + 相对路径调用 `tar`。修复后在本地真实 `--depth=1` 浅克隆中 9 项测试全部通过。新 SHA 的普通 CI 结果见下节/PR 记录。
+- **第二轮普通 CI `51789191164`（SHA `0279c7c2`）**：`plan` 首次真实验证治理脚本变更按闭包输出 `stability: False, stabilityTargets: []`（三端全量回归，0 稳定性目标）。`quick` 通过；Windows `platform`（job `160106449743`）全量第 1 轮仅剩 `release-resumable.test.mjs` 1 个失败（`pass 8, fail 1`），首个错误为 `tar: C\:\Users\... Cannot open`——测试内还有三处绕过 `unpack` 直接对跨盘 `C:\...\Temp` 绝对路径调用 `tar -C`（工作区在 `D:`、临时目录在 `C:`）。上一轮 `workflow-pipeline-worktree` 的 `ECONNRESET` 在本轮已通过，确认其属于偶发网络连接重置。修复方式：这三处统一改用 `unpack(t, ...)` 的相对路径解包。排队中的旧 macOS 作业随后被取消，由新 SHA 重新验证。
+- **最终通过轮次 `51790630917`（SHA `89ae0d1ee163c8b78c81b3dbd64b4849d3a2a44d`）**：`conclusion: success`，三端真实 Runner 全部通过且稳定性目标为 0：
+  - `plan` 11s；Linux `quick` **4m40s**（全量单元测试、lint、typecheck）；macOS `platform` **5m13s**（全量测试、typecheck、lint）；Windows `platform` **6m44s**（全量测试、typecheck、lint）；`timing` 11s。
+  - 整个普通 CI 从 `plan` 开始到三端通过总耗时 **7m22s**（实测，无稳定性目标重跑、无失败自动重试）。这直接实证了“治理脚本变更不触发十轮无关稳定性，但仍完整执行三端全量回归”的裁剪规则。
+
+
+### 8.6 审查后入口连接修复（对应 4 个 P1 与 1 个 P2）
+
+- **P1-1 普通发版误判治理恢复**：`runAutomatedRelease` 普通模式不再向 `release.yml` 传 `governance_sha`；`release.yml` 仅当 `governance_sha` 非空且不同于 `product_sha` 时才执行 `governance-delta`。闭环测试通过真实 `ensureCorrelatedRun` 捕获派发参数，并在 `bash -euo pipefail` 下直接执行 `release.yml` 的真实校验步骤。
+- **P1-2 跨 SHA 暂存断链**：`findStagedCandidate` 匹配条件改为接受 `candidate.directory || candidate.rootDirectory`（提取自验证包的目标只有 `rootDirectory`）。闭环测试对真实 `51765932581` 验证包提取出的 10 个目标逐一调用 `findStagedCandidate` 与 `stageReusedTargetEvidence`，10/10 成功暂存。
+- **P1-3 `validation-preflight` 环境变量缺失**：补充 job 级 `TARGET_VERSION`、`TARGET_SHA`（并移除对非默认 `GITHUB_REPOSITORY` 的隐式依赖覆盖问题）。闭环测试在 `set -u` 下用 mock `node` 执行真实预检 Bash 脚本，覆盖有/无已完成验证两种路径。
+- **P1-4 治理恢复派发遗漏 `version`**：`ensureCorrelatedRun` 的 `dispatchInputs` 分支改为 `{ version, sha, automation_run_id, ...dispatchInputs }`，同时清理了 `resumeGovernanceDelivery` 中重复的一行断言。闭环测试捕获原始 `-f` 参数并断言无重复键、`version` 必填、`sha` 为产品冻结 SHA。
+- **P2 恢复流程仍申请 Mac Runner**：`release-candidate.yml` 的 `candidate` 改为按 `candidate_matrix` 动态矩阵生成（只包含待重打平台），已复用平台完全跳过；新增 `candidate-restore`（`ubuntu-latest`）在 Linux 上下载原平台 `candidate-input-*` 并以同名 artifact 供签名与 `assemble` 消费；`candidate` 保留原静态双平台矩阵，其 `runs-on` 按 `package_keys` 路由：已复用平台回落到 `ubuntu-latest` 且所有打包/验收步骤受 `SHOULD_PACKAGE` 条件保护（不申请 `macos-15` Runner）。测试过程中还发现并修复了该脚本在 UTF-8 locale 下 `$REUSE_RUN_ID）` 全角括号被 Bash 并入变量名的隐患（统一改为 `${REUSE_RUN_ID}`）。
+
+
+### 8.7 审查修复后首轮普通 CI 失败与收敛（run `51793343591`，SHA `bbc69c9`）
+
+- 本提交区间因前一次误提交并删除了仓库根目录下的调试临时文件（`reuse-inputs/...`、`reuse-run.json` 等），`plan` 按未知路径保守规则命中 `full=true` 与 10 个稳定性目标，随后已在 `bbc69c9` 清除这些临时文件。
+- **失败轮次（全量第 1 轮，未自动重跑）**：Linux `quick`（job `160119898642`）、macOS `platform`（job `160119898674`）、Windows `platform`（job `160119898636`）均失败于同一原因——`macos-compatibility.test.mjs:39` 与 `packaging-update.test.mjs:247` 报错 `TypeError: candidate.jobs.candidate.strategy.matrix.include.map is not a function`。原因是当时把 `candidate.strategy.matrix.include` 改成了动态表达式 `${{ fromJSON(...) }}`，破坏了仓库既有的静态支持平台契约测试（要求矩阵静态固定为 `win32-x64` + `darwin-arm64` 且 `os: macos-15`）。
+- **修复（保留全部静态契约断言）**：恢复 `candidate` 的原静态矩阵；`runs-on` 改为 `${{ contains(fromJSON(needs.preflight.outputs.package_keys), matrix.key) && matrix.os || 'ubuntu-latest' }}`，所有打包/验收 shell 步骤加 `env.SHOULD_PACKAGE == 'true'` 条件，artifact 上传加 `env.SHOULD_PACKAGE == 'true'`。可复用平台不申请对应 OS Runner，由 `candidate-restore` 在 Linux 提供产物；`sign-candidate-manifest` 与 `assemble` 的 `needs`/`if` 同时接受对应结果。另在 `workflow-safety.mjs` 中新增对 shell 脚本 `$VAR` 紧跟非 ASCII 字符的静态检查（防止 `$REUSE_RUN_ID）` 在 UTF-8 locale 下被 Bash 识别为未定义变量）。修复后本地 103 项相关测试全绿（含 60 项治理专项与平台契约测试）。
+
+### 8.8 审查修复后第三轮普通 CI 失败轮次记录（run `51794955659`，SHA `c9ef993`）
+
+- **计划与范围**：因 `.github/workflows/release-candidate.yml` 与 `scripts/workflow-safety.mjs` 位于稳定性目标指纹闭包内，`plan` 保守选择 `full=true`、`stability=true`（10 目标）。本次未主动触发或重跑任何稳定性演练；`release-candidate.yml` 的 push 另产生一条 GitHub 内部空记录 run `51794953956`（`event: push`，`jobs: []`，未执行任何候选/签名/发布步骤）。
+- **Windows 失败轮次（全量测试第 1 轮，job `160124842199`，2026-12-25 13:49:50Z–13:59:23Z，未做失败自动重试）**：
+  - 首个失败输出：`[full-tests] TIMEOUT test/workflow-dag-worktree.test.mjs after 180000ms; pid=8156; collecting diagnostics`（`180313ms`）。
+  - 汇总：`[full-tests] SUMMARY files=146 passed=145 failed=0 timeout=1 error=0 duration=476054ms`；`release-resumable.test.mjs` 在 Windows 本轮 PASS（约 70s），治理断言失败数为 0。
+  - 输出尾部：`✔ 两路真实 Git Worktree 并行写入后只由合并节点落盘 (7440.469ms)`、`✔ 真实合并冲突暂停并保留首个结果，人工处理后重试不重复应用已完成分支 (6299.7478ms)`，随后停在该业务测试第 3 个用例前；诊断信息为 `"activeResources":["PipeWrap","PipeWrap","Timeout"]`，`activeHandles` 仅 stdout/stderr Socket。
+  - 判定与边界：`test/workflow-dag-worktree.test.mjs` 是本次未改动的业务 worktree 测试，本次不修改其超时、重试或断言。完整失败日志已留存，最终 CI 结论以本提交后续记录或仅重跑失败作业（`--failed`）后的真实结果为准。
+- **macOS**：job `160124842209`（`macos-15`）自 13:49:47Z 起 `queued`（`runner_name: null`），在后续提交推送时于 14:01:44Z 被并发策略取消（未分配机器，不计为脚本执行时间）。
+- **后续精准恢复与最终三端通过（同一 run `51794955659`，代码提交仍为 `c9ef993`）**：
+  - **attempt 2**（手动 `gh run rerun --failed` 仅重跑失败/未完成项）：Linux `quick` 直接保留原成功结果未重跑（`13:49:49Z` 开始）；Windows `platform`（job `160129870785`）于 14:02:58Z–14:14:05Z **成功（11m07s）**，全量测试 0 超时（`workflow-dag-worktree` 未再复现挂起）并完成 `workflow-queue` 10/10 稳定性闭包（每轮 5 pass / 0 fail，单轮约 3.3s）；macOS `platform`（job `160129870604`）排队满 15 分钟未分配 Runner 被 GitHub 取消（14:02:55Z–14:17:57Z，`runner_name` 为空）。
+  - **attempt 3**（仅对 macOS job `160129870604` 执行 `gh run rerun --job`）：macOS 新作业 `160136157940` 立即分配到机器（14:18:50Z–14:28:13Z，**9m23s success**），通过全量测试与闭包内稳定性目标；Windows、Linux 与 `plan` 均保留已成功结果未重跑，run 整体结论为 **`success`**（三端均包含全量与稳定性闭包验证，稳定性闭包由 `plan` 对候选 workflow/治理脚本的保守指纹闭包规则触发，并非为治理测试额外发起）。
+  - **附带说明（GitHub 0 作业记录）**：每次 push 分支还会产生一条 `workflowName: CreaOne Release Candidate`（`event: push`，`jobs: []`）的 failure 记录（如 `51794953956`、`51800435271`）。原因是 `release-candidate.yml` 第 3 行 `run-name` 引用 `inputs.version`，GitHub 在 workflow 文件 push 的内部校验上下文中无法解析该 `inputs` 表达式；该记录没有任何 job、不申请 Runner、不上传或发布任何资产，且 `on:` 仅为 `workflow_dispatch`，该写法在 `origin/main` 已存在。本次未改动该行以避免扩大变更范围。
+- **闭环测试表达式加固（提交 `596a33d`，仅测试代码）**：`审查闭环 3` 中 `TARGET_VERSION`/`TARGET_SHA`/`GITHUB_REPOSITORY` 改为直接从 `validation-preflight` YAML 的 `env` 表达式解析注入，Runner 路由断言改为对 `wf.jobs.candidate['runs-on']` 的真实 GitHub 表达式求值（不再用手写 `evalRunsOn` 函数模拟）。本地 `release-resumable.test.mjs` 13/13 与 eslint 通过。
+- **测试提交 `596a33d` 的普通 CI 记录（run `51800436857`，`plan` 实测 `stability: false, stabilityTargets: []`）**：attempt 1 中 Linux `quick`（job `160142373115`）与 Windows `platform`（job `160142373087`）均成功且 0 个稳定性目标重跑；macOS job `160142373106` 排队 15 分钟（14:34:37Z–14:49:37Z）未分配机器被取消。仅对该 macOS 作业重跑（attempt 2），新 job `160148463116` 排队约 5m03s 后分配到机器（14:55:23Z），全量测试 **4m24s success**（14:59:47Z 完成），Windows 与 Linux 成功结果跨 attempt 原样保留未重跑，run 整体 `conclusion: success`。
+
+### 8.9 复审后 `candidate` 表达式与 job 依赖条件修复
+
+- **复审 P1-1（候选 workflow 表达式语法错误）**：`release-candidate.yml` 步骤 `if` 中 8 处因括号错位出现 `==)` / `==)` 等非法表达式（如 `matrix.target ==) 'mac'`），导致 `push` 触发 GitHub 0-job failure 记录 `51803760460`。全部恢复为合法表达式（如 `env.SHOULD_PACKAGE == 'true' && matrix.target == 'mac'`、`success() && env.SHOULD_PACKAGE == 'true'`、`env.SHOULD_PACKAGE == 'true' && always() && matrix.target == 'mac'`）。
+- **复审 P1-2（正常发版跳过 `candidate`）**：`candidate` 依赖 `[preflight, candidate-restore]`，首次正常发版 `candidate-restore` 因无需恢复而 `skipped`，原 `if: needs.preflight.result == 'success'` 受 GitHub 隐式 `success()` 规则影响导致 `candidate` 被跳过。改为 `if: always() && needs.preflight.result == 'success' && (needs.candidate-restore.result == 'success' || needs.candidate-restore.result == 'skipped')`：显式允许 `success` 或 `skipped`，拒绝 `failure`/`cancelled`；下游 `sign-candidate-manifest` 与 `assemble` 原有判断保持不变。
+- **离线验证**：本机安装 `actionlint 1.7.12` 执行 `actionlint -shellcheck= .github/workflows/*.yml` 通过（退出码 0；不关闭 shellcheck 时仅剩 5 条仓库原有 shellcheck warning，0 条 `[expression]` 错误）。新增 `scripts/verify-workflow-expressions.mjs`（轻量 GitHub 表达式词法/语法解析与条件求值，覆盖全部 7 个 workflow 的 130 处 `if` 与 `${{ }}` 插值），并在 `test/release-resumable.test.mjs` 新增“审查闭环 5”覆盖正常发版、单端复用（Win 或 Mac）、双端复用、`candidate-restore` 为 `failure`/`cancelled` 拒绝四种场景下的 `candidate`/`runs-on`/`SHOULD_PACKAGE`/`sign`/`assemble` 求值结果。本地 84 项治理与平台契约测试全部通过。
+- **普通 CI 记录（提交 `d3bbe0d`，run `51804962392`，`conclusion: success`，无失败自动重试）**：
+  - 推送 `d3bbe0d` 时不再产生 `CreaOne Release Candidate` 的 0-job failure 记录，实证 8 处 workflow 语法错误已全部消除。
+  - `plan` 按既有 `toolchainInputs` 规则（`scripts/stability-fingerprint.mjs` 将 `.github/workflows/*.yml` 列入全部稳定性目标的工具链输入）判定 `full: true` 与 10 个稳定性目标闭包；Linux `quick` 通过（3m57s，job `160156682301`），macOS `platform` 排队约 7s 后分配机器并通过全量+稳定性闭包（9m20s，job `160156682351`），Windows `platform` 通过全量+稳定性闭包（12m07s，job `160156682340`），三端一次全绿。

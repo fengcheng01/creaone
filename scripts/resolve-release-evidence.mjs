@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -17,6 +18,8 @@ import {
 } from './evidence-ledger.mjs';
 import { classifyRunFailure } from './run-failure.mjs';
 import { stabilityTargets } from './stability-evidence.mjs';
+import { selectEvidenceJobId } from './evidence-ledger.mjs';
+import { verifyValidationBundle } from './verify-validation-bundle.mjs';
 import {
   computeReleaseFingerprints,
   computeStabilityTargetFingerprints,
@@ -144,14 +147,21 @@ function githubJson(path) {
   return JSON.parse(gh(['api', path]) || '{}');
 }
 
-function eligibleRuns(workflowRuns, now) {
+function eligibleRuns(workflowRuns, now, allowedPaths = ['.github/workflows/ci.yml']) {
   const oldest = now.getTime() - 14 * 86_400_000;
   return new Map(workflowRuns
     .filter(run => run.status === 'completed' && run.conclusion === 'success'
       && run.head_branch === 'main'
-      && run.path === '.github/workflows/ci.yml'
+      && allowedPaths.includes(run.path)
       && Date.parse(run.created_at) >= oldest)
     .map(run => [Number(run.id), run]));
+}
+
+export function eligibleSourceRuns(workflowRuns, now = new Date()) {
+  return eligibleRuns(workflowRuns, now, [
+    '.github/workflows/ci.yml',
+    '.github/workflows/release-validation.yml',
+  ]);
 }
 
 function runArtifacts(repository, runId) {
@@ -174,7 +184,7 @@ function runJobs(repository, runId) {
   const jobs = [];
   for (let page = 1; page <= 30; page += 1) {
     const payload = githubJson(
-      `repos/${repository}/actions/runs/${runId}/jobs?per_page=100&page=${page}`,
+      `repos/${repository}/actions/runs/${runId}/jobs?per_page=100&page=${page}&filter=latest`,
     );
     const pageJobs = payload.jobs || [];
     jobs.push(...pageJobs);
@@ -184,6 +194,25 @@ function runJobs(repository, runId) {
     }
   }
   throw new Error(`失败作业分页超过安全上限：run ${runId}`);
+}
+
+function runJobsAtAttempt(repository, runId, attempt, cache = new Map()) {
+  const key = `${runId}/${attempt}`;
+  if (cache.has(key)) return cache.get(key);
+  const jobs = [];
+  for (let page = 1; page <= 30; page += 1) {
+    const payload = githubJson(
+      `repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`,
+    );
+    const pageJobs = payload.jobs || [];
+    jobs.push(...pageJobs);
+    const total = Number(payload.total_count);
+    if (pageJobs.length < 100 || (Number.isFinite(total) && jobs.length >= total)) {
+      cache.set(key, jobs);
+      return jobs;
+    }
+  }
+  throw new Error(`来源作业分页超过安全上限：run ${runId} attempt ${attempt}`);
 }
 
 const failedConclusions = new Set([
@@ -233,7 +262,10 @@ export function buildFailureBarriers({
       ]))),
   };
   for (const run of workflowRuns) {
-    if ((run.path && run.path !== '.github/workflows/ci.yml')
+    const knownWorkflow = !run.path
+      || run.path === '.github/workflows/ci.yml'
+      || run.path === '.github/workflows/release-validation.yml';
+    if (!knownWorkflow
       || run.head_branch !== 'main'
       || run.status !== 'completed'
       || !failedConclusions.has(run.conclusion)
@@ -384,12 +416,144 @@ function discoverStabilityArtifacts(
   const seen = new Set();
   for (const run of [...eligible.values()]
     .sort((left, right) => Number(right.id) - Number(left.id))) {
+    if (run.path && run.path !== '.github/workflows/ci.yml') continue;
     const artifacts = cachedRunArtifacts(repository, run.id, artifactCache);
     for (const artifact of artifacts) {
       if (!String(artifact.name || '').startsWith(prefix)) continue;
       if (artifact.expired || !(Date.parse(artifact.expires_at) > now.getTime())) continue;
       if (seen.has(Number(artifact.id))) continue;
       seen.add(Number(artifact.id));
+      discovered.push({ run, artifact, name: artifact.name });
+    }
+  }
+  return discovered;
+}
+
+
+
+function innerSourceRunId(bundleDirectory, sourceName) {
+  try {
+    return JSON.parse(readFileSync(join(bundleDirectory, sourceName), 'utf8')).runId || null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractValidationTargetCandidates({
+  bundleDirectory,
+  bundleManifest,
+  bundleRunId,
+  bundleArtifact,
+  gate,
+  environment,
+  repository,
+  now = new Date(),
+  jobsForRun = null,
+  isBlocked = () => false,
+  barriers = { full: [], targets: {} },
+}) {
+  const results = [];
+  const stabilityGate = bundleManifest?.gates?.find(item => item.id === gate.id);
+  if (!stabilityGate || !Array.isArray(stabilityGate.targets)) return results;
+  const artifact = { ...bundleArtifact, workflow_run: { id: Number(bundleRunId) } };
+  for (const targetRecord of stabilityGate.targets) {
+    const sourceName = `validation-evidence-${gate.id}-${targetRecord.id}.json`;
+    const innerPath = join(bundleDirectory, sourceName);
+    if (!existsSync(innerPath)) continue;
+    try {
+      const bytes = readFileSync(innerPath);
+      const inner = JSON.parse(bytes.toString('utf8'));
+      assert.ok([
+        '.github/workflows/ci.yml',
+        '.github/workflows/release-validation.yml',
+      ].includes(inner.workflow), `目标原始 workflow 不受信任：${gate.id}/${targetRecord.id}`);
+      const innerSha256 = createHash('sha256').update(bytes).digest('hex');
+      verifyStabilityEvidenceManifest({
+        manifest: inner,
+        platform: gate.platform,
+        arch: gate.arch,
+        environment,
+        repository,
+        directory: bundleDirectory,
+        now,
+        expectedTargets: {
+          [targetRecord.id]: {
+            file: targetRecord.file,
+            pattern: targetRecord.pattern,
+            fingerprint: targetRecord.fingerprint,
+          },
+        },
+      });
+      assert.equal(targetRecord.evidenceSha256, innerSha256, `原始来源清单摘要不匹配：${targetRecord.id}`);
+      assert.ok(inner.createdAt && inner.expiresAt, `原始来源时间缺失：${gate.id}/${targetRecord.id}`);
+      if (targetRecord.evidenceCreatedAt) {
+        assert.equal(targetRecord.evidenceCreatedAt, inner.createdAt,
+          `外层清单刷新了原始证据创建时间：${targetRecord.id}`);
+        assert.equal(targetRecord.evidenceExpiresAt, inner.expiresAt,
+          `外层清单刷新了原始证据有效期：${targetRecord.id}`);
+      }
+      let verifiedJobId = Number(targetRecord.jobId);
+      if (typeof jobsForRun === 'function') {
+        verifiedJobId = selectEvidenceJobId({
+          manifest: inner,
+          jobs: jobsForRun(inner.runId, inner.runAttempt),
+          label: `${gate.id}/${targetRecord.id}`,
+        });
+      }
+      assert.ok(Number.isInteger(verifiedJobId) && verifiedJobId > 0, `来源 Job ID 无效：${targetRecord.id}`);
+      assert.equal(Number(targetRecord.jobId), verifiedJobId,
+        `外层验证清单 jobId 与来源作业不一致：${gate.id}/${targetRecord.id}`);
+      const failure = candidateFailureBlocks({
+        runId: inner.runId,
+        runAttempt: inner.runAttempt,
+        barriers,
+        platform: gate.platform,
+        targetIds: [targetRecord.id],
+      });
+      results.push({
+        manifest: {
+          ...inner,
+          sourceArtifact: { id: Number(artifact.id), name: artifact.name },
+          targets: { [targetRecord.id]: inner.targets[targetRecord.id] },
+        },
+        artifact,
+        rootDirectory: bundleDirectory,
+        sourceManifestSha256: innerSha256,
+        sourceBundle: {
+          runId: Number(bundleRunId),
+          runAttempt: Number(bundleManifest.runAttempt || 1),
+          artifact: { id: Number(artifact.id), name: artifact.name },
+          jobId: verifiedJobId,
+          sourceManifestSha256: innerSha256,
+        },
+        selectionJobId: verifiedJobId,
+        blockedTargets: [...new Set([
+          ...failure.targets,
+          ...(isBlocked(inner.sourceSha) || []),
+        ])],
+      });
+    } catch (error) {
+      results.push({
+        manifest: { sourceSha: targetRecord.sourceSha, runId: innerSourceRunId(bundleDirectory, sourceName), targets: {} },
+        artifact,
+        loadError: error.message,
+        blockedTargets: ['__extract_failed__'],
+      });
+    }
+  }
+  return results;
+}
+
+export function discoverValidationArtifacts(
+  repository, workflowRuns, now, artifactCache,
+) {
+  const eligible = eligibleRuns(workflowRuns, now, ['.github/workflows/release-validation.yml']);
+  const discovered = [];
+  for (const run of [...eligible.values()]
+    .sort((left, right) => Number(right.id) - Number(left.id))) {
+    for (const artifact of cachedRunArtifacts(repository, run.id, artifactCache)) {
+      if (!String(artifact.name || '').startsWith('creaone-validation-')) continue;
+      if (artifact.expired || !(Date.parse(artifact.expires_at) > now.getTime())) continue;
       discovered.push({ run, artifact, name: artifact.name });
     }
   }
@@ -467,11 +631,12 @@ function sourceArtifact(artifact) {
   return { id: Number(artifact.id), name: String(artifact.name) };
 }
 
-function findStagedCandidate(candidates, selection, label) {
+export function findStagedCandidate(candidates, selection, label, targetId = null) {
   const expected = sourceArtifact(selection.artifact);
   const matches = candidates.filter(candidate =>
-    candidate.directory && Number(candidate.artifact?.id) === expected.id
-    && candidate.artifact?.name === expected.name);
+    (candidate.directory || candidate.rootDirectory) && Number(candidate.artifact?.id) === expected.id
+    && candidate.artifact?.name === expected.name
+    && (targetId === null || Object.hasOwn(candidate.manifest.targets || {}, targetId)));
   assert.equal(matches.length, 1, `缺少唯一已选稳定性证据源：${label}`);
   const candidate = matches[0];
   assert.equal(Number(candidate.manifest.runId), Number(selection.runId),
@@ -497,7 +662,13 @@ export function stageReusedTargetEvidence({
   const destination = join(resolve(destinationRoot), relative);
   mkdirSync(destination, { recursive: true });
   for (const file of entry.files) {
-    cpSync(join(candidate.directory, file.path), join(destination, file.path));
+    const candidateDir = candidate.directory || candidate.rootDirectory;
+    const fallbackDir = candidate.rootDirectory || candidate.directory;
+    assert.ok(candidateDir && existsSync(candidateDir), `缺少已暂存的来源证据目录：${gateId}/${targetId}`);
+    const primary = join(candidateDir, file.path);
+    const fallback = fallbackDir ? join(fallbackDir, file.path) : null;
+    const source = existsSync(primary) ? primary : (fallback && existsSync(fallback) ? fallback : primary);
+    cpSync(source, join(destination, file.path));
   }
   const manifest = {
     ...candidate.manifest,
@@ -545,6 +716,15 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     const oldest = pageRuns.at(-1)?.created_at;
     if (pageRuns.length < 100 || (oldest && Date.parse(oldest) < oldestReusableRun)) break;
   }
+  for (let page = 1; page <= 10; page += 1) {
+    const payload = githubJson(
+      `repos/${repository}/actions/workflows/release-validation.yml/runs?per_page=100&page=${page}`,
+    );
+    const pageRuns = payload.workflow_runs || [];
+    workflowRuns.push(...pageRuns);
+    const oldest = pageRuns.at(-1)?.created_at;
+    if (pageRuns.length < 100 || (oldest && Date.parse(oldest) < oldestReusableRun)) break;
+  }
   const failureBarriers = buildFailureBarriers({
     workflowRuns,
     releaseSha,
@@ -554,8 +734,10 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     now,
   });
   assertNoBlockingFailures(failureBarriers, { releaseSha });
+  const attemptJobsCache = new Map();
   const candidatesByGate = {};
   const staged = {};
+  const validationBundles = [];
   const stabilityReuseGuardCache = new Map();
   const stabilityReuseBlocked = (sourceSha, platform) => {
     const key = `${sourceSha}/${platform}`;
@@ -572,6 +754,37 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     return stabilityReuseGuardCache.get(key);
   };
   try {
+    const validationArtifactItems = discoverValidationArtifacts(
+      repository, workflowRuns, now, artifactCache,
+    );
+    for (const item of validationArtifactItems) {
+      const temporary = await mkdtemp(join(tmpdir(), 'creaone-validation-source-'));
+      try {
+        gh([
+          'run', 'download', String(item.run.id),
+          '--repo', repository, '--name', item.artifact.name, '--dir', temporary,
+        ]);
+        const outer = JSON.parse(readFileSync(join(temporary, 'validation-manifest.json'), 'utf8'));
+        assert.equal(outer.sha, item.run.head_sha, '验证包冻结 SHA 与来源 run 不一致');
+        assert.equal(Number(outer.runId), Number(item.run.id), '验证包 run ID 与来源 run 不一致');
+        await verifyValidationBundle({
+          directory: temporary,
+          version: outer.version,
+          sha: outer.sha,
+          repository,
+          runId: item.run.id,
+          now,
+        });
+        validationBundles.push({
+          rootDirectory: temporary,
+          run: item.run,
+          artifact: { ...item.artifact, workflow_run: { id: item.run.id } },
+          manifest: outer,
+        });
+      } catch (error) {
+        rmSync(temporary, { recursive: true, force: true });
+      }
+    }
     for (const gate of releaseGates) {
       const environment = gateEnvironment(gate, nodeVersion);
       const candidates = [];
@@ -642,6 +855,23 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
             }
             : { error: loaded.error, artifact: artifactWithRunId });
         }
+        for (const bundle of validationBundles) {
+          const extracted = extractValidationTargetCandidates({
+            bundleDirectory: bundle.rootDirectory,
+            bundleManifest: bundle.manifest,
+            bundleRunId: bundle.run.id,
+            bundleArtifact: { ...bundle.artifact, workflow_run: { id: bundle.run.id } },
+            gate,
+            environment,
+            repository,
+            now,
+            jobsForRun: (sourceRunId, sourceAttempt) =>
+              runJobsAtAttempt(repository, sourceRunId, sourceAttempt, attemptJobsCache),
+            isBlocked: sourceSha => stabilityReuseBlocked(sourceSha, gate.platform),
+            barriers: failureBarriers,
+          });
+          candidates.push(...extracted);
+        }
       }
       candidatesByGate[gate.id] = candidates.filter(item => item.manifest);
       staged[gate.id] = candidates;
@@ -678,7 +908,7 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
       for (const target of Object.values(planned.targets)) {
         if (target.action !== 'reuse') continue;
         const { candidate, artifact } = findStagedCandidate(
-          staged[gate.id], target.selection, `${gate.id}/${target.id}`,
+          staged[gate.id], target.selection, `${gate.id}/${target.id}`, target.id,
         );
         const stagedTarget = stageReusedTargetEvidence({
           destinationRoot: downloadDir,
@@ -692,6 +922,9 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     }
     return plan;
   } finally {
+    for (const bundle of validationBundles) {
+      rmSync(bundle.rootDirectory, { recursive: true, force: true });
+    }
     for (const gate of releaseGates) {
       for (const candidate of staged[gate.id] || []) {
         if (candidate.directory) rmSync(candidate.directory, { recursive: true, force: true });

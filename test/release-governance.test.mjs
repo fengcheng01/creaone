@@ -10,7 +10,7 @@ import { canonicalUpdateManifestPayload } from '../common/update-signature.ts';
 import { planCi } from '../scripts/ci-plan.mjs';
 import { assetNames, createManifest, sha256File } from '../scripts/release-manifest.mjs';
 import {
-  expectedCandidateArtifactName, parseReleaseLookup, verifyCandidateBundle, verifyCandidateRun, verifyReleaseTarget,
+  assertCandidateStageCoverage, expectedCandidateArtifactName, parseReleaseLookup, verifyCandidateBundle, verifyCandidateRun, verifyReleaseTarget,
 } from '../scripts/release-gate.mjs';
 import { macAppDirectory, stageCandidateInput } from '../scripts/release-package-layout.mjs';
 import { validateVersionFiles, validateWorkflowInputs } from '../scripts/release-policy.mjs';
@@ -1352,4 +1352,24 @@ test('稳定性证据按平台目标执行和冻结，夜间仍覆盖全部十�
   assert.match(stabilitySource, /if \(exitCode !== 0\) \{[\s\S]*break;/u);
   assert.match(stabilitySource, /不会|不重试|未自动重跑/u);
   assert.doesNotMatch(stabilitySource, /for \(let retry/u);
+});
+
+
+test('逐目标稳定性证据不依赖整个平台的 stability 计时文件，其他阶段仍必须通过', () => {
+  const stages = ['install', 'typecheck', 'lint', 'test', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify'];
+  const stageReports = ['win32-x64', 'darwin-arm64'].flatMap(platform =>
+    stages.map(stage => ({ platform, stage, status: 'passed' })));
+  assert.doesNotThrow(() => assertCandidateStageCoverage({ stageReports, validationSchemaVersion: 2 }));
+  assert.throws(() => assertCandidateStageCoverage({ stageReports, validationSchemaVersion: 1 }), /缺少 win32\/x64 的 stability/u);
+  assert.doesNotThrow(() => assertCandidateStageCoverage({
+    stageReports: [...stageReports, ...['win32-x64', 'darwin-arm64'].map(platform =>
+      ({ platform, stage: 'stability', status: 'passed' }))],
+    validationSchemaVersion: 1,
+  }));
+  for (const stage of stages) {
+    assert.throws(() => assertCandidateStageCoverage({
+      stageReports: stageReports.filter(item => item.platform !== 'darwin-arm64' || item.stage !== stage),
+      validationSchemaVersion: 2,
+    }), /缺少 darwin\/arm64 的/u);
+  }
 });

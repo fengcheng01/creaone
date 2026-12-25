@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  effectiveContextBudget,
   isMagpieModelProvider,
   resolveModelContextWindow,
   shouldShowMagpie,
@@ -17,10 +18,11 @@ test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow �
     ["GROUP/trae", undefined, 128_000],
     ["group/workbudy", 256_000, 256_000],
     ["group/workbudy", 1_000_000, 1_000_000],
-    ["auto/glm-5.3", undefined, 256_000],
-    ["mimo-v2.6-pro", undefined, 256_000],
+    ["auto/glm-5.3", undefined, 128_000],
+    ["mimo-v2.6-pro", undefined, 1_048_576],
     ["mimo-v2.6-pro", 131_072, 131_072],
-    ["glm-5.4", undefined, 256_000],
+    ["glm-5.4", undefined, 128_000],
+    ["glm-5", undefined, 204_800],
     ["claude-sonnet-4-5", undefined, 200_000],
     ["gemini-2.0-flash", undefined, 128_000],
     ["gemini-1.5-pro", undefined, 128_000],
@@ -37,6 +39,13 @@ test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow �
     assert.equal(feValue, beValue, `模型 ${modelId} (explicit=${explicitWindow}) 前后端不一致`);
     assert.equal(feValue, expected, `模型 ${modelId} 未命中预期上下文窗口`);
   }
+});
+
+test("前端上下文占用与 75% 提醒使用后端实际有效输入预算，旧会话才回退总窗口", () => {
+  assert.equal(effectiveContextBudget({ contextWindow: 1_000_000, contextInputLimit: 800_000 }), 800_000);
+  assert.equal(effectiveContextBudget({ contextWindow: 128_000, contextInputLimit: 119_808 }), 119_808);
+  assert.equal(effectiveContextBudget({ contextWindow: 128_000 }), 128_000);
+  assert.equal(effectiveContextBudget({ contextWindow: 0 }), 0);
 });
 
 test("旧外部会话用可见记录估算，微量占用显示小于 1%，未知窗口保留缺失状态", async () => {

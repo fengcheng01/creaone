@@ -1,0 +1,75 @@
+name: CreaOne Release Governance Recovery
+run-name: Governance Recovery v${{ inputs.version }} product=${{ inputs.product_sha }} gov=${{ inputs.governance_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 待发布版本号（不带 v，与原候选一致）
+        required: true
+        type: string
+      product_sha:
+        description: 原冻结产品 SHA（正式 Tag 与安装包指向，必须不同于治理 SHA）
+        required: true
+        type: string
+      governance_sha:
+        description: 治理恢复提交 SHA（必须已合入 origin/main 且仅修改允许的治理文件）
+        required: true
+        type: string
+      reuse_candidate_run_id:
+        description: 原平台候选 run ID（可选；默认自动定位同产品 SHA 已产出安装包的候选 run）
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-auto-${{ inputs.product_sha }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: 24.14.0
+
+jobs:
+  resume-governance:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release-signing
+    steps:
+      - name: 在检出前校验输入格式与 main 分支
+        shell: bash
+        env:
+          PRODUCT_SHA: ${{ inputs.product_sha }}
+          GOVERNANCE_SHA: ${{ inputs.governance_sha }}
+          TARGET_VERSION: ${{ inputs.version }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_VALUE" = "refs/heads/main" || { echo "治理恢复只能从 main 触发" >&2; exit 1; }
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "product_sha 必须是 40 位小写十六进制" >&2; exit 1; }
+          [[ "$GOVERNANCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "governance_sha 必须是 40 位小写十六进制" >&2; exit 1; }
+          [[ "$TARGET_VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "版本号格式无效" >&2; exit 1; }
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.governance_sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 校验治理白名单 delta、main 可追溯性并恢复末端发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
+          TARGET_VERSION: ${{ inputs.version }}
+          PRODUCT_SHA: ${{ inputs.product_sha }}
+          GOVERNANCE_SHA: ${{ inputs.governance_sha }}
+          REUSE_CANDIDATE_RUN_ID: ${{ inputs.reuse_candidate_run_id }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          node scripts/release-policy.mjs governance-delta \
+            --product "$PRODUCT_SHA" --governance "$GOVERNANCE_SHA" --main-ref origin/main
+          node scripts/release-auto.mjs resume-governance

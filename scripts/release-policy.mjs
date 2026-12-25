@@ -99,6 +99,73 @@ export function verifyExactTag({ root, tag, sha }) {
   return tagSha;
 }
 
+export const GOVERNANCE_RECOVERY_FILES = Object.freeze([
+  '.github/workflows/release-auto.yml',
+  '.github/workflows/release.yml',
+  '.github/workflows/release-governance-recovery.yml',
+  'scripts/build-candidate-report.mjs',
+  'scripts/release-auto.mjs',
+  'scripts/release-draft.mjs',
+  'scripts/release-error.mjs',
+  'scripts/release-gate.mjs',
+  'scripts/release-notes.mjs',
+  'scripts/release-policy.mjs',
+  'scripts/release-timing.mjs',
+  'scripts/verify-online-release.mjs',
+  'scripts/verify-release-manifest.mjs',
+  'scripts/verify-run-attempts.mjs',
+]);
+
+export function isGovernanceRecoveryPath(path) {
+  return GOVERNANCE_RECOVERY_FILES.includes(path)
+    || /^docs\/[^/]+\.md$/u.test(path);
+}
+
+export function verifyGovernanceRecovery({
+  root = process.cwd(),
+  productSha,
+  governanceSha,
+  mainRef = 'origin/main',
+}) {
+  if (!fullCommit.test(productSha) || !fullCommit.test(governanceSha)) {
+    throw new Error('治理恢复要求 productSha 与 governanceSha 均为 40 位小写十六进制提交 ID');
+  }
+  if (productSha === governanceSha) {
+    throw new Error('治理恢复模式要求 governanceSha 与冻结 productSha 不同');
+  }
+  for (const [label, sha] of [['productSha', productSha], ['governanceSha', governanceSha]]) {
+    if (git(root, ['rev-parse', `${sha}^{commit}`]) !== sha) {
+      throw new Error(`${label} 不是可解析的真实提交：${sha}`);
+    }
+  }
+  try {
+    git(root, ['merge-base', '--is-ancestor', governanceSha, mainRef]);
+  } catch {
+    throw new Error(`治理版本 ${governanceSha} 不在受信任分支 ${mainRef} 的可追溯历史中`);
+  }
+  try {
+    git(root, ['merge-base', '--is-ancestor', productSha, governanceSha]);
+  } catch {
+    throw new Error(`冻结产品 ${productSha} 不是治理版本 ${governanceSha} 的祖先`);
+  }
+  const changed = git(root, [
+    'diff', '--name-only', '--no-renames', productSha, governanceSha, '--',
+  ]).split(/\r?\n/u).filter(Boolean);
+  const disallowed = changed.filter(path => !isGovernanceRecoveryPath(path));
+  if (disallowed.length) {
+    throw new Error(
+      `产品/依赖/打包/测试输入发生变化，禁止复用原冻结产品候选，请完整重新验证与打包：${disallowed.join('、')}`,
+    );
+  }
+  return {
+    productSha,
+    governanceSha,
+    mainRef,
+    changedFiles: changed,
+    mode: 'governance-recovery',
+  };
+}
+
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   const values = Object.fromEntries(args.reduce((pairs, value, index) => {
@@ -128,6 +195,18 @@ async function main() {
     console.log(JSON.stringify({ ok: true, tag: values.tag, sha: verifyExactTag({
       root: values.root || process.cwd(), tag: values.tag, sha: values.sha,
     }) }));
+    return;
+  }
+  if (command === 'governance-delta') {
+    console.log(JSON.stringify({
+      ok: true,
+      ...verifyGovernanceRecovery({
+        root: values.root || process.cwd(),
+        productSha: values.product,
+        governanceSha: values.governance,
+        mainRef: values['main-ref'] || 'origin/main',
+      }),
+    }));
     return;
   }
   if (command === 'newer') {

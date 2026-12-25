@@ -104,12 +104,12 @@ export class SessionTitleService {
     await Promise.allSettled([...this.pending]);
   }
 
-  private async summarize(sessionId: string, { prompt, answer = '', fallbackLabel, selection }: SessionTitleRequest) {
+  private async summarize(sessionId: string, { prompt, answer = '', fallbackLabel }: SessionTitleRequest) {
     const { store, publish, signal } = this.options;
     if (!store.isSessionTitleAuto(sessionId)) return;
     let title = '';
     try {
-      title = sanitizeSessionTitle(await this.generate(selection, prompt, answer));
+      title = sanitizeSessionTitle(await this.generate(sessionId, prompt, answer));
     } catch {
       if (signal?.aborted) return;
     }
@@ -140,16 +140,37 @@ export class SessionTitleService {
     if (saved) publish('session_title_updated', event, undefined, eventId);
   }
 
-  private async generate(selection: SessionTitleSelection | undefined, prompt: string, answer: string) {
-    const { models, signal, timeoutMs = titleGenerationTimeoutMs } = this.options;
+  private async generate(sessionId: string, prompt: string, answer: string) {
+    const { store, models, signal, timeoutMs = titleGenerationTimeoutMs } = this.options;
     if (!models) throw new Error('未配置内置模型供应商');
-    const target = models.utility(selection ?? models.select());
-    const { text } = await generateText({
-      model: models.connect(target), maxOutputTokens: 80, maxRetries: 0,
-      abortSignal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(timeoutMs)]),
-      system: '用简短中文描述会话主题，建议不超过 20 个字。只输出标题，不加引号。',
-      prompt: '用户：' + prompt.slice(0, 2000) + '\n助手：' + answer.slice(0, 2000),
-    });
-    return text;
+    const target = models.utility();
+    if (!target) throw new Error('全局辅助模型未配置或不可用');
+    const startedAt = performance.now();
+    try {
+      const result = await generateText({
+        model: models.connect(target), maxOutputTokens: 80, maxRetries: 0,
+        abortSignal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(timeoutMs)]),
+        system: '用简短中文描述会话主题，建议不超过 20 个字。只输出标题，不加引号。',
+        prompt: '用户：' + prompt.slice(0, 2000) + '\n助手：' + answer.slice(0, 2000),
+      });
+      store.recordUtilityUsage({
+        kind: 'session_title', sessionId, workspaceId: null,
+        providerId: target.provider.id, modelId: target.id, route: 'utility', status: 'ok',
+        inputTokens: result.usage?.inputTokens ?? null,
+        outputTokens: result.usage?.outputTokens ?? null,
+        cachedInputTokens: result.usage?.cachedInputTokens ?? null,
+        firstTokenMs: null, latencyMs: performance.now() - startedAt,
+      });
+      return result.text;
+    } catch (error) {
+      store.recordUtilityUsage({
+        kind: 'session_title', sessionId, workspaceId: null,
+        providerId: target.provider.id, modelId: target.id, route: 'utility',
+        status: signal?.aborted ? 'aborted' : 'error',
+        inputTokens: null, outputTokens: null, cachedInputTokens: null,
+        firstTokenMs: null, latencyMs: performance.now() - startedAt,
+      });
+      throw error;
+    }
   }
 }

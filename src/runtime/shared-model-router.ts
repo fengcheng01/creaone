@@ -67,7 +67,8 @@ export class SharedModelRouter {
   private readonly store: Store;
   private readonly host: HostBridge;
   private readonly relay: LocalModelRelay;
-  private readonly modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'>;
+  private readonly modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> &
+    Partial<Pick<Models, 'discoverConnection'>>;
   private readonly harnessVersion?: (id: HarnessId) => string | null | undefined;
   private readonly leases = new Map<string, RelayLease>();
   private readonly leaseIds = new Map<string, string>();
@@ -76,7 +77,8 @@ export class SharedModelRouter {
     store: Store,
     host: HostBridge,
     relay: LocalModelRelay,
-    modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> = new Models(store, host),
+    modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> &
+      Partial<Pick<Models, 'discoverConnection'>> = new Models(store, host),
     options: { harnessVersion?: (id: HarnessId) => string | null | undefined } = {},
   ) {
     this.store = store;
@@ -249,6 +251,8 @@ export class SharedModelRouter {
       baseUrl: string;
       protocol: AgentModelProtocol;
       authMode: AgentModelAuthMode;
+      connectionId?: string;
+      connectionRevision?: string;
     };
   } | null {
     const connection = this.resolveConnection(connectionId);
@@ -303,8 +307,53 @@ export class SharedModelRouter {
         baseUrl: connection.baseUrl,
         protocol: effectiveProtocol,
         authMode: connection.authMode,
+        connectionId: connection.id,
+        connectionRevision: connection.revision,
       },
     };
+  }
+
+  resolveUtilityTarget(connectionId: string, modelId: string) {
+    if (!this.resolveConnection(connectionId)) {
+      return { availability: 'connection_missing' as const, detail: '已选共享连接已删除，请重新选择辅助模型' };
+    }
+    const resolved = this.resolveDirectProvider(connectionId, modelId);
+    if (!resolved) {
+      return {
+        availability: 'connection_unsupported' as const,
+        detail: '该共享连接的协议、认证方式或模型配置不支持辅助模型直连，请重新选择',
+      };
+    }
+    return {
+      availability: 'ready' as const,
+      detail: '已绑定共享连接与具体模型',
+      selection: {
+        id: resolved.modelId,
+        provider: resolved.provider,
+        transport: resolved.transport,
+      },
+    };
+  }
+
+  /** 保存、编辑或手动刷新共享连接时按其真实传输身份更新规格缓存。 */
+  async refreshConnectionSpecs(connectionId: string, signal: AbortSignal): Promise<boolean> {
+    const connection = this.resolveConnection(connectionId);
+    if (!connection || connection.automatic || !this.modelLimits.discoverConnection) return false;
+    const effectiveProtocol = connection.upstreamProtocol;
+    const compatibleAuth =
+      (effectiveProtocol === 'anthropic-messages' && (connection.authMode === 'x-api-key' || connection.authMode === 'bearer'))
+      || (effectiveProtocol === 'openai-chat-completions' && connection.authMode === 'bearer')
+      || (effectiveProtocol === 'openai-responses' && connection.authMode === 'bearer');
+    if (!compatibleAuth) return false;
+    await this.modelLimits.discoverConnection({
+      providerId: connection.providerId,
+      connectionId: connection.id,
+      connectionRevision: connection.revision,
+      protocol: effectiveProtocol,
+      authMode: connection.authMode,
+      baseUrl: connection.baseUrl,
+    }, signal);
+    return true;
   }
 
   /** 预检与派单共用：把角色三态选择解析成可冻结的实际模型来源。 */
@@ -375,7 +424,17 @@ export class SharedModelRouter {
     const connection = this.resolveConnection(connectionId);
     if (!connection) return undefined;
     const provider = this.store.provider(connection.providerId);
-    return this.modelLimits.contextWindow({ id: modelId, provider });
+    return this.modelLimits.contextWindow(connection.automatic ? { id: modelId, provider } : {
+      id: modelId,
+      provider,
+      transport: {
+        baseUrl: connection.baseUrl,
+        protocol: connection.upstreamProtocol,
+        authMode: connection.authMode,
+        connectionId: connection.id,
+        connectionRevision: connection.revision,
+      },
+    });
   }
 
   async issue(
@@ -428,9 +487,21 @@ export class SharedModelRouter {
     });
     this.leases.set(relayLease.id, relayLease);
     this.leaseIds.set(relayLease.token, relayLease.id);
-    const selection = { id: modelId, provider };
-    const contextWindow = this.modelLimits.contextWindow(selection);
-    const maxOutputTokens = this.modelLimits.maxOutputTokens(selection, connection.protocol);
+    const selection = {
+      id: modelId,
+      provider,
+      transport: {
+        baseUrl: connection.baseUrl,
+        protocol: connection.upstreamProtocol,
+        authMode: connection.authMode,
+        connectionId: connection.id,
+        connectionRevision: connection.revision,
+      },
+    };
+    // 自动派生连接与供应商默认发现使用同一份缓存身份；显式共享连接按自身连接身份隔离。
+    const specSelection = connection.automatic ? { id: modelId, provider } : selection;
+    const contextWindow = this.modelLimits.contextWindow(specSelection);
+    const maxOutputTokens = this.modelLimits.maxOutputTokens(specSelection, connection.protocol);
     return {
       baseUrl: relayLease.baseUrl, token: relayLease.token, protocol: relayLease.protocol,
       modelId: relayLease.modelId, identity: relayLease.identity, expiresAt: relayLease.expiresAt,

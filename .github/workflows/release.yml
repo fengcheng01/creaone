@@ -13,8 +13,16 @@ on:
         required: true
         type: string
       sha:
-        description: 候选与正式标签必须完全一致的完整 SHA
+        description: 正式标签与验证证据指向的冻结产品 SHA
         required: true
+        type: string
+      product_sha:
+        description: 候选安装包的产品 SHA（普通发布留空则等于 sha）
+        required: false
+        type: string
+      governance_sha:
+        description: 候选工作流实际运行所用的治理恢复提交 SHA（普通发布留空）
+        required: false
         type: string
       dry_run:
         description: 只核验到签名与资产检查，不创建或公开 Release
@@ -37,6 +45,8 @@ concurrency:
 env:
   NODE_VERSION: 24.14.0
   CANDIDATE_ARTIFACT: creaone-candidate-${{ inputs.version }}-${{ inputs.sha }}
+  PRODUCT_SHA: ${{ inputs.product_sha || inputs.sha }}
+  GOVERNANCE_SHA: ${{ inputs.governance_sha || inputs.sha }}
 
 jobs:
   verify:
@@ -65,16 +75,28 @@ jobs:
           fi
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.governance_sha || inputs.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
       - name: 校验工作流输入后开始读取标签
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOVERNANCE_INPUT: ${{ inputs.governance_sha }}
         run: |
+          set -euo pipefail
           node scripts/release-policy.mjs inputs \
-            --version "$TARGET_VERSION" --sha "$TARGET_SHA" --run-id "$CANDIDATE_RUN_ID"
+            --version "$TARGET_VERSION" --sha "$PRODUCT_SHA" --run-id "$CANDIDATE_RUN_ID"
+          if [[ -n "$GOVERNANCE_INPUT" && "$GOVERNANCE_INPUT" != "$PRODUCT_SHA" ]]; then
+            git fetch --no-tags origin "$GOVERNANCE_SHA"
+            node scripts/release-policy.mjs governance-delta \
+              --product "$PRODUCT_SHA" --governance "$GOVERNANCE_SHA" --main-ref origin/main
+          else
+            test -z "$GOVERNANCE_INPUT" || test "$GOVERNANCE_INPUT" = "$PRODUCT_SHA"
+            test "$GOVERNANCE_SHA" = "$PRODUCT_SHA"
+          fi
       - name: 验证标签精确指向候选 SHA
         if: env.DRY_RUN != 'true'
         env:
@@ -87,6 +109,7 @@ jobs:
       - name: 验证候选工作流成功、产物未过期且 SHA 完全一致
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN_SHA: ${{ inputs.governance_sha || inputs.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -94,7 +117,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN_ID/artifacts?per_page=100" > candidate-artifacts.json
           node scripts/release-gate.mjs candidate-run \
             --run candidate-run.json --artifacts candidate-artifacts.json \
-            --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
+            --version "$TARGET_VERSION" --sha "$PRODUCT_SHA" \
+            --product-sha "$PRODUCT_SHA" --governance-sha "$GOVERNANCE_SHA" \
+            --candidate-run-sha "$CANDIDATE_RUN_SHA" \
             --run-id "$CANDIDATE_RUN_ID" --repository "$GITHUB_REPOSITORY"
           mkdir -p candidate
           gh run download "$CANDIDATE_RUN_ID" --name "$CANDIDATE_ARTIFACT" --dir candidate
@@ -120,7 +145,8 @@ jobs:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
         run: |
           node scripts/release-gate.mjs candidate-bundle \
-            --directory candidate --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
+            --directory candidate --version "$TARGET_VERSION" --sha "$PRODUCT_SHA" \
+            --product-sha "$PRODUCT_SHA" --governance-sha "$GOVERNANCE_SHA" \
             --run-id "$CANDIDATE_RUN_ID" --repository "$GITHUB_REPOSITORY"
 
   sign:
@@ -139,7 +165,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.governance_sha || inputs.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
@@ -166,7 +192,8 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/release-gate.mjs candidate-bundle \
-            --directory release-assets --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
+            --directory release-assets --version "$TARGET_VERSION" --sha "$PRODUCT_SHA" \
+            --product-sha "$PRODUCT_SHA" --governance-sha "$GOVERNANCE_SHA" \
             --run-id "$CANDIDATE_RUN_ID" --repository "$GITHUB_REPOSITORY"
           CREAONE_RELEASE_VERSION="$TARGET_VERSION" CREAONE_RELEASE_TAG="v$TARGET_VERSION" \
             node scripts/release-manifest.mjs release-assets release-notes.md
@@ -197,7 +224,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.governance_sha || inputs.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
@@ -270,3 +297,4 @@ jobs:
           retention-days: 14
           path: release-timing.json
           if-no-files-found: error
+

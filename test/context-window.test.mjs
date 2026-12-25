@@ -69,9 +69,11 @@ test('模型上下文窗口接口：列表解析、group/* 采信发现值、手
   }
   assert.equal(metricsEvent.stats.contextWindow, 320_000);
   assert.equal(metricsEvent.stats.contextWindowSource, 'user');
+  assert.equal(metricsEvent.stats.contextInputLimit, updatedItem.effectiveInputLimit);
   const refreshedSession = (await api('/sessions')).find(s => s.id === session.id);
   assert.equal(refreshedSession.stats.contextWindow, 320_000);
   assert.equal(refreshedSession.stats.contextWindowSource, 'user');
+  assert.equal(refreshedSession.stats.contextInputLimit, updatedItem.effectiveInputLimit);
 
   // 参数校验与不存在资源错误码
   assert.equal((await call('/models/context-windows', 'PUT', { providerId: 'missing', modelId: 'group/test', tokens: 1000 })).json.code, 40401);
@@ -91,4 +93,6 @@ test('模型上下文窗口接口：列表解析、group/* 采信发现值、手
   });
   assert.equal(cleared.tokens, 524_288);
   assert.equal(cleared.source, 'discovered');
+  const clearedSession = (await api('/sessions')).find(s => s.id === session.id);
+  assert.equal(clearedSession.stats.contextInputLimit, cleared.effectiveInputLimit);
 });

@@ -600,18 +600,22 @@ export class AgentLoop {
   }
 
   private async compact(session: Session, history: ReturnType<typeof uncompressedMessages>, compactedBeforeSeq: number,
-    selection: ReturnType<Models['select']>, signal: AbortSignal, autoTurnId?: string): Promise<CompactSessionResult> {
-    const scope = autoTurnId ? { sessionId: session.id, turnId: autoTurnId } : undefined;
-    if (scope) this.usage?.before(scope, 'compaction');
+    _selection: ReturnType<Models['select']>, signal: AbortSignal, autoTurnId?: string): Promise<CompactSessionResult> {
     // 上下文状态只随真实进度报告：开始、完成、失败各一次，不估算进度。
     const status = (state: 'running' | 'completed' | 'failed', extra: { detail?: string; stats?: SessionStats } = {}) =>
       this.publishCompactionStatus(session.id, autoTurnId, state, extra);
     status('running');
+    const utility = this.models.utility();
+    if (!utility) {
+      const message = this.models.resolveUtility?.().detail ?? '尚未选择全局辅助模型';
+      status('failed', { detail: message });
+      throw new ApiError(40910, `无法压缩会话：${message}`);
+    }
     let text: string;
+    const startedAt = performance.now();
     try {
-      ({ text } = await generateText({
-        onStepFinish: ({ usage }) => { if (scope) this.usage?.record(scope, 'compaction', usage); },
-        model: this.models.connect(this.models.utility(selection)), maxOutputTokens: 2048, maxRetries: 0,
+      const result = await generateText({
+        model: this.models.connect(utility), maxOutputTokens: 2048, maxRetries: 0,
         abortSignal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
         system: COMPACTION_SYSTEM_PROMPT,
         prompt: JSON.stringify({
@@ -619,9 +623,25 @@ export class AgentLoop {
             ? redactSensitiveText(session.summaryText) : null,
           新增对话: history.map(({ role, content }) => ({ role, content })),
         }),
-      }));
+      });
+      text = result.text;
       signal.throwIfAborted();
+      this.store.recordUtilityUsage({
+        kind: 'agent_compaction', sessionId: session.id, workspaceId: session.workspaceId,
+        providerId: utility.provider.id, modelId: utility.id, route: 'utility', status: 'ok',
+        inputTokens: result.usage?.inputTokens ?? null,
+        outputTokens: result.usage?.outputTokens ?? null,
+        cachedInputTokens: result.usage?.cachedInputTokens ?? null,
+        firstTokenMs: null, latencyMs: performance.now() - startedAt,
+      });
     } catch (error) {
+      this.store.recordUtilityUsage({
+        kind: 'agent_compaction', sessionId: session.id, workspaceId: session.workspaceId,
+        providerId: utility.provider.id, modelId: utility.id, route: 'utility',
+        status: signal.aborted ? 'aborted' : 'error',
+        inputTokens: null, outputTokens: null, cachedInputTokens: null,
+        firstTokenMs: null, latencyMs: performance.now() - startedAt,
+      });
       status('failed', { detail: apiError(error).message });
       throw error;
     }
@@ -732,6 +752,12 @@ export class AgentLoop {
     let stats = {
       ...session.stats,
       contextWindow: windowResolution?.tokens ?? this.models.contextWindow(selection),
+      ...(windowResolution ? {
+        contextInputLimit: windowResolution.effectiveInputLimit
+          ?? (windowResolution.budgetMode === 'input'
+            ? windowResolution.tokens
+            : windowResolution.maxInputTokens ?? windowResolution.tokens),
+      } : {}),
       ...(windowResolution ? { contextWindowSource: windowResolution.source } : {}),
     };
     let finalized = false;
@@ -759,25 +785,21 @@ export class AgentLoop {
       let cursor = session.compactedBeforeSeq ?? 0;
       let summary = cursor > 0 && session.summaryText ? redactSensitiveText(session.summaryText) : null;
       const retainedHistory = uncompressedMessages(past, cursor);
-      if (session.stats.contextWindow > 0 && session.stats.lastContextTokens / session.stats.contextWindow >= 0.75 && retainedHistory.length >= 4) {
+      const inputLimit = stats.contextInputLimit ?? stats.contextWindow;
+      if (inputLimit > 0 && session.stats.lastContextTokens / inputLimit >= 0.75 && retainedHistory.length >= 4) {
         const compactedBeforeSeq = past.at(-1)!.seq;
         // 后台摘要命中（游标与连接指纹一致）时直接落库，省掉本轮开头的摘要模型往返。
         const cached = this.backgroundSummaries.isEnabled()
           ? this.backgroundSummaries.take(session.id, compactedBeforeSeq, this.backgroundSummaries.versionFor(selection))
           : undefined;
         if (cached) {
-          // 复用后台摘要时按实际请求无条件记账，不用非零 Token 推断调用次数。
           const applied = await this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId);
-          if (this.usage) {
-            this.usage.before(scope, 'compaction');
-            this.usage.record(scope, 'compaction', {
-              inputTokens: cached.inputTokens,
-              outputTokens: cached.outputTokens,
-            });
-          }
           cursor = applied.compactedBeforeSeq;
           summary = applied.summaryText ? redactSensitiveText(applied.summaryText) : null;
-          stats = { ...applied.stats, contextWindow: stats.contextWindow };
+          stats = {
+            ...applied.stats, contextWindow: stats.contextWindow,
+            ...(stats.contextInputLimit !== undefined ? { contextInputLimit: stats.contextInputLimit } : {}),
+          };
         } else {
           // 前台接管这段历史：无论当前开关状态，均无条件取消仍在后台生成的同会话摘要，避免重复摘要。
           this.backgroundSummaries.cancelInFlight(session.id);
@@ -785,7 +807,10 @@ export class AgentLoop {
             const compacted = await this.compact(session, retainedHistory, compactedBeforeSeq, selection, signal, turnId);
             cursor = compacted.compactedBeforeSeq;
             summary = compacted.summaryText ? redactSensitiveText(compacted.summaryText) : null;
-            stats = { ...compacted.stats, contextWindow: stats.contextWindow };
+            stats = {
+              ...compacted.stats, contextWindow: stats.contextWindow,
+              ...(stats.contextInputLimit !== undefined ? { contextInputLimit: stats.contextInputLimit } : {}),
+            };
           } catch {
             // 摘要模型暂不可用时保留原对话，仍可尝试继续本轮请求。
             signal.throwIfAborted();
@@ -835,24 +860,32 @@ export class AgentLoop {
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
       const contextWindow = stats.contextWindow;
       if (contextWindow > 0) {
+        const budgetMode = windowResolution?.budgetMode ?? 'total';
+        const maxInputTokens = windowResolution?.maxInputTokens
+          ?? (budgetMode === 'input' ? contextWindow : undefined);
         const systemCost = estimateTokens(system);
         const currentCost = estimateTokens(promptText) + imageAttachments.length * 1024;
         const handoffCost = handoffPrefix ? estimateTokens(handoffPrefix) : 0;
         const originalMaxOutputTokens = maxOutputTokens;
-        const outputReserve = Math.min(originalMaxOutputTokens ?? 8_192, Math.max(256, Math.floor(contextWindow * 0.2)));
+        const outputReserve = budgetMode === 'total'
+          ? Math.min(originalMaxOutputTokens ?? 8_192, Math.max(256, Math.floor(contextWindow * 0.2)))
+          : 0;
+        const inputCapacity = budgetMode === 'total'
+          ? Math.min(contextWindow - outputReserve, maxInputTokens ?? contextWindow)
+          : contextWindow;
         const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
-        const toolBudget = contextWindow - systemCost - currentCost - handoffCost - outputReserve - summaryCost;
+        const toolBudget = inputCapacity - systemCost - currentCost - handoffCost - summaryCost;
         tools = fitToolsToBudget(tools, toolBudget);
         const toolCost = toolDefinitionCost(tools);
-        const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + outputReserve + summaryCost;
-        if (mandatoryCost > contextWindow) {
-          throw new ApiError(40901, `目标模型上下文不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，窗口为 ${contextWindow}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
+        const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + summaryCost;
+        if (mandatoryCost > inputCapacity) {
+          throw new ApiError(40901, `目标模型输入预算不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，输入上限为 ${inputCapacity}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
         }
         // 未声明上限的大窗口模型保留上游默认值，避免硬截断至 2048；已声明上限或窗口吃紧时限制在预留额度内。
-        if (originalMaxOutputTokens !== undefined || contextWindow <= 16_384) {
+        if (budgetMode === 'total' && (originalMaxOutputTokens !== undefined || contextWindow <= 16_384)) {
           maxOutputTokens = outputReserve;
         }
-        const historyBudget = contextWindow - mandatoryCost;
+        const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
       }
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
@@ -917,7 +950,11 @@ export class AgentLoop {
               const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
               return sum + estimateTokens(raw ?? '');
             }, estimateTokens(system));
-            const threshold = Math.floor(contextWindow * 0.92);
+            const threshold = Math.floor((
+              windowResolution?.budgetMode === 'input'
+                ? contextWindow
+                : Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow)
+            ) * 0.92);
             if (estimateMessageTokens() > threshold) {
               for (let i = 1; i < messages.length - 4; i++) {
                 const msg = messages[i];
@@ -1220,7 +1257,8 @@ export class AgentLoop {
       if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
-      if (stats.contextWindow > 0 && stats.lastContextTokens / stats.contextWindow >= 0.75) {
+      const scheduledInputLimit = stats.contextInputLimit ?? stats.contextWindow;
+      if (scheduledInputLimit > 0 && stats.lastContextTokens / scheduledInputLimit >= 0.75) {
         this.backgroundSummaries.maybeSchedule(sessionId, selection);
       }
       if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {

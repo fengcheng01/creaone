@@ -9,9 +9,28 @@ import {
 } from './stability-evidence.mjs';
 import { verifyManifest } from './verify-release-manifest.mjs';
 import { verifyValidationManifest } from './verify-release-validation.mjs';
+import { verifyValidationBundle } from './verify-validation-bundle.mjs';
+import { conciseError } from './release-error.mjs';
 import compatibility from '../release-compatibility.json' with { type: 'json' };
 
 const fullSha = /^[a-f0-9]{40}$/u;
+
+// Schema 2 uses individually verified stability target reports and their source
+// manifests. A single platform-wide timing report is not authoritative when
+// targets come from different runs or attempts.
+export function assertCandidateStageCoverage({ stageReports, validationSchemaVersion }) {
+  const requiredStages = [
+    'install', 'typecheck', 'lint', 'test', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify',
+    ...(validationSchemaVersion === 2 ? [] : ['stability']),
+  ];
+  for (const [platform, arch] of [['win32', 'x64'], ['darwin', 'arm64']]) {
+    for (const stage of requiredStages) {
+      assert.ok(stageReports.some(report => report.platform === `${platform}-${arch}`
+        && report.stage === stage && report.status === 'passed'),
+      `缺少 ${platform}/${arch} 的 ${stage} 验收记录`);
+    }
+  }
+}
 
 export function expectedCandidateArtifactName(version, sha) {
   return `creaone-candidate-${version}-${sha}`;
@@ -21,6 +40,8 @@ export async function verifyCandidateBundle({
   directory,
   version,
   sha,
+  productSha = sha,
+  governanceSha = null,
   runId,
   repository,
   publicKeyPem,
@@ -34,7 +55,7 @@ export async function verifyCandidateBundle({
   assert.equal(report.kind, 'creaone-release-candidate', '候选报告类型不符');
   assert.equal(report.status, 'accepted', '候选未处于 accepted 状态');
   assert.equal(report.version, version, '候选版本与请求不一致');
-  assert.equal(report.sha, sha, '候选 SHA 与请求不一致');
+  assert.equal(report.sha, productSha, '候选 SHA 与请求不一致');
   assert.equal(String(report.runId), String(runId), '候选 run ID 与请求不一致');
   assert.equal(report.workflow, '.github/workflows/release-candidate.yml', '候选不是由候选预检工作流生成');
   assert.equal(report.repository, repository, '候选仓库不符');
@@ -43,16 +64,35 @@ export async function verifyCandidateBundle({
   assert.ok(report.validation && typeof report.validation === 'object', '候选缺少发布前验证证据');
   const validationManifest = JSON.parse(await readFile(
     join(directory, 'evidence', 'validation-manifest.json'), 'utf8'));
+  if (validationManifest.schemaVersion === 2) {
+    await verifyValidationBundle({
+      directory: directory,
+      manifestPath: join(directory, 'evidence', 'validation-manifest.json'),
+      filesDirectory: join(directory, 'evidence', 'validation'),
+      version,
+      sha: productSha,
+      repository,
+      runId: report.validation.runId,
+      now,
+    }).catch(error => {
+      throw new Error(`候选验证证据包交叉校验失败：${error.message}`, { cause: error });
+    });
+  }
   verifyValidationManifest({
     manifest: validationManifest,
     version,
-    sha,
+    sha: productSha,
     repository,
     runId: report.validation.runId,
   });
   assert.equal(Number(report.validation.runAttempt), validationManifest.runAttempt,
     '候选验证证据 attempt 不一致');
   assert.equal(report.validation.runUrl, validationManifest.runUrl, '候选验证证据 URL 不一致');
+  if (governanceSha && governanceSha !== productSha) {
+    assert.equal(report.delivery?.productSha, productSha, '候选 delivery.productSha 不一致');
+    assert.equal(report.delivery?.governanceSha, governanceSha, '候选 delivery.governanceSha 不一致');
+    assert.equal(report.delivery?.mode, 'governance-recovery', '候选 delivery.mode 不符');
+  }
   assert.deepEqual(report.validation.requiredJobs, validationManifest.requiredJobs,
     '候选验证证据作业清单不一致');
   if (validationManifest.files) {
@@ -190,19 +230,22 @@ export function verifyCandidateRun({
   artifacts,
   version,
   sha,
+  productSha = sha,
+  governanceSha = sha,
+  expectedCandidateSha = sha,
   runId,
   repository,
   now = new Date(),
 }) {
   assert.equal(String(run.id), String(runId), 'API 返回的 run ID 不一致');
-  assert.equal(run.head_sha, sha, '候选 run 的 SHA 与请求不一致');
+  assert.equal(run.head_sha, expectedCandidateSha, '候选 run 的构建 SHA 与请求不一致');
   assert.equal(run.head_branch, 'main', '候选 run 不是从 main 触发');
   assert.equal(run.path, '.github/workflows/release-candidate.yml', '候选 run 不是 release-candidate 工作流');
   assert.equal(run.event, 'workflow_dispatch', '候选 run 不是人工触发');
   assert.equal(run.status, 'completed', '候选 run 尚未完成');
   assert.equal(run.conclusion, 'success', '候选 run 未成功');
   assert.equal(run.head_repository?.full_name, repository, '候选 run 仓库不符');
-  const artifactName = expectedCandidateArtifactName(version, sha);
+  const artifactName = expectedCandidateArtifactName(version, productSha);
   const artifact = artifacts.artifacts?.find(item => item.name === artifactName);
   assert.ok(artifact, `候选 run 中缺少不可变产物 ${artifactName}`);
   assert.equal(artifact.expired, false, '候选产物已过期，必须重新生成候选');
@@ -237,6 +280,8 @@ async function main() {
       directory: resolve(values.directory),
       version: values.version,
       sha: values.sha,
+      productSha: values['product-sha'] || values.sha,
+      governanceSha: values['governance-sha'] || null,
       runId: values['run-id'],
       repository: values.repository || process.env.GITHUB_REPOSITORY,
       publicKeyPem: process.env.CREAONE_UPDATE_PUBLIC_KEY,
@@ -250,6 +295,9 @@ async function main() {
       artifacts: JSON.parse(await readFile(values.artifacts, 'utf8')),
       version: values.version,
       sha: values.sha,
+      productSha: values['product-sha'] || values.sha,
+      governanceSha: values['governance-sha'] || null,
+      expectedCandidateSha: values['candidate-run-sha'] || values['governance-sha'] || values.sha,
       runId: values['run-id'],
       repository: values.repository || process.env.GITHUB_REPOSITORY,
     });
@@ -268,4 +316,9 @@ async function main() {
   throw new Error('用法：release-gate.mjs <candidate-bundle|candidate-run|release-target> ...');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(conciseError(error));
+    process.exitCode = 1;
+  });
+}

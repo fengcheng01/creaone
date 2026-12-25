@@ -436,6 +436,7 @@ export function selectReusableStabilityTargets({
     for (const candidate of candidates) {
       const manifest = candidate.manifest || candidate;
       try {
+        if (candidate.loadError) throw new Error(candidate.loadError);
         assert.match(String(candidate.artifact?.id), positiveInteger,
           `稳定性目标 ${id} 证据缺少真实 artifact ID`);
         const blocked = candidate.blockedTargets instanceof Set
@@ -443,9 +444,27 @@ export function selectReusableStabilityTargets({
           : candidate.blockedTargets?.includes?.(id) === true;
         assert.equal(blocked, false,
           `存在失败 CI 记录或来源 SHA 变更阻断，禁止复用旧稳定性证据：${id}`);
-        assert.equal(candidate.artifact?.name, stabilityEvidenceArtifactName(
-          platform, arch, manifest.runId, manifest.runAttempt,
-        ), `稳定性目标 ${id} artifact 名称与来源不一致`);
+        const bundle = candidate.sourceBundle;
+        if (bundle) {
+          assert.ok([
+            '.github/workflows/ci.yml',
+            '.github/workflows/release-validation.yml',
+          ].includes(manifest.workflow), `稳定性目标 ${id} 原始 workflow 不受信任`);
+          assert.equal(candidate.artifact?.id, bundle.artifact?.id,
+            `稳定性目标 ${id} artifact 与来源验证包不一致`);
+          assert.equal(candidate.artifact?.name, bundle.artifact?.name,
+            `稳定性目标 ${id} artifact 名称与来源验证包不一致`);
+          assert.match(String(bundle.sourceManifestSha256 || ''), digest,
+            `稳定性目标 ${id} 原始清单摘要无效`);
+          assert.equal(candidate.sourceManifestSha256, bundle.sourceManifestSha256,
+            `稳定性目标 ${id} 原始清单摘要与来源记录不一致`);
+          assert.match(String(bundle.jobId ?? ''), positiveInteger,
+            `稳定性目标 ${id} 缺少已核验的来源 Job ID`);
+        } else {
+          assert.equal(candidate.artifact?.name, stabilityEvidenceArtifactName(
+            platform, arch, manifest.runId, manifest.runAttempt,
+          ), `稳定性目标 ${id} artifact 名称与来源不一致`);
+        }
         verifyStabilityEvidenceManifest({
           manifest,
           platform,
@@ -472,8 +491,21 @@ export function selectReusableStabilityTargets({
           targetId: id,
           runId: manifest.runId,
           runAttempt: manifest.runAttempt,
+          jobId: bundle ? Number(bundle.jobId) : Number(manifest.jobId || 0) || null,
           workflow: manifest.workflow,
           artifact: candidate.artifact || null,
+          ...(bundle ? {
+            sourceBundle: {
+              runId: Number(bundle.runId),
+              runAttempt: Number(bundle.runAttempt),
+              artifact: {
+                id: Number(bundle.artifact.id),
+                name: String(bundle.artifact.name),
+              },
+              jobId: Number(bundle.jobId),
+              sourceManifestSha256: bundle.sourceManifestSha256,
+            },
+          } : {}),
         });
       } catch (error) {
         rejected.push({
@@ -511,6 +543,32 @@ export function stabilityEvidenceArtifactName(platform, arch, runId, runAttempt)
   assert.match(String(runId), positiveInteger, '稳定性证据 artifact 需要 run ID');
   assert.match(String(runAttempt), positiveInteger, '稳定性证据 artifact 需要 attempt');
   return `${stabilityEvidenceArtifactPrefix(platform, arch)}${runId}-${runAttempt}`;
+}
+
+export function jobMatchesManifest(job, manifest) {
+  const name = String(job?.name || '');
+  const jobKey = String(manifest?.jobKey || '');
+  if (!jobKey || !name) return false;
+  if (name === jobKey) return true;
+  return name.startsWith(`${jobKey} (`)
+    && name.includes(`${manifest.platform}-${manifest.arch}`);
+}
+
+export function selectEvidenceJobId({ manifest, jobs, label }) {
+  assert.ok(Array.isArray(jobs), `无法读取验证证据来源作业：${label}`);
+  const matches = jobs.filter(job => jobMatchesManifest(job, manifest));
+  assert.ok(matches.length > 0,
+    `缺少验证证据来源作业：${label}（run ${manifest.runId}，attempt ${manifest.runAttempt}，jobKey ${manifest.jobKey}）`);
+  assert.equal(matches.length, 1,
+    `验证证据来源作业不唯一：${label}（run ${manifest.runId}，attempt ${manifest.runAttempt}，jobKey ${manifest.jobKey}）`);
+  const job = matches[0];
+  if (manifest.jobId !== null && manifest.jobId !== undefined) {
+    assert.equal(Number(job.id), Number(manifest.jobId),
+      `验证证据作业 ID 与来源不一致：${label}`);
+  }
+  assert.equal(job.status, 'completed', `验证证据来源作业未完成：${label}`);
+  assert.equal(job.conclusion, 'success', `验证证据来源作业未通过：${label}`);
+  return Number(job.id);
 }
 
 async function main() {

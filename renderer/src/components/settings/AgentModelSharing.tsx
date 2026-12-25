@@ -169,11 +169,13 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
     }
     setSaving(true);
     try {
-      await apiClient.saveAgentModelConnection(input, editingId || undefined);
+      const saved = await apiClient.saveAgentModelConnection(input, editingId || undefined);
       if (savedId) setTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== savedId)));
       resetForm();
       await load();
       pushToast("Agent 模型连接已保存", "info");
+      // 保存后按连接自身的协议、地址和认证更新规格缓存；失败不阻止连接保存。
+      void apiClient.discoverAgentModelConnection(saved.id).catch(() => undefined);
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "保存模型连接失败", "error");
     } finally {

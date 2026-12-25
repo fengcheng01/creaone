@@ -55,7 +55,7 @@ export const MODEL_PROVIDER_PRESETS: ModelProviderPreset[] = [
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
     models: ["glm-4-plus", "glm-4-flash", "glm-4-long"],
     tag: "国内",
-    hint: "智谱开放平台通用 API 地址；glm-4-flash 适合设为辅助小模型"
+    hint: "智谱开放平台通用 API 地址；可在「模型服务」顶部为全局辅助模型选择具体型号"
   },
   {
     id: "zhipu-coding",
@@ -115,7 +115,7 @@ export const MODEL_PROVIDER_PRESETS: ModelProviderPreset[] = [
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     models: ["qwen-max", "qwen-plus", "qwen-turbo"],
     tag: "国内",
-    hint: "北京地域默认兼容端点；qwen-turbo 速度快成本低，适合做辅助小模型"
+    hint: "北京地域默认兼容端点；可在「模型服务」顶部为全局辅助模型选择具体型号"
   },
   {
     id: "volcengine-ark",

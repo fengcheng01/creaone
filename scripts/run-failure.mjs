@@ -13,6 +13,18 @@ export function classifyRunFailure(run) {
     };
   }
   if (failedJobs.every(job => job.conclusion === 'cancelled')) {
+    const unassigned = failedJobs.every(job =>
+      (!job.runner_id || Number(job.runner_id) === 0 || !job.runner_name)
+      && (!Array.isArray(job.steps) || job.steps.length === 0));
+    if (unassigned) {
+      return {
+        kind: 'infrastructure',
+        runnerUnassigned: true,
+        reason: 'Runner 未获分配或容量不足（无 runner_id 且无执行步骤）',
+        failedJobs: failedJobs.map(job => job.name),
+        failedSteps: [],
+      };
+    }
     return {
       kind: 'infrastructure',
       reason: '作业被取消或 Runner 未获分配',

@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  jobMatchesManifest,
+  selectEvidenceJobId,
   verifyEvidenceManifest,
   verifyStabilityEvidenceManifest,
 } from './evidence-ledger.mjs';
+import { conciseError } from './release-error.mjs';
 import { releaseGates } from './resolve-release-evidence.mjs';
 import { stabilityTargets } from './stability-evidence.mjs';
+import { verifyValidationBundle } from './verify-validation-bundle.mjs';
 
 function options(argv) {
   return Object.fromEntries(argv.reduce((pairs, value, index, all) => {
@@ -55,6 +60,18 @@ function selectedArtifactBinding(manifest, selection, label) {
     `复用证据 artifact 名称不一致：${label}`);
 }
 
+export { jobMatchesManifest, selectEvidenceJobId };
+
+function resolveManifestJobId({ manifest, jobsForRun, label }) {
+  if (typeof jobsForRun === 'function') {
+    const jobs = jobsForRun(manifest.runId, manifest.runAttempt);
+    return selectEvidenceJobId({ manifest, jobs, label });
+  }
+  assert.match(String(manifest.jobId ?? ''), /^[1-9]\d*$/u,
+    `验证证据缺少真实作业 ID：${label}`);
+  return Number(manifest.jobId);
+}
+
 export async function finalizeValidationEvidence({
   plan,
   newRoot,
@@ -66,6 +83,7 @@ export async function finalizeValidationEvidence({
   repository,
   runId,
   runAttempt,
+  jobsForRun = null,
   now = new Date(),
 }) {
   assert.equal(plan.releaseSha, sha, '证据计划的 release SHA 与冻结 SHA 不一致');
@@ -172,6 +190,7 @@ export async function finalizeValidationEvidence({
       } else {
         assert.equal(manifest.sourceSha, sha, `新证据不是由冻结 SHA 执行：${definition.id}`);
       }
+      const jobId = resolveManifestJobId({ manifest, jobsForRun, label: definition.id });
       recordFiles(definition.id, null, directory, manifest.files);
       recordSourceManifest(definition.id, null, path, sha256(path));
       gates.push({
@@ -189,7 +208,9 @@ export async function finalizeValidationEvidence({
         runId: manifest.runId,
         runAttempt: manifest.runAttempt,
         jobKey: manifest.jobKey,
-        jobId: manifest.jobId,
+        jobId,
+        evidenceCreatedAt: manifest.createdAt,
+        evidenceExpiresAt: manifest.expiresAt,
         evidenceSha256: sha256(path),
       });
       continue;
@@ -249,6 +270,11 @@ export async function finalizeValidationEvidence({
         assert.equal(manifest.sourceSha, sha,
           `新稳定性证据不是由冻结 SHA 执行：${definition.id}/${target.id}`);
       }
+      const jobId = resolveManifestJobId({
+        manifest,
+        jobsForRun,
+        label: `${definition.id}/${target.id}`,
+      });
       recordFiles(definition.id, target.id, directory, entry.files);
       recordSourceManifest(definition.id, target.id, path, sha256(path));
       targetRecords.push({
@@ -265,7 +291,9 @@ export async function finalizeValidationEvidence({
         runId: manifest.runId,
         runAttempt: manifest.runAttempt,
         jobKey: manifest.jobKey,
-        jobId: manifest.jobId,
+        jobId,
+        evidenceCreatedAt: manifest.createdAt,
+        evidenceExpiresAt: manifest.expiresAt,
         evidenceSha256: sha256(path),
       });
     }
@@ -286,18 +314,22 @@ export async function finalizeValidationEvidence({
   for (const gate of gates) {
     if (gate.targets) {
       for (const target of gate.targets) {
+        assert.match(String(target.jobId ?? ''), /^[1-9]\d*$/u,
+          `稳定性目标缺少真实作业 ID：${gate.id}/${target.id}`);
         requiredJobs.push({
           name: `${gate.id}:${target.id}`,
-          id: target.jobId || `source-${target.runId}`,
+          id: Number(target.jobId),
           attempt: target.runAttempt,
           status: 'completed',
           conclusion: 'success',
         });
       }
     } else {
+      assert.match(String(gate.jobId ?? ''), /^[1-9]\d*$/u,
+        `验证门禁缺少真实作业 ID：${gate.id}`);
       requiredJobs.push({
         name: gate.id,
-        id: gate.jobId || `source-${gate.runId}`,
+        id: Number(gate.jobId),
         attempt: gate.runAttempt,
         status: 'completed',
         conclusion: 'success',
@@ -325,12 +357,65 @@ export async function finalizeValidationEvidence({
     },
   };
   mkdirSync(output, { recursive: true });
-  writeFileSync(join(output, 'validation-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  const manifestPath = join(output, 'validation-manifest.json');
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  try {
+    await verifyValidationBundle({
+      directory: output,
+      version,
+      sha,
+      repository,
+      runId: Number(runId),
+      jobsForRun,
+      now,
+    });
+  } catch (error) {
+    rmSync(manifestPath, { force: true });
+    throw new Error(`验证证据自检失败，禁止上传不合格证据：${error.message}`, { cause: error });
+  }
   return manifest;
+}
+
+function githubJobsForRun(repository) {
+  assert.match(String(repository), /^[^/\s]+\/[^/\s]+$/u, '验证证据仓库格式无效');
+  const cache = new Map();
+  return (runId, attempt) => {
+    assert.match(String(runId), /^[1-9]\d*$/u, '证据来源 run ID 无效');
+    assert.match(String(attempt), /^[1-9]\d*$/u, '证据来源 run attempt 无效');
+    const key = `${runId}/${attempt}`;
+    if (cache.has(key)) return cache.get(key);
+    const jobs = [];
+    for (let page = 1; page <= 30; page += 1) {
+      let output;
+      try {
+        output = execFileSync('gh', [
+          'api',
+          `repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`,
+        ], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          maxBuffer: 32 * 1024 * 1024,
+        });
+      } catch (error) {
+        const detail = String(error?.stderr || error?.message || error).trim();
+        throw new Error(
+          `无法读取验证证据来源作业（${repository} run ${runId} attempt ${attempt}）：${detail}`,
+        );
+      }
+      const payload = JSON.parse(output || '{}');
+      const pageJobs = payload.jobs || [];
+      jobs.push(...pageJobs);
+      const total = Number(payload.total_count);
+      if (pageJobs.length < 100 || (Number.isFinite(total) && jobs.length >= total)) break;
+    }
+    cache.set(key, jobs);
+    return jobs;
+  };
 }
 
 async function main() {
   const values = options(process.argv.slice(2));
+  const repository = values.repository || process.env.GITHUB_REPOSITORY;
   const manifest = await finalizeValidationEvidence({
     plan: JSON.parse(readFileSync(values.plan, 'utf8')),
     newRoot: resolve(values['new-root']),
@@ -339,9 +424,10 @@ async function main() {
     attemptAudit: JSON.parse(readFileSync(values['attempt-audit'], 'utf8')),
     version: values.version,
     sha: values.sha,
-    repository: values.repository || process.env.GITHUB_REPOSITORY,
+    repository,
     runId: values['run-id'],
     runAttempt: values['run-attempt'],
+    jobsForRun: githubJobsForRun(repository),
   });
   console.log(JSON.stringify({
     ok: true,
@@ -351,4 +437,13 @@ async function main() {
   }));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+async function cli() {
+  try {
+    await main();
+  } catch (error) {
+    console.error(conciseError(error));
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await cli();

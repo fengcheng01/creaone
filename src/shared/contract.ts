@@ -1,15 +1,29 @@
 import { z } from 'zod';
 import { normalizeShortcut } from './shortcuts.ts';
 import type { DagWorkflowRun } from './workflow-dag.ts';
+import {
+  FALLBACK_CONTEXT_WINDOW,
+  MAX_CONTEXT_WINDOW_TOKENS,
+  type ContextWindowSource,
+  type ContextWindowResolution,
+  type ModelConnectionMetadata,
+  type RoutingCapacityConfidence,
+} from '../../common/model-specs.ts';
 
 export * from './shortcuts.ts';
+export {
+  MODEL_SPEC_LIBRARY_VERSION, OFFICIAL_MODEL_SPECS, OFFICIAL_MODEL_SPECS_VERIFIED_AT,
+  MAX_CONTEXT_WINDOW_TOKENS, FALLBACK_CONTEXT_WINDOW,
+} from '../../common/model-specs.ts';
+export type {
+  ContextBudgetMode, ContextWindowResolution, ContextWindowSource, ModelConnectionMetadata,
+  OfficialModelSpec, ResolveContextWindowInput, RoutingCapacityConfidence,
+} from '../../common/model-specs.ts';
 
 export const VERSION = '1.3.30';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
-export const DEFAULT_CONTEXT_WINDOW = 128000;
-/** 允许设置的模型上下文窗口上限（正安全整数约束） */
-export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
+export const DEFAULT_CONTEXT_WINDOW = FALLBACK_CONTEXT_WINDOW;
 
 const label = z.string().trim().min(1).max(256);
 const content = z.string().min(1).max(1_000_000);
@@ -471,7 +485,12 @@ export interface MagpieModelItem {
   label: string;
   ownedBy: string;
   isRoutingGroup: boolean;
+  routingKind?: 'model' | 'auto' | 'group';
   contextWindow?: number;
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  theoreticalMaxContextWindow?: number;
+  routingCapacityConfidence?: RoutingCapacityConfidence;
 }
 
 /** Magpie 本地网关探测响应（接口组 14） */
@@ -1352,6 +1371,12 @@ export const setModelContextWindowSchema = z.strictObject({
   providerId: id, modelId: label, tokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),
 });
 
+export const utilityModelTargetSchema = z.strictObject({
+  providerId: id,
+  modelId: label,
+  connectionId: id.optional(),
+});
+
 const movePath = z.string().min(1).max(4096);
 const moveDigest = z.string().regex(/^[a-f0-9]{64}$/u);
 /** 可按任务加载的工具组：都是 CreaOne 自己提供的可选插件；编码基础属于核心能力，不在此列。 */
@@ -1571,6 +1596,7 @@ export const schemas = {
   approval: z.object({ decision, reason: z.string().max(4096).optional() }),
   revert: z.object({ force: z.boolean().optional() }),
   provider,
+  utilityModel: utilityModelTargetSchema,
   modelReasoning: modelReasoningUpdateSchema,
   modelTest: z.object({ modelId: label.optional() }),
   modelDiscover: z.object({ providerId: id.optional(), apiType: apiType.optional(), baseUrl: baseUrl.optional(), apiKey })
@@ -1784,6 +1810,7 @@ export interface SessionThroughputStats {
 }
 
 export interface SessionStats extends HarnessContextStats {
+  contextInputLimit?: number;
   otherContexts?: Record<string, HarnessContextStats>;
   usageEstimated?: boolean;
   cacheReported?: boolean;
@@ -1966,32 +1993,13 @@ export interface ModelDiscoverItem {
   displayName: string;
   ownedBy?: string;
   isRoutingGroup?: boolean;
+  routingKind?: 'model' | 'auto' | 'group';
   contextWindow?: number;
+  maxInputTokens?: number;
   maxOutputTokens?: number;
-}
-
-/** 模型上下文窗口解析来源（优先级：user > discovered > provider > builtin > fallback） */
-export type ContextWindowSource = 'user' | 'discovered' | 'provider' | 'builtin' | 'fallback';
-
-/** 上下文窗口解析结果（含中文可读来源说明；conflict 仅保留契约位） */
-export interface ContextWindowResolution {
-  tokens: number;
-  source: ContextWindowSource;
-  /** 中文可读来源，直接用于 tooltip：用户手动覆盖 / 接口发现（/v1/models）/ 供应商默认配置 / 内置规则：… / 默认估算（未知模型 128K） */
-  detail: string;
-  /** 仅当内置规则与发现值不一致时出现（新优先级下发现值已优先，通常不出现） */
-  conflict?: { tokens: number; source: Exclude<ContextWindowSource, 'user' | 'builtin'> };
-}
-
-/** 上下文窗口解析输入（用户覆盖 > 接口发现 > 供应商默认 > 内置规则 > 默认估算） */
-export interface ResolveContextWindowInput {
-  modelId: string;
-  /** 单模型用户手动覆盖（最高优先级） */
-  userOverride?: number;
-  /** 供应商默认覆盖（providerId::*） */
-  providerDefault?: number;
-  /** /v1/models 接口发现上报值 */
-  discovered?: number;
+  theoreticalMaxContextWindow?: number;
+  routingCapacityConfidence?: RoutingCapacityConfidence;
+  metadata?: ModelConnectionMetadata;
 }
 
 /** 单个模型上下文窗口解析条目（GET / PUT /api/v1/models/context-windows） */
@@ -2010,6 +2018,39 @@ export interface SetModelContextWindowInput {
   providerId: string;
   modelId: string;
   tokens: number;
+}
+
+export interface UtilityModelTarget {
+  providerId: string;
+  modelId: string;
+  connectionId?: string;
+}
+
+export type UtilityModelAvailability =
+  | 'ready'
+  | 'unconfigured'
+  | 'provider_missing'
+  | 'model_missing'
+  | 'connection_missing'
+  | 'connection_unsupported'
+  | 'credential_missing'
+  | 'credential_unreadable';
+
+export interface UtilityModelCandidate {
+  target: UtilityModelTarget;
+  providerName: string;
+  connectionName?: string;
+  kind: 'provider' | 'shared';
+  context: ContextWindowResolution;
+}
+
+export interface UtilityModelState {
+  selection: UtilityModelTarget | null;
+  availability: UtilityModelAvailability;
+  detail: string;
+  providerName?: string;
+  modelId?: string;
+  candidates: UtilityModelCandidate[];
 }
 
 export interface Plugin {

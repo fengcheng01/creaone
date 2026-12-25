@@ -89,7 +89,8 @@ async function setup(t, { respond, master, git } = {}) {
   };
   const provider = { apiType: 'openai-compatible', baseUrl: fakeModel.baseUrl, apiKey: 'smoke-secret' };
   await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
-  await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'], isUtility: true });
+  const utility = await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'] });
+  await api('/models/utility', 'PUT', { providerId: utility.id, modelId: 'utility' });
   await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
   const workspaceId = git ? (await api('/workspaces', 'POST', { name: '项目', kind: 'coding', rootPath: project })).id
     : PERSONAL_WORKSPACE_ID;
