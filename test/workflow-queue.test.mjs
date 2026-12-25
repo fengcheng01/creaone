@@ -208,7 +208,8 @@ test('运行时重启后保留编排队列并暂停，不会自动重发，手�
 test('第一项运行中断且后续队列暂停时可直接恢复，恢复完成不自动启动后续项', { timeout: 75_000 }, async t => {
   const f = await fixture(t);
   await f.enqueueWorkflow('恢复第一项');
-  await until(async () => (await f.workflows()).some(run => run.status === 'reviewing'));
+  await until(async () => (await f.workflows()).some(run => run.status === 'reviewing')
+    && f.seen.some(task => task.startsWith('[reviewing/') && task.includes('恢复第一项')));
   const original = (await f.workflows()).find(run => run.status === 'reviewing');
   const queued = await f.enqueueWorkflow('暂停的第二项');
   await f.editQueue(queued, 'pause');
