@@ -259,7 +259,7 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 ### 8.4 已通过、未验收与外部限制边界
 
 - **已通过（本地离线）**：历史三轮真实验证包、计划、候选报告与 4 attempt 作业快照离线回归；两次历史失败根因复现并证明当前链路通过；全复用、混合复用、全新跑、跨 attempt 保留成功作业、缺文件、错 Job ID、目标缺失、哈希篡改、跨目标路径挪用、同名冲突拒绝；真实生产公钥与双端安装包验签通过。
-- **已通过（正常 CI 记录）**：见本分支推送/PR 触发的常规 CI run 记录（仅普通 CI，不发版、不打候选包、不建正式 Release）。
+- **已通过（正常 CI 记录）**：见本分支推送/PR 触发的常规 CI run 记录（run `51790630917`，SHA `89ae0d1`，Linux quick 4m40s / macOS 5m13s / Windows 6m44s 三端全绿，稳定性目标 0 个；仅普通 CI，不发版、不打候选包、不建正式 Release）。
 - **真实未验收**：本次刻意**不触发**新的正式发版、双端候选打包演练或十轮全量稳定性演练。`release-governance-recovery.yml`、`validation-preflight` 在 GitHub Actions 上的端到端表现及 10–20 分钟目标，需在下一次真实业务发版或经授权的治理恢复时验收并记录 timing。
 - **无法解决的外部限制**：GitHub 托管 `macos-15` ARM64 容量不足是平台容量问题，代码无法承诺分配时间。本分支未在任何个人 Mac 上安装自托管 Runner，未改变 Windows x64 / macOS 15+ ARM64 支持目标。
 
@@ -269,3 +269,7 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
   - Linux `quick`（job `160101321936`）与 macOS `platform`（job `160101321910`）失败轮次为各自全量测试的第 1 轮：失败首个错误均为 `Command failed: git ls-tree -r --full-tree aea05951003a8bb474ec43a07b36e32b567afa79` / `fatal: not a tree object`。原因是 `ci.yml` 的 `quick` 与 `platform` job 默认浅克隆（`fetch-depth: 1`），测试直接对历史提交 `32addda`/`aea0595` 计算指纹时本地缺少 git tree 对象。输出尾部同时显示 `pass 5, fail 3` 等真实失败计数，无掩盖。
   - Windows `platform`（job `160101321952`）失败轮次（全量第 1 轮）：除上述 `not a tree object` 外，`release-resumable.test.mjs` 在 Windows 还报 `tar (child): Cannot connect to \D: resolve failed`（`new URL(...).pathname` 产生 `/D:/...` 前导斜杠与盘符冒号被 bsdtar 当作远程主机）；另有一个未改动的业务测试 `test/workflow-pipeline-worktree.test.mjs:311`（`返工时最新改动文件排在审测优先清单前面`）报 `[TypeError: fetch failed] cause: Error: read ECONNRESET`，保留真实错误供新 SHA 复验。
   - **修复（不增加超时、不放宽断言）**：测试内对历史提交指纹计算先尝试本地 git，缺少对象时按 `resolve-release-evidence.mjs` 既有方式 `git fetch --no-tags --depth=1 origin <sha>` 补齐；夹具目录改用 `fileURLToPath` 并统一以 `cwd: FIXTURES` + 相对路径调用 `tar`。修复后在本地真实 `--depth=1` 浅克隆中 9 项测试全部通过。新 SHA 的普通 CI 结果见下节/PR 记录。
+- **第二轮普通 CI `51789191164`（SHA `0279c7c2`）**：`plan` 首次真实验证治理脚本变更按闭包输出 `stability: False, stabilityTargets: []`（三端全量回归，0 稳定性目标）。`quick` 通过；Windows `platform`（job `160106449743`）全量第 1 轮仅剩 `release-resumable.test.mjs` 1 个失败（`pass 8, fail 1`），首个错误为 `tar: C\:\Users\... Cannot open`——测试内还有三处绕过 `unpack` 直接对跨盘 `C:\...\Temp` 绝对路径调用 `tar -C`（工作区在 `D:`、临时目录在 `C:`）。上一轮 `workflow-pipeline-worktree` 的 `ECONNRESET` 在本轮已通过，确认其属于偶发网络连接重置。修复方式：这三处统一改用 `unpack(t, ...)` 的相对路径解包。排队中的旧 macOS 作业随后被取消，由新 SHA 重新验证。
+- **最终通过轮次 `51790630917`（SHA `89ae0d1ee163c8b78c81b3dbd64b4849d3a2a44d`）**：`conclusion: success`，三端真实 Runner 全部通过且稳定性目标为 0：
+  - `plan` 11s；Linux `quick` **4m40s**（全量单元测试、lint、typecheck）；macOS `platform` **5m13s**（全量测试、typecheck、lint）；Windows `platform` **6m44s**（全量测试、typecheck、lint）；`timing` 11s。
+  - 整个普通 CI 从 `plan` 开始到三端通过总耗时 **7m22s**（实测，无稳定性目标重跑、无失败自动重试）。这直接实证了“治理脚本变更不触发十轮无关稳定性，但仍完整执行三端全量回归”的裁剪规则。
