@@ -1,6 +1,9 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { stabilityTargetIds } from './stability-evidence.mjs';
+import {
+  stabilityTargetIds,
+  stabilityTargets as stabilityTargetDefinitions,
+} from './stability-evidence.mjs';
 import { computeStabilityTargetFingerprints } from './stability-fingerprint.mjs';
 
 const docsPattern = /^(?:docs\/.*\.(?:md|markdown)$|README(?:\.[^/]+)?$|CHANGELOG(?:\.[^/]+)?$|LICENSE(?:\.[^/]+)?$|SECURITY\.md$|CONTRIBUTING\.md$)/iu;
@@ -219,11 +222,19 @@ export function planCi(paths, options = {}) {
     : [];
   const allTargets = allStabilityTargets();
   const conservativelyDetectedTargets = () => (hasFingerprintDiff ? stabilityTargets : allTargets);
-  const withStability = (plan, targets) => ({
-    ...plan,
-    stability: targets.length > 0,
-    stabilityTargets: targets,
-  });
+  const withStability = (plan, targets) => {
+    const derivedPlatformTests = !plan.full && plan.platform && !plan.platformTests?.length
+      ? [...new Set(targets.map(target =>
+        stabilityTargetDefinitions(target.platform).find(item => item.id === target.id)?.file)
+        .filter(Boolean))]
+      : plan.platformTests;
+    return {
+      ...plan,
+      platformTests: derivedPlatformTests,
+      stability: targets.length > 0,
+      stabilityTargets: targets,
+    };
+  };
   if (!changed.length) {
     return withStability({
       docsOnly: false, full: true, platform: true, tests: [], platformTests: platformSuite,

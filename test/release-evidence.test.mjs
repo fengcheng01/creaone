@@ -300,6 +300,8 @@ test('稳定性指纹按真实依赖闭包计算：UI/版本不失效，依赖�
       fixtureChanged,
       'CI 与发布共用同一夹具依赖判定',
     );
+    assert.ok(fixturePlan.platformTests.includes('test/acp-adapter.test.mjs'));
+    assert.ok(fixturePlan.platformTests.includes('test/pi-adapter.test.mjs'));
 
     write(fixture.root, 'package-lock.json', JSON.stringify({
       version: '1.0.1',
