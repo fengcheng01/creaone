@@ -414,6 +414,11 @@ function MemoryEditor({ bot, memory, onClose, onSaved }: {
   onSaved: (memory: BotMemory) => void;
 }) {
   const { pushToast } = useWorkbench();
+  const [targetBot] = useState(() => ({
+    id: bot.id,
+    name: bot.name,
+    workspaceId: bot.workspaceId,
+  }));
   const [kind, setKind] = useState<string>(memory?.kind ?? "rule");
   const [title, setTitle] = useState(memory?.title ?? "");
   const [content, setContent] = useState(memory?.content ?? "");
@@ -427,12 +432,12 @@ function MemoryEditor({ bot, memory, onClose, onSaved }: {
     setBusy(true);
     try {
       const saved = memory
-        ? await apiClient.updateBotMemory(bot.id, memory.id, {
+        ? await apiClient.updateBotMemory(targetBot.id, memory.id, {
           kind: kind as BotMemory["kind"], title: title.trim(), content: content.trim(),
           verified, pinned, enabled, obsolete,
         })
-        : await apiClient.createBotMemory(bot.id, {
-          workspaceId: bot.workspaceId, kind: kind as BotMemory["kind"], title: title.trim(),
+        : await apiClient.createBotMemory(targetBot.id, {
+          workspaceId: targetBot.workspaceId, kind: kind as BotMemory["kind"], title: title.trim(),
           content: content.trim(), verified, pinned,
         });
       onSaved(saved);
@@ -450,7 +455,7 @@ function MemoryEditor({ bot, memory, onClose, onSaved }: {
     }}>
       <div className="pc-modal" role="dialog" aria-modal="true" aria-label={memory ? "编辑记忆" : "新建记忆"}>
         <header>
-          <h3>{bot.name} · {memory ? "编辑记忆" : "新建记忆"}</h3>
+          <h3>{targetBot.name} · {memory ? "编辑记忆" : "新建记忆"}</h3>
           <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
         </header>
         <div className="pc-row">
@@ -581,11 +586,17 @@ export function BotsPage() {
       budgetRequestRef.current += 1;
       setSchedules([]); setMemories([]); setRuns([]);
       setMemoryBudget(null);
+      setScheduleOpen(false);
+      setEditingSchedule(null);
+      setMemoryOpen(false);
+      setEditingMemory(null);
       return;
     }
     setFocusRun(null);
     setScheduleOpen(false);
     setEditingSchedule(null);
+    setMemoryOpen(false);
+    setEditingMemory(null);
     budgetRequestRef.current += 1;
     setMemoryBudget(null);
     void loadDetail(selectedId);
@@ -1028,13 +1039,19 @@ export function BotsPage() {
       {scheduleOpen && selected && <ScheduleEditor bot={selected} schedule={editingSchedule}
         onClose={() => { setScheduleOpen(false); setEditingSchedule(null); }}
         onSaved={schedule => {
-          setSchedules(prev => prev.some(item => item.id === schedule.id)
-            ? prev.map(item => item.id === schedule.id ? schedule : item) : [schedule, ...prev]);
+          if (selectedIdRef.current === schedule.botId) {
+            setSchedules(prev => prev.some(item => item.id === schedule.id)
+              ? prev.map(item => item.id === schedule.id ? schedule : item) : [schedule, ...prev]);
+          }
           void loadBots();
         }} />}
-      {memoryOpen && selected && <MemoryEditor bot={selected} memory={editingMemory} onClose={() => { setMemoryOpen(false); setEditingMemory(null); }}
-        onSaved={memory => setMemories(prev => prev.some(item => item.id === memory.id)
-          ? prev.map(item => item.id === memory.id ? memory : item) : [memory, ...prev])} />}
+      {memoryOpen && selected && <MemoryEditor key={`${selected.id}:${editingMemory?.id ?? "new"}`} bot={selected} memory={editingMemory}
+        onClose={() => { setMemoryOpen(false); setEditingMemory(null); }}
+        onSaved={memory => {
+          if (selectedIdRef.current !== memory.botId) return;
+          setMemories(prev => prev.some(item => item.id === memory.id)
+            ? prev.map(item => item.id === memory.id ? memory : item) : [memory, ...prev]);
+        }} />}
     </section>
   );
 }

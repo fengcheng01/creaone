@@ -115,7 +115,10 @@ export const useEffect = (...args) => runtime().useEffect(...args);
 
 const JSX_MODULE = `
 export const Fragment = Symbol("Fragment");
-export const jsx = (type, props) => ({ type, props });
+export const jsx = (type, props, key) => ({
+  type,
+  props: key === undefined ? props : { ...props, __key: key },
+});
 export const jsxs = jsx;
 `;
 
@@ -206,6 +209,13 @@ function findElement(node, predicate) {
   }
   if (predicate(node)) return node;
   return findElement(node.props?.children, predicate);
+}
+
+function textContent(node) {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textContent).join("");
+  if (!node || typeof node !== "object") return "";
+  return textContent(node.props?.children);
 }
 
 function arrayState(runtime, predicate) {
@@ -358,4 +368,85 @@ test("真实 BotsPage：SSE 订阅只建立一次，首次建连不重复加载�
   handlers.onOpen();
   await waitFor(() => botLoads === 3, "重连成功触发兜底刷新");
   assert.equal(subscribeCount, 1, "列表刷新不得重建 SSE 订阅");
+});
+
+test("真实 BotsPage：切换 Bot 关闭记忆弹窗，旧 Bot 的保存回调不污染当前列表", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  const timestamp = "2026-12-23T00:00:00.000Z";
+  const makeBot = (id, name) => ({
+    id, name, avatar: "", purpose: "", workspaceId: "ws", workspaceName: "工作空间",
+    preferredHarnessId: "creaone-native", providerId: "", modelId: "", modelSource: "default",
+    reasoning: "auto", skillIds: [], collaborationMode: "single", allowedHarnesses: ["creaone-native"],
+    maxConcurrency: 1, permissionCap: "read_only", autoCreateTaskCards: false, toolPolicyId: "",
+    enabled: true, revision: 1, scheduleState: "none", activeRunCount: 0, createdAt: timestamp, updatedAt: timestamp,
+  });
+  const bots = [makeBot("bot-a", "Bot A"), makeBot("bot-b", "Bot B")];
+  const memoryB = {
+    id: "memory-b", botId: "bot-b", workspaceId: "ws", kind: "rule", title: "Bot B 已有记忆",
+    content: "保留当前 Bot 状态", verified: false, enabled: true, pinned: false, obsolete: false,
+    createdAt: timestamp, updatedAt: timestamp,
+  };
+  globalThis.__projectControlWorkbench = {
+    workspaces: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
+  };
+  globalThis.__projectControlApi = {
+    async bots() { return bots; },
+    async botSchedules() { return []; },
+    async botMemories(botId) { return botId === "bot-b" ? [memoryB] : []; },
+    async executionRuns() { return { items: [], total: 0 }; },
+    async botMemoryBudget() {
+      return {
+        totalBudget: 12288, totalUsed: 0, headerBytes: 0,
+        buckets: {
+          user: { used: 0, cap: 3072 }, project: { used: 0, cap: 3584 },
+          botRule: { used: 0, cap: 2048 }, botExperience: { used: 0, cap: 3584 },
+        },
+      };
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "BotsPage");
+  runtime.mount(mod.BotsPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("Bot A"), "Bot 列表加载并选中首个 Bot");
+
+  const newMemory = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("新建记忆"));
+  assert.ok(newMemory, "应渲染新建记忆入口");
+  newMemory.props.onClick();
+  await waitFor(() => findElement(runtime.tree, node =>
+    typeof node.type === "function" && node.type.name === "MemoryEditor"), "打开新建记忆弹窗");
+
+  const editor = findElement(runtime.tree, node =>
+    typeof node.type === "function" && node.type.name === "MemoryEditor");
+  assert.equal(editor.props.bot.id, "bot-a");
+  assert.equal(editor.props.__key, "bot-a:new", "编辑对象变化必须更换弹窗实例，避免复用旧草稿");
+  const staleOnSaved = editor.props.onSaved;
+
+  const botB = findElement(runtime.tree, node =>
+    node.type === "button" && String(node.props?.className).includes("bot-row")
+      && textContent(node).includes("Bot B"));
+  assert.ok(botB, "应渲染 Bot B 切换项");
+  botB.props.onClick();
+  await waitFor(() => !findElement(runtime.tree, node =>
+    typeof node.type === "function" && node.type.name === "MemoryEditor"), "切换 Bot 后关闭记忆弹窗");
+
+  staleOnSaved({
+    id: "memory-a-stale", botId: "bot-a", workspaceId: "ws", kind: "rule", title: "Bot A 迟到的记忆",
+    content: "不能写入 Bot B", verified: false, enabled: true, pinned: false, obsolete: false,
+    createdAt: timestamp, updatedAt: timestamp,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const rendered = textContent(runtime.tree);
+  assert.ok(rendered.includes("Bot B 已有记忆"), "Bot B 的正向状态应保持不变");
+  assert.equal(rendered.includes("Bot A 迟到的记忆"), false,
+    "Bot A 的旧保存回调不得写入当前 Bot B 的本地记忆列表");
 });
