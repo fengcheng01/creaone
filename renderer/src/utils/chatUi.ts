@@ -5,6 +5,12 @@
 
 import type { ApprovalCardItem, ChatEntry, SubagentTraceItem, ToolTraceItem } from "../types/contract.ts";
 
+/** 只接收服务端提供的合法终态时间。实时事件缺失或损坏时不显示，不采用浏览器接收时间。 */
+export function terminalEndedAt(value: unknown) {
+  if (typeof value !== "string" || !value.trim() || !Number.isFinite(Date.parse(value))) return undefined;
+  return value;
+}
+
 /** 只取本轮终态时间。流式回复及未记录结束事件的历史消息不推算时间。 */
 export function replyEndTime({ endedAt, isStreaming }: Pick<ChatEntry, "endedAt" | "isStreaming">) {
   if (isStreaming || !endedAt) return null;

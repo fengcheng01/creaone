@@ -2916,13 +2916,19 @@ export interface StreamEvents {
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
   turn_completed: SseTurnMetricsPayload & {
+    /** 服务端实际结束时间。实时推送与断线重放复用同一值，旧事件可能缺失。 */
+    createdAt?: string;
     answerStart?: number; finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean;
     /** 主 Agent 结束时仍在排队或运行的后台 Worker 数；大于 0 时会话保持后台运行态。 */
     unfinishedTaskCount?: number;
     /** 主 Agent 提前退出而后台 Worker 尚未终态；后续以 task_* 事件与服务端任务记录为准。 */
     awaitingWorkers?: true;
   };
-  turn_error: Turn & { code: number; message: string; recoverable?: boolean };
+  turn_error: Turn & {
+    /** 服务端实际结束时间。实时推送与断线重放复用同一值，旧事件可能缺失。 */
+    createdAt?: string;
+    code: number; message: string; recoverable?: boolean;
+  };
   /** 轮次能力或未决操作发生变化；只带标识、状态与版本，界面按版本重新查询，不携带正文。 */
   turn_input_capabilities_changed: { sessionId: string; turnId?: string; revision: number };
   turn_input_changed: TurnInputChangedPayload;
@@ -2933,7 +2939,10 @@ export interface StreamEvents {
   heartbeat: { ts: number; replayGap?: boolean };
 }
 
-export type Publish = <K extends keyof StreamEvents>(type: K, data: StreamEvents[K], replayTurnId?: string, eventId?: string) => void;
+/** createdAt 随终态事件写入 SSE 载荷并随重放帧原样复用，不在广播层另行生成。 */
+export type Publish = <K extends keyof StreamEvents>(
+  type: K, data: StreamEvents[K], replayTurnId?: string, eventId?: string, createdAt?: string,
+) => void;
 
 export interface HostBridge {
   encrypt(value: string): string;

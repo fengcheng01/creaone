@@ -50,10 +50,11 @@ test("composer-actions 不可压缩、工具区可换行，模型选择器可控
   assert.match(trigger, /min-width:\s*0/u);
 });
 
-test("输入栏按内容换行，520px 以下工具区和发送区分别占满一行", () => {
+test("输入栏按剩余空间分配宽度，只有内容确实放不下才换行，520px 以下工具区和发送区分别占满一行", () => {
   const medium = between("@container composer (max-width: 680px)", "@container composer (max-width: 520px)");
   assert.doesNotMatch(medium, /flex:\s*1 0 100%/u);
-  assert.match(ruleBody(".composer-tools"), /flex:\s*1 1 auto/u);
+  assert.match(ruleBody(".composer-tools"), /flex:\s*1 1 0/u,
+    "工具区须从零基准分配操作区之外的剩余空间，不能按长模型名的固有宽度把操作区挤到下一行");
   const container = between("@container composer (max-width: 520px)", "@container composer (max-width: 420px)");
   assert.match(container, /\.composer-tools\s*\{[^}]*flex:\s*1 0 100%/su, "两行态工具区占满第一行");
   assert.match(container, /\.composer-actions\s*\{[^}]*flex:\s*1 0 100%/su, "两行态操作区占满第二行");

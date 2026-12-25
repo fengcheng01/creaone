@@ -2521,7 +2521,8 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  flex: 1 1 auto;
+  /* 零基准让工具区只参与分配操作区之外的剩余空间，避免长模型名按固有宽度把操作区挤到下一行。 */
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -7193,7 +7194,7 @@ html[data-theme="dark"] .result-export {
   line-height: 1.45;
 }
 
-/* 常规宽度由工具与操作的实际宽度决定是否换行。 */
+/* 常规宽度让工具区在操作区之外的剩余空间里按实际内容换行；只有容器确实过窄才整组分行。 */
 @container composer (max-width: 680px) {
   .composer-bar { position: relative; }
   .composer-bar :is(.composer-model-wrap, .composer-perm-wrap) { position: static; }

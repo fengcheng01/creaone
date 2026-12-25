@@ -47,26 +47,30 @@ export class EventStreams {
     }
   }
 
-  readonly publish: Publish = (type, data, replayTurnId, eventId) => {
-    if (!('sessionId' in data)) return;
+  readonly publish: Publish = (type, data, replayTurnId, eventId, createdAt) => {
+    const payload = (type === 'turn_completed' || type === 'turn_error') && createdAt
+      ? { ...data, createdAt }
+      : data;
+    if (!('sessionId' in payload)) return;
     const id = ++this.nextId;
     const prefix = 'id: ' + id + '\nevent: ' + type + '\ndata: ';
-    const json = JSON.stringify(data);
+    const json = JSON.stringify(payload);
     const text = prefix + json + '\n\n';
-    const summary = compactPayload(type, data as Record<string, unknown>, eventId ?? ('eventId' in data ? data.eventId : undefined), json.length);
-    const compactText = summary === data ? undefined : prefix + JSON.stringify(summary) + '\n\n';
+    const summary = compactPayload(type, payload as Record<string, unknown>,
+      eventId ?? ('eventId' in payload ? payload.eventId : undefined), json.length);
+    const compactText = summary === payload ? undefined : prefix + JSON.stringify(summary) + '\n\n';
     const bytes = Buffer.byteLength(text) + (compactText ? Buffer.byteLength(compactText) : 0);
-    const bucket = this.buckets.get(data.sessionId) ?? { frames: [], bytes: 0 };
-    bucket.frames.push({ id, text, compactText, bytes, turnId: 'turnId' in data ? data.turnId : replayTurnId });
+    const bucket = this.buckets.get(payload.sessionId) ?? { frames: [], bytes: 0 };
+    bucket.frames.push({ id, text, compactText, bytes, turnId: 'turnId' in payload ? payload.turnId : replayTurnId });
     bucket.bytes += bytes;
-    this.buckets.set(data.sessionId, bucket);
+    this.buckets.set(payload.sessionId, bucket);
     this.recentBytes += bytes;
     this.recentFrames++;
     while (bucket.bytes > maxSessionBytes || bucket.frames.length > maxSessionFrames) {
-      this.evictOldest(data.sessionId, bucket);
+      this.evictOldest(payload.sessionId, bucket);
     }
     this.evictGlobal();
-    for (const res of this.listeners.get(data.sessionId)?.keys() ?? []) {
+    for (const res of this.listeners.get(payload.sessionId)?.keys() ?? []) {
       this.write(res, this.compactListeners.has(res) ? compactText ?? text : text);
     }
   };

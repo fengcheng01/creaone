@@ -270,7 +270,7 @@ import {
   type SessionMessageSnapshot,
   type SessionTurnSnapshot
 } from "../utils/sessionMessages";
-import { settleEndedTurnTraces } from "../utils/chatUi";
+import { settleEndedTurnTraces, terminalEndedAt } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { sharedConnectionModelError } from "../utils/modelConnection";
@@ -2597,6 +2597,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onTurnCompleted: (p) => {
+        const endedAt = terminalEndedAt(p.createdAt);
         sessionTurnRuntimeRef.current!.markTurnEnded(sid, p.turnId);
         // 主 Agent 提前退出而 Worker 仍在后台运行：提示与计数取自服务端，不按前端推测显示。
         const awaitingWorkers = p.awaitingWorkers === true;
@@ -2626,7 +2627,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ? settleEndedTurnTraces(settleEndedTurnApprovals({
                 ...e,
                 isStreaming: false,
-                endedAt: new Date().toISOString(),
+                ...(endedAt ? { endedAt } : {}),
                 finishReason: p.finishReason,
                 answerStart: p.answerStart,
                 ...(p.stepLimitReached ? { stepLimitReached: true } : {}),
@@ -2669,6 +2670,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       },
       onTurnError: (p) => {
+        const endedAt = terminalEndedAt(p.createdAt);
         sessionTurnRuntimeRef.current!.markTurnEnded(sid, p.turnId);
         if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
@@ -2688,7 +2690,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     {
                       ...e,
                       isStreaming: false,
-                      endedAt: new Date().toISOString(),
+                      ...(endedAt ? { endedAt } : {}),
                       errorMessage: p.message,
                       ...(workersActive ? { awaitingWorkers: true } : {})
                     },

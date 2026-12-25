@@ -590,7 +590,7 @@ export class DagWorkflowEngine {
       this.options.publish('turn_completed', {
         sessionId: row.sessionId, turnId: row.turnId,
         stats: this.store.session(row.sessionId).stats, finishReason: 'stop',
-      }, row.turnId);
+      }, row.turnId, undefined, new Date().toISOString());
     }
   }
 

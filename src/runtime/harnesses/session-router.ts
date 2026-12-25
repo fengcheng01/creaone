@@ -1097,7 +1097,7 @@ export class SessionRouter {
     }
     const completion = task.catch(error => {
       const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
-      this.publish('turn_error', failure);
+      this.publish('turn_error', failure, undefined, undefined, new Date().toISOString());
     }).finally(() => {
       if (selectedIds.length && !active.delivered) {
         if (this.writer) {
@@ -1493,6 +1493,7 @@ export class SessionRouter {
       }
     }
     let terminalEventId: string | undefined;
+    let terminalCreatedAt: string | undefined;
     if (this.writer) {
       try {
         // 发布终态前核验本轮全部异步写入并安全重试；若有缺失，绝不写入或发布 turn_completed。
@@ -1556,6 +1557,7 @@ export class SessionRouter {
         });
         failure = result.failure;
         terminalEventId = result.eventId;
+        terminalCreatedAt = result.createdAt;
       } finally {
         this.writer.clearTurnWrites(sessionId, scope.turnId);
       }
@@ -1568,8 +1570,14 @@ export class SessionRouter {
           ? this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text })
           : undefined;
         if (delivered) this.store.updateSessionStats(sessionId, stats);
-        if (failure) terminalEventId = this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
-        else terminalEventId = this.store.append(sessionId, 'system', 'turn_completed', terminal);
+        terminalCreatedAt = new Date().toISOString();
+        if (failure) {
+          terminalEventId = this.store.append(sessionId, 'system', 'turn_error',
+            { ...scope, ...failure, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+        } else {
+          terminalEventId = this.store.append(sessionId, 'system', 'turn_completed',
+            { ...terminal, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+        }
         // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
         if (delivered) {
           const boundId = externalId || deliveredExternalId || request.externalSessionId;
@@ -1605,8 +1613,8 @@ export class SessionRouter {
       });
     }
     this.publish('turn_metrics', { ...scope, stats: committedStats });
-    if (failure) this.publish('turn_error', { ...scope, ...failure }, undefined, terminalEventId);
-    else this.publish('turn_completed', terminal, undefined, terminalEventId);
+    if (failure) this.publish('turn_error', { ...scope, ...failure }, undefined, terminalEventId, terminalCreatedAt);
+    else this.publish('turn_completed', terminal, undefined, terminalEventId, terminalCreatedAt);
     if (!failure && !signal.aborted) {
       // 外部引擎轮次成功完成后异步总结会话标题（默认「新会话」且用户未改名时），失败降级从首条需求提炼。
       const prompt = request.input.content ?? '';

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { replyEndTime } from "../src/utils/chatUi.ts";
+import { replyEndTime, terminalEndedAt } from "../src/utils/chatUi.ts";
 import { isRegularDateSeries, isolatedValue } from "../src/utils/chartDisplay.ts";
 
 test("回复使用本轮本地结束时间，悬停内容精确到秒", () => {
@@ -9,6 +9,16 @@ test("回复使用本轮本地结束时间，悬停内容精确到秒", () => {
   assert.equal(replyEndTime({ endedAt, isStreaming: true }), null);
   assert.equal(replyEndTime({ endedAt: "invalid" }), null);
   assert.equal(replyEndTime({}), null);
+});
+
+test("实时终态只采用服务端提供的合法结束时间，缺失或非法值不显示", () => {
+  const createdAt = "2026-12-25T00:03:07.000Z";
+  assert.equal(terminalEndedAt(createdAt), createdAt);
+  assert.equal(terminalEndedAt(undefined), undefined);
+  assert.equal(terminalEndedAt(null), undefined);
+  assert.equal(terminalEndedAt(""), undefined);
+  assert.equal(terminalEndedAt("not-a-date"), undefined);
+  assert.equal(replyEndTime({ endedAt: terminalEndedAt("not-a-date"), isStreaming: false }), null);
 });
 
 test("仅有序、等间隔日期可以平滑，保留缺失项和普通类别的边界", () => {

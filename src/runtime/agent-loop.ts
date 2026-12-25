@@ -457,7 +457,8 @@ export class AgentLoop {
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
       this.usage ? this.usage.track({ sessionId, turnId }, false, run) : run())
-      .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
+      .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' },
+        undefined, undefined, new Date().toISOString()))
       .finally(() => {
         this.mcp?.releaseFastshTurn(sessionId, turnId);
         this.active.delete(sessionId);
@@ -1226,6 +1227,7 @@ export class AgentLoop {
         const { code, message } = apiError(error);
         const event = { ...scope, code, message };
         let terminalEventId: string | undefined;
+        let terminalCreatedAt: string | undefined;
         if (this.writer) {
           // 尽力补写可恢复的中间事件后再提交 turn_error。
           await this.writer.verifyTurnWrites(sessionId, turnId).catch(() => {});
@@ -1234,6 +1236,7 @@ export class AgentLoop {
               events: this.outputEvents(turn, text, reasoning), stats,
             });
             terminalEventId = result.eventId;
+            terminalCreatedAt = result.createdAt;
           } finally {
             this.writer.clearTurnWrites(sessionId, turnId);
           }
@@ -1241,11 +1244,13 @@ export class AgentLoop {
           terminalEventId = this.store.transaction(() => {
             this.persistOutput(turn, text, reasoning);
             this.store.updateSessionStats(sessionId, stats);
-            return this.store.append(sessionId, 'system', 'turn_error', event);
+            terminalCreatedAt = new Date().toISOString();
+            return this.store.append(sessionId, 'system', 'turn_error',
+              { ...event, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
           });
         }
         this.publish('turn_metrics', { ...scope, stats });
-        this.publish('turn_error', event, undefined, terminalEventId);
+        this.publish('turn_error', event, undefined, terminalEventId, terminalCreatedAt);
       }
     }
   }
@@ -1286,6 +1291,7 @@ export class AgentLoop {
     const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}),
       ...(unfinishedTaskCount > 0 && { unfinishedTaskCount, awaitingWorkers: true as const }) };
     let terminalEventId: string | undefined;
+    let terminalCreatedAt: string | undefined;
     if (this.writer) {
       try {
         let failure: StreamEvents['turn_error'] | undefined;
@@ -1299,9 +1305,10 @@ export class AgentLoop {
           events: this.outputEvents(turn, text, reasoning, stepLimitReached), stats,
         });
         terminalEventId = result.eventId;
+        terminalCreatedAt = result.createdAt;
         if (result.failure) {
           this.publish('turn_metrics', metrics);
-          this.publish('turn_error', result.failure, undefined, terminalEventId);
+          this.publish('turn_error', result.failure, undefined, terminalEventId, terminalCreatedAt);
           return false;
         }
       } finally {
@@ -1311,11 +1318,13 @@ export class AgentLoop {
       terminalEventId = this.store.transaction(() => {
         this.persistOutput(turn, text, reasoning, stepLimitReached);
         this.store.updateSessionStats(turn.session.id, stats);
-        return this.store.append(turn.session.id, 'system', 'turn_completed', event);
+        terminalCreatedAt = new Date().toISOString();
+        return this.store.append(turn.session.id, 'system', 'turn_completed',
+          { ...event, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
       });
     }
     this.publish('turn_metrics', metrics);
-    this.publish('turn_completed', event, undefined, terminalEventId);
+    this.publish('turn_completed', event, undefined, terminalEventId, terminalCreatedAt);
     return true;
   }
 
