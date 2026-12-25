@@ -77,6 +77,10 @@
 .u433-sw[aria-checked="true"]::after {
   transform: translateX(22px);
 }
+/* 暗色模式下开关开启态轨道为亮蓝，滑块改为深色提升对比度 */
+html[data-theme="dark"] .u433-sw[aria-checked="true"]::after {
+  background: #0f131d;
+}
 
 .u433-sw.is-press::after {
   width: 33px;
@@ -231,8 +235,8 @@ html[data-theme="dark"] .u435 {
 }
 
 .u435-ic path {
-  stroke-dasharray: 20;
-  stroke-dashoffset: 20;
+  stroke-dasharray: 28;
+  stroke-dashoffset: 28;
   animation: u435-draw 0.4s var(--ux-ease) 0.22s forwards;
 }
 
@@ -354,6 +358,7 @@ html[data-theme="dark"] .u435 {
   }
 
   .u435-ic path {
+    stroke-dasharray: none;
     stroke-dashoffset: 0;
   }
 

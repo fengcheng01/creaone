@@ -2,7 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createEvidenceManifest } from './evidence-ledger.mjs';
-import { computeStabilityFingerprint } from './stability-fingerprint.mjs';
+import { computeFullEvidenceFingerprint } from './stability-fingerprint.mjs';
 
 function options(argv) {
   return Object.fromEntries(argv.reduce((pairs, value, index, all) => {
@@ -32,7 +32,8 @@ export async function createCiEvidence({
   if (!repository || !workflow || !runId || !jobKey || !sourceSha) {
     throw new Error('创建 CI 证据需要 GitHub workflow、run、job 与 source SHA 上下文');
   }
-  const fingerprint = computeStabilityFingerprint();
+  if (suite !== 'full') throw new Error('稳定性证据按目标由 collect-stability-evidence.mjs 生成');
+  const fingerprint = computeFullEvidenceFingerprint();
   const manifest = await createEvidenceManifest({
     suite,
     gateId,

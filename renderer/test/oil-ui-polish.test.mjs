@@ -24,9 +24,25 @@ test("输入控件有清晰键盘焦点，弹窗在窄视口内可滚动", () =>
   assert.match(css, /@media \(max-width: 720px\)[\s\S]*\.modal-shell/);
 });
 
-test("浅色辅助文字在主要表面上保持可读对比度", () => {
+test("两套主题的辅助文字在主要表面上均满足 4.5:1 对比度", () => {
   const tokens = read("../src/styles/tokens.css");
-  assert.match(tokens, /--text-muted: #636c7b;/);
+  for (const theme of [":root", 'html[data-theme="dark"]']) {
+    const block = tokens.split(theme + " {")[1].split("}")[0];
+    const luminance = name => {
+      const hex = block.split("--" + name + ": #")[1].split(";")[0];
+      assert.match(hex, /^[a-f0-9]{6}$/i);
+      const [r, g, b] = hex.match(/../g).map(pair => {
+        const v = parseInt(pair, 16) / 255;
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const text = luminance("text-muted");
+    for (const surface of ["bg-shell", "bg-panel", "bg-elevated", "bg-muted"]) {
+      const bg = luminance(surface);
+      assert.ok((Math.max(text, bg) + 0.05) / (Math.min(text, bg) + 0.05) >= 4.5, theme + " " + surface);
+    }
+  }
 });
 
 test("Toast 在原生模态对话框打开时进入 top layer", () => {

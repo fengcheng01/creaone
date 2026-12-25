@@ -670,6 +670,27 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
   assert.match(validationText, /resolve-release-evidence\.mjs/u);
   assert.match(validationText, /name: creaone-validation-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.sha \}\}/u);
   assert.doesNotMatch(validationText, /electron-builder|dist:(?:win|mac)|CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
+  const platformSteps = validation.jobs.platform.steps;
+  const fullEvidenceIndex = platformSteps.findIndex(step => step.name === '生成冻结平台全量证据');
+  const stabilityIndex = platformSteps.findIndex(step => step.name === '平台高风险用例连续 10 次');
+  assert.ok(fullEvidenceIndex >= 0 && stabilityIndex >= 0 && fullEvidenceIndex < stabilityIndex,
+    '全量证据必须在稳定性测试之前独立保存，稳定性失败不得导致全量重跑');
+  assert.ok(platformSteps.some(step =>
+    String(step.uses || '').includes('actions/upload-artifact')
+    && step.with?.name === 'validation-new-${{ matrix.full_gate }}'
+    && platformSteps.indexOf(step) < stabilityIndex),
+  '全量证据上传必须先于稳定性步骤');
+  const resumeStep = platformSteps.find(step => step.id === 'stability_resume');
+  assert.ok(resumeStep && String(resumeStep.run).includes('resume-stability-targets.mjs'),
+    '平台作业必须恢复上一 attempt 已通过的稳定性目标');
+  const partialEvidence = platformSteps.find(step => step.id === 'stability_evidence');
+  assert.ok(partialEvidence && String(partialEvidence.if).includes('always()')
+    && String(partialEvidence.run).includes('--allow-partial true'),
+  '稳定性测试失败时仍须保存已通过目标的证据');
+  assert.ok(platformSteps.some(step =>
+    String(step.uses || '').includes('actions/upload-artifact')
+    && String(step.with?.name).includes('validation-new-${{ matrix.stability_gate }}-${{ github.run_attempt }}')),
+  '稳定性证据 artifact 名称必须绑定真实 attempt，避免覆盖上一 attempt');
 
   for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml', 'release-auto.yml']) {
     const workflow = parse(readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8'));
@@ -1087,7 +1108,7 @@ test('发布只接受成功、同 SHA、人工触发且产物未过期的候选 
 test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或构建配置回退全量', () => {
   assert.deepEqual(planCi(['docs/RELEASE.md']), {
     docsOnly: true, full: false, platform: false, tests: [], platformTests: [],
-    stability: false,
+    stability: false, stabilityTargets: [],
     changed: ['docs/RELEASE.md'], reason: '仅文档变更',
   });
   const adapter = planCi(['src/runtime/harnesses/pi-adapter.ts']);
@@ -1214,4 +1235,121 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   assert.doesNotMatch(rehearsal, /\$\{\{\s*secrets\./u);
   assert.doesNotMatch(release, /CREAONE_RELEASE_REHEARSAL/u);
   assert.doesNotMatch(candidate, /CREAONE_RELEASE_REHEARSAL/u);
+});
+
+test('续跑三 attempt 回归：候选合并只下载白名单证据，验证汇总跨 attempt 复用原始证据', () => {
+  const candidate = parse(readFileSync(
+    new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8'));
+  const assembleDownloads = candidate.jobs.assemble.steps
+    .filter(step => String(step.uses || '').startsWith('actions/download-artifact@'));
+  assert.ok(assembleDownloads.length >= 2, '候选合并需要分别下载候选输入与候选清单');
+  const selectors = assembleDownloads.map(step => ({
+    name: step.with?.name ?? null,
+    pattern: step.with?.pattern ?? null,
+  }));
+  for (const selector of selectors) {
+    assert.ok(selector.name || selector.pattern, '候选合并禁止下载当前 run 的全部 artifact');
+  }
+  const renderSelector = (selector, attempt) => {
+    if (selector.name) return name => name === selector.name.replaceAll('${{ github.run_attempt }}', String(attempt));
+    const expression = selector.pattern.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replaceAll('*', '.*');
+    return name => new RegExp(`^${expression}$`, 'u').test(name);
+  };
+  const artifacts = [
+    `candidate-timing-${RUN_ID}-1`,
+    `candidate-timing-${RUN_ID}-2`,
+    `candidate-timing-${RUN_ID}-3`,
+    'candidate-input-win32-x64',
+    'candidate-input-darwin-arm64',
+    'candidate-manifest',
+  ];
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const matchers = selectors.map(selector => renderSelector(selector, attempt));
+    const selected = artifacts.filter(name => matchers.some(match => match(name)));
+    assert.deepEqual([...selected].sort(), [
+      'candidate-input-darwin-arm64',
+      'candidate-input-win32-x64',
+      'candidate-manifest',
+    ], `attempt ${attempt} 的候选合并不得下载历史计时报告`);
+    assert.equal(new Set(selected).size, selected.length);
+  }
+  const candidateReport = readFileSync(
+    new URL('../scripts/build-candidate-report.mjs', import.meta.url), 'utf8');
+  assert.match(candidateReport, /候选证据中同名文件冲突/u,
+    '白名单下载后仍需保留真正证据的同名文件冲突校验');
+
+  const validation = parse(readFileSync(
+    new URL('../.github/workflows/release-validation.yml', import.meta.url), 'utf8'));
+  const reusableUpload = validation.jobs.preflight.steps.find(step =>
+    String(step.uses || '').startsWith('actions/upload-artifact@')
+    && /validation-reusable/u.test(step.with?.name || ''));
+  const reusableDownload = validation.jobs.finalize.steps.find(step =>
+    String(step.uses || '').startsWith('actions/download-artifact@')
+    && /validation-reusable/u.test(step.with?.name || ''));
+  assert.ok(reusableUpload && reusableDownload, '验证汇总需要上传并下载可复用证据');
+  assert.doesNotMatch(reusableUpload.with.name, /github\.run_attempt/u,
+    '可复用证据名称不得绑定当前 attempt');
+  assert.doesNotMatch(reusableDownload.with.name, /github\.run_attempt/u,
+    '验证汇总不得按当前 attempt 拼可复用证据名称');
+  const uploadedByAttempt = new Map();
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const uploadName = reusableUpload.with.name
+      .replaceAll('${{ github.run_id }}', String(RUN_ID))
+      .replaceAll('${{ github.run_attempt }}', String(attempt));
+    if (attempt === 1) uploadedByAttempt.set(uploadName, { attempt, artifactId: 9001 });
+    const downloadName = reusableDownload.with.name
+      .replaceAll('${{ github.run_id }}', String(RUN_ID))
+      .replaceAll('${{ github.run_attempt }}', String(attempt));
+    assert.deepEqual(uploadedByAttempt.get(downloadName), { attempt: 1, artifactId: 9001 },
+      `attempt ${attempt} 的验证汇总必须复用 attempt 1 成功作业的原始证据`);
+  }
+});
+
+test('稳定性证据按平台目标执行和冻结，夜间仍覆盖全部十轮且真实失败不自动重试', () => {
+  const ciText = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const ci = parse(ciText);
+  for (const name of [
+    'stability_targets_win32', 'stability_targets_darwin',
+    'stability_win32', 'stability_mac',
+  ]) {
+    assert.match(ci.jobs.plan.outputs[name], new RegExp(`steps\\.plan\\.outputs\\.${name}`, 'u'));
+  }
+  const planRun = ci.jobs.plan.steps.find(step => step.id === 'plan').run;
+  assert.match(planRun, /stability_targets_win32=\$\(node --input-type=module -e 'import/u);
+  assert.match(planRun, /stability_targets_darwin=\$\(node --input-type=module -e 'import/u);
+  const platform = ci.jobs.platform;
+  const stability = platform.steps.find(step => step.name === '高风险用例连续 10 次');
+  assert.match(stability.env.CREAONE_STABILITY_TARGET_IDS,
+    /needs\.plan\.outputs\[matrix\.stability_targets_output\]/u);
+  assert.match(stability.run, /run-stability\.mjs/u);
+  assert.match(ciText, /collect-stability-evidence\.mjs/u);
+  assert.doesNotMatch(ciText, /--suite stability/u);
+  assert.match(ciText, /name: ci-evidence-\$\{\{ matrix\.key \}\}-stability-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/u);
+
+  const validationText = readFileSync(
+    new URL('../.github/workflows/release-validation.yml', import.meta.url), 'utf8',
+  );
+  const validation = parse(validationText);
+  assert.match(validation.jobs.preflight.outputs.stability_targets_win32,
+    /steps\.evidence\.outputs\.stability_targets_win32/u);
+  assert.match(validation.jobs.preflight.outputs.stability_targets_darwin,
+    /steps\.evidence\.outputs\.stability_targets_darwin/u);
+  const platformValidation = validation.jobs.platform;
+  const targetStep = platformValidation.steps.find(step => step.name === '平台高风险用例连续 10 次');
+  assert.match(targetStep.env.CREAONE_STABILITY_TARGET_IDS,
+    /steps\.stability_resume\.outputs\.remaining/u);
+  const resumeStep = platformValidation.steps.find(step => step.id === 'stability_resume');
+  assert.match(resumeStep.env.CREAONE_PLANNED_STABILITY_TARGETS,
+    /needs\.preflight\.outputs\[matrix\.stability_targets_output\]/u);
+  assert.match(validationText, /collect-stability-evidence\.mjs/u);
+  assert.doesNotMatch(validationText, /--suite stability/u);
+  assert.match(validationText, /TARGET_SHA: \$\{\{ inputs\.sha \}\}/u);
+  assert.match(validationText, /--sha "\$TARGET_SHA"/u);
+
+  const stabilitySource = readFileSync(
+    new URL('../scripts/run-stability.mjs', import.meta.url), 'utf8',
+  );
+  assert.match(stabilitySource, /if \(exitCode !== 0\) \{[\s\S]*break;/u);
+  assert.match(stabilitySource, /不会|不重试|未自动重跑/u);
+  assert.doesNotMatch(stabilitySource, /for \(let retry/u);
 });

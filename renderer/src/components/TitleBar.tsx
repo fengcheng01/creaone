@@ -338,7 +338,7 @@ export const TitleBar: React.FC<{
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <strong>本地 Runtime 连接配置</strong>
-              <button type="button" className="icon-btn" onClick={() => setConnDialogOpen(false)}>
+              <button type="button" className="icon-btn" aria-label="关闭" title="关闭" onClick={() => setConnDialogOpen(false)}>
                 ✕
               </button>
             </div>

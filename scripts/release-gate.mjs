@@ -3,7 +3,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assetNames, sha256File } from './release-manifest.mjs';
-import { verifyStabilityEvidence } from './stability-evidence.mjs';
+import {
+  verifyStabilityEvidence,
+  verifyStabilityEvidenceSet,
+} from './stability-evidence.mjs';
 import { verifyManifest } from './verify-release-manifest.mjs';
 import { verifyValidationManifest } from './verify-release-validation.mjs';
 import compatibility from '../release-compatibility.json' with { type: 'json' };
@@ -124,21 +127,35 @@ export async function verifyCandidateBundle({
   assert.equal(packageRecord.macos?.readerBuildVersions?.arm64, compatibility.macOS.minimumSystemVersion,
     'macOS ARM64 包内 reader arm64 minos 不符');
   assert.equal(Array.isArray(report.stabilityReports), true, '候选缺少平台稳定性报告');
-  assert.equal(report.stabilityReports.length, required.length, '候选稳定性报告平台集合不完整或重复');
-  const seenStabilityPlatforms = new Set();
-  for (const [platform, arch] of required) {
-    const stabilityKey = `${platform}/${arch}`;
-    assert.equal(seenStabilityPlatforms.has(stabilityKey), false, `候选稳定性报告重复：${stabilityKey}`);
-    seenStabilityPlatforms.add(stabilityKey);
-    const record = report.stabilityReports.find(item => item.platform === platform && item.arch === arch);
-    assert.ok(record, `候选缺少 ${platform}/${arch} 稳定性报告`);
-    await verifyStabilityEvidence({
-      report: record,
-      platform,
-      arch,
-      loadIteration: async iterationName => JSON.parse(await readFile(
-        join(directory, 'evidence', 'stability', iterationName), 'utf8')),
-    });
+  if (validationManifest.schemaVersion === 2 && Array.isArray(validationManifest.gates)) {
+    for (const [platform, arch] of required) {
+      const reports = report.stabilityReports.filter(item =>
+        item.platform === platform && item.arch === arch);
+      await verifyStabilityEvidenceSet({
+        reports,
+        platform,
+        arch,
+        loadIteration: async iterationName => JSON.parse(await readFile(
+          join(directory, 'evidence', 'stability', iterationName), 'utf8')),
+      });
+    }
+  } else {
+    assert.equal(report.stabilityReports.length, required.length, '候选稳定性报告平台集合不完整或重复');
+    const seenStabilityPlatforms = new Set();
+    for (const [platform, arch] of required) {
+      const stabilityKey = `${platform}/${arch}`;
+      assert.equal(seenStabilityPlatforms.has(stabilityKey), false, `候选稳定性报告重复：${stabilityKey}`);
+      seenStabilityPlatforms.add(stabilityKey);
+      const record = report.stabilityReports.find(item => item.platform === platform && item.arch === arch);
+      assert.ok(record, `候选缺少 ${platform}/${arch} 稳定性报告`);
+      await verifyStabilityEvidence({
+        report: record,
+        platform,
+        arch,
+        loadIteration: async iterationName => JSON.parse(await readFile(
+          join(directory, 'evidence', 'stability', iterationName), 'utf8')),
+      });
+    }
   }
 
   assert.ok(Array.isArray(report.assets), '候选缺少资产记录');

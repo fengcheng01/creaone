@@ -7,10 +7,16 @@ import {
   executionFingerprint,
   verifyReleaseAttempts,
 } from './release-timing.mjs';
+import { stabilityTargets } from './stability-evidence.mjs';
 
 const fullSha = /^[a-f0-9]{40}$/u;
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const positiveInteger = /^[1-9]\d*$/u;
+const requiredRunnerImages = {
+  linux: 'ubuntu-24.04',
+  win32: 'windows-2025',
+  darwin: 'macos-15',
+};
 
 export const requiredReleaseValidationJobs = [
   'preflight',
@@ -163,30 +169,130 @@ export function verifyValidationManifest({
       '验证证据 run attempt 无效');
     assert.ok(!Number.isNaN(Date.parse(manifest.createdAt)), '验证证据创建时间无效');
     assert.match(manifest.fingerprint?.value, /^[a-f0-9]{64}$/u, '验证证据源码指纹无效');
+    assert.match(manifest.fingerprints?.full?.value, /^[a-f0-9]{64}$/u, '验证证据全量指纹无效');
+    assert.deepEqual(manifest.fingerprint, manifest.fingerprints.full,
+      '验证证据全量指纹与汇总指纹不一致');
+    assert.ok(manifest.fingerprints?.stability && typeof manifest.fingerprints.stability === 'object',
+      '验证证据缺少稳定性目标指纹');
     const gateIds = ['linuxFull', 'winFull', 'macFull', 'winStability', 'macStability'];
     assert.ok(Array.isArray(manifest.gates), '验证证据缺少门禁列表');
     assert.deepEqual(manifest.gates.map(gate => gate.id).sort(), [...gateIds].sort(),
       '验证证据门禁集合不完整');
+    const nodeVersions = new Set();
     for (const gate of manifest.gates) {
       assert.equal(gate.status, 'passed', `验证证据门禁未通过：${gate.id}`);
       assert.equal(gate.releaseSha, sha, `验证证据 release SHA 不一致：${gate.id}`);
-      assert.match(gate.sourceSha, fullSha, `验证证据 source SHA 无效：${gate.id}`);
-      assert.equal(gate.basis, gate.sourceSha === sha ? 'same-sha' : 'content-fingerprint',
-        `验证证据复用依据不一致：${gate.id}`);
-      if (gate.sourceSha !== sha) {
-        assert.equal(gate.suite, 'stability', `非稳定性证据不得跨 SHA 复用：${gate.id}`);
-        assert.equal(gate.fingerprint?.value, manifest.fingerprint.value,
-          `跨 SHA 稳定性证据指纹不一致：${gate.id}`);
+      assert.ok(gate.environment && gate.environment.platform === gate.platform
+        && gate.environment.arch === gate.arch, `验证证据环境不一致：${gate.id}`);
+      assert.equal(gate.environment.runnerImage, requiredRunnerImages[gate.platform],
+        `验证证据 Runner 镜像不一致：${gate.id}`);
+      assert.ok(gate.environment.nodeVersion, `验证证据缺少 Node 版本：${gate.id}`);
+      nodeVersions.add(gate.environment.nodeVersion);
+      if (gate.suite === 'stability') {
+        const expectedTargets = stabilityTargets(gate.platform);
+        assert.ok(manifest.fingerprints.stability[gate.platform]
+          && typeof manifest.fingerprints.stability[gate.platform] === 'object',
+        `验证证据缺少平台稳定性指纹：${gate.platform}`);
+        assert.ok(Array.isArray(gate.targets), `稳定性门禁缺少目标记录：${gate.id}`);
+        assert.deepEqual(gate.targets.map(target => target.id).sort(),
+          expectedTargets.map(target => target.id).sort(),
+          `稳定性门禁目标集合不完整：${gate.id}`);
+        for (const target of gate.targets) {
+          const canonicalTarget = expectedTargets.find(item => item.id === target.id);
+          assert.ok(canonicalTarget, `稳定性门禁包含未知目标：${gate.id}/${target.id}`);
+          assert.equal(target.file, canonicalTarget.file, `稳定性门禁目标文件不符：${gate.id}/${target.id}`);
+          assert.equal(target.pattern, canonicalTarget.pattern, `稳定性门禁目标模式不符：${gate.id}/${target.id}`);
+          assert.equal(target.status, 'passed', `稳定性目标未通过：${gate.id}/${target.id}`);
+          assert.equal(target.releaseSha, sha, `稳定性目标 release SHA 不一致：${gate.id}/${target.id}`);
+          assert.match(target.sourceSha, fullSha, `稳定性目标 source SHA 无效：${gate.id}/${target.id}`);
+          assert.equal(target.basis, target.sourceSha === sha ? 'same-sha' : 'content-fingerprint',
+            `稳定性目标复用依据不一致：${gate.id}/${target.id}`);
+          assert.match(target.fingerprint?.value, /^[a-f0-9]{64}$/u,
+            `稳定性目标源码指纹无效：${gate.id}/${target.id}`);
+          assert.equal(target.fingerprint.targetId, target.id,
+            `稳定性目标指纹未绑定目标：${gate.id}/${target.id}`);
+          assert.deepEqual(target.fingerprint.testSpec,
+            { file: canonicalTarget.file, pattern: canonicalTarget.pattern },
+            `稳定性目标指纹未绑定测试规范：${gate.id}/${target.id}`);
+          assert.ok(target.workflow && target.runId && target.jobKey,
+            `稳定性目标缺少来源记录：${gate.id}/${target.id}`);
+          assert.match(target.evidenceSha256 || '', /^[a-f0-9]{64}$/u,
+            `稳定性目标证据摘要无效：${gate.id}/${target.id}`);
+          assert.deepEqual(target.fingerprint,
+            manifest.fingerprints.stability[gate.platform][target.id],
+            `稳定性目标指纹与汇总不一致：${gate.id}/${target.id}`);
+          assert.deepEqual(target.environment, gate.environment,
+            `稳定性目标环境与门禁不一致：${gate.id}/${target.id}`);
+        }
+        assert.equal(gate.targets.length, expectedTargets.length,
+          `稳定性门禁目标数量不符：${gate.id}`);
+        continue;
       }
+      assert.equal(gate.suite, 'full', `未知验证门禁套件：${gate.id}`);
+      assert.match(gate.sourceSha, fullSha, `验证证据 source SHA 无效：${gate.id}`);
+      assert.equal(gate.sourceSha, sha, `全量验证证据不得跨 SHA 复用：${gate.id}`);
+      assert.equal(gate.basis, 'same-sha', `全量验证证据复用依据不一致：${gate.id}`);
+      assert.deepEqual(gate.fingerprint, manifest.fingerprints.full,
+        `全量门禁指纹与汇总不一致：${gate.id}`);
+      assert.match(gate.evidenceSha256 || '', /^[a-f0-9]{64}$/u,
+        `全量验证证据摘要无效：${gate.id}`);
       assert.ok(gate.workflow && gate.runId && gate.jobKey, `验证证据缺少来源记录：${gate.id}`);
+    }
+    assert.equal(nodeVersions.size, 1, '验证证据包含多个 Node 版本');
+    assert.ok(Array.isArray(manifest.requiredJobs), '验证证据缺少必需作业列表');
+    const requiredJobs = new Map();
+    for (const job of manifest.requiredJobs) {
+      assert.equal(requiredJobs.has(job.name), false, `验证证据作业重复：${job.name}`);
+      assert.equal(job.status, 'completed', `验证证据作业未完成：${job.name}`);
+      assert.equal(job.conclusion, 'success', `验证证据作业未通过：${job.name}`);
+      assert.match(String(job.id), positiveInteger, `验证证据作业 ID 无效：${job.name}`);
+      assert.match(String(job.attempt), positiveInteger, `验证证据作业 attempt 无效：${job.name}`);
+      requiredJobs.set(job.name, job);
+    }
+    for (const gate of manifest.gates) {
+      const names = gate.targets
+        ? gate.targets.map(target => `${gate.id}:${target.id}`)
+        : [gate.id];
+      for (const name of names) assert.ok(requiredJobs.has(name),
+        `验证证据缺少门禁作业：${name}`);
     }
     assert.ok(Array.isArray(manifest.files), '验证证据缺少文件摘要列表');
     const paths = new Set();
+    const targetIndex = new Set();
+    for (const gate of manifest.gates) {
+      for (const target of gate.targets || []) targetIndex.add(`${gate.id}:${target.id}`);
+    }
     for (const file of manifest.files) {
       assert.equal(paths.has(file.path), false, `验证证据文件重复：${file.path}`);
       paths.add(file.path);
       assert.match(file.sha256, /^[a-f0-9]{64}$/u, `验证证据文件摘要无效：${file.path}`);
       assert.ok(Number.isInteger(file.size) && file.size > 0, `验证证据文件大小无效：${file.path}`);
+      const gate = manifest.gates.find(item => item.id === file.gateId);
+      assert.ok(gate, `验证证据文件归属未知门禁：${file.path}`);
+      if (gate.suite === 'stability') {
+        assert.ok(file.targetId && targetIndex.has(`${gate.id}:${file.targetId}`),
+          `验证证据文件归属未知稳定性目标：${file.path}`);
+      }
+    }
+    const evidenceFiles = new Map(manifest.files.map(file => [
+      `${file.gateId}:${file.targetId || ''}`, file,
+    ]));
+    for (const gate of manifest.gates) {
+      if (gate.suite === 'stability') {
+        for (const target of gate.targets) {
+          const name = `validation-evidence-${gate.id}-${target.id}.json`;
+          const file = evidenceFiles.get(`${gate.id}:${target.id}`);
+          assert.equal(file?.path, name, `验证证据缺少原始稳定性清单：${gate.id}/${target.id}`);
+          assert.equal(file.sha256, target.evidenceSha256,
+            `验证证据原始稳定性清单摘要不一致：${gate.id}/${target.id}`);
+        }
+      } else {
+        const name = `validation-evidence-${gate.id}-full.json`;
+        const file = evidenceFiles.get(`${gate.id}:`);
+        assert.equal(file?.path, name, `验证证据缺少原始全量清单：${gate.id}`);
+        assert.equal(file.sha256, gate.evidenceSha256,
+          `验证证据原始全量清单摘要不一致：${gate.id}`);
+      }
     }
     assert.equal(manifest.timing?.attemptAudit?.ok, true,
       '验证证据缺少通过的同 SHA attempt 重跑审计');

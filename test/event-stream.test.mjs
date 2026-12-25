@@ -77,6 +77,40 @@ test('从游标补发当前会话中尚未收到的帧，并用心跳提供最�
   assert.deepEqual(extra, []);
 });
 
+test('终态服务端时间随实时帧发布并在延迟重连后原样重放，缺失时不补齐', async () => {
+  const streams = new EventStreams();
+  const createdAt = '2026-12-25T00:03:07.000Z';
+  const live = [];
+  const response = Object.assign(new EventEmitter(), {
+    writeHead() {}, flushHeaders() {}, write(frame) { live.push(frame); },
+  });
+  streams.connect('session', response);
+  try {
+    streams.publish('turn_completed', {
+      sessionId: 'session', turnId: 'turn', stats: {}, finishReason: 'stop',
+    }, 'turn', 'terminal-id', createdAt);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const frames = replay(streams, '0');
+    const completed = frames.find(frame => frame.includes('event: turn_completed'));
+    assert.ok(completed);
+    const payload = JSON.parse(completed.slice(completed.indexOf('data: ') + 6).trim());
+    assert.equal(payload.createdAt, createdAt, '重放不得用重连时刻覆盖原终态时间');
+    const liveCompleted = live.find(frame => frame.includes('event: turn_completed'));
+    assert.ok(liveCompleted);
+    assert.equal(JSON.parse(liveCompleted.slice(liveCompleted.indexOf('data: ') + 6).trim()).createdAt, createdAt);
+
+    streams.publish('turn_error', {
+      sessionId: 'session', turnId: 'legacy', code: 50001, message: '旧事件缺少时间',
+    }, 'legacy', 'legacy-id');
+    const legacyFrame = replay(streams, '1').find(frame => frame.includes('"turnId":"legacy"'));
+    assert.ok(legacyFrame);
+    const legacy = JSON.parse(legacyFrame.slice(legacyFrame.indexOf('data: ') + 6).trim());
+    assert.equal(Object.hasOwn(legacy, 'createdAt'), false, '缺少服务端时间时不得在广播或重连时补一个当前时间');
+  } finally {
+    response.emit('close');
+  }
+});
+
 test('游标超出缓冲范围时通知客户端补拉已落库事件', () => {
   const streams = new EventStreams();
   for (let i = 0; i < 520; i++) {

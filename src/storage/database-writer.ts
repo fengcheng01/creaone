@@ -363,20 +363,23 @@ export class DatabaseWriter {
   async commitTurn(
     store: Store, terminal: StreamEvents['turn_completed'] | TurnFailure,
     batch: Omit<TurnCommit, 'type' | 'sessionId'>,
-  ): Promise<{ eventId: string; failure?: TurnFailure }> {
+  ): Promise<{ eventId: string; failure?: TurnFailure; createdAt: string }> {
     const { sessionId, turnId } = terminal;
     const createdAt = new Date().toISOString();
+    const terminalPayload = { ...terminal, createdAt };
     const eventId = randomUUID();
     const output = batch.events.map(item => ({ ...item, eventId: randomUUID(), createdAt }));
     const end = { role: 'system' as const, createdAt, eventId };
-    let failure = 'code' in terminal ? terminal : undefined;
+    let failure = 'code' in terminalPayload ? terminalPayload : undefined;
     try {
       await this.run({
         ...batch, type: 'commitTurnEvents', sessionId,
-        events: [...output, { ...end, eventType: failure ? 'turn_error' : 'turn_completed', payload: terminal }],
+        events: [...output, { ...end, eventType: failure ? 'turn_error' : 'turn_completed', payload: terminalPayload }],
       });
     } catch {
-      failure ??= { sessionId, turnId, code: 50001, message: '本轮最终记录提交失败，请核对执行结果后再继续。' };
+      failure ??= {
+        sessionId, turnId, createdAt, code: 50001, message: '本轮最终记录提交失败，请核对执行结果后再继续。',
+      };
       const pending = { turnId, createdAt, message: failure.message };
       store.pendingTurnErrors.set(sessionId, pending);
       await this.saveTurnError({
@@ -385,7 +388,7 @@ export class DatabaseWriter {
         if (store.pendingTurnErrors.get(sessionId) === pending) store.pendingTurnErrors.delete(sessionId);
       });
     }
-    return { eventId, failure };
+    return { eventId, failure, createdAt };
   }
 
   private async saveTurnError(op: TurnRecovery, saved: () => void, delay = 250): Promise<void> {

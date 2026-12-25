@@ -4,39 +4,46 @@
   color-scheme: light;
 
   /* 背景层级令牌（浅色主题） */
-  --bg-shell: #eef1f6;
+  --bg-shell: #f5f5f5;
   --bg-panel: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-muted: #e6eaf1;
+  --bg-muted: #ededed;
+  --bg-selected: var(--bg-panel);
+  --chart-fill: rgba(52, 84, 197, 0.08);
+  --chart-bar: #dedede;
   --bg-hover: rgba(24, 23, 21, 0.045);
 
   /* 边框令牌 */
-  --border-hairline: #e2e6ee;
-  --border-strong: #ced4de;
+  --border-hairline: rgba(0, 0, 0, 0.075);
+  --border-strong: #dadada;
 
   /* 文本层级令牌 */
-  --text-primary: #20232b;
-  --text-secondary: #565e6d;
-  --text-muted: #636c7b;
+  --text-primary: #181818;
+  --text-secondary: #4e4e4e;
+  --text-muted: #666666;
 
   /* 品牌与语义功能色 */
   --accent: #3454c5;
-  --accent-soft: rgba(52, 84, 197, 0.09);
+  --accent-soft: rgba(52, 84, 197, 0.07);
   --accent-hover: #2744af;
-  --green: #1d7a56;
+  --green: #237453;
   --green-soft: rgba(29, 122, 86, 0.11);
-  --amber: #c27812;
+  --amber: #915a16;
   --amber-soft: rgba(194, 120, 18, 0.12);
-  --red: #c93b30;
+  --red: #ac3935;
   --red-soft: rgba(201, 59, 48, 0.11);
+  /* 实心语义底上的前景色（保证亮/暗模式 WCAG 对比度） */
+  --on-accent: #ffffff;
+  --on-green: #ffffff;
+  --on-red: #ffffff;
 
   /* 阴影层次 */
-  --shadow-sm: 0 1px 2px rgba(24, 23, 21, 0.05);
-  --shadow-md: 0 8px 24px rgba(24, 23, 21, 0.08);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 20px 56px rgba(24, 23, 21, 0.16);
 
   /* 字体栈（离线优雅回退系统字体） */
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-serif: "Instrument Serif", "Songti SC", "SimSun", Georgia, serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
 
@@ -51,26 +58,36 @@
 html[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-shell: #0c0e13;
-  --bg-panel: #141720;
-  --bg-elevated: #1b1f2b;
-  --bg-muted: #242937;
+  --bg-shell: #101010;
+  --bg-panel: #191919;
+  --bg-elevated: #242424;
+  --bg-muted: #292929;
+  --bg-selected: var(--bg-muted);
+  --chart-fill: rgba(136, 165, 255, 0.14);
+  --chart-bar: #525252;
   --bg-hover: rgba(236, 240, 250, 0.06);
   --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
-  --text-primary: #eef1f8;
-  --text-secondary: #b1b9cb;
-  --text-muted: #828ca3;
-  --accent: #7a9cff;
-  --accent-soft: rgba(122, 156, 255, 0.14);
+  --border-strong: #404040;
+  --text-primary: #f5f5f5;
+  --text-secondary: #c9c9c9;
+  --text-muted: #a5a5a5;
+  --accent: #88a5ff;
+  --accent-soft: rgba(136, 165, 255, 0.1);
   --accent-hover: #6389f5;
-  --green: #38c990;
+  --green: #72bd95;
   --green-soft: rgba(56, 201, 144, 0.14);
   --amber: #e7aa4c;
   --amber-soft: rgba(231, 170, 76, 0.14);
   --red: #ef6a67;
   --red-soft: rgba(239, 106, 103, 0.14);
+  /* 暗色高亮度实心底使用深色文字 */
+  --on-accent: #0e1426;
+  --on-green: #07261a;
+  --on-red: #240909;
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.30);
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.44);
   --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.66);
 }
+
+svg.lucide { stroke-width: 1.5; }
+button, input, textarea { font-variant-numeric: tabular-nums; }

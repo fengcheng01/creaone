@@ -7,7 +7,8 @@
 }
 
 /* 润色中与完成态：保持克制，不改变文字透明度、不加输入区扫光、不引起输入舱高度跳动 */
-.composer-box.is-polishing {
+.composer-box.is-polishing,
+html[data-theme="dark"] .composer-box.is-polishing {
   border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
 }
 
@@ -221,11 +222,33 @@
   color: var(--green);
   background: var(--green-soft);
 }
+.polish-btn[data-mode="same"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--green) 14%, var(--bg-elevated));
+  color: #11573b;
+  border-color: color-mix(in srgb, var(--green) 42%, transparent);
+  box-shadow: none;
+}
+html[data-theme="dark"] .polish-btn[data-mode="same"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--green) 20%, var(--bg-elevated));
+  color: #6be4b5;
+  border-color: color-mix(in srgb, var(--green) 48%, transparent);
+}
 
 .polish-btn[data-mode="error"] {
   color: var(--amber);
   background: var(--amber-soft);
   border-color: color-mix(in srgb, var(--amber) 30%, transparent);
+}
+.polish-btn[data-mode="error"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--amber) 14%, var(--bg-elevated));
+  color: #7c4806;
+  border-color: color-mix(in srgb, var(--amber) 58%, transparent);
+  box-shadow: none;
+}
+html[data-theme="dark"] .polish-btn[data-mode="error"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--amber) 20%, var(--bg-elevated));
+  color: #f7ca7c;
+  border-color: color-mix(in srgb, var(--amber) 58%, transparent);
 }
 
 .polish-btn[data-mode="confirm_fallback"],

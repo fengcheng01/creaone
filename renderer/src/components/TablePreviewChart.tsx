@@ -1,3 +1,4 @@
+import { isRegularDateSeries, isolatedValue } from "../utils/chartDisplay";
 import { Select } from "./ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BarChart, LineChart, PieChart } from "echarts/charts";
@@ -5,6 +6,8 @@ import { GridComponent, LegendComponent, TooltipComponent } from "echarts/compon
 import { init, use, type EChartsCoreOption } from "echarts/core";
 import { SVGRenderer } from "echarts/renderers";
 import {
+  formatCellText,
+  toFiniteNumber,
   donutChartPoints,
   horizontalChartPoints,
   lineAxisLabelInterval,
@@ -34,25 +37,25 @@ function compactNumber(value: number): string {
 function chartHeight(type: TableChartType, pointCount: number): number {
   if (type === "horizontalBar") return Math.max(220, pointCount * 24 + 58);
   if (type === "donut") return 246;
-  return 224;
+  return 192;
 }
 
 function buildChartOption(
   type: TableChartType,
-  points: Array<{ label: string; value: number }>,
+  points: Array<{ label: string; value: number | null }>,
   valueName: string,
   unit: string | undefined,
   reduceMotion: boolean
 ): EChartsCoreOption {
   const rootStyles = getComputedStyle(document.documentElement);
   const accent = cssToken(rootStyles, "--accent", "#3454c5");
-  const accentSoft = cssToken(rootStyles, "--accent-soft", "rgba(52, 84, 197, 0.09)");
+  const fill = cssToken(rootStyles, "--chart-fill", "rgba(52, 84, 197, 0.16)");
   const panel = cssToken(rootStyles, "--bg-elevated", "#ffffff");
   const border = cssToken(rootStyles, "--border-hairline", "#e5e7ec");
   const primary = cssToken(rootStyles, "--text-primary", "#20232b");
   const secondary = cssToken(rootStyles, "--text-secondary", "#565e6d");
   const muted = cssToken(rootStyles, "--text-muted", "#757d8a");
-  const mono = cssToken(rootStyles, "--font-mono", "monospace");
+  const font = cssToken(rootStyles, "--font-sans", "sans-serif");
   const palette = [
     accent,
     cssToken(rootStyles, "--green", "#1d7a56"),
@@ -62,19 +65,21 @@ function buildChartOption(
   ];
   const labels = points.map(point => point.label);
   const values = points.map(point => point.value);
-  const textStyle = { color: secondary, fontFamily: mono, fontSize: 10 };
+  const textStyle = { color: secondary, fontFamily: font, fontSize: 11 };
   const tooltip = {
     trigger: type === "donut" ? "item" : "axis",
-    confine: type === "donut",
+    confine: type !== "horizontalBar",
     appendToBody: type === "horizontalBar",
+    axisPointer: { type: "line", lineStyle: { width: 1, color: muted, opacity: 0.45 } },
     backgroundColor: panel,
     borderColor: border,
     borderWidth: 1,
-    padding: [7, 9],
-    textStyle: { color: primary, fontSize: 11 },
+    padding: [8, 12],
+    extraCssText: "font-variant-numeric: tabular-nums;",
+    textStyle: { color: primary, fontFamily: font, fontSize: 12 },
     valueFormatter: (value: unknown) => {
-      const number = Number(value);
-      return Number.isFinite(number) ? `${compactNumber(number)}${unit ? ` ${unit}` : ""}` : String(value ?? "");
+      if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+      return `${value}${unit ? ` ${unit}` : ""}`;
     }
   };
   const animation = !reduceMotion;
@@ -92,7 +97,7 @@ function buildChartOption(
         itemWidth: 8,
         itemHeight: 8,
         itemGap: 10,
-        textStyle: { color: secondary, fontSize: 10 },
+        textStyle: { color: secondary, fontFamily: font, fontSize: 12 },
         pageTextStyle: { color: muted },
         pageIconColor: accent,
         pageIconInactiveColor: muted
@@ -115,6 +120,7 @@ function buildChartOption(
 
   const horizontal = type === "horizontalBar";
   const line = type === "line";
+  const hasIsolated = line && values.some((_, index) => isolatedValue(values, index));
   return {
     animation,
     color: palette,
@@ -128,6 +134,7 @@ function buildChartOption(
     },
     xAxis: horizontal ? {
       type: "value",
+      splitNumber: 4,
       axisLabel: { ...textStyle, color: muted, formatter: (value: unknown) => compactNumber(Number(value)) },
       splitLine: { lineStyle: { color: border, type: "dashed" } }
     } : {
@@ -159,24 +166,28 @@ function buildChartOption(
       }
     } : {
       type: "value",
+      splitNumber: 4,
       axisLabel: { ...textStyle, color: muted, formatter: (value: unknown) => compactNumber(Number(value)) },
       splitLine: { lineStyle: { color: border, type: "dashed" } }
     },
     series: [{
       name: valueName,
       type: line ? "line" : "bar",
-      data: values,
-      smooth: false,
-      showSymbol: line && values.length <= 40,
+      data: hasIsolated ? values.map((value, index) => value === null || isolatedValue(values, index)
+        ? value : { value, symbolSize: 0 }) : values,
+      smooth: line && isRegularDateSeries(labels) ? 0.32 : false,
+      smoothMonotone: "x",
+      connectNulls: false,
+      showSymbol: hasIsolated,
       symbol: "circle",
-      symbolSize: 6,
-      lineStyle: line ? { color: accent, width: 2.2 } : undefined,
-      areaStyle: line ? { color: accentSoft } : undefined,
+      symbolSize: 5,
+      lineStyle: line ? { color: accent, width: 2 } : undefined,
+      areaStyle: line ? { color: fill, opacity: 1 } : undefined,
       itemStyle: {
         color: accent,
         borderRadius: horizontal ? [0, 4, 4, 0] : line ? 0 : [4, 4, 0, 0]
       },
-      barMaxWidth: horizontal ? 15 : 30,
+      barMaxWidth: horizontal ? 15 : 20,
       emphasis: { focus: "series" }
     }]
   };
@@ -209,8 +220,14 @@ export const TablePreviewChart: React.FC<{
   const points = useMemo(() => {
     if (type === "donut") return donutChartPoints(allPoints);
     if (type === "horizontalBar") return horizontalChartPoints(allPoints);
+    // 非数值行在折线中形成断点，其他图表仍使用原有筛选和统计口径。
+    if (type === "line" && allPoints.length && allPoints.length !== rows.length) {
+      return rows.map(row => ({
+        label: formatCellText(row[chart.labelKey]), value: toFiniteNumber(row[chart.valueKey])
+      }));
+    }
     return allPoints;
-  }, [allPoints, type]);
+  }, [allPoints, type, rows, chart.labelKey, chart.valueKey]);
   const height = chartHeight(type, points.length);
   const scopeSummary = tableChartRangeLabel(range, allPoints.length);
   const pointSummary = type === "horizontalBar" && allPoints.length > points.length

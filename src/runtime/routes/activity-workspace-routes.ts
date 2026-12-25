@@ -69,6 +69,7 @@ export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteC
     if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
     const issue = url.searchParams.get('issue') ?? 'all';
     if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw badRequest();
+    if (writer) await writer.flush();
     const exported = store.taskHistoryCsv(range, Date.now(), query, status, issue);
     res.writeHead(200, {
       'Content-Type': 'text/csv; charset=utf-8',
@@ -92,6 +93,7 @@ export async function handleActivityWorkspaceRoutes(ctx: ActivityWorkspaceRouteC
     if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
     const issue = url.searchParams.get('issue') ?? 'all';
     if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw badRequest();
+    if (writer) await writer.flush();
     const before = url.searchParams.get('before');
     if (before === null) {
       send(res, store.taskHistory(range, Date.now(), undefined, query, status, issue));

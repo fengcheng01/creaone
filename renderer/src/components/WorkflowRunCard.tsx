@@ -4,6 +4,7 @@
  * 各轮审测问题清单、熔断与关联 Checkpoint 说明、终审报告查看及一键导出 .md
  */
 
+import { WorkflowIcon } from "./ui/WorkflowIcon";
 import { remainingRevisions } from "../../../common/workflow-routing";
 
 import React, { useEffect, useState } from "react";
@@ -365,7 +366,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                           {stage.round > 0 ? ` · R${stage.round}` : ""}
                         </span>
                         <span className="workflow-stage-role">
-                          {node?.icon ?? roleMeta.icon} {node?.title || roleMeta.shortLabel}
+                          <WorkflowIcon role={node?.role ?? stage.role} /> {node?.title || roleMeta.shortLabel}
                         </span>
                         <span className={`harness-badge tone-${harnessMeta.badgeTone}`}>
                           {harnessMeta.shortLabel}

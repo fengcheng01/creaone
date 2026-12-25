@@ -35,6 +35,7 @@ export function deliverWorkflowChatResult(
   try {
     const run = store.workflowRun(runId);
     const runRevision = typeof delivery.runRevision === 'number' ? delivery.runRevision : undefined;
+    const createdAt = new Date().toISOString();
     store.transaction(() => {
       if (!store.hasWorkflowChatDeliveryEvent(runId, attemptId, run.turnId, run.sessionId)) {
         store.append(run.sessionId, 'assistant', 'assistant_message', {
@@ -42,8 +43,8 @@ export function deliverWorkflowChatResult(
           ...(runRevision !== undefined && { runRevision }),
         });
         store.append(run.sessionId, 'system', 'turn_completed', {
-          sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop',
-        });
+          sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop', createdAt,
+        }, undefined, createdAt);
       }
       store.markWorkflowChatDeliveryDelivered(runId, attemptId);
     });

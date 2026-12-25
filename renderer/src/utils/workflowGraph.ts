@@ -141,13 +141,13 @@ export function resolveNodePermissionMeta(permission: WorkflowGraphPermission): 
 } {
   switch (permission) {
     case "read_only":
-      return { label: "🔒 只读沙盒", shortLabel: "只读" };
+      return { label: "只读沙盒", shortLabel: "只读" };
     case "worktree_write":
-      return { label: "🌿 Worktree 读写", shortLabel: "Worktree" };
+      return { label: "Worktree 读写", shortLabel: "Worktree" };
     case "approval":
-      return { label: "🛡️ 人工门禁", shortLabel: "门禁" };
+      return { label: "人工门禁", shortLabel: "门禁" };
     case "checkpoint":
-      return { label: "📌 Checkpoint", shortLabel: "检查点" };
+      return { label: "Checkpoint", shortLabel: "检查点" };
   }
 }
 

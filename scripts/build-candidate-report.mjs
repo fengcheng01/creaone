@@ -3,7 +3,11 @@ import { copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/pro
 import { basename, join, resolve } from 'node:path';
 import { assetNames, sha256File } from './release-manifest.mjs';
 import { verifyCandidateBundle } from './release-gate.mjs';
-import { verifyStabilityEvidence } from './stability-evidence.mjs';
+import {
+  stabilityTargets,
+  verifyStabilityEvidence,
+  verifyStabilityTargetEvidence,
+} from './stability-evidence.mjs';
 import { verifyValidationManifest } from './verify-release-validation.mjs';
 
 function options(argv) {
@@ -119,29 +123,55 @@ for (const [name, source] of files) {
   await copyFile(source, join(output, 'evidence', name));
 }
 const stabilityReports = [];
-const expectedStability = [
-  ['stability-win32-x64.json', 'win32', 'x64'],
-  ['stability-darwin-arm64.json', 'darwin', 'arm64'],
-];
-for (const [name, platform, arch] of expectedStability) {
-  const source = files.get(name);
-  assert.ok(source, `候选合并缺少稳定性报告：${name}`);
-  const report = JSON.parse(await readFile(source, 'utf8'));
-  await verifyStabilityEvidence({
-    report,
-    platform,
-    arch,
-    loadIteration: async iterationName => {
-      const iterationSource = files.get(iterationName);
-      assert.ok(iterationSource, `候选合并缺少逐次稳定性报告：${iterationName}`);
-      return JSON.parse(await readFile(iterationSource, 'utf8'));
-    },
-  });
-  for (const iterationName of report.iterationReports) {
-    await copyFile(files.get(iterationName), join(output, 'evidence', 'stability', iterationName));
+if (validation.gates) {
+  for (const gate of validation.gates.filter(item => item.suite === 'stability')) {
+    for (const target of stabilityTargets(gate.platform)) {
+      const name = `stability-target-${gate.platform}-${gate.arch}-${target.id}.json`;
+      const source = files.get(name);
+      assert.ok(source, `候选合并缺少稳定性目标报告：${name}`);
+      const report = JSON.parse(await readFile(source, 'utf8'));
+      await verifyStabilityTargetEvidence({
+        report,
+        platform: gate.platform,
+        arch: gate.arch,
+        loadIteration: async iterationName => {
+          const iterationSource = files.get(iterationName);
+          assert.ok(iterationSource, `候选合并缺少逐次稳定性报告：${iterationName}`);
+          return JSON.parse(await readFile(iterationSource, 'utf8'));
+        },
+      });
+      for (const iterationName of report.iterationReports) {
+        await copyFile(files.get(iterationName), join(output, 'evidence', 'stability', iterationName));
+      }
+      stabilityReports.push(report);
+      await copyFile(source, join(output, 'evidence', 'stability', name));
+    }
   }
-  stabilityReports.push(report);
-  await copyFile(source, join(output, 'evidence', 'stability', name));
+} else {
+  const expectedStability = [
+    ['stability-win32-x64.json', 'win32', 'x64'],
+    ['stability-darwin-arm64.json', 'darwin', 'arm64'],
+  ];
+  for (const [name, platform, arch] of expectedStability) {
+    const source = files.get(name);
+    assert.ok(source, `候选合并缺少稳定性报告：${name}`);
+    const report = JSON.parse(await readFile(source, 'utf8'));
+    await verifyStabilityEvidence({
+      report,
+      platform,
+      arch,
+      loadIteration: async iterationName => {
+        const iterationSource = files.get(iterationName);
+        assert.ok(iterationSource, `候选合并缺少逐次稳定性报告：${iterationName}`);
+        return JSON.parse(await readFile(iterationSource, 'utf8'));
+      },
+    });
+    for (const iterationName of report.iterationReports) {
+      await copyFile(files.get(iterationName), join(output, 'evidence', 'stability', iterationName));
+    }
+    stabilityReports.push(report);
+    await copyFile(source, join(output, 'evidence', 'stability', name));
+  }
 }
 const requiredStages = [
   'install', 'typecheck', 'lint', 'test', 'stability', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify',

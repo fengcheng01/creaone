@@ -408,13 +408,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   let headerTitle = "节点检查器";
   let headerSubtitle = "点击画布节点或连线查看详情";
   if (mode === "runtime" && runtimeTab === "diagnosis") {
-    headerTitle = "🧭 运行路径对照";
+    headerTitle = "运行路径对照";
     headerSubtitle = activeRun
       ? `试运行与实际执行 · Round ${activeRun.round}/${activeRun.maxRounds}`
       : "当前会话暂无流水线记录";
   } else if (mode === "runtime" && runtimeNode) {
     const engMeta = resolveStudioEngineColor(runtimeNode.harnessId, harnesses);
-    headerTitle = `${runtimeNode.icon} ${runtimeNode.title}`;
+    headerTitle = runtimeNode.title;
     headerSubtitle = `${engMeta.name} · ${runtimeNode.modelId || "默认模型"}`;
   } else if (selectedEdge) {
     const fromN = nodes.find((n) => n.id === selectedEdge.from);
@@ -422,7 +422,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     headerTitle = mode === "runtime" ? "连线运行状态" : "连线属性配置";
     headerSubtitle = `${fromN?.title || selectedEdge.from} → ${toN?.title || selectedEdge.to}`;
   } else if (selectedNode) {
-    headerTitle = `${selectedNode.icon} ${selectedNode.title}`;
+    headerTitle = selectedNode.title;
     headerSubtitle = `节点 ID：${selectedNode.id}`;
   }
 
@@ -480,7 +480,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-label="三泳道轨迹"
             title="三泳道轨迹"
           >
-            📊 轨迹
+            轨迹
           </button>
           <button
             type="button"
@@ -491,7 +491,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-label="实时输出"
             title="实时输出"
           >
-            📝 输出
+            输出
           </button>
           <button
             type="button"
@@ -502,7 +502,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-label="变更与 Diff"
             title="变更与 Diff"
           >
-            🌿 变更
+            变更
           </button>
           <button
             type="button"
@@ -513,7 +513,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-label="运行路径对照"
             title="运行路径对照"
           >
-            🧭 对照
+            对照
           </button>
           {heartbeatBadge && (
             <span
@@ -649,7 +649,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               onGateDecision && (
                 <div className="studio-gate-drawer-box">
                   <div style={{ fontSize: 12, fontWeight: 700, color: "var(--amber)" }}>
-                    🛡️ 规划规格已就绪，等待人工确认放行
+                    规划规格已就绪，等待人工确认放行
                   </div>
                   {runtimeNode.invariant && (
                     <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
@@ -1099,7 +1099,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     })
                   }
                 >
-                  💾 保存配置
+                  保存配置
                 </button>
                 <button
                   type="button"
@@ -1485,9 +1485,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   });
                 }}
               >
-                <Select.Option value="read_only">🔒 强制只读（read_only · 禁用写入）</Select.Option>
-                <Select.Option value="worktree_write">🌿 独立 Git Worktree 隔离读写</Select.Option>
-                <Select.Option value="checkpoint">📌 合并生成 Git Checkpoint</Select.Option>
+                <Select.Option value="read_only">强制只读（read_only · 禁用写入）</Select.Option>
+                <Select.Option value="worktree_write">独立 Git Worktree 隔离读写</Select.Option>
+                <Select.Option value="checkpoint">合并生成 Git Checkpoint</Select.Option>
               </Select>
             </div>
             {!DISPLAY_ONLY_GRAPH_EDITABLE && (

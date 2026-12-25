@@ -3,6 +3,7 @@
  * 支持 stdio / Streamable HTTP / SSE 外部 MCP 服务配置、风险策略、启停开关、测试连接与远端工具展示
  */
 
+import { Plug } from "lucide-react";
 import { Select } from "../ui/Select";
 import React, { useEffect, useRef, useState } from "react";
 import type {
@@ -535,7 +536,7 @@ export const McpServersTab: React.FC = () => {
             <div key={srv.id} className={`ext-card ${srv.status === "error" ? "error" : ""}`}>
               <div className="ext-top">
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-                  <strong>🔌 {srv.name}</strong>
+                  <strong><Plug size={15} aria-hidden="true" /> {srv.name}</strong>
                   <span className="source-tag">{TRANSPORT_LABELS[srv.transport] ?? srv.transport}</span>
                   <span className={`risk-pill ${statusClass}`}>{statusText}</span>
                   <span className={`source-tag ${srv.riskLevel === "L1" ? "builtin" : srv.riskLevel === "L2" ? "team" : "local"}`}>
@@ -583,7 +584,7 @@ export const McpServersTab: React.FC = () => {
                   disabled={testingId === srv.id}
                   onClick={() => void handleTest(srv)}
                 >
-                  {testingId === srv.id ? "测试连接中…" : "⚡ 测试并拉取工具"}
+                  {testingId === srv.id ? "测试连接中…" : "测试并拉取工具"}
                 </button>
                 <button
                   type="button"
@@ -650,7 +651,7 @@ export const McpServersTab: React.FC = () => {
       <div className="ext-card team-bundle-card" style={{ marginTop: 6 }}>
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>📦 团队配置包（导入 / URL 订阅）</strong>
+            <strong>团队配置包（导入 / URL 订阅）</strong>
             {teamBundleConfig?.teamName && (
               <span className="source-tag team">{teamBundleConfig.teamName}</span>
             )}
@@ -663,7 +664,7 @@ export const McpServersTab: React.FC = () => {
         </div>
 
         <div className="team-bundle-safe-note">
-          🔒 增量合并团队下发的模型预设、插件元数据、Skills 与 MCP 模板，
+          增量合并团队下发的模型预设、插件元数据、Skills 与 MCP 模板，
           <strong>绝不会覆盖您本地已保存的 API Key</strong>。
         </div>
 
@@ -688,14 +689,14 @@ export const McpServersTab: React.FC = () => {
             disabled={syncingBundle}
             onClick={() => bundleFileRef.current?.click()}
           >
-            📁 选择 creaone-team-bundle.json 导入
+            选择 creaone-team-bundle.json 导入
           </button>
           <button
             type="button"
             className="btn btn-subtle"
             onClick={() => setPasteJsonOpen((v) => !v)}
           >
-            {pasteJsonOpen ? "收起 JSON 粘贴框" : "✎ 粘贴 JSON 导入"}
+            {pasteJsonOpen ? "收起 JSON 粘贴框" : "粘贴 JSON 导入"}
           </button>
         </div>
 

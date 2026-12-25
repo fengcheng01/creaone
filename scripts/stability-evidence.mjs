@@ -5,24 +5,80 @@ import { firstFailure } from './run-stage.mjs';
 export const MIN_STABILITY_ITERATIONS = 10;
 
 const windowsTargets = [
-  ['test/windows-stability.test.mjs', 'Windows 子进程树|Windows 中文'],
-  ['test/acp-adapter.test.mjs', 'Windows ACP 父进程先退出时回收子进程|ACP 取消审批和轮次|JSON-RPC 以进程 close|MiMo 无凭据静默结束'],
-  ['test/pi-adapter.test.mjs', 'Pi 等待模型时响应停止请求|Pi 停止后旧进程退出|停止时仍在 Pi 队列里的引导'],
-  ['test/database-writer.test.mjs', 'DatabaseWriter 只在真实 busy|DatabaseWriter 在 1.5 秒外部写锁|1.5 秒外部写锁期间真实 SessionRouter|提交已落库但 Worker 丢失回执'],
-  ['test/workflow-queue.test.mjs', '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录'],
+  {
+    id: 'windows-stability',
+    file: 'test/windows-stability.test.mjs',
+    pattern: 'Windows 子进程树|Windows 中文',
+  },
+  {
+    id: 'acp-adapter',
+    file: 'test/acp-adapter.test.mjs',
+    pattern: 'Windows ACP 父进程先退出时回收子进程|ACP 取消审批和轮次|JSON-RPC 以进程 close|MiMo 无凭据静默结束',
+  },
+  {
+    id: 'pi-adapter',
+    file: 'test/pi-adapter.test.mjs',
+    pattern: 'Pi 等待模型时响应停止请求|Pi 停止后旧进程退出|停止时仍在 Pi 队列里的引导',
+  },
+  {
+    id: 'database-writer',
+    file: 'test/database-writer.test.mjs',
+    pattern: 'DatabaseWriter 只在真实 busy|DatabaseWriter 在 1.5 秒外部写锁|1.5 秒外部写锁期间真实 SessionRouter|提交已落库但 Worker 丢失回执',
+  },
+  {
+    id: 'workflow-queue',
+    file: 'test/workflow-queue.test.mjs',
+    pattern: '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录',
+  },
 ];
 
 const macTargets = [
-  ['test/package-cancel-cleanup.test.mjs', '打包取消与超时'],
-  ['test/acp-adapter.test.mjs', 'ACP 取消审批和轮次|JSON-RPC 以进程 close|MiMo 无凭据静默结束'],
-  ['test/pi-adapter.test.mjs', 'Pi 等待模型时响应停止请求|Pi 停止后旧进程退出|停止时仍在 Pi 队列里的引导'],
-  ['test/database-writer.test.mjs', 'DatabaseWriter 只在真实 busy|DatabaseWriter 在 1.5 秒外部写锁|1.5 秒外部写锁期间真实 SessionRouter|提交已落库但 Worker 丢失回执'],
-  ['test/workflow-queue.test.mjs', '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录'],
+  {
+    id: 'package-cancel-cleanup',
+    file: 'test/package-cancel-cleanup.test.mjs',
+    pattern: '打包取消与超时',
+  },
+  {
+    id: 'acp-adapter',
+    file: 'test/acp-adapter.test.mjs',
+    pattern: 'ACP 取消审批和轮次|JSON-RPC 以进程 close|MiMo 无凭据静默结束',
+  },
+  {
+    id: 'pi-adapter',
+    file: 'test/pi-adapter.test.mjs',
+    pattern: 'Pi 等待模型时响应停止请求|Pi 停止后旧进程退出|停止时仍在 Pi 队列里的引导',
+  },
+  {
+    id: 'database-writer',
+    file: 'test/database-writer.test.mjs',
+    pattern: 'DatabaseWriter 只在真实 busy|DatabaseWriter 在 1.5 秒外部写锁|1.5 秒外部写锁期间真实 SessionRouter|提交已落库但 Worker 丢失回执',
+  },
+  {
+    id: 'workflow-queue',
+    file: 'test/workflow-queue.test.mjs',
+    pattern: '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录',
+  },
 ];
 
 export function stabilityTargets(platform) {
   return (platform === 'win32' ? windowsTargets : macTargets)
-    .map(([file, pattern]) => ({ file, pattern }));
+    .map(({ id, file, pattern }) => ({ id, file, pattern }));
+}
+
+export function stabilityTargetIds(platform) {
+  return stabilityTargets(platform).map(target => target.id);
+}
+
+export function stabilityTargetById(platform, id) {
+  const target = stabilityTargets(platform).find(item => item.id === id);
+  if (!target) throw new Error(`${platform} 不存在稳定性目标：${id}`);
+  return target;
+}
+
+export function stabilityTargetsByIds(platform, ids) {
+  if (!Array.isArray(ids)) throw new Error('稳定性目标列表必须是数组');
+  const unique = [...new Set(ids)];
+  return unique.map(id => stabilityTargetById(platform, id));
 }
 
 export function classifyStabilityExecution(execution, pattern) {
@@ -134,4 +190,112 @@ export async function verifyStabilityEvidence({
   }
 
   return { targets: expectedTargets.length, iterations: report.iterations, records: report.results.length };
+}
+
+async function assertStabilityIterationDocument({
+  iteration, result, platform, arch, iterations, loadIteration, label,
+}) {
+  const document = await loadIteration(result.reportFile);
+  assert.ok(document && typeof document === 'object', `${label} 报告内容无效`);
+  assert.equal(document.schemaVersion, 1, `${label} 报告版本不符`);
+  assert.equal(document.kind, 'creaone-stability-iteration', `${label} 报告类型不符`);
+  assert.equal(document.platform, platform, `${label} 平台不符`);
+  assert.equal(document.arch, arch, `${label} 架构不符`);
+  assert.equal(document.iterations, iterations, `${label} 声明轮次不一致`);
+  assert.equal(document.file, result.file, `${label} 测试文件不一致`);
+  assert.equal(document.pattern, result.pattern, `${label} 测试目标不一致`);
+  assert.equal(document.iteration, result.iteration, `${label} 轮次不一致`);
+  assert.equal(document.status, 'passed', `${label} 未通过`);
+  assert.equal(document.exitCode, 0, `${label} 退出码不是 0`);
+  assert.equal(document.reportFile, result.reportFile, `${label} 报告名不一致`);
+  assert.equal(document.startedAt, result.startedAt, `${label} 开始时间不一致`);
+  assert.equal(document.completedAt, result.completedAt, `${label} 完成时间不一致`);
+  assert.equal(document.durationMs, result.durationMs, `${label} 耗时不一致`);
+  assertExecutionTiming(document, label);
+  return document;
+}
+
+export async function verifyStabilityTargetEvidence({
+  report, platform, arch, loadIteration,
+}) {
+  const label = `${platform}/${arch}`;
+  assert.ok(platform === 'win32' || platform === 'darwin', `${label} 不是候选平台`);
+  assert.equal(arch, platform === 'win32' ? 'x64' : 'arm64',
+    `${label} 不是后续版本的候选架构，仅支持 Windows x64 与 macOS ARM64`);
+  assert.equal(report.schemaVersion, 1, `${label} 稳定性目标报告版本不符`);
+  assert.equal(report.kind, 'creaone-stability-target', `${label} 稳定性目标报告类型不符`);
+  assert.equal(report.platform, platform, `${label} 稳定性目标报告平台不符`);
+  assert.equal(report.arch, arch, `${label} 稳定性目标报告架构不符`);
+  assert.equal(report.status, 'passed', `${label} 稳定性目标报告未通过`);
+  assert.ok(Number.isInteger(report.iterations) && report.iterations >= MIN_STABILITY_ITERATIONS,
+    `${label} 稳定性目标声明轮次必须为至少 ${MIN_STABILITY_ITERATIONS}`);
+  assert.deepEqual(report.flakyFailures, [], `${label} 稳定性目标报告记录了偶发失败`);
+  const expected = stabilityTargets(platform).find(target =>
+    target.id === report.target?.id
+    && target.file === report.target?.file
+    && target.pattern === report.target?.pattern);
+  assert.ok(expected, `${label} 稳定性目标不属于规范性测试目标`);
+  assert.ok(Array.isArray(report.results), `${label} 稳定性目标报告缺少逐次结果`);
+  assert.equal(report.results.length, report.iterations,
+    `${label} 稳定性目标结果应为 ${report.iterations} 次，实际 ${report.results.length} 次`);
+  assert.ok(Array.isArray(report.iterationReports), `${label} 稳定性目标报告缺少逐次报告列表`);
+  assert.deepEqual(report.iterationReports, report.results.map(item => item?.reportFile),
+    `${label} 稳定性目标报告与逐次报告列表不一致`);
+  const seenIterations = new Set();
+  const seenReportFiles = new Set();
+  for (const [index, record] of report.results.entries()) {
+    const recordLabel = `${label} ${expected.id} 稳定性结果 #${index + 1}`;
+    assert.ok(record && typeof record === 'object', `${recordLabel} 无效`);
+    assert.equal(record.file, expected.file, `${recordLabel} 测试文件不属于目标`);
+    assert.equal(record.pattern, expected.pattern, `${recordLabel} 测试模式不属于目标`);
+    assert.ok(Number.isInteger(record.iteration) && record.iteration >= 1
+      && record.iteration <= report.iterations, `${recordLabel} 轮次无效`);
+    assert.equal(seenIterations.has(record.iteration), false, `${label} 稳定性目标结果重复：${expected.id} / 第 ${record.iteration} 次`);
+    seenIterations.add(record.iteration);
+    assert.equal(record.status, 'passed', `${recordLabel} 未通过`);
+    assert.equal(record.exitCode, 0, `${recordLabel} 退出码不是 0`);
+    assertExecutionTiming(record, recordLabel);
+    assert.equal(typeof record.reportFile, 'string', `${recordLabel} 缺少逐次报告名`);
+    assert.equal(basename(record.reportFile), record.reportFile, `${recordLabel} 逐次报告名越界`);
+    assert.equal(record.reportFile.includes('\\'), false, `${recordLabel} 逐次报告名越界`);
+    assert.equal(seenReportFiles.has(record.reportFile), false,
+      `${label} 稳定性目标逐次报告重复：${record.reportFile}`);
+    seenReportFiles.add(record.reportFile);
+    await assertStabilityIterationDocument({
+      iteration: record.iteration,
+      result: record,
+      platform,
+      arch,
+      iterations: report.iterations,
+      loadIteration,
+      label: `${label} ${record.reportFile}`,
+    });
+  }
+  for (let iteration = 1; iteration <= report.iterations; iteration++) {
+    assert.equal(seenIterations.has(iteration), true,
+      `${label} 稳定性目标结果遗漏：${expected.id} / 第 ${iteration} 次`);
+  }
+  return { target: expected, iterations: report.iterations, records: report.results.length };
+}
+
+export async function verifyStabilityEvidenceSet({
+  reports, platform, arch, loadIteration,
+}) {
+  const label = `${platform}/${arch}`;
+  assert.ok(Array.isArray(reports) && reports.length, `${label} 缺少稳定性目标报告`);
+  const expected = stabilityTargets(platform);
+  const seen = new Map();
+  for (const report of reports) {
+    const result = await verifyStabilityTargetEvidence({ report, platform, arch, loadIteration });
+    assert.equal(seen.has(result.target.id), false, `${label} 稳定性目标报告重复：${result.target.id}`);
+    seen.set(result.target.id, result);
+  }
+  for (const target of expected) {
+    assert.equal(seen.has(target.id), true, `${label} 稳定性目标覆盖不完整：${target.id}`);
+  }
+  assert.equal(seen.size, expected.length, `${label} 稳定性目标集合与规范清单不一致`);
+  return {
+    targets: seen.size,
+    records: [...seen.values()].reduce((sum, item) => sum + item.records, 0),
+  };
 }

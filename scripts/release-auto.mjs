@@ -2,6 +2,9 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { verifyOnlineRelease } from './verify-online-release.mjs';
+import { classifyRunFailure } from './run-failure.mjs';
+
+export { classifyRunFailure };
 
 function marker(automationRunId) {
   return `[auto-${automationRunId}]`;
@@ -150,29 +153,38 @@ export async function waitForCorrelatedRun({
   allowFailedRerun = false,
   pollMs = 15_000,
   maxPolls = 480,
+  viewRun = id => gh([
+    'run', 'view', String(id),
+    '--json', 'status,conclusion,url,jobs',
+  ], { json: true }),
+  rerunFailed = id => gh(['run', 'rerun', String(id), '--failed']),
+  sleepImpl = sleep,
 }) {
   let rerun = false;
   for (let poll = 0; poll < maxPolls; poll += 1) {
-    const run = gh([
-      'run', 'view', String(runId),
-      '--json', 'status,conclusion,url',
-    ], { json: true });
+    const run = viewRun(runId);
     if (run.status === 'completed') {
       if (run.conclusion === 'success') return run;
       if (allowFailedRerun && !rerun) {
-        console.log(`run ${runId} 失败（${run.conclusion}），仅重跑失败作业`);
-        gh(['run', 'rerun', String(runId), '--failed']);
+        const classification = classifyRunFailure(run);
+        if (classification.kind !== 'infrastructure') {
+          throw new Error(
+            `run ${runId} 失败且不可自动续跑：${classification.kind} ${classification.reason} ${run.url || ''}`.trim(),
+          );
+        }
+        console.log(`run ${runId} 基础设施失败（${classification.reason}），仅重跑失败作业`);
+        rerunFailed(runId);
         rerun = true;
         for (let restart = 0; restart < 30; restart += 1) {
-          const current = gh(['run', 'view', String(runId), '--json', 'status,conclusion'], { json: true });
+          const current = viewRun(runId);
           if (current.status !== 'completed' || current.conclusion !== run.conclusion) break;
-          await sleep(pollMs);
+          await sleepImpl(pollMs);
         }
         continue;
       }
       throw new Error(`run ${runId} 未成功：${run.conclusion} ${run.url || ''}`.trim());
     }
-    await sleep(pollMs);
+    await sleepImpl(pollMs);
   }
   throw new Error(`等待 run ${runId} 超时`);
 }

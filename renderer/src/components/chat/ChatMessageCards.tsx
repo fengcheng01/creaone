@@ -36,6 +36,7 @@ import {
 import { describeStreamRate, formatCompactTokens } from "../../utils/telemetry";
 import {
   copyTextToClipboard,
+  replyEndTime,
   splitAssistantOutput,
   partitionApprovals,
   settleEndedTurnTraces,
@@ -471,6 +472,7 @@ export const AssistantMessageCard: React.FC<{
   React.useLayoutEffect(() => {
     if (entry.isStreaming && entry !== initial) onStreamLayout?.();
   }, [entry, initial, onStreamLayout]);
+  const endTime = replyEndTime(entry);
   const [copiedReply, setCopiedReply] = useState(false);
   const copyTimerRef = React.useRef<number | null>(null);
   useEffect(() => () => {
@@ -645,6 +647,12 @@ export const AssistantMessageCard: React.FC<{
                 <RotateCcw size={13} />
                 <span>重试</span>
               </button>
+            )}
+            {endTime && (
+              <time className="reply-end-time" dateTime={entry.endedAt}
+                tabIndex={0} aria-label={endTime.label} data-full={endTime.label}>
+                {endTime.clock}
+              </time>
             )}
           </div>
         )}

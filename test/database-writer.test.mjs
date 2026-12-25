@@ -681,4 +681,26 @@ test('提交已落库但 Worker 丢失回执时，原位纠正终态且不重复
   const events = store.events(session.id);
   assert.deepEqual(events.map(e => e.type), ['turn_started', 'assistant_message', 'turn_error']);
   assert.equal(events.at(-1).id, result.eventId);
+  assert.equal(result.createdAt, events.at(-1).createdAt, '回执丢失后补写 turn_error 仍须沿用提交时确定的终态时间');
+});
+
+test('正常提交返回的终态时间与真实落库事件一致', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-terminal-time-'));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  t.after(async () => {
+    await writer.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { id } = store.createWorkspace({ name: 'terminal-time', kind: 'personal' });
+  const session = store.createSession({ workspaceId: id, title: 'terminal-time' });
+  const scope = { sessionId: session.id, turnId: 'terminal-time' };
+  const result = await writer.commitTurn(store, {
+    ...scope, stats: session.stats, finishReason: 'stop',
+  }, { events: [] });
+  const terminal = store.events(session.id).find(event => event.id === result.eventId);
+  assert.equal(terminal?.type, 'turn_completed');
+  assert.equal(terminal.createdAt, result.createdAt);
+  assert.equal(terminal.payload.createdAt, result.createdAt, '实时载荷、重放帧和落库正文须共享同一结束时间');
 });

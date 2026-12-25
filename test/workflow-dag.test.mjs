@@ -308,16 +308,29 @@ test('并行分支失败后仍收录另一分支结果，重试成功后汇总�
 });
 
 test('完成报告使用持久投递记录，上次在事件写入前中断时重启可补写一次', async t => {
-  const { engine, store } = engineFixture(t);
+  const published = [];
+  const { engine, store } = engineFixture(t, undefined, {
+    publish(type, data, replayTurnId, eventId, createdAt) {
+      published.push({ type, data, replayTurnId, eventId, createdAt });
+    },
+  });
   const saved = engine.createTemplate(workflow([node('a', 'A')]));
   await engine.start('session', {
     graphId: saved.graphId, revision: saved.revision, prompt: '生成报告',
     triggerSource: 'manual', triggerReason: '投递恢复测试',
   });
   const run = await until(() => engine.runs('session')[0], item => item.status === 'completed');
+  const liveTerminal = published.find(event => event.type === 'turn_completed' && event.data.turnId === run.turnId);
+  const storedTerminal = store.events('session').find(event => event.type === 'turn_completed' && event.payload.turnId === run.turnId);
+  assert.ok(liveTerminal && storedTerminal);
+  assert.equal(liveTerminal.eventId, storedTerminal.id);
+  assert.equal(liveTerminal.createdAt, storedTerminal.createdAt);
+  assert.equal(storedTerminal.payload.createdAt, storedTerminal.createdAt);
+
   const report = store.get('SELECT content FROM dag_report_deliveries WHERE run_id=?', run.id).content;
   store.transaction(() => {
     store.run("DELETE FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?", run.id);
+    store.run("DELETE FROM events WHERE type='turn_completed' AND json_extract(payload_json,'$.turnId')=?", run.turnId);
     store.run('DELETE FROM dag_report_deliveries WHERE run_id=?', run.id);
     const at = new Date().toISOString();
     store.run(`INSERT INTO dag_report_deliveries(run_id,session_id,turn_id,content,status,attempts,created_at,updated_at)
@@ -326,9 +339,14 @@ test('完成报告使用持久投递记录，上次在事件写入前中断时�
   assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message'").count, 0);
   engine.recoverInterrupted();
   assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message'").count, 1);
+  assert.equal(store.events('session').filter(event => event.type === 'turn_completed' && event.payload.turnId === run.turnId).length, 1);
+  const recoveredTerminal = published.filter(event => event.type === 'turn_completed' && event.data.turnId === run.turnId).at(-1);
+  assert.equal(recoveredTerminal.createdAt, store.get(
+    "SELECT created_at AS createdAt FROM events WHERE type='turn_completed' AND json_extract(payload_json,'$.turnId')=?", run.turnId).createdAt);
   assert.equal(store.get('SELECT status FROM dag_report_deliveries WHERE run_id=?', run.id).status, 'delivered');
   engine.recoverInterrupted();
   assert.equal(store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message'").count, 1);
+  assert.equal(store.events('session').filter(event => event.type === 'turn_completed' && event.payload.turnId === run.turnId).length, 1);
 });
 
 test('入队即冻结版本，之后修改模板不影响已入队运行', async t => {

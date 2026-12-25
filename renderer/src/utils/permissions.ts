@@ -9,7 +9,6 @@ export interface PermissionModeMeta {
   id: PermissionMode;
   label: string;
   shortLabel: string;
-  icon: string;
   badge: string;
   description: string;
   guardrailSummary: string;
@@ -21,27 +20,24 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeMeta[] = [
     id: "standard",
     label: "标准审批（推荐）",
     shortLabel: "标准审批",
-    icon: "🛡️",
     badge: "默认",
-    description: "只读自动放行；写文件与常规研发命令按级审批（支持本会话放行）；高危逐次确认。",
+    description: "只读自动放行。写文件与常规研发命令按级审批，可在本会话放行。高危操作逐次确认。",
     guardrailSummary: "最稳妥的日常协作模式，L2 支持会话内记住放行"
   },
   {
     id: "workspace",
     label: "工作区自动",
     shortLabel: "工作区自动",
-    icon: "📁",
     badge: "自动",
-    description: "工作空间内写文件（保留可回滚快照）与常规构建/测试/Git 命令自动放行；跨工作区与高危仍需确认。",
+    description: "工作区内写文件和常规构建、测试、Git 命令自动放行，写前保留快照。跨区或高危操作需确认。",
     guardrailSummary: "写前强制快照，越界与高危操作仍会弹窗确认"
   },
   {
     id: "full",
     label: "完整访问",
     shortLabel: "完整访问",
-    icon: "⚡",
     badge: "高风险",
-    description: "自动执行会话内所有未触及绝对红线的工具和命令，包括跨目录读写、复合命令、构建测试、网络、Git 与已启用 MCP；绝对红线直接硬拒绝，不再逐次弹审批。",
+    description: "除绝对红线外自动执行，不再逐次审批。包括跨目录读写、复合命令、构建测试、网络、Git 和已启用的 MCP。",
     guardrailSummary: "可在设置中显式设为新会话默认；破坏性系统操作与受保护凭据仍直接拒绝"
   }
 ];

@@ -248,8 +248,8 @@ export async function startRuntime({
     }
   };
   let projectControl: ProjectControlService | undefined;
-  const publishAll: Publish = (type, data, replayTurnId, eventId) => {
-    streams.publish(type, data, replayTurnId, eventId);
+  const publishAll: Publish = (type, data, replayTurnId, eventId, createdAt) => {
+    streams.publish(type, data, replayTurnId, eventId, createdAt);
     let taskResult: TaskResultSignal | undefined;
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
       const approvalsChanged = type === 'dag_workflow_updated'
@@ -303,11 +303,11 @@ export async function startRuntime({
   }
   const browser = new BrowserManager(store, streams.publish, host.browser, writer);
   const island = new IslandBridge(islandBridgePath);
-  const gate = persistentPermissionGate(store, (type, data, replayTurnId, eventId) => {
+  const gate = persistentPermissionGate(store, (type, data, replayTurnId, eventId, createdAt) => {
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
-    publishAll(type, data, replayTurnId, eventId);
+    publishAll(type, data, replayTurnId, eventId, createdAt);
   }, pending => island.syncPendingApprovals(pending), writer);
-  const publishTurn: Publish = (type, data, replayTurnId, eventId) => {
+  const publishTurn: Publish = (type, data, replayTurnId, eventId, createdAt) => {
     if ('sessionId' in data) {
       if (type === 'turn_completed' && 'finishReason' in data) {
         if (data.finishReason === 'aborted') queues.pause(data.sessionId, '上一轮已停止');
@@ -339,7 +339,7 @@ export async function startRuntime({
       }
     }
     if (type === 'tool_result') scheduleIndex();
-    publishAll(type, data, replayTurnId, eventId);
+    publishAll(type, data, replayTurnId, eventId, createdAt);
     // 新轮开始后引导与停止并发送的能力随之变化，只通知界面重新查询。
     if (type === 'turn_started' && 'sessionId' in data) {
       turnInput.capabilitiesChanged(data.sessionId, 'turnId' in data ? data.turnId : undefined);
