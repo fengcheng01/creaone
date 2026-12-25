@@ -53,10 +53,26 @@ const rules = [
     tests: path => [path],
   },
   {
-    pattern: /^test\/fixtures\//u,
+    pattern: /^test\/fixtures\/(?!release-history\/)/u,
     tests: () => [],
     platform: true,
     stabilityFallback: true,
+  },
+  {
+    pattern: /^test\/fixtures\/release-history\//u,
+    tests: () => ['test/release-resumable.test.mjs'],
+    platform: false,
+  },
+  {
+    pattern: /^src\/runtime\/routes\/activity-workspace-routes\./u,
+    tests: () => [
+      'test/task-usage.test.mjs',
+      'test/task-history.test.mjs',
+      'test/session-deletion.test.mjs',
+      'test/workspace-order.test.mjs',
+      'test/workspace-write-lock.test.mjs',
+    ],
+    platform: true,
   },
   {
     pattern: /^src\/runtime\/harnesses\/(?:pi-adapter|omp-acp)\./u,
@@ -170,6 +186,8 @@ const rules = [
   },
 ];
 
+const governanceScripts = /^(?:scripts\/(?:build-candidate-report|evidence-ledger|finalize-validation-evidence|release-auto|release-draft|release-error|release-gate|release-notes|release-policy|release-timing|resolve-release-evidence|verify-online-release|verify-release-manifest|verify-release-validation|verify-run-attempts|verify-validation-bundle)\.mjs|test\/release-resumable\.test\.mjs)$/u;
+
 const alwaysFull = /^(?:package(?:-lock)?\.json|renderer\/package(?:-lock)?\.json|electron-builder\.yml|tsconfig[^/]*\.json|eslint\.config\.[^/]+|\.github\/|scripts\/|build\/|renderer\/vite\.config\.|renderer\/package\.json)/u;
 
 export function allStabilityTargets() {
@@ -248,11 +266,18 @@ export function planCi(paths, options = {}) {
       reason: '仅文档变更',
     }, []);
   }
+  if (changed.every(path => docsPattern.test(path) || governanceScripts.test(path))) {
+    return withStability({
+      docsOnly: false, full: true, platform: true, tests: [], platformTests: platformSuite,
+      changed,
+      reason: '仅治理/证据校验脚本变化：执行常规三层回归，稳定性按指纹闭包精确判定',
+    }, stabilityTargets);
+  }
   if (changed.some(path => alwaysFull.test(path))) {
     return withStability({
       docsOnly: false, full: true, platform: true, tests: [], platformTests: platformSuite,
       changed,
-      reason: '依赖、构建配置、工作流或共享基础设施变化',
+      reason: '依赖、构建配置、工作流或共享基础设施变化（稳定性按指纹闭包精确判定）',
     }, conservativelyDetectedTargets());
   }
   if (changed.every(path => docsPattern.test(path) || /^renderer\//u.test(path))

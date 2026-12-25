@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { verifyOnlineRelease } from './verify-online-release.mjs';
 import { classifyRunFailure } from './run-failure.mjs';
+import { verifyGovernanceRecovery } from './release-policy.mjs';
+import { conciseError } from './release-error.mjs';
 
 export { classifyRunFailure };
 
@@ -85,6 +87,14 @@ export function selectReusableRun(runs, { sha, artifacts, artifactName, now = ne
   return null;
 }
 
+export function selectStageReuse(runs, { sha, now = new Date() }) {
+  const matching = [...(runs || [])]
+    .filter(run => run.headSha === sha && run.headBranch === 'main'
+      && run.status === 'completed' && run.conclusion === 'success')
+    .sort((left, right) => Number(right.databaseId) - Number(left.databaseId));
+  return matching[0] || null;
+}
+
 export function findReusableCompletedRun({
   workflow,
   sha,
@@ -110,12 +120,35 @@ export function findReusableCompletedRun({
   return null;
 }
 
+function defaultFindSourceCandidateRun({ version, sha }) {
+  void version;
+  const runs = gh([
+    "run", "list", "--workflow", "release-candidate.yml", "--limit", "100",
+    "--json", "databaseId,headSha,headBranch,status,conclusion",
+  ], { json: true });
+  const matching = runs
+    .filter(run => run.headSha === sha && run.headBranch === "main")
+    .sort((left, right) => Number(right.databaseId) - Number(left.databaseId));
+  for (const run of matching) {
+    const artifacts = gh([
+      "api",
+      `repos/${process.env.GITHUB_REPOSITORY}/actions/runs/${run.databaseId}/artifacts?per_page=100`,
+    ], { json: true });
+    const hasInput = (artifacts?.artifacts || []).some(item =>
+      /^candidate-input-(win32-x64|darwin-arm64)$/u.test(item.name || "")
+      && !item.expired && Date.parse(item.expires_at) > Date.now());
+    if (hasInput) return run.databaseId;
+  }
+  return null;
+}
+
 export async function ensureCorrelatedRun({
   workflow,
   version,
   sha,
   automationRunId,
   extraInputs = {},
+  dispatchInputs = null,
   pollMs = 5000,
   maxPolls = 120,
   readMainSha = remoteMainSha,
@@ -130,11 +163,11 @@ export async function ensureCorrelatedRun({
   const args = [
     'workflow', 'run', workflow,
     '--ref', 'main',
-    '-f', `version=${version}`,
-    '-f', `sha=${sha}`,
-    '-f', `automation_run_id=${automationRunId}`,
   ];
-  for (const [name, value] of Object.entries(extraInputs)) {
+  const fields = dispatchInputs
+    ? { automation_run_id: automationRunId, ...dispatchInputs }
+    : { version, sha, automation_run_id: automationRunId, ...extraInputs };
+  for (const [name, value] of Object.entries(fields)) {
     args.push('-f', `${name}=${value}`);
   }
   dispatchRun(args);
@@ -151,6 +184,9 @@ export async function ensureCorrelatedRun({
 export async function waitForCorrelatedRun({
   runId,
   allowFailedRerun = false,
+  allowRunnerUnassignedRetry = true,
+  maxRunnerUnassignedRetries = 4,
+  maxOtherInfraReruns = 2,
   pollMs = 15_000,
   maxPolls = 480,
   viewRun = id => gh([
@@ -160,29 +196,49 @@ export async function waitForCorrelatedRun({
   rerunFailed = id => gh(['run', 'rerun', String(id), '--failed']),
   sleepImpl = sleep,
 }) {
-  let rerun = false;
+  let runnerUnassignedReruns = 0;
+  let otherInfraReruns = 0;
+  let infraOnlyBudgetEnabled = allowFailedRerun;
   for (let poll = 0; poll < maxPolls; poll += 1) {
     const run = viewRun(runId);
     if (run.status === 'completed') {
       if (run.conclusion === 'success') return run;
-      if (allowFailedRerun && !rerun) {
-        const classification = classifyRunFailure(run);
-        if (classification.kind !== 'infrastructure') {
+      const classification = classifyRunFailure(run);
+      if (classification.runnerUnassigned === true && allowRunnerUnassignedRetry) {
+        if (runnerUnassignedReruns >= maxRunnerUnassignedRetries) {
           throw new Error(
-            `run ${runId} 失败且不可自动续跑：${classification.kind} ${classification.reason} ${run.url || ''}`.trim(),
+            `run ${runId} 连续 ${runnerUnassignedReruns + 1} 次未分配到 Runner（非代码缺陷，已有限退避停止）：${classification.failedJobs.join('、')}`,
           );
         }
+        runnerUnassignedReruns += 1;
+        console.log(JSON.stringify({
+          event: 'retry-failed-jobs',
+          reason: 'infrastructure:runner-unassigned',
+          runId: Number(runId),
+          attempt: runnerUnassignedReruns + 1,
+          jobs: classification.failedJobs,
+        }));
+      } else if (classification.kind === 'infrastructure' && (infraOnlyBudgetEnabled || otherInfraReruns < maxOtherInfraReruns)) {
+        if (!infraOnlyBudgetEnabled) otherInfraReruns += 1;
+        infraOnlyBudgetEnabled = false;
         console.log(`run ${runId} 基础设施失败（${classification.reason}），仅重跑失败作业`);
-        rerunFailed(runId);
-        rerun = true;
-        for (let restart = 0; restart < 30; restart += 1) {
-          const current = viewRun(runId);
-          if (current.status !== 'completed' || current.conclusion !== run.conclusion) break;
-          await sleepImpl(pollMs);
-        }
-        continue;
+      } else {
+        throw new Error(
+          `run ${runId} 失败且不可自动续跑（${classification.kind}，保留真实错误）：${classification.reason} ${run.url || ''}`.trim(),
+        );
       }
-      throw new Error(`run ${runId} 未成功：${run.conclusion} ${run.url || ''}`.trim());
+      rerunFailed(runId);
+      const backoffMs = classification.kind === 'runner-unassigned'
+        || classification.runnerUnassigned === true
+        ? Math.min(5 * 60_000, 60_000 * (2 ** (runnerUnassignedReruns - 1)))
+        : pollMs;
+      await sleepImpl(backoffMs);
+      for (let restart = 0; restart < 30; restart += 1) {
+        const current = viewRun(runId);
+        if (current.status !== 'completed' || current.conclusion !== run.conclusion) break;
+        await sleepImpl(pollMs);
+      }
+      continue;
     }
     await sleepImpl(pollMs);
   }
@@ -216,87 +272,203 @@ export function ensureReleaseTag({ tag, sha }) {
   return { created: true, tag, sha };
 }
 
-async function main() {
-  const version = process.env.TARGET_VERSION;
-  const sha = process.env.TARGET_SHA;
-  const repository = process.env.GITHUB_REPOSITORY;
-  const automationRunId = process.env.GITHUB_RUN_ID;
-  const autoAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
-  if (!version || !sha || !repository || !automationRunId) {
-    throw new Error('自动发布需要 TARGET_VERSION、TARGET_SHA、GITHUB_REPOSITORY 与 GITHUB_RUN_ID');
-  }
+export async function runAutomatedRelease({
+  version,
+  sha,
+  repository = process.env.GITHUB_REPOSITORY,
+  automationRunId = process.env.GITHUB_RUN_ID,
+  autoAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+  publicKeyPem = process.env.CREAONE_UPDATE_PUBLIC_KEY,
+  deps = {},
+} = {}) {
+  assert.ok(version && sha && repository && automationRunId,
+    "自动发布需要 version、sha、repository 与 automationRunId");
+  const findReusable = deps.findReusableCompletedRun || findReusableCompletedRun;
+  const ensureRun = deps.ensureCorrelatedRun || ensureCorrelatedRun;
+  const waitForRun = deps.waitForCorrelatedRun || waitForCorrelatedRun;
+  const frozenMain = deps.remoteMainSha || remoteMainSha;
+  const createTag = deps.ensureReleaseTag || ensureReleaseTag;
+  const verifyOnline = deps.verifyOnlineRelease || verifyOnlineRelease;
+
   const allowResumeRerun = autoAttempt > 1;
   const validationArtifact = `creaone-validation-${version}-${sha}`;
   const candidateArtifact = `creaone-candidate-${version}-${sha}`;
-  const reusableCandidate = findReusableCompletedRun({
-    workflow: 'release-candidate.yml',
+  const reusableCandidate = findReusable({
+    workflow: "release-candidate.yml",
     sha,
     artifactName: candidateArtifact,
   });
-  let validation;
+  let validation = null;
   let candidate = reusableCandidate;
+  let reusedValidation = false;
   if (!candidate) {
-    const reusableValidation = findReusableCompletedRun({
-      workflow: 'release-validation.yml',
+    const reusableValidation = findReusable({
+      workflow: "release-validation.yml",
       sha,
       artifactName: validationArtifact,
     });
-    validation = reusableValidation || await ensureCorrelatedRun({
-      workflow: 'release-validation.yml',
+    reusedValidation = Boolean(reusableValidation);
+    validation = reusableValidation || await ensureRun({
+      workflow: "release-validation.yml",
       version,
       sha,
       automationRunId,
     });
-    candidate = await ensureCorrelatedRun({
-      workflow: 'release-candidate.yml',
+    candidate = await ensureRun({
+      workflow: "release-candidate.yml",
       version,
       sha,
       automationRunId,
     });
     const waits = [];
-    if (!reusableValidation) waits.push(waitForCorrelatedRun({
+    if (!reusableValidation) waits.push(waitForRun({
       runId: validation.databaseId,
       allowFailedRerun: allowResumeRerun,
     }));
-    waits.push(waitForCorrelatedRun({
+    waits.push(waitForRun({
       runId: candidate.databaseId,
       allowFailedRerun: allowResumeRerun,
     }));
     await Promise.all(waits);
+  } else {
+    console.log(JSON.stringify({
+      event: "reuse-completed-candidate",
+      candidateRunId: candidate.databaseId,
+      productSha: sha,
+      note: "冻结 SHA 候选已成功，跳过重新打包，直接进入签名与发布阶段",
+    }));
   }
 
   const tag = `v${version}`;
-  assertFrozenMain({ currentMainSha: remoteMainSha(), sha });
-  const tagResult = ensureReleaseTag({ tag, sha });
-  const release = await ensureCorrelatedRun({
-    workflow: 'release.yml',
+  assertFrozenMain({ currentMainSha: await frozenMain(), sha });
+  const tagResult = createTag({ tag, sha });
+  const release = await ensureRun({
+    workflow: "release.yml",
     version,
     sha,
     automationRunId,
     extraInputs: {
       candidate_run_id: candidate.databaseId,
-      dry_run: 'false',
+      product_sha: sha,
+      governance_sha: sha,
+      dry_run: "false",
     },
   });
-  await waitForCorrelatedRun({ runId: release.databaseId, allowFailedRerun: allowResumeRerun });
+  await waitForRun({ runId: release.databaseId, allowFailedRerun: allowResumeRerun });
 
-  const online = await verifyOnlineRelease({
-    version,
-    repository,
-    publicKeyPem: process.env.CREAONE_UPDATE_PUBLIC_KEY,
-    retries: 18,
-    retryDelayMs: 10_000,
-  });
-  console.log(JSON.stringify({
+  const online = await verifyOnline({ version, repository, publicKeyPem });
+  return {
     ok: true,
     version,
     sha,
     validationRunId: validation?.databaseId ?? null,
+    reusedValidation,
+    reusedCandidate: Boolean(reusableCandidate),
     candidateRunId: candidate.databaseId,
     releaseRunId: release.databaseId,
     tag: tagResult,
     online,
-  }, null, 2));
+  };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+export async function resumeGovernanceDelivery({
+  productSha,
+  governanceSha,
+  version,
+  reuseCandidateRunId,
+  repository = process.env.GITHUB_REPOSITORY,
+  root = process.cwd(),
+  automationRunId = process.env.GITHUB_RUN_ID || "manual-governance-resume",
+  publicKeyPem = process.env.CREAONE_UPDATE_PUBLIC_KEY,
+  deps = {},
+}) {
+  const verifyDelta = deps.verifyGovernanceRecovery || verifyGovernanceRecovery;
+  const ensureRun = deps.ensureCorrelatedRun || ensureCorrelatedRun;
+  const waitForRun = deps.waitForCorrelatedRun || waitForCorrelatedRun;
+  const frozenMain = deps.remoteMainSha || remoteMainSha;
+  const createTag = deps.ensureReleaseTag || ensureReleaseTag;
+  const verifyOnline = deps.verifyOnlineRelease || verifyOnlineRelease;
+
+  verifyDelta({ root, productSha, governanceSha, mainRef: "origin/main" });
+  assertFrozenMain({ currentMainSha: await frozenMain(), sha: governanceSha });
+  const tag = `v${version}`;
+
+  const findReusable = deps.findReusableCompletedRun || findReusableCompletedRun;
+  // 验证证据由候选 assemble 的 verify-release-validation 门禁精确匹配（支持内容指纹跨 SHA 复用），
+  // 不要求同 SHA 验证 run；若确实需要重跑验证，release-candidate 会并行等待。
+  const sourceCandidateRunId = Number(reuseCandidateRunId)
+    || (deps.findSourceCandidateRun || defaultFindSourceCandidateRun)({ version, sha: productSha });
+  assert.ok(Number.isInteger(Number(sourceCandidateRunId)) && Number(sourceCandidateRunId) > 0,
+    `未找到冻结产品 ${productSha} 的已成功候选 run，禁止凭空复用候选`);
+  assert.ok(Number.isInteger(Number(sourceCandidateRunId)) && Number(sourceCandidateRunId) > 0,
+    `未找到冻结产品 ${productSha} 的已成功候选 run，禁止凭空复用候选`);
+
+  const candidate = await ensureRun({
+    workflow: "release-candidate.yml",
+    version,
+    sha: governanceSha,
+    automationRunId,
+    dispatchInputs: {
+      sha: productSha,
+      governance_sha: governanceSha,
+      reuse_candidate_run_id: String(sourceCandidateRunId),
+    },
+  });
+  await waitForRun({ runId: candidate.databaseId, allowFailedRerun: false });
+
+  assertFrozenMain({ currentMainSha: await frozenMain(), sha: governanceSha });
+  const tagResult = createTag({ tag, sha: productSha });
+  const release = await ensureRun({
+    workflow: "release.yml",
+    version,
+    sha: governanceSha,
+    automationRunId,
+    dispatchInputs: {
+      sha: productSha,
+      product_sha: productSha,
+      governance_sha: governanceSha,
+      candidate_run_id: candidate.databaseId,
+      dry_run: "false",
+    },
+  });
+  await waitForRun({ runId: release.databaseId, allowFailedRerun: true });
+
+  const online = await verifyOnline({ version, repository, publicKeyPem });
+  return {
+    ok: true,
+    productSha,
+    governanceSha,
+    version,
+    tag: tagResult,
+    reusedCandidateRunId: Number(sourceCandidateRunId),
+    candidateRunId: candidate.databaseId,
+    releaseRunId: release.databaseId,
+    online,
+  };
+}
+
+async function main() {
+  const [command] = process.argv.slice(2);
+  if (command === "resume-governance") {
+    const result = await resumeGovernanceDelivery({
+      productSha: process.env.PRODUCT_SHA,
+      governanceSha: process.env.GOVERNANCE_SHA || process.env.TARGET_SHA,
+      version: process.env.TARGET_VERSION,
+      reuseCandidateRunId: process.env.REUSE_CANDIDATE_RUN_ID,
+    });
+    console.log(JSON.stringify(result));
+    return;
+  }
+  const result = await runAutomatedRelease({
+    version: process.env.TARGET_VERSION,
+    sha: process.env.TARGET_SHA,
+  });
+  console.log(JSON.stringify(result));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(conciseError(error));
+    process.exitCode = 1;
+  });
+}

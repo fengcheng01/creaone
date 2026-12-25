@@ -134,3 +134,47 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 `run-stage.mjs` 记录每个阶段的平台、命令、开始/结束时间、退出码和首个错误。`release-timing.mjs` 从 Actions API 补记 Runner 排队时间，将排队、测试、打包和其他耗时分开，并标记 success、software、cancelled、infrastructure、skipped、pending。CI、发版验证、候选、正式发布和演练均保留 timing artifact；这些记录用于验证 10–20 分钟目标，而不是用理论估算代替。
 
 带 `-` 的预发布版本只能作为 GitHub prerelease；正式发布门禁会拒绝它成为最新正式版。旧 Intel macOS 客户端仍可能看到新版本号，但更新清单不提供 `darwin-x64` 或通用 `darwin`，因此不能下载或安装；新版客户端会显示兼容性提示。
+
+## 证据生产自检与打包前交叉校验（Schema 2）
+
+Schema 2 的 `validation-manifest.json` 在生产、候选、最终发布三端共用同一套规则：
+
+1. **生产方自检（上传前阻断）**：`finalize-validation-evidence.mjs` 写入清单后立即调用 `verifyValidationBundle`（内部再调 `verifyValidationManifest`、内层 `evidence.json` 的 `verifyEvidenceManifest`/`verifyStabilityEvidenceManifest`，以及磁盘文件大小/SHA256 双向核对与 `jobsForRun` 真实 Job ID 核对）。自检失败时删除 `validation-manifest.json` 并使 `finalize` 失败，不上传不合格证据。
+2. **候选并行预检（`validation-preflight`）**：`release-candidate.yml` 在打包并行启动的同时，若同冻结产品 SHA 已有成功验证 run，则下载验证包做内容级校验（`verify-release-validation.mjs manifest --directory ...`），失败会使 `assemble` 不执行；若验证尚未完成，预检标记 `ready=false` 且不阻塞候选并行打包，由 `assemble` 在组装前执行同等完整交叉校验。
+3. **候选组装与最终发布**：`build-candidate-report.mjs` 支持 `--validation-dir` 将验证目录与平台候选输入分开，并对同名文件做字节/SHA256 一致性检查（同名不同内容直接拒绝，同名同内容不重复计为冲突）；组装后调用 `verifyCandidateBundle` 再次核对候选内嵌验证包。`release-gate.mjs` 的 `candidate-bundle` 同样执行内容级交叉校验。
+4. **来源身份约束**：Schema 2 每个门禁与稳定性目标都必须是数字 `jobId` 且与 `requiredJobs` 对应项一致，并核对真实来源 `runId/runAttempt` 的 job 名称与 `success` 结论。外层清单不得改写内层原始 `createdAt/expiresAt`。
+5. **日志体积**：CLI 失败统一通过 `release-error.mjs` 的 `conciseError` 输出不超过 600 字符的单行错误（含 run/attempt/job/目标与缺失文件信息），完整证据仅保存在 artifact 中，禁止向日志输出整份数百 KB 的 JSON。
+
+## 跨 SHA 精确复用：从正式 Release Validation 提取单目标证据
+
+`resolve-release-evidence.mjs` 除普通 `ci.yml` 的 `ci-evidence-*` artifact 外，同时检索 14 天内 `main` 上成功的 `release-validation.yml` 验证包（`creaone-validation-*`）：
+
+- 先用 `verifyValidationBundle` 校验整包完整性，再按单个稳定性目标用 `extractValidationTargetCandidates` 提取其内层 `evidence.json` 与文件；`stageReusedTargetEvidence` 只暂存被选中的单个目标文件，避免跨来源合并时把其他目标混入。
+- 复用核对保持原有失败屏障、`blockedTargets`、目标指纹、平台/架构、Node 版本、Runner 镜像、有效期和逐文件 SHA256/大小校验；目标在源验证包内原本复用自普通 CI 时，继续沿用其**原始来源 run/attempt/jobId**（例如验证包 `51765932581` 中的 `workflow-queue` 保留原始 CI run `51759526830`），不冒充由验证包重新执行。
+- 原始证据有效期不因聚合或重导出而刷新。治理脚本改动若未改变目标闭包指纹，历史稳定性目标可直接复用而不重跑十轮。
+
+## 风险映射与治理变更的稳定性判定
+
+- `src/runtime/routes/activity-workspace-routes.*` 精确映射到 `task-usage`、`task-history`、`session-deletion`、`workspace-order`、`workspace-write-lock` 测试，不再因未知路径回退全部十轮稳定性。
+- 仅修改发布治理/证据校验脚本（如 `release-gate.mjs`、`build-candidate-report.mjs`、`release-auto.mjs` 等）和文档时，`ci-plan` 仍执行 Linux 全量 + 平台回归（常规三层 CI），稳定性目标按 `stability-fingerprint` 闭包差异精确计算；闭包未变即为 0 个稳定性目标。依赖、electron-builder、`.github/` 工作流等公共构建输入变更仍保守走常规全量，未知路径仍回退全量+十目标（无指纹输入时保持保守回退）。
+- `release-auto.mjs` 区分 Runner 未分配（`runnerUnassigned: true`，无 `runner_id` 且 `steps` 为空）与真实测试失败：前者在同一 run 上仅 `--failed` 重跑失败作业，采用 60s→5min 有限指数退避（默认最多 4 次），超过上限明确报“非代码缺陷”停止；真实产品测试失败保留原始错误并立即暂停，不自动重试。
+
+## 治理修复后复用冻结产品候选（局部受控恢复）
+
+仅当后续提交修复的是**发布末端控制逻辑**（签名、候选/发布门禁、发布脚本、文档），而产品源码、依赖、electron-builder、打包/验收与验证测试输入均未改变时，可显式使用独立入口 `CreaOne Release Governance Recovery`（`.github/workflows/release-governance-recovery.yml`）。普通 `CreaOne Automated Release`（`release-auto.yml`）保持原有输入契约与严格单 SHA 流程，不增加绕过开关。
+
+信任边界与核验规则：
+
+1. `verifyGovernanceRecovery`（`release-policy.mjs governance-delta`）校验 `governanceSha` 在 `origin/main` 可追溯历史中、`productSha` 是 `governanceSha` 的祖先，且两提交 diff 完全落在白名单（`release.yml`、`build-candidate-report.mjs`、`release-gate.mjs`、`release-draft.mjs`、`release-policy.mjs`、`release-notes.mjs`、`release-timing.mjs`、`verify-online-release.mjs`、`verify-release-manifest.mjs`、`verify-run-attempts.mjs` 与 `docs/*.md`）内。**刻意排除** `release-validation.yml`、`finalize-validation-evidence.mjs`、`verify-validation-bundle.mjs`、`verify-release-validation.mjs` 以及任何产品/打包/测试文件，防止改变验证判定的代码复用旧证明。
+2. 原始候选平台产物来自原 `productSha` 的候选 run 中**单个平台 `candidate (...)` 成功**的 `candidate-input-<platform>`（不要求整个候选 run 成功，适配“Windows 成功、macOS 排队或 assemble 失败”场景）。只有来源 run 的 `head_sha === productSha` 且平台 job 成功、安装包和验收报告目录齐全时才跳过该平台重新打包；缺哪个平台就重打哪个。
+3. 身份分离：`candidate.json.sha` 与安装包名、`creaone-candidate-<version>-<productSha>` artifact 名、正式 Tag `v<version>` 全部保持 `productSha`；恢复实际执行治理代码的 `governanceSha` 单独记录在 `candidate.json.delivery`（`mode: governance-recovery`、`productSha`、`governanceSha`）和 run 输入中。`release.yml` 校验 `candidate-run` 的 `head_sha` 等于治理候选 run SHA，同时校验安装包/验证证据与产品冻结 SHA 一致，执行治理白名单 delta 后正常走签名、Draft、上传与线上更新复验。
+4. 签名、安装包 SHA256、系统架构、真实安装升级、Tag 精确指向、Draft ID 与线上更新门禁一律不削弱；该模式仅用于治理提交已合入 `main` 后的受控恢复，严禁用于未受信任分支或替换安装包内容。
+
+## macOS ARM64 Runner 容量替代选项（仅评估，不在本分支改动目标）
+
+本分支保持 `macos-15` + ARM64 目标及系统架构门禁不变，不修改产品代码、不通过重复 CI 掩盖 GitHub 容量不足，也不在个人 Mac 上安装公开仓库自托管 Runner。长期可独立评估的选项：
+
+| 选项 | 资源与大致费用 | 信任边界 | 对排队的影响 |
+| --- | --- | --- | --- |
+| GitHub 官方更大/保障容量 Runner（如带更高配或企业容量承诺的 macOS runner pool） | 按 GitHub 企业合同与分钟计费；macOS 分钟单价高于 Linux | 仍由 GitHub 托管与签名隔离，信任边界最不变 | 可消除共享池 `macos-15` arm64 容量枯竭导致的 15m×N 未分配，但需合同与配额开通 |
+| 仓库专属、非公开范围的企业自托管 Mac mini 池（Apple Silicon，独立标签、仅允许受信 `main` 发版 job 调度） | 2–4 台 M2/M4 Mac mini（约 ¥6k–15k/台硬件）+ 机房供电网络与运维 | 自托管机器可持久保存凭据，**禁止**跑不可信 PR/fork 代码；仅用于 `main` 发版、开启 ephemeral/干净还原镜像、钥匙串与 release-signing 环境隔离 | 稳态排队接近 0–30s，机器空闲即取；需专职维护 macOS 安全更新与钥匙串隔离 |

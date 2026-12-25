@@ -8,6 +8,7 @@ import {
   verifyReleaseAttempts,
 } from './release-timing.mjs';
 import { stabilityTargets } from './stability-evidence.mjs';
+import { runCli } from './release-error.mjs';
 
 const fullSha = /^[a-f0-9]{40}$/u;
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
@@ -216,6 +217,10 @@ export function verifyValidationManifest({
             `稳定性目标指纹未绑定测试规范：${gate.id}/${target.id}`);
           assert.ok(target.workflow && target.runId && target.jobKey,
             `稳定性目标缺少来源记录：${gate.id}/${target.id}`);
+          assert.match(String(target.jobId ?? ''), positiveInteger,
+            `稳定性目标 jobId 不是真实数字 Job ID：${gate.id}/${target.id}`);
+          assert.ok(Number.isInteger(target.runAttempt) && target.runAttempt >= 1,
+            `稳定性目标 runAttempt 无效：${gate.id}/${target.id}`);
           assert.match(target.evidenceSha256 || '', /^[a-f0-9]{64}$/u,
             `稳定性目标证据摘要无效：${gate.id}/${target.id}`);
           assert.deepEqual(target.fingerprint,
@@ -237,6 +242,10 @@ export function verifyValidationManifest({
       assert.match(gate.evidenceSha256 || '', /^[a-f0-9]{64}$/u,
         `全量验证证据摘要无效：${gate.id}`);
       assert.ok(gate.workflow && gate.runId && gate.jobKey, `验证证据缺少来源记录：${gate.id}`);
+      assert.match(String(gate.jobId ?? ''), positiveInteger,
+        `全量门禁 jobId 不是真实数字 Job ID：${gate.id}`);
+      assert.ok(Number.isInteger(gate.runAttempt) && gate.runAttempt >= 1,
+        `全量门禁 runAttempt 无效：${gate.id}`);
     }
     assert.equal(nodeVersions.size, 1, '验证证据包含多个 Node 版本');
     assert.ok(Array.isArray(manifest.requiredJobs), '验证证据缺少必需作业列表');
@@ -253,8 +262,15 @@ export function verifyValidationManifest({
       const names = gate.targets
         ? gate.targets.map(target => `${gate.id}:${target.id}`)
         : [gate.id];
-      for (const name of names) assert.ok(requiredJobs.has(name),
-        `验证证据缺少门禁作业：${name}`);
+      const records = gate.targets || [gate];
+      for (let index = 0; index < names.length; index += 1) {
+        const job = requiredJobs.get(names[index]);
+        assert.ok(job, `验证证据缺少门禁作业：${names[index]}`);
+        assert.equal(Number(job.id), Number(records[index].jobId),
+          `验证证据作业 ID 与来源记录不一致：${names[index]}`);
+        assert.equal(Number(job.attempt), Number(records[index].runAttempt),
+          `验证证据作业 attempt 与来源 runAttempt 不一致：${names[index]}`);
+      }
     }
     assert.ok(Array.isArray(manifest.files), '验证证据缺少文件摘要列表');
     const paths = new Set();
@@ -398,7 +414,7 @@ export async function fetchReleaseValidationResult({
       break;
     } catch (error) {
       if (Date.now() >= deadline) throw error;
-      await sleepImpl(pollMs);
+      await sleepImpl(Math.min(pollMs, Math.max(1, deadline - Date.now())));
     }
   }
   while ((run.status !== 'completed' || run.conclusion !== 'success') && Date.now() < deadline) {
@@ -515,13 +531,24 @@ async function main() {
       token,
     });
   } else if (command === 'manifest') {
-    result = verifyValidationManifest({
-      manifest: JSON.parse(await readFile(values.manifest, 'utf8')),
-      version: values.version,
-      sha: values.sha,
-      repository,
-      runId: values['run-id'],
-    });
+    if (values.directory) {
+      const { verifyValidationBundle } = await import('./verify-validation-bundle.mjs');
+      result = await verifyValidationBundle({
+        directory: resolve(values.directory),
+        version: values.version,
+        sha: values.sha,
+        repository,
+        runId: values['run-id'],
+      });
+    } else {
+      result = verifyValidationManifest({
+        manifest: JSON.parse(await readFile(values.manifest, 'utf8')),
+        version: values.version,
+        sha: values.sha,
+        repository,
+        runId: values['run-id'],
+      });
+    }
   } else {
     throw new Error('用法：verify-release-validation.mjs <candidate|finalize|manifest> ...');
   }
@@ -537,7 +564,12 @@ async function main() {
     ok: true, schemaVersion: result.schemaVersion, sha: result.sha,
     runId: result.runId, requiredJobs: result.requiredJobs.length,
     files: result.files?.length ?? 0,
-  } : result));
+  } : command === 'candidate' ? result : {
+    ok: true, schemaVersion: result.schemaVersion, sha: result.sha,
+    runId: result.runId, requiredJobs: result.requiredJobs?.length ?? 0,
+  }));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await runCli(main);
+}

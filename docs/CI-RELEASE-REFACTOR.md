@@ -210,3 +210,55 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - 本轮只修改治理脚本与回归测试；Linux `quick` 284s（Lint 11s、TypeScript 21s、全量单元测试 217s），`plan`/`timing` 各 12s。
 - Windows 作业 553s：安装后 TypeScript 21s、Lint 14s、全量测试 449s；`ci-plan.mjs` 不在任何稳定性目标的依赖闭包内，按风险规则未执行稳定性步骤。
 - macOS 作业 302s：TypeScript 21s、Lint 14s、全量测试 223s，稳定性步骤同样按风险规则跳过；本轮真实 Windows x64 与 macOS ARM64 Runner 均成功，未再遭遇容量取消。
+
+## 8. 1.3.30 发版复盘与可恢复交付收敛（feat/release-resumable-delivery，基线 aea0595）
+
+### 8.1 已核实的真实根因与保留的既有修复
+
+1. **第一轮自动发布 `51756256490` → Validation `51756304416` / Candidate `51756321982`**
+   - Validation 全部复用（run `51749278300`），Candidate 双端打包与签名成功，Windows 打包 4m23s、macOS 打包 3m33s。
+   - `assemble` 失败：验证清单中 `requiredJobs[*].id` 为 `"source-51749278300"`，非真实数字 Job ID。根因是 `f62299d` 前 `jobId: manifest.jobId || 'source-' + runId` 把缺字段写成了 `source-<runId>`。
+   - 原始 `validation-manifest.json` 单行紧凑 JSON 为 694,845 字节（包含完整 `fingerprints` 222KB 与目标报告索引 371KB）。失败直到候选打包完成后才暴露。
+2. **第二轮自动发布 `51765890228` → Validation `51765932581` / Candidate `51765949488`**
+   - Validation 13m55s 全部新跑并产出 Schema 2 十个稳定性目标及 144 个证据文件；Candidate 双端打包与签名成功（macOS 排队 10m02s 后打包 3m38s）。
+   - `assemble` 失败：旧 `build-candidate-report.mjs` 在 Schema 2 之外仍要求冗余的平台级 `win32/x64 stability` 计时报告，报 `缺少 win32/x64 的 stability 验收记录`。`aea0595` 已修复并由 47 项专项测试覆盖，本分支完整保留未回退。
+3. **第三轮自动发布 `51771866215` / Validation `51771900590` / Candidate `51771916341` / Release `51782770893`**
+   - macOS `candidate` 三次 `cancelled`，`runner_id: 0`、`runner_name: ""`、`steps: []`，annotation 为 `The job was not acquired by Runner of type hosted` 与 capacity constraints，三次各 15 分钟未分配机器（约 45 分钟外部容量等待）。
+   - attempt 4 恢复时 `verifyReleaseAttempts` 判定 Windows 与 preflight 的跨 attempt 指纹一致为 `reused`，审计 `ok=true`；macOS 实际打包验收 3m38s、签名 19s、assemble 33s、最终 Release 3m16s，恢复后 8m22s 公开。正式 Tag 指向 `aea05951003a8bb474ec43a07b36e32b567afa79`。
+   - Validation `51771900590` 的 `evidence-plan.json`：3 个 full 与 2 个 `workflow-queue` 复用，其余 **8 个稳定性目标 `action=run`**。核对真实 `evidence-plan` 的 `rejected` 原因：这 8 个目标在普通 CI run `51759526830` 的 artifact 中不存在或仅部分存在，且 `51749278300` 被 `blockedTargets` 阻断；`resolve-release-evidence.mjs` 原先只查 `ci.yml` 的 `ci-evidence-*`，完全不检索已成功的 `release-validation.yml` 验证包。
+   - 离线比对 `32addda` 与 `aea0595` 的 10 个稳定性目标指纹：**10/10 完全一致**。因此 8 个目标重跑纯属证据来源检索缺口，不是风险要求。
+4. **保留的同步修复**：`f62299d`（真实 Job ID 解析）、`5b47fc5`（task-usage `writer.flush`）、`32addda`（workflow-queue 等待真实首次请求）与 `aea0595`（Schema 2 逐目标证明）均未回退，也未增加超时、扩大重试或删除断言。
+
+### 8.2 本次最小改动与实测/离线回归证据
+
+- **P0 证据校验前移**：新增 `scripts/verify-validation-bundle.mjs` 作为生产方（`finalize-validation-evidence.mjs` 上传前自检，失败删除 manifest）、候选方（`validation-preflight` 并行预检 + `assemble` 独立 `validation-input` 交叉校验）与发布方（`release-gate.mjs verifyCandidateBundle`）共用的内容级验证器。`release-error.mjs` 保证错误日志不超过 600 字符。
+- **P1 精确跨 SHA 复用**：`resolve-release-evidence.mjs` 纳入成功的 `release-validation.yml` 验证包，`extractValidationTargetCandidates` 按单目标提取并保留原始 `runId/runAttempt/jobId/createdAt/expiresAt/workflow` 与原始内嵌 CI 身份；`stageReusedTargetEvidence` 只暂存选中目标。`ci-plan.mjs` 补齐 `activity-workspace-routes` 精确映射，治理脚本/历史夹具改动不天然触发十轮稳定性（仍走常规三层 CI，未知路径与公共构建配置保持保守回退）。
+- **P1 分阶段恢复与治理恢复**：`run-failure.mjs` / `release-auto.mjs` 将 `runnerUnassigned` 与真实测试失败分离；独立入口 `.github/workflows/release-governance-recovery.yml` 配合 `release-policy.mjs governance-delta` 白名单（不含任何验证判定脚本）与 `productSha`/`governanceSha` 分离记录复用已通过平台安装包，`release-auto.yml` 原契约未变。
+
+离线验证实测结果（不含网络下载）：
+
+- 56 项治理与证据测试（原 47 项 + 新增 9 项 `test/release-resumable.test.mjs`）全部通过，`eslint`、`npm run typecheck`、`node scripts/workflow-safety.mjs` 通过。
+- 真实安装包离线全链路（第二轮真实 139MB DMG + 121MB EXE + 生产 Ed25519 签名 `latest.json` + `51765932581` 验证包，不替换任何字节）：`buildCandidateReport` → `verifyCandidateBundle`（含生产公钥 Ed25519 验签与包 SHA256）总耗时 **864ms** 通过。
+- `32addda → aea0595` 从 `51765932581` 验证包提取 10 个稳定性目标并生成复用计划的离线计算耗时 **1,781ms**，结果 **10/10 全部 `reuse`**（其中 `workflow-queue` 保留原始 CI run `51759526830` 的来源身份与原始有效期）；指纹单目标变化、环境不符、过期、来源 Job 失败均只拒绝对应目标。
+
+### 8.3 原实际阶段耗时 / 改造后可实测耗时 / 节省原因 / Runner 排队对比
+
+下表中“实测”来自真实 run/jobs 时间戳或本次离线命令计时；“估计”是根据已测子阶段拼合的预期值，需下一次真实发版 timing artifact 验证。Runner 排队属于外部容量因素，不计入脚本执行时间。
+
+| 阶段 | 原实际耗时（实测） | 改造后可实测耗时（标注性质） | 节省原因 | Runner 排队 |
+| --- | --- | --- | --- | --- |
+| 1.3.30 端到端准备至公开 | **约 4h45m**（15:27 准备 → 20:12:24 公开，含两轮打包后 assemble 失败与三次 macOS 未分配） | 正常无治理返工发版：估计 **10–20m**（不含外部排队） | 消除校验格式不兼容导致的整轮重打；稳定性跨 SHA 精确复用 | 不计入脚本耗时；macOS 容量不足仍可能 45m+ |
+| 首轮验证 `51756304416` | 2m21s（全复用），随后候选白跑 6m02s 在 assemble 15s 失败 | 验证包 `finalize` 同 job 内自检估计 **+1–3s**；离线内容级交叉校验实测 **<0.3s**（不下载） | 不合格验证在上传前阻断；预检与打包并行暴露，不再白打两端包 | 预检在 ubuntu 上秒级排队 |
+| 第二轮验证 `51765932581` | 13m55s（fresh 全量+10 目标稳定性） | 治理修复跨 SHA 且目标指纹未变时：8 个稳定性目标重跑降为 **0**；离线检索判定实测 **1.78s**，线上估计解析+下载 **1–2m**（估计） | 新增从已成功 Release Validation 包提取单目标复用 | 复用不占用 Windows/macOS 稳定性 Runner |
+| 第三轮验证 `51771900590` | 7m57s（3 full + 2 目标复用，8 目标重跑） | 若命中上述同指纹验证包，估计 **2–3m**（full 仍按现有规则同 SHA/闭包复用） | 同上 | 不计排队 |
+| 候选打包 Windows / macOS | Windows 实测 **4m18s**（attempt 1 与恢复均保留），macOS 实测 **3m38s** | 新冻结产品首次候选：仍各打一次，实测基准 **4m18s / 3m38s**；纯治理恢复复用平台候选时该平台打包为 **0m**（直接下载原产物，估计数十秒） | 已完成平台产物原样复用，不重新安装/构建/打包 | macOS 三次未分配各 **15m（共约 45m 外部排队，不承诺也不计入脚本耗时）**；attempt 4 实测排队 **3s** |
+| 候选签名 + assemble | 实测 **19s + 33s**（assemble 失败时分别为 14s + 18s） | 不变：签名约 **20s**、assemble 约 **33s**（治理恢复仅重跑这两步而非重打包） | 治理恢复只重跑失败的 assemble/签名 | 秒级至分钟级，单列 |
+| 最终 Release `51782770893` | 实测 **3m16s**（verify 21s、sign 1m23s、publish 47s） | 不变：实测基准 **3m16s**，线上验签复验保留 | 无（保留安全门禁） | 单列 |
+| 治理修复后末端恢复（复用冻结产品候选） | 1.3.30 因治理修复产生新 SHA，整链重跑 | 估计 **4–6m**（不含 Runner 排队）：候选 run 内 delta 校验 + 原产物恢复/重新 assemble（约 33s）+ Release（约 3m16s）；新治理恢复入口端到端尚未在真实发版执行 | 跳过双端重新打包（节省约 4–8m 执行 + 排队），Tag 仍指向原产品 SHA | macOS 若某平台仍需重打则另计；纯末端恢复不触发 macOS 打包 Runner |
+
+### 8.4 已通过、未验收与外部限制边界
+
+- **已通过（本地离线）**：历史三轮真实验证包、计划、候选报告与 4 attempt 作业快照离线回归；两次历史失败根因复现并证明当前链路通过；全复用、混合复用、全新跑、跨 attempt 保留成功作业、缺文件、错 Job ID、目标缺失、哈希篡改、跨目标路径挪用、同名冲突拒绝；真实生产公钥与双端安装包验签通过。
+- **已通过（正常 CI 记录）**：见本分支推送/PR 触发的常规 CI run 记录（仅普通 CI，不发版、不打候选包、不建正式 Release）。
+- **真实未验收**：本次刻意**不触发**新的正式发版、双端候选打包演练或十轮全量稳定性演练。`release-governance-recovery.yml`、`validation-preflight` 在 GitHub Actions 上的端到端表现及 10–20 分钟目标，需在下一次真实业务发版或经授权的治理恢复时验收并记录 timing。
+- **无法解决的外部限制**：GitHub 托管 `macos-15` ARM64 容量不足是平台容量问题，代码无法承诺分配时间。本分支未在任何个人 Mac 上安装自托管 Runner，未改变 Windows x64 / macOS 15+ ARM64 支持目标。

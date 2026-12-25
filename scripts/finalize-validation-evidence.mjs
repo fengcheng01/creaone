@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  jobMatchesManifest,
+  selectEvidenceJobId,
   verifyEvidenceManifest,
   verifyStabilityEvidenceManifest,
 } from './evidence-ledger.mjs';
+import { conciseError } from './release-error.mjs';
 import { releaseGates } from './resolve-release-evidence.mjs';
 import { stabilityTargets } from './stability-evidence.mjs';
+import { verifyValidationBundle } from './verify-validation-bundle.mjs';
 
 function options(argv) {
   return Object.fromEntries(argv.reduce((pairs, value, index, all) => {
@@ -56,31 +60,7 @@ function selectedArtifactBinding(manifest, selection, label) {
     `复用证据 artifact 名称不一致：${label}`);
 }
 
-function jobMatchesManifest(job, manifest) {
-  const name = String(job?.name || '');
-  const jobKey = String(manifest?.jobKey || '');
-  if (!jobKey || !name) return false;
-  if (name === jobKey) return true;
-  return name.startsWith(`${jobKey} (`)
-    && name.includes(`${manifest.platform}-${manifest.arch}`);
-}
-
-export function selectEvidenceJobId({ manifest, jobs, label }) {
-  assert.ok(Array.isArray(jobs), `无法读取验证证据来源作业：${label}`);
-  const matches = jobs.filter(job => jobMatchesManifest(job, manifest));
-  assert.ok(matches.length > 0,
-    `缺少验证证据来源作业：${label}（run ${manifest.runId}，attempt ${manifest.runAttempt}，jobKey ${manifest.jobKey}）`);
-  assert.equal(matches.length, 1,
-    `验证证据来源作业不唯一：${label}（run ${manifest.runId}，attempt ${manifest.runAttempt}，jobKey ${manifest.jobKey}）`);
-  const job = matches[0];
-  if (manifest.jobId !== null && manifest.jobId !== undefined) {
-    assert.equal(Number(job.id), Number(manifest.jobId),
-      `验证证据作业 ID 与来源不一致：${label}`);
-  }
-  assert.equal(job.status, 'completed', `验证证据来源作业未完成：${label}`);
-  assert.equal(job.conclusion, 'success', `验证证据来源作业未通过：${label}`);
-  return Number(job.id);
-}
+export { jobMatchesManifest, selectEvidenceJobId };
 
 function resolveManifestJobId({ manifest, jobsForRun, label }) {
   if (typeof jobsForRun === 'function') {
@@ -229,6 +209,8 @@ export async function finalizeValidationEvidence({
         runAttempt: manifest.runAttempt,
         jobKey: manifest.jobKey,
         jobId,
+        evidenceCreatedAt: manifest.createdAt,
+        evidenceExpiresAt: manifest.expiresAt,
         evidenceSha256: sha256(path),
       });
       continue;
@@ -310,6 +292,8 @@ export async function finalizeValidationEvidence({
         runAttempt: manifest.runAttempt,
         jobKey: manifest.jobKey,
         jobId,
+        evidenceCreatedAt: manifest.createdAt,
+        evidenceExpiresAt: manifest.expiresAt,
         evidenceSha256: sha256(path),
       });
     }
@@ -373,7 +357,22 @@ export async function finalizeValidationEvidence({
     },
   };
   mkdirSync(output, { recursive: true });
-  writeFileSync(join(output, 'validation-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  const manifestPath = join(output, 'validation-manifest.json');
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  try {
+    await verifyValidationBundle({
+      directory: output,
+      version,
+      sha,
+      repository,
+      runId: Number(runId),
+      jobsForRun,
+      now,
+    });
+  } catch (error) {
+    rmSync(manifestPath, { force: true });
+    throw new Error(`验证证据自检失败，禁止上传不合格证据：${error.message}`, { cause: error });
+  }
   return manifest;
 }
 
@@ -438,4 +437,13 @@ async function main() {
   }));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+async function cli() {
+  try {
+    await main();
+  } catch (error) {
+    console.error(conciseError(error));
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await cli();

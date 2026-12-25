@@ -9,8 +9,16 @@ on:
         required: true
         type: string
       sha:
-        description: 冻结后的完整 main commit SHA
+        description: 冻结产品 SHA（安装包来源与正式 Tag 指向）
         required: true
+        type: string
+      governance_sha:
+        description: 可选的治理恢复 main 提交 SHA（仅限不改产品/打包/验证输入的恢复脚本）
+        required: false
+        type: string
+      reuse_candidate_run_id:
+        description: 可选的已成功平台候选输入来源 run ID（治理恢复时按平台逐字核验复用）
+        required: false
         type: string
       automation_run_id:
         description: 自动发布入口的 run ID（手动候选可留空）
@@ -35,6 +43,8 @@ jobs:
     outputs:
       previous_tag: ${{ steps.release.outputs.previous_tag }}
       previous_version: ${{ steps.release.outputs.previous_version }}
+      run_win: ${{ steps.reuse.outputs.run_win }}
+      run_mac: ${{ steps.reuse.outputs.run_mac }}
     steps:
       - name: 在检出候选前校验输入格式
         shell: bash
@@ -57,16 +67,37 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: 验证版本、main 可追溯性与精确 SHA
+      - name: 验证版本、main 可追溯性与精确 SHA（含治理恢复白名单校验）
+        id: governance
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.version }}
           TARGET_SHA: ${{ inputs.sha }}
+          GOVERNANCE_SHA: ${{ inputs.governance_sha }}
+          REUSE_RUN_ID: ${{ inputs.reuse_candidate_run_id }}
         run: |
           set -euo pipefail
           git fetch origin main
-          node scripts/release-policy.mjs candidate \
-            --version "$TARGET_VERSION" --sha "$TARGET_SHA" --main-ref origin/main
+          checkout_sha="$TARGET_SHA"
+          echo "product_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          if [[ -n "$GOVERNANCE_SHA" ]]; then
+            git fetch --no-tags origin "$GOVERNANCE_SHA"
+            node scripts/release-policy.mjs governance-delta \
+              --product "$TARGET_SHA" --governance "$GOVERNANCE_SHA" --main-ref origin/main
+            if [[ -z "$REUSE_RUN_ID" ]]; then
+              echo "治理恢复必须提供已成功候选 run ID（reuse_candidate_run_id）" >&2
+              exit 1
+            fi
+            checkout_sha="$GOVERNANCE_SHA"
+          elif [[ -n "$REUSE_RUN_ID" ]]; then
+            echo "非治理恢复模式禁止跨 run 复用候选平台产物" >&2
+            exit 1
+          else
+            node scripts/release-policy.mjs candidate \
+              --version "$TARGET_VERSION" --sha "$TARGET_SHA" --main-ref origin/main
+          fi
+          echo "reuse_run_id=$REUSE_RUN_ID" >> "$GITHUB_OUTPUT"
       - name: 确定上一正式版
         id: release
         shell: bash
@@ -86,6 +117,92 @@ jobs:
           echo "previous_tag=$previous" >> "$GITHUB_OUTPUT"
           echo "previous_version=$version" >> "$GITHUB_OUTPUT"
           echo "上一正式版：$previous"
+      - name: 校验可复用平台的原始候选产物并决定待打包平台
+        id: reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ steps.governance.outputs.product_sha }}
+          TARGET_VERSION: ${{ inputs.version }}
+          REUSE_RUN_ID: ${{ steps.governance.outputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          echo "run_win=true" >> "$GITHUB_OUTPUT"
+          echo "run_mac=true" >> "$GITHUB_OUTPUT"
+          [[ -n "$REUSE_RUN_ID" ]] || exit 0
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_RUN_ID" > reuse-run.json
+          reuse_sha=$(jq -r '.head_sha' reuse-run.json)
+          test "$reuse_sha" = "$TARGET_SHA" || { echo "原候选 run 的产品 SHA 不一致：$reuse_sha" >&2; exit 1; }
+          test "$(jq -r '.path' reuse-run.json)" = ".github/workflows/release-candidate.yml"
+          test "$(jq -r '.head_branch' reuse-run.json)" = "main"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_RUN_ID/jobs?per_page=100&filter=all" > reuse-jobs.json
+          mkdir -p reuse-inputs
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern "candidate-input-*" --dir reuse-inputs
+          for entry in "win32-x64:win" "darwin-arm64:mac"; do
+            key="${entry%%:*}"; flag="${entry##*:}"
+            dir="reuse-inputs/candidate-input-$key"
+            ext=$([[ "$key" == "win32-x64" ]] && echo exe || echo dmg)
+            job_ok=$(jq --arg key "$key" '[.jobs[] | select(.status == "completed" and .conclusion == "success" and (.name | startswith("candidate (")) and (.name | contains($key)))] | length > 0' reuse-jobs.json)
+            if [[ "$job_ok" == "true" && -d "$dir/assets" && -d "$dir/reports" ]] && ls "$dir"/assets/*."$ext" >/dev/null 2>&1; then
+              echo "复用已通过的 $key 原始安装包与报告（来源 run $REUSE_RUN_ID）"
+              echo "run_$flag=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "来源 run $REUSE_RUN_ID 的平台 $key 未通过或缺少完整产物，将重新打包该平台"
+            fi
+          done
+
+  validation-preflight:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.governance_sha || inputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 检查是否已有可复用的冻结验证证据
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if node scripts/verify-release-validation.mjs candidate \
+            --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
+            --repository "$GITHUB_REPOSITORY" --wait-seconds 0 \
+            --output validation-run.json; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "验证尚未完成，候选打包与验证并行继续；assemble 将做完整交叉校验"
+          fi
+      - name: 预检已存在验证证据的内容、文件哈希与目标集合
+        if: steps.check.outputs.ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).runId")
+          artifact=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).artifactName")
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --name "$artifact" --dir validation-input
+          node scripts/verify-release-validation.mjs manifest \
+            --directory validation-input \
+            --version "$TARGET_VERSION" --sha "$TARGET_SHA" \
+            --repository "$GITHUB_REPOSITORY" --run-id "$run_id"
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          name: validation-preflight-proof
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+          path: validation-run.json
 
   candidate:
     needs: preflight
@@ -110,6 +227,8 @@ jobs:
     env:
       CANDIDATE_VERSION: ${{ inputs.version }}
       CANDIDATE_SHA: ${{ inputs.sha }}
+      RUN_PLATFORM: ${{ matrix.key == 'win32-x64' && needs.preflight.outputs.run_win || needs.preflight.outputs.run_mac }}
+      REUSE_RUN_ID: ${{ inputs.reuse_candidate_run_id }}
       PLATFORM_KEY: ${{ matrix.key }}
       PLATFORM_ARCH: ${{ matrix.arch }}
       REPORT_KEY: ${{ matrix.report_key }}
@@ -122,7 +241,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.governance_sha || inputs.sha }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -130,7 +249,18 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             renderer/package-lock.json
+      - name: 恢复已通过平台的原始安装包与报告（不重新打包）
+        if: env.RUN_PLATFORM != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p candidate-stage-restored
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "candidate-input-$PLATFORM_KEY" --dir candidate-stage-restored
       - name: 安装依赖
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage package-install --platform "$PLATFORM_KEY" \
@@ -138,18 +268,23 @@ jobs:
           node scripts/run-stage.mjs --stage package-install-renderer --platform "$PLATFORM_KEY" \
             --report "qa-tmp/reports/stage-package-install-renderer-$PLATFORM_KEY.json" -- npm ci --prefix renderer
       - name: 生成打包图标
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage icons --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-icons-$PLATFORM_KEY.json" -- npm run generate:icons
       - name: 构建
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage build --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-build-$PLATFORM_KEY.json" -- npm run build
       - name: Reader 验证
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage reader --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-reader-$PLATFORM_KEY.json" -- npm run verify:reader
       - name: Smoke 验证
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         run: node scripts/run-stage.mjs --stage smoke --platform "$PLATFORM_KEY" --report "qa-tmp/reports/stage-smoke-$PLATFORM_KEY.json" -- npm run verify:smoke
       - name: 打包候选
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
@@ -165,6 +300,7 @@ jobs:
           node scripts/run-stage.mjs --stage package --platform "$PLATFORM_KEY" \
             --report "qa-tmp/reports/stage-package-$PLATFORM_KEY.json" -- "${command[@]}"
       - name: 校验 ASAR、Worker、原生库和内置更新公钥
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         env:
           CREAONE_UPDATE_PUBLIC_KEY: ${{ vars.CREAONE_UPDATE_PUBLIC_KEY }}
@@ -177,6 +313,7 @@ jobs:
             --report "qa-tmp/reports/stage-package-verify-$PLATFORM_KEY.json" -- \
             node scripts/verify-package.mjs "$resources"
       - name: 下载上一正式版用于迁移与升级验收
+        if: env.RUN_PLATFORM == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -190,7 +327,7 @@ jobs:
           fi
           gh release download "$PREVIOUS_TAG" --pattern "$pattern" --dir previous
       - name: 准备隔离 macOS 验收钥匙串
-        if: matrix.target == 'mac'
+        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'mac')
         shell: bash
         run: |
           set -euo pipefail
@@ -204,7 +341,7 @@ jobs:
           security default-keychain -d user -s "$keychain"
           echo "CREAONE_ACCEPTANCE_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: 安装上一正式版并生成旧版数据
-        if: matrix.target == 'win'
+        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'win')
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
@@ -215,7 +352,7 @@ jobs:
           if (-not (Test-Path $oldExe)) { throw '上一正式版静默安装后未找到 CreaOne.exe' }
           node scripts/verify-packaged-app.mjs --executable $oldExe --version $env:PREVIOUS_VERSION --data-dir (Join-Path $env:RUNNER_TEMP 'creaone-legacy-data') --seed-only --report qa-tmp/reports/seed-old-win32-x64.json
       - name: 提取应用并生成旧版数据
-        if: matrix.target == 'mac'
+        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'mac')
         shell: bash
         run: |
           set -euo pipefail
@@ -236,7 +373,7 @@ jobs:
             --version "$PREVIOUS_VERSION" --data-dir "$RUNNER_TEMP/creaone-legacy-data" \
             --seed-only --report "qa-tmp/reports/seed-old-$PLATFORM_KEY.json"
       - name: Windows 原位升级候选版
-        if: matrix.target == 'win'
+        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'win')
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
@@ -250,7 +387,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 --report qa-tmp/reports/stage-acceptance-win32-x64.json -- node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION --data-dir $legacy --expect-legacy $env:PREVIOUS_VERSION --upgrade-from-version $env:PREVIOUS_VERSION --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
       - name: macOS 真实启动候选包
-        if: matrix.target == 'mac'
+        if: env.RUN_PLATFORM == 'true' && (matrix.target == 'mac')
         shell: bash
         run: |
           set -euo pipefail
@@ -265,7 +402,7 @@ jobs:
             --first-start-report "qa-tmp/reports/first-start-$PLATFORM_KEY.json" \
             --report "qa-tmp/reports/acceptance-$REPORT_KEY.json"
       - name: 清理隔离 macOS 验收钥匙串
-        if: always() && matrix.target == 'mac'
+        if: always() && env.RUN_PLATFORM == 'true' && matrix.target == 'mac'
         shell: bash
         run: |
           if [[ -n "${CREAONE_ACCEPTANCE_KEYCHAIN:-}" ]]; then
@@ -274,18 +411,23 @@ jobs:
             security delete-keychain "$CREAONE_ACCEPTANCE_KEYCHAIN"
           fi
       - name: 整理候选安装包与报告
-        if: always()
+        if: success() || (always() && env.RUN_PLATFORM != 'true')
         shell: bash
         run: |
+          if [[ "$RUN_PLATFORM" != "true" ]]; then
+            rm -rf candidate-stage
+            cp -R candidate-stage-restored candidate-stage
+            exit 0
+          fi
           node scripts/release-package-layout.mjs stage \
             --release-dir build/release --reports-dir qa-tmp/reports --output candidate-stage \
             --target "$PACKAGE_TARGET" --arch "$PLATFORM_ARCH" --version "$CANDIDATE_VERSION"
       - name: 统一验收报告文件名
-        if: matrix.target == 'win'
+        if: env.RUN_PLATFORM == 'true' && matrix.target == 'win'
         shell: bash
         run: test -s qa-tmp/reports/acceptance-win-x64.json
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
           name: candidate-input-${{ matrix.key }}
           overwrite: true
@@ -294,7 +436,8 @@ jobs:
           path: candidate-stage/
 
   sign-candidate-manifest:
-    needs: candidate
+    if: needs.candidate.result == 'success'
+    needs: [preflight, candidate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-signing
@@ -307,7 +450,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.governance_sha || inputs.sha }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -337,19 +480,21 @@ jobs:
           if-no-files-found: error
 
   assemble:
-    needs: [preflight, sign-candidate-manifest]
+    if: always() && needs.preflight.result == 'success' && needs.validation-preflight.result == 'success' && (needs.candidate.result == 'success' || needs.candidate.result == 'skipped') && needs.sign-candidate-manifest.result == 'success'
+    needs: [preflight, sign-candidate-manifest, candidate, validation-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       CANDIDATE_VERSION: ${{ inputs.version }}
       CANDIDATE_SHA: ${{ inputs.sha }}
+      GOVERNANCE_SHA: ${{ inputs.governance_sha }}
     permissions:
       contents: read
       actions: read
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.governance_sha || inputs.sha }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -381,7 +526,7 @@ jobs:
           run_id=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).runId")
           artifact=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).artifactName")
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-            --name "$artifact" --dir inputs/validation
+            --name "$artifact" --dir validation-input
       - name: 读取本次运行的实际耗时
         env:
           GH_TOKEN: ${{ github.token }}
@@ -400,17 +545,23 @@ jobs:
         run: |
           validation_run_id=$(node -p "JSON.parse(require('fs').readFileSync('validation-run.json', 'utf8')).runId")
           node scripts/verify-release-validation.mjs manifest \
-            --manifest inputs/validation/validation-manifest.json \
+            --directory validation-input \
             --version "$CANDIDATE_VERSION" --sha "$CANDIDATE_SHA" \
             --repository "$GITHUB_REPOSITORY" --run-id "$validation_run_id"
+          governance_arg=()
+          if [[ -n "$GOVERNANCE_SHA" ]]; then
+            governance_arg=(--governance-sha "$GOVERNANCE_SHA")
+          fi
           node scripts/build-candidate-report.mjs \
-            --input inputs --output candidate \
+            --input inputs --validation-dir validation-input --output candidate \
             --version "$CANDIDATE_VERSION" --sha "$CANDIDATE_SHA" \
+            --product-sha "$CANDIDATE_SHA" "${governance_arg[@]}" \
             --run-id "$GITHUB_RUN_ID" --repository "$GITHUB_REPOSITORY" --jobs jobs.json \
             --validation-run-id "$validation_run_id"
       - uses: actions/upload-artifact@v4
         with:
           name: creaone-candidate-${{ inputs.version }}-${{ inputs.sha }}
+          overwrite: true
           retention-days: 14
           if-no-files-found: error
           path: candidate/
