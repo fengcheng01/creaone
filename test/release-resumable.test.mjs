@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { parse } from 'yaml';
 import { canonicalUpdateManifestPayload } from '../common/update-signature.ts';
 import { buildCandidateReport } from '../scripts/build-candidate-report.mjs';
 import { planCi } from '../scripts/ci-plan.mjs';
@@ -29,6 +30,9 @@ import { classifyRunFailure } from '../scripts/run-failure.mjs';
 import { computeReleaseFingerprints } from '../scripts/stability-fingerprint.mjs';
 import { verifyValidationManifest } from '../scripts/verify-release-validation.mjs';
 import { verifyValidationBundle } from '../scripts/verify-validation-bundle.mjs';
+import {
+  evaluateWorkflowExpression, parseWorkflowExpression, verifyWorkflowFileExpressions,
+} from '../scripts/verify-workflow-expressions.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/release-history/', import.meta.url));
 const REPO = 'fengcheng01/creaone';
@@ -951,7 +955,7 @@ exit 1
   assert.ok(wf.jobs['candidate-restore']['runs-on'].startsWith('ubuntu'), '恢复原安装包必须在 Linux 执行');
   assert.ok(wf.jobs.candidate['runs-on'].includes('package_keys'), 'candidate 的 runs-on 必须按 package_keys 路由');
   // GitHub job.if 不支持 matrix 上下文；runs-on 用 package_keys 决定平台 Runner 或回落 ubuntu-latest
-  assert.equal(wf.jobs.candidate.if, "needs.preflight.result == 'success'");
+  assert.ok(String(wf.jobs.candidate.if).includes('needs.candidate-restore.result'), wf.jobs.candidate.if);
   const runsOnExpr = wf.jobs.candidate['runs-on'].match(/^\$\{\{\s*(.+)\s*\}\}$/)?.[1];
   assert.ok(runsOnExpr, `runs-on 应为 GitHub 表达式：${wf.jobs.candidate['runs-on']}`);
   const evalRunsOn = (keys, matrix) => Function('packageKeys', 'matrix', `
@@ -1082,5 +1086,108 @@ test('审查闭环 4：治理恢复经真实 ensureCorrelatedRun 派发的候选
     assert.equal(fields.sha, productSha);
     assert.equal(fields.governance_sha, govSha);
     assert.equal(fields.automation_run_id, '7777');
+  }
+});
+
+test('审查闭环 5：全 workflow 表达式与 actionlint 语法检查，candidate 正常/单端复用/双端复用/失败取消分支', () => {
+  const workflowsDir = fileURLToPath(new URL('../.github/workflows/', import.meta.url));
+  for (const file of readdirSync(workflowsDir).filter(name => /\.ya?ml$/u.test(name))) {
+    assert.ok(verifyWorkflowFileExpressions(join(workflowsDir, file)) > 0, `${file} 应包含已校验的表达式`);
+  }
+  // 验证解析器能拒绝本次修复的 8 处非法括号形态
+  assert.throws(() => parseWorkflowExpression("env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'mac'"));
+  assert.throws(() => parseWorkflowExpression("env.SHOULD_PACKAGE == 'true' && (success() && env.SHOULD_PACKAGE ==) 'true'"));
+
+  // 若本机安装 actionlint，则执行完整 GitHub Actions workflow 语法检查（屏蔽仓库既有 shellcheck warning）
+  try {
+    execFileSync('actionlint', ['-shellcheck=', ...readdirSync(workflowsDir).filter(n => /\.ya?ml$/u.test(n)).map(n => join(workflowsDir, n))], { stdio: 'pipe' });
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error(`actionlint 工作流检查失败：${error.stdout || error.message}`, { cause: error });
+  }
+
+  const wf = parse(readFileSync(join(workflowsDir, 'release-candidate.yml'), 'utf8'));
+  const cand = wf.jobs.candidate;
+  assert.deepEqual(cand.needs, ['preflight', 'candidate-restore']);
+
+  // 按 GitHub 官方 needs 规则模拟 job 级 if：含 always() 且显式允许 success/skipped，拒绝 failure/cancelled
+  const evalJobIf = (job, needsMap) => {
+    const raw = String(job.if);
+    return evaluateWorkflowExpression(raw, {
+      status: 'success',
+      needs: Object.fromEntries(Object.entries(needsMap).map(([k, v]) => [k, { result: v.result, outputs: v.outputs || {} }])),
+      matrix: { key: 'win32-x64', os: 'windows-latest', target: 'win' },
+    });
+  };
+  const runScenario = ({ label, runWin, runMac, restoreResult }) => {
+    const preflight = {
+      result: 'success',
+      outputs: { run_win: String(runWin), run_mac: String(runMac), package_keys: JSON.stringify([
+        ...(runWin ? ['win32-x64'] : []), ...(runMac ? ['darwin-arm64'] : []),
+      ]) },
+    };
+    const restore = { result: restoreResult };
+    const candidateRuns = evalJobIf(cand, { preflight, 'candidate-restore': restore });
+    const runsOnFor = matrix => evaluateWorkflowExpression(
+      String(cand['runs-on']).replace(/^\$\{\{|\}\}$/gu, ''),
+      { needs: { preflight }, matrix },
+    );
+    const matrixResults = [];
+    for (const matrix of cand.strategy.matrix.include) {
+      const jobResult = candidateRuns ? 'success' : (restoreResult === 'skipped' ? 'skipped' : restoreResult);
+      matrixResults.push({ matrix, jobResult, shouldPackage: evaluateWorkflowExpression('contains(fromJSON(needs.preflight.outputs.package_keys), matrix.key)', { needs: { preflight }, matrix }) });
+    }
+    const downstreamNeeds = {
+      preflight: { result: 'success' },
+      candidate: { result: matrixResults.some(item => item.jobResult === 'failure') ? 'failure' : (candidateRuns ? 'success' : 'skipped') },
+      'candidate-restore': { result: restoreResult },
+      'validation-preflight': { result: 'success' },
+      'sign-candidate-manifest': { result: 'success' },
+    };
+    const signIf = evalJobIf(wf.jobs['sign-candidate-manifest'], downstreamNeeds);
+    const assembleIf = evalJobIf(wf.jobs.assemble, { ...downstreamNeeds, 'sign-candidate-manifest': { result: signIf ? 'success' : 'failure' } });
+    return { label, candidateRuns, runsOnFor, matrixResults, signIf, assembleIf };
+  };
+
+  // 1) 首次正常发版：无复用，candidate-restore 因 run_win/run_mac 均为 true 而 skipped，candidate 必须继续打包
+  const normal = runScenario({ label: 'normal', runWin: true, runMac: true, restoreResult: 'skipped' });
+  assert.equal(normal.candidateRuns, true, `正常发版不得因 candidate-restore skipped 跳过 candidate：${wf.jobs.candidate.if}`);
+  // 反向对照：GitHub 隐式 success() 语义下，无 always() 的 if 在任一 needs skipped 时整体跳过
+  const implicitSuccessGate = (expr, needsResults) => needsResults.every(r => r === 'success')
+    && evaluateWorkflowExpression(expr, { needs: { preflight: { result: 'success' } } });
+  assert.equal(implicitSuccessGate("needs.preflight.result == 'success'", ['success', 'skipped']), false);
+  assert.equal(implicitSuccessGate("needs.preflight.result == 'success'", ['success', 'success']), true);
+  assert.equal(normal.runsOnFor({ key: 'win32-x64', os: 'windows-latest' }), 'windows-latest');
+  assert.equal(normal.runsOnFor({ key: 'darwin-arm64', os: 'macos-15' }), 'macos-15');
+  assert.deepEqual(normal.matrixResults.map(m => m.shouldPackage), [true, true]);
+  assert.equal(normal.signIf, true);
+  assert.equal(normal.assembleIf, true);
+
+  // 2) 单端复用（Mac 复用、Win 重打；以及 Win 复用、Mac 重打）
+  for (const [runWin, runMac, expectedRunners] of [
+    [true, false, ['windows-latest', 'ubuntu-latest']],
+    [false, true, ['ubuntu-latest', 'macos-15']],
+  ]) {
+    const partial = runScenario({ label: 'partial', runWin, runMac, restoreResult: 'success' });
+    assert.equal(partial.candidateRuns, true);
+    assert.deepEqual(partial.matrixResults.map(m => partial.runsOnFor(m.matrix)), expectedRunners);
+    assert.deepEqual(partial.matrixResults.map(m => m.shouldPackage), [runWin, runMac]);
+    assert.equal(partial.signIf, true);
+    assert.equal(partial.assembleIf, true);
+  }
+
+  // 3) 双端复用：restore 成功，两端 candidate 均跳过打包在 ubuntu-latest 完成
+  const bothReused = runScenario({ label: 'both-reused', runWin: false, runMac: false, restoreResult: 'success' });
+  assert.equal(bothReused.candidateRuns, true);
+  assert.deepEqual(bothReused.matrixResults.map(m => bothReused.runsOnFor(m.matrix)), ['ubuntu-latest', 'ubuntu-latest']);
+  assert.deepEqual(bothReused.matrixResults.map(m => m.shouldPackage), [false, false]);
+  assert.equal(bothReused.signIf, true);
+  assert.equal(bothReused.assembleIf, true);
+
+  // 4) restore 真实失败或取消：candidate 与下游 sign/assemble 均不得继续
+  for (const badResult of ['failure', 'cancelled']) {
+    const failed = runScenario({ label: badResult, runWin: true, runMac: false, restoreResult: badResult });
+    assert.equal(failed.candidateRuns, false, `restore ${badResult} 时不得继续 candidate`);
+    assert.equal(failed.signIf, false, `restore ${badResult} 时不得继续签名`);
+    assert.equal(failed.assembleIf, false, `restore ${badResult} 时不得继续 assemble`);
   }
 });

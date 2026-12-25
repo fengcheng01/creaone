@@ -288,7 +288,7 @@ jobs:
           path: validation-run.json
 
   candidate:
-    if: needs.preflight.result == 'success'
+    if: always() && needs.preflight.result == 'success' && (needs.candidate-restore.result == 'success' || needs.candidate-restore.result == 'skipped')
     needs: [preflight, candidate-restore]
     strategy:
       fail-fast: false
@@ -402,7 +402,7 @@ jobs:
           fi
           gh release download "$PREVIOUS_TAG" --pattern "$pattern" --dir previous
       - name: 准备隔离 macOS 验收钥匙串
-        if: env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'mac'
+        if: env.SHOULD_PACKAGE == 'true' && matrix.target == 'mac'
         shell: bash
         run: |
           set -euo pipefail
@@ -416,7 +416,7 @@ jobs:
           security default-keychain -d user -s "$keychain"
           echo "CREAONE_ACCEPTANCE_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: 安装上一正式版并生成旧版数据
-        if: env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'win'
+        if: env.SHOULD_PACKAGE == 'true' && matrix.target == 'win'
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
@@ -427,7 +427,7 @@ jobs:
           if (-not (Test-Path $oldExe)) { throw '上一正式版静默安装后未找到 CreaOne.exe' }
           node scripts/verify-packaged-app.mjs --executable $oldExe --version $env:PREVIOUS_VERSION --data-dir (Join-Path $env:RUNNER_TEMP 'creaone-legacy-data') --seed-only --report qa-tmp/reports/seed-old-win32-x64.json
       - name: 提取应用并生成旧版数据
-        if: env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'mac'
+        if: env.SHOULD_PACKAGE == 'true' && matrix.target == 'mac'
         shell: bash
         run: |
           set -euo pipefail
@@ -448,7 +448,7 @@ jobs:
             --version "$PREVIOUS_VERSION" --data-dir "$RUNNER_TEMP/creaone-legacy-data" \
             --seed-only --report "qa-tmp/reports/seed-old-$PLATFORM_KEY.json"
       - name: Windows 原位升级候选版
-        if: env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'win'
+        if: env.SHOULD_PACKAGE == 'true' && matrix.target == 'win'
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'creaone-upgrade'
@@ -462,7 +462,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/run-stage.mjs --stage packaged-acceptance --platform win32-x64 --report qa-tmp/reports/stage-acceptance-win32-x64.json -- node scripts/verify-packaged-app.mjs --executable $exe --version $env:CANDIDATE_VERSION --data-dir $legacy --expect-legacy $env:PREVIOUS_VERSION --upgrade-from-version $env:PREVIOUS_VERSION --first-start-report qa-tmp/reports/first-start-win32-x64.json --report qa-tmp/reports/acceptance-win-x64.json
       - name: macOS 真实启动候选包
-        if: env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'mac'
+        if: env.SHOULD_PACKAGE == 'true' && matrix.target == 'mac'
         shell: bash
         run: |
           set -euo pipefail
@@ -477,7 +477,7 @@ jobs:
             --first-start-report "qa-tmp/reports/first-start-$PLATFORM_KEY.json" \
             --report "qa-tmp/reports/acceptance-$REPORT_KEY.json"
       - name: 清理隔离 macOS 验收钥匙串
-        if: env.SHOULD_PACKAGE == 'true' && (always() && matrix.target ==) 'mac'
+        if: env.SHOULD_PACKAGE == 'true' && always() && matrix.target == 'mac'
         shell: bash
         run: |
           if [[ -n "${CREAONE_ACCEPTANCE_KEYCHAIN:-}" ]]; then
@@ -486,18 +486,18 @@ jobs:
             security delete-keychain "$CREAONE_ACCEPTANCE_KEYCHAIN"
           fi
       - name: 整理候选安装包与报告
-        if: env.SHOULD_PACKAGE == 'true' && (success())
+        if: env.SHOULD_PACKAGE == 'true' && success()
         shell: bash
         run: |
           node scripts/release-package-layout.mjs stage \
             --release-dir build/release --reports-dir qa-tmp/reports --output candidate-stage \
             --target "$PACKAGE_TARGET" --arch "$PLATFORM_ARCH" --version "$CANDIDATE_VERSION"
       - name: 统一验收报告文件名
-        if: env.SHOULD_PACKAGE == 'true' && (matrix.target ==) 'win'
+        if: env.SHOULD_PACKAGE == 'true' && matrix.target == 'win'
         shell: bash
         run: test -s qa-tmp/reports/acceptance-win-x64.json
       - uses: actions/upload-artifact@v4
-        if: env.SHOULD_PACKAGE == 'true' && (success() && env.SHOULD_PACKAGE ==) 'true'
+        if: success() && env.SHOULD_PACKAGE == 'true'
         with:
           name: candidate-input-${{ matrix.key }}
           overwrite: true
