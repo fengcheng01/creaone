@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { assetNames, sha256File } from './release-manifest.mjs';
-import { verifyCandidateBundle } from './release-gate.mjs';
+import { assertCandidateStageCoverage, verifyCandidateBundle } from './release-gate.mjs';
 import {
   stabilityTargets,
   verifyStabilityEvidence,
@@ -173,15 +173,9 @@ if (validation.gates) {
     await copyFile(source, join(output, 'evidence', 'stability', name));
   }
 }
-const requiredStages = [
-  'install', 'typecheck', 'lint', 'test', 'stability', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify',
-];
-for (const [platform, arch] of expectedAcceptance) {
-  for (const stage of requiredStages) {
-    assert.ok(stageReports.some(report => report.platform === `${platform}-${arch}` && report.stage === stage &&
-      report.status === 'passed'), `缺少 ${platform}/${arch} 的 ${stage} 验收记录`);
-  }
-}
+// For schema 2, all ten per-target reports (and their iterations) were
+// verified above. The final bundle verifier independently rechecks the set.
+assertCandidateStageCoverage({ stageReports, validationSchemaVersion: validation.schemaVersion });
 
 const assets = [];
 for (const fileName of [...Object.values(names), 'latest.json']) {

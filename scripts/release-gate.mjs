@@ -13,6 +13,23 @@ import compatibility from '../release-compatibility.json' with { type: 'json' };
 
 const fullSha = /^[a-f0-9]{40}$/u;
 
+// Schema 2 uses individually verified stability target reports and their source
+// manifests. A single platform-wide timing report is not authoritative when
+// targets come from different runs or attempts.
+export function assertCandidateStageCoverage({ stageReports, validationSchemaVersion }) {
+  const requiredStages = [
+    'install', 'typecheck', 'lint', 'test', 'icons', 'build', 'reader', 'smoke', 'package', 'package-verify',
+    ...(validationSchemaVersion === 2 ? [] : ['stability']),
+  ];
+  for (const [platform, arch] of [['win32', 'x64'], ['darwin', 'arm64']]) {
+    for (const stage of requiredStages) {
+      assert.ok(stageReports.some(report => report.platform === `${platform}-${arch}`
+        && report.stage === stage && report.status === 'passed'),
+      `缺少 ${platform}/${arch} 的 ${stage} 验收记录`);
+    }
+  }
+}
+
 export function expectedCandidateArtifactName(version, sha) {
   return `creaone-candidate-${version}-${sha}`;
 }

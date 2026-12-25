@@ -530,7 +530,14 @@ async function main() {
     await mkdir(dirname(output), { recursive: true });
     await writeFile(output, JSON.stringify(result, null, 2) + '\n');
   }
-  console.log(JSON.stringify(result));
+  // Manifest mode is used as a pass/fail preflight. A full schema-2 manifest
+  // can be hundreds of KB on one line, obscuring subsequent CI diagnostics.
+  // --output still writes the complete manifest for consumers that need it.
+  console.log(JSON.stringify(command === 'manifest' ? {
+    ok: true, schemaVersion: result.schemaVersion, sha: result.sha,
+    runId: result.runId, requiredJobs: result.requiredJobs.length,
+    files: result.files?.length ?? 0,
+  } : result));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
