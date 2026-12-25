@@ -381,10 +381,9 @@ test('P0 内容级校验负向矩阵：缺文件、错 Job ID、目标缺失、�
   }, /未在原始来源清单登记|重复|挪用|数量不一致/u);
 });
 
-test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 十个目标全部可复用，保留原始身份与有效期', () => {
+test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 十个目标全部可复用，保留原始身份与有效期', t => {
   return (async () => {
-    const jobsDir = mkdtempSync(join(tmpdir(), 'jobs-'));
-    execFileSync('tar', ['-xzf', 'source-jobs.tar.gz', '-C', relative(FIXTURES, jobsDir)], { cwd: FIXTURES });
+    const jobsDir = unpack(t, 'source-jobs.tar.gz');
     const jobsMap = new Map();
     for (const name of readdirSync(jobsDir)) {
       const m = /^jobs-(\d+)-(\d+)\.json$/u.exec(name);
@@ -392,8 +391,7 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
     }
     const jobsForRun = (r, a) => jobsMap.get(`${Number(r)}/${Number(a)}`) || [];
 
-    const valDir = mkdtempSync(join(tmpdir(), 'val2-'));
-    execFileSync('tar', ['-xzf', 'validation-51765932581.tar.gz', '-C', relative(FIXTURES, valDir)], { cwd: FIXTURES });
+    const valDir = unpack(t, 'validation-51765932581.tar.gz');
     const bundleManifest = JSON.parse(readFileSync(join(valDir, 'validation-manifest.json'), 'utf8'));
     const bundleArtifact = {
       id: 17841074883,
@@ -417,8 +415,7 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
         : [];
     }
     // 与历史 evidence-plan 对照：plan-51771900590 里 8 个目标因候选源未纳入 Release Validation 而 action=run
-    const planDir = mkdtempSync(join(tmpdir(), 'plan3-'));
-    execFileSync('tar', ['-xzf', 'plan-51771900590.tar.gz', '-C', relative(FIXTURES, planDir)], { cwd: FIXTURES });
+    const planDir = unpack(t, 'plan-51771900590.tar.gz');
     const oldPlan = JSON.parse(readFileSync(join(planDir, 'evidence-plan.json'), 'utf8'));
     const previouslyReran = ['winStability', 'macStability'].flatMap(gid =>
       Object.entries(oldPlan.gates[gid].targets).filter(([, t]) => t.action === 'run').map(([id]) => `${gid}/${id}`));
