@@ -40,21 +40,24 @@ function summaryResponse(text = '预生成摘要') {
   };
 }
 
-function setup(t, model, { enabled = false } = {}) {
+function setup(t, model, { enabled = false, resolution, acquireRequestSlot } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bg-summary-')));
   const store = new Store(home);
   const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '后台摘要测试', permissionMode: 'standard' });
   if (enabled) store.patchAgentConfig({ backgroundSummaryEnabled: true });
   const events = [];
   const emitter = new EventEmitter();
+  let utilitySelection;
   const models = {
     select: () => ({ id: model.modelId, provider: { id: 'provider-a', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', keyCipher: 'cipher-a' } }),
     contextWindow: () => 128_000,
+    ...(resolution ? { resolveContextWindow: () => resolution } : {}),
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
-    utility: selection => selection,
+    utility: () => utilitySelection,
     connect: () => model,
-    acquireRequestSlot: async () => () => {},
+    acquireRequestSlot: acquireRequestSlot ?? (async () => () => {}),
   };
+  utilitySelection = models.select();
   const agent = new AgentLoop(store, new Snapshots(store, home), models, (type, data) => {
     events.push({ type, data });
     emitter.emit(type, data);
@@ -65,7 +68,10 @@ function setup(t, model, { enabled = false } = {}) {
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
-  return { agent, store, session, events, emitter, models };
+  return {
+    agent, store, session, events, emitter, models,
+    setUtilitySelection: next => { utilitySelection = next; },
+  };
 }
 
 function seedHistory(store, session, count = 4) {
@@ -304,14 +310,16 @@ test('供应商未返回 Token usage 时复用后台摘要仍按实际请求记�
   store.patchAgentConfig({ backgroundSummaryEnabled: true });
   const usage = new TaskUsageTracker({ store, publish: () => {} });
   const emitter = new EventEmitter();
+  let utilitySelection;
   const models = {
     select: () => ({ id: model.modelId, provider: { id: 'provider-a', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', keyCipher: 'cipher-a' } }),
     contextWindow: () => 128_000,
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
-    utility: selection => selection,
+    utility: () => utilitySelection,
     connect: () => model,
     acquireRequestSlot: async () => () => {},
   };
+  utilitySelection = models.select();
   const agent = new AgentLoop(store, new Snapshots(store, home), models, type => {
     if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', type);
   }, undefined, undefined, undefined, undefined, undefined, usage);
@@ -329,7 +337,68 @@ test('供应商未返回 Token usage 时复用后台摘要仍按实际请求记�
   await done;
   const rows = usage.list(session.id);
   assert.ok(rows.length >= 1);
-  // 即使后台摘要没有返回 Token 数，也计入了 1 次压缩请求 + 1 次主生成请求
-  assert.equal(rows[0].calls, 2);
-  assert.ok(rows[0].partialCalls >= 1);
+  // 主对话统计只包含主生成请求；后台摘要独立记账，即使未返回 Token 数也保留未知用量记录。
+  assert.equal(rows[0].calls, 1);
+  const utility = store.utilityUsageSummary({ kind: 'background_summary' });
+  assert.equal(utility.totalCount, 1);
+  assert.equal(utility.unknownUsageCount, 1);
+  assert.equal(utility.recent[0].modelId, model.modelId);
+});
+
+test('1M 与 128K 解析出的有效输入预算分别驱动历史保留与 75% 压缩阈值', { timeout: 10_000 }, async t => {
+  const cases = [
+    { tokens: 1_000_000, effectiveInputLimit: 800_000, compacts: false },
+    { tokens: 128_000, effectiveInputLimit: 119_808, compacts: true },
+  ];
+  for (const item of cases) {
+    const model = new MockLanguageModelV3({ doGenerate: [summaryResponse()], doStream: [textResponse()] });
+    const { agent, store, session, emitter } = setup(t, model, {
+      resolution: {
+        tokens: item.tokens, budgetMode: 'total', effectiveInputLimit: item.effectiveInputLimit,
+        source: 'discovered', detail: '接口上报（/models）',
+      },
+    });
+    seedHistory(store, session, 4);
+    // 100K 对 1M 窗口远低于阈值；对 128K 窗口则已超过 75%。
+    store.updateSessionStats(session.id, {
+      ...store.session(session.id).stats, contextWindow: 128_000, lastContextTokens: 100_000, rounds: 2,
+    });
+    const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+    agent.start(session.id, { content: '继续' });
+    const [terminal] = await done;
+    assert.equal(terminal.type, 'turn_completed');
+    assert.equal(store.session(session.id).stats.contextInputLimit, item.effectiveInputLimit);
+    assert.equal(model.doGenerateCalls.length, item.compacts ? 1 : 0,
+      item.tokens === 1_000_000 ? '1M 窗口不应沿用旧 128K 预算提前压缩' : '128K 窗口应触发压缩');
+    assert.equal(store.session(session.id).compactedBeforeSeq > 0, item.compacts);
+  }
+});
+
+test('后台摘要排队取得名额后重新核对辅助目标，期间切换连接则不再发请求', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse()], doStream: [textResponse()] });
+  const gate = Promise.withResolvers();
+  const acquired = Promise.withResolvers();
+  const fixture = setup(t, model, {
+    enabled: true,
+    acquireRequestSlot: async () => {
+      acquired.resolve();
+      await gate.promise;
+      return () => {};
+    },
+  });
+  const { agent, store, session, models } = fixture;
+  seedHistory(store, session, 4);
+  setHighContext(store, session);
+  const running = agent.backgroundSummaries.runNow(session.id, models.select());
+  await acquired.promise;
+  fixture.setUtilitySelection({
+    id: model.modelId,
+    provider: { id: 'provider-b', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', keyCipher: 'cipher-b' },
+  });
+  gate.resolve();
+  await running;
+  assert.equal(model.doGenerateCalls.length, 0);
+  const cursor = store.conversationEvents(session.id).at(-1).seq;
+  assert.equal(agent.backgroundSummaries.take(session.id, cursor,
+    agent.backgroundSummaries.versionFor(models.select())), undefined);
 });

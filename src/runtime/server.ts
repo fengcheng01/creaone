@@ -169,6 +169,8 @@ export async function startRuntime({
   const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
   });
+  models.setSharedUtilityResolver((connectionId, modelId) =>
+    sharedModels.resolveUtilityTarget(connectionId, modelId));
   const jobs = new DatabaseJobs(home);
   const writer = new DatabaseWriter(home);
   const largePreviewCache = new Map<string, boolean>();
@@ -800,7 +802,13 @@ export async function startRuntime({
       const modelId = session.activeModel || provider.models[0] || '';
       if (!modelId || (item.modelId !== '*' && modelId !== item.modelId)) continue;
       const resolution = models.resolveContextWindow({ id: modelId, provider });
-      const stats: SessionStats = { ...session.stats, contextWindow: resolution.tokens, contextWindowSource: resolution.source };
+      const stats: SessionStats = {
+        ...session.stats,
+        contextWindow: resolution.tokens,
+        contextWindowSource: resolution.source,
+        ...(resolution.effectiveInputLimit !== undefined
+          ? { contextInputLimit: resolution.effectiveInputLimit } : {}),
+      };
       store.updateSessionStats(session.id, stats);
       const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ??
         dag?.activeTurnId(session.id) ?? store.latestEventTurnId(session.id) ?? '';

@@ -3201,12 +3201,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const serverItem = modelContextWindows[selectedModelKey];
     if (serverItem) {
-      return {
-        tokens: serverItem.tokens,
-        source: serverItem.source,
-        detail: serverItem.detail,
-        ...(serverItem.conflict ? { conflict: serverItem.conflict } : {})
-      };
+      return { ...serverItem };
     }
 
     const providerDefaultItem = modelContextWindows[buildModelKey(parsed.providerId, "*")];
@@ -3215,10 +3210,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ? providerDefaultItem.tokens
         : undefined;
     const magpieInfo = magpieStatus?.models.find((m) => m.id === parsed.modelId);
-    const discovered =
-      magpieInfo?.contextWindow ??
-      discoveredContextWindows[selectedModelKey] ??
-      discoveredContextWindows[parsed.modelId];
+    const discovered = magpieInfo
+      ? {
+          totalContextWindow: magpieInfo.contextWindow,
+          maxInputTokens: magpieInfo.maxInputTokens,
+          maxOutputTokens: magpieInfo.maxOutputTokens,
+          theoreticalMaxContextWindow: magpieInfo.theoreticalMaxContextWindow,
+          routingKind: magpieInfo.routingKind,
+          routingCapacityConfidence: magpieInfo.routingCapacityConfidence
+        }
+      : discoveredContextWindows[selectedModelKey] ?? discoveredContextWindows[parsed.modelId];
 
     return resolveContextWindow({
       modelId: parsed.modelId,

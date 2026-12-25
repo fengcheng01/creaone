@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
@@ -5,9 +6,12 @@ import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
   AgentModelAuthMode, AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelCheckReport,
-  ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
+  ModelConnectionMetadata, ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
+  UtilityModelAvailability, UtilityModelCandidate, UtilityModelTarget,
 } from '../shared/contract.ts';
-import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
+import {
+  DISCOVERED_CTX_TTL_MS, parseDiscoveredModelMetadata, resolveContextWindow as resolveContextWindowResolution,
+} from '../shared/context-window.ts';
 import {
   normalizeExplicitReasoningLevels, supportedOpenAiReasoningLevels, supportsAnthropicThinkingModel,
 } from '../shared/reasoning-capabilities.ts';
@@ -27,6 +31,8 @@ export interface ModelTransportOverride {
   baseUrl: string;
   protocol: AgentModelProtocol;
   authMode: AgentModelAuthMode;
+  connectionId?: string;
+  connectionRevision?: string;
 }
 
 export interface ModelSelection {
@@ -150,7 +156,12 @@ export function reasoningProviderOptions(selection: ModelSelection, level?: Reas
   return undefined;
 }
 
-type DiscoveredModel = ModelDiscoverItem & { label: string; ownedBy: string; isRoutingGroup: boolean };
+type DiscoveredModel = ModelDiscoverItem & {
+  label: string;
+  ownedBy: string;
+  isRoutingGroup: boolean;
+  metadata: ModelConnectionMetadata;
+};
 
 function nonEmptyString(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
@@ -160,8 +171,8 @@ function positiveInteger(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-/** 单模型上下文窗口数值解析（显式发现值优先，缺失时按型号规则与默认估算） */
-export function resolveContextWindow(modelId: string, explicitWindow?: number) {
+/** 单模型上下文窗口数值解析（连接上报、精确官方规格、未知兜底）。 */
+export function resolveContextWindow(modelId: string, explicitWindow?: number | ModelConnectionMetadata) {
   return resolveContextWindowResolution({ modelId, discovered: explicitWindow }).tokens;
 }
 
@@ -203,12 +214,23 @@ const compatibleMetadata = {
   },
 };
 
-export async function discoverModelList(baseUrl: string, apiType: ApiType, key: string | undefined, signal: AbortSignal, usePlaceholder = false) {
+export async function discoverModelList(
+  baseUrl: string,
+  apiType: ApiType,
+  key: string | undefined,
+  signal: AbortSignal,
+  usePlaceholder = false,
+  authMode?: AgentModelAuthMode,
+) {
   const url = new URL(baseUrl.replace(/\/+$/u, '') + '/models');
   const headers = new Headers({ Accept: 'application/json' });
   if (apiType === 'anthropic') {
     headers.set('anthropic-version', '2023-06-01');
-    if (key) headers.set('x-api-key', key);
+    if (authMode === 'bearer') {
+      if (key || usePlaceholder) headers.set('Authorization', 'Bearer ' + (key || 'magpie'));
+    } else if (key) {
+      headers.set('x-api-key', key);
+    }
   } else if (key || usePlaceholder) headers.set('Authorization', 'Bearer ' + (key || 'magpie'));
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   const models = new Map<string, DiscoveredModel>();
@@ -232,13 +254,16 @@ export async function discoverModelList(baseUrl: string, apiType: ApiType, key: 
         const label = nonEmptyString(entry.magpie_label) || nonEmptyString(entry.label);
         const displayName = nonEmptyString(entry.display_name) || nonEmptyString(entry.displayName) || nonEmptyString(entry.name) || label;
         const ownedBy = nonEmptyString(entry.owned_by) || nonEmptyString(entry.ownedBy);
-        const contextWindow = positiveInteger(entry.context_window) ?? positiveInteger(entry.context_length) ?? positiveInteger(entry.max_input_tokens);
-        const maxOutputTokens = positiveInteger(entry.max_output_tokens) ??
-          positiveInteger(entry.max_completion_tokens) ?? positiveInteger(entry.max_tokens);
+        const metadata = parseDiscoveredModelMetadata(entry);
+        const routingKind = metadata.routingKind ?? (/^group\//u.test(id) ? 'group' : /^auto\//u.test(id) ? 'auto' : 'model');
+        const contextWindow = metadata.totalContextWindow ?? metadata.maxInputTokens;
+        const maxOutputTokens = metadata.maxOutputTokens;
         models.set(id, { id, label: isSecret(label) ? '' : label, displayName: !displayName || isSecret(displayName) ? id : displayName,
           ownedBy: isSecret(ownedBy) ? '' : ownedBy,
           isRoutingGroup: /^(group|auto)\//u.test(id) || /routing group/iu.test(label),
-          contextWindow, maxOutputTokens });
+          routingKind, contextWindow, maxInputTokens: metadata.maxInputTokens, maxOutputTokens,
+          theoreticalMaxContextWindow: metadata.theoreticalMaxContextWindow,
+          routingCapacityConfidence: metadata.routingCapacityConfidence, metadata });
       }
       if (apiType !== 'anthropic' || body.has_more !== true) break;
       const cursor = nonEmptyString(body.last_id);
@@ -256,9 +281,16 @@ export async function discoverModelList(baseUrl: string, apiType: ApiType, key: 
 export class Models {
   private readonly store: Store;
   private readonly host: HostBridge;
-  private readonly contextWindows = new Map<string, Map<string, number>>();
-  private readonly outputLimits = new Map<string, Map<string, number>>();
+  private readonly pendingDiscovery = new Map<string, {
+    at: number;
+    baseUrl: string;
+    models: Record<string, ModelConnectionMetadata>;
+  }>();
   private readonly requestLimiter: ProviderRequestLimiter;
+  private sharedUtilityResolver?: (
+    connectionId: string,
+    modelId: string,
+  ) => { selection?: ModelSelection; availability?: UtilityModelAvailability; detail?: string };
 
   constructor(store: Store, host: HostBridge, requestConcurrency: Partial<ModelRequestConcurrency> = {}) {
     this.store = store;
@@ -270,11 +302,15 @@ export class Models {
     return this.requestLimiter.acquire(providerId, kind, signal);
   }
 
+  setSharedUtilityResolver(resolver: NonNullable<Models['sharedUtilityResolver']>) {
+    this.sharedUtilityResolver = resolver;
+  }
+
   select(providerId?: string, modelId?: string): ModelSelection {
     const providers = providerId ? [this.store.provider(providerId)] : this.store.providers();
     const provider = modelId
       ? providers.find(item => item.models.includes(modelId))
-      : providers.find(item => !item.isUtility || item.isDefault) ?? providers[0];
+      : providers.find(item => item.isDefault) ?? providers[0];
     if (!provider) {
       if (modelId) throw new ApiError(40001, '所选供应商未配置该模型');
       throw new ApiError(40001, '请先在设置中添加模型');
@@ -282,44 +318,268 @@ export class Models {
     return { id: modelId ?? provider.models[0], provider };
   }
 
-  utility(fallback: ModelSelection): ModelSelection {
-    const provider = this.store.providers().find(item => item.isUtility);
-    return provider ? { id: provider.models[0], provider } : fallback;
+  /** 所有辅助任务共用的唯一入口；未配置或失效时返回 undefined，绝不退回任意供应商。 */
+  utility(): ModelSelection | undefined {
+    return this.resolveUtility().selection;
   }
 
-  rememberContextWindows(baseUrl: string, apiType: ApiType, models: ModelDiscoverItem[]) {
-    const windows = new Map(models.flatMap(({ id, contextWindow }) => contextWindow === undefined ? [] : [[id, contextWindow]]));
-    const outputs = new Map(models.flatMap(({ id, maxOutputTokens }) =>
-      maxOutputTokens === undefined ? [] : [[id, maxOutputTokens]]));
-    const key = apiType + ':' + baseUrl.replace(/\/+$/u, '');
-    this.contextWindows.set(key, windows);
-    this.outputLimits.set(key, outputs);
-    // 发现值落库持久化，重启后仍保留上次 /v1/models 真实上报值。
-    this.store.saveDiscoveredContextWindows(
-      apiType, baseUrl, Object.fromEntries(windows), Object.fromEntries(outputs));
+  private credentialFingerprint(provider: Pick<ModelProvider, 'keyCipher'>) {
+    if (!provider.keyCipher) return 'no-key';
+    try {
+      return createHash('sha256').update(JSON.stringify(['credential', this.host.decrypt(provider.keyCipher)]))
+        .digest('hex').slice(0, 24);
+    } catch {
+      return createHash('sha256').update(JSON.stringify(['cipher', provider.keyCipher]))
+        .digest('hex').slice(0, 24);
+    }
   }
 
-  private discoveredWindow(provider: ModelProvider, modelId: string) {
-    const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
-    return this.contextWindows.get(key)?.get(modelId) ?? this.store.discoveredContextWindows()[key]?.windows[modelId];
+  private rawCredentialFingerprint(key: string | undefined) {
+    return key
+      ? createHash('sha256').update(JSON.stringify(['credential', key])).digest('hex').slice(0, 24)
+      : 'no-key';
   }
 
-  private discoveredOutputLimit(provider: ModelProvider, modelId: string) {
-    const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
-    return this.outputLimits.get(key)?.get(modelId) ??
-      this.store.discoveredContextWindows()[key]?.outputLimits[modelId];
+  private defaultAuthMode(apiType: ApiType): AgentModelAuthMode {
+    return apiType === 'anthropic' ? 'x-api-key' : 'bearer';
   }
 
-  /** 统一解析单模型上下文窗口（用户覆盖 > 发现缓存 > 供应商默认 > 内置规则 > 默认估算），携带来源说明 */
-  resolveContextWindow({ id, provider }: ModelSelection): ContextWindowResolution {
+  private connectionCacheKey({
+    providerId, protocol, baseUrl, authMode, credential, connectionId = 'provider', revision = 'provider',
+  }: {
+    providerId: string;
+    protocol: string;
+    baseUrl: string;
+    authMode: string;
+    credential: string;
+    connectionId?: string;
+    revision?: string;
+  }) {
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      providerId, connectionId, protocol, authMode, baseUrl.replace(/\/+$/u, ''), credential, revision,
+    ])).digest('hex');
+    return `v2:${providerId}:${fingerprint}`;
+  }
+
+  private pendingDiscoveryKey(protocol: string, baseUrl: string, key: string | undefined) {
+    return createHash('sha256').update(JSON.stringify([
+      protocol, baseUrl.replace(/\/+$/u, ''), this.rawCredentialFingerprint(key),
+    ])).digest('hex');
+  }
+
+  private pendingKeyExpired(entry: { at: number }) {
+    return Date.now() - entry.at > DISCOVERED_CTX_TTL_MS;
+  }
+
+  rememberContextWindows(
+    baseUrl: string,
+    apiType: ApiType,
+    models: ModelDiscoverItem[],
+    options: {
+      providerId?: string;
+      key?: string;
+      connectionId?: string;
+      protocol?: AgentModelProtocol;
+      authMode?: AgentModelAuthMode;
+      connectionRevision?: string;
+    } = {},
+  ) {
+    const metadata = Object.fromEntries(models.flatMap(model => {
+      const value = model.metadata ?? {
+        ...(model.contextWindow !== undefined ? { totalContextWindow: model.contextWindow } : {}),
+        ...(model.maxInputTokens !== undefined ? { maxInputTokens: model.maxInputTokens } : {}),
+        ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
+        ...(model.theoreticalMaxContextWindow !== undefined
+          ? { theoreticalMaxContextWindow: model.theoreticalMaxContextWindow } : {}),
+        ...(model.routingKind ? { routingKind: model.routingKind } : {}),
+        ...(model.routingCapacityConfidence
+          ? { routingCapacityConfidence: model.routingCapacityConfidence } : {}),
+      };
+      return Object.keys(value).length ? [[model.id, value]] : [];
+    }));
+    if (options.providerId) {
+      const key = this.connectionCacheKey({
+        providerId: options.providerId,
+        connectionId: options.connectionId
+          ?? (options.providerId === 'magpie-router' ? 'magpie-router' : 'provider'),
+        protocol: options.protocol ?? apiType,
+        authMode: options.authMode ?? this.defaultAuthMode(apiType),
+        baseUrl,
+        credential: this.rawCredentialFingerprint(options.key),
+        revision: options.connectionRevision ?? 'provider',
+      });
+      this.store.saveModelConnectionSpecs(key, baseUrl, metadata);
+      return;
+    }
+    const pendingKey = this.pendingDiscoveryKey(apiType, baseUrl, options.key);
+    this.pendingDiscovery.set(pendingKey, { at: Date.now(), baseUrl, models: metadata });
+  }
+
+  adoptPendingDiscovery(providerId: string) {
+    const provider = this.store.provider(providerId);
+    let key: string | undefined;
+    if (provider.keyCipher) {
+      try { key = this.host.decrypt(provider.keyCipher); } catch { return; }
+    }
+    const pendingKey = this.pendingDiscoveryKey(provider.apiType, provider.baseUrl, key);
+    const pending = this.pendingDiscovery.get(pendingKey);
+    if (!pending) return;
+    this.pendingDiscovery.delete(pendingKey);
+    if (this.pendingKeyExpired(pending)) return;
+    const cacheKey = this.connectionCacheKey({
+      providerId: provider.id,
+      connectionId: provider.id === 'magpie-router' ? 'magpie-router' : 'provider',
+      protocol: provider.apiType,
+      authMode: this.defaultAuthMode(provider.apiType),
+      baseUrl: provider.baseUrl,
+      credential: this.credentialFingerprint(provider),
+    });
+    this.store.saveModelConnectionSpecs(cacheKey, provider.baseUrl, pending.models);
+  }
+
+  private connectionCacheKeyForSelection({ provider, transport }: ModelSelection) {
+    return this.connectionCacheKey({
+      providerId: provider.id,
+      connectionId: transport?.connectionId ?? (provider.id === 'magpie-router' ? 'magpie-router' : 'provider'),
+      protocol: transport?.protocol ?? provider.apiType,
+      authMode: transport?.authMode ?? this.defaultAuthMode(provider.apiType),
+      baseUrl: transport?.baseUrl ?? provider.baseUrl,
+      credential: this.credentialFingerprint(provider),
+      revision: transport?.connectionRevision ?? 'provider',
+    });
+  }
+
+  private discoveredMetadata(selection: ModelSelection): ModelConnectionMetadata | undefined {
+    const key = this.connectionCacheKeyForSelection(selection);
+    return this.store.modelConnectionSpecs()[key]?.models[selection.id];
+  }
+
+  /** 统一解析单模型规格（手动覆盖 > 当前连接元数据 > 供应商默认 > 官方规格 > 保守兜底）。 */
+  resolveContextWindow(selection: ModelSelection): ContextWindowResolution {
+    const { id, provider } = selection;
     const overrides = this.store.modelContextOverrides()[provider.id] ?? {};
     return resolveContextWindowResolution({
-      modelId: id, userOverride: overrides[id], providerDefault: overrides['*'], discovered: this.discoveredWindow(provider, id),
+      modelId: id, userOverride: overrides[id], providerDefault: overrides['*'],
+      discovered: this.discoveredMetadata(selection),
+      provider: { name: provider.name, baseUrl: selection.transport?.baseUrl ?? provider.baseUrl },
+      defaultMaxOutputTokens: resolveDefaultMaxOutputTokens({
+        ...selection,
+        protocol: selection.transport?.protocol,
+      }),
     });
   }
 
   contextWindow(selection: ModelSelection) {
     return this.resolveContextWindow(selection).tokens;
+  }
+
+  resolveUtilityTarget(target: UtilityModelTarget): {
+    selection?: ModelSelection;
+    availability: UtilityModelAvailability;
+    detail: string;
+    providerName?: string;
+  } {
+    let provider: ModelProvider;
+    try {
+      provider = this.store.provider(target.providerId);
+    } catch {
+      return { availability: 'provider_missing', detail: '已选辅助模型的供应商已删除，请重新选择' };
+    }
+    if (!provider.models.includes(target.modelId)) {
+      return {
+        availability: 'model_missing',
+        detail: '已选辅助模型不在该供应商当前模型列表中，请重新选择',
+        providerName: provider.name,
+      };
+    }
+    if (target.connectionId) {
+      if (!this.sharedUtilityResolver) {
+        return {
+          availability: 'connection_missing',
+          detail: '共享连接不可用，请重新选择辅助模型',
+          providerName: provider.name,
+        };
+      }
+      const resolved = this.sharedUtilityResolver(target.connectionId, target.modelId);
+      if (resolved.selection
+          && resolved.selection.provider.id === target.providerId
+          && resolved.selection.id === target.modelId) {
+        return {
+          selection: resolved.selection,
+          availability: 'ready',
+          detail: '已绑定共享连接与具体模型',
+          providerName: provider.name,
+        };
+      }
+      if (resolved.selection) {
+        return {
+          availability: 'connection_missing',
+          detail: '已选共享连接现在指向其他供应商或模型，请重新选择辅助模型',
+          providerName: provider.name,
+        };
+      }
+      return {
+        availability: resolved.availability ?? 'connection_missing',
+        detail: resolved.detail ?? '共享连接已失效或当前协议不支持辅助模型直连，请重新选择',
+        providerName: provider.name,
+      };
+    }
+    if (provider.keyCipher) {
+      try {
+        this.host.decrypt(provider.keyCipher);
+      } catch {
+        return {
+          availability: 'credential_unreadable',
+          detail: '无法读取辅助模型连接的密钥，请在模型服务中重新保存',
+          providerName: provider.name,
+        };
+      }
+    } else if (!isLoopbackUrl(provider.baseUrl) && provider.id !== 'magpie-router') {
+      return {
+        availability: 'credential_missing',
+        detail: '辅助模型连接缺少 API Key，请重新配置',
+        providerName: provider.name,
+      };
+    }
+    return {
+      selection: { id: target.modelId, provider },
+      availability: 'ready',
+      detail: '已绑定具体供应商与模型',
+      providerName: provider.name,
+    };
+  }
+
+  resolveUtility(): {
+    target: UtilityModelTarget | null;
+    selection?: ModelSelection;
+    availability: UtilityModelAvailability;
+    detail: string;
+    providerName?: string;
+  } {
+    const target = this.store.utilityModelSelection();
+    if (!target) {
+      return {
+        target: null,
+        availability: 'unconfigured',
+        detail: '尚未选择全局辅助模型',
+      };
+    }
+    return { target, ...this.resolveUtilityTarget(target) };
+  }
+
+  listDirectUtilityCandidates(): UtilityModelCandidate[] {
+    return this.store.providers().flatMap(provider => {
+      if (!provider.keyCipher && !isLoopbackUrl(provider.baseUrl) && provider.id !== 'magpie-router') return [];
+      return provider.models.map(modelId => {
+        const selection = { id: modelId, provider };
+        return {
+          target: { providerId: provider.id, modelId },
+          providerName: provider.name,
+          kind: 'provider' as const,
+          context: this.resolveContextWindow(selection),
+        };
+      });
+    });
   }
 
   /** 设置页模型上下文窗口完整解析列表（含 providerId::* 星号覆盖项） */
@@ -350,9 +610,10 @@ export class Models {
   }
 
   maxOutputTokens(selection: ModelSelection, protocol?: AgentModelProtocol) {
-    const discovered = this.discoveredOutputLimit(selection.provider, selection.id);
-    const resolved = discovered ?? resolveDefaultMaxOutputTokens({ ...selection, protocol });
-    return resolved === undefined ? undefined : Math.min(resolved, this.contextWindow(selection));
+    const spec = this.resolveContextWindow(selection);
+    const resolved = spec.maxOutputTokens ?? resolveDefaultMaxOutputTokens({ ...selection, protocol });
+    if (resolved === undefined) return undefined;
+    return spec.budgetMode === 'total' ? Math.min(resolved, spec.tokens) : resolved;
   }
 
   connect({ id, provider, transport }: ModelSelection): LanguageModel {
@@ -368,19 +629,19 @@ export class Models {
       }
       if (transport.protocol === 'openai-responses') {
         if (transport.authMode !== 'bearer') {
-          throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置辅助小模型或更换兼容连接', 'polish_utility_required');
+          throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置全局辅助模型或更换兼容连接', 'polish_utility_required');
         }
         return createOpenAI({ baseURL, apiKey: apiKey ?? 'local-no-key' }).responses(id);
       }
       if (transport.protocol === 'openai-chat-completions') {
         if (transport.authMode !== 'bearer') {
-          throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置辅助小模型或更换兼容连接', 'polish_utility_required');
+          throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置全局辅助模型或更换兼容连接', 'polish_utility_required');
         }
         return createOpenAICompatible({
           name: 'creaone', baseURL, apiKey, includeUsage: true, metadataExtractor: compatibleMetadata,
         }).chatModel(id);
       }
-      throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置辅助小模型或更换兼容连接', 'polish_utility_required');
+      throw new ApiError(40910, '该共享模型连接的协议或认证方式暂不支持润色直连，请配置全局辅助模型或更换兼容连接', 'polish_utility_required');
     }
 
     const baseURL = provider.baseUrl.replace(/\/+$/u, '');
@@ -411,11 +672,47 @@ export class Models {
     // 免密本机地址可以接收空认证头，Magpie 路由使用占位密钥。
     const usePlaceholder = saved?.id === 'magpie-router' || (new URL(baseUrl).port === '3425' && isLoopbackUrl(baseUrl));
     const models = await discoverModelList(baseUrl, apiType, key, signal, usePlaceholder);
-    this.rememberContextWindows(baseUrl, apiType, models);
-    return { models: models.map(({ id, displayName, ownedBy, isRoutingGroup, contextWindow, maxOutputTokens }) => ({
+    this.rememberContextWindows(baseUrl, apiType, models, { providerId: saved?.id, key });
+    return { models: models.map(({
+      id, displayName, ownedBy, isRoutingGroup, routingKind, contextWindow, maxInputTokens, maxOutputTokens,
+      theoreticalMaxContextWindow, routingCapacityConfidence,
+    }) => ({
       id, displayName, ...(ownedBy && { ownedBy }), ...(isRoutingGroup && { isRoutingGroup }),
-      contextWindow, maxOutputTokens,
+      ...(routingKind ? { routingKind } : {}), contextWindow,
+      ...(maxInputTokens !== undefined ? { maxInputTokens } : {}),
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      ...(theoreticalMaxContextWindow !== undefined ? { theoreticalMaxContextWindow } : {}),
+      ...(routingCapacityConfidence ? { routingCapacityConfidence } : {}),
     })) };
+  }
+
+  /** 共享连接按其自身协议、地址、认证和连接版本发现规格，绝不回退到关联供应商地址。 */
+  async discoverConnection(input: {
+    providerId: string;
+    connectionId: string;
+    connectionRevision: string;
+    protocol: AgentModelProtocol;
+    authMode: AgentModelAuthMode;
+    baseUrl: string;
+  }, signal: AbortSignal) {
+    const provider = this.store.provider(input.providerId);
+    const key = provider.keyCipher ? this.host.decrypt(provider.keyCipher) : undefined;
+    if (!key && !isLoopbackUrl(input.baseUrl)) {
+      throw new ApiError(40001, '该连接缺少 API Key，无法读取模型规格');
+    }
+    const apiType: ApiType = input.protocol === 'anthropic-messages' ? 'anthropic' : 'openai-compatible';
+    const models = await discoverModelList(
+      input.baseUrl, apiType, key, signal, isLoopbackUrl(input.baseUrl), input.authMode,
+    );
+    this.rememberContextWindows(input.baseUrl, apiType, models, {
+      providerId: provider.id,
+      key,
+      connectionId: input.connectionId,
+      protocol: input.protocol,
+      authMode: input.authMode,
+      connectionRevision: input.connectionRevision,
+    });
+    return models;
   }
 
   /**

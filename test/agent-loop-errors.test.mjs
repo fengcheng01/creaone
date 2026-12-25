@@ -27,11 +27,16 @@ function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = f
   const session = store.createSession({ workspaceId, title: '工具错误测试', permissionMode: codingWorkspace ? 'workspace' : 'standard' });
   const events = [];
   const emitter = new EventEmitter();
+  const defaultSelection = {
+    id: model.modelId,
+    provider: { id: 'provider-a', name: 'Provider A', apiType, baseUrl: 'http://127.0.0.1', models: [model.modelId] },
+  };
   const agent = new AgentLoop(store, new Snapshots(store, data), {
-    select: () => ({ id: model.modelId, provider: { apiType } }),
+    select: () => defaultSelection,
     contextWindow: () => contextWindow,
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
-    utility: selection => selection,
+    utility: () => defaultSelection,
+    resolveUtility: () => ({ selection: defaultSelection, availability: 'ready', detail: '已配置' }),
     connect: () => model,
   }, (type, data) => {
     events.push({ type, data });
@@ -463,7 +468,7 @@ test('仅本轮必发内容超过模型窗口时不调用上游并返回明确�
   const [terminal] = await done;
   assert.equal(terminal.type, 'turn_error');
   assert.equal(terminal.data.code, 40901);
-  assert.match(terminal.data.message, /目标模型上下文不足/u);
+  assert.match(terminal.data.message, /目标模型输入预算不足/u);
   assert.equal(model.doStreamCalls.length, 0);
 });
 

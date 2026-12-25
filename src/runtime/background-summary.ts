@@ -4,10 +4,10 @@ import type { ModelProvider } from '../shared/contract.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { Store } from '../storage/db.ts';
 import { COMPACTION_SYSTEM_PROMPT, uncompressedMessages } from './history-messages.ts';
-import type { Models } from './models.ts';
+import type { Models, ModelTransportOverride } from './models.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
 
-type Selection = { id: string; provider: ModelProvider };
+type Selection = { id: string; provider: ModelProvider; transport?: ModelTransportOverride };
 
 export interface BackgroundSummary {
   sessionId: string;
@@ -94,16 +94,21 @@ export class BackgroundSummarizer {
     return this.store.agentConfig().backgroundSummaryEnabled === true;
   }
 
-  connectionVersion({ id, provider }: Selection): string {
+  connectionVersion({ id, provider, transport }: Selection): string {
     return createHash('sha256')
-      .update([provider.id, provider.apiType, provider.baseUrl ?? '', id, provider.keyCipher ?? ''].join('\u0000'))
+      .update([
+        provider.id, provider.name, provider.apiType, provider.baseUrl ?? '', id, provider.keyCipher ?? '',
+        transport?.baseUrl ?? '', transport?.protocol ?? '', transport?.authMode ?? '',
+        transport?.connectionId ?? '', transport?.connectionRevision ?? '',
+      ].join('\u0000'))
       .digest('hex')
       .slice(0, 16);
   }
 
   /** 与主对话压缩使用同一份选区后的连接指纹（都先经 utility 选择）。 */
-  versionFor(base: Selection): string {
-    return this.connectionVersion(this.models.utility(base));
+  versionFor(_base: Selection): string {
+    const selection = this.models.utility();
+    return selection ? this.connectionVersion(selection) : 'unavailable';
   }
 
   /** 轮次成功结束后调用：不阻塞本轮收尾，后台按会话去重地预生成摘要。 */
@@ -218,7 +223,7 @@ export class BackgroundSummarizer {
 
   private async compute(
     sessionId: string,
-    base: Selection,
+    _base: Selection,
     controller: AbortController,
     enforceEnabled: boolean,
     gen: number,
@@ -235,7 +240,8 @@ export class BackgroundSummarizer {
       if (history.length < this.minHistory) return;
       const latestSeq = projected.at(-1)?.seq ?? 0;
       if (latestSeq <= cursor) return;
-      const selection = this.models.utility(base);
+      const selection = this.models.utility();
+      if (!selection) return;
       const version = this.connectionVersion(selection);
       const existing = this.cache.get(sessionId);
       // 同一游标与连接已算过就直接复用，避免轮次结束反复重生成。
@@ -250,11 +256,14 @@ export class BackgroundSummarizer {
       let text = '';
       let inputTokens: number | undefined;
       let outputTokens: number | undefined;
+      const requestStartedAt = performance.now();
       try {
         // 取得模型名额后再次核对开关、取消信号与代次，避免排队期间失效后仍发起请求。
         if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
+        const current = this.models.utility();
+        if (!current || this.connectionVersion(current) !== version) return;
         const result = await generateText({
-          model: this.models.connect(selection), maxOutputTokens: 2048, maxRetries: 0,
+          model: this.models.connect(current), maxOutputTokens: 2048, maxRetries: 0,
           abortSignal: AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(60_000)]),
           system: COMPACTION_SYSTEM_PROMPT,
           prompt: JSON.stringify({
@@ -265,11 +274,29 @@ export class BackgroundSummarizer {
         text = result.text;
         inputTokens = result.usage?.inputTokens;
         outputTokens = result.usage?.outputTokens;
+        this.store.recordUtilityUsage({
+          kind: 'background_summary', sessionId, workspaceId: session.workspaceId,
+          providerId: current.provider.id, modelId: current.id, route: 'utility', status: 'ok',
+          inputTokens: inputTokens ?? null, outputTokens: outputTokens ?? null,
+          cachedInputTokens: result.usage?.cachedInputTokens ?? null,
+          firstTokenMs: null, latencyMs: performance.now() - requestStartedAt,
+        });
+      } catch (error) {
+        this.store.recordUtilityUsage({
+          kind: 'background_summary', sessionId, workspaceId: session.workspaceId,
+          providerId: selection.provider.id, modelId: selection.id, route: 'utility',
+          status: this.signal.aborted || controller.signal.aborted ? 'aborted' : 'error',
+          inputTokens: null, outputTokens: null, cachedInputTokens: null,
+          firstTokenMs: null, latencyMs: performance.now() - requestStartedAt,
+        });
+        throw error;
       } finally {
         release();
       }
       // 写回缓存前再次核对，迟到结果绝不回写。
       if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
+      const latest = this.models.utility();
+      if (!latest || this.connectionVersion(latest) !== version) return;
       const summaryText = text.trim();
       if (!summaryText) { this.counters.failed++; return; }
       this.evictIfNeeded();

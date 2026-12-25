@@ -44,6 +44,14 @@ export function resolveModelContextWindow(modelId: string, explicitWindow?: numb
   }).tokens;
 }
 
+/** 展示与阈值提醒统一使用后端实际预算；旧会话没有输入预算时回退到总窗口。 */
+export function effectiveContextBudget(stats: Pick<SessionStats, "contextWindow" | "contextInputLimit">): number {
+  if (typeof stats.contextInputLimit === "number" && Number.isFinite(stats.contextInputLimit) && stats.contextInputLimit > 0) {
+    return stats.contextInputLimit;
+  }
+  return stats.contextWindow > 0 ? stats.contextWindow : 0;
+}
+
 /** 将上下文窗口数值格式化为简短标签（例如 128K、200K、1M；0 返回 —） */
 export function formatContextWindowTag(tokens: number): string {
   return formatContextWindowTokens(tokens);
@@ -194,10 +202,16 @@ export function resolveModelOptionMeta(
   }
 
   const serverItem = serverContextWindowMap?.[key];
-  const discovered =
-    magpieInfo?.contextWindow ??
-    discoveredWindowMap?.[key] ??
-    discoveredWindowMap?.[modelId];
+  const discovered = magpieInfo
+    ? {
+        totalContextWindow: magpieInfo.contextWindow,
+        maxInputTokens: magpieInfo.maxInputTokens,
+        maxOutputTokens: magpieInfo.maxOutputTokens,
+        theoreticalMaxContextWindow: magpieInfo.theoreticalMaxContextWindow,
+        routingKind: magpieInfo.routingKind,
+        routingCapacityConfidence: magpieInfo.routingCapacityConfidence
+      }
+    : discoveredWindowMap?.[key] ?? discoveredWindowMap?.[modelId];
   const providerDefaultItem = serverContextWindowMap?.[buildModelOptionKey(provider.id, "*")];
   const providerDefault =
     providerDefaultItem && providerDefaultItem.source === "user"
@@ -209,12 +223,24 @@ export function resolveModelOptionMeta(
         tokens: serverItem.tokens,
         source: serverItem.source,
         detail: serverItem.detail,
+        budgetMode: serverItem.budgetMode,
+        ...(serverItem.totalContextWindow !== undefined ? { totalContextWindow: serverItem.totalContextWindow } : {}),
+        ...(serverItem.maxInputTokens !== undefined ? { maxInputTokens: serverItem.maxInputTokens } : {}),
+        ...(serverItem.maxOutputTokens !== undefined ? { maxOutputTokens: serverItem.maxOutputTokens } : {}),
+        ...(serverItem.theoreticalMaxContextWindow !== undefined
+          ? { theoreticalMaxContextWindow: serverItem.theoreticalMaxContextWindow } : {}),
+        effectiveInputLimit: serverItem.effectiveInputLimit,
+        estimated: serverItem.estimated,
+        ...(serverItem.updatedAt ? { updatedAt: serverItem.updatedAt } : {}),
+        ...(serverItem.routingCapacityConfidence
+          ? { routingCapacityConfidence: serverItem.routingCapacityConfidence } : {}),
         ...(serverItem.conflict ? { conflict: serverItem.conflict } : {})
       }
     : resolveContextWindow({
         modelId,
         providerDefault,
-        discovered
+        discovered,
+        provider: { name: provider.name, baseUrl: provider.baseUrl }
       });
 
   const contextWindow = contextResolution.tokens;

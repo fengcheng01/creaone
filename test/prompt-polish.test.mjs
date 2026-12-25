@@ -422,8 +422,9 @@ test('绑定型回退确认：不单独信任布尔值，切换供应商/模型/
       models: ['qwen-turbo'],
       apiKey: 'sk-util-secret-999',
       isDefault: false,
-      isUtility: true,
+      isUtility: false,
     }, env.host);
+    env.store.saveUtilityModelSelection({ providerId: utilityProvider.id, modelId: 'qwen-turbo' });
     const rUtil = resolvePolishModel({
       harnessId: 'claude-code',
       modelSource: 'default',
@@ -480,15 +481,15 @@ test('按需项目上下文与草稿凭据拦截：纯文案不扫盘、含明�
   try {
     const ws = env.store.createWorkspace({ name: 'CreaOne Test', kind: 'coding', rootPath: env.dir });
     const sess = env.store.createSession({ workspaceId: ws.id, scene: 'coding', title: 'Test' });
-    env.store.saveProvider({
+    const utilityProvider = env.store.saveProvider({
       name: 'Utility DS',
       apiType: 'openai-compatible',
       baseUrl: 'https://api.deepseek.com/v1',
       models: ['deepseek-chat'],
       apiKey: 'sk-super-secret-value',
       isDefault: false,
-      isUtility: true,
     }, env.host);
+    env.store.saveUtilityModelSelection({ providerId: utilityProvider.id, modelId: 'deepseek-chat' });
 
     let overviewCalls = 0;
     let streamCalls = 0;
@@ -607,15 +608,15 @@ test('用量统计与保留期：无请求不入库、取消/超时记为 null �
     );
     assert.equal(env.store.utilityUsageSummary().totalCount, 0);
 
-    env.store.saveProvider({
+    const fastProvider = env.store.saveProvider({
       name: 'Fast',
       apiType: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       models: ['gpt-4o-mini'],
       apiKey: 'sk-test-1234',
       isDefault: true,
-      isUtility: true,
     }, env.host);
+    env.store.saveUtilityModelSelection({ providerId: fastProvider.id, modelId: 'gpt-4o-mini' });
 
     // 2. tool-call 断流拦截 42201：已发请求，用量未知（null）
     await assert.rejects(

@@ -80,7 +80,9 @@ export class MagpieStatusMonitor {
       const models = this.probeModels
         ? await this.probeModels(addresses.baseUrl, this.shutdown.signal)
         : await discoverModelList(addresses.baseUrl, 'openai-compatible', undefined, this.shutdown.signal, true);
-      this.registry.rememberContextWindows(addresses.baseUrl, 'openai-compatible', models);
+      this.registry.rememberContextWindows(addresses.baseUrl, 'openai-compatible', models, {
+        providerId: 'magpie-router',
+      });
       return { ...addresses, installed, configured, online: true, error: null, models, checkedAtMs: this.now() };
     } catch (error) {
       return {

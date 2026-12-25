@@ -39,7 +39,8 @@ async function setup(t, respond, seedHistory) {
   };
   const provider = { apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' };
   await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
-  await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'], isUtility: true });
+  const utility = await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'] });
+  await api('/models/utility', 'PUT', { providerId: utility.id, modelId: 'utility' });
   const route = '/sessions/' + session.id;
   const connect = async () => stream(await fetch(baseUrl + route + '/stream', { headers, signal: AbortSignal.timeout(8000) }));
   return { fake, api, route, session, connect };
@@ -207,7 +208,8 @@ function historyWithUsage(store, session, previousTurns, tokens) {
   store.updateSessionStats(session.id, { ...session.stats, lastContextTokens: tokens, contextWindow: 128_000 });
 }
 
-for (const [previousTurns, tokens, expected] of [[2, 96_000, true], [2, 95_999, false], [1, 96_000, false]]) {
+// 128K 总窗口会预留输出，有效输入预算为 119,808；75% 阈值为 89,856。
+for (const [previousTurns, tokens, expected] of [[2, 90_000, true], [2, 89_855, false], [1, 90_000, false]]) {
   test('自动摘要，历史轮次 ' + previousTurns + '，上下文 token ' + tokens, { timeout: 12_000 }, async t => {
     const { fake, api, route, session, connect } = await setup(t, ({ write }) => {
       write({ content: '继续本轮推理' }, 'stop');
