@@ -21,7 +21,7 @@
 
 ### 2. 稳定性证据
 
-稳定性指纹 schema 2 以每个目标测试文件和 `--test-name-pattern` 为根，递归解析本地 `import`、`export ... from`、动态 `import()` 与 `require()`，只纳入该目标真实依赖闭包。目标是稳定 ID，而不是容易错配的元组：
+稳定性指纹 scopeVersion 3 以每个目标测试文件和 `--test-name-pattern` 为根，递归解析本地 `import`、`export ... from`、动态 `import()`、`require()`、`new URL(..., import.meta.url)`、静态相对路径与 Worker 入口，只纳入该目标真实依赖闭包；`test/fixtures/**` 与 `native/**` 作为真实测试/原生输入参与判定。无法静态界定的动态本地文件引用（例如 `new URL('../' + variable, import.meta.url)`）会保守纳入全部非文档文件，而不是跳过。目标是稳定 ID，而不是容易错配的元组：
 
 - Windows x64：`windows-stability`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`。
 - macOS ARM64：`package-cancel-cleanup`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`。
@@ -58,10 +58,13 @@
 - `linuxFull`、`winFull`、`macFull` 只接受同 SHA 证据。
 - `winStability`、`macStability` 按目标独立决定复用或补跑；同 SHA 直接复用，跨 SHA 仅在目标指纹与运行环境完全一致时复用。
 - Windows/macOS 的全量与缺失稳定性目标合并在同一个平台 Runner 上，依赖只安装一次；稳定性步骤通过目标列表只执行缺失项。一个平台失败不会重跑另一个已经成功的平台。
+- 全量证据在通过全量测试后、稳定性测试之前立即独立上传。稳定性证据按通过的目标分别保存，artifact 名称绑定真实 `run_attempt`；平台作业续跑前通过 `resume-stability-targets.mjs` 校验并复用同一 run 上一 attempt 已通过的目标，只补缺失或失败目标，且不会重新运行已保存的全量证据。
 - 所有新执行和复用记录由 `finalize-validation-evidence.mjs` 冻结为 schema 2 清单。清单包含门禁来源 SHA、最终发布 SHA、复用依据、目标指纹、环境、真实 artifact ID/名称、原始 run/attempt/job 以及每个证据文件（含原始门禁清单）的 SHA256。
 - `release-validation` 自身出现同 SHA 成功且未过期的完整证据时，自动发布直接复用该 run，不再创建重复验证。
 
 证据只能通过匹配 SHA、来源、环境、指纹、有效期和文件摘要进入清单。修改报告但不更新清单、修改清单摘要、缺失逐轮记录、失败或取消作业都不能通过。
+
+证据解析还会扫描同一 14 天窗口内的 CI 失败记录：较新的同 SHA 失败阻断更早的全量与稳定性证据，较新的同目标指纹失败阻断该目标跨 SHA 复用；无法计算失败提交指纹时保守阻断对应平台全部目标。`release-auto.mjs` 只对 Runner 未分配、依赖安装、上传、汇总等基础设施步骤失败执行 `--failed` 续跑；测试、类型检查、构建或稳定性步骤失败直接保留并阻断，不自动重试。
 
 ## 候选包链路
 

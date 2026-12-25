@@ -670,6 +670,27 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
   assert.match(validationText, /resolve-release-evidence\.mjs/u);
   assert.match(validationText, /name: creaone-validation-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.sha \}\}/u);
   assert.doesNotMatch(validationText, /electron-builder|dist:(?:win|mac)|CREAONE_UPDATE_SIGNING_PRIVATE_KEY/u);
+  const platformSteps = validation.jobs.platform.steps;
+  const fullEvidenceIndex = platformSteps.findIndex(step => step.name === '生成冻结平台全量证据');
+  const stabilityIndex = platformSteps.findIndex(step => step.name === '平台高风险用例连续 10 次');
+  assert.ok(fullEvidenceIndex >= 0 && stabilityIndex >= 0 && fullEvidenceIndex < stabilityIndex,
+    '全量证据必须在稳定性测试之前独立保存，稳定性失败不得导致全量重跑');
+  assert.ok(platformSteps.some(step =>
+    String(step.uses || '').includes('actions/upload-artifact')
+    && step.with?.name === 'validation-new-${{ matrix.full_gate }}'
+    && platformSteps.indexOf(step) < stabilityIndex),
+  '全量证据上传必须先于稳定性步骤');
+  const resumeStep = platformSteps.find(step => step.id === 'stability_resume');
+  assert.ok(resumeStep && String(resumeStep.run).includes('resume-stability-targets.mjs'),
+    '平台作业必须恢复上一 attempt 已通过的稳定性目标');
+  const partialEvidence = platformSteps.find(step => step.id === 'stability_evidence');
+  assert.ok(partialEvidence && String(partialEvidence.if).includes('always()')
+    && String(partialEvidence.run).includes('--allow-partial true'),
+  '稳定性测试失败时仍须保存已通过目标的证据');
+  assert.ok(platformSteps.some(step =>
+    String(step.uses || '').includes('actions/upload-artifact')
+    && String(step.with?.name).includes('validation-new-${{ matrix.stability_gate }}-${{ github.run_attempt }}')),
+  '稳定性证据 artifact 名称必须绑定真实 attempt，避免覆盖上一 attempt');
 
   for (const file of ['ci.yml', 'release-validation.yml', 'release-candidate.yml', 'release.yml', 'release-auto.yml']) {
     const workflow = parse(readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8'));
@@ -1315,6 +1336,9 @@ test('稳定性证据按平台目标执行和冻结，夜间仍覆盖全部十�
   const platformValidation = validation.jobs.platform;
   const targetStep = platformValidation.steps.find(step => step.name === '平台高风险用例连续 10 次');
   assert.match(targetStep.env.CREAONE_STABILITY_TARGET_IDS,
+    /steps\.stability_resume\.outputs\.remaining/u);
+  const resumeStep = platformValidation.steps.find(step => step.id === 'stability_resume');
+  assert.match(resumeStep.env.CREAONE_PLANNED_STABILITY_TARGETS,
     /needs\.preflight\.outputs\[matrix\.stability_targets_output\]/u);
   assert.match(validationText, /collect-stability-evidence\.mjs/u);
   assert.doesNotMatch(validationText, /--suite stability/u);

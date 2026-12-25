@@ -8,8 +8,10 @@ import { parse } from 'yaml';
 import {
   assertCorrelatedRunMatches,
   assertFrozenMain,
+  classifyRunFailure,
   ensureCorrelatedRun,
   findCorrelatedRun,
+  waitForCorrelatedRun,
 } from '../scripts/release-auto.mjs';
 import {
   assetNames,
@@ -244,4 +246,76 @@ test('自动发布在每阶段先检查 main 冻结，并在子 run SHA 漂移�
   }), /head SHA.*与冻结 SHA.*不一致/u);
   assert.equal(dispatches, 1);
   assert.equal(lookups, 2);
+});
+
+test('自动续跑只重跑基础设施失败，真实产品测试失败保留并阻断', async () => {
+  const productFailure = {
+    status: 'completed',
+    conclusion: 'failure',
+    url: 'https://example.invalid/run/1',
+    jobs: [{
+      name: 'platform',
+      conclusion: 'failure',
+      steps: [{ name: '平台全量单元测试', conclusion: 'failure' }],
+    }],
+  };
+  const product = classifyRunFailure(productFailure);
+  assert.equal(product.kind, 'product');
+  assert.match(product.reason, /真实产品验证失败/u);
+  let productReruns = 0;
+  await assert.rejects(waitForCorrelatedRun({
+    runId: 1,
+    allowFailedRerun: true,
+    pollMs: 1,
+    maxPolls: 2,
+    viewRun: () => productFailure,
+    rerunFailed: () => { productReruns += 1; },
+    sleepImpl: async () => {},
+  }), /不可自动续跑.*真实产品验证失败/u);
+  assert.equal(productReruns, 0, '真实测试失败不得自动重跑掩盖');
+
+  const infrastructureFailure = {
+    status: 'completed',
+    conclusion: 'failure',
+    url: 'https://example.invalid/run/2',
+    jobs: [{
+      name: 'platform',
+      conclusion: 'failure',
+      steps: [{ name: '保存可复用全量证据', conclusion: 'failure' }],
+    }],
+  };
+  assert.equal(classifyRunFailure(infrastructureFailure).kind, 'infrastructure');
+  assert.equal(classifyRunFailure({
+    conclusion: 'failure',
+    jobs: [{ name: 'macos', conclusion: 'cancelled', steps: [] }],
+  }).kind, 'infrastructure');
+  assert.equal(classifyRunFailure({
+    conclusion: 'failure',
+    jobs: [{
+      name: 'release',
+      conclusion: 'failure',
+      steps: [{
+        name: '按 Release ID 幂等创建或续传 Draft、逐项验签并公开',
+        conclusion: 'failure',
+      }],
+    }],
+  }).kind, 'infrastructure', 'Draft 上传中断允许幂等续跑');
+  let calls = 0;
+  let reruns = 0;
+  const result = await waitForCorrelatedRun({
+    runId: 2,
+    allowFailedRerun: true,
+    pollMs: 1,
+    maxPolls: 3,
+    viewRun: () => {
+      calls += 1;
+      if (calls === 1) return infrastructureFailure;
+      if (calls === 2) return { status: 'in_progress', conclusion: '', jobs: [] };
+      return { status: 'completed', conclusion: 'success', jobs: [] };
+    },
+    rerunFailed: () => { reruns += 1; },
+    sleepImpl: async () => {},
+  });
+  assert.equal(result.conclusion, 'success');
+  assert.equal(reruns, 1);
 });

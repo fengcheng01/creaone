@@ -29,6 +29,7 @@ export async function collectStabilityEvidence({
   jobName = process.env.CREAONE_EVIDENCE_JOB_NAME || jobKey,
   sourceSha = process.env.GITHUB_SHA,
   jobId = process.env.CREAONE_EVIDENCE_JOB_ID || null,
+  allowPartial = false,
   fingerprints = computeStabilityTargetFingerprints(),
 }) {
   const directory = dirname(resolve(reportPath));
@@ -36,7 +37,9 @@ export async function collectStabilityEvidence({
   assert.equal(report.schemaVersion, 1, '稳定性运行报告版本不符');
   assert.equal(report.platform, platform, '稳定性运行报告平台不符');
   assert.equal(report.arch, arch, '稳定性运行报告架构不符');
-  assert.equal(report.status, 'passed', '稳定性运行报告未通过，禁止生成通过证据');
+  if (!allowPartial) {
+    assert.equal(report.status, 'passed', '稳定性运行报告未通过，禁止生成通过证据');
+  }
   assert.ok(Array.isArray(report.targets) && report.targets.length, '稳定性运行报告缺少测试目标');
   assert.notEqual(resolve(outputRoot), directory, '稳定性证据输出目录不能覆盖运行报告目录');
   rmSync(resolve(outputRoot), { recursive: true, force: true });
@@ -49,6 +52,7 @@ export async function collectStabilityEvidence({
     const summaryName = `stability-target-${platform}-${arch}-${target.id}.json`;
     const summaryPath = join(directory, summaryName);
     const summary = JSON.parse(readFileSync(summaryPath, 'utf8'));
+    if (allowPartial && summary.status !== 'passed') continue;
     await verifyStabilityTargetEvidence({
       report: summary,
       platform,
@@ -64,6 +68,10 @@ export async function collectStabilityEvidence({
       copiedFiles.push(name);
     }
     targets.push({ target, fingerprint, files: copiedFiles });
+  }
+  if (!targets.length) {
+    assert.equal(allowPartial, true, '稳定性运行报告没有任何通过目标');
+    return null;
   }
   const manifest = await createStabilityEvidenceManifest({
     gateId,
@@ -103,11 +111,12 @@ async function main() {
     jobName: values['job-name'],
     sourceSha: values.sha,
     jobId: values['job-id'],
+    allowPartial: values['allow-partial'] === 'true',
   });
   console.log(JSON.stringify({
     ok: true,
-    platform: manifest.platform,
-    targets: Object.keys(manifest.targets),
+    platform: manifest?.platform || values.platform,
+    targets: manifest ? Object.keys(manifest.targets) : [],
   }));
 }
 

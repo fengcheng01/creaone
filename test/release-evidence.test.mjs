@@ -21,9 +21,12 @@ import {
 } from '../scripts/evidence-ledger.mjs';
 import { finalizeValidationEvidence } from '../scripts/finalize-validation-evidence.mjs';
 import {
+  buildFailureBarriers,
   buildEvidencePlan,
+  candidateFailureBlocks,
   stageReusedTargetEvidence,
 } from '../scripts/resolve-release-evidence.mjs';
+import { resumeStabilityTargets } from '../scripts/resume-stability-targets.mjs';
 import {
   STABILITY_FINGERPRINT_VERSION,
   computeStabilityTargetFingerprints,
@@ -151,12 +154,22 @@ function fingerprintRepository() {
   };
   for (const file of Object.keys(imports)) {
     const extra = file === 'test/acp-adapter.test.mjs'
-      ? "\nimport '../src/shared/contract.ts';" : '';
+      ? "\nimport '../src/shared/contract.ts';\nconst fixture = new URL('./fixtures/fake-acp.mjs', import.meta.url);"
+      : file === 'test/pi-adapter.test.mjs'
+        ? "\nconst fixture = new URL('./fixtures/fake-acp.mjs', import.meta.url);" : '';
     write(root, file, `import '${imports[file]}';${extra}\n`);
   }
   for (const file of Object.values(imports)) {
-    write(root, file.replace('../', ''), 'export const value = 1;\n');
+    const path = file.replace('../', '');
+    write(root, path, path === 'src/database.ts'
+      ? "import { Worker } from 'node:worker_threads';\n"
+        + "const url = new URL(import.meta.url.endsWith('.ts') ? './database-worker.ts' : './database-worker.js', import.meta.url);\n"
+        + 'export const value = 1;\n'
+      : 'export const value = 1;\n');
   }
+  write(root, 'src/database-worker.ts', 'export const worker = 1;\n');
+  write(root, 'test/fixtures/fake-acp.mjs', 'export const fixture = 1;\n');
+  write(root, 'src/other.ts', 'export const other = 1;\n');
   write(root, 'src/shared/contract.ts',
     "export const VERSION = '1.0.0';\nexport const theme = 'dark';\n");
   write(root, 'package.json', JSON.stringify({
@@ -216,7 +229,7 @@ test('稳定性指纹按真实依赖闭包计算：UI/版本不失效，依赖�
     for (const platform of ['win32', 'darwin']) {
       for (const [id, fingerprint] of Object.entries(baseline[platform])) {
         const target = stabilityTargets(platform).find(item => item.id === id);
-        assert.equal(fingerprint.scopeVersion, 2);
+        assert.equal(fingerprint.scopeVersion, STABILITY_FINGERPRINT_VERSION);
         assert.equal(fingerprint.scope, 'dependency-closure');
         assert.equal(fingerprint.arch, environment(platform).arch);
         assert.equal(fingerprint.targetId, id);
@@ -256,11 +269,37 @@ test('稳定性指纹按真实依赖闭包计算：UI/版本不失效，依赖�
       'darwin/acp-adapter', 'win32/acp-adapter',
     ]);
 
-    write(fixture.root, 'src/database.ts', 'export const value = 2;\n');
+    write(fixture.root, 'src/database.ts',
+      "import { Worker } from 'node:worker_threads';\n"
+      + "const url = new URL(import.meta.url.endsWith('.ts') ? './database-worker.ts' : './database-worker.js', import.meta.url);\n"
+      + 'export const value = 2;\n');
     const databaseChange = fixture.commit('database module change');
     assert.deepEqual(changedFingerprintIds(contractChange, databaseChange), [
       'darwin/database-writer', 'win32/database-writer',
     ]);
+
+    write(fixture.root, 'src/database-worker.ts', 'export const worker = 2;\n');
+    const workerChange = fixture.commit('worker module change');
+    assert.deepEqual(changedFingerprintIds(databaseChange, workerChange), [
+      'darwin/database-writer', 'win32/database-writer',
+    ], 'new URL 动态加载的 Worker 文件必须进入目标依赖闭包');
+
+    write(fixture.root, 'test/fixtures/fake-acp.mjs', 'export const fixture = 2;\n');
+    const fixtureChange = fixture.commit('acp fixture change');
+    const fixtureChanged = changedFingerprintIds(workerChange, fixtureChange);
+    assert.deepEqual(fixtureChanged, [
+      'darwin/acp-adapter', 'darwin/pi-adapter',
+      'win32/acp-adapter', 'win32/pi-adapter',
+    ], 'new URL 引用的测试夹具变化必须使 ACP/Pi 稳定性证据失效');
+    const fixturePlan = planCi(['test/fixtures/fake-acp.mjs'], {
+      baseFingerprints: workerChange,
+      headFingerprints: fixtureChange,
+    });
+    assert.deepEqual(
+      fixturePlan.stabilityTargets.map(item => `${item.platform}/${item.id}`).sort(),
+      fixtureChanged,
+      'CI 与发布共用同一夹具依赖判定',
+    );
 
     write(fixture.root, 'package-lock.json', JSON.stringify({
       version: '1.0.1',
@@ -272,6 +311,17 @@ test('稳定性指纹按真实依赖闭包计算：UI/版本不失效，依赖�
     }, null, 2));
     const dependencyChange = fixture.commit('locked dependency change');
     assert.equal(changedFingerprintIds(databaseChange, dependencyChange).length, 10);
+
+    write(fixture.root, 'src/dynamic.ts',
+      "export const target = new URL('./' + process.env.DYNAMIC_FILE, import.meta.url);\n");
+    write(fixture.root, 'test/workflow-queue.test.mjs',
+      "import '../src/queue.ts';\nimport '../src/dynamic.ts';\n");
+    const dynamicBaseline = fixture.commit('dynamic local dependency');
+    write(fixture.root, 'src/other.ts', 'export const other = 2;\n');
+    const dynamicChange = fixture.commit('unrelated module after dynamic dependency');
+    assert.deepEqual(changedFingerprintIds(dynamicBaseline, dynamicChange), [
+      'darwin/workflow-queue', 'win32/workflow-queue',
+    ], '无法静态界定的动态本地文件依赖必须保守扩大依赖范围');
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -366,6 +416,104 @@ test('CI 风险计划只运行受影响目标；公共依赖、未知与无法�
   assert.equal(
     planCi(['test/package-cancel-cleanup.test.mjs']).stabilityTargets.length, 10,
     '无法取得指纹时打包取消测试变更必须回退全部稳定性目标',
+  );
+});
+
+test('较新的失败 CI 记录阻断旧证据复用，未知失败来源保守阻断全部目标', () => {
+  const current = releaseFingerprints();
+  const failedRun = (overrides = {}) => ({
+    id: 200,
+    run_attempt: 1,
+    path: '.github/workflows/ci.yml',
+    head_branch: 'main',
+    head_sha: SHA_A,
+    status: 'completed',
+    conclusion: 'failure',
+    created_at: new Date(NOW.getTime() - 60_000).toISOString(),
+    ...overrides,
+  });
+
+  const sameSha = buildFailureBarriers({
+    workflowRuns: [failedRun()],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => {
+      throw new Error('同 SHA 失败不需要读取其他提交指纹');
+    },
+    now: NOW,
+  });
+  const sameShaBlock = candidateFailureBlocks({
+    runId: 100,
+    runAttempt: 1,
+    barriers: sameSha,
+    platform: 'win32',
+    targetIds: ['acp-adapter'],
+  });
+  assert.equal(sameShaBlock.full, true);
+  assert.deepEqual(sameShaBlock.targets, ['acp-adapter']);
+  assert.equal(candidateFailureBlocks({
+    runId: 300,
+    runAttempt: 1,
+    barriers: sameSha,
+  }).full, false, '失败之后重新通过的新 run 不受旧失败屏障影响');
+
+  const crossSha = buildFailureBarriers({
+    workflowRuns: [failedRun({ head_sha: SHA_B, conclusion: 'timed_out' })],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => structuredClone(current.stability),
+    now: NOW,
+  });
+  assert.deepEqual(
+    candidateFailureBlocks({
+      runId: 100,
+      runAttempt: 1,
+      barriers: crossSha,
+      platform: 'win32',
+      targetIds: ['acp-adapter'],
+    }),
+    { full: false, targets: ['acp-adapter'] },
+  );
+  const changedRevision = changeTargets(
+    structuredClone(current), 'win32', ['acp-adapter'], 'src/acp.ts',
+  );
+  const changedBarrier = buildFailureBarriers({
+    workflowRuns: [failedRun({ head_sha: SHA_B })],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => changedRevision.stability,
+    now: NOW,
+  });
+  assert.deepEqual(
+    candidateFailureBlocks({
+      runId: 100,
+      runAttempt: 1,
+      barriers: changedBarrier,
+      platform: 'win32',
+      targetIds: ['acp-adapter'],
+    }).targets,
+    [],
+    '失败提交的目标指纹已变化时不影响当前目标复用',
+  );
+  const unknown = buildFailureBarriers({
+    workflowRuns: [failedRun({ head_sha: SHA_B })],
+    releaseSha: SHA_A,
+    currentFingerprints: current,
+    fingerprintsForRevision: () => {
+      throw new Error('无法取得失败提交指纹');
+    },
+    now: NOW,
+  });
+  assert.equal(
+    candidateFailureBlocks({
+      runId: 100,
+      runAttempt: 1,
+      barriers: unknown,
+      platform: 'darwin',
+      targetIds: ['pi-adapter'],
+    }).targets.length,
+    1,
+    '无法计算失败提交指纹时保守阻断该平台全部稳定性目标',
   );
 });
 
@@ -467,6 +615,101 @@ test('目标稳定性证据收集只接受 10 次真实通过记录，并清理�
   });
   assert.equal(existsSync(join(root, 'evidence', 'stale.json')), false,
     '历史残留文件必须被清理');
+
+  const failedTarget = stabilityTargets('win32').find(item => item.id === 'pi-adapter');
+  write(root, 'stability-target-win32-x64-pi-adapter.json', JSON.stringify({
+    schemaVersion: 1,
+    kind: 'creaone-stability-target',
+    platform: 'win32',
+    arch: 'x64',
+    startedAt: results[0].startedAt,
+    completedAt: results.at(-1).completedAt,
+    iterations: 10,
+    status: 'failed',
+    target: failedTarget,
+    results: [],
+    iterationReports: [],
+    flakyFailures: [{ target: failedTarget.id, iteration: 9 }],
+  }));
+  const failedReportPath = write(root, 'stability-win32-x64-failed.json', JSON.stringify({
+    schemaVersion: 1,
+    platform: 'win32',
+    arch: 'x64',
+    startedAt: results[0].startedAt,
+    completedAt: results.at(-1).completedAt,
+    iterations: 10,
+    status: 'failed',
+    targets: [target, failedTarget],
+    results,
+    iterationReports,
+    flakyFailures: [{ target: failedTarget.id, iteration: 9 }],
+  }));
+  await assert.rejects(() => collectStabilityEvidence({
+    reportPath: failedReportPath,
+    platform: 'win32',
+    arch: 'x64',
+    nodeVersion: '24.14.0',
+    runnerImage: 'windows-2025',
+    outputRoot: join(root, 'evidence-failed'),
+    gateId: 'winStability',
+    repository: REPOSITORY,
+    workflow: '.github/workflows/ci.yml',
+    runId: 919,
+    runAttempt: 2,
+    jobKey: 'platform',
+    jobName: 'platform',
+    sourceSha: SHA_A,
+    fingerprints,
+    jobId: 9190,
+  }), /稳定性运行报告未通过/u);
+  const partial = await collectStabilityEvidence({
+    reportPath: failedReportPath,
+    platform: 'win32',
+    arch: 'x64',
+    nodeVersion: '24.14.0',
+    runnerImage: 'windows-2025',
+    outputRoot: join(root, 'evidence-partial'),
+    gateId: 'winStability',
+    repository: REPOSITORY,
+    workflow: '.github/workflows/ci.yml',
+    runId: 919,
+    runAttempt: 2,
+    jobKey: 'platform',
+    jobName: 'platform',
+    sourceSha: SHA_A,
+    fingerprints,
+    jobId: 9190,
+    allowPartial: true,
+  });
+  assert.deepEqual(Object.keys(partial.targets), ['acp-adapter'],
+    '稳定性部分失败时只保存已通过目标，失败目标留给下一 attempt 补跑');
+});
+
+test('稳定性续跑只重跑缺失目标，并校验上一 attempt 的证据完整性', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'creaone-resume-stability-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fingerprints = releaseFingerprints();
+  const prior = await stabilityEvidence({
+    root, name: 'prior-attempt', platform: 'win32', fingerprints,
+    runId: 930, id: 51, targetIds: ['acp-adapter'],
+  });
+  const resume = () => resumeStabilityTargets({
+    planned: ['acp-adapter', 'pi-adapter'],
+    evidenceRoot: root,
+    platform: 'win32',
+    arch: 'x64',
+    environment: environment('win32'),
+    repository: REPOSITORY,
+    gateId: 'winStability',
+    now: NOW,
+  });
+  assert.deepEqual(resume(), {
+    done: ['acp-adapter'],
+    remaining: ['pi-adapter'],
+  });
+  write(prior.directory, 'stability-target-win32-x64-acp-adapter.json', 'tampered');
+  assert.throws(resume, /摘要被篡改|大小被篡改/u,
+    '上一 attempt 的稳定性证据损坏时必须阻断续跑，不能静默重跑掩盖');
 });
 
 test('候选稳定性集合必须逐目标完整、唯一且每项十轮通过', async () => {
@@ -666,6 +909,9 @@ test('全量证据只允许同 SHA 复用；过期、环境不符、缺失和篡
   const changedFingerprint = structuredClone(fingerprints.full);
   changedFingerprint.value = hash('other');
   assert.equal(select({ fingerprint: changedFingerprint }).selected, null);
+  assert.equal(select({
+    candidates: [{ ...candidate, blockedFull: true }],
+  }).selected, null, '较新的同 SHA 失败 CI 记录必须阻断旧全量证据');
 
   write(candidate.directory, candidate.reportName, 'tampered');
   assert.throws(() => verifyEvidenceManifest({
@@ -758,6 +1004,12 @@ test('稳定性证据逐目标跨 SHA 复用；指纹、平台架构、环境、
     id: 42, targetIds: ['acp-adapter'], createdAt: '2026-11-01T00:00:00Z',
   });
   assert.equal(select({ candidates: [expired] })['acp-adapter'].action, 'run');
+  assert.equal(select({
+    candidates: [{ ...candidate, blockedTargets: ['acp-adapter'] }],
+  })['acp-adapter'].action, 'run', '较新的相同指纹失败 CI 记录必须阻断旧稳定性证据');
+  assert.equal(select({
+    candidates: [{ ...candidate, blockedTargets: ['acp-adapter'] }],
+  })['pi-adapter'].action, 'reuse', '未命中失败屏障的其他目标仍可复用');
 
   write(candidate.directory, 'stability-target-win32-x64-acp-adapter.json', 'tampered');
   assert.throws(() => verifyStabilityEvidenceManifest({

@@ -4,7 +4,7 @@ import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stabilityTargets } from './stability-evidence.mjs';
 
-export const STABILITY_FINGERPRINT_VERSION = 2;
+export const STABILITY_FINGERPRINT_VERSION = 3;
 
 const sharedTestInputs = [
   /^scripts\/(?:run-stability|stability-evidence|run-stage|acceptance-timeout|stability-fingerprint|collect-stability-evidence)\.mjs$/u,
@@ -18,6 +18,7 @@ const toolchainInputs = [
   /^renderer\/package-lock\.json$/u,
   /^tsconfig[^/]*\.json$/u,
   /^electron-builder\.yml$/u,
+  /^native\//u,
   /^renderer\/vite\.config\.[^/]+$/u,
   /^release-compatibility\.json$/u,
 ];
@@ -91,6 +92,74 @@ function parseLocalSpecifiers(content) {
   return specifiers;
 }
 
+function stringLiterals(content) {
+  const values = [];
+  const pattern = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/gsu;
+  for (const match of String(content).matchAll(pattern)) {
+    if (match[1] === '`' && match[2].includes('${')) continue;
+    values.push(match[2]);
+  }
+  return values;
+}
+
+function localUrlCalls(content) {
+  const source = String(content);
+  const calls = [];
+  const pattern = /\bnew\s+URL\s*\(/gu;
+  for (const match of source.matchAll(pattern)) {
+    let depth = 1;
+    let index = match.index + match[0].length;
+    let quote = null;
+    for (; index < source.length && depth > 0; index += 1) {
+      const character = source[index];
+      if (quote) {
+        if (character === '\\') index += 1;
+        else if (character === quote) quote = null;
+        continue;
+      }
+      if (character === '\'' || character === '"' || character === '`') quote = character;
+      else if (character === '(') depth += 1;
+      else if (character === ')') depth -= 1;
+    }
+    calls.push(source.slice(match.index, index));
+  }
+  return calls;
+}
+
+function firstCallArgument(call) {
+  const start = call.indexOf('(') + 1;
+  let depth = 0;
+  let quote = null;
+  for (let index = start; index < call.length; index += 1) {
+    const character = call[index];
+    if (quote) {
+      if (character === '\\') index += 1;
+      else if (character === quote) quote = null;
+      continue;
+    }
+    if (character === '\'' || character === '"' || character === '`') {
+      quote = character;
+    } else if (character === '(' || character === '[' || character === '{') {
+      depth += 1;
+    } else if (character === ')' || character === ']' || character === '}') {
+      depth -= 1;
+    } else if (character === ',' && depth === 0) {
+      return call.slice(start, index).trim();
+    }
+  }
+  return '';
+}
+
+function plainStringLiteral(expression) {
+  const match = /^(['"`])([\s\S]*)\1$/u.exec(expression);
+  return Boolean(match && !(match[1] === '`' && match[2].includes('${')));
+}
+
+function isDocumentationPath(path) {
+  return /^(?:docs\/.*\.(?:md|markdown)$|README(?:\.[^/]+)?$|CHANGELOG(?:\.[^/]+)?$|LICENSE(?:\.[^/]+)?$|SECURITY\.md$|CONTRIBUTING\.md$)/iu
+    .test(path);
+}
+
 function resolveLocalSpecifier(specifier, fromPath, known) {
   const base = posix.normalize(posix.join(posix.dirname(fromPath), specifier));
   const candidates = [base];
@@ -105,22 +174,85 @@ function resolveLocalSpecifier(specifier, fromPath, known) {
   return candidates.find(candidate => known.has(candidate)) || null;
 }
 
+function addLiteralPath(value, fromPath, known, resolved) {
+  if (!value.startsWith('./') && !value.startsWith('../')) return 'none';
+  const exact = resolveLocalSpecifier(value, fromPath, known);
+  if (exact) {
+    resolved.add(exact);
+    return 'resolved';
+  }
+  const base = posix.normalize(posix.join(posix.dirname(fromPath), value));
+  const directory = value.endsWith('/') || ['.', '..'].includes(posix.basename(base));
+  if (!directory) {
+    let matched = false;
+    for (const candidate of known) {
+      if (candidate.startsWith(base)) {
+        resolved.add(candidate);
+        matched = true;
+      }
+    }
+    if (matched) return 'resolved';
+  }
+  if (base === 'test/fixtures' || base.startsWith('test/fixtures/')) return 'covered';
+  if (!directory) return 'covered';
+  return 'unresolved';
+}
+
+function resolvedLocalFiles(content, fromPath, known) {
+  const resolved = new Set();
+  for (const value of stringLiterals(content)) {
+    addLiteralPath(value, fromPath, known, resolved);
+  }
+  let unresolvedDynamic = false;
+  for (const call of localUrlCalls(content)) {
+    if (!/(?:import\.meta\.(?:url|dirname)|__dirname)/u.test(call)) continue;
+    if (plainStringLiteral(firstCallArgument(call))) continue;
+    const local = new Set();
+    let bounded = false;
+    for (const value of stringLiterals(call)) {
+      const outcome = addLiteralPath(value, fromPath, known, local);
+      if (outcome === 'resolved' || outcome === 'covered') bounded = true;
+    }
+    for (const file of local) resolved.add(file);
+    if (!bounded) unresolvedDynamic = true;
+  }
+  return { resolved, unresolvedDynamic };
+}
+
 function dependencyClosure({ targetFile, entries, readContent }) {
   const byPath = new Map(entries.map(entry => [entry.path, entry.oid]));
   const known = new Set(byPath.keys());
   const seen = new Set();
   const queue = [targetFile];
+  let referencesFixtures = false;
+  let unresolvedDynamic = false;
   while (queue.length) {
     const path = queue.shift();
     if (seen.has(path) || !byPath.has(path)) continue;
     seen.add(path);
     const content = readContent(byPath.get(path));
+    if (String(content).includes('fixtures')) referencesFixtures = true;
     for (const specifier of parseLocalSpecifiers(content)) {
       const resolved = resolveLocalSpecifier(specifier, path, known);
       if (resolved && !seen.has(resolved)) queue.push(resolved);
     }
+    const local = resolvedLocalFiles(content, path, known);
+    if (local.unresolvedDynamic) unresolvedDynamic = true;
+    for (const resolved of local.resolved) {
+      if (!seen.has(resolved)) queue.push(resolved);
+    }
   }
-  return seen;
+  if (referencesFixtures) {
+    for (const entry of entries) {
+      if (entry.path.startsWith('test/fixtures/')) seen.add(entry.path);
+    }
+  }
+  if (unresolvedDynamic) {
+    for (const entry of entries) {
+      if (!isDocumentationPath(entry.path)) seen.add(entry.path);
+    }
+  }
+  return { paths: seen, unresolvedDynamic, referencesFixtures };
 }
 
 function needsNormalizedContent(path) {
@@ -173,10 +305,10 @@ function stabilityFingerprintsFromEntries({ entries, readContent }) {
     result[platform] = {};
     for (const target of stabilityTargets(platform)) {
       const closure = dependencyClosure({ targetFile: target.file, entries, readContent });
-      if (!closure.has(target.file)) {
+      if (!closure.paths.has(target.file)) {
         throw new Error(`稳定性目标测试文件不存在：${target.file}`);
       }
-      const paths = new Set(closure);
+      const paths = new Set(closure.paths);
       for (const entry of entries) {
         if (sharedTestInputs.some(pattern => pattern.test(entry.path))
           || toolchainInputs.some(pattern => pattern.test(entry.path))) {

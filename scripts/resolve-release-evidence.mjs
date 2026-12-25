@@ -15,7 +15,10 @@ import {
   verifyStabilityEvidenceManifest,
 } from './evidence-ledger.mjs';
 import { stabilityTargets } from './stability-evidence.mjs';
-import { computeReleaseFingerprints } from './stability-fingerprint.mjs';
+import {
+  computeReleaseFingerprints,
+  computeStabilityTargetFingerprints,
+} from './stability-fingerprint.mjs';
 
 export const releaseGates = [
   { id: 'linuxFull', suite: 'full', platform: 'linux', arch: 'x64', runnerImage: 'ubuntu-24.04' },
@@ -163,6 +166,95 @@ function runArtifacts(repository, runId) {
     }
   }
   throw new Error(`稳定性 artifact 分页超过安全上限：run ${runId}`);
+}
+
+const failedConclusions = new Set([
+  'failure', 'timed_out', 'startup_failure', 'action_required',
+]);
+
+function runIdentity(run) {
+  return {
+    id: Number(run.id ?? run.databaseId ?? run.runId),
+    attempt: Number(run.run_attempt ?? run.runAttempt ?? run.attempt ?? 1),
+  };
+}
+
+export function buildFailureBarriers({
+  workflowRuns,
+  releaseSha,
+  currentFingerprints,
+  fingerprintsForRevision,
+  now = new Date(),
+}) {
+  const oldest = now.getTime() - 14 * 86_400_000;
+  const barriers = {
+    full: [],
+    targets: Object.fromEntries(['win32', 'darwin'].flatMap(platform =>
+      stabilityTargets(platform).map(target => [
+        `${platform}/${target.id}`,
+        [],
+      ]))),
+  };
+  for (const run of workflowRuns) {
+    if ((run.path && run.path !== '.github/workflows/ci.yml')
+      || run.head_branch !== 'main'
+      || run.status !== 'completed'
+      || !failedConclusions.has(run.conclusion)
+      || Date.parse(run.created_at) < oldest) continue;
+    const barrier = {
+      ...runIdentity(run),
+      headSha: run.head_sha,
+      conclusion: run.conclusion,
+    };
+    if (run.head_sha === releaseSha) {
+      barriers.full.push(barrier);
+      for (const entries of Object.values(barriers.targets)) entries.push(barrier);
+      continue;
+    }
+    let revisionFingerprints;
+    try {
+      revisionFingerprints = fingerprintsForRevision(run.head_sha);
+    } catch {
+      revisionFingerprints = null;
+    }
+    for (const platform of ['win32', 'darwin']) {
+      for (const target of stabilityTargets(platform)) {
+        const key = `${platform}/${target.id}`;
+        const expected = currentFingerprints?.stability?.[platform]?.[target.id]?.value;
+        const failed = revisionFingerprints?.[platform]?.[target.id]?.value;
+        if (!revisionFingerprints || failed === expected) barriers.targets[key].push(barrier);
+      }
+    }
+  }
+  return barriers;
+}
+
+export function candidateBlockedByBarriers({ runId, runAttempt, barriers }) {
+  const id = Number(runId);
+  const attempt = Number(runAttempt ?? 1);
+  return (barriers || []).some(barrier =>
+    id < barrier.id || (id === barrier.id && attempt < barrier.attempt));
+}
+
+export function candidateFailureBlocks({
+  runId,
+  runAttempt,
+  barriers,
+  platform = null,
+  targetIds = null,
+}) {
+  const full = candidateBlockedByBarriers({ runId, runAttempt, barriers: barriers?.full });
+  const targets = [];
+  if (platform && targetIds) {
+    for (const id of targetIds) {
+      if (candidateBlockedByBarriers({
+        runId,
+        runAttempt,
+        barriers: barriers?.targets?.[`${platform}/${id}`],
+      })) targets.push(id);
+    }
+  }
+  return { full, targets };
 }
 
 function cachedRunArtifacts(repository, runId, cache) {
@@ -322,6 +414,17 @@ export function stageReusedTargetEvidence({
   return { directory: relative, manifest };
 }
 
+function fingerprintsForRevision(sha) {
+  try {
+    return computeStabilityTargetFingerprints({ revision: sha });
+  } catch (error) {
+    execFileSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', sha], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    return computeStabilityTargetFingerprints({ revision: sha });
+  }
+}
+
 async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir, now = new Date() }) {
   if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) {
     throw new Error('解析发布证据需要 GH_TOKEN');
@@ -339,6 +442,13 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
     const oldest = pageRuns.at(-1)?.created_at;
     if (pageRuns.length < 100 || (oldest && Date.parse(oldest) < oldestReusableRun)) break;
   }
+  const failureBarriers = buildFailureBarriers({
+    workflowRuns,
+    releaseSha,
+    currentFingerprints: fingerprints,
+    fingerprintsForRevision,
+    now,
+  });
   const candidatesByGate = {};
   const staged = {};
   try {
@@ -366,8 +476,18 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
             fingerprint: fingerprints.full,
             now,
           });
+          const failure = candidateFailureBlocks({
+            runId: item.run.id,
+            runAttempt: loaded.manifest?.runAttempt ?? item.run.run_attempt ?? 1,
+            barriers: failureBarriers,
+          });
           candidates.push(loaded.manifest
-            ? { manifest: loaded.manifest, artifact: artifactWithRunId, directory: loaded.directory }
+            ? {
+              manifest: loaded.manifest,
+              artifact: artifactWithRunId,
+              directory: loaded.directory,
+              blockedFull: failure.full,
+            }
             : { error: loaded.error, artifact: artifactWithRunId });
         }
       } else {
@@ -383,8 +503,20 @@ async function resolveOnline({ releaseSha, repository, nodeVersion, downloadDir,
             environment,
             now,
           });
+          const failure = candidateFailureBlocks({
+            runId: item.run.id,
+            runAttempt: loaded.manifest?.runAttempt ?? item.run.run_attempt ?? 1,
+            barriers: failureBarriers,
+            platform: gate.platform,
+            targetIds: stabilityTargets(gate.platform).map(target => target.id),
+          });
           candidates.push(loaded.manifest
-            ? { manifest: loaded.manifest, artifact: artifactWithRunId, directory: loaded.directory }
+            ? {
+              manifest: loaded.manifest,
+              artifact: artifactWithRunId,
+              directory: loaded.directory,
+              blockedTargets: failure.targets,
+            }
             : { error: loaded.error, artifact: artifactWithRunId });
         }
       }

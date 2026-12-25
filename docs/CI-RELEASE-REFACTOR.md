@@ -168,11 +168,13 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 
 ### 7.1 规则与证据模型
 
-- 稳定性指纹从“整个 `src/common/electron` 一个整包摘要”改为 schema 2 的逐目标依赖闭包：从目标测试文件与测试模式出发解析真实本地依赖，绑定目标 ID、平台、架构与文件摘要。
+- 稳定性指纹从“整个 `src/common/electron` 一个整包摘要”改为 scopeVersion 3 的逐目标依赖闭包：从目标测试文件与测试模式出发解析 import/require、`new URL`、静态相对路径和 Worker 入口，纳入 `test/fixtures/**`、`native/**` 与无界动态本地引用的保守回退，绑定目标 ID、平台、架构与文件摘要。
 - `package.json`、锁文件和 `contract.ts` 只规范化纯版本字段；依赖、锁定包版本、脚本、原生模块、构建/工作流配置和其余契约仍参与判定。纯 UI、CSS、文档和单纯版本号不再使无关稳定性失效。
 - 数据库、队列、ACP/Pi、打包取消等变化只选择闭包命中的目标；公共依赖、工具链、工作流、未知路径或高风险文件未命中任何闭包时回退完整稳定性。
 - 夜间仍对 Windows x64、macOS ARM64 全部目标执行十轮。全量证据只能复用同 SHA；稳定性证据逐目标允许同 SHA 或指纹、平台、架构、Node、Runner 镜像完全一致时跨 SHA 复用。
 - CI 与 Release Validation 的稳定性 artifact 包含真实 run/attempt，内部按目标保存指纹和报告。preflight 从成功 CI run 的真实 artifact ID/名称复制已选目标；finalize 连同真实 artifact 身份、原始门禁清单摘要和目标来源一起冻结。
+- 证据解析检查更新的失败 CI：同 SHA 失败阻断更早全量与稳定性证据，相同目标指纹的失败阻断跨 SHA 复用，无法计算失败提交指纹时保守阻断全部目标。`release-auto.mjs` 只对 Runner、依赖安装、上传、汇总等基础设施失败执行续跑，测试/类型检查/构建/稳定性失败不自动重试。
+- Release Validation 平台作业在全量测试通过后立即独立保存全量证据，再运行稳定性；稳定性证据按通过目标保存并以真实 attempt 命名，续跑先校验并复用上一 attempt 已通过目标，只补缺失或失败目标。
 
 ### 7.2 阶段耗时预估
 

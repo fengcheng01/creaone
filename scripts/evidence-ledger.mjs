@@ -5,6 +5,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stabilityTargets } from './stability-evidence.mjs';
+import { STABILITY_FINGERPRINT_VERSION } from './stability-fingerprint.mjs';
 
 export const EVIDENCE_SCHEMA_VERSION = 2;
 export const RELEASE_SUITES = ['full', 'stability'];
@@ -44,7 +45,7 @@ function assertFingerprint(fingerprint, label = '证据源码指纹') {
   assert.ok(fingerprint && typeof fingerprint === 'object', `${label}无效`);
   assert.equal(fingerprint.algorithm, 'sha256', `${label}算法无效`);
   assert.match(fingerprint.value, digest, `${label}无效`);
-  assert.equal(fingerprint.scopeVersion, 2, `${label}范围版本无效`);
+  assert.equal(fingerprint.scopeVersion, STABILITY_FINGERPRINT_VERSION, `${label}范围版本无效`);
   assert.ok(Array.isArray(fingerprint.files) && fingerprint.files.length, `${label}缺少文件清单`);
   for (const file of fingerprint.files) {
     assert.equal(typeof file?.path, 'string', `${label}文件路径无效`);
@@ -372,6 +373,8 @@ export function selectReusableEvidence({
     try {
       assert.match(String(candidate.artifact?.id), positiveInteger,
         '全量证据缺少真实 artifact ID');
+      assert.equal(candidate.blockedFull === true, false,
+        '存在更新的同 SHA 失败 CI 记录，禁止复用旧全量证据');
       assert.equal(candidate.artifact?.name,
         evidenceArtifactName(platform, arch, 'full', fingerprint),
         '全量证据 artifact 名称与指纹不一致');
@@ -435,6 +438,11 @@ export function selectReusableStabilityTargets({
       try {
         assert.match(String(candidate.artifact?.id), positiveInteger,
           `稳定性目标 ${id} 证据缺少真实 artifact ID`);
+        const blocked = candidate.blockedTargets instanceof Set
+          ? candidate.blockedTargets.has(id)
+          : candidate.blockedTargets?.includes?.(id) === true;
+        assert.equal(blocked, false,
+          `存在更新的相同指纹失败 CI 记录，禁止复用旧稳定性证据：${id}`);
         assert.equal(candidate.artifact?.name, stabilityEvidenceArtifactName(
           platform, arch, manifest.runId, manifest.runAttempt,
         ), `稳定性目标 ${id} artifact 名称与来源不一致`);

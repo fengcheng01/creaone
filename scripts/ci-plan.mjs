@@ -50,6 +50,12 @@ const rules = [
     tests: path => [path],
   },
   {
+    pattern: /^test\/fixtures\//u,
+    tests: () => [],
+    platform: true,
+    stabilityFallback: true,
+  },
+  {
     pattern: /^src\/runtime\/harnesses\/(?:pi-adapter|omp-acp)\./u,
     tests: () => ['test/pi-adapter.test.mjs', 'test/acp-adapter.test.mjs'],
     platform: true,

@@ -213,33 +213,69 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             renderer/package-lock.json
+      - name: 检查本 run 已保存的全量证据
+        id: saved_full
+        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name == "validation-new-${{ matrix.full_gate }}" and .expired == false) | .name' \
+            | grep -q .; then
+            echo "full_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 恢复已通过的稳定性目标
+        id: stability_resume
+        if: needs.preflight.outputs[matrix.stability_output] == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREAONE_PLANNED_STABILITY_TARGETS: ${{ needs.preflight.outputs[matrix.stability_targets_output] }}
+        run: |
+          set -euo pipefail
+          rm -rf prior-stability
+          mkdir -p prior-stability
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern "validation-new-${{ matrix.stability_gate }}-*" \
+            --dir prior-stability || true
+          node scripts/resume-stability-targets.mjs \
+            --evidence-root prior-stability \
+            --platform "${{ matrix.os_name }}" --arch "${{ matrix.arch }}" \
+            --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
+            --repository "$GITHUB_REPOSITORY" \
+            --gate-id "${{ matrix.stability_gate }}"
       - name: 平台依赖只安装一次
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage install --platform "${{ matrix.platform }}" \
             --report "qa-tmp/reports/stage-install-${{ matrix.platform }}.json" -- npm ci
-          if [[ "${{ needs.preflight.outputs[matrix.full_output] }}" == "true" ]]; then
+          if [[ "${{ needs.preflight.outputs[matrix.full_output] }}" == "true" \
+            && "${{ steps.saved_full.outputs.full_ready }}" != "true" ]]; then
             node scripts/run-stage.mjs --stage install --platform "${{ matrix.platform }}-renderer" \
               --report "qa-tmp/reports/stage-install-renderer-${{ matrix.platform }}.json" -- npm ci --prefix renderer
           fi
       - name: Windows PowerShell 5.1 语法检查
-        if: matrix.os_name == 'win32'
+        if: matrix.os_name == 'win32' && needs.preflight.outputs[matrix.full_output] == 'true' && steps.saved_full.outputs.full_ready != 'true'
         shell: bash
         run: node scripts/check-powershell-syntax.mjs
       - name: TypeScript
-        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        if: needs.preflight.outputs[matrix.full_output] == 'true' && steps.saved_full.outputs.full_ready != 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.platform }}" \
             --report "qa-tmp/reports/stage-typecheck-${{ matrix.platform }}.json" -- npm run typecheck
       - name: Lint
-        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        if: needs.preflight.outputs[matrix.full_output] == 'true' && steps.saved_full.outputs.full_ready != 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage lint --platform "${{ matrix.platform }}" \
             --report "qa-tmp/reports/stage-lint-${{ matrix.platform }}.json" -- npm run lint
       - name: 平台全量单元测试
-        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        if: needs.preflight.outputs[matrix.full_output] == 'true' && steps.saved_full.outputs.full_ready != 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage test --platform "${{ matrix.platform }}" \
@@ -248,17 +284,8 @@ jobs:
             --report "qa-tmp/reports/full-test-diagnostics-${{ matrix.platform }}.json"
           node scripts/run-stage.mjs --stage renderer-test --platform "${{ matrix.platform }}" \
             --report "qa-tmp/reports/stage-renderer-test-${{ matrix.platform }}.json" -- npm run test:renderer
-      - name: 平台高风险用例连续 10 次
-        if: needs.preflight.outputs[matrix.stability_output] == 'true'
-        shell: bash
-        env:
-          CREAONE_STABILITY_TARGET_IDS: ${{ needs.preflight.outputs[matrix.stability_targets_output] }}
-        run: |
-          node scripts/run-stage.mjs --stage stability --platform "${{ matrix.platform }}" \
-            --report "qa-tmp/reports/stage-stability-${{ matrix.platform }}.json" -- \
-            node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.platform }}.json"
       - name: 生成冻结平台全量证据
-        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        if: needs.preflight.outputs[matrix.full_output] == 'true' && steps.saved_full.outputs.full_ready != 'true'
         shell: bash
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
@@ -286,14 +313,24 @@ jobs:
               --sha "$TARGET_SHA" --files "$(printf '%s\n' *.json)" --output evidence.json
           )
       - uses: actions/upload-artifact@v4
-        if: needs.preflight.outputs[matrix.full_output] == 'true'
+        if: needs.preflight.outputs[matrix.full_output] == 'true' && steps.saved_full.outputs.full_ready != 'true'
         with:
           name: validation-new-${{ matrix.full_gate }}
           retention-days: 14
           if-no-files-found: error
           path: qa-tmp/validation-new/${{ matrix.full_gate }}/
+      - name: 平台高风险用例连续 10 次
+        if: needs.preflight.outputs[matrix.stability_output] == 'true' && steps.stability_resume.outputs.has_remaining == 'true'
+        shell: bash
+        env:
+          CREAONE_STABILITY_TARGET_IDS: ${{ steps.stability_resume.outputs.remaining }}
+        run: |
+          node scripts/run-stage.mjs --stage stability --platform "${{ matrix.platform }}" \
+            --report "qa-tmp/reports/stage-stability-${{ matrix.platform }}.json" -- \
+            node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.platform }}.json"
       - name: 生成冻结平台稳定性证据
-        if: needs.preflight.outputs[matrix.stability_output] == 'true'
+        id: stability_evidence
+        if: always() && needs.preflight.outputs[matrix.stability_output] == 'true' && steps.stability_resume.outputs.has_remaining == 'true'
         shell: bash
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/release-validation.yml
@@ -308,11 +345,16 @@ jobs:
             --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
             --gate-id "${{ matrix.stability_gate }}" \
             --workflow .github/workflows/release-validation.yml \
-            --sha "$TARGET_SHA" --output-root "$evidence_dir"
+            --sha "$TARGET_SHA" --allow-partial true --output-root "$evidence_dir"
+          if [[ -f "$evidence_dir/evidence.json" ]]; then
+            echo "has_evidence=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_evidence=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@v4
-        if: needs.preflight.outputs[matrix.stability_output] == 'true'
+        if: always() && needs.preflight.outputs[matrix.stability_output] == 'true' && steps.stability_evidence.outputs.has_evidence == 'true'
         with:
-          name: validation-new-${{ matrix.stability_gate }}
+          name: validation-new-${{ matrix.stability_gate }}-${{ github.run_attempt }}
           retention-days: 14
           if-no-files-found: error
           path: qa-tmp/validation-new/${{ matrix.stability_gate }}/
