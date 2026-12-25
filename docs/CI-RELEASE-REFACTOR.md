@@ -194,3 +194,10 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 ### 7.3 离线与平台验收边界
 
 本地回归覆盖指纹规范化、风险回退、同 SHA 全量复用、目标级跨 SHA 复用、过期/篡改/平台工具链错配、三次 attempt 混合来源、历史 timing 不进入候选汇总以及失败不自动重试。候选签名、上传中断续跑和公开后只读复验继续由真实 Ed25519 离线夹具与 release rehearsal 断言。正常 CI 完成后仍只有 Linux 本机/托管日志能代表本轮代码验证；真实 Windows/macOS Runner 结果与下一次正常产品发版的在线更新验证必须单独记录，不能用本节估算替代。
+
+### 7.4 本分支正常 CI 实测（run `51722954962`，SHA `f693d571`）
+
+- 该提交修改了工作流与稳定性脚本，属于公共工具链变化，按规则保守运行 Linux 全量、Windows 全量加全部五个稳定性目标；因此这一轮不代表普通发版的裁剪结果。
+- `quick`（Linux）242s：Lint 10s、TypeScript 15s、全量单元测试 184s，其余为依赖安装、证据生成与上传。
+- Windows 作业 911s：全量测试 450s、高风险用例连续 10 次（全部五个目标）347s、TypeScript 21s、Lint 14s，其余为安装与证据归档。对应全量证据与逐目标稳定性证据均成功生成并保存。
+- macOS 作业两次 attempt 都在 `runner_name` 为空时被取消；GitHub annotations 明确为 `The job was not acquired by Runner of type hosted` 与 `macOS arm64 runners ... capacity constraints`。这是基础设施排队取消，不是测试失败；本轮未取得 macOS 真实 Runner 结果，也未通过修改检查或放宽断言绕过，需在后续正常 CI/发版的 macOS 作业中补足平台验证。
