@@ -30,13 +30,15 @@ function setup(t) {
 
 function runFor({ taskId = null, botId = null, scheduleId = null, workspaceId, sessionId = null,
   trigger = 'task', jobKind = 'general', updatesScheduleCursor = false, targetSha = null,
+  scheduleTargetRef = null, scheduleCursorGeneration = 0,
   idempotencyKey = 'request:' + Math.random() }) {
   const timestamp = new Date().toISOString();
   return {
     id: crypto.randomUUID(), taskId, botId, scheduleId, scheduledFor: null, trigger, jobKind,
     idempotencyKey, assignmentRevision: 1, configSnapshot: {}, workspaceId, sessionId, turnId: null,
     workflowRunId: null, dagRunId: null, worktreeId: null, worktreePath: null, worktreeEphemeral: false,
-    baseSha: null, targetSha, updatesScheduleCursor, status: 'pending', reason: null, evidenceRefs: [],
+    baseSha: null, targetSha, updatesScheduleCursor, scheduleTargetRef, scheduleCursorGeneration,
+    status: 'pending', reason: null, evidenceRefs: [],
     notifyState: 'pending', startedAt: null, endedAt: null, createdAt: timestamp, updatedAt: timestamp,
   };
 }
@@ -2795,7 +2797,7 @@ test('复验创建隔离工作树后校验 HEAD：检出提交不一致时清理
   assert.equal(existsSync(wrongWorktree), false, '校验失败必须清理刚创建的隔离工作树');
 });
 
-test('支持内置引擎的 NATIVE Worker 只注入一次 Bot 身份，不重复追加身份上下文', async t => {
+test('Worker 身份注入：内置引擎由 AgentLoop 处理，外部 Codex Worker 只在 systemAppend 注入一次', async t => {
   const { store, repository, workspace } = setup(t);
   const bot = repository.createBot(crypto.randomUUID(), {
     name: '去重Bot', purpose: '只读审查', workspaceId: workspace.id,
@@ -2805,9 +2807,14 @@ test('支持内置引擎的 NATIVE Worker 只注入一次 Bot 身份，不重复
     workspaceId: workspace.id, title: 'Worker 身份', harnessId: 'creaone-native', permissionMode: 'standard',
   });
   const systemAppends = [];
+  const externalAppends = [];
   const native = {
     id: 'creaone-native', capabilities: { enforcedReadOnly: true, canBeMaster: true },
     async run(request) { systemAppends.push(request.systemAppend); },
+  };
+  const codex = {
+    id: 'codex', capabilities: { enforcedReadOnly: true, canBeMaster: true },
+    async run(request) { externalAppends.push(request.systemAppend); },
   };
   const engine = new OrchestratorEngine({
     home: workspace.rootPath,
@@ -2815,9 +2822,9 @@ test('支持内置引擎的 NATIVE Worker 只注入一次 Bot 身份，不重复
     publish: () => {},
     registry: {
       has: id => id === 'creaone-native' || id === 'codex',
-      get: id => id === 'creaone-native' ? native : { id, capabilities: { enforcedReadOnly: true } },
+      get: id => id === 'creaone-native' ? native : codex,
       cachedInfo: id => ({ id, available: true, authenticated: true,
-        capabilities: id === 'creaone-native' ? native.capabilities : { enforcedReadOnly: true } }),
+        capabilities: id === 'creaone-native' ? native.capabilities : codex.capabilities }),
     },
     isMasterActive: () => true,
   });
@@ -2830,8 +2837,65 @@ test('支持内置引擎的 NATIVE Worker 只注入一次 Bot 身份，不重复
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(systemAppends.length, 1);
-  assert.equal((systemAppends[0].match(/当前 Bot 身份：/gu) ?? []).length, 1,
-    '内置引擎 Worker 的身份上下文不得被重复拼接');
+  assert.equal(systemAppends[0].includes('当前 Bot 身份：'), false,
+    '内置 Worker 的身份由 AgentLoop.systemPrompt 注入，Orchestrator 不得重复追加');
+
+  engine.dispatchTask({
+    sessionId: session.id, turnId: 'turn-codex-identity', masterHarness: 'creaone-native', depth: 0,
+    permissionCap: 'read_only', allowedHarnesses: ['creaone-native', 'codex'], botId: bot.id,
+  }, { workerHarness: 'codex', role: 'reviewer', taskPrompt: '检查', mode: 'read_only' });
+  for (let attempt = 0; attempt < 200 && externalAppends.length === 0; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(externalAppends.length, 1);
+  assert.equal((externalAppends[0].match(/当前 Bot 身份：/gu) ?? []).length, 1,
+    '外部 Worker 必须在 systemAppend 中恰好注入一次 Bot 身份');
+});
+
+test('游标推进绑定计划目标与重置代次：旧运行不覆盖已改分支或已重置的计划，普通编辑不影响', async t => {
+  const { service, repository, workspace } = makeService(t);
+  const bot = await service.createBot({
+    name: '游标绑定Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const makeSchedule = () => service.createSchedule(bot.id, {
+    jobKind: 'incremental_review', enabled: true, prompt: '审查', targetRef: 'main',
+    timezone: 'Asia/Shanghai', rule: { scheduleType: 'daily', time: '03:00' },
+  });
+  const makeBoundRun = async (schedule, suffix) => {
+    const session = await service.newBotChat(bot.id);
+    const run = createRun(repository, runFor({
+      botId: bot.id, scheduleId: schedule.id, workspaceId: workspace.id, sessionId: session.id,
+      trigger: 'scheduled', jobKind: 'incremental_review', updatesScheduleCursor: true,
+      targetSha: suffix.repeat(40).slice(0, 40), scheduleTargetRef: schedule.targetRef,
+      scheduleCursorGeneration: schedule.cursorGeneration,
+    }), `bound-${schedule.id}-${suffix}`);
+    repository.finishRun({ type: 'finishRun', runId: run.id, status: 'running', turnId: `turn-bound-${suffix}` });
+    return `turn-bound-${suffix}`;
+  };
+
+  const targetChanged = await makeSchedule();
+  const turnTarget = await makeBoundRun(targetChanged, 'a');
+  const afterTarget = await service.updateSchedule(targetChanged.id, { targetRef: 'release' }, bot.id);
+  assert.equal(afterTarget.cursorGeneration, targetChanged.cursorGeneration, '仅改目标不应悄悄递增重置代次');
+  await service.reconcileTurn(turnTarget, 'succeeded');
+  assert.equal(repository.schedule(targetChanged.id).lastSuccessfulCursor, null,
+    '旧 main 运行不得把游标写到已改为 release 的计划');
+
+  const cursorReset = await makeSchedule();
+  const turnReset = await makeBoundRun(cursorReset, 'b');
+  const afterReset = await service.updateSchedule(cursorReset.id, { resetCursor: true }, bot.id);
+  assert.equal(afterReset.cursorGeneration, cursorReset.cursorGeneration + 1);
+  await service.reconcileTurn(turnReset, 'succeeded');
+  assert.equal(repository.schedule(cursorReset.id).lastSuccessfulCursor, null,
+    '重置游标后，重置前启动的旧运行不得重新写回游标');
+
+  const ordinaryEdit = await makeSchedule();
+  const turnOrdinary = await makeBoundRun(ordinaryEdit, 'c');
+  await service.updateSchedule(ordinaryEdit.id, { prompt: '新提示词' }, bot.id);
+  await service.reconcileTurn(turnOrdinary, 'succeeded');
+  assert.equal(repository.schedule(ordinaryEdit.id).lastSuccessfulCursor, 'c'.repeat(40),
+    '仅修改提示词等普通配置不应使进行中的运行失效');
 });
 
 test('定时计划同事务提交后投递异常直接返回，不重复清理或覆盖已推进的计划状态', async t => {

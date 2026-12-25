@@ -386,6 +386,8 @@ export interface BotSchedule {
   normalizedRule: ScheduleRule;
   nextDueAt: string | null;
   lastSuccessfulCursor: string | null;
+  /** 重置游标时递增；旧运行只能在同一代次内推进游标。 */
+  cursorGeneration: number;
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -415,6 +417,9 @@ export interface ExecutionRun {
   baseSha: string | null;
   targetSha: string | null;
   updatesScheduleCursor: boolean;
+  /** 创建 Run 时冻结的计划目标与游标代次，用于终态写回时拒绝过期计划。 */
+  scheduleTargetRef?: string | null;
+  scheduleCursorGeneration?: number;
   status: ExecutionRunStatus;
   reason: string | null;
   evidenceRefs: string[];

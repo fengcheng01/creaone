@@ -683,6 +683,7 @@ const schema = /* sql */ `
     normalized_rule_json TEXT NOT NULL,
     next_due_at TEXT,
     last_successful_cursor TEXT,
+    cursor_generation INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -713,6 +714,8 @@ const schema = /* sql */ `
     base_sha TEXT,
     target_sha TEXT,
     updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
+    schedule_target_ref TEXT,
+    schedule_cursor_generation INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     reason TEXT,
     evidence_refs_json TEXT NOT NULL DEFAULT '[]',
@@ -971,7 +974,11 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''", acknowledged_at: 'TEXT' });
     // 兼容旧版 execution_runs：先补列再建索引，避免老库执行 schema 时报缺列。
-    addMissingColumns(db, 'execution_runs', { queue_item_id: 'TEXT', stop_requested_at: 'TEXT' });
+    addMissingColumns(db, 'execution_runs', {
+      queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
+      schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
+    });
+    addMissingColumns(db, 'bot_schedules', { cursor_generation: 'INTEGER NOT NULL DEFAULT 0' });
     // Bot 定时计划：旧枚举 manual 收敛为 single；空字符串游标代表从未建立基准，恢复为 NULL。
     db.exec("UPDATE bot_profiles SET collaboration_mode='single' WHERE collaboration_mode='manual'");
     db.exec("UPDATE bot_schedules SET last_successful_cursor=NULL WHERE last_successful_cursor=''");

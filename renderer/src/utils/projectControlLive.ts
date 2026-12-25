@@ -133,3 +133,10 @@ export function scheduleCursorSensitiveChange(
   if (!previous.lastSuccessfulCursor) return false;
   return previous.jobKind !== next.jobKind || (previous.targetRef ?? "").trim() !== next.targetRef.trim();
 }
+
+/** 编辑计划时保留原有补跑策略；只有新建计划才使用 latest 默认值。 */
+export function scheduleCatchUpPolicy(
+  schedule: Pick<BotSchedule, "catchUpPolicy"> | null | undefined,
+): BotSchedule["catchUpPolicy"] {
+  return schedule?.catchUpPolicy ?? "latest";
+}

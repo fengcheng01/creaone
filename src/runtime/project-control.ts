@@ -368,7 +368,9 @@ export class ProjectControlService {
         },
         workspaceId: bot.workspaceId, sessionId: session.id, turnId: null, workflowRunId: null, dagRunId: null,
         worktreeId, worktreePath, worktreeEphemeral: Boolean(worktreePath), baseSha: prepared.baseSha,
-        targetSha: prepared.targetSha, updatesScheduleCursor: false, status: 'pending', reason: null,
+        targetSha: prepared.targetSha, updatesScheduleCursor: false,
+        scheduleTargetRef: schedule.targetRef, scheduleCursorGeneration: schedule.cursorGeneration,
+        status: 'pending', reason: null,
         evidenceRefs: [], notifyState: 'pending', startedAt: null, endedAt: null, createdAt: timestamp, updatedAt: timestamp,
       };
       const payload: DeliveryPayload = {
@@ -1262,7 +1264,13 @@ export class ProjectControlService {
       try {
         const schedule = this.repository.schedule(run.scheduleId);
         expectedCursor = schedule.lastSuccessfulCursor ?? null;
-        if (!expectedCursor) {
+        const boundTarget = run.scheduleTargetRef
+          ?? (typeof run.configSnapshot.targetRef === 'string' ? run.configSnapshot.targetRef : null);
+        const targetMatches = boundTarget === null || schedule.targetRef.trim() === boundTarget.trim();
+        const generationMatches = (run.scheduleCursorGeneration ?? 0) === (schedule.cursorGeneration ?? 0);
+        if (!targetMatches || !generationMatches || schedule.jobKind !== 'incremental_review') {
+          allowCursorAdvance = false;
+        } else if (!expectedCursor) {
           allowCursorAdvance = true;
         } else if (expectedCursor !== run.targetSha) {
           const rootPath = this.store.workspace(run.workspaceId).rootPath;
@@ -1551,7 +1559,9 @@ export class ProjectControlService {
         workspaceId: bot.workspaceId, sessionId: session.id, turnId: null, workflowRunId: null, dagRunId: null,
         worktreeId, worktreePath, worktreeEphemeral: Boolean(worktreePath), baseSha: prepared.baseSha,
         targetSha: prepared.targetSha,
-        updatesScheduleCursor: schedule.jobKind === 'incremental_review', status: 'pending', reason: null,
+        updatesScheduleCursor: schedule.jobKind === 'incremental_review',
+        scheduleTargetRef: schedule.targetRef, scheduleCursorGeneration: schedule.cursorGeneration,
+        status: 'pending', reason: null,
         evidenceRefs: [], notifyState: 'pending', startedAt: null, endedAt: null, createdAt: timestamp, updatedAt: timestamp,
       };
       const payload: DeliveryPayload = {

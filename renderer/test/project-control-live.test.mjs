@@ -9,6 +9,7 @@ import {
   pickLiveTaskDetail,
   resolveBotSelection,
   resolveTaskSelection,
+  scheduleCatchUpPolicy,
   scheduleCursorSensitiveChange,
   updateEntityDraft,
 } from "../src/utils/projectControlLive.ts";
@@ -151,4 +152,11 @@ test("计划编辑仅在存在旧游标且目标分支或审查类型变化时�
   assert.equal(scheduleCursorSensitiveChange({ ...schedule, lastSuccessfulCursor: null }, {
     jobKind: "regression", targetRef: "release",
   }), false, "没有旧游标时无需重置询问");
+});
+
+test("编辑计划继承原补跑策略，新建计划才默认 latest", () => {
+  assert.equal(scheduleCatchUpPolicy({ catchUpPolicy: "skip" }), "skip");
+  assert.equal(scheduleCatchUpPolicy({ catchUpPolicy: "latest" }), "latest");
+  assert.equal(scheduleCatchUpPolicy(null), "latest");
+  assert.equal(scheduleCatchUpPolicy(undefined), "latest");
 });

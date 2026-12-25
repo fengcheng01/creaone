@@ -459,7 +459,8 @@ export class ProjectControlRepository {
       `SELECT id, bot_id AS botId, job_kind AS jobKind, enabled, prompt, template,
         target_ref AS targetRef, fetch_before_run AS fetchBeforeRun, timezone, catch_up_policy AS catchUpPolicy,
         normalized_rule_json AS normalizedRuleJson, next_due_at AS nextDueAt,
-        last_successful_cursor AS lastSuccessfulCursor, revision, created_at AS createdAt, updated_at AS updatedAt
+        last_successful_cursor AS lastSuccessfulCursor, cursor_generation AS cursorGeneration,
+        revision, created_at AS createdAt, updated_at AS updatedAt
        FROM bot_schedules WHERE bot_id=? ORDER BY created_at DESC`, botId,
     ).map(scheduleValue);
   }
@@ -469,7 +470,8 @@ export class ProjectControlRepository {
       `SELECT id, bot_id AS botId, job_kind AS jobKind, enabled, prompt, template,
         target_ref AS targetRef, fetch_before_run AS fetchBeforeRun, timezone, catch_up_policy AS catchUpPolicy,
         normalized_rule_json AS normalizedRuleJson, next_due_at AS nextDueAt,
-        last_successful_cursor AS lastSuccessfulCursor, revision, created_at AS createdAt, updated_at AS updatedAt
+        last_successful_cursor AS lastSuccessfulCursor, cursor_generation AS cursorGeneration,
+        revision, created_at AS createdAt, updated_at AS updatedAt
        FROM bot_schedules WHERE id=?`, id,
     );
     if (!row) throw new ApiError(40401, '定时计划不存在');
@@ -517,7 +519,10 @@ export class ProjectControlRepository {
     if (input.catchUpPolicy !== undefined) add('catch_up_policy', input.catchUpPolicy);
     if (input.jobKind !== undefined) add('job_kind', jobKind);
     if (input.rule !== undefined) add('normalized_rule_json', JSON.stringify(rule));
-    if (input.resetCursor === true) add('last_successful_cursor', null);
+    if (input.resetCursor === true) {
+      add('last_successful_cursor', null);
+      columns.push('cursor_generation=cursor_generation+1');
+    }
     add('next_due_at', nextDueAt);
     columns.push('revision=revision+1', 'updated_at=?');
     values.push(now(), id);
@@ -692,7 +697,9 @@ export class ProjectControlRepository {
         config_snapshot_json AS configSnapshotJson, workspace_id AS workspaceId, session_id AS sessionId,
         turn_id AS turnId, queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
         worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral, base_sha AS baseSha, target_sha AS targetSha,
-        updates_schedule_cursor AS updatesScheduleCursor, status, reason, evidence_refs_json AS evidenceRefsJson,
+        updates_schedule_cursor AS updatesScheduleCursor, schedule_target_ref AS scheduleTargetRef,
+        schedule_cursor_generation AS scheduleCursorGeneration,
+        status, reason, evidence_refs_json AS evidenceRefsJson,
         notify_state AS notifyState, started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
        FROM execution_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY created_at DESC, id DESC LIMIT ?`, ...values, limit + 1,
@@ -708,7 +715,9 @@ export class ProjectControlRepository {
         config_snapshot_json AS configSnapshotJson, workspace_id AS workspaceId, session_id AS sessionId,
         turn_id AS turnId, queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
         worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral, base_sha AS baseSha, target_sha AS targetSha,
-        updates_schedule_cursor AS updatesScheduleCursor, status, reason, evidence_refs_json AS evidenceRefsJson,
+        updates_schedule_cursor AS updatesScheduleCursor, schedule_target_ref AS scheduleTargetRef,
+        schedule_cursor_generation AS scheduleCursorGeneration,
+        status, reason, evidence_refs_json AS evidenceRefsJson,
         notify_state AS notifyState, started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
        FROM execution_runs WHERE id=?`, id,
     );
@@ -761,7 +770,8 @@ export class ProjectControlRepository {
       `SELECT s.id, s.bot_id AS botId, s.job_kind AS jobKind, s.enabled, s.prompt, s.template,
         s.target_ref AS targetRef, s.fetch_before_run AS fetchBeforeRun, s.timezone, s.catch_up_policy AS catchUpPolicy,
         s.normalized_rule_json AS normalizedRuleJson, s.next_due_at AS nextDueAt,
-        s.last_successful_cursor AS lastSuccessfulCursor, s.revision, s.created_at AS createdAt, s.updated_at AS updatedAt,
+        s.last_successful_cursor AS lastSuccessfulCursor, s.cursor_generation AS cursorGeneration,
+        s.revision, s.created_at AS createdAt, s.updated_at AS updatedAt,
         b.enabled AS botEnabled, b.revision AS botRevision, b.permission_cap AS permissionCap
        FROM bot_schedules s JOIN bot_profiles b ON b.id=s.bot_id
        WHERE s.enabled=1 AND b.enabled=1 AND b.archived_at IS NULL AND s.next_due_at IS NOT NULL AND s.next_due_at<=?
@@ -788,7 +798,9 @@ export class ProjectControlRepository {
         config_snapshot_json AS configSnapshotJson, workspace_id AS workspaceId, session_id AS sessionId,
         turn_id AS turnId, queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt, workflow_run_id AS workflowRunId, dag_run_id AS dagRunId, worktree_id AS worktreeId,
         worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral, base_sha AS baseSha, target_sha AS targetSha,
-        updates_schedule_cursor AS updatesScheduleCursor, status, reason, evidence_refs_json AS evidenceRefsJson,
+        updates_schedule_cursor AS updatesScheduleCursor, schedule_target_ref AS scheduleTargetRef,
+        schedule_cursor_generation AS scheduleCursorGeneration,
+        status, reason, evidence_refs_json AS evidenceRefsJson,
         notify_state AS notifyState, started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
        FROM execution_runs WHERE session_id=? AND worktree_path IS NOT NULL
         AND status IN ('pending','queued','running','waiting_approval') ORDER BY created_at DESC LIMIT 1`, sessionId,
@@ -810,14 +822,14 @@ export class ProjectControlRepository {
       try {
         this.store.run(`INSERT INTO execution_runs(id,task_id,bot_id,schedule_id,scheduled_for,trigger,job_kind,
             idempotency_key,assignment_revision,config_snapshot_json,workspace_id,session_id,worktree_id,worktree_path,
-            worktree_ephemeral,base_sha,target_sha,updates_schedule_cursor,status,reason,evidence_refs_json,notify_state,
-            created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            worktree_ephemeral,base_sha,target_sha,updates_schedule_cursor,schedule_target_ref,schedule_cursor_generation,
+            status,reason,evidence_refs_json,notify_state,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         run.id, run.taskId, run.botId, run.scheduleId, run.scheduledFor, run.trigger, run.jobKind,
         run.idempotencyKey, run.assignmentRevision, JSON.stringify(run.configSnapshot), run.workspaceId, run.sessionId,
         run.worktreeId, run.worktreePath, run.worktreeEphemeral ? 1 : 0, run.baseSha, run.targetSha,
-        run.updatesScheduleCursor ? 1 : 0, run.status, run.reason, JSON.stringify(run.evidenceRefs), run.notifyState,
-        timestamp, timestamp);
+        run.updatesScheduleCursor ? 1 : 0, run.scheduleTargetRef ?? null, run.scheduleCursorGeneration ?? 0,
+        run.status, run.reason, JSON.stringify(run.evidenceRefs), run.notifyState, timestamp, timestamp);
       } catch (error) {
         if (String(error).includes('UNIQUE')) {
           throw new ApiError(40901, run.scheduleId ? '同一计划已有活跃执行或该计划时间点已登记' : '存在冲突的活跃执行记录');
@@ -1300,10 +1312,18 @@ export class ProjectControlRepository {
       if (op.status === 'succeeded' && current.updatesScheduleCursor && current.scheduleId && current.targetSha
           && current.jobKind === 'incremental_review' && op.allowCursorAdvance === true) {
         const expected = op.expectedCursor ?? null;
-        this.store.run(`UPDATE bot_schedules SET last_successful_cursor=?, updated_at=?,
-          revision=revision+1 WHERE id=? AND enabled=1
-          AND ((? IS NULL AND last_successful_cursor IS NULL) OR last_successful_cursor = ?)`,
-        current.targetSha, timestamp, current.scheduleId, expected, expected);
+        const schedule = this.schedule(current.scheduleId);
+        const boundTarget = current.scheduleTargetRef
+          ?? (typeof current.configSnapshot.targetRef === 'string' ? current.configSnapshot.targetRef : null);
+        const targetMatches = boundTarget === null || schedule.targetRef.trim() === boundTarget.trim();
+        const generationMatches = (current.scheduleCursorGeneration ?? 0) === (schedule.cursorGeneration ?? 0);
+        if (targetMatches && generationMatches && schedule.jobKind === 'incremental_review') {
+          this.store.run(`UPDATE bot_schedules SET last_successful_cursor=?, updated_at=?,
+            revision=revision+1 WHERE id=? AND enabled=1 AND target_ref=? AND cursor_generation=?
+            AND ((? IS NULL AND last_successful_cursor IS NULL) OR last_successful_cursor = ?)`,
+          current.targetSha, timestamp, current.scheduleId, schedule.targetRef, schedule.cursorGeneration,
+          expected, expected);
+        }
       }
     });
     return this.run(op.runId);

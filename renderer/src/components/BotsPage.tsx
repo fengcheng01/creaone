@@ -13,7 +13,7 @@ import "../styles/project-control.css";
 import { clearBotFocus, peekBotFocus } from "../utils/botFocus";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS, createLiveOpenHandler, isCurrentLiveResponse, memoryBudgetPercent,
-  resolveBotSelection, scheduleCursorSensitiveChange,
+  resolveBotSelection, scheduleCatchUpPolicy, scheduleCursorSensitiveChange,
 } from "../utils/projectControlLive";
 
 const jobKindLabel: Record<string, string> = {
@@ -289,7 +289,8 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
       const input = {
         jobKind: jobKind as BotSchedule["jobKind"], enabled, prompt: prompt.trim(),
         template: template.trim(), targetRef: targetRef.trim(),
-        fetchBeforeRun, timezone: timezone.trim(), catchUpPolicy: "latest" as const, rule,
+        fetchBeforeRun, timezone: timezone.trim(),
+        catchUpPolicy: scheduleCatchUpPolicy(schedule), rule,
       };
       let saved: BotSchedule;
       if (schedule) {
@@ -585,6 +586,8 @@ export function BotsPage() {
     setFocusRun(null);
     setScheduleOpen(false);
     setEditingSchedule(null);
+    budgetRequestRef.current += 1;
+    setMemoryBudget(null);
     void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
 
