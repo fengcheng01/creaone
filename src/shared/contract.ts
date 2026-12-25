@@ -4,7 +4,7 @@ import type { DagWorkflowRun } from './workflow-dag.ts';
 
 export * from './shortcuts.ts';
 
-export const VERSION = '1.3.20';
+export const VERSION = '1.3.30';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = 128000;
