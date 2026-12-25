@@ -1214,3 +1214,71 @@ test('工作流静态约束：CI 不打包签名、标签不能触发发布、�
   assert.doesNotMatch(release, /CREAONE_RELEASE_REHEARSAL/u);
   assert.doesNotMatch(candidate, /CREAONE_RELEASE_REHEARSAL/u);
 });
+
+test('续跑三 attempt 回归：候选合并只下载白名单证据，验证汇总跨 attempt 复用原始证据', () => {
+  const candidate = parse(readFileSync(
+    new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8'));
+  const assembleDownloads = candidate.jobs.assemble.steps
+    .filter(step => String(step.uses || '').startsWith('actions/download-artifact@'));
+  assert.ok(assembleDownloads.length >= 2, '候选合并需要分别下载候选输入与候选清单');
+  const selectors = assembleDownloads.map(step => ({
+    name: step.with?.name ?? null,
+    pattern: step.with?.pattern ?? null,
+  }));
+  for (const selector of selectors) {
+    assert.ok(selector.name || selector.pattern, '候选合并禁止下载当前 run 的全部 artifact');
+  }
+  const renderSelector = (selector, attempt) => {
+    if (selector.name) return name => name === selector.name.replaceAll('${{ github.run_attempt }}', String(attempt));
+    const expression = selector.pattern.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replaceAll('*', '.*');
+    return name => new RegExp(`^${expression}$`, 'u').test(name);
+  };
+  const artifacts = [
+    `candidate-timing-${RUN_ID}-1`,
+    `candidate-timing-${RUN_ID}-2`,
+    `candidate-timing-${RUN_ID}-3`,
+    'candidate-input-win32-x64',
+    'candidate-input-darwin-arm64',
+    'candidate-manifest',
+  ];
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const matchers = selectors.map(selector => renderSelector(selector, attempt));
+    const selected = artifacts.filter(name => matchers.some(match => match(name)));
+    assert.deepEqual([...selected].sort(), [
+      'candidate-input-darwin-arm64',
+      'candidate-input-win32-x64',
+      'candidate-manifest',
+    ], `attempt ${attempt} 的候选合并不得下载历史计时报告`);
+    assert.equal(new Set(selected).size, selected.length);
+  }
+  const candidateReport = readFileSync(
+    new URL('../scripts/build-candidate-report.mjs', import.meta.url), 'utf8');
+  assert.match(candidateReport, /候选证据中同名文件冲突/u,
+    '白名单下载后仍需保留真正证据的同名文件冲突校验');
+
+  const validation = parse(readFileSync(
+    new URL('../.github/workflows/release-validation.yml', import.meta.url), 'utf8'));
+  const reusableUpload = validation.jobs.preflight.steps.find(step =>
+    String(step.uses || '').startsWith('actions/upload-artifact@')
+    && /validation-reusable/u.test(step.with?.name || ''));
+  const reusableDownload = validation.jobs.finalize.steps.find(step =>
+    String(step.uses || '').startsWith('actions/download-artifact@')
+    && /validation-reusable/u.test(step.with?.name || ''));
+  assert.ok(reusableUpload && reusableDownload, '验证汇总需要上传并下载可复用证据');
+  assert.doesNotMatch(reusableUpload.with.name, /github\.run_attempt/u,
+    '可复用证据名称不得绑定当前 attempt');
+  assert.doesNotMatch(reusableDownload.with.name, /github\.run_attempt/u,
+    '验证汇总不得按当前 attempt 拼可复用证据名称');
+  const uploadedByAttempt = new Map();
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const uploadName = reusableUpload.with.name
+      .replaceAll('${{ github.run_id }}', String(RUN_ID))
+      .replaceAll('${{ github.run_attempt }}', String(attempt));
+    if (attempt === 1) uploadedByAttempt.set(uploadName, { attempt, artifactId: 9001 });
+    const downloadName = reusableDownload.with.name
+      .replaceAll('${{ github.run_id }}', String(RUN_ID))
+      .replaceAll('${{ github.run_attempt }}', String(attempt));
+    assert.deepEqual(uploadedByAttempt.get(downloadName), { attempt: 1, artifactId: 9001 },
+      `attempt ${attempt} 的验证汇总必须复用 attempt 1 成功作业的原始证据`);
+  }
+});

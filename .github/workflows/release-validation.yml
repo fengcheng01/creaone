@@ -88,7 +88,7 @@ jobs:
       - name: 保存复用证据选择与原始来源
         uses: actions/upload-artifact@v4
         with:
-          name: validation-reusable-${{ github.run_id }}-${{ github.run_attempt }}
+          name: validation-reusable-${{ github.run_id }}
           overwrite: true
           retention-days: 14
           if-no-files-found: error
@@ -343,7 +343,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - uses: actions/download-artifact@v4
         with:
-          name: validation-reusable-${{ github.run_id }}-${{ github.run_attempt }}
+          name: validation-reusable-${{ github.run_id }}
           path: finalize-inputs/reused
       - uses: actions/download-artifact@v4
         with:

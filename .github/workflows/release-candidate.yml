@@ -353,9 +353,15 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
+      - name: 下载候选输入与候选清单（不下载历史计时报告）
+        uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-input-*
+          path: inputs
       - uses: actions/download-artifact@v4
         with:
-          path: inputs
+          name: candidate-manifest
+          path: inputs/candidate-manifest
       - name: 等待同一冻结 SHA 的全部门禁证据完成并通过
         env:
           GH_TOKEN: ${{ github.token }}

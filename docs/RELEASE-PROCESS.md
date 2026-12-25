@@ -82,6 +82,8 @@ node scripts/verify-release-controls.mjs fengcheng01/creaone
 ## 失败恢复与幂等
 
 - 同一 run 失败后使用 `gh run rerun <id> --failed`；成功作业由 GitHub 克隆复用，不重新排队或执行。
+- 候选汇总按白名单下载 `candidate-input-*` 与 `candidate-manifest`，不下载各 attempt 的历史 `candidate-timing-*`；真正证据的同名文件冲突仍会阻断汇总。
+- 验证汇总的可复用证据 artifact 名称不绑定 attempt，续跑时复用原始成功 preflight 作业上传的同一 artifact，不按当前 attempt 重新拼名称。
 - attempt 审计把相同执行指纹识别为复用；已成功业务作业若出现新的开始时间和 Runner，会被视为无故重跑并在冻结前阻断。
 - 测试真实失败记录首次断言和输出尾部，稳定性运行不自动重试。基础设施取消与软件失败分开统计，但都不能作为通过证据。
 - Draft 已创建但上传或回验失败时保留同一 Draft ID；后续只补缺失、确认仍为空的 starter 资产，不覆盖正常资产。
