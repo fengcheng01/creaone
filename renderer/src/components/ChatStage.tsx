@@ -3134,14 +3134,14 @@ export const ChatStage: React.FC = () => {
 
                             {activeHarness === browsingHarnessId && selectedNativeModelMissing && (
                               <div className="model-popover-empty">
-                                <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                <div style={{ fontSize: 12, color: "var(--amber)" }}>
                                   固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
                                 </div>
                               </div>
                             )}
                             {activeHarness === browsingHarnessId && selectedSharedModelMissing && (
                               <div className="model-popover-empty">
-                                <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                <div style={{ fontSize: 12, color: "var(--amber)" }}>
                                   共享模型「{selectedHarnessModelId}」已不在所选连接的清单中。请重选模型或连接。
                                 </div>
                               </div>
@@ -3184,7 +3184,7 @@ export const ChatStage: React.FC = () => {
                                     </div>
                                     {browsingOpenCodeSharedVersionBlocked && (
                                       <div className="model-popover-empty" style={{ padding: "4px 8px" }}>
-                                        <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                                        <div style={{ fontSize: 12, color: "var(--amber)" }}>
                                           {browsingOpenCodeSharedVersionError}
                                         </div>
                                       </div>

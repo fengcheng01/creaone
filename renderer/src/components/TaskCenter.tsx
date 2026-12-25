@@ -880,10 +880,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       {children}
       <dialog className="task-dialog" aria-label="任务中心" ref={dialog} onCancel={() => setVisible(false)}
         onClick={(e) => { if (e.target === dialog.current) setVisible(false); }}>
-        {visible && <div>
+        {visible && <div className="task-dialog-body">
           <header>
             <h2>任务中心</h2>
-            <button className="icon-btn" aria-label="关闭任务中心" onClick={() => setVisible(false)}><X size={17} /></button>
+            <button className="icon-btn" aria-label="关闭任务中心" title="关闭任务中心" onClick={() => setVisible(false)}><X size={17} /></button>
           </header>
           <div className="task-view-tabs" role="group" aria-label="任务中心视图">
             <button aria-pressed={view === "current"}

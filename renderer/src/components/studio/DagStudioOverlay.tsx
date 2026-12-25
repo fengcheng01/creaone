@@ -1660,7 +1660,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
                   <DagField label="模块名称" wide><input value={moduleName} onChange={event => setModuleName(event.target.value)} placeholder="例如：前后端协作" /></DagField>
                   <DagField label="用途说明" wide><input value={moduleDescription} onChange={event => setModuleDescription(event.target.value)} placeholder="什么场景下复用" /></DagField>
                   <DagField label="模块共同要求" wide><textarea value={modulePrompt} onChange={event => setModulePrompt(event.target.value)} /></DagField>
-                  <div className="dag-inline-actions"><button type="button" onClick={() => setModuleNodeIds(new Set(workflow.nodes.map(node => node.id)))}>全选</button><button type="button" onClick={() => setModuleNodeIds(new Set())}>清空</button></div>
+                  <div className="dag-inline-actions"><button className="dag-button is-quiet" type="button" onClick={() => setModuleNodeIds(new Set(workflow.nodes.map(node => node.id)))}>全选</button><button className="dag-button is-quiet" type="button" onClick={() => setModuleNodeIds(new Set())}>清空</button></div>
                   <div className="dag-check-list">{workflow.nodes.map(node => <label key={node.id}><input type="checkbox" checked={moduleNodeIds.has(node.id)} onChange={event => setModuleNodeIds(current => { const next = new Set(current); if (event.target.checked) next.add(node.id); else next.delete(node.id); return next; })} /><span>{node.title}</span></label>)}</div>
                   <button className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void saveModule()}>保存模块{moduleNodeIds.size ? `（已选 ${moduleNodeIds.size} 项）` : ""}</button>
                 </details>
@@ -2097,11 +2097,11 @@ export const DagStudioOverlay: React.FC<Props> = ({
               onPointerCancel={endRunViewportPan}
             >
               <div className="dag-run-canvas-surface" style={{ width: runCanvasWidth, height: runCanvasHeight }}>
-                <svg className="dag-edge-layer" width={runCanvasWidth} height={runCanvasHeight} aria-hidden="true"><defs><marker id="dag-run-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker></defs>{selectedRun.workflow.edges.map(edge => {
+                <svg className="dag-edge-layer" width={runCanvasWidth} height={runCanvasHeight} aria-hidden="true"><defs><marker id="dag-run-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker><marker id="dag-run-arrow-idle" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" /></marker></defs>{selectedRun.workflow.edges.map(edge => {
                   const from = runDisplayById.get(edge.from);
                   const to = runDisplayById.get(edge.to);
                   const active = selectedRun.state.nodes[edge.from]?.status === "completed";
-                  return from && to ? <path key={edge.id} className={`dag-edge ${active ? "is-active" : ""}`} d={connectorPath(from, to)} markerEnd="url(#dag-run-arrow)" /> : null;
+                  return from && to ? <path key={edge.id} className={`dag-edge ${active ? "is-active" : ""}`} d={connectorPath(from, to)} markerEnd={active ? "url(#dag-run-arrow)" : "url(#dag-run-arrow-idle)"} /> : null;
                 })}</svg>
                 {runDisplayNodes.map(node => {
                   const state = selectedRun.state.nodes[node.id];

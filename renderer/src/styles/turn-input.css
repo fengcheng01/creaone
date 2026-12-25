@@ -19,8 +19,8 @@
 .turn-input-row + .turn-input-row { border-top: 1px solid var(--border-strong); }
 .turn-input-row > svg { flex-shrink: 0; }
 .turn-input-row.blocked > svg,
-.turn-input-row :is(.missed, .uncertain) > svg { color: var(--red); }
-.turn-input-row :is(.committed, .requeued) > svg { color: var(--accent); }
+.turn-input-row:is(.missed, .uncertain) > svg { color: var(--red); }
+.turn-input-row:is(.committed, .requeued) > svg { color: var(--accent); }
 
 .turn-input-text {
   flex: 1;
@@ -74,9 +74,9 @@
   justify-content: center;
 }
 
-.more-btn:hover,
+.more-btn:hover:not(:disabled),
 .more-btn[aria-expanded="true"] {
-  background: var(--bg-elevated);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
@@ -85,13 +85,14 @@
   right: 0;
   bottom: calc(100% + 6px);
   z-index: 30;
-  min-width: 280px;
-  max-width: min(360px, 80cqi);
+  width: min(280px, calc(100cqi - 24px));
+  min-width: 0;
+  max-width: min(360px, calc(100cqi - 16px));
   padding: 4px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-lg);
 }
 
 .composer-more-menu button {

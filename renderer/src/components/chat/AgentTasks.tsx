@@ -275,7 +275,7 @@ const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, appro
         {tab === "approvals" && (taskApprovals.length === 0 ? <span className="agent-task-empty">暂无审批记录</span> :
           taskApprovals.map(item => <div key={item.approvalId} className="agent-task-approval">
             <div className="agent-task-approval-head">
-              <span className={`agent-task-chip tone-${item.status === "pending" ? "queued" : item.status === "reject" ? "failed" : "completed"}`}>
+              <span className={`agent-tasks-chip tone-${item.status === "pending" ? "queued" : item.status === "reject" ? "failed" : "completed"}`}>
                 {APPROVAL_STATUS_LABEL[item.status] ?? item.status}
               </span>
               <span className="agent-task-approval-risk">{item.riskLevel}</span>

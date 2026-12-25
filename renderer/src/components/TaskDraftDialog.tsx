@@ -111,7 +111,7 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
       >
         <div className="task-draft-head">
           <strong>将当前试改送审</strong>
-          <button type="button" className="icon-btn" disabled={busy} onClick={onClose}>
+          <button type="button" className="icon-btn" aria-label="关闭" title="关闭" disabled={busy} onClick={onClose}>
             ✕
           </button>
         </div>

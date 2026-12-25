@@ -146,7 +146,6 @@
   border-radius: 6px;
   background: var(--bg-shell);
   color: var(--text-primary);
-  color-scheme: light dark;
   font: inherit;
 }
 .task-quiet-hours small { flex-basis: 100%; color: var(--text-muted); }
@@ -184,7 +183,7 @@
 .task-notification-warning { color: var(--amber); }
 .task-dialog h2 { font-size: 17px; font-weight: 600; }
 .task-view-tabs { display: flex; gap: 4px; padding: 0 18px 10px; }
-.task-view-tabs button, .task-history-controls button {
+.task-view-tabs button, .task-history-controls > div[role="group"] button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -193,8 +192,8 @@
   color: var(--text-secondary);
   font-size: 12px;
 }
-.task-view-tabs button:hover, .task-history-controls button:hover { background: var(--bg-hover); }
-.task-view-tabs button[aria-pressed=true], .task-history-controls button[aria-pressed=true] {
+.task-view-tabs button:hover:enabled, .task-history-controls > div[role="group"] button:hover:enabled { background: var(--bg-hover); }
+.task-view-tabs button[aria-pressed=true], .task-history-controls > div[role="group"] button[aria-pressed=true] {
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 550;
@@ -257,20 +256,6 @@
   gap: 5px;
   color: var(--text-secondary);
   white-space: nowrap;
-}
-.task-history-issue select {
-  max-width: 128px;
-  padding: 5px 24px 5px 8px;
-  border: 1px solid var(--border-hairline);
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 11px;
-}
-.task-history-issue select:focus-visible {
-  outline: 2px solid var(--accent-soft);
-  outline-offset: 1px;
 }
 .task-history-issue .crea-select-trigger {
   max-width: 128px;
@@ -373,8 +358,8 @@
   color: var(--text-muted);
 }
 .task-session-notify:hover { background: var(--bg-hover); color: var(--text-primary); }
-.task-session-notify.muted { background: var(--accent-soft); color: var(--amber); }
-.task-session-notify.muted:hover { color: var(--amber); }
+.task-session-notify.muted { background: var(--amber-soft); color: var(--amber); }
+.task-session-notify.muted:hover { background: color-mix(in srgb, var(--amber) 22%, transparent); color: var(--amber); }
 .task-queue-reason {
   display: block;
   margin-top: 4px;
@@ -495,9 +480,9 @@
 }
 .task-queue-editor-actions button:hover:enabled, .task-queue-error button:hover { background: var(--bg-hover); }
 .task-queue-editor-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
-.task-queue-editor-actions .task-queue-save { background: var(--accent); color: white; }
+.task-queue-editor-actions .task-queue-save { background: var(--accent); color: var(--on-accent); }
 .task-queue-editor-actions .task-queue-save:hover:enabled {
-  background: color-mix(in srgb, var(--accent) 86%, black);
+  background: var(--accent-hover);
 }
 .task-queue-error {
   display: flex;
@@ -525,14 +510,14 @@
 .task-history-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .task-detail { display: flex; align-items: center; gap: 7px; margin-top: 5px; flex-wrap: wrap; }
 .task-detail em { color: var(--red); font-style: normal; }
-.task-dialog > div { display: flex; flex-direction: column; height: min(760px, 90dvh); overflow-y: auto; }
-.task-dialog > div > :not(.task-rows) { flex-shrink: 0; }
+.task-dialog > .task-dialog-body { display: flex; flex-direction: column; height: min(760px, 90dvh); overflow-y: auto; }
+.task-dialog > .task-dialog-body > :not(.task-rows) { flex-shrink: 0; }
 .task-export-result { margin: 0 18px 10px; font-size: 12px; color: var(--green); overflow-wrap: anywhere; user-select: text; }
 .task-export-result[role="alert"] { color: var(--red); }
 .task-trend-detail { text-align: center; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-secondary); margin-top: 7px; }
 .task-trend li:is(:focus-visible, :hover) { border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
 @media (max-height: 680px) {
-  .task-dialog > div .task-rows { flex: 1 0 auto; overflow: visible; }
+  .task-dialog > .task-dialog-body .task-rows { flex: 1 0 auto; overflow: visible; }
   .task-dialog header { position: sticky; top: 0; background: var(--bg-panel); z-index: 1; }
 }
 .task-trend {

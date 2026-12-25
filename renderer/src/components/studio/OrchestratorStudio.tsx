@@ -1647,6 +1647,8 @@ export const OrchestratorStudio: React.FC = () => {
               <button
                 type="button"
                 className="icon-btn"
+                aria-label="关闭"
+                title="关闭"
                 onClick={() => setCloneModalOpen(false)}
               >
                 ✕
@@ -1720,6 +1722,8 @@ export const OrchestratorStudio: React.FC = () => {
               <button
                 type="button"
                 className="icon-btn"
+                aria-label="关闭"
+                title="关闭"
                 onClick={() => setQuickStartOpen(false)}
               >
                 ✕
@@ -1799,6 +1803,8 @@ export const OrchestratorStudio: React.FC = () => {
               <button
                 type="button"
                 className="icon-btn"
+                aria-label="关闭"
+                title="关闭"
                 onClick={() => setConflictPrompt(null)}
               >
                 ✕

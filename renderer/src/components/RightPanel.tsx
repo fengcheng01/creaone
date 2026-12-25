@@ -1952,6 +1952,8 @@ export const RightPanel: React.FC = () => {
                           type="button"
                           className="btn btn-danger studio-btn-sm"
                           disabled={submittingMiniGate}
+                          aria-label="拒绝并终止"
+                          title="拒绝并终止"
                           onClick={() => void handleMiniGateDecision("reject")}
                         >
                           ✕
@@ -2110,7 +2112,7 @@ export const RightPanel: React.FC = () => {
                   ? "⚠ 检测到 Worktree 合并文件冲突 (40901)"
                   : "⚠ 检测到文件外部修改冲突 (40901)"}
               </strong>
-              <button type="button" className="icon-btn" onClick={() => setConflictAction(null)}>
+              <button type="button" className="icon-btn" aria-label="关闭" title="关闭" onClick={() => setConflictAction(null)}>
                 ✕
               </button>
             </div>

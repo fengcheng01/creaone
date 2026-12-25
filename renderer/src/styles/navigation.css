@@ -188,6 +188,8 @@ html[data-theme="dark"] .main-stage {
   background: color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 .sidebar-top-row .new-chat-btn {
+  display: inline-flex;
+  align-items: center;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -200,6 +202,7 @@ html[data-theme="dark"] .main-stage {
   box-shadow: var(--shadow-sm);
   transition: background-color 130ms var(--ease), transform 90ms var(--ease);
 }
+.sidebar-top-row .new-chat-btn svg { color: currentColor; }
 html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   background: #eef2fc;
   color: #0f131d;
@@ -224,7 +227,7 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   letter-spacing: 0.4px;
   color: var(--text-muted);
 }
-.new-chat-btn, .search-box, .sidebar-settings-link {
+.search-box, .sidebar-settings-link {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -234,33 +237,6 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   flex: none;
   color: var(--text-secondary);
 }
-.sidebar-primary-split {
-  display: flex;
-  align-items: stretch;
-  height: 36px;
-  flex: none;
-  border-radius: 8px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-sm);
-  overflow: hidden;
-  transition: border-color 140ms var(--ease);
-}
-.sidebar-primary-split:hover { border-color: var(--border-strong); }
-.new-chat-btn {
-  flex: 1;
-  min-width: 0;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  color: var(--text-primary);
-  box-shadow: none;
-  font-weight: 550;
-  transition: background-color 130ms var(--ease), transform 80ms var(--ease);
-}
-.new-chat-btn svg { color: var(--accent); }
-.new-chat-btn:hover:not(:disabled) { background: var(--bg-hover); }
-.new-chat-btn:active:not(:disabled) { transform: scale(0.985); }
 .sidebar-import-btn {
   display: inline-flex;
   align-items: center;
@@ -287,11 +263,13 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   border: none;
   background: transparent;
   padding: 0;
+  color: var(--text-primary);
   appearance: none;
   -webkit-appearance: none;
   box-shadow: none;
 }
-.search-box input::placeholder { color: var(--text-secondary); }
+.search-box input::placeholder { color: var(--text-muted); }
+.search-box button:hover { background: var(--bg-hover); color: var(--text-primary); }
 .search-box input:focus-visible { outline: none; }
 .search-box:focus-within { background: var(--bg-elevated); box-shadow: inset 0 0 0 1px var(--accent); }
 .nav-group-title {
@@ -419,7 +397,7 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
 .group-collapse:disabled { visibility: hidden; }
 .session-group-head.active .group-name { color: var(--text-primary); }
 .session-group-head.active .group-name svg { color: var(--accent); }
-.sidebar :is(.nav-group-title button, .session-group-head, .group-add-btn, .group-collapse, .group-drag-handle, .session-group-expand-btn, .tiny-pin-btn, .tiny-edit-btn, .sidebar-settings-link, .session-item, .search-box:not(:focus-within)):hover {
+.sidebar :is(.nav-group-title button, .session-group-head, .group-add-btn, .group-collapse, .group-drag-handle, .session-group-expand-btn, .tiny-pin-btn, .tiny-edit-btn, .sidebar-settings-link, .session-item):hover {
   background-color: var(--bg-hover);
 }
 .group-drag-handle {
@@ -454,8 +432,9 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   align-items: center;
   position: absolute;
   right: 4px;
-  top: 0;
-  bottom: 0;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 0 7px 7px 0;
   padding-left: 22px;
   background: linear-gradient(90deg, transparent 0%, var(--bg-shell) 38%);
   color: var(--text-secondary);
@@ -463,6 +442,9 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   transform: translateX(4px);
   pointer-events: none;
   transition: opacity 150ms var(--ease), transform 150ms var(--ease);
+}
+.session-item-wrap:hover:not(:has(.session-item.active)) .session-item-actions {
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--text-primary) 5%, var(--bg-shell)) 42%);
 }
 .session-group-head:is(:hover, :focus-within) .tiny-del-btn,
 .session-item-wrap:hover .session-item-actions,
@@ -551,6 +533,7 @@ html[data-theme="dark"] .session-item-wrap:has(.session-item.active) .session-it
   background: var(--bg-elevated);
   border: 1px solid var(--accent);
   border-radius: 5px;
+  color: var(--text-primary);
 }
 .sidebar-footer {
   padding-top: 8px;

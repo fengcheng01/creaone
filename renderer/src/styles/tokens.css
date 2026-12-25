@@ -29,6 +29,10 @@
   --amber-soft: rgba(194, 120, 18, 0.12);
   --red: #c93b30;
   --red-soft: rgba(201, 59, 48, 0.11);
+  /* 实心语义底上的前景色（保证亮/暗模式 WCAG 对比度） */
+  --on-accent: #ffffff;
+  --on-green: #ffffff;
+  --on-red: #ffffff;
 
   /* 阴影层次 */
   --shadow-sm: 0 1px 2px rgba(24, 23, 21, 0.05);
@@ -70,6 +74,10 @@ html[data-theme="dark"] {
   --amber-soft: rgba(231, 170, 76, 0.14);
   --red: #ef6a67;
   --red-soft: rgba(239, 106, 103, 0.14);
+  /* 暗色高亮度实心底使用深色文字 */
+  --on-accent: #0e1426;
+  --on-green: #07261a;
+  --on-red: #240909;
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.30);
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.44);
   --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.66);

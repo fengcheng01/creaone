@@ -1125,7 +1125,7 @@ export const Sidebar: React.FC = () => {
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <strong>新建工作空间</strong>
-              <button type="button" className="icon-btn" onClick={() => setSpaceModalOpen(false)}>
+              <button type="button" className="icon-btn" aria-label="关闭" title="关闭" onClick={() => setSpaceModalOpen(false)}>
                 ✕
               </button>
             </div>
