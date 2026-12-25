@@ -6,6 +6,8 @@
  * Tab 4：Electron 内置双会话 CDP 工作浏览器（work / ephemeral 隔离）与人工接管面板
  */
 
+import { WorkflowIcon } from "./ui/WorkflowIcon";
+import { ArrowDown, ArrowUp, ArrowUpDown, Download } from "lucide-react";
 import { Select } from "./ui/Select";
 import { implementationGroups, remainingRevisions } from "../../../common/workflow-routing";
 
@@ -20,7 +22,7 @@ import type {
 } from "../types/contract";
 import { draftSubmittedLabel } from "../utils/taskDraft";
 import {
-  compareCells, formatCellText, matchesRow, resolveChartSpec, tableNumericColumns, tablePageSize,
+  compareCells, formatCellText, matchesRow, toFiniteNumber, resolveChartSpec, tableNumericColumns, tablePageSize,
   type TableChartRange, type TableChartType, type TablePage
 } from "../../../common/table-view";
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
@@ -1077,7 +1079,7 @@ export const RightPanel: React.FC = () => {
 
           {/* Tab 2: 表格与图表（真实数据表 + ECharts 图表 + 导出 .xlsx） */}
           {rightTab === "table" && (
-            <div className="panel-card anim-in">
+            <div className="panel-card result-panel anim-in">
               <div className="panel-title">
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {activeTable?.title ?? "表格与图表预览"}
@@ -1085,12 +1087,12 @@ export const RightPanel: React.FC = () => {
                 {activeTable && (
                   <button
                     type="button"
-                    className="btn btn-accent"
-                    style={{ padding: "3px 9px", fontSize: 11 }}
+                    className="btn result-export"
+                    title="导出 Excel (.xlsx)"
                     disabled={exportingExcel || !activeSession || !!tablePage.status || !!tablePage.preview}
                     onClick={() => void handleExportExcel()}
                   >
-                    {exportingExcel ? "导出中…" : "导出 .xlsx"}
+                    <Download size={16} />{exportingExcel ? "导出中…" : "导出 Excel"}
                   </button>
                 )}
               </div>
@@ -1157,15 +1159,14 @@ export const RightPanel: React.FC = () => {
                     <input
                       type="text"
                       className="form-input"
-                      style={{ flex: 1, padding: "4px 8px", fontSize: 11.5 }}
                       value={tableSearch}
                       onChange={(e) => {
                         setTableSearch(e.target.value);
                         setFullChartKey(null);
                       }}
-                      placeholder="搜索表格单元格内容…"
+                      placeholder="搜索表格" aria-label="搜索表格单元格内容"
                     />
-                    <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                    <span>
                       {tablePage.status || tablePage.preview ? "…" : remote?.indices.length ?? localRows.length}/{activeTable.rowCount ?? activeTable.rows.length} 行
                     </span>
                   </div>
@@ -1179,7 +1180,8 @@ export const RightPanel: React.FC = () => {
                           {activeTable.columns.map((col) => {
                             const isSorted = sortState?.column === col;
                             return (
-                              <th key={col}>
+                              <th key={col} className={numericSet.has(col) ? "num" : undefined}
+                                aria-sort={isSorted ? (sortState.dir === "asc" ? "ascending" : "descending") : undefined}>
                                 <button
                                   type="button"
                                   className="table-sort-btn"
@@ -1188,7 +1190,7 @@ export const RightPanel: React.FC = () => {
                                 >
                                   <span>{col}</span>
                                   <span className="sort-ind">
-                                    {isSorted ? (sortState.dir === "asc" ? "↑" : "↓") : "⇅"}
+                                    {!isSorted ? <ArrowUpDown size={13} /> : sortState.dir === "asc" ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
                                   </span>
                                 </button>
                               </th>
@@ -1208,7 +1210,7 @@ export const RightPanel: React.FC = () => {
                             <tr key={rIdx}>
                               {activeTable.columns.map((col) => {
                                 const val = row[col];
-                                const isNum = typeof val === "number";
+                                const isNum = numericSet.has(col) && toFiniteNumber(val) !== null;
                                 return (
                                   <td
                                     key={col}
@@ -1232,25 +1234,25 @@ export const RightPanel: React.FC = () => {
 
           {/* Tab 3: 评审清单（高危/中危/边界/测试分组 + 勾选进度 + 手动追加 + 导出 Word） */}
           {rightTab === "review" && (
-            <div className="panel-card anim-in">
+            <div className="panel-card result-panel anim-in">
               <div className="panel-title">
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {activeReview ? activeReview.title : "需求评审复核清单"}
                 </span>
                 <button
                   type="button"
-                  className="btn btn-accent"
-                  style={{ padding: "3px 9px", fontSize: 11 }}
+                  className="btn result-export"
+                  title="导出 Word (.docx)"
                   disabled={!activeReview || exportingWord || savingReview || !activeSession}
                   onClick={() => void handleExportWord()}
                 >
-                  {exportingWord ? "导出中…" : "导出 Word (.docx)"}
+                  <Download size={16} />{exportingWord ? "导出中…" : "导出 Word"}
                 </button>
               </div>
 
               {activeReview && (
                 <p style={{ color: "var(--text-secondary)", fontSize: 12, marginBottom: 8 }}>
-                  {savingReview ? "正在保存…" : "勾选和补充项自动保存到当前会话"}
+                  {savingReview ? "正在保存…" : "更改自动保存到当前会话"}
                 </p>
               )}
               {reviewChecklists.length > 1 && (
@@ -1286,9 +1288,7 @@ export const RightPanel: React.FC = () => {
                   <div className="review-progress-wrap">
                     <div className="review-progress-meta">
                       <span>复核进度</span>
-                      <span style={{ fontFamily: "var(--font-mono)" }}>
-                        {reviewStats.done} / {reviewStats.total} ({reviewStats.percent}%)
-                      </span>
+                      <span>已完成 {reviewStats.done} / {reviewStats.total} · {reviewStats.percent}%</span>
                     </div>
                     <div className="review-progress-track">
                       <div
@@ -1323,12 +1323,12 @@ export const RightPanel: React.FC = () => {
                 </Select>
                 <input
                   className="form-input"
-                  style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}
+                  aria-label="补充检查项"
                   value={newItemText}
                   maxLength={16000}
                   disabled={!activeSession || savingReview}
                   onChange={(e) => setNewItemText(e.target.value)}
-                  placeholder={activeSession ? "补充人工复核条目或边界条件..." : "请先创建或选择会话"}
+                  placeholder={activeSession ? "补充检查项" : "请先创建或选择会话"}
                 />
                 <button type="submit" disabled={!activeSession || savingReview || !newItemText.trim()} className="btn btn-subtle" style={{ padding: "5px 10px" }}>
                   添加
@@ -1345,7 +1345,7 @@ export const RightPanel: React.FC = () => {
                           <span className={`review-level-badge ${REVIEW_LEVEL_CLASS[grp.level]}`}>
                             {grp.level}
                           </span>
-                          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
+                          <span className="review-count">
                             {grpDone}/{grp.items.length}
                           </span>
                         </div>
@@ -1357,7 +1357,6 @@ export const RightPanel: React.FC = () => {
                                 checked={item.done}
                                 disabled={savingReview}
                                 onChange={() => toggleReviewItem(safeReviewIdx, item.id)}
-                                style={{ marginTop: 3, accentColor: "var(--accent)" }}
                               />
                               <span className={`review-item-text ${item.done ? "done" : ""}`}>
                                 {item.text}
@@ -1887,7 +1886,7 @@ export const RightPanel: React.FC = () => {
                         title="点击放大至全屏指挥台查看该节点详情与三泳道轨迹"
                       >
                         <div className="mini-node-left">
-                          <span>{node.icon}</span>
+                          <span><WorkflowIcon role={node.role} /></span>
                           <strong>{node.title}</strong>
                         </div>
                         <div className="mini-node-right">

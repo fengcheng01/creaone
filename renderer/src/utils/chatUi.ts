@@ -5,6 +5,17 @@
 
 import type { ApprovalCardItem, ChatEntry, SubagentTraceItem, ToolTraceItem } from "../types/contract.ts";
 
+/** 只取本轮终态时间。流式回复及未记录结束事件的历史消息不推算时间。 */
+export function replyEndTime({ endedAt, isStreaming }: Pick<ChatEntry, "endedAt" | "isStreaming">) {
+  if (isStreaming || !endedAt) return null;
+  const date = new Date(endedAt);
+  if (!Number.isFinite(date.getTime())) return null;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  return { clock, label: `回复结束于 ${day} ${clock}:${pad(date.getSeconds())}` };
+}
+
 /** 已处理审批的分项计数 */
 export interface ApprovalResolvedCounts {
   allowOnce: number;

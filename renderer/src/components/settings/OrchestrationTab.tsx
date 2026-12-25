@@ -4,6 +4,7 @@
  * 调节闭环门禁/Worktree/熔断策略与最大审测轮次，并支持同步注入日常对话 Master 提示词。
  */
 
+import { WorkflowIcon } from "../ui/WorkflowIcon";
 import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -531,7 +532,7 @@ export const OrchestrationTab: React.FC = () => {
             <div key={roleId} className="ext-card orch-role-card">
               <div className="ext-top">
                 <div className="orch-role-title-wrap">
-                  <span className="orch-role-icon">{roleMeta.icon}</span>
+                  <span className="orch-role-icon"><WorkflowIcon role={roleId} /></span>
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <strong>{roleMeta.label}</strong>

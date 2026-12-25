@@ -5,6 +5,7 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
+import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
@@ -260,6 +261,17 @@ function createReplyQuoteId(): string {
     return `quote-${globalThis.crypto.randomUUID()}`;
   }
   return `quote-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function WorkspaceTitle({ name }: { name: string }) {
+  // 项目名截断时保留末尾的分支或版本标识。
+  const chars = Array.from(name);
+  const split = Math.max(1, chars.length - 5);
+  return (
+    <span className="welcome-workspace" title={name} tabIndex={0}>
+      <span>{chars.slice(0, split).join("")}</span>{chars.slice(split).join("")}
+    </span>
+  );
 }
 
 const projectStarters = [
@@ -2057,7 +2069,12 @@ export const ChatStage: React.FC = () => {
         ) : empty ? (
           welcome && (
             <div className="empty-stage anim-in">
-              <h1>今天想完成什么？</h1>
+              <h1>
+                {activeWorkspace?.name && (
+                  <>在 <WorkspaceTitle name={activeWorkspace.name} /> </>
+                )}
+                开始新对话
+              </h1>
               {needsModel && (
                 <div className="welcome-model-setup" role="status">
                   <span className="welcome-model-setup-icon" aria-hidden="true">
@@ -2508,7 +2525,7 @@ export const ChatStage: React.FC = () => {
                   return (
                     <div key={`${item.role}-${item.harnessId}`} className="orch-preflight-missing-item">
                       <span className="orch-preflight-role">
-                        {roleMeta.icon} {roleMeta.label}
+                        <WorkflowIcon role={item.role} /> {roleMeta.label}
                       </span>
                       <span className="source-tag">{item.name || item.harnessId}</span>
                       <span className="orch-preflight-reason">{item.reason}</span>
@@ -2790,7 +2807,7 @@ export const ChatStage: React.FC = () => {
                       : guideShortcutLabel
                         ? `当前引擎不支持中途引导；按 Enter 或 ${guideShortcutLabel} 加入下一轮队列…`
                         : "当前引擎不支持中途引导；按 Enter 加入下一轮队列…"
-                  : "描述任务，拖入文件，或输入 / 使用命令"
+                  : "输入任务，拖入文件，或按 / 选择命令"
               }
             />
           </div>
@@ -3777,7 +3794,7 @@ export const ChatStage: React.FC = () => {
                 handleInputChange(text);
                 textareaRef.current?.focus();
               }}>
-                <Icon size={15} />{title}
+                <Icon size={16} />{title}
               </button>
             ))}
           </div>

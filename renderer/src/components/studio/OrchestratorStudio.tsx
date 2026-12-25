@@ -6,6 +6,7 @@
  * - 右栏：属性检查器（双向同步编排配置）与三泳道轨迹 / 实时输出 / Diff & Checkpoint 回滚抽屉
  */
 
+import { WorkflowIcon } from "../ui/WorkflowIcon";
 import { Select } from "../ui/Select";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UsageBadge } from "../UsageBadge";
@@ -909,16 +910,20 @@ export const OrchestratorStudio: React.FC = () => {
           {studioMode === "runtime" && observedRun && <UsageBadge turnId={observedRun.turnId} />}
           {studioMode === "design" ? (
             <>
-              <button type="button" className="btn btn-subtle studio-btn-sm" disabled={savingGraph}
+              <button type="button" className="btn btn-accent studio-btn-sm" disabled={savingGraph}
                 onClick={() => setRulesOpen(true)}>执行规则与试运行</button>
-              <button
-                type="button"
-                className={`btn ${isDirty ? "btn-accent" : "btn-subtle"} studio-btn-sm`}
-                disabled={savingGraph || !isDirty}
-                onClick={() => void persistDraftGraph(draftGraph, false)}
-              >
-                {savingGraph ? "保存中…" : isDirty ? "保存并同步" : "已同步"}
-              </button>
+              {isDirty || savingGraph ? (
+                <button
+                  type="button"
+                  className="btn btn-subtle studio-btn-sm"
+                  disabled={savingGraph || !isDirty}
+                  onClick={() => void persistDraftGraph(draftGraph, false)}
+                >
+                  {savingGraph ? "保存中…" : "保存并同步"}
+                </button>
+              ) : (
+                <span className="studio-sync-status" role="status">已同步</span>
+              )}
               <button
                 type="button"
                 className="btn btn-subtle studio-btn-sm"
@@ -1108,7 +1113,7 @@ export const OrchestratorStudio: React.FC = () => {
                       className="studio-palette-btn"
                       onClick={() => handleAddNode("role")}
                     >
-                      <span style={{ fontSize: 16 }}>🤖</span>
+                      <WorkflowIcon role="custom" />
                       <div>
                         <strong>+ Agent 角色节点</strong>
                         <span>绑定异构引擎与独立工具权限</span>
@@ -1119,7 +1124,7 @@ export const OrchestratorStudio: React.FC = () => {
                       className="studio-palette-btn"
                       onClick={() => handleAddNode("gate")}
                     >
-                      <span style={{ fontSize: 16 }}>🛡️</span>
+                      <WorkflowIcon role="gate" />
                       <div>
                         <strong>+ 门禁 / 审测节点</strong>
                         <span>配置人工确认与失败回跳</span>
@@ -1130,7 +1135,7 @@ export const OrchestratorStudio: React.FC = () => {
                       className="studio-palette-btn"
                       onClick={() => handleAddNode("merge")}
                     >
-                      <span style={{ fontSize: 16 }}>🌿</span>
+                      <WorkflowIcon role="merge" />
                       <div>
                         <strong>+ Worktree 合并点</strong>
                         <span>自动合并并留存 Checkpoint</span>
@@ -1583,7 +1588,7 @@ export const OrchestratorStudio: React.FC = () => {
                   >
                     <span className="dot" style={{ background: dotColor }} />
                     <strong>
-                      {node.icon} {node.title}
+                      <WorkflowIcon role={node.role} /> {node.title}
                     </strong>
                     {showActivity && (
                       <span className="studio-monitor-chip-activity">{visual.subtitle}</span>

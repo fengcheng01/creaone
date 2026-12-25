@@ -11,15 +11,6 @@ import {
   History, Search, Settings2, Trash2, UserRound, X
 } from "lucide-react";
 
-const WORKSPACE_DOT_COLORS = ["#8b95ff", "#38c990", "#e7aa4c", "#65b8e8", "#c084fc", "#f472b6"];
-
-function workspaceDotColor(id: string): string {
-  let hash = 0;
-  for (let i = 0; i < id.length; i += 1) {
-    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
-  }
-  return WORKSPACE_DOT_COLORS[hash % WORKSPACE_DOT_COLORS.length];
-}
 import { TaskButton, SessionStatus } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
@@ -900,7 +891,7 @@ export const Sidebar: React.FC = () => {
                       void selectWorkspace(ws.id);
                     }}>
                     {ws.kind === "coding"
-                      ? <span className="workspace-color-dot" style={{ background: workspaceDotColor(ws.id) }} aria-hidden="true" />
+                      ? <Folder size={15} aria-hidden="true" />
                       : <UserRound size={14} />}
                     <span>{ws.name}</span>
                   </button>

@@ -4,6 +4,7 @@
  * 节点拖拽定位、空白画布平移、滚轮缩放、端口连线以及运行态脉冲/内联审批交互
  */
 
+import { WorkflowIcon } from "../ui/WorkflowIcon";
 import { remainingRevisions } from "../../../../common/workflow-routing";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -14,6 +15,7 @@ import type {
   WorkflowRun
 } from "../../types/contract";
 import {
+  GRAPH_NODE_HEIGHT,
   fitWorkflowViewport,
   buildGraphEdgePath,
   collectWorkflowFlowTokens,
@@ -656,7 +658,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             }}
           >
             <div className="studio-worktree-pod-header">
-              <span>🌿 前后端实现</span>
+              <span>前后端实现</span>
               <span style={{ opacity: 0.78, fontWeight: 500 }}>依赖顺序见执行规则</span>
             </div>
           </div>
@@ -697,17 +699,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               orient="auto-start-reverse"
             >
               <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--amber)" />
-            </marker>
-            <marker
-              id="studio-arrow-done"
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--green)" />
             </marker>
             <marker
               id="studio-arrow-runtime-done"
@@ -779,17 +770,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                     : isDoneFlow
                       ? "url(#studio-arrow-runtime-done)"
                       : "url(#studio-arrow-normal)"
-              : edge.kind === "loop"
-                ? "url(#studio-arrow-loop)"
-                : isActiveFlow || isSelected
-                  ? "url(#studio-arrow-active)"
-                  : isDoneFlow
-                    ? "url(#studio-arrow-done)"
-                    : "url(#studio-arrow-normal)";
+              : isSelected
+                ? "url(#studio-arrow-active)"
+                : edge.kind === "loop"
+                  ? "url(#studio-arrow-loop)"
+                  : "url(#studio-arrow-normal)";
 
             const labelW = Math.max(54, edge.label.length * 9 + 18);
-            const loopLabel =
-              edge.kind === "loop" && (mode === "design" || isLoopFlow);
+            const loopLabel = edge.kind === "loop" && isLoopFlow;
             const edgeLabelTone = [
               loopLabel ? "loop" : "",
               isWaitingFlow ? "waiting" : ""
@@ -881,7 +869,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               key={node.id}
               data-node-id={node.id}
               className={`studio-node-card ${isSelected ? "selected" : ""} ${stateClass} ${isWaitingApproval ? "waiting-approval" : ""}`}
-              style={{ left: node.x, top: node.y }}
+              style={{ left: node.x, top: node.y, minHeight: isDesign ? GRAPH_NODE_HEIGHT : undefined }}
               role={showInlineGateActions ? "group" : "button"}
               tabIndex={0}
               aria-pressed={showInlineGateActions ? undefined : isSelected}
@@ -918,8 +906,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 onMoveNode(node.id, node.x + delta[0], node.y + delta[1], true);
               }}
             >
-              <div className="studio-node-stripe" style={{ background: engMeta.color }} />
-
               {isDesign && onConnectNodes && (
                 <>
                   <div
@@ -939,7 +925,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
               <div className="studio-node-header" data-drag-handle={node.id}>
                 <div className="studio-node-title-wrap">
-                  <span className="studio-node-icon">{node.icon || "🤖"}</span>
+                  <span className="studio-node-icon"><WorkflowIcon role={node.role} size={20} /></span>
                   <span className="studio-node-title" title={node.title}>
                     {node.title}
                   </span>
@@ -953,11 +939,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 {isDesign ? (
                   <>
                     <div className="studio-node-engine-row">
-                      <span
-                        className="studio-engine-badge"
-                        style={{ background: engMeta.softBg, color: engMeta.color }}
-                      >
-                        <i style={{ background: engMeta.color }} />
+                      <span className="studio-engine-badge" title={engMeta.name}>
                         {engMeta.shortLabel}
                       </span>
                       <span className="studio-model-tag" title={node.modelId || "默认模型"}>

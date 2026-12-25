@@ -2,6 +2,7 @@
  * 设置中心 Tab 2：模型供应商配置、拉取最新模型列表、Magpie 本地路由管理与钥匙串安全
  */
 
+import { Circle, CircleAlert, CircleCheck, Folder, ShieldCheck, ShieldX } from "lucide-react";
 import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useState } from "react";
 import type {
@@ -23,8 +24,7 @@ import {
   DEFAULT_PERMISSION_MODE_OPTIONS,
   FORCE_CONFIRM_GUARDRAILS,
   HARD_DENY_GUARDRAILS,
-  normalizeDefaultPermissionMode,
-  resolvePermissionModeMeta
+  normalizeDefaultPermissionMode
 } from "../../utils/permissions";
 import { DEFAULT_TRAY_LOW_MEMORY } from "../../types/contract";
 import {
@@ -813,18 +813,18 @@ export const ModelsSecurityTab: React.FC = () => {
       <div className="ext-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>新会话默认 Agent</strong>
+            <strong>默认引擎</strong>
             <span className="source-tag builtin">
-              当前将使用：{resolvedDefaultHarnessLabel}
+              当前使用 {resolvedDefaultHarnessLabel}
             </span>
           </div>
           <span className="source-tag">{savingDefaultHarness ? "保存中…" : "新对话生效"}</span>
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55, marginBottom: 10 }}>
-          新建对话和从空白空间发起任务时使用。自动选择会优先使用已就绪的外部 Agent，没有可用外部 Agent 时才回退内置。
-        </div>
+        <p className="preference-help">
+          新对话和空白空间发起的任务使用此引擎。自动选择或指定引擎不可用时，优先使用已就绪的外部 Agent，否则使用内置引擎。
+        </p>
         <label className="form-field" style={{ maxWidth: 420 }}>
-          <span className="form-label">默认执行引擎</span>
+          <span className="form-label">新会话使用</span>
           <Select
             className="form-input"
             value={currentDefaultHarness}
@@ -847,37 +847,31 @@ export const ModelsSecurityTab: React.FC = () => {
       {/* 顶部：默认会话权限模式与分级安全护栏 */}
       <div className="ext-card security-guardrail-card">
         <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>新会话默认权限</strong>
-            <span className="source-tag builtin">
-              当前默认：{resolvePermissionModeMeta(currentDefaultPermission).shortLabel}
-            </span>
-          </div>
-          <span className="risk-pill ok">命令与路径安全护栏已启用</span>
+          <strong>新会话权限</strong>
+          <span className="risk-pill ok" role="status">{savingDefaultPerm ? "正在保存权限…" : "命令与路径安全护栏已启用"}</span>
         </div>
 
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          出厂默认是「标准审批」。新会话会沿用这里的选择；只有显式选择「完整访问」才会默认放行常规操作，绝对红线仍直接拒绝。已存在的会话保持各自当前权限，升级后沿用原有完整访问语义，无需重新授权。
-        </div>
+        <p className="preference-help">
+          出厂默认是「标准审批」。仅显式选择才会启用「完整访问」。已存在的会话保持各自当前权限，升级后原授权继续生效。所有模式均拒绝触及绝对红线的操作。
+        </p>
 
-        <div className="default-perm-options">
+        <div className="default-perm-options" role="group" aria-label="新会话默认权限">
           {DEFAULT_PERMISSION_MODE_OPTIONS.map((opt) => {
             const active = currentDefaultPermission === opt.id;
+            const Icon = opt.id === "full" ? CircleAlert : opt.id === "workspace" ? Folder : ShieldCheck;
             return (
               <button
                 key={opt.id}
                 type="button"
                 disabled={savingDefaultPerm}
+                aria-pressed={active}
                 className={`default-perm-card ${active ? "active" : ""}`}
                 onClick={() => void handleSelectDefaultPermission(opt.id)}
               >
                 <div className="default-perm-head">
-                  <span>
-                    {opt.icon} {opt.label}
-                  </span>
-                  <span className={`source-tag ${active ? "builtin" : ""}`}>
-                    {active ? "当前默认" : "切换默认"}
-                  </span>
+                  <span><Icon size={16} />{opt.label}</span>
+                  {opt.id === "full" && <small>{opt.badge}</small>}
+                  {active ? <CircleCheck size={16} /> : <Circle size={16} />}
                 </div>
                 <div className="default-perm-desc">{opt.description}</div>
               </button>
@@ -896,7 +890,7 @@ export const ModelsSecurityTab: React.FC = () => {
           </summary>
           <div className="security-guardrail-grid">
             <div className="guardrail-box deny">
-              <div className="guardrail-box-title">⛔ 绝对红线（全模式硬拒绝 40301）</div>
+              <div className="guardrail-box-title"><ShieldX size={16} /> 绝对红线（全模式硬拒绝 40301）</div>
               <ul>
                 {HARD_DENY_GUARDRAILS.map((item) => (
                   <li key={item}>{item}</li>
@@ -904,7 +898,7 @@ export const ModelsSecurityTab: React.FC = () => {
               </ul>
             </div>
             <div className="guardrail-box confirm">
-              <div className="guardrail-box-title">⚠ 次高危操作（标准/工作区强制二次确认，禁止本会话放行）</div>
+              <div className="guardrail-box-title"><CircleAlert size={16} /> 次高危操作（标准/工作区强制二次确认，禁止本会话放行）</div>
               <ul>
                 {FORCE_CONFIRM_GUARDRAILS.map((item) => (
                   <li key={item}>{item}</li>
@@ -919,18 +913,16 @@ export const ModelsSecurityTab: React.FC = () => {
       <div className="ext-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>后台预生成会话摘要（实验）</strong>
+            <strong>后台生成摘要（实验）</strong>
             <span className="source-tag builtin">
               {backgroundSummaryEnabled ? "已开启" : "默认关闭"}
             </span>
           </div>
           <span className="source-tag">{savingBackgroundSummary ? "保存中…" : "仅内置引擎"}</span>
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          仅在 CreaOne 内置引擎生效：轮次结束后用后台模型名额预先整理已结束的旧对话，真正需要压缩上下文时可直接复用，
-          从而不把摘要模型的往返时间算进本轮首个字的等待。外部 Agent（Claude Code、Codex、Pi、OMP）的原生压缩行为不受影响。
-          摘要绑定会话、历史游标与模型连接，任一项变化即作废；生成失败或取消时回退到原有同步压缩。
-        </div>
+        <p className="preference-help">
+          每轮结束后，内置引擎会在后台调用模型整理旧对话，供压缩上下文时复用。会话、历史游标或模型连接变化时摘要失效。生成失败或取消时仍按原方式压缩。外部 Agent 不受影响。
+        </p>
         <label className="about-checkbox-row" style={{ marginTop: 10 }}>
           <input
             type="checkbox"

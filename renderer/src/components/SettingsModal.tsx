@@ -73,7 +73,7 @@ export const SettingsModal: React.FC = () => {
       <div className={`modal-shell${settingsTab === "harnesses" ? " is-harness-settings" : ""}`}>
         {/* 左侧导航 Tab */}
         <nav className="modal-nav" aria-label="设置分类">
-          <h2 id="settings-title" className="modal-nav-title">CreaOne 设置中心</h2>
+          <h2 id="settings-title" className="modal-nav-title">设置</h2>
           {MODAL_TABS.map((tab) => (
             <button
               key={tab.id}
@@ -99,7 +99,7 @@ export const SettingsModal: React.FC = () => {
             </button>
           </div>
 
-          <div className="modal-body" key={settingsTab}>
+          <div className="modal-body" data-tab={settingsTab} key={settingsTab}>
             {settingsTab === "plugins" && <PluginsSkillsTab />}
             {(settingsTab === "models" || settingsTab === "preferences") && <ModelsSecurityTab />}
             {settingsTab === "shortcuts" && <ShortcutsTab />}

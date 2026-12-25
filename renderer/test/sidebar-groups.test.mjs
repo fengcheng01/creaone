@@ -282,10 +282,10 @@ test("侧栏与 Store 正确接入会话置顶分区、乐观切换与失败回�
 
 test("侧边栏顶部新增会话按钮在亮暗模式下图标跟随前景色且无旧规则冲突", () => {
   const css = read("../src/styles/navigation.css");
-  // 亮色态按钮使用主题强调色底配白色图标
-  assert.match(css, /\.sidebar-top-row\s+\.new-chat-btn\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*background:\s*var\(--accent\);[^}]*color:\s*#ffffff;/s);
-  // 暗色态按钮使用浅底配深色图标
-  assert.match(css, /html\[data-theme="dark"\]\s+\.sidebar-top-row\s+\.new-chat-btn\s*\{[^}]*background:\s*#eef2fc;[^}]*color:\s*#0f131d;/s);
+  // 亮色态按钮使用中性深底配浅色图标
+  assert.match(css, /\.sidebar-top-row\s+\.new-chat-btn\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--bg-panel\);/s);
+  // 暗色态按钮使用中性灰底配高对比度图标
+  assert.match(css, /html\[data-theme="dark"\]\s+\.sidebar-top-row\s+\.new-chat-btn\s*\{[^}]*background:\s*var\(--bg-muted\);[^}]*color:\s*var\(--text-primary\);/s);
   // 图标强制继承按钮前景色
   assert.match(css, /\.sidebar-top-row\s+\.new-chat-btn\s+svg\s*\{\s*color:\s*currentColor;\s*\}/);
   // 禁止残留会覆盖图标颜色或冲掉白天悬停底色的旧规则

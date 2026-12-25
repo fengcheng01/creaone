@@ -3,6 +3,7 @@
  * 支持内置插件启停、扫描本机已安装 SKILL.md、来源筛选、关键词检索及每条 Skill 独立启停控制
  */
 
+import { Zap } from "lucide-react";
 import { Select } from "../ui/Select";
 import React, { useMemo, useRef, useState } from "react";
 import {
@@ -235,7 +236,7 @@ export const PluginsSkillsTab: React.FC = () => {
             disabled={scanningSkills}
             onClick={() => void handleScanLocalSkills()}
           >
-            {scanningSkills ? "扫描中…" : "🔍 扫描本机 Skills"}
+            {scanningSkills ? "扫描中…" : "扫描本机 Skills"}
           </button>
           <button type="button" className="btn btn-accent" onClick={openNewSkillForm}>
             + 新建自定义 Skill
@@ -399,7 +400,7 @@ export const PluginsSkillsTab: React.FC = () => {
       {filteredSkills.length === 0 ? (
         <div className="phase-placeholder">
           {skills.length === 0
-            ? "暂无可用 Skill。可点击上方「🔍 扫描本机 Skills」自动发现本机安装的 SKILL.md，或新建自定义 Skill。"
+            ? "暂无可用 Skill。可点击上方「扫描本机 Skills」自动发现本机安装的 SKILL.md，或新建自定义 Skill。"
             : "当前筛选条件下无匹配的 Skill，请尝试切换来源标签或清空搜索词。"}
         </div>
       ) : (
@@ -412,7 +413,7 @@ export const PluginsSkillsTab: React.FC = () => {
             <div key={sk.id} className={`ext-card ${!sk.enabled ? "muted-card" : ""}`}>
               <div className="ext-top">
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-                  <strong>⚡ {sk.name}</strong>
+                  <strong><Zap size={15} aria-hidden="true" /> {sk.name}</strong>
                   <Select
                     className="mini-scene-select"
                     value={sk.scene}
@@ -478,7 +479,7 @@ export const PluginsSkillsTab: React.FC = () => {
 
               {sk.installPath && (
                 <div className="skill-path-line" title={sk.installPath}>
-                  📁 {sk.installPath}
+                  {sk.installPath}
                 </div>
               )}
 

@@ -1,3 +1,4 @@
+import { isolatedValue } from "../utils/chartDisplay";
 import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
@@ -93,7 +94,9 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
   const innerWidth = width - left - right;
   const innerHeight = height - top - bottom;
   const step = innerWidth / points.length;
-  const barWidth = Math.min(28, step * 0.38);
+  const barWidth = Math.min(16, step * 0.3);
+  const rates = points.map(point => point.successRate);
+  const active = Math.min(hovered ?? focused ?? points.length - 1, points.length - 1);
   const maxDuration = Math.max(1, ...points.map(point => point.medianMs ?? 0));
   const x = (index: number) => left + step * (index + 0.5);
   const durationY = (value: number) => height - bottom - value / maxDuration * innerHeight;
@@ -104,8 +107,8 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
   return (
     <section className="task-trend" aria-label="执行效率趋势">
       <div className="task-trend-head">
-        <strong>执行效率趋势</strong>
-        <span>折线为成功率 · 柱高为耗时中位数 · 横轴为区间起点</span>
+        <strong>执行趋势</strong>
+        <span><i aria-hidden="true" />成功率 <b aria-hidden="true" />完成耗时中位数 · 横轴为区间起点</span>
       </div>
       <svg viewBox={`0 0 ${width} ${height}`} aria-hidden="true" onMouseLeave={() => setHovered(null)}>
         <line className="task-trend-guide" x1={left} x2={width - right}
@@ -114,18 +117,23 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
           <rect key={"bar-" + point.key} className="task-trend-bar"
             x={x(index) - barWidth / 2} width={barWidth}
             y={durationY(point.medianMs)} height={Math.max(2, height - bottom - durationY(point.medianMs))}
-            rx={3}>
+            rx={4}>
             <title>{`${point.label}：${point.taskCount} 项，耗时中位数 ${formatStepTime(point.medianMs)}`}</title>
           </rect>
         ))}
         {points.slice(1).map((point, index) => {
           const previous = points[index];
           if (previous.successRate === null || point.successRate === null) return null;
-          return <line key={"line-" + point.key} className="task-trend-line"
-            x1={x(index)} x2={x(index + 1)}
-            y1={successY(previous.successRate)} y2={successY(point.successRate)} />;
+          const y1 = successY(previous.successRate), y2 = successY(point.successRate);
+          const mid = x(index) + step / 2;
+          return <path key={"line-" + point.key} className="task-trend-line"
+            d={`M ${x(index)} ${y1} C ${mid} ${y1} ${mid} ${y2} ${x(index + 1)} ${y2}`} />;
         })}
-        {points.map((point, index) => point.successRate === null ? null : (
+        {(hovered ?? focused) !== null && (
+          <line className="task-trend-guide vertical" x1={x(active)} x2={x(active)} y1={top} y2={height - bottom} />
+        )}
+        {points.map((point, index) => point.successRate === null ||
+          (index !== active && !isolatedValue(rates, index)) ? null : (
           <circle key={"dot-" + point.key} className="task-trend-dot"
             cx={x(index)} cy={successY(point.successRate)} r={3}>
             <title>{`${point.label}：成功率 ${Math.round(point.successRate)}%`}</title>
@@ -133,7 +141,7 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
         ))}
         {points.map((point, index) => (
           <rect key={point.key} x={left + step * index} width={step} height={height}
-            fill={index === (hovered ?? focused) ? "var(--accent-soft)" : "transparent"}
+            fill="transparent"
             onMouseEnter={() => setHovered(index)} />
         ))}
       </svg>
@@ -146,7 +154,7 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
           </li>
         ))}
       </ol>
-      <div className="task-trend-detail">{details[hovered ?? focused ?? (points.length - 1)]}</div>
+      <div className="task-trend-detail">{details[active]}</div>
     </section>
   );
 }
@@ -983,7 +991,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           {view === "history" && historySummary && (
             <div className="task-metrics task-history-metrics" aria-label="筛选结果历史任务效率">
               <span>已完成 / 任务数<strong>{historySummary.completed} / {historySummary.total}</strong></span>
-              <span title="取消的任务不计入成功率">成功率
+              <span className="task-success-rate" title="取消的任务不计入成功率">成功率
                 <strong>{historySummary.successRate === null ? "—" : `${Math.round(historySummary.successRate)}%`}</strong>
               </span>
               <span title={`按 ${historySummary.completed} 个已完成任务统计`}>完成耗时中位数
