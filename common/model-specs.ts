@@ -1,6 +1,6 @@
 export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
-export const MODEL_SPEC_LIBRARY_VERSION = '2026.12.25.2';
+export const MODEL_SPEC_LIBRARY_VERSION = '2026.12.25.3';
 export const OFFICIAL_MODEL_SPECS_VERIFIED_AT = '2026-12-25';
 
 export type ContextWindowSource = 'user' | 'discovered' | 'provider' | 'official' | 'fallback';
@@ -61,9 +61,14 @@ const modelSpecSeeds: readonly OfficialSpecSeed[] = [
     sourceUrl: 'https://developers.openai.com/api/docs/models.md',
   },
   {
-    ids: ['gpt-5.4', 'gpt-5.4-mini'],
+    ids: ['gpt-5.4'],
     provider: 'OpenAI', totalContextWindow: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000,
     sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-5.4.md',
+  },
+  {
+    ids: ['gpt-5.4-mini'],
+    provider: 'OpenAI', totalContextWindow: 400_000, maxInputTokens: 272_000, maxOutputTokens: 128_000,
+    sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-5.4-mini.md',
   },
   {
     ids: ['gpt-5.2'],
@@ -193,7 +198,7 @@ const providerHostFragments: Record<string, readonly string[]> = {
 function officialSpecFor(modelId: string, provider?: { name?: string; baseUrl?: string }) {
   const candidates = officialSpecsById.get(modelId);
   if (!candidates?.length) return undefined;
-  if (!provider) return candidates[0];
+  if (!provider) return candidates.length === 1 ? candidates[0] : undefined;
   let host = '';
   try { host = new URL(provider.baseUrl ?? '').hostname.toLowerCase(); } catch { /* 非法地址按名称匹配 */ }
   const name = (provider.name ?? '').toLowerCase();
@@ -203,7 +208,7 @@ function officialSpecFor(modelId: string, provider?: { name?: string; baseUrl?: 
     const fragments = providerHostFragments[knownName] ?? [];
     return fragments.some(fragment => host.includes(fragment));
   });
-  return matched ?? candidates[0];
+  return matched ?? (candidates.length === 1 ? candidates[0] : undefined);
 }
 
 export function normalizeContextWindowTokens(value: unknown): number | undefined {
@@ -283,8 +288,12 @@ function routingMembers(raw: Record<string, unknown>): Record<string, unknown>[]
   return members.length ? members : undefined;
 }
 
-function metadataCapacity(metadata: ModelConnectionMetadata) {
-  return metadata.totalContextWindow ?? metadata.maxInputTokens;
+function metadataInputCapacity(metadata: ModelConnectionMetadata) {
+  if (metadata.totalContextWindow !== undefined) {
+    const totalInput = inputCapacityForTotalWindow(metadata.totalContextWindow, metadata.maxOutputTokens);
+    return metadata.maxInputTokens !== undefined ? Math.min(totalInput, metadata.maxInputTokens) : totalInput;
+  }
+  return metadata.maxInputTokens;
 }
 
 export function parseDiscoveredModelMetadata(value: unknown): ModelConnectionMetadata {
@@ -329,16 +338,18 @@ export function parseDiscoveredModelMetadata(value: unknown): ModelConnectionMet
     if (guaranteed) {
       metadata.routingCapacityConfidence = 'verified';
     } else if (members) {
-      const capacities = members
-        .map(member => metadataCapacity(parseDiscoveredModelMetadata(member)))
-        .filter((item): item is number => item !== undefined);
-      if (capacities.length) {
-        const memberMinimum = Math.min(...capacities);
+      const parsedMembers = members.map(member => parseDiscoveredModelMetadata(member));
+      const memberInputs = parsedMembers.map(metadataInputCapacity);
+      const allMembersKnown = memberInputs.every((item): item is number => item !== undefined);
+      if (allMembersKnown && memberInputs.length) {
+        const gatewayInput = metadataInputCapacity(metadata);
+        const memberMinimum = Math.min(...memberInputs, gatewayInput ?? Number.POSITIVE_INFINITY);
         metadata.totalContextWindow = undefined;
         metadata.maxInputTokens = memberMinimum;
         metadata.routingCapacityConfidence = 'member-minimum';
-        metadata.routingMemberCount = capacities.length;
+        metadata.routingMemberCount = memberInputs.length;
       } else {
+        // 任一成员容量缺失时无法证明最小值安全；保留网关声明并标记未独立验证。
         metadata.routingCapacityConfidence = 'gateway-unverified';
       }
     } else {
@@ -380,6 +391,7 @@ function metadataFromInput(value: ResolveContextWindowInput['discovered']): Mode
 function effectiveInputLimit(
   tokens: number,
   budgetMode: ContextBudgetMode,
+  source: ContextWindowSource,
   metadata: ModelConnectionMetadata | undefined,
   official: OfficialModelSpec | undefined,
   defaultMaxOutputTokens: number | undefined,
@@ -387,7 +399,10 @@ function effectiveInputLimit(
   if (budgetMode === 'input') return tokens;
   const maxOutput = metadata?.maxOutputTokens ?? official?.maxOutputTokens ?? defaultMaxOutputTokens;
   const capacity = inputCapacityForTotalWindow(tokens, maxOutput);
-  const declaredInput = metadata?.maxInputTokens ?? official?.maxInputTokens;
+  // 只有同一优先级来源声明的输入限额才能约束有效预算；用户覆盖与供应商默认不再被低级规格或旧接口值压低。
+  const declaredInput = source === 'discovered'
+    ? metadata?.maxInputTokens
+    : source === 'official' ? official?.maxInputTokens : undefined;
   return Math.min(capacity, declaredInput ?? capacity);
 }
 
@@ -403,19 +418,25 @@ function resolution(
   extra: Partial<ContextWindowResolution> = {},
 ): ContextWindowResolution {
   const maxOutputTokens = metadata?.maxOutputTokens ?? official?.maxOutputTokens;
+  const declaredInput = source === 'discovered'
+    ? metadata?.maxInputTokens
+    : source === 'official' ? official?.maxInputTokens : undefined;
+  const totalContextWindow = budgetMode === 'total' && source !== 'fallback'
+    ? (source === 'discovered' ? metadata?.totalContextWindow : tokens)
+    : undefined;
   return {
     tokens,
     source,
     detail,
     budgetMode,
-    ...(metadata?.totalContextWindow !== undefined ? { totalContextWindow: metadata.totalContextWindow } : {}),
-    ...(metadata?.maxInputTokens !== undefined
-      ? { maxInputTokens: metadata.maxInputTokens }
-      : official?.maxInputTokens !== undefined ? { maxInputTokens: official.maxInputTokens } : {}),
+    ...(totalContextWindow !== undefined ? { totalContextWindow } : {}),
+    ...(declaredInput !== undefined ? { maxInputTokens: declaredInput } : {}),
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-    ...(metadata?.theoreticalMaxContextWindow !== undefined
+    ...(metadata?.theoreticalMaxContextWindow !== undefined && metadata.theoreticalMaxContextWindow >= tokens
       ? { theoreticalMaxContextWindow: metadata.theoreticalMaxContextWindow } : {}),
-    effectiveInputLimit: effectiveInputLimit(tokens, budgetMode, metadata, official, defaultMaxOutputTokens),
+    effectiveInputLimit: effectiveInputLimit(
+      tokens, budgetMode, source, metadata, official, defaultMaxOutputTokens,
+    ),
     estimated,
     ...(official?.verifiedAt ? { updatedAt: official.verifiedAt } : {}),
     ...(metadata?.routingCapacityConfidence ? { routingCapacityConfidence: metadata.routingCapacityConfidence } : {}),
@@ -426,7 +447,7 @@ function resolution(
 function routingNote(metadata: ModelConnectionMetadata | undefined) {
   if (metadata?.routingCapacityConfidence === 'gateway-unverified') return '；网关上报，路由容量未独立验证';
   if (metadata?.routingCapacityConfidence === 'member-minimum') {
-    return `；按 ${metadata.routingMemberCount ?? 0} 个可故障转移成员的最小容量`;
+    return `；按 ${metadata.routingMemberCount ?? 0} 个可故障转移成员的最小有效输入预算`;
   }
   if (metadata?.routingCapacityConfidence === 'verified') return '；网关声明按请求长度选择可用上游';
   return '';

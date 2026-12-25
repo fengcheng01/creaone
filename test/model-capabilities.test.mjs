@@ -11,6 +11,7 @@ import {
 } from '../common/model-specs.ts';
 import { DISCOVERED_CTX_TTL_MS } from '../src/shared/context-window.ts';
 import { Models } from '../src/runtime/models.ts';
+import { BackgroundSummarizer } from '../src/runtime/background-summary.ts';
 import { resolvePolishModel } from '../src/runtime/prompt-polish.ts';
 import { SessionTitleService } from '../src/runtime/session-title.ts';
 import { Store } from '../src/storage/db.ts';
@@ -89,6 +90,18 @@ test('规格解析区分总窗口、输入限额、输出限额与理论窗口�
   assert.equal(inputCapacityForTotalWindow(1_000_000, 262_144), 800_000);
   assert.equal(inputCapacityForTotalWindow(128_000), 119_808);
 
+  // 手动覆盖的是总上下文窗口，必须真正覆盖接口上报的输入限制。
+  const overridden = resolveContextWindow({
+    modelId: 'upstream-128k',
+    discovered: { totalContextWindow: 128_000, maxInputTokens: 128_000, maxOutputTokens: 16_384 },
+    userOverride: 1_000_000,
+  });
+  assert.equal(overridden.tokens, 1_000_000);
+  assert.equal(overridden.totalContextWindow, 1_000_000);
+  assert.equal(overridden.maxInputTokens, undefined);
+  assert.ok(overridden.effectiveInputLimit > 128_000, '覆盖后后端有效预算不能仍停在旧 128K');
+  assert.equal(overridden.effectiveInputLimit, 1_000_000 - 16_384);
+
   for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '1000000', 10_000_001]) {
     const parsed = parseDiscoveredModelMetadata({ id: 'invalid', context_window: invalid, max_context_window: invalid });
     assert.equal(parsed.totalContextWindow, undefined);
@@ -114,6 +127,18 @@ test('规格优先级为用户覆盖 > 当前连接上报 > 供应商默认 > �
   assert.equal(resolveContextWindow({
     modelId: 'deepseek-flash', provider: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com' },
   }).tokens, 1_048_576, 'DeepSeek 官方 API 的同名型号使用自身规格');
+  assert.equal(resolveContextWindow({
+    modelId: 'deepseek-flash', provider: { name: 'Custom Gateway', baseUrl: 'https://gateway.example/v1' },
+  }).source, 'fallback', '无法确认厂商的中转别名不得冒用官方确定规格');
+  const gptMini = resolveContextWindow({ modelId: 'gpt-5.4-mini' });
+  assert.equal(gptMini.source, 'official');
+  assert.equal(gptMini.tokens, 400_000);
+  assert.equal(gptMini.maxInputTokens, 272_000);
+  const providerDefault = resolveContextWindow({
+    modelId: 'gpt-5.4-mini', providerDefault: 1_000_000,
+  });
+  assert.equal(providerDefault.source, 'provider');
+  assert.ok(providerDefault.effectiveInputLimit > 272_000, '供应商默认高于官方规格，不应被官方输入上限压低');
 });
 
 test('Magpie 真实脱敏样本：路由组、自动路由与理论最大窗口各自按有效声明解析', () => {
@@ -159,11 +184,38 @@ test('Magpie 真实脱敏样本：路由组、自动路由与理论最大窗口�
   assert.equal(memberMinimum.routingCapacityConfidence, 'member-minimum');
   assert.equal(memberMinimum.routingMemberCount, 2);
   assert.equal(memberMinimum.totalContextWindow, undefined);
-  assert.equal(memberMinimum.maxInputTokens, 500_000);
+  assert.equal(memberMinimum.maxInputTokens, 491_808);
   const memberResolution = resolveContextWindow({ modelId: 'group/members', discovered: memberMinimum });
-  assert.equal(memberResolution.tokens, 500_000);
+  assert.equal(memberResolution.tokens, 491_808);
   assert.equal(memberResolution.budgetMode, 'input');
-  assert.equal(memberResolution.effectiveInputLimit, 500_000);
+  assert.equal(memberResolution.effectiveInputLimit, 491_808);
+
+  const mixedMembers = parseDiscoveredModelMetadata({
+    id: 'group/mixed', context_window: 1_000_000,
+    members: [
+      { context_window: 200_000, max_input_tokens: 64_000 },
+      { max_input_tokens: 128_000 },
+    ],
+  });
+  assert.equal(mixedMembers.maxInputTokens, 64_000, '按成员实际输入预算取最小值');
+  assert.equal(mixedMembers.routingCapacityConfidence, 'member-minimum');
+
+  const unknownMember = parseDiscoveredModelMetadata({
+    id: 'group/partial', context_window: 900_000,
+    members: [{ context_window: 1_000_000 }, {}],
+  });
+  assert.equal(unknownMember.routingCapacityConfidence, 'gateway-unverified',
+    '成员容量不完整时不能声称已取得安全最小值');
+  assert.equal(unknownMember.maxInputTokens, undefined);
+  assert.equal(resolveContextWindow({ modelId: 'group/partial', discovered: unknownMember }).tokens, 900_000);
+
+  const gatewayCeiling = parseDiscoveredModelMetadata({
+    id: 'group/capped', context_window: 128_000,
+    members: [{ context_window: 1_000_000 }, { context_window: 1_000_000 }],
+  });
+  assert.equal(gatewayCeiling.routingCapacityConfidence, 'member-minimum');
+  assert.ok(gatewayCeiling.maxInputTokens <= 128_000, '网关限制必须作为成员容量的上限');
+  assert.equal(gatewayCeiling.maxInputTokens, inputCapacityForTotalWindow(128_000));
 
   const onlyDisabled = parseDiscoveredModelMetadata({
     id: 'group/empty', context_window: 777_000,
@@ -328,6 +380,34 @@ test('旧数据库 isUtility 配置幂等迁移到原第一模型的精确选择
   const reopened = new Store(home);
   t.after(() => { try { reopened.close(); } catch { /* 已关闭 */ } });
   assert.equal(reopened.utilityModelSelection()?.modelId, 'legacy-second', '迁移不得覆盖已存在的新选择');
+  assert.equal(reopened.provider(provider.id).isUtility, false, '旧标记迁移后不再保留激活语义');
+
+  reopened.saveUtilityModelSelection(null);
+  reopened.run('UPDATE model_providers SET is_utility=1 WHERE id=?', provider.id);
+  saveProvider(reopened, '旧辅助', ['legacy-second', 'legacy-first'], 'legacy-secret', provider.id);
+  assert.equal(reopened.utilityModelSelection(), null, '明确取消后编辑重排原供应商不得重新激活旧辅助配置');
+});
+
+test('后台摘要连接指纹绑定共享连接、协议、认证与连接版本', () => {
+  const summarizer = new BackgroundSummarizer({
+    store: {}, models: {}, signal: new AbortController().signal,
+  });
+  const provider = {
+    id: 'p1', name: 'P1', apiType: 'openai-compatible', baseUrl: 'https://provider.example/v1',
+    models: ['m1'], reasoningModels: {}, isDefault: false, isUtility: false, keyCipher: 'enc:key',
+  };
+  const version = transport => summarizer.connectionVersion({ id: 'm1', provider, transport });
+  const base = {
+    baseUrl: 'https://gateway.example/v1', protocol: 'openai-chat-completions',
+    authMode: 'bearer', connectionId: 'connection-a', connectionRevision: 'revision-1',
+  };
+  const original = version(base);
+  assert.notEqual(original, version({ ...base, connectionId: 'connection-b' }));
+  assert.notEqual(original, version({ ...base, connectionRevision: 'revision-2' }));
+  assert.notEqual(original, version({ ...base, authMode: 'x-api-key' }));
+  assert.notEqual(original, version({ ...base, protocol: 'openai-responses' }));
+  assert.notEqual(original, version({ ...base, baseUrl: 'https://other.example/v1' }));
+  assert.equal(original, version({ ...base }));
 });
 
 test('提示词润色与会话标题共用同一精确辅助模型入口，非首位模型不发生回退', async t => {

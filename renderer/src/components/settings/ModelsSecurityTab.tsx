@@ -1298,7 +1298,7 @@ export const ModelsSecurityTab: React.FC = () => {
       {/* 上下文窗口解析优先级说明 */}
       <details className="ctx-priority-banner">
         <summary>如何确定上下文窗口大小？</summary>
-        手动覆盖 &gt; 当前连接接口上报（<code>/models</code>，含 Magpie 路由） &gt; 供应商默认
+        手动覆盖（总上下文窗口，覆盖接口输入限制） &gt; 当前连接接口上报（<code>/models</code>，含 Magpie 路由） &gt; 供应商默认
         &gt; 已核实的精确官方型号规格 &gt; 未知型号临时预算（128K）。理论最大窗口不会覆盖当前有效限制。
       </details>
 
@@ -1534,8 +1534,8 @@ export const ModelsSecurityTab: React.FC = () => {
                               className="form-input model-ctx-input"
                               value={currentInputValue}
                               disabled={isSaving}
-                              aria-label={`${modelId} 上下文窗口覆盖 tokens`}
-                              placeholder="手动 tokens"
+                              aria-label={`${modelId} 总上下文窗口覆盖 tokens`}
+                              placeholder="总窗口 tokens"
                               onChange={(e) =>
                                 setCtxOverrideDrafts((prev) => ({
                                   ...prev,

@@ -44,6 +44,14 @@ export function resolveModelContextWindow(modelId: string, explicitWindow?: numb
   }).tokens;
 }
 
+/** 展示与阈值提醒统一使用后端实际预算；旧会话没有输入预算时回退到总窗口。 */
+export function effectiveContextBudget(stats: Pick<SessionStats, "contextWindow" | "contextInputLimit">): number {
+  if (typeof stats.contextInputLimit === "number" && Number.isFinite(stats.contextInputLimit) && stats.contextInputLimit > 0) {
+    return stats.contextInputLimit;
+  }
+  return stats.contextWindow > 0 ? stats.contextWindow : 0;
+}
+
 /** 将上下文窗口数值格式化为简短标签（例如 128K、200K、1M；0 返回 —） */
 export function formatContextWindowTag(tokens: number): string {
   return formatContextWindowTokens(tokens);

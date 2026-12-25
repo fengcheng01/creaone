@@ -421,7 +421,10 @@ export async function verifySmoke() {
     assert.equal(initialStats.contextWindow, 128000);
     const modelConfig = { apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' };
     const model = await api('/models', 'POST', { ...modelConfig, name: '模拟主模型', models: ['primary'], isDefault: true });
-    await api('/models', 'POST', { ...modelConfig, name: '模拟辅助模型', models: ['utility'], isUtility: true });
+    const utilityProvider = await api('/models', 'POST', {
+      ...modelConfig, name: '模拟辅助模型', models: ['utility'],
+    });
+    await api('/models/utility', 'PUT', { providerId: utilityProvider.id, modelId: 'utility' });
     await api('/models/discover', 'POST', { providerId: model.id });
     assert.equal((await fetch(endpoint + '/sessions/' + id + '/compact', { method: 'POST', signal: timeout })).status, 401);
     const insufficient = await raw('/sessions/' + id + '/compact', 'POST');

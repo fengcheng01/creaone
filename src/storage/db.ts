@@ -3886,11 +3886,6 @@ export class Store extends DatabaseConnection {
         reasoning_models_json=excluded.reasoning_models_json`,
       id, input.name, input.apiType, input.baseUrl, key, JSON.stringify(models), Number(isDefault), Number(isUtility),
       JSON.stringify(reasoningModels));
-      // 兼容仍提交 isUtility 的旧客户端：在尚无明确全局选择时写入旧的“第一模型”语义；
-      // 实际辅助调用始终只读取 utility_model_selection_v1，不再读取该列。
-      if (isUtility && models[0] && this.utilityModelSelection() === null) {
-        this.saveUtilityModelSelection({ providerId: id, modelId: models[0] });
-      }
       const removedModels = old?.models.filter(modelId => !models.includes(modelId)) ?? [];
       if (removedModels.length) this.invalidateModelConnectionSpecs(id, removedModels);
     });
@@ -3901,7 +3896,10 @@ export class Store extends DatabaseConnection {
     const existing = this.get<{ value: string }>(
       "SELECT value_json AS value FROM app_settings WHERE key='utility_model_selection_v1'",
     );
-    if (existing) return;
+    if (existing) {
+      this.run('UPDATE model_providers SET is_utility=0 WHERE is_utility=1');
+      return;
+    }
     const legacy = this.get<{ id: string; modelsJson: string }>(
       "SELECT id, models_json AS modelsJson FROM model_providers WHERE is_utility=1 ORDER BY rowid LIMIT 1",
     );
@@ -3916,10 +3914,14 @@ export class Store extends DatabaseConnection {
         selection = null;
       }
     }
-    this.run(
-      "INSERT INTO app_settings VALUES ('utility_model_selection_v1',?) ON CONFLICT(key) DO NOTHING",
-      JSON.stringify({ selection }),
-    );
+    this.transaction(() => {
+      this.run(
+        "INSERT INTO app_settings VALUES ('utility_model_selection_v1',?) ON CONFLICT(key) DO NOTHING",
+        JSON.stringify({ selection }),
+      );
+      // 旧列只参与这一次迁移，之后不再作为辅助模型来源或激活依据。
+      this.run('UPDATE model_providers SET is_utility=0');
+    });
   }
 
   utilityModelSelection(): UtilityModelTarget | null {
@@ -3951,10 +3953,13 @@ export class Store extends DatabaseConnection {
     if (normalized && (!normalized.providerId || !normalized.modelId)) {
       throw new ApiError(40001, '辅助模型必须同时指定供应商和具体模型');
     }
-    this.run(
-      "INSERT INTO app_settings VALUES ('utility_model_selection_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-      JSON.stringify({ selection: normalized }),
-    );
+    this.transaction(() => {
+      this.run(
+        "INSERT INTO app_settings VALUES ('utility_model_selection_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify({ selection: normalized }),
+      );
+      this.run('UPDATE model_providers SET is_utility=0');
+    });
     return normalized;
   }
 

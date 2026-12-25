@@ -97,6 +97,7 @@ import { shortcutDisplayText } from "../utils/appShortcuts";
 import { shortcutMatchesEvent } from "../../../common/shortcuts.ts";
 import {
   formatCompactTokens,
+  effectiveContextBudget,
   recoverLegacyStats,
   contextPercentLabel,
   formatContextWindowTag,
@@ -1770,18 +1771,17 @@ export const ChatStage: React.FC = () => {
     [reportedStats, chatEntries, activeHarness]);
   const safeContextWindow = sessionStats.contextWindow > 0 ? sessionStats.contextWindow : 0;
   const hasValidContextWindow = safeContextWindow > 0;
+  const safeContextBudget = effectiveContextBudget(sessionStats);
   const contextTokens = Math.max(0, sessionStats.lastContextTokens);
-  const contextPercent = hasValidContextWindow
-    ? Math.min(100, Math.round((contextTokens / safeContextWindow) * 100))
-    : 0;
-  const isContextHigh = hasValidContextWindow && contextPercent >= 75;
-  const isContextCritical = hasValidContextWindow && contextPercent >= 90;
+  const contextRatio = safeContextBudget > 0 ? contextTokens / safeContextBudget : 0;
+  const isContextHigh = safeContextBudget > 0 && contextRatio >= 0.75;
+  const isContextCritical = safeContextBudget > 0 && contextRatio >= 0.9;
   const cacheHitPercent = Math.max(0, Math.min(100, Math.round(sessionStats.cacheHitRate)));
   const cacheReported = activeHarness === "creaone-native" ? sessionStats.cachedInputTokens > 0
     : sessionStats.cacheReported === true;
   const usageEstimated = sessionStats.usageEstimated;
   const contextEstimated = sessionStats.contextEstimated || currentModelContextResolution?.source === "fallback";
-  const percentLabel = contextPercentLabel(contextTokens, safeContextWindow);
+  const percentLabel = contextPercentLabel(contextTokens, safeContextBudget);
   const telemetrySourceLine = currentModelContextResolution
     ? formatContextWindowTooltip(currentModelContextResolution, {
         offlineEstimated: activeHarness === "creaone-native" && !modelContextWindowsLoaded
@@ -1791,7 +1791,7 @@ export const ChatStage: React.FC = () => {
       : "上下文窗口：未知（尚未配置模型）";
   const telemetryDetailTooltip = [
     hasValidContextWindow
-      ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${percentLabel})`
+      ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextBudget.toLocaleString()} tokens (${percentLabel})`
       : `当前上下文占用：${contextTokens.toLocaleString()} tokens（窗口上限未知）`,
     `累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
       cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报"

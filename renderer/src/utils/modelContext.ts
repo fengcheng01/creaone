@@ -96,6 +96,12 @@ export function formatContextWindowTooltip(
   if (resolution.maxInputTokens !== undefined) {
     lines.push(`最大输入：${formatContextWindowTokens(resolution.maxInputTokens)}`);
   }
+  if (
+    resolution.effectiveInputLimit !== undefined
+    && resolution.effectiveInputLimit !== resolution.tokens
+  ) {
+    lines.push(`有效输入预算：${formatContextWindowTokens(resolution.effectiveInputLimit)}`);
+  }
   if (resolution.maxOutputTokens !== undefined) {
     lines.push(`最大输出：${formatContextWindowTokens(resolution.maxOutputTokens)}`);
   }

@@ -40,7 +40,7 @@ function summaryResponse(text = '预生成摘要') {
   };
 }
 
-function setup(t, model, { enabled = false, resolution } = {}) {
+function setup(t, model, { enabled = false, resolution, acquireRequestSlot } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bg-summary-')));
   const store = new Store(home);
   const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '后台摘要测试', permissionMode: 'standard' });
@@ -55,7 +55,7 @@ function setup(t, model, { enabled = false, resolution } = {}) {
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
     utility: () => utilitySelection,
     connect: () => model,
-    acquireRequestSlot: async () => () => {},
+    acquireRequestSlot: acquireRequestSlot ?? (async () => () => {}),
   };
   utilitySelection = models.select();
   const agent = new AgentLoop(store, new Snapshots(store, home), models, (type, data) => {
@@ -68,7 +68,10 @@ function setup(t, model, { enabled = false, resolution } = {}) {
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
-  return { agent, store, session, events, emitter, models };
+  return {
+    agent, store, session, events, emitter, models,
+    setUtilitySelection: next => { utilitySelection = next; },
+  };
 }
 
 function seedHistory(store, session, count = 4) {
@@ -369,4 +372,33 @@ test('1M 与 128K 解析出的有效输入预算分别驱动历史保留与 75% 
       item.tokens === 1_000_000 ? '1M 窗口不应沿用旧 128K 预算提前压缩' : '128K 窗口应触发压缩');
     assert.equal(store.session(session.id).compactedBeforeSeq > 0, item.compacts);
   }
+});
+
+test('后台摘要排队取得名额后重新核对辅助目标，期间切换连接则不再发请求', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse()], doStream: [textResponse()] });
+  const gate = Promise.withResolvers();
+  const acquired = Promise.withResolvers();
+  const fixture = setup(t, model, {
+    enabled: true,
+    acquireRequestSlot: async () => {
+      acquired.resolve();
+      await gate.promise;
+      return () => {};
+    },
+  });
+  const { agent, store, session, models } = fixture;
+  seedHistory(store, session, 4);
+  setHighContext(store, session);
+  const running = agent.backgroundSummaries.runNow(session.id, models.select());
+  await acquired.promise;
+  fixture.setUtilitySelection({
+    id: model.modelId,
+    provider: { id: 'provider-b', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', keyCipher: 'cipher-b' },
+  });
+  gate.resolve();
+  await running;
+  assert.equal(model.doGenerateCalls.length, 0);
+  const cursor = store.conversationEvents(session.id).at(-1).seq;
+  assert.equal(agent.backgroundSummaries.take(session.id, cursor,
+    agent.backgroundSummaries.versionFor(models.select())), undefined);
 });

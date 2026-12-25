@@ -203,9 +203,6 @@ export function resolvePolishModel(
       }
     }
   }
-  const legacyUtilityProvider = models || explicitUtility
-    ? undefined
-    : store.providers().find(item => item.isUtility && item.models.length > 0 && canDirectConnect(item));
   if (utilitySelection) {
     return {
       kind: 'ready',
@@ -213,14 +210,6 @@ export function resolvePolishModel(
       selection: utilitySelection,
     };
   }
-  if (legacyUtilityProvider) {
-    return {
-      kind: 'ready',
-      route: 'utility',
-      selection: { id: legacyUtilityProvider.models[0], provider: legacyUtilityProvider },
-    };
-  }
-
   let session: ReturnType<Store['session']> | undefined;
   if (input.sessionId) {
     try {

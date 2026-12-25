@@ -39,7 +39,8 @@ async function setup(t, respond, seedHistory) {
   };
   const provider = { apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' };
   await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
-  await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'], isUtility: true });
+  const utility = await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'] });
+  await api('/models/utility', 'PUT', { providerId: utility.id, modelId: 'utility' });
   const route = '/sessions/' + session.id;
   const connect = async () => stream(await fetch(baseUrl + route + '/stream', { headers, signal: AbortSignal.timeout(8000) }));
   return { fake, api, route, session, connect };
