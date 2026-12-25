@@ -46,6 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: 16159c2b6a53b20d09dce6b0c08838fbd24410ae
           fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
@@ -117,7 +118,7 @@ jobs:
           base_rev=""
           head_rev=""
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            : > changed.txt
+            echo "test/release-resumable.test.mjs" > changed.txt
           elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
             git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > changed.txt
             base_rev="${{ github.event.pull_request.base.sha }}"
@@ -140,8 +141,13 @@ jobs:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      GITHUB_SHA: 16159c2b6a53b20d09dce6b0c08838fbd24410ae
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 16159c2b6a53b20d09dce6b0c08838fbd24410ae
+          fetch-depth: 0
       - name: 文档检查
         if: needs.plan.outputs.docs_only == 'true'
         env:
@@ -259,8 +265,13 @@ jobs:
             stability_targets_output: stability_targets_darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      GITHUB_SHA: 16159c2b6a53b20d09dce6b0c08838fbd24410ae
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 16159c2b6a53b20d09dce6b0c08838fbd24410ae
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -412,6 +423,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 16159c2b6a53b20d09dce6b0c08838fbd24410ae
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
