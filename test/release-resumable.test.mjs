@@ -909,7 +909,7 @@ test('审查闭环 2：真实验证包 51765932581 选出的 10 个跨 SHA 目�
   assert.equal(stagedCount, 10);
 });
 
-test('审查闭环 3 与 P2：validation-preflight 在 set -u 下执行真实 Bash 脚本；可复用 Mac 时动态矩阵不申请 macos-15', async t => {
+test('审查闭环 3 与 P2：validation-preflight 在 set -u 下执行真实 Bash 脚本；可复用 Mac 时不申请 macos-15 Runner', async t => {
   const { parse } = await import('yaml');
   const wf = parse(readFileSync(new URL('../.github/workflows/release-candidate.yml', import.meta.url), 'utf8'));
   const vp = wf.jobs['validation-preflight'];
@@ -937,24 +937,34 @@ exit 1
         PATH: `${bin}:${process.env.PATH}`,
         HAS_VAL: hasValidation ? '1' : '',
         GITHUB_OUTPUT: outFile,
-        GITHUB_REPOSITORY: REPO,
-        TARGET_VERSION: VERSION,
-        TARGET_SHA: SHA_RUN3,
+        GITHUB_REPOSITORY: String(vp.env.GITHUB_REPOSITORY).replace('${{ github.repository }}', REPO),
+        TARGET_VERSION: String(vp.env.TARGET_VERSION).replace('${{ inputs.version }}', VERSION),
+        TARGET_SHA: String(vp.env.TARGET_SHA).replace('${{ inputs.sha }}', SHA_RUN3),
       },
     });
     const out = readFileSync(outFile, 'utf8');
     assert.ok(out.includes(hasValidation ? 'ready=true' : 'ready=false'), out);
   }
 
-  // 保留静态平台契约矩阵（win32-x64 + darwin-arm64），可复用平台由 job 级 if 在 Runner 分配前跳过
+  // 保留静态平台契约矩阵（win32-x64 + darwin-arm64），可复用平台由 runs-on 路由回落到 ubuntu-latest
   assert.deepEqual(wf.jobs.candidate.strategy.matrix.include.map(item => item.key).sort(), ['darwin-arm64', 'win32-x64']);
   assert.ok(wf.jobs['candidate-restore']['runs-on'].startsWith('ubuntu'), '恢复原安装包必须在 Linux 执行');
   assert.ok(wf.jobs.candidate['runs-on'].includes('package_keys'), 'candidate 的 runs-on 必须按 package_keys 路由');
   // GitHub job.if 不支持 matrix 上下文；runs-on 用 package_keys 决定平台 Runner 或回落 ubuntu-latest
   assert.equal(wf.jobs.candidate.if, "needs.preflight.result == 'success'");
-  const evalRunsOn = keys => keys.includes('darwin-arm64') ? 'macos-15' : 'ubuntu-latest';
-  assert.equal(evalRunsOn(['win32-x64']), 'ubuntu-latest', 'Mac 可复用时 runs-on 解析为 ubuntu-latest，不申请 macos-15 Runner');
-  assert.equal(evalRunsOn(['darwin-arm64']), 'macos-15');
+  const runsOnExpr = wf.jobs.candidate['runs-on'].match(/^\$\{\{\s*(.+)\s*\}\}$/)?.[1];
+  assert.ok(runsOnExpr, `runs-on 应为 GitHub 表达式：${wf.jobs.candidate['runs-on']}`);
+  const evalRunsOn = (keys, matrix) => Function('packageKeys', 'matrix', `
+    const contains = (arr, key) => arr.includes(key);
+    const fromJSON = s => JSON.parse(s);
+    const needs = { preflight: { outputs: { package_keys: JSON.stringify(packageKeys) } } };
+    return (${runsOnExpr});
+  `)(keys, matrix);
+  const macMatrix = { key: 'darwin-arm64', os: 'macos-15' };
+  const winMatrix = { key: 'win32-x64', os: 'windows-latest' };
+  assert.equal(evalRunsOn(['win32-x64'], macMatrix), 'ubuntu-latest', 'Mac 可复用时 runs-on 解析为 ubuntu-latest，不申请 macos-15 Runner');
+  assert.equal(evalRunsOn(['darwin-arm64'], macMatrix), 'macos-15');
+  assert.equal(evalRunsOn([], winMatrix), 'ubuntu-latest');
 
   const reuseStep = wf.jobs.preflight.steps.find(s => s.id === 'reuse');
   const mockDir = tempDir(t);
