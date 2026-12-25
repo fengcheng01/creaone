@@ -289,3 +289,13 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - 本提交区间因前一次误提交并删除了仓库根目录下的调试临时文件（`reuse-inputs/...`、`reuse-run.json` 等），`plan` 按未知路径保守规则命中 `full=true` 与 10 个稳定性目标，随后已在 `bbc69c9` 清除这些临时文件。
 - **失败轮次（全量第 1 轮，未自动重跑）**：Linux `quick`（job `160119898642`）、macOS `platform`（job `160119898674`）、Windows `platform`（job `160119898636`）均失败于同一原因——`macos-compatibility.test.mjs:39` 与 `packaging-update.test.mjs:247` 报错 `TypeError: candidate.jobs.candidate.strategy.matrix.include.map is not a function`。原因是当时把 `candidate.strategy.matrix.include` 改成了动态表达式 `${{ fromJSON(...) }}`，破坏了仓库既有的静态支持平台契约测试（要求矩阵静态固定为 `win32-x64` + `darwin-arm64` 且 `os: macos-15`）。
 - **修复（保留全部静态契约断言）**：恢复 `candidate` 的原静态矩阵；`runs-on` 改为 `${{ contains(fromJSON(needs.preflight.outputs.package_keys), matrix.key) && matrix.os || 'ubuntu-latest' }}`，所有打包/验收 shell 步骤加 `env.SHOULD_PACKAGE == 'true'` 条件，artifact 上传加 `env.SHOULD_PACKAGE == 'true'`。可复用平台不申请对应 OS Runner，由 `candidate-restore` 在 Linux 提供产物；`sign-candidate-manifest` 与 `assemble` 的 `needs`/`if` 同时接受对应结果。另在 `workflow-safety.mjs` 中新增对 shell 脚本 `$VAR` 紧跟非 ASCII 字符的静态检查（防止 `$REUSE_RUN_ID）` 在 UTF-8 locale 下被 Bash 识别为未定义变量）。修复后本地 103 项相关测试全绿（含 60 项治理专项与平台契约测试）。
+
+### 8.8 审查修复后第三轮普通 CI 失败轮次记录（run `51794955659`，SHA `c9ef993`）
+
+- **计划与范围**：因 `.github/workflows/release-candidate.yml` 与 `scripts/workflow-safety.mjs` 位于稳定性目标指纹闭包内，`plan` 保守选择 `full=true`、`stability=true`（10 目标）。本次未主动触发或重跑任何稳定性演练；`release-candidate.yml` 的 push 另产生一条 GitHub 内部空记录 run `51794953956`（`event: push`，`jobs: []`，未执行任何候选/签名/发布步骤）。
+- **Windows 失败轮次（全量测试第 1 轮，job `160124842199`，2026-12-25 13:49:50Z–13:59:23Z，未做失败自动重试）**：
+  - 首个失败输出：`[full-tests] TIMEOUT test/workflow-dag-worktree.test.mjs after 180000ms; pid=8156; collecting diagnostics`（`180313ms`）。
+  - 汇总：`[full-tests] SUMMARY files=146 passed=145 failed=0 timeout=1 error=0 duration=476054ms`；`release-resumable.test.mjs` 在 Windows 本轮 PASS（约 70s），治理断言失败数为 0。
+  - 输出尾部：`✔ 两路真实 Git Worktree 并行写入后只由合并节点落盘 (7440.469ms)`、`✔ 真实合并冲突暂停并保留首个结果，人工处理后重试不重复应用已完成分支 (6299.7478ms)`，随后停在该业务测试第 3 个用例前；诊断信息为 `"activeResources":["PipeWrap","PipeWrap","Timeout"]`，`activeHandles` 仅 stdout/stderr Socket。
+  - 判定与边界：`test/workflow-dag-worktree.test.mjs` 是本次未改动的业务 worktree 测试，本次不修改其超时、重试或断言。完整失败日志已留存，最终 CI 结论以本提交后续记录或仅重跑失败作业（`--failed`）后的真实结果为准。
+- **macOS**：job `160124842209`（`macos-15`）自 13:49:47Z 起 `queued`（`runner_name: null`），属于外部 Runner 容量排队，不计为脚本执行时间。
