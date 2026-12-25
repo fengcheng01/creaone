@@ -186,14 +186,38 @@ export function resolvePolishModel(
   store: Store,
   sharedModels: SharedModelRouter,
   host?: Pick<HostBridge, 'decrypt'>,
+  models?: Pick<Models, 'resolveUtility'>,
 ): PolishRouteResolution {
-  // 优先级 1：显式配置的辅助小模型
-  const utilityProvider = store.providers().find(item => item.isUtility && item.models.length > 0 && canDirectConnect(item));
-  if (utilityProvider) {
+  // 优先级 1：全局辅助模型的精确 providerId + modelId（共享连接另含 connectionId）。
+  let utilitySelection = models?.resolveUtility().selection;
+  const explicitUtility = models ? undefined : store.utilityModelSelection();
+  if (!utilitySelection && explicitUtility) {
+    if (explicitUtility.connectionId) {
+      utilitySelection = sharedModels.resolveUtilityTarget(
+        explicitUtility.connectionId, explicitUtility.modelId,
+      ).selection;
+    } else {
+      const provider = store.providers().find(item => item.id === explicitUtility.providerId);
+      if (provider?.models.includes(explicitUtility.modelId) && canDirectConnect(provider)) {
+        utilitySelection = { id: explicitUtility.modelId, provider };
+      }
+    }
+  }
+  const legacyUtilityProvider = models || explicitUtility
+    ? undefined
+    : store.providers().find(item => item.isUtility && item.models.length > 0 && canDirectConnect(item));
+  if (utilitySelection) {
     return {
       kind: 'ready',
       route: 'utility',
-      selection: { id: utilityProvider.models[0], provider: utilityProvider },
+      selection: utilitySelection,
+    };
+  }
+  if (legacyUtilityProvider) {
+    return {
+      kind: 'ready',
+      route: 'utility',
+      selection: { id: legacyUtilityProvider.models[0], provider: legacyUtilityProvider },
     };
   }
 
@@ -515,21 +539,25 @@ export async function polishPrompt(
     );
   }
 
-  const resolution = resolvePolishModel(input, store, sharedModels, host);
+  const resolution = resolvePolishModel(input, store, sharedModels, host, deps.models);
 
   // 未发出上游请求的阻断 / 确认均不记入 utility_usage_logs
   if (resolution.kind === 'blocked') {
     throw new ApiError(
       40910,
-      '当前为外部引擎原生模型且尚未配置可用的 CreaOne 直连模型，请先前往「设置 → 模型服务」添加模型服务或配置辅助小模型',
+      '当前为外部引擎原生模型且尚未配置可用的 CreaOne 直连模型，请先前往「设置 → 模型服务」添加模型服务或配置全局辅助模型',
       'polish_utility_required',
     );
   }
 
   if (resolution.kind === 'confirm_fallback') {
+    const utility = deps.models.resolveUtility();
+    const unavailable = utility.availability !== 'unconfigured' && utility.availability !== 'ready';
     throw new ApiError(
       40911,
-      '尚未配置辅助小模型，是否临时使用当前会话直连模型进行润色？',
+      unavailable
+        ? `全局辅助模型不可用（${utility.detail}），是否临时使用当前会话直连模型进行润色？`
+        : '尚未配置全局辅助模型，是否临时使用当前会话直连模型进行润色？',
       'polish_fallback_confirmation',
       { candidate: resolution.candidate },
     );
@@ -539,7 +567,12 @@ export async function polishPrompt(
   const { payloadText, files, workspaceId } = await buildBoundedUserPayload(deps, input);
 
   // 输入预算校验（严禁截断草稿；未发上游请求不记用量）
-  const contextWindow = models.contextWindow(selection);
+  const contextSpec = models.resolveContextWindow(selection);
+  const modelMaxOutput = models.maxOutputTokens(selection);
+  const contextWindow = contextSpec.effectiveInputLimit
+    ?? (contextSpec.budgetMode === 'input'
+      ? contextSpec.tokens
+      : contextSpec.tokens - Math.min(modelMaxOutput ?? 4096, 4096));
   const estimatedInputTokens = estimatePolishTokens(PROMPT_POLISH_SYSTEM_PROMPT) + estimatePolishTokens(payloadText);
   if (contextWindow > 0 && estimatedInputTokens > Math.floor(contextWindow * 0.6)) {
     throw new ApiError(
@@ -550,7 +583,6 @@ export async function polishPrompt(
   }
 
   const draftTokens = estimatePolishTokens(input.draft);
-  const modelMaxOutput = models.maxOutputTokens(selection);
   const maxOutputTokens = Math.min(
     modelMaxOutput ?? 4096,
     Math.max(512, Math.min(4096, Math.ceil(draftTokens * 2.5) + 256)),
@@ -612,11 +644,11 @@ export async function polishPrompt(
     // 实际发请求前二次核验：防止等待槽位或上下文准备期间 API Key、协议、地址或共享连接已变更
     let activeSelection: PolishModelSelection = selection;
     if (route === 'session_fallback') {
-      const recheck = resolvePolishModel(input, store, sharedModels, host);
+      const recheck = resolvePolishModel(input, store, sharedModels, host, deps.models);
       if (recheck.kind === 'blocked') {
         throw new ApiError(
           40910,
-          '当前模型连接已变更或不再支持直连润色，请先前往「设置 → 模型服务」配置辅助小模型',
+          '当前模型连接已变更或不再支持直连润色，请先前往「设置 → 模型服务」配置全局辅助模型',
           'polish_utility_required',
         );
       }
@@ -634,6 +666,7 @@ export async function polishPrompt(
         || recheck.selection.transport?.baseUrl !== selection.transport?.baseUrl
         || recheck.selection.transport?.protocol !== selection.transport?.protocol
         || recheck.selection.transport?.authMode !== selection.transport?.authMode
+        || recheck.selection.transport?.connectionRevision !== selection.transport?.connectionRevision
       ) {
         throw new ApiError(
           40910,

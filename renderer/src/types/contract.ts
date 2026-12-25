@@ -23,7 +23,7 @@ export type {
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
   WorkbookDiffPage, DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableKind, DeliverableResult, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   RendererJankSample, WorkbenchRestoreDiagSample, WorkbenchVisibilitySnapshot, WorkbenchWindowState,
-  CollaborationMode, ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
+  CollaborationMode, ContextBudgetMode, ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   DraftPreview, DraftPreviewFile, DraftSubmitInput, DraftSubmitResult,
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
@@ -71,6 +71,7 @@ export type {
   TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
   PromptPolishConfirmedFallback, PromptPolishFallbackCandidate, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult,
   PromptPolishRoute, PromptPolishUsage, PromptPolishUsageCompleteness, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
+  UtilityModelAvailability, UtilityModelCandidate, UtilityModelState, UtilityModelTarget,
 } from "../../../src/shared/contract.ts";
 
 export type ActBrowserInput = Wire.BrowserAction;

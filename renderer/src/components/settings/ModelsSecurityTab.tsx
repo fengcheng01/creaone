@@ -13,8 +13,11 @@ import type {
   ExplicitReasoningLevel,
   ModelCheckReport,
   ModelProvider,
-  ProcessMemoryDiagnostic
+  ProcessMemoryDiagnostic,
+  UtilityModelCandidate,
+  UtilityModelState
 } from "../../types/contract";
+import { apiClient } from "../../api/client";
 import { DatabaseStorage } from "./DatabaseStorage";
 import { confirmAction } from "../../utils/appDialog";
 import { ModelCheckPanel } from "./ModelCheckPanel";
@@ -76,6 +79,12 @@ function parseModelIdList(raw: string): string[] {
     }
   }
   return result;
+}
+
+function utilityConnectionKey(candidate: UtilityModelCandidate): string {
+  return candidate.target.connectionId
+    ? `connection:${candidate.target.connectionId}`
+    : `provider:${candidate.target.providerId}`;
 }
 
 function formatProcessMemory(bytes: number): string {
@@ -228,6 +237,13 @@ export const ModelsSecurityTab: React.FC = () => {
   // 模型上下文窗口覆盖输入草稿与保存态（key = providerId::modelId）
   const [ctxOverrideDrafts, setCtxOverrideDrafts] = useState<Record<string, string>>({});
   const [savingCtxKey, setSavingCtxKey] = useState<string | null>(null);
+  const [editingCtxKey, setEditingCtxKey] = useState<string | null>(null);
+  const [utilityModelState, setUtilityModelState] = useState<UtilityModelState | null>(null);
+  const [utilitySupplierKey, setUtilitySupplierKey] = useState("");
+  const [utilityModelId, setUtilityModelId] = useState("");
+  const [savingUtility, setSavingUtility] = useState(false);
+  const [testingUtility, setTestingUtility] = useState(false);
+  const [utilityTestReport, setUtilityTestReport] = useState<ModelCheckReport | null>(null);
 
   const [savingDefaultPerm, setSavingDefaultPerm] = useState(false);
   const currentDefaultPermission = normalizeDefaultPermissionMode(agentConfig.defaultPermissionMode);
@@ -318,7 +334,6 @@ export const ModelsSecurityTab: React.FC = () => {
   const [magpieSearch, setMagpieSearch] = useState("");
   const [selectedMagpieIds, setSelectedMagpieIds] = useState<string[]>([]);
   const [magpieIsDefault, setMagpieIsDefault] = useState(true);
-  const [magpieIsUtility, setMagpieIsUtility] = useState(false);
   const [syncingMagpie, setSyncingMagpie] = useState(false);
 
   // ---------------- 新增/编辑模型供应商表单状态 ----------------
@@ -332,7 +347,6 @@ export const ModelsSecurityTab: React.FC = () => {
   const [apiKey, setApiKey] = useState("");
   const [modelsText, setModelsText] = useState("");
   const [isDefaultModel, setIsDefaultModel] = useState(false);
-  const [isUtilityModel, setIsUtilityModel] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
 
   // 表单内模型拉取状态
@@ -349,6 +363,33 @@ export const ModelsSecurityTab: React.FC = () => {
   >({});
   const [savingCardId, setSavingCardId] = useState<string | null>(null);
   const [savingReasoningKeys, setSavingReasoningKeys] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (settingsTab !== "models") return;
+    let active = true;
+    void apiClient.getUtilityModelState().then((state) => {
+      if (!active) return;
+      setUtilityModelState(state);
+      if (state.selection) {
+        const candidate = state.candidates.find(
+          item =>
+            item.target.providerId === state.selection?.providerId &&
+            item.target.modelId === state.selection?.modelId &&
+            (item.target.connectionId ?? "") === (state.selection?.connectionId ?? "")
+        );
+        setUtilitySupplierKey(candidate ? utilityConnectionKey(candidate) : "");
+        setUtilityModelId(state.selection.modelId);
+      } else {
+        setUtilitySupplierKey("");
+        setUtilityModelId("");
+      }
+    }).catch(() => {
+      if (active) setUtilityModelState(null);
+    });
+    return () => {
+      active = false;
+    };
+  }, [models, settingsTab]);
 
   /** 打开模型设置 Tab 时自动探测本机 Magpie 状态并拉取最新上下文窗口解析清单 */
   useEffect(() => {
@@ -399,10 +440,16 @@ export const ModelsSecurityTab: React.FC = () => {
         ? providerDefaultItem.tokens
         : undefined;
     const magpieInfo = magpieStatus?.models.find((item) => item.id === modelId);
-    const discovered =
-      magpieInfo?.contextWindow ??
-      discoveredContextWindows[key] ??
-      discoveredContextWindows[modelId];
+    const discovered = magpieInfo
+      ? {
+          totalContextWindow: magpieInfo.contextWindow,
+          maxInputTokens: magpieInfo.maxInputTokens,
+          maxOutputTokens: magpieInfo.maxOutputTokens,
+          theoreticalMaxContextWindow: magpieInfo.theoreticalMaxContextWindow,
+          routingKind: magpieInfo.routingKind,
+          routingCapacityConfidence: magpieInfo.routingCapacityConfidence
+        }
+      : discoveredContextWindows[key] ?? discoveredContextWindows[modelId];
     return {
       resolution: resolveContextWindow({
         modelId,
@@ -430,6 +477,7 @@ export const ModelsSecurityTab: React.FC = () => {
           delete next[key];
           return next;
         });
+        setEditingCtxKey(null);
       }
     } finally {
       setSavingCtxKey(null);
@@ -447,9 +495,80 @@ export const ModelsSecurityTab: React.FC = () => {
           delete next[key];
           return next;
         });
+        setEditingCtxKey(null);
       }
     } finally {
       setSavingCtxKey(null);
+    }
+  };
+
+  const utilitySupplierOptions = useMemo(() => {
+    const suppliers = new Map<string, { key: string; label: string; kind: "provider" | "shared" }>();
+    for (const candidate of utilityModelState?.candidates ?? []) {
+      const key = utilityConnectionKey(candidate);
+      if (suppliers.has(key)) continue;
+      suppliers.set(key, {
+        key,
+        kind: candidate.kind,
+        label: candidate.connectionName
+          ? `${candidate.providerName} · ${candidate.connectionName}`
+          : candidate.providerName
+      });
+    }
+    return [...suppliers.values()];
+  }, [utilityModelState]);
+
+  const utilityModelOptions = useMemo(
+    () => (utilityModelState?.candidates ?? []).filter(
+      candidate => utilityConnectionKey(candidate) === utilitySupplierKey
+    ),
+    [utilityModelState, utilitySupplierKey]
+  );
+
+  const selectedUtilityCandidate = utilityModelOptions.find(
+    candidate => candidate.target.modelId === utilityModelId
+  );
+
+  const handleSaveUtilityModel = async () => {
+    if (!selectedUtilityCandidate) {
+      pushToast("请选择供应商和具体辅助模型", "error");
+      return;
+    }
+    setSavingUtility(true);
+    try {
+      const next = await apiClient.setUtilityModel(selectedUtilityCandidate.target);
+      setUtilityModelState(next);
+      setUtilitySupplierKey(utilityConnectionKey(selectedUtilityCandidate));
+      setUtilityModelId(selectedUtilityCandidate.target.modelId);
+      pushToast("全局辅助模型已保存");
+    } finally {
+      setSavingUtility(false);
+    }
+  };
+
+  const handleClearUtilityModel = async () => {
+    setSavingUtility(true);
+    try {
+      const next = await apiClient.clearUtilityModel();
+      setUtilityModelState(next);
+      setUtilitySupplierKey("");
+      setUtilityModelId("");
+      pushToast("已取消全局辅助模型配置");
+    } finally {
+      setSavingUtility(false);
+    }
+  };
+
+  const handleTestUtilityModel = async () => {
+    if (!selectedUtilityCandidate) return;
+    setTestingUtility(true);
+    try {
+      const report = await apiClient.testUtilityModel(selectedUtilityCandidate.target);
+      setUtilityTestReport(report);
+      const passed = Object.values(report.phases).every(phase => phase.verdict === "passed");
+      pushToast(passed ? "辅助模型连接测试通过" : "辅助模型连接测试未通过，请展开检查", passed ? undefined : "error");
+    } finally {
+      setTestingUtility(false);
     }
   };
 
@@ -515,12 +634,10 @@ export const ModelsSecurityTab: React.FC = () => {
     if (currentMagpieProvider && currentMagpieProvider.models.length > 0) {
       setSelectedMagpieIds(currentMagpieProvider.models);
       setMagpieIsDefault(currentMagpieProvider.isDefault);
-      setMagpieIsUtility(currentMagpieProvider.isUtility);
     } else {
       const groups = available.filter((m) => m.isRoutingGroup).map((m) => m.id);
       setSelectedMagpieIds(groups.length > 0 ? groups : available.slice(0, 4).map((m) => m.id));
       setMagpieIsDefault(models.length === 0);
-      setMagpieIsUtility(false);
     }
     setMagpieManageOpen(true);
   };
@@ -541,7 +658,6 @@ export const ModelsSecurityTab: React.FC = () => {
       const ok = await syncMagpieModels({
         models: selectedMagpieIds,
         isDefault: magpieIsDefault,
-        isUtility: magpieIsUtility,
         baseUrl: magpieStatus?.baseUrl
       });
       if (ok) {
@@ -580,7 +696,6 @@ export const ModelsSecurityTab: React.FC = () => {
     applyModelPreset(defaultPreset);
     setApiKey("");
     setIsDefaultModel(models.length === 0);
-    setIsUtilityModel(false);
     setFormDiscoveredModels(null);
     setModelFormOpen(true);
   };
@@ -595,7 +710,6 @@ export const ModelsSecurityTab: React.FC = () => {
     setApiKey("");
     setModelsText(provider.models.join(", "));
     setIsDefaultModel(provider.isDefault);
-    setIsUtilityModel(provider.isUtility);
     setFormDiscoveredModels(null);
     setModelFormOpen(true);
   };
@@ -658,8 +772,7 @@ export const ModelsSecurityTab: React.FC = () => {
         baseUrl: baseUrl.trim(),
         apiKey: apiKey.trim() || undefined,
         models: parsedModels,
-        isDefault: isDefaultModel,
-        isUtility: isUtilityModel
+        isDefault: isDefaultModel
       });
       if (ok) {
         setModelFormOpen(false);
@@ -735,8 +848,7 @@ export const ModelsSecurityTab: React.FC = () => {
         apiType: provider.apiType,
         baseUrl: provider.baseUrl,
         models: entry.selected,
-        isDefault: provider.isDefault,
-        isUtility: provider.isUtility
+        isDefault: provider.isDefault
       });
       if (ok) {
         setCardDiscoveredMap((prev) => {
@@ -745,24 +857,6 @@ export const ModelsSecurityTab: React.FC = () => {
           return next;
         });
       }
-    } finally {
-      setSavingCardId(null);
-    }
-  };
-
-  const handleToggleUtilityModel = async (provider: ModelProvider) => {
-    if (savingCardId === provider.id || (!provider.isUtility && provider.models.length === 0)) return;
-    setSavingCardId(provider.id);
-    try {
-      await upsertModel({
-        id: provider.id,
-        name: provider.name,
-        apiType: provider.apiType,
-        baseUrl: provider.baseUrl,
-        models: provider.models,
-        isDefault: provider.isDefault,
-        isUtility: !provider.isUtility
-      });
     } finally {
       setSavingCardId(null);
     }
@@ -1093,11 +1187,119 @@ export const ModelsSecurityTab: React.FC = () => {
         </button>
       </div>
 
+      <div className="ext-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>全局辅助模型</strong>
+            <span className={`source-tag ${utilityModelState?.availability === "ready" ? "builtin" : ""}`}>
+              {utilityModelState?.availability === "ready"
+                ? "已就绪"
+                : utilityModelState?.availability === "unconfigured"
+                  ? "未配置"
+                  : utilityModelState
+                    ? "不可用 · 需重新选择"
+                    : "读取中"}
+            </span>
+          </div>
+          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            提示词润色 · 会话标题 · 上下文摘要
+          </span>
+        </div>
+
+        {utilityModelState && utilityModelState.availability !== "ready" &&
+          utilityModelState.availability !== "unconfigured" && (
+          <div className="magpie-offline-note">{utilityModelState.detail}</div>
+        )}
+
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 8 }}>
+          <label className="form-field">
+            <span className="form-label">供应商 / 连接</span>
+            <Select
+              className="form-select"
+              value={utilitySupplierKey}
+              onChange={(event) => {
+                setUtilitySupplierKey(event.target.value);
+                setUtilityModelId("");
+                setUtilityTestReport(null);
+              }}
+              aria-label="全局辅助模型供应商"
+            >
+              <Select.Option value="">请选择</Select.Option>
+              {utilitySupplierOptions.map((item) => (
+                <Select.Option key={item.key} value={item.key}>
+                  {item.label}{item.kind === "shared" ? "（共享连接）" : ""}
+                </Select.Option>
+              ))}
+            </Select>
+          </label>
+          <label className="form-field">
+            <span className="form-label">具体模型</span>
+            <Select
+              className="form-select"
+              value={utilityModelId}
+              onChange={(event) => {
+                setUtilityModelId(event.target.value);
+                setUtilityTestReport(null);
+              }}
+              disabled={!utilitySupplierKey}
+              aria-label="全局辅助模型"
+            >
+              <Select.Option value="">请选择</Select.Option>
+              {utilityModelOptions.map((candidate) => (
+                <Select.Option key={candidate.target.modelId} value={candidate.target.modelId}>
+                  {candidate.target.modelId}
+                </Select.Option>
+              ))}
+            </Select>
+          </label>
+        </div>
+
+        {selectedUtilityCandidate && (
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            当前规格：{formatContextWindowTag(selectedUtilityCandidate.context.tokens)}
+            {" · "}{formatContextWindowSourceLabel(selectedUtilityCandidate.context.source)}
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            disabled={!selectedUtilityCandidate || testingUtility}
+            onClick={() => void handleTestUtilityModel()}
+          >
+            {testingUtility ? "测试中…" : "测试连接"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-accent"
+            disabled={!selectedUtilityCandidate || savingUtility}
+            onClick={() => void handleSaveUtilityModel()}
+          >
+            {savingUtility ? "保存中…" : "保存"}
+          </button>
+          {utilityModelState?.selection && (
+            <button
+              type="button"
+              className="btn btn-subtle"
+              disabled={savingUtility}
+              onClick={() => void handleClearUtilityModel()}
+            >
+              取消配置
+            </button>
+          )}
+          <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)" }}>
+            只使用这里选中的具体连接和模型，不跟随模型列表顺序或主模型切换。
+          </span>
+        </div>
+        {utilityTestReport && <ModelCheckPanel report={utilityTestReport} />}
+      </div>
+
       {/* 上下文窗口解析优先级说明 */}
       <details className="ctx-priority-banner">
         <summary>如何确定上下文窗口大小？</summary>
-        手动覆盖 &gt; 接口发现（<code>/v1/models</code>） &gt; 供应商默认 &gt; 内置规则（<code>mimo-</code>/<code>glm-5</code>/<code>auto/*</code> 256K、<code>claude-*</code> 200K）
-        &gt; 默认估算（128K）。留空保存或点击「恢复自动」可撤销手动覆盖。
+        手动覆盖 &gt; 当前连接接口上报（<code>/models</code>，含 Magpie 路由） &gt; 供应商默认
+        &gt; 已核实的精确官方型号规格 &gt; 未知型号临时预算（128K）。理论最大窗口不会覆盖当前有效限制。
       </details>
 
       {modelFormOpen && (
@@ -1228,14 +1430,6 @@ export const ModelsSecurityTab: React.FC = () => {
                 />
                 <span>设为默认主模型</span>
               </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={isUtilityModel}
-                  onChange={(e) => setIsUtilityModel(e.target.checked)}
-                />
-                <span>设为辅助小模型（用于提示词润色、会话标题与摘要）</span>
-              </label>
             </div>
           </div>
 
@@ -1245,15 +1439,6 @@ export const ModelsSecurityTab: React.FC = () => {
             </button>
           </div>
         </form>
-      )}
-
-      {models.length > 0 && !models.some((m) => m.isUtility) && (
-        <div
-          className="phase-placeholder"
-          style={{ padding: "8px 12px", textAlign: "left", fontSize: 12, color: "var(--text-secondary)" }}
-        >
-          当前尚未指定辅助小模型：可在下方任意供应商卡片点击「设为辅助小模型」，用于提示词润色、异步生成会话标题与上下文摘要。
-        </div>
       )}
 
       {models.length === 0 ? (
@@ -1274,7 +1459,11 @@ export const ModelsSecurityTab: React.FC = () => {
                   <strong>{m.name}</strong>
                   <span className="source-tag">{m.apiType}</span>
                   {m.isDefault && <span className="source-tag builtin">默认主模型</span>}
-                  {m.isUtility && <span className="source-tag team">辅助小模型</span>}
+                  {utilityModelState?.selection?.providerId === m.id && (
+                    <span className="source-tag team">
+                      辅助模型：{utilityModelState.selection.modelId}
+                    </span>
+                  )}
                 </div>
                 <span className={`risk-pill ${m.hasApiKey ? "ok" : ""}`}>
                   {m.hasApiKey
@@ -1303,6 +1492,7 @@ export const ModelsSecurityTab: React.FC = () => {
                     ctxOverrideDrafts[key].trim() !==
                       (resolution.source === "user" ? String(resolution.tokens) : "");
                   const isSaving = savingCtxKey === key;
+                  const isEditing = editingCtxKey === key;
                   return (
                     <div key={modelId} className="model-ctx-row">
                       <div
@@ -1319,7 +1509,7 @@ export const ModelsSecurityTab: React.FC = () => {
                               ? "builtin"
                               : resolution.source === "discovered"
                                 ? "local"
-                                : resolution.source === "builtin"
+                                : resolution.source === "official"
                                   ? "team"
                                   : ""
                           }`}
@@ -1329,42 +1519,55 @@ export const ModelsSecurityTab: React.FC = () => {
                         </span>
                         {resolution.conflict && (
                           <span className="model-ctx-conflict">
-                            ⚠ 发现值 {formatContextWindowTag(resolution.conflict.tokens)} 与内置{" "}
+                            ⚠ 发现值 {formatContextWindowTag(resolution.conflict.tokens)} 与当前规格{" "}
                             {formatContextWindowTag(resolution.tokens)} 不一致
                           </span>
                         )}
                       </div>
 
                       <div className="model-ctx-editor">
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          className="form-input model-ctx-input"
-                          value={currentInputValue}
-                          disabled={isSaving}
-                          aria-label={`${modelId} 上下文窗口覆盖 tokens`}
-                          placeholder="覆盖 tokens（留空=自动）"
-                          onChange={(e) =>
-                            setCtxOverrideDrafts((prev) => ({
-                              ...prev,
-                              [key]: e.target.value
-                            }))
-                          }
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void handleSaveContextOverride(m.id, modelId);
-                            }
-                          }}
-                        />
+                        {isEditing && (
+                          <>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              className="form-input model-ctx-input"
+                              value={currentInputValue}
+                              disabled={isSaving}
+                              aria-label={`${modelId} 上下文窗口覆盖 tokens`}
+                              placeholder="手动 tokens"
+                              onChange={(e) =>
+                                setCtxOverrideDrafts((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.value
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void handleSaveContextOverride(m.id, modelId);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-subtle"
+                              style={{ padding: "3px 8px", fontSize: 11 }}
+                              disabled={isSaving || !isDirty}
+                              onClick={() => void handleSaveContextOverride(m.id, modelId)}
+                            >
+                              {isSaving ? "保存中…" : "保存"}
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           className="btn btn-subtle"
                           style={{ padding: "3px 8px", fontSize: 11 }}
-                          disabled={isSaving || !isDirty}
-                          onClick={() => void handleSaveContextOverride(m.id, modelId)}
+                          disabled={isSaving}
+                          onClick={() => setEditingCtxKey(isEditing ? null : key)}
                         >
-                          {isSaving ? "保存中…" : "保存"}
+                          {isEditing ? "收起" : "手动覆盖"}
                         </button>
                         {resolution.source === "user" && (
                           <button
@@ -1525,24 +1728,6 @@ export const ModelsSecurityTab: React.FC = () => {
                   onClick={() => void handleRefreshProviderModels(m)}
                 >
                   {refreshingProviderId === m.id ? "拉取中…" : "↻ 刷新模型"}
-                </button>
-                <button
-                  type="button"
-                  className={`btn ${m.isUtility ? "btn-accent" : "btn-subtle"}`}
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
-                  disabled={savingCardId === m.id || (!m.isUtility && m.models.length === 0)}
-                  title={
-                    m.isUtility
-                      ? "当前用于提示词润色、会话标题与摘要；点击取消"
-                      : "设为辅助小模型，用于提示词润色、会话标题与摘要"
-                  }
-                  onClick={() => void handleToggleUtilityModel(m)}
-                >
-                  {savingCardId === m.id
-                    ? "保存中…"
-                    : m.isUtility
-                      ? "✓ 辅助小模型"
-                      : "✦ 设为辅助小模型"}
                 </button>
                 <button
                   type="button"
@@ -1722,7 +1907,11 @@ export const ModelsSecurityTab: React.FC = () => {
                         onChange={() => handleToggleMagpieModel(item.id)}
                       />
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                        {item.isRoutingGroup && <span className="routing-badge">路由组</span>}
+                        {(item.isRoutingGroup || item.routingKind === "group" || item.routingKind === "auto") && (
+                          <span className="routing-badge">
+                            {item.routingKind === "auto" || item.id.startsWith("auto/") ? "自动路由" : "路由组"}
+                          </span>
+                        )}
                         <strong style={{ fontSize: 12 }}>{item.displayName || item.id}</strong>
                         {item.displayName !== item.id && (
                           <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.id}</code>
@@ -1730,6 +1919,9 @@ export const ModelsSecurityTab: React.FC = () => {
                       </div>
                       <span className="magpie-model-owner">
                         {item.label || item.ownedBy}
+                        {typeof item.contextWindow === "number" && (
+                          <> · 接口上报 {formatContextWindowTag(item.contextWindow)}</>
+                        )}
                       </span>
                     </label>
                   );
@@ -1746,14 +1938,6 @@ export const ModelsSecurityTab: React.FC = () => {
                     onChange={(e) => setMagpieIsDefault(e.target.checked)}
                   />
                   <span>设为默认主模型</span>
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={magpieIsUtility}
-                    onChange={(e) => setMagpieIsUtility(e.target.checked)}
-                  />
-                  <span>设为辅助小模型（用于提示词润色、会话标题与摘要）</span>
                 </label>
               </div>
               <button

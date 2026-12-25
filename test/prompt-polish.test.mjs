@@ -422,8 +422,9 @@ test('绑定型回退确认：不单独信任布尔值，切换供应商/模型/
       models: ['qwen-turbo'],
       apiKey: 'sk-util-secret-999',
       isDefault: false,
-      isUtility: true,
+      isUtility: false,
     }, env.host);
+    env.store.saveUtilityModelSelection({ providerId: utilityProvider.id, modelId: 'qwen-turbo' });
     const rUtil = resolvePolishModel({
       harnessId: 'claude-code',
       modelSource: 'default',

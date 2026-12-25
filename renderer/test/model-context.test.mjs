@@ -43,7 +43,7 @@ test("resolveContextWindow 严格遵循 user > discovered > provider > builtin >
   });
   assert.equal(discoveredGroupWin.tokens, 128_000);
   assert.equal(discoveredGroupWin.source, "discovered");
-  assert.match(discoveredGroupWin.detail, /接口发现/);
+  assert.match(discoveredGroupWin.detail, /接口上报/);
 
   const discoveredBuiltinWin = resolveContextWindow({
     modelId: "mimo-v2.6-pro",
@@ -61,24 +61,25 @@ test("resolveContextWindow 严格遵循 user > discovered > provider > builtin >
   assert.equal(providerWin.tokens, 300_000);
   assert.equal(providerWin.source, "provider");
 
-  // 4. 无 user/discovered/provider 时才命中固定型号内置规则（group/* 不再强制 1M）
-  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).tokens, 256_000);
-  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).source, "builtin");
-  assert.equal(resolveContextWindow({ modelId: "glm-5.4" }).tokens, 256_000);
-  assert.equal(resolveContextWindow({ modelId: "auto/coding" }).tokens, 256_000);
+  // 4. 无 user/discovered/provider 时仅命中精确官方型号规格（不做版本族模糊推断）
+  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).tokens, 1_048_576);
+  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).source, "official");
+  assert.equal(resolveContextWindow({ modelId: "glm-5" }).tokens, 204_800);
+  assert.equal(resolveContextWindow({ modelId: "glm-5.4" }).tokens, FALLBACK_CONTEXT_WINDOW);
+  assert.equal(resolveContextWindow({ modelId: "auto/coding" }).tokens, FALLBACK_CONTEXT_WINDOW);
   assert.equal(resolveContextWindow({ modelId: "claude-sonnet-4-5" }).tokens, 200_000);
-  assert.equal(resolveContextWindow({ modelId: "claude-sonnet-4-5" }).source, "builtin");
+  assert.equal(resolveContextWindow({ modelId: "claude-sonnet-4-5" }).source, "official");
 
   // group/* 未上报上下文时落入默认估算 128K，而不是误显 1M
   const groupFallback = resolveContextWindow({ modelId: "group/workbudy" });
   assert.equal(groupFallback.tokens, FALLBACK_CONTEXT_WINDOW);
   assert.equal(groupFallback.source, "fallback");
 
-  // 5. fallback 默认估算（必须说明“默认估算”）
+  // 5. fallback 必须明确标记为规格未知的临时保守预算
   const fallbackWin = resolveContextWindow({ modelId: "unknown-model" });
   assert.equal(fallbackWin.tokens, FALLBACK_CONTEXT_WINDOW);
   assert.equal(fallbackWin.source, "fallback");
-  assert.match(fallbackWin.detail, /默认估算/);
+  assert.match(fallbackWin.detail, /规格未知 · 临时预算/);
 });
 
 test("引擎上报的模型窗口写回模型清单，并支持探测清单里未列出的路由模型", () => {
@@ -116,8 +117,8 @@ test("resolveContextWindow 防御 0、负数、小数、NaN 与超限值", () =>
     providerDefault: -100,
     discovered: 128000.5
   });
-  assert.equal(res.tokens, 256_000);
-  assert.equal(res.source, "builtin");
+  assert.equal(res.tokens, 1_048_576);
+  assert.equal(res.source, "official");
   assert.equal(res.conflict, undefined);
 
   const resUnknown = resolveContextWindow({
@@ -138,9 +139,9 @@ test("formatContextWindowTokens / Badge / Tooltip 与覆盖输入校验行为正
   assert.equal(formatContextWindowTokens(128_000), "128K");
 
   assert.deepEqual(formatContextWindowBadge("user"), { text: "手动", tone: "user" });
-  assert.deepEqual(formatContextWindowBadge("discovered"), { text: "发现", tone: "discovered" });
-  assert.deepEqual(formatContextWindowBadge("provider"), { text: "默认", tone: "provider" });
-  assert.deepEqual(formatContextWindowBadge("builtin"), { text: "内置", tone: "builtin" });
+  assert.deepEqual(formatContextWindowBadge("discovered"), { text: "接口", tone: "discovered" });
+  assert.deepEqual(formatContextWindowBadge("provider"), { text: "配置", tone: "provider" });
+  assert.deepEqual(formatContextWindowBadge("official"), { text: "官方", tone: "official" });
   assert.deepEqual(formatContextWindowBadge("fallback"), { text: "估算", tone: "fallback" });
 
   const tooltip = formatContextWindowTooltip(
@@ -148,7 +149,7 @@ test("formatContextWindowTokens / Badge / Tooltip 与覆盖输入校验行为正
     { offlineEstimated: true }
   );
   assert.match(tooltip, /上下文窗口：200K（离线估算）/);
-  assert.match(tooltip, /来源：接口发现（\/v1\/models）/);
+  assert.match(tooltip, /来源：接口上报（\/models）/);
 
   assert.deepEqual(parseContextWindowOverrideInput(""), { ok: true, tokens: 0 });
   assert.deepEqual(parseContextWindowOverrideInput("  "), { ok: true, tokens: 0 });

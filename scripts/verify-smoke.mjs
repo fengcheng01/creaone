@@ -250,8 +250,9 @@ async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, tok
 
   const model = (await api('/models')).find(provider => provider.isDefault);
   const discover = await api('/models/discover', 'POST', { providerId: model.id });
-  assert.deepEqual(discover.models, [{ id: 'primary', displayName: '主模型', ownedBy: 'local', contextWindow: 96000 },
-    { id: 'utility', displayName: 'utility' }]);
+  assert.deepEqual(discover.models, [{ id: 'primary', displayName: '主模型', ownedBy: 'local', contextWindow: 96000,
+    maxInputTokens: 96000, routingKind: 'model' },
+  { id: 'utility', displayName: 'utility', routingKind: 'model' }]);
   assert.deepEqual(await api('/models/discover', 'POST', { apiType: 'openai', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' }), discover);
   const anthropic = await api('/models/discover', 'POST', { apiType: 'anthropic', baseUrl: fake.baseUrl.replace('/v1', '/anthropic'),
     apiKey: 'anthropic-secret' });
@@ -498,7 +499,8 @@ export async function verifySmoke() {
     const { throughput: _throughput, ...accounting } = stats;
     assert.deepEqual({ ...accounting, tokensPerSec: undefined }, {
       rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
-      lastContextTokens: 1304, contextWindow: 96000, contextWindowSource: 'discovered', tokensPerSec: undefined, cacheHitRate: 75,
+      lastContextTokens: 1304, contextWindow: 96000, contextInputLimit: 96000,
+      contextWindowSource: 'discovered', tokensPerSec: undefined, cacheHitRate: 75,
     });
     assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, stats);
     stage = '校验落盘、检索与快照回滚';

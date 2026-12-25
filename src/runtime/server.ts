@@ -169,6 +169,8 @@ export async function startRuntime({
   const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
   });
+  models.setSharedUtilityResolver((connectionId, modelId) =>
+    sharedModels.resolveUtilityTarget(connectionId, modelId));
   const jobs = new DatabaseJobs(home);
   const writer = new DatabaseWriter(home);
   const largePreviewCache = new Map<string, boolean>();

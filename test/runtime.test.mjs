@@ -13,12 +13,12 @@ import { fakeSummary, startFakeModel } from './fixtures/fake-model.mjs';
 
 test('本地模型跑通 HTTP、SSE、审批、快照、检索和中断', { timeout: 30_000 }, verifySmoke);
 
-test('模型窗口优先使用发现值，缺失时按模型系列估算', () => {
+test('模型窗口优先使用发现值，精确型号使用官方规格，未知型号保守兜底', () => {
   assert.deepEqual([
     resolveContextWindow('claude-test', 180000), resolveContextWindow('claude-test', NaN),
-    resolveContextWindow('mimo-test'), resolveContextWindow('glm-5-test'), resolveContextWindow('auto/test'),
-    resolveContextWindow('group/test'), resolveContextWindow('deepseek-test'), resolveContextWindow('gpt-4o-test'),
-  ], [180000, 200000, 256000, 256000, 256000, 128000, 128000, 128000]);
+    resolveContextWindow('mimo-v2.6-pro'), resolveContextWindow('glm-5'), resolveContextWindow('auto/test'),
+    resolveContextWindow('group/test'), resolveContextWindow('deepseek-test'), resolveContextWindow('gpt-4o'),
+  ], [180000, 128000, 1048576, 204800, 128000, 128000, 128000, 128000]);
 });
 
 test('厂商缓存字段兼容且输出用量缺失时按字符估算', async () => {
@@ -120,9 +120,13 @@ test('压缩期间阻止新轮次，模型失败可重试且无辅助模型时�
     };
     const route = '/sessions/' + id;
     assert.equal((await request(route + '/compact', 'POST')).code, 40001);
-    assert.equal((await request('/models', 'POST', {
+    const primary = await request('/models', 'POST', {
       name: '模拟主模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret',
       models: ['primary'], isDefault: true,
+    });
+    assert.equal(primary.code, 0);
+    assert.equal((await request('/models/utility', 'PUT', {
+      providerId: primary.data.id, modelId: 'primary',
     })).code, 0);
     const first = request(route + '/compact', 'POST');
     const body = await Promise.race([requested.promise, first.then(result => assert.fail(JSON.stringify(result)))]);

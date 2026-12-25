@@ -1,10 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   agentModelConnectionSchema, agentModelConnectionTestSchema, schemas, setModelContextWindowSchema,
+  utilityModelTargetSchema,
 } from '../../shared/contract.ts';
-import type { HostBridge, ModelContextWindowItem } from '../../shared/contract.ts';
+import type {
+  HostBridge, ModelContextWindowItem, UtilityModelCandidate, UtilityModelState, UtilityModelTarget,
+} from '../../shared/contract.ts';
 import type { Store } from '../../storage/db.ts';
 import { readBody, send } from '../http-helpers.ts';
+import { ApiError } from '../../shared/errors.ts';
 import { syncToStore } from '../magpie.ts';
 import type { MagpieStatusMonitor } from '../magpie.ts';
 import { publicProvider } from '../models.ts';
@@ -29,13 +33,82 @@ export interface ModelsRouteContext {
   syncContextWindowSessions: (item: ModelContextWindowItem) => void;
 }
 
+function utilityModelState(ctx: ModelsRouteContext): UtilityModelState {
+  const { models, sharedModels } = ctx;
+  const resolved = models.resolveUtility();
+  const candidates: UtilityModelCandidate[] = models.listDirectUtilityCandidates();
+  for (const connection of sharedModels.publicConnections()) {
+    if (connection.automatic) continue;
+    for (const modelId of connection.models) {
+      const direct = sharedModels.resolveDirectProvider(connection.id, modelId);
+      if (!direct) continue;
+      const selection = { id: direct.modelId, provider: direct.provider, transport: direct.transport };
+      candidates.push({
+        target: {
+          providerId: connection.providerId,
+          modelId,
+          connectionId: connection.id,
+        },
+        providerName: connection.providerName,
+        connectionName: connection.name,
+        kind: 'shared',
+        context: models.resolveContextWindow(selection),
+      });
+    }
+  }
+  return {
+    selection: resolved.target,
+    availability: resolved.availability,
+    detail: resolved.detail,
+    ...(resolved.providerName ? { providerName: resolved.providerName } : {}),
+    ...(resolved.target ? { modelId: resolved.target.modelId } : {}),
+    candidates,
+  };
+}
+
+function assertUtilityTarget(ctx: ModelsRouteContext, target: UtilityModelTarget) {
+  const resolved = ctx.models.resolveUtilityTarget(target);
+  if (!resolved.selection) throw new ApiError(40001, resolved.detail);
+  return resolved.selection;
+}
+
 /** 处理模型供应商、共享模型连接与 Magpie 同步相关路由。 */
 export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boolean> {
   const { req, res, url, method, resource, id, action, count, store, host, models, sharedModels, magpie, shutdownSignal } = ctx;
 
   if (resource === 'models') {
     if (count === 1 && method === 'GET') { send(res, store.providers().map(publicProvider)); return true; }
-    if (count === 1 && method === 'POST') { send(res, publicProvider(store.saveProvider(await readBody(req, schemas.provider), host))); return true; }
+    if (count === 1 && method === 'POST') {
+      const saved = store.saveProvider(await readBody(req, schemas.provider), host);
+      models.adoptPendingDiscovery(saved.id);
+      send(res, publicProvider(saved));
+      return true;
+    }
+    if (count === 2 && id === 'utility' && method === 'GET') {
+      send(res, utilityModelState(ctx));
+      return true;
+    }
+    if (count === 2 && id === 'utility' && method === 'PUT') {
+      const target = await readBody(req, utilityModelTargetSchema);
+      assertUtilityTarget(ctx, target);
+      store.saveUtilityModelSelection(target);
+      send(res, utilityModelState(ctx));
+      return true;
+    }
+    if (count === 2 && id === 'utility' && method === 'DELETE') {
+      store.saveUtilityModelSelection(null);
+      send(res, utilityModelState(ctx));
+      return true;
+    }
+    if (count === 3 && id === 'utility' && action === 'test' && method === 'POST') {
+      const target = await readBody(req, utilityModelTargetSchema);
+      if (target.connectionId) {
+        send(res, await sharedModels.test(target.connectionId, target.modelId, shutdownSignal));
+      } else {
+        send(res, await models.test(target.providerId, target.modelId, shutdownSignal));
+      }
+      return true;
+    }
     if (count === 2 && id === 'discover' && method === 'POST') {
       send(res, await models.discover(await readBody(req, schemas.modelDiscover), shutdownSignal));
       return true;
@@ -94,6 +167,11 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       send(res, await sharedModels.test(id, modelId, shutdownSignal));
       return true;
     }
+    if (count === 3 && id && action === 'discover' && method === 'POST') {
+      const updated = await sharedModels.refreshConnectionSpecs(id, shutdownSignal);
+      send(res, { updated });
+      return true;
+    }
   }
 
   if (resource === 'magpie' && count === 2) {
@@ -102,7 +180,9 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       return true;
     }
     if (id === 'sync' && method === 'POST') {
-      send(res, syncToStore(store, host, await readBody(req, schemas.magpieSync)));
+      const saved = syncToStore(store, host, await readBody(req, schemas.magpieSync));
+      models.adoptPendingDiscovery(saved.id);
+      send(res, saved);
       return true;
     }
   }

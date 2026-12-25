@@ -15,7 +15,7 @@ import type {
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint, TaskUsage,
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
-  UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
+  UtilityModelTarget, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { aggregateToolCallCapabilities } from '../shared/mcp-tool-meta.ts';
@@ -27,7 +27,10 @@ import {
 } from '../../common/task-history.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
-import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
+import {
+  DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens,
+  type ModelConnectionMetadata,
+} from '../shared/context-window.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import { validateAppShortcutConfig } from '../shared/shortcuts.ts';
 import { clipContextText } from '../../common/context-text.ts';
@@ -184,12 +187,11 @@ export type SessionHarnessBinding = {
 };
 export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
 type HandoffSelectionRow = Omit<StoredHandoffSelection, 'payload'> & { payloadJson: string };
-/** /v1/models 发现的上下文窗口持久化记录 */
-export type DiscoveredContextWindowRecord = {
+/** 按连接隔离的 /models 元数据持久化记录。 */
+export type DiscoveredModelSpecRecord = {
   at: number;
   baseUrl: string;
-  windows: Record<string, number>;
-  outputLimits: Record<string, number>;
+  models: Record<string, ModelConnectionMetadata>;
 };
 export type StoredAcpHarness = {
   id: string;
@@ -392,7 +394,7 @@ export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | '
 export type LoadedSkill = Omit<Skill, 'enabled' | 'always'>;
 
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
-  'lastContextTokens', 'contextWindow', 'tokensPerSec', 'cacheHitRate'] as const;
+  'lastContextTokens', 'contextWindow', 'contextInputLimit', 'tokensPerSec', 'cacheHitRate'] as const;
 
 function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, ...row }: SessionRow): Session {
   const stats: SessionStats = {
@@ -449,6 +451,7 @@ export class Store extends DatabaseConnection {
       const issue = activityIssue(typeof message === 'string' ? message : null, Number(workflow) === 1);
       return issue ? taskIssueLabels[issue] : '';
     });
+    if (!secondary) this.migrateUtilitySelection();
   }
 
   workspaces() {
@@ -3883,8 +3886,76 @@ export class Store extends DatabaseConnection {
         reasoning_models_json=excluded.reasoning_models_json`,
       id, input.name, input.apiType, input.baseUrl, key, JSON.stringify(models), Number(isDefault), Number(isUtility),
       JSON.stringify(reasoningModels));
+      // 兼容仍提交 isUtility 的旧客户端：在尚无明确全局选择时写入旧的“第一模型”语义；
+      // 实际辅助调用始终只读取 utility_model_selection_v1，不再读取该列。
+      if (isUtility && models[0] && this.utilityModelSelection() === null) {
+        this.saveUtilityModelSelection({ providerId: id, modelId: models[0] });
+      }
+      const removedModels = old?.models.filter(modelId => !models.includes(modelId)) ?? [];
+      if (removedModels.length) this.invalidateModelConnectionSpecs(id, removedModels);
     });
     return this.provider(id);
+  }
+
+  private migrateUtilitySelection() {
+    const existing = this.get<{ value: string }>(
+      "SELECT value_json AS value FROM app_settings WHERE key='utility_model_selection_v1'",
+    );
+    if (existing) return;
+    const legacy = this.get<{ id: string; modelsJson: string }>(
+      "SELECT id, models_json AS modelsJson FROM model_providers WHERE is_utility=1 ORDER BY rowid LIMIT 1",
+    );
+    let selection: UtilityModelTarget | null = null;
+    if (legacy) {
+      try {
+        const models = JSON.parse(legacy.modelsJson) as unknown;
+        if (Array.isArray(models) && typeof models[0] === 'string' && models[0].trim()) {
+          selection = { providerId: legacy.id, modelId: models[0] };
+        }
+      } catch {
+        selection = null;
+      }
+    }
+    this.run(
+      "INSERT INTO app_settings VALUES ('utility_model_selection_v1',?) ON CONFLICT(key) DO NOTHING",
+      JSON.stringify({ selection }),
+    );
+  }
+
+  utilityModelSelection(): UtilityModelTarget | null {
+    const row = this.get<{ value: string }>(
+      "SELECT value_json AS value FROM app_settings WHERE key='utility_model_selection_v1'",
+    );
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as { selection?: unknown };
+      const value = parsed?.selection;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+      const record = value as Record<string, unknown>;
+      const providerId = typeof record.providerId === 'string' ? record.providerId.trim() : '';
+      const modelId = typeof record.modelId === 'string' ? record.modelId.trim() : '';
+      const connectionId = typeof record.connectionId === 'string' ? record.connectionId.trim() : '';
+      if (!providerId || !modelId) return null;
+      return { providerId, modelId, ...(connectionId ? { connectionId } : {}) };
+    } catch {
+      return null;
+    }
+  }
+
+  saveUtilityModelSelection(selection: UtilityModelTarget | null): UtilityModelTarget | null {
+    const normalized = selection ? {
+      providerId: selection.providerId.trim(),
+      modelId: selection.modelId.trim(),
+      ...(selection.connectionId?.trim() ? { connectionId: selection.connectionId.trim() } : {}),
+    } : null;
+    if (normalized && (!normalized.providerId || !normalized.modelId)) {
+      throw new ApiError(40001, '辅助模型必须同时指定供应商和具体模型');
+    }
+    this.run(
+      "INSERT INTO app_settings VALUES ('utility_model_selection_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify({ selection: normalized }),
+    );
+    return normalized;
   }
 
   /** 原子更新单个模型的兼容协议推理档位，避免并发设置其他模型时被旧快照覆盖。 */
@@ -3921,6 +3992,7 @@ export class Store extends DatabaseConnection {
         delete overrides[id];
         this.saveModelContextOverrides(overrides);
       }
+      this.invalidateModelConnectionSpecs(id);
     });
   }
 
@@ -3966,69 +4038,113 @@ export class Store extends DatabaseConnection {
     });
   }
 
-  /** 发现缓存（/v1/models 真实上报值）：endpointKey -> 上下文窗口与最大输出限制，30 天 TTL */
-  discoveredContextWindows(): Record<string, DiscoveredContextWindowRecord> {
-    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='discovered_context_windows'");
-    const clean: Record<string, DiscoveredContextWindowRecord> = {};
+  /**
+   * 模型连接规格缓存（v2）：key 已包含供应商、协议、地址和凭据指纹，
+   * 值不含 API Key 明文。旧版仅按 endpoint 记录的缓存不再读取，避免跨连接串联。
+   */
+  modelConnectionSpecs(): Record<string, DiscoveredModelSpecRecord> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='model_connection_specs_v2'");
+    const clean: Record<string, DiscoveredModelSpecRecord> = {};
     if (!row) return clean;
     try {
       const parsed = JSON.parse(row.value) as Record<string, unknown>;
       const now = Date.now();
       for (const [key, entry] of Object.entries(parsed)) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-        const record = entry as {
-          at?: unknown; baseUrl?: unknown; windows?: unknown; outputLimits?: unknown;
-        };
+        const record = entry as { at?: unknown; baseUrl?: unknown; models?: unknown };
         const at = typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : 0;
-        if (at <= 0 || now - at > DISCOVERED_CTX_TTL_MS) continue;
-        const windows: Record<string, number> = {};
-        for (const [modelId, tokens] of Object.entries((record.windows ?? {}) as Record<string, unknown>)) {
-          const value = normalizeContextWindowTokens(tokens);
-          if (modelId && value !== undefined) windows[modelId] = value;
+        if (at <= 0 || now - at > DISCOVERED_CTX_TTL_MS || !record.models ||
+            typeof record.models !== 'object' || Array.isArray(record.models)) continue;
+        const models: Record<string, ModelConnectionMetadata> = {};
+        for (const [modelId, value] of Object.entries(record.models as Record<string, unknown>)) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+          const raw = value as Record<string, unknown>;
+          const metadata: ModelConnectionMetadata = {
+            ...(normalizeContextWindowTokens(raw.totalContextWindow) !== undefined
+              ? { totalContextWindow: normalizeContextWindowTokens(raw.totalContextWindow) } : {}),
+            ...(normalizeContextWindowTokens(raw.maxInputTokens) !== undefined
+              ? { maxInputTokens: normalizeContextWindowTokens(raw.maxInputTokens) } : {}),
+            ...(normalizeContextWindowTokens(raw.maxOutputTokens) !== undefined
+              ? { maxOutputTokens: normalizeContextWindowTokens(raw.maxOutputTokens) } : {}),
+            ...(normalizeContextWindowTokens(raw.theoreticalMaxContextWindow) !== undefined
+              ? { theoreticalMaxContextWindow: normalizeContextWindowTokens(raw.theoreticalMaxContextWindow) } : {}),
+          };
+          if (raw.routingKind === 'model' || raw.routingKind === 'auto' || raw.routingKind === 'group') {
+            metadata.routingKind = raw.routingKind;
+          }
+          if (raw.routingCapacityConfidence === 'verified' || raw.routingCapacityConfidence === 'member-minimum' ||
+              raw.routingCapacityConfidence === 'gateway-unverified') {
+            metadata.routingCapacityConfidence = raw.routingCapacityConfidence;
+          }
+          if (typeof raw.routingMemberCount === 'number' && Number.isSafeInteger(raw.routingMemberCount) &&
+              raw.routingMemberCount >= 0) {
+            metadata.routingMemberCount = raw.routingMemberCount;
+          }
+          if (Object.keys(metadata).length) models[modelId] = metadata;
         }
-        const outputLimits: Record<string, number> = {};
-        for (const [modelId, tokens] of Object.entries((record.outputLimits ?? {}) as Record<string, unknown>)) {
-          const value = normalizeContextWindowTokens(tokens);
-          if (modelId && value !== undefined) outputLimits[modelId] = value;
+        if (Object.keys(models).length) {
+          clean[key] = {
+            at,
+            baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '',
+            models,
+          };
         }
-        clean[key] = {
-          at, baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '', windows, outputLimits,
-        };
       }
     } catch {
-      // 损坏的发现缓存按空处理。
+      return {};
     }
     return clean;
   }
 
-  /** 落库持久化 /v1/models 发现的上下文窗口（带时间戳与 baseUrl，重启后仍可采信真实上报值） */
-  saveDiscoveredContextWindows(
-    apiType: string,
+  saveModelConnectionSpecs(
+    cacheKey: string,
     baseUrl: string,
-    windows: Record<string, number>,
-    outputLimits: Record<string, number> = {},
+    models: Record<string, ModelConnectionMetadata>,
   ) {
     return this.transaction(() => {
-      const cache = this.discoveredContextWindows();
-      const key = apiType + ':' + baseUrl.replace(/\/+$/u, '');
-      const clean: Record<string, number> = {};
-      for (const [modelId, tokens] of Object.entries(windows)) {
-        const value = normalizeContextWindowTokens(tokens);
-        if (modelId && value !== undefined) clean[modelId] = value;
+      const cache = this.modelConnectionSpecs();
+      if (Object.keys(models).length) {
+        cache[cacheKey] = { at: Date.now(), baseUrl, models: structuredClone(models) };
+      } else {
+        delete cache[cacheKey];
       }
-      const cleanOutputs: Record<string, number> = {};
-      for (const [modelId, tokens] of Object.entries(outputLimits)) {
-        const value = normalizeContextWindowTokens(tokens);
-        if (modelId && value !== undefined) cleanOutputs[modelId] = value;
-      }
-      if (Object.keys(clean).length || Object.keys(cleanOutputs).length) {
-        cache[key] = { at: Date.now(), baseUrl, windows: clean, outputLimits: cleanOutputs };
-      }
-      else delete cache[key];
-      this.run("INSERT INTO app_settings VALUES ('discovered_context_windows',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-        JSON.stringify(cache));
+      this.run(
+        "INSERT INTO app_settings VALUES ('model_connection_specs_v2',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify(cache),
+      );
       return cache;
     });
+  }
+
+  invalidateModelConnectionSpecs(providerId: string, removedModels: readonly string[] = []) {
+    const cache = this.modelConnectionSpecs();
+    const prefix = `v2:${providerId}:`;
+    const removed = new Set(removedModels);
+    let changed = false;
+    for (const [key, record] of Object.entries(cache)) {
+      if (!key.startsWith(prefix)) continue;
+      if (removed.size === 0) {
+        delete cache[key];
+        changed = true;
+        continue;
+      }
+      for (const modelId of removed) {
+        if (modelId in record.models) {
+          delete record.models[modelId];
+          changed = true;
+        }
+      }
+      if (!Object.keys(record.models).length) {
+        delete cache[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.run(
+        "INSERT INTO app_settings VALUES ('model_connection_specs_v2',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify(cache),
+      );
+    }
   }
 
   extensions(): ExtensionsData {

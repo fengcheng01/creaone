@@ -194,10 +194,16 @@ export function resolveModelOptionMeta(
   }
 
   const serverItem = serverContextWindowMap?.[key];
-  const discovered =
-    magpieInfo?.contextWindow ??
-    discoveredWindowMap?.[key] ??
-    discoveredWindowMap?.[modelId];
+  const discovered = magpieInfo
+    ? {
+        totalContextWindow: magpieInfo.contextWindow,
+        maxInputTokens: magpieInfo.maxInputTokens,
+        maxOutputTokens: magpieInfo.maxOutputTokens,
+        theoreticalMaxContextWindow: magpieInfo.theoreticalMaxContextWindow,
+        routingKind: magpieInfo.routingKind,
+        routingCapacityConfidence: magpieInfo.routingCapacityConfidence
+      }
+    : discoveredWindowMap?.[key] ?? discoveredWindowMap?.[modelId];
   const providerDefaultItem = serverContextWindowMap?.[buildModelOptionKey(provider.id, "*")];
   const providerDefault =
     providerDefaultItem && providerDefaultItem.source === "user"
@@ -209,12 +215,24 @@ export function resolveModelOptionMeta(
         tokens: serverItem.tokens,
         source: serverItem.source,
         detail: serverItem.detail,
+        budgetMode: serverItem.budgetMode,
+        ...(serverItem.totalContextWindow !== undefined ? { totalContextWindow: serverItem.totalContextWindow } : {}),
+        ...(serverItem.maxInputTokens !== undefined ? { maxInputTokens: serverItem.maxInputTokens } : {}),
+        ...(serverItem.maxOutputTokens !== undefined ? { maxOutputTokens: serverItem.maxOutputTokens } : {}),
+        ...(serverItem.theoreticalMaxContextWindow !== undefined
+          ? { theoreticalMaxContextWindow: serverItem.theoreticalMaxContextWindow } : {}),
+        effectiveInputLimit: serverItem.effectiveInputLimit,
+        estimated: serverItem.estimated,
+        ...(serverItem.updatedAt ? { updatedAt: serverItem.updatedAt } : {}),
+        ...(serverItem.routingCapacityConfidence
+          ? { routingCapacityConfidence: serverItem.routingCapacityConfidence } : {}),
         ...(serverItem.conflict ? { conflict: serverItem.conflict } : {})
       }
     : resolveContextWindow({
         modelId,
         providerDefault,
-        discovered
+        discovered,
+        provider: { name: provider.name, baseUrl: provider.baseUrl }
       });
 
   const contextWindow = contextResolution.tokens;

@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -991,10 +991,38 @@ class CreaOneApiClient {
     });
   }
 
+  public discoverAgentModelConnection(id: string): Promise<{ updated: boolean }> {
+    return this.request(`/agent-model-connections/${encodeURIComponent(id)}/discover`, {
+      method: "POST"
+    });
+  }
+
   public upsertModel(input: UpsertModelProviderInput): Promise<ModelProvider> {
     return this.request<ModelProvider>("/models", {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  }
+
+  public getUtilityModelState(): Promise<UtilityModelState> {
+    return this.request<UtilityModelState>("/models/utility");
+  }
+
+  public setUtilityModel(target: UtilityModelTarget): Promise<UtilityModelState> {
+    return this.request<UtilityModelState>("/models/utility", {
+      method: "PUT",
+      body: JSON.stringify(target)
+    });
+  }
+
+  public clearUtilityModel(): Promise<UtilityModelState> {
+    return this.request<UtilityModelState>("/models/utility", { method: "DELETE" });
+  }
+
+  public testUtilityModel(target: UtilityModelTarget): Promise<ModelCheckReport> {
+    return this.request<ModelCheckReport>("/models/utility/test", {
+      method: "POST",
+      body: JSON.stringify(target)
     });
   }
 
