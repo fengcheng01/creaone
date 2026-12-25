@@ -203,3 +203,9 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - `quick`（Linux）242s：Lint 10s、TypeScript 15s、全量单元测试 184s，其余为依赖安装、证据生成与上传。
 - Windows 作业 911s：全量测试 450s、高风险用例连续 10 次（全部五个目标）347s、TypeScript 21s、Lint 14s，其余为安装与证据归档。对应全量证据与逐目标稳定性证据均成功生成并保存。
 - macOS 作业两次 attempt 都在 `runner_name` 为空时被取消；GitHub annotations 明确为 `The job was not acquired by Runner of type hosted` 与 `macOS arm64 runners ... capacity constraints`。这是基础设施排队取消，不是测试失败；本轮未取得 macOS 真实 Runner 结果，也未通过修改检查或放宽断言绕过，需在后续正常 CI/发版的 macOS 作业中补足平台验证。
+
+### 7.5 复审修复后的正常 CI 实测（run `51734759800`，SHA `557c9ac0`）
+
+- 本轮只修改治理脚本与回归测试；Linux `quick` 284s（Lint 11s、TypeScript 21s、全量单元测试 217s），`plan`/`timing` 各 12s。
+- Windows 作业 553s：安装后 TypeScript 21s、Lint 14s、全量测试 449s；`ci-plan.mjs` 不在任何稳定性目标的依赖闭包内，按风险规则未执行稳定性步骤。
+- macOS 作业 302s：TypeScript 21s、Lint 14s、全量测试 223s，稳定性步骤同样按风险规则跳过；本轮真实 Windows x64 与 macOS ARM64 Runner 均成功，未再遭遇容量取消。
