@@ -6,7 +6,8 @@ import {
   rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { canonicalUpdateManifestPayload } from '../common/update-signature.ts';
 import { buildCandidateReport } from '../scripts/build-candidate-report.mjs';
@@ -29,13 +30,24 @@ import { computeReleaseFingerprints } from '../scripts/stability-fingerprint.mjs
 import { verifyValidationManifest } from '../scripts/verify-release-validation.mjs';
 import { verifyValidationBundle } from '../scripts/verify-validation-bundle.mjs';
 
-const FIXTURES = new URL('./fixtures/release-history/', import.meta.url).pathname;
+const FIXTURES = fileURLToPath(new URL('./fixtures/release-history/', import.meta.url));
 const REPO = 'fengcheng01/creaone';
 const VERSION = '1.3.30';
 const SHA_RUN1 = '5b47fc52af35cbb11f4a68efb58033f72d475b7c';
 const SHA_RUN2 = '32addda16f365f75b56aa70d1835c701010daa93';
 const SHA_RUN3 = 'aea05951003a8bb474ec43a07b36e32b567afa79';
 const NOW = new Date('2026-12-25T11:00:00Z');
+
+function historicalFingerprints(sha) {
+  try {
+    return computeReleaseFingerprints({ revision: sha });
+  } catch {
+    execFileSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', sha], {
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+    });
+    return computeReleaseFingerprints({ revision: sha });
+  }
+}
 
 function tempDir(t, prefix = 'creaone-resumable-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -45,7 +57,9 @@ function tempDir(t, prefix = 'creaone-resumable-') {
 
 function unpack(t, archive, target = join(tempDir(t), 'content')) {
   mkdirSync(target, { recursive: true });
-  execFileSync('tar', ['-xzf', join(FIXTURES, archive), '-C', target]);
+  execFileSync('tar', ['-xzf', archive, '-C', relative(FIXTURES, target)], {
+    cwd: FIXTURES,
+  });
   return target;
 }
 
@@ -370,7 +384,7 @@ test('P0 内容级校验负向矩阵：缺文件、错 Job ID、目标缺失、�
 test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 十个目标全部可复用，保留原始身份与有效期', () => {
   return (async () => {
     const jobsDir = mkdtempSync(join(tmpdir(), 'jobs-'));
-    execFileSync('tar', ['-xzf', join(FIXTURES, 'source-jobs.tar.gz'), '-C', jobsDir]);
+    execFileSync('tar', ['-xzf', 'source-jobs.tar.gz', '-C', relative(FIXTURES, jobsDir)], { cwd: FIXTURES });
     const jobsMap = new Map();
     for (const name of readdirSync(jobsDir)) {
       const m = /^jobs-(\d+)-(\d+)\.json$/u.exec(name);
@@ -379,13 +393,13 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
     const jobsForRun = (r, a) => jobsMap.get(`${Number(r)}/${Number(a)}`) || [];
 
     const valDir = mkdtempSync(join(tmpdir(), 'val2-'));
-    execFileSync('tar', ['-xzf', join(FIXTURES, 'validation-51765932581.tar.gz'), '-C', valDir]);
+    execFileSync('tar', ['-xzf', 'validation-51765932581.tar.gz', '-C', relative(FIXTURES, valDir)], { cwd: FIXTURES });
     const bundleManifest = JSON.parse(readFileSync(join(valDir, 'validation-manifest.json'), 'utf8'));
     const bundleArtifact = {
       id: 17841074883,
       name: `creaone-validation-${VERSION}-${SHA_RUN2}`,
     };
-    const fingerprints = computeReleaseFingerprints({ revision: SHA_RUN3 });
+    const fingerprints = historicalFingerprints(SHA_RUN3);
     const candidatesByGate = {};
     for (const gate of releaseGates) {
       candidatesByGate[gate.id] = gate.suite === 'stability'
@@ -404,7 +418,7 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
     }
     // 与历史 evidence-plan 对照：plan-51771900590 里 8 个目标因候选源未纳入 Release Validation 而 action=run
     const planDir = mkdtempSync(join(tmpdir(), 'plan3-'));
-    execFileSync('tar', ['-xzf', join(FIXTURES, 'plan-51771900590.tar.gz'), '-C', planDir]);
+    execFileSync('tar', ['-xzf', 'plan-51771900590.tar.gz', '-C', relative(FIXTURES, planDir)], { cwd: FIXTURES });
     const oldPlan = JSON.parse(readFileSync(join(planDir, 'evidence-plan.json'), 'utf8'));
     const previouslyReran = ['winStability', 'macStability'].flatMap(gid =>
       Object.entries(oldPlan.gates[gid].targets).filter(([, t]) => t.action === 'run').map(([id]) => `${gid}/${id}`));
@@ -498,7 +512,7 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
 test('P1 跨验证包单目标提取 → stageReusedTargetEvidence → finalize 完整闭环（原始来源身份保留）', async t => {
   const jobsForRun = loadJobsMap(t);
   const val2 = readValidation(51765932581, t);
-  const fingerprints = computeReleaseFingerprints({ revision: SHA_RUN3 });
+  const fingerprints = historicalFingerprints(SHA_RUN3);
   const bundleArtifact = { id: 17841074883, name: `creaone-validation-${VERSION}-${SHA_RUN2}` };
   const candidatesByGate = { linuxFull: [], winFull: [], macFull: [] };
   for (const gate of releaseGates.filter(g => g.suite === 'stability')) {
@@ -570,8 +584,8 @@ test('P1 风险映射与 ci-plan：activity-workspace-routes 精确映射、治�
   assert.equal(routes.stability, false);
 
   // 有真实闭包指纹时，发布 workflow / 治理脚本变更不改变稳定性目标指纹 -> 0 目标重跑
-  const before = computeReleaseFingerprints({ revision: SHA_RUN2 });
-  const after = computeReleaseFingerprints({ revision: SHA_RUN3 });
+  const before = historicalFingerprints(SHA_RUN2);
+  const after = historicalFingerprints(SHA_RUN3);
   const govPlan = planCi([
     'scripts/build-candidate-report.mjs',
     'scripts/release-gate.mjs',

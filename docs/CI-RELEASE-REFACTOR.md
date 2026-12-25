@@ -262,3 +262,10 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - **已通过（正常 CI 记录）**：见本分支推送/PR 触发的常规 CI run 记录（仅普通 CI，不发版、不打候选包、不建正式 Release）。
 - **真实未验收**：本次刻意**不触发**新的正式发版、双端候选打包演练或十轮全量稳定性演练。`release-governance-recovery.yml`、`validation-preflight` 在 GitHub Actions 上的端到端表现及 10–20 分钟目标，需在下一次真实业务发版或经授权的治理恢复时验收并记录 timing。
 - **无法解决的外部限制**：GitHub 托管 `macos-15` ARM64 容量不足是平台容量问题，代码无法承诺分配时间。本分支未在任何个人 Mac 上安装自托管 Runner，未改变 Windows x64 / macOS 15+ ARM64 支持目标。
+
+### 8.5 本分支普通 CI 失败轮次与修复记录（不自动重试掩盖）
+
+- **首轮普通 CI `51787585115`（SHA `ff12d9dd`）**：`plan` 成功，`rehearsal-release` 跳过。`plan` 对首次分支 push（`before` 全零、无指纹输入）保守选择了全量+10 稳定性目标。
+  - Linux `quick`（job `160101321936`）与 macOS `platform`（job `160101321910`）失败轮次为各自全量测试的第 1 轮：失败首个错误均为 `Command failed: git ls-tree -r --full-tree aea05951003a8bb474ec43a07b36e32b567afa79` / `fatal: not a tree object`。原因是 `ci.yml` 的 `quick` 与 `platform` job 默认浅克隆（`fetch-depth: 1`），测试直接对历史提交 `32addda`/`aea0595` 计算指纹时本地缺少 git tree 对象。输出尾部同时显示 `pass 5, fail 3` 等真实失败计数，无掩盖。
+  - Windows `platform`（job `160101321952`）失败轮次（全量第 1 轮）：除上述 `not a tree object` 外，`release-resumable.test.mjs` 在 Windows 还报 `tar (child): Cannot connect to \D: resolve failed`（`new URL(...).pathname` 产生 `/D:/...` 前导斜杠与盘符冒号被 bsdtar 当作远程主机）；另有一个未改动的业务测试 `test/workflow-pipeline-worktree.test.mjs:311`（`返工时最新改动文件排在审测优先清单前面`）报 `[TypeError: fetch failed] cause: Error: read ECONNRESET`，保留真实错误供新 SHA 复验。
+  - **修复（不增加超时、不放宽断言）**：测试内对历史提交指纹计算先尝试本地 git，缺少对象时按 `resolve-release-evidence.mjs` 既有方式 `git fetch --no-tags --depth=1 origin <sha>` 补齐；夹具目录改用 `fileURLToPath` 并统一以 `cwd: FIXTURES` + 相对路径调用 `tar`。修复后在本地真实 `--depth=1` 浅克隆中 9 项测试全部通过。新 SHA 的普通 CI 结果见下节/PR 记录。
