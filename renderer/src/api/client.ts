@@ -668,6 +668,10 @@ class CreaOneApiClient {
     return this.request<Session[]>(`/sessions${qs ? `?${qs}` : ""}`, { signal });
   }
 
+  public getSession(id: string): Promise<Session> {
+    return this.request<Session>(`/sessions/${encodeURIComponent(id)}`);
+  }
+
   public createSession(input: CreateSessionInput): Promise<Session> {
     return this.request<Session>("/sessions", {
       method: "POST",

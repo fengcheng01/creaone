@@ -310,7 +310,7 @@ test("审批快照拉取失败后有界退避自动重试，并提供手动重�
   // 重试有界且失败后收敛为 error，保留手动入口。
   assert.match(store, /const APPROVAL_RESYNC_DELAYS = \[500, 1000, 2000\] as const;/u);
   // 切换会话和重置都会取消待执行的重试。
-  assert.match(store, /const switchActiveSessionId = useCallback\(\(nextId: string \| null\) => \{\s*clearApprovalResync\(\);/u);
+  assert.match(store, /const switchActiveSessionId = useCallback\(\(nextId: string \| null\) => \{\s*selectionRevision\.current\+\+;\s*clearApprovalResync\(\);/u);
   // 发送门禁保持不变：审批未 ready 时仍禁止发送。
   assert.match(chat, /approvalLoadState !== "ready"/u);
   assert.match(chat, /className="approval-sync-retry" onClick=\{recheckApprovals\}/u);

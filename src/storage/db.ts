@@ -130,10 +130,12 @@ const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspace
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider, ' +
   's.active_model_source AS activeModelSource, ' +
-  '(SELECT bs.bot_id FROM bot_sessions bs WHERE bs.session_id=s.id ORDER BY CASE bs.kind WHEN \'home\' THEN 0 ELSE 1 END, bs.created_at LIMIT 1) AS botId, ' +
-  '(SELECT bp.name FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=s.id ORDER BY CASE bs.kind WHEN \'home\' THEN 0 ELSE 1 END, bs.created_at LIMIT 1) AS botName, ' +
-  '(SELECT bp.permission_cap FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=s.id ORDER BY CASE bs.kind WHEN \'home\' THEN 0 ELSE 1 END, bs.created_at LIMIT 1) AS botPermissionCap';
-const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
+  'bs.bot_id AS botId, bs.kind AS botSessionKind, bp.name AS botName, bp.permission_cap AS botPermissionCap, ' +
+  '(bp.enabled=1 AND bp.archived_at IS NULL) AS botEnabled';
+const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id ' +
+  'LEFT JOIN bot_sessions bs ON bs.rowid=(SELECT b.rowid FROM bot_sessions b WHERE b.session_id=s.id ' +
+  "ORDER BY CASE b.kind WHEN 'home' THEN 0 ELSE 1 END, b.created_at, b.rowid LIMIT 1) " +
+  'LEFT JOIN bot_profiles bp ON bp.id=bs.bot_id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
 const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
@@ -178,7 +180,8 @@ type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trus
 type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools' | 'lastSuccessAt'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
-type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned'> & {
+type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned' | 'botEnabled'> & {
+  botEnabled: number | null;
   statsJson: string;
   preferWorkBrowser: number;
   pinned: number;
@@ -400,7 +403,7 @@ export type LoadedSkill = Omit<Skill, 'enabled' | 'always'>;
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
   'lastContextTokens', 'contextWindow', 'contextInputLimit', 'tokensPerSec', 'cacheHitRate'] as const;
 
-function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, ...row }: SessionRow): Session {
+function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, botEnabled, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
     lastContextTokens: 0, contextWindow: DEFAULT_CONTEXT_WINDOW, tokensPerSec: 0, cacheHitRate: 0,
@@ -420,7 +423,7 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned,
   if (saved?.throughput && typeof saved.throughput === 'object') stats.throughput = saved.throughput;
   const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
     ? activeModelSource : undefined;
-  return { ...row, ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
+  return { ...row, ...(row.botId ? { botEnabled: botEnabled === 1 } : {}), ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
     ...(pinned === 1 ? { pinned: true, ...(pinnedAt ? { pinnedAt } : {}) } : {}),
     ...(modelSource ? { activeModelSource: modelSource } : {}), stats };
 }

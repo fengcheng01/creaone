@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot, ChevronRight, Clock3, History, Pause, Pencil, Play, Plus, Send, Settings2, ShieldCheck, X,
 } from "lucide-react";
+import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type {
@@ -498,10 +499,15 @@ function MemoryEditor({ bot, memory, onClose, onSaved }: {
 }
 
 export function BotsPage() {
-  const { workspaces, selectSession, setMainView, pushToast } = useWorkbench();
+  const { workspaces, sessions, activeSession, pushToast } = useWorkbench();
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [workspaceFilter, setWorkspaceFilter] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(() => peekBotFocus());
+  const [selectedId, setSelectedId] = useState<string | null>(() => peekBotFocus() ?? activeSession?.botId ?? null);
+  const { openSession, opening } = useOpenSession(selectedId);
+  const chats = useMemo(() => sessions.filter(session => session.botId === selectedId &&
+    (session.botSessionKind === "home" || session.botSessionKind === "extra"))
+    .sort((a, b) => Number(b.botSessionKind === "home") - Number(a.botSessionKind === "home")
+      || b.updatedAt.localeCompare(a.updatedAt)), [sessions, selectedId]);
   const [schedules, setSchedules] = useState<BotSchedule[]>([]);
   const [memories, setMemories] = useState<BotMemory[]>([]);
   const [runs, setRuns] = useState<ExecutionRun[]>([]);
@@ -512,7 +518,7 @@ export function BotsPage() {
   const [editingSchedule, setEditingSchedule] = useState<BotSchedule | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [editingMemory, setEditingMemory] = useState<BotMemory | null>(null);
-  const [tab, setTab] = useState<"overview" | "runs" | "memories" | "config">("overview");
+  const [tab, setTab] = useState<"overview" | "chats" | "runs" | "memories" | "config">("overview");
   const [live, setLive] = useState(true);
   const [busy, setBusy] = useState(false);
   const [focusRun, setFocusRun] = useState<ExecutionRun | null>(null);
@@ -593,6 +599,9 @@ export function BotsPage() {
       return;
     }
     setFocusRun(null);
+    setRuns([]);
+    setSchedules([]);
+    setMemories([]);
     setScheduleOpen(false);
     setEditingSchedule(null);
     setMemoryOpen(false);
@@ -636,26 +645,6 @@ export function BotsPage() {
       if (timer !== null) window.clearTimeout(timer);
     };
   }, []);
-
-  const openChat = async (bot: BotProfile) => {
-    try {
-      const session = await apiClient.openBotChat(bot.id);
-      setMainView("chat");
-      await selectSession(session.id);
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : "打开 Bot 对话失败", "error");
-    }
-  };
-
-  const newChat = async (bot: BotProfile) => {
-    try {
-      const session = await apiClient.newBotChat(bot.id);
-      setMainView("chat");
-      await selectSession(session.id);
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : "新建 Bot 对话失败", "error");
-    }
-  };
 
   const patchBot = async (bot: BotProfile, input: Record<string, unknown>, message: string) => {
     if (busy) return;
@@ -754,18 +743,13 @@ export function BotsPage() {
     }
   };
 
-  const viewRun = async (run: ExecutionRun) => {
-    setFocusRun(run);
-    if (!run.sessionId) return;
-    try {
-      const detail = { runId: run.id, sessionId: run.sessionId, botId: run.botId, label: `执行记录 · ${runStatusLabel[run.status] ?? run.status}` };
-      sessionStorage.setItem("creaone:run-focus", JSON.stringify(detail));
-      window.dispatchEvent(new CustomEvent("creaone:run-focus", { detail }));
-      setMainView("chat");
-      await selectSession(run.sessionId);
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : "打开执行会话失败", "error");
-    }
+  const viewRun = (run: ExecutionRun) => {
+    if (!selected || run.botId !== selected.id) return;
+    if (!run.sessionId) { setFocusRun(run); return; }
+    void openSession({
+      kind: "existing", id: run.sessionId, bot: selected,
+      focus: { runId: run.id, label: `执行记录 · ${runStatusLabel[run.status] ?? run.status}` },
+    });
   };
 
   return (
@@ -833,10 +817,12 @@ export function BotsPage() {
                   </div>
                 </div>
                 <div className="bot-detail-actions">
-                  <button type="button" className="primary" onClick={() => void openChat(selected)}>
+                  <button type="button" className="primary" disabled={opening} onClick={() => void openSession({ kind: "home", bot: selected })}>
                     <Send size={15} />打开对话
                   </button>
-                  <button type="button" onClick={() => void newChat(selected)}><Plus size={14} />新建 Bot 对话</button>
+                  <button type="button" disabled={opening} onClick={() => void openSession({ kind: "extra", bot: selected })}>
+                    <Plus size={14} />新建 Bot 对话
+                  </button>
                   <button type="button" onClick={() => setEditing(selected)}><Pencil size={14} />编辑配置</button>
                   <button type="button" disabled={busy} onClick={() => void patchBot(selected,
                     { enabled: !selected.enabled }, selected.enabled ? "Bot 已停用" : "Bot 已恢复可用")}>
@@ -855,7 +841,7 @@ export function BotsPage() {
               <div className="pc-tabs-row">
                 <div className="pc-tabs" role="tablist" aria-label="Bot 详情分区">
                   {([
-                    ["overview", "概览与定时"], ["runs", "运行历史"], ["memories", "记忆与预算"], ["config", "配置与边界"],
+                    ["overview", "概览与定时"], ["chats", "历史会话"], ["runs", "运行历史"], ["memories", "记忆与预算"], ["config", "配置与边界"],
                   ] as const).map(([key, label]) => (
                     <button key={key} type="button" role="tab" aria-selected={tab === key}
                       className={`pc-tab ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>{label}</button>
@@ -921,6 +907,27 @@ export function BotsPage() {
                     </div>
                   ))}
                 </section>
+                {tab === "chats" && (
+                  <section className="bot-box bot-chat-history" aria-label="历史会话">
+                    <h4><History size={15} />历史会话</h4>
+                    {!chats.length && <p className="pc-muted">暂无对话。点击「打开对话」进入主对话。</p>}
+                    {chats.map(session => (
+                      <button key={session.id} type="button" className="bot-row"
+                        aria-current={activeSession?.id === session.id} disabled={opening}
+                        onClick={() => void openSession({ kind: "existing", id: session.id, bot: selected })}>
+                        <span className={`pc-chip ${session.botSessionKind === "home" ? "pc-chip-blue" : "pc-chip-muted"}`}>
+                          {session.botSessionKind === "home" ? "主对话" : "额外对话"}
+                        </span>
+                        <span className="bot-row-main">
+                          <strong>{session.title}</strong>
+                          <small>{timeLabel(session.updatedAt)} · {session.id.slice(0, 8)}</small>
+                        </span>
+                        {activeSession?.id === session.id && <span className="pc-chip pc-chip-green">当前</span>}
+                        <ChevronRight size={15} />
+                      </button>
+                    ))}
+                  </section>
+                )}
                 <section className={`bot-box ${tab === "runs" ? "" : "pc-tab-hidden"}`}>
                   <h4><History size={15} />最近运行
                     <button type="button" className="pc-ghost" onClick={() => void loadDetail(selected.id)}>刷新</button>
@@ -935,7 +942,7 @@ export function BotsPage() {
                           <time>{timeLabel(run.createdAt)}</time>
                         </div>
                         <small>{run.reason || "—"}{run.targetSha ? ` · ${run.targetSha.slice(0, 8)}` : ""}</small>
-                        <button type="button" className="pc-link" onClick={() => void viewRun(run)}>
+                        <button type="button" className="pc-link" disabled={opening} onClick={() => viewRun(run)}>
                           查看记录{run.sessionId ? "并打开会话" : ""} ›
                         </button>
                       </li>

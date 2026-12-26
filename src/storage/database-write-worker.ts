@@ -339,6 +339,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       return db.deleteWorkflowGraph(op.id);
     case 'createBot':
     case 'updateBot':
+    case 'createBotSession':
     case 'bindBotSession':
     case 'createBotMemory':
     case 'updateBotMemory':

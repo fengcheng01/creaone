@@ -263,7 +263,7 @@ export const Sidebar: React.FC = () => {
     appShortcuts,
     runtimeStatus,
     activeWorkspace,
-    sessions: allSessions,
+    sessions: workspaceSessions,
     activeSession,
     scenes,
     sessionGroupMode,
@@ -401,6 +401,7 @@ export const Sidebar: React.FC = () => {
   // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
   const query = searchQuery.trim();
   const [matches, setMatches] = useState<{ query: string; ids: Set<string> } | null>(null);
+  const allSessions = useMemo(() => workspaceSessions.filter(session => !session.botId), [workspaceSessions]);
   const sessionCount = allSessions.length;
   useEffect(() => {
     if (!query || runtimeStatus !== "online") {

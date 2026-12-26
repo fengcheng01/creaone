@@ -226,27 +226,9 @@ export class ProjectControlService {
   }
 
   private async createBotSession(bot: BotProfile, kind: BotSessionKind, title: string): Promise<Session> {
-    const session = await this.write<Session>({
-      type: 'createSession',
-      input: {
-        workspaceId: bot.workspaceId,
-        title,
-        harnessId: bot.preferredHarnessId,
-        permissionMode: 'standard',
-      },
+    return this.write<Session>({
+      type: 'createBotSession', botId: bot.id, expectedRevision: bot.revision, kind, title,
     });
-    await this.write({
-      type: 'bindBotSession',
-      binding: {
-        botId: bot.id,
-        sessionId: session.id,
-        kind,
-        workspaceId: bot.workspaceId,
-        profileRevision: bot.revision,
-        createdAt: now(),
-      },
-    });
-    return this.store.session(session.id);
   }
 
   private lockedSession(key: string, create: () => Promise<Session>): Promise<Session> {

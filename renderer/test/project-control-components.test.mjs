@@ -111,6 +111,7 @@ export const useRef = (...args) => runtime().useRef(...args);
 export const useCallback = (...args) => runtime().useCallback(...args);
 export const useMemo = (...args) => runtime().useMemo(...args);
 export const useEffect = (...args) => runtime().useEffect(...args);
+export const useLayoutEffect = useEffect;
 `;
 
 const JSX_MODULE = `
@@ -335,7 +336,7 @@ test("真实 BotsPage：SSE 订阅只建立一次，首次建连不重复加载�
   let subscribeCount = 0;
   let botLoads = 0;
   const stableWorkbench = {
-    workspaces: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
+    workspaces: [], sessions: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
   };
   globalThis.__projectControlWorkbench = stableWorkbench;
   globalThis.__projectControlApi = {
@@ -388,7 +389,7 @@ test("真实 BotsPage：切换 Bot 关闭记忆弹窗，旧 Bot 的保存回调�
     createdAt: timestamp, updatedAt: timestamp,
   };
   globalThis.__projectControlWorkbench = {
-    workspaces: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
+    workspaces: [], sessions: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
   };
   globalThis.__projectControlApi = {
     async bots() { return bots; },

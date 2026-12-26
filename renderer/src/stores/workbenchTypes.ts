@@ -112,6 +112,11 @@ import type { AppShortcutConfig } from "../../../common/shortcuts.ts";
 import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
 export type { SwitchSessionHarnessOptions };
 
+export interface RunFocus {
+  runId: string;
+  label: string;
+}
+
 export interface WorkbenchContextValue {
   // 界面与主题状态
   theme: "light" | "dark";
@@ -182,6 +187,9 @@ export interface WorkbenchContextValue {
   deleteWorkspace: (id: string) => Promise<void>;
   reorderWorkspaces: (ids: string[]) => Promise<boolean>;
   selectSession: (sessionId: string) => Promise<void>;
+  receiveSession: (target: Session, options: { activate: boolean; focus?: RunFocus }) => Promise<void>;
+  runFocus: RunFocus | null;
+  clearRunFocus: () => void;
   createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
   importExternalSession: (input: ExternalSessionRef & {
     workspaceId?: string;

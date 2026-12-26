@@ -99,7 +99,7 @@ test("重试与继续生成走独立发送入口，支持恢复原附件且不�
     /const currentDrafts = isolated\s*\?\s*\[\.\.\.\(options\?\.attachments \?\? EMPTY_ATTACHMENTS\)\]\s*:\s*\[\.\.\.\(attachmentDraftsRef\.current\[initialDraftKey\] \?\? EMPTY_ATTACHMENTS\)\];/
   );
   // 显式选择 Skill 时跳过自动自由编排初筛，避免只传文本、静默丢弃本轮已选技能。
-  assert.match(workbenchSource, /if \(!isolated && !selectedSkillAtSend && trimmedContent && currentDrafts\.length === 0\)/);
+  assert.match(workbenchSource, /if \(!expectedBot && !isolated && !selectedSkillAtSend && trimmedContent && currentDrafts\.length === 0\)/);
   assert.match(workbenchSource, /!selectedSkillAtSend[\s\S]{0,400}apiClient\.checkDagTrigger\(targetSessionId, messageId, content\)/);
   assert.match(workbenchSource, /selectedSkillAtSend \? \[selectedSkillAtSend\] : undefined/);
   assert.match(workbenchSource, /skillDraftFor\(selectedSkillDraftsRef\.current, initialDraftKey\)/);

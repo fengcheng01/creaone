@@ -528,6 +528,14 @@ export class SessionRouter {
     return normalizeReasoningForTarget(requested, supported);
   }
 
+  private checkBotExpectation(session: Session, input: MessageInput) {
+    const expected = input.expectedBot;
+    if (expected && (expected.sessionId !== session.id || expected.botId !== session.botId
+      || expected.permissionCap !== session.botPermissionCap)) {
+      throw new ApiError(40901, 'Bot 会话或权限已变化，请重新打开对话后再发送');
+    }
+  }
+
   /**
    * 解析后的路由身份。除了引擎、模型、推理级别、场景与权限，还包含实际发起请求的那条连接：
    * 内置引擎的供应商地址与协议、共享连接的版本与地址、外部引擎的原生配置。
@@ -535,6 +543,7 @@ export class SessionRouter {
    */
   routeIdentity(id: string, input: Input<'message'>): string {
     const session = this.store.session(id);
+    this.checkBotExpectation(session, input);
     const bot = this.store.get<{
       revision: number; permissionCap: string; enabled: number; archivedAt: string | null;
       collaborationMode: string; allowedHarnessesJson: string; maxConcurrency: number;
@@ -545,7 +554,8 @@ export class SessionRouter {
          bp.collaboration_mode AS collaborationMode, bp.allowed_harnesses_json AS allowedHarnessesJson,
          bp.max_concurrency AS maxConcurrency, bp.model_id AS modelId, bp.provider_id AS providerId,
          bp.model_source AS modelSource, bp.reasoning, bp.skill_ids_json AS skillIdsJson
-       FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`, id);
+       FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
+      id, session.botId ?? null);
     const effectiveInput = withBotMessageDefaults(input, bot);
     const route = this.resolveRoute(session, effectiveInput);
     const { target, modelId, providerId } = route;
@@ -578,6 +588,7 @@ export class SessionRouter {
     expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string }) {
     this.ensureIdle(id);
     const session = this.store.session(id);
+    this.checkBotExpectation(session, rawInput);
     // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
     let input: MessageInput = rawInput;
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
@@ -624,7 +635,11 @@ export class SessionRouter {
           bp.provider_id AS providerId, bp.model_id AS modelId, bp.model_source AS modelSource,
           bp.reasoning, bp.skill_ids_json AS skillIdsJson, bp.collaboration_mode AS collaborationMode,
           bp.max_concurrency AS maxConcurrency, bp.revision, bp.archived_at AS archivedAt
-        FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`, id);
+        FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
+      id, session.botId ?? null);
+    if (session.botId && (!botContext || botContext.permissionCap !== session.botPermissionCap)) {
+      throw new ApiError(40901, 'Bot 绑定或权限已变化，请重新打开对话');
+    }
     const parseList = (raw: string): string[] => {
       try {
         const value = JSON.parse(raw);

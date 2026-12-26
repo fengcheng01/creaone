@@ -111,6 +111,7 @@ export type ProjectControlWriteOp =
   | { type: 'createBot'; id: string; input: CreateBotInput }
   | { type: 'updateBot'; id: string; input: UpdateBotInput }
   | { type: 'archiveBot'; id: string; expectedRevision?: number }
+  | { type: 'createBotSession'; botId: string; expectedRevision: number; kind: BotSessionBinding['kind']; title: string }
   | { type: 'bindBotSession'; binding: BotSessionBinding }
   | { type: 'createBotMemory'; id: string; botId: string; input: CreateBotMemoryInput }
   | { type: 'updateBotMemory'; id: string; input: Record<string, unknown>; expectedBotId?: string }
@@ -162,6 +163,7 @@ export class ProjectControlRepository {
       case 'createBot': return this.createBot(op.id, op.input);
       case 'updateBot': return this.updateBot(op.id, op.input);
       case 'archiveBot': return this.archiveBot(op.id, op.expectedRevision);
+      case 'createBotSession': return this.createBotSession(op);
       case 'bindBotSession': return this.bindBotSession(op.binding);
       case 'createBotMemory': return this.createBotMemory(op.id, op.botId, op.input);
       case 'updateBotMemory': return this.updateBotMemory(op.id, op.input, op.expectedBotId);
@@ -361,18 +363,45 @@ export class ProjectControlRepository {
       `SELECT bs.bot_id AS botId, bs.session_id AS sessionId, bs.kind, bs.workspace_id AS workspaceId,
         bs.profile_revision AS profileRevision, bs.created_at AS createdAt, b.name AS botName,
         b.permission_cap AS permissionCap, b.enabled AS botEnabled, b.revision AS botRevision
-       FROM bot_sessions bs JOIN bot_profiles b ON b.id=bs.bot_id WHERE bs.session_id=? LIMIT 1`,
+       FROM bot_sessions bs JOIN bot_profiles b ON b.id=bs.bot_id WHERE bs.session_id=?
+       ORDER BY CASE bs.kind WHEN 'home' THEN 0 ELSE 1 END, bs.created_at, bs.rowid LIMIT 1`,
       sessionId,
     );
     return row ? { ...row, botEnabled: bool(row.botEnabled) } : undefined;
   }
 
+  private createBotSession(op: Extract<ProjectControlWriteOp, { type: 'createBotSession' }>) {
+    // 普通会话和 Bot 绑定必须同时可见。写锁内再次核对配置及主会话，覆盖并发打开和工作空间变更。
+    return this.store.transaction(() => {
+      const bot = this.bot(op.botId);
+      if (bot.revision !== op.expectedRevision) throw new ApiError(40901, 'Bot 配置已变化，请刷新后重试');
+      if (op.kind === 'home') {
+        const existing = this.botSession(bot.id, 'home');
+        if (existing) return this.store.session(existing.sessionId);
+      }
+      const session = this.store.createSession({
+        workspaceId: bot.workspaceId, title: op.title, harnessId: bot.preferredHarnessId, permissionMode: 'standard',
+      });
+      this.bindBotSession({
+        botId: bot.id, sessionId: session.id, workspaceId: bot.workspaceId,
+        kind: op.kind, profileRevision: bot.revision, createdAt: now(),
+      });
+      return this.store.session(session.id);
+    });
+  }
+
   bindBotSession(binding: BotSessionBinding) {
-    const bot = this.bot(binding.botId);
-    this.store.session(binding.sessionId);
-    this.store.transaction(() => {
-      if (binding.kind === 'home') {
-        this.store.run("DELETE FROM bot_sessions WHERE bot_id=? AND kind='home' AND session_id<>?", binding.botId, binding.sessionId);
+    return this.store.transaction(() => {
+      const bot = this.bot(binding.botId);
+      const session = this.store.session(binding.sessionId);
+      if (session.workspaceId !== bot.workspaceId || binding.workspaceId !== bot.workspaceId) {
+        throw new ApiError(40301, '会话与 Bot 不在同一工作空间');
+      }
+      if (session.botId && (session.botId !== bot.id || session.botSessionKind !== binding.kind)) {
+        throw new ApiError(40901, '不能更改既有会话的 Bot 绑定或类型');
+      }
+      if (binding.kind === 'home' && bot.homeSessionId && bot.homeSessionId !== session.id) {
+        throw new ApiError(40901, 'Bot 已有主对话');
       }
       this.store.run(`INSERT INTO bot_sessions(bot_id,session_id,kind,workspace_id,profile_revision,created_at)
         VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,session_id) DO UPDATE SET kind=excluded.kind,
@@ -383,8 +412,8 @@ export class ProjectControlRepository {
         this.store.run('UPDATE sessions SET active_model=?, active_provider=?, active_model_source=? WHERE id=?',
           bot.modelId, bot.providerId, bot.modelSource, binding.sessionId);
       }
+      return binding;
     });
-    return this.botSession(binding.botId, binding.kind);
   }
 
   botMemories(botId: string, workspaceId?: string, includeDisabled = false): BotMemory[] {
