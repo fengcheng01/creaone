@@ -156,7 +156,18 @@
 .overview-context summary { justify-content: space-between; margin-bottom: 5px; }
 .overview-context .msg-prose { max-height: 280px; overflow: auto; font-size: 13px; }
 .html-link-action { font: 11px var(--font-sans); margin-left: 6px; }
-.html-toolbar { flex-wrap: wrap; position: sticky; top: 0; z-index: 1; background: var(--bg-panel); }
+/* 长报告的关闭和切换控件始终可用，返回时不必先滚回顶部。 */
+.file-panel:has(.html-toolbar) > .panel-title, .html-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-panel);
+}
+.file-panel:has(.html-toolbar) > .panel-title { height: 34px; }
+.html-toolbar { flex-wrap: wrap; top: 34px; }
+.html-toolbar ~ .code-location-bar { top: 70px; }
+.html-toolbar ~ .code-quote-bar { top: 70px; }
+.html-toolbar ~ .code-location-bar:has(~ .code-quote-bar) { position: static; }
 .html-toolbar > div:last-child { display: flex; gap: 4px; }
 .html-toolbar > div:last-child button, .html-expanded header button {
   display: grid;
