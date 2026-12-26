@@ -1545,6 +1545,10 @@ export type ToolGroupId = z.infer<typeof toolGroupIdSchema>;
 /** 普通消息输入；停止当前轮并发送复用同一组字段，再在运行时收窄为纯文本。 */
 const messageInput = z.object({
   content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
+  /** 只用于拒绝与界面所示绑定不一致的请求，不参与授权。 */
+  expectedBot: z.object({
+    sessionId: id, botId: id, permissionCap: z.enum(['read_only', 'standard']),
+  }).optional(),
   /** 回复引用的稳定消息 ID；仅允许引用同一会话内的可读消息。 */
   replyToMessageId: id.optional(),
   providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
@@ -1924,6 +1928,7 @@ export interface Session {
   /** 由持久 Bot 会话绑定投影；客户端只读，不能据此提升权限。 */
   botId?: string;
   botSessionKind?: BotSessionKind;
+  botEnabled?: boolean;
   botName?: string;
   botPermissionCap?: 'read_only' | 'standard';
 }

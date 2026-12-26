@@ -74,6 +74,19 @@ window.verifyNavigation = async ({ config, a, b, plain, runId, restoreId }) => {
     await verify(restoreId, a, "extra");
     check(state.sessions.filter(item => item.botId === a.id && item.botSessionKind === "extra").length === 2,
       "重启后丢失空对话");
+    const updatePermission = async permissionCap => {
+      const current = (await apiClient.bots()).find(item => item.id === a.id);
+      await apiClient.updateBot(a.id, { expectedRevision: current.revision, permissionCap });
+      await waitFor(() => active()?.botPermissionCap === permissionCap, "权限变更同步 " + permissionCap);
+      await verify(restoreId, { ...a, permissionCap }, "extra");
+    };
+    await updatePermission("standard");
+    await apiClient.sendMessage(restoreId, {
+      content: "权限变更前的消息",
+      expectedBot: { sessionId: restoreId, botId: a.id, permissionCap: "read_only" },
+    }).then(() => check(false, "旧权限请求被接收"),
+      error => check(error.message.includes("Bot 会话或权限已变化"), "未核对请求权限 " + error.message));
+    await updatePermission("read_only");
     await state.selectWorkspace(plain.workspaceId);
     await waitFor(() => active()?.id === plain.id && !find(".bot-chat-identity"), "项目默认打开普通会话");
     await click("我的 Bot");
@@ -93,9 +106,30 @@ window.verifyNavigation = async ({ config, a, b, plain, runId, restoreId }) => {
     apiClient.openBotChat = () => new Promise(resolve => { release = resolve; });
     await click("打开对话");
     await selectBot(b);
+    const newer = await open("新建 Bot 对话", b, "extra");
     release(await original(a.id));
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    check(active().id === plain.id && state.mainView === "bots", "旧 Bot 请求错误抢占");
+    await verify(newer, b, "extra");
+    apiClient.openBotChat = original;
+    localStorage.setItem("creaone.lastBotSession.v1", JSON.stringify([plain.id, a.id]));
+    await state.reconnectRuntime();
+    await waitFor(() => !active() && state.mainView === "bots", "拒绝错误的重启绑定");
+    await state.selectWorkspace(plain.workspaceId);
+    await waitFor(() => active()?.id === plain.id, "手动返回普通项目");
+    const createPlain = apiClient.createSession.bind(apiClient);
+    let finishCreate;
+    apiClient.createSession = input => new Promise(resolve => { finishCreate = () => resolve(createPlain(input)); });
+    const pending = state.createSession(plain.workspaceId);
+    await click("我的 Bot");
+    await selectBot(a);
+    const home = await open("打开对话", a, "home");
+    finishCreate();
+    await pending;
+    await waitFor(() => state.sessions.filter(item => !item.botId).length === 2, "保留迟到的普通会话");
+    check(active().id === home && active().botId === a.id && active().botPermissionCap === "read_only",
+      "迟到的普通会话抢占只读 Bot");
+    await state.selectSession(plain.id);
+    await waitFor(() => active()?.id === plain.id, "切回普通会话");
     root.unmount();
     return active().id;
   }
@@ -107,8 +141,43 @@ window.verifyNavigation = async ({ config, a, b, plain, runId, restoreId }) => {
   await waitFor(() => active()?.id === plain.id, "普通项目对话");
   await click("我的 Bot");
   await selectBot(a);
+  const update = apiClient.updateSession.bind(apiClient);
+  let finishPermission;
+  apiClient.updateSession = () => new Promise(resolve => { finishPermission = resolve; });
+  const savingPermission = state.switchPermissionMode("full");
   const home = await open("打开对话", a, "home");
-  const first = await open("新建 Bot 对话", a, "extra");
+  finishPermission({ ...plain, permissionMode: "full" });
+  await savingPermission;
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  check(state.activePermissionMode === active().permissionMode, "旧会话的完整访问回执污染 Bot 权限");
+  apiClient.updateSession = update;
+  await waitFor(() => !state.loadingSessionData && state.approvalLoadState === "ready", "Bot 可以发送");
+  const send = apiClient.sendMessage.bind(apiClient);
+  const trigger = apiClient.checkDagTrigger.bind(apiClient);
+  let checkedProjectTrigger = false;
+  apiClient.checkDagTrigger = async () => { checkedProjectTrigger = true; return { action: "none" }; };
+  let sent;
+  apiClient.sendMessage = async (id, input) => { sent = { id, input }; throw new Error("模拟发送失败"); };
+  await state.sendMessage("核对目标");
+  check(!checkedProjectTrigger, "Bot 消息误入项目自由编排");
+  apiClient.checkDagTrigger = trigger;
+  check(sent?.id === home && sent.input.permissionMode === "standard" &&
+    sent.input.expectedBot?.sessionId === home && sent.input.expectedBot.botId === a.id &&
+    sent.input.expectedBot.permissionCap === "read_only", "实际消息目标或权限错误");
+  apiClient.sendMessage = send;
+  await verify(home, a, "home");
+
+  const newBotChat = apiClient.newBotChat.bind(apiClient);
+  let creations = 0;
+  apiClient.newBotChat = async id => { creations++; return newBotChat(id); };
+  const newButton = button("新建 Bot 对话");
+  newButton.click();
+  newButton.click();
+  await waitFor(() => active()?.id !== home, "双击新建");
+  const first = active().id;
+  await verify(first, a, "extra");
+  check(creations === 1, "重复点击造成重复创建");
+  apiClient.newBotChat = newBotChat;
   const second = await open("新建 Bot 对话", a, "extra");
   check(new Set([first, second, home]).size === 3, "新建会话没有独立 ID");
   const create = apiClient.newBotChat.bind(apiClient);

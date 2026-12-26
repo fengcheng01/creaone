@@ -17,7 +17,6 @@ import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
-  type BotProfile,
   type ChatEntry,
   type CollaborationMode,
   type DraftAttachment,
@@ -445,12 +444,10 @@ export const ChatStage: React.FC = () => {
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
   const { openSession, opening } = useOpenSession(activeDraftSessionId);
-  const [botDetail, setBotDetail] = useState<{ sessionId: string; bot: BotProfile; taskId?: string } | null>(null);
+  const [botTask, setBotTask] = useState<{ sessionId: string; taskId: string } | null>(null);
   const boundBot = activeSession?.botId ? { id: activeSession.botId, workspaceId: activeSession.workspaceId } : null;
-  const detail = botDetail && botDetail.sessionId === activeSession?.id && botDetail.bot.id === activeSession.botId
-    ? botDetail : null;
-  const boundBotTaskId = detail?.taskId;
-  const readOnlyBot = Boolean(boundBot && (detail?.bot.permissionCap ?? activeSession?.botPermissionCap) === "read_only");
+  const boundBotTaskId = botTask && botTask.sessionId === activeSession?.id ? botTask.taskId : null;
+  const readOnlyBot = activeSession?.botPermissionCap === "read_only";
   const [replyTarget, setReplyTarget] = useState<{
     messageId: string; role: "user" | "assistant"; excerpt: string;
   } | null>(null);
@@ -460,17 +457,14 @@ export const ChatStage: React.FC = () => {
   useEffect(() => { setReplyTarget(null); }, [activeSession?.id]);
 
   useEffect(() => {
-    setBotDetail(null);
+    setBotTask(null);
     if (!activeSession?.botId) return;
     const { id, botId } = activeSession;
     let cancelled = false;
-    void apiClient.botBySession(id).then(async bot => {
-      if (cancelled || !bot || bot.id !== botId) return;
-      setBotDetail({ sessionId: id, bot });
-      const page = await apiClient.executionRuns({ sessionId: id, limit: 10 });
-      const taskId = page.items.find(run => run.taskId && run.botId === botId)?.taskId;
-      if (!cancelled && taskId) setBotDetail({ sessionId: id, bot, taskId });
-    }).catch(() => { /* 会话自身的持久绑定仍可显示身份与权限。 */ });
+    void apiClient.executionRuns({ sessionId: id, limit: 10 }).then(page => {
+      const taskId = page.items.find(run => run.taskId && run.botId === botId && run.sessionId === id)?.taskId;
+      if (!cancelled && taskId) setBotTask({ sessionId: id, taskId });
+    }).catch(() => { /* 关联任务查询失败不影响会话身份。 */ });
     return () => { cancelled = true; };
   }, [activeSession?.id, activeSession?.botId]);
 
@@ -486,6 +480,10 @@ export const ChatStage: React.FC = () => {
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
+  useLayoutEffect(() => {
+    setPendingFullConfirm(false);
+    setPermPopoverOpen(false);
+  }, [activeDraftSessionId, readOnlyBot]);
   // 输入框的自主协同模式：按会话记忆最近一次选择，未选择时跟随设置默认值。
   const [collabChoice, setCollabChoice] = useState<CollaborationMode | undefined>(() =>
     activeDraftSessionId ? readCollaborationModes()[activeDraftSessionId] : undefined
@@ -1359,7 +1357,8 @@ export const ChatStage: React.FC = () => {
     if (cmdId === "/compact") {
       void compactCurrentSession();
     } else if (cmdId === "/new") {
-      void createSession();
+      if (boundBot) void openSession({ kind: "extra", bot: boundBot });
+      else void createSession();
     } else if (cmdId === "/model") {
       setModelPopoverOpen(true);
     } else if (cmdId === "/mcp") {
@@ -2118,7 +2117,8 @@ export const ChatStage: React.FC = () => {
             type="button"
             className="btn btn-subtle"
             style={{ padding: "3px 9px", fontSize: 11 }}
-            onClick={() => void refreshContextCache()}
+            disabled={opening}
+            onClick={() => boundBot ? void openSession({ kind: "extra", bot: boundBot }) : void refreshContextCache()}
           >
             立即刷新上下文（开新会话）
           </button>
@@ -2128,10 +2128,10 @@ export const ChatStage: React.FC = () => {
         <div className="bot-chat-identity">
           <span className="bot-avatar"><Bot size={16} /></span>
           <div>
-            <strong>{detail?.bot.name ?? activeSession?.botName ?? boundBot.id}</strong>
+            <strong>{activeSession?.botName ?? boundBot.id}</strong>
             <small>
-              {detail && (detail.bot.enabled ? "可用 · " : "已停用 · ")}
-              {readOnlyBot ? "只读保护" : "标准审批"} · {activeSession?.workspaceName}
+              {activeSession?.botEnabled === false ? "已停用 · " : "可用 · "}
+              {readOnlyBot ? "只读保护" : activePermissionMode === "standard" ? "标准审批" : activePermMeta.label} · {activeSession?.workspaceName}
               {activeSession?.botSessionKind === "home" ? " · 主对话"
                 : activeSession?.botSessionKind === "extra" ? " · 额外对话" : " · 执行会话"}
             </small>

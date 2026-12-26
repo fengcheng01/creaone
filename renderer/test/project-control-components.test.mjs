@@ -111,6 +111,7 @@ export const useRef = (...args) => runtime().useRef(...args);
 export const useCallback = (...args) => runtime().useCallback(...args);
 export const useMemo = (...args) => runtime().useMemo(...args);
 export const useEffect = (...args) => runtime().useEffect(...args);
+export const useLayoutEffect = useEffect;
 `;
 
 const JSX_MODULE = `

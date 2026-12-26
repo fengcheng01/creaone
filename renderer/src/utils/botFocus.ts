@@ -35,11 +35,11 @@ export function rememberBotSession(session: { id: string; botId?: string } | nul
   } catch { /* 存储不可用时不影响会话切换。 */ }
 }
 
-export function restoreBotSession<T extends { id: string; botId?: string }>(sessions: T[]) {
+export function readBotSessionTarget(): { sessionId: string; botId: string } | undefined {
   try {
     const saved = JSON.parse(localStorage.getItem(LAST_BOT_SESSION) ?? "null");
-    if (Array.isArray(saved) && typeof saved[1] === "string" && saved[1]) {
-      return sessions.find(session => session.id === saved[0] && session.botId === saved[1]);
+    if (Array.isArray(saved) && saved.length === 2 && saved.every(id => typeof id === "string" && id)) {
+      return { sessionId: saved[0], botId: saved[1] };
     }
   } catch { /* 忽略无效的本地定位信息。 */ }
 }

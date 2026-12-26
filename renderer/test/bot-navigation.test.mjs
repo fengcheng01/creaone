@@ -28,8 +28,8 @@ test("真实工作台：Bot 主对话、新建、历史、跨 Bot、重启、执
     store.patchUpdateConfig({ autoCheckOnStartup: false });
     const repo = new ProjectControlRepository(store);
     const workspaceId = store.createWorkspace({ name: "导航项目", kind: "coding", rootPath: home }).id;
-    const plain = store.createSession({ workspaceId, title: "普通项目对话", permissionMode: "full" });
-    const a = repo.createBot("bot-a", { name: "审查员", workspaceId, permissionCap: "read_only" });
+    const plain = store.createSession({ workspaceId, title: "普通项目对话", permissionMode: "standard" });
+    const a = repo.createBot("bot-a", { name: "审查员", workspaceId, allowedHarnesses: ["creaone-native"], permissionCap: "read_only" });
     const b = repo.createBot("bot-b", { name: "执行员", workspaceId, permissionCap: "standard" });
     const run = store.createSession({ workspaceId, title: "后台执行" });
     repo.bindBotSession({ botId: a.id, sessionId: run.id, kind: "run", workspaceId,

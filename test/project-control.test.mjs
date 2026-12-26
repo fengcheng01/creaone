@@ -329,6 +329,21 @@ function makeService(t, opts = {}) {
   };
 }
 
+test('Bot 会话绑定失败时原子回滚，不能留下无权限上限的普通会话', async t => {
+  const { store, service, workspace } = makeService(t);
+  const bot = await service.createBot({ name: '只读', workspaceId: workspace.id, permissionCap: 'read_only' });
+  const before = store.sessions(workspace.id);
+  store.run(`CREATE TEMP TRIGGER reject_binding BEFORE INSERT ON bot_sessions
+    BEGIN SELECT RAISE(ABORT, '模拟绑定失败'); END`);
+  await assert.rejects(service.openBotChat(bot.id), /模拟绑定失败/);
+  await assert.rejects(service.newBotChat(bot.id), /模拟绑定失败/);
+  assert.deepEqual(store.sessions(workspace.id), before);
+  store.run('DROP TRIGGER reject_binding');
+  const home = await service.openBotChat(bot.id);
+  assert.equal(home.botId, bot.id);
+  assert.equal(store.sessions(workspace.id).length, before.length + 1);
+});
+
 test('Bot 并发打开共用固定主对话，独立空对话和运行会话在重读后仍精确绑定', async t => {
   const { service, store, workspace, repository } = makeService(t);
   const plain = store.createSession({ workspaceId: workspace.id });
@@ -341,6 +356,11 @@ test('Bot 并发打开共用固定主对话，独立空对话和运行会话在�
   repository.bindBotSession({ botId: bot.id, sessionId: run.id, workspaceId: workspace.id,
     kind: 'run', profileRevision: bot.revision, createdAt: run.updatedAt });
   assert.equal((await service.openBotChat(bot.id)).id, home.id);
+  const other = await service.createBot({ name: '另一个 Bot', workspaceId: workspace.id });
+  assert.throws(() => repository.bindBotSession({ ...repository.botSession(bot.id, 'home'), botId: other.id }),
+    /不能更改既有会话/);
+  assert.throws(() => repository.bindBotSession({ ...repository.botSession(bot.id, 'home'), sessionId: plain.id }),
+    /已有主对话/);
   const sessions = store.sessions(workspace.id);
   assert.equal(sessions.length, 5);
   assert.ok(!sessions.find(session => session.id === plain.id).botId);
@@ -2176,10 +2196,23 @@ test('Bot purpose 注入身份上下文；Bot 会话继承默认模型/思考/�
     publish: () => {},
     orchestrator: {},
   });
-  const started = router.start(session.id, { content: '开始审查' });
+  const expectedBot = { sessionId: session.id, botId: bot.id, permissionCap: 'read_only' };
+  const extra = await service.newBotChat(bot.id);
+  const input = { content: '开始审查', expectedBot };
+  assert.throws(() => router.start(extra.id, input), /会话或权限已变化/);
+  assert.throws(() => router.start(session.id, { ...input, expectedBot: { ...expectedBot, botId: 'other' } }),
+    /会话或权限已变化/);
+  repository.updateBot(bot.id, { permissionCap: 'standard' });
+  assert.throws(() => router.start(session.id, input), /会话或权限已变化/);
+  assert.throws(() => router.routeIdentity(session.id, input), /会话或权限已变化/);
+  assert.equal(captured.length, 0);
+  repository.updateBot(bot.id, { permissionCap: 'read_only' });
+  const started = router.start(session.id, input);
   await started.ready;
   assert.equal(captured.length, 1);
   const { request, options } = captured[0];
+  assert.equal(request.botId, bot.id);
+  assert.equal(request.permissionCap, 'read_only');
   assert.equal(request.input.modelId, 'm-bot');
   assert.equal(request.input.reasoning, 'high');
   assert.ok(request.input.skillIds.includes('skill-bot'));
