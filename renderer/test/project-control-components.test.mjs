@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import test from "node:test";
 
@@ -166,7 +166,7 @@ async function bundleComponent(t, filename) {
   const outfile = join(dir, `${filename}.mjs`);
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   await esbuild.build({
-    entryPoints: [new URL(`../src/components/${filename}.tsx`, import.meta.url).pathname],
+    entryPoints: [fileURLToPath(new URL(`../src/components/${filename}.tsx`, import.meta.url))],
     outfile,
     bundle: true,
     format: "esm",
