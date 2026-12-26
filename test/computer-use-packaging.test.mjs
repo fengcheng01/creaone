@@ -93,6 +93,8 @@ test('缺少工具链时默认只让能力不可用并清掉旧产物；严格�
 
   const unsupported = buildDesktopHelper({ outputDir, log() {}, platform: 'linux', arch: 'x64' });
   assert.equal(unsupported.status, 'unsupported');
+  const winArm = buildDesktopHelper({ outputDir, log() {}, platform: 'win32', arch: 'arm64' });
+  assert.equal(winArm.status, 'unsupported', 'win32-arm64 不应误编译为 x64');
 });
 
 test('ci-plan 把电脑操作各层映射到专项测试，并按保守口径触发现有全部稳定性目标', () => {
@@ -110,4 +112,7 @@ test('ci-plan 把电脑操作各层映射到专项测试，并按保守口径触
     assert.equal(plan.stability, true, path + '：子进程生命周期组件的源码变更不能跳过稳定性');
     assert.equal(plan.stabilityTargets.length, 10, path);
   }
+  const testOnly = planCi(['test/computer-use-driver.test.mjs']);
+  assert.equal(testOnly.platform, true, '单独修改电脑操作跨平台测试也必须触发平台 CI');
+  assert.deepEqual(testOnly.platformTests, ['test/computer-use-driver.test.mjs']);
 });

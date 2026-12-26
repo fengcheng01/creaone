@@ -365,3 +365,34 @@ test('内置 Agent：dispatched 动作记为成功，纯文本模型遇临时截
   const completed = events.find(event => event.type === 'turn_completed');
   assert.ok(completed, '降级后轮次应正常完成');
 });
+
+test('外部引擎通道：read_only 或守护 Bot 轮次不暴露也不允许调用 desktop_* 工具', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, { config: { enabled: true, stage: 'm3' } });
+  const snapshots = new Snapshots(rig.home);
+  const hostTools = new SessionHostTools({
+    store: rig.store, snapshots, browser: { get: () => ({ supported: false }) }, gate: rig.gate,
+    publish() {}, desktop: rig.manager,
+  });
+  const baseContext = {
+    sessionId: rig.session.id, turnId: rig.turnId, masterHarness: 'codex', depth: 0,
+    signal: new AbortController().signal,
+  };
+  const normalNames = hostTools.tools(baseContext).map(tool => tool.name);
+  assert.ok(normalNames.includes('desktop_list_targets'), '普通用户外部轮次应暴露 desktop_* 工具');
+
+  const readOnlyNames = hostTools.tools({ ...baseContext, permissionCap: 'read_only' }).map(tool => tool.name);
+  assert.equal(readOnlyNames.some(name => name.startsWith('desktop_')), false, 'read_only 轮次不得暴露 desktop_*');
+
+  const botNames = hostTools.tools({ ...baseContext, botId: 'bot-guardian-1' }).map(tool => tool.name);
+  assert.equal(botNames.some(name => name.startsWith('desktop_')), false, '守护 Bot 轮次不得暴露 desktop_*');
+
+  // 即使直接绕过 ListTools 强行执行，desktopTool 内部也必须再次拒绝。
+  const listTargets = hostTools.tools(baseContext).find(tool => tool.name === 'desktop_list_targets');
+  assert.ok(listTargets);
+  const readOnlyTool = hostTools['desktopTool'](
+    'desktop_list_targets',
+    { description: 'test', schema: listTargets.schema, run: () => { throw new Error('不应执行'); }, assess: () => ({ riskLevel: 'L1', commandOrPath: 'test' }) },
+    { ...baseContext, permissionCap: 'read_only' },
+  );
+  await assert.rejects(readOnlyTool.run({}), error => error.code === 40301);
+});

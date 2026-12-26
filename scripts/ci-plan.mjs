@@ -7,6 +7,16 @@ import {
 import { computeStabilityTargetFingerprints } from './stability-fingerprint.mjs';
 
 const docsPattern = /^(?:docs\/.*\.(?:md|markdown)$|README(?:\.[^/]+)?$|CHANGELOG(?:\.[^/]+)?$|LICENSE(?:\.[^/]+)?$|SECURITY\.md$|CONTRIBUTING\.md$)/iu;
+const computerUseTests = [
+  'test/computer-use-observations.test.mjs',
+  'test/computer-use-read.test.mjs',
+  'test/computer-use-driver.test.mjs',
+  'test/computer-use-manager.test.mjs',
+  'test/computer-use-assets.test.mjs',
+  'test/computer-use-runtime.test.mjs',
+  'test/computer-use-packaging.test.mjs',
+  'test/computer-use-vision.test.mjs',
+];
 const platformSuite = [
   'test/pi-adapter.test.mjs',
   'test/acp-adapter.test.mjs',
@@ -36,10 +46,11 @@ const platformSuite = [
   'test/harness-install.test.mjs',
   'test/harness-updates.test.mjs',
   'test/background-update-scheduler.test.mjs',
+  ...computerUseTests,
 ];
 const rules = [
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },
@@ -182,16 +193,7 @@ const rules = [
     // 电脑操作：契约、Manager、原生驱动与宿主桥是平台敏感模块；helper 是子进程生命周期组件，
     // 源码变更时按保守口径触发现有全部稳定性目标。
     pattern: /^(?:common\/computer-use\.|src\/integrations\/computer-use\/|src\/tools\/desktop-tools\.|src\/runtime\/routes\/computer-use-routes\.|electron\/desktop-host\.|native\/desktop-helper\/)/u,
-    tests: () => [
-      'test/computer-use-observations.test.mjs',
-      'test/computer-use-read.test.mjs',
-      'test/computer-use-driver.test.mjs',
-      'test/computer-use-manager.test.mjs',
-      'test/computer-use-assets.test.mjs',
-      'test/computer-use-runtime.test.mjs',
-      'test/computer-use-packaging.test.mjs',
-      'test/computer-use-vision.test.mjs',
-    ],
+    tests: () => [...computerUseTests],
     platform: true,
     stabilityFallback: true,
   },

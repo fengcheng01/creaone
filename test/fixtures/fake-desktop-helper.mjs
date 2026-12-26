@@ -23,6 +23,9 @@ if (has('garbage')) process.stdout.write('x'.repeat(9 * 1024 * 1024));
 if (has('stderr-secret')) {
   process.stderr.write('provider token=abcdefghijklmnop refresh failed; Authorization: Bearer abcdefghijklmnop\n');
 }
+if (has('stderr-no-newline')) {
+  process.stderr.write('A'.repeat(2048));
+}
 
 const reader = createInterface({ input: process.stdin });
 reader.on('line', line => {
@@ -32,6 +35,10 @@ reader.on('line', line => {
   if (method === undefined || id === undefined) return;
   if (flag('crash-on') === method) process.exit(2);
   if (flag('hang-on') === method) return;
+  if (flag('rpc-error-on') === method) {
+    send({ jsonrpc: '2.0', id, error: { code: 4001, message: 'mock_refused' } });
+    return;
+  }
   if (method === 'initialize') {
     send({
       jsonrpc: '2.0', id,

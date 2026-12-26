@@ -53,6 +53,7 @@ export class NativeHelperDriver {
   private stopping = false;
   private heartbeat?: NodeJS.Timeout;
   private info?: DesktopDriverInfo;
+  private starting?: Promise<DesktopDriverInfo>;
   private logWindow = { at: 0, count: 0 };
   private generation = 0;
 
@@ -68,8 +69,29 @@ export class NativeHelperDriver {
     return this.info;
   }
 
-  /** 启动或复用 helper，并完成版本握手；协议主版本不一致时拒绝加载。 */
+  /** 启动或复用 helper，并完成版本握手；协议主版本不一致时拒绝加载。并发调用共享同一次握手。 */
   async start(signal?: AbortSignal): Promise<DesktopDriverInfo> {
+    if (this.running && this.info) return this.info;
+    if (signal?.aborted) throw marked(desktopError('cancelled'), false);
+    if (!this.starting) {
+      const pending = this.startOnce().finally(() => {
+        if (this.starting === pending) this.starting = undefined;
+      });
+      this.starting = pending;
+    }
+    const shared = this.starting;
+    if (!signal) return shared;
+    return await new Promise<DesktopDriverInfo>((resolve, reject) => {
+      const onAbort = () => reject(marked(desktopError('cancelled'), false));
+      signal.addEventListener('abort', onAbort, { once: true });
+      shared.then(
+        info => { signal.removeEventListener('abort', onAbort); resolve(info); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
+
+  private async startOnce(): Promise<DesktopDriverInfo> {
     if (this.running && this.info) return this.info;
     if (this.child) await this.stop();
     this.generation += 1;
@@ -88,7 +110,7 @@ export class NativeHelperDriver {
       const result = await this.write(DESKTOP_RPC_METHODS.initialize, wireInitializeParamsSchema.parse({
         protocolVersion: COMPUTER_USE_PROTOCOL_VERSION, hostVersion: this.options.hostVersion,
         heartbeatMs: COMPUTER_USE_LIMITS.helper.pingIntervalMs, idleExitMs: COMPUTER_USE_LIMITS.helper.idleExitMs,
-      }), COMPUTER_USE_LIMITS.helper.handshakeTimeoutMs, signal);
+      }), COMPUTER_USE_LIMITS.helper.handshakeTimeoutMs);
       const parsed = wireInitializeResultSchema.parse(result);
       if (!handshakeMatches(parsed).ok) throw desktopError('helper_mismatch');
       this.info = {
@@ -232,6 +254,7 @@ export class NativeHelperDriver {
     pending.signal?.removeEventListener('abort', pending.onAbort ?? (() => {}));
     this.pending.delete(pending.id);
     if (message.error) {
+      this.log(`rpc error code=${message.error.code} ${message.error.message ?? ''}`);
       pending.reject(Object.assign(new ApiError(50201, '电脑操作原生驱动拒绝了请求'), {
         written: pending.written, rpcCode: message.error.code,
       }));
@@ -242,12 +265,18 @@ export class NativeHelperDriver {
 
   private onStderr(chunk: Buffer): void {
     this.stderrLine += chunk.toString('utf8');
+    const maxPending = COMPUTER_USE_LIMITS.helper.stderrLineChars * 4;
     for (;;) {
       const index = this.stderrLine.indexOf('\n');
       if (index < 0) break;
       const line = this.stderrLine.slice(0, index);
       this.stderrLine = this.stderrLine.slice(index + 1);
       this.log(line);
+    }
+    // 防止无换行符的 stderr 持续累积耗尽内存：超过阈值立即截取输出并丢弃超长残留。
+    if (this.stderrLine.length > maxPending) {
+      this.log(this.stderrLine.slice(0, COMPUTER_USE_LIMITS.helper.stderrLineChars));
+      this.stderrLine = '';
     }
   }
 

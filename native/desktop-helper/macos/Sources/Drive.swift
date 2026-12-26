@@ -21,6 +21,8 @@ final class InputGuard {
     static let shared = InputGuard()
 
     private let lock = NSLock()
+    /// 专用异步派发队列：避免在 CGEventTap 回调内执行 stdout 写入或 CGEvent.post 触发系统超时禁用。
+    private let dispatchQueue = DispatchQueue(label: "creaone.desktop-helper.input-guard", qos: .userInteractive)
     private var tap: CFMachPort?
     private var runLoop: CFRunLoop?
     private var thread: Thread?
@@ -306,11 +308,15 @@ final class InputGuard {
         lock.unlock()
 
         if triggerEmergency {
-            releaseHeldInput()
-            emitEvent(["type": "emergency_stop"])
+            dispatchQueue.async { [weak self] in
+                self?.releaseHeldInput()
+                emitEvent(["type": "emergency_stop"])
+            }
         } else if triggerUserInput {
-            releaseHeldInput()
-            emitEvent(["type": "user_input"])
+            dispatchQueue.async { [weak self] in
+                self?.releaseHeldInput()
+                emitEvent(["type": "user_input"])
+            }
         }
     }
 }

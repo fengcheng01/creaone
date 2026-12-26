@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { staticBody } from "../src/utils/staticHtml.ts";
 
@@ -28,4 +29,12 @@ test("无正文、过深和超大结构触发源码回退", () => {
   for (let i = 0; i < 60; i++) nested = element("div", nested);
   assert.equal(staticBody(nested).limited, true);
   assert.equal(staticBody(element("body", ...Array(5000).fill(text("正文")))).limited, true);
+});
+
+test("FilePreview 为 StaticHtmlPreview 传 key，定位变化时切到源码并防护重复 showModal", () => {
+  const preview = readFileSync(new URL("../src/components/FilePreview.tsx", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../src/components/StaticHtmlPreview.tsx", import.meta.url), "utf8");
+  assert.match(preview, /<StaticHtmlPreview\s+key=\{path\}/u);
+  assert.match(html, /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(located\)\s*setSource\(true\);/u);
+  assert.match(html, /if\s*\(!dialog\.current\?\.open\)\s*\{/u);
 });

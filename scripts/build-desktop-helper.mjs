@@ -83,7 +83,7 @@ export function buildDesktopHelper({
     if (strict) throw new Error('CREAONE_REQUIRE_DESKTOP_HELPER=1：电脑操作 helper 构建失败');
     return { status: 'unavailable', reason, detail };
   };
-  if (!['darwin', 'win32'].includes(platform) || !['arm64', 'x64'].includes(arch)) {
+  if (!((platform === 'darwin' && ['arm64', 'x64'].includes(arch)) || (platform === 'win32' && arch === 'x64'))) {
     writeStatus(outputDir, { platform, arch, status: 'unsupported', reason: 'unsupported_platform' });
     return { status: 'unsupported', reason: 'unsupported_platform' };
   }

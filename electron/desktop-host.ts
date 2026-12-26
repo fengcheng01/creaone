@@ -1,3 +1,5 @@
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DesktopDriverEvent, DesktopHostBridge, DesktopHostStatus } from '../src/shared/contract.ts';
 import { COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
 import { desktopError } from '../src/integrations/computer-use/errors.ts';
@@ -44,8 +46,56 @@ export function createDesktopHost(options: {
   const log = new RingLog(maxLogLines);
   let driver: NativeHelperDriver | undefined;
   let permissions: Permissions = unknownPermissions();
+  // status() 仅做轻量元数据缓存避免频繁同步重算全量 SHA256；start() 始终强制重新核验。
+  let cachedAsset: {
+    resourcesPath: string;
+    manifestPath: string;
+    manifestSize: number;
+    manifestMtimeMs: number;
+    binSize: number;
+    binMtimeMs: number;
+    asset: ReturnType<typeof locateDesktopHelper>;
+  } | undefined;
 
   const locate = () => locateDesktopHelper({ resourcesPath: options.resourcesPath });
+  const locateForStatus = () => {
+    const manifestPath = join(options.resourcesPath, 'desktop-helper', `${process.platform}-${process.arch}`, 'manifest.json');
+    if (cachedAsset && cachedAsset.resourcesPath === options.resourcesPath
+        && cachedAsset.manifestPath === manifestPath && !('reason' in cachedAsset.asset)) {
+      try {
+        const mStat = lstatSync(manifestPath);
+        const bStat = lstatSync(cachedAsset.asset.command);
+        if (mStat.isFile() && bStat.isFile()
+            && mStat.size === cachedAsset.manifestSize && mStat.mtimeMs === cachedAsset.manifestMtimeMs
+            && bStat.size === cachedAsset.binSize && bStat.mtimeMs === cachedAsset.binMtimeMs) {
+          return cachedAsset.asset;
+        }
+      } catch {
+        // 文件变更或不可读取时回退完整核验。
+      }
+    }
+    const asset = locate();
+    if (!('reason' in asset)) {
+      try {
+        const mStat = lstatSync(manifestPath);
+        const bStat = lstatSync(asset.command);
+        cachedAsset = {
+          resourcesPath: options.resourcesPath,
+          manifestPath,
+          manifestSize: mStat.size,
+          manifestMtimeMs: mStat.mtimeMs,
+          binSize: bStat.size,
+          binMtimeMs: bStat.mtimeMs,
+          asset,
+        };
+      } catch {
+        cachedAsset = undefined;
+      }
+    } else {
+      cachedAsset = undefined;
+    }
+    return asset;
+  };
   const emit = (event: DriverEvent) => {
     if (event.type === 'permission_changed') permissions = event.permissions;
     for (const listener of [...listeners]) {
@@ -61,7 +111,7 @@ export function createDesktopHost(options: {
         arch: info?.arch ?? null, running: driver?.running ?? false,
         driverGeneration: info?.driverGeneration ?? 0, permissions,
       };
-      const asset = locate();
+      const asset = locateForStatus();
       // 清单核验失败时仍返回状态，设置页据此说明这项能力为何不可用。
       return 'reason' in asset
         ? { ...base, available: false, reason: asset.reason, detail: asset.detail,

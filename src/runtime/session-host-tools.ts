@@ -28,7 +28,7 @@ import type { OrchestratorContext } from './orchestrator.ts';
 import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
 
-type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups'> & {
+type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId'> & {
   signal: AbortSignal;
 };
 
@@ -277,6 +277,10 @@ export class SessionHostTools {
       };
       try {
         if (!scope.active()) throw new ApiError(40301, '当前轮次授权已失效');
+        if (context.depth !== 0 || context.permissionCap === 'read_only'
+            || Boolean(context.botId ?? this.store.session(context.sessionId).botId)) {
+          throw new ApiError(40301, '只读受限轮次或守护 Bot 不能调用电脑操作');
+        }
         const result = await spec.run(input, scope);
         const { ok, status } = desktopReceiptStatus(name, result);
         record(ok, status);
@@ -326,7 +330,7 @@ export class SessionHostTools {
   }
 
   async sharedTools(context: HostToolContext & { stillActive: () => boolean }) {
-    if (context.depth !== 0 || !this.mcp) return [];
+    if (context.depth !== 0 || context.permissionCap === 'read_only' || !this.mcp) return [];
     const session = this.store.session(context.sessionId);
     const sessionRoot = this.store.workspace(session.workspaceId).rootPath;
     const root = sessionRoot ?? hostHomeDirectory();
@@ -416,6 +420,8 @@ export class SessionHostTools {
   tools(context: HostToolContext & { stillActive?: () => boolean }): SessionHostTool[] {
     const session = this.store.session(context.sessionId);
     const root = this.store.workspace(session.workspaceId).rootPath;
+    const readOnly = context.permissionCap === 'read_only';
+    const isBotTurn = Boolean(context.botId ?? session.botId);
     const plugins = this.readyPlugins();
     // 按需加载的工具组并入本轮的 MCP 工具清单；这里只认已安装且可用的插件，审批入口不变。
     for (const group of resolveToolGroups(this.store.extensions().plugins, context.toolGroups)) plugins.add(group);
@@ -437,16 +443,18 @@ export class SessionHostTools {
             kind: 'table', payload: { ...input, kind: 'table' },
           });
         }));
-      tools.push(hostTool('office_export_spreadsheet', '导出带格式的 Excel 工作簿并对文件创建快照',
-        officeInputs.office_export_spreadsheet, async input => {
-          await this.authorize(context, 'office_export_spreadsheet', 'L2', input.path);
-          return exportSpreadsheet(root, input, exportContext);
-        }));
-      tools.push(hostTool('office_export_word', '导出带标题、正文和表格的 Word 文档并对文件创建快照',
-        officeInputs.office_export_word, async input => {
-          await this.authorize(context, 'office_export_word', 'L2', input.path);
-          return exportWord(root, input, exportContext);
-        }));
+      if (!readOnly) {
+        tools.push(hostTool('office_export_spreadsheet', '导出带格式的 Excel 工作簿并对文件创建快照',
+          officeInputs.office_export_spreadsheet, async input => {
+            await this.authorize(context, 'office_export_spreadsheet', 'L2', input.path);
+            return exportSpreadsheet(root, input, exportContext);
+          }));
+        tools.push(hostTool('office_export_word', '导出带标题、正文和表格的 Word 文档并对文件创建快照',
+          officeInputs.office_export_word, async input => {
+            await this.authorize(context, 'office_export_word', 'L2', input.path);
+            return exportWord(root, input, exportContext);
+          }));
+      }
       if (root) {
         tools.push(hostTool('office_read_spreadsheet', '读取工作区中的 Excel 或 CSV，返回工作表、行样本和数值汇总',
           officeInputs.office_read_spreadsheet, async input => {
@@ -469,12 +477,12 @@ export class SessionHostTools {
       tools.push(this.browserTool('browser_observe', specs.browser_observe, context, root, plugins));
       tools.push(this.browserTool('browser_read', specs.browser_read, context, root, plugins));
       tools.push(this.browserTool('browser_scroll_to', specs.browser_scroll_to, context, root, plugins));
-      tools.push(this.browserTool('browser_act', specs.browser_act, context, root, plugins));
+      if (!readOnly) tools.push(this.browserTool('browser_act', specs.browser_act, context, root, plugins));
       tools.push(this.browserTool('browser_request_human_handoff',
         specs.browser_request_human_handoff, context, root, plugins));
     }
-    // 电脑操作默认关闭；未启用时既不启动 helper，也不在外部 Agent 的工具清单里出现。
-    if (this.desktop?.toolsAvailable()) {
+    // 电脑操作默认关闭；未启用、只读受限轮次或守护 Bot 均不向外部 Agent 注册 desktop_* 工具。
+    if (context.depth === 0 && !readOnly && !isBotTurn && this.desktop?.toolsAvailable()) {
       const specs = desktopToolSpecs(this.desktop);
       for (const name of this.desktop.registeredTools()) tools.push(this.desktopTool(name, specs[name], context));
     }

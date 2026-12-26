@@ -888,7 +888,7 @@ export class SessionRouter {
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId) : { text: undefined, unavailable: [], loaded: [] };
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap) : { text: undefined, unavailable: [], loaded: [] };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
@@ -1379,7 +1379,8 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string):
+    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string,
+    permissionCap?: 'read_only'):
     { text: string | undefined; unavailable: SkillUnavailableNotice[]; loaded: LoadedSkillNotice[] } {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
@@ -1402,8 +1403,8 @@ export class SessionRouter {
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
-      orchestrated && depth === 0 && turnId && this.fastshGuidance?.({ sessionId: session.id, turnId }),
-      depth === 0 && turnId && this.desktopGuidance?.({ sessionId: session.id, turnId }),
+      orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && this.fastshGuidance?.({ sessionId: session.id, turnId }),
+      depth === 0 && turnId && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktopGuidance?.({ sessionId: session.id, turnId }),
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
@@ -1647,6 +1648,8 @@ export class SessionRouter {
           token = mcp.issueSessionToken({
             ...scope, masterHarness: adapter.id, depth: 0, signal,
             autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode,
+            ...(request.permissionCap ? { permissionCap: request.permissionCap } : {}),
+            ...(request.botId ? { botId: request.botId } : {}),
             ...(options.toolGroups.length && { toolGroups: options.toolGroups }),
           });
           return { [ORCHESTRATOR_MCP_NAME]: {
@@ -1655,9 +1658,11 @@ export class SessionRouter {
         };
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
+            const allowFastsh = request.permissionCap !== 'read_only';
+            const allowDesktop = allowFastsh && !(request.botId ?? session.botId);
             request.systemAppend = [request.systemAppend, guidance,
-              this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
-              this.desktopGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
+              allowFastsh && this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
+              allowDesktop && this.desktopGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
             return enableMcp();
           };
         } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {

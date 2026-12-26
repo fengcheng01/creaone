@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Copy, Maximize2, X } from "lucide-react";
 import type { DeliverableInfo } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
@@ -20,6 +20,9 @@ export function StaticHtmlPreview({ info, located, children }: {
   const parsed = useMemo(() => truncated ? null : readDocument(text), [text, truncated]);
   const available = parsed?.readable && !parsed.limited;
   const raw = source || !available;
+  useEffect(() => {
+    if (located) setSource(true);
+  }, [located]);
   const positionKey = JSON.stringify([activeSession?.id, info.path, info.revision, raw]);
   useLayoutEffect(() => {
     const container = toolbar.current?.closest<HTMLElement>(".right-content");
@@ -44,7 +47,7 @@ export function StaticHtmlPreview({ info, located, children }: {
       </div>
       <div>
         {!truncated && <button type="button" aria-label="复制 HTML 源码" title="复制 HTML 源码" onClick={() => void copy()}><Copy size={15} /></button>}
-        <button type="button" aria-label="放大预览" title="放大预览" onClick={() => { setExpanded(true); dialog.current?.showModal(); }}><Maximize2 size={15} /></button>
+        <button type="button" aria-label="放大预览" title="放大预览" onClick={() => { if (!dialog.current?.open) { setExpanded(true); dialog.current?.showModal(); } }}><Maximize2 size={15} /></button>
       </div>
     </div>
     {!available && <small>{truncated ? "文件已截断，仅显示前 64 KiB 源码" : parsed?.limited

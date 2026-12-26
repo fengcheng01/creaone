@@ -107,3 +107,16 @@ test('helper 主动上报的事件与通知被校验后转发', { timeout: 20000
   assert.ok(stop);
   assert.equal(typeof stop.driverGeneration, 'number');
 });
+
+test('并发 start() 共享同一次握手，且 RPC 错误摘要与超长无换行 stderr 被安全记录', { timeout: 20000 }, async t => {
+  const { instance, logs } = driver(t, ['--stderr-no-newline', '--rpc-error-on', 'window/verify']);
+  const [first, second] = await Promise.all([instance.start(), instance.start()]);
+  assert.equal(first.driverGeneration, 1);
+  assert.equal(second.driverGeneration, 1, '并发 start 必须复用同一次握手而不互杀');
+  await assert.rejects(instance.request('window/verify', {}), error => error.rpcCode === 4001);
+  for (let i = 0; i < 50 && !logs.some(line => line.includes('rpc error code=4001')); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(logs.some(line => line.includes('rpc error code=4001')), 'RPC 错误应脱敏记录到诊断日志');
+  assert.ok(logs.every(line => line.length <= 240), '超长无换行 stderr 也必须受长度上限保护');
+});

@@ -1438,56 +1438,83 @@ export class DesktopControlManager {
         }
         this.setPhase(context, 'dispatching', null);
         const receipts: DesktopActionReceipt[] = [];
-        for (const [index, item] of plan.entries()) {
-          const dispatchStarted = performance.now();
-          const receipt = await this.dispatchStep(scope, context, binding, item, index);
-          clocks.dispatchMs = performance.now() - dispatchStarted;
-          this.trackReplay(context, item, receipt);
-          receipts.push(receipt);
-          // 只有已发出或已核实的步骤才允许继续；未派发或结果未知立刻停止剩余步骤。
-          if (receipt.state !== 'verified' && receipt.state !== 'dispatched') break;
-        }
-        while (receipts.length < plan.length) {
-          receipts.push(this.refused(plan[receipts.length], receipts.length, 'action_blocked', 'precondition_failed',
-            '前一步未核实，本步没有发出'));
-        }
-        // 动作发出后原观察与读取快照失效；waitFor 要用原观察定位控件，所以先等待再清空。
         let wait: DesktopWaitResult | undefined;
-        const last = receipts[receipts.length - 1];
-        if (input.waitFor && last.state !== 'not_dispatched') {
-          const waitStarted = performance.now();
-          wait = await this.waitOnce(scope, context, binding, input.waitFor);
-          clocks.appResponseMs = performance.now() - waitStarted;
-        }
-        // 有动作发出（或派发前发现目标、窗口已变化）时原观察与读取快照失效；
-        // 整批都未发出且目标未变时观察仍然有效，模型修正参数后可以直接重试。
-        const dispatched = receipts.some(receipt => receipt.state !== 'not_dispatched');
-        const invalidated = receipts.some(receipt => ['target_changed', 'window_changed', 'lease_lost', 'user_took_over', 'driver_unavailable']
-          .includes(receipt.failureReason ?? ''));
-        if (dispatched || invalidated) {
-          context.latest = undefined;
-          context.base = undefined;
-          context.reads.clear();
-        }
         let observation: DesktopObservation | undefined;
-        if ((input.observeAfter || input.waitFor) && last.state !== 'not_dispatched' && (!wait || wait.matched)) {
-          const info = await this.ensureDriver(scope.signal);
-          const observedAt = performance.now();
-          const next = await this.observeWindow(binding, info, context, false, scope.signal);
-          context.latest = next;
-          context.base = next;
-          clocks.feedbackMs = performance.now() - observedAt;
-          observation = next.observation;
+        let postActionNote: string | undefined;
+        let settleError: string | null = null;
+        try {
+          for (const [index, item] of plan.entries()) {
+            const dispatchStarted = performance.now();
+            const receipt = await this.dispatchStep(scope, context, binding, item, index);
+            clocks.dispatchMs = performance.now() - dispatchStarted;
+            this.trackReplay(context, item, receipt);
+            receipts.push(receipt);
+            // 只有已发出或已核实的步骤才允许继续；未派发或结果未知立刻停止剩余步骤。
+            if (receipt.state !== 'verified' && receipt.state !== 'dispatched') break;
+          }
+          while (receipts.length < plan.length) {
+            receipts.push(this.refused(plan[receipts.length], receipts.length, 'action_blocked', 'precondition_failed',
+              '前一步未核实，本步没有发出'));
+          }
+          // 动作发出后原观察与读取快照失效；waitFor 要用原观察定位控件，所以先等待再清空。
+          const last = receipts[receipts.length - 1];
+          if (input.waitFor && last.state !== 'not_dispatched') {
+            const waitStarted = performance.now();
+            try {
+              wait = await this.waitOnce(scope, context, binding, input.waitFor);
+              clocks.appResponseMs = performance.now() - waitStarted;
+            } catch {
+              clocks.appResponseMs = performance.now() - waitStarted;
+              // 动作已经发出：不能让后置等待的异常冒泡到外层工具包装，避免已生效动作被误报为 not_dispatched。
+              postActionNote = '动作已发出，但等待后置条件时目标窗口变化或中断；请重新 desktop_observe 核对实际效果。';
+              context.latest = undefined;
+              context.base = undefined;
+              context.reads.clear();
+            }
+          }
+          // 有动作发出（或派发前发现目标、窗口已变化）时原观察与读取快照失效；
+          // 整批都未发出且目标未变时观察仍然有效，模型修正参数后可以直接重试。
+          const dispatched = receipts.some(receipt => receipt.state !== 'not_dispatched');
+          const invalidated = receipts.some(receipt => ['target_changed', 'window_changed', 'lease_lost', 'user_took_over', 'driver_unavailable']
+            .includes(receipt.failureReason ?? ''));
+          if (dispatched || invalidated) {
+            context.latest = undefined;
+            context.base = undefined;
+            context.reads.clear();
+          }
+          if ((input.observeAfter || input.waitFor) && last.state !== 'not_dispatched' && (!wait || wait.matched) && !postActionNote) {
+            const observedAt = performance.now();
+            try {
+              const info = await this.ensureDriver(scope.signal);
+              const next = await this.observeWindow(binding, info, context, false, scope.signal);
+              context.latest = next;
+              context.base = next;
+              clocks.feedbackMs = performance.now() - observedAt;
+              observation = next.observation;
+            } catch {
+              clocks.feedbackMs = performance.now() - observedAt;
+              // 动作已经发出（例如点击关闭按钮）：刷新观察失败时保留真实回执，绝不伪装成未派发。
+              postActionNote = '动作已发出，但动作后刷新观察失败（目标窗口可能已关闭或变化）；请核对后再操作。';
+              context.latest = undefined;
+              context.base = undefined;
+              context.reads.clear();
+            }
+          }
+          settleError = last.state === 'unknown' ? desktopError('driver_unavailable').message : null;
+        } finally {
+          this.settleIdle(context, settleError);
         }
-        this.settleIdle(context, last.state === 'unknown' ? desktopError('driver_unavailable').message : null);
+        const last = receipts[receipts.length - 1];
         const failedAt = receipts.findIndex(receipt => receipt.state === 'not_dispatched');
         const sent = receipts.filter(receipt => receipt.state !== 'not_dispatched').length;
-        const next = observation
-          ? (wait?.timedOut ? '动作已发出，但等待条件超时；已附带最新观察，请核对后继续。' : desktopActGuidance[last.state])
-          : last.state === 'unknown' ? desktopActGuidance.unknown
-            : failedAt >= 0 ? desktopActGuidance.not_dispatched
-              : wait?.timedOut ? '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态。'
-                : desktopActGuidance[last.state];
+        const next = postActionNote
+          ? postActionNote
+          : observation
+            ? (wait?.timedOut ? '动作已发出，但等待条件超时；已附带最新观察，请核对后继续。' : desktopActGuidance[last.state])
+            : last.state === 'unknown' ? desktopActGuidance.unknown
+              : failedAt >= 0 ? desktopActGuidance.not_dispatched
+                : wait?.timedOut ? '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态。'
+                  : desktopActGuidance[last.state];
         return {
           windowBindingId: binding.windowBindingId, appName: binding.identity.appName, title: binding.identity.title.slice(0, 256),
           receipts, ...(observation ? { observation } : {}), ...(wait ? { wait } : {}),
@@ -1565,12 +1592,18 @@ export class DesktopControlManager {
     ]).finally(() => { if (onAbort) scope.signal.removeEventListener('abort', onAbort); });
     scope.signal.throwIfAborted();
     // 用户交还后旧观察全部失效，必须重新观察才能继续。
+    // 不可硬写 idle/null：期间若已进入 quarantined、stopping 或 user_took_over，必须保留原有安全状态。
     const context = this.context(scope.sessionId);
     context.latest = undefined;
     context.base = undefined;
     context.reads.clear();
-    this.setPhase(context, 'idle', null);
-    if (action === 'cancel') throw desktopError('cancelled', '人工接管已取消');
+    if (action === 'cancel') {
+      if (context.phase === 'handoff' && context.blocking !== 'user_took_over') {
+        this.settleIdle(context);
+      }
+      throw desktopError('cancelled', '人工接管已取消');
+    }
+    this.settleIdle(context);
     return this.publicState(scope.sessionId);
   }
 
@@ -1683,11 +1716,11 @@ export class DesktopControlManager {
         const observationElements = context.latest?.observation.elements ?? [];
         const profile = inspectDesktopProfile(binding.identity, observationElements);
         const hints = observationElements.map(element => ({
-          ...element, box: element.box ? frameToWindowBox(element.box, frame) : undefined,
+          ...element, box: element.box ? windowToFrameBox(element.box, frame) : undefined,
         })) as DesktopElementInfo[];
         const sensitiveBoxes = observationElements
           .filter(element => isDesktopSensitiveElement(element) && element.box)
-          .map(element => frameToWindowBox(element.box as DesktopBox, frame));
+          .map(element => windowToFrameBox(element.box as DesktopBox, frame));
         const somMarks = buildSomMarks(observationElements, {
           width: frame.handle.width, height: frame.handle.height, roi: frame.roi, scale: frame.scale,
         });
@@ -1733,10 +1766,14 @@ export class DesktopControlManager {
     if (this.bridge) {
       try { host = await this.bridge.status(); } catch { host = null; }
     }
+    let leaseSessionTitle = '';
+    if (holder && context?.binding) {
+      try { leaseSessionTitle = this.store.session(holder.sessionId).title; } catch { leaseSessionTitle = ''; }
+    }
     return {
       config: this.config(), platform: this.platform, host,
       lease: holder && context?.binding ? {
-        sessionId: holder.sessionId, sessionTitle: this.store.session(holder.sessionId).title,
+        sessionId: holder.sessionId, sessionTitle: leaseSessionTitle,
         appName: holder.appName, title: holder.title.slice(0, 256), since: holder.acquiredAt, phase: context.phase,
       } : null,
       quarantined: this.lock.quarantined,
@@ -1806,14 +1843,16 @@ export class DesktopControlManager {
     const next = this.store.patchComputerUseConfig(patch);
     const tightened = next.enabled === false || (before.stage !== next.stage) ||
       (before.visionModel?.providerId !== next.visionModel?.providerId || before.visionModel?.modelId !== next.visionModel?.modelId) ||
-      !next.visionServiceAllowed || !next.sessionImageProjection || !next.externalImageProjection;
+      (before.visionServiceAllowed && !next.visionServiceAllowed) ||
+      (before.sessionImageProjection && !next.sessionImageProjection) ||
+      (before.externalImageProjection && !next.externalImageProjection);
     if (tightened) await this.revokeAll();
     return next;
   }
 }
 
 /** 语义元素的窗口坐标换算成截图像素坐标，用于把视觉建议对回控件。 */
-function frameToWindowBox(box: DesktopBox, frame: StoredFrame): DesktopBox {
+function windowToFrameBox(box: DesktopBox, frame: StoredFrame): DesktopBox {
   return {
     x: (box.x - frame.roi.x) * frame.scale, y: (box.y - frame.roi.y) * frame.scale,
     width: box.width * frame.scale, height: box.height * frame.scale,

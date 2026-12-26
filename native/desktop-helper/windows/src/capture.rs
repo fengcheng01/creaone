@@ -345,7 +345,220 @@ pub(crate) fn capture_window(ctx: &mut Ctx, params: &Map<String, Value>) -> Resu
     }))
 }
 
-// ---------- 纯 Rust PNG（RGB8, zlib stored）与 Base64 编码 ----------
+// ---------- 纯 Rust PNG（RGB8, Sub 过滤 + zlib 固定哈夫曼 LZ77 压缩，失败回退 stored）与 Base64 编码 ----------
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    acc: u64,
+    bits: u8,
+}
+
+impl BitWriter {
+    fn new(capacity: usize) -> Self {
+        Self { bytes: Vec::with_capacity(capacity), acc: 0, bits: 0 }
+    }
+
+    /// 按 DEFLATE LSB-first 顺序写入低 `len` 位。
+    fn write_lsb(&mut self, value: u32, len: u8) {
+        self.acc |= u64::from(value) << self.bits;
+        self.bits += len;
+        while self.bits >= 8 {
+            self.bytes.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    /// 按 RFC 1951 Huffman 规范（MSB-first）写入码字。
+    fn write_msb(&mut self, code: u32, len: u8) {
+        let mut reversed = 0u32;
+        for i in 0..len {
+            reversed = (reversed << 1) | ((code >> i) & 1);
+        }
+        self.write_lsb(reversed, len);
+    }
+
+    fn write_literal(&mut self, lit: u16) {
+        if lit <= 143 {
+            self.write_msb(0x30 + u32::from(lit), 8);
+        } else if lit <= 255 {
+            self.write_msb(0x190 + u32::from(lit - 144), 9);
+        } else if lit <= 279 {
+            self.write_msb(u32::from(lit - 256), 7);
+        } else {
+            self.write_msb(0xc0 + u32::from(lit - 280), 8);
+        }
+    }
+
+    fn write_match(&mut self, length: usize, distance: usize) {
+        const LEN_BASE: [usize; 29] = [
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+            35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+        ];
+        const LEN_EXTRA: [u8; 29] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+            3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+        ];
+        const DIST_BASE: [usize; 30] = [
+            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+            257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+        ];
+        const DIST_EXTRA: [u8; 30] = [
+            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+            7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+        ];
+
+        let mut li = 0usize;
+        if length == 258 {
+            li = 28;
+        } else {
+            for i in 0..28 {
+                if length >= LEN_BASE[i] && length < LEN_BASE[i + 1] {
+                    li = i;
+                    break;
+                }
+            }
+        }
+        self.write_literal(257 + li as u16);
+        let lextra = LEN_EXTRA[li];
+        if lextra > 0 {
+            self.write_lsb((length - LEN_BASE[li]) as u32, lextra);
+        }
+
+        let mut di = 29usize;
+        for i in 0..29 {
+            if distance >= DIST_BASE[i] && distance < DIST_BASE[i + 1] {
+                di = i;
+                break;
+            }
+        }
+        self.write_msb(di as u32, 5);
+        let dextra = DIST_EXTRA[di];
+        if dextra > 0 {
+            self.write_lsb((distance - DIST_BASE[di]) as u32, dextra);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.bytes.push((self.acc & 0xff) as u8);
+        }
+        self.bytes
+    }
+}
+
+/// 纯 Rust RFC 1951 固定哈夫曼 LZ77 压缩：UI 截图经 Sub 过滤后存在大量连续零字节，压缩率通常可达 85%–95%。
+fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+    const HASH_SIZE: usize = 1 << 14;
+    const HASH_MASK: usize = HASH_SIZE - 1;
+    const WINDOW: usize = 32_768;
+    const MAX_MATCH: usize = 258;
+    let hash3 = |idx: usize| -> usize {
+        let v = (u32::from(data[idx]) << 16) | (u32::from(data[idx + 1]) << 8) | u32::from(data[idx + 2]);
+        ((v.wrapping_mul(2_654_435_761)) >> 18) as usize & HASH_MASK
+    };
+
+    let mut head = vec![usize::MAX; HASH_SIZE];
+    let mut prev = vec![usize::MAX; data.len()];
+    let mut writer = BitWriter::new((data.len() / 4).max(64));
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    writer.write_lsb(1, 1);
+    writer.write_lsb(1, 2);
+
+    let mut pos = 0usize;
+    let limit = data.len();
+    while pos < limit {
+        // 对长重复字节（例如 UI 截图大片纯色在 Sub 过滤后的连续 0）做快速 RLE 匹配，兼顾速度与压缩比。
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if pos + 3 <= limit {
+            if pos > 0 && data[pos] == data[pos - 1] {
+                let mut rle = 0usize;
+                let max_len = (limit - pos).min(MAX_MATCH);
+                while rle < max_len && data[pos + rle] == data[pos - 1] {
+                    rle += 1;
+                }
+                if rle >= 3 {
+                    best_len = rle;
+                    best_dist = 1;
+                }
+            }
+            let h = hash3(pos);
+            let mut candidate = head[h];
+            prev[pos] = candidate;
+            head[h] = pos;
+            if best_len < MAX_MATCH {
+                let mut chain = 0usize;
+                while candidate != usize::MAX && pos - candidate <= WINDOW && chain < 16 {
+                    let max_len = (limit - pos).min(MAX_MATCH);
+                    if data[candidate + best_len.min(max_len - 1)] == data[pos + best_len.min(max_len - 1)] {
+                        let mut m = 0usize;
+                        while m < max_len && data[candidate + m] == data[pos + m] {
+                            m += 1;
+                        }
+                        if m >= 3 && m > best_len {
+                            best_len = m;
+                            best_dist = pos - candidate;
+                            if best_len == MAX_MATCH {
+                                break;
+                            }
+                        }
+                    }
+                    candidate = prev[candidate];
+                    chain += 1;
+                }
+            }
+        }
+
+        if best_len >= 3 {
+            writer.write_match(best_len, best_dist);
+            let end = (pos + best_len).min(limit);
+            // 为跳过的区间更新哈希表，只采样末尾若干位置控制耗时。
+            let sample_start = end.saturating_sub(4).max(pos + 1);
+            for i in sample_start..end {
+                if i + 3 <= limit {
+                    let h = hash3(i);
+                    prev[i] = head[h];
+                    head[h] = i;
+                }
+            }
+            pos = end;
+        } else {
+            writer.write_literal(u16::from(data[pos]));
+            pos += 1;
+        }
+    }
+    writer.write_literal(256); // EOB
+    writer.finish()
+}
+
+fn zlib_compress_or_store(raw: &[u8]) -> Vec<u8> {
+    let compressed = deflate_fixed(raw);
+    let stored_len = 6 + raw.len() + (raw.len() / 65_535 + 1) * 5;
+    if 2 + compressed.len() + 4 < stored_len {
+        let mut zlib = Vec::with_capacity(2 + compressed.len() + 4);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        zlib.extend_from_slice(&compressed);
+        zlib.extend_from_slice(&adler32(raw).to_be_bytes());
+        return zlib;
+    }
+    // 不可压缩数据回退 zlib stored blocks（每块最多 65535 字节）。
+    let mut zlib = Vec::with_capacity(stored_len);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let chunks: Vec<&[u8]> = if raw.is_empty() { vec![&[]] } else { raw.chunks(65_535).collect() };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(if is_last { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(raw).to_be_bytes());
+    zlib
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -382,25 +595,16 @@ fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let stride = width as usize * 3;
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);
     for y in 0..height as usize {
-        raw.push(0); // filter type: None
+        raw.push(1); // filter type: Sub（bpp=3），显著提升纯色 UI 区域压缩率
         let start = y * stride;
-        raw.extend_from_slice(&rgb[start..start + stride]);
+        let row = &rgb[start..start + stride];
+        for i in 0..stride {
+            let left = if i >= 3 { row[i - 3] } else { 0 };
+            raw.push(row[i].wrapping_sub(left));
+        }
     }
 
-    // zlib stored blocks（CMF=0x78, FLG=0x01；每块最多 65535 字节）。
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let chunks: Vec<&[u8]> = if raw.is_empty() { vec![&[]] } else { raw.chunks(65_535).collect() };
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        zlib.push(if is_last { 1 } else { 0 });
-        let len = chunk.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(chunk);
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let zlib = zlib_compress_or_store(&raw);
 
     let mut out = Vec::with_capacity(64 + zlib.len());
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -462,5 +666,23 @@ mod tests {
         // UIA_E_TIMEOUT 同样必须视作读取失败。
         let timeout = windows::core::Error::from_hresult(windows::core::HRESULT(0x8013_1505u32 as i32));
         assert!(matches!(walk_step_strict(Err(timeout)), Err(())));
+    }
+
+    #[test]
+    fn encode_png_rgb_compresses_ui_like_image() {
+        let (w, h) = (320u32, 200u32);
+        let mut rgb = vec![245u8; (w * h * 3) as usize];
+        // 模拟标题栏与按钮色块
+        for y in 0..32 {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = 30;
+                rgb[i + 1] = 64;
+                rgb[i + 2] = 175;
+            }
+        }
+        let png = encode_png_rgb(w, h, &rgb);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png.len() < rgb.len() / 10, "UI 截图压缩率应显著优于未压缩 RGB：{} vs {}", png.len(), rgb.len());
     }
 }

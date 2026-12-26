@@ -207,7 +207,7 @@ export default function FilePreview({
     <div className="word-text">{text || "未提取到正文"}</div>
   </>;
   if (/\.html?$/iu.test(name)) {
-    return <StaticHtmlPreview info={info} located={Boolean(location)}>
+    return <StaticHtmlPreview key={path} info={info} located={Boolean(location)}>
       <CodePreview text={text} language="html" path={path} location={location} truncated={Boolean(truncated)} onQuote={onQuote} />
     </StaticHtmlPreview>;
   }

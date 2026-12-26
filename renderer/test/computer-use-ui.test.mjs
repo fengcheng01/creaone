@@ -125,4 +125,5 @@ test("人工接管闭环：client、workbench 与 ChatStage 已接通 desktop_ha
 
   const card = read("../src/components/settings/ComputerUseCard.tsx");
   assert.match(card, /支持图片输入/u);
+  assert.match(card, /runComputerUseDiagnostics\(\);[\s\S]{0,120}await refresh\(\);/u);
 });

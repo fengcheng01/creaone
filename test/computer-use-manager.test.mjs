@@ -765,3 +765,67 @@ test('正文直读超过 256KiB 中文 UTF-8 字节预算时按字符边界截�
   assert.ok(Buffer.byteLength(result.text, 'utf8') <= 256 * 1024);
   assert.ok(result.text.length < longText.length);
 });
+
+test('act 已发出后 observeAfter 失败仍保留真实已派发回执并回到 idle', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { windowBindingId, observation } = await rig.bind(scope, ['read', 'act']);
+  const title = observation.elements.find(element => element.name === '标题');
+  const origRequest = rig.bridge.request.bind(rig.bridge);
+  let actSent = false;
+  rig.bridge.request = async (method, params, options) => {
+    const res = await origRequest(method, params, options);
+    if (method === 'window/act') actSent = true;
+    return res;
+  };
+  const origObserve = rig.manager['observeWindow'].bind(rig.manager);
+  rig.manager['observeWindow'] = async (...args) => {
+    if (actSent) throw new Error('窗口已关闭');
+    return origObserve(...args);
+  };
+  const result = await rig.manager.act(scope, {
+    windowBindingId, observationId: observation.observationId, observeAfter: true,
+    action: { actionId: 'a-close', kind: 'set_value', elementId: title.elementId, value: '新标题', purpose: '修改后关闭' },
+  });
+  assert.notEqual(result.receipts[0].state, 'not_dispatched');
+  assert.match(result.next, /动作已发出/u);
+  assert.equal(rig.manager.publicState(rig.session.id).actionPhase, 'idle');
+});
+
+test('requestHandoff 取消时不得覆盖 user_took_over 或 quarantined 状态', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read']);
+  const pending = rig.manager.requestHandoff(scope, { windowBindingId, reason: '等待人工处理' });
+  for (let i = 0; i < 50 && rig.manager.publicState(rig.session.id).actionPhase !== 'handoff'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  rig.sim.emit({ type: 'emergency_stop' });
+  await assert.rejects(pending, error => code(error) === 'cancelled');
+  assert.equal(rig.manager.publicState(rig.session.id).blockingReason, 'user_took_over');
+});
+
+test('patchConfig 仅在权限从开启收紧为关闭时撤销授权，且 view 对已删除会话容错', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, { config: { enabled: true, stage: 'm3', sessionImageProjection: false, externalImageProjection: false } });
+  const scope = userScope(rig.session.id);
+  await rig.bind(scope, ['read']);
+  assert.ok(rig.manager.publicState(rig.session.id).binding);
+
+  // 开启 sessionImageProjection（其余开关仍为 false）不属于收紧，不应误杀现有绑定。
+  await rig.manager.patchConfig({ sessionImageProjection: true });
+  assert.ok(rig.manager.publicState(rig.session.id).binding, '放宽开关不得误触发 revokeAll');
+
+  // 将已开启的开关关回 false 属于收紧，必须撤销全部授权。
+  await rig.manager.patchConfig({ sessionImageProjection: false });
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null, '收紧开关必须撤销绑定');
+
+  // view() 引用已删除会话时不得抛 404。
+  await rig.bind(userScope(rig.session.id), ['read']);
+  const origSession = rig.store.session.bind(rig.store);
+  rig.store.session = id => {
+    if (id === rig.session.id) throw new Error('session not found');
+    return origSession(id);
+  };
+  const view = await rig.manager.view();
+  assert.equal(view.lease?.sessionTitle, '');
+});

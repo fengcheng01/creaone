@@ -23,11 +23,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    BringWindowToTop, CallNextHookEx, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx,
+    WindowFromPoint, GA_ROOT, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
 #[derive(Clone, Copy)]
@@ -430,6 +431,16 @@ fn send_mouse_button(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_E
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) }
 }
 
+/// 核对屏幕目标点命中的顶层窗口仍为授权窗口，防止被置顶弹窗或输入法悬浮窗遮挡误点。
+fn point_hits_window(win: &Win, screen_x: i32, screen_y: i32) -> bool {
+    let hit = unsafe { WindowFromPoint(POINT { x: screen_x, y: screen_y }) };
+    if hit.0.is_null() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    root == win.hwnd || hit == win.hwnd
+}
+
 /// 在即将进入键鼠注入前同步当前真实光标坐标并激活守卫窗口。
 fn enter_drive_window() {
     let mut pt = POINT::default();
@@ -493,6 +504,9 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
             return Ok(drive_refused("sensitive_target"));
         }
         if !ensure_foreground(win) {
+            return Ok(drive_refused("window_changed"));
+        }
+        if !point_hits_window(win, screen_x, screen_y) {
             return Ok(drive_refused("window_changed"));
         }
         if DRIVE_ABORTED.load(Ordering::SeqCst) {

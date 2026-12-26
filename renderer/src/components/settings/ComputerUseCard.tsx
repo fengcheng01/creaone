@@ -181,7 +181,11 @@ export const ComputerUseCard: React.FC = () => {
 
               <div className="idea-actions">
                 <button type="button" className="btn btn-subtle" disabled={visual}
-                  onClick={() => void run("diagnose", async () => setDiagnostics(await apiClient.runComputerUseDiagnostics()), "自检失败")}>
+                  onClick={() => void run("diagnose", async () => {
+                    const report = await apiClient.runComputerUseDiagnostics();
+                    setDiagnostics(report);
+                    await refresh();
+                  }, "自检失败")}>
                   <RefreshCw size={13} className={busy === "diagnose" ? "idea-spin" : ""} aria-hidden="true" />
                   {busy === "diagnose" ? "正在自检…" : "运行自检"}
                 </button>
