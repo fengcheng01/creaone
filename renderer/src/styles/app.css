@@ -3596,7 +3596,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
 }
 
 .right-tab.is-empty:not(.active) {
-  opacity: 0.56;
+  font-weight: 400;
 }
 
 .right-tab:hover {
@@ -8282,7 +8282,9 @@ html[data-theme="dark"] .handoff-confirm-actions .handoff-confirm-primary {
 }
 
 .task-draft-dialog {
-  max-width: 580px;
+  width: min(580px, calc(100vw - 32px));
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
 }
 
 .task-draft-head {

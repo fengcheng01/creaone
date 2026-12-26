@@ -40,10 +40,18 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const [reloadToken, setReloadToken] = useState(0);
 
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+
   const reload = useCallback(() => setReloadToken((token) => token + 1), []);
 
   useEffect(() => {
     let cancelled = false;
+    setPreview(null);
     setLoadError(null);
     setSubmitError(null);
     setStale(false);
@@ -80,7 +88,7 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
   );
 
   const confirm = useCallback(async () => {
-    if (!preview || busy) return;
+    if (!preview?.canSubmit || busy || stale) return;
     setBusy(true);
     setSubmitError(null);
     setStale(false);
@@ -93,24 +101,26 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [preview, busy, submitTaskDraft, taskId, excluded, onClose]);
+  }, [preview, busy, stale, submitTaskDraft, taskId, excluded, onClose]);
 
-  const locked = busy || !preview?.canSubmit;
+  const locked = busy || stale || !preview?.canSubmit;
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={() => {
+    <dialog
+      ref={dialogRef}
+      aria-label="预览送审范围"
+      className="confirm-dialog task-draft-dialog"
+      onCancel={(event) => {
+        event.preventDefault();
         if (!busy) onClose();
       }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
     >
-      <div
-        className="dialog-card task-draft-dialog"
-        onClick={(e) => e.stopPropagation()}
-        data-testid="task-draft-dialog"
-      >
+      <div className="confirm-dialog-body" data-testid="task-draft-dialog">
         <div className="task-draft-head">
-          <strong>将当前试改送审</strong>
+          <strong>预览送审范围</strong>
           <button type="button" className="icon-btn" aria-label="关闭" title="关闭" disabled={busy} onClick={onClose}>
             ✕
           </button>
@@ -123,6 +133,7 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
         {loadError ? (
           <div className="task-draft-blockers" role="alert">
             <p>{loadError}</p>
+            <button type="button" className="btn btn-subtle" onClick={reload}>重新预览</button>
           </div>
         ) : null}
         {preview && selection ? (
@@ -205,7 +216,7 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
               <p className="task-draft-note">所有试改文件都已排除：送审会把候选换回 Agent 原始内容。</p>
             ) : null}
             <p className="task-draft-muted">
-              送审只冻结候选内容：不移动工作树、不切换分支、不提交或推送。确认后用「采纳合并到主工作区」把候选合入主工作区，再按原有流程审测与验证。
+              送审只冻结候选，不代表验收通过。不会改动工作树、合并、提交或推送。合并到主工作区需要单独确认。
             </p>
             {submitError ? (
               <div className="task-draft-blockers" role="alert">
@@ -233,12 +244,12 @@ export const TaskDraftDialog: React.FC<TaskDraftDialogProps> = ({
                 data-testid="task-draft-confirm"
                 onClick={() => void confirm()}
               >
-                {busy ? "送审中…" : "确认送审"}
+                {busy ? "送审中…" : "确认送审并冻结候选"}
               </button>
             </div>
           </>
         ) : null}
       </div>
-    </div>
+    </dialog>
   );
 };

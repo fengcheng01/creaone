@@ -3,7 +3,7 @@ import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
 import {
-  ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
+  ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
   ClipboardList, Pause, Pencil, Play, Search, X
 } from "lucide-react";
 import { ProjectTasksPane } from "./ProjectTasksPane";
@@ -36,6 +36,7 @@ import {
   appendTaskHistoryPage,
   filterTaskActivities,
   filterTaskByStatus,
+  taskActionLabel,
   filterTaskHistoryRecords,
   issueLabels,
   queueActionMeta,
@@ -65,6 +66,7 @@ const labels = taskStatusLabels;
 const order = Object.keys(labels) as Status[];
 type TaskCenterView = "cards" | "current" | "history";
 type TaskFocusTarget = {
+  fromList?: boolean;
   sessionId: string;
   projectTaskId?: string;
   botId?: string;
@@ -167,6 +169,7 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
 const ActivityContext = createContext<{
   bySession: Map<string, SessionActivity>;
   stale: boolean;
+  returnSession?: string | null;
   open: () => void;
   page: React.ReactNode;
 }>({ bySession: new Map(), stale: false, open: () => {}, page: null });
@@ -205,11 +208,17 @@ export function SessionStatus({ id, time }: { id: string; time: string }) {
     : <span className="session-time">{time}</span>;
 }
 
+export function TaskReturn({ sessionId }: { sessionId?: string }) {
+  const { returnSession, open } = useContext(ActivityContext);
+  return sessionId && sessionId === returnSession
+    ? <button type="button" className="task-return" onClick={open}><ArrowLeft size={14} />返回任务中心</button>
+    : null;
+}
+
 export function TaskButton({ compact = false }: { compact?: boolean }) {
   const { bySession, stale, open } = useContext(ActivityContext);
   const rows = Array.from(bySession.values());
-  const pending = rows.filter((row) => row.status === "pending").length;
-  const recovery = rows.reduce((sum, row) => sum + (row.recoveryCount || 0), 0);
+  const attention = rows.filter(taskActionLabel).length;
   const paused = rows.filter((row) => row.queuePaused).length;
   const running = rows.filter((row) => row.status === "running").length;
   return (
@@ -217,8 +226,7 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
       aria-label="任务中心" title="任务中心" aria-haspopup="dialog">
       <ListTodo size={16} />{!compact && "任务中心"}
       <span aria-live="polite">
-        {stale ? "未同步" : pending ? <b className="task-state pending">{pending} 待确认</b>
-          : recovery ? <b className="task-state pending">{recovery} 待核对</b>
+        {stale ? "未同步" : attention ? <b className="task-state pending">{attention} 需处理</b>
           : running ? <b className="task-state running">{running} 运行中</b>
           : paused ? <b className="task-state paused">{paused} 已暂停</b> : null}
       </span>
@@ -233,8 +241,9 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [rows, setRows] = useState<SessionActivity[]>([]);
   const [stale, setStale] = useState(false);
   const [visible, setVisible] = useState(false);
-  const [view, setView] = useState<TaskCenterView>("cards");
-  const [filter, setFilter] = useState<Status | "all">("all");
+  const [view, setView] = useState<TaskCenterView>("current");
+  const [filter, setFilter] = useState<Status | "all" | "attention">("all");
+  const [returnSession, setReturnSession] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
   const [historyIssueFilter, setHistoryIssueFilter] = useState<TaskHistoryIssue | "all">("all");
@@ -577,18 +586,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   const sorted = useMemo(() => {
     const index = new Map(sessions.map((s) => [s.id, s]));
-    return rows.flatMap((r) => {
+    return Array.from(bySession.values()).flatMap((r) => {
       const session = index.get(r.sessionId);
       return session ? [{ ...r, session }] : [];
     }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt));
-  }, [rows, sessions]);
+  }, [bySession, sessions]);
   const historyRows = useMemo(() => history
     ? filterTaskHistoryRecords(history.records, history.from, history.generatedAt, historySessionIds)
     : [], [history, historySessionIds]);
   const searchedCurrent = filterTaskActivities(search, sorted);
-  const shownCurrent = filterTaskByStatus(searchedCurrent, filter);
+  const attention = searchedCurrent.filter(taskActionLabel);
+  const shownCurrent = filter === "attention" ? attention : filterTaskByStatus(searchedCurrent, filter);
   const shownHistory = historyRows;
-  const taskFilterCount = (key: Status | "all") => {
+  const taskFilterCount = (key: typeof filter) => {
+    if (key === "attention") return attention.length;
     if (view !== "history") {
       return key === "all" ? searchedCurrent.length
         : searchedCurrent.filter(row => row.status === key).length;
@@ -610,7 +621,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const searching = Boolean(search.trim());
   const filterKeys = view === "history"
     ? ["all", "completed", "failed", "interrupted", "cancelled"] as const
-    : ["all", ...order] as const;
+    : ["attention", "all", ...order] as const;
   const trend = history?.trend ?? [];
 
   useEffect(() => {
@@ -722,6 +733,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     setTarget(null);
     if (target.sessionId !== activeSession?.id) return;
     if (target.navigationRequestId !== undefined && target.navigationRequestId !== navigationRequestId.current) return;
+    setReturnSession(target.fromList ? target.sessionId : null);
     const approvalId = target.approvalId;
     if (target.dagRunId) {
       openDagStudio({ runId: target.dagRunId, nodeId: target.dagNodeId });
@@ -731,7 +743,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         card.focus({ preventScroll: true });
         card.scrollIntoView({ block: "center" });
       } else pushToast("该操作已结束或过期，请查看会话最新状态", "info");
-    } else if (target.status === "interrupted" && (target.recoveryCount || !target.workflowId)) {
+    } else if (target.recoveryCount || (target.status === "interrupted" && !target.workflowId)) {
       setRightTab("diff");
       if (rightCollapsed) toggleRightPanel();
     } else if (target.workflowId && !target.queueCount) {
@@ -744,6 +756,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     const firstTarget = specific ?? row.approvalTargets?.[0];
     enqueueNavigation({
       sessionId: row.sessionId,
+      fromList: true,
       approvalId: firstTarget?.approvalId ?? row.approvalIds[0],
       workflowId: firstTarget?.workflowId ?? row.workflowId,
       dagRunId: firstTarget?.dagRunId,
@@ -897,12 +910,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const mutedSessionIds = taskNotify.mutedSessionIds ?? [];
 
   const openTaskCenter = useCallback(() => {
-    setView("cards");
-    setFilter("all");
-    setSearch("");
+    setView("current");
+    if (returnSession !== activeSession?.id) {
+      setFilter(online && !stale && sorted.some(taskActionLabel) ? "attention" : "all");
+      setSearch("");
+    }
+    setReturnSession(null);
     setVisible(false);
     setMainView("tasks");
-  }, [setMainView]);
+  }, [activeSession?.id, online, sorted, stale, returnSession, setMainView]);
   // 通知深链 / 外部跳转聚焦某个任务卡时，必须切回「任务清单」页签；
   // 否则用户停留在「最近任务」或「历史与趋势」时看不到目标任务卡。
   useEffect(() => {
@@ -1005,7 +1021,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 if (view === "history") resetHistoryView();
                 setFilter(key);
               }}>
-                {key === "all" ? "全部" : labels[key]} {taskFilterCount(key)}
+                {key === "all" ? "全部" : key === "attention" ? "需处理" : labels[key]} {taskFilterCount(key)}
               </button>
             ))}
           </nav>
@@ -1073,7 +1089,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                           <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
                             month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
                           })}</time>
-                          <ArrowUpRight size={15} />
+                          <span className="task-jump">{taskActionLabel(r)}<ArrowUpRight size={15} /></span>
                         </button>
                         {window.creaoneHost?.setTaskNotifications && <button type="button"
                           className={`task-session-notify ${sessionMuted ? "muted" : ""}`}
@@ -1342,9 +1358,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const activityContextValue = useMemo(() => ({
     bySession,
     stale: stale || !online,
+    returnSession,
     open: openTaskCenter,
     page,
-  }), [bySession, stale, online, openTaskCenter, page]);
+  }), [bySession, stale, online, returnSession, openTaskCenter, page]);
 
   return (
     <ActivityContext.Provider value={activityContextValue}>

@@ -6,6 +6,8 @@
  * Tab 4：Electron 内置双会话 CDP 工作浏览器（work / ephemeral 隔离）与人工接管面板
  */
 
+import { WorktreeActions } from "./WorktreeActions";
+import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import { ArrowDown, ArrowUp, ArrowUpDown, Download } from "lucide-react";
 import { Select } from "./ui/Select";
@@ -25,7 +27,7 @@ import {
   compareCells, formatCellText, matchesRow, toFiniteNumber, resolveChartSpec, tableNumericColumns, tablePageSize,
   type TableChartRange, type TableChartType, type TablePage
 } from "../../../common/table-view";
-import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
+import { mergeDiffTimeline, type UnifiedDiffFileItem, type UnifiedDiffTurnGroup } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import { browserReceiptText } from "../utils/browserUpdate";
 import {
@@ -144,6 +146,7 @@ export const RightPanel: React.FC = () => {
   const activeTab = deliverable ? "files" : selectedTab;
   const rightTab = deliverable ? "file" : selectedTab;
 
+  const [topologyFor, setTopologyFor] = useState<string | null>(null);
   const [miniGateFeedback, setMiniGateFeedback] = useState("");
   const [submittingMiniGate, setSubmittingMiniGate] = useState(false);
 
@@ -234,6 +237,9 @@ export const RightPanel: React.FC = () => {
   /** 切换会话时收起二次确认并关闭放大预览 */
   useEffect(() => {
     setConfirmClearWork(false);
+    setDraftTask(null);
+    setConflictAction(null);
+    setTopologyFor(null);
     setPreviewZoomOpen(false);
     setDeliveryLogExpanded(false);
   }, [activeSession?.id]);
@@ -645,7 +651,27 @@ export const RightPanel: React.FC = () => {
   };
 
   /** 右侧「⚡ 实时编排」Tab 所需状态与投影 */
-  const latestWorkflowRun = sessionWorkflows[0] ?? null;
+  const latestWorkflowRun = sessionWorkflows.find(run => run.sessionId === activeSession?.id) ?? null;
+  const managedTasks = useMemo(() => new Set(sessionTasks
+    .filter(task => task.sessionId === activeSession?.id && task.worktreePath && task.status === "completed")
+    .map(task => task.id)), [sessionTasks, activeSession?.id]);
+  const worktrees = diffTimeline.groups.filter(group =>
+    group.source === "worktree_task" && group.taskId && managedTasks.has(group.taskId)
+  );
+  const overviewKey = latestWorkflowRun?.id ?? activeSession?.id;
+  const hasOverview = Boolean(latestWorkflowRun || worktrees.length);
+  const showTopology = !hasOverview || topologyFor === overviewKey;
+  const worktreeActions = (group: UnifiedDiffTurnGroup) => (
+    <WorktreeActions key={group.taskDraft?.candidateTree ?? group.key} group={group} busy={busyRevertId !== null}
+      onPreview={() => handleOpenTaskDraft(group)}
+      onMerge={() => void handleMergeWorktreeGroup(group)}
+      onDiscard={() => void handleDiscardWorktreeGroup(group)} />
+  );
+  const openWorktreeDiff = (key: string) => {
+    setSelectedDiffKey(key);
+    setRightTab("diff");
+    requestAnimationFrame(() => document.querySelector(".right-content .diff-file-row.active")?.scrollIntoView({ block: "center" }));
+  };
   const workflowApprovalAttention = resolveWorkflowApprovalAttention(
     latestWorkflowRun,
     pendingApprovals.length
@@ -693,7 +719,7 @@ export const RightPanel: React.FC = () => {
             let badge = "";
             let countText = "";
             let dotTone: "" | "live" | "waiting" = "";
-            let hasContent = tab.id === "files" || tab.id === "browser";
+            let hasContent = tab.id === "files" || tab.id === "browser" || (tab.id === "orchestration" && hasOverview);
             if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
               badge = ` (${diffTimeline.totalFiles})`;
               countText = String(diffTimeline.totalFiles);
@@ -930,39 +956,7 @@ export const RightPanel: React.FC = () => {
                             </div>
                             {isWorktree ? (
                               grp.taskStatus === "completed" ? (
-                                <div className="worktree-group-actions">
-                                  <button
-                                    type="button"
-                                    className="btn btn-subtle"
-                                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
-                                    disabled={isBusyGroup || mergeBlocked}
-                                    data-testid="task-draft-open"
-                                    title={mergeBlocked ? "存在超出声明范围的改动，不能送审" : undefined}
-                                    onClick={() => handleOpenTaskDraft(grp)}
-                                  >
-                                    将当前试改送审
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-accent"
-                                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
-                                    disabled={isBusyGroup || mergeBlocked}
-                                    data-testid="task-merge"
-                                    title={mergeBlocked ? `越界文件：${outOfScopeFiles.join("、")}` : undefined}
-                                    onClick={() => void handleMergeWorktreeGroup(grp)}
-                                  >
-                                    {isBusyGroup ? "处理中…" : "采纳合并到主工作区"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-subtle"
-                                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
-                                    disabled={isBusyGroup}
-                                    onClick={() => void handleDiscardWorktreeGroup(grp)}
-                                  >
-                                    丢弃改动
-                                  </button>
-                                </div>
+                                grp.taskId && managedTasks.has(grp.taskId) ? worktreeActions(grp) : <span>无可用工作树</span>
                               ) : (
                                 <span
                                   className={`worktree-status-pill ${
@@ -1783,7 +1777,42 @@ export const RightPanel: React.FC = () => {
           )}
 
           {/* Tab 5: 实时编排拓扑与全屏指挥台联动 */}
-          {rightTab === "orchestration" && (
+          {rightTab === "orchestration" && hasOverview && (
+            <div className="overview-heading">
+              <strong>任务进度</strong>
+              <div className="workbench-switch" role="group" aria-label="编排视图">
+                <button type="button" aria-pressed={!showTopology} onClick={() => setTopologyFor(null)}>验收概览</button>
+                <button type="button" aria-pressed={showTopology} onClick={() => setTopologyFor(overviewKey ?? null)}>执行拓扑</button>
+              </div>
+            </div>
+          )}
+          {rightTab === "orchestration" && !showTopology && activeSession && (
+            <div className="workflow-overview" key={activeSession.id}>
+              {latestWorkflowRun && <WorkflowOverview key={latestWorkflowRun.id} run={latestWorkflowRun} title={activeSession.title}
+                approval={workflowApprovalAttention.label} onTopology={() => setTopologyFor(latestWorkflowRun.id)}
+                onStudio={() => openOrchestratorStudio("runtime", null, latestWorkflowRun.id)} />}
+              {worktrees.map(group => (
+                <section key={group.key}>
+                  <header><strong>工作树改动 · {group.items.length}</strong>
+                    <button type="button" onClick={() => openWorktreeDiff(group.items[0].key)}>查看差异 ↗</button>
+                  </header>
+                  <small>会话子任务 · {group.taskRole} · {group.worktreeBranch}</small>
+                  {group.items.map(item => (
+                    <button type="button" key={item.key} className="overview-file" onClick={() => openWorktreeDiff(item.key)}>
+                      <ChangePath path={item.filePath} additions={item.additions} deletions={item.deletions} />
+                    </button>
+                  ))}
+                  <p>{group.taskOutOfScopeFiles?.length
+                    ? `越界改动已阻断送审与合并 · ${group.taskOutOfScopeFiles.join("、")}`
+                    : group.taskDraft ? draftSubmittedLabel(group.taskDraft) + " · 尚未合并"
+                    : "送审只冻结候选，合并需要单独确认。"}</p>
+                  {worktreeActions(group)}
+                </section>
+              ))}
+              <RelatedFiles key={activeSession.id} sessionId={activeSession.id} onFiles={() => setRightTab("files")} />
+            </div>
+          )}
+          {rightTab === "orchestration" && showTopology && (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="panel-card">
                 <div className="panel-title">

@@ -1,0 +1,202 @@
+/* 工作台内联操作与概览 */
+.composer-wrap .composer-key-hint {
+  display: block;
+  margin: 0 3px 6px;
+  white-space: normal;
+  text-align: right;
+  font: 11.5px/1.5 var(--font-sans);
+  color: var(--text-secondary);
+}
+.composer-bar .stop-btn {
+  width: 32px;
+  border-radius: 9px;
+  padding: 0;
+  justify-content: center;
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+}
+.composer-bar .guide-btn { border-radius: 9px; }
+.composer-bar .composer-actions:has(.stop-btn) { gap: 5px; flex-wrap: wrap; }
+@container composer (max-width: 640px) {
+  .composer-bar:has(.stop-btn) .composer-tools { flex: 1 0 100%; }
+  .composer-bar:has(.stop-btn) .composer-actions { justify-content: flex-end; }
+}
+.task-jump, .task-return, .workflow-overview header button, .overview-file,
+.workflow-overview summary, .workflow-overview .catalog-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.task-jump, .task-return, .workflow-overview header button {
+  font-size: 12px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.task-return { padding: 5px 2px; width: fit-content; }
+.task-jump svg { color: inherit; }
+.task-open .task-state.pending { background: color-mix(in srgb, var(--amber) 11%, transparent); padding: 3px 5px; border-radius: 6px; }
+.workbench-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  border-radius: 9px;
+}
+.workbench-switch button, .file-toolbar .workbench-switch button {
+  white-space: nowrap;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  padding: 4px 9px;
+  border: 0;
+}
+.workbench-switch button[aria-pressed=true], .file-toolbar .workbench-switch button[aria-pressed=true] {
+  background: var(--bg-panel);
+  color: var(--accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 10%);
+}
+.overview-heading, .workflow-overview header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.overview-heading { font-size: 16px; }
+.workflow-overview, .workflow-overview section { min-width: 0; overflow-wrap: anywhere; }
+.workflow-overview { color: var(--text-primary); font-size: 13px; line-height: 1.55; }
+.workflow-overview section + section { padding-top: 18px; border-top: 1px solid var(--border-hairline); margin-top: 16px; }
+.workflow-overview header { margin-bottom: 9px; }
+.workflow-overview strong { font-size: 14px; font-weight: 600; }
+.workflow-overview .overview-prompt {
+  flex: 1;
+  min-width: 120px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.workflow-overview small, .workflow-overview p { font-size: 12px; color: var(--text-secondary); }
+.workflow-overview p { margin: 8px 0; }
+.phase-rail { list-style: none; display: flex; margin: 16px 0; padding: 0; }
+.phase-rail li { flex: 1; position: relative; color: var(--text-secondary); text-align: center; font-size: 11.5px; }
+.phase-rail li + li::before {
+  content: ""; position: absolute; top: 11px; left: calc(-50% + 15px); width: calc(100% - 30px);
+  height: 1px; background: var(--border-hairline);
+}
+.phase-rail li span {
+  display: grid; place-items: center; width: 23px; height: 23px; margin: 0 auto 6px;
+  border-radius: 50%; border: 1px solid var(--border-hairline);
+}
+.phase-rail [data-state=done] span { border: none; color: var(--green); background: var(--green-soft); }
+.phase-rail [data-state=active] { color: var(--accent); font-weight: 600; }
+.phase-rail [data-state=active] span { background: var(--accent); color: var(--bg-panel); box-shadow: 0 0 0 4px var(--accent-soft); }
+.phase-rail [data-state=warning] span { color: var(--amber); }
+.phase-rail [data-state=error] span { color: var(--red); }
+.workflow-overview summary, .workflow-overview .catalog-link, .overview-file {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 4px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+.workflow-overview summary::-webkit-details-marker { display: none; }
+.workflow-overview summary:hover, .overview-file:hover, .workflow-overview .catalog-link:hover { background: var(--bg-hover); }
+.workflow-overview summary > svg, .workflow-overview .catalog-link svg { flex: none; color: var(--text-muted); }
+.workflow-overview details[open] summary > svg:last-child { transform: rotate(90deg); }
+.workflow-overview pre {
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 260px;
+  font: 12px/1.6 var(--font-mono);
+  background: var(--bg-shell);
+  border-radius: 8px;
+  padding: 10px;
+  margin: 4px 0;
+}
+.acceptance-row[data-tone=passed] { --check-color: var(--green); }
+.acceptance-row[data-tone=failed] { --check-color: var(--red); }
+.acceptance-row[data-tone=waiting] { --check-color: var(--amber); }
+.acceptance-row summary > span { flex: 1; }
+.acceptance-row summary small, .acceptance-row summary svg:first-child { color: var(--check-color); }
+.acceptance-row summary small { max-width: 47%; text-align: right; }
+.acceptance-row > div { padding: 2px 12px 10px 25px; font-size: 12px; color: var(--text-secondary); white-space: pre-wrap; }
+.acceptance-row > div small { display: block; margin-top: 4px; }
+.change-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.change-count { color: var(--green); font: 11.5px var(--font-mono); white-space: nowrap; }
+.change-count span { color: var(--red); }
+.worktree-group-actions { width: 100%; }
+.worktree-group-actions .btn { font-size: 12px; min-height: 32px; padding: 4px 9px; }
+.worktree-group-actions .btn:first-child { flex: 1; }
+.worktree-group-actions .confirm-dialog-detail ul { max-height: 30vh; overflow: auto; padding-left: 16px; }
+.worktree-secondary { display: flex; flex-wrap: wrap; width: 100%; gap: 6px; }
+.worktree-secondary .btn:last-child { color: var(--red); }
+.btn.draft-primary { background: var(--accent-soft); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent); }
+.btn.draft-primary:hover:not(:disabled) { border-color: var(--accent); }
+
+.html-reader { font-size: 14px; line-height: 1.75; color: var(--text-primary); overflow-wrap: anywhere; min-width: 0; }
+.html-reader :is(h1,h2,h3,h4,h5,h6) { line-height: 1.4; margin: 1em 0 .5em; }
+.html-reader h1 { font-size: 1.5em; }
+.html-reader h2 { font-size: 1.3em; }
+.html-reader :is(p,ul,ol,blockquote,pre,figure) { margin: .75em 0; }
+.html-reader :is(ul,ol) { padding-left: 1.5em; }
+.html-reader pre { white-space: pre-wrap; padding: 12px; background: var(--bg-shell); border-radius: 8px; }
+.html-reader blockquote { padding-left: 12px; border-left: 3px solid var(--accent); }
+.html-reader table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+.html-reader :is(th,td) { padding: 6px 10px; border: 1px solid var(--border-hairline); min-width: 4em; }
+.html-reader th { background: var(--bg-shell); }
+.acceptance-row[data-tone=active] { --check-color: var(--accent); }
+.overview-context summary { justify-content: space-between; margin-bottom: 5px; }
+.overview-context .msg-prose { max-height: 280px; overflow: auto; font-size: 13px; }
+.html-link-action { font: 11px var(--font-sans); margin-left: 6px; }
+/* 长报告的关闭和切换控件始终可用，返回时不必先滚回顶部。 */
+.file-panel:has(.html-toolbar) > .panel-title, .html-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-panel);
+}
+.file-panel:has(.html-toolbar) > .panel-title { height: 34px; }
+.html-toolbar { flex-wrap: wrap; top: 34px; }
+.html-toolbar ~ .code-location-bar { top: 70px; }
+.html-toolbar ~ .code-quote-bar { top: 70px; }
+.html-toolbar ~ .code-location-bar:has(~ .code-quote-bar) { position: static; }
+.html-toolbar > div:last-child { display: flex; gap: 4px; }
+.html-toolbar > div:last-child button, .html-expanded header button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--text-secondary);
+}
+.html-toolbar > div:last-child button:hover, .html-expanded header button:hover { background: var(--bg-hover); }
+.html-expanded {
+  margin: auto;
+  width: min(92vw, 920px);
+  max-height: 86vh;
+  border-radius: 14px;
+  padding: 0 24px 24px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-hairline);
+}
+.html-expanded::backdrop { background: rgb(0 0 0 / 35%); }
+.html-expanded header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 0;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-hairline);
+}
+.html-reader { user-select: text; }

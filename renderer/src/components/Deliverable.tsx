@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, ArrowLeft, Binary, Copy, File, FileArchive, FileText, FileVideo, Folder, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, ShieldOff, X } from "lucide-react";
+import { AppWindow, ArrowLeft, Binary, Copy, File, FileCode2, FileArchive, FileText, FileVideo, Folder, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, ShieldOff, X } from "lucide-react";
 import type { DeliverableAction, DeliverableContext, DeliverableErrorReason, DeliverableInfo, DeliverableResult } from "../types/contract";
 import { deliverableKind, deliverableVideoMime, resumeVideoTime, type DeliverableKind } from "../../../common/deliverable";
 import { useDeliverablePreviewUrl } from "../hooks/usePreviewTickets";
@@ -196,7 +196,8 @@ export function FileLink({ path, kind, context, children, row }: {
   const actions = useContext(FileActions);
   if (!actions) return <code className="md-inline-code">{children ?? path}</code>;
   const directory = (kind ?? deliverableKind(path)) === "directory";
-  const Icon = directory ? Folder : File;
+  const html = !directory && !row && /\.html?$/iu.test(path);
+  const Icon = directory ? Folder : html ? FileCode2 : File;
   return <button type="button" className={row ? "catalog-link" : `file-link${directory ? " is-directory" : ""}`}
     title={`${path}\n${directory ? "单击在系统文件管理器中打开" : "单击在右侧打开"}，右键查看更多操作`} aria-haspopup="menu"
     onClick={() => {
@@ -205,6 +206,7 @@ export function FileLink({ path, kind, context, children, row }: {
     }} onContextMenu={event => actions.menu(event, path, context)}
     onKeyDown={event => { if (event.key === "F10" && event.shiftKey) actions.menu(event, path, context); }}>
     {!row && <Icon size={13} aria-hidden />}{children ?? path}
+    {html && <span className="html-link-action">预览 ↗</span>}
   </button>;
 }
 

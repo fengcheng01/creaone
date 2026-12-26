@@ -16,13 +16,35 @@ const icons = { 文档: FileText, 代码: FileCode2, 表格: FileSpreadsheet, �
 const date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const pageSize = 40;
 
-export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
-  const { isStreaming, rightCollapsed, snapshots, storageRequest, consumeStorageRequest } = useWorkbench();
-  const run = useExternalAction();
+export function useSessionCatalog(sessionId: string) {
+  const { isStreaming, rightCollapsed, snapshots } = useWorkbench();
   const [catalog, setCatalog] = useState<FileCatalog>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (rightCollapsed) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setBusy(true);
+    setError("");
+    const start = () => apiClient.listSessionFiles(sessionId, signal).then(result => {
+      if (!signal.aborted) setCatalog(result);
+    }).catch(err => {
+      if (!signal.aborted) setError(err.message || "读取文件列表失败");
+    }).finally(() => { if (!signal.aborted) setBusy(false); });
+    // 合并流式任务内连续产生的快照，避免每次写入都重新扫描历史。
+    const timer = setTimeout(start, isStreaming ? 350 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [sessionId, refresh, isStreaming, rightCollapsed, snapshots]);
+
+  return { catalog, busy, error, refresh, setRefresh };
+}
+
+export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
+  const { storageRequest, consumeStorageRequest } = useWorkbench();
+  const run = useExternalAction();
+  const { catalog, busy, error, refresh, setRefresh } = useSessionCatalog(sessionId);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [directory, setDirectory] = useState("");
@@ -43,22 +65,6 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
     setStorageNonce(value => value + 1);
     consumeStorageRequest(sessionId);
   }, [storageRequest, sessionId, consumeStorageRequest]);
-
-  useEffect(() => {
-    if (rightCollapsed) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    setBusy(true);
-    setError("");
-    const start = () => apiClient.listSessionFiles(sessionId, signal).then(result => {
-      if (!signal.aborted) setCatalog(result);
-    }).catch(err => {
-      if (!signal.aborted) setError(err.message || "读取文件列表失败");
-    }).finally(() => { if (!signal.aborted) setBusy(false); });
-    // 合并流式任务内连续产生的快照，避免每次写入都重新扫描历史。
-    const timer = setTimeout(start, isStreaming ? 350 : 0);
-    return () => { clearTimeout(timer); controller.abort(); };
-  }, [sessionId, refresh, isStreaming, rightCollapsed, snapshots]);
 
   const deleted = !!catalog?.deleted.length && showDeleted;
   const files = deleted ? catalog?.deleted : catalog?.files;

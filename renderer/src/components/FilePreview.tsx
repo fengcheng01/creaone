@@ -6,6 +6,7 @@ import type { DeliverableInfo } from "../types/contract";
 import { fileCategory } from "../utils/fileCatalog";
 import { lineRangeForOffsets, type CodeLocation, type CodeQuoteSelection } from "../utils/codeQuote";
 import { flattenHighlightNodes, splitCodeSegments, type CodeSegment } from "../utils/codeHighlight";
+import { StaticHtmlPreview } from "./StaticHtmlPreview";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import HighlightWorker from "./highlight.worker?worker";
 
@@ -205,6 +206,11 @@ export default function FilePreview({
     <small>Word 正文{truncated && " · 仅预览前 32,000 个字符"}</small>
     <div className="word-text">{text || "未提取到正文"}</div>
   </>;
+  if (/\.html?$/iu.test(name)) {
+    return <StaticHtmlPreview info={info} located={Boolean(location)}>
+      <CodePreview text={text} language="html" path={path} location={location} truncated={Boolean(truncated)} onQuote={onQuote} />
+    </StaticHtmlPreview>;
+  }
   const md = /\.md$/iu.test(name);
   const language = name.split(".").pop()!.toLowerCase();
   const aliases: Record<string, string> = { vue: "xml", mjs: "js", cjs: "js", mts: "ts", cts: "ts", patch: "diff", h: "cpp" };

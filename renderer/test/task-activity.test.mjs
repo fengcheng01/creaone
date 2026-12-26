@@ -10,6 +10,7 @@ import {
   appendTaskHistoryPage,
   filterTaskActivities,
   filterTaskByStatus,
+  taskActionLabel,
   filterTaskHistory,
   filterTaskHistoryRecords,
   queueActionMeta,
@@ -22,6 +23,15 @@ import {
   taskActivityPollInterval
 } from "../src/utils/taskActivity.ts";
 import { apiClient } from "../src/api/client.ts";
+
+test("需处理按会话定位，审批优先于核对，不将手动暂停算作异常", () => {
+  const rows = [
+    {status: "pending", recoveryCount: 2}, {status: "completed", recoveryCount: 1},
+    {status: "failed"}, {status: "interrupted"}, {status: "paused"}, {status: "running"},
+    {status: "cancelled"}, {status: "completed", recoveryCount: 0}
+  ];
+  assert.deepEqual(rows.filter(taskActionLabel).map(taskActionLabel), ["去确认", "去核对", "查看原因", "查看中断"]);
+});
 
 const usage = { elapsedMs: 5000, inputTokens: 10, outputTokens: 15, calls: 2, partialCalls: 0, tokenLimit: 100, timeLimitMs: 0 };
 

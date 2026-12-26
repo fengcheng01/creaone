@@ -316,7 +316,7 @@ const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, appro
           <div className="agent-task-actions">
             <button type="button" className="btn btn-subtle" onClick={onViewDiff}>打开右侧 Diff 面板</button>
           </div>
-          {mergeBlocked && <span className="agent-task-approval-note">存在越界文件，Diff 面板中的「采纳合并到主工作区」保持禁用。</span>}
+          {mergeBlocked && <span className="agent-task-approval-note">存在越界文件，变更面板已禁用送审和合并。</span>}
         </>)}
       </div>
     </div>
