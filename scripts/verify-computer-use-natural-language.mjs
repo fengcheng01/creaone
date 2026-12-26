@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
 import { createKeychain } from '../electron/keychain.ts';
+import { desktopError } from '../src/integrations/computer-use/errors.ts';
+import { locateDesktopHelper } from '../src/integrations/computer-use/helper-assets.ts';
 import { NativeHelperDriver } from '../src/integrations/computer-use/native-helper-driver.ts';
 import { createSimulatedDesktop, sampleDesktop } from '../src/integrations/computer-use/simulated-driver.ts';
 import { startRuntime } from '../src/runtime/server.ts';
@@ -169,9 +171,11 @@ function createTrackedSimulatedDesktop() {
       statusText: tracker.saveCount >= 1 ? `已保存 ${tracker.saveCount} 次` : '尚未保存',
     };
   };
+  let rpcOffset = 0;
   return {
     bridge,
-    rpcs: () => bridge.simulate.requests.map(req => req.method),
+    resetRpcs: () => { rpcOffset = bridge.simulate.requests.length; },
+    rpcs: () => bridge.simulate.requests.slice(rpcOffset).map(req => req.method),
     readWindowState,
     close: async () => { await bridge.stop().catch(() => {}); },
   };
@@ -224,7 +228,8 @@ async function createRealMacDesktop() {
     if (!testPid) throw new Error('测试应用 DesktopTest.app 未能启动');
 
     const listeners = new Set();
-    const rpcLog = [];
+    let rpcLog = [];
+    let recordingRpcs = false;
     let permissions = { accessibility: null, screenRecording: null, inputObservation: null };
     driver = new NativeHelperDriver({
       command: helperBin, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' }, hostVersion: 'nl-verify-mac',
@@ -233,6 +238,7 @@ async function createRealMacDesktop() {
         for (const listener of [...listeners]) listener(event);
       },
     });
+    const isAllowedMacWindow = win => Boolean(win && win.pid === testPid && win.appId === 'com.creaone.desktoptest');
     const bridge = {
       status: async () => ({
         available: true, helperVersion: COMPUTER_USE_HELPER_VERSION, protocolVersion: COMPUTER_USE_PROTOCOL_VERSION,
@@ -241,17 +247,29 @@ async function createRealMacDesktop() {
       start: signal => driver.start(signal),
       stop: () => driver.stop(),
       request: async (method, params, options) => {
-        rpcLog.push(method);
+        if (recordingRpcs) rpcLog.push(method);
+        if (params && typeof params === 'object' && 'window' in params && params.window) {
+          if (!isAllowedMacWindow(params.window)) {
+            throw desktopError('not_authorized', '验收脚本仅允许操作隔离的 DesktopTest 测试窗口');
+          }
+        }
         const result = await driver.request(method, params, options);
         if (method === 'permissions/get') permissions = result;
+        if (method === 'targets/list' && result && Array.isArray(result.targets)) {
+          return {
+            ...result,
+            targets: result.targets.filter(item => item.appId === 'com.creaone.desktoptest' && item.pid === testPid),
+          };
+        }
         return result;
       },
       onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     };
 
-    // 启动 helper 并核验真实系统权限与测试窗口，缺权限绝不静默降级。
-    await bridge.start();
-    const perm = await bridge.request('permissions/get', {});
+    // 预检直接走 driver.request，不计入任务 RPC 统计；缺权限绝不静默降级。
+    await driver.start();
+    const perm = await driver.request('permissions/get', {});
+    permissions = perm;
     if (perm.accessibility !== true) {
       await cleanup();
       return { unavailable: true, reason: 'permission_missing（当前终端缺少 macOS 辅助功能权限）' };
@@ -260,8 +278,8 @@ async function createRealMacDesktop() {
     let processStartTime = 0;
     for (let i = 0; i < 40 && !targetWindow; i++) {
       if (i) await new Promise(resolve => setTimeout(resolve, 100));
-      const list = await bridge.request('targets/list', { appId: 'com.creaone.desktoptest' });
-      const app = (list.targets ?? []).find(item => item.appId === 'com.creaone.desktoptest');
+      const list = await driver.request('targets/list', { appId: 'com.creaone.desktoptest' });
+      const app = (list.targets ?? []).find(item => item.appId === 'com.creaone.desktoptest' && item.pid === testPid);
       if (app?.windows?.length) {
         targetWindow = app.windows[0];
         processStartTime = app.processStartTime;
@@ -296,7 +314,14 @@ async function createRealMacDesktop() {
     return {
       unavailable: false,
       bridge,
-      rpcs: () => [...rpcLog],
+      resetRpcs: () => {
+        rpcLog = [];
+        recordingRpcs = true;
+      },
+      rpcs: () => {
+        recordingRpcs = false;
+        return [...rpcLog];
+      },
       readWindowState,
       close: cleanup,
     };
@@ -306,17 +331,157 @@ async function createRealMacDesktop() {
   }
 }
 
+/** 启动 Windows 真实 Rust helper 与隔离 PowerShell WinForms DesktopTest 测试窗口；仅暴露并允许操作该窗口。 */
+async function createRealWindowsDesktop() {
+  const scriptPath = join(root, 'native', 'desktop-helper', 'test-app', 'windows', 'test-app.ps1');
+  if (!existsSync(scriptPath)) {
+    return { unavailable: true, reason: 'Windows 测试应用源码缺失（test-app.ps1）' };
+  }
+  const resourcesPath = join(root, 'electron', 'dist');
+  let testApp = null;
+  let driver = null;
+  const cleanup = async () => {
+    await driver?.stop().catch(() => {});
+    if (testApp && !testApp.killed) {
+      try { testApp.kill('SIGTERM'); } catch { /* 已退出 */ }
+    }
+  };
+  try {
+    let asset = locateDesktopHelper({ resourcesPath });
+    if (asset.reason) {
+      const { buildDesktopHelper } = await import('./build-desktop-helper.mjs');
+      buildDesktopHelper({ platform: 'win32', arch: process.arch, strict: true });
+      asset = locateDesktopHelper({ resourcesPath });
+    }
+    if (asset.reason) {
+      return { unavailable: true, reason: `Windows helper 不可用：${asset.reason} ${asset.detail ?? ''}` };
+    }
+    testApp = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath], {
+      stdio: 'ignore', windowsHide: false,
+    });
+    if (!testApp.pid) {
+      return { unavailable: true, reason: '未能启动 Windows DesktopTest 测试应用' };
+    }
+    const testPid = testApp.pid;
+    const listeners = new Set();
+    let rpcLog = [];
+    let recordingRpcs = false;
+    let permissions = { accessibility: null, screenRecording: null, inputObservation: null };
+    driver = new NativeHelperDriver({
+      command: asset.command,
+      env: {
+        PATH: process.env.PATH ?? '',
+        SYSTEMROOT: process.env.SYSTEMROOT ?? 'C:\\Windows',
+        USERPROFILE: process.env.USERPROFILE ?? '',
+      },
+      hostVersion: 'nl-verify-win',
+      onEvent: event => {
+        if (event.type === 'permission_changed' && event.permissions) permissions = event.permissions;
+        for (const listener of [...listeners]) listener(event);
+      },
+    });
+    const isAllowedWinWindow = win => Boolean(win && win.pid === testPid && win.title === 'DesktopTest');
+    const bridge = {
+      status: async () => ({
+        available: true, helperVersion: COMPUTER_USE_HELPER_VERSION, protocolVersion: COMPUTER_USE_PROTOCOL_VERSION,
+        arch: process.arch, running: driver.running, driverGeneration: driver.driverInfo?.driverGeneration ?? 0, permissions,
+      }),
+      start: signal => driver.start(signal),
+      stop: () => driver.stop(),
+      request: async (method, params, options) => {
+        if (recordingRpcs) rpcLog.push(method);
+        if (params && typeof params === 'object' && 'window' in params && params.window) {
+          if (!isAllowedWinWindow(params.window)) {
+            throw desktopError('not_authorized', '验收脚本仅允许操作隔离的 Windows DesktopTest 测试窗口');
+          }
+        }
+        const result = await driver.request(method, params, options);
+        if (method === 'permissions/get') permissions = result;
+        if (method === 'targets/list' && result && Array.isArray(result.targets)) {
+          const filtered = result.targets
+            .filter(item => item.pid === testPid)
+            .map(item => ({
+              ...item,
+              windows: Array.isArray(item.windows) ? item.windows.filter(win => win.title === 'DesktopTest') : [],
+            }))
+            .filter(item => item.windows.length > 0);
+          return { ...result, targets: filtered };
+        }
+        return result;
+      },
+      onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+    };
+
+    // 预检直接走 driver.request，不计入任务 RPC 统计。
+    await driver.start();
+    const perm = await driver.request('permissions/get', {});
+    permissions = perm;
+    if (perm.accessibility !== true) {
+      await cleanup();
+      return { unavailable: true, reason: 'permission_missing（Windows UI Automation 不可用）' };
+    }
+    let targetApp = null;
+    let targetWindow = null;
+    for (let i = 0; i < 60 && !targetWindow; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 150));
+      const list = await driver.request('targets/list', {});
+      const matchedApp = (list.targets ?? []).find(item => item.pid === testPid);
+      const matchedWin = matchedApp?.windows?.find(win => win.title === 'DesktopTest');
+      if (matchedApp && matchedWin) {
+        targetApp = matchedApp;
+        targetWindow = matchedWin;
+      }
+    }
+    if (!targetApp || !targetWindow) {
+      await cleanup();
+      return { unavailable: true, reason: '未在目标列表中找到隔离的 Windows DesktopTest 测试窗口' };
+    }
+    const readWindowState = async () => {
+      const obs = await driver.request('window/observe', {
+        window: {
+          pid: targetApp.pid, processStartTime: targetApp.processStartTime, appId: targetApp.appId,
+          nativeWindowId: targetWindow.nativeWindowId, windowEpoch: targetWindow.windowEpoch,
+          title: targetWindow.title, appName: targetApp.appName,
+        },
+        limits: { maxDepth: 24, maxNodes: 600, maxStringChars: 256 },
+        includeValues: true,
+      });
+      const elements = obs.elements ?? [];
+      const autoSave = elements.find(el => el.name === '自动保存' && (el.role === 'checkbox' || el.role === 'switch'));
+      const title = elements.find(el => el.name === '标题' && (el.role === 'text_field' || el.role === 'textarea'));
+      const status = elements.find(el => el.name === '状态' || /已保存|尚未保存/u.test(String(el.value ?? el.name ?? '')));
+      const statusText = String(status?.value ?? status?.name ?? '');
+      return {
+        autoSaveChecked: autoSave?.checked === 'checked',
+        titleValue: typeof title?.value === 'string' ? title.value : null,
+        saved: /已保存\s*[1-9]\d*\s*次/u.test(statusText),
+        statusText,
+      };
+    };
+    return {
+      unavailable: false,
+      bridge,
+      resetRpcs: () => {
+        rpcLog = [];
+        recordingRpcs = true;
+      },
+      rpcs: () => {
+        recordingRpcs = false;
+        return [...rpcLog];
+      },
+      readWindowState,
+      close: cleanup,
+    };
+  } catch (error) {
+    await cleanup();
+    return { unavailable: true, reason: `Windows 真实桌面初始化失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
 async function createDesktopEnv(kind) {
   if (kind === 'simulated') return { unavailable: false, ...(createTrackedSimulatedDesktop()) };
   if (process.platform === 'darwin') return createRealMacDesktop();
-  if (process.platform === 'win32') {
-    const helperDir = join(root, 'native', 'desktop-helper', 'windows');
-    const testApp = join(root, 'native', 'desktop-helper', 'test-app', 'windows', 'test-app.ps1');
-    if (!existsSync(helperDir) || !existsSync(testApp)) {
-      return { unavailable: true, reason: 'Windows helper 或测试应用源码缺失' };
-    }
-    return { unavailable: true, reason: 'Windows 实机验收请配合 verify-computer-use-windows.mjs 与已构建的 MSVC helper 运行' };
-  }
+  if (process.platform === 'win32') return createRealWindowsDesktop();
   return { unavailable: true, reason: `当前平台 ${process.platform} 不支持真实桌面窗口验收` };
 }
 
@@ -473,17 +638,21 @@ async function runContract(newsUrl, taskFilter) {
       await api('/computer-use', 'PATCH', { enabled: true, stage: 'm1' });
       const ws = await api('/workspaces', 'POST', { name: 'NL契约演练', kind: 'coding', rootPath: workspaceDir });
       const session = await api('/sessions', 'POST', { workspaceId: ws.id, title: `NL-${task.id}` });
+      env.resetRpcs();
       const turn = await executeTurn({ api, raw, sessionId: session.id, prompt: task.prompt, controller });
       const rpcs = env.rpcs();
       const windowState = task.id === 'operate_app_settings' ? await env.readWindowState() : null;
       const verified = task.verifyResult({ assistantText: turn.assistantText, windowState });
+      const toolHit = task.assertTools(turn.calls, rpcs);
+      const outcome = toolHit && turn.completed && verified.ok ? 'passed' : 'failed';
       rows.push({
         agent: '预设模拟模型（离线契约演练）',
         taskId: task.id,
         expectKind: task.expectKind,
-        toolHit: task.assertTools(turn.calls, rpcs),
+        toolHit,
         completed: turn.completed,
         verified: verified.ok,
+        outcome,
         calls: turn.calls,
         elapsedMs: Math.round(performance.now() - started),
         note: `${turn.note} | ${verified.detail}`,
@@ -506,6 +675,7 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
       skip: true,
       row: {
         agent: entry.label, taskId: 'all', expectKind: '-', toolHit: null, completed: null, verified: null,
+        outcome: 'not_executed',
         calls: [], elapsedMs: 0, note: '未提供真实模型配置（可通过 --model-base-url / --model-api-key / --model-id 或 CREAONE_NL_MODEL_* 启用）',
       },
     };
@@ -516,7 +686,7 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
       skip: true,
       row: {
         agent: entry.label, taskId: task.id, expectKind: task.expectKind,
-        toolHit: null, completed: null, verified: false, calls: [], elapsedMs: 0, note: env.reason,
+        toolHit: null, completed: null, verified: false, outcome: 'failed', calls: [], elapsedMs: 0, note: env.reason,
       },
     };
   }
@@ -559,6 +729,7 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
           skip: true,
           row: {
             agent: entry.label, taskId: 'all', expectKind: '-', toolHit: null, completed: null, verified: null,
+            outcome: 'not_executed',
             calls: [], elapsedMs: 0, note: `未安装或不可用（${info?.reason ?? 'not_found'}）`,
           },
         };
@@ -569,6 +740,7 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
           skip: true,
           row: {
             agent: cliLabel, taskId: 'all', expectKind: '-', toolHit: null, completed: null, verified: null,
+            outcome: 'not_executed',
             calls: [], elapsedMs: 0, note: '已安装未登录',
           },
         };
@@ -579,14 +751,16 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
       workspaceId: ws.id, title: `NL-${entry.id}-${task.id}`, ...(entry.id === 'native' ? {} : { harnessId: entry.id }),
     });
     sessionId = session.id;
+    env.resetRpcs();
     turn = await executeTurn({ api, raw, sessionId: session.id, prompt: task.prompt, controller });
+    rpcs = env.rpcs();
     if (task.id === 'operate_app_settings') {
       windowState = await env.readWindowState().catch(() => null);
     }
   } catch (error) {
     turn.note = error?.name === 'AbortError' ? '超时' : String(error?.message ?? 'unknown').slice(0, 80);
   } finally {
-    rpcs = env.rpcs();
+    if (rpcs.length === 0) rpcs = env.rpcs();
     clearTimeout(timer);
     if (!turn.completed && sessionId) {
       await api(`/sessions/${sessionId}/stop`, 'POST', {}).catch(() => {});
@@ -598,6 +772,8 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
     rmSync(workspaceDir, { recursive: true, force: true });
   }
   const verified = task.verifyResult({ assistantText: turn.assistantText, windowState });
+  const toolHit = task.assertTools(turn.calls, rpcs);
+  const outcome = toolHit && turn.completed && verified.ok ? 'passed' : 'failed';
   const rpcNote = rpcs.length ? ` [RPC: ${[...new Set(rpcs)].join(',')}]` : '';
   return {
     skip: false,
@@ -605,9 +781,10 @@ async function runLiveTask(entry, task, timeoutMs, desktopKind, modelConfig) {
       agent: cliLabel,
       taskId: task.id,
       expectKind: task.expectKind,
-      toolHit: task.assertTools(turn.calls, rpcs),
+      toolHit,
       completed: turn.completed,
       verified: verified.ok,
+      outcome,
       calls: turn.calls,
       elapsedMs: Math.round(performance.now() - started),
       note: `${turn.note} | ${verified.detail}${rpcNote}`,
@@ -647,14 +824,27 @@ try {
     : `## 离线管线契约演练（预设模拟模型，不用于证明真实模型主动选对工具，平台：${process.platform}）`;
   console.log(heading);
   console.log('');
-  console.log('| 引擎 | 任务 | 预期类别 | 选对工具 | 完成 | 结果校验 | 工具调用序列 | 次数 | 耗时(ms) | 备注 |');
-  console.log('|---|---|---|---|---|---|---|---|---|---|');
+  console.log('| 引擎 | 任务 | 预期类别 | 选对工具 | 完成 | 结果校验 | 结论 | 工具调用序列 | 次数 | 耗时(ms) | 备注 |');
+  console.log('|---|---|---|---|---|---|---|---|---|---|---|');
   const mark = val => val === null ? '跳过' : val ? '是' : '否';
+  const outcomeLabel = val => val === 'passed' ? '通过' : val === 'failed' ? '失败' : '未执行';
   for (const row of rows) {
-    console.log(`| ${row.agent} | ${row.taskId} | ${row.expectKind} | ${mark(row.toolHit)} | ${mark(row.completed)} | ${mark(row.verified)} | ${row.calls.join(' -> ') || '—'} | ${row.calls.length} | ${row.elapsedMs} | ${row.note} |`);
+    console.log(`| ${row.agent} | ${row.taskId} | ${row.expectKind} | ${mark(row.toolHit)} | ${mark(row.completed)} | ${mark(row.verified)} | ${outcomeLabel(row.outcome)} | ${row.calls.join(' -> ') || '—'} | ${row.calls.length} | ${row.elapsedMs} | ${row.note} |`);
   }
-  if (rows.some(row => row.verified === false || row.toolHit === false)) {
+  const passedCount = rows.filter(row => row.outcome === 'passed').length;
+  const failedCount = rows.filter(row => row.outcome === 'failed').length;
+  const notExecutedCount = rows.filter(row => row.outcome === 'not_executed').length;
+  const verdict = failedCount > 0
+    ? '存在失败'
+    : notExecutedCount > 0
+      ? '存在未执行项（非全通过）'
+      : rows.length > 0 ? '全通过' : '无执行项';
+  console.log('');
+  console.log(`汇总：总计 ${rows.length} 项｜通过 ${passedCount}｜失败 ${failedCount}｜未执行 ${notExecutedCount}｜整体判定：${verdict}`);
+  if (failedCount > 0) {
     process.exitCode = 1;
+  } else if (notExecutedCount > 0 || rows.length === 0) {
+    process.exitCode = 2;
   }
 } finally {
   await news.close();
