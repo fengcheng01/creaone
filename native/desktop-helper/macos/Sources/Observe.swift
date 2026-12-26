@@ -50,11 +50,13 @@ func wireElement(_ element: AXUIElement, path: [Int], parentRole: String?, inclu
                  windowFrame: CGRect, redactions: inout Set<String>) -> [String: Any] {
     let role = mapRole(role: axString(element, kAXRoleAttribute), subrole: axString(element, kAXSubroleAttribute),
                        parentRole: parentRole)
-    var result: [String: Any] = ["path": path, "role": role, "enabled": axBool(element, kAXEnabledAttribute) ?? true]
+    let isSecure = role == "secure_text_field" || isSecureElement(element)
+    var result: [String: Any] = ["path": path, "role": isSecure ? "secure_text_field" : role, "enabled": axBool(element, kAXEnabledAttribute) ?? true]
 
     let title = axString(element, kAXTitleAttribute)
     let description = axString(element, kAXDescriptionAttribute)
-    let rawValue = axString(element, kAXValueAttribute)
+    // 安全输入框在源头就不读取 kAXValueAttribute，杜绝敏感内容进入进程内存。
+    let rawValue: String? = isSecure ? nil : axString(element, kAXValueAttribute)
     var name: String? = (title?.isEmpty == false) ? title : (description?.isEmpty == false) ? description : nil
     // 纯文本控件没有标签时，用它显示的文字作为名称，模型才能按名称定位。
     if name == nil && ["static_text", "text", "link"].contains(role) { name = rawValue }
@@ -62,7 +64,7 @@ func wireElement(_ element: AXUIElement, path: [Int], parentRole: String?, inclu
     if let value = clippedName.value { result["name"] = value }
     if clippedName.truncated { redactions.insert("long_text") }
 
-    if role == "secure_text_field" {
+    if isSecure {
         // 安全输入框的值在源头就不读取，也不进入任何输出。
         result["secure"] = true
         result["redacted"] = "secure_value"
@@ -186,8 +188,14 @@ private func search(_ root: AXUIElement, _ selector: [String: Any]) -> (element:
         cursor += 1
         if path.count > 20 { continue }
         let role = mappedRole(element, parentRole: parent)
+        let isSecure = role == "secure_text_field" || isSecureElement(element)
+        // 禁止通过 desktop_wait 选择器探测安全输入框的值，源头跳过读取与匹配。
+        if wantedValue != nil && isSecure {
+            for (index, child) in axChildren(element).enumerated() { queue.append((child, path + [index], role)) }
+            continue
+        }
         let name = axString(element, kAXTitleAttribute) ?? axString(element, kAXDescriptionAttribute)
-        let value = axString(element, kAXValueAttribute)
+        let value: String? = isSecure ? nil : axString(element, kAXValueAttribute)
         let matches = (wantedRole == nil || wantedRole == role) && (wantedName == nil || wantedName == name) &&
             (contains == nil || (name ?? "").contains(contains!)) && (wantedValue == nil || wantedValue == value)
         if matches { return (element, path, parent) }

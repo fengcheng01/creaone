@@ -829,3 +829,14 @@ test('patchConfig 仅在权限从开启收紧为关闭时撤销授权，且 view
   const view = await rig.manager.view();
   assert.equal(view.lease?.sessionTitle, '');
 });
+
+test('observe 失败时动作阶段必须复位为 idle，不得卡死在 observing', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read']);
+  const origObserve = rig.manager['observeWindow'].bind(rig.manager);
+  rig.manager['observeWindow'] = async () => { throw new Error('模拟观察失败'); };
+  await assert.rejects(rig.manager.observe(scope, { windowBindingId }), /模拟观察失败/u);
+  assert.equal(rig.manager.publicState(rig.session.id).actionPhase, 'idle');
+  rig.manager['observeWindow'] = origObserve;
+});

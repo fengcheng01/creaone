@@ -30,11 +30,18 @@ struct RpcError: Error {
 
 // ---------- 输出 ----------
 
+/// 串行化 stdout 写入，防止异步 InputGuard 事件与主线程大 JSON 响应交错破坏帧结构。
+private let stdoutLock = NSLock()
+
 /// 一条协议消息只占一行写入 stdout；标准输出不写任何诊断信息。
 func send(_ object: [String: Any]) -> Void {
     guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
           let text = String(data: data, encoding: .utf8) else { return }
-    FileHandle.standardOutput.write(Data((text + "\n").utf8))
+    let line = Data((text + "\n").utf8)
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    FileHandle.standardOutput.write(line)
+    fflush(stdout)
 }
 
 func emitEvent(_ params: [String: Any]) -> Void {

@@ -1142,13 +1142,24 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             finish_paged(&mut object, rows_read, total, end, from_start, limit_hit, page_key);
         }
         "tree" => {
-            // 树形条目带层级路径。
-            fn walk(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, prefix: &str, depth: usize, rows: &mut Vec<Value>, redactions: &mut Vec<&'static str>) {
+            // 树形条目带层级路径；遵循 max_rows 并精确区分「恰好读满」与「确实被截断」。
+            fn walk(
+                walker: &IUIAutomationTreeWalker,
+                element: &IUIAutomationElement,
+                prefix: &str,
+                depth: usize,
+                max_rows: usize,
+                limit_hit: &mut bool,
+                rows: &mut Vec<Value>,
+                redactions: &mut Vec<&'static str>,
+            ) {
                 if depth > 64 {
+                    *limit_hit = true;
                     return;
                 }
-                for child in children(walker, element, 2000) {
-                    if rows.len() >= 2000 {
+                for child in children(walker, element, max_rows.saturating_add(1)) {
+                    if rows.len() >= max_rows {
+                        *limit_hit = true;
                         return;
                     }
                     let desc = describe(&child);
@@ -1158,17 +1169,21 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                     let text = clip(&desc.value.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| desc.name.clone()), 8192).0;
                     let path = if prefix.is_empty() { text } else { format!("{prefix}/{text}") };
                     rows.push(row_json(vec![path.clone()]));
-                    walk(walker, &child, &path, depth + 1, rows, redactions);
+                    walk(walker, &child, &path, depth + 1, max_rows, limit_hit, rows, redactions);
+                    if *limit_hit {
+                        return;
+                    }
                 }
             }
             let mut rows = Vec::new();
-            walk(walker, &container, "", 0, &mut rows, &mut redactions);
+            let mut limit_hit = false;
+            walk(walker, &container, "", 0, max_rows, &mut limit_hit, &mut rows, &mut redactions);
             let rows_read = rows.len();
             let page_key = content_key(&rows);
             object.insert("headers".into(), Value::Null);
             object.insert("rows".into(), json!(rows));
             // 折叠的分组不会出现在树里：总数与末尾都无法从树本身确认。
-            finish_paged(&mut object, rows_read, None, None, false, rows_read >= 2000, page_key);
+            finish_paged(&mut object, rows_read, None, None, false, limit_hit, page_key);
         }
         _ => {
             if unsafe { container.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false) {

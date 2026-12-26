@@ -52,8 +52,34 @@ func writeError(id: Any, code: Int, message: String) -> Void {
     send(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]])
 }
 
-var hostIdleExitMs = 0
-var lastMessageAt = Date()
+/// 保护看门狗共享状态，避免主线程与后台看门狗线程出现数据竞争。
+private let watchdogLock = NSLock()
+private var hostIdleExitMs = 0
+private var lastMessageAt = Date()
+
+func setIdleExitMs(_ value: Int) {
+    watchdogLock.lock()
+    hostIdleExitMs = value
+    watchdogLock.unlock()
+}
+
+func getIdleExitMs() -> Int {
+    watchdogLock.lock()
+    defer { watchdogLock.unlock() }
+    return hostIdleExitMs
+}
+
+func touchLastMessage() {
+    watchdogLock.lock()
+    lastMessageAt = Date()
+    watchdogLock.unlock()
+}
+
+func getLastMessage() -> Date {
+    watchdogLock.lock()
+    defer { watchdogLock.unlock() }
+    return lastMessageAt
+}
 
 /// 处理一条请求；所有方法都在主线程串行执行，回执顺序与请求顺序一致。
 func dispatch(id: Any, method: String, params: [String: Any]) -> Void {
@@ -79,9 +105,9 @@ func dispatch(id: Any, method: String, params: [String: Any]) -> Void {
 
 var lastPermissions: [String: Any]? = nil
 
-startIdleWatchdog(getLastMessage: { lastMessageAt }, idleExitMs: { hostIdleExitMs })
+startIdleWatchdog(getLastMessage: { getLastMessage() }, idleExitMs: { getIdleExitMs() })
 while let line = readStdinLine() {
-    lastMessageAt = Date()
+    touchLastMessage()
     guard let data = line.data(using: .utf8),
           let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           message["jsonrpc"] as? String == "2.0" else { continue }

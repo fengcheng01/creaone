@@ -200,7 +200,7 @@ private func windowClosed(pid: pid_t, id: String, epoch: Int, appId: String) -> 
 func handle(method: String, params: [String: Any], permissions: [String: Any]) throws -> [String: Any] {
     switch method {
     case "initialize":
-        hostIdleExitMs = paramInt(params["idleExitMs"], 20_000)
+        setIdleExitMs(paramInt(params["idleExitMs"], 20_000))
         return initializeResult(permissions)
     case "permissions/get":
         return permissions
@@ -225,7 +225,7 @@ func handle(method: String, params: [String: Any], permissions: [String: Any]) t
         InputGuard.shared.stopDriveAndRelease()
         return ["released": true, "inFlight": InputGuard.shared.inFlightCount]
     case "ping":
-        return ["pong": true, "inFlight": 0]
+        return ["pong": true, "inFlight": InputGuard.shared.inFlightCount]
     default:
         throw RpcError(Rpc.methodNotFound, "method_not_found")
     }

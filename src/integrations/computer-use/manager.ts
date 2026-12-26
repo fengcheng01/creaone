@@ -927,7 +927,12 @@ export class DesktopControlManager {
         const baseOk = Boolean(base && (input.baseObservationId === undefined || input.baseObservationId === base.observation.observationId) &&
           base.observation.driverGeneration === info.driverGeneration && base.observation.grantEpoch === binding.grantEpoch);
         const captured = performance.now();
-        const next = await this.observeWindow(binding, info, context, input.includeValues === true, scope.signal);
+        let next: { built: BuiltObservation; observation: DesktopObservation };
+        try {
+          next = await this.observeWindow(binding, info, context, input.includeValues === true, scope.signal);
+        } finally {
+          this.settleIdle(context);
+        }
         clocks.observeMs = clocks.transportMs = performance.now() - captured;
         const profile = inspectDesktopProfile(binding.identity, next.observation.elements);
         const enriched: DesktopObservation = {
@@ -937,7 +942,6 @@ export class DesktopControlManager {
         };
         context.latest = { built: next.built, observation: enriched };
         context.base = context.latest;
-        this.settleIdle(context);
         if (input.mode !== 'delta') return enriched;
         // 基准不匹配、过期、截断或变化无法可靠追踪：返回完整观察并明确告知 fullRequired。
         if (!baseOk) return { ...enriched, fullRequired: true };
