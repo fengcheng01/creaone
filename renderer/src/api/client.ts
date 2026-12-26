@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -1013,6 +1013,33 @@ class CreaOneApiClient {
       method: "PUT",
       body: JSON.stringify(target)
     });
+  }
+
+  /* -------------------- 电脑操作 -------------------- */
+  public getComputerUse(): Promise<ComputerUseView> {
+    return this.request<ComputerUseView>("/computer-use");
+  }
+
+  public patchComputerUse(patch: ComputerUseConfigPatchInput): Promise<ComputerUseView> {
+    return this.request<ComputerUseView>("/computer-use", { method: "PATCH", body: JSON.stringify(patch) });
+  }
+
+  /** 不传 sessionId 时停止所有会话正在进行的电脑操作。 */
+  public stopComputerUse(sessionId?: string): Promise<unknown> {
+    return this.request("/computer-use/stop", { method: "POST", body: JSON.stringify(sessionId ? { sessionId } : {}) });
+  }
+
+  public clearComputerUseGrants(): Promise<ComputerUseView> {
+    return this.request<ComputerUseView>("/computer-use/clear-grants", { method: "POST", body: "{}" });
+  }
+
+  public acknowledgeComputerUseQuarantine(): Promise<{ acknowledged: boolean }> {
+    return this.request<{ acknowledged: boolean }>("/computer-use/quarantine", { method: "POST", body: "{}" });
+  }
+
+  /** 设置页自检：只验证 helper 握手、权限与应用枚举，不读取窗口内容。 */
+  public runComputerUseDiagnostics(): Promise<ComputerUseDiagnostics> {
+    return this.request<ComputerUseDiagnostics>("/computer-use/diagnostics", { method: "POST", body: "{}" });
   }
 
   public clearUtilityModel(): Promise<UtilityModelState> {

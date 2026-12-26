@@ -470,9 +470,13 @@ export const TurnActivity = memo(function TurnActivity({
             tool.callId.startsWith("creaone-work-browser:");
           const isWorkBrowser = isWorkBrowserHostTrace ||
             (harnessId === "creaone-native" && /^browser_(?:open|observe|read|scroll_to|act|request_human_handoff)$/u.test(tool.toolName));
+          const isComputerUseHostTrace = tool.toolName === "creaone_computer_use_trace" &&
+            tool.callId.startsWith("creaone-computer-use:");
+          const isComputerUse = isComputerUseHostTrace || (harnessId === "creaone-native" && tool.toolName.startsWith("desktop_"));
           const isFastshHostTrace = tool.toolName === "creaone_fastsh_trace";
           const stepCap = resolveStepCapability(tool);
-          const browserOutcomeUnknown = isWorkBrowserHostTrace && tool.summary?.endsWith(" · 结果待确认");
+          // 回执为 unknown 的动作不能显示成失败：标记待确认，提示先重新观察而不是重试。
+          const browserOutcomeUnknown = (isWorkBrowserHostTrace || isComputerUseHostTrace) && tool.summary?.endsWith(" · 结果待确认");
           const badgeClass = browserOutcomeUnknown ? "badge" :
             tool.status === "running"
               ? "badge running"
@@ -532,6 +536,8 @@ export const TurnActivity = memo(function TurnActivity({
                 >
                   {isWorkBrowser
                     ? "CreaOne 工作浏览器"
+                    : isComputerUse
+                      ? "电脑操作"
                     : isFastshHostTrace
                       ? "fastsh 终端"
                       : stepCap?.kind === "mcp"

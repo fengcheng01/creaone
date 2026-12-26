@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { toolAction } from "../src/utils/chatUi.ts";
+import {
+  COMPUTER_USE_STAGE_OPTIONS, computerUseAppearance, diagnosticsSummary, permissionText, visionModelLabel,
+} from "../src/utils/computerUse.ts";
+
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+const host = { available: true, helperVersion: "0.1.0", protocolVersion: 1, arch: "arm64", running: false,
+  permissions: { accessibility: true, screenRecording: null, inputObservation: false } };
+const base = {
+  config: { enabled: true, stage: "m1", visionModel: null, sessionImageProjection: false, externalImageProjection: false, visionServiceAllowed: false },
+  platform: "darwin", host, lease: null, quarantined: false, activeBindingCount: 0, telemetry: { categories: [] },
+  tools: ["desktop_observe", "desktop_act"],
+};
+
+test("状态文案：隔离与不可用优先，关闭时说明不会启动 helper", () => {
+  const closed = computerUseAppearance({ ...base, config: { ...base.config, enabled: false } });
+  assert.equal(closed.label, "已关闭");
+  assert.equal(closed.tone, "muted");
+  assert.match(closed.detail, /不会启动 helper/u);
+
+  const quarantined = computerUseAppearance({ ...base, quarantined: true });
+  assert.equal(quarantined.label, "已隔离");
+  assert.equal(quarantined.tone, "error");
+
+  const unavailable = computerUseAppearance({ ...base, host: { ...host, available: false, detail: "清单摘要不符" } });
+  assert.equal(unavailable.label, "不可用");
+  assert.equal(unavailable.detail, "清单摘要不符");
+
+  const missingHost = computerUseAppearance({ ...base, host: null });
+  assert.equal(missingHost.label, "宿主未接入");
+
+  const open = computerUseAppearance(base);
+  assert.equal(open.label, "已开启");
+  assert.match(open.detail, /2 个工具/u);
+
+  const busy = computerUseAppearance({ ...base, lease: {
+    sessionId: "s", sessionTitle: "周报", appName: "Notes", title: "测试文稿", since: "2026-12-26T00:00:00.000Z", phase: "dispatching",
+  } });
+  assert.equal(busy.label, "使用中");
+  assert.match(busy.detail, /Notes · 测试文稿（执行中/u);
+});
+
+test("系统权限如实显示已授权、未授权与未知；视觉模型未选择时说明定位不可用", () => {
+  assert.equal(permissionText(true), "已授权");
+  assert.equal(permissionText(false), "未授权");
+  assert.equal(permissionText(null), "未知");
+  assert.equal(permissionText(undefined), "未知");
+  assert.match(visionModelLabel(null), /未选择/u);
+  assert.equal(visionModelLabel({ providerId: "p1", modelId: "vision-x" }, []), "p1 · vision-x");
+  assert.equal(visionModelLabel({ providerId: "p1", modelId: "vision-x" },
+    [{ target: { providerId: "p1", modelId: "vision-x" }, providerName: "示例服务" }]), "示例服务 · vision-x");
+});
+
+test("自检说明只陈述走到哪一步，未通过时不会说成通过", () => {
+  const at = "2026-12-26T00:00:00.000Z";
+  const common = { at, reason: null, platform: null, arch: null, observations: 0, captures: 0, helperLog: [] };
+  const passed = diagnosticsSummary({
+    ...common, ok: true, stage: "done", error: null, helperVersion: "0.1.0", protocolVersion: 1, platform: "darwin",
+    arch: "arm64", driverGeneration: 1, capabilities: null, permissions: null, targetCount: 7,
+    durationMs: { start: 42, permissions: 3, targets: 120 },
+  });
+  assert.match(passed, /自检通过/u);
+  assert.match(passed, /握手 42 ms/u);
+  assert.match(passed, /7 个/u);
+  const failed = diagnosticsSummary({ ...common, ok: false, stage: "start", error: "电脑操作原生驱动拒绝了请求",
+    durationMs: { start: 0, permissions: 0, targets: 0 } });
+  assert.match(failed, /自检未通过（helper 启动）/u);
+  assert.doesNotMatch(failed, /自检通过/u);
+});
+
+test("工具活动用中文动作名展示 desktop_* 与宿主审计记录", () => {
+  assert.equal(toolAction("desktop_observe"), "观察应用窗口");
+  assert.equal(toolAction("desktop_act"), "操作应用界面");
+  assert.equal(toolAction("desktop_request_handoff"), "请求人工接管");
+  assert.equal(toolAction("creaone_computer_use_trace"), "电脑操作");
+  assert.equal(COMPUTER_USE_STAGE_OPTIONS.map(option => option.id).join(","), "m1,m2,m3");
+});
+
+test("入口只有一张设置卡片：不新增设置页签，卡片挂在「权限与偏好」且只调用设置路由", () => {
+  const modal = read("../src/components/SettingsModal.tsx");
+  const tabs = [...modal.matchAll(/\{ id: "[a-z]+", label: "[^"]+", icon:/gu)];
+  assert.equal(tabs.length, 10, "不新增设置页签");
+  assert.equal(modal.includes("computer-use"), false);
+
+  const preferences = read("../src/components/settings/ModelsSecurityTab.tsx");
+  assert.match(preferences, /<ComputerUseCard \/>/u);
+  assert.ok(preferences.indexOf("<ComputerUseCard />") > preferences.indexOf('settingsTab === "preferences"'));
+  assert.ok(preferences.indexOf("<ComputerUseCard />") < preferences.indexOf("后台摘要预生成"));
+
+  const card = read("../src/components/settings/ComputerUseCard.tsx");
+  const calls = [...card.matchAll(/apiClient\.(\w+)\(/gu)].map(match => match[1]).sort();
+  assert.deepEqual([...new Set(calls)], ["acknowledgeComputerUseQuarantine", "clearComputerUseGrants", "getComputerUse",
+    "getUtilityModelState", "patchComputerUse", "runComputerUseDiagnostics", "stopComputerUse"]);
+  assert.equal(/desktop_(?:observe|act|read|screenshot)/u.test(card), false, "设置页不直接读取窗口或执行动作");
+
+  const activity = read("../src/components/chat/TurnActivity.tsx");
+  assert.match(activity, /creaone_computer_use_trace/u);
+  assert.match(activity, /isComputerUseHostTrace\) && tool\.summary\?\.endsWith\(" · 结果待确认"\)/u);
+});

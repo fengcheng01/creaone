@@ -261,7 +261,11 @@ const toolActions = new Map(Object.entries({
   list_dir: "查看目录", search_files: "查找文件", search_text: "搜索内容",
   read_file: "读取文件", write_file: "写入文件", patch_file: "修改文件", edit_file: "编辑文件",
   run_shell: "执行命令", spawn_subagent: "调度子代理", emit_table_preview: "生成表格",
-  emit_review_checklist: "生成评审清单"
+  emit_review_checklist: "生成评审清单",
+  desktop_list_targets: "列出可操作应用", desktop_observe: "观察应用窗口", desktop_find: "查找控件",
+  desktop_read: "读取应用内容", desktop_act: "操作应用界面", desktop_wait: "等待界面状态",
+  desktop_status: "查看电脑操作状态", desktop_stop: "停止电脑操作", desktop_request_handoff: "请求人工接管",
+  desktop_screenshot: "截取窗口画面", desktop_locate: "视觉定位", creaone_computer_use_trace: "电脑操作"
 }));
 
 export function toolAction(name: string) {
