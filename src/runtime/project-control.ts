@@ -359,7 +359,7 @@ export class ProjectControlService {
       },
     });
     const startedAt = performance.now();
-    const memory = buildMemoryContext(this.store, workspaceId, bot.id);
+    const memory = buildMemoryContext(this.store, workspaceId, bot.id, this.writer);
     const timeoutMs = input.timeoutMs ?? 20_000;
     try {
       const result = await generateText({

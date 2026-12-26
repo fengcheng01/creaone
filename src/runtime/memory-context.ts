@@ -1,4 +1,5 @@
 import type { Store } from '../storage/db.ts';
+import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { MemoryBudgetSnapshot } from '../shared/project-control.ts';
 import {
   buildMemoryBudgetContext, type MemoryBudgetEntry, type MemoryBudgetInput,
@@ -57,17 +58,28 @@ function collectMemoryBudgetInput(
 export function buildMemoryContext(
   store: Pick<Store, 'memories' | 'all'> & Partial<Pick<Store, 'run'>>,
   workspaceId: string, botId?: string,
+  writer?: Pick<DatabaseWriter, 'enqueue'>,
 ) {
   const input = collectMemoryBudgetInput(store, workspaceId, botId);
   if (!input.user.length && !input.project.length && !input.botRules.length && !input.botExperience.length) return '';
   const result = buildMemoryBudgetContext(input);
   if (store.run && result.selectedIds.length > 0) {
+    const usedAt = new Date().toISOString();
     const threshold = new Date(Date.now() - 60_000).toISOString();
-    store.run(
-      `UPDATE bot_memories SET last_used_at=? WHERE id IN (${result.selectedIds.map(() => '?').join(',')})
-        AND (last_used_at IS NULL OR last_used_at < ?)`,
-      new Date().toISOString(), ...result.selectedIds, threshold,
-    );
+    if (writer) {
+      writer.enqueue({
+        type: 'touchBotMemoryUsage',
+        ids: result.selectedIds,
+        usedAt,
+        threshold,
+      });
+    } else {
+      store.run(
+        `UPDATE bot_memories SET last_used_at=? WHERE id IN (${result.selectedIds.map(() => '?').join(',')})
+          AND (last_used_at IS NULL OR last_used_at < ?)`,
+        usedAt, ...result.selectedIds, threshold,
+      );
+    }
   }
   return result.text;
 }

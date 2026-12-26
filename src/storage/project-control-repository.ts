@@ -133,6 +133,7 @@ export type ProjectControlWriteOp =
   | { type: 'createBotMemory'; id: string; botId: string; input: CreateBotMemoryInput }
   | { type: 'updateBotMemory'; id: string; input: Record<string, unknown>; expectedBotId?: string }
   | { type: 'deleteBotMemory'; id: string; expectedBotId?: string }
+  | { type: 'touchBotMemoryUsage'; ids: string[]; usedAt: string; threshold: string }
   | { type: 'createSchedule'; id: string; botId: string; input: BotScheduleInput }
   | { type: 'updateSchedule'; id: string; input: Record<string, unknown>; expectedBotId?: string }
   | { type: 'deleteSchedule'; id: string; expectedBotId?: string }
@@ -191,6 +192,7 @@ export class ProjectControlRepository {
       case 'createBotMemory': return this.createBotMemory(op.id, op.botId, op.input);
       case 'updateBotMemory': return this.updateBotMemory(op.id, op.input, op.expectedBotId);
       case 'deleteBotMemory': return this.deleteBotMemory(op.id, op.expectedBotId);
+      case 'touchBotMemoryUsage': return this.touchBotMemoryUsage(op.ids, op.usedAt, op.threshold);
       case 'createSchedule': return this.createSchedule(op.id, op.botId, op.input);
       case 'updateSchedule': return this.updateSchedule(op.id, op.input, op.expectedBotId);
       case 'deleteSchedule': return this.deleteSchedule(op.id, op.expectedBotId);
@@ -521,6 +523,16 @@ export class ProjectControlRepository {
        ORDER BY pinned DESC, obsolete ASC, updated_at DESC`,
       ...(workspaceId ? [botId, workspaceId] : [botId]),
     ).map(memoryValue);
+  }
+
+  private touchBotMemoryUsage(ids: string[], usedAt: string, threshold: string) {
+    if (ids.length === 0) return 0;
+    return Number(this.store.run(
+      `UPDATE bot_memories SET last_used_at=?
+        WHERE id IN (${ids.map(() => '?').join(',')})
+          AND (last_used_at IS NULL OR last_used_at < ?)`,
+      usedAt, ...ids, threshold,
+    ).changes);
   }
 
   createBotMemory(id: string, botId: string, input: CreateBotMemoryInput): BotMemory {

@@ -1569,7 +1569,7 @@ export class AgentLoop {
       executionGuidance,
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
+      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer),
       skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),

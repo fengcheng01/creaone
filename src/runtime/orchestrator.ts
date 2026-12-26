@@ -1017,7 +1017,9 @@ export class OrchestratorEngine {
           '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
           validationGuidance,
           work.task.workerHarness !== NATIVE_HARNESS && buildBotIdentityContext(this.store, work.session.workspaceId, work.botId ?? work.session.botId),
-          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId, work.botId ?? work.session.botId),
+          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(
+            this.store, work.session.workspaceId, work.botId ?? work.session.botId, this.options.writer,
+          ),
         ].filter(Boolean).join('\n\n'),
       };
       const run = async () => {

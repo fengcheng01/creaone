@@ -485,7 +485,16 @@ test('记忆归档、恢复与最近使用沿用原分桶；整理建议只提�
   const memory = await service.createBotMemory(bot.id, {
     workspaceId: workspace.id, kind: 'rule', title: '交付规范', content: 'MEMORY-ARCHIVE-MARKER',
   });
-  assert.match(buildMemoryContext(store, workspace.id, bot.id), /MEMORY-ARCHIVE-MARKER/);
+  const writes = [];
+  const repository = new ProjectControlRepository(store);
+  const writer = {
+    enqueue: op => {
+      writes.push(op);
+      return Promise.resolve(repository.execute(op));
+    },
+  };
+  assert.match(buildMemoryContext(store, workspace.id, bot.id, writer), /MEMORY-ARCHIVE-MARKER/);
+  assert.equal(writes.at(-1)?.type, 'touchBotMemoryUsage', '最近使用时间必须经统一写入队列落库');
   assert.ok(service.botMemories(bot.id, workspace.id, true).find(item => item.id === memory.id).lastUsedAt);
 
   const archived = await service.updateBotMemory(memory.id, { archived: true }, bot.id);

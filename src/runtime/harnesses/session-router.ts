@@ -1453,7 +1453,7 @@ export class SessionRouter {
         ? workBrowserPreference(true)
         : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
+      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer),
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
