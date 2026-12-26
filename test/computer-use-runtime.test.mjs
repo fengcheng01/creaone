@@ -52,7 +52,9 @@ async function setup(t, bridge, respond) {
   };
   await api('/models', 'POST', { apiType: 'openai-compatible', baseUrl: fake.baseUrl,
     apiKey: 'smoke-secret', name: '主模型', models: ['primary'], isDefault: true });
-  const session = async () => (await api('/sessions', 'POST', { workspaceId: 'personal', title: '电脑操作测试' })).id;
+  const session = async (permissionMode = 'standard') => (await api('/sessions', 'POST', {
+    workspaceId: 'personal', title: '电脑操作测试', permissionMode,
+  })).id;
   const run = async (sessionId, content, handler) => {
     const live = await stream(await raw('/sessions/' + sessionId + '/stream'));
     await api('/sessions/' + sessionId + '/messages', 'POST', { content });
@@ -513,17 +515,20 @@ test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M
     assert.equal(m1ScopeStr.includes('vision'), false, 'M1 不暴露 vision 能力');
     assert.equal(m1ScopeStr.includes('coordinate'), false, 'M1 不暴露 coordinate 能力');
 
-    // M2：开放微批/delta/翻页，完整表单+导航+保存流程收敛在 6 次工具调用内完成。
+    // M2：开放微批/delta/翻页；完整访问模式下首次目标窗口授权后，保存不再二次弹窗，全程仅 1 次绑定审批。
     await api('/computer-use', 'PATCH', { enabled: true, stage: 'm2' });
-    const s2 = await session();
+    const s2 = await session('full');
+    const m2Approvals = [];
     const events = await run(s2, '完整测试表单与切换页面并保存', async ({ type, data }) => {
       if (type === 'approval_required') {
+        m2Approvals.push(data);
         const decision = data.allowSession ? 'allow_session' : 'allow_once';
         await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision });
       }
     });
     const m2Calls = events.filter(event => event.type === 'tool_call');
     assert.equal(m2Calls.length, 6, 'M2 完整读表+读正文+勾选+改标题+切换页面+保存应收敛为 6 次工具调用');
+    assert.equal(m2Approvals.length, 1, '完整访问模式下常规操作与保存应仅在首次目标窗口绑定时确认 1 次');
     const m2ScopeStr = JSON.stringify(capturedTools.m2.desktop_observe.properties.scope);
     assert.equal(m2ScopeStr.includes('drive'), false, 'M2 不暴露 drive 模式');
     assert.equal(m2ScopeStr.includes('vision'), false, 'M2 不暴露 vision 能力');

@@ -51,11 +51,12 @@ test('默认关闭：不注册工具、不启动 helper；开启后首次观察�
   assert.equal(approval.toolName, 'desktop_observe');
   assert.equal(approval.riskLevel, 'L2');
   assert.equal(approval.allowSession, true, '常规窗口绑定支持仅本次或当前会话允许常规操作');
-  assert.equal(approval.sessionGrantLabel, '当前会话允许常规操作');
-  assert.equal(approval.title, '允许真实电脑操作：读取并操作该窗口？');
-  assert.match(approval.detail, /可逆的界面操作/u);
+  assert.equal(approval.sessionGrantLabel, '当前会话允许该窗口常规操作');
+  assert.equal(approval.title, '允许真实电脑操作（目标窗口一次授权）？');
+  assert.match(approval.detail, /目标窗口|本窗口内的读取、表单填写、常规点击、滚动与切页/u);
+  assert.match(approval.detail, /删除、发送、支付、导出/u);
   assert.match(approval.commandOrPath, /应用：Notes ｜ 窗口：测试文稿 - Notes/u);
-  // 会话是完整访问模式，但桌面授权仍然弹出：完整访问不覆盖桌面独立授权。
+  // 会话是完整访问模式，但未授权桌面窗口仍然弹出首次确认：完整访问不自动放行未选择窗口。
   assert.equal(rig.session.permissionMode, 'full');
   rig.gate.resolve(approval.approvalId, 'reject');
   await assert.rejects(observing, error => code(error) === 'approval_denied');
@@ -65,6 +66,7 @@ test('默认关闭：不注册工具、不启动 helper；开启后首次观察�
 
 test('目标级会话授权：同会话同窗口同范围跨多轮免重复审批，撤销/扩权/切换/重启/停止后必须重确认', { timeout: 20000 }, async t => {
   const rig = await createDesktopRig(t, {
+    permissionMode: 'standard',
     bridge: { apps: [
       ...sampleDesktop(),
       { pid: 4001, appId: 'com.apple.Safari', appName: 'Safari', windows: [
@@ -245,7 +247,7 @@ test('语义动作：过期观察不派发，可逆动作核实后返回回执�
 });
 
 test('有后果的动作逐项强确认：拒绝则不派发；审批后重新核对窗口与观察', { timeout: 20000 }, async t => {
-  const rig = await createDesktopRig(t);
+  const rig = await createDesktopRig(t, { permissionMode: 'standard' });
   const scope = userScope(rig.session.id);
   const { observation } = await rig.bind(scope);
   const save = observation.elements.find(element => element.name === '保存');
@@ -571,7 +573,7 @@ test('前置条件不成立时本步不派发；微批在 m1 不开放', { timeo
 });
 
 test('低风险微批逐步核实：有后果的动作不能混入批次，中途失效则剩余步骤不派发', { timeout: 20000 }, async t => {
-  const rig = await createDesktopRig(t, { config: { stage: 'm2' } });
+  const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'standard' });
   const scope = userScope(rig.session.id);
   const { observation } = await rig.bind(scope);
   const toggle = observation.elements.find(element => element.name === '自动保存');
@@ -1184,7 +1186,7 @@ test('listTargets 返回窗口标题并支持 query 一次命中；正式环境�
         }],
       },
     );
-    const rig = await createDesktopRig(t, { config: { stage: 'm2' }, bridge: { apps: navApps } });
+    const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'standard', bridge: { apps: navApps } });
     const scope = userScope(rig.session.id);
 
     const all = await rig.manager.listTargets(scope, {});
@@ -1307,3 +1309,137 @@ test('desktop_read(text) 对无 TextPattern 的静态非敏感标签安全回退
   assert.equal(res.text, '已保存 2 次');
   assert.equal(res.completeness, 'complete');
 });
+
+test('完整访问模式目标窗口一次授权：本轮及跨轮常规点击免弹窗，高后果/链接/换窗/真实键鼠/敏感控件/撤销均强拦截',
+  { timeout: 30000 }, async t => {
+    const apps = sampleDesktop();
+    apps[0].windows[0].elements.push(
+      { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+      { path: [10], role: 'button', name: '删除', enabled: true, actions: ['press', 'click'] },
+    );
+    const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+
+    // 1. 首次绑定未授权窗口仍必须人工确认，并展示「目标窗口一次授权」与高后果例外说明。
+    const turn1 = userScope(rig.session.id);
+    const target1 = await rig.listMainTarget(turn1);
+    const bindP = rig.manager.observe(turn1, { targetRef: target1, scope: { capabilities: ['read', 'act'] } });
+    const firstApproval = await rig.nextApproval();
+    assert.equal(firstApproval.title, '允许真实电脑操作（目标窗口一次授权）？');
+    assert.equal(firstApproval.sessionGrantLabel, '当前会话允许该窗口常规操作');
+    assert.match(firstApproval.detail, /删除、发送、支付、导出/u);
+    rig.gate.resolve(firstApproval.approvalId, 'allow_session');
+    const obs1 = await bindP;
+
+    // 2. 本轮内连续勾选、修改标题、切换页面、保存按钮：0 次额外弹窗（M2 微批同样可用）。
+    const batch = await rig.manager.act(turn1, {
+      windowBindingId: obs1.windowBindingId,
+      observationId: obs1.observationId,
+      observeAfter: true,
+      steps: [
+        { actionId: 'f1', kind: 'click', elementId: obs1.elements.find(el => el.name === '自动保存').elementId, purpose: '勾选自动保存' },
+        { actionId: 'f2', kind: 'set_value', elementId: obs1.elements.find(el => el.name === '标题').elementId, value: '界面联调', purpose: '修改标题' },
+        { actionId: 'f3', kind: 'click', elementId: obs1.elements.find(el => el.name === '切换页面').elementId, purpose: '切换页面' },
+        { actionId: 'f4', kind: 'click', elementId: obs1.elements.find(el => el.name === '保存').elementId, purpose: '保存测试数据' },
+      ],
+    });
+    assert.equal(batch.receipts.length, 4);
+    assert.equal(rig.approvals.length, 1, '完整访问目标窗口一次授权后，本轮常规点击与切页不应再弹窗');
+
+    // 3. 跨轮复用：第 2 轮继续观察并执行常规点击（切换标题与切页），仍为 0 次额外弹窗。
+    await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+    const turn2 = userScope(rig.session.id);
+    const obs2 = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+    await rig.manager.act(turn2, {
+      windowBindingId: obs2.windowBindingId,
+      observationId: obs2.observationId,
+      observeAfter: true,
+      action: { actionId: 'r2-title', kind: 'set_value', elementId: obs2.elements.find(el => el.name === '标题').elementId, value: '二轮复核', purpose: '更新标题' },
+    });
+    assert.equal(rig.approvals.length, 1, '跨轮复用目标窗口授权不应再弹窗');
+
+    // 4. 明确高后果动作（导出/删除）、链接（帮助）、显式 risk=impactful 仍强制 L3 单独确认且禁入微批。
+    const obs3 = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+    const exportBtn = obs3.elements.find(el => el.name === '导出');
+    const delBtn = obs3.elements.find(el => el.name === '删除');
+    const helpLink = obs3.elements.find(el => el.name === '帮助');
+    const saveBtn = obs3.elements.find(el => el.name === '保存');
+
+    await assert.rejects(
+      rig.manager.act(turn2, {
+        windowBindingId: obs3.windowBindingId,
+        observationId: obs3.observationId,
+        steps: [
+          { actionId: 'mix-1', kind: 'click', elementId: saveBtn.elementId, purpose: '保存' },
+          { actionId: 'mix-2', kind: 'click', elementId: exportBtn.elementId, purpose: '导出数据' },
+        ],
+      }),
+      error => code(error) === 'action_blocked',
+    );
+    for (const [id, el, purpose] of [
+      ['hi-del', delBtn, '删除记录'],
+      ['hi-link', helpLink, '打开帮助链接'],
+      ['hi-decl', saveBtn, '高后果标记保存'],
+    ]) {
+      const fresh = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+      const target = fresh.elements.find(item => item.name === el.name);
+      const actP = rig.manager.act(turn2, {
+        windowBindingId: fresh.windowBindingId,
+        observationId: fresh.observationId,
+        ...(id === 'hi-decl' ? { retry: true } : {}),
+        action: {
+          actionId: id, kind: 'click', elementId: target.elementId, purpose,
+          ...(id === 'hi-decl' ? { risk: 'impactful' } : {}),
+        },
+      });
+      const hiApproval = await rig.nextApproval();
+      assert.equal(hiApproval.riskLevel, 'L3', `${purpose} 必须独立 L3 强确认`);
+      assert.equal(hiApproval.allowSession, false);
+      rig.gate.resolve(hiApproval.approvalId, 'allow_once');
+      await actP;
+    }
+
+    // 5. 密码框写入依然硬拒绝 sensitive_target。
+    const obsSec = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+    const pwd = obsSec.elements.find(el => el.name === '密码');
+    await assert.rejects(
+      rig.manager.act(turn2, {
+        windowBindingId: obsSec.windowBindingId,
+        observationId: obsSec.observationId,
+        action: { actionId: 'sec-1', kind: 'set_value', elementId: pwd.elementId, value: '123', purpose: '写入密码' },
+      }),
+      error => code(error) === 'sensitive_target',
+    );
+
+    // 6. 切换未授权窗口（Other）必须重新弹出绑定确认卡。
+    const otherList = await rig.manager.listTargets(turn2, { query: 'Other' });
+    const otherRef = otherList.targets[0].windows[0].targetRef;
+    const otherP = rig.manager.observe(turn2, { targetRef: otherRef, scope: { capabilities: ['read'] } });
+    const otherApproval = await rig.nextApproval();
+    assert.match(otherApproval.commandOrPath, /Other/u);
+    rig.gate.resolve(otherApproval.approvalId, 'reject');
+    await assert.rejects(otherP, error => code(error) === 'approval_denied');
+
+    // 7. 撤销授权后状态立即清空，下一轮必须重新确认。
+    await rig.manager.revokeSession(rig.session.id);
+    assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+    const turn3 = userScope(rig.session.id);
+    const target3 = await rig.listMainTarget(turn3);
+    const rebindP = rig.manager.observe(turn3, { targetRef: target3, scope: { capabilities: ['read'] } });
+    const rebindApproval = await rig.nextApproval();
+    assert.equal(rebindApproval.toolName, 'desktop_observe');
+    rig.gate.resolve(rebindApproval.approvalId, 'reject');
+    await assert.rejects(rebindP, error => code(error) === 'approval_denied');
+
+    // 8. M3 下升级到真实键鼠（drive）仍必须弹出 L3 单次强确认。
+    const driveRig = await createDesktopRig(t, { config: { stage: 'm3' }, permissionMode: 'full', bridge: { apps } });
+    const driveScope = userScope(driveRig.session.id);
+    const driveTarget = await driveRig.listMainTarget(driveScope);
+    const driveP = driveRig.manager.observe(driveScope, {
+      targetRef: driveTarget, scope: { capabilities: ['read', 'act', 'coordinate'], mode: 'drive' },
+    });
+    const driveApproval = await driveRig.nextApproval();
+    assert.equal(driveApproval.riskLevel, 'L3');
+    assert.equal(driveApproval.allowSession, false);
+    driveRig.gate.resolve(driveApproval.approvalId, 'reject');
+    await assert.rejects(driveP, error => code(error) === 'approval_denied');
+  });

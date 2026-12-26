@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
+  COMPUTER_USE_LIMITS, classifyDesktopActionForMode, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
   isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionReceipt,
   type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo, type DesktopElementSelector,
@@ -865,6 +865,15 @@ export class DesktopControlManager {
     return binding;
   }
 
+  private sessionPermissionMode(sessionId: string): 'standard' | 'workspace' | 'full' {
+    try {
+      const mode = this.store.session(sessionId).permissionMode;
+      return mode === 'full' || mode === 'workspace' ? mode : 'standard';
+    } catch {
+      return 'standard';
+    }
+  }
+
   private async approve(scope: DesktopScope, context: SessionContext, request: {
     toolName: GateToolName; commandOrPath: string; title: string; detail: string;
     guardrailReason?: string; riskLevel?: 'L2' | 'L3'; allowSession?: boolean; sessionGrantLabel?: string;
@@ -1094,21 +1103,28 @@ export class DesktopControlManager {
     const isDrive = mode === 'drive' || requested.includes('coordinate');
     const allowSession = !isDrive && mode === 'background';
     const hasAct = requested.some(capability => capability === 'act' || capability === 'coordinate');
+    const permissionMode = this.sessionPermissionMode(scope.sessionId);
+    const fullWindowOnce = permissionMode === 'full' && !isDrive && hasAct && allowSession && !expansion;
     const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
     const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
     const title = isDrive
       ? '允许真实电脑操作（真实键鼠控制）？'
       : expansion
         ? '允许扩大该应用窗口的授权范围？'
-        : hasAct
-          ? '允许真实电脑操作：读取并操作该窗口？'
-          : '允许真实电脑操作：读取该应用窗口？';
+        : fullWindowOnce
+          ? '允许真实电脑操作（目标窗口一次授权）？'
+          : hasAct
+            ? '允许真实电脑操作：读取并操作该窗口？'
+            : '允许真实电脑操作：读取该应用窗口？';
     const why = isDrive
       ? '当前操作需要控制真实键鼠，仅对本次轮次有效。'
       : '与隔离的「工作浏览器」不同，此请求将访问你的真实桌面应用窗口。';
     const validity = allowSession
-      ? '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。'
+      ? (fullWindowOnce
+          ? '当前为完整访问模式，授权后本窗口内的读取、表单填写、常规点击、滚动与切页将不再逐项弹窗；切换未授权窗口、扩大到真实键鼠、涉及敏感数据或删除、发送、支付、导出、修改安全配置等明确高后果动作仍会单独确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
+          : '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。')
       : '本次授权仅对当前这一轮对话有效；有后果的操作每次仍需单独确认。';
+    const sessionGrantLabel = fullWindowOnce ? '当前会话允许该窗口常规操作' : '当前会话允许常规操作';
     const decision = await this.approve(scope, context, {
       toolName: input.toolName,
       commandOrPath: target,
@@ -1116,7 +1132,7 @@ export class DesktopControlManager {
       detail: `${why}${expansion ? '扩大后的能力范围：' : '授权后可执行：'}${caps}。模式：${desktopModeLabels[mode]}。${validity}`,
       riskLevel: allowSession ? 'L2' : 'L3',
       allowSession,
-      ...(allowSession ? { sessionGrantLabel: '当前会话允许常规操作' } : {}),
+      ...(allowSession ? { sessionGrantLabel } : {}),
       ...(expansion ? { guardrailReason: '扩大电脑操作授权范围，需要再次确认' }
         : isDrive ? { guardrailReason: '真实键鼠控制仅允许单次授权' } : {}),
       targetIdentity: identity,
@@ -1568,8 +1584,14 @@ export class DesktopControlManager {
         throw desktopError('sensitive_target', '目标坐标位于敏感控件区域，禁止自动点击');
       }
     }
+    const permissionMode = this.sessionPermissionMode(binding.sessionId);
+    // 真实键鼠模式即使在完整访问下也强制走严格逐项确认。
+    const effectiveMode = binding.mode === 'drive' ? 'standard' : permissionMode;
     return {
-      step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk),
+      step, element, risk: classifyDesktopActionForMode(effectiveMode, {
+        kind: step.kind, role: element?.info.role, declared: step.risk,
+        name: element?.info.name, purpose: step.purpose,
+      }),
       fingerprint: actionFingerprint(element, step),
     };
   }

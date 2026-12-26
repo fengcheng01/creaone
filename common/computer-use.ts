@@ -620,10 +620,30 @@ export function isComputerUseTool(name: string): name is ComputerUseToolName {
   return (computerUseToolNames as readonly string[]).includes(name);
 }
 
+/** 明确高后果动作关键词：即便在完整访问模式的目标窗口一次授权下，命中后仍必须独立审批。 */
+const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开|提交订单|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|order|transfer|withdraw|charge|billing|send|publish|broadcast|post|push|export|upload|submit\s+order|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
+
+/** 判断是否属于完整访问模式下也必须单独确认的明确高后果动作。 */
+export function isDesktopHighImpactAction(input: {
+  kind: DesktopActionKind;
+  role: string | undefined;
+  declared?: DesktopActionRisk;
+  name?: string;
+  purpose?: string;
+}): boolean {
+  if (input.declared === 'impactful') return true;
+  if (input.kind === 'press' || input.kind === 'click_point') return true;
+  if (input.kind === 'click' && input.role === 'link') return true;
+  if (input.kind === 'click' && (input.role === undefined || !DESKTOP_REVERSIBLE_CLICK_ROLES.has(input.role))) {
+    const label = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
+    if (label && DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(label)) return true;
+  }
+  return false;
+}
+
 /**
- * 宿主判定的动作风险：仅信任控件语义角色（DESKTOP_REVERSIBLE_CLICK_ROLES），
- * 所有普通未知按钮（无论名称或应用标识）一律判为 impactful 并强制独立审批。
- * 模型只能声明 impactful 提高风险，绝不能降级。
+ * 宿主判定的动作风险（标准/工作区默认规则）：仅信任控件语义角色（DESKTOP_REVERSIBLE_CLICK_ROLES），
+ * 所有普通未知按钮一律判为 impactful 并强制独立审批。模型只能声明 impactful 提高风险，绝不能降级。
  */
 export function classifyDesktopAction(
   kind: DesktopActionKind, role: string | undefined, declared?: DesktopActionRisk,
@@ -632,6 +652,28 @@ export function classifyDesktopAction(
     ? (role !== undefined && DESKTOP_REVERSIBLE_CLICK_ROLES.has(role) ? 'reversible' : 'impactful')
     : kind === 'press' || kind === 'click_point' ? 'impactful' : 'reversible';
   return host === 'impactful' || declared === 'impactful' ? 'impactful' : 'reversible';
+}
+
+/**
+ * 按会话权限模式判定桌面动作风险：
+ * - standard / workspace：严格沿用默认语义角色判定，所有按钮与链接逐项强确认；
+ * - full（完整访问）：目标窗口已获一次授权后，常规点击/表单填写/滚动/切页不再逐项弹窗，
+ *   但明确高后果动作、链接、真实键鼠与模型显式 impactful 声明仍必须单独确认。
+ */
+export function classifyDesktopActionForMode(
+  mode: 'standard' | 'workspace' | 'full',
+  input: {
+    kind: DesktopActionKind;
+    role: string | undefined;
+    declared?: DesktopActionRisk;
+    name?: string;
+    purpose?: string;
+  },
+): DesktopActionRisk {
+  if (mode !== 'full') {
+    return classifyDesktopAction(input.kind, input.role, input.declared);
+  }
+  return isDesktopHighImpactAction(input) ? 'impactful' : 'reversible';
 }
 
 export function isDesktopSensitiveElement(element: { role: string; redacted?: DesktopRedaction }): boolean {

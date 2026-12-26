@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopToolsForStage, isDesktopSensitiveApp,
+  COMPUTER_USE_LIMITS, classifyDesktopAction, classifyDesktopActionForMode, desktopToolsForStage,
+  isDesktopHighImpactAction, isDesktopSensitiveApp,
 } from '../common/computer-use.ts';
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
@@ -156,9 +157,23 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('click_point', undefined), 'impactful');
   assert.equal(classifyDesktopAction('scroll', 'scroll_area'), 'reversible');
 
-  // 正式环境仅信任控件语义角色：任何按钮一律判为 impactful，模型仍不可降级。
+  // 正式环境默认规则仅信任控件语义角色：任何按钮一律判为 impactful，模型仍不可降级。
   assert.equal(classifyDesktopAction('click', 'button', 'reversible'), 'impactful');
   assert.equal(classifyDesktopAction('click', 'link'), 'impactful');
+
+  // 按模式判定：standard/workspace 保持默认逐项强确认；full 下常规点击/切页复用窗口授权，明确高后果仍强拦截。
+  assert.equal(classifyDesktopActionForMode('standard', { kind: 'click', role: 'button', name: '保存' }), 'impactful');
+  assert.equal(classifyDesktopActionForMode('workspace', { kind: 'click', role: 'button', name: '切换页面' }), 'impactful');
+  assert.equal(classifyDesktopActionForMode('full', { kind: 'click', role: 'button', name: '保存', purpose: '保存表单' }), 'reversible');
+  assert.equal(classifyDesktopActionForMode('full', { kind: 'click', role: 'button', name: '切换页面', purpose: '切到详情页' }), 'reversible');
+  for (const dangerous of ['删除', '清空', '重置', '导出', '上传', '发送', '支付', '退出登录', '修改密码', 'Delete Item', 'Export CSV']) {
+    assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'button', name: dangerous }), true, `高后果按钮必须拦截：${dangerous}`);
+    assert.equal(classifyDesktopActionForMode('full', { kind: 'click', role: 'button', name: dangerous }), 'impactful');
+  }
+  assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'link', name: '帮助' }), true);
+  assert.equal(isDesktopHighImpactAction({ kind: 'press', role: undefined, name: undefined }), true);
+  assert.equal(isDesktopHighImpactAction({ kind: 'click_point', role: undefined, name: undefined }), true);
+  assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'button', name: '普通按钮', declared: 'impactful' }), true);
 });
 
 test('视觉工具只在 m3 阶段进入工具清单，敏感应用始终拒绝绑定', () => {
