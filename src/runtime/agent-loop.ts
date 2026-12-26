@@ -6,7 +6,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
-import type { FlexibleSchema, ModelMessage, Tool, ToolSet } from 'ai';
+import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { extname, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
@@ -72,9 +72,6 @@ import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
 import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
-
-/** 工具结果在模型请求边界投影出的标准内容（与 AI SDK tool.toModelOutput 的返回值一致）。 */
-type ModelToolOutput = Awaited<ReturnType<NonNullable<Tool['toModelOutput']>>>;
 
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
@@ -155,6 +152,8 @@ interface Turn {
   worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
   /** 当前主模型请求占用供应商名额；工具等待后台结果时主动归还，下一步再重新获取。 */
   releaseModelSlot?: () => void;
+  /** 本步电脑操作截图的句柄；画面只在紧随其后的那次模型请求中临时提供。 */
+  desktopScreenshots?: string[];
 }
 
 type ValidationGrantExecution = {
@@ -842,21 +841,22 @@ export class AgentLoop {
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
-      // 电脑操作截图只在紧随其后的那次模型请求中投影：模型一旦回应，内存消息里就只留下文本句柄。
-      const releaseProjectedFrames = () => {
-        for (let i = 0; i < messages.length; i++) {
-          const message = messages[i];
-          if (message.role !== 'tool') continue;
-          let changed = false;
-          const content = message.content.map(part => {
-            if (part.type !== 'tool-result' || typeof part.output !== 'object' || part.output === null ||
-              part.output.type !== 'content' || !Array.isArray(part.output.value)) return part;
-            const value = part.output.value.filter(item => item.type !== 'image-data');
-            if (value.length === part.output.value.length) return part;
-            changed = true;
-            return { ...part, output: { ...part.output, value } };
-          });
-          if (changed) messages[i] = { ...message, content };
+      // 电脑操作截图只进入紧随其后的那次模型请求：以一条临时的图片消息随请求发送，模型回应后立即移除。
+      // 它不进入工具结果（部分供应商会把工具结果里的图像序列化成 Base64 文本），也不写入会话历史或工具事件。
+      const projectedFrames: ModelMessage[] = [];
+      const releaseProjectedFrames = () => { projectedFrames.length = 0; };
+      const injectProjectedFrames = () => {
+        const images: Array<{ type: 'image'; image: Buffer; mimeType: string }> = [];
+        for (const screenshotId of (turn.desktopScreenshots ?? []).splice(0)) {
+          try {
+            const frame = this.desktop!.projectFrame({ sessionId: session.id, turnId }, screenshotId, 'session');
+            images.push({ type: 'image', image: frame.bytes, mimeType: frame.mimeType });
+          } catch { /* 句柄过期、目标变化或未授权：模型只拿到工具结果里的文本句柄与说明。 */ }
+        }
+        if (images.length) {
+          projectedFrames.push({ role: 'user', content: [
+            { type: 'text', text: '以下是刚截取的目标窗口画面，仅随本次请求提供：' }, ...images,
+          ] });
         }
       };
       const fullHistory = uncompressedMessages(past, cursor);
@@ -953,7 +953,7 @@ export class AgentLoop {
             const estimateMessageTokens = () => messages.reduce((sum, msg) => {
               const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
               return sum + estimateTokens(raw ?? '');
-            }, estimateTokens(system));
+            }, estimateTokens(system) + projectedFrames.length * 1024);
             const threshold = Math.floor((
               windowResolution?.budgetMode === 'input'
                 ? contextWindow
@@ -1039,7 +1039,8 @@ export class AgentLoop {
             beginModelRequest();
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
-              model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
+              model, tools: stepTools, system, messages: [...messages, ...projectedFrames], abortSignal: stepSignal,
+              maxRetries: 0, maxOutputTokens,
               providerOptions,
               onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
             });
@@ -1204,6 +1205,7 @@ export class AgentLoop {
         if (toolCount) {
           releaseProjectedFrames();
           messages.push(...(await result.response).messages);
+          injectProjectedFrames();
           afterTools = true;
           retries = 0;
           lengthContinuations = 0;
@@ -1253,6 +1255,7 @@ export class AgentLoop {
       }
       const stepLimitReached = step === maxSteps;
       if (stepLimitReached) {
+        releaseProjectedFrames();
         messages.push({ role: 'user', content: stepLimitPrompt });
         const { stepText } = await streamStep(step, undefined, Boolean(text));
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
@@ -1446,16 +1449,6 @@ export class AgentLoop {
         if (projectAction) turn.projectActions.delete(pending);
       });
     };
-    // 截图等工具在模型请求边界按需投影为标准内容；持久化的工具事件仍然只保存句柄与摘要。
-    const projectToolOutput = <I extends object>(
-      defined: Tool<I, { ok: boolean; summary: string; output: unknown }>,
-      toModelOutput?: (result: { ok: boolean; summary: string; output: unknown }) => ModelToolOutput | Promise<ModelToolOutput>,
-    ): Tool<I, { ok: boolean; summary: string; output: unknown }> => {
-      if (!toModelOutput) return defined;
-      const projection: Tool<I, { ok: boolean; summary: string; output: unknown }>['toModelOutput'] =
-        options => toModelOutput(options.output);
-      return { ...defined, toModelOutput: projection };
-    };
     const define = <I extends object, O>(
       name: string, description: string, inputSchema: FlexibleSchema<I>,
       run: (input: I) => O | Promise<O>,
@@ -1463,8 +1456,7 @@ export class AgentLoop {
       redact?: (input: I) => object,
       mcpServerId?: string,
       mcpMeta?: ToolMcpMeta,
-      toModelOutput?: (result: { ok: boolean; summary: string; output: unknown }) => ModelToolOutput | Promise<ModelToolOutput>,
-    ) => projectToolOutput(tool({
+    ) => tool({
       description, inputSchema,
       execute: (input, { toolCallId: callId }) => trackTool(callId, async () => {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
@@ -1754,7 +1746,7 @@ export class AgentLoop {
         }
         return { ok, summary, output, ...failure };
       }),
-    }), toModelOutput);
+    });
     const pathRisk = (riskLevel: Risk) => (input: { path?: string }) => ({ riskLevel, commandOrPath: input.path ?? '.' });
     const fileRisk = (riskLevel: Risk, allowMissing = false) => (input: { path?: string }): ToolAssessment => {
       const path = input.path ?? '.';
@@ -1834,9 +1826,10 @@ export class AgentLoop {
     // 电脑操作只对主动用户轮次开放：Worker、后台与定时任务不注册，宿主在执行时还会再核对一次身份。
     const desktop = !worker && this.desktop?.toolsAvailable() ? this.desktop : undefined;
     if (desktop) {
+      turn.desktopScreenshots ??= [];
       Object.assign(tools, desktopTools(define, desktop, {
         sessionId: session.id, turnId, signal, applicant: 'user_turn', active: () => !signal.aborted,
-      }));
+      }, { onScreenshot: screenshotId => turn.desktopScreenshots!.push(screenshotId) }));
     }
     const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,
       onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot, 'export') };

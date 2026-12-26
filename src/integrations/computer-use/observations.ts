@@ -115,7 +115,8 @@ export function toInfo(wire: WireElement, elementId: string, parentId: string | 
     ...(value.value !== undefined ? { value: value.value } : {}),
     ...(parentId ? { parentId } : {}),
     depth: wire.path.length,
-    actions: wire.actions,
+    // 敏感控件不声明任何可执行动作：值与写入都在源头排除，派发前宿主还会再拒绝一次。
+    actions: secureElement(wire) ? [] : wire.actions,
     enabled: wire.enabled,
     ...(wire.checked ? { checked: wire.checked } : {}),
     ...(wire.offscreen ? { offscreen: true } : {}),

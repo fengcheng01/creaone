@@ -221,7 +221,8 @@ export function createSimulatedDesktop(options: SimulatedDesktopOptions = {}) {
         const container = input.container as { path: number[] } | null;
         const firstTable = Object.keys(found.tables ?? {})[0];
         const firstText = Object.keys(found.texts ?? {})[0];
-        const key = container ? container.path.join('/') : (firstTable ?? firstText);
+        // 不指定容器时按读取模式取第一个支持该模式的容器。
+        const key = container ? container.path.join('/') : (input.mode === 'text' ? firstText : firstTable);
         if (input.mode === 'text') {
           const text = found.texts?.[key];
           if (text === undefined) throw rpcError(DESKTOP_RPC_ERROR.unsupported, 'no_text');

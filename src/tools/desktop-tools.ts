@@ -17,12 +17,7 @@ type DefineTool = <I extends object, O>(
   redact?: (input: I) => object,
   mcpServerId?: string,
   mcpMeta?: ToolMcpMeta,
-  /** 在模型请求边界把工具结果投影成标准内容（截图按需投影为图像，其他保持文本）。 */
-  toModelOutput?: (result: { ok: boolean; summary: string; output: unknown }) => ModelToolOutput | Promise<ModelToolOutput>,
 ) => Tool<I, { ok: boolean; summary: string; output: unknown }>;
-
-/** 工具结果在模型请求边界投影出的标准内容（与 AI SDK tool.toModelOutput 的返回值一致）。 */
-type ModelToolOutput = Awaited<ReturnType<NonNullable<Tool['toModelOutput']>>>;
 
 // 方法签名让不同入参类型的工具定义可以放进同一张表；内置 Agent 与外部 Agent 通道各自按 schema 解析入参。
 export interface DesktopToolSpec<I extends object = object, O = unknown> {
@@ -32,7 +27,6 @@ export interface DesktopToolSpec<I extends object = object, O = unknown> {
   assess(input: I): { riskLevel: Risk; commandOrPath: string };
   /** 工具调用事件里保留的参数：不记录输入正文、选项内容或坐标。 */
   redact?(input: I): object;
-  toModelOutput?(output: O, scope: DesktopScope): ModelToolOutput | Promise<ModelToolOutput>;
 }
 
 export type DesktopToolSpecMap = { [K in ComputerUseToolName]: DesktopToolSpec };
@@ -54,7 +48,7 @@ const redactAction = (input: { action?: unknown; steps?: unknown }) => ({
   ...(input.steps ? { steps: (input.steps as never[]).map(redactStep) } : {}),
 });
 
-export function desktopToolSpecs(manager: DesktopControlManager, audience: 'session' | 'external'): DesktopToolSpecMap {
+export function desktopToolSpecs(manager: DesktopControlManager): DesktopToolSpecMap {
   const specs = {
     desktop_list_targets: {
       description: '列出当前可以授权给 Agent 的桌面应用，不读取任何窗口内容。不传 appId 只返回应用及其主窗口的不透明标识 targetRef；'
@@ -140,29 +134,11 @@ export function desktopToolSpecs(manager: DesktopControlManager, audience: 'sess
       assess: () => risk('请求用户接管'),
     } satisfies DesktopToolSpec<z.infer<typeof desktopHandoffSchema>, unknown>,
     desktop_screenshot: {
-      description: '按需截取已授权的目标窗口（或 roi 指定的局部），返回短期有效的 screenshotId；画面只在本次模型请求中临时使用，不写入会话历史。'
+      description: '按需截取已授权的目标窗口（或 roi 指定的局部），返回短期有效的 screenshotId；画面只在紧随其后的那次模型请求中临时提供，不写入会话历史。'
         + '只有用户已授权视觉用途时可用；语义信息足够时不要截图，也不传整桌面。',
       schema: desktopScreenshotSchema,
       run: (input, scope) => manager.screenshot(scope, input),
       assess: () => risk('截取目标窗口'),
-      toModelOutput: async (output, scope) => {
-        const result = (output as { ok?: boolean; output?: { screenshotId?: string } }).output;
-        const text = JSON.stringify(output);
-        if (!result?.screenshotId) return { type: 'content', value: [{ type: 'text', text }] };
-        try {
-          const frame = manager.projectFrame(scope, result.screenshotId, audience === 'external' ? 'external' : 'session');
-          return {
-            type: 'content',
-            value: [
-              { type: 'text', text },
-              { type: 'image-data', data: frame.bytes.toString('base64'), mediaType: frame.mimeType },
-            ],
-          };
-        } catch {
-          // 句柄过期、目标变化或未授权投影：返回结构化提示，不重新抓屏。
-          return { type: 'content', value: [{ type: 'text', text: JSON.stringify({ ...result, projection: 'none', notice: '截图未投影：已过期、目标已变化或未获得图像去向授权，请重新获取' }) }] };
-        }
-      },
     } satisfies DesktopToolSpec<z.infer<typeof desktopScreenshotSchema>, unknown>,
     desktop_locate: {
       description: '根据目标窗口截图与文字描述给出定位建议（候选坐标与置信度），用于没有无障碍语义的自绘界面。'
@@ -206,20 +182,24 @@ function failureReasonOf(code: string): DesktopFailureReason {
 /**
  * 按当前配置与阶段注册桌面工具。内置 Agent 与外部 Agent 共用同一份定义；
  * 审批、租约与回执都在 DesktopControlManager 内完成，这里的 assess 只用于事件展示。
+ * onScreenshot 只上报截图句柄：画面由调用方在模型请求边界按授权临时投影，工具结果本身只含句柄。
  */
 export function desktopTools(
-  define: DefineTool, manager: DesktopControlManager, scope: DesktopScope, options: { audience: 'session' | 'external' } = { audience: 'session' },
+  define: DefineTool, manager: DesktopControlManager, scope: DesktopScope,
+  options: { onScreenshot?: (screenshotId: string) => void } = {},
 ): ToolSet {
-  const specs = desktopToolSpecs(manager, options.audience);
+  const specs = desktopToolSpecs(manager);
   const registered = new Set(manager.registeredTools());
   const tools: ToolSet = {};
   for (const name of Object.keys(specs) as ComputerUseToolName[]) {
     const spec: DesktopToolSpec = specs[name];
     if (!registered.has(name)) continue;
-    if (!registered.has(name)) continue;
-    tools[name] = define(name, spec.description, spec.schema, input => spec.run(input, scope),
-      spec.assess, spec.redact, undefined, undefined,
-      spec.toModelOutput ? result => spec.toModelOutput!(result, scope) : undefined);
+    tools[name] = define(name, spec.description, spec.schema, async input => {
+      const result = await spec.run(input, scope);
+      const screenshotId = (result as { screenshotId?: string } | null)?.screenshotId;
+      if (screenshotId && manager.config().sessionImageProjection) options.onScreenshot?.(screenshotId);
+      return result;
+    }, spec.assess, spec.redact);
   }
   return tools;
 }

@@ -477,7 +477,7 @@ export class SessionHostTools {
     }
     // 电脑操作默认关闭；未启用时既不启动 helper，也不在外部 Agent 的工具清单里出现。
     if (this.desktop?.toolsAvailable()) {
-      const specs = desktopToolSpecs(this.desktop, 'external');
+      const specs = desktopToolSpecs(this.desktop);
       for (const name of this.desktop.registeredTools()) tools.push(this.desktopTool(name, specs[name], context));
     }
     return tools;
