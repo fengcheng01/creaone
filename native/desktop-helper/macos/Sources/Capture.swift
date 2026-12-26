@@ -74,10 +74,15 @@ struct SecureScanResult {
 }
 
 /** 收集目标窗口内安全输入框（如密码框）的相对窗口逻辑坐标矩形，用于截图像素涂黑与键鼠避让。
- *  出现不可测矩形、深度截断或节点预算耗尽时如实标记 complete=false，由调用方拒绝截图或点击。 */
+ *  严格区分「确实无子控件/无子角色」与「底层 AX 读取失败」；出现读取异常、不可测矩形、
+ *  深度截断或节点预算耗尽时如实标记 complete=false，由调用方拒绝截图或点击。 */
 func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> SecureScanResult {
+    let (rootErr, rootChildrenRaw) = axCopyAttributeStrict(root, kAXChildrenAttribute)
+    guard rootErr == .success, let rootChildren = rootChildrenRaw as? [AXUIElement] else {
+        return SecureScanResult(boxes: [], complete: false, reason: "privacy_scan_read_failed")
+    }
     var boxes: [CGRect] = []
-    var queue: [(AXUIElement, Int, String?)] = axChildren(root).map { ($0, 1, "window") }
+    var queue: [(AXUIElement, Int, String?)] = rootChildren.map { ($0, 1, "window") }
     var cursor = 0
     var visited = 0
     let maxDepth = 48
@@ -87,8 +92,21 @@ func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> SecureScanRes
         let (element, depth, parentRole) = queue[cursor]
         cursor += 1
         visited += 1
-        let role = mappedRole(element, parentRole: parentRole)
-        if isSecureElement(element) || role == "secure_text_field" {
+        let (roleErr, roleRaw) = axCopyAttributeStrict(element, kAXRoleAttribute)
+        guard roleErr == .success, let rawRole = roleRaw as? String else {
+            return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_read_failed")
+        }
+        let (subroleErr, subroleRaw) = axCopyAttributeStrict(element, kAXSubroleAttribute)
+        let rawSubrole: String?
+        if subroleErr == .success {
+            rawSubrole = subroleRaw as? String
+        } else if isBenignMissingAttribute(subroleErr) {
+            rawSubrole = nil
+        } else {
+            return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_read_failed")
+        }
+        let role = mapRole(role: rawRole, subrole: rawSubrole, parentRole: parentRole)
+        if isSecureRole(role: rawRole, subrole: rawSubrole) || role == "secure_text_field" {
             guard let frame = axFrame(element), !frame.isEmpty else {
                 return SecureScanResult(boxes: boxes, complete: false, reason: "secure_box_unmeasurable")
             }
@@ -100,7 +118,18 @@ func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> SecureScanRes
             ))
             continue
         }
-        let children = axChildren(element)
+        let (childrenErr, childrenRaw) = axCopyAttributeStrict(element, kAXChildrenAttribute)
+        let children: [AXUIElement]
+        if childrenErr == .success {
+            guard let list = childrenRaw as? [AXUIElement] else {
+                return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_read_failed")
+            }
+            children = list
+        } else if isBenignMissingAttribute(childrenErr) {
+            children = []
+        } else {
+            return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_read_failed")
+        }
         if !children.isEmpty {
             if depth >= maxDepth {
                 return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_incomplete")

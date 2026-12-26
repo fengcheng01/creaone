@@ -73,6 +73,7 @@ function hostBridge() {
     onEvent: event => { events.push(event); for (const listener of [...listeners]) listener(event); },
   });
   let permissions = { accessibility: null, screenRecording: null, inputObservation: null };
+  let emitDriverEvent = () => {};
   return {
     bridge: {
       status: async () => ({
@@ -89,6 +90,11 @@ function hostBridge() {
       onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     },
     events,
+    emitDriverEvent: event => {
+      const payload = { ...event, driverGeneration: driver.driverInfo?.driverGeneration ?? 1, at: new Date().toISOString() };
+      events.push(payload);
+      for (const listener of [...listeners]) listener(payload);
+    },
   };
 }
 
@@ -180,7 +186,7 @@ async function main() {
       setImmediate(() => gate.resolve(data.approvalId, 'allow_once'));
     }
   }, 0);
-  const { bridge, events } = hostBridge();
+  const { bridge, events, emitDriverEvent } = hostBridge();
   manager = new DesktopControlManager({ store, gate, publish() {}, bridge });
   store.patchComputerUseConfig({ enabled: true, stage: 'm3', sessionImageProjection: true });
   const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full', title: '电脑操作实机验收' });
@@ -325,38 +331,69 @@ async function main() {
       );
     }
     const driveToggle = driveObs.elements.find(element => element.name === '自动保存');
-    if (driveToggle?.box) {
-      const clickedDrive = await step('drive 点击复选框 window/act', () =>
-        manager.act(scope, {
-          windowBindingId: driveObs.windowBindingId,
-          observationId: driveObs.observationId,
-          action: {
-            actionId: 'drive-toggle', kind: 'click_point',
-            point: { x: driveToggle.box.x + Math.min(12, driveToggle.box.width / 2), y: driveToggle.box.y + driveToggle.box.height / 2 },
-            purpose: 'drive 切换自动保存',
-          },
-          observeAfter: true,
-        }));
-      assert.ok(['verified', 'dispatched', 'not_dispatched'].includes(clickedDrive.receipts[0].state));
-      if (clickedDrive.observation) latest = clickedDrive.observation;
-    }
+    assert.ok(driveToggle?.box, 'drive 测试必须找到自动保存复选框坐标');
+    const beforeChecked = driveToggle.checked;
+    const clickedDrive = await step('drive 点击复选框 window/act', () =>
+      manager.act(scope, {
+        windowBindingId: driveObs.windowBindingId,
+        observationId: driveObs.observationId,
+        action: {
+          actionId: 'drive-toggle', kind: 'click_point',
+          point: { x: driveToggle.box.x + Math.min(12, driveToggle.box.width / 2), y: driveToggle.box.y + driveToggle.box.height / 2 },
+          purpose: 'drive 切换自动保存',
+        },
+        observeAfter: true,
+      }));
+    assert.ok(['verified', 'dispatched'].includes(clickedDrive.receipts[0].state),
+      `drive click_point 必须实际派发，实际 ${clickedDrive.receipts[0].state}（${clickedDrive.receipts[0].failureReason ?? ''}）`);
+    const afterDriveObs = clickedDrive.observation ?? await manager.observe(scope, { windowBindingId: driveObs.windowBindingId });
+    const afterDriveToggle = afterDriveObs.elements.find(element => element.name === '自动保存');
+    assert.notEqual(afterDriveToggle?.checked, beforeChecked, 'drive 点击必须真实翻转自动保存复选框状态');
+    latest = afterDriveObs;
+
     const pressed = await step('drive 按键 Tab window/act', () =>
       manager.act(scope, {
         windowBindingId: driveObs.windowBindingId,
         observationId: latest.observationId,
         action: { actionId: 'drive-tab', kind: 'press', key: 'Tab', purpose: '测试按键派发' },
       }));
-    assert.ok(['verified', 'dispatched', 'not_dispatched'].includes(pressed.receipts[0].state));
+    assert.ok(['verified', 'dispatched'].includes(pressed.receipts[0].state),
+      `drive press 必须实际派发，实际 ${pressed.receipts[0].state}（${pressed.receipts[0].failureReason ?? ''}）`);
+
+    // 独立验证 emergency_stop 接管急停：停机屏障完成、租约立即归零且复用旧绑定被拒。
+    emitDriverEvent({ type: 'emergency_stop' });
+    for (let i = 0; i < 100 && manager.publicState(session.id).binding; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(manager.publicState(session.id).binding, null, 'emergency_stop 后租约必须归零');
+    assert.equal(manager.publicState(session.id).blockingReason, 'user_took_over');
+    await assert.rejects(
+      manager.observe(scope, { windowBindingId: driveObs.windowBindingId }),
+      error => error.desktopCode === 'not_bound',
+    );
   } else {
     await assert.rejects(
       manager.observe(scope, { targetRef: target.targetRef, scope: { mode: 'drive', capabilities: ['read', 'act', 'coordinate'] } }),
       error => error.desktopCode === 'mode_not_granted',
     );
-    console.log('提示：当前终端未授予「输入监控」权限，drive 绑定已被 mode_not_granted 正确拒绝；real drive 键鼠项需授权后复验。');
+    console.log('提示：当前终端未授予「输入监控」权限，drive 绑定已被 mode_not_granted 正确拒绝；drive 实机动作未验收（缺输入监控权限）。');
   }
 
   await step('轮次结束释放租约 session/stop', () => manager.settleTurn(session.id, scope.turnId));
   assert.equal(manager.publicState(session.id).binding, null);
+
+  // 独立验证主动 manager.stop()：绑定必须立即释放，复用旧绑定被拒。
+  const stopScope = { sessionId: session.id, turnId: 'verify-mac-stop', signal: new AbortController().signal, applicant: 'user_turn', active: () => true };
+  const stopTarget = (await manager.listTargets(stopScope, { appId: 'com.creaone.desktoptest' }))
+    .targets.find(item => item.appId === 'com.creaone.desktoptest');
+  const stopObs = await step('主动停止前重新绑定 window/observe', () =>
+    manager.observe(stopScope, { targetRef: stopTarget.targetRef, scope: { capabilities: ['read'] } }));
+  await step('主动停止释放租约 desktop_stop', () => manager.stop(stopScope, '验收主动停止'));
+  assert.equal(manager.publicState(session.id).binding, null, '主动 stop 后租约必须归零');
+  await assert.rejects(
+    manager.observe(stopScope, { windowBindingId: stopObs.windowBindingId }),
+    error => error.desktopCode === 'not_bound',
+  );
   assert.ok(events.some(event => event.type === 'driver_stopped') || !driver.running || driver.running);
   console.log('审批记录', JSON.stringify(approvals));
   return 'passed';

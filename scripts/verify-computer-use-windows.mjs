@@ -133,6 +133,11 @@ function hostBridge(command) {
         return () => listeners.delete(listener);
       },
     },
+    emitDriverEvent: event => {
+      const payload = { ...event, driverGeneration: driver.driverInfo?.driverGeneration ?? 1, at: new Date().toISOString() };
+      events.push(payload);
+      for (const listener of [...listeners]) listener(payload);
+    },
   };
 }
 
@@ -172,7 +177,7 @@ async function main() {
       setImmediate(() => gate.resolve(data.approvalId, 'allow_once'));
     }
   }, 0);
-  const { bridge } = hostBridge(asset.command);
+  const { bridge, emitDriverEvent } = hostBridge(asset.command);
   manager = new DesktopControlManager({ store, gate, publish() {}, bridge });
   store.patchComputerUseConfig({ enabled: true, stage: 'm3', sessionImageProjection: true });
   const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full', title: 'Windows 电脑操作实机验收' });
@@ -284,19 +289,63 @@ async function main() {
         error => error.desktopCode === 'sensitive_target',
       );
     }
-    const driveTab = await step('drive 按键 Tab window/act', () =>
+    const driveToggle = driveObs.elements.find(element => element.name === '自动保存');
+    assert.ok(driveToggle?.box, 'drive 测试必须找到自动保存复选框坐标');
+    const beforeChecked = driveToggle.checked;
+    const clickedDrive = await step('drive 点击复选框 window/act', () =>
       manager.act(scope, {
         windowBindingId: driveObs.windowBindingId,
         observationId: driveObs.observationId,
+        action: {
+          actionId: 'win-drive-toggle', kind: 'click_point',
+          point: { x: driveToggle.box.x + Math.min(12, driveToggle.box.width / 2), y: driveToggle.box.y + driveToggle.box.height / 2 },
+          purpose: 'drive 切换自动保存',
+        },
+        observeAfter: true,
+      }));
+    assert.ok(['verified', 'dispatched'].includes(clickedDrive.receipts[0].state),
+      `Windows drive click_point 必须实际派发，实际 ${clickedDrive.receipts[0].state}`);
+    const afterDriveObs = clickedDrive.observation ?? await manager.observe(scope, { windowBindingId: driveObs.windowBindingId });
+    const afterDriveToggle = afterDriveObs.elements.find(element => element.name === '自动保存');
+    assert.notEqual(afterDriveToggle?.checked, beforeChecked, 'Windows drive 点击必须真实翻转复选框状态');
+
+    const driveTab = await step('drive 按键 Tab window/act', () =>
+      manager.act(scope, {
+        windowBindingId: driveObs.windowBindingId,
+        observationId: afterDriveObs.observationId,
         action: { actionId: 'win-drive-tab', kind: 'press', key: 'Tab', purpose: '测试按键派发' },
       }));
-    assert.ok(['verified', 'dispatched', 'not_dispatched'].includes(driveTab.receipts[0].state));
+    assert.ok(['verified', 'dispatched'].includes(driveTab.receipts[0].state),
+      `Windows drive press 必须实际派发，实际 ${driveTab.receipts[0].state}`);
+
+    // 独立验证 emergency_stop 接管急停与旧绑定拒绝。
+    emitDriverEvent({ type: 'emergency_stop' });
+    for (let i = 0; i < 100 && manager.publicState(session.id).binding; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(manager.publicState(session.id).binding, null, 'emergency_stop 后租约必须归零');
+    assert.equal(manager.publicState(session.id).blockingReason, 'user_took_over');
+    await assert.rejects(
+      manager.observe(scope, { windowBindingId: driveObs.windowBindingId }),
+      error => error.desktopCode === 'not_bound',
+    );
   } else {
-    console.log('提示：Windows 输入守卫未就绪，跳过实机 drive 键鼠项。');
+    console.log('提示：Windows 输入守卫未就绪，drive 实机动作未验收。');
   }
 
   await step('轮次结束释放租约 session/stop', () => manager.settleTurn(session.id, scope.turnId));
   assert.equal(manager.publicState(session.id).binding, null);
+
+  // 独立验证主动 manager.stop() 释放租约且旧绑定不可复用。
+  const stopScope = { sessionId: session.id, turnId: 'verify-win-stop', signal: new AbortController().signal, applicant: 'user_turn', active: () => true };
+  const stopObs = await step('主动停止前重新绑定 window/observe', () =>
+    manager.observe(stopScope, { targetRef: winRef.targetRef, scope: { capabilities: ['read'] } }));
+  await step('主动停止释放租约 desktop_stop', () => manager.stop(stopScope, '验收主动停止'));
+  assert.equal(manager.publicState(session.id).binding, null);
+  await assert.rejects(
+    manager.observe(stopScope, { windowBindingId: stopObs.windowBindingId }),
+    error => error.desktopCode === 'not_bound',
+  );
   console.log('Six Clocks 脱敏摘要', JSON.stringify(manager.telemetrySummary()));
   console.log('审批记录', JSON.stringify(approvals));
   return 'passed';

@@ -5,17 +5,18 @@
 //! - 纯 Rust 无外部依赖 PNG（stored zlib）与 Base64 编码，不增加 Cargo 依赖。
 
 use crate::{
-    children, err, int_of, resolve, window_root, Ctx, RpcError, Win, INVALID_REQUEST, NOT_DISPATCHED,
+    err, int_of, resolve, window_root, Ctx, RpcError, Win, INVALID_REQUEST, NOT_DISPATCHED,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::UI::Accessibility::IUIAutomationElement;
+use windows::Win32::UI::Accessibility::{IUIAutomationElement, IUIAutomationTreeWalker};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
 
@@ -75,8 +76,36 @@ pub(crate) struct SecureScanResult {
     pub(crate) reason: Option<&'static str>,
 }
 
+/// 严格区分 UIA TreeWalker 单步遍历中的「确实没有子/兄弟控件（S_OK + NULL）」与「底层 COM 失败 HRESULT」。
+fn walk_step_strict(result: windows::core::Result<IUIAutomationElement>) -> Result<Option<IUIAutomationElement>, ()> {
+    match result {
+        Ok(element) if !element.as_raw().is_null() => Ok(Some(element)),
+        Ok(_) => Ok(None),
+        Err(error) if error.code().is_ok() => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// 严格枚举直接子控件：遇到任何失败 HRESULT 立即返回 Err(())，不再吞错当作空子节点。
+fn children_strict(
+    walker: &IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    limit: usize,
+) -> Result<Vec<IUIAutomationElement>, ()> {
+    let mut result = Vec::new();
+    let mut cursor = walk_step_strict(unsafe { walker.GetFirstChildElement(element) })?;
+    while let Some(child) = cursor {
+        if result.len() >= limit {
+            break;
+        }
+        cursor = walk_step_strict(unsafe { walker.GetNextSiblingElement(&child) })?;
+        result.push(child);
+    }
+    Ok(result)
+}
+
 /// 收集目标窗口内所有密码框控件的物理屏幕坐标矩形，用于截图像素涂黑与键鼠避让。
-/// 出现无法判定密码属性、敏感框不可测、深度截断或节点预算耗尽时标记 complete=false。
+/// 严格区分「确实无子控件」与「底层枚举/属性读取失败」；异常、不可测矩形或超预算时标记 complete=false。
 pub(crate) fn collect_secure_rects(ctx: &mut Ctx, win: &Win) -> Result<SecureScanResult, RpcError> {
     let (root, _) = window_root(ctx, win)?;
     let (_, walker) = ctx.uia()?;
@@ -84,8 +113,14 @@ pub(crate) fn collect_secure_rects(ctx: &mut Ctx, win: &Win) -> Result<SecureSca
     let max_depth = 48usize;
     let max_nodes = 4000usize;
     let max_queue = max_nodes * 8;
+    let root_children = match children_strict(walker, &root, max_queue + 1) {
+        Ok(list) => list,
+        Err(()) => {
+            return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_read_failed") });
+        }
+    };
     let mut queue: Vec<(IUIAutomationElement, usize)> =
-        children(walker, &root, max_queue + 1).into_iter().map(|child| (child, 1)).collect();
+        root_children.into_iter().map(|child| (child, 1)).collect();
     if queue.len() > max_queue {
         return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_incomplete") });
     }
@@ -111,7 +146,12 @@ pub(crate) fn collect_secure_rects(ctx: &mut Ctx, win: &Win) -> Result<SecureSca
             continue;
         }
         let room = max_queue.saturating_sub(queue.len());
-        let next_children = children(walker, &element, room + 1);
+        let next_children = match children_strict(walker, &element, room + 1) {
+            Ok(list) => list,
+            Err(()) => {
+                return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_read_failed") });
+            }
+        };
         if !next_children.is_empty() {
             if depth >= max_depth || next_children.len() > room {
                 return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_incomplete") });
@@ -407,5 +447,20 @@ mod tests {
 
         let b_zero = phys_rect_to_logical_box(RECT { left: 10, top: 20, right: 10, bottom: 20 }, (0, 0), 0.0);
         assert_eq!(b_zero, json!({ "x": 10, "y": 20, "width": 1, "height": 1 }));
+    }
+
+    #[test]
+    fn walk_step_distinguishes_empty_s_ok_from_com_failure() {
+        // S_OK + NULL 在 windows-core 中表示为 Error::empty()，必须视作正常无子节点。
+        let benign = walk_step_strict(Err(windows::core::Error::empty()));
+        assert!(matches!(benign, Ok(None)));
+
+        // E_ACCESSDENIED 等失败 HRESULT 必须视作底层读取失败，拒绝继续截图。
+        let denied = windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0005u32 as i32));
+        assert!(matches!(walk_step_strict(Err(denied)), Err(())));
+
+        // UIA_E_TIMEOUT 同样必须视作读取失败。
+        let timeout = windows::core::Error::from_hresult(windows::core::HRESULT(0x8013_1505u32 as i32));
+        assert!(matches!(walk_step_strict(Err(timeout)), Err(())));
     }
 }

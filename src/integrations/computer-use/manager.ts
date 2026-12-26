@@ -458,7 +458,11 @@ export class DesktopControlManager {
     try {
       const result = wireStopResultSchema.parse(
         await this.call(DESKTOP_RPC_METHODS.stop, { reason: 'host_stop' }, { timeoutMs: 3000 }));
-      this.settleBarrier(result.released === true && result.inFlight === 0);
+      const confirmed = result.released === true && result.inFlight === 0;
+      this.settleBarrier(confirmed);
+      // 原生 helper 处理完 session/stop 后会主动 exit(0)，此处等待子进程彻底退出，
+      // 防止紧接的下一轮连续调用向即将关闭的 stdin 写入并触发 driver_unavailable。
+      if (confirmed) await this.shutdownHelper();
     } catch {
       this.settleBarrier(false);
     }

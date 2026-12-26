@@ -120,6 +120,18 @@ func axAttribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     return value
 }
 
+/// 严格读取 AX 属性：返回底层 AXError 与值，供隐私扫描区分「确实没有该属性/子控件」与「读取失败」。
+func axCopyAttributeStrict(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
+    var value: CFTypeRef?
+    let error = AXUIElementCopyAttributeValue(timed(element), name as CFString, &value)
+    return (error, value)
+}
+
+/// 只有明确不支持或确实无值才算良性缺失；超时、权限禁用、失效元素等一律视为读取失败。
+func isBenignMissingAttribute(_ error: AXError) -> Bool {
+    error == .attributeUnsupported || error == .noValue
+}
+
 func axString(_ element: AXUIElement, _ name: String) -> String? {
     guard let value = axAttribute(element, name) else { return nil }
     if let text = value as? String { return text }
