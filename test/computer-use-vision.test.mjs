@@ -309,3 +309,110 @@ test('Six Clocks 分类记录分位数且完全脱敏', () => {
   assert.equal(serialized.includes('secret'), false);
   assert.equal(serialized.includes('sensitive_target'), false, '汇总只留计数与分位数，不暴露原因原文');
 });
+
+test('截图隐私扫描不完整时必须拒绝输出且不缓存任何帧', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm3', sessionImageProjection: true },
+    bridge: {
+      respond: method => {
+        if (method === 'window/capture') {
+          throw Object.assign(new Error('privacy_scan_incomplete'), { rpcCode: 4001 });
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read', 'vision']);
+  await assert.rejects(
+    rig.manager.screenshot(scope, { windowBindingId }),
+    error => Boolean(error?.desktopCode),
+  );
+  // 确认没有留下任何可投影的帧句柄。
+  assert.throws(() => rig.manager.projectFrame(scope, '00000000-0000-0000-0000-000000000000', 'session'));
+});
+
+test('高 DPI（150%）下逻辑坐标统一：SoM 标注、定位还原与 click_point 敏感框核对全链一致', { timeout: 20000 }, async t => {
+  // 模拟 150% 缩放：逻辑窗口 400x300，截图像素 600x450（scale = 1.5）
+  const scale = 1.5;
+  const pngBytes = makeSolidPng(600, 450).toString('base64');
+  const model = new MockLanguageModelV3({
+    doGenerate: async () => visionTextResponse(JSON.stringify([
+      { x: 30, y: 30, width: 120, height: 45, markId: 1, confidence: 'high', label: '提交按钮' },
+    ])),
+  });
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm3', sessionImageProjection: true, visionServiceAllowed: true },
+    manager: { vision: () => ({ model, providerName: 'DPI', modelId: 'dpi-v' }) },
+    bridge: {
+      apps: [{
+        pid: 4001, processStartTime: 1_700_000_000_000, appId: 'com.example.dpi', appName: 'DpiApp',
+        windows: [{
+          nativeWindowId: 'dpi-w1', windowEpoch: 1, title: '高 DPI 测试', onScreen: true,
+          elements: [
+            { path: [0], role: 'button', name: '提交', enabled: true, actions: ['click'], box: { x: 20, y: 20, width: 80, height: 30 } },
+            { path: [1], role: 'secure_text_field', name: '密码', enabled: true, actions: [], secure: true, box: { x: 200, y: 20, width: 100, height: 30 } },
+          ],
+        }],
+      }],
+      capabilities: { inputGuard: true, modes: ['background', 'drive'], vision: true },
+      permissions: { accessibility: true, screenRecording: true, inputObservation: true },
+      respond: method => {
+        if (method === 'window/capture') {
+          return {
+            mimeType: 'image/png', width: 600, height: 450, bytes: pngBytes, frameRevision: 1,
+            windowWidth: 400, windowHeight: 300, scale, roi: { x: 0, y: 0, width: 400, height: 300 },
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+  rig.store.saveProvider({
+    name: 'DPI', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', apiKey: 'test-key', models: ['dpi-v'],
+  }, { encrypt: value => value, decrypt: value => value }, 'dpi-p');
+  rig.store.patchComputerUseConfig({ visionModel: { providerId: 'dpi-p', modelId: 'dpi-v' } });
+
+  const scope = userScope(rig.session.id);
+  const targets = await rig.manager.listTargets(scope);
+  const obsPromise = rig.manager.observe(scope, {
+    targetRef: targets.targets[0].targetRef,
+    scope: { mode: 'drive', capabilities: ['read', 'act', 'coordinate', 'vision'] },
+  });
+  const approval = await rig.nextApproval();
+  rig.gate.resolve(approval.approvalId, 'allow_once');
+  const obs = await obsPromise;
+
+  const shot = await rig.manager.screenshot(scope, { windowBindingId: obs.windowBindingId });
+  assert.equal(shot.window.width, 400);
+  assert.equal(shot.window.scale, scale);
+
+  const located = await rig.manager.locate(scope, {
+    windowBindingId: obs.windowBindingId, screenshotId: shot.screenshotId, description: '提交按钮',
+  });
+  assert.equal(located.candidates.length, 1);
+  // 像素框 (30,30,120,45) 除以 scale=1.5 还原为逻辑坐标 (20,20,80,30)。
+  assert.equal(located.candidates[0].x, 20);
+  assert.equal(located.candidates[0].y, 20);
+  assert.equal(located.candidates[0].width, 80);
+  assert.equal(located.candidates[0].height, 30);
+
+  // 点击落在逻辑密码框 (200,20,100,30) 内必须被宿主拦截。
+  await assert.rejects(
+    rig.manager.act(scope, {
+      windowBindingId: obs.windowBindingId,
+      observationId: obs.observationId,
+      action: { actionId: 'dpi-sec', kind: 'click_point', point: { x: 250, y: 35 }, purpose: '测试敏感坐标' },
+    }),
+    error => error.desktopCode === 'sensitive_target',
+  );
+  // 逻辑坐标超出 400x300 必须被拦截（不能被误当作 600x450 物理坐标放行）。
+  await assert.rejects(
+    rig.manager.act(scope, {
+      windowBindingId: obs.windowBindingId,
+      observationId: obs.observationId,
+      action: { actionId: 'dpi-oob', kind: 'click_point', point: { x: 450, y: 100 }, purpose: '测试越界逻辑坐标' },
+    }),
+    error => error.desktopCode === 'action_blocked',
+  );
+});

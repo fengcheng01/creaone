@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
 import { DesktopControlManager } from '../src/integrations/computer-use/manager.ts';
 import { NativeHelperDriver } from '../src/integrations/computer-use/native-helper-driver.ts';
@@ -89,6 +90,72 @@ function hostBridge() {
     },
     events,
   };
+}
+
+function decodePngPixels(buffer) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(buffer.subarray(0, 8).equals(sig), true, '返回合法 PNG 签名');
+  let offset = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0;
+  const idat = [];
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString('ascii', offset + 4, offset + 8);
+    const start = offset + 8;
+    const end = start + length;
+    if (type === 'IHDR') {
+      width = buffer.readUInt32BE(start);
+      height = buffer.readUInt32BE(start + 4);
+      bitDepth = buffer[start + 8];
+      colorType = buffer[start + 9];
+    } else if (type === 'IDAT') idat.push(buffer.subarray(start, end));
+    else if (type === 'IEND') break;
+    offset = end + 4;
+  }
+  assert.equal(bitDepth, 8, '截图像素位深应为 8');
+  const channels = colorType === 6 ? 4 : 3;
+  assert.ok(colorType === 2 || colorType === 6, `不支持的 PNG 色彩类型 ${colorType}`);
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const pixels = Buffer.alloc(height * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const dst = y * stride;
+    const prev = (y - 1) * stride;
+    for (let i = 0; i < stride; i++) {
+      const v = raw[src + i];
+      const left = i >= channels ? pixels[dst + i - channels] : 0;
+      const up = y > 0 ? pixels[prev + i] : 0;
+      const ul = y > 0 && i >= channels ? pixels[prev + i - channels] : 0;
+      pixels[dst + i] = filter === 0 ? v
+        : filter === 1 ? (v + left) & 0xff
+          : filter === 2 ? (v + up) & 0xff
+            : filter === 3 ? (v + ((left + up) >> 1)) & 0xff
+              : (v + paeth(left, up, ul)) & 0xff;
+    }
+  }
+  return { width, height, channels, pixels };
+}
+
+function assertBoxMaskedBlack(pngBytes, box, scale, roi) {
+  const { width, height, channels, pixels } = decodePngPixels(pngBytes);
+  const cx = Math.round((box.x + box.width / 2 - (roi?.x ?? 0)) * scale);
+  const cy = Math.round((box.y + box.height / 2 - (roi?.y ?? 0)) * scale);
+  assert.ok(cx >= 2 && cx < width - 2 && cy >= 2 && cy < height - 2, `密码框像素中心 (${cx},${cy}) 超出截图 ${width}x${height}`);
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const idx = ((cy + dy) * width + (cx + dx)) * channels;
+      assert.equal(pixels[idx], 0, `遮罩区域像素 R 必须为 0（${cx + dx},${cy + dy}）`);
+      assert.equal(pixels[idx + 1], 0, `遮罩区域像素 G 必须为 0（${cx + dx},${cy + dy}）`);
+      assert.equal(pixels[idx + 2], 0, `遮罩区域像素 B 必须为 0（${cx + dx},${cy + dy}）`);
+    }
+  }
 }
 
 async function step(name, run) {
@@ -229,10 +296,64 @@ async function main() {
   assert.ok(shot.width > 1 && shot.height > 1, `截图像素尺寸 ${shot.width}x${shot.height}`);
   assert.ok(frame.bytes.length < 6 * 1024 * 1024);
   assert.ok(shot.redactions?.includes('image_region'), '包含密码框的截图必须上报像素遮罩 redactions');
+  if (secure?.box) {
+    assertBoxMaskedBlack(frame.bytes, secure.box, shot.window.scale, shot.roi);
+    console.log('已验证密码框中心 5x5 像素区域全部为纯黑 RGB(0,0,0)');
+  }
   console.log(`截图 ${shot.width}x${shot.height}，窗口 ${shot.window.width}x${shot.window.height}，比例 ${shot.window.scale}，${frame.bytes.length} 字节，遮罩 ${JSON.stringify(shot.redactions ?? [])}`);
 
   const refused = await act('只读窗口核对 window/verify', { actionId: 'noop', kind: 'focus', elementId: latest.elements.find(element => element.name === '标题').elementId, purpose: '聚焦标题' });
   assert.ok(['verified', 'dispatched'].includes(refused.receipts[0].state));
+
+  // drive 键鼠、敏感点击拦截、接管与异常释放验收
+  if (permissions.inputObservation === true) {
+    const driveObs = await step('申请 drive 模式强确认绑定', () =>
+      manager.observe(scope, { targetRef: target.targetRef, scope: { mode: 'drive', capabilities: ['read', 'act', 'coordinate', 'vision'] } }));
+    const driveSecure = driveObs.elements.find(element => element.name === '密码');
+    if (driveSecure?.box) {
+      await assert.rejects(
+        manager.act(scope, {
+          windowBindingId: driveObs.windowBindingId,
+          observationId: driveObs.observationId,
+          action: {
+            actionId: 'drive-sec', kind: 'click_point',
+            point: { x: driveSecure.box.x + driveSecure.box.width / 2, y: driveSecure.box.y + driveSecure.box.height / 2 },
+            purpose: '尝试点击密码框（必须被拦截）',
+          },
+        }),
+        error => error.desktopCode === 'sensitive_target',
+      );
+    }
+    const driveToggle = driveObs.elements.find(element => element.name === '自动保存');
+    if (driveToggle?.box) {
+      const clickedDrive = await step('drive 点击复选框 window/act', () =>
+        manager.act(scope, {
+          windowBindingId: driveObs.windowBindingId,
+          observationId: driveObs.observationId,
+          action: {
+            actionId: 'drive-toggle', kind: 'click_point',
+            point: { x: driveToggle.box.x + Math.min(12, driveToggle.box.width / 2), y: driveToggle.box.y + driveToggle.box.height / 2 },
+            purpose: 'drive 切换自动保存',
+          },
+          observeAfter: true,
+        }));
+      assert.ok(['verified', 'dispatched', 'not_dispatched'].includes(clickedDrive.receipts[0].state));
+      if (clickedDrive.observation) latest = clickedDrive.observation;
+    }
+    const pressed = await step('drive 按键 Tab window/act', () =>
+      manager.act(scope, {
+        windowBindingId: driveObs.windowBindingId,
+        observationId: latest.observationId,
+        action: { actionId: 'drive-tab', kind: 'press', key: 'Tab', purpose: '测试按键派发' },
+      }));
+    assert.ok(['verified', 'dispatched', 'not_dispatched'].includes(pressed.receipts[0].state));
+  } else {
+    await assert.rejects(
+      manager.observe(scope, { targetRef: target.targetRef, scope: { mode: 'drive', capabilities: ['read', 'act', 'coordinate'] } }),
+      error => error.desktopCode === 'mode_not_granted',
+    );
+    console.log('提示：当前终端未授予「输入监控」权限，drive 绑定已被 mode_not_granted 正确拒绝；real drive 键鼠项需授权后复验。');
+  }
 
   await step('轮次结束释放租约 session/stop', () => manager.settleTurn(session.id, scope.turnId));
   assert.equal(manager.publicState(session.id).binding, null);

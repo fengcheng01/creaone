@@ -98,7 +98,7 @@ test('缺少工具链时默认只让能力不可用并清掉旧产物；严格�
 test('ci-plan 把电脑操作各层映射到专项测试，并按保守口径触发现有全部稳定性目标', () => {
   const expected = ['test/computer-use-assets.test.mjs', 'test/computer-use-driver.test.mjs', 'test/computer-use-manager.test.mjs',
     'test/computer-use-observations.test.mjs', 'test/computer-use-packaging.test.mjs', 'test/computer-use-read.test.mjs',
-    'test/computer-use-runtime.test.mjs'];
+    'test/computer-use-runtime.test.mjs', 'test/computer-use-vision.test.mjs'];
   for (const path of ['common/computer-use.ts', 'src/integrations/computer-use/manager.ts', 'src/tools/desktop-tools.ts',
     'src/runtime/routes/computer-use-routes.ts', 'electron/desktop-host.ts', 'native/desktop-helper/macos/Sources/main.swift',
     'native/desktop-helper/windows/src/main.rs']) {

@@ -620,8 +620,8 @@ fn mark(redactions: &mut Vec<&'static str>, kind: &'static str) {
     }
 }
 
-/// 由控件描述生成线元素：应用值策略、长度上限，并在窗口坐标系里给出位置。
-fn wire(desc: &Desc, path: &[u32], include_values: bool, max_chars: usize, origin: (i32, i32), redactions: &mut Vec<&'static str>) -> Value {
+/// 由控件描述生成线元素：应用值策略、长度上限，并统一输出相对窗口左上角的逻辑点坐标（96 DPI = 1.0）。
+fn wire(desc: &Desc, path: &[u32], include_values: bool, max_chars: usize, origin: (i32, i32), scale: f64, redactions: &mut Vec<&'static str>) -> Value {
     let mut object = Map::new();
     object.insert("path".into(), json!(path));
     object.insert("role".into(), json!(desc.role));
@@ -656,15 +656,7 @@ fn wire(desc: &Desc, path: &[u32], include_values: bool, max_chars: usize, origi
         object.insert("offscreen".into(), json!(true));
     }
     if let Some(rect) = desc.rect {
-        object.insert(
-            "box".into(),
-            json!({
-                "x": rect.left - origin.0,
-                "y": rect.top - origin.1,
-                "width": rect.right - rect.left,
-                "height": rect.bottom - rect.top,
-            }),
-        );
+        object.insert("box".into(), capture::phys_rect_to_logical_box(rect, origin, scale));
     }
     object.insert("actions".into(), json!(actions(desc)));
     Value::Object(object)
@@ -754,6 +746,7 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let max_chars = limit("maxStringChars", 256, 8192);
     let include_values = params.get("includeValues").and_then(Value::as_bool).unwrap_or(false);
     let origin = (rect.left, rect.top);
+    let scale = capture::window_scale(&win);
     let mut redactions: Vec<&'static str> = Vec::new();
     let mut elements: Vec<Value> = Vec::new();
     let mut truncated: Option<&'static str> = None;
@@ -763,12 +756,12 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         // 定点回读：只返回该控件及其直接子控件，供宿主在派发前核对目标此刻的状态。
         if let Some(element) = navigate(walker, &root, &path) {
             let desc = describe(&element);
-            elements.push(wire(&desc, &path, include_values, max_chars, origin, &mut redactions));
+            elements.push(wire(&desc, &path, include_values, max_chars, origin, scale, &mut redactions));
             for (index, child) in children(walker, &element, max_nodes).into_iter().enumerate() {
                 let mut child_path = path.clone();
                 child_path.push(index as u32);
                 let desc = describe(&child);
-                elements.push(wire(&desc, &child_path, include_values, max_chars, origin, &mut redactions));
+                elements.push(wire(&desc, &child_path, include_values, max_chars, origin, scale, &mut redactions));
             }
         }
     } else {
@@ -791,7 +784,7 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 break;
             }
             let desc = describe(&element);
-            elements.push(wire(&desc, &path, include_values, max_chars, origin, &mut redactions));
+            elements.push(wire(&desc, &path, include_values, max_chars, origin, scale, &mut redactions));
             if path.len() < max_depth {
                 let room = max_nodes.saturating_mul(8).saturating_sub(queue.len());
                 for (index, child) in children(walker, &element, room).into_iter().enumerate() {
@@ -1106,8 +1099,9 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         return Ok(not_dispatched(Some("not_enabled")));
     }
     // 回执里的控件状态不带字段值，只用于核对动作是否生效。
+    let scale = capture::window_scale(&win);
     let receipt = |state: &str| {
-        let after = if path.is_empty() { Value::Null } else { wire(&describe(&target), &path, false, 256, origin, &mut Vec::new()) };
+        let after = if path.is_empty() { Value::Null } else { wire(&describe(&target), &path, false, 256, origin, scale, &mut Vec::new()) };
         json!({ "state": state, "after": after })
     };
     match kind {
@@ -1234,7 +1228,8 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         } else if let Some((element, element_path)) = &found {
             let desc = describe(element);
             if condition_holds(&desc, condition) {
-                let element = wire(&desc, element_path, true, 4096, (0, 0), &mut Vec::new());
+                let scale = capture::window_scale(&win);
+                let element = wire(&desc, element_path, true, 4096, (win.rect.left, win.rect.top), scale, &mut Vec::new());
                 return Ok(json!({ "matched": true, "elapsedMs": elapsed_ms(started), "element": element }));
             }
         }

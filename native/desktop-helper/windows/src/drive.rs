@@ -368,8 +368,11 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
         if screen_x < win.rect.left || screen_x >= win.rect.right || screen_y < win.rect.top || screen_y >= win.rect.bottom {
             return Ok(drive_refused("not_operable"));
         }
-        let secure_rects = collect_secure_rects(ctx, win)?;
-        if secure_rects.iter().any(|r| screen_x >= r.left && screen_x < r.right && screen_y >= r.top && screen_y < r.bottom) {
+        let scan = collect_secure_rects(ctx, &win)?;
+        if !scan.complete {
+            return Ok(drive_refused("sensitive_target"));
+        }
+        if scan.rects.iter().any(|r| screen_x >= r.left && screen_x < r.right && screen_y >= r.top && screen_y < r.bottom) {
             return Ok(drive_refused("sensitive_target"));
         }
         if !ensure_foreground(win) {

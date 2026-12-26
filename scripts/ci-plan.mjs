@@ -181,6 +181,7 @@ const rules = [
       'test/computer-use-assets.test.mjs',
       'test/computer-use-runtime.test.mjs',
       'test/computer-use-packaging.test.mjs',
+      'test/computer-use-vision.test.mjs',
     ],
     platform: true,
     stabilityFallback: true,

@@ -67,41 +67,61 @@ private func downscaled(_ image: CGImage, maxLongEdge: Int) -> CGImage {
     return context.makeImage() ?? image
 }
 
-/** 收集目标窗口内安全输入框（如密码框）的相对窗口逻辑坐标矩形，用于截图像素涂黑与键鼠避让。 */
-func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> [CGRect] {
+struct SecureScanResult {
+    let boxes: [CGRect]
+    let complete: Bool
+    let reason: String?
+}
+
+/** 收集目标窗口内安全输入框（如密码框）的相对窗口逻辑坐标矩形，用于截图像素涂黑与键鼠避让。
+ *  出现不可测矩形、深度截断或节点预算耗尽时如实标记 complete=false，由调用方拒绝截图或点击。 */
+func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> SecureScanResult {
     var boxes: [CGRect] = []
     var queue: [(AXUIElement, Int, String?)] = axChildren(root).map { ($0, 1, "window") }
     var cursor = 0
     var visited = 0
-    let maxDepth = 24
-    let maxNodes = 600
+    let maxDepth = 48
+    let maxNodes = 4000
+    let maxQueue = maxNodes * 8
     while cursor < queue.count && visited < maxNodes {
         let (element, depth, parentRole) = queue[cursor]
         cursor += 1
         visited += 1
         let role = mappedRole(element, parentRole: parentRole)
         if isSecureElement(element) || role == "secure_text_field" {
-            if let frame = axFrame(element), !frame.isEmpty {
-                boxes.append(CGRect(
-                    x: frame.minX - windowFrame.minX,
-                    y: frame.minY - windowFrame.minY,
-                    width: frame.width,
-                    height: frame.height
-                ))
+            guard let frame = axFrame(element), !frame.isEmpty else {
+                return SecureScanResult(boxes: boxes, complete: false, reason: "secure_box_unmeasurable")
             }
+            boxes.append(CGRect(
+                x: frame.minX - windowFrame.minX,
+                y: frame.minY - windowFrame.minY,
+                width: frame.width,
+                height: frame.height
+            ))
             continue
         }
-        if depth < maxDepth && queue.count < maxNodes * 8 {
-            for child in axChildren(element) {
+        let children = axChildren(element)
+        if !children.isEmpty {
+            if depth >= maxDepth {
+                return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_incomplete")
+            }
+            if queue.count + children.count > maxQueue {
+                return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_incomplete")
+            }
+            for child in children {
                 queue.append((child, depth + 1, role))
             }
         }
     }
-    return boxes
+    if cursor < queue.count {
+        return SecureScanResult(boxes: boxes, complete: false, reason: "privacy_scan_incomplete")
+    }
+    return SecureScanResult(boxes: boxes, complete: true, reason: nil)
 }
 
-/** 在图像像素空间涂黑与 roi 相交的安全控件区域（CoreGraphics 左下原点，Y 轴需翻转）。 */
-private func maskSecureRegions(_ image: CGImage, boxes: [CGRect], roi: CGRect) -> (CGImage, Int) {
+/** 在图像像素空间涂黑与 roi 相交的安全控件区域（CoreGraphics 左下原点，Y 轴需翻转）。
+ *  若存在需要遮罩的区域但图形上下文创建或合成失败，返回 nil，绝不回退返回未遮罩原图。 */
+private func maskSecureRegions(_ image: CGImage, boxes: [CGRect], roi: CGRect) -> (CGImage, Int)? {
     let intersecting = boxes.map { $0.intersection(roi) }.filter { !$0.isNull && !$0.isEmpty }
     guard !intersecting.isEmpty, roi.width > 0, roi.height > 0 else { return (image, 0) }
     let width = image.width, height = image.height
@@ -109,7 +129,7 @@ private func maskSecureRegions(_ image: CGImage, boxes: [CGRect], roi: CGRect) -
         data: nil, width: width, height: height, bitsPerComponent: 8,
         bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    ) else { return (image, 0) }
+    ) else { return nil }
     context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
     let scaleX = CGFloat(width) / roi.width
@@ -132,7 +152,7 @@ private func maskSecureRegions(_ image: CGImage, boxes: [CGRect], roi: CGRect) -
             count += 1
         }
     }
-    guard let masked = context.makeImage() else { return (image, 0) }
+    guard let masked = context.makeImage() else { return nil }
     return (masked, count)
 }
 
@@ -168,9 +188,15 @@ func captureWindow(_ params: [String: Any]) throws -> [String: Any] {
     configuration.capturesAudio = false
     configuration.captureResolution = .best
     let filter = SCContentFilter(desktopIndependentWindow: shareable)
+    // 先完成敏感控件扫描：无法确认遮罩完整性时直接拒绝捕获，绝不输出未遮罩画面。
+    let scan = collectSecureBoxes(root: window.element, windowFrame: window.frame)
+    guard scan.complete else {
+        throw RpcError(Rpc.notDispatched, scan.reason ?? "privacy_scan_incomplete")
+    }
     let rawImage = downscaled(try captureSync(filter: filter, configuration: configuration), maxLongEdge: maxLongEdge)
-    let secureBoxes = collectSecureBoxes(root: window.element, windowFrame: window.frame)
-    let (image, maskedCount) = maskSecureRegions(rawImage, boxes: secureBoxes, roi: roi)
+    guard let (image, maskedCount) = maskSecureRegions(rawImage, boxes: scan.boxes, roi: roi) else {
+        throw RpcError(Rpc.notDispatched, "privacy_mask_failed")
+    }
     guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
         throw RpcError(Rpc.notDispatched, "encode_failed")
     }

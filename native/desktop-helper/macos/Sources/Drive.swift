@@ -378,17 +378,75 @@ private func driveNotDispatched(_ reason: String) -> [String: Any] {
     ["state": "not_dispatched", "reason": reason]
 }
 
-/// 激活目标应用并等待成为前台（最多 300ms），避免键鼠误投到其他窗口。
-private func ensureFrontmost(pid: pid_t) -> Bool {
-    guard let app = runningApp(pid) else { return false }
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+/// 核对具体授权窗口是否处于焦点且目标点击点未被其他在屏窗口遮挡。
+/// 返回 nil 表示全部核验通过，否则返回具体拒绝原因。
+private func ensureTargetWindowFrontmost(_ window: WindowRef, screenPoint: CGPoint?) -> String? {
+    guard let app = runningApp(window.pid) else { return "window_changed" }
+    // 先尝试抬升授权窗口本身并激活目标应用。
+    _ = AXUIElementPerformAction(timed(window.element), kAXRaiseAction as CFString)
     _ = app.activate(options: [])
+
+    let appElement = AXUIElementCreateApplication(window.pid)
     let deadline = Date().addingTimeInterval(0.3)
+    var matchedTarget = false
+
     while Date() < deadline {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid {
+            // 优先核对 focusedWindow，取不到时退回 mainWindow；必须是授权窗口本身。
+            var focusedRef: CFTypeRef?
+            let gotFocused = AXUIElementCopyAttributeValue(timed(appElement), kAXFocusedWindowAttribute as CFString, &focusedRef) == .success
+            if !gotFocused || focusedRef == nil {
+                _ = AXUIElementCopyAttributeValue(timed(appElement), kAXMainWindowAttribute as CFString, &focusedRef)
+            }
+            if let raw = focusedRef, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                let focusedWindow = unsafeBitCast(raw, to: AXUIElement.self)
+                let sameElement = CFEqual(focusedWindow, window.element)
+                let focusedFrame = axFrame(focusedWindow) ?? .zero
+                let focusedTitle = axString(focusedWindow, kAXTitleAttribute) ?? ""
+                let sameId = windowNumber(focusedWindow, pid: window.pid, title: focusedTitle, frame: focusedFrame) == window.id
+                if sameElement || sameId {
+                    matchedTarget = true
+                    break
+                }
+            }
+        }
         Thread.sleep(forTimeInterval: 0.02)
     }
-    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    guard matchedTarget else { return "window_changed" }
+
+    // 检查窗口上是否挂有模态表单（AXSheet），避免键鼠误投到未确认弹窗。
+    if let sheet = axAttribute(window.element, "AXSheet"), CFGetTypeID(sheet) == AXUIElementGetTypeID() {
+        return "blocked_by_dialog"
+    }
+
+    // 对 click_point 额外核对屏幕 Z 序：点击点之前若有其他在屏窗口遮挡则拒绝派发。
+    if let point = screenPoint {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return "window_changed"
+        }
+        let hasRealWindowId = window.id < 1_000_000_000
+        var sawTarget = false
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer != 0 { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if alpha <= 0 { continue }
+            let number = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? -1
+            if number == window.id {
+                sawTarget = true
+                break
+            }
+            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+               let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+               bounds.contains(point) {
+                return "window_changed"
+            }
+        }
+        if hasRealWindowId && !sawTarget {
+            return "window_changed"
+        }
+    }
+    return nil
 }
 
 /// 执行真实键鼠动作：仅支持 click_point 与 press，受 InputGuard、窗口边界与敏感区域保护。
@@ -423,15 +481,17 @@ func executeDriveAction(window: WindowRef, action: [String: Any]) throws -> [Str
         guard x >= 0, y >= 0, x < window.frame.width, y < window.frame.height else {
             return driveNotDispatched("not_operable")
         }
-        let secureBoxes = collectSecureBoxes(root: window.element, windowFrame: window.frame)
+        let scan = collectSecureBoxes(root: window.element, windowFrame: window.frame)
+        guard scan.complete else { return driveNotDispatched("sensitive_target") }
         let localPt = CGPoint(x: x, y: y)
-        if secureBoxes.contains(where: { $0.contains(localPt) }) {
+        if scan.boxes.contains(where: { $0.contains(localPt) }) {
             return driveNotDispatched("sensitive_target")
         }
-        guard ensureFrontmost(pid: window.pid) else { return driveNotDispatched("window_changed") }
-        if InputGuard.shared.isDriveAborted { return driveNotDispatched("user_took_over") }
-
         let screenPoint = CGPoint(x: window.frame.minX + x, y: window.frame.minY + y)
+        if let reason = ensureTargetWindowFrontmost(window, screenPoint: screenPoint) {
+            return driveNotDispatched(reason)
+        }
+        if InputGuard.shared.isDriveAborted { return driveNotDispatched("user_took_over") }
         guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: screenPoint, mouseButton: .left),
               let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: screenPoint, mouseButton: .left) else {
             return driveNotDispatched("not_operable")
@@ -450,7 +510,9 @@ func executeDriveAction(window: WindowRef, action: [String: Any]) throws -> [Str
     guard let keyName = action["key"] as? String, let spec = parseKeySpec(keyName) else {
         return driveNotDispatched("unsupported_action")
     }
-    guard ensureFrontmost(pid: window.pid) else { return driveNotDispatched("window_changed") }
+    if let reason = ensureTargetWindowFrontmost(window, screenPoint: nil) {
+        return driveNotDispatched(reason)
+    }
     if InputGuard.shared.isDriveAborted { return driveNotDispatched("user_took_over") }
 
     for (modCode, modFlag) in spec.modifiers {

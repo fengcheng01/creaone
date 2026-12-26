@@ -54,37 +54,77 @@ pub(crate) fn window_scale(win: &Win) -> f64 {
     effective as f64 / 96.0
 }
 
+/// 将物理像素矩形相对窗口左上角换算为逻辑点坐标（96 DPI = 1.0），统一 UIA、截图与视觉定位坐标体系。
+pub(crate) fn phys_rect_to_logical_box(rect: RECT, origin: (i32, i32), scale: f64) -> Value {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale.max(0.25) } else { 1.0 };
+    let x = ((f64::from(rect.left - origin.0)) / safe_scale).round() as i64;
+    let y = ((f64::from(rect.top - origin.1)) / safe_scale).round() as i64;
+    let width = (((f64::from(rect.right - rect.left)) / safe_scale).round() as i64).max(1);
+    let height = (((f64::from(rect.bottom - rect.top)) / safe_scale).round() as i64).max(1);
+    json!({
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+    })
+}
+
+pub(crate) struct SecureScanResult {
+    pub(crate) rects: Vec<RECT>,
+    pub(crate) complete: bool,
+    pub(crate) reason: Option<&'static str>,
+}
+
 /// 收集目标窗口内所有密码框控件的物理屏幕坐标矩形，用于截图像素涂黑与键鼠避让。
-pub(crate) fn collect_secure_rects(ctx: &mut Ctx, win: &Win) -> Result<Vec<RECT>, RpcError> {
+/// 出现无法判定密码属性、敏感框不可测、深度截断或节点预算耗尽时标记 complete=false。
+pub(crate) fn collect_secure_rects(ctx: &mut Ctx, win: &Win) -> Result<SecureScanResult, RpcError> {
     let (root, _) = window_root(ctx, win)?;
     let (_, walker) = ctx.uia()?;
     let mut rects: Vec<RECT> = Vec::new();
+    let max_depth = 48usize;
+    let max_nodes = 4000usize;
+    let max_queue = max_nodes * 8;
     let mut queue: Vec<(IUIAutomationElement, usize)> =
-        children(walker, &root, 600).into_iter().map(|child| (child, 1)).collect();
+        children(walker, &root, max_queue + 1).into_iter().map(|child| (child, 1)).collect();
+    if queue.len() > max_queue {
+        return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_incomplete") });
+    }
     let mut cursor = 0usize;
-    let max_depth = 24usize;
-    let max_nodes = 600usize;
     while cursor < queue.len() && cursor < max_nodes {
         let (element, depth) = queue[cursor].clone();
         cursor += 1;
-        let is_password = unsafe { element.CurrentIsPassword() }
-            .map(|value| value.as_bool())
-            .unwrap_or(false);
+        let is_password = match unsafe { element.CurrentIsPassword() } {
+            Ok(value) => value.as_bool(),
+            Err(_) => {
+                return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_incomplete") });
+            }
+        };
         if is_password {
-            if let Ok(rect) = unsafe { element.CurrentBoundingRectangle() } {
-                if rect.right > rect.left && rect.bottom > rect.top {
+            match unsafe { element.CurrentBoundingRectangle() } {
+                Ok(rect) if rect.right > rect.left && rect.bottom > rect.top => {
                     rects.push(rect);
+                }
+                _ => {
+                    return Ok(SecureScanResult { rects, complete: false, reason: Some("secure_box_unmeasurable") });
                 }
             }
             continue;
         }
-        if depth < max_depth && queue.len() < max_nodes * 8 {
-            for child in children(walker, &element, max_nodes.saturating_mul(8).saturating_sub(queue.len())) {
+        let room = max_queue.saturating_sub(queue.len());
+        let next_children = children(walker, &element, room + 1);
+        if !next_children.is_empty() {
+            if depth >= max_depth || next_children.len() > room {
+                return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_incomplete") });
+            }
+            for child in next_children {
                 queue.push((child, depth + 1));
             }
         }
     }
-    Ok(rects)
+    if cursor < queue.len() {
+        return Ok(SecureScanResult { rects, complete: false, reason: Some("privacy_scan_incomplete") });
+    }
+    Ok(SecureScanResult { rects, complete: true, reason: None })
 }
 
 /// 捕获指定窗口或局部 ROI，涂黑敏感密码框后以 PNG Base64 返回。
@@ -97,8 +137,12 @@ pub(crate) fn capture_window(ctx: &mut Ctx, params: &Map<String, Value>) -> Resu
     if win.minimized || !win.on_screen {
         return Err(err(NOT_DISPATCHED, "window_changed"));
     }
-    // 必须具备 UI Automation 才能识别密码框并遮罩敏感区域，否则拒绝截图。
-    let secure_screen_rects = collect_secure_rects(ctx, &win)?;
+    // 必须具备 UI Automation 且完整扫描密码框后才允许截图，否则拒绝输出未遮罩画面。
+    let scan = collect_secure_rects(ctx, &win)?;
+    if !scan.complete {
+        return Err(err(NOT_DISPATCHED, scan.reason.unwrap_or("privacy_scan_incomplete")));
+    }
+    let secure_screen_rects = scan.rects;
 
     let phys_w = (win.rect.right - win.rect.left).max(0);
     let phys_h = (win.rect.bottom - win.rect.top).max(0);
@@ -344,4 +388,24 @@ fn base64_encode(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_box_scales_consistently_across_dpi() {
+        let b100 = phys_rect_to_logical_box(RECT { left: 100, top: 200, right: 260, bottom: 240 }, (100, 200), 1.0);
+        assert_eq!(b100, json!({ "x": 0, "y": 0, "width": 160, "height": 40 }));
+
+        let b125 = phys_rect_to_logical_box(RECT { left: 125, top: 250, right: 325, bottom: 300 }, (100, 200), 1.25);
+        assert_eq!(b125, json!({ "x": 20, "y": 40, "width": 160, "height": 40 }));
+
+        let b150 = phys_rect_to_logical_box(RECT { left: 150, top: 300, right: 450, bottom: 360 }, (120, 240), 1.5);
+        assert_eq!(b150, json!({ "x": 20, "y": 40, "width": 200, "height": 40 }));
+
+        let b_zero = phys_rect_to_logical_box(RECT { left: 10, top: 20, right: 10, bottom: 20 }, (0, 0), 0.0);
+        assert_eq!(b_zero, json!({ "x": 10, "y": 20, "width": 1, "height": 1 }));
+    }
 }

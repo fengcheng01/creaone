@@ -6,11 +6,11 @@ import { Snapshots } from '../src/storage/snapshots.ts';
 import { createDesktopRig } from '../test/fixtures/desktop-helper.mjs';
 
 /**
- * 全 Agent 兼容矩阵验收脚本：
- * 1. 验证统一的编排 MCP 通道（外部 Agent 共用入口）：工具发现、语义观察/直读/动作、
- *    图像投影默认关闭/授权开启与纯文本降级、令牌撤销；
- * 2. 枚举仓库登记的内置与外部 Agent，如实探测本机 CLI 安装情况；
- *    区分「离线通道已验证」与「真实 CLI 实机状态」，绝不伪造外部 CLI 实机通过。
+ * Agent 兼容矩阵验收脚本：
+ * 1. 先单独验证公共编排 MCP 通道的离线基线（工具发现、观察/直读、图片投影开关、令牌撤销）；
+ * 2. 枚举仓库登记的内置与外部 Agent，严格区分离线通道基线与各 Agent 真实实机状态：
+ *    默认模式绝不把共享通道离线测试冒充为某个外部 Agent 实机已通过。
+ * 3. 传入 --live（可配合 --agent <id>）时，执行本机已安装 CLI 的真实版本探测并输出实测结果。
  */
 const HARNESS_ENTRIES = [
   { id: 'native', label: 'Native（内置 Agent）', command: null, channel: '内置 agent-loop' },
@@ -27,15 +27,37 @@ const HARNESS_ENTRIES = [
   { id: 'zcode', label: 'ZCode', command: 'acp-extension-zcode', channel: '编排 MCP' },
 ];
 
-function detectExecutable(command) {
-  if (!command) return { installed: true, detail: '内置' };
+function parseArgs(argv) {
+  let live = false;
+  let agent = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--live') live = true;
+    if (argv[i] === '--agent' && argv[i + 1]) agent = argv[++i];
+  }
+  return { live, agent };
+}
+
+function detectExecutable(command, probeVersion) {
+  if (!command) return { installed: true, detail: '内置', version: 'builtin' };
   const locator = process.platform === 'win32' ? 'where' : 'which';
   try {
     const out = execFileSync(locator, [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     const first = out.split(/\r?\n/u)[0] ?? '';
-    return { installed: Boolean(first), detail: first || '已找到' };
+    if (!first) return { installed: false, detail: '未安装', version: null };
+    let version = null;
+    if (probeVersion) {
+      try {
+        const raw = execFileSync(first, ['--version'], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 4000,
+        }).trim();
+        version = (raw.split(/\r?\n/u)[0] ?? '').slice(0, 64) || 'unknown';
+      } catch {
+        version = '版本探测失败';
+      }
+    }
+    return { installed: true, detail: first, version };
   } catch {
-    return { installed: false, detail: '未安装' };
+    return { installed: false, detail: '未安装', version: null };
   }
 }
 
@@ -127,24 +149,40 @@ async function verifySharedMcpChannel() {
   }
 }
 
+const { live, agent } = parseArgs(process.argv.slice(2));
 const channel = await verifySharedMcpChannel();
-const rows = HARNESS_ENTRIES.map(entry => {
-  const probe = detectExecutable(entry.command);
-  const realStatus = !entry.command
-    ? '内置测试已覆盖（real 模型待对话验收）'
-    : probe.installed ? '已安装，待实机对话验证' : '未安装';
-  return { ...entry, installed: probe.installed, realStatus };
+const selected = agent ? HARNESS_ENTRIES.filter(entry => entry.id === agent) : HARNESS_ENTRIES;
+if (agent && selected.length === 0) {
+  console.error(`未知 Agent 标识：${agent}`);
+  process.exit(1);
+}
+
+const rows = selected.map(entry => {
+  const probe = detectExecutable(entry.command, live);
+  const cell = entry.id === 'native'
+    ? '内置测试已覆盖（待真实模型对话）'
+    : probe.installed ? '待实机验证' : '未安装';
+  const liveNote = !entry.command
+    ? '内置通道（real 模型待对话验收）'
+    : !probe.installed ? '未安装'
+      : live ? `CLI 已探测（${probe.version ?? 'unknown'}），待真实对话 MCP 验收`
+        : '已安装，未执行 --live 探测 / 待实机对话验证';
+  return { ...entry, installed: probe.installed, version: probe.version, cell, liveNote };
 });
 
 const lines = [
-  '## CreaOne Computer Use 全 Agent 兼容矩阵',
+  '## 公共编排 MCP 通道离线基线',
   '',
-  `- 共享编排 MCP 通道离线校验：${channel.ok ? `通过（已暴露 ${channel.toolCount} 个 desktop_* 工具，含权限/直读/图片开关/令牌撤销）` : '失败'}`,
+  `- 通道校验：${channel.ok ? `通过（已暴露 ${channel.toolCount} 个 desktop_* 工具，含授权确认/直读/图片开关/令牌撤销）` : '失败'}`,
+  '- 说明：以上仅代表公共编排 MCP 通道自身离线契约通过，**不代表各外部 Agent CLI 已完成实机对话验证**。',
+  '',
+  '## 各 Agent 兼容矩阵（实事求是口径）',
   '',
   '| Agent | 通道 | 本机 CLI | 工具发现 | 语义观察/直读/动作 | 图像或文本降级 | 取消/撤销 | 实机状态 |',
   '|---|---|---|---|---|---|---|---|',
 ];
 for (const row of rows) {
-  lines.push(`| ${row.label} | ${row.channel} | ${row.installed ? '已检测到' : '未安装'} | 离线已验 | 离线已验 | 离线已验 | 离线已验 | ${row.realStatus} |`);
+  const cliText = !row.command ? '内置' : row.installed ? (live && row.version ? `已安装 (${row.version})` : '已检测到') : '未安装';
+  lines.push(`| ${row.label} | ${row.channel} | ${cliText} | ${row.cell} | ${row.cell} | ${row.cell} | ${row.cell} | ${row.liveNote} |`);
 }
 console.log(lines.join('\n'));

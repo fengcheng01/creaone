@@ -31,7 +31,7 @@ func fnv1a(_ text: String) -> Int {
     return Int(hash & 0x7fffffff)
 }
 
-private func windowNumber(_ window: AXUIElement, pid: pid_t, title: String, frame: CGRect) -> Int {
+func windowNumber(_ window: AXUIElement, pid: pid_t, title: String, frame: CGRect) -> Int {
     var number: CGWindowID = 0
     if let getter = axWindowGetter, getter(window, &number) == .success, number != 0 { return Int(number) }
     // 派生标识从 10 亿起，避免与真实的 CGWindowID 混淆。
