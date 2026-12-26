@@ -258,6 +258,7 @@ async function fixture(t, configure = {}) {
     headers: {
       Authorization: 'Bearer ' + runtime.config.token,
       'Content-Type': 'application/json',
+      Connection: 'close',
     },
     body: JSON.stringify(body),
   })).json();
