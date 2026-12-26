@@ -40,7 +40,21 @@ async function until(read, predicate, timeout = 15000) {
   throw new Error('等待自由编排工作树状态超时');
 }
 
-async function fixture(t, write) {
+async function waitWithin(promise, label, timeoutMs = 30000) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`等待${label}超时`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fixture(t, write, cleanup) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-dag-worktree-')));
   const repo = join(home, 'repo');
   const data = join(home, 'data');
@@ -78,6 +92,7 @@ async function fixture(t, write) {
     store, orchestrator, publish() {}, assertCanStart() {},
   });
   t.after(async () => {
+    cleanup?.();
     dag.close();
     await orchestrator.close();
     store.close();
@@ -188,6 +203,9 @@ test('合并期间其他分支阻塞时保存补丁凭证，恢复后只处理�
       }
     }
     callbacks.emit('text_delta', { delta: '写入完成' });
+  }, () => {
+    releaseGateFailure.resolve();
+    releaseFirstMergeReceipt.resolve();
   });
   const originalMergeTask = f.orchestrator.mergeTask.bind(f.orchestrator);
   f.orchestrator.mergeTask = async (sessionId, taskId) => {
@@ -220,7 +238,7 @@ test('合并期间其他分支阻塞时保存补丁凭证，恢复后只处理�
     triggerSource: 'manual', triggerReason: '合并回执阻塞回归',
   });
 
-  await firstMergeApplied.promise;
+  await waitWithin(firstMergeApplied.promise, '首个合并任务落盘');
   const firstTask = f.store.agentTasks(f.session.id).find(task => task.role === 'A 写入');
   assert.equal(firstTask.status, 'merged');
   releaseGateFailure.resolve();
