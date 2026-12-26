@@ -7,7 +7,10 @@ import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Store } from '../src/storage/db.ts';
-import { captureTree, changedFiles, detectGitRepo, detectGitRepoAsync, GitCheckpoints } from '../src/storage/git-checkpoints.ts';
+import {
+  captureTree, changedFiles, detectGitRepo, detectGitRepoAsync, detectGitRepoStrictAsync,
+  GitCheckpoints, resolveGitRepoProbe,
+} from '../src/storage/git-checkpoints.ts';
 
 test('只读仓库定位在目录和 Git 标记变化后重新探测，失败结果不缓存', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-detect-cache-'));
@@ -113,6 +116,36 @@ test('同一目录的并发只读仓库探测共用一次 Git 子进程', { skip
     afterSecond: 2,
     afterInvalidate: 4,
   });
+});
+
+test('写入路径的仓库探测超时与异常必须显式失败，不能伪装成非 Git 工作区', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'creaone-git-probe-strict-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const canonical = realpathSync.native(root);
+
+  assert.equal(resolveGitRepoProbe(root, { status: 0, stdout: canonical + '\n', stderr: '' }), canonical);
+  assert.equal(resolveGitRepoProbe(root, { status: 128, stdout: '', stderr: 'fatal: not a git repository' }), null);
+  assert.throws(
+    () => resolveGitRepoProbe(root, {
+      status: null, stdout: '', stderr: '',
+      error: Object.assign(new Error('probe timeout'), { code: 'ETIMEDOUT', killed: true }),
+    }),
+    error => error.code === 50001 && /Git 仓库探测失败（操作超时）/u.test(error.message),
+  );
+  assert.throws(
+    () => resolveGitRepoProbe(root, { status: 1, stdout: '', stderr: 'fatal: probe failed' }),
+    error => error.code === 50001 && /Git 仓库探测失败（退出码 1）/u.test(error.message),
+  );
+  assert.throws(
+    () => resolveGitRepoProbe(root, { status: 128, stdout: '', stderr: 'fatal: detected dubious ownership' }),
+    error => error.code === 50001 && /Git 仓库探测失败（退出码 128）/u.test(error.message),
+  );
+  assert.equal(await detectGitRepoStrictAsync(root), null);
+
+  await assert.rejects(
+    captureTree(join(root, 'missing'), join(root, 'missing'), { fromCurrentIndex: true }),
+    error => error.code === 50001 && /Git 检查点操作失败/u.test(error.message),
+  );
 });
 
 test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复并清理 ref', async t => {

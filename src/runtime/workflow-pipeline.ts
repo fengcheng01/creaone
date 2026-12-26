@@ -758,7 +758,19 @@ function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound, previous?
   }
   const roles = fixTargetsForIssues(graph, run.mode, issues);
   if (!roles || (graph?.execution && !roles.length)) return { end: { status: 'halted', haltReason: 'route_blocked' } };
-  if (run.round >= run.maxRounds) return { end: { status: 'halted', haltReason: 'max_rounds_exceeded' } };
+  if (run.round >= run.maxRounds) {
+    const detail = issues.slice(0, 4)
+      .map(item => item.summary.replace(/\s+/gu, ' ').trim())
+      .filter(Boolean)
+      .join('；')
+      .slice(0, 1_000);
+    return {
+      end: {
+        status: 'halted', haltReason: 'max_rounds_exceeded',
+        ...(detail && { errorMessage: '已达到审测轮次上限，仍需处理：' + detail }),
+      },
+    };
+  }
   return { roles };
 }
 

@@ -14,6 +14,7 @@ import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { createValidationGrants, validationGrantCommand } from '../src/runtime/validation-grant.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { detectGitRepo } from '../src/storage/git-checkpoints.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
@@ -226,6 +227,46 @@ test('不同会话直接写入同一非 Git 工作区时串行执行，写前采
   assert.deepEqual(done.flat().map(task => task.status), ['completed', 'completed'],
     done.flat().map(task => task.errorMessage).join('；'));
   assert.equal(peak, 1);
+});
+
+test('写入阶段 Git 探测或起始快照失败会明确失败，不伪装成空改动', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-write-git-failure-'));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '写入失败', kind: 'coding', rootPath: realpathSync.native(root) });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  let adapterRuns = 0;
+  let probes = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    detectWorkingTreeRepo: async () => {
+      probes += 1;
+      if (probes === 1) throw new ApiError(50001, 'Git 仓库探测失败（操作超时）');
+      rmSync(join(root, '.git'), { recursive: true, force: true });
+      return realpathSync.native(root);
+    },
+    registry: { get: () => ({ async run() { adapterRuns += 1; } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const wait = async turnId => {
+    const context = { sessionId, turnId, masterHarness: 'codex', depth: 0, captureWorkspaceDiff: true };
+    const task = engine.dispatchTask(context, {
+      workerHarness: 'codex', role: 'frontend', taskPrompt: '写入文件', mode: 'workspace_write', useWorktree: false,
+    });
+    const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+    return done;
+  };
+
+  const failedProbe = await wait('probe-failure');
+  assert.equal(failedProbe.status, 'failed');
+  assert.match(failedProbe.errorMessage ?? '', /Git 仓库探测失败（操作超时）/u);
+  const failedSnapshot = await wait('snapshot-failure');
+  assert.equal(failedSnapshot.status, 'failed');
+  assert.match(failedSnapshot.errorMessage ?? '', /Git 检查点操作失败/u);
+  assert.equal(adapterRuns, 0);
 });
 
 test('Worker 工具轨迹保存真实操作类型与脱敏失败摘要', async t => {

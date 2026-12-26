@@ -22,7 +22,9 @@ import { classifyWorkflowToolOperation } from '../../common/workflow-review.ts';
 import { publicAgentTask } from '../storage/db.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store, StoredAgentTask } from '../storage/db.ts';
-import { captureTree, changedFiles, detectGitRepo, entries, git } from '../storage/git-checkpoints.ts';
+import {
+  captureTree, changedFiles, detectGitRepo, detectGitRepoStrictAsync, entries, git,
+} from '../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
@@ -173,6 +175,8 @@ interface Options {
   withRepoLock<T>(sessionId: string, repo: string, callback: () => Promise<T>): Promise<T>;
   /** 获取直接写入工作区的互斥权；隔离工作树无需调用。 */
   acquireWorkspaceLock?(sessionId: string, rootPath: string, taskId: string, signal: AbortSignal): Promise<() => void>;
+  /** 写入阶段定位 Git 根目录；默认使用严格异步探测，测试可注入以验证失败不会被降级为无改动。 */
+  detectWorkingTreeRepo?(root: string | null, signal?: AbortSignal): Promise<string | null>;
 }
 
 type RunningTrace = { entry: WorkflowTraceEntry; tick: number };
@@ -774,8 +778,8 @@ export class OrchestratorEngine {
         work.validationGrants = bindValidationGrantsToRoot(work.validationGrants, cwd);
       }
       const repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
-        ? detectGitRepo(cwd) : null;
-      const before = repo && await captureTree(repo, cwd, { fromCurrentIndex: true }).catch(() => null);
+        ? await (this.options.detectWorkingTreeRepo ?? detectGitRepoStrictAsync)(cwd, signal) : null;
+      const before = repo ? await captureTree(repo, cwd, { fromCurrentIndex: true }) : null;
       signal.throwIfAborted();
       this.options.onTaskRunning?.(publicAgentTask(work.task));
       trace?.finishInput('ok', isolated ? '已挂载隔离工作树' : '已准备工作目录');
@@ -1085,7 +1089,7 @@ export class OrchestratorEngine {
       }
       const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : repo && before
         ? await captureTree(repo, cwd, { fromCurrentIndex: true }).then(after =>
-          changedFiles(repo, before, after, '二进制文件内容未预览')).catch(() => []) : [];
+          changedFiles(repo, before, after, '二进制文件内容未预览')) : [];
       signal.throwIfAborted();
       // Worker 收尾时冻结最终内容摘要并补进每条验证结果；与测试启动前的摘要不一致即视为验证已过期。
       if (work.validationResults.length) {

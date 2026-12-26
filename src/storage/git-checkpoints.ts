@@ -17,7 +17,19 @@ const previewLimit = 16_000;
 const defaultPreviewBudgetMs = 10_000;
 const previewOmitted = '变更文件较多，已省略差异预览';
 const conflict = () => new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？');
-const gitFailure = () => new ApiError(50001, 'Git 检查点操作失败，请检查仓库状态和 Git 配置');
+function gitFailure(error?: unknown, operation = 'Git 检查点操作') {
+  let detail = '';
+  if (error !== undefined) {
+    const record = error && typeof error === 'object'
+      ? error as { code?: unknown; killed?: unknown; signal?: unknown } : {};
+    if (record.code === 'ETIMEDOUT' || record.killed === true) detail = '（操作超时）';
+    else if (typeof record.code === 'number') detail = '（退出码 ' + record.code + '）';
+    else if (typeof record.code === 'string' && record.code) detail = '（' + record.code + '）';
+    else if (typeof record.signal === 'string' && record.signal) detail = '（被 ' + record.signal + ' 中止）';
+    else detail = '（子进程异常）';
+  }
+  return new ApiError(50001, operation + '失败' + detail + '，请检查仓库状态、Git 配置和文件占用后重试');
+}
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
 let gitExecutable: string | undefined;
 const findGit = () => gitExecutable ??= resolveCliExecutable('git') ?? undefined;
@@ -41,16 +53,80 @@ function repositoryCacheKey(root: string) {
   }
 }
 
-export function detectGitRepo(root: string | null): string | null {
-  const executable = root && findGit();
-  if (!root || !executable) return null;
-  const result = spawnSync(executable, gitArgs(['rev-parse', '--show-toplevel']), {
-    cwd: root, env: gitEnv, encoding: 'utf8', timeout: 3000, windowsHide: true,
-  });
-  if (result.status !== 0) return null;
+export type GitRepoProbeResult = {
+  status: number | null;
+  stdout?: string | Buffer;
+  stderr?: string | Buffer;
+  error?: unknown;
+};
+
+/**
+ * 写入链路使用严格探测：只有确认不在 Git 工作区时才返回 null，
+ * 超时、子进程异常或无法规范化仓库路径必须显式失败，不能伪装成“无改动”。
+ */
+export function resolveGitRepoProbe(root: string | null, result: GitRepoProbeResult): string | null {
+  if (!root) return null;
+  if (result.error !== undefined) throw gitFailure(result.error, 'Git 仓库探测');
+  if (result.status !== 0) {
+    const stderr = String(result.stderr ?? '');
+    if (result.status === 128 &&
+        /not a git repository|must be run in a work tree|not a git work tree/iu.test(stderr)) return null;
+    throw gitFailure(result.status === null ? undefined : { code: result.status }, 'Git 仓库探测');
+  }
   try {
-    const repo = realpathSync.native(result.stdout.replace(/\r?\n$/u, ''));
+    const repo = realpathSync.native(String(result.stdout ?? '').replace(/\r?\n$/u, ''));
     return within(repo, repositoryCacheKey(root)) ? repo : null;
+  } catch (error) {
+    throw gitFailure(error, 'Git 仓库探测');
+  }
+}
+
+export function detectGitRepoStrict(root: string | null): string | null {
+  if (!root) return null;
+  const executable = findGit();
+  if (!executable) throw gitFailure({ code: 'ENOENT' }, 'Git 仓库探测');
+  const result = spawnSync(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+    cwd: root, env: { ...gitEnv, LC_ALL: 'C', LANG: 'C' }, encoding: 'utf8', timeout: 3000, windowsHide: true,
+  });
+  return resolveGitRepoProbe(root, result);
+}
+
+function numericProcessExitCode(error: unknown) {
+  if (!error || typeof error !== 'object') return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'number' ? code : null;
+}
+
+export function detectGitRepoStrictAsync(root: string | null, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  if (!root) return Promise.resolve(null);
+  const executable = findGit();
+  if (!executable) return Promise.reject(gitFailure({ code: 'ENOENT' }, 'Git 仓库探测'));
+  return new Promise((resolveProbe, rejectProbe) => {
+    execFile(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+      cwd: root, env: { ...gitEnv, LC_ALL: 'C', LANG: 'C' },
+      encoding: 'utf8', timeout: 10_000, windowsHide: true, ...(signal && { signal }),
+    }, (error, stdout, stderr) => {
+      if (signal?.aborted) {
+        rejectProbe(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      try {
+        const exitCode = numericProcessExitCode(error);
+        resolveProbe(resolveGitRepoProbe(root, {
+          status: error ? exitCode : 0, stdout, stderr,
+          ...(!exitCode && error && { error }),
+        }));
+      } catch (failure) {
+        rejectProbe(failure);
+      }
+    });
+  });
+}
+
+export function detectGitRepo(root: string | null): string | null {
+  try {
+    return detectGitRepoStrict(root);
   } catch {
     return null;
   }
@@ -146,7 +222,7 @@ export function git(cwd: string, args: string[], options: {
     }, (error, stdout) => {
       if (!error || (options.preview && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) resolve(stdout);
       else if (options.allowFailure && typeof error.code === 'number') resolve(Buffer.alloc(0));
-      else reject(gitFailure());
+      else reject(gitFailure(error));
     });
     child.stdin?.on('error', () => {});
     child.stdin?.end(options.input);
@@ -170,6 +246,9 @@ export async function captureTree(repo: string, scope: string, {
 }: { fromCurrentIndex?: boolean; includeFiles?: string[] } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-index-'));
   const options = { index: join(directory, 'index') };
+  let failure: unknown;
+  let failureOperation = 'Git 工作区快照';
+  let tree: string | undefined;
   try {
     if (fromCurrentIndex) {
       // 保留已暂存文件的跟踪状态，随后用磁盘上的最新内容更新临时索引。
@@ -193,10 +272,20 @@ export async function captureTree(repo: string, scope: string, {
         ...options, input: Buffer.from(includeFiles.join('\0') + '\0'),
       });
     }
-    return (await git(repo, ['write-tree'], options)).toString('utf8').trim();
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
+    tree = (await git(repo, ['write-tree'], options)).toString('utf8').trim();
+  } catch (error) {
+    failure = error;
   }
+  try {
+    rmSync(directory, { recursive: true, force: true });
+  } catch (error) {
+    if (failure === undefined) {
+      failure = error;
+      failureOperation = 'Git 临时索引清理';
+    }
+  }
+  if (failure !== undefined) throw failure instanceof ApiError ? failure : gitFailure(failure, failureOperation);
+  return tree!;
 }
 
 type Entry = { mode: string; hash: string };

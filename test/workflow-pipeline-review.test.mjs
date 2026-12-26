@@ -942,6 +942,7 @@ test('必要实现角色失败后，综合审测通过也不能直接交付', { 
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'halted');
   assert.equal(done.haltReason, 'max_rounds_exceeded');
+  assert.match(done.errorMessage ?? '', /已达到审测轮次上限.*实现阶段未完成/u);
   assert.match(done.finalReportMd, /未完成|必要角色/u);
   assert.ok(done.reviews.at(-1).issues.some(item => item.owner === 'frontend' && /实现阶段未完成/u.test(item.summary)));
 });
