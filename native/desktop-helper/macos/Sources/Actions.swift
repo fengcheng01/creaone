@@ -88,7 +88,7 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
 
     case "set_value":
         guard let value = action["value"] as? String else { throw RpcError(Rpc.invalidRequest, "missing_value") }
-        if axString(target, kAXRoleAttribute) == "AXSecureTextField" { return notDispatched("sensitive_target") }
+        if isSecureElement(target) { return notDispatched("sensitive_target") }
         let result = AXUIElementSetAttributeValue(timed(target), kAXValueAttribute as CFString, value as CFTypeRef)
         if result != .success { throw rpcError(result, "set_value_failed") }
         return withState(axString(target, kAXValueAttribute) == value ? "verified" : "dispatched", after)

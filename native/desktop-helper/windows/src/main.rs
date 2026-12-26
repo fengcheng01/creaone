@@ -832,13 +832,29 @@ fn row_json(values: Vec<String>) -> Value {
     json!({ "id": null, "index": null, "values": values })
 }
 
-/// 页键只用来发现「翻页后内容没有变化」：由行数与首末行的显示值算出，不含位置信息。
+/// 页键只用来发现「翻页后内容没有变化」：对整页全部行与全部单元格做 64 位流式 FNV-1a 散列，
+/// 避免仅取首末行导致中间行不同的页面碰撞出相同页键。
 fn content_key(rows: &[Value]) -> String {
-    let line = |row: &Value| {
-        row.get("values").and_then(Value::as_array).map(|cells| cells.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\u{1F}")).unwrap_or_default()
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+    let prime: u64 = 1_099_511_628_211;
+    let mut feed = |byte: u8| {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(prime);
     };
-    let edge = |index: usize| rows.get(index).map(line).unwrap_or_default();
-    format!("{}:{}:{}", rows.len(), fnv1a(&edge(0)), fnv1a(&edge(rows.len().saturating_sub(1))))
+    for row in rows {
+        if let Some(cells) = row.get("values").and_then(Value::as_array) {
+            for cell in cells {
+                if let Some(text) = cell.as_str() {
+                    for byte in text.bytes() {
+                        feed(byte);
+                    }
+                }
+                feed(0x1f);
+            }
+        }
+        feed(0x1e);
+    }
+    format!("{}:{hash:x}", rows.len())
 }
 
 /// 滚动条给出的末尾依据。只有 UI Automation 明确报告「这个方向不能滚动」或「已经滚到底」才算有依据。

@@ -74,6 +74,7 @@ interface ReadSnapshot {
   text?: string;
   /** null 表示 helper 无法确认正文是否全部暴露。 */
   textTotalChars?: number | null;
+  textByteTruncated?: boolean;
   redactions: DesktopRedaction[];
   dataVersion: string | null;
   capturedAt: string;
@@ -101,6 +102,8 @@ interface SessionContext {
   error: string | null;
   handoff?: Handoff;
   approvalAbort: AbortController;
+  /** 正在等待审批卡的轮次，确保 stop/settleTurn 能同步中断而不误杀其他轮次。 */
+  pendingApprovalTurnId?: string;
   /** 已经交给应用或结果未知的动作指纹；同一动作在显式重试前不再发出。 */
   unreplayed: Map<string, { at: number; state: 'dispatched' | 'unknown' }>;
   reads: Map<string, ReadSnapshot>;
@@ -161,6 +164,20 @@ function requestWritten(error: unknown): boolean {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : desktopError('driver_unavailable').message;
+}
+
+/** 按完整 Unicode 字符边界按 UTF-8 字节预算截断文本。 */
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false };
+  let used = 0;
+  let result = '';
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size > maxBytes) return { text: result, truncated: true };
+    used += size;
+    result += ch;
+  }
+  return { text: result, truncated: false };
 }
 
 export interface DesktopControlOptions {
@@ -455,13 +472,24 @@ export class DesktopControlManager {
     }
   }
 
-  /** 释放某个会话的租约：冻结派发、取消待审批，等待 helper 确认后才能释放。 */
-  private async releaseLease(context: SessionContext, reason: Blocking, message: string): Promise<void> {
+  /** 同步中断当前会话的待审批、待交接、截图帧与派发：不等待 context.queue，避免停止死锁。 */
+  private interruptSession(context: SessionContext): void {
     context.approvalAbort.abort();
     context.approvalAbort = new AbortController();
+    context.pendingApprovalTurnId = undefined;
     context.handoff?.finish('cancel');
     this.frames.releaseSession(context.sessionId);
-    if (!this.lock.beginStop()) {
+    if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
+      this.lock.beginStop();
+    }
+  }
+
+  /** 释放某个会话的租约：冻结派发、取消待审批，等待 helper 确认后才能释放。 */
+  private async releaseLease(context: SessionContext, reason: Blocking, message: string): Promise<void> {
+    this.interruptSession(context);
+    const alreadyStopping = this.lock.phaseState === 'stopping' &&
+      this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '');
+    if (!alreadyStopping && !this.lock.beginStop()) {
       if (this.lock.quarantined) this.setPhase(context, 'quarantined', 'lease_quarantined', message);
       return;
     }
@@ -469,26 +497,30 @@ export class DesktopControlManager {
     await this.barrier();
   }
 
-  /** 轮次结束、取消、Agent 切换或令牌撤销时调用：先冻结旧租约并取消待执行动作。 */
+  /** 轮次结束、取消、Agent 切换或令牌撤销时调用：立即冻结旧租约并取消待审批/待执行动作。 */
   settleTurn(sessionId: string, turnId: string): Promise<void> {
     const context = this.contexts.get(sessionId);
     if (!context) return Promise.resolve();
-    if (context.binding?.turnId !== turnId) {
-      context.approvalAbort.abort();
-      context.approvalAbort = new AbortController();
-      context.handoff?.finish('cancel');
+    const hasBinding = context.binding?.turnId === turnId;
+    const hasPending = context.pendingApprovalTurnId === turnId;
+    const hasHandoff = context.handoff?.turnId === turnId;
+    if (!hasBinding) {
+      if (hasPending || hasHandoff) this.interruptSession(context);
       return Promise.resolve();
     }
+    // 先同步中止待审批并冻结派发，再排入队列等待停机屏障收尾。
+    this.interruptSession(context);
     return this.run(sessionId, async current => {
       if (current.binding?.turnId !== turnId) return;
       await this.releaseLease(current, 'not_bound', '');
     }).catch(() => {});
   }
 
-  /** 会话删除：撤销授权、释放帧并停止交互。 */
+  /** 会话删除：立即中断待审批，再撤销授权、释放帧并停止交互。 */
   releaseSession(sessionId: string): Promise<void> {
     const context = this.contexts.get(sessionId);
     if (!context) return Promise.resolve();
+    this.interruptSession(context);
     return this.run(sessionId, async current => {
       await this.releaseLease(current, 'not_bound', '');
     }).then(() => {
@@ -497,33 +529,45 @@ export class DesktopControlManager {
     }).catch(() => { this.contexts.delete(sessionId); });
   }
 
-  /** 用户主动停止当前电脑操作：冻结派发并进入停机屏障，不关闭用户的应用。 */
+  /** 用户主动停止当前电脑操作：立即中断待审批并冻结派发，再进入停机屏障，不关闭用户的应用。 */
   stop(scope: DesktopScope, reason?: string): Promise<DesktopPublicState> {
     this.guard(scope);
-    return this.run(scope.sessionId, async context => {
-      await this.releaseLease(context, 'not_bound', reason ? '用户已停止电脑操作' : '');
+    const context = this.contexts.get(scope.sessionId);
+    if (context) this.interruptSession(context);
+    return this.run(scope.sessionId, async current => {
+      await this.releaseLease(current, 'not_bound', reason ? '用户已停止电脑操作' : '');
       return this.publicState(scope.sessionId);
     });
   }
 
-  /** 设置页按会话停止：只停该会话正在进行的电脑操作；这是用户的直接操作，不需要轮次身份。 */
+  /** 设置页按会话停止：立即中断待审批并停掉该会话操作；这是用户的直接操作，不需要轮次身份。 */
   stopSession(sessionId: string, reason: string): Promise<DesktopPublicState> {
     const context = this.contexts.get(sessionId);
     if (!context) return Promise.resolve(this.publicState(sessionId));
+    this.interruptSession(context);
     return this.run(sessionId, async current => {
       await this.releaseLease(current, 'not_bound', reason);
       return this.publicState(sessionId);
     });
   }
 
-  /** 设置页的停止入口：停止任意会话正在进行的电脑操作。 */
+  /** 设置页的停止入口：先同步中断所有待审批，再逐个完成停机屏障。 */
   async stopAll(reason: string): Promise<{ stopped: number }> {
     let stopped = 0;
+    const targets: SessionContext[] = [];
     for (const context of [...this.contexts.values()]) {
+      const hasPending = Boolean(context.pendingApprovalTurnId || context.handoff);
+      const hasLease = this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '');
+      if (hasPending || hasLease) {
+        this.interruptSession(context);
+        targets.push(context);
+      }
+    }
+    for (const context of targets) {
       if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
         await this.releaseLease(context, 'not_bound', reason).catch(() => {});
-        stopped += 1;
       }
+      stopped += 1;
     }
     if (stopped === 0 && this.lock.phaseState === 'active') {
       this.lock.beginStop();
@@ -621,7 +665,9 @@ export class DesktopControlManager {
     const session = this.store.session(scope.sessionId);
     const fingerprint = operationFingerprint(request.toolName, request.commandOrPath);
     if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) throw desktopError('approval_denied');
-    const signal = AbortSignal.any([scope.signal, context.approvalAbort.signal]);
+    const approvalSignal = context.approvalAbort.signal;
+    const signal = AbortSignal.any([scope.signal, approvalSignal]);
+    context.pendingApprovalTurnId = scope.turnId;
     const waiting = this.gate.wait({
       sessionId: session.id, turnId: scope.turnId, workspaceId: session.workspaceId,
       callId: randomUUID(), toolName: request.toolName, riskLevel: 'L3', commandOrPath: request.commandOrPath,
@@ -632,7 +678,15 @@ export class DesktopControlManager {
     }, signal, { rejectOnTimeout: true });
     // 审批卡确实弹出过（而不是被自动放行）且用户拒绝时，登记到同轮拒绝事实。
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
-    const approved = await waiting;
+    let approved: boolean;
+    try {
+      approved = await waiting;
+    } catch (error) {
+      if (approvalSignal.aborted || scope.signal.aborted) throw desktopError('cancelled');
+      throw error;
+    } finally {
+      if (context.pendingApprovalTurnId === scope.turnId) context.pendingApprovalTurnId = undefined;
+    }
     if (shown && !approved) this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, fingerprint);
     if (!approved) throw desktopError('approval_denied');
     scope.signal.throwIfAborted();
@@ -644,15 +698,25 @@ export class DesktopControlManager {
     const commandOrPath = '电脑操作 · 翻页读取';
     const fingerprint = operationFingerprint('desktop_read', commandOrPath);
     if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) throw desktopError('approval_denied');
+    const approvalSignal = context.approvalAbort.signal;
+    context.pendingApprovalTurnId = scope.turnId;
     const waiting = this.gate.wait({
       sessionId: session.id, turnId: scope.turnId, workspaceId: session.workspaceId,
       callId: randomUUID(), toolName: 'desktop_read', riskLevel: 'L3', commandOrPath,
       permissionMode: 'standard', requireApproval: true, guardrail: 'force_confirm', allowSession: false,
       guardrailReason: '翻页会改变界面滚动状态，需要确认',
       approvalTitle: '允许电脑操作翻页读取？', approvalDetail: '将在已授权的窗口内滚动或翻页以继续读取；不点击、不提交任何内容。',
-    }, AbortSignal.any([scope.signal, context.approvalAbort.signal]), { rejectOnTimeout: true });
+    }, AbortSignal.any([scope.signal, approvalSignal]), { rejectOnTimeout: true });
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
-    const approved = await waiting;
+    let approved: boolean;
+    try {
+      approved = await waiting;
+    } catch (error) {
+      if (approvalSignal.aborted || scope.signal.aborted) throw desktopError('cancelled');
+      throw error;
+    } finally {
+      if (context.pendingApprovalTurnId === scope.turnId) context.pendingApprovalTurnId = undefined;
+    }
     if (shown && !approved) {
       this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, fingerprint);
     }
@@ -994,9 +1058,11 @@ export class DesktopControlManager {
     const maxChars = input.maxChars ?? defaultTextChars;
     const page = characters.slice(offset, offset + maxChars).join('');
     // 正文总量由 helper 给出；收集子文本而无法确认时为 null，这时只能声明未知。
+    // 若触发 UTF-8 字节预算截断，明确标记 partial 与 byte_budget。
     const total = snapshot.textTotalChars === undefined ? characters.length : snapshot.textTotalChars;
-    const complete = total !== null && total <= characters.length;
-    const unknown = total === null;
+    const byteTruncated = snapshot.textByteTruncated === true;
+    const complete = !byteTruncated && total !== null && total <= characters.length;
+    const unknown = !byteTruncated && total === null;
     const base: DesktopReadResult = {
       sourceType: 'semantic', snapshotId: snapshot.id, capturedAt: snapshot.capturedAt, dataVersion: snapshot.dataVersion,
       mode: 'text', headers: null, rows: [], rowsRead: 0, rowsTotal: 0, visibleRange: null, expectedTotal: null,
@@ -1074,8 +1140,10 @@ export class DesktopControlManager {
             driverGeneration: info.driverGeneration,
           };
           if (input.mode === 'text') {
-            snapshot.text = page.text ?? '';
-            snapshot.textTotalChars = page.textTotalChars === undefined ? snapshot.text.length : page.textTotalChars;
+            const clipped = truncateUtf8(page.text ?? '', COMPUTER_USE_LIMITS.read.maxBytes);
+            snapshot.text = clipped.text;
+            snapshot.textByteTruncated = clipped.truncated || page.truncatedReason === 'byte_limit' || page.completeness === 'partial';
+            snapshot.textTotalChars = page.textTotalChars === undefined ? (page.text ?? '').length : page.textTotalChars;
             this.rememberSnapshot(context, snapshot);
             return this.textResult(snapshot, input, 0);
           }

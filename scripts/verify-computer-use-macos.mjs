@@ -126,10 +126,10 @@ async function main() {
   const listedAt = performance.now();
   for (let attempt = 0; attempt < 50 && !target; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve, 100));
-    listing = await manager.listTargets(scope);
+    listing = await manager.listTargets(scope, { appId: 'com.creaone.desktoptest' });
     target = listing.targets.find(item => item.appId === 'com.creaone.desktoptest');
   }
-  if (!target?.windows.length) {
+  if (!target?.windows?.length) {
     // 进程被系统授予了辅助功能信任，但拿到的辅助功能树是降级的（窗口被替换为应用元素）：
     // helper 如实不列出占位窗口。需要从已授权的终端或签名后的 CreaOne.app 重新运行本脚本。
     console.error('当前进程环境拿到的辅助功能树是降级的：测试应用没有可授权的真实窗口。');
@@ -208,17 +208,28 @@ async function main() {
   assert.equal(latest.elements.find(element => element.name === '状态').value, '已保存 1 次', '按钮效果通过重新观察核实');
 
   const waited = await step('状态断言 window/wait', () => manager.wait(scope, {
-    windowBindingId: binding, exists: { name: '自动保存' }, checked: true,
+    windowBindingId: binding,
+    condition: { elementId: latest.elements.find(element => element.name === '自动保存').elementId, checked: true, timeoutMs: 3000 },
   }));
   assert.equal(waited.matched, true);
-  latest = waited.observation;
+  assert.ok(waited.observationId);
+  latest = await manager.observe(scope, { windowBindingId: binding });
+
+  const existsWait = await step('存在断言 window/wait', () => manager.wait(scope, {
+    windowBindingId: binding,
+    condition: { exists: { name: '保存' }, timeoutMs: 3000 },
+  }));
+  assert.equal(existsWait.matched, true);
+  assert.ok(existsWait.observationId);
+  latest = await manager.observe(scope, { windowBindingId: binding });
 
   const shot = await step('按需截图 window/capture', () => manager.screenshot(scope, { windowBindingId: binding }));
   const frame = manager.projectFrame(scope, shot.screenshotId, 'session');
   assert.equal(frame.bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', '返回合法 PNG');
   assert.ok(shot.width > 1 && shot.height > 1, `截图像素尺寸 ${shot.width}x${shot.height}`);
   assert.ok(frame.bytes.length < 6 * 1024 * 1024);
-  console.log(`截图 ${shot.width}x${shot.height}，窗口 ${shot.window.width}x${shot.window.height}，比例 ${shot.window.scale}，${frame.bytes.length} 字节`);
+  assert.ok(shot.redactions?.includes('image_region'), '包含密码框的截图必须上报像素遮罩 redactions');
+  console.log(`截图 ${shot.width}x${shot.height}，窗口 ${shot.window.width}x${shot.window.height}，比例 ${shot.window.scale}，${frame.bytes.length} 字节，遮罩 ${JSON.stringify(shot.redactions ?? [])}`);
 
   const refused = await act('只读窗口核对 window/verify', { actionId: 'noop', kind: 'focus', elementId: latest.elements.find(element => element.name === '标题').elementId, purpose: '聚焦标题' });
   assert.ok(['verified', 'dispatched'].includes(refused.receipts[0].state));

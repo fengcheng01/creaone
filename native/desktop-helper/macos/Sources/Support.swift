@@ -184,9 +184,19 @@ func runningApp(_ pid: pid_t) -> NSRunningApplication? {
 
 // ---------- 角色映射 ----------
 
+/// 敏感输入框识别：macOS AppKit NSSecureTextField 的 role 常为 AXTextField，真正的安全标志在 subrole。
+func isSecureRole(role: String?, subrole: String?) -> Bool {
+    role == "AXSecureTextField" || subrole == "AXSecureTextField" || subrole == "AXSecureTextFieldSubrole"
+}
+
+func isSecureElement(_ element: AXUIElement) -> Bool {
+    isSecureRole(role: axString(element, kAXRoleAttribute), subrole: axString(element, kAXSubroleAttribute))
+}
+
 /// 把 macOS AX 角色映射到跨平台统一角色；父级角色用于区分标签页、树形条目等依赖上下文的角色。
 func mapRole(role: String?, subrole: String?, parentRole: String?) -> String {
     guard let role = role else { return "unknown" }
+    if isSecureRole(role: role, subrole: subrole) { return "secure_text_field" }
     switch role {
     case "AXButton": return "button"
     case "AXCheckBox": return "checkbox"

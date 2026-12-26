@@ -126,3 +126,28 @@ test('分页未结束、行数与页数预算用尽时只能声明部分，并�
   const missing = mergeReadPage(newReadState('table'), page([row(0, ['a'])], { expectedTotal: 5, endReached: true }), limits);
   assert.deepEqual(readCompleteness(missing), { completeness: 'partial', truncatedReason: 'unsupported_virtualized' });
 });
+
+test('首行、末行与行数相同但中间记录不同时，即使 pageKey 碰撞也不得误判为重复页', () => {
+  const first = mergeReadPage(newReadState('table'), page([
+    row(null, ['A']), row(null, ['M1']), row(null, ['Z']),
+  ], { pageKey: '3:collision', visibleRange: null }), limits);
+  const second = mergeReadPage(first, page([
+    row(null, ['A']), row(null, ['M2']), row(null, ['Z']),
+  ], { pageKey: '3:collision', visibleRange: null }), limits);
+  assert.equal(second.stopped, undefined, '中间记录不同，绝不能误判 repeated_page');
+  assert.deepEqual(second.rows, [['A'], ['M1'], ['Z'], ['A'], ['M2'], ['Z']]);
+  assert.equal(second.pagesRead, 2);
+});
+
+test('中文多字节表格超出 256KiB UTF-8 字节预算时准确截断并标为 partial/byte_budget', () => {
+  // 每行 1,000 个中文字符 = 3,000 字节；100 行 = 300,000 字节（超过 256KiB = 262,144 字节）。
+  const cell = '财'.repeat(1000);
+  const rows = Array.from({ length: 100 }, (_, index) => row(index, [cell]));
+  const state = mergeReadPage(newReadState('table'), page(rows, { expectedTotal: 100, endReached: true }), limits);
+  assert.equal(state.stopped, 'byte_budget');
+  assert.deepEqual(readCompleteness(state), { completeness: 'partial', truncatedReason: 'byte_budget' });
+  const headerBytes = (state.headers ?? []).reduce((sum, text) => sum + Buffer.byteLength(text, 'utf8'), 0);
+  const totalBytes = state.rows.reduce((sum, line) => sum + line.reduce((s, v) => s + Buffer.byteLength(v, 'utf8'), 0), headerBytes);
+  assert.ok(totalBytes <= 256 * 1024, `实际总字节 ${totalBytes} 不得超过 256KiB`);
+  assert.ok(state.rows.length > 0 && state.rows.length < 100);
+});

@@ -79,9 +79,8 @@ private func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> [CGRe
         let (element, depth, parentRole) = queue[cursor]
         cursor += 1
         visited += 1
-        let rawRole = axString(element, kAXRoleAttribute) ?? ""
         let role = mappedRole(element, parentRole: parentRole)
-        if rawRole == "AXSecureTextField" || role == "secure_text_field" {
+        if isSecureElement(element) || role == "secure_text_field" {
             if let frame = axFrame(element), !frame.isEmpty {
                 boxes.append(CGRect(
                     x: frame.minX - windowFrame.minX,

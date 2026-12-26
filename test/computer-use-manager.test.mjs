@@ -715,3 +715,53 @@ test('敏感应用黑名单覆盖 Windows 凭据/密码管理器与 macOS 钥匙
   assert.equal(isDesktopSensitiveApp('com.example.notes'), false);
   assert.equal(isDesktopSensitiveApp('C:\\Program Files\\Notepad++\\notepad++.exe'), false);
 });
+
+test('等待首次绑定审批期间请求 stop / stopSession 立即取消审批卡且不死锁', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  const observing = rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read', 'act'] } });
+  const approval = await rig.nextApproval();
+  assert.ok(rig.gate.hasPendingTurn(rig.session.id, scope.turnId));
+
+  // 请求停止必须立刻中断等待中的审批，绝不卡在 context.queue 里死锁。
+  const stoppedState = await rig.manager.stopSession(rig.session.id, '用户取消');
+  assert.equal(rig.gate.hasPendingTurn(rig.session.id, scope.turnId), false, '待审批卡必须被立即取消');
+  assert.equal(stoppedState.binding, null);
+  await assert.rejects(observing, error => code(error) === 'cancelled');
+
+  // 被停止后不得放松权限：再次绑定仍必须弹出新的强确认卡。
+  const nextScope = userScope(rig.session.id);
+  const retryTarget = await rig.listMainTarget(nextScope);
+  const retryObserve = rig.manager.observe(nextScope, { targetRef: retryTarget, scope: { capabilities: ['read'] } });
+  const retryApproval = await rig.nextApproval();
+  assert.notEqual(retryApproval.approvalId, approval.approvalId);
+  assert.equal(retryApproval.allowSession, false);
+  rig.gate.resolve(retryApproval.approvalId, 'allow_once');
+  const observed = await retryObserve;
+  assert.ok(observed.windowBindingId);
+});
+
+test('正文直读超过 256KiB 中文 UTF-8 字节预算时按字符边界截断并标为 partial/byte_budget', { timeout: 20000 }, async t => {
+  // 100,000 个中文字符 = 300,000 UTF-8 字节（> 256KiB = 262,144 字节）。
+  const longText = '中'.repeat(100_000);
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      apps: [{
+        pid: 3099, appId: notes, appName: 'BigText',
+        windows: [{
+          nativeWindowId: 'w-big', windowEpoch: 1, title: '大正文', onScreen: true,
+          elements: [{ path: [0], role: 'textarea', name: '正文', enabled: true, actions: ['focus'] }],
+          texts: { '0': longText },
+        }],
+      }],
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read']);
+  const result = await rig.manager.read(scope, { windowBindingId, mode: 'text', maxChars: 200_000 });
+  assert.equal(result.completeness, 'partial');
+  assert.equal(result.truncatedReason, 'byte_budget');
+  assert.ok(Buffer.byteLength(result.text, 'utf8') <= 256 * 1024);
+  assert.ok(result.text.length < longText.length);
+});

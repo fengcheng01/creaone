@@ -29,6 +29,8 @@ export interface ReadMergeState {
   rowKeys: Array<string | null>;
   pagesRead: number;
   pageKeys: string[];
+  /** 已合并页面的完整内容签名；配合 pageKey 双保险，防止仅首末行碰撞导致误判重复页。 */
+  seenPageSignatures: string[];
   /** 上一页原始行值签名；仅用于识别无行身份且原地停滞/收尾的重复读回。 */
   lastPageSignature: string | null;
   visibleRange: { start: number; end: number } | null;
@@ -47,7 +49,8 @@ export interface ReadMergeState {
 
 export function newReadState(mode: ReadMode): ReadMergeState {
   return {
-    mode, headers: null, rows: [], rowKeys: [], pagesRead: 0, pageKeys: [], lastPageSignature: null,
+    mode, headers: null, rows: [], rowKeys: [], pagesRead: 0, pageKeys: [], seenPageSignatures: [],
+    lastPageSignature: null,
     visibleRange: null, lastRange: null,
     expectedTotal: null, endReached: null, deduped: false, ambiguousIdentity: false, redactions: new Set(),
     dataVersion: null, capturedAt: new Date().toISOString(), stopped: undefined,
@@ -60,8 +63,17 @@ function rowKey(row: { id: string | null; index: number | null }): string | null
   return null;
 }
 
+function stringBytes(value: string): number {
+  return Buffer.byteLength(value, 'utf8');
+}
+
+function rowBytes(values: string[]): number {
+  return values.reduce((line, cell) => line + stringBytes(cell), 0);
+}
+
 function bytesOf(state: ReadMergeState): number {
-  return state.rows.reduce((sum, row) => sum + row.reduce((line, cell) => line + cell.length, 0), 0);
+  const headerBytes = state.headers ? rowBytes(state.headers) : 0;
+  return state.rows.reduce((sum, row) => sum + rowBytes(row), headerBytes);
 }
 
 /**
@@ -72,10 +84,10 @@ export function mergeReadPage(
   state: ReadMergeState, page: WireReadResult, limits: { maxRows: number; maxPages: number },
 ): ReadMergeState {
   if (state.stopped) return state;
-  // 行、身份与页键都要复制：合并结果是新状态，不能改动调用方手里的上一份状态。
+  // 行、身份、页键与签名都要复制：合并结果是新状态，不能改动调用方手里的上一份状态。
   const next: ReadMergeState = {
     ...state, redactions: new Set(state.redactions), rows: [...state.rows], rowKeys: [...state.rowKeys],
-    pageKeys: [...state.pageKeys],
+    pageKeys: [...state.pageKeys], seenPageSignatures: [...state.seenPageSignatures],
   };
   for (const redaction of page.redactions) next.redactions.add(redaction);
   if (!first(next) && page.headers !== null && next.headers !== null &&
@@ -83,8 +95,18 @@ export function mergeReadPage(
     return { ...next, stopped: 'header_changed' };
   }
   if (!first(next) && page.dataVersion !== next.dataVersion) return { ...next, stopped: 'page_mismatch' };
+  const pageSignature = JSON.stringify(page.rows.map(row => row.values));
+  const seenKeys = new Set<string>();
+  next.rowKeys.forEach(key => { if (key !== null) seenKeys.add(key); });
+  const allRowsHaveSeenIdentity = page.rows.length > 0 && page.rows.every(row => {
+    const key = rowKey(row);
+    return key !== null && seenKeys.has(key);
+  });
+  // pageKey 重复必须同时满足完整内容签名已见过（或整页行都有可靠身份且全部已在已合并集合中），
+  // 防止首行/末行/行数碰撞误判重复页并丢掉中间新记录。
   // 滚动步骤已确认到达末尾时，再次读到同一页是正常的收尾，不算重复页。
-  if (!first(next) && page.endReached !== true && page.pageKey !== null && next.pageKeys.includes(page.pageKey)) {
+  if (!first(next) && page.endReached !== true && page.pageKey !== null && next.pageKeys.includes(page.pageKey) &&
+      (next.seenPageSignatures.includes(pageSignature) || allRowsHaveSeenIdentity)) {
     return { ...next, stopped: 'repeated_page' };
   }
   if (!first(next) && page.visibleRange && next.lastRange && page.visibleRange.end <= next.lastRange.start) {
@@ -93,7 +115,6 @@ export function mergeReadPage(
   // 无可靠身份且未产生新页标识（或页标识已见过）时，整页与上一页完全一致说明滚动停在原地：
   // 已确认末尾则直接收尾不重复追加，未确认末尾则按重复页停止。
   // 不同 pageKey 的同值无身份记录会被视为合法新页并完整保留。
-  const pageSignature = JSON.stringify(page.rows.map(row => row.values));
   const sameSpotPage = !first(next) && page.rows.length > 0 && page.rows.every(row => rowKey(row) === null) &&
     (page.pageKey === null || next.pageKeys.includes(page.pageKey)) && pageSignature === state.lastPageSignature;
   if (sameSpotPage) {
@@ -106,18 +127,27 @@ export function mergeReadPage(
   next.capturedAt = page.capturedAt;
   next.dataVersion = page.dataVersion;
   next.lastPageSignature = pageSignature;
+  next.seenPageSignatures.push(pageSignature);
   if (page.headers !== null) next.headers = page.headers;
   next.pagesRead += 1;
   if (page.pageKey !== null) next.pageKeys.push(page.pageKey);
   const seen = new Map<string, string>();
   next.rowKeys.forEach((key, index) => { if (key !== null) seen.set(key, JSON.stringify(next.rows[index])); });
+  let usedBytes = bytesOf(next);
+  let byteBudgetHit = false;
   for (const row of page.rows) {
     const key = rowKey(row);
+    const currentRowBytes = rowBytes(row.values);
     if (key === null) {
+      if (usedBytes + currentRowBytes > COMPUTER_USE_LIMITS.read.maxBytes) {
+        byteBudgetHit = true;
+        break;
+      }
       // 没有可靠身份：绝不按显示值去重，原样保留并如实标记歧义。
       next.ambiguousIdentity = true;
       next.rowKeys.push(null);
       next.rows.push(row.values);
+      usedBytes += currentRowBytes;
       continue;
     }
     const previous = seen.get(key);
@@ -126,10 +156,16 @@ export function mergeReadPage(
       next.deduped = true;
       continue;
     }
+    if (usedBytes + currentRowBytes > COMPUTER_USE_LIMITS.read.maxBytes) {
+      byteBudgetHit = true;
+      break;
+    }
     seen.set(key, JSON.stringify(row.values));
     next.rowKeys.push(key);
     next.rows.push(row.values);
+    usedBytes += currentRowBytes;
   }
+  if (byteBudgetHit) return { ...next, stopped: 'byte_budget' };
   // 翻页后没有出现任何新行，helper 又没有确认末尾：再翻也不会有新内容。
   if (next.rows.length === state.rows.length && page.rows.length > 0 && page.endReached !== true) {
     return { ...next, stopped: 'repeated_page' };
@@ -146,7 +182,7 @@ export function mergeReadPage(
   next.endReached = page.endReached;
   if (page.truncatedReason) return { ...next, stopped: page.truncatedReason };
   if (next.rows.length >= limits.maxRows) return { ...next, stopped: 'row_budget' };
-  if (bytesOf(next) >= COMPUTER_USE_LIMITS.read.maxBytes) return { ...next, stopped: 'byte_budget' };
+  if (usedBytes >= COMPUTER_USE_LIMITS.read.maxBytes) return { ...next, stopped: 'byte_budget' };
   if (next.pagesRead >= limits.maxPages && page.endReached !== true) return { ...next, stopped: 'page_budget' };
   return next;
 }
