@@ -227,7 +227,8 @@ function evaluateFormulaSafely(
       while (look < src.length && /\s/u.test(src[look])) look++;
       if (src[look] === '(') {
         const fn = word.toUpperCase();
-        if (!['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'COUNTA', 'PRODUCT'].includes(fn)) return { ok: false };
+        // 严格限定纯数值聚合函数白名单；COUNTA 等非纯数值函数统一交由 Excel/LibreOffice 重算。
+        if (!['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'PRODUCT'].includes(fn)) return { ok: false };
         tokens.push({ kind: 'fn', val: fn });
       } else if (word.includes('!')) {
         const bang = word.indexOf('!');
@@ -348,7 +349,12 @@ function evaluateFormulaSafely(
       if (!peekOp([')'])) {
         for (;;) {
           const argTok = peek();
-          if (argTok?.kind === 'ref' && argTok.ref.includes(':')) {
+          const nextTok = tokens[pos + 1];
+          const isStandaloneRef = Boolean(
+            argTok?.kind === 'ref' && nextTok?.kind === 'op' && (nextTok.val === ',' || nextTok.val === ')'),
+          );
+          if (isStandaloneRef && argTok?.kind === 'ref') {
+            // 单单元格引用与区域引用统一保留 null/文本/布尔原值，避免空单元格被误当成数字 0。
             consume();
             const expanded = expandRangeValues(argTok.sheet, argTok.ref);
             if (!expanded.ok) return { ok: false };
@@ -373,7 +379,6 @@ function evaluateFormulaSafely(
       if (fn.val === 'MIN') return nums.length ? { ok: true, val: Math.min(...nums) } : { ok: false };
       if (fn.val === 'MAX') return nums.length ? { ok: true, val: Math.max(...nums) } : { ok: false };
       if (fn.val === 'COUNT') return { ok: true, val: nums.length };
-      if (fn.val === 'COUNTA') return { ok: true, val: allVals.filter(v => v !== null && v !== '').length };
       if (fn.val === 'PRODUCT') return { ok: true, val: nums.reduce((a, b) => a * b, 1) };
       return { ok: false };
     }
@@ -382,8 +387,8 @@ function evaluateFormulaSafely(
 
   const result = parseExpr();
   if (!result.ok || pos !== tokens.length || !Number.isFinite(result.val)) return { ok: false };
-  // 消除常见浮点尾差（如 0.1 + 0.2）
-  return { ok: true, value: Math.round(result.val * 1e10) / 1e10 };
+  // 与 Excel IEEE 754 15 位有效数字口径一致：消除 0.1+0.2 噪声，绝不把极小数（如 3e-11）舍入为 0。
+  return { ok: true, value: Number(result.val.toPrecision(15)) };
 }
 
 /** 深度检查已有 .xlsx 工作簿结构（公式、错误值、合并单元格、校验、条件格式与复杂部件）。 */
@@ -571,13 +576,35 @@ export async function updateSpreadsheetBytes(
   }
 
   // 公式重算与过期缓存失效：修改过数据或公式时，绝不把旧缓存值当作正确结果。
-  const formulaCells: Array<{ sheetName: string; cell: ExcelJS.Cell; formula: string }> = [];
+  // 同时识别普通公式、共享公式主单元格与共享公式从单元格；共享公式统一清除旧缓存交由 Excel/LibreOffice 重算。
+  type FormulaEntry =
+    | { kind: 'plain'; sheetName: string; cell: ExcelJS.Cell; formula: string }
+    | { kind: 'shared_master'; sheetName: string; cell: ExcelJS.Cell; formula: string; ref?: string }
+    | { kind: 'shared_slave'; sheetName: string; cell: ExcelJS.Cell; sharedFormula: string };
+  const formulaCells: FormulaEntry[] = [];
   workbook.eachSheet(sheet => {
     sheet.eachRow({ includeEmpty: false }, row => {
       row.eachCell({ includeEmpty: false }, cell => {
         const val = cell.value;
-        if (val && typeof val === 'object' && 'formula' in val && typeof val.formula === 'string') {
-          formulaCells.push({ sheetName: sheet.name, cell, formula: val.formula });
+        if (!val || typeof val !== 'object') return;
+        const rec = val as { formula?: unknown; sharedFormula?: unknown; shareType?: unknown; ref?: unknown };
+        if (rec.shareType === 'shared' && typeof rec.formula === 'string') {
+          formulaCells.push({
+            kind: 'shared_master',
+            sheetName: sheet.name,
+            cell,
+            formula: rec.formula,
+            ...(typeof rec.ref === 'string' ? { ref: rec.ref } : {}),
+          });
+        } else if (typeof rec.sharedFormula === 'string') {
+          formulaCells.push({
+            kind: 'shared_slave',
+            sheetName: sheet.name,
+            cell,
+            sharedFormula: rec.sharedFormula,
+          });
+        } else if (typeof rec.formula === 'string') {
+          formulaCells.push({ kind: 'plain', sheetName: sheet.name, cell, formula: rec.formula });
         }
       });
     });
@@ -596,15 +623,26 @@ export async function updateSpreadsheetBytes(
   } else if (dataOrFormulaMutated) {
     // 强制 Excel / LibreOffice 打开时全量重算
     workbook.calcProperties = { ...(workbook.calcProperties ?? {}), fullCalcOnLoad: true };
-    // 先清除所有旧缓存结果，防止任何未重算公式残留过期值。
+    // 先清除全部公式（含共享公式主/从单元格）的旧缓存结果，防止任何未重算公式残留过期值。
     const resolved = new Set<ExcelJS.Cell>();
     for (const item of formulaCells) {
-      item.cell.value = { formula: item.formula };
+      if (item.kind === 'plain') {
+        item.cell.value = { formula: item.formula };
+      } else if (item.kind === 'shared_master') {
+        item.cell.value = {
+          formula: item.formula,
+          shareType: 'shared',
+          ...(item.ref ? { ref: item.ref } : {}),
+        } as unknown as ExcelJS.CellValue;
+      } else {
+        item.cell.value = { sharedFormula: item.sharedFormula };
+      }
     }
-    // 多轮迭代求值以支持链式公式依赖。
+    // 仅对普通公式执行多轮确定性求值；共享公式一律交由 Excel/LibreOffice 重算。
+    const plainEntries = formulaCells.filter((item): item is Extract<FormulaEntry, { kind: 'plain' }> => item.kind === 'plain');
     for (let pass = 0; pass < 8; pass++) {
       let progressed = false;
-      for (const item of formulaCells) {
+      for (const item of plainEntries) {
         if (resolved.has(item.cell)) continue;
         const evalRes = evaluateFormulaSafely(item.formula, workbook, item.sheetName);
         if (evalRes.ok) {
@@ -618,7 +656,11 @@ export async function updateSpreadsheetBytes(
     const pendingRecalcCells = formulaCells
       .filter(item => !resolved.has(item.cell))
       .slice(0, 50)
-      .map(item => ({ sheet: item.sheetName, address: item.cell.address, formula: '=' + item.formula }));
+      .map(item => ({
+        sheet: item.sheetName,
+        address: item.cell.address,
+        formula: item.kind === 'shared_slave' ? `shared:${item.sharedFormula}` : '=' + item.formula,
+      }));
     const recalculatedCount = resolved.size;
     const staleClearedCount = formulaCells.length - resolved.size;
     formulaRecalculation = {
@@ -628,7 +670,7 @@ export async function updateSpreadsheetBytes(
       pendingRecalcCells,
       fullCalcOnLoad: true,
       note: staleClearedCount > 0
-        ? `已重算 ${recalculatedCount} 个公式；另有 ${staleClearedCount} 个公式暂不支持内置求值，已清除过期缓存并启用打开时全量重算（fullCalcOnLoad）`
+        ? `已重算 ${recalculatedCount} 个公式；另有 ${staleClearedCount} 个普通或共享公式已清除过期缓存并启用打开时全量重算（fullCalcOnLoad）`
         : `已确定性重算全部 ${recalculatedCount} 个公式并启用 fullCalcOnLoad`,
     };
   } else {

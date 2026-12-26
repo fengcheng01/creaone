@@ -192,3 +192,63 @@ test('P1-4 Excel 修改数据后重算 SUM、清除不支持公式过期缓存�
   );
   assert.equal(existsSync(join(project, '复杂图表-更新.xlsx')), false, '检测到复杂部件会丢失时不得写入文件');
 });
+
+test('Excel 公式边界回归：空单元格单引用聚合、共享公式清缓存与极小数精度不截断', async t => {
+  const { home, project } = sandbox(t);
+  const store = new Store(home);
+  t.after(() => store.close());
+  const ws = store.createWorkspace({ name: '公式边界项目', kind: 'coding', rootPath: project });
+  const session = store.createSession({ workspaceId: ws.id, scene: 'office' });
+  const snapshots = new Snapshots(store, home);
+  const context = { sessionId: session.id, turnId: 'xlsx-boundary', snapshots };
+
+  const wb = new ExcelJS.Workbook();
+  const s = wb.addWorksheet('边界');
+  // 1) A1=3、A3 为空：COUNT/AVERAGE 必须跳过空单元格；COUNTA 不由内置求值器计算并清缓存
+  s.getCell('A1').value = 3;
+  s.getCell('A2').value = 2;
+  s.getCell('B1').value = { formula: 'COUNT(A1,A3)', result: 99 };
+  s.getCell('B2').value = { formula: 'AVERAGE(A1,A3)', result: 99 };
+  s.getCell('B3').value = { formula: 'COUNTA(A1,A3)', result: 2 };
+  // 2) 极小数：3/100000000000 不得被截断为 0
+  s.getCell('B4').value = { formula: '3/100000000000', result: 0 };
+  // 3) 共享公式 C1:C2（A1*2, A2*2）
+  s.getCell('C1').value = { formula: 'A1*2', shareType: 'shared', ref: 'C1:C2', result: 6 };
+  s.getCell('C2').value = { sharedFormula: 'C1', result: 4 };
+  const srcBuf = Buffer.from(await wb.xlsx.writeBuffer());
+  writeFileSync(join(project, '边界.xlsx'), srcBuf);
+
+  const res = await updateSpreadsheet(project, {
+    sourcePath: '边界.xlsx',
+    outputPath: '边界-更新.xlsx',
+    plan: { cellUpdates: [{ sheet: '边界', cell: 'A2', value: 9 }] },
+  }, context);
+
+  assert.equal(res.integrity.formulaRecalculation.status, 'needs_recalc');
+  assert.equal(res.integrity.formulaRecalculation.fullCalcOnLoad, true);
+  assert.equal(res.integrity.formulaRecalculation.recalculatedCount, 3, '仅 COUNT/AVERAGE/极小数除法 3 个普通公式参与重算');
+  assert.equal(res.integrity.formulaRecalculation.staleClearedCount, 3, 'COUNTA + C1 主共享公式 + C2 从共享公式均应清除旧缓存');
+  const pendingAddrs = res.integrity.formulaRecalculation.pendingRecalcCells.map(c => c.address).sort();
+  assert.deepEqual(pendingAddrs, ['B3', 'C1', 'C2']);
+
+  const outWb = new ExcelJS.Workbook();
+  await outWb.xlsx.readFile(res.filePath);
+  const os = outWb.getWorksheet('边界');
+  assert.equal(os.getCell('B1').value.result, 1, 'COUNT(A1,A3) 应为 1');
+  assert.equal(os.getCell('B2').value.result, 3, 'AVERAGE(A1,A3) 应为 3');
+  assert.equal(os.getCell('B3').value.result, undefined, 'COUNTA 旧缓存必须清除');
+  assert.equal(os.getCell('B4').value.result, 3e-11, '极小数结果不得截断为 0');
+  assert.equal(os.getCell('C1').value.result, undefined, '共享公式主单元格旧缓存必须清除');
+  assert.equal(os.getCell('C2').value.result, undefined, '共享公式从单元格旧缓存 4 必须清除');
+
+  // 双重校验：底层 sheet1.xml 也不得残留共享公式或 COUNTA 的旧 <v> 缓存节点
+  const outZip = await JSZip.loadAsync(readFileSync(res.filePath));
+  const outWbXml = await outZip.file('xl/workbook.xml').async('string');
+  assert.match(outWbXml, /<calcPr\b[^>]*fullCalcOnLoad="1"/u);
+  const sheetXml = await outZip.file('xl/worksheets/sheet1.xml').async('string');
+  for (const addr of ['B3', 'C1', 'C2']) {
+    const cellMatch = new RegExp(`<c\\b[^>]*r="${addr}"[^>]*>([\\s\\S]*?)<\\/c>`, 'u').exec(sheetXml);
+    assert.ok(cellMatch, `应保留单元格 ${addr}`);
+    assert.doesNotMatch(cellMatch[1], /<v>/u, `${addr} 不得残留旧 <v> 缓存值`);
+  }
+});
