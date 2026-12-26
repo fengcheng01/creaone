@@ -188,7 +188,7 @@ test("受理后才清空草稿：被拒绝时原文回到输入框，目标轮�
   assert.match(body, /queue\?\.sessionId === targetSessionId \? queue\.revision : snapshot\.queueRevision/u);
   assert.match(body, /expectedQueueRevision,/u);
   // 被拒绝与前置条件不满足都恢复草稿；受理路径上不出现恢复。
-  assert.match(body, /if \(!targetSessionId \|\| !targetTurnId \|\| !content \|\| !snapshot\) \{\s*restoreTextIfNeeded\(\);/u);
+  assert.match(body, /if \(!targetSessionId \|\| targetSessionId !== activeSessionIdRef\.current \|\| !targetTurnId \|\| !content \|\| !snapshot\) \{\s*restoreTextIfNeeded\(\);/u);
   assert.match(body, /catch \(error\) \{\s*confirmRequest\("stop", error\);[\s\S]{0,200}restoreTextIfNeeded\(\);/u);
   assert.match(chatStage, /await stopAndSend\(content, \{\s*restoreTextOnFailure: true/u);
   assert.match(chatStage, /const restoredText = inputText;[\s\S]{0,600}await stopAndSend\(content/u, "先记住原文再清空输入框");
