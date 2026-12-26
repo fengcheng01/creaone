@@ -1825,3 +1825,205 @@ test('任务范围实际绑定与超范围集中追加确认：按已批准动�
     assert.equal(rejRig.sim.requests.some(request => request.method === 'window/act'), false, '拒绝追加不得派发任何动作');
     assert.deepEqual(rejRig.manager.publicState(rejRig.session.id).binding?.taskScope?.allowedActions, ['read', 'form_edit']);
   });
+
+test('授权有效期收口：仅本次追加不延续到后续任务，换任务正确区分本轮授权与会话授权',
+  { timeout: 30000 }, async t => {
+    const apps = sampleDesktop();
+    apps[0].windows[0].elements.push(
+      { path: [9], role: 'list', name: '分页列表', enabled: true, actions: ['scroll'] },
+    );
+    apps[0].windows[0].tables = {
+      ...(apps[0].windows[0].tables ?? {}),
+      '9': {
+        headers: null, expectedTotal: null, endReached: null, pageSize: 2, overlap: 1,
+        rows: ['一', '二', '三'].map(value => ({ id: null, index: null, values: [value] })),
+      },
+    };
+
+    // 场景 A：会话授权 + 仅本次集中追加 → 轮次结束后基线不污染，后续任务仍须重新确认追加。
+    {
+      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+      const turn1 = userScope(rig.session.id);
+      const ref1 = await rig.listMainTarget(turn1);
+      const bindP = rig.manager.observe(turn1, {
+        targetRef: ref1,
+        scope: { capabilities: ['read', 'act'], taskSummary: '任务一：仅改标题', allowedActions: ['read', 'form_edit'] },
+      });
+      const a1 = await rig.nextApproval();
+      rig.gate.resolve(a1.approvalId, 'allow_session');
+      const obs1 = await bindP;
+
+      const save1P = rig.manager.act(turn1, {
+        windowBindingId: obs1.windowBindingId,
+        observationId: obs1.observationId,
+        observeAfter: true,
+        action: { actionId: 't1-save-1', kind: 'click', elementId: obs1.elements.find(el => el.name === '保存').elementId, purpose: '临时保存一次' },
+      });
+      const expandA = await rig.nextApproval();
+      assert.equal(expandA.title, '允许追加本任务窗口的动作范围？');
+      assert.match(expandA.detail, /不自动延续到后续新任务/u);
+      rig.gate.resolve(expandA.approvalId, 'allow_once');
+      const afterSave1 = await save1P;
+
+      // 同任务同轮再次保存：0 新增弹窗。
+      await rig.manager.act(turn1, {
+        windowBindingId: obs1.windowBindingId,
+        observationId: afterSave1.observation.observationId,
+        retry: true,
+        action: { actionId: 't1-save-2', kind: 'click', elementId: afterSave1.observation.elements.find(el => el.name === '保存').elementId, purpose: '同任务再保存' },
+      });
+      assert.equal(rig.approvals.length, 2);
+
+      // 轮次结束：会话基线不得包含仅本次追加的 save。
+      await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+      assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope?.allowedActions, ['read', 'form_edit']);
+
+      // 第 2 轮换新任务但仍在会话基线内：0 新增弹窗，且任务目标更新为任务二、allowedActions 保持基线。
+      const turn2 = userScope(rig.session.id);
+      const obs2 = await rig.manager.observe(turn2, {
+        windowBindingId: obs1.windowBindingId,
+        scope: { capabilities: ['read', 'act'], taskSummary: '任务二：修改并保存', allowedActions: ['read', 'form_edit'] },
+      });
+      assert.equal(rig.approvals.length, 2);
+      assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope, {
+        summary: '任务二：修改并保存',
+        allowedActions: ['read', 'form_edit'],
+      });
+      const save2P = rig.manager.act(turn2, {
+        windowBindingId: obs2.windowBindingId,
+        observationId: obs2.observationId,
+        retry: true,
+        action: { actionId: 't2-save', kind: 'click', elementId: obs2.elements.find(el => el.name === '保存').elementId, purpose: '任务二保存' },
+      });
+      const expand2A = await rig.nextApproval();
+      assert.equal(expand2A.title, '允许追加本任务窗口的动作范围？');
+      assert.match(expand2A.detail, /本地保存当前内容/u);
+      rig.gate.resolve(expand2A.approvalId, 'reject');
+      await assert.rejects(save2P, error => code(error) === 'approval_denied');
+    }
+
+    // 场景 B：同轮内会话授权 + 仅本次集中追加 → 同轮换新任务自动剥离临时追加。
+    {
+      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+      const turn = userScope(rig.session.id);
+      const ref = await rig.listMainTarget(turn);
+      const bindP = rig.manager.observe(turn, {
+        targetRef: ref,
+        scope: { capabilities: ['read', 'act'], taskSummary: '同轮第一个任务', allowedActions: ['read', 'form_edit'] },
+      });
+      const a1 = await rig.nextApproval();
+      rig.gate.resolve(a1.approvalId, 'allow_session');
+      const obs1 = await bindP;
+
+      const saveP = rig.manager.act(turn, {
+        windowBindingId: obs1.windowBindingId,
+        observationId: obs1.observationId,
+        action: { actionId: 'same-turn-save-1', kind: 'click', elementId: obs1.elements.find(el => el.name === '保存').elementId, purpose: '第一任务保存' },
+      });
+      const expandA = await rig.nextApproval();
+      rig.gate.resolve(expandA.approvalId, 'allow_once');
+      await saveP;
+
+      // 同轮内换新任务（仍在会话基线内）：0 新增弹窗，但剥离上一任务临时追加的 save。
+      const obsNextTask = await rig.manager.observe(turn, {
+        windowBindingId: obs1.windowBindingId,
+        scope: { capabilities: ['read', 'act'], taskSummary: '同轮第二个任务', allowedActions: ['read', 'form_edit'] },
+      });
+      assert.equal(rig.approvals.length, 2, '在会话基线内换任务不应增加弹窗');
+      assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope, {
+        summary: '同轮第二个任务',
+        allowedActions: ['read', 'form_edit'],
+      });
+      const saveNextP = rig.manager.act(turn, {
+        windowBindingId: obsNextTask.windowBindingId,
+        observationId: obsNextTask.observationId,
+        retry: true,
+        action: { actionId: 'same-turn-save-2', kind: 'click', elementId: obsNextTask.elements.find(el => el.name === '保存').elementId, purpose: '第二任务保存' },
+      });
+      const expandNextA = await rig.nextApproval();
+      assert.equal(expandNextA.title, '允许追加本任务窗口的动作范围？');
+      rig.gate.resolve(expandNextA.approvalId, 'reject');
+      await assert.rejects(saveNextP, error => code(error) === 'approval_denied');
+    }
+
+    // 场景 C：仅本轮授权（allow_once）→ 同轮换新任务必须重新确认，不得静默复用前任务授权。
+    {
+      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+      const turn = userScope(rig.session.id);
+      const ref = await rig.listMainTarget(turn);
+      const bindP = rig.manager.observe(turn, {
+        targetRef: ref,
+        scope: { capabilities: ['read', 'act'], taskSummary: '仅本次任务A', allowedActions: ['read', 'form_edit'] },
+      });
+      const a1 = await rig.nextApproval();
+      rig.gate.resolve(a1.approvalId, 'allow_once');
+      const obsA = await bindP;
+
+      // 同任务内修改标题与勾选：0 额外弹窗。
+      await rig.manager.act(turn, {
+        windowBindingId: obsA.windowBindingId,
+        observationId: obsA.observationId,
+        steps: [
+          { actionId: 'ta-1', kind: 'click', elementId: obsA.elements.find(el => el.name === '自动保存').elementId, purpose: '勾选自动保存' },
+          { actionId: 'ta-2', kind: 'set_value', elementId: obsA.elements.find(el => el.name === '标题').elementId, value: '任务A标题', purpose: '修改标题' },
+        ],
+      });
+      assert.equal(rig.approvals.length, 1);
+
+      // 同轮换新任务B：必须重新弹确认卡，且不得复用任务A的仅本次授权。
+      const taskBP = rig.manager.observe(turn, {
+        windowBindingId: obsA.windowBindingId,
+        scope: { capabilities: ['read', 'act'], taskSummary: '仅本次任务B', allowedActions: ['read', 'form_edit'] },
+      });
+      const a2 = await rig.nextApproval();
+      assert.equal(a2.title, '允许真实电脑操作（一次确认本任务授权范围）？');
+      assert.match(a2.detail, /任务目标：仅本次任务B/u);
+      rig.gate.resolve(a2.approvalId, 'reject');
+      await assert.rejects(taskBP, error => code(error) === 'approval_denied');
+    }
+
+    // 场景 D：会话授权 + 扩权卡选 allow_once → 轮次结束后保留原会话基线、不延续临时扩权。
+    {
+      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+      const turn1 = userScope(rig.session.id);
+      const ref1 = await rig.listMainTarget(turn1);
+      const bind1P = rig.manager.observe(turn1, {
+        targetRef: ref1,
+        scope: { capabilities: ['read', 'act'], taskSummary: '基础表单任务', allowedActions: ['read', 'form_edit'] },
+      });
+      const a1 = await rig.nextApproval();
+      rig.gate.resolve(a1.approvalId, 'allow_session');
+      const obs1 = await bind1P;
+      await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+
+      // 第 2 轮申请扩大到 paginate，用户选 allow_once（仅本轮有效）。
+      const turn2 = userScope(rig.session.id);
+      const widenP = rig.manager.observe(turn2, {
+        windowBindingId: obs1.windowBindingId,
+        scope: { capabilities: ['read', 'act', 'paginate'], taskSummary: '临时翻页任务', allowedActions: ['paginate'] },
+      });
+      const a2 = await rig.nextApproval();
+      assert.equal(a2.title, '允许扩大该窗口授权范围（一次确认本任务授权）？');
+      rig.gate.resolve(a2.approvalId, 'allow_once');
+      const obs2 = await widenP;
+      assert.equal(obs2.windowBindingId, obs1.windowBindingId);
+      assert.equal(rig.manager.publicState(rig.session.id).binding?.capabilities.includes('paginate'), true);
+
+      // 第 2 轮结束：临时扩权不延续，原始会话基线仍保留可用。
+      await rig.manager.settleTurn(turn2.sessionId, turn2.turnId);
+      assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.capabilities, ['read', 'act']);
+      assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope?.allowedActions, ['read', 'form_edit']);
+
+      const turn3 = userScope(rig.session.id);
+      const obs3 = await rig.manager.observe(turn3, {
+        windowBindingId: obs1.windowBindingId,
+        scope: { capabilities: ['read', 'act'], taskSummary: '回到基线任务', allowedActions: ['read', 'form_edit'] },
+      });
+      assert.equal(rig.approvals.length, 2, '第 3 轮回到原始会话基线不应再弹窗');
+      const listEl = obs3.elements.find(el => el.role === 'list' && el.name === '分页列表');
+      await assert.rejects(
+        rig.manager.read(turn3, { windowBindingId: obs3.windowBindingId, mode: 'list', elementId: listEl.elementId, allowPaginate: true }),
+        error => code(error) === 'pagination_not_allowed',
+      );
+    }
+  });

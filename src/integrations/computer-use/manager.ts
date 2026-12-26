@@ -635,7 +635,6 @@ export class DesktopControlManager {
   private async releaseTurnKeepingSessionGrant(context: SessionContext, turnId: string): Promise<void> {
     const canKeep = Boolean(
       context.binding?.turnId === turnId &&
-      context.binding.grantScope === 'session' &&
       context.binding.mode === 'background' &&
       !context.stoppedTurnIds.has(turnId) &&
       this.validSessionGrant(context) &&
@@ -680,8 +679,7 @@ export class DesktopControlManager {
       return Promise.resolve();
     }
     const keepGrant = Boolean(
-      context.binding?.grantScope === 'session' &&
-      context.binding.mode === 'background' &&
+      context.binding?.mode === 'background' &&
       !context.stoppedTurnIds.has(turnId) &&
       this.validSessionGrant(context),
     );
@@ -1000,7 +998,7 @@ export class DesktopControlManager {
       title: '允许追加本任务窗口的动作范围？',
       detail: `当前任务「${binding.taskScope.summary}」请求集中追加以下常规动作范围：${missingLabels}`
         + `${purposes ? `（本次涉及：${purposes}）` : ''}。`
-        + '批准后将一次性并入当前任务授权范围，后续同类常规操作不再重复弹窗；支付、对外发送、删除等高后果操作仍会单独确认。',
+        + '批准后将一次性并入当前任务/本轮授权范围，本任务后续同类常规操作不再重复弹窗，不自动延续到后续新任务；支付、对外发送、删除等高后果操作仍会单独确认。',
       riskLevel: 'L2',
       allowSession: false,
       guardrailReason: '操作超出当前已批准的任务动作范围，需要集中确认追加',
@@ -1008,10 +1006,8 @@ export class DesktopControlManager {
     });
     await this.verifyWindow(binding.identity, scope.signal);
     const merged = sortDesktopTaskActions([...binding.taskScope.allowedActions, ...missing]);
+    // 仅本次批准的追加范围只写入当前轮次 binding，绝不污染 sessionGrant 基线。
     binding.taskScope = { summary: binding.taskScope.summary, allowedActions: merged };
-    if (binding.grantScope === 'session' && context.sessionGrant?.windowBindingId === binding.windowBindingId) {
-      context.sessionGrant.taskScope = { summary: context.sessionGrant.taskScope.summary, allowedActions: [...merged] };
-    }
     this.emit(context);
   }
 
@@ -1043,6 +1039,7 @@ export class DesktopControlManager {
       throw desktopError('not_bound');
     }
     const requestedActions = input.requested?.allowedActions;
+    const requestedSummary = input.requested?.taskSummary?.trim().slice(0, 200) || undefined;
     const impliedCapabilities: DesktopCapability[] = [];
     if (requestedActions?.includes('paginate')) impliedCapabilities.push('paginate');
     if (requestedActions?.some(action => action === 'form_edit' || action === 'navigate' || action === 'save')) {
@@ -1051,7 +1048,8 @@ export class DesktopControlManager {
     const requested = [...new Set([...(input.requested?.capabilities ?? []), ...impliedCapabilities, ...input.needs, 'read' as const])];
     const mode: DesktopMode = input.requested?.mode ?? existing?.mode ?? savedGrant?.mode ?? 'background';
     const sameTurn = Boolean(existing && existing.turnId === scope.turnId && existing.sessionId === scope.sessionId);
-    const covered = sameTurn && !bindingExpired(existing!) &&
+    const sameTurnTaskChanged = Boolean(sameTurn && existing && requestedSummary && requestedSummary !== existing.taskScope.summary);
+    const covered = sameTurn && !sameTurnTaskChanged && !bindingExpired(existing!) &&
       requested.every(capability => existing!.capabilities.includes(capability)) &&
       mode === existing!.mode &&
       taskScopeCoversActions(existing!.taskScope, requestedActions);
@@ -1076,7 +1074,7 @@ export class DesktopControlManager {
       if (!record) throw desktopError('target_not_found');
       identity = record.identity;
       if (isDesktopSensitiveApp(identity.appId)) throw desktopError('sensitive_target');
-      if (existing && sameWindow(existing.identity, identity) && sameTurn) {
+      if (existing && sameWindow(existing.identity, identity) && sameTurn && !sameTurnTaskChanged) {
         const capChanged = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
         const actionExpanded = !taskScopeCoversActions(existing.taskScope, requestedActions);
         expansion = capChanged || actionExpanded;
@@ -1093,10 +1091,24 @@ export class DesktopControlManager {
       }
     } else if (existing && sameTurn) {
       identity = existing.identity;
-      const capChanged = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
-      const actionExpanded = !taskScopeCoversActions(existing.taskScope, requestedActions);
-      expansion = capChanged || actionExpanded;
-      if (expansion) baseForExpansion = existing;
+      if (sameTurnTaskChanged) {
+        // 同轮显式切换新任务：有会话授权时回落到用户明确授予的会话基线核验；仅本轮授权则必须重新确认。
+        if (savedGrant && sameWindow(savedGrant.identity, identity)) {
+          const coveredByGrant = mode === savedGrant.mode &&
+            requested.every(capability => savedGrant.capabilities.includes(capability)) &&
+            taskScopeCoversActions(savedGrant.taskScope, requestedActions);
+          if (coveredByGrant) reusingSessionGrant = true;
+          else {
+            expansion = true;
+            baseForExpansion = savedGrant;
+          }
+        }
+      } else {
+        const capChanged = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+        const actionExpanded = !taskScopeCoversActions(existing.taskScope, requestedActions);
+        expansion = capChanged || actionExpanded;
+        if (expansion) baseForExpansion = existing;
+      }
     } else if (savedGrant && (input.windowBindingId === undefined || input.windowBindingId === savedGrant.windowBindingId)) {
       identity = savedGrant.identity;
       const coveredByGrant = mode === savedGrant.mode &&
@@ -1172,10 +1184,10 @@ export class DesktopControlManager {
       context.binding = {
         windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
         capabilities: [...savedGrant.capabilities], mode: savedGrant.mode, grantScope: 'session',
-        // 跨轮复用原样继承实际授予的确认级别与冻结任务范围，绝不因当前会话模式变更而静默提权。
+        // 复用用户明确授予的会话基线（不继承上一任务仅本次批准的追加范围），并记录当前新任务目标。
         actionGrant: savedGrant.actionGrant,
         taskScope: {
-          summary: savedGrant.taskScope.summary,
+          summary: requestedSummary || savedGrant.taskScope.summary,
           allowedActions: [...savedGrant.taskScope.allowedActions],
         },
         grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
