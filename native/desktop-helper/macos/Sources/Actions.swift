@@ -77,9 +77,10 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
     if mode == "drive" && (kind == "press" || kind == "click_point") {
         return try executeDriveAction(window: window, action: action)
     }
-    if mode == "drive" || kind == "press" || kind == "click_point" { return notDispatched("unsupported_action") }
+    if kind == "press" || kind == "click_point" { return notDispatched("unsupported_action") }
     if kind != "focus" && !(axBool(target, kAXEnabledAttribute) ?? true) { return notDispatched("not_enabled") }
-    let after = afterState(target, path: path, parent: parent, window: window)
+    // 延迟到动作执行完成后再读取状态，避免回执中的 after 始终是动作前的旧快照。
+    let makeAfter: () -> [String: Any] = { afterState(target, path: path, parent: parent, window: window) }
 
     switch kind {
     case "click", "toggle":
@@ -87,14 +88,14 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
         let result = AXUIElementPerformAction(timed(target), kAXPressAction as CFString)
         if result != .success { throw rpcError(result, "press_failed") }
         // 开关类控件可以用前后状态核对；普通按钮的效果无法从控件本身确认，只能交给重新观察。
-        return withState(before != nil && toggleValue(target) != before ? "verified" : "dispatched", after)
+        return withState(before != nil && toggleValue(target) != before ? "verified" : "dispatched", makeAfter())
 
     case "set_value":
         guard let value = action["value"] as? String else { throw RpcError(Rpc.invalidRequest, "missing_value") }
         if isSecureElement(target) { return notDispatched("sensitive_target") }
         let result = AXUIElementSetAttributeValue(timed(target), kAXValueAttribute as CFString, value as CFTypeRef)
         if result != .success { throw rpcError(result, "set_value_failed") }
-        return withState(axString(target, kAXValueAttribute) == value ? "verified" : "dispatched", after)
+        return withState(axString(target, kAXValueAttribute) == value ? "verified" : "dispatched", makeAfter())
 
     case "select":
         guard let option = action["option"] as? String, !option.isEmpty else { throw RpcError(Rpc.invalidRequest, "missing_option") }
@@ -108,22 +109,22 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
         if let item = items.first(where: { axString($0, kAXTitleAttribute) == option }) {
             let result = AXUIElementPerformAction(timed(item), kAXPressAction as CFString)
             if result != .success { throw rpcError(result, "select_failed") }
-            return after
+            return makeAfter()
         }
         let result = AXUIElementSetAttributeValue(timed(target), kAXValueAttribute as CFString, option as CFTypeRef)
         if result != .success { throw rpcError(result, "select_failed") }
-        return withState(axString(target, kAXValueAttribute) == option ? "verified" : "dispatched", after)
+        return withState(axString(target, kAXValueAttribute) == option ? "verified" : "dispatched", makeAfter())
 
     case "focus":
         let result = AXUIElementSetAttributeValue(timed(target), kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if result != .success { throw rpcError(result, "focus_failed") }
-        return withState(axBool(target, kAXFocusedAttribute) == true ? "verified" : "dispatched", after)
+        return withState(axBool(target, kAXFocusedAttribute) == true ? "verified" : "dispatched", makeAfter())
 
     case "scroll":
         // 把目标控件滚动到可见范围；不改变它的内容，也不触发点击。
         let result = AXUIElementPerformAction(timed(target), axScrollToVisibleAction as CFString)
         if result != .success { throw rpcError(result, "scroll_failed") }
-        return after
+        return makeAfter()
 
     default:
         return notDispatched("unsupported_action")

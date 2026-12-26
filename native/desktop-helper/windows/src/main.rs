@@ -1247,7 +1247,7 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     if mode == "drive" && (kind == "press" || kind == "click_point") {
         return drive::execute_drive_action(ctx, &win, action);
     }
-    if mode == "drive" || kind == "press" || kind == "click_point" {
+    if kind == "press" || kind == "click_point" {
         return Ok(not_dispatched(Some("unsupported_action")));
     }
     if kind != "focus" && !describe(&target).enabled {
@@ -1410,6 +1410,27 @@ fn scroll_verdict(walker: &IUIAutomationTreeWalker, item: &IUIAutomationElement)
     }
 }
 
+/// 根据各条目的离屏标记与翻页方向选取目标索引：
+/// 向下翻只取最后一个可见项之后的离屏项，向上翻只取第一个可见项之前的离屏项，
+/// 防止翻过首页后把顶部已离屏条目误当成下一页而滚回开头。
+fn pick_scroll_target(offscreen_flags: &[bool], forward: bool) -> Option<usize> {
+    if offscreen_flags.is_empty() {
+        return None;
+    }
+    let first_visible = offscreen_flags.iter().position(|&off| !off);
+    let last_visible = offscreen_flags.iter().rposition(|&off| !off);
+    match (first_visible, last_visible) {
+        (Some(first_v), Some(last_v)) => {
+            if forward {
+                ((last_v + 1)..offscreen_flags.len()).find(|&idx| offscreen_flags[idx])
+            } else {
+                (0..first_v).rev().find(|&idx| offscreen_flags[idx])
+            }
+        }
+        _ => Some(if forward { 0 } else { offscreen_flags.len() - 1 }),
+    }
+}
+
 /// 翻页：把紧邻可见范围的下一个屏幕外条目滚动到可见，再报告是否到达末尾。
 fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
@@ -1444,20 +1465,21 @@ fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     if items.is_empty() {
         return Ok(unsupported);
     }
-    let mut offscreen: Vec<usize> = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        if unsafe { item.CurrentIsOffscreen() }.map(|value| value.as_bool()).unwrap_or(false) {
-            offscreen.push(index);
+    let offscreen_flags: Vec<bool> = items
+        .iter()
+        .map(|item| unsafe { item.CurrentIsOffscreen() }.map(|value| value.as_bool()).unwrap_or(false))
+        .collect();
+    let Some(target) = pick_scroll_target(&offscreen_flags, forward) else {
+        // 指定方向已没有屏幕外条目可滚：向下翻且滚动条说还在中间时不猜测滚动量；
+        // 否则已经翻不动，如实报告末尾或起点。
+        let verdict = scroll_verdict(walker, &items[0]);
+        if forward && verdict == Some(false) {
+            return Ok(unsupported);
         }
-    }
-    if offscreen.is_empty() {
-        // 没有屏幕外条目可滚：滚动条说还在中间时不猜测滚动量；否则已经翻不动，如实报告末尾。
-        return Ok(match scroll_verdict(walker, &items[0]) {
-            Some(false) => unsupported,
-            other => json!({ "state": "dispatched", "reason": null, "pageKey": "end", "endReached": other }),
-        });
-    }
-    let target = if forward { offscreen[0] } else { *offscreen.last().expect("non-empty") };
+        let page_key = if forward { "end" } else { "start" };
+        let end_reached = if forward { verdict } else { None };
+        return Ok(json!({ "state": "dispatched", "reason": null, "pageKey": page_key, "endReached": end_reached }));
+    };
     let item = unsafe { items[target].GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
         .map_err(|_| err(UNSUPPORTED, "scroll_unavailable"))?;
     unsafe { item.ScrollIntoView() }.map_err(com)?;
@@ -1581,5 +1603,27 @@ mod tests {
         assert_eq!(normalize_cell_value(Some(""), "备注", true), "");
         // 不支持 ValuePattern（None）时才回退 name。
         assert_eq!(normalize_cell_value(None, "文本项", true), "文本项");
+    }
+
+    #[test]
+    fn pick_scroll_target_respects_direction_relative_to_visible_items() {
+        // 首页：0..=2 可见，3..=5 离屏 -> 向下翻选 3，向上翻无目标。
+        assert_eq!(pick_scroll_target(&[false, false, false, true, true, true], true), Some(3));
+        assert_eq!(pick_scroll_target(&[false, false, false, true, true, true], false), None);
+
+        // 中间页：0..=1 上方离屏，2..=3 可见，4..=5 下方离屏 -> 向下翻选 4（不得滚回 0），向上翻选 1。
+        assert_eq!(pick_scroll_target(&[true, true, false, false, true, true], true), Some(4));
+        assert_eq!(pick_scroll_target(&[true, true, false, false, true, true], false), Some(1));
+
+        // 末尾页：0..=2 上方离屏，3..=5 可见 -> 向下翻无目标，向上翻选 2。
+        assert_eq!(pick_scroll_target(&[true, true, true, false, false, false], true), None);
+        assert_eq!(pick_scroll_target(&[true, true, true, false, false, false], false), Some(2));
+
+        // 全部离屏兜底：按方向取首尾。
+        assert_eq!(pick_scroll_target(&[true, true, true], true), Some(0));
+        assert_eq!(pick_scroll_target(&[true, true, true], false), Some(2));
+
+        // 空列表返回 None。
+        assert_eq!(pick_scroll_target(&[], true), None);
     }
 }

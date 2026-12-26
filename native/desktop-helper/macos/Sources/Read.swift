@@ -185,6 +185,8 @@ private func readText(_ root: AXUIElement) -> [String: Any] {
     var text = ""
     // 控件自身的值就是它的完整内容；按子文本收集时，屏幕外的内容未必已经暴露，总量无法确认。
     var collected = false
+    var byteLoopTruncated = false
+    var nodeLoopTruncated = false
     if isSecureElement(root) {
         redactions.insert("secure_value")
     } else if let value = axString(root, kAXValueAttribute), !value.isEmpty {
@@ -208,18 +210,22 @@ private func readText(_ root: AXUIElement) -> [String: Any] {
             }
             queue.append(contentsOf: axChildren(element))
         }
+        byteLoopTruncated = usedBytes >= textLimitBytes && cursor < queue.count
+        nodeLoopTruncated = !byteLoopTruncated && cursor < queue.count
         text = parts.joined(separator: "\n")
     }
     let total = text.count
     let clippedResult = clipUtf8(text, maxBytes: textLimitBytes)
-    let partial = clippedResult.truncated
+    let byteTruncated = clippedResult.truncated || byteLoopTruncated
+    let partial = byteTruncated || nodeLoopTruncated
+    let truncatedReason: Any = byteTruncated ? "byte_limit" : (nodeLoopTruncated ? ("node_limit" as Any) : (NSNull() as Any))
     var textTotal: Any = total
     if collected { textTotal = NSNull() }
     return [
         "headers": NSNull(), "rows": [] as [[String: Any]], "visibleRange": NSNull(), "expectedTotal": NSNull(),
         "endReached": NSNull(), "pageKey": NSNull(), "text": clippedResult.value, "textTotalChars": textTotal,
         "completeness": partial ? "partial" : (collected ? "unknown" : "complete"),
-        "truncatedReason": partial ? "byte_limit" : NSNull(),
+        "truncatedReason": truncatedReason,
         "redactions": Array(redactions).sorted(),
     ]
 }
