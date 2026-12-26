@@ -72,8 +72,11 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
         target = element
     }
     if role == "secure_text_field" { return notDispatched("sensitive_target") }
-    // 仅评估模式不执行；本版本不支持真实键鼠，drive 模式与按键、坐标点击一律不派发。
+    // 仅评估模式不执行；真实键鼠动作只在 drive 模式下路由至 Drive.swift。
     if mode == "dry-run" { return notDispatched(nil) }
+    if mode == "drive" && (kind == "press" || kind == "click_point") {
+        return try executeDriveAction(window: window, action: action)
+    }
     if mode == "drive" || kind == "press" || kind == "click_point" { return notDispatched("unsupported_action") }
     if kind != "focus" && !(axBool(target, kAXEnabledAttribute) ?? true) { return notDispatched("not_enabled") }
     let after = afterState(target, path: path, parent: parent, window: window)

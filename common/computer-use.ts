@@ -221,6 +221,10 @@ export interface DesktopObservation {
   delta?: DesktopObservationDelta;
   /** 本次要求 delta 但基准不匹配/过期/截断，返回的是完整观察。 */
   fullRequired?: boolean;
+  /** 语义覆盖评估：normal 表示控件树信息充足；limited 表示疑似自绘/画布或稀疏控件界面。 */
+  semanticCoverage?: 'normal' | 'limited';
+  /** 经审查的应用 Profile 提示（仅作工具选择与观察建议，不放宽任何授权或隐私限制）。 */
+  profileHint?: string;
 }
 
 /** 结构化直读的返回。 */
@@ -374,6 +378,16 @@ export interface DesktopScreenshotResult {
 export interface DesktopLocateResult {
   screenshotId: string;
   candidates: DesktopVisionCandidate[];
+  /** 定位结果歧义评估：none 唯一高置信候选；possible 存在多候选或中置信；high 无可靠候选。 */
+  ambiguity?: 'none' | 'possible' | 'high';
+  /** 本次定位所绑定的帧代次。 */
+  frameRevision?: number;
+  /** 本次定位参考的观察标识。 */
+  observationId?: string;
+  /** 注入到定位图的 SoM 编号数量。 */
+  somMarks?: number;
+  /** 应用 Profile 提示。 */
+  profileHint?: string;
   /** 定位建议不拥有执行权限的固定说明。 */
   note: string;
 }
@@ -423,6 +437,8 @@ export interface DesktopVisionCandidate {
   height: number;
   /** 能与语义元素对上时给出对应 elementId。 */
   matchedElementId?: string;
+  /** 命中 SoM 标注图编号时返回对应编号。 */
+  markId?: number;
   confidence: 'high' | 'medium' | 'low';
   label: string;
 }

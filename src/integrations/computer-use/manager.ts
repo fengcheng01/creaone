@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   COMPUTER_USE_LIMITS, classifyDesktopAction, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
-  isDesktopSensitiveApp,
+  isDesktopSensitiveApp, isDesktopSensitiveElement,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionReceipt,
   type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo, type DesktopElementSelector,
   type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
@@ -22,8 +22,10 @@ import type { PermissionGate } from '../../runtime/permission-gate.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
 import { desktopError, failureReasonOf, rpcRefused, translateRpcError } from './errors.ts';
+import { inspectDesktopProfile } from './app-profiles.ts';
 import { DesktopFrameStore } from './frame-handles.ts';
 import type { StoredFrame } from './frame-handles.ts';
+import { annotatePngWithSom, buildSomMarks } from './som.ts';
 import { ComputerUseTelemetry } from './telemetry.ts';
 import type { Clocks, TelemetryCategory } from './telemetry.ts';
 import {
@@ -108,6 +110,8 @@ interface SessionContext {
   unreplayed: Map<string, { at: number; state: 'dispatched' | 'unknown' }>;
   reads: Map<string, ReadSnapshot>;
   actions: number;
+  /** 最近一次窗口捕获返回的逻辑尺寸，用于宿主核对 click_point 坐标是否越界。 */
+  windowLogicalSize?: { width: number; height: number };
 }
 
 interface PlannedStep {
@@ -791,7 +795,7 @@ export class DesktopControlManager {
       await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: input.signal }));
     if (permissions.accessibility !== true) throw desktopError('permission_missing');
     if (requested.includes('vision') && permissions.screenRecording !== true) throw desktopError('permission_missing');
-    if ((mode === 'drive' || requested.includes('coordinate')) && !info.capabilities.inputGuard) {
+    if ((mode === 'drive' || requested.includes('coordinate')) && (!info.capabilities.inputGuard || permissions.inputObservation !== true)) {
       throw desktopError('mode_not_granted', '无法可靠区分本组件输入与用户输入，禁止真实键鼠');
     }
     await this.verifyWindow(identity, input.signal);
@@ -919,16 +923,22 @@ export class DesktopControlManager {
         const captured = performance.now();
         const next = await this.observeWindow(binding, info, context, input.includeValues === true, scope.signal);
         clocks.observeMs = clocks.transportMs = performance.now() - captured;
-        context.latest = next;
-        context.base = next;
+        const profile = inspectDesktopProfile(binding.identity, next.observation.elements);
+        const enriched: DesktopObservation = {
+          ...next.observation,
+          semanticCoverage: profile.semanticCoverage,
+          ...(profile.hint ? { profileHint: profile.hint } : {}),
+        };
+        context.latest = { built: next.built, observation: enriched };
+        context.base = context.latest;
         this.settleIdle(context);
-        if (input.mode !== 'delta') return next.observation;
+        if (input.mode !== 'delta') return enriched;
         // 基准不匹配、过期、截断或变化无法可靠追踪：返回完整观察并明确告知 fullRequired。
-        if (!baseOk) return { ...next.observation, fullRequired: true };
+        if (!baseOk) return { ...enriched, fullRequired: true };
         const { delta, unreliable } = computeDelta(base!.built, next.built);
-        if (unreliable || delta.unreliable) return { ...next.observation, fullRequired: true };
+        if (unreliable || delta.unreliable) return { ...enriched, fullRequired: true };
         return {
-          ...next.observation, elements: [], mode: 'delta',
+          ...enriched, elements: [], mode: 'delta',
           delta: {
             baseObservationId: base!.observation.observationId, baseRevision: base!.observation.revision,
             added: delta.added, removed: delta.removed, changed: delta.changed, unreliable: false,
@@ -1177,6 +1187,21 @@ export class DesktopControlManager {
       if (binding.mode !== 'drive') throw desktopError('mode_not_granted');
       if (step.kind === 'click_point' && !bindingCovers(binding, 'coordinate')) throw desktopError('mode_not_granted');
     }
+    if (step.kind === 'click_point' && step.point) {
+      const { x, y } = step.point;
+      if (x < 0 || y < 0) {
+        throw desktopError('action_blocked', '点击坐标超出目标窗口范围');
+      }
+      if (context.windowLogicalSize && (x >= context.windowLogicalSize.width || y >= context.windowLogicalSize.height)) {
+        throw desktopError('action_blocked', '点击坐标超出目标窗口范围');
+      }
+      const elements = context.latest?.observation.elements ?? [];
+      if (elements.some(item => isDesktopSensitiveElement(item) && item.box &&
+          x >= item.box.x && x <= item.box.x + item.box.width &&
+          y >= item.box.y && y <= item.box.y + item.box.height)) {
+        throw desktopError('sensitive_target', '目标坐标位于敏感控件区域，禁止自动点击');
+      }
+    }
     return {
       step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk),
       fingerprint: actionFingerprint(element, step),
@@ -1391,11 +1416,14 @@ export class DesktopControlManager {
         }
         if (impactful.length === 1 && plan.length === 1) {
           const item = impactful[0];
-          const target = `${binding.identity.appName} · ${item.step.purpose}`;
+          const extra = item.step.kind === 'click_point' && item.step.point
+            ? `（坐标 ${Math.round(item.step.point.x)}, ${Math.round(item.step.point.y)}）`
+            : item.step.kind === 'press' && item.step.key ? `（按键 ${item.step.key}）` : '';
+          const target = `${binding.identity.appName} · ${item.step.purpose}${extra}`;
           await this.approve(scope, context, {
             toolName: 'desktop_act', commandOrPath: target, title: '允许执行该电脑操作？',
             detail: `将在「${binding.identity.appName} · ${binding.identity.title.slice(0, 120)}」上执行有后果的操作：`
-              + `${item.step.purpose}。该动作每次都需要单独确认，不会记住。`,
+              + `${item.step.purpose}${extra}。该动作每次都需要单独确认，不会记住。`,
             guardrailReason: '有后果的电脑操作，需要单独确认',
           });
           // 审批后重新核验：窗口还是同一个，观察仍然是最新。
@@ -1591,6 +1619,7 @@ export class DesktopControlManager {
           window: binding.identity, roi: input.roi ?? null, maxLongEdge: COMPUTER_USE_LIMITS.frame.maxLongEdge,
         }, { signal: scope.signal, timeoutMs: 8000 }));
         clocks.observeMs = clocks.transportMs = performance.now() - captured;
+        context.windowLogicalSize = { width: result.windowWidth, height: result.windowHeight };
         const frame = this.frames.put({
           bytes: Buffer.from(result.bytes, 'base64'), mimeType: result.mimeType, width: result.width, height: result.height,
           scale: result.scale, roi: result.roi, frameRevision: result.frameRevision,
@@ -1645,13 +1674,26 @@ export class DesktopControlManager {
           sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
           grantEpoch: binding.grantEpoch, driverGeneration: binding.driverGeneration,
         });
-        const hints = (context.latest?.observation.elements ?? []).map(element => ({
+        const observationElements = context.latest?.observation.elements ?? [];
+        const profile = inspectDesktopProfile(binding.identity, observationElements);
+        const hints = observationElements.map(element => ({
           ...element, box: element.box ? frameToWindowBox(element.box, frame) : undefined,
         })) as DesktopElementInfo[];
+        const sensitiveBoxes = observationElements
+          .filter(element => isDesktopSensitiveElement(element) && element.box)
+          .map(element => frameToWindowBox(element.box as DesktopBox, frame));
+        const somMarks = buildSomMarks(observationElements, {
+          width: frame.handle.width, height: frame.handle.height, roi: frame.roi, scale: frame.scale,
+        });
+        const annotated = annotatePngWithSom(frame.bytes, frame.handle.mimeType, somMarks);
         const started = performance.now();
         const result = await this.vision!.locate({
-          image: frame.bytes, mimeType: frame.handle.mimeType, width: frame.handle.width, height: frame.handle.height,
-          description: input.description, elements: hints, signal: scope.signal,
+          image: annotated.buffer, mimeType: annotated.mimeType, width: frame.handle.width, height: frame.handle.height,
+          description: input.description, elements: hints,
+          ...(annotated.annotated ? { somMarks } : {}),
+          sensitiveBoxes,
+          ...(profile.hint ? { profileHint: profile.hint } : {}),
+          signal: scope.signal,
         });
         clocks.inferenceMs = performance.now() - started;
         // 截图像素换算为窗口逻辑坐标，保留帧代次与授权信息供后续核对。
@@ -1663,7 +1705,13 @@ export class DesktopControlManager {
           height: Math.max(1, Math.round(candidate.height / frame.scale)),
         }));
         return {
-          screenshotId: frame.handle.screenshotId, candidates,
+          screenshotId: frame.handle.screenshotId,
+          candidates,
+          ambiguity: result.ambiguity,
+          frameRevision: frame.handle.frameRevision,
+          ...(context.latest?.observation.observationId ? { observationId: context.latest.observation.observationId } : {}),
+          somMarks: annotated.annotated ? somMarks.length : 0,
+          ...(profile.hint ? { profileHint: profile.hint } : {}),
           note: '定位结果只是建议：不会自行点击、切前台或启动键鼠；执行仍需 desktop_act 并满足同一授权与审批。',
         };
       });

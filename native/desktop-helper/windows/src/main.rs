@@ -4,9 +4,12 @@
 //!
 //! 安全边界：
 //! - 不提供通用命令执行、不读写文件、不联网；只访问宿主明确指定的窗口与控件；
-//! - 不截图：窗口捕获尚未实现，视觉能力如实上报为不支持；
+//! - 按需目标窗口捕获：经 capture.rs 使用 PrintWindow(PW_RENDERFULLCONTENT) 并遮罩密码框，绝不回退全屏；
 //! - 密码框的值在源头就不回传；输入类字段的值只在宿主要求时读取；
-//! - 只支持后台语义操作（background）：不注入键鼠，drive 模式一律不派发。
+//! - 默认后台语义操作（background）；仅在低级输入守卫成功启动时才对外开放真实键鼠（drive）。
+
+mod capture;
+mod drive;
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -31,6 +34,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_SelectionItemPatternId, UIA_TextPatternId,
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetWindowTextLengthW,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
@@ -675,8 +679,10 @@ fn window_root(ctx: &mut Ctx, win: &Win) -> Result<(IUIAutomationElement, RECT),
 // ---------- 方法 ----------
 
 fn permissions_value(ctx: &mut Ctx) -> Value {
-    // 辅助功能以「UI Automation 能否创建」为准；本版本没有窗口捕获，也不监听输入，两项如实为未知。
-    json!({ "accessibility": ctx.uia().is_ok(), "screenRecording": null, "inputObservation": null })
+    // 窗口捕获依赖 UI Automation 完成密码框遮罩；输入观察依赖低级钩子守卫是否就绪。
+    let uia_ok = ctx.uia().is_ok();
+    let guard_ok = drive::ensure_input_guard();
+    json!({ "accessibility": uia_ok, "screenRecording": uia_ok, "inputObservation": guard_ok })
 }
 
 fn targets(ctx: &mut Ctx) -> R {
@@ -1086,9 +1092,12 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     if role == "secure_text_field" {
         return Ok(not_dispatched(Some("sensitive_target")));
     }
-    // 仅评估模式不执行；本版本不支持真实键鼠，drive 模式与按键、坐标点击一律不派发。
+    // 仅评估模式不执行；真实键鼠动作只在 drive 模式下路由至 drive.rs。
     if mode == "dry-run" {
         return Ok(not_dispatched(None));
+    }
+    if mode == "drive" && (kind == "press" || kind == "click_point") {
+        return drive::execute_drive_action(ctx, &win, action);
     }
     if mode == "drive" || kind == "press" || kind == "click_point" {
         return Ok(not_dispatched(Some("unsupported_action")));
@@ -1306,6 +1315,7 @@ fn handle(ctx: &mut Ctx, method: &str, params: &Value) -> R {
             ctx.idle_exit_ms.store(int_of(&map, "idleExitMs", 20_000).max(0), Ordering::SeqCst);
             let arch = if cfg!(target_arch = "x86_64") { "x64" } else if cfg!(target_arch = "aarch64") { "arm64" } else { "unknown" };
             let ready = ctx.uia().is_ok();
+            let guard_ok = drive::ensure_input_guard();
             Ok(json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "helperVersion": HELPER_VERSION,
@@ -1314,11 +1324,16 @@ fn handle(ctx: &mut Ctx, method: &str, params: &Value) -> R {
                 "pid": std::process::id(),
                 "permissions": {
                     "accessibility": ready,
-                    "screenRecording": null,
-                    "inputObservation": null,
+                    "screenRecording": ready,
+                    "inputObservation": guard_ok,
                 },
-                // 只支持后台语义操作，也没有窗口捕获：drive 模式与视觉能力如实上报为不支持。
-                "capabilities": { "modes": ["background"], "reads": ["table", "list", "tree", "text"], "vision": false, "inputGuard": false },
+                // 仅在低级输入守卫就绪时开放 drive；窗口捕获依赖 UIA 遮罩能力。
+                "capabilities": {
+                    "modes": if guard_ok { json!(["background", "drive"]) } else { json!(["background"]) },
+                    "reads": ["table", "list", "tree", "text"],
+                    "vision": ready,
+                    "inputGuard": guard_ok,
+                },
             }))
         }
         "permissions/get" => Ok(permissions_value(ctx)),
@@ -1329,14 +1344,21 @@ fn handle(ctx: &mut Ctx, method: &str, params: &Value) -> R {
         "window/act" => act(ctx, &map),
         "window/wait" => wait(ctx, &map),
         "window/scroll" => scroll(ctx, &map),
-        "window/capture" => Err(err(UNSUPPORTED, "capture_unsupported")),
-        "session/stop" => Ok(json!({ "released": true, "inFlight": 0 })),
-        "ping" => Ok(json!({ "pong": true, "inFlight": 0 })),
+        "window/capture" => capture::capture_window(ctx, &map),
+        "session/stop" => {
+            drive::stop_drive_and_release();
+            Ok(json!({ "released": true, "inFlight": drive::in_flight_count() }))
+        }
+        "ping" => Ok(json!({ "pong": true, "inFlight": drive::in_flight_count() })),
         _ => Err(err(METHOD_NOT_FOUND, "method_not_found")),
     }
 }
 
 fn main() {
+    // 启用每显示器 DPI 感知 v2，确保高缩放（125%/150%/200%）与多屏坐标一致。
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let idle_exit_ms = Arc::new(AtomicI64::new(0));
     let last_message_ms = Arc::new(AtomicI64::new(now_ms()));
     // 空闲退出看门狗：宿主崩溃或断开后，helper 不会无限期驻留。
@@ -1346,7 +1368,7 @@ fn main() {
         std::thread::sleep(Duration::from_secs(1));
         let limit = watchdog_idle.load(Ordering::SeqCst);
         if limit > 0 && now_ms() - watchdog_last.load(Ordering::SeqCst) > limit {
-            // 后台语义操作不持有任何输入状态：直接退出即可。
+            drive::release_held_input();
             std::process::exit(0);
         }
     });
@@ -1381,4 +1403,5 @@ fn main() {
             break;
         }
     }
+    drive::release_held_input();
 }

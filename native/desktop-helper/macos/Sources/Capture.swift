@@ -67,8 +67,8 @@ private func downscaled(_ image: CGImage, maxLongEdge: Int) -> CGImage {
     return context.makeImage() ?? image
 }
 
-/** 收集目标窗口内安全输入框（如密码框）的相对窗口逻辑坐标矩形，用于截图像素涂黑。 */
-private func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> [CGRect] {
+/** 收集目标窗口内安全输入框（如密码框）的相对窗口逻辑坐标矩形，用于截图像素涂黑与键鼠避让。 */
+func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> [CGRect] {
     var boxes: [CGRect] = []
     var queue: [(AXUIElement, Int, String?)] = axChildren(root).map { ($0, 1, "window") }
     var cursor = 0

@@ -25,8 +25,10 @@ func startIdleWatchdog(getLastMessage: @escaping () -> Date, idleExitMs: @escapi
     thread.start()
 }
 
-/// 释放本组件持有的全部状态后退出。后台语义操作不持有任何输入状态，所以这里没有待释放资源。
+/// 释放本组件持有的全部键鼠状态并关闭输入监听后退出。
 func releaseAndExit() -> Never {
+    InputGuard.shared.releaseHeldInput()
+    InputGuard.shared.stop()
     fflush(stdout)
     exit(0)
 }

@@ -87,12 +87,16 @@ func initializeResult(_ permissions: [String: Any]) -> [String: Any] {
     #elseif arch(x86_64)
         arch = "x64"
     #endif
+    let guardActive = InputGuard.shared.ensureStarted()
     return [
         "protocolVersion": protocolVersion, "helperVersion": helperVersion, "platform": "darwin", "arch": arch,
         "pid": Int(getpid()), "permissions": permissions,
-        // 本版本只支持后台语义操作：不注入键鼠，也就不存在需要守卫的真实输入。
+        // 仅在输入守卫可用时才上报支持真实键鼠（drive），否则保持仅后台语义操作。
         "capabilities": [
-            "modes": ["background"], "reads": ["table", "list", "tree", "text"], "vision": true, "inputGuard": false,
+            "modes": guardActive ? ["background", "drive"] : ["background"],
+            "reads": ["table", "list", "tree", "text"],
+            "vision": true,
+            "inputGuard": guardActive,
         ],
     ]
 }
@@ -218,7 +222,8 @@ func handle(method: String, params: [String: Any], permissions: [String: Any]) t
     case "window/capture":
         return try captureWindow(params)
     case "session/stop":
-        return ["released": true, "inFlight": 0]
+        InputGuard.shared.stopDriveAndRelease()
+        return ["released": true, "inFlight": InputGuard.shared.inFlightCount]
     case "ping":
         return ["pong": true, "inFlight": 0]
     default:
