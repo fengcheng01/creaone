@@ -20,7 +20,7 @@ type TraceStep = ToolTraceItem | SubagentTraceItem;
 
 export type StepCapability =
   | {
-    kind: "mcp";
+    kind: "mcp" | "computer_use" | "work_browser";
     source?: ToolMcpSource;
     serverId?: string;
     server: string;
@@ -30,13 +30,14 @@ export type StepCapability =
   | { kind: "skill"; name: string; badge: string };
 
 export interface LiveActivityPreview {
-  badgeKind?: "mcp" | "skill";
+  badgeKind?: "mcp" | "skill" | "computer_use" | "work_browser";
   badgeLabel?: string;
   text: string;
 }
 
 export interface McpCapabilitySummary {
   key: string;
+  kind?: "mcp" | "computer_use" | "work_browser";
   serverId?: string;
   server: string;
   source?: ToolMcpSource;
@@ -226,17 +227,60 @@ export function parseSkillToolCall(
   return { name: "技能调用" };
 }
 
-/** 识别单个执行步骤对应的 MCP 或 Skill 能力来源（优先使用后端结构化 `step.mcp`）。 */
+/** 识别单个执行步骤对应的电脑操作、工作浏览器、MCP 或 Skill 能力来源（优先使用后端结构化 `step.mcp`）。 */
 export function resolveStepCapability(step: TraceStep): StepCapability | null {
   if (!("toolName" in step)) return null;
   if (step.mcp) {
+    if (step.mcp.source === "computer_use") {
+      return {
+        kind: "computer_use",
+        source: "computer_use",
+        ...(step.mcp.serverId ? { serverId: step.mcp.serverId } : {}),
+        server: step.mcp.serverName || "CreaOne 电脑操作",
+        tool: step.mcp.toolName,
+        badge: "CreaOne 电脑操作"
+      };
+    }
+    if (step.mcp.source === "work_browser") {
+      return {
+        kind: "work_browser",
+        source: "work_browser",
+        ...(step.mcp.serverId ? { serverId: step.mcp.serverId } : {}),
+        server: step.mcp.serverName || "CreaOne 工作浏览器",
+        tool: step.mcp.toolName,
+        badge: "CreaOne 工作浏览器"
+      };
+    }
     return {
       kind: "mcp",
       source: step.mcp.source,
       ...(step.mcp.serverId ? { serverId: step.mcp.serverId } : {}),
       server: step.mcp.serverName,
       tool: step.mcp.toolName,
-      badge: `MCP · ${step.mcp.serverName}`
+      badge: step.mcp.source === "external" ? `外部 MCP · ${step.mcp.serverName}` : `MCP · ${step.mcp.serverName}`
+    };
+  }
+  // 宿主权威审计事件（外部 Agent 调用电脑操作/工作浏览器时由宿主单独写入）。
+  if (step.toolName === "creaone_computer_use_trace" && step.callId.startsWith("creaone-computer-use:")) {
+    const tool = step.summary?.split(" · ")[0]?.trim() || "desktop";
+    return {
+      kind: "computer_use",
+      source: "computer_use",
+      serverId: "creaone-computer-use",
+      server: "CreaOne 电脑操作",
+      tool,
+      badge: "CreaOne 电脑操作"
+    };
+  }
+  if (step.toolName === "creaone_work_browser_trace" && step.callId.startsWith("creaone-work-browser:")) {
+    const tool = step.summary?.split(" · ")[0]?.trim() || "browser";
+    return {
+      kind: "work_browser",
+      source: "work_browser",
+      serverId: "creaone-work-browser",
+      server: "CreaOne 工作浏览器",
+      tool,
+      badge: "CreaOne 工作浏览器"
     };
   }
   const mcp = parseMcpToolCall(step.toolName, step.args);
@@ -246,7 +290,7 @@ export function resolveStepCapability(step: TraceStep): StepCapability | null {
       ...(mcp.source ? { source: mcp.source } : {}),
       server: mcp.server,
       tool: mcp.tool,
-      badge: `MCP · ${mcp.server}`
+      badge: mcp.source === "external" ? `外部 MCP · ${mcp.server}` : `MCP · ${mcp.server}`
     };
   }
   const skill = parseSkillToolCall(step.toolName, step.args);
@@ -273,19 +317,22 @@ export function resolveLiveActivityPreview(
     if (step.status !== "running") continue;
     const cap = resolveStepCapability(step);
     if (!cap) continue;
-    if (cap.kind === "mcp") {
+    if (cap.kind === "mcp" || cap.kind === "computer_use" || cap.kind === "work_browser") {
       const argText = "toolName" in step ? summarizeToolArgs(step.args, 48) : "";
       return {
-        badgeKind: "mcp",
+        badgeKind: cap.kind,
         badgeLabel: cap.badge,
         text: argText ? `${cap.tool} · ${argText}` : cap.tool
       };
     }
-    return {
-      badgeKind: "skill",
-      badgeLabel: cap.badge,
-      text: cap.name
-    };
+    if (cap.kind === "skill") {
+      return {
+        badgeKind: "skill",
+        badgeLabel: cap.badge,
+        text: cap.name
+      };
+    }
+    continue;
   }
 
   // 2. 延续原行为：若有新增的思考或进度末行，优先展示最新一句
@@ -299,12 +346,12 @@ export function resolveLiveActivityPreview(
   const recent = last ? steps.find((s) => "callId" in s && s.callId === last.callId) : steps.at(-1);
   if (recent) {
     const cap = resolveStepCapability(recent);
-    if (cap?.kind === "mcp") {
+    if (cap?.kind === "mcp" || cap?.kind === "computer_use" || cap?.kind === "work_browser") {
       const summary = recent.summary && recent.summary !== "工具执行完成" && recent.summary !== "操作完成"
         ? ` · ${recent.summary.trim().slice(0, 48)}`
         : "";
       return {
-        badgeKind: "mcp",
+        badgeKind: cap.kind,
         badgeLabel: cap.badge,
         text: `${cap.tool}${summary}`
       };
@@ -346,6 +393,7 @@ export function summarizeTurnCapabilities(
 ): TurnCapabilitiesSummary {
   const mcpMap = new Map<string, {
     key: string;
+    kind: "mcp" | "computer_use" | "work_browser";
     serverId?: string;
     server: string;
     source?: ToolMcpSource;
@@ -355,13 +403,28 @@ export function summarizeTurnCapabilities(
   }>();
   const skillMap = new Map<string, SkillCapabilitySummary>();
 
+  // 同轮若已存在真实的 desktop_* / browser_* 工具步骤，则跳过对应的宿主 trace 避免重复计数。
+  const hasNativeComputerUseStep = steps.some(step =>
+    "toolName" in step && step.toolName !== "creaone_computer_use_trace" && resolveStepCapability(step)?.kind === "computer_use"
+  );
+  const hasNativeWorkBrowserStep = steps.some(step =>
+    "toolName" in step && step.toolName !== "creaone_work_browser_trace" && resolveStepCapability(step)?.kind === "work_browser"
+  );
+  const isDuplicateTraceStep = (step: TraceStep): boolean => {
+    if (!("toolName" in step)) return false;
+    if (step.toolName === "creaone_computer_use_trace" && hasNativeComputerUseStep) return true;
+    if (step.toolName === "creaone_work_browser_trace" && hasNativeWorkBrowserStep) return true;
+    return false;
+  };
+
   const addCapabilityStep = (step: TraceStep, cap: StepCapability) => {
-    if (cap.kind === "mcp") {
+    if (cap.kind === "mcp" || cap.kind === "computer_use" || cap.kind === "work_browser") {
       const bucketKey = cap.serverId ? `id:${cap.serverId}` : `name:${cap.server}`;
       let bucket = mcpMap.get(bucketKey);
       if (!bucket) {
         bucket = {
           key: bucketKey,
+          kind: cap.kind,
           ...(cap.serverId ? { serverId: cap.serverId } : {}),
           server: cap.server,
           ...(cap.source ? { source: cap.source } : {}),
@@ -374,7 +437,7 @@ export function summarizeTurnCapabilities(
       bucket.totalCount += 1;
       bucket.tools.set(cap.tool, (bucket.tools.get(cap.tool) ?? 0) + 1);
       if (step.status === "running") bucket.active = true;
-    } else {
+    } else if (cap.kind === "skill") {
       const key = `engine:${cap.name.trim().toLowerCase()}`;
       const existing = skillMap.get(key);
       if (existing) {
@@ -394,11 +457,11 @@ export function summarizeTurnCapabilities(
   };
 
   const markCapabilityActive = (cap: StepCapability) => {
-    if (cap.kind === "mcp") {
+    if (cap.kind === "mcp" || cap.kind === "computer_use" || cap.kind === "work_browser") {
       const bucketKey = cap.serverId ? `id:${cap.serverId}` : `name:${cap.server}`;
       const bucket = mcpMap.get(bucketKey);
       if (bucket) bucket.active = true;
-    } else {
+    } else if (cap.kind === "skill") {
       const key = `engine:${cap.name.trim().toLowerCase()}`;
       const existing = skillMap.get(key);
       if (existing) existing.active = true;
@@ -431,8 +494,11 @@ export function summarizeTurnCapabilities(
   if (deferredCapabilities) {
     for (const mcp of deferredCapabilities.mcps) {
       const bucketKey = mcp.serverId ? `id:${mcp.serverId}` : `name:${mcp.serverName}`;
+      const kind: "mcp" | "computer_use" | "work_browser" =
+        mcp.source === "computer_use" ? "computer_use" : mcp.source === "work_browser" ? "work_browser" : "mcp";
       mcpMap.set(bucketKey, {
         key: bucketKey,
+        kind,
         ...(mcp.serverId ? { serverId: mcp.serverId } : {}),
         server: mcp.serverName,
         ...(mcp.source ? { source: mcp.source } : {}),
@@ -456,7 +522,7 @@ export function summarizeTurnCapabilities(
     if (Array.isArray(deferredCapabilities.coveredCallIds)) {
       const covered = new Set(deferredCapabilities.coveredCallIds);
       for (const step of steps) {
-        if (!("callId" in step)) continue;
+        if (!("callId" in step) || isDuplicateTraceStep(step)) continue;
         const cap = resolveStepCapability(step);
         if (!cap) continue;
         if (covered.has(step.callId)) {
@@ -469,7 +535,7 @@ export function summarizeTurnCapabilities(
     } else if (options?.live) {
       const seenLive = new Set<string>();
       for (const step of steps) {
-        if (!("callId" in step) || seenLive.has(step.callId)) continue;
+        if (!("callId" in step) || seenLive.has(step.callId) || isDuplicateTraceStep(step)) continue;
         const cap = resolveStepCapability(step);
         if (!cap) continue;
         seenLive.add(step.callId);
@@ -484,6 +550,7 @@ export function summarizeTurnCapabilities(
     }
   } else {
     for (const step of steps) {
+      if (isDuplicateTraceStep(step)) continue;
       const cap = resolveStepCapability(step);
       if (!cap) continue;
       addCapabilityStep(step, cap);
@@ -506,6 +573,7 @@ export function summarizeTurnCapabilities(
 
   const mcps: McpCapabilitySummary[] = Array.from(mcpMap.values()).map(info => ({
     key: info.key,
+    kind: info.kind,
     ...(info.serverId ? { serverId: info.serverId } : {}),
     server: info.server,
     ...(info.source ? { source: info.source } : {}),
@@ -520,15 +588,19 @@ export function summarizeTurnCapabilities(
   };
 }
 
-/** 将 MCP 来源枚举转化为简明中文说明。 */
+/** 将 MCP / 宿主工具来源枚举转化为简明中文说明。 */
 export function describeMcpCapabilitySource(source?: ToolMcpSource): string {
   switch (source) {
+    case "computer_use":
+      return "CreaOne 电脑操作";
+    case "work_browser":
+      return "CreaOne 工作浏览器";
     case "native":
       return "CreaOne 内置 MCP";
     case "bridge":
       return "CreaOne 共享 MCP · Host Bridge";
     case "external":
-      return "外部引擎 MCP";
+      return "外部 MCP";
     default:
       return "MCP 服务";
   }

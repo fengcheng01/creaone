@@ -86,5 +86,5 @@ export async function createDesktopRig(t, options = {}) {
     return { observation, approval, windowBindingId: observation.windowBindingId };
   };
 
-  return { home, store, gate, bridge, manager, session, approvals, published, nextApproval, bind, listMainTarget, sim: bridge.simulate };
+  return { home, store, gate, bridge, manager, session, approvals, published, denials, nextApproval, bind, listMainTarget, sim: bridge.simulate };
 }

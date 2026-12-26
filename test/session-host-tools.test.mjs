@@ -136,8 +136,9 @@ test('外部引擎通过会话 MCP 直接导出 Word 并使用工作浏览器', 
     event.payload.turnId === started.turnId && event.payload.snapshot.filePath === exported.filePath));
   assert.ok(events.some(event => event.type === 'browser_state_updated' && event.payload.url === 'https://example.test/project'));
   const source = events.filter(event => event.type === 'tool_result' && event.payload.toolName === 'creaone_work_browser_trace');
-  assert.deepEqual(source.map(event => event.payload.summary), ['browser_open', 'browser_observe']);
+  assert.deepEqual(source.map(event => event.payload.summary), ['browser_open · 执行成功', 'browser_observe · 执行成功']);
   assert.ok(source.every(event => event.payload.turnId === started.turnId &&
+    event.payload.mcp?.source === 'work_browser' &&
     event.payload.callId.startsWith('creaone-work-browser:') && event.payload.output === null));
 });
 

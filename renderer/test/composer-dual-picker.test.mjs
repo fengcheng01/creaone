@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   commitEngineModelSelection,
   formatComposerModelLabel,
+  formatComposerModelParts,
   nextInputAfterSlashBack,
   nextInputAfterSlashPick,
   resolveAtomicHarnessSwitchPayload,
@@ -216,11 +217,46 @@ test("workbench 与 ChatStage 不再存在切换失败仍写入模型或跨会�
 });
 
 
-test("输入框优先显示模型名，连接和供应商名称置后，缺省模型不产生多余分隔符", () => {
+test("输入框优先显示模型名，连接和供应商名称置后，悬停展示完整信息", () => {
   assert.equal(formatComposerModelLabel("DeepSeek-Flash", "MiniMax (国内 · Anthropic)"), "DeepSeek-Flash · MiniMax (国内 · Anthropic)");
   assert.equal(formatComposerModelLabel("gpt-4.1", "OpenAI"), "gpt-4.1 · OpenAI");
   assert.equal(formatComposerModelLabel("默认模型"), "默认模型");
-  assert.match(chatStage, /formatComposerModelLabel\(selectedHarnessModelId \|\| "默认模型", selectedSharedConnection\.name\)/u);
-  assert.match(chatStage, /formatComposerModelLabel\(selectedModelMeta\.triggerLabel, selectedModelMeta\.providerName\)/u);
+
+  const shared = formatComposerModelParts({
+    engineLabel: "Claude Code",
+    model: "DeepSeek-Flash",
+    modelId: "deepseek-flash",
+    provider: "MiniMax",
+    connection: "MiniMax (国内 · Anthropic)",
+  });
+  assert.equal(shared.modelText, "DeepSeek-Flash");
+  assert.equal(shared.providerText, "MiniMax (国内 · Anthropic)");
+  assert.equal(shared.fullLabel, "DeepSeek-Flash · MiniMax (国内 · Anthropic)");
+  assert.ok(shared.tooltipLines.some(line => line.includes("MiniMax (国内 · Anthropic)")));
+  assert.ok(shared.tooltipLines.some(line => line.includes("厂商：MiniMax")));
+
+  const magpie = formatComposerModelParts({
+    engineLabel: "CreaOne",
+    model: "Balanced · routing group",
+    modelId: "group/balanced",
+    provider: "Magpie",
+    isRoutingGroup: true,
+    isMagpie: true,
+  });
+  assert.equal(magpie.modelText, "Balanced · routing group");
+  assert.equal(magpie.providerText, "Magpie");
+  assert.ok(magpie.tooltipLines.some(line => line.includes("Magpie 路由组")));
+
+  const native = formatComposerModelParts({
+    engineLabel: "Codex",
+    model: "gpt-5.4",
+    modelId: "gpt-5.4",
+  });
+  assert.equal(native.modelText, "gpt-5.4");
+  assert.equal(native.providerText, undefined);
+
+  assert.match(chatStage, /formatComposerModelParts\(/u);
+  assert.match(chatStage, /className="model-trigger-model"/u);
+  assert.match(chatStage, /className="model-trigger-provider"/u);
   assert.doesNotMatch(chatStage, /\$\{selectedSharedConnection\.name\} · \$\{selectedHarnessModelId\}/u);
 });

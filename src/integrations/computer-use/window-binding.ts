@@ -57,8 +57,22 @@ export interface DesktopBinding {
   identity: DesktopWindowIdentity;
   capabilities: DesktopCapability[];
   mode: DesktopMode;
+  /** turn 仅本轮有效；session 为用户明确勾选的当前会话常规操作授权。 */
+  grantScope: 'turn' | 'session';
   /** 每次授权或扩大范围都递增；旧观察随之失效。 */
   grantEpoch: number;
+  driverGeneration: number;
+  grantedAt: string;
+  expiresAt: string;
+}
+
+/** 当前会话内跨轮复用的单目标桌面授权记录（仅限常规 background 模式，不含 drive / 高风险动作）。 */
+export interface DesktopSessionGrant {
+  windowBindingId: string;
+  sessionId: string;
+  identity: DesktopWindowIdentity;
+  capabilities: DesktopCapability[];
+  mode: DesktopMode;
   driverGeneration: number;
   grantedAt: string;
   expiresAt: string;
@@ -68,8 +82,12 @@ export function newBindingId(): string {
   return randomBytes(12).toString('hex');
 }
 
+export function grantExpired(expiresAt: string, now = Date.now()): boolean {
+  return Date.parse(expiresAt) <= now;
+}
+
 export function bindingExpired(binding: DesktopBinding, now = Date.now()): boolean {
-  return Date.parse(binding.expiresAt) <= now;
+  return grantExpired(binding.expiresAt, now);
 }
 
 export function bindingCovers(binding: DesktopBinding, capability: DesktopCapability): boolean {
@@ -85,6 +103,11 @@ export function sameWindow(left: DesktopWindowIdentity, right: DesktopWindowIden
 /** 授权有效期：同一轮次内复用，到期后必须重新确认。 */
 export function grantExpiry(now = Date.now()): string {
   return new Date(now + COMPUTER_USE_LIMITS.grantTtlMs).toISOString();
+}
+
+/** 会话级目标窗口授权有效期（仅用于当前会话同一窗口的常规观察、读取与可逆操作）。 */
+export function sessionGrantExpiry(now = Date.now()): string {
+  return new Date(now + COMPUTER_USE_LIMITS.sessionGrantTtlMs).toISOString();
 }
 
 const capabilityOrder: readonly DesktopCapability[] = ['read', 'act', 'paginate', 'vision', 'coordinate'];

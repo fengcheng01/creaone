@@ -9,7 +9,7 @@ import { TaskReturn } from "./TaskCenter";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
+  Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MonitorSmartphone, MoreVertical, Paperclip,
   Plus, Quote, ShieldCheck, ShieldAlert, Square, Workflow, Wrench, X
 } from "lucide-react";
 import { apiClient } from "../api/client";
@@ -61,12 +61,13 @@ import { ToolGroupOptionsList } from "./ToolGroupPicker";
 import { toolGroupLabels } from "../utils/toolGroups";
 import {
   commitEngineModelSelection,
-  formatComposerModelLabel,
+  formatComposerModelParts,
   nextInputAfterSlashBack,
   nextInputAfterSlashPick,
   resolveSlashMenuState,
   type SwitchSessionHarnessOptions
 } from "../utils/harnessModelSelection";
+import { formatDesktopGrantSummary } from "../utils/computerUse";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -362,6 +363,8 @@ export const ChatStage: React.FC = () => {
     desktopState,
     resolvingDesktopHandoff,
     resolveDesktopHandoff,
+    revokeDesktopGrant,
+    stopDesktopSession,
     sessionTasks,
     taskProgress,
     chatFeed,
@@ -2424,6 +2427,40 @@ export const ChatStage: React.FC = () => {
             <ShieldAlert size={15} /> {pendingApprovals.length} 项操作等待确认 · 查看
           </button>
         )}
+        {desktopState?.binding && !desktopState.handoffRequired && !loadingSessionData && (() => {
+          const summary = formatDesktopGrantSummary(desktopState.binding);
+          const running = desktopState.actionPhase === "observing" || desktopState.actionPhase === "reading" || desktopState.actionPhase === "dispatching";
+          return (
+            <div className="desktop-grant-bar" role="status" aria-live="polite">
+              <span className="desktop-grant-info">
+                <MonitorSmartphone size={13} aria-hidden="true" />
+                <strong>真实电脑操作已授权</strong>
+                <span className="desktop-grant-target" title={summary.target}>{summary.target}</span>
+                <span className="desktop-grant-meta">{summary.scope} · {summary.expiry}</span>
+              </span>
+              <span className="desktop-grant-actions">
+                {running && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={resolvingDesktopHandoff}
+                    onClick={() => void stopDesktopSession()}
+                  >
+                    停止
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={resolvingDesktopHandoff}
+                  onClick={() => void revokeDesktopGrant()}
+                >
+                  撤销授权
+                </button>
+              </span>
+            </div>
+          );
+        })()}
         <div className={`composer-box ${isDraggingFiles ? "dragging" : ""} ${polish.mode === "busy" ? "is-polishing" : ""} ${polish.appliedPulse ? "polish-applied" : ""}`}>
           {/* 润色浮动状态提示与无辅助模型确认浮层（锚定输入舱外部右上方，0px 高度变化） */}
           <div
@@ -3157,9 +3194,15 @@ export const ChatStage: React.FC = () => {
                   title={
                     activeHarness !== "creaone-native"
                       ? [
-                          `当前引擎：${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`,
-                          `模型：${selectedHarnessModelId || "默认模型"}`,
-                          selectedSharedConnection ? `连接：${selectedSharedConnection.name}` : "",
+                          ...formatComposerModelParts({
+                            engineLabel: `${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`,
+                            model: selectedSharedConnection
+                              ? (selectedHarnessModelId || "默认模型")
+                              : (selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"),
+                            modelId: selectedHarnessModelId || undefined,
+                            provider: selectedSharedConnection?.providerName,
+                            connection: selectedSharedConnection?.name,
+                          }).tooltipLines,
                           supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
                           currentModelContextResolution
                             ? formatContextWindowTooltip(currentModelContextResolution)
@@ -3169,9 +3212,14 @@ export const ChatStage: React.FC = () => {
                           .join("\n")
                       : selectedModelMeta
                         ? [
-                            `当前引擎：${activeHarnessMeta.name}`,
-                            `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})`,
-                            `供应商：${selectedModelMeta.providerName}`,
+                            ...formatComposerModelParts({
+                              engineLabel: activeHarnessMeta.name,
+                              model: selectedModelMeta.triggerLabel,
+                              modelId: selectedModelMeta.modelId,
+                              provider: selectedModelMeta.providerName,
+                              isRoutingGroup: selectedModelMeta.isRoutingGroup,
+                              isMagpie: selectedModelMeta.isMagpieProvider,
+                            }).tooltipLines,
                             supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
                             formatContextWindowTooltip(selectedModelMeta.contextResolution, {
                               offlineEstimated: selectedModelMeta.offlineEstimated
@@ -3203,8 +3251,25 @@ export const ChatStage: React.FC = () => {
                           : selectedSharedModelMissing
                             ? "共享模型不可用"
                             : selectedSharedConnection
-                              ? formatComposerModelLabel(selectedHarnessModelId || "默认模型", selectedSharedConnection.name)
-                              : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
+                              ? (() => {
+                                const parts = formatComposerModelParts({
+                                  model: selectedHarnessModelId || "默认模型",
+                                  provider: selectedSharedConnection.providerName,
+                                  connection: selectedSharedConnection.name,
+                                });
+                                return (
+                                  <>
+                                    <span className="model-trigger-model">{parts.modelText}</span>
+                                    {parts.providerText && (
+                                      <span className="model-trigger-provider">
+                                        <span className="model-trigger-provider-sep" aria-hidden="true"> · </span>
+                                        {parts.providerText}
+                                      </span>
+                                    )}
+                                  </>
+                                );
+                              })()
+                              : <span className="model-trigger-model">{selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}</span>}
                       </span>
                       <span className="model-trigger-ctx">
                         {formatContextWindowTag(
@@ -3214,7 +3279,25 @@ export const ChatStage: React.FC = () => {
                     </>
                   ) : selectedModelMeta ? (
                     <>
-                      <span className="model-trigger-name">{formatComposerModelLabel(selectedModelMeta.triggerLabel, selectedModelMeta.providerName)}</span>
+                      {(() => {
+                        const parts = formatComposerModelParts({
+                          model: selectedModelMeta.triggerLabel,
+                          provider: selectedModelMeta.providerName,
+                          isRoutingGroup: selectedModelMeta.isRoutingGroup,
+                          isMagpie: selectedModelMeta.isMagpieProvider,
+                        });
+                        return (
+                          <span className="model-trigger-name">
+                            <span className="model-trigger-model">{parts.modelText}</span>
+                            {parts.providerText && (
+                              <span className="model-trigger-provider">
+                                <span className="model-trigger-provider-sep" aria-hidden="true"> · </span>
+                                {parts.providerText}
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })()}
                       <span className="model-trigger-ctx">
                         {selectedModelMeta.contextWindowTag}
                         {selectedModelMeta.contextResolution.conflict ? " ⚠" : ""}

@@ -216,8 +216,8 @@ async function main() {
 
   const observation = await step('首次观察（含强确认）window/observe', () =>
     manager.observe(scope, { targetRef: target.targetRef, scope: { capabilities: ['read', 'act', 'vision'] } }));
-  assert.equal(approvals.length, 1, '首次绑定必须经过一张强确认卡');
-  assert.equal(approvals[0].allowSession, false);
+  assert.equal(approvals.length, 1, '首次绑定必须经过一张授权确认卡');
+  assert.equal(approvals[0].allowSession, true);
   const byName = name => observation.elements.find(element => element.name === name);
   const title = byName('标题');
   const autoSave = byName('自动保存');

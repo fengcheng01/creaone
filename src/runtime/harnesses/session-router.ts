@@ -52,7 +52,7 @@ import type {
   HarnessTurnSourceEvidence, TurnSignal,
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
-import { workBrowserPreference } from '../browser-preference.ts';
+import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 
@@ -1397,7 +1397,9 @@ export class SessionRouter {
       : orchestrated && orchestrationInstructions;
     const text = [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      depth === 0 && workBrowserPreference(session.preferWorkBrowser),
+      depth === 0 && (session.preferWorkBrowser
+        ? workBrowserPreference(true)
+        : defaultWorkBrowserGuidance(ready.has('work-browser'))),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
       skillPrompt.prompt,

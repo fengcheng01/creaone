@@ -26,8 +26,10 @@ export const COMPUTER_USE_LIMITS = Object.freeze({
   unreplayedLimit: 64,
   /** 视觉帧句柄的存活时间与帧环大小。 */
   frame: Object.freeze({ ttlMs: 60_000, ringSize: 3, maxBytes: 6 * 1024 * 1024, maxLongEdge: 1280 }),
-  /** 授权有效期（同一轮次内）。 */
+  /** 单次授权有效期（同一轮次内）。 */
   grantTtlMs: 30 * 60_000,
+  /** 会话级目标窗口授权有效期（同一会话、同一窗口、同一范围内常规操作）。 */
+  sessionGrantTtlMs: 30 * 60_000,
   /** helper 进程通信的消息大小、请求超时、握手超时、心跳间隔与 helper 空闲退出时间。 */
   helper: Object.freeze({
     maxMessageBytes: 8 * 1024 * 1024, requestTimeoutMs: 15_000, handshakeTimeoutMs: 5_000,
@@ -81,6 +83,20 @@ export function isDesktopSensitiveApp(appId: string): boolean {
   }
   const base = id.split(/[\\/]/u).pop() ?? id;
   return desktopSensitiveWindowsExecutables.some(name => base === name);
+}
+
+/** 常见本机浏览器应用标识：用于防止同轮网页操作被拒后改用真实桌面浏览器绕过。 */
+const desktopBrowserAppPatterns: readonly string[] = [
+  'com.apple.safari', 'com.google.chrome', 'com.microsoft.edgemac', 'org.mozilla.firefox',
+  'company.thebrowser.browser', 'com.brave.browser', 'org.chromium.chromium', 'com.operasoftware.opera',
+  'com.vivaldi.vivaldi', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'arc.exe', 'opera.exe', 'vivaldi.exe',
+];
+
+export function isDesktopBrowserApp(appId: string): boolean {
+  const id = appId.trim().toLowerCase();
+  if (!id) return false;
+  const base = id.split(/[\\/]/u).pop() ?? id;
+  return desktopBrowserAppPatterns.some(pattern => id === pattern || id.startsWith(pattern + '.') || base === pattern);
 }
 
 /** 首次绑定时按工具用途申请的默认能力包。 */
@@ -404,6 +420,7 @@ export interface DesktopStatus {
     capabilities: DesktopCapability[];
     grantedAt: string;
     expiresAt: string;
+    grantScope?: 'turn' | 'session';
   } | null;
   /** 全局租约持有者；被其他会话占用时展示占用方。 */
   lease: { sessionId: string; appName: string; since: string } | null;

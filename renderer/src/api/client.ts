@@ -1239,6 +1239,13 @@ class CreaOneApiClient {
     });
   }
 
+  public revokeDesktopGrant(sessionId: string): Promise<DesktopPublicState> {
+    return this.request<DesktopPublicState>(`/computer-use/sessions/${encodeURIComponent(sessionId)}/revoke`, {
+      method: "POST",
+      body: "{}",
+    });
+  }
+
   public clearUtilityModel(): Promise<UtilityModelState> {
     return this.request<UtilityModelState>("/models/utility", { method: "DELETE" });
   }

@@ -76,6 +76,11 @@ export async function handleComputerUseRoutes(ctx: ComputerUseRouteContext): Pro
       send(res, desktop.resolveHandoff(action, input.action));
       return true;
     }
+    if (count === 4 && nested === 'revoke' && method === 'POST') {
+      await readBody(req, emptyBodySchema);
+      send(res, await desktop.revokeSession(action));
+      return true;
+    }
   }
   return false;
 }

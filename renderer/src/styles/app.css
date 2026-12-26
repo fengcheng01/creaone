@@ -1126,6 +1126,82 @@ html[data-theme="dark"] .cap-src-chip.skill {
   background: rgba(2, 132, 199, 0.09);
   border: 1px solid rgba(2, 132, 199, 0.26);
 }
+.turn-cap-pill.computer_use,
+.cap-src-chip.computer_use,
+.trace-step .badge.cap-computer-use {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.10);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+}
+.turn-cap-pill.work_browser,
+.cap-src-chip.work_browser,
+.trace-step .badge.cap-work-browser {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.10);
+  border: 1px solid rgba(13, 148, 136, 0.28);
+}
+.trace-step .badge.cap-agent {
+  color: var(--text-secondary);
+  background: var(--bg-muted);
+  border: 1px solid var(--border-hairline);
+}
+html[data-theme="dark"] .turn-cap-pill.computer_use,
+html[data-theme="dark"] .cap-src-chip.computer_use,
+html[data-theme="dark"] .trace-step .badge.cap-computer-use {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.30);
+}
+html[data-theme="dark"] .turn-cap-pill.work_browser,
+html[data-theme="dark"] .cap-src-chip.work_browser,
+html[data-theme="dark"] .trace-step .badge.cap-work-browser {
+  color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.12);
+  border-color: rgba(45, 212, 191, 0.30);
+}
+.desktop-grant-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-shell) 86%, transparent);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.desktop-grant-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.desktop-grant-info strong {
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex: none;
+}
+.desktop-grant-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-grant-meta {
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex: none;
+}
+.desktop-grant-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
 .turn-cap-pill.skill {
   color: #7c3aed;
   background: rgba(124, 58, 237, 0.09);
@@ -2815,12 +2891,36 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
 }
 
 .model-trigger-name {
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
   flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+}
+.model-trigger-model {
+  min-width: 0;
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-trigger-provider {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+@container composer (max-width: 620px) {
+  .model-trigger-provider {
+    display: none;
+  }
 }
 
 .model-trigger-ctx {

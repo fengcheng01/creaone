@@ -5,13 +5,16 @@ import {
   browserActSchema, browserHandoffSchema, browserObserveSchema, browserOpenSchema, browserReadSchema,
   browserScrollToSchema,
 } from '../shared/contract.ts';
-import type { BrowserActionReceipt, BrowserElementInfo, BrowserSessionState, Risk } from '../shared/contract.ts';
+import type { BrowserActionReceipt, BrowserElementInfo, BrowserSessionState, Risk, ToolMcpMeta } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 type DefineTool = <I extends object, O>(
   name: string, description: string, inputSchema: z.ZodType<I>,
   run: (input: I) => O | Promise<O>,
   assess: (input: I) => { riskLevel: Risk; commandOrPath: string },
+  redact?: (input: I) => object,
+  mcpServerId?: string,
+  mcpMeta?: ToolMcpMeta,
 ) => Tool<I, { ok: boolean; summary: string; output: unknown }>;
 
 export type BrowserToolSpec<I extends object = object, O = unknown> = {
@@ -153,19 +156,23 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
 
 export function browserTools(define: DefineTool, manager: BrowserManager, scope: BrowserToolScope): ToolSet {
   const tools = browserToolSpecs(manager, scope);
+  const meta = (toolName: string): ToolMcpMeta => ({
+    source: 'work_browser', serverId: 'creaone-work-browser', serverName: 'CreaOne 工作浏览器', toolName,
+  });
   return {
     browser_open: define('browser_open', tools.browser_open.description, tools.browser_open.schema,
-      tools.browser_open.run, tools.browser_open.assess),
+      tools.browser_open.run, tools.browser_open.assess, undefined, undefined, meta('browser_open')),
     browser_observe: define('browser_observe', tools.browser_observe.description, tools.browser_observe.schema,
-      tools.browser_observe.run, tools.browser_observe.assess),
+      tools.browser_observe.run, tools.browser_observe.assess, undefined, undefined, meta('browser_observe')),
     browser_read: define('browser_read', tools.browser_read.description, tools.browser_read.schema,
-      tools.browser_read.run, tools.browser_read.assess),
+      tools.browser_read.run, tools.browser_read.assess, undefined, undefined, meta('browser_read')),
     browser_scroll_to: define('browser_scroll_to', tools.browser_scroll_to.description, tools.browser_scroll_to.schema,
-      tools.browser_scroll_to.run, tools.browser_scroll_to.assess),
+      tools.browser_scroll_to.run, tools.browser_scroll_to.assess, undefined, undefined, meta('browser_scroll_to')),
     browser_act: define('browser_act', tools.browser_act.description, tools.browser_act.schema,
-      tools.browser_act.run, tools.browser_act.assess),
+      tools.browser_act.run, tools.browser_act.assess, undefined, undefined, meta('browser_act')),
     browser_request_human_handoff: define('browser_request_human_handoff',
       tools.browser_request_human_handoff.description, tools.browser_request_human_handoff.schema,
-      tools.browser_request_human_handoff.run, tools.browser_request_human_handoff.assess),
+      tools.browser_request_human_handoff.run, tools.browser_request_human_handoff.assess,
+      undefined, undefined, meta('browser_request_human_handoff')),
   };
 }

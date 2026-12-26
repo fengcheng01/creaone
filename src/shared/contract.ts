@@ -1980,7 +1980,7 @@ export interface SessionStats extends HarnessContextStats {
   cacheHitRate: number;
 }
 
-export type ToolMcpSource = 'native' | 'bridge' | 'external';
+export type ToolMcpSource = 'native' | 'bridge' | 'external' | 'computer_use' | 'work_browser';
 
 /** 工具调用对应的结构化 MCP 来源元数据（避免前端仅靠工具名猜测）。 */
 export interface ToolMcpMeta {
@@ -2592,6 +2592,8 @@ export interface DesktopBindingView {
   capabilities: DesktopCapability[];
   grantedAt: string;
   expiresAt: string;
+  /** turn 仅当前轮次有效；session 当前会话内同一窗口常规操作免重复审批。 */
+  grantScope?: 'turn' | 'session';
 }
 
 export type DesktopActionPhase = 'idle' | 'observing' | 'reading' | 'dispatching' | 'stopping' | 'handoff' | 'quarantined';

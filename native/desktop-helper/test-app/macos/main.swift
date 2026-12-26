@@ -7,6 +7,8 @@ final class TestWindowController: NSObject, NSApplicationDelegate, NSTableViewDa
     private var titleField: NSTextField!
     private var autoSave: NSButton!
     private var statusLabel: NSTextField!
+    private var pageLabel: NSTextField!
+    private var pageIndex = 0
     private var saves = 0
     private let rows: [[String]] = [["007", "12.50", ""], ["008", "3.10", "重复"], ["009", "3.10", "重复"]]
 
@@ -32,9 +34,18 @@ final class TestWindowController: NSObject, NSApplicationDelegate, NSTableViewDa
         content.addSubview(save)
 
         statusLabel = NSTextField(labelWithString: "尚未保存")
-        statusLabel.frame = NSRect(x: 140, y: 378, width: 300, height: 22)
+        statusLabel.frame = NSRect(x: 140, y: 378, width: 160, height: 22)
         statusLabel.setAccessibilityLabel("状态")
         content.addSubview(statusLabel)
+
+        let switchPage = NSButton(title: "切换页面", target: self, action: #selector(switchPageClicked))
+        switchPage.frame = NSRect(x: 310, y: 372, width: 96, height: 30)
+        content.addSubview(switchPage)
+
+        pageLabel = NSTextField(labelWithString: "页面：表单页")
+        pageLabel.frame = NSRect(x: 416, y: 378, width: 120, height: 22)
+        pageLabel.setAccessibilityLabel("当前页面")
+        content.addSubview(pageLabel)
 
         let secure = NSSecureTextField(frame: NSRect(x: 20, y: 332, width: 300, height: 24))
         secure.stringValue = "secret-value"
@@ -87,6 +98,12 @@ final class TestWindowController: NSObject, NSApplicationDelegate, NSTableViewDa
     @objc func saveClicked() {
         saves += 1
         statusLabel.stringValue = "已保存 \(saves) 次"
+    }
+
+    /// 「切换页面」按钮：在表单页与详情页之间切换，供效率验收验证多步交互。
+    @objc func switchPageClicked() {
+        pageIndex = 1 - pageIndex
+        pageLabel.stringValue = pageIndex == 0 ? "页面：表单页" : "页面：详情页"
     }
 }
 

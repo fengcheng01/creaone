@@ -445,6 +445,8 @@ export interface WorkbenchContextValue {
   desktopState: DesktopPublicState | null;
   resolvingDesktopHandoff: boolean;
   resolveDesktopHandoff: (action: "resume" | "cancel") => Promise<void>;
+  revokeDesktopGrant: () => Promise<void>;
+  stopDesktopSession: () => Promise<void>;
 
   // 轻量检查更新状态与配置（Wave 2）
   updateConfig: UpdateConfig | null;

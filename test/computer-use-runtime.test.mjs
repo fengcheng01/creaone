@@ -139,12 +139,13 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
       }
     });
 
-    assert.equal(approvals.length, 1, '只在首次绑定时强确认一次');
+    assert.equal(approvals.length, 1, '只在首次绑定时确认一次');
     assert.equal(approvals[0].toolName, 'desktop_observe');
-    assert.equal(approvals[0].allowSession, false, '桌面授权不能会话级放行');
-    assert.equal(approvals[0].riskLevel, 'L3');
-    assert.match(approvals[0].detail, /Notes/u, '审批卡写明目标应用与窗口');
-    assert.match(approvals[0].detail, /只对当前这一轮对话有效/u);
+    assert.equal(approvals[0].allowSession, true, '常规窗口绑定支持当前会话允许常规操作');
+    assert.equal(approvals[0].sessionGrantLabel, '当前会话允许常规操作');
+    assert.equal(approvals[0].riskLevel, 'L2');
+    assert.match(approvals[0].commandOrPath, /Notes/u, '审批卡写明目标应用与窗口');
+    assert.match(approvals[0].detail, /允许本次/u);
 
     const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
     const observe = results.find(event => event.toolName === 'desktop_observe');

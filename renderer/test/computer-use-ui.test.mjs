@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { toolAction } from "../src/utils/chatUi.ts";
 import {
-  COMPUTER_USE_STAGE_OPTIONS, computerUseAppearance, diagnosticsSummary, permissionText, visionModelLabel,
+  COMPUTER_USE_STAGE_OPTIONS, computerUseAppearance, diagnosticsSummary, formatDesktopGrantSummary,
+  permissionText, visionModelLabel,
 } from "../src/utils/computerUse.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -126,4 +127,17 @@ test("人工接管闭环：client、workbench 与 ChatStage 已接通 desktop_ha
   const card = read("../src/components/settings/ComputerUseCard.tsx");
   assert.match(card, /支持图片输入/u);
   assert.match(card, /runComputerUseDiagnostics\(\);[\s\S]{0,120}await refresh\(\);/u);
+
+  const summary = formatDesktopGrantSummary({
+    windowBindingId: "b1", appName: "Notes", title: "测试文稿", appId: "com.example.notes",
+    mode: "background", capabilities: ["read", "act"], grantedAt: "2026-12-26T10:00:00.000Z",
+    expiresAt: "2026-12-26T10:30:00.000Z", grantScope: "session",
+  });
+  assert.equal(summary.target, "Notes · 测试文稿");
+  assert.equal(summary.scope, "读取 / 常规操作");
+  assert.match(summary.expiry, /当前会话有效/u);
+  assert.match(client, /revokeDesktopGrant\(/u);
+  assert.match(workbench, /apiClient\.revokeDesktopGrant\(/u);
+  assert.match(stage, /desktop-grant-bar/u);
+  assert.match(stage, /撤销授权/u);
 });
