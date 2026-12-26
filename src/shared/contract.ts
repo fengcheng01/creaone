@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles,
+  type ComputerUseConfig, type ComputerUseStage, type DesktopCapability, type DesktopErrorCode,
+  type DesktopFailureReason, type DesktopMode, type DesktopWindowIdentity,
+} from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
 import type { DagWorkflowRun } from './workflow-dag.ts';
 import {
@@ -227,6 +232,141 @@ export const browserActSchema = z.object({
 export const browserVisibilitySchema = z.object({ visible: z.boolean() }).strict();
 export const browserHandoffSchema = z.object({ reason: label }).strict();
 export const browserResolveSchema = z.object({ action: handoffAction }).strict();
+
+// ---- Computer Use（desktop_*）：有限 schema，宿主在执行前独立验证，不信任模型声明 ----
+const desktopCapability = z.enum(desktopCapabilities);
+const desktopMode = z.enum(desktopModes);
+const desktopRole = z.enum(desktopRoles);
+/** 目标引用：宿主签发的不透明标识，本身不是授权。 */
+const desktopTargetRef = z.string().regex(/^[a-f0-9]{32}$/u);
+/** 首次绑定或扩大范围时申请的能力；是否生效由用户在强确认卡上决定。 */
+export const desktopScopeSchema = z.object({
+  capabilities: z.array(desktopCapability).min(1).max(desktopCapabilities.length).optional(),
+  mode: desktopMode.optional(),
+}).strict();
+const desktopBindingFields = { windowBindingId: id.optional(), targetRef: desktopTargetRef.optional() };
+export const desktopListTargetsSchema = z.object({ appId: z.string().trim().min(1).max(256).optional() }).strict();
+export const desktopObserveSchema = z.object({
+  ...desktopBindingFields,
+  mode: z.enum(['full', 'delta']).optional(),
+  baseObservationId: id.optional(),
+  /** 确实需要输入框、未提交草稿等字段值时显式为 true；redactions 列出本次排除的类别。 */
+  includeValues: z.boolean().optional(),
+  scope: desktopScopeSchema.optional(),
+}).strict();
+export const desktopSelectorSchema = z.object({
+  elementId: id.optional(), role: desktopRole.optional(),
+  name: z.string().trim().min(1).max(256).optional(),
+  nameContains: z.string().trim().min(1).max(256).optional(),
+  value: z.string().trim().min(1).max(256).optional(),
+}).strict();
+export const desktopFindSchema = z.object({
+  windowBindingId: id.optional(), observationId: id.optional(),
+  elementId: id.optional(), role: desktopRole.optional(),
+  name: z.string().trim().min(1).max(256).optional(),
+  nameContains: z.string().trim().min(1).max(256).optional(),
+  value: z.string().trim().min(1).max(256).optional(),
+}).strict().refine(
+  input => ['elementId', 'role', 'name', 'nameContains', 'value'].some(key => input[key as keyof typeof input] !== undefined),
+  '查找控件至少需要 elementId、role、name、nameContains 或 value 之一');
+export const desktopReadSchema = z.object({
+  ...desktopBindingFields,
+  mode: z.enum(['table', 'list', 'tree', 'text']),
+  /** 读取的容器控件；缺省取当前观察里第一个支持该模式的容器。 */
+  elementId: id.optional(),
+  snapshotId: id.optional(),
+  /** 表格、列表、树跨页读取的续读游标。 */
+  cursor: z.string().min(1).max(1024).optional(),
+  offset: z.number().int().min(0).max(1_000_000).optional(),
+  maxChars: z.number().int().min(100).max(COMPUTER_USE_LIMITS.read.maxChars).optional(),
+  maxRows: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxRows).optional(),
+  maxPages: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxPages).optional(),
+  query: z.string().trim().min(1).max(200).optional(),
+  /** 只有用户已授权跨页且显式为 true 时才允许受控滚动翻页。 */
+  allowPaginate: z.boolean().optional(),
+  /** 首次绑定或申请跨页等能力；是否生效由用户在强确认卡上决定。 */
+  scope: desktopScopeSchema.optional(),
+}).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
+  '继续读取正文需要提供第一次读取返回的 snapshotId')
+  .refine(input => input.query === undefined || input.mode === 'text', '关键词查找仅支持 text 模式');
+export const desktopWaitSchema = z.object({
+  exists: desktopSelectorSchema.optional(), gone: desktopSelectorSchema.optional(),
+  elementId: id.optional(),
+  textContains: z.string().trim().min(1).max(256).optional(),
+  valueEquals: z.string().max(256).optional(),
+  enabled: z.boolean().optional(), checked: z.boolean().optional(),
+  timeoutMs: z.number().int().min(100).max(COMPUTER_USE_LIMITS.waitMs.max).optional(),
+}).strict().refine(
+  input => [input.exists, input.gone, input.textContains, input.valueEquals, input.enabled, input.checked]
+    .some(value => value !== undefined),
+  '等待条件至少需要指定 exists、gone、textContains、valueEquals、enabled 或 checked')
+  .refine(input => [input.textContains, input.valueEquals, input.enabled, input.checked].every(value => value === undefined) ||
+    input.elementId !== undefined, 'textContains、valueEquals、enabled、checked 需要同时指定 elementId');
+export const desktopWaitToolSchema = z.object({
+  windowBindingId: id.optional(), observationId: id.optional(), condition: desktopWaitSchema,
+}).strict();
+export const desktopActionStepSchema = z.object({
+  actionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
+  kind: z.enum(desktopActionKinds),
+  elementId: id.optional(),
+  /** set_value 的输入内容。 */
+  value: z.string().max(4096).optional(),
+  /** select 的选项显示名称。 */
+  option: z.string().min(1).max(512).optional(),
+  /** press 的按键名（需要真实键鼠模式）。 */
+  key: z.string().min(1).max(64).optional(),
+  /** click_point 相对目标窗口左上角的坐标（需要真实键鼠模式）。 */
+  point: z.object({ x: z.number(), y: z.number() }).strict().optional(),
+  scroll: z.object({
+    direction: z.enum(['down', 'up', 'left', 'right']), amount: z.enum(['line', 'page']).optional(),
+  }).strict().optional(),
+  /** 模型只能提升风险，不能把宿主判为有后果的动作降为可逆。 */
+  risk: z.enum(['reversible', 'impactful']).optional(),
+  /** 预期效果的简短说明，用于审批卡；不得包含敏感原文。 */
+  purpose: z.string().trim().min(1).max(200),
+  /** 派发前必须成立的前置条件；不成立时本步及其后步骤都不派发。 */
+  expect: z.object({
+    elementId: id.optional(), enabled: z.boolean().optional(), checked: z.boolean().optional(),
+    textContains: z.string().max(256).optional(), valueEquals: z.string().max(256).optional(),
+  }).strict().optional(),
+}).strict().refine(step => {
+  if (step.kind === 'click_point') return step.point !== undefined && step.elementId === undefined;
+  if (step.kind === 'press') return step.key !== undefined && step.elementId === undefined;
+  if (step.elementId === undefined) return false;
+  if (step.kind === 'set_value') return step.value !== undefined;
+  if (step.kind === 'select') return step.option !== undefined;
+  return step.value === undefined && step.option === undefined && step.key === undefined && step.point === undefined;
+}, '动作参数与类型不匹配：语义动作需要 elementId，set_value 需要 value，select 需要 option');
+export const desktopActSchema = z.object({
+  windowBindingId: id, observationId: id,
+  action: desktopActionStepSchema.optional(),
+  /** 低风险微批：全部步骤必须是宿主判定的可逆动作、同一稳定目标。 */
+  steps: z.array(desktopActionStepSchema).min(2).max(COMPUTER_USE_LIMITS.batchSteps).optional(),
+  waitFor: desktopWaitSchema.optional(),
+  observeAfter: z.boolean().optional(),
+  /** 上一个相同动作结果未知时，重新观察并确认未生效后才能显式重试。 */
+  retry: z.boolean().optional(),
+}).strict().refine(input => (input.action === undefined) !== (input.steps === undefined),
+  'action 与 steps 必须且只能提供一个')
+  .refine(input => {
+    const ids = (input.steps ?? (input.action ? [input.action] : [])).map(step => step.actionId);
+    return new Set(ids).size === ids.length;
+  }, '批次内的 actionId 不能重复');
+export const desktopStatusSchema = z.object({ windowBindingId: id.optional() }).strict();
+export const desktopStopSchema = z.object({
+  windowBindingId: id.optional(), reason: z.string().trim().max(200).optional(),
+}).strict();
+export const desktopHandoffSchema = z.object({ windowBindingId: id, reason: label }).strict();
+export const desktopScreenshotSchema = z.object({
+  windowBindingId: id,
+  /** 目标窗口内的局部区域（窗口逻辑坐标）；缺省为整个授权窗口。 */
+  roi: z.object({
+    x: z.number().min(0), y: z.number().min(0), width: z.number().positive(), height: z.number().positive(),
+  }).strict().optional(),
+}).strict();
+export const desktopLocateSchema = z.object({
+  windowBindingId: id, screenshotId: id, description: z.string().trim().min(1).max(500),
+}).strict();
 export const updateConfigSchema = z.object({ feedUrl: httpUrl, autoCheckOnStartup: z.boolean() });
 export const updatePatchSchema = updateConfigSchema.partial().strict();
 export const updateCheckSchema = updateConfigSchema.pick({ feedUrl: true }).partial().strict();
@@ -1375,6 +1515,20 @@ export const utilityModelTargetSchema = z.strictObject({
   connectionId: id.optional(),
 });
 
+/** 电脑操作能力的全局配置；默认关闭，关闭时不注册工具、不启动 helper、不采集屏幕。 */
+export const computerUseConfigSchema = z.object({
+  enabled: z.boolean(),
+  stage: z.enum(['m1', 'm2', 'm3']),
+  visionModel: utilityModelTargetSchema.nullable(),
+  sessionImageProjection: z.boolean(),
+  externalImageProjection: z.boolean(),
+  visionServiceAllowed: z.boolean(),
+}).strict();
+export const computerUseConfigPatchSchema = computerUseConfigSchema.partial().strict()
+  .refine(patch => Object.values(patch).some(value => value !== undefined), '至少提供一项配置');
+export const computerUseStopSchema = z.object({ sessionId: id.optional() }).strict();
+export const computerUseHandoffResolveSchema = z.object({ action: handoffAction }).strict();
+
 const movePath = z.string().min(1).max(4096);
 const moveDigest = z.string().regex(/^[a-f0-9]{64}$/u);
 /** 可按任务加载的工具组：都是 CreaOne 自己提供的可选插件；编码基础属于核心能力，不在此列。 */
@@ -2195,6 +2349,33 @@ export type ScrollToBrowserInput = z.input<typeof browserScrollToSchema>;
 export type SetBrowserVisibilityInput = z.input<typeof browserVisibilitySchema>;
 export type ResolveBrowserHandoffInput = z.input<typeof browserResolveSchema>;
 
+export type ComputerUseConfigInput = z.input<typeof computerUseConfigSchema>;
+export type ComputerUseConfigPatchInput = z.input<typeof computerUseConfigPatchSchema>;
+export type DesktopScopeInput = z.input<typeof desktopScopeSchema>;
+export type ListDesktopTargetsInput = z.input<typeof desktopListTargetsSchema>;
+export type ObserveDesktopInput = z.input<typeof desktopObserveSchema>;
+export type DesktopSelectorInput = z.input<typeof desktopSelectorSchema>;
+export type FindDesktopInput = z.input<typeof desktopFindSchema>;
+export type ReadDesktopInput = z.input<typeof desktopReadSchema>;
+export type DesktopActionStepInput = z.input<typeof desktopActionStepSchema>;
+export type ActDesktopInput = z.input<typeof desktopActSchema>;
+export type DesktopWaitConditionInput = z.input<typeof desktopWaitSchema>;
+export type WaitDesktopInput = z.input<typeof desktopWaitToolSchema>;
+export type DesktopStatusInput = z.input<typeof desktopStatusSchema>;
+export type StopDesktopInput = z.input<typeof desktopStopSchema>;
+export type HandoffDesktopInput = z.input<typeof desktopHandoffSchema>;
+export type ScreenshotDesktopInput = z.input<typeof desktopScreenshotSchema>;
+export type LocateDesktopInput = z.input<typeof desktopLocateSchema>;
+export { DEFAULT_COMPUTER_USE_CONFIG } from '../../common/computer-use.ts';
+export type {
+  ComputerUseConfig, ComputerUseStage, ComputerUseToolName, DesktopActionKind, DesktopActionReceipt,
+  DesktopActionReceiptState, DesktopActionRisk, DesktopBox, DesktopCapability, DesktopCompleteness,
+  DesktopElementInfo, DesktopElementSelector, DesktopErrorCode, DesktopFailureReason, DesktopFindResult,
+  DesktopFrameHandle, DesktopMode, DesktopObservation, DesktopObservationDelta, DesktopReadResult,
+  DesktopRedaction, DesktopRole, DesktopTarget, DesktopTargetListing, DesktopTruncatedReason, DesktopVisionCandidate,
+  DesktopWaitCondition, DesktopWaitResult, DesktopWindow, DesktopWindowIdentity,
+} from '../../common/computer-use.ts';
+
 export interface BrowserElementInfo {
   targetId: string;
   role: string;
@@ -2324,6 +2505,130 @@ export interface BrowserHostBridge {
   clearWorkStorage(): Promise<void>;
   closeSession(sessionId: string): Promise<void>;
   onStateChanged?(listener: (state: BrowserSessionState) => void): () => void;
+}
+
+/**
+ * 电脑操作宿主桥：由 Electron 主进程提供，负责原生 helper 的启动、版本握手、受限 IPC 与退出。
+ * 运行时只通过固定的协议方法名访问 helper，不接触进程、路径或系统原生能力。
+ */
+export interface DesktopDriverInfo {
+  protocolVersion: number;
+  helperVersion: string;
+  platform: string;
+  arch: string;
+  /** 每次 helper 重启递增；旧观察与动作全部失效。 */
+  driverGeneration: number;
+  capabilities: {
+    modes: DesktopMode[];
+    reads: Array<'table' | 'list' | 'tree' | 'text'>;
+    vision: boolean;
+    /** 能否可靠区分本组件注入的输入与真实用户输入；不能保证时禁止真实键鼠。 */
+    inputGuard: boolean;
+  };
+}
+
+export interface DesktopHostStatus {
+  /** helper 是否随安装包提供并通过清单核验。 */
+  available: boolean;
+  reason?: DesktopErrorCode;
+  detail?: string;
+  helperVersion: string | null;
+  protocolVersion: number | null;
+  arch: string | null;
+  running: boolean;
+  driverGeneration: number;
+  permissions: {
+    accessibility: boolean | null;
+    screenRecording: boolean | null;
+    inputObservation: boolean | null;
+  };
+}
+
+export type DesktopDriverEvent =
+  | { type: 'window_closed'; window: Pick<DesktopWindowIdentity, 'pid' | 'nativeWindowId' | 'windowEpoch'> }
+  | { type: 'user_input' }
+  | { type: 'emergency_stop' }
+  | { type: 'blocked_by_dialog' }
+  | { type: 'permission_changed'; permissions: DesktopHostStatus['permissions'] }
+  | { type: 'driver_stopped'; reason: 'crashed' | 'exited' | 'shutdown' };
+
+export interface DesktopHostBridge {
+  status(): Promise<DesktopHostStatus>;
+  /** 按需启动 helper 并完成版本握手；普通对话不调用，关闭能力时不启动。 */
+  start(signal?: AbortSignal): Promise<DesktopDriverInfo>;
+  /** 请求 helper 释放本组件持有的输入状态并退出。 */
+  stop(): Promise<void>;
+  /** 发送一条协议请求；helper 崩溃、超时或版本不符时抛出 ApiError。 */
+  request<T = unknown>(method: string, params: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T>;
+  /** 订阅 helper 主动上报的事件。 */
+  onEvent?(listener: (event: DesktopDriverEvent & { driverGeneration: number; at: string }) => void): () => void;
+}
+
+export interface DesktopBindingView {
+  windowBindingId: string;
+  appName: string;
+  title: string;
+  appId: string;
+  mode: DesktopMode;
+  capabilities: DesktopCapability[];
+  grantedAt: string;
+  expiresAt: string;
+}
+
+export type DesktopActionPhase = 'idle' | 'observing' | 'reading' | 'dispatching' | 'stopping' | 'handoff' | 'quarantined';
+
+export interface DesktopPublicState {
+  sessionId: string;
+  /** 运行时是否接入了电脑操作宿主。 */
+  supported: boolean;
+  enabled: boolean;
+  stage: ComputerUseStage;
+  binding: DesktopBindingView | null;
+  /** 全局租约被其他会话占用。 */
+  leaseBusy: boolean;
+  handoffRequired: boolean;
+  handoffReason: string | null;
+  actionPhase: DesktopActionPhase;
+  blockingReason: DesktopFailureReason | DesktopErrorCode | 'busy' | 'handoff_pending' | 'not_bound' | null;
+  driverGeneration: number;
+  /** 上一次工具调用的固定文案结果，不含控件内容。 */
+  error: string | null;
+  updatedAt: string;
+}
+
+/** 电脑操作设置页视图：能力开关、平台、驱动与系统权限状态、运行中的目标及视觉配置。 */
+export interface ComputerUseView {
+  config: ComputerUseConfig;
+  platform: string;
+  /** 未接入桌面宿主（例如纯运行时或测试环境）时为 null。 */
+  host: DesktopHostStatus | null;
+  lease: { sessionId: string; sessionTitle: string; appName: string; title: string; since: string; phase: DesktopActionPhase } | null;
+  /** 停机状态未确认时为 true：所有会话的桌面操作都被隔离，直到用户确认恢复。 */
+  quarantined: boolean;
+  activeBindingCount: number;
+  /** Six Clocks 脱敏汇总：只有耗时、次数与失败原因分类。 */
+  telemetry: ComputerUseTelemetrySummary;
+}
+
+export interface ComputerUseClockSample {
+  samples: number;
+  p50: number;
+  p95: number;
+}
+
+export interface ComputerUseTelemetrySummary {
+  categories: Array<{
+    category: 'semantic' | 'read' | 'delta' | 'visual' | 'drive';
+    wallMs: ComputerUseClockSample;
+    observeMs: ComputerUseClockSample;
+    transportMs: ComputerUseClockSample;
+    inferenceMs: ComputerUseClockSample;
+    dispatchMs: ComputerUseClockSample;
+    appResponseMs: ComputerUseClockSample;
+    feedbackMs: ComputerUseClockSample;
+    failures: number;
+    staleRefs: number;
+  }>;
 }
 
 export type UpdateConfig = z.infer<typeof updateConfigSchema>;
@@ -2956,6 +3261,10 @@ export interface StreamEvents {
   browser_state_updated: BrowserSessionState & { turnId?: string };
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
+  /** 电脑操作状态变化：只带应用名、窗口标题、阶段与阻塞原因，不带控件内容。 */
+  desktop_state_updated: DesktopPublicState & { turnId?: string };
+  desktop_handoff_required: Turn & { windowBindingId: string; appName: string; title: string; reason: string };
+  desktop_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; windowBindingId: string };
   turn_completed: SseTurnMetricsPayload & {
     /** 服务端实际结束时间。实时推送与断线重放复用同一值，旧事件可能缺失。 */
     createdAt?: string;
@@ -2989,6 +3298,8 @@ export interface HostBridge {
   encrypt(value: string): string;
   decrypt(ciphertext: string): string;
   browser?: BrowserHostBridge;
+  /** 电脑操作原生宿主；旧宿主或测试环境可以不提供，此时能力如实返回不可用。 */
+  desktop?: DesktopHostBridge;
 }
 
 export interface DatabaseStats {

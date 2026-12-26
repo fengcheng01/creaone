@@ -1,0 +1,1603 @@
+import { randomUUID } from 'node:crypto';
+import {
+  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
+  isDesktopSensitiveApp,
+  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionReceipt,
+  type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo, type DesktopElementSelector,
+  type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
+  type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
+  type DesktopWaitResult, type DesktopWindowIdentity, type DesktopActResult,
+  type DesktopFindResult, type DesktopScreenshotResult, type DesktopLocateResult,
+} from '../../../common/computer-use.ts';
+import type {
+  ActDesktopInput, ComputerUseConfigPatchInput, ComputerUseView, DesktopActionStepInput, DesktopDriverEvent,
+  DesktopDriverInfo, DesktopHostBridge, DesktopPublicState, DesktopScopeInput, DesktopWaitConditionInput,
+  FindDesktopInput, LocateDesktopInput, ObserveDesktopInput, Publish, ReadDesktopInput, ScreenshotDesktopInput,
+  WaitDesktopInput,
+} from '../../shared/contract.ts';
+import { ApiError } from '../../shared/errors.ts';
+import type { OperationDenials } from '../../runtime/worker-approval.ts';
+import { operationFingerprint } from '../../runtime/autonomous-collaboration.ts';
+import type { PermissionGate } from '../../runtime/permission-gate.ts';
+import type { DatabaseWriter } from '../../storage/database-writer.ts';
+import type { Store } from '../../storage/db.ts';
+import { desktopError, failureReasonOf } from './errors.ts';
+import { DesktopFrameStore } from './frame-handles.ts';
+import type { StoredFrame } from './frame-handles.ts';
+import { ComputerUseTelemetry } from './telemetry.ts';
+import type { Clocks, TelemetryCategory } from './telemetry.ts';
+import {
+  ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey, toInfo,
+} from './observations.ts';
+import type { BuiltElement, BuiltObservation, PathKey } from './observations.ts';
+import {
+  DESKTOP_RPC_METHODS, wireActResultSchema, wireCaptureResultSchema, wireObserveResultSchema, wirePermissionsResultSchema,
+  wireReadResultSchema, wireScrollResultSchema, wireStopResultSchema, wireTargetListResultSchema, wireVerifyWindowResultSchema,
+  wireWaitResultSchema,
+} from './protocol.ts';
+import type { WireElement, WireReadResult } from './protocol.ts';
+import { mergeReadPage, newReadState, readCompleteness } from './reader.ts';
+import type { ReadMergeState } from './reader.ts';
+import { DesktopSessionLock } from './session-lock.ts';
+import {
+  DesktopTargetRegistry, bindingCovers, bindingExpired, grantExpiry, newBindingId, sameWindow, scopeKey,
+} from './window-binding.ts';
+import type { DesktopBinding } from './window-binding.ts';
+import { VisionLocator } from './vision-locator.ts';
+import type { VisionModelResolver } from './vision-locator.ts';
+
+export * from './errors.ts';
+
+/** 调用方范围：身份由可信宿主上下文派生，不接受模型声明。 */
+export interface DesktopScope {
+  sessionId: string;
+  turnId: string;
+  signal: AbortSignal;
+  /** 只有主动用户轮次可以操作桌面；Worker、后台与定时任务的工具入口不传这个值。 */
+  applicant: 'user_turn';
+  /** 当前轮次是否仍是活跃的用户主轮次；每次派发前重新核对。 */
+  active: () => boolean;
+}
+
+type Phase = DesktopPublicState['actionPhase'];
+type Blocking = DesktopPublicState['blockingReason'];
+type GateToolName = 'desktop_observe' | 'desktop_read' | 'desktop_act' | 'desktop_screenshot';
+
+interface ReadSnapshot {
+  id: string;
+  createdAt: number;
+  mode: DesktopReadResult['mode'];
+  elementKey: PathKey | null;
+  state?: ReadMergeState;
+  text?: string;
+  textTotalChars?: number;
+  redactions: DesktopRedaction[];
+  dataVersion: string | null;
+  capturedAt: string;
+  grantEpoch: number;
+  driverGeneration: number;
+}
+
+interface Handoff {
+  reason: string;
+  turnId: string;
+  done: Promise<'resume' | 'cancel'>;
+  finish: (action: 'resume' | 'cancel') => void;
+}
+
+interface SessionContext {
+  sessionId: string;
+  queue: Promise<unknown>;
+  binding?: DesktopBinding;
+  allocator: ElementIdAllocator;
+  base?: { built: BuiltObservation; observation: DesktopObservation };
+  latest?: { built: BuiltObservation; observation: DesktopObservation };
+  revision: number;
+  phase: Phase;
+  blocking: Blocking;
+  error: string | null;
+  handoff?: Handoff;
+  approvalAbort: AbortController;
+  /** 已经交给应用或结果未知的动作指纹；同一动作在显式重试前不再发出。 */
+  unreplayed: Map<string, { at: number; state: 'dispatched' | 'unknown' }>;
+  reads: Map<string, ReadSnapshot>;
+  actions: number;
+}
+
+interface PlannedStep {
+  step: DesktopActionStepInput;
+  element?: BuiltElement;
+  risk: DesktopActionRisk;
+  fingerprint: string;
+}
+
+const snapshotTtlMs = 10 * 60_000;
+const snapshotsPerBinding = 4;
+const maxActionsPerBinding = 200;
+const defaultPageRows = 500;
+const defaultTextChars = 8000;
+const stageOrder: readonly ComputerUseStage[] = ['m1', 'm2', 'm3'];
+
+function atLeast(stage: ComputerUseStage, minimum: ComputerUseStage): boolean {
+  return stageOrder.indexOf(stage) >= stageOrder.indexOf(minimum);
+}
+
+/** 动作指纹：同一个窗口里的同一种动作、同一个目标与同一份参数。 */
+function actionFingerprint(element: BuiltElement | undefined, step: DesktopActionStepInput): string {
+  return JSON.stringify([
+    element ? element.key : null, element?.wire.role ?? null, step.kind,
+    step.kind === 'set_value' ? step.value : step.kind === 'select' ? step.option : step.kind === 'press' ? step.key
+      : step.kind === 'click_point' ? step.point : step.kind === 'scroll' ? step.scroll : null,
+  ]);
+}
+
+function encodeCursor(snapshotId: string, offset: number): string {
+  return Buffer.from(JSON.stringify([snapshotId, offset])).toString('base64url');
+}
+
+function decodeCursor(cursor: string, snapshotId: string): number {
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
+    if (Array.isArray(parsed) && parsed[0] === snapshotId && Number.isInteger(parsed[1]) && (parsed[1] as number) >= 0) {
+      return parsed[1] as number;
+    }
+  } catch { /* 游标无效时按从头读取处理 */ }
+  return 0;
+}
+
+function encodePath(key: PathKey | null): { path: number[] } | null {
+  return key === null ? null : { path: key.split('/').map(Number) };
+}
+
+/** 请求已经写给 helper 但没有拿到明确结果时，原生驱动会在错误上标记 written。 */
+function requestWritten(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { written?: unknown }).written === true);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : desktopError('driver_unavailable').message;
+}
+
+export interface DesktopControlOptions {
+  store: Store;
+  gate: PermissionGate;
+  publish: Publish;
+  bridge?: DesktopHostBridge;
+  writer?: DatabaseWriter;
+  denials?: OperationDenials;
+  /** 视觉定位模型解析器；未提供时 desktop_locate 返回不可用。 */
+  vision?: VisionModelResolver;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Desktop Control Manager：内置 Agent 与外部 Agent 共用的唯一桌面控制入口。
+ * 负责授权与目标边界、全局单一租约、语义观察与增量、结构化直读、条件断言、
+ * 受控微批、动作回执、停机屏障与脱敏审计。驱动不连接模型、不持有密钥；
+ * Renderer 不直接调用任何原生能力。
+ */
+export class DesktopControlManager {
+  private readonly store: Store;
+  private readonly gate: PermissionGate;
+  private readonly publish: Publish;
+  private readonly bridge?: DesktopHostBridge;
+  private readonly writer?: DatabaseWriter;
+  private readonly denials?: OperationDenials;
+  private readonly vision?: VisionLocator;
+  private readonly platform: string;
+  private readonly contexts = new Map<string, SessionContext>();
+  private readonly lock = new DesktopSessionLock();
+  private readonly targets = new DesktopTargetRegistry();
+  private readonly frames = new DesktopFrameStore();
+  private readonly telemetry = new ComputerUseTelemetry();
+  private readonly unsubscribe?: () => void;
+  private driver?: DesktopDriverInfo;
+  private helperRunning = false;
+  private closing = false;
+
+  constructor(options: DesktopControlOptions) {
+    this.store = options.store;
+    this.gate = options.gate;
+    this.publish = options.publish;
+    this.bridge = options.bridge;
+    this.writer = options.writer;
+    this.denials = options.denials;
+    this.vision = options.vision ? new VisionLocator(options.vision) : undefined;
+    this.platform = options.platform ?? process.platform;
+    this.unsubscribe = this.bridge?.onEvent?.(event => this.handleDriverEvent(event));
+  }
+
+  config(): ComputerUseConfig {
+    return this.store.computerUseConfig();
+  }
+
+  private stage(): ComputerUseStage {
+    return this.config().stage;
+  }
+
+  /** 当前配置下是否可以为这一轮注册桌面工具：默认关闭，关闭时不启动 helper。 */
+  toolsAvailable(): boolean {
+    return this.config().enabled && Boolean(this.bridge) && !this.closing;
+  }
+
+  /** 某个工具在当前阶段与配置下是否注册；视觉工具在未开放或未配置时不出现。 */
+  toolRegistered(name: ComputerUseToolName): boolean {
+    const config = this.config();
+    if (!config.enabled || !this.bridge || this.closing) return false;
+    if (name === 'desktop_screenshot') {
+      return atLeast(config.stage, 'm3') &&
+        (config.sessionImageProjection || config.externalImageProjection || this.locateAvailable());
+    }
+    if (name === 'desktop_locate') return atLeast(config.stage, 'm3') && this.locateAvailable();
+    return true;
+  }
+
+  /** 当前配置下注册的桌面工具名。 */
+  registeredTools(): ComputerUseToolName[] {
+    const config = this.config();
+    if (!config.enabled || !this.bridge || this.closing) return [];
+    const ceiling: ComputerUseToolName[] = atLeast(config.stage, 'm3')
+      ? ['desktop_list_targets', 'desktop_observe', 'desktop_find', 'desktop_read', 'desktop_act', 'desktop_wait',
+        'desktop_status', 'desktop_stop', 'desktop_request_handoff', 'desktop_screenshot', 'desktop_locate']
+      : ['desktop_list_targets', 'desktop_observe', 'desktop_find', 'desktop_read', 'desktop_act', 'desktop_wait',
+        'desktop_status', 'desktop_stop', 'desktop_request_handoff'];
+    return ceiling.filter(name => this.toolRegistered(name));
+  }
+
+  private locateAvailable(): boolean {
+    const config = this.config();
+    return Boolean(this.bridge && this.vision && config.visionModel && config.visionServiceAllowed);
+  }
+
+  telemetrySummary(): ComputerUseView['telemetry'] {
+    return this.telemetry.summary();
+  }
+
+  // ---------- 上下文、事件与审计 ----------
+
+  private context(id: string): SessionContext {
+    this.store.session(id);
+    let context = this.contexts.get(id);
+    if (!context) {
+      context = {
+        sessionId: id, queue: Promise.resolve(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
+        blocking: 'not_bound', error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
+        actions: 0,
+      };
+      this.contexts.set(id, context);
+    }
+    return context;
+  }
+
+  private run<T>(id: string, operation: (context: SessionContext) => Promise<T>): Promise<T> {
+    if (this.closing) throw desktopError('driver_unavailable', '电脑操作正在关闭');
+    const context = this.context(id);
+    const work = context.queue.then(() => {
+      if (this.contexts.get(id) !== context) throw new ApiError(40401, '会话不存在');
+      return operation(context);
+    });
+    context.queue = work.catch(() => {});
+    return work;
+  }
+
+  /** 带 Six Clocks 记录的工具调用包装：成功与失败各记一次，不含任何窗口内容。 */
+  private async measured<R>(category: TelemetryCategory, clocks: Partial<Clocks>, work: () => Promise<R>): Promise<R> {
+    const started = performance.now();
+    try {
+      const result = await work();
+      this.telemetry.record(category, { wallMs: performance.now() - started, ...clocks, ok: true });
+      return result;
+    } catch (error) {
+      this.telemetry.record(category, {
+        wallMs: performance.now() - started, ...clocks, ok: false, failureReason: failureReasonOf(error),
+      });
+      throw error;
+    }
+  }
+
+  publicState(sessionId: string): DesktopPublicState {
+    const context = this.contexts.get(sessionId);
+    // 停机或隔离期间绑定不可用，对外不展示为有效授权。
+    const binding = this.lock.phaseState === 'active' ? context?.binding : undefined;
+    const occupied = this.lock.occupiedBy(sessionId, context?.binding?.turnId ?? '');
+    const stage = this.config().stage;
+    return {
+      sessionId,
+      supported: Boolean(this.bridge),
+      enabled: this.config().enabled,
+      stage,
+      binding: binding ? {
+        windowBindingId: binding.windowBindingId, appName: binding.identity.appName, title: binding.identity.title,
+        appId: binding.identity.appId, mode: binding.mode, capabilities: [...binding.capabilities],
+        grantedAt: binding.grantedAt, expiresAt: binding.expiresAt,
+      } : null,
+      leaseBusy: Boolean(occupied),
+      handoffRequired: Boolean(context?.handoff),
+      handoffReason: context?.handoff?.reason ?? null,
+      actionPhase: context?.phase ?? (this.lock.quarantined ? 'quarantined' : 'idle'),
+      blockingReason: this.lock.quarantined ? 'lease_quarantined'
+        : occupied ? 'busy' : context?.handoff ? 'handoff_pending' : context?.blocking ?? 'not_bound',
+      driverGeneration: this.driver?.driverGeneration ?? 0,
+      error: context?.error ?? null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  private setPhase(context: SessionContext, phase: Phase, blocking: Blocking, error: string | null = null): void {
+    context.phase = phase;
+    context.blocking = blocking;
+    context.error = error;
+    this.emit(context);
+  }
+
+  /** 工具调用结束时回到空闲；停机或隔离状态优先，不能被后续阶段覆盖。 */
+  private settleIdle(context: SessionContext, error: string | null = null): void {
+    if (this.lock.quarantined) {
+      this.setPhase(context, 'quarantined', 'lease_quarantined', context.error);
+      return;
+    }
+    if (this.lock.phaseState !== 'active' || !context.binding) return;
+    this.setPhase(context, 'idle', null, error);
+  }
+
+  private emit(context: SessionContext): void {
+    if (this.contexts.get(context.sessionId) !== context) return;
+    const turnId = context.binding?.turnId ?? context.handoff?.turnId;
+    const payload = { ...this.publicState(context.sessionId), ...(turnId ? { turnId } : {}) };
+    let eventId: string | undefined;
+    try {
+      eventId = this.writer
+        ? this.writer.enqueueAppend(context.sessionId, 'system', 'desktop_state_updated', payload, undefined, undefined, turnId).eventId
+        : this.store.append(context.sessionId, 'system', 'desktop_state_updated', payload);
+    } catch { /* 审计落库失败不改变已经得到的执行结果 */ }
+    this.publish('desktop_state_updated', payload, undefined, eventId);
+  }
+
+  // ---------- 驱动 ----------
+
+  private async ensureDriver(signal?: AbortSignal): Promise<DesktopDriverInfo> {
+    if (!this.bridge) throw desktopError('unsupported_platform', '当前运行时未接入电脑操作宿主');
+    const status = await this.bridge.status();
+    if (!status.available) throw desktopError(status.reason ?? 'helper_unavailable', status.detail);
+    if (this.helperRunning && this.driver && status.running) return this.driver;
+    const info = await this.bridge.start(signal);
+    this.helperRunning = true;
+    if (!this.driver || info.driverGeneration !== this.driver.driverGeneration) this.onGeneration(info);
+    return info;
+  }
+
+  private onGeneration(info: DesktopDriverInfo): void {
+    this.driver = info;
+    // 旧观察与读取快照全部失效；重新握手不自动恢复结果未知的动作。
+    for (const context of this.contexts.values()) {
+      context.latest = undefined;
+      context.base = undefined;
+      context.reads.clear();
+      this.frames.releaseSession(context.sessionId);
+      if (context.binding) context.binding = { ...context.binding, driverGeneration: info.driverGeneration };
+    }
+  }
+
+  private handleDriverEvent(event: DesktopDriverEvent & { driverGeneration: number; at: string }): void {
+    if (event.type === 'driver_stopped') {
+      this.helperRunning = false;
+      if (this.lock.phaseState === 'active') this.lock.beginStop();
+      // 有在途动作时崩溃，无法确认输入是否已经生效：保持隔离，不伪造释放。
+      this.settleBarrier(event.reason !== 'crashed' || this.lock.inFlightCount === 0);
+      return;
+    }
+    const holder = this.lock.current;
+    const context = holder ? this.contexts.get(holder.sessionId) : undefined;
+    if (!context?.binding) return;
+    if (event.type === 'window_closed' && context.binding.identity.pid === event.window?.pid &&
+        context.binding.identity.nativeWindowId === event.window.nativeWindowId) {
+      void this.releaseLease(context, 'target_changed', '目标窗口已关闭，后续动作没有发出');
+    } else if (event.type === 'emergency_stop' || (event.type === 'user_input' && context.binding.mode === 'drive')) {
+      void this.releaseLease(context, 'user_took_over', '检测到用户接管，已停止后续动作');
+    } else if (event.type === 'blocked_by_dialog') {
+      context.latest = undefined;
+      context.base = undefined;
+      context.reads.clear();
+    }
+  }
+
+  /** 根据 helper 的确认结果结束停机屏障：确认则释放租约，否则进入隔离。 */
+  private settleBarrier(confirmed: boolean): void {
+    if (this.lock.phaseState !== 'stopping') return;
+    const holder = this.lock.owner();
+    const sessionId = holder?.sessionId;
+    if (confirmed) {
+      this.lock.confirmStop();
+      const context = sessionId ? this.contexts.get(sessionId) : undefined;
+      if (context) {
+        context.binding = undefined;
+        context.latest = undefined;
+        context.base = undefined;
+        context.reads.clear();
+        this.frames.releaseSession(context.sessionId);
+        this.setPhase(context, 'idle', 'not_bound');
+      }
+      return;
+    }
+    this.lock.quarantine();
+    const context = sessionId ? this.contexts.get(sessionId) : undefined;
+    if (context) this.setPhase(context, 'quarantined', 'lease_quarantined', '停机状态未确认，桌面操作已隔离');
+  }
+
+  private async barrier(): Promise<void> {
+    if (this.lock.phaseState !== 'stopping') return;
+    if (!this.helperRunning || !this.bridge) {
+      this.settleBarrier(this.lock.inFlightCount === 0);
+      return;
+    }
+    try {
+      const result = wireStopResultSchema.parse(
+        await this.call(DESKTOP_RPC_METHODS.stop, { reason: 'host_stop' }, { timeoutMs: 3000 }));
+      this.settleBarrier(result.released === true && result.inFlight === 0);
+    } catch {
+      this.settleBarrier(false);
+    }
+  }
+
+  private async call<T>(method: string, params: unknown, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
+    if (!this.bridge) throw desktopError('unsupported_platform');
+    return await this.bridge.request<T>(method, params, {
+      timeoutMs: options.timeoutMs ?? COMPUTER_USE_LIMITS.helper.requestTimeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  }
+
+  /** 释放某个会话的租约：冻结派发、取消待审批，等待 helper 确认后才能释放。 */
+  private async releaseLease(context: SessionContext, reason: Blocking, message: string): Promise<void> {
+    context.approvalAbort.abort();
+    context.approvalAbort = new AbortController();
+    context.handoff?.finish('cancel');
+    this.frames.releaseSession(context.sessionId);
+    if (!this.lock.beginStop()) {
+      if (this.lock.quarantined) this.setPhase(context, 'quarantined', 'lease_quarantined', message);
+      return;
+    }
+    this.setPhase(context, 'stopping', reason, message || null);
+    await this.barrier();
+  }
+
+  /** 轮次结束、取消、Agent 切换或令牌撤销时调用：先冻结旧租约并取消待执行动作。 */
+  settleTurn(sessionId: string, turnId: string): Promise<void> {
+    const context = this.contexts.get(sessionId);
+    if (!context) return Promise.resolve();
+    if (context.binding?.turnId !== turnId) {
+      context.approvalAbort.abort();
+      context.approvalAbort = new AbortController();
+      context.handoff?.finish('cancel');
+      return Promise.resolve();
+    }
+    return this.run(sessionId, async current => {
+      if (current.binding?.turnId !== turnId) return;
+      await this.releaseLease(current, 'not_bound', '');
+    }).catch(() => {});
+  }
+
+  /** 会话删除：撤销授权、释放帧并停止交互。 */
+  releaseSession(sessionId: string): Promise<void> {
+    const context = this.contexts.get(sessionId);
+    if (!context) return Promise.resolve();
+    return this.run(sessionId, async current => {
+      await this.releaseLease(current, 'not_bound', '');
+    }).then(() => {
+      this.contexts.delete(sessionId);
+      this.frames.releaseSession(sessionId);
+    }).catch(() => { this.contexts.delete(sessionId); });
+  }
+
+  /** 用户主动停止当前电脑操作：冻结派发并进入停机屏障，不关闭用户的应用。 */
+  stop(scope: DesktopScope, reason?: string): Promise<DesktopPublicState> {
+    this.guard(scope);
+    return this.run(scope.sessionId, async context => {
+      await this.releaseLease(context, 'not_bound', reason ? '用户已停止电脑操作' : '');
+      return this.publicState(scope.sessionId);
+    });
+  }
+
+  /** 设置页的停止入口：停止任意会话正在进行的电脑操作。 */
+  async stopAll(reason: string): Promise<{ stopped: number }> {
+    let stopped = 0;
+    for (const context of [...this.contexts.values()]) {
+      if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
+        await this.releaseLease(context, 'not_bound', reason).catch(() => {});
+        stopped += 1;
+      }
+    }
+    if (stopped === 0 && this.lock.phaseState === 'active') {
+      this.lock.beginStop();
+      await this.barrier();
+    }
+    return { stopped };
+  }
+
+  /** 用户确认桌面状态后解除隔离；之后仍需重新授权才能操作。 */
+  acknowledgeQuarantine(): boolean {
+    const origin = this.lock.acknowledge();
+    if (!origin) return false;
+    const context = this.contexts.get(origin.sessionId);
+    if (context) {
+      context.binding = undefined;
+      context.latest = undefined;
+      context.base = undefined;
+      this.setPhase(context, 'idle', 'not_bound');
+    }
+    return true;
+  }
+
+  /** 清除全部授权：所有会话的绑定、租约、帧与待审批一起失效。 */
+  async revokeAll(): Promise<void> {
+    for (const context of [...this.contexts.values()]) {
+      context.approvalAbort.abort();
+      context.approvalAbort = new AbortController();
+      context.handoff?.finish('cancel');
+      if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
+        await this.releaseLease(context, 'not_authorized', '授权已被清除').catch(() => {});
+      }
+      context.binding = undefined;
+      context.latest = undefined;
+      context.base = undefined;
+      context.reads.clear();
+      this.frames.releaseSession(context.sessionId);
+      this.setPhase(context, 'idle', 'not_bound');
+    }
+    this.targets.clear();
+    await this.shutdownHelper();
+  }
+
+  private async shutdownHelper(): Promise<void> {
+    if (!this.bridge || !this.helperRunning) return;
+    this.helperRunning = false;
+    try { await this.bridge.stop(); } catch { /* 崩溃的 helper 由驱动层负责清理 */ }
+  }
+
+  async close(): Promise<void> {
+    if (this.closing) return;
+    this.closing = true;
+    this.unsubscribe?.();
+    for (const context of [...this.contexts.values()]) {
+      context.approvalAbort.abort();
+      context.handoff?.finish('cancel');
+    }
+    // 先等在途操作退出队列，再逐个释放租约；无法确认的停机保持隔离，不伪造释放。
+    await Promise.allSettled([...this.contexts.values()].map(context => context.queue));
+    for (const context of [...this.contexts.values()]) {
+      await this.releaseLease(context, 'not_bound', '').catch(() => {});
+    }
+    this.frames.clear();
+    this.contexts.clear();
+    await this.shutdownHelper();
+    this.lock.acknowledge();
+  }
+
+  // ---------- 授权 ----------
+
+  private guard(scope: DesktopScope): SessionContext {
+    if (scope.applicant !== 'user_turn') throw desktopError('worker_forbidden');
+    scope.signal.throwIfAborted();
+    if (!scope.active()) throw desktopError('not_authorized', '当前轮次已结束或不再是活跃的用户会话');
+    if (!this.config().enabled) throw desktopError('disabled');
+    return this.context(scope.sessionId);
+  }
+
+  private assertReady(scope: DesktopScope, context: SessionContext): DesktopBinding {
+    const { binding } = context;
+    if (!binding) throw desktopError('not_bound');
+    if (binding.sessionId !== scope.sessionId || binding.turnId !== scope.turnId) throw desktopError('grant_expired');
+    if (bindingExpired(binding)) throw desktopError('grant_expired');
+    if (context.handoff) throw desktopError('handoff_pending', context.handoff.reason);
+    if (this.lock.quarantined) throw desktopError('lease_quarantined');
+    if (!this.lock.ownedBy(scope.sessionId, scope.turnId) || this.lock.frozen) throw desktopError('lease_lost');
+    return binding;
+  }
+
+  private async approve(scope: DesktopScope, context: SessionContext, request: {
+    toolName: GateToolName; commandOrPath: string; title: string; detail: string; guardrailReason: string;
+  }): Promise<void> {
+    const session = this.store.session(scope.sessionId);
+    const fingerprint = operationFingerprint(request.toolName, request.commandOrPath);
+    if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) throw desktopError('approval_denied');
+    const signal = AbortSignal.any([scope.signal, context.approvalAbort.signal]);
+    const waiting = this.gate.wait({
+      sessionId: session.id, turnId: scope.turnId, workspaceId: session.workspaceId,
+      callId: randomUUID(), toolName: request.toolName, riskLevel: 'L3', commandOrPath: request.commandOrPath,
+      // 桌面授权不受完整访问模式影响：首次绑定、扩大范围与有后果的动作一律强确认，只能本次放行。
+      permissionMode: 'standard', requireApproval: true, guardrail: 'force_confirm', allowSession: false,
+      guardrailReason: request.guardrailReason,
+      approvalTitle: request.title, approvalDetail: request.detail,
+    }, signal, { rejectOnTimeout: true });
+    // 审批卡确实弹出过（而不是被自动放行）且用户拒绝时，登记到同轮拒绝事实。
+    const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
+    const approved = await waiting;
+    if (shown && !approved) this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, fingerprint);
+    if (!approved) throw desktopError('approval_denied');
+    scope.signal.throwIfAborted();
+  }
+
+  /** 翻页是单独的界面状态变更：每页都经过 PermissionGate，但不强制每次弹窗。 */
+  private async pageTurnApproval(scope: DesktopScope, context: SessionContext): Promise<void> {
+    const session = this.store.session(scope.sessionId);
+    const commandOrPath = '电脑操作 · 翻页读取';
+    const fingerprint = operationFingerprint('desktop_read', commandOrPath);
+    if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) throw desktopError('approval_denied');
+    const waiting = this.gate.wait({
+      sessionId: session.id, turnId: scope.turnId, workspaceId: session.workspaceId,
+      callId: randomUUID(), toolName: 'desktop_read', riskLevel: 'L2', commandOrPath,
+      permissionMode: session.permissionMode,
+      approvalTitle: '允许电脑操作翻页读取？', approvalDetail: '将在已授权的窗口内滚动或翻页以继续读取；不点击、不提交任何内容。',
+    }, AbortSignal.any([scope.signal, context.approvalAbort.signal]), { rejectOnTimeout: true });
+    const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
+    const approved = await waiting;
+    if (shown && !approved) {
+      this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, fingerprint);
+    }
+    if (!approved) throw desktopError('approval_denied');
+    scope.signal.throwIfAborted();
+  }
+
+  /** 请求 helper 确认目标窗口此刻仍然是同一个窗口。 */
+  private async verifyWindow(identity: DesktopWindowIdentity, signal?: AbortSignal): Promise<void> {
+    const result = wireVerifyWindowResultSchema.parse(
+      await this.call(DESKTOP_RPC_METHODS.verifyWindow, { window: identity }, { signal }));
+    if (!result.ok || !result.window) {
+      throw desktopError(result.reason === 'not_found' ? 'target_not_found' : 'target_changed');
+    }
+    if (!sameWindow(result.window, identity)) throw desktopError('target_changed');
+  }
+
+  /**
+   * 绑定或扩大绑定。首次绑定与扩大范围都走 PermissionGate 强确认；批准后重新核验窗口身份才签发租约。
+   * 同轮同一范围内的有效绑定直接复用，不重复弹窗。
+   */
+  private async bind(scope: DesktopScope, context: SessionContext, input: {
+    windowBindingId?: string; targetRef?: string; requested?: DesktopScopeInput; needs: readonly DesktopCapability[];
+    toolName: GateToolName; signal: AbortSignal;
+  }): Promise<DesktopBinding> {
+    const existing = context.binding;
+    if (input.windowBindingId !== undefined && existing?.windowBindingId !== input.windowBindingId) {
+      throw desktopError('not_bound');
+    }
+    const requested = [...new Set([...(input.requested?.capabilities ?? []), ...input.needs, 'read' as const])];
+    const mode: DesktopMode = input.requested?.mode ?? existing?.mode ?? 'background';
+    const sameTurn = Boolean(existing && existing.turnId === scope.turnId && existing.sessionId === scope.sessionId);
+    const covered = sameTurn && !bindingExpired(existing!) &&
+      requested.every(capability => existing!.capabilities.includes(capability)) && mode === existing!.mode;
+    if (existing && covered && !input.targetRef) return existing;
+    // 先看租约是否可用，再决定要不要打扰用户。
+    if (this.lock.quarantined) throw desktopError('lease_quarantined');
+    if (this.lock.phaseState === 'stopping') throw desktopError('lease_busy');
+    const occupied = this.lock.occupiedBy(scope.sessionId, scope.turnId);
+    if (occupied) {
+      if (occupied.sessionId !== scope.sessionId) throw desktopError('lease_busy');
+      // 同一会话上一轮的租约还没释放（轮次结束的停机屏障尚未完成）：先释放，再申请新一轮授权。
+      this.lock.beginStop();
+      await this.barrier();
+      if (this.lock.phaseState !== 'idle') throw desktopError('lease_quarantined');
+    }
+    let identity: DesktopWindowIdentity;
+    let expansion = false;
+    if (input.targetRef) {
+      const record = this.targets.resolve(input.targetRef);
+      if (!record) throw desktopError('target_not_found');
+      identity = record.identity;
+      if (isDesktopSensitiveApp(identity.appId)) throw desktopError('sensitive_target');
+      if (existing && sameWindow(existing.identity, identity) && sameTurn) expansion = true;
+    } else if (existing && sameTurn) {
+      identity = existing.identity;
+      expansion = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+    } else if (existing) {
+      // 授权绑定轮次：上一轮的绑定在新一轮必须重新确认。
+      throw desktopError('grant_expired');
+    } else {
+      throw desktopError('not_bound');
+    }
+    if (!atLeast(this.stage(), 'm2') && requested.includes('paginate')) {
+      throw desktopError('capability_insufficient', '当前阶段未开放跨页读取');
+    }
+    if (!atLeast(this.stage(), 'm3') && (requested.includes('vision') || requested.includes('coordinate'))) {
+      throw desktopError('capability_insufficient', '当前阶段未开放视觉辅助');
+    }
+    const info = await this.ensureDriver(input.signal);
+    const permissions = wirePermissionsResultSchema.parse(
+      await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: input.signal }));
+    if (permissions.accessibility !== true) throw desktopError('permission_missing');
+    if (requested.includes('vision') && permissions.screenRecording !== true) throw desktopError('permission_missing');
+    if ((mode === 'drive' || requested.includes('coordinate')) && !info.capabilities.inputGuard) {
+      throw desktopError('mode_not_granted', '无法可靠区分本组件输入与用户输入，禁止真实键鼠');
+    }
+    await this.verifyWindow(identity, input.signal);
+    const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
+    const target = `${identity.appName} · ${identity.title.slice(0, 120)}`;
+    await this.approve(scope, context, {
+      toolName: input.toolName,
+      commandOrPath: target,
+      title: requested.some(capability => capability === 'act' || capability === 'coordinate')
+        ? '允许 Agent 操作该应用窗口？' : '允许 Agent 读取该应用窗口？',
+      detail: (expansion ? `扩大「${identity.appName}」窗口的授权范围：` : `将在「${target}」上授予：`) + caps +
+        `。模式：${desktopModeLabels[mode]}。授权只对当前这一轮对话有效；有后果的操作每次仍需单独确认。`,
+      guardrailReason: expansion ? '扩大电脑操作授权范围，需要再次确认' : '首次绑定该应用窗口，需要确认应用、窗口与授权范围',
+    });
+    // 批准后、签发租约前再次核验身份：等待确认期间窗口可能已经关闭或被重建。
+    await this.verifyWindow(identity, input.signal);
+    if (scope.signal.aborted || !scope.active()) throw desktopError('cancelled');
+    const holder = this.lock.acquire({
+      sessionId: scope.sessionId, turnId: scope.turnId,
+      windowBindingId: existing && sameTurn ? existing.windowBindingId : newBindingId(), appName: identity.appName,
+      title: identity.title.slice(0, 256), mode,
+    });
+    if (!holder) throw desktopError(this.lock.quarantined ? 'lease_quarantined' : 'lease_busy');
+    context.binding = {
+      windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
+      capabilities: requested, mode, grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
+      grantedAt: new Date().toISOString(), expiresAt: grantExpiry(),
+    };
+    context.latest = undefined;
+    context.base = undefined;
+    context.reads.clear();
+    this.frames.releaseBinding(context.binding.windowBindingId);
+    this.setPhase(context, 'idle', null);
+    return context.binding;
+  }
+
+  // ---------- 目标 ----------
+
+  async listTargets(scope: DesktopScope, input: { appId?: string } = {}): Promise<DesktopTargetListing> {
+    const clocks: Partial<Clocks> = {};
+    return this.measured('semantic', clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async () => {
+        await this.ensureDriver(scope.signal);
+        const result = wireTargetListResultSchema.parse(
+          await this.call(DESKTOP_RPC_METHODS.listTargets, input, { signal: scope.signal }));
+        const appId = input.appId?.trim().toLowerCase();
+        const targets = result.targets
+          .filter(target => !isDesktopSensitiveApp(target.appId) &&
+            (!appId || target.appId.toLowerCase() === appId || target.appName.toLowerCase() === appId))
+          .map(target => ({
+            appName: target.appName, appId: target.appId, pid: target.pid,
+            windows: target.windows.map(window => ({
+              targetRef: this.targets.issue({
+                pid: target.pid, processStartTime: target.processStartTime, appId: target.appId,
+                nativeWindowId: window.nativeWindowId, windowEpoch: window.windowEpoch,
+                title: window.title, appName: target.appName,
+              }),
+              title: window.title, windowEpoch: window.windowEpoch,
+              ...(window.minimized !== undefined ? { minimized: window.minimized } : {}),
+              ...(window.onScreen !== undefined ? { onScreen: window.onScreen } : {}),
+            })),
+          }))
+          .map(target => {
+            const main = target.windows.find(window => window.onScreen !== false && !window.minimized) ?? target.windows[0];
+            if (!main) return undefined;
+            return appId
+              ? { targetRef: main.targetRef, appName: target.appName, appId: target.appId, pid: target.pid, windows: target.windows }
+              : { targetRef: main.targetRef, appName: target.appName, appId: target.appId, pid: target.pid };
+          })
+          .filter((target): target is NonNullable<typeof target> => target !== undefined);
+        return { targets, truncated: result.truncated };
+      });
+    });
+  }
+
+  // ---------- 观察 ----------
+
+  private targetOf(binding: DesktopBinding): DesktopObservation['target'] {
+    return {
+      appName: binding.identity.appName, title: binding.identity.title.slice(0, 256), appId: binding.identity.appId,
+      pid: binding.identity.pid, nativeWindowId: binding.identity.nativeWindowId, windowEpoch: binding.identity.windowEpoch,
+    };
+  }
+
+  private async observeWindow(binding: DesktopBinding, info: DesktopDriverInfo, context: SessionContext, includeValues: boolean, signal?: AbortSignal): Promise<{ built: BuiltObservation; observation: DesktopObservation }> {
+    const result = wireObserveResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.observe, {
+      window: binding.identity,
+      limits: {
+        maxDepth: COMPUTER_USE_LIMITS.observation.maxDepth, maxNodes: COMPUTER_USE_LIMITS.observation.maxNodes,
+        maxStringChars: COMPUTER_USE_LIMITS.observation.maxStringChars,
+      },
+      includeValues,
+    }, { signal }));
+    // helper 实际读到的必须是同一个窗口，否则观察不可用。
+    if (!sameWindow(result.window, binding.identity)) throw desktopError('target_changed');
+    const observationId = randomUUID();
+    context.revision += 1;
+    return buildObservation({
+      wire: result, allocator: context.allocator, includeValues, observationId, revision: context.revision,
+      mode: 'full', windowBindingId: binding.windowBindingId, driverGeneration: info.driverGeneration,
+      grantEpoch: binding.grantEpoch, target: this.targetOf(binding),
+    });
+  }
+
+  async observe(scope: DesktopScope, input: ObserveDesktopInput): Promise<DesktopObservation> {
+    const clocks: Partial<Clocks> = {};
+    return this.measured(input.mode === 'delta' ? 'delta' : 'semantic', clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = await this.bind(scope, context, {
+          windowBindingId: input.windowBindingId, targetRef: input.targetRef, requested: input.scope, needs: [],
+          toolName: 'desktop_observe', signal: scope.signal,
+        });
+        this.assertReady(scope, context);
+        if (input.mode === 'delta' && !atLeast(this.stage(), 'm2')) {
+          throw desktopError('capability_insufficient', '当前阶段未开放增量观察');
+        }
+        const info = await this.ensureDriver(scope.signal);
+        this.setPhase(context, 'observing', null);
+        const base = context.base;
+        const baseOk = Boolean(base && (input.baseObservationId === undefined || input.baseObservationId === base.observation.observationId) &&
+          base.observation.driverGeneration === info.driverGeneration && base.observation.grantEpoch === binding.grantEpoch);
+        const captured = performance.now();
+        const next = await this.observeWindow(binding, info, context, input.includeValues === true, scope.signal);
+        clocks.observeMs = clocks.transportMs = performance.now() - captured;
+        context.latest = next;
+        context.base = next;
+        this.settleIdle(context);
+        if (input.mode !== 'delta') return next.observation;
+        // 基准不匹配、过期、截断或变化无法可靠追踪：返回完整观察并明确告知 fullRequired。
+        if (!baseOk) return { ...next.observation, fullRequired: true };
+        const { delta, unreliable } = computeDelta(base!.built, next.built);
+        if (unreliable || delta.unreliable) return { ...next.observation, fullRequired: true };
+        return {
+          ...next.observation, elements: [], mode: 'delta',
+          delta: {
+            baseObservationId: base!.observation.observationId, baseRevision: base!.observation.revision,
+            added: delta.added, removed: delta.removed, changed: delta.changed, unreliable: false,
+          },
+        };
+      });
+    });
+  }
+
+  status(scope: DesktopScope): Promise<DesktopPublicState> {
+    this.guard(scope);
+    return Promise.resolve(this.publicState(scope.sessionId));
+  }
+
+  // ---------- 查找 ----------
+
+  find(scope: DesktopScope, input: FindDesktopInput): Promise<DesktopFindResult> {
+    return this.measured('semantic', {}, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = this.assertReady(scope, context);
+        if (input.windowBindingId !== undefined && binding.windowBindingId !== input.windowBindingId) {
+          throw desktopError('not_bound');
+        }
+        const latest = context.latest;
+        if (!latest) throw desktopError('stale_observation', '请先执行 desktop_observe');
+        if (input.observationId !== undefined && input.observationId !== latest.observation.observationId) {
+          throw desktopError('stale_observation');
+        }
+        const selector: DesktopElementSelector = {
+          ...(input.elementId !== undefined ? { elementId: input.elementId } : {}),
+          ...(input.role !== undefined ? { role: input.role } : {}),
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.nameContains !== undefined ? { nameContains: input.nameContains } : {}),
+          ...(input.value !== undefined ? { value: input.value } : {}),
+        };
+        const matches = findElements(latest.observation.elements, selector);
+        const unique = matches.length === 1 ? matches[0] : undefined;
+        return {
+          matched: matches.length > 0, ambiguous: matches.length > 1,
+          ...(unique ? { element: unique } : {}), candidates: matches.slice(0, 8),
+          observationId: latest.observation.observationId, revision: latest.observation.revision,
+        };
+      });
+    });
+  }
+
+  private requireElement(context: SessionContext, elementId: string): BuiltElement {
+    const latest = context.latest;
+    const element = latest && [...latest.built.elements.values()].find(item => item.info.elementId === elementId);
+    if (!element) throw desktopError('stale_observation', '控件不在当前观察内，请重新 desktop_observe');
+    return element;
+  }
+
+  // ---------- 结构化直读 ----------
+
+  private snapshotFor(context: SessionContext, binding: DesktopBinding, snapshotId: string): ReadSnapshot {
+    const snapshot = context.reads.get(snapshotId);
+    if (!snapshot || Date.now() - snapshot.createdAt > snapshotTtlMs || snapshot.grantEpoch !== binding.grantEpoch ||
+        snapshot.driverGeneration !== binding.driverGeneration) {
+      if (snapshot) context.reads.delete(snapshotId);
+      throw desktopError('stale_observation', '读取快照已失效，请从 offset 0 重新读取');
+    }
+    return snapshot;
+  }
+
+  private rememberSnapshot(context: SessionContext, snapshot: ReadSnapshot): void {
+    context.reads.set(snapshot.id, snapshot);
+    while (context.reads.size > snapshotsPerBinding) context.reads.delete(context.reads.keys().next().value!);
+  }
+
+  private async readPage(binding: DesktopBinding, mode: DesktopReadResult['mode'], elementKey: PathKey | null, signal?: AbortSignal): Promise<WireReadResult> {
+    return wireReadResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.read, {
+      window: binding.identity, mode, container: encodePath(elementKey), limits: { maxRows: COMPUTER_USE_LIMITS.read.maxRows },
+    }, { signal, timeoutMs: COMPUTER_USE_LIMITS.helper.requestTimeoutMs }));
+  }
+
+  /** 受控分页：每页都经过审批、租约、停机屏障与回执检查；任何一项不满足就停止并注明范围。 */
+  private async paginate(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, snapshot: ReadSnapshot, limits: { maxRows: number; maxPages: number }, deadline: number): Promise<void> {
+    while (snapshot.state && !snapshot.state.stopped && snapshot.state.endReached === false &&
+        snapshot.state.pagesRead < limits.maxPages && Date.now() < deadline) {
+      const current: ReadMergeState = snapshot.state;
+      this.assertReady(scope, context);
+      await this.pageTurnApproval(scope, context);
+      this.assertReady(scope, context);
+      const scroll = wireScrollResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.scroll, {
+        window: binding.identity, container: encodePath(snapshot.elementKey), direction: 'down', amount: 'page',
+      }, { signal: scope.signal }));
+      if (scroll.state !== 'dispatched' && scroll.state !== 'verified') {
+        snapshot.state = { ...current, stopped: 'page_mismatch' };
+        return;
+      }
+      const page = await this.readPage(binding, snapshot.mode, snapshot.elementKey, scope.signal);
+      snapshot.state = mergeReadPage(current, page, limits);
+      if (scroll.endReached === true && !snapshot.state.stopped) {
+        snapshot.state = { ...snapshot.state, endReached: true };
+        return;
+      }
+    }
+    if (snapshot.state && !snapshot.state.stopped && Date.now() >= deadline) {
+      snapshot.state = { ...snapshot.state, stopped: 'page_budget' };
+    }
+  }
+
+  private rowsResult(snapshot: ReadSnapshot, offset: number, limit: number): DesktopReadResult {
+    const state = snapshot.state!;
+    const rows = state.rows.slice(offset, offset + limit);
+    const { completeness, truncatedReason } = readCompleteness(state);
+    const more = offset + limit < state.rows.length;
+    const canPageMore = state.endReached === false && !state.stopped;
+    const nextOffset = more ? offset + limit : state.rows.length;
+    return {
+      sourceType: 'semantic', snapshotId: snapshot.id, capturedAt: state.capturedAt, dataVersion: state.dataVersion,
+      mode: snapshot.mode, headers: state.headers, rows, rowsRead: rows.length, rowsTotal: state.rows.length,
+      visibleRange: state.visibleRange, expectedTotal: state.expectedTotal, endReached: state.endReached,
+      completeness, ...(truncatedReason ? { truncatedReason } : {}), pagesRead: state.pagesRead, offset,
+      rowsReturned: rows.length, nextCursor: more || canPageMore ? encodeCursor(snapshot.id, nextOffset) : null,
+      deduped: state.deduped, ambiguousIdentity: state.ambiguousIdentity, redactions: [...state.redactions],
+    };
+  }
+
+  private textResult(snapshot: ReadSnapshot, input: ReadDesktopInput, offset: number): DesktopReadResult {
+    const text = snapshot.text ?? '';
+    const characters = Array.from(text);
+    const maxChars = input.maxChars ?? defaultTextChars;
+    const page = characters.slice(offset, offset + maxChars).join('');
+    const total = snapshot.textTotalChars ?? characters.length;
+    const complete = total <= characters.length;
+    const base: DesktopReadResult = {
+      sourceType: 'semantic', snapshotId: snapshot.id, capturedAt: snapshot.capturedAt, dataVersion: snapshot.dataVersion,
+      mode: 'text', headers: null, rows: [], rowsRead: 0, rowsTotal: 0, visibleRange: null, expectedTotal: null,
+      endReached: null, completeness: complete ? 'complete' : 'partial',
+      ...(complete ? {} : { truncatedReason: 'byte_budget' }), pagesRead: 1, offset, rowsReturned: 0,
+      text: page, textTotalChars: total,
+      nextCursor: offset + maxChars < characters.length ? encodeCursor(snapshot.id, offset + maxChars) : null,
+      deduped: false, ambiguousIdentity: false, redactions: [...snapshot.redactions],
+    };
+    const query = input.query?.trim();
+    if (!query) return base;
+    const needle = query.toLocaleLowerCase();
+    const haystack = text.toLocaleLowerCase();
+    const all = [...haystack.matchAll(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))];
+    const matchOffset = 0;
+    const matches = all.slice(matchOffset, matchOffset + 20).map(match => ({
+      offset: Array.from(text.slice(0, match.index)).length,
+      length: Array.from(match[0]).length,
+      snippet: text.slice(Math.max(0, match.index - 40), match.index + match[0].length + 40),
+    }));
+    return {
+      ...base,
+      matches, matchCount: all.length,
+      nextMatchOffset: matchOffset + matches.length < all.length ? matchOffset + matches.length : null,
+    };
+  }
+
+  async read(scope: DesktopScope, input: ReadDesktopInput): Promise<DesktopReadResult> {
+    const clocks: Partial<Clocks> = {};
+    return this.measured('read', clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = await this.bind(scope, context, {
+          windowBindingId: input.windowBindingId, targetRef: input.targetRef, requested: input.scope, needs: [],
+          toolName: 'desktop_read', signal: scope.signal,
+        });
+        this.assertReady(scope, context);
+        const info = await this.ensureDriver(scope.signal);
+        if (input.allowPaginate === true && !bindingCovers(binding, 'paginate')) {
+          throw desktopError('pagination_not_allowed',
+            '需要跨页时请传 scope: { capabilities: ["read", "paginate"] } 申请，由用户确认后才能翻页');
+        }
+        this.setPhase(context, 'reading', null);
+        const deadline = Date.now() + COMPUTER_USE_LIMITS.read.timeoutMs;
+        const limit = Math.min(input.maxRows ?? defaultPageRows, COMPUTER_USE_LIMITS.read.maxRows);
+        const readLimits = { maxRows: COMPUTER_USE_LIMITS.read.maxRows, maxPages: input.maxPages ?? COMPUTER_USE_LIMITS.read.maxPages };
+        try {
+          if (input.snapshotId) {
+            const snapshot = this.snapshotFor(context, binding, input.snapshotId);
+            if (snapshot.mode !== input.mode) throw desktopError('invalid_request', '续读模式与快照不一致');
+            const offset = input.cursor ? decodeCursor(input.cursor, snapshot.id) : input.offset ?? 0;
+            if (snapshot.mode === 'text') return this.textResult(snapshot, input, offset);
+            if (input.allowPaginate === true && offset >= snapshot.state!.rows.length && snapshot.state!.endReached === false &&
+                !snapshot.state!.stopped) {
+              await this.paginate(scope, context, binding, snapshot, readLimits, deadline);
+            }
+            return this.rowsResult(snapshot, offset, limit);
+          }
+          if ((input.offset ?? 0) > 0 || input.cursor) {
+            throw desktopError('invalid_request', '继续读取需要提供第一次读取返回的 snapshotId');
+          }
+          const elementKey = input.elementId === undefined ? null : this.requireElement(context, input.elementId).key;
+          const captured = performance.now();
+          const page = await this.readPage(binding, input.mode, elementKey, scope.signal);
+          clocks.observeMs = clocks.transportMs = performance.now() - captured;
+          const snapshot: ReadSnapshot = {
+            id: randomUUID(), createdAt: Date.now(), mode: input.mode, elementKey, redactions: [...page.redactions],
+            dataVersion: page.dataVersion, capturedAt: page.capturedAt, grantEpoch: binding.grantEpoch,
+            driverGeneration: info.driverGeneration,
+          };
+          if (input.mode === 'text') {
+            snapshot.text = page.text ?? '';
+            snapshot.textTotalChars = page.textTotalChars ?? snapshot.text.length;
+            this.rememberSnapshot(context, snapshot);
+            return this.textResult(snapshot, input, 0);
+          }
+          snapshot.state = mergeReadPage(newReadState(input.mode), page, readLimits);
+          snapshot.redactions = [...snapshot.state.redactions];
+          if (input.allowPaginate === true) await this.paginate(scope, context, binding, snapshot, readLimits, deadline);
+          this.rememberSnapshot(context, snapshot);
+          return this.rowsResult(snapshot, 0, limit);
+        } finally {
+          this.settleIdle(context);
+        }
+      });
+    });
+  }
+
+  // ---------- 动作 ----------
+
+  private planStep(context: SessionContext, binding: DesktopBinding, step: DesktopActionStepInput): PlannedStep {
+    const element = step.elementId === undefined ? undefined : this.requireElement(context, step.elementId);
+    if (step.kind !== 'press' && step.kind !== 'click_point' && !element) {
+      throw desktopError('stale_observation', '语义动作需要 elementId');
+    }
+    if (element && (element.wire.secure || element.wire.role === 'secure_text_field' ||
+        element.info.redacted === 'secure_value')) {
+      throw desktopError('sensitive_target');
+    }
+    if (element && step.kind !== 'focus' && step.kind !== 'scroll' && !element.wire.actions.includes(step.kind)) {
+      throw desktopError('capability_insufficient', '目标控件不支持该动作');
+    }
+    if (step.kind === 'press' || step.kind === 'click_point') {
+      if (binding.mode !== 'drive') throw desktopError('mode_not_granted');
+      if (step.kind === 'click_point' && !bindingCovers(binding, 'coordinate')) throw desktopError('mode_not_granted');
+    }
+    return {
+      step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk),
+      fingerprint: actionFingerprint(element, step),
+    };
+  }
+
+  /** 派发前重新解析目标：读回该控件此刻的状态，核对唯一性与可操作性。 */
+  private async freshElement(binding: DesktopBinding, element: BuiltElement, signal?: AbortSignal): Promise<WireElement | undefined> {
+    const result = wireObserveResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.observe, {
+      window: binding.identity, focus: { path: element.wire.path },
+      limits: { maxDepth: element.wire.path.length, maxNodes: 4, maxStringChars: 4096 }, includeValues: true,
+    }, { signal, timeoutMs: 3000 }));
+    if (!sameWindow(result.window, binding.identity)) throw desktopError('target_changed');
+    return result.elements.find(item => pathKey(item.path) === element.key);
+  }
+
+  private async expectationHolds(binding: DesktopBinding, context: SessionContext, element: BuiltElement | undefined, expect: NonNullable<DesktopActionStepInput['expect']>, signal?: AbortSignal): Promise<boolean> {
+    const target = expect.elementId !== undefined ? this.requireElement(context, expect.elementId) : element;
+    if (!target) return false;
+    const fresh = await this.freshElement(binding, target, signal);
+    if (!fresh || fresh.secure) return false;
+    if (expect.enabled !== undefined && fresh.enabled !== expect.enabled) return false;
+    if (expect.checked !== undefined && (fresh.checked === 'checked') !== expect.checked) return false;
+    if (expect.textContains !== undefined && !(fresh.value ?? fresh.name ?? '').includes(expect.textContains)) return false;
+    if (expect.valueEquals !== undefined && fresh.value !== expect.valueEquals) return false;
+    return true;
+  }
+
+  private receiptFor(item: PlannedStep, index: number, patch: Partial<DesktopActionReceipt>): DesktopActionReceipt {
+    return {
+      state: 'not_dispatched', actionId: item.step.actionId, index, kind: item.step.kind, risk: item.risk,
+      ...(item.element?.info.name ? { targetName: item.element.info.name.slice(0, 120) } : {}),
+      verified: false, at: new Date().toISOString(), ...patch,
+    };
+  }
+
+  private refused(item: PlannedStep, index: number, code: DesktopErrorCode, reason: DesktopFailureReason, detail?: string): DesktopActionReceipt {
+    return this.receiptFor(item, index, { failureReason: reason, error: desktopError(code, detail).message });
+  }
+
+  private async dispatchStep(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, item: PlannedStep, index: number): Promise<DesktopActionReceipt> {
+    const { step, element } = item;
+    if (scope.signal.aborted) return this.refused(item, index, 'cancelled', 'cancelled');
+    try {
+      this.assertReady(scope, context);
+    } catch (error) {
+      return this.receiptFor(item, index, { failureReason: failureReasonOf(error), error: errorText(error) });
+    }
+    if (context.actions >= maxActionsPerBinding) return this.refused(item, index, 'budget_exceeded', 'budget_exceeded');
+    // 派发前获取新鲜状态：核对窗口身份与唯一目标。
+    let fresh: WireElement | undefined;
+    try {
+      await this.verifyWindow(binding.identity, scope.signal);
+      if (element) fresh = await this.freshElement(binding, element, scope.signal);
+    } catch (error) {
+      return this.receiptFor(item, index, { failureReason: failureReasonOf(error), error: errorText(error) });
+    }
+    if (element) {
+      if (!fresh) return this.refused(item, index, 'target_changed', 'target_changed');
+      if (fresh.role !== element.wire.role || (element.wire.name !== undefined && fresh.name !== element.wire.name)) {
+        return this.refused(item, index, 'target_changed', 'target_changed');
+      }
+      if (fresh.secure || fresh.role === 'secure_text_field') return this.refused(item, index, 'sensitive_target', 'sensitive_target');
+      if (!fresh.enabled) return this.refused(item, index, 'action_blocked', 'not_enabled', '目标控件当前不可操作');
+      if (step.kind !== 'focus' && step.kind !== 'scroll' && !fresh.actions.includes(step.kind)) {
+        return this.refused(item, index, 'capability_insufficient', 'unsupported_action');
+      }
+    }
+    if (step.expect && !(await this.expectationHolds(binding, context, element, step.expect, scope.signal))) {
+      return this.refused(item, index, 'action_blocked', 'precondition_failed', '前置条件不成立，本步没有发出');
+    }
+    this.lock.enterFlight();
+    context.actions += 1;
+    const started = performance.now();
+    try {
+      const result = wireActResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.act, {
+        window: binding.identity,
+        element: element
+          ? { path: element.wire.path, role: element.wire.role, ...(element.wire.name !== undefined ? { name: element.wire.name.slice(0, 256) } : {}) }
+          : null,
+        action: {
+          kind: step.kind,
+          ...(step.value !== undefined ? { value: step.value } : {}),
+          ...(step.option !== undefined ? { option: step.option } : {}),
+          ...(step.key !== undefined ? { key: step.key } : {}),
+          ...(step.point ? { point: step.point } : {}),
+          ...(step.scroll ? { scroll: step.scroll } : {}),
+        },
+        mode: binding.mode,
+      }, { signal: scope.signal, timeoutMs: 8000 }));
+      return this.receiptFor(item, index, {
+        state: result.state, verified: result.state === 'verified',
+        ...(result.reason ? { failureReason: result.reason } : {}),
+        elapsedMs: Math.round(performance.now() - started), at: new Date().toISOString(),
+      });
+    } catch (error) {
+      // 请求已经写给 helper 才失败：结果无法确认，按 unknown 处理，不自动重放。
+      const written = requestWritten(error);
+      return this.receiptFor(item, index, {
+        state: written ? 'unknown' : 'not_dispatched',
+        failureReason: written ? 'driver_unavailable' : failureReasonOf(error),
+        error: desktopError('driver_unavailable').message,
+        elapsedMs: Math.round(performance.now() - started), at: new Date().toISOString(),
+      });
+    } finally {
+      this.lock.leaveFlight();
+    }
+  }
+
+  /** 回执落地后登记动作指纹：结果未知的动作不再发出，已核实的动作解除保护。 */
+  private trackReplay(context: SessionContext, item: PlannedStep, receipt: DesktopActionReceipt): void {
+    if (receipt.state === 'verified') {
+      context.unreplayed.delete(item.fingerprint);
+      return;
+    }
+    if (receipt.state === 'unknown' || (receipt.state === 'dispatched' &&
+        ['click', 'press', 'click_point'].includes(item.step.kind))) {
+      context.unreplayed.delete(item.fingerprint);
+      context.unreplayed.set(item.fingerprint, { at: Date.now(), state: receipt.state });
+      while (context.unreplayed.size > COMPUTER_USE_LIMITS.unreplayedLimit) {
+        context.unreplayed.delete(context.unreplayed.keys().next().value!);
+      }
+    }
+  }
+
+  private async waitOnce(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, condition: DesktopWaitConditionInput): Promise<DesktopWaitResult> {
+    const timeoutMs = Math.min(condition.timeoutMs ?? COMPUTER_USE_LIMITS.waitMs.default, COMPUTER_USE_LIMITS.waitMs.max);
+    const element = condition.elementId === undefined ? undefined : this.requireElement(context, condition.elementId);
+    if ([condition.textContains, condition.valueEquals, condition.enabled, condition.checked].some(value => value !== undefined) && !element) {
+      throw desktopError('invalid_request');
+    }
+    if (element && (element.wire.secure || element.info.redacted === 'secure_value')) throw desktopError('sensitive_target');
+    const selector = condition.exists ?? condition.gone;
+    const selectorElement = selector?.elementId !== undefined ? this.requireElement(context, selector.elementId) : undefined;
+    const path = (selectorElement ?? element)?.wire.path;
+    const started = performance.now();
+    const result = wireWaitResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.wait, {
+      window: binding.identity, timeoutMs,
+      condition: {
+        ...(path ? { path } : {}),
+        ...(selector && !path ? {
+          selector: {
+            ...(selector.role !== undefined ? { role: selector.role } : {}),
+            ...(selector.name !== undefined ? { name: selector.name } : {}),
+            ...(selector.nameContains !== undefined ? { nameContains: selector.nameContains } : {}),
+            ...(selector.value !== undefined ? { value: selector.value } : {}),
+          },
+        } : {}),
+        ...(condition.gone ? { gone: true } : {}),
+        ...(condition.textContains !== undefined ? { textContains: condition.textContains } : {}),
+        ...(condition.valueEquals !== undefined ? { valueEquals: condition.valueEquals } : {}),
+        ...(condition.enabled !== undefined ? { enabled: condition.enabled } : {}),
+        ...(condition.checked !== undefined ? { checked: condition.checked } : {}),
+      },
+    }, { signal: scope.signal, timeoutMs: timeoutMs + 2000 }));
+    const elapsedMs = Math.round(performance.now() - started);
+    if (!result.matched) {
+      // 超时不是断言通过；等待期间界面可能已经变化，旧观察不再可信。
+      context.latest = undefined;
+      context.base = undefined;
+      context.reads.clear();
+      return { matched: false, timedOut: true, elapsedMs, reason: 'timeout', observationId: null, revision: null };
+    }
+    context.reads.clear();
+    const info = await this.ensureDriver(scope.signal);
+    const next = await this.observeWindow(binding, info, context, false, scope.signal);
+    context.latest = next;
+    context.base = next;
+    const evidence = result.element && !result.element.secure
+      ? toInfo(result.element, context.allocator.assign(pathKey(result.element.path)), undefined, false)
+      : undefined;
+    return {
+      matched: true, timedOut: false, elapsedMs, reason: 'condition_met',
+      observationId: next.observation.observationId, revision: next.observation.revision,
+      ...(evidence ? { evidence } : {}),
+    };
+  }
+
+  async act(scope: DesktopScope, input: ActDesktopInput): Promise<DesktopActResult> {
+    const clocks: Partial<Clocks> = {};
+    const steps = input.steps ?? (input.action ? [input.action] : []);
+    const category: TelemetryCategory = this.contexts.get(scope.sessionId)?.binding?.mode === 'drive' ? 'drive' : 'semantic';
+    return this.measured(category, clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = this.assertReady(scope, context);
+        if (input.windowBindingId !== binding.windowBindingId) throw desktopError('not_bound');
+        if (!bindingCovers(binding, 'act')) {
+          throw desktopError('action_blocked', '当前授权只读；需要操作时请传 scope: { capabilities: ["read", "act"] } 申请');
+        }
+        const latest = context.latest;
+        if (!latest || latest.observation.observationId !== input.observationId) throw desktopError('stale_observation');
+        if (steps.length > 1 && !atLeast(this.stage(), 'm2')) {
+          throw desktopError('capability_insufficient', '当前阶段未开放微批');
+        }
+        await this.ensureDriver(scope.signal);
+        // 整体预检：schema、租约、范围、目标关联与每项前置条件；任何一步不合法则整批不派发。
+        const plan = steps.map(step => this.planStep(context, binding, step));
+        const impactful = plan.filter(item => item.risk === 'impactful');
+        if (plan.length > 1 && impactful.length) {
+          throw desktopError('action_blocked', '有后果的动作不能混入低风险批次，请单独执行并说明目的');
+        }
+        for (const item of plan) {
+          const previous = context.unreplayed.get(item.fingerprint);
+          if (previous && input.retry !== true) throw desktopError('replay_blocked');
+          if (previous && Date.parse(latest.observation.capturedAt) < previous.at) {
+            throw desktopError('replay_blocked', '重新观察后仍无法确认结果，请 desktop_request_handoff 交给用户检查');
+          }
+        }
+        if (impactful.length === 1 && plan.length === 1) {
+          const item = impactful[0];
+          const target = `${binding.identity.appName} · ${item.step.purpose}`;
+          await this.approve(scope, context, {
+            toolName: 'desktop_act', commandOrPath: target, title: '允许执行该电脑操作？',
+            detail: `将在「${binding.identity.appName} · ${binding.identity.title.slice(0, 120)}」上执行有后果的操作：`
+              + `${item.step.purpose}。该动作每次都需要单独确认，不会记住。`,
+            guardrailReason: '有后果的电脑操作，需要单独确认',
+          });
+          // 审批后重新核验：窗口还是同一个，观察仍然是最新。
+          await this.verifyWindow(binding.identity, scope.signal);
+          if (context.latest?.observation.observationId !== input.observationId) throw desktopError('stale_observation');
+        }
+        this.setPhase(context, 'dispatching', null);
+        const receipts: DesktopActionReceipt[] = [];
+        for (const [index, item] of plan.entries()) {
+          const dispatchStarted = performance.now();
+          const receipt = await this.dispatchStep(scope, context, binding, item, index);
+          clocks.dispatchMs = performance.now() - dispatchStarted;
+          this.trackReplay(context, item, receipt);
+          receipts.push(receipt);
+          // 只有经过核实的步骤才允许继续；界面变化、歧义、效果未知或未达断言都停止剩余步骤。
+          if (receipt.state !== 'verified') break;
+        }
+        while (receipts.length < plan.length) {
+          receipts.push(this.refused(plan[receipts.length], receipts.length, 'action_blocked', 'precondition_failed',
+            '前一步未核实，本步没有发出'));
+        }
+        // 动作发出后原观察与读取快照失效；waitFor 要用原观察定位控件，所以先等待再清空。
+        let wait: DesktopWaitResult | undefined;
+        const last = receipts[receipts.length - 1];
+        if (input.waitFor && last.state !== 'not_dispatched') {
+          const waitStarted = performance.now();
+          wait = await this.waitOnce(scope, context, binding, input.waitFor);
+          clocks.appResponseMs = performance.now() - waitStarted;
+        }
+        // 有动作发出（或派发前发现目标、窗口已变化）时原观察与读取快照失效；
+        // 整批都未发出且目标未变时观察仍然有效，模型修正参数后可以直接重试。
+        const dispatched = receipts.some(receipt => receipt.state !== 'not_dispatched');
+        const invalidated = receipts.some(receipt => ['target_changed', 'window_changed', 'lease_lost', 'user_took_over', 'driver_unavailable']
+          .includes(receipt.failureReason ?? ''));
+        if (dispatched || invalidated) {
+          context.latest = undefined;
+          context.base = undefined;
+          context.reads.clear();
+        }
+        let observation: DesktopObservation | undefined;
+        if ((input.observeAfter || input.waitFor) && last.state !== 'not_dispatched' && (!wait || wait.matched)) {
+          const info = await this.ensureDriver(scope.signal);
+          const observedAt = performance.now();
+          const next = await this.observeWindow(binding, info, context, false, scope.signal);
+          context.latest = next;
+          context.base = next;
+          clocks.feedbackMs = performance.now() - observedAt;
+          observation = next.observation;
+        }
+        this.settleIdle(context, last.state === 'unknown' ? desktopError('driver_unavailable').message : null);
+        const failedAt = receipts.findIndex(receipt => receipt.state === 'not_dispatched');
+        const sent = receipts.filter(receipt => receipt.state !== 'not_dispatched').length;
+        const next = observation
+          ? (wait?.timedOut ? '动作已发出，但等待条件超时；已附带最新观察，请核对后继续。' : desktopActGuidance[last.state])
+          : last.state === 'unknown' ? desktopActGuidance.unknown
+            : failedAt >= 0 ? desktopActGuidance.not_dispatched
+              : wait?.timedOut ? '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态。'
+                : desktopActGuidance[last.state];
+        return {
+          windowBindingId: binding.windowBindingId, appName: binding.identity.appName, title: binding.identity.title.slice(0, 256),
+          receipts, ...(observation ? { observation } : {}), ...(wait ? { wait } : {}),
+          next: plan.length > 1 && failedAt >= 0
+            ? next + ` 本批 ${plan.length} 步中 ${sent} 步已发出，${plan.length - sent} 步没有派发；只继续尚未完成的步骤，不要重跑整批。`
+            : next,
+        };
+      });
+    });
+  }
+
+  async wait(scope: DesktopScope, input: WaitDesktopInput): Promise<DesktopWaitResult> {
+    const clocks: Partial<Clocks> = {};
+    return this.measured('semantic', clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = this.assertReady(scope, context);
+        if (input.windowBindingId !== undefined && binding.windowBindingId !== input.windowBindingId) {
+          throw desktopError('not_bound');
+        }
+        if (input.observationId !== undefined && context.latest?.observation.observationId !== input.observationId) {
+          throw desktopError('stale_observation');
+        }
+        await this.ensureDriver(scope.signal);
+        const started = performance.now();
+        const result = await this.waitOnce(scope, context, binding, input.condition);
+        clocks.appResponseMs = performance.now() - started;
+        return result;
+      });
+    });
+  }
+
+  // ---------- 人工交接 ----------
+
+  async requestHandoff(scope: DesktopScope, input: { windowBindingId: string; reason: string }): Promise<DesktopPublicState> {
+    this.guard(scope);
+    // 登记交接在会话队列里完成，等待交还不占队列：取消、停止与用户操作仍能及时进入。
+    const pending = await this.run(scope.sessionId, async context => {
+      const binding = this.assertReady(scope, context);
+      if (binding.windowBindingId !== input.windowBindingId) throw desktopError('not_bound');
+      if (context.handoff) return context.handoff;
+      // 停止派发：冻结当前动作状态，等待用户处理。
+      context.latest = undefined;
+      context.base = undefined;
+      context.reads.clear();
+      let settle!: (action: 'resume' | 'cancel') => void;
+      const done = new Promise<'resume' | 'cancel'>(resolve => { settle = resolve; });
+      context.handoff = {
+        reason: input.reason, turnId: scope.turnId, done,
+        finish: action => {
+          scope.signal.removeEventListener('abort', abort);
+          context.handoff = undefined;
+          settle(action);
+        },
+      };
+      const abort = () => context.handoff?.finish('cancel');
+      scope.signal.addEventListener('abort', abort, { once: true });
+      this.setPhase(context, 'handoff', 'handoff_pending');
+      const event = {
+        sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
+        appName: binding.identity.appName, title: binding.identity.title.slice(0, 256), reason: input.reason,
+      };
+      this.publish('desktop_handoff_required', event, scope.turnId,
+        this.appendEvent(context, 'desktop_handoff_required', event, scope.turnId));
+      return context.handoff;
+    });
+    let onAbort: (() => void) | undefined;
+    const action = await Promise.race([
+      pending.done,
+      new Promise<'cancel'>((_resolve, reject) => {
+        onAbort = () => reject(scope.signal.reason);
+        scope.signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]).finally(() => { if (onAbort) scope.signal.removeEventListener('abort', onAbort); });
+    scope.signal.throwIfAborted();
+    // 用户交还后旧观察全部失效，必须重新观察才能继续。
+    const context = this.context(scope.sessionId);
+    context.latest = undefined;
+    context.base = undefined;
+    context.reads.clear();
+    this.setPhase(context, 'idle', null);
+    if (action === 'cancel') throw desktopError('cancelled', '人工接管已取消');
+    return this.publicState(scope.sessionId);
+  }
+
+  private appendEvent(context: SessionContext, type: string, payload: object, turnId?: string): string | undefined {
+    try {
+      return this.writer
+        ? this.writer.enqueueAppend(context.sessionId, 'system', type, payload, undefined, undefined, turnId).eventId
+        : this.store.append(context.sessionId, 'system', type, payload);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 用户在界面上交还或取消人工接管。 */
+  resolveHandoff(sessionId: string, action: 'resume' | 'cancel'): DesktopPublicState {
+    const context = this.contexts.get(sessionId);
+    if (!context?.handoff) return this.publicState(sessionId);
+    const windowBindingId = context.binding?.windowBindingId ?? '';
+    context.handoff.finish(action);
+    {
+      const event = { sessionId, action, windowBindingId };
+      this.publish('desktop_handoff_resolved', event, undefined,
+        this.appendEvent(context, 'desktop_handoff_resolved', event));
+    }
+    return this.publicState(sessionId);
+  }
+
+  // ---------- 视觉辅助（按需） ----------
+
+  async screenshot(scope: DesktopScope, input: ScreenshotDesktopInput): Promise<DesktopScreenshotResult> {
+    const clocks: Partial<Clocks> = {};
+    return this.measured('visual', clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = await this.bind(scope, context, {
+          windowBindingId: input.windowBindingId, needs: ['vision'], toolName: 'desktop_screenshot', signal: scope.signal,
+        });
+        this.assertReady(scope, context);
+        if (!atLeast(this.stage(), 'm3')) throw desktopError('vision_unavailable', '当前阶段未开放视觉辅助');
+        const info = await this.ensureDriver(scope.signal);
+        if (!info.capabilities.vision) throw desktopError('vision_unavailable', '当前平台驱动不支持窗口捕获');
+        const config = this.config();
+        if (!config.sessionImageProjection && !config.externalImageProjection && !this.locateAvailable()) {
+          throw desktopError('vision_unavailable', '未选择任何图像去向，截图不会发送给任何模型');
+        }
+        const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: scope.signal }));
+        if (permissions.screenRecording !== true) throw desktopError('permission_missing');
+        // 视觉观察期：只在这一刻捕获目标窗口；语义模式从不走到这里。
+        const captured = performance.now();
+        const result = wireCaptureResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.capture, {
+          window: binding.identity, roi: input.roi ?? null, maxLongEdge: COMPUTER_USE_LIMITS.frame.maxLongEdge,
+        }, { signal: scope.signal, timeoutMs: 8000 }));
+        clocks.observeMs = clocks.transportMs = performance.now() - captured;
+        const frame = this.frames.put({
+          bytes: Buffer.from(result.bytes, 'base64'), mimeType: result.mimeType, width: result.width, height: result.height,
+          scale: result.scale, roi: result.roi, frameRevision: result.frameRevision,
+          owner: {
+            sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
+            grantEpoch: binding.grantEpoch, driverGeneration: info.driverGeneration,
+          },
+        });
+        const projection: DesktopScreenshotResult['projection'] = config.sessionImageProjection ? 'session' : 'none';
+        return {
+          screenshotId: frame.handle.screenshotId, width: frame.handle.width, height: frame.handle.height,
+          mimeType: frame.handle.mimeType, frameRevision: frame.handle.frameRevision, capturedAt: frame.handle.capturedAt,
+          expiresAt: frame.handle.expiresAt, window: { width: result.windowWidth, height: result.windowHeight, scale: result.scale },
+          roi: result.roi, projection,
+        };
+      });
+    });
+  }
+
+  /**
+   * 在模型请求边界投影截图：校验句柄、轮次、窗口、授权与驱动代次后才临时取回字节。
+   * 调用方只把图像放进本次模型请求，不写入持久化工具事件、会话历史或日志。
+   */
+  projectFrame(scope: Pick<DesktopScope, 'sessionId' | 'turnId'>, screenshotId: string, audience: 'session' | 'external' | 'vision'): { bytes: Buffer; mimeType: string } {
+    const context = this.contexts.get(scope.sessionId);
+    const binding = context?.binding;
+    if (!binding || binding.turnId !== scope.turnId) throw desktopError('frame_expired');
+    const frame = this.frames.get(screenshotId, {
+      sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
+      grantEpoch: binding.grantEpoch, driverGeneration: binding.driverGeneration,
+    });
+    const config = this.config();
+    const allowed = audience === 'session' ? config.sessionImageProjection
+      : audience === 'external' ? config.externalImageProjection : this.locateAvailable();
+    if (!allowed) throw desktopError('vision_unavailable', '未授权把截图发送到该去向');
+    return { bytes: frame.bytes, mimeType: frame.handle.mimeType };
+  }
+
+  async locate(scope: DesktopScope, input: LocateDesktopInput): Promise<DesktopLocateResult> {
+    const clocks: Partial<Clocks> = {};
+    return this.measured('visual', clocks, async () => {
+      this.guard(scope);
+      return this.run(scope.sessionId, async context => {
+        const binding = this.assertReady(scope, context);
+        if (binding.windowBindingId !== input.windowBindingId) throw desktopError('not_bound');
+        if (!this.locateAvailable()) throw desktopError('vision_unavailable');
+        if (!bindingCovers(binding, 'vision')) throw desktopError('vision_unavailable', '当前授权不包含视觉辅助');
+        const frame = this.frames.get(input.screenshotId, {
+          sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
+          grantEpoch: binding.grantEpoch, driverGeneration: binding.driverGeneration,
+        });
+        const hints = (context.latest?.observation.elements ?? []).map(element => ({
+          ...element, box: element.box ? frameToWindowBox(element.box, frame) : undefined,
+        })) as DesktopElementInfo[];
+        const started = performance.now();
+        const result = await this.vision!.locate({
+          image: frame.bytes, mimeType: frame.handle.mimeType, width: frame.handle.width, height: frame.handle.height,
+          description: input.description, elements: hints, signal: scope.signal,
+        });
+        clocks.inferenceMs = performance.now() - started;
+        // 截图像素换算为窗口逻辑坐标，保留帧代次与授权信息供后续核对。
+        const candidates: DesktopVisionCandidate[] = result.candidates.map(candidate => ({
+          ...candidate,
+          x: Math.round(candidate.x / frame.scale) + frame.roi.x,
+          y: Math.round(candidate.y / frame.scale) + frame.roi.y,
+          width: Math.max(1, Math.round(candidate.width / frame.scale)),
+          height: Math.max(1, Math.round(candidate.height / frame.scale)),
+        }));
+        return {
+          screenshotId: frame.handle.screenshotId, candidates,
+          note: '定位结果只是建议：不会自行点击、切前台或启动键鼠；执行仍需 desktop_act 并满足同一授权与审批。',
+        };
+      });
+    });
+  }
+
+  // ---------- 设置 ----------
+
+  async view(): Promise<ComputerUseView> {
+    const holder = this.lock.current ?? this.lock.quarantineOrigin;
+    const context = holder ? this.contexts.get(holder.sessionId) : undefined;
+    let host: ComputerUseView['host'] = null;
+    if (this.bridge) {
+      try { host = await this.bridge.status(); } catch { host = null; }
+    }
+    return {
+      config: this.config(), platform: this.platform, host,
+      lease: holder && context?.binding ? {
+        sessionId: holder.sessionId, sessionTitle: this.store.session(holder.sessionId).title,
+        appName: holder.appName, title: holder.title.slice(0, 256), since: holder.acquiredAt, phase: context.phase,
+      } : null,
+      quarantined: this.lock.quarantined,
+      activeBindingCount: [...this.contexts.values()].filter(item => item.binding).length,
+      telemetry: this.telemetry.summary(),
+    };
+  }
+
+  /** 配置变化立即生效：关闭能力或收紧图像去向时撤销全部授权并停掉 helper。 */
+  async patchConfig(patch: ComputerUseConfigPatchInput): Promise<ComputerUseConfig> {
+    const before = this.config();
+    const next = this.store.patchComputerUseConfig(patch);
+    const tightened = next.enabled === false || (before.stage !== next.stage) ||
+      (before.visionModel?.providerId !== next.visionModel?.providerId || before.visionModel?.modelId !== next.visionModel?.modelId) ||
+      !next.visionServiceAllowed || !next.sessionImageProjection || !next.externalImageProjection;
+    if (tightened) await this.revokeAll();
+    return next;
+  }
+}
+
+/** 语义元素的窗口坐标换算成截图像素坐标，用于把视觉建议对回控件。 */
+function frameToWindowBox(box: DesktopBox, frame: StoredFrame): DesktopBox {
+  return {
+    x: (box.x - frame.roi.x) * frame.scale, y: (box.y - frame.roi.y) * frame.scale,
+    width: box.width * frame.scale, height: box.height * frame.scale,
+  };
+}

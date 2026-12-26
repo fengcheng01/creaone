@@ -3,12 +3,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { DatabaseConnection, type DatabaseConnectionOptions } from './database-connection.ts';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
-  agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
+  agentConfigPatchSchema, agentConfigSchema, computerUseConfigPatchSchema, computerUseConfigSchema, DEFAULT_AGENT_CONFIG,
+  DEFAULT_COMPUTER_USE_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
   DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
   PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, skillMatchSchema, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
+  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, ComputerUseConfig, ComputerUseConfigPatchInput, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
   ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider, ModelReasoningConfigMap,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, TurnActivityPage, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
@@ -3961,6 +3962,39 @@ export class Store extends DatabaseConnection {
       this.run('UPDATE model_providers SET is_utility=0');
     });
     return normalized;
+  }
+
+  computerUseConfig(): ComputerUseConfig {
+    try {
+      const row = this.get<{ value: string }>(
+        "SELECT value_json AS value FROM app_settings WHERE key='computer_use_config_v1'",
+      );
+      const parsed = row ? computerUseConfigSchema.safeParse(JSON.parse(row.value)) : undefined;
+      // 旧版本或损坏的配置一律回到默认关闭，不因解析失败让能力意外开启。
+      return parsed?.success ? parsed.data : { ...DEFAULT_COMPUTER_USE_CONFIG };
+    } catch {
+      return { ...DEFAULT_COMPUTER_USE_CONFIG };
+    }
+  }
+
+  patchComputerUseConfig(patch: ComputerUseConfigPatchInput): ComputerUseConfig {
+    const parsed = computerUseConfigPatchSchema.safeParse(patch);
+    if (!parsed.success) throw new ApiError(40001, '电脑操作配置无效');
+    if (parsed.data.visionModel) {
+      const target = parsed.data.visionModel;
+      if (!target.providerId.trim() || !target.modelId.trim()) {
+        throw new ApiError(40001, '视觉模型必须同时指定供应商和具体模型');
+      }
+      if (!this.provider(target.providerId).models.includes(target.modelId)) {
+        throw new ApiError(40001, '所选视觉模型不在该供应商的模型列表中');
+      }
+    }
+    const config = computerUseConfigSchema.parse({ ...this.computerUseConfig(), ...parsed.data });
+    this.run(
+      "INSERT INTO app_settings VALUES ('computer_use_config_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(config),
+    );
+    return config;
   }
 
   /** 原子更新单个模型的兼容协议推理档位，避免并发设置其他模型时被旧快照覆盖。 */

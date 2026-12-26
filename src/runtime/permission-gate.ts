@@ -65,6 +65,9 @@ interface Request {
   attachmentName?: string;
   /** 明确要求人工审批（如只读 Worker 越界读取、预算确认），不受完整访问模式自动放行影响。 */
   requireApproval?: boolean;
+  /** 调用方提供的审批文案（如电脑操作的窗口授权）；只放固定说明，不含窗口内容。 */
+  approvalTitle?: string;
+  approvalDetail?: string;
 }
 
 type PendingWaiter = {
@@ -84,6 +87,8 @@ type PendingEntry = {
 function grantScopeOf(request: Request) {
   if (request.kind === 'mcp') return request.mcpServerId ? `mcp:${request.mcpServerId}` : 'mcp';
   if (request.toolName.startsWith('browser_')) return 'browser';
+  // 桌面授权始终只允许本次放行，不进入任何会话级放行范围。
+  if (request.toolName.startsWith('desktop_')) return 'desktop';
   if (request.toolName === 'run_shell' && request.outsideWorkspace) return 'shell_outside';
   return 'workspace';
 }
@@ -113,6 +118,9 @@ function approvalGroupKey(request: Request) {
 function approvalCopy(request: Request, allowSession: boolean) {
   if (request.kind === 'budget') {
     return { title: '任务已达到预算，是否继续？', detail: '追加额度仅对本任务生效，其他任务的预算保持不变。' };
+  }
+  if (request.approvalTitle && request.approvalDetail) {
+    return { title: request.approvalTitle, detail: request.approvalDetail };
   }
   if (request.grantDirectory) {
     return {
