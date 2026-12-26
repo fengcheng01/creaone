@@ -19,6 +19,7 @@ import { isSecureUpdateUrl } from '../src/shared/update-url.ts';
 import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
 import { createDesktopHost } from './desktop-host.ts';
+import { openMacOsPrivacySettings } from './macos-permissions.ts';
 import { appendCrashLog } from './crash-log.ts';
 import { attachDevTools, devToolsEnabled } from './devtools.ts';
 import { createKeychain } from './keychain.ts';
@@ -763,6 +764,11 @@ function setupIpc() {
     } catch {
       return { opened: false };
     }
+  });
+  // 受信任的 macOS 系统权限页跳转：仅接收固定枚举，不开放任意 URL Scheme。
+  ipcMain.handle('creaone:open-desktop-permission-settings', async (event, pane: unknown) => {
+    trusted(event);
+    return openMacOsPrivacySettings(pane, url => shell.openExternal(url));
   });
   ipcMain.handle('creaone:save-version-as', async (event, sid: unknown, path: unknown, version: unknown, digest: unknown) => {
     trusted(event);

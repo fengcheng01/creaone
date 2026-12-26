@@ -18,7 +18,7 @@ const STD_BRIDGE_TOOL = /^mcp__([a-f0-9]{12})__(.+)$/iu;
 const FLAT_BRIDGE_TOOL = /^mcp_([a-f0-9]{12})_(.+)$/iu;
 const SKILL_TOOL_NAME = /^(?:skill|load_skill|use_skill)$/iu;
 const SHORT_HASH_SERVER = /^[a-f0-9]{12}$/iu;
-const VALID_MCP_SOURCES = new Set<ToolMcpSource>(['native', 'bridge', 'external']);
+const VALID_MCP_SOURCES = new Set<ToolMcpSource>(['native', 'bridge', 'external', 'computer_use', 'work_browser']);
 const ORCHESTRATOR_INTERNAL_TOOLS = new Set([
   'list_agents',
   'dispatch_task',
@@ -82,12 +82,16 @@ function resolveBridgeToolMeta(
   resolveServerName?: (serverId: string) => string | undefined,
 ): ToolMcpMeta | undefined {
   const mapped = resolveBridge?.(bridgeTool);
-  if (mapped) return { ...mapped, source: 'bridge' };
+  if (mapped) return mapped.source === 'computer_use' || mapped.source === 'work_browser' ? { ...mapped } : { ...mapped, source: 'bridge' };
 
   const canonical = canonicalizeBridgeToolName(bridgeTool);
   if (canonical && canonical !== bridgeTool) {
     const mappedCanonical = resolveBridge?.(canonical);
-    if (mappedCanonical) return { ...mappedCanonical, source: 'bridge' };
+    if (mappedCanonical) {
+      return mappedCanonical.source === 'computer_use' || mappedCanonical.source === 'work_browser'
+        ? { ...mappedCanonical }
+        : { ...mappedCanonical, source: 'bridge' };
+    }
   }
 
   const inner = MCP_TOOL_NAME.exec(canonical ?? bridgeTool);
@@ -160,10 +164,16 @@ export function resolveToolMcpMeta(options: ResolveToolMcpOptions): ToolMcpMeta 
     const rawServer = nonEmptyString(args?.server) ?? nonEmptyString(args?.serverName) ?? nonEmptyString(args?.mcpServer);
     const rawTool = nonEmptyString(args?.tool) ?? nonEmptyString(args?.toolName) ?? nonEmptyString(args?.name);
     if (rawServer && isOrchestratorMcpServer(rawServer)) {
-      if (rawTool && isBridgeToolCandidate(rawTool)) {
-        return resolveBridgeToolMeta(rawTool, resolveBridge, resolveServerName);
+      if (rawTool) {
+        const mappedHost = resolveBridge?.(rawTool);
+        if (mappedHost && (mappedHost.source === 'computer_use' || mappedHost.source === 'work_browser')) {
+          return { ...mappedHost };
+        }
+        if (isBridgeToolCandidate(rawTool)) {
+          return resolveBridgeToolMeta(rawTool, resolveBridge, resolveServerName);
+        }
       }
-      // 内部编排/宿主工具不作为外部 MCP 展示
+      // 内部编排工具不作为外部 MCP 展示
       return undefined;
     }
     if (rawServer) {
@@ -189,16 +199,24 @@ export function resolveToolMcpMeta(options: ResolveToolMcpOptions): ToolMcpMeta 
   const orchMatch = ORCHESTRATOR_TOOL_PREFIX.exec(toolName);
   if (orchMatch?.[1]) {
     const rest = orchMatch[1];
+    const mappedHost = resolveBridge?.(rest);
+    if (mappedHost && (mappedHost.source === 'computer_use' || mappedHost.source === 'work_browser')) {
+      return { ...mappedHost };
+    }
     if (isBridgeToolCandidate(rest)) {
       return resolveBridgeToolMeta(rest, resolveBridge, resolveServerName);
     }
-    // 内部编排/宿主工具一律过滤
+    // 内部编排工具一律过滤
     return undefined;
   }
 
   // 4. 直接上报的裸桥接工具名（Pi / 直接调用 / 扁平裸桥接名）
   const directMapped = resolveBridge?.(toolName);
-  if (directMapped) return { ...directMapped, source: 'bridge' };
+  if (directMapped) {
+    return directMapped.source === 'computer_use' || directMapped.source === 'work_browser'
+      ? { ...directMapped }
+      : { ...directMapped, source: 'bridge' };
+  }
   const canonicalBridge = canonicalizeBridgeToolName(toolName);
   if (canonicalBridge) {
     return resolveBridgeToolMeta(canonicalBridge, resolveBridge, resolveServerName);
@@ -210,6 +228,10 @@ export function resolveToolMcpMeta(options: ResolveToolMcpOptions): ToolMcpMeta 
     const serverPart = match[1];
     const toolPart = match[2];
     if (isOrchestratorMcpServer(serverPart)) {
+      const mappedHost = resolveBridge?.(toolPart);
+      if (mappedHost && (mappedHost.source === 'computer_use' || mappedHost.source === 'work_browser')) {
+        return { ...mappedHost };
+      }
       if (isBridgeToolCandidate(toolPart)) {
         return resolveBridgeToolMeta(toolPart, resolveBridge, resolveServerName);
       }
@@ -235,6 +257,10 @@ export function resolveToolMcpMeta(options: ResolveToolMcpOptions): ToolMcpMeta 
   const argServer = nonEmptyString(args?.serverName) ?? nonEmptyString(args?.mcpServerName);
   if (argServer) {
     if (isOrchestratorMcpServer(argServer)) {
+      const mappedHost = resolveBridge?.(toolName);
+      if (mappedHost && (mappedHost.source === 'computer_use' || mappedHost.source === 'work_browser')) {
+        return { ...mappedHost };
+      }
       if (isBridgeToolCandidate(toolName)) {
         return resolveBridgeToolMeta(toolName, resolveBridge, resolveServerName);
       }
@@ -289,9 +315,25 @@ export function aggregateToolCallCapabilities(
     coveredCallIds.push(clean);
   };
 
+  const seenHostSources = new Set<string>();
+  for (const record of records) {
+    if (record.toolName === 'creaone_computer_use_trace' || record.toolName === 'creaone_work_browser_trace') continue;
+    const mapped = resolveToolMcpMeta({
+      toolName: record.toolName,
+      args: record.args,
+      existing: record.mcp,
+      resolveBridge,
+      resolveServerName,
+    });
+    if (mapped?.source === 'computer_use' || mapped?.source === 'work_browser') {
+      seenHostSources.add(mapped.source);
+    }
+  }
   for (const record of records) {
     const cleanCallId = nonEmptyString(record.callId);
     if (cleanCallId && seenCallIds.has(cleanCallId)) continue;
+    if (record.toolName === 'creaone_computer_use_trace' && seenHostSources.has('computer_use')) continue;
+    if (record.toolName === 'creaone_work_browser_trace' && seenHostSources.has('work_browser')) continue;
     const mcp = resolveToolMcpMeta({
       toolName: record.toolName,
       args: record.args,

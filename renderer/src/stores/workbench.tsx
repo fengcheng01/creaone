@@ -6998,6 +6998,65 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, pushToast, resolvingDesktopHandoff]
   );
 
+  /** 撤销当前会话的真实电脑操作授权（同时释放桌面租约） */
+  const revokeDesktopGrant = useCallback(async (): Promise<void> => {
+    if (!activeSessionId || resolvingDesktopHandoff) return;
+    setResolvingDesktopHandoff(true);
+    try {
+      const next = await apiClient.revokeDesktopGrant(activeSessionId);
+      if (activeSessionIdRef.current === activeSessionId) {
+        setDesktopState(next);
+      }
+      pushToast("已撤销本会话的电脑操作授权");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "撤销电脑操作授权失败";
+      pushToast(msg, "error");
+    } finally {
+      setResolvingDesktopHandoff(false);
+    }
+  }, [activeSessionId, pushToast, resolvingDesktopHandoff]);
+
+  /** 立即停止当前会话的真实电脑操作 */
+  const stopDesktopSession = useCallback(async (): Promise<void> => {
+    if (!activeSessionId || resolvingDesktopHandoff) return;
+    setResolvingDesktopHandoff(true);
+    try {
+      const next = await apiClient.stopComputerUse(activeSessionId) as DesktopPublicState;
+      if (activeSessionIdRef.current === activeSessionId && next && typeof next === "object" && "sessionId" in next) {
+        setDesktopState(next);
+      }
+      pushToast("已停止当前会话的电脑操作");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "停止电脑操作失败";
+      pushToast(msg, "error");
+    } finally {
+      setResolvingDesktopHandoff(false);
+    }
+  }, [activeSessionId, pushToast, resolvingDesktopHandoff]);
+
+  /** 刷新电脑操作系统权限并同步当前会话状态；支持安全重启原生 helper。 */
+  const refreshDesktopPermissions = useCallback(async (restartHelper = false) => {
+    if (!activeSessionId) return null;
+    try {
+      const result = await apiClient.refreshComputerUsePermissions({ restartHelper, sessionId: activeSessionId });
+      const latest = await apiClient.getDesktopState(activeSessionId);
+      if (activeSessionIdRef.current === activeSessionId) {
+        setDesktopState(latest);
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "检测系统权限失败";
+      pushToast(msg, "error");
+      return null;
+    }
+  }, [activeSessionId, pushToast]);
+
+  /** 权限授权完成后继续当前任务：不要求用户重发提示词，但仍严格经过原有窗口绑定与审批。 */
+  const continueAfterDesktopPermission = useCallback(async (): Promise<void> => {
+    if (!activeSessionId) return;
+    await sendMessage("我已完成系统权限授权，请继续执行我刚才的请求，并按正常流程请求窗口绑定与审批。");
+  }, [activeSessionId, sendMessage]);
+
   /** 清空持久化工作区（persist:creaone-work）的登录态、Cookie 与本地缓存 */
   const clearWorkBrowserStorage = useCallback(async (): Promise<boolean> => {
     setBrowserBusy(true);
@@ -7658,6 +7717,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     desktopState,
     resolvingDesktopHandoff,
     resolveDesktopHandoff,
+    revokeDesktopGrant,
+    stopDesktopSession,
+    refreshDesktopPermissions,
+    continueAfterDesktopPermission,
 
     updateConfig,
     updateCheckResult,

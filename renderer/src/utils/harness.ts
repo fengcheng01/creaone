@@ -47,7 +47,7 @@ function toolExecution(value: unknown): ToolExecutionTrace | undefined {
 
 const loadedSkillTriggers = new Set(["explicit", "always", "matched"]);
 const loadedSkillStatuses = new Set(["prepared", "delivered", "invoked"]);
-const validMcpSources = new Set(["native", "bridge", "external"]);
+const validMcpSources = new Set(["native", "bridge", "external", "computer_use", "work_browser"]);
 
 type LoadedSkillNotice = StreamEvents["skills_loaded"]["skills"][number];
 type ToolMcpMeta = NonNullable<StreamEvents["tool_call"]["mcp"]>;

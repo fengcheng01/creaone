@@ -510,3 +510,39 @@ test('aggregateToolCallCapabilities 与 Store.historyPage 对相同 callId 的�
   assert.equal(summary.mcps[0].totalCount, 1);
   assert.deepEqual(summary.coveredCallIds, ['dup-mcp']);
 });
+
+test('resolveToolMcpMeta 区分 Host Bridge 电脑操作/工作浏览器 与 第三方同名外部 MCP', () => {
+  const resolveBridge = name => {
+    if (name === 'desktop_observe') {
+      return { source: 'computer_use', serverId: 'creaone-computer-use', serverName: 'CreaOne 电脑操作', toolName: name };
+    }
+    if (name === 'browser_open') {
+      return { source: 'work_browser', serverId: 'creaone-work-browser', serverName: 'CreaOne 工作浏览器', toolName: name };
+    }
+    return undefined;
+  };
+  assert.deepEqual(
+    resolveToolMcpMeta({ toolName: 'mcp__creaone-orchestrator__desktop_observe', resolveBridge }),
+    { source: 'computer_use', serverId: 'creaone-computer-use', serverName: 'CreaOne 电脑操作', toolName: 'desktop_observe' },
+  );
+  assert.deepEqual(
+    resolveToolMcpMeta({
+      toolName: 'mcp_tool',
+      args: { type: 'mcpToolCall', server: 'creaone-orchestrator', tool: 'browser_open' },
+      resolveBridge,
+    }),
+    { source: 'work_browser', serverId: 'creaone-work-browser', serverName: 'CreaOne 工作浏览器', toolName: 'browser_open' },
+  );
+  assert.deepEqual(
+    resolveToolMcpMeta({ toolName: 'mcp__thirdparty__desktop_observe', resolveBridge }),
+    { source: 'external', serverName: 'thirdparty', toolName: 'desktop_observe' },
+  );
+  assert.deepEqual(
+    resolveToolMcpMeta({
+      toolName: 'mcp_tool',
+      args: { type: 'mcpToolCall', server: 'thirdparty', tool: 'browser_open' },
+      resolveBridge,
+    }),
+    { source: 'external', serverName: 'thirdparty', toolName: 'browser_open' },
+  );
+});

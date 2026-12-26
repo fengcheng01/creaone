@@ -1126,6 +1126,82 @@ html[data-theme="dark"] .cap-src-chip.skill {
   background: rgba(2, 132, 199, 0.09);
   border: 1px solid rgba(2, 132, 199, 0.26);
 }
+.turn-cap-pill.computer_use,
+.cap-src-chip.computer_use,
+.trace-step .badge.cap-computer-use {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.10);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+}
+.turn-cap-pill.work_browser,
+.cap-src-chip.work_browser,
+.trace-step .badge.cap-work-browser {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.10);
+  border: 1px solid rgba(13, 148, 136, 0.28);
+}
+.trace-step .badge.cap-agent {
+  color: var(--text-secondary);
+  background: var(--bg-muted);
+  border: 1px solid var(--border-hairline);
+}
+html[data-theme="dark"] .turn-cap-pill.computer_use,
+html[data-theme="dark"] .cap-src-chip.computer_use,
+html[data-theme="dark"] .trace-step .badge.cap-computer-use {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.30);
+}
+html[data-theme="dark"] .turn-cap-pill.work_browser,
+html[data-theme="dark"] .cap-src-chip.work_browser,
+html[data-theme="dark"] .trace-step .badge.cap-work-browser {
+  color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.12);
+  border-color: rgba(45, 212, 191, 0.30);
+}
+.desktop-grant-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-shell) 86%, transparent);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.desktop-grant-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.desktop-grant-info strong {
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex: none;
+}
+.desktop-grant-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-grant-meta {
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex: none;
+}
+.desktop-grant-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
 .turn-cap-pill.skill {
   color: #7c3aed;
   background: rgba(124, 58, 237, 0.09);
@@ -2815,12 +2891,36 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
 }
 
 .model-trigger-name {
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
   flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+}
+.model-trigger-model {
+  min-width: 0;
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-trigger-provider {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+@container composer (max-width: 620px) {
+  .model-trigger-provider {
+    display: none;
+  }
 }
 
 .model-trigger-ctx {
@@ -15985,14 +16085,161 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   margin-top: 0;
 }
 
-.computer-use-permissions {
+.computer-use-setup-guide {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--amber-soft) 72%, transparent);
+}
+
+.computer-use-setup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.computer-use-setup-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.computer-use-perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.computer-use-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 70%, transparent);
+}
+
+.computer-use-perm-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.computer-use-perm-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.computer-use-perm-req {
+  font-size: 10.5px;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+}
+
+.computer-use-perm-req.is-required {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 35%, transparent);
+}
+
+.computer-use-perm-purpose {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.computer-use-perm-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.computer-use-perm-status {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.computer-use-perm-status.is-granted {
+  color: var(--green);
+}
+
+.computer-use-perm-status.is-denied {
+  color: var(--amber);
+}
+
+.computer-use-perm-status.is-unknown {
+  color: var(--text-muted);
+}
+
+.computer-use-perm-footnote {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 14px;
-  margin-top: 12px;
-  font-size: 11.5px;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.computer-use-restart-hint {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 10px;
 }
 
 .computer-use-helper {
   color: var(--text-muted);
+}
+
+.desktop-permission-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--amber-soft) 72%, var(--bg-shell));
+  border: 1px solid color-mix(in srgb, var(--amber) 34%, var(--border-hairline));
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.desktop-permission-banner.is-ready {
+  background: color-mix(in srgb, var(--green-soft) 72%, var(--bg-shell));
+  border-color: color-mix(in srgb, var(--green) 34%, var(--border-hairline));
+}
+
+.desktop-permission-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-primary);
+}
+
+.desktop-permission-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  computerUseConfigPatchSchema, computerUseHandoffResolveSchema, computerUseStopSchema, emptyBodySchema,
+  computerUseConfigPatchSchema, computerUseHandoffResolveSchema, computerUseRefreshPermissionsSchema,
+  computerUseStopSchema, emptyBodySchema,
 } from '../../shared/contract.ts';
 import type { DesktopControlManager } from '../../integrations/computer-use/manager.ts';
 import type { Store } from '../../storage/db.ts';
@@ -65,6 +66,12 @@ export async function handleComputerUseRoutes(ctx: ComputerUseRouteContext): Pro
       return true;
     }
   }
+  if (count === 3 && id === 'permissions' && action === 'refresh' && method === 'POST') {
+    const input = await readBody(req, computerUseRefreshPermissionsSchema);
+    if (input.sessionId) store.session(input.sessionId);
+    send(res, await desktop.refreshPermissions(input));
+    return true;
+  }
   if (id === 'sessions' && action) {
     store.session(action);
     if (count === 3 && method === 'GET') {
@@ -74,6 +81,11 @@ export async function handleComputerUseRoutes(ctx: ComputerUseRouteContext): Pro
     if (count === 4 && nested === 'handoff' && method === 'POST') {
       const input = await readBody(req, computerUseHandoffResolveSchema);
       send(res, desktop.resolveHandoff(action, input.action));
+      return true;
+    }
+    if (count === 4 && nested === 'revoke' && method === 'POST') {
+      await readBody(req, emptyBodySchema);
+      send(res, await desktop.revokeSession(action));
       return true;
     }
   }

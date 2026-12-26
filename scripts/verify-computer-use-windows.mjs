@@ -213,8 +213,8 @@ async function main() {
 
   const observation = await step('首次观察（含强确认）window/observe', () =>
     manager.observe(scope, { targetRef: winRef.targetRef, scope: { capabilities: ['read', 'act', 'vision'] } }));
-  assert.equal(approvals.length, 1, '首次绑定必须弹出强确认卡');
-  assert.equal(approvals[0].allowSession, false);
+  assert.equal(approvals.length, 1, '首次绑定必须弹出授权确认卡');
+  assert.equal(approvals[0].allowSession, true);
   assert.equal(JSON.stringify(observation).includes('secret-value'), false, '密码框明文不得出现');
   const byRoleAndName = (elements, roles, name) => {
     const allowed = Array.isArray(roles) ? roles : [roles];

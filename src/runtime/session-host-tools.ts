@@ -58,16 +58,30 @@ const projectionDeniedNotice = '截图未投影：未获得向外部 Agent 发�
 
 /** 审计记录里对动作回执的一句话概括；不含窗口内容、输入正文、选项内容或坐标。 */
 function desktopReceiptStatus(name: string, result: unknown): { ok: boolean; status: string } {
-  if (name !== 'desktop_act') return { ok: true, status: '' };
+  if (name !== 'desktop_act') return { ok: true, status: '执行成功' };
   const receipts = (result as { receipts?: Array<{ state?: string }> } | null)?.receipts ?? [];
-  if (!receipts.length) return { ok: true, status: '' };
+  if (!receipts.length) return { ok: true, status: '执行成功' };
   if (receipts.some(receipt => receipt.state === 'unknown')) return { ok: false, status: '结果待确认' };
   const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
+  const allVerified = receipts.length > 0 && receipts.every(receipt => receipt.state === 'verified');
   return {
     ok: sent > 0,
-    status: sent === 0 ? '未发出' : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出`
-      : '已发出，界面效果待核对',
+    status: sent === 0 ? '未发出'
+      : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出`
+        : allVerified ? '执行成功' : '已发出，界面效果待核对',
   };
+}
+
+/** 将宿主工具执行异常映射为清晰的状态文案，区分用户停止、拒绝与执行失败。 */
+function hostToolErrorStatus(error: unknown, signal?: AbortSignal): string {
+  if (signal?.aborted) return '用户已停止';
+  const desktopCode = error && typeof error === 'object' ? (error as { desktopCode?: unknown }).desktopCode : undefined;
+  if (desktopCode === 'cancelled') return '用户已停止';
+  if (desktopCode === 'approval_denied') return '已拒绝';
+  const message = error instanceof Error ? error.message : '';
+  if (/已停止|已中止|已取消/u.test(message)) return '用户已停止';
+  if (/拒绝/u.test(message)) return '已拒绝';
+  return '执行失败';
 }
 
 /**
@@ -90,6 +104,8 @@ export class SessionHostTools {
   private readonly bridgeMcpMeta = new Map<string, ToolMcpMeta>();
   private readonly bridgeMcpFlatMeta = new Map<string, ToolMcpMeta>();
   private readonly bridgeMcpHashMeta = new Map<string, ToolMcpMeta | null>();
+  /** 记录经 Host Bridge 暴露的 CreaOne 内置宿主工具来源（desktop_* / browser_*），不污染外部同名工具。 */
+  private readonly hostToolMeta = new Map<string, ToolMcpMeta>();
 
   constructor(options: {
     store: Store;
@@ -129,7 +145,12 @@ export class SessionHostTools {
     const approval = this.gate.wait(request, context.signal, { rejectOnTimeout: true });
     const queued = this.gate.hasPendingTurn(context.sessionId, context.turnId);
     const approved = await approval;
-    if (queued && !approved) this.denials?.noteDeniedOperation(context.sessionId, context.turnId, fingerprint);
+    if (queued && !approved) {
+      this.denials?.noteDeniedOperation(context.sessionId, context.turnId, fingerprint);
+      if (request.toolName.startsWith('browser_')) {
+        this.denials?.noteDeniedOperation(context.sessionId, context.turnId, operationFingerprint('browser_denied', 'web'));
+      }
+    }
     if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
     context.signal.throwIfAborted();
   }
@@ -222,6 +243,10 @@ export class SessionHostTools {
         const event = {
           sessionId: context.sessionId, turnId: context.turnId,
           callId: 'creaone-work-browser:' + randomUUID(), toolName: 'creaone_work_browser_trace',
+          mcp: {
+            source: 'work_browser' as const, serverId: 'creaone-work-browser',
+            serverName: 'CreaOne 工作浏览器', toolName: name,
+          },
           ok, summary: status ? name + ' · ' + status : name, output: null, durationMs: Date.now() - started,
         };
         // 来源由实际收到调用的宿主记录，不按外部引擎上报的同名工具猜测。
@@ -237,11 +262,11 @@ export class SessionHostTools {
         const receipt = name === 'browser_act'
           ? (result as { receipt?: { state?: string } } | null)?.receipt?.state : undefined;
         const status = receipt === 'unknown' ? '结果待确认' : receipt === 'not_dispatched' ? '未发出'
-          : receipt === 'dispatched' ? '已发出，页面效果待核对' : '';
+          : receipt === 'dispatched' ? '已发出，页面效果待核对' : '执行成功';
         record(receipt !== 'not_dispatched' && receipt !== 'unknown', status);
         return result;
       } catch (error) {
-        record(false, '未完成');
+        record(false, hostToolErrorStatus(error, context.signal));
         throw error;
       }
     });
@@ -267,6 +292,10 @@ export class SessionHostTools {
         const event = {
           sessionId: context.sessionId, turnId: context.turnId,
           callId: 'creaone-computer-use:' + randomUUID(), toolName: 'creaone_computer_use_trace',
+          mcp: {
+            source: 'computer_use' as const, serverId: 'creaone-computer-use',
+            serverName: 'CreaOne 电脑操作', toolName: name,
+          },
           ok, summary: status ? name + ' · ' + status : name, output: null, durationMs: Date.now() - started,
         };
         // 来源由实际收到调用的宿主记录；不复制窗口内容、输入正文、选项内容、坐标或截图。
@@ -286,7 +315,7 @@ export class SessionHostTools {
         record(ok, status);
         return result;
       } catch (error) {
-        record(false, '未完成');
+        record(false, hostToolErrorStatus(error, context.signal));
         throw error;
       }
     });
@@ -317,8 +346,10 @@ export class SessionHostTools {
     void this.desktop?.settleTurn(context.sessionId, context.turnId);
   }
 
-  /** 按 Host Bridge 工具名（支持标准名、扁平化名与唯一 12 位哈希前缀）反查真实共享 MCP 元数据。 */
+  /** 按 Host Bridge 工具名（支持共享 MCP、电脑操作与工作浏览器宿主工具）反查真实元数据。 */
   resolveBridgeMcp(bridgeName: string): ToolMcpMeta | undefined {
+    const exactHost = this.hostToolMeta.get(bridgeName);
+    if (exactHost) return exactHost;
     const exact = this.bridgeMcpMeta.get(bridgeName);
     if (exact) return exact;
     const flatKey = bridgeName.toLowerCase().replace(/__+/gu, '_');
@@ -473,6 +504,16 @@ export class SessionHostTools {
       const specs = browserToolSpecs(this.browser, {
         sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
       });
+      const browserNames = [
+        'browser_open', 'browser_observe', 'browser_read', 'browser_scroll_to',
+        ...(!readOnly ? ['browser_act'] : []), 'browser_request_human_handoff',
+      ] as const;
+      for (const name of browserNames) {
+        this.hostToolMeta.set(name, {
+          source: 'work_browser', serverId: 'creaone-work-browser',
+          serverName: 'CreaOne 工作浏览器', toolName: name,
+        });
+      }
       tools.push(this.browserTool('browser_open', specs.browser_open, context, root, plugins));
       tools.push(this.browserTool('browser_observe', specs.browser_observe, context, root, plugins));
       tools.push(this.browserTool('browser_read', specs.browser_read, context, root, plugins));
@@ -484,7 +525,13 @@ export class SessionHostTools {
     // 电脑操作默认关闭；未启用、只读受限轮次或守护 Bot 均不向外部 Agent 注册 desktop_* 工具。
     if (context.depth === 0 && !readOnly && !isBotTurn && this.desktop?.toolsAvailable()) {
       const specs = desktopToolSpecs(this.desktop);
-      for (const name of this.desktop.registeredTools()) tools.push(this.desktopTool(name, specs[name], context));
+      for (const name of this.desktop.registeredTools()) {
+        this.hostToolMeta.set(name, {
+          source: 'computer_use', serverId: 'creaone-computer-use',
+          serverName: 'CreaOne 电脑操作', toolName: name,
+        });
+        tools.push(this.desktopTool(name, specs[name], context));
+      }
     }
     return tools;
   }

@@ -5,6 +5,7 @@ import { sampleDesktop } from '../src/integrations/computer-use/simulated-driver
 import { DESKTOP_RPC_METHODS } from '../src/integrations/computer-use/protocol.ts';
 import { desktopReadSchema } from '../src/shared/contract.ts';
 import { isDesktopSensitiveApp } from '../common/computer-use.ts';
+import { openMacOsPrivacySettings, resolveMacOsPrivacyUrl } from '../electron/macos-permissions.ts';
 
 const code = error => error.desktopCode ?? error.code;
 const notes = 'com.example.notes';
@@ -48,19 +49,88 @@ test('默认关闭：不注册工具、不启动 helper；开启后首次观察�
   const observing = rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read', 'act'] } });
   const approval = await rig.nextApproval();
   assert.equal(approval.toolName, 'desktop_observe');
-  assert.equal(approval.riskLevel, 'L3');
-  assert.equal(approval.allowSession, false, '首次绑定只能本次放行，不提供会话级放行');
-  assert.equal(approval.title, '允许 Agent 操作该应用窗口？');
+  assert.equal(approval.riskLevel, 'L2');
+  assert.equal(approval.allowSession, true, '常规窗口绑定支持仅本次或当前会话允许常规操作');
+  assert.equal(approval.sessionGrantLabel, '当前会话允许常规操作');
+  assert.equal(approval.title, '允许真实电脑操作：读取并操作该窗口？');
   assert.match(approval.detail, /可逆的界面操作/u);
-  assert.match(approval.commandOrPath, /Notes · 测试文稿 - Notes/u);
-  assert.throws(() => rig.gate.resolve(approval.approvalId, 'allow_session'), error => error.code === 40001,
-    '高风险强确认不接受会话放行');
+  assert.match(approval.commandOrPath, /应用：Notes ｜ 窗口：测试文稿 - Notes/u);
   // 会话是完整访问模式，但桌面授权仍然弹出：完整访问不覆盖桌面独立授权。
   assert.equal(rig.session.permissionMode, 'full');
   rig.gate.resolve(approval.approvalId, 'reject');
   await assert.rejects(observing, error => code(error) === 'approval_denied');
   assert.equal(rig.sim.requests.some(request => request.method === 'window/observe'), false, '拒绝后不读取窗口内容');
   assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+});
+
+test('目标级会话授权：同会话同窗口同范围跨多轮免重复审批，撤销/扩权/切换/重启/停止后必须重确认', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: { apps: [
+      ...sampleDesktop(),
+      { pid: 4001, appId: 'com.apple.Safari', appName: 'Safari', windows: [
+        { nativeWindowId: 'safari-1', windowEpoch: 1, title: '新闻页', onScreen: true, elements: [] },
+      ] },
+    ] },
+  });
+  const turn1 = userScope(rig.session.id);
+  const target1 = await rig.listMainTarget(turn1);
+  const obs1Promise = rig.manager.observe(turn1, { targetRef: target1, scope: { capabilities: ['read', 'act'] } });
+  const approval1 = await rig.nextApproval();
+  assert.equal(approval1.riskLevel, 'L2');
+  assert.equal(approval1.allowSession, true);
+  rig.gate.resolve(approval1.approvalId, 'allow_session');
+  const obs1 = await obs1Promise;
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.grantScope, 'session');
+
+  // 轮次结束：释放租约但保留常规会话授权，且对外仍可见简洁已授权状态。
+  await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.grantScope, 'session');
+
+  // 第二轮同窗口同范围连续观察与可逆操作：不再弹审批卡。
+  const turn2 = userScope(rig.session.id);
+  const obs2 = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+  assert.equal(obs2.windowBindingId, obs1.windowBindingId);
+  assert.equal(rig.approvals.length, 1);
+  const toggle = obs2.elements.find(element => element.name === '自动保存');
+  await rig.manager.act(turn2, {
+    windowBindingId: obs2.windowBindingId, observationId: obs2.observationId,
+    action: { actionId: 't2-toggle', kind: 'click', elementId: toggle.elementId, purpose: '切换自动保存' },
+  });
+  assert.equal(rig.approvals.length, 1, '已授权常规范围跨轮可逆操作不得重复审批');
+
+  // 但有后果操作（保存按钮）仍须独立 L3 强确认且不可会话放行。
+  const obs2After = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+  const saveBtn = obs2After.elements.find(element => element.name === '保存');
+  const savePromise = rig.manager.act(turn2, {
+    windowBindingId: obs2After.windowBindingId, observationId: obs2After.observationId,
+    action: { actionId: 't2-save', kind: 'click', elementId: saveBtn.elementId, purpose: '保存文稿' },
+  });
+  const saveApproval = await rig.nextApproval();
+  assert.equal(saveApproval.riskLevel, 'L3');
+  assert.equal(saveApproval.allowSession, false);
+  rig.gate.resolve(saveApproval.approvalId, 'allow_once');
+  await savePromise;
+
+  // 撤销授权后状态立即清空，下一轮必须重新审批。
+  await rig.manager.revokeSession(rig.session.id);
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+  const turn3 = userScope(rig.session.id);
+  const target3 = await rig.listMainTarget(turn3);
+  const obs3Promise = rig.manager.observe(turn3, { targetRef: target3, scope: { capabilities: ['read'] } });
+  const approval3 = await rig.nextApproval();
+  assert.equal(rig.approvals.length, 3);
+  rig.gate.resolve(approval3.approvalId, 'allow_once');
+  await obs3Promise;
+  await rig.manager.settleTurn(turn3.sessionId, turn3.turnId);
+
+  // 同轮工作浏览器操作被拒后，禁止改用真实桌面浏览器绕过。
+  const turn4 = userScope(rig.session.id);
+  const listing4 = await rig.manager.listTargets(turn4);
+  const safariTarget = listing4.targets.find(item => item.appId === 'com.apple.Safari').targetRef;
+  const { operationFingerprint } = await import('../src/runtime/autonomous-collaboration.ts');
+  rig.denials.noteDeniedOperation(turn4.sessionId, turn4.turnId, operationFingerprint('browser_denied', 'web'));
+  await assert.rejects(rig.manager.observe(turn4, { targetRef: safariTarget }),
+    error => code(error) === 'approval_denied');
 });
 
 test('批准后签发绑定：同轮同范围复用不再弹窗，新一轮必须重新确认', { timeout: 20000 }, async t => {
@@ -240,8 +310,10 @@ test('只读授权不能执行动作；扩大范围要再次强确认；敏感�
     windowBindingId: readOnly.windowBindingId, scope: { capabilities: ['read', 'act'] },
   });
   const approval = await rig.nextApproval();
-  assert.match(approval.detail, /扩大/u);
-  assert.equal(approval.allowSession, false);
+  assert.match(approval.title, /扩大/u);
+  assert.equal(approval.riskLevel, 'L2');
+  assert.equal(approval.allowSession, true);
+  assert.equal(approval.sessionGrantLabel, '当前会话允许常规操作');
   rig.gate.resolve(approval.approvalId, 'allow_once');
   const bound = await expanding;
   const secret = bound.elements.find(element => element.role === 'secure_text_field');
@@ -730,13 +802,15 @@ test('等待首次绑定审批期间请求 stop / stopSession 立即取消审批
   assert.equal(stoppedState.binding, null);
   await assert.rejects(observing, error => code(error) === 'cancelled');
 
-  // 被停止后不得放松权限：再次绑定仍必须弹出新的强确认卡。
+  // 被停止后不得放松权限：同一轮次不能重启电脑操作，新一轮必须重新弹出授权卡。
+  await assert.rejects(rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } }),
+    error => code(error) === 'cancelled');
   const nextScope = userScope(rig.session.id);
   const retryTarget = await rig.listMainTarget(nextScope);
   const retryObserve = rig.manager.observe(nextScope, { targetRef: retryTarget, scope: { capabilities: ['read'] } });
   const retryApproval = await rig.nextApproval();
   assert.notEqual(retryApproval.approvalId, approval.approvalId);
-  assert.equal(retryApproval.allowSession, false);
+  assert.equal(retryApproval.allowSession, true);
   rig.gate.resolve(retryApproval.approvalId, 'allow_once');
   const observed = await retryObserve;
   assert.ok(observed.windowBindingId);
@@ -839,4 +913,224 @@ test('observe 失败时动作阶段必须复位为 idle，不得卡死在 observ
   await assert.rejects(rig.manager.observe(scope, { windowBindingId }), /模拟观察失败/u);
   assert.equal(rig.manager.publicState(rig.session.id).actionPhase, 'idle');
   rig.manager['observeWindow'] = origObserve;
+});
+
+test('三种权限模式对比：真实桌面窗口始终需人工确认，工作浏览器在 full 自动放行而 standard 可会话放行', { timeout: 20000 }, async t => {
+  for (const mode of ['standard', 'workspace', 'full']) {
+    const rig = await createDesktopRig(t, { permissionMode: mode });
+    const scope = userScope(rig.session.id);
+    const targetRef = await rig.listMainTarget(scope);
+    const observing = rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } });
+    const approval = await rig.nextApproval();
+    assert.equal(approval.toolName, 'desktop_observe', `${mode} 模式下未授权真实桌面窗口仍必须人工确认`);
+    assert.equal(approval.riskLevel, 'L2');
+    assert.equal(approval.allowSession, true);
+    rig.gate.resolve(approval.approvalId, 'allow_once');
+    await observing;
+
+    const browserReq = {
+      sessionId: rig.session.id, turnId: scope.turnId, workspaceId: rig.session.workspaceId,
+      callId: `browser-${mode}`, toolName: 'browser_open', riskLevel: 'L2',
+      commandOrPath: 'https://example.com/news', permissionMode: mode,
+    };
+    const beforeBrowser = rig.approvals.length;
+    const browserWait = rig.gate.wait(browserReq, new AbortController().signal, { rejectOnTimeout: true });
+    if (mode === 'full') {
+      assert.equal(await browserWait, true, '完整访问模式下工作浏览器自动放行');
+    } else if (mode === 'standard') {
+      while (rig.approvals.length === beforeBrowser) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      const browserApproval = rig.approvals.at(-1);
+      assert.equal(browserApproval.toolName, 'browser_open');
+      assert.equal(browserApproval.sessionGrantLabel, '本会话放行工作浏览器');
+      rig.gate.resolve(browserApproval.approvalId, 'allow_session');
+      assert.equal(await browserWait, true);
+    } else {
+      // 工作区自动模式下 L2 非越界自动放行。
+      assert.equal(await browserWait, true);
+    }
+    await rig.manager.settleTurn(scope.sessionId, scope.turnId);
+  }
+});
+
+test('会话授权完整失效矩阵：切换窗口、扩大范围、窗口关闭、驱动重启、急停与人类接管', { timeout: 25000 }, async t => {
+  const makeMultiRig = () => createDesktopRig(t, {
+    bridge: { apps: [
+      ...sampleDesktop(),
+      { pid: 5001, appId: 'com.example.other', appName: 'Other', windows: [
+        { nativeWindowId: 'other-1', windowEpoch: 1, title: '另一窗口', onScreen: true, elements: [
+          { path: [0], role: 'static_text', name: '内容', enabled: true, actions: [] },
+        ] },
+      ] },
+    ] },
+  });
+  const grantSession = async (rig, capabilities = ['read']) => {
+    const scope = userScope(rig.session.id);
+    const targetRef = await rig.listMainTarget(scope);
+    const p = rig.manager.observe(scope, { targetRef, scope: { capabilities } });
+    const a = await rig.nextApproval();
+    rig.gate.resolve(a.approvalId, 'allow_session');
+    const obs = await p;
+    return { scope, obs };
+  };
+
+  // 1. 切换目标窗口与扩大范围均必须重新确认
+  {
+    const rig = await makeMultiRig();
+    const { scope, obs } = await grantSession(rig, ['read']);
+    const list = await rig.manager.listTargets(scope);
+    const otherRef = list.targets.find(item => item.appId === 'com.example.other').targetRef;
+    const expandP = rig.manager.observe(scope, { windowBindingId: obs.windowBindingId, scope: { capabilities: ['read', 'act'] } });
+    const expandA = await rig.nextApproval();
+    assert.match(expandA.title, /扩大/u);
+    rig.gate.resolve(expandA.approvalId, 'allow_once');
+    await expandP;
+
+    const switchP = rig.manager.observe(scope, { targetRef: otherRef, scope: { capabilities: ['read'] } });
+    const switchA = await rig.nextApproval();
+    assert.match(switchA.commandOrPath, /Other/u);
+    rig.gate.resolve(switchA.approvalId, 'allow_once');
+    await switchP;
+    assert.equal(rig.approvals.length, 3);
+  }
+
+  // 2. 窗口关闭与驱动崩溃重连（driverGeneration 递增）必须清除 sessionGrant
+  {
+    const rig = await makeMultiRig();
+    const { scope, obs } = await grantSession(rig, ['read']);
+    await rig.manager.settleTurn(scope.sessionId, scope.turnId);
+    rig.sim.emit({ type: 'window_closed', window: { pid: obs.target.pid, nativeWindowId: obs.target.nativeWindowId } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    rig.sim.crash();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+    const next = userScope(rig.session.id);
+    await assert.rejects(rig.manager.observe(next, { windowBindingId: obs.windowBindingId }),
+      error => ['not_bound', 'grant_expired', 'lease_lost'].includes(code(error)));
+  }
+
+  // 3. emergency_stop 急停清除 sessionGrant 且同轮锁定；人工接管交还后旧观察失效、取消后抛 cancelled
+  {
+    const rig = await makeMultiRig();
+    const { scope, obs } = await grantSession(rig, ['read']);
+    const handoffP = rig.manager.requestHandoff(scope, { windowBindingId: obs.windowBindingId, reason: '请手动登录' });
+    for (let i = 0; i < 50 && !rig.manager.publicState(rig.session.id).handoffRequired; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    rig.manager.resolveHandoff(rig.session.id, 'resume');
+    await handoffP;
+    await assert.rejects(rig.manager.find(scope, { observationId: obs.observationId, name: '保存' }),
+      error => code(error) === 'stale_observation');
+
+    const freshObs = await rig.manager.observe(scope, { windowBindingId: obs.windowBindingId });
+    const cancelP = rig.manager.requestHandoff(scope, { windowBindingId: freshObs.windowBindingId, reason: '再接管' });
+    for (let i = 0; i < 50 && !rig.manager.publicState(rig.session.id).handoffRequired; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    rig.manager.resolveHandoff(rig.session.id, 'cancel');
+    await assert.rejects(cancelP, error => code(error) === 'cancelled');
+
+    rig.sim.emit({ type: 'emergency_stop' });
+    for (let i = 0; i < 50 && rig.manager.publicState(rig.session.id).binding; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+    await assert.rejects(rig.manager.observe(scope, { windowBindingId: freshObs.windowBindingId }),
+      error => ['cancelled', 'not_bound', 'lease_lost'].includes(code(error)));
+  }
+});
+
+test('macOS 系统设置跳转严格限制固定枚举，非 darwin 或非法 URL 一律拒绝', async () => {
+  assert.equal(
+    resolveMacOsPrivacyUrl('accessibility', 'darwin'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+  );
+  assert.equal(
+    resolveMacOsPrivacyUrl('screenRecording', 'darwin'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+  );
+  assert.equal(
+    resolveMacOsPrivacyUrl('inputObservation', 'darwin'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
+  );
+  for (const invalid of ['https://evil.example', 'file:///etc/passwd', 'x-apple.systempreferences:other', '', null, undefined, 123]) {
+    assert.equal(resolveMacOsPrivacyUrl(invalid, 'darwin'), null);
+  }
+  assert.equal(resolveMacOsPrivacyUrl('accessibility', 'win32'), null);
+  assert.equal(resolveMacOsPrivacyUrl('accessibility', 'linux'), null);
+
+  const opened = [];
+  assert.deepEqual(await openMacOsPrivacySettings('accessibility', async url => { opened.push(url); }, 'darwin'), { opened: true });
+  assert.equal(opened.length, 1);
+  assert.deepEqual(await openMacOsPrivacySettings('accessibility', async url => { opened.push(url); }, 'win32'),
+    { opened: false, reason: 'unsupported_platform' });
+  assert.deepEqual(await openMacOsPrivacySettings('http://example.com', async url => { opened.push(url); }, 'darwin'),
+    { opened: false, reason: 'invalid_pane' });
+  assert.equal(opened.length, 1, '非法枚举与非 macOS 均不得调用 opener');
+  assert.deepEqual(await openMacOsPrivacySettings('screenRecording', async () => { throw new Error('boom'); }, 'darwin'),
+    { opened: false, reason: 'open_failed' });
+});
+
+test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授权恢复后清除 missingPermission', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: { permissions: { accessibility: false, screenRecording: false, inputObservation: false } },
+  });
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  await assert.rejects(
+    rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } }),
+    error => code(error) === 'permission_missing',
+  );
+  const blocked = rig.manager.publicState(rig.session.id);
+  assert.equal(blocked.missingPermission, 'accessibility');
+  assert.equal(blocked.blockingReason, 'permission_missing');
+  assert.match(rig.manager.promptGuidance(rig.session.id), /缺少系统「辅助功能」权限/u);
+
+  // 模拟用户在系统设置中授予辅助功能并安全重启 helper 刷新，无需重启整个应用。
+  const rigOk = await createDesktopRig(t, {
+    platform: 'darwin',
+    bridge: { permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
+  });
+  const refreshed = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
+  assert.equal(refreshed.permissions.accessibility, true);
+  assert.equal(refreshed.restartNeeded, false);
+  const afterSecond = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
+  assert.equal(afterSecond.restartNeeded, true, 'macOS 下 helper 运行中且存在未授权项时提示可安全重启 helper');
+  const restarted = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
+  assert.equal(restarted.restarted, true);
+  assert.equal(restarted.restartNeeded, false);
+
+  // 活跃租约期间禁止重启 helper，避免中断正在进行的窗口操作。
+  const activeScope = userScope(rigOk.session.id);
+  await rigOk.bind(activeScope, ['read']);
+  const duringLease = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
+  assert.equal(duringLease.restarted, false);
+  assert.equal(duringLease.restartBlockedReason, 'lease_active');
+});
+
+test('全局授权统计与撤销：空闲会话授权计入 activeBindingCount，revokeAll 后清零且不可复用', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  const observing = rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } });
+  const approval = await rig.nextApproval();
+  assert.equal(approval.allowSession, true);
+  rig.gate.resolve(approval.approvalId, 'allow_session');
+  const obs = await observing;
+
+  // 轮次结束释放活跃租约，但仍保留空闲态会话授权。
+  await rig.manager.settleTurn(scope.sessionId, scope.turnId);
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.grantScope, 'session');
+  assert.equal((await rig.manager.view()).activeBindingCount, 1, '空闲有效会话授权必须计入可清除数量');
+
+  await rig.manager.revokeAll();
+  assert.equal((await rig.manager.view()).activeBindingCount, 0, 'revokeAll 后可清除数量必须清零');
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+
+  const nextScope = userScope(rig.session.id);
+  await assert.rejects(
+    rig.manager.observe(nextScope, { windowBindingId: obs.windowBindingId }),
+    error => ['not_bound', 'grant_expired', 'lease_lost'].includes(code(error)),
+  );
 });

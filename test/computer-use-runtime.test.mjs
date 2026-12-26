@@ -77,6 +77,7 @@ test('默认关闭：普通对话不注册 desktop_* 工具、不启动 helper�
     const names = (body.tools ?? []).map(tool => tool.function.name);
     assert.equal(names.some(name => name.startsWith('desktop_')), false, '关闭时不向模型暴露任何 desktop_* 工具');
     assert.equal(JSON.stringify(body.messages[0]).includes('desktop_list_targets'), false, '关闭时不注入电脑操作指引');
+    assert.match(JSON.stringify(body.messages[0]), /本机桌面窗口操作功能当前未启用/u, '关闭时如实提示未启用且禁止改用脚本绕过');
   }
   assert.equal(starts(), 0, '普通对话不启动 helper');
   assert.equal(bridge.simulate.requests.length, 0);
@@ -139,12 +140,13 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
       }
     });
 
-    assert.equal(approvals.length, 1, '只在首次绑定时强确认一次');
+    assert.equal(approvals.length, 1, '只在首次绑定时确认一次');
     assert.equal(approvals[0].toolName, 'desktop_observe');
-    assert.equal(approvals[0].allowSession, false, '桌面授权不能会话级放行');
-    assert.equal(approvals[0].riskLevel, 'L3');
-    assert.match(approvals[0].detail, /Notes/u, '审批卡写明目标应用与窗口');
-    assert.match(approvals[0].detail, /只对当前这一轮对话有效/u);
+    assert.equal(approvals[0].allowSession, true, '常规窗口绑定支持当前会话允许常规操作');
+    assert.equal(approvals[0].sessionGrantLabel, '当前会话允许常规操作');
+    assert.equal(approvals[0].riskLevel, 'L2');
+    assert.match(approvals[0].commandOrPath, /Notes/u, '审批卡写明目标应用与窗口');
+    assert.match(approvals[0].detail, /允许本次/u);
 
     const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
     const observe = results.find(event => event.toolName === 'desktop_observe');
@@ -395,4 +397,44 @@ test('外部引擎通道：read_only 或守护 Bot 轮次不暴露也不允许�
     { ...baseContext, permissionCap: 'read_only' },
   );
   await assert.rejects(readOnlyTool.run({}), error => error.code === 40301);
+});
+
+test('统一实时提示与自然语言无工具名任务：不额外调用模型分类，路由支持刷新权限', { timeout: 30000 }, async t => {
+  const { bridge } = countedBridge({
+    permissions: { accessibility: true, screenRecording: false, inputObservation: false },
+  });
+  let modelCalls = 0;
+  const { api, session, run, fake } = await setup(t, bridge, ({ body, toolCount, write }) => {
+    modelCalls += 1;
+    switch (toolCount) {
+      case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+      case 1: {
+        const { targets } = lastToolOutput(body);
+        writeToolCalls(write, ['desktop_observe', {
+          targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+          scope: { capabilities: ['read'] },
+        }]);
+        break;
+      }
+      case 2: writeToolCalls(write, ['desktop_read', { windowBindingId: boundOutput(body).windowBindingId, mode: 'text', maxChars: 200 }]); break;
+      default: write({ content: '已读取当前打开的记事本正文。' }, 'stop');
+    }
+    return true;
+  });
+  await api('/computer-use', 'PATCH', { enabled: true });
+  const sessionId = await session();
+  // 自然语言提示词中不包含任何 desktop_* 或 Computer Use 字样。
+  await run(sessionId, '帮我读取当前打开的记事本内容', async ({ type, data }) => {
+    if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+  });
+  const sys = JSON.stringify(fake.contexts[0].messages[0]);
+  assert.match(sys, /操作已打开的桌面应用/u);
+  assert.match(sys, /明确指定操作已打开的真实浏览器窗口/u);
+  assert.match(sys, /代码修改、文件处理、构建命令和 API 查询继续优先使用/u);
+  assert.equal(modelCalls, 4, '无额外分类模型请求，仅正常工具往返与最终回复');
+
+  const refreshed = await api('/computer-use/permissions/refresh', 'POST', { restartHelper: false, sessionId });
+  assert.equal(refreshed.permissions.accessibility, true);
+  assert.equal(refreshed.permissions.screenRecording, false);
+  assert.equal(refreshed.view.config.enabled, true);
 });

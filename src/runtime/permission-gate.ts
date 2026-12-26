@@ -150,14 +150,20 @@ function approvalCopy(request: Request, allowSession: boolean) {
   }
   if (request.toolName === 'browser_open') {
     return {
-      title: '允许打开工作浏览器网页？',
-      detail: '将在内置工作浏览器中访问该地址，不会修改本地文件。',
+      title: 'CreaOne 工作浏览器：允许打开网页？',
+      detail: '将在隔离的内置工作浏览器中访问该地址，不会操作真实桌面或修改本地文件。',
+    };
+  }
+  if (request.toolName === 'browser_scroll_to') {
+    return {
+      title: 'CreaOne 工作浏览器：允许滚动页面？',
+      detail: '将在内置工作浏览器内滚动到指定正文位置，不会操作真实桌面或修改本地文件。',
     };
   }
   if (request.toolName === 'browser_act') {
     return {
-      title: '允许操作工作浏览器页面？',
-      detail: '将在当前工作浏览器页面执行交互动作，不会修改本地文件。',
+      title: 'CreaOne 工作浏览器：允许操作页面？',
+      detail: '将在隔离的内置工作浏览器页面执行交互动作，不会操作真实桌面或修改本地文件。',
     };
   }
   const operation = request.toolName.toLowerCase();
@@ -193,42 +199,49 @@ export class PermissionGate {
     this.onPendingChanged = onPendingChanged;
   }
 
-  wait(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false } = {}): Promise<boolean> {
+  async wait(request: Request, signal: AbortSignal, options = {}): Promise<boolean> {
+    return (await this.waitDecision(request, signal, options)) !== 'reject';
+  }
+
+  waitDecision(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false } = {}): Promise<Decision> {
     signal.throwIfAborted();
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
     const isDesktop = scope === 'desktop';
     const isGuardrailForced = request.guardrail === 'force_confirm';
     // MCP 与其它工具一致：完整访问下直接执行非红线操作；标准与工作区模式仍按风险等级审批。
-    // 桌面作用域始终不受完整访问模式放行，且永不允许写入会话级放行记录。
+    // 桌面作用域始终不受完整访问模式自动放行；是否允许「当前会话」由调用方显式指定（仅 L2 常规绑定）。
     const mustApprove = request.requireApproval === true || request.kind === 'budget' || isDesktop;
     // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
-    if (permissionMode === 'full' && !mustApprove) return Promise.resolve(true);
-    const forced = isGuardrailForced || request.allowSession === false || isDesktop;
-    const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
+    if (permissionMode === 'full' && !mustApprove) return Promise.resolve('allow_once');
+    const forced = isGuardrailForced || request.allowSession === false;
+    const hasGrant = !isDesktop && this.grants.get(sessionId)?.get(scope) === workspaceId;
     let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;
-    let allowSession = !forced && riskLevel === 'L2';
+    let allowSession = !forced && riskLevel === 'L2' && (!isDesktop || request.allowSession === true);
     let sessionGrantLabel = request.sessionGrantLabel;
     if (!isGuardrailForced && grantDirectory) {
       if (!forced && [...this.fsReadGrants.get(sessionId) ?? []].some(dir => within(dir, grantDirectory))) {
-        return Promise.resolve(true);
+        return Promise.resolve('allow_once');
       }
       riskLevel = 'L2';
       allowSession = !forced;
       sessionGrantLabel = '本会话放行该目录';
     } else if (!isGuardrailForced && outsideWorkspace) {
       if (scope === 'shell_outside' && request.riskLevel !== 'L3') {
-        if (!forced && hasGrant) return Promise.resolve(true);
+        if (!forced && hasGrant) return Promise.resolve('allow_once');
         riskLevel = 'L2';
         allowSession = !forced;
         sessionGrantLabel = '本会话放行终端';
       } else {
         allowSession = false;
       }
-    } else if (!forced) {
-      if (permissionMode === 'workspace' && !outsideWorkspace && request.riskLevel !== 'L3') return Promise.resolve(true);
+    } else if (!forced && !isDesktop) {
+      if (permissionMode === 'workspace' && !outsideWorkspace && request.riskLevel !== 'L3') return Promise.resolve('allow_once');
       if (permissionMode === 'standard' && (request.riskLevel === 'L1' ||
-          (request.riskLevel === 'L2' && hasGrant))) return Promise.resolve(true);
+          (request.riskLevel === 'L2' && hasGrant))) return Promise.resolve('allow_once');
+    }
+    if (scope === 'browser' && allowSession && !sessionGrantLabel) {
+      sessionGrantLabel = '本会话放行工作浏览器';
     }
     if (request.kind === 'mcp' && allowSession && !sessionGrantLabel) {
       sessionGrantLabel = '本会话放行该 MCP';
@@ -254,7 +267,7 @@ export class PermissionGate {
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
         if (error !== undefined) reject(error);
-        else resolve(decision !== 'reject');
+        else resolve(decision);
       };
       const abort = () => this.leaveWaiter(approvalId, waiterId, 'reject', { reason: 'cancelled', error: signal.reason });
       const timer = timeoutMs > 0 ? setTimeout(() => this.leaveWaiter(approvalId, waiterId, 'reject', {
@@ -369,6 +382,8 @@ export class PermissionGate {
   private grant(request: Request) {
     const { sessionId, workspaceId, grantDirectory } = request;
     const scope = grantScopeOf(request);
+    // 桌面目标授权由 DesktopControlManager 按窗口/范围/驱动代次隔离维护，绝不进入全局放行桶。
+    if (scope === 'desktop') return;
     if (grantDirectory) {
       const directories = this.fsReadGrants.get(sessionId) ?? new Set<string>();
       directories.add(grantDirectory);
@@ -406,10 +421,10 @@ export class PermissionGate {
     return { approvalId: id, decision };
   }
 
-  /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行（保留必审与预算确认）。 */
+  /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行（保留必审、桌面授权与预算确认）。 */
   allowPendingForFullAccess(sessionId: string) {
     for (const entry of [...this.pending.values()]) {
-      const mustApprove = entry.request.requireApproval === true || entry.request.kind === 'budget';
+      const mustApprove = entry.request.requireApproval === true || entry.request.kind === 'budget' || grantScopeOf(entry.request) === 'desktop';
       if (entry.request.sessionId === sessionId && !mustApprove) this.completeEntry(entry.id, 'allow_once');
     }
   }

@@ -5,7 +5,54 @@
 
 /** 输入舱宽度有限：将模型放在前面，优先省略连接/供应商名称。 */
 export function formatComposerModelLabel(model: string, provider?: string): string {
-  return provider ? `${model} · ${provider}` : model;
+  const cleanModel = model.trim();
+  const cleanProvider = provider?.trim();
+  if (!cleanProvider || cleanProvider === cleanModel || cleanModel.endsWith(`· ${cleanProvider}`)) {
+    return cleanModel;
+  }
+  return `${cleanModel} · ${cleanProvider}`;
+}
+
+export interface ComposerModelDisplayParts {
+  modelText: string;
+  providerText?: string;
+  fullLabel: string;
+  tooltipLines: string[];
+}
+
+/**
+ * 拆分输入框触发器的模型与厂商/连接展示段：
+ * - 模型名称始终在前，厂商/连接名称在后；
+ * - 窄窗口 CSS 优先隐藏 providerText，保证用户仍能识别当前模型；
+ * - tooltipLines 完整保留引擎、模型、ID、厂商、连接与来源类型。
+ */
+export function formatComposerModelParts(input: {
+  engineLabel?: string;
+  model: string;
+  modelId?: string;
+  provider?: string;
+  connection?: string;
+  isRoutingGroup?: boolean;
+  isMagpie?: boolean;
+}): ComposerModelDisplayParts {
+  const modelText = input.model.trim() || "默认模型";
+  const cleanProvider = input.provider?.trim();
+  const cleanConnection = input.connection?.trim();
+  const providerCandidate = cleanConnection || cleanProvider;
+  const providerText = providerCandidate && providerCandidate !== modelText && !modelText.endsWith(`· ${providerCandidate}`)
+    ? providerCandidate
+    : undefined;
+  const fullLabel = formatComposerModelLabel(modelText, providerText);
+  const tooltipLines = [
+    input.engineLabel ? `当前引擎：${input.engineLabel}` : "",
+    input.modelId && input.modelId !== modelText
+      ? `模型：${modelText} (${input.modelId})`
+      : `模型：${modelText}`,
+    input.isRoutingGroup ? "来源：Magpie 路由组" : input.isMagpie ? "来源：Magpie 网关" : "",
+    cleanProvider ? `厂商：${cleanProvider}` : "",
+    cleanConnection && cleanConnection !== cleanProvider ? `连接：${cleanConnection}` : "",
+  ].filter(Boolean);
+  return { modelText, ...(providerText ? { providerText } : {}), fullLabel, tooltipLines };
 }
 
 export type ModelSelectionSource = "default" | "native" | "creaone";

@@ -14,7 +14,6 @@ import { handleModelsRoutes } from './routes/models-routes.ts';
 import { handleComposerRoutes } from './routes/composer-routes.ts';
 import { handleComputerUseRoutes } from './routes/computer-use-routes.ts';
 import { DesktopControlManager } from '../integrations/computer-use/manager.ts';
-import { COMPUTER_USE_GUIDANCE } from '../tools/desktop-tools.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
@@ -512,7 +511,7 @@ export async function startRuntime({
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     fastshGuidance: context => sessionHostTools.fastshGuidance(context),
-    desktopGuidance: () => desktop.toolsAvailable() ? COMPUTER_USE_GUIDANCE : '',
+    desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
     externalSessionContinuity: externalSessions,

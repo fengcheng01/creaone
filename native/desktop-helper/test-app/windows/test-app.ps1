@@ -74,6 +74,26 @@ $saveButton.Add_Click({
   $statusLabel.Text = "已保存 $script:saveCount 次"
 })
 $form.Controls.Add($saveButton)
+$script:pageIndex = 0
+$pageLabel = New-Object System.Windows.Forms.Label
+$pageLabel.Name = '当前页面'
+$pageLabel.AccessibleName = '当前页面'
+$pageLabel.Text = '页面：表单页'
+$pageLabel.Location = New-Object System.Drawing.Point(344, 114)
+$pageLabel.AutoSize = $true
+$form.Controls.Add($pageLabel)
+
+$switchPageBtn = New-Object System.Windows.Forms.Button
+$switchPageBtn.Name = '切换页面'
+$switchPageBtn.Text = '切换页面'
+$switchPageBtn.AccessibleName = '切换页面'
+$switchPageBtn.Location = New-Object System.Drawing.Point(244, 108)
+$switchPageBtn.Size = New-Object System.Drawing.Size(92, 28)
+$switchPageBtn.Add_Click({
+  $script:pageIndex = 1 - $script:pageIndex
+  $pageLabel.Text = if ($script:pageIndex -eq 0) { '页面：表单页' } else { '页面：详情页' }
+})
+$form.Controls.Add($switchPageBtn)
 
 # 明细表格
 $grid = New-Object System.Windows.Forms.DataGridView

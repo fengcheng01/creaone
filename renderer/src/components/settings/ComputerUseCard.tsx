@@ -1,20 +1,20 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { CircleAlert, MonitorSmartphone, RefreshCw, ShieldCheck } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { CircleAlert, ExternalLink, MonitorSmartphone, RefreshCw, ShieldCheck } from "lucide-react";
 import { apiClient } from "../../api/client";
 import type {
-  ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, UtilityModelCandidate,
+  ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionKey, UtilityModelCandidate,
 } from "../../types/contract";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
 import {
-  COMPUTER_USE_PERMISSIONS, COMPUTER_USE_STAGE_OPTIONS, computerUseAppearance, diagnosticsSummary,
-  permissionText, visionModelLabel,
+  COMPUTER_USE_STAGE_OPTIONS, buildDesktopPermissionRows, computerUseAppearance, computerUseMissingRequiredPermissions,
+  diagnosticsSummary, visionModelLabel,
 } from "../../utils/computerUse";
 
-type Busy = "load" | "patch" | "stop" | "clear" | "diagnose" | "ack" | null;
+type Busy = "load" | "patch" | "stop" | "clear" | "diagnose" | "ack" | "refresh" | null;
 
 /**
- * 电脑操作设置卡片：开关、阶段、图像去向授权、系统权限、运行中的目标与自检。
+ * 电脑操作设置卡片：开关、阶段、图像去向授权、独立系统权限行、macOS 首次引导、运行中的目标与自检。
  * 这里只做配置与管理；读取窗口和执行动作一律经对话中的工具与审批，设置页没有直接操作桌面的入口。
  */
 export const ComputerUseCard: React.FC = () => {
@@ -23,6 +23,13 @@ export const ComputerUseCard: React.FC = () => {
   const [diagnostics, setDiagnostics] = useState<ComputerUseDiagnostics | null>(null);
   const [busy, setBusy] = useState<Busy>("load");
   const [actionError, setActionError] = useState("");
+  const [restartHint, setRestartHint] = useState<string | null>(null);
+  const [justEnabled, setJustEnabled] = useState(false);
+  // 记录用户是否刚从本卡片跳转到系统设置，回到窗口时自动安全重启 helper 重新检测。
+  const pendingSystemReturnRef = useRef(false);
+  const lastAutoRefreshRef = useRef(0);
+  const viewRef = useRef<ComputerUseView | null>(null);
+  viewRef.current = view;
 
   const refresh = useCallback(async () => {
     try {
@@ -34,11 +41,66 @@ export const ComputerUseCard: React.FC = () => {
     }
   }, []);
 
+  const refreshPermissions = useCallback(async (restartHelper = false, silent = false) => {
+    if (!silent) {
+      setBusy("refresh");
+      setActionError("");
+    }
+    try {
+      const result = await apiClient.refreshComputerUsePermissions({ restartHelper });
+      setView(result.view);
+      if (result.restartBlockedReason === "lease_active") {
+        setRestartHint("当前有正在进行的电脑操作，完成后可点击「重新检测」刷新权限。");
+      } else if (result.restartBlockedReason === "quarantined") {
+        setRestartHint("桌面操作当前处于隔离状态，请先确认桌面状态并解除隔离后再检测权限。");
+      } else if (result.restartNeeded) {
+        setRestartHint("如刚在系统设置中修改了授权，可安全重启原生 helper 重新检测（无需重启整个应用）。");
+      } else {
+        setRestartHint(null);
+      }
+      if (result.restarted) {
+        pendingSystemReturnRef.current = false;
+      }
+    } catch (error) {
+      if (!silent) {
+        setActionError(error instanceof Error && error.message ? error.message : "检测系统权限失败");
+      }
+    } finally {
+      if (!silent) setBusy(null);
+    }
+  }, []);
+
   useEffect(() => {
     void refresh();
     // 视觉模型从全局辅助模型的候选里选择，沿用同一套连接与校验。
     apiClient.getUtilityModelState().then(state => setCandidates(state.candidates), () => setCandidates([]));
   }, [refresh]);
+
+  // 返回 CreaOne 或设置窗口重新获得焦点时，自动刷新实际系统权限状态（带节流）。
+  useEffect(() => {
+    const onResume = () => {
+      const current = viewRef.current;
+      if (!current?.config.enabled || !current.host?.available) return;
+      const now = Date.now();
+      if (now - lastAutoRefreshRef.current < 1200) return;
+      lastAutoRefreshRef.current = now;
+      const shouldRestart = pendingSystemReturnRef.current && current.platform === "darwin" && !current.lease && !current.quarantined;
+      void refreshPermissions(shouldRestart, true);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onResume();
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onVisibility);
+    const unsubscribeWindow = window.creaoneHost?.onWorkbenchWindowState?.(snapshot => {
+      if (snapshot.state === "visible") onResume();
+    });
+    return () => {
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribeWindow?.();
+    };
+  }, [refreshPermissions]);
 
   const run = async (kind: Busy, action: () => Promise<void>, fallback: string) => {
     if (busy) return;
@@ -54,13 +116,49 @@ export const ComputerUseCard: React.FC = () => {
   };
 
   const patch = (next: ComputerUseConfigPatchInput) => run("patch", async () => {
-    setView(await apiClient.patchComputerUse(next));
+    const updated = await apiClient.patchComputerUse(next);
+    setView(updated);
+    if (next.enabled === true) {
+      setJustEnabled(true);
+      if (updated.platform === "darwin" && updated.host?.available) {
+        try {
+          const result = await apiClient.refreshComputerUsePermissions({ restartHelper: false });
+          setView(result.view);
+        } catch {
+          // 首次开启探测失败时保留未知状态，不误报已通过。
+        }
+      }
+    } else if (next.enabled === false) {
+      setJustEnabled(false);
+      setRestartHint(null);
+      pendingSystemReturnRef.current = false;
+    }
   }, "保存电脑操作设置失败");
+
+  const openPermissionSettings = async (pane: DesktopPermissionKey) => {
+    setActionError("");
+    const opener = window.creaoneHost?.openDesktopPermissionSettings;
+    if (!opener) {
+      setActionError("当前环境不支持直接打开系统设置，请手动前往「系统设置 → 隐私与安全性」完成授权。");
+      return;
+    }
+    const result = await opener(pane);
+    if (result.opened) {
+      pendingSystemReturnRef.current = true;
+      setRestartHint("请在系统设置中完成授权，返回 CreaOne 后会自动刷新状态；若仍未更新，可点击「重启 helper 并重新检测」。");
+    } else {
+      setActionError("未能打开系统设置页面，请手动前往「系统设置 → 隐私与安全性」完成授权。");
+    }
+  };
 
   const state = view ? computerUseAppearance(view) : null;
   const enabled = Boolean(view?.config.enabled);
   const visionOpen = view?.config.stage === "m3";
   const visual = !view || busy !== null;
+  const isMac = view?.platform === "darwin";
+  const permissionRows = view ? buildDesktopPermissionRows(view) : [];
+  const missingRequired = view ? computerUseMissingRequiredPermissions(view) : [];
+  const showMacSetupGuide = Boolean(enabled && isMac && view?.host?.available && (missingRequired.length > 0 || (justEnabled && missingRequired.length > 0)));
 
   return (
     <section className="ext-card idea-card computer-use-card" aria-labelledby="computer-use-title">
@@ -82,8 +180,8 @@ export const ComputerUseCard: React.FC = () => {
       </div>
 
       <p className="idea-description">
-        让 Agent 在对话中观察和操作你指定的应用窗口。首次使用、扩大范围和有后果的操作都会在对话中请你确认，
-        授权只对当前这一轮对话有效；完整访问模式不会放行桌面授权。
+        让 Agent 在对话中观察和操作你指定的应用窗口。首次使用、扩大范围和有后果的操作都会在对话中请你确认；
+        完整访问模式不会自动放行未授权的真实窗口。
       </p>
 
       {actionError && (
@@ -116,6 +214,27 @@ export const ComputerUseCard: React.FC = () => {
 
           {enabled && (
             <>
+              {showMacSetupGuide && (
+                <div className="computer-use-setup-guide" role="region" aria-label="完成权限设置">
+                  <div className="computer-use-setup-head">
+                    <strong>完成权限设置</strong>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={visual}
+                      onClick={() => void refreshPermissions(!view.lease && !view.quarantined)}
+                    >
+                      <RefreshCw size={12} className={busy === "refresh" ? "idea-spin" : ""} aria-hidden="true" />
+                      重新检测权限
+                    </button>
+                  </div>
+                  <p className="computer-use-setup-note">
+                    当前模式下必须开启：{missingRequired.map(item => `「${item.label}」`).join("、")}。
+                    其余权限标记为按需或可选，语义模式不需要强制开通屏幕录制和输入监控。
+                  </p>
+                </div>
+              )}
+
               <label className="form-field computer-use-field">
                 <span className="form-label">开放阶段</span>
                 <Select className="form-input" value={view.config.stage} disabled={visual}
@@ -165,19 +284,72 @@ export const ComputerUseCard: React.FC = () => {
                 </div>
               )}
 
-              <div className="computer-use-permissions" aria-label="系统权限">
-                {COMPUTER_USE_PERMISSIONS.map(permission => (
-                  <span key={permission.key} className={view.host?.permissions[permission.key] === false ? "idea-check-warn" : "idea-check-ok"}>
-                    {permission.label}：{permissionText(view.host?.permissions[permission.key])}
-                  </span>
+              <div className="computer-use-perm-list" aria-label="系统权限">
+                {permissionRows.map(row => (
+                  <div key={row.key} className="computer-use-perm-row">
+                    <div className="computer-use-perm-main">
+                      <div className="computer-use-perm-title">
+                        <strong>{row.label}</strong>
+                        <span className={`computer-use-perm-req is-${row.requirement}`}>{row.requirementLabel}</span>
+                      </div>
+                      <span className="computer-use-perm-purpose">{row.purpose}</span>
+                    </div>
+                    <div className="computer-use-perm-side">
+                      <span className={`computer-use-perm-status is-${row.status}`}>{row.statusLabel}</span>
+                      {row.status === "denied" && row.canOpenSystemSettings && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={visual}
+                          onClick={() => void openPermissionSettings(row.key)}
+                        >
+                          前往授权
+                          <ExternalLink size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                      {row.status === "unknown" && (
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          disabled={visual}
+                          onClick={() => void refreshPermissions(false)}
+                        >
+                          检测权限
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 ))}
-                {view.host && (
-                  <span className="computer-use-helper">
-                    helper {view.host.helperVersion ?? "—"} · 协议 {view.host.protocolVersion ?? "—"} · {view.host.arch ?? "—"}
-                    {view.host.running ? " · 运行中" : " · 未启动"}
+                <div className="computer-use-perm-footnote">
+                  <span>
+                    系统权限仅表示 macOS 或操作系统允许 CreaOne 访问对应能力，不代表所有应用均已获准操作；
+                    每次操作具体应用窗口前，仍须在对话中单独确认应用、窗口与范围。
                   </span>
-                )}
+                  {view.host && (
+                    <span className="computer-use-helper">
+                      helper {view.host.helperVersion ?? "—"} · 协议 {view.host.protocolVersion ?? "—"} · {view.host.arch ?? "—"}
+                      {view.host.running ? " · 运行中" : " · 未启动"}
+                    </span>
+                  )}
+                </div>
               </div>
+
+              {restartHint && (
+                <div className="idea-status-panel idea-status-warn computer-use-restart-hint" role="status">
+                  <CircleAlert size={14} aria-hidden="true" />
+                  <span>{restartHint}</span>
+                  {!view.lease && !view.quarantined && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={visual}
+                      onClick={() => void refreshPermissions(true)}
+                    >
+                      重启 helper 并重新检测
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="idea-actions">
                 <button type="button" className="btn btn-subtle" disabled={visual}

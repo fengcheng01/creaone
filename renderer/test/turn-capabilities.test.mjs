@@ -110,7 +110,41 @@ test("resolveStepCapability 优先使用后端结构化 mcp 元数据（内置 U
   });
   assert.equal(describeMcpCapabilitySource("native"), "CreaOne 内置 MCP");
   assert.equal(describeMcpCapabilitySource("bridge"), "CreaOne 共享 MCP · Host Bridge");
-  assert.equal(describeMcpCapabilitySource("external"), "外部引擎 MCP");
+  assert.equal(describeMcpCapabilitySource("external"), "外部 MCP");
+  assert.equal(describeMcpCapabilitySource("computer_use"), "CreaOne 电脑操作");
+  assert.equal(describeMcpCapabilitySource("work_browser"), "CreaOne 工作浏览器");
+
+  const desktopStep = {
+    callId: "d1",
+    toolName: "mcp__creaone-orchestrator__desktop_observe",
+    args: {},
+    riskLevel: "L1",
+    status: "done",
+    mcp: { source: "computer_use", serverId: "creaone-computer-use", serverName: "CreaOne 电脑操作", toolName: "desktop_observe" }
+  };
+  assert.equal(resolveStepCapability(desktopStep)?.kind, "computer_use");
+  assert.equal(resolveStepCapability(desktopStep)?.badge, "CreaOne 电脑操作");
+
+  const browserStep = {
+    callId: "b1",
+    toolName: "browser_open",
+    args: {},
+    riskLevel: "L2",
+    status: "done",
+    mcp: { source: "work_browser", serverId: "creaone-work-browser", serverName: "CreaOne 工作浏览器", toolName: "browser_open" }
+  };
+  assert.equal(resolveStepCapability(browserStep)?.kind, "work_browser");
+  assert.equal(resolveStepCapability(browserStep)?.badge, "CreaOne 工作浏览器");
+
+  // 同轮存在真实 desktop_* / browser_* 步骤时，不重复统计对应的宿主 trace。
+  const deduped = summarizeTurnCapabilities([
+    desktopStep,
+    { callId: "creaone-computer-use:1", toolName: "creaone_computer_use_trace", args: {}, riskLevel: "L1", status: "done", summary: "desktop_observe · 执行成功" },
+    browserStep,
+    { callId: "creaone-work-browser:1", toolName: "creaone_work_browser_trace", args: {}, riskLevel: "L1", status: "done", summary: "browser_open · 执行成功" }
+  ], []);
+  assert.equal(deduped.mcps.find(item => item.kind === "computer_use")?.totalCount, 1);
+  assert.equal(deduped.mcps.find(item => item.kind === "work_browser")?.totalCount, 1);
 });
 
 test("parseSkillToolCall 准确提取外部引擎 Skill 调用名称", () => {
@@ -136,7 +170,7 @@ test("resolveLiveActivityPreview 优先透出 MCP 与 Skill 具体动作而非�
     resolveLiveActivityPreview([runningMcp], [], "旧思考", ""),
     {
       badgeKind: "mcp",
-      badgeLabel: "MCP · idea",
+      badgeLabel: "外部 MCP · idea",
       text: "get_symbol_references · path: OrderService.java"
     }
   );

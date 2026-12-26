@@ -1,5 +1,8 @@
 import React, { memo, useMemo } from "react";
-import { CircleCheck, CircleAlert, CirclePause, LoaderCircle, ChevronDown, Plug, ShieldAlert, TriangleAlert, Zap } from "lucide-react";
+import {
+  CircleCheck, CircleAlert, CirclePause, Globe, LoaderCircle, ChevronDown, MonitorSmartphone, Plug, ShieldAlert,
+  TriangleAlert, Zap
+} from "lucide-react";
 import { ToolDetail } from "../ArtifactDetail";
 import { FileLink } from "../Deliverable";
 import { MarkdownRenderer } from "../MarkdownRenderer";
@@ -263,7 +266,9 @@ export const TurnActivity = memo(function TurnActivity({
               <>
                 {visiblePreview.badgeKind && visiblePreview.badgeLabel && (
                   <span className={`cap-src-chip ${visiblePreview.badgeKind}`}>
-                    {visiblePreview.badgeKind === "mcp" ? <Plug size={11} /> : <Zap size={11} />}
+                    {visiblePreview.badgeKind === "computer_use" ? <MonitorSmartphone size={11} />
+                      : visiblePreview.badgeKind === "work_browser" ? <Globe size={11} />
+                        : visiblePreview.badgeKind === "mcp" ? <Plug size={11} /> : <Zap size={11} />}
                     {visiblePreview.badgeLabel}
                   </span>
                 )}
@@ -282,14 +287,23 @@ export const TurnActivity = memo(function TurnActivity({
           {capabilities.mcps.map(mcp => {
             const sourceText = describeMcpCapabilitySource(mcp.source);
             const summary = mcp.tools.map(t => `${t.name} ×${t.count}`).join("、");
+            const pillKind = mcp.kind ?? "mcp";
+            const pillLabel = pillKind === "computer_use"
+              ? "CreaOne 电脑操作"
+              : pillKind === "work_browser"
+                ? "CreaOne 工作浏览器"
+                : mcp.source === "external"
+                  ? `外部 MCP · ${mcp.server}`
+                  : `MCP · ${mcp.server}`;
+            const PillIcon = pillKind === "computer_use" ? MonitorSmartphone : pillKind === "work_browser" ? Globe : Plug;
             return (
               <span
                 key={`mcp:${mcp.key}`}
-                className={`turn-cap-pill mcp${mcp.active && live ? " is-active" : ""}`}
+                className={`turn-cap-pill ${pillKind}${mcp.active && live ? " is-active" : ""}`}
                 title={`${sourceText}：${mcp.server}（共 ${mcp.totalCount} 次）· ${summary}`}
               >
-                <Plug size={11} aria-hidden="true" />
-                <span>MCP · {mcp.server}</span>
+                <PillIcon size={11} aria-hidden="true" />
+                <span>{pillLabel}</span>
                 {mcp.totalCount > 1 && <span className="turn-cap-count">×{mcp.totalCount}</span>}
                 <span className="turn-cap-tooltip" role="tooltip">
                   <span className="turn-cap-tt-head">
@@ -468,23 +482,34 @@ export const TurnActivity = memo(function TurnActivity({
           const isSubagentTool = tool.toolName === "spawn_subagent";
           const isWorkBrowserHostTrace = tool.toolName === "creaone_work_browser_trace" &&
             tool.callId.startsWith("creaone-work-browser:");
-          const isWorkBrowser = isWorkBrowserHostTrace ||
+          const stepCap = resolveStepCapability(tool);
+          const isWorkBrowser = isWorkBrowserHostTrace || stepCap?.kind === "work_browser" ||
             (harnessId === "creaone-native" && /^browser_(?:open|observe|read|scroll_to|act|request_human_handoff)$/u.test(tool.toolName));
           const isComputerUseHostTrace = tool.toolName === "creaone_computer_use_trace" &&
             tool.callId.startsWith("creaone-computer-use:");
-          const isComputerUse = isComputerUseHostTrace || (harnessId === "creaone-native" && tool.toolName.startsWith("desktop_"));
+          const isComputerUse = isComputerUseHostTrace || stepCap?.kind === "computer_use" ||
+            (harnessId === "creaone-native" && tool.toolName.startsWith("desktop_"));
+          const isExternalAgentTool = Boolean(harnessId && harnessId !== "creaone-native" &&
+            !isWorkBrowser && !isComputerUse && !stepCap && !isSubagentTool);
           const isFastshHostTrace = tool.toolName === "creaone_fastsh_trace";
-          const stepCap = resolveStepCapability(tool);
-          // 回执为 unknown 的动作不能显示成失败：标记待确认，提示先重新观察而不是重试。
+          // 回执为 unknown 或仅已发出的动作不能显示成执行成功。
           const browserOutcomeUnknown = (isWorkBrowserHostTrace || isComputerUseHostTrace) && tool.summary?.endsWith(" · 结果待确认");
-          const badgeClass = browserOutcomeUnknown ? "badge" :
-            tool.status === "running"
-              ? "badge running"
-              : tool.status === "error"
-                ? "badge fail"
-                : "badge";
-          const statusLabel = browserOutcomeUnknown ? "待确认" :
-            tool.status === "interrupted" ? "已中断" : tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
+          const stepStopped = tool.status === "interrupted" || Boolean(tool.summary && /用户已停止|已取消/u.test(tool.summary));
+          const stepAwaitingApproval = tool.status === "running" && approvals.pending.some(item =>
+            item.callId === tool.callId ||
+            ((isComputerUse || isWorkBrowser) && item.toolName === tool.toolName));
+          const stepDispatchedOnly = tool.status === "done" && Boolean(tool.summary && /待核对|待重新观察确认/u.test(tool.summary));
+          const badgeClass = stepAwaitingApproval ? "badge running" :
+            browserOutcomeUnknown || stepDispatchedOnly || stepStopped ? "badge" :
+              tool.status === "running" ? "badge running" :
+                tool.status === "error" ? "badge fail" : "badge";
+          const statusLabel = stepAwaitingApproval ? "等待审批" :
+            browserOutcomeUnknown ? "待确认" :
+              stepStopped ? "用户停止" :
+                tool.status === "running" ? "执行中" :
+                  tool.status === "error" ? (tool.summary?.includes("已拒绝") ? "已拒绝" : "失败") :
+                    stepDispatchedOnly ? "已发出" :
+                      (isComputerUse || isWorkBrowser) ? "执行成功" : tool.riskLevel;
           const argPreview = isCall ? summarizeToolArgs(tool.args) : "";
           const filePath = isResult && tool.status === "done" && tool.ok !== false &&
             ["write_file", "patch_file", "office_export_spreadsheet", "office_export_word"].includes(tool.toolName) &&
@@ -505,6 +530,18 @@ export const TurnActivity = memo(function TurnActivity({
                 {number}
                 <span className={badgeClass}>{statusLabel}</span>
                 {isSubagentTool && <span className="badge sub">Subagent</span>}
+                {stepCap?.kind === "computer_use" && (
+                  <span className="badge cap-computer-use" title="CreaOne 电脑操作（经授权桌面窗口）">
+                    <MonitorSmartphone size={10} aria-hidden="true" />
+                    CreaOne 电脑操作
+                  </span>
+                )}
+                {stepCap?.kind === "work_browser" && (
+                  <span className="badge cap-work-browser" title="CreaOne 内置工作浏览器">
+                    <Globe size={10} aria-hidden="true" />
+                    CreaOne 工作浏览器
+                  </span>
+                )}
                 {stepCap?.kind === "mcp" && (
                   <span
                     className="badge cap-mcp"
@@ -518,6 +555,11 @@ export const TurnActivity = memo(function TurnActivity({
                   <span className="badge cap-skill" title="外部引擎 Skill 工具调用">
                     <Zap size={10} aria-hidden="true" />
                     {stepCap.badge}
+                  </span>
+                )}
+                {isExternalAgentTool && (
+                  <span className="badge cap-agent" title="外部 Agent 自身工具调用">
+                    Agent 工具
                   </span>
                 )}
                 {execution && (

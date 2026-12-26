@@ -359,7 +359,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer,
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['acknowledgeUpdateReady', 'cancelUpdateDownload', 'consumeUpdateRollback', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'getUpdateCheckResult', 'getUpdateState', 'getWorkbenchWindowState', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'notifyTest', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'onUpdateCheckResult', 'onUpdateState', 'onWorkbenchWindowState', 'openExternal', 'openUpdatePackage', 'pickDirectory', 'reportJank', 'reportRestoreDiag', 'revealStorageEntry', 'revokeExternalDeliverable', 'saveDiffAs', 'saveTaskHistory', 'saveVersionAs', 'selectExternalDeliverable', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'setWindowTheme', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['acknowledgeUpdateReady', 'cancelUpdateDownload', 'consumeUpdateRollback', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'getUpdateCheckResult', 'getUpdateState', 'getWorkbenchWindowState', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'notifyTest', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'onUpdateCheckResult', 'onUpdateState', 'onWorkbenchWindowState', 'openDesktopPermissionSettings', 'openExternal', 'openUpdatePackage', 'pickDirectory', 'reportJank', 'reportRestoreDiag', 'revealStorageEntry', 'revokeExternalDeliverable', 'saveDiffAs', 'saveTaskHistory', 'saveVersionAs', 'selectExternalDeliverable', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'setWindowTheme', 'windowControl']);
   assert.deepEqual(bridge.diagnoseProcesses(), ['creaone:diagnose-processes']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
@@ -388,6 +388,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
     ['creaone:notify-approval', { sessionId: 's1', approvalId: 'a1' }]);
   assert.deepEqual(bridge.notifyStorage(), ['creaone:notify-storage']);
   assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);
+  assert.deepEqual(bridge.openDesktopPermissionSettings('accessibility'), ['creaone:open-desktop-permission-settings', 'accessibility']);
   assert.deepEqual(bridge.setGlobalShortcut('Control+Shift+K'), ['creaone:shortcut', 'Control+Shift+K']);
   // 应用内更新：下载、取消与安装各自走独立通道。
   assert.deepEqual(bridge.downloadUpdate({ url: 'https://example.test/CreaOne.exe', fileName: 'CreaOne.exe' }),

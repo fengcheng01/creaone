@@ -1,20 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import {
   COMPUTER_USE_LIMITS, classifyDesktopAction, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
-  isDesktopSensitiveApp, isDesktopSensitiveElement,
+  isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionReceipt,
   type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo, type DesktopElementSelector,
   type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
-  type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
+  type DesktopPermissionKey, type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
   type DesktopWaitResult, type DesktopWindowIdentity, type DesktopActResult,
   type DesktopFindResult, type DesktopScreenshotResult, type DesktopLocateResult,
 } from '../../../common/computer-use.ts';
 import type {
   ActDesktopInput, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionStepInput, DesktopDriverEvent,
-  DesktopDriverInfo, DesktopHostBridge, DesktopPublicState, DesktopScopeInput, DesktopWaitConditionInput,
+  DesktopDriverInfo, DesktopHostBridge, DesktopHostStatus, DesktopPermissionRefreshResult, DesktopPublicState, DesktopScopeInput, DesktopWaitConditionInput,
   FindDesktopInput, LocateDesktopInput, ObserveDesktopInput, Publish, ReadDesktopInput, ScreenshotDesktopInput,
   WaitDesktopInput,
 } from '../../shared/contract.ts';
+import { buildComputerUseGuidance } from '../../tools/desktop-tools.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { OperationDenials } from '../../runtime/worker-approval.ts';
 import { operationFingerprint } from '../../runtime/autonomous-collaboration.ts';
@@ -34,17 +35,18 @@ import {
 import type { BuiltElement, BuiltObservation, PathKey } from './observations.ts';
 import {
   DESKTOP_RPC_METHODS, wireActResultSchema, wireCaptureResultSchema, wireObserveResultSchema, wirePermissionsResultSchema,
-  wireReadResultSchema, wireScrollResultSchema, wireStopResultSchema, wireTargetListResultSchema, wireVerifyWindowResultSchema,
-  wireWaitResultSchema,
+  wirePingResultSchema, wireReadResultSchema, wireScrollResultSchema, wireStopResultSchema, wireTargetListResultSchema,
+  wireVerifyWindowResultSchema, wireWaitResultSchema,
 } from './protocol.ts';
 import type { WireElement, WireReadResult } from './protocol.ts';
 import { mergeReadPage, newReadState, readCompleteness } from './reader.ts';
 import type { ReadMergeState } from './reader.ts';
 import { DesktopSessionLock } from './session-lock.ts';
 import {
-  DesktopTargetRegistry, bindingCovers, bindingExpired, grantExpiry, newBindingId, sameWindow, scopeKey,
+  DesktopTargetRegistry, bindingCovers, bindingExpired, grantExpired, grantExpiry, newBindingId, sameWindow, scopeKey,
+  sessionGrantExpiry,
 } from './window-binding.ts';
-import type { DesktopBinding } from './window-binding.ts';
+import type { DesktopBinding, DesktopSessionGrant } from './window-binding.ts';
 import { VisionLocator } from './vision-locator.ts';
 import type { VisionModelResolver } from './vision-locator.ts';
 
@@ -95,12 +97,17 @@ interface SessionContext {
   sessionId: string;
   queue: Promise<unknown>;
   binding?: DesktopBinding;
+  /** 用户显式允许的当前会话单目标常规操作授权（仅 background 模式）。 */
+  sessionGrant?: DesktopSessionGrant;
+  /** 本轮已由用户停止或急停的轮次 ID，阻止同一轮次继续重启桌面操作。 */
+  stoppedTurnIds: Set<string>;
   allocator: ElementIdAllocator;
   base?: { built: BuiltObservation; observation: DesktopObservation };
   latest?: { built: BuiltObservation; observation: DesktopObservation };
   revision: number;
   phase: Phase;
   blocking: Blocking;
+  missingPermission: DesktopPermissionKey | null;
   error: string | null;
   handoff?: Handoff;
   approvalAbort: AbortController;
@@ -218,6 +225,7 @@ export class DesktopControlManager {
   private readonly telemetry = new ComputerUseTelemetry();
   private readonly unsubscribe?: () => void;
   private driver?: DesktopDriverInfo;
+  private lastPermissions: DesktopHostStatus['permissions'] | null = null;
   private helperRunning = false;
   private closing = false;
 
@@ -281,13 +289,43 @@ export class DesktopControlManager {
 
   // ---------- 上下文、事件与审计 ----------
 
+  /** 生成给内置 Agent 与外部引擎共用的实时能力提示；绝不触发 helper 启动。 */
+  promptGuidance(sessionId?: string): string {
+    const context = sessionId ? this.contexts.get(sessionId) : undefined;
+    const activeBinding = this.lock.phaseState === 'active' ? context?.binding : undefined;
+    const sessionGrant = activeBinding ? undefined : this.validSessionGrant(context);
+    const binding = activeBinding
+      ? {
+          appName: activeBinding.identity.appName,
+          title: activeBinding.identity.title,
+          windowBindingId: activeBinding.windowBindingId,
+          capabilities: activeBinding.capabilities,
+        }
+      : sessionGrant
+        ? {
+            appName: sessionGrant.identity.appName,
+            title: sessionGrant.identity.title,
+            windowBindingId: sessionGrant.windowBindingId,
+            capabilities: sessionGrant.capabilities,
+          }
+        : null;
+    return buildComputerUseGuidance({
+      supported: Boolean(this.bridge),
+      enabled: this.config().enabled,
+      quarantined: this.lock.quarantined,
+      tools: this.registeredTools(),
+      binding,
+      permissions: this.lastPermissions,
+    });
+  }
+
   private context(id: string): SessionContext {
     this.store.session(id);
     let context = this.contexts.get(id);
     if (!context) {
       context = {
-        sessionId: id, queue: Promise.resolve(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
-        blocking: 'not_bound', error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
+        sessionId: id, queue: Promise.resolve(), stoppedTurnIds: new Set(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
+        blocking: 'not_bound', missingPermission: null, error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
         actions: 0,
       };
       this.contexts.set(id, context);
@@ -321,29 +359,70 @@ export class DesktopControlManager {
     }
   }
 
+  /** 仅记录最近 16 个已停止的轮次 ID，防止同轮停止后 Agent 再次调用桌面工具绕过。 */
+  private markTurnStopped(context: SessionContext, turnId?: string): void {
+    if (!turnId) return;
+    context.stoppedTurnIds.add(turnId);
+    while (context.stoppedTurnIds.size > 16) {
+      context.stoppedTurnIds.delete(context.stoppedTurnIds.values().next().value!);
+    }
+  }
+
+  /** 判断当前会话的跨轮授权是否仍然有效（未过期、驱动代次未变、未隔离）。 */
+  private validSessionGrant(context: SessionContext | undefined): DesktopSessionGrant | undefined {
+    const grant = context?.sessionGrant;
+    if (!grant || this.lock.quarantined) return undefined;
+    if (grantExpired(grant.expiresAt)) {
+      context!.sessionGrant = undefined;
+      return undefined;
+    }
+    if (this.driver && grant.driverGeneration !== this.driver.driverGeneration) {
+      context!.sessionGrant = undefined;
+      return undefined;
+    }
+    return grant;
+  }
+
   publicState(sessionId: string): DesktopPublicState {
     const context = this.contexts.get(sessionId);
-    // 停机或隔离期间绑定不可用，对外不展示为有效授权。
-    const binding = this.lock.phaseState === 'active' ? context?.binding : undefined;
-    const occupied = this.lock.occupiedBy(sessionId, context?.binding?.turnId ?? '');
+    // 停机或隔离期间绑定不可用，对外不展示为有效授权；无本轮租约但仍有有效会话授权时展示简洁已授权状态。
+    const activeBinding = this.lock.phaseState === 'active' ? context?.binding : undefined;
+    const sessionGrant = activeBinding ? undefined : this.validSessionGrant(context);
+    const occupied = this.lock.occupiedBy(sessionId, activeBinding?.turnId ?? context?.binding?.turnId ?? '');
     const stage = this.config().stage;
+    const visibleBinding = activeBinding
+      ? {
+          windowBindingId: activeBinding.windowBindingId, appName: activeBinding.identity.appName,
+          title: activeBinding.identity.title, appId: activeBinding.identity.appId, mode: activeBinding.mode,
+          capabilities: [...activeBinding.capabilities], grantedAt: activeBinding.grantedAt,
+          expiresAt: activeBinding.expiresAt, grantScope: activeBinding.grantScope,
+        }
+      : sessionGrant
+        ? {
+            windowBindingId: sessionGrant.windowBindingId, appName: sessionGrant.identity.appName,
+            title: sessionGrant.identity.title, appId: sessionGrant.identity.appId, mode: sessionGrant.mode,
+            capabilities: [...sessionGrant.capabilities], grantedAt: sessionGrant.grantedAt,
+            expiresAt: sessionGrant.expiresAt, grantScope: 'session' as const,
+          }
+        : null;
     return {
       sessionId,
       supported: Boolean(this.bridge),
       enabled: this.config().enabled,
       stage,
-      binding: binding ? {
-        windowBindingId: binding.windowBindingId, appName: binding.identity.appName, title: binding.identity.title,
-        appId: binding.identity.appId, mode: binding.mode, capabilities: [...binding.capabilities],
-        grantedAt: binding.grantedAt, expiresAt: binding.expiresAt,
-      } : null,
+      binding: visibleBinding,
       leaseBusy: Boolean(occupied),
       handoffRequired: Boolean(context?.handoff),
       handoffReason: context?.handoff?.reason ?? null,
       actionPhase: context?.phase ?? (this.lock.quarantined ? 'quarantined' : 'idle'),
       blockingReason: this.lock.quarantined ? 'lease_quarantined'
-        : occupied ? 'busy' : context?.handoff ? 'handoff_pending' : context?.blocking ?? 'not_bound',
+        : occupied ? 'busy' : context?.handoff ? 'handoff_pending'
+          : activeBinding ? context?.blocking ?? null
+            : sessionGrant ? null : context?.blocking ?? 'not_bound',
       driverGeneration: this.driver?.driverGeneration ?? 0,
+      platform: this.platform,
+      missingPermission: context?.missingPermission ?? null,
+      permissions: this.lastPermissions,
       error: context?.error ?? null,
       updatedAt: new Date().toISOString(),
     };
@@ -394,8 +473,9 @@ export class DesktopControlManager {
 
   private onGeneration(info: DesktopDriverInfo): void {
     this.driver = info;
-    // 旧观察、读取快照与截图帧全部失效；不篡改已有绑定的驱动代次，重新握手后旧绑定必须重新确认。
+    // 旧观察、读取快照、截图帧与跨轮会话授权全部失效；重新握手后必须重新确认。
     for (const context of this.contexts.values()) {
+      context.sessionGrant = undefined;
       context.latest = undefined;
       context.base = undefined;
       context.reads.clear();
@@ -404,8 +484,16 @@ export class DesktopControlManager {
   }
 
   private handleDriverEvent(event: DesktopDriverEvent & { driverGeneration: number; at: string }): void {
+    if (event.type === 'permission_changed') {
+      this.lastPermissions = event.permissions;
+      return;
+    }
     if (event.type === 'driver_stopped') {
       this.helperRunning = false;
+      this.lastPermissions = null;
+      for (const context of this.contexts.values()) {
+        context.sessionGrant = undefined;
+      }
       if (this.lock.phaseState === 'active') this.lock.beginStop();
       // 有在途动作时崩溃，无法确认输入是否已经生效：保持隔离，不伪造释放。
       this.settleBarrier(event.reason !== 'crashed' || this.lock.inFlightCount === 0);
@@ -413,11 +501,22 @@ export class DesktopControlManager {
     }
     const holder = this.lock.current;
     const context = holder ? this.contexts.get(holder.sessionId) : undefined;
+    if (event.type === 'window_closed') {
+      for (const item of this.contexts.values()) {
+        const g = item.sessionGrant;
+        if (g && g.identity.pid === event.window?.pid && g.identity.nativeWindowId === event.window.nativeWindowId) {
+          item.sessionGrant = undefined;
+        }
+      }
+    }
     if (!context?.binding) return;
     if (event.type === 'window_closed' && context.binding.identity.pid === event.window?.pid &&
         context.binding.identity.nativeWindowId === event.window.nativeWindowId) {
+      context.sessionGrant = undefined;
       void this.releaseLease(context, 'target_changed', '目标窗口已关闭，后续动作没有发出');
     } else if (event.type === 'emergency_stop' || (event.type === 'user_input' && context.binding.mode === 'drive')) {
+      context.sessionGrant = undefined;
+      this.markTurnStopped(context, context.binding.turnId);
       void this.releaseLease(context, 'user_took_over', '检测到用户接管，已停止后续动作');
     } else if (event.type === 'blocked_by_dialog') {
       context.latest = undefined;
@@ -495,7 +594,8 @@ export class DesktopControlManager {
   }
 
   /** 释放某个会话的租约：冻结派发、取消待审批，等待 helper 确认后才能释放。 */
-  private async releaseLease(context: SessionContext, reason: Blocking, message: string): Promise<void> {
+  private async releaseLease(context: SessionContext, reason: Blocking, message: string, clearSessionGrant = true): Promise<void> {
+    if (clearSessionGrant) context.sessionGrant = undefined;
     this.interruptSession(context);
     const alreadyStopping = this.lock.phaseState === 'stopping' &&
       this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '');
@@ -504,6 +604,47 @@ export class DesktopControlManager {
       return;
     }
     this.setPhase(context, 'stopping', reason, message || null);
+    await this.barrier();
+  }
+
+  /**
+   * 轮次结束时仅释放本轮租约而保留常规会话授权：
+   * 先通过 ping 确认 helper 在途动作归零，再释放全局租约且不关闭 helper，避免驱动代次递增导致下一轮重复审批。
+   * 任一步确认失败时降级为完整停机屏障并撤销会话授权。
+   */
+  private async releaseTurnKeepingSessionGrant(context: SessionContext, turnId: string): Promise<void> {
+    const canKeep = Boolean(
+      context.binding?.turnId === turnId &&
+      context.binding.grantScope === 'session' &&
+      context.binding.mode === 'background' &&
+      !context.stoppedTurnIds.has(turnId) &&
+      this.validSessionGrant(context) &&
+      this.helperRunning &&
+      this.bridge &&
+      this.lock.inFlightCount === 0,
+    );
+    if (!canKeep) {
+      await this.releaseLease(context, 'not_bound', '', true);
+      return;
+    }
+    this.interruptSession(context);
+    try {
+      const ping = wirePingResultSchema.parse(
+        await this.call(DESKTOP_RPC_METHODS.ping, {}, { timeoutMs: 3000 }));
+      if (ping.inFlight === 0 && this.lock.inFlightCount === 0 && this.lock.phaseState === 'stopping') {
+        this.lock.confirmStop();
+        context.binding = undefined;
+        context.latest = undefined;
+        context.base = undefined;
+        context.reads.clear();
+        this.frames.releaseSession(context.sessionId);
+        this.setPhase(context, 'idle', null);
+        return;
+      }
+    } catch {
+      // ping 失败无法确认状态：降级完整停机屏障并撤销会话授权。
+    }
+    context.sessionGrant = undefined;
     await this.barrier();
   }
 
@@ -518,11 +659,18 @@ export class DesktopControlManager {
       if (hasPending || hasHandoff) this.interruptSession(context);
       return Promise.resolve();
     }
-    // 先同步中止待审批并冻结派发，再排入队列等待停机屏障收尾。
+    const keepGrant = Boolean(
+      context.binding?.grantScope === 'session' &&
+      context.binding.mode === 'background' &&
+      !context.stoppedTurnIds.has(turnId) &&
+      this.validSessionGrant(context),
+    );
+    // 先同步中止待审批并冻结派发，再排入队列等待确认收尾。
     this.interruptSession(context);
     return this.run(sessionId, async current => {
       if (current.binding?.turnId !== turnId) return;
-      await this.releaseLease(current, 'not_bound', '');
+      if (keepGrant) await this.releaseTurnKeepingSessionGrant(current, turnId);
+      else await this.releaseLease(current, 'not_bound', '', false);
     }).catch(() => {});
   }
 
@@ -530,33 +678,67 @@ export class DesktopControlManager {
   releaseSession(sessionId: string): Promise<void> {
     const context = this.contexts.get(sessionId);
     if (!context) return Promise.resolve();
+    context.sessionGrant = undefined;
     this.interruptSession(context);
     return this.run(sessionId, async current => {
-      await this.releaseLease(current, 'not_bound', '');
+      await this.releaseLease(current, 'not_bound', '', true);
     }).then(() => {
       this.contexts.delete(sessionId);
       this.frames.releaseSession(sessionId);
     }).catch(() => { this.contexts.delete(sessionId); });
   }
 
-  /** 用户主动停止当前电脑操作：立即中断待审批并冻结派发，再进入停机屏障，不关闭用户的应用。 */
+  /** 用户主动撤销单会话的电脑操作授权：清空会话授权并停止当前交互。 */
+  revokeSession(sessionId: string): Promise<DesktopPublicState> {
+    const context = this.contexts.get(sessionId);
+    if (!context) return Promise.resolve(this.publicState(sessionId));
+    context.sessionGrant = undefined;
+    this.markTurnStopped(context, context.binding?.turnId);
+    this.markTurnStopped(context, context.pendingApprovalTurnId);
+    this.markTurnStopped(context, context.handoff?.turnId);
+    this.interruptSession(context);
+    return this.run(sessionId, async current => {
+      current.sessionGrant = undefined;
+      if (this.lock.ownedBy(current.sessionId, current.binding?.turnId ?? '')) {
+        await this.releaseLease(current, 'not_authorized', '已撤销本会话的电脑操作授权', true);
+      } else {
+        current.binding = undefined;
+        current.latest = undefined;
+        current.base = undefined;
+        current.reads.clear();
+        this.frames.releaseSession(current.sessionId);
+        this.setPhase(current, 'idle', 'not_bound');
+      }
+      return this.publicState(sessionId);
+    });
+  }
+
+  /** 用户主动停止当前电脑操作：立即中断待审批并冻结派发，撤销会话授权，不关闭用户的应用。 */
   stop(scope: DesktopScope, reason?: string): Promise<DesktopPublicState> {
     this.guard(scope);
     const context = this.contexts.get(scope.sessionId);
-    if (context) this.interruptSession(context);
+    if (context) {
+      context.sessionGrant = undefined;
+      this.markTurnStopped(context, scope.turnId);
+      this.interruptSession(context);
+    }
     return this.run(scope.sessionId, async current => {
-      await this.releaseLease(current, 'not_bound', reason ? '用户已停止电脑操作' : '');
+      await this.releaseLease(current, 'not_bound', reason ? '用户已停止电脑操作' : '', true);
       return this.publicState(scope.sessionId);
     });
   }
 
-  /** 设置页按会话停止：立即中断待审批并停掉该会话操作；这是用户的直接操作，不需要轮次身份。 */
+  /** 设置页或状态条按会话停止：立即中断待审批并停掉该会话操作；这是用户的直接操作，不需要轮次身份。 */
   stopSession(sessionId: string, reason: string): Promise<DesktopPublicState> {
     const context = this.contexts.get(sessionId);
     if (!context) return Promise.resolve(this.publicState(sessionId));
+    context.sessionGrant = undefined;
+    this.markTurnStopped(context, context.binding?.turnId);
+    this.markTurnStopped(context, context.pendingApprovalTurnId);
+    this.markTurnStopped(context, context.handoff?.turnId);
     this.interruptSession(context);
     return this.run(sessionId, async current => {
-      await this.releaseLease(current, 'not_bound', reason);
+      await this.releaseLease(current, 'not_bound', reason, true);
       return this.publicState(sessionId);
     });
   }
@@ -566,16 +748,21 @@ export class DesktopControlManager {
     let stopped = 0;
     const targets: SessionContext[] = [];
     for (const context of [...this.contexts.values()]) {
+      const hasGrant = Boolean(context.sessionGrant);
       const hasPending = Boolean(context.pendingApprovalTurnId || context.handoff);
       const hasLease = this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '');
-      if (hasPending || hasLease) {
+      if (hasGrant || hasPending || hasLease) {
+        context.sessionGrant = undefined;
+        this.markTurnStopped(context, context.binding?.turnId);
+        this.markTurnStopped(context, context.pendingApprovalTurnId);
+        this.markTurnStopped(context, context.handoff?.turnId);
         this.interruptSession(context);
         targets.push(context);
       }
     }
     for (const context of targets) {
       if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
-        await this.releaseLease(context, 'not_bound', reason).catch(() => {});
+        await this.releaseLease(context, 'not_bound', reason, true).catch(() => {});
       }
       stopped += 1;
     }
@@ -609,6 +796,7 @@ export class DesktopControlManager {
       if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
         await this.releaseLease(context, 'not_authorized', '授权已被清除').catch(() => {});
       }
+      context.sessionGrant = undefined;
       context.binding = undefined;
       context.latest = undefined;
       context.base = undefined;
@@ -623,6 +811,7 @@ export class DesktopControlManager {
   private async shutdownHelper(): Promise<void> {
     if (!this.bridge || !this.helperRunning) return;
     this.helperRunning = false;
+    this.lastPermissions = null;
     try { await this.bridge.stop(); } catch { /* 崩溃的 helper 由驱动层负责清理 */ }
   }
 
@@ -652,7 +841,11 @@ export class DesktopControlManager {
     scope.signal.throwIfAborted();
     if (!scope.active()) throw desktopError('not_authorized', '当前轮次已结束或不再是活跃的用户会话');
     if (!this.config().enabled) throw desktopError('disabled');
-    return this.context(scope.sessionId);
+    const context = this.context(scope.sessionId);
+    if (context.stoppedTurnIds.has(scope.turnId)) {
+      throw desktopError('cancelled', '本轮电脑操作已停止，不再继续执行；如需继续请在新一轮对话中重新指示');
+    }
+    return context;
   }
 
   private assertReady(scope: DesktopScope, context: SessionContext): DesktopBinding {
@@ -670,36 +863,52 @@ export class DesktopControlManager {
   }
 
   private async approve(scope: DesktopScope, context: SessionContext, request: {
-    toolName: GateToolName; commandOrPath: string; title: string; detail: string; guardrailReason: string;
-  }): Promise<void> {
+    toolName: GateToolName; commandOrPath: string; title: string; detail: string;
+    guardrailReason?: string; riskLevel?: 'L2' | 'L3'; allowSession?: boolean; sessionGrantLabel?: string;
+    targetIdentity?: DesktopWindowIdentity;
+  }): Promise<'allow_once' | 'allow_session'> {
     const session = this.store.session(scope.sessionId);
     const fingerprint = operationFingerprint(request.toolName, request.commandOrPath);
-    if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) throw desktopError('approval_denied');
+    const targetFingerprint = request.targetIdentity
+      ? operationFingerprint('desktop_target', `${request.targetIdentity.appId}:${request.targetIdentity.nativeWindowId}`)
+      : undefined;
+    if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint) ||
+        (targetFingerprint && this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, targetFingerprint))) {
+      throw desktopError('approval_denied');
+    }
     const approvalSignal = context.approvalAbort.signal;
     const signal = AbortSignal.any([scope.signal, approvalSignal]);
     context.pendingApprovalTurnId = scope.turnId;
-    const waiting = this.gate.wait({
+    const riskLevel = request.riskLevel ?? 'L3';
+    const allowSession = riskLevel === 'L2' && request.allowSession === true;
+    const waiting = this.gate.waitDecision({
       sessionId: session.id, turnId: scope.turnId, workspaceId: session.workspaceId,
-      callId: randomUUID(), toolName: request.toolName, riskLevel: 'L3', commandOrPath: request.commandOrPath,
-      // 桌面授权不受完整访问模式影响：首次绑定、扩大范围与有后果的动作一律强确认，只能本次放行。
-      permissionMode: 'standard', requireApproval: true, guardrail: 'force_confirm', allowSession: false,
-      guardrailReason: request.guardrailReason,
+      callId: randomUUID(), toolName: request.toolName, riskLevel, commandOrPath: request.commandOrPath,
+      // 桌面授权始终不受完整访问模式自动放行；仅常规 background 绑定可由用户选择「当前会话允许常规操作」。
+      permissionMode: 'standard', requireApproval: true,
+      guardrail: allowSession ? 'none' : 'force_confirm', allowSession,
+      ...(allowSession && request.sessionGrantLabel ? { sessionGrantLabel: request.sessionGrantLabel } : {}),
+      ...(request.guardrailReason ? { guardrailReason: request.guardrailReason } : {}),
       approvalTitle: request.title, approvalDetail: request.detail,
     }, signal, { rejectOnTimeout: true });
     // 审批卡确实弹出过（而不是被自动放行）且用户拒绝时，登记到同轮拒绝事实。
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
-    let approved: boolean;
+    let decision: 'allow_once' | 'allow_session' | 'reject';
     try {
-      approved = await waiting;
+      decision = await waiting;
     } catch (error) {
       if (approvalSignal.aborted || scope.signal.aborted) throw desktopError('cancelled');
       throw error;
     } finally {
       if (context.pendingApprovalTurnId === scope.turnId) context.pendingApprovalTurnId = undefined;
     }
-    if (shown && !approved) this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, fingerprint);
-    if (!approved) throw desktopError('approval_denied');
+    if (shown && decision === 'reject') {
+      this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, fingerprint);
+      if (targetFingerprint) this.denials?.noteDeniedOperation(scope.sessionId, scope.turnId, targetFingerprint);
+    }
+    if (decision === 'reject') throw desktopError('approval_denied');
     scope.signal.throwIfAborted();
+    return decision;
   }
 
   /** 翻页是单独的界面状态变更：每次翻页都走 PermissionGate 强确认，不进入会话级放行。 */
@@ -745,19 +954,24 @@ export class DesktopControlManager {
   }
 
   /**
-   * 绑定或扩大绑定。首次绑定与扩大范围都走 PermissionGate 强确认；批准后重新核验窗口身份才签发租约。
-   * 同轮同一范围内的有效绑定直接复用，不重复弹窗。
+   * 绑定或扩大绑定。首次绑定与扩大范围都走 PermissionGate：
+   * - 常规 background 绑定可由用户选择「仅本次」或「当前会话允许常规操作」；
+   * - 同一会话、同一窗口、同一范围内且驱动代次未变、未过期的会话授权可跨轮免重复弹卡；
+   * - drive 真实键鼠、扩大范围、切换目标、窗口变化、驱动重启或撤销后必须重新验证授权。
    */
   private async bind(scope: DesktopScope, context: SessionContext, input: {
     windowBindingId?: string; targetRef?: string; requested?: DesktopScopeInput; needs: readonly DesktopCapability[];
     toolName: GateToolName; signal: AbortSignal;
   }): Promise<DesktopBinding> {
     const existing = context.binding;
-    if (input.windowBindingId !== undefined && existing?.windowBindingId !== input.windowBindingId) {
+    const savedGrant = this.validSessionGrant(context);
+    if (input.windowBindingId !== undefined &&
+        existing?.windowBindingId !== input.windowBindingId &&
+        savedGrant?.windowBindingId !== input.windowBindingId) {
       throw desktopError('not_bound');
     }
     const requested = [...new Set([...(input.requested?.capabilities ?? []), ...input.needs, 'read' as const])];
-    const mode: DesktopMode = input.requested?.mode ?? existing?.mode ?? 'background';
+    const mode: DesktopMode = input.requested?.mode ?? existing?.mode ?? savedGrant?.mode ?? 'background';
     const sameTurn = Boolean(existing && existing.turnId === scope.turnId && existing.sessionId === scope.sessionId);
     const covered = sameTurn && !bindingExpired(existing!) &&
       requested.every(capability => existing!.capabilities.includes(capability)) && mode === existing!.mode;
@@ -775,20 +989,44 @@ export class DesktopControlManager {
     }
     let identity: DesktopWindowIdentity;
     let expansion = false;
+    let reusingSessionGrant = false;
     if (input.targetRef) {
       const record = this.targets.resolve(input.targetRef);
       if (!record) throw desktopError('target_not_found');
       identity = record.identity;
       if (isDesktopSensitiveApp(identity.appId)) throw desktopError('sensitive_target');
-      if (existing && sameWindow(existing.identity, identity) && sameTurn) expansion = true;
+      if (existing && sameWindow(existing.identity, identity) && sameTurn) {
+        expansion = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+      } else if (savedGrant && sameWindow(savedGrant.identity, identity)) {
+        const coveredByGrant = mode === savedGrant.mode &&
+          requested.every(capability => savedGrant.capabilities.includes(capability));
+        if (coveredByGrant) reusingSessionGrant = true;
+        else expansion = true;
+      }
     } else if (existing && sameTurn) {
       identity = existing.identity;
       expansion = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+    } else if (savedGrant && (input.windowBindingId === undefined || input.windowBindingId === savedGrant.windowBindingId)) {
+      identity = savedGrant.identity;
+      const coveredByGrant = mode === savedGrant.mode &&
+        requested.every(capability => savedGrant.capabilities.includes(capability));
+      if (coveredByGrant) reusingSessionGrant = true;
+      else expansion = true;
     } else if (existing) {
-      // 授权绑定轮次：上一轮的绑定在新一轮必须重新确认。
+      // 仅本轮授权已随上一轮结束：在新一轮必须重新确认。
       throw desktopError('grant_expired');
     } else {
       throw desktopError('not_bound');
+    }
+    // 同轮工作浏览器操作被拒后，禁止改用真实桌面浏览器继续执行。
+    if (isDesktopBrowserApp(identity.appId) &&
+        this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, operationFingerprint('browser_denied', 'web'))) {
+      throw desktopError('approval_denied', '本轮网页操作已被用户拒绝，禁止改用真实桌面浏览器继续执行');
+    }
+    // 同轮已明确拒绝该窗口目标时，不再重复弹出审批卡。
+    const targetDeniedFp = operationFingerprint('desktop_target', `${identity.appId}:${identity.nativeWindowId}`);
+    if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, targetDeniedFp)) {
+      throw desktopError('approval_denied');
     }
     if (!atLeast(this.stage(), 'm2') && requested.includes('paginate')) {
       throw desktopError('capability_insufficient', '当前阶段未开放跨页读取');
@@ -799,37 +1037,115 @@ export class DesktopControlManager {
     const info = await this.ensureDriver(input.signal);
     const permissions = wirePermissionsResultSchema.parse(
       await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: input.signal }));
-    if (permissions.accessibility !== true) throw desktopError('permission_missing');
-    if (requested.includes('vision') && permissions.screenRecording !== true) throw desktopError('permission_missing');
-    if ((mode === 'drive' || requested.includes('coordinate')) && (!info.capabilities.inputGuard || permissions.inputObservation !== true)) {
-      throw desktopError('mode_not_granted', '无法可靠区分本组件输入与用户输入，禁止真实键鼠');
+    this.lastPermissions = permissions;
+    if (permissions.accessibility !== true) {
+      const message = '缺少系统「辅助功能」权限，无法读取或操作桌面窗口；请在系统设置中授权后重试';
+      context.missingPermission = 'accessibility';
+      this.setPhase(context, 'idle', 'permission_missing', message);
+      throw desktopError('permission_missing', message);
     }
-    await this.verifyWindow(identity, input.signal);
+    if (requested.includes('vision') && permissions.screenRecording !== true) {
+      const message = '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试';
+      context.missingPermission = 'screenRecording';
+      this.setPhase(context, 'idle', 'permission_missing', message);
+      throw desktopError('permission_missing', message);
+    }
+    if ((mode === 'drive' || requested.includes('coordinate')) && (!info.capabilities.inputGuard || permissions.inputObservation !== true)) {
+      const message = '缺少系统「输入监听」权限或输入守卫不可用，无法可靠区分用户输入，禁止真实键鼠';
+      if (permissions.inputObservation !== true) {
+        context.missingPermission = 'inputObservation';
+        this.setPhase(context, 'idle', 'permission_missing', message);
+      }
+      throw desktopError('mode_not_granted', message);
+    }
+    context.missingPermission = null;
+    // 复用会话授权前仍要重新核验窗口真实身份与驱动代次；不一致立即失效并拒绝。
+    try {
+      await this.verifyWindow(identity, input.signal);
+    } catch (error) {
+      if (reusingSessionGrant) context.sessionGrant = undefined;
+      throw error;
+    }
+    if (reusingSessionGrant && savedGrant && savedGrant.driverGeneration === info.driverGeneration && !grantExpired(savedGrant.expiresAt)) {
+      if (scope.signal.aborted || !scope.active()) throw desktopError('cancelled');
+      const holder = this.lock.acquire({
+        sessionId: scope.sessionId, turnId: scope.turnId,
+        windowBindingId: savedGrant.windowBindingId, appName: identity.appName,
+        title: identity.title.slice(0, 256), mode: savedGrant.mode,
+      });
+      if (!holder) throw desktopError(this.lock.quarantined ? 'lease_quarantined' : 'lease_busy');
+      context.binding = {
+        windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
+        capabilities: [...savedGrant.capabilities], mode: savedGrant.mode, grantScope: 'session',
+        grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
+        grantedAt: savedGrant.grantedAt, expiresAt: savedGrant.expiresAt,
+      };
+      context.latest = undefined;
+      context.base = undefined;
+      context.reads.clear();
+      this.frames.releaseBinding(context.binding.windowBindingId);
+      this.setPhase(context, 'idle', null);
+      return context.binding;
+    }
+    if (reusingSessionGrant) context.sessionGrant = undefined;
+    const isDrive = mode === 'drive' || requested.includes('coordinate');
+    const allowSession = !isDrive && mode === 'background';
+    const hasAct = requested.some(capability => capability === 'act' || capability === 'coordinate');
     const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
-    const target = `${identity.appName} · ${identity.title.slice(0, 120)}`;
-    await this.approve(scope, context, {
+    const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
+    const title = isDrive
+      ? '允许真实电脑操作（真实键鼠控制）？'
+      : expansion
+        ? '允许扩大该应用窗口的授权范围？'
+        : hasAct
+          ? '允许真实电脑操作：读取并操作该窗口？'
+          : '允许真实电脑操作：读取该应用窗口？';
+    const why = isDrive
+      ? '当前操作需要控制真实键鼠，仅对本次轮次有效。'
+      : '与隔离的「工作浏览器」不同，此请求将访问你的真实桌面应用窗口。';
+    const validity = allowSession
+      ? '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。'
+      : '本次授权仅对当前这一轮对话有效；有后果的操作每次仍需单独确认。';
+    const decision = await this.approve(scope, context, {
       toolName: input.toolName,
       commandOrPath: target,
-      title: requested.some(capability => capability === 'act' || capability === 'coordinate')
-        ? '允许 Agent 操作该应用窗口？' : '允许 Agent 读取该应用窗口？',
-      detail: (expansion ? `扩大「${identity.appName}」窗口的授权范围：` : `将在「${target}」上授予：`) + caps +
-        `。模式：${desktopModeLabels[mode]}。授权只对当前这一轮对话有效；有后果的操作每次仍需单独确认。`,
-      guardrailReason: expansion ? '扩大电脑操作授权范围，需要再次确认' : '首次绑定该应用窗口，需要确认应用、窗口与授权范围',
+      title,
+      detail: `${why}${expansion ? '扩大后的能力范围：' : '授权后可执行：'}${caps}。模式：${desktopModeLabels[mode]}。${validity}`,
+      riskLevel: allowSession ? 'L2' : 'L3',
+      allowSession,
+      ...(allowSession ? { sessionGrantLabel: '当前会话允许常规操作' } : {}),
+      ...(expansion ? { guardrailReason: '扩大电脑操作授权范围，需要再次确认' }
+        : isDrive ? { guardrailReason: '真实键鼠控制仅允许单次授权' } : {}),
+      targetIdentity: identity,
     });
     // 批准后、签发租约前再次核验身份：等待确认期间窗口可能已经关闭或被重建。
     await this.verifyWindow(identity, input.signal);
     if (scope.signal.aborted || !scope.active()) throw desktopError('cancelled');
+    const grantScope: 'turn' | 'session' = decision === 'allow_session' && allowSession ? 'session' : 'turn';
+    const reusedBindingId = existing && sameTurn ? existing.windowBindingId
+      : (savedGrant && sameWindow(savedGrant.identity, identity) ? savedGrant.windowBindingId : newBindingId());
     const holder = this.lock.acquire({
       sessionId: scope.sessionId, turnId: scope.turnId,
-      windowBindingId: existing && sameTurn ? existing.windowBindingId : newBindingId(), appName: identity.appName,
+      windowBindingId: reusedBindingId, appName: identity.appName,
       title: identity.title.slice(0, 256), mode,
     });
     if (!holder) throw desktopError(this.lock.quarantined ? 'lease_quarantined' : 'lease_busy');
+    const grantedAt = new Date().toISOString();
+    const expiresAt = grantScope === 'session' ? sessionGrantExpiry() : grantExpiry();
     context.binding = {
       windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
-      capabilities: requested, mode, grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
-      grantedAt: new Date().toISOString(), expiresAt: grantExpiry(),
+      capabilities: requested, mode, grantScope, grantEpoch: (existing?.grantEpoch ?? 0) + 1,
+      driverGeneration: info.driverGeneration, grantedAt, expiresAt,
     };
+    if (grantScope === 'session') {
+      context.sessionGrant = {
+        windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, identity,
+        capabilities: [...requested], mode, driverGeneration: info.driverGeneration, grantedAt, expiresAt,
+      };
+    } else if (savedGrant && !sameWindow(savedGrant.identity, identity)) {
+      // 用户对另一窗口选择「仅本次」时，清除旧窗口的会话授权，保持单目标边界清晰。
+      context.sessionGrant = undefined;
+    }
     context.latest = undefined;
     context.base = undefined;
     context.reads.clear();
@@ -1655,7 +1971,12 @@ export class DesktopControlManager {
           throw desktopError('vision_unavailable', '未选择任何图像去向，截图不会发送给任何模型');
         }
         const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: scope.signal }));
-        if (permissions.screenRecording !== true) throw desktopError('permission_missing');
+        this.lastPermissions = permissions;
+        if (permissions.screenRecording !== true) {
+          context.missingPermission = 'screenRecording';
+          this.setPhase(context, 'idle', 'permission_missing', '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试');
+          throw desktopError('permission_missing');
+        }
         // 视觉观察期：只在这一刻捕获目标窗口；语义模式从不走到这里。
         const captured = performance.now();
         const result = wireCaptureResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.capture, {
@@ -1781,7 +2102,9 @@ export class DesktopControlManager {
         appName: holder.appName, title: holder.title.slice(0, 256), since: holder.acquiredAt, phase: context.phase,
       } : null,
       quarantined: this.lock.quarantined,
-      activeBindingCount: [...this.contexts.values()].filter(item => item.binding).length,
+      activeBindingCount: [...this.contexts.values()].filter(
+        item => Boolean(item.binding || this.validSessionGrant(item)),
+      ).length,
       telemetry: this.telemetry.summary(),
       tools: this.registeredTools(),
       helperLog: this.bridge?.recentLog?.() ?? [],
@@ -1826,6 +2149,7 @@ export class DesktopControlManager {
       const permissionStarted = performance.now();
       const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}));
       result.durationMs.permissions = Math.round(performance.now() - permissionStarted);
+      this.lastPermissions = permissions;
       result.permissions = permissions;
       result.stage = 'targets';
       const targetStarted = performance.now();
@@ -1839,6 +2163,95 @@ export class DesktopControlManager {
       result.reason = failureReasonOf(error);
     }
     return finish();
+  }
+
+  /**
+   * 刷新系统权限并按需安全重启原生 helper：
+   * - 不重启整个 CreaOne 应用；
+   * - 未启用时不启动 helper；隔离或活跃租约期间禁止重启 helper；
+   * - 若先前被拦截的缺失权限已恢复，自动清除 blocking 状态并推送桌面状态更新。
+   */
+  async refreshPermissions(options: { restartHelper?: boolean; sessionId?: string } = {}): Promise<DesktopPermissionRefreshResult> {
+    const unknown: DesktopHostStatus['permissions'] = { accessibility: null, screenRecording: null, inputObservation: null };
+    if (!this.config().enabled) {
+      return {
+        view: await this.view(),
+        permissions: this.lastPermissions ?? unknown,
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: 'disabled',
+      };
+    }
+    if (!this.bridge) {
+      return {
+        view: await this.view(),
+        permissions: this.lastPermissions ?? unknown,
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: 'host_unavailable',
+      };
+    }
+    if (this.lock.quarantined) {
+      return {
+        view: await this.view(),
+        permissions: this.lastPermissions ?? unknown,
+        restarted: false,
+        restartNeeded: true,
+        restartBlockedReason: 'quarantined',
+      };
+    }
+    const statusBefore = await this.bridge.status();
+    if (!statusBefore.available) {
+      return {
+        view: await this.view(),
+        permissions: statusBefore.permissions ?? unknown,
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: 'host_unavailable',
+      };
+    }
+    const wasRunning = this.helperRunning || statusBefore.running;
+    let restarted = false;
+    let restartBlockedReason: DesktopPermissionRefreshResult['restartBlockedReason'] = null;
+    if (options.restartHelper) {
+      if (this.lock.phaseState === 'active' || this.lock.phaseState === 'stopping') {
+        restartBlockedReason = 'lease_active';
+      } else {
+        await this.shutdownHelper();
+        restarted = true;
+      }
+    }
+    let permissions: DesktopHostStatus['permissions'] = this.lastPermissions ?? unknown;
+    try {
+      await this.ensureDriver();
+      permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}));
+      this.lastPermissions = permissions;
+    } catch {
+      // helper 启动或查询失败时保留未知/旧值，不把失败误判为已授权。
+    }
+    const targets = options.sessionId
+      ? (this.contexts.has(options.sessionId) ? [this.contexts.get(options.sessionId)!] : [])
+      : [...this.contexts.values()];
+    for (const context of targets) {
+      const missing = context.missingPermission;
+      if (missing && permissions[missing] === true) {
+        context.missingPermission = null;
+        if (context.blocking === 'permission_missing' || context.phase === 'idle') {
+          this.setPhase(context, 'idle', context.binding ? null : 'not_bound', null);
+        }
+      }
+    }
+    const hasDenied = permissions.accessibility === false
+      || permissions.screenRecording === false
+      || permissions.inputObservation === false;
+    const restartNeeded = this.platform === 'darwin' && wasRunning && !restarted && hasDenied;
+    return {
+      view: await this.view(),
+      permissions,
+      restarted,
+      restartNeeded: restartNeeded || restartBlockedReason === 'lease_active',
+      restartBlockedReason,
+    };
   }
 
   /** 配置变化立即生效：关闭能力或收紧图像去向时撤销全部授权并停掉 helper。 */

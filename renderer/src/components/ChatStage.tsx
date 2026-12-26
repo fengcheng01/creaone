@@ -9,7 +9,7 @@ import { TaskReturn } from "./TaskCenter";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
+  Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MonitorSmartphone, MoreVertical, Paperclip,
   Plus, Quote, ShieldCheck, ShieldAlert, Square, Workflow, Wrench, X
 } from "lucide-react";
 import { apiClient } from "../api/client";
@@ -61,12 +61,14 @@ import { ToolGroupOptionsList } from "./ToolGroupPicker";
 import { toolGroupLabels } from "../utils/toolGroups";
 import {
   commitEngineModelSelection,
-  formatComposerModelLabel,
+  formatComposerModelParts,
   nextInputAfterSlashBack,
   nextInputAfterSlashPick,
   resolveSlashMenuState,
   type SwitchSessionHarnessOptions
 } from "../utils/harnessModelSelection";
+import { desktopPermissionMeta, formatDesktopGrantSummary } from "../utils/computerUse";
+import type { DesktopPermissionKey } from "../types/contract";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -362,6 +364,10 @@ export const ChatStage: React.FC = () => {
     desktopState,
     resolvingDesktopHandoff,
     resolveDesktopHandoff,
+    revokeDesktopGrant,
+    stopDesktopSession,
+    refreshDesktopPermissions,
+    continueAfterDesktopPermission,
     sessionTasks,
     taskProgress,
     chatFeed,
@@ -2137,6 +2143,78 @@ export const ChatStage: React.FC = () => {
     );
   };
 
+  const [permissionChecking, setPermissionChecking] = useState(false);
+  const [readyPermissionKey, setReadyPermissionKey] = useState<DesktopPermissionKey | null>(null);
+  const lastMissingPermissionRef = useRef<DesktopPermissionKey | null>(null);
+  const lastPermissionCheckRef = useRef(0);
+  const openedSystemPermissionRef = useRef(false);
+
+  const missingDesktopPermission = desktopState?.enabled && !desktopState.handoffRequired
+    ? (desktopState.missingPermission ?? (desktopState.blockingReason === "permission_missing" ? "accessibility" : null))
+    : null;
+
+  useEffect(() => {
+    if (missingDesktopPermission) {
+      lastMissingPermissionRef.current = missingDesktopPermission;
+      setReadyPermissionKey(null);
+      return;
+    }
+    const prev = lastMissingPermissionRef.current;
+    if (prev && desktopState?.permissions?.[prev] === true) {
+      setReadyPermissionKey(prev);
+      lastMissingPermissionRef.current = null;
+      openedSystemPermissionRef.current = false;
+    }
+  }, [missingDesktopPermission, desktopState?.permissions]);
+
+  const handleRecheckDesktopPermission = useCallback(async (restartHelper = true) => {
+    if (permissionChecking) return;
+    setPermissionChecking(true);
+    try {
+      const result = await refreshDesktopPermissions(restartHelper);
+      const target = lastMissingPermissionRef.current;
+      if (result && target && result.permissions[target] === true) {
+        setReadyPermissionKey(target);
+        lastMissingPermissionRef.current = null;
+        openedSystemPermissionRef.current = false;
+      }
+    } finally {
+      setPermissionChecking(false);
+    }
+  }, [permissionChecking, refreshDesktopPermissions]);
+
+  useEffect(() => {
+    if (!missingDesktopPermission) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastPermissionCheckRef.current < 1200) return;
+      lastPermissionCheckRef.current = now;
+      void handleRecheckDesktopPermission(openedSystemPermissionRef.current && desktopState?.platform === "darwin");
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onFocus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    const unsubscribeWindow = window.creaoneHost?.onWorkbenchWindowState?.(snapshot => {
+      if (snapshot.state === "visible") onFocus();
+    });
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribeWindow?.();
+    };
+  }, [missingDesktopPermission, desktopState?.platform, handleRecheckDesktopPermission]);
+
+  const handleOpenDesktopPermissionSettings = useCallback(async (pane: DesktopPermissionKey) => {
+    const opener = window.creaoneHost?.openDesktopPermissionSettings;
+    if (!opener) return;
+    const res = await opener(pane);
+    if (res.opened) {
+      openedSystemPermissionRef.current = true;
+    }
+  }, []);
+
   return (
     <TaskContext.Provider value={taskContext}>
     <main className={`main-stage ${welcome ? "welcome" : ""} ${boundBot ? "bot-chat" : ""}`}>
@@ -2424,6 +2502,105 @@ export const ChatStage: React.FC = () => {
             <ShieldAlert size={15} /> {pendingApprovals.length} 项操作等待确认 · 查看
           </button>
         )}
+        {(missingDesktopPermission || readyPermissionKey) && !desktopState?.handoffRequired && !loadingSessionData && (() => {
+          const isReady = !missingDesktopPermission && Boolean(readyPermissionKey);
+          const meta = desktopPermissionMeta(missingDesktopPermission ?? readyPermissionKey!);
+          const isMacDesktop = desktopState?.platform === "darwin";
+          return (
+            <div className={`desktop-permission-banner${isReady ? " is-ready" : ""}`} role={isReady ? "status" : "alert"} aria-live="polite">
+              <div className="desktop-permission-head">
+                <strong>
+                  {isReady
+                    ? `系统「${meta.label}」权限已就绪`
+                    : `需要系统「${meta.label}」权限`}
+                </strong>
+                {isReady && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    onClick={() => setReadyPermissionKey(null)}
+                  >
+                    关闭
+                  </button>
+                )}
+              </div>
+              <div>
+                {isReady
+                  ? "可以继续刚才的任务；真实操作仍会在对话中请你确认应用、窗口与范围。"
+                  : `${meta.purpose}。注意：授予系统权限不代表所有应用均已获准操作，后续仍须在对话中确认具体窗口。`}
+              </div>
+              <div className="desktop-permission-actions">
+                {isReady ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={isStreaming}
+                    onClick={() => {
+                      setReadyPermissionKey(null);
+                      void continueAfterDesktopPermission();
+                    }}
+                  >
+                    继续当前任务
+                  </button>
+                ) : (
+                  <>
+                    {isMacDesktop && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void handleOpenDesktopPermissionSettings(meta.key)}
+                      >
+                        前往授权
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={permissionChecking}
+                      onClick={() => void handleRecheckDesktopPermission(isMacDesktop)}
+                    >
+                      {permissionChecking ? "正在检测…" : "重新检测权限"}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+        {desktopState?.binding && !desktopState.handoffRequired && !loadingSessionData && (() => {
+          const summary = formatDesktopGrantSummary(desktopState.binding);
+          const running = desktopState.actionPhase === "observing" || desktopState.actionPhase === "reading" || desktopState.actionPhase === "dispatching";
+          return (
+            <div className="desktop-grant-bar" role="status" aria-live="polite">
+              <span className="desktop-grant-info">
+                <MonitorSmartphone size={13} aria-hidden="true" />
+                <strong>真实电脑操作已授权</strong>
+                <span className="desktop-grant-target" title={summary.target}>{summary.target}</span>
+                <span className="desktop-grant-meta">{summary.scope} · {summary.expiry}</span>
+              </span>
+              <span className="desktop-grant-actions">
+                {running && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={resolvingDesktopHandoff}
+                    onClick={() => void stopDesktopSession()}
+                  >
+                    停止
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={resolvingDesktopHandoff}
+                  onClick={() => void revokeDesktopGrant()}
+                >
+                  撤销授权
+                </button>
+              </span>
+            </div>
+          );
+        })()}
         <div className={`composer-box ${isDraggingFiles ? "dragging" : ""} ${polish.mode === "busy" ? "is-polishing" : ""} ${polish.appliedPulse ? "polish-applied" : ""}`}>
           {/* 润色浮动状态提示与无辅助模型确认浮层（锚定输入舱外部右上方，0px 高度变化） */}
           <div
@@ -3157,9 +3334,15 @@ export const ChatStage: React.FC = () => {
                   title={
                     activeHarness !== "creaone-native"
                       ? [
-                          `当前引擎：${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`,
-                          `模型：${selectedHarnessModelId || "默认模型"}`,
-                          selectedSharedConnection ? `连接：${selectedSharedConnection.name}` : "",
+                          ...formatComposerModelParts({
+                            engineLabel: `${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`,
+                            model: selectedSharedConnection
+                              ? (selectedHarnessModelId || "默认模型")
+                              : (selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"),
+                            modelId: selectedHarnessModelId || undefined,
+                            provider: selectedSharedConnection?.providerName,
+                            connection: selectedSharedConnection?.name,
+                          }).tooltipLines,
                           supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
                           currentModelContextResolution
                             ? formatContextWindowTooltip(currentModelContextResolution)
@@ -3169,9 +3352,14 @@ export const ChatStage: React.FC = () => {
                           .join("\n")
                       : selectedModelMeta
                         ? [
-                            `当前引擎：${activeHarnessMeta.name}`,
-                            `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})`,
-                            `供应商：${selectedModelMeta.providerName}`,
+                            ...formatComposerModelParts({
+                              engineLabel: activeHarnessMeta.name,
+                              model: selectedModelMeta.triggerLabel,
+                              modelId: selectedModelMeta.modelId,
+                              provider: selectedModelMeta.providerName,
+                              isRoutingGroup: selectedModelMeta.isRoutingGroup,
+                              isMagpie: selectedModelMeta.isMagpieProvider,
+                            }).tooltipLines,
                             supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
                             formatContextWindowTooltip(selectedModelMeta.contextResolution, {
                               offlineEstimated: selectedModelMeta.offlineEstimated
@@ -3203,8 +3391,25 @@ export const ChatStage: React.FC = () => {
                           : selectedSharedModelMissing
                             ? "共享模型不可用"
                             : selectedSharedConnection
-                              ? formatComposerModelLabel(selectedHarnessModelId || "默认模型", selectedSharedConnection.name)
-                              : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
+                              ? (() => {
+                                const parts = formatComposerModelParts({
+                                  model: selectedHarnessModelId || "默认模型",
+                                  provider: selectedSharedConnection.providerName,
+                                  connection: selectedSharedConnection.name,
+                                });
+                                return (
+                                  <>
+                                    <span className="model-trigger-model">{parts.modelText}</span>
+                                    {parts.providerText && (
+                                      <span className="model-trigger-provider">
+                                        <span className="model-trigger-provider-sep" aria-hidden="true"> · </span>
+                                        {parts.providerText}
+                                      </span>
+                                    )}
+                                  </>
+                                );
+                              })()
+                              : <span className="model-trigger-model">{selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}</span>}
                       </span>
                       <span className="model-trigger-ctx">
                         {formatContextWindowTag(
@@ -3214,7 +3419,25 @@ export const ChatStage: React.FC = () => {
                     </>
                   ) : selectedModelMeta ? (
                     <>
-                      <span className="model-trigger-name">{formatComposerModelLabel(selectedModelMeta.triggerLabel, selectedModelMeta.providerName)}</span>
+                      {(() => {
+                        const parts = formatComposerModelParts({
+                          model: selectedModelMeta.triggerLabel,
+                          provider: selectedModelMeta.providerName,
+                          isRoutingGroup: selectedModelMeta.isRoutingGroup,
+                          isMagpie: selectedModelMeta.isMagpieProvider,
+                        });
+                        return (
+                          <span className="model-trigger-name">
+                            <span className="model-trigger-model">{parts.modelText}</span>
+                            {parts.providerText && (
+                              <span className="model-trigger-provider">
+                                <span className="model-trigger-provider-sep" aria-hidden="true"> · </span>
+                                {parts.providerText}
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })()}
                       <span className="model-trigger-ctx">
                         {selectedModelMeta.contextWindowTag}
                         {selectedModelMeta.contextResolution.conflict ? " ⚠" : ""}

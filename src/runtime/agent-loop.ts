@@ -22,7 +22,7 @@ import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
-import { COMPUTER_USE_GUIDANCE, desktopTools } from '../tools/desktop-tools.ts';
+import { desktopTools } from '../tools/desktop-tools.ts';
 import type { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
@@ -40,7 +40,7 @@ import {
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
-import { workBrowserPreference } from './browser-preference.ts';
+import { defaultWorkBrowserGuidance, workBrowserPreference } from './browser-preference.ts';
 import type { AttachmentStore } from './attachments.ts';
 import {
   buildImageParts, buildPromptText, defaultAttachmentPrompt, normalizeAttachments, pathAttachment, unsupportedImagePrompt,
@@ -1445,12 +1445,14 @@ export class AgentLoop {
         : '';
     return [
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
-      depth === 0 && workBrowserPreference(session.preferWorkBrowser),
+      depth === 0 && (session.preferWorkBrowser
+        ? workBrowserPreference(true)
+        : defaultWorkBrowserGuidance(enabledPlugins.has('work-browser') && Boolean(this.browser?.get(session.id).supported))),
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
-      // 仅对主动用户轮次注入电脑操作指引：只读受限轮次与后台/定时守护 Bot 均不开放。
-      depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktop?.toolsAvailable() ? COMPUTER_USE_GUIDANCE : '',
+      // 仅对主动用户轮次注入实时电脑操作指引：只读受限轮次与后台/定时守护 Bot 均不开放；未启用时不含 desktop_* 工具名。
+      depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) ? (this.desktop?.promptGuidance(session.id) ?? '') : '',
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
@@ -1709,7 +1711,10 @@ export class AgentLoop {
             if (!approved) {
               if (dynamicRetry) this.lockDynamicProbes(worker?.taskId);
               // 人工拒绝登记为拒绝事实：同轮次内等价的审批请求（含 Worker 的）直接拒绝。
-              if (queued) denials?.noteDeniedOperation(session.id, turnId, fingerprint);
+              if (queued) {
+                denials?.noteDeniedOperation(session.id, turnId, fingerprint);
+                if (name.startsWith('browser_')) denials?.noteDeniedOperation(session.id, turnId, operationFingerprint('browser_denied', 'web'));
+              }
               throw new ApiError(40301, '用户拒绝了该操作');
             }
           }
@@ -1800,7 +1805,7 @@ export class AgentLoop {
             summary = error.guidance.reason;
             code = error.code;
           } else {
-            summary = signal.aborted ? '操作已中止' : apiError(error).message;
+            summary = signal.aborted ? '用户已停止' : apiError(error).message;
             if (!signal.aborted && error instanceof ApiError) code = error.code;
           }
         }
