@@ -26,6 +26,34 @@ export function isDesktopError(error: unknown): error is DesktopError {
   return error instanceof DesktopError;
 }
 
+/** 原生驱动拒绝请求时附带的协议错误码；见 protocol.ts 的 DESKTOP_RPC_ERROR。 */
+export function rpcErrorCode(error: unknown): number | undefined {
+  const code = (error as { rpcCode?: unknown } | null)?.rpcCode;
+  return typeof code === 'number' ? code : undefined;
+}
+
+/** helper 明确表示没有发出的协议错误码：即使请求已写给 helper，目标应用也没有收到任何输入。 */
+export function rpcRefused(error: unknown): boolean {
+  const code = rpcErrorCode(error);
+  return code === 4001 || code === 4003 || code === 4004 || code === -32602 || code === -32601;
+}
+
+/**
+ * 把 helper 的协议错误翻译成固定文案的 DesktopError；保留 written 与协议错误码，
+ * 供回执区分「已写出、结果未知」和「明确未发出」。helper 的原始消息不直接外泄。
+ */
+export function translateRpcError(error: unknown): unknown {
+  const code = rpcErrorCode(error);
+  if (code === undefined) return error;
+  const table: Record<number, DesktopErrorCode> = {
+    4001: 'target_changed', 4002: 'driver_unavailable', 4003: 'permission_missing', 4004: 'capability_insufficient',
+    5001: 'driver_unavailable', [-32602]: 'invalid_request', [-32601]: 'invalid_request',
+  };
+  return Object.assign(desktopError(table[code] ?? 'driver_unavailable'), {
+    written: (error as { written?: unknown } | null)?.written === true, rpcCode: code,
+  });
+}
+
 export function desktopErrorCode(error: unknown): DesktopErrorCode | undefined {
   return isDesktopError(error) ? error.desktopCode : undefined;
 }

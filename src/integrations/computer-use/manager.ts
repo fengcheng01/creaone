@@ -21,7 +21,7 @@ import { operationFingerprint } from '../../runtime/autonomous-collaboration.ts'
 import type { PermissionGate } from '../../runtime/permission-gate.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
-import { desktopError, failureReasonOf } from './errors.ts';
+import { desktopError, failureReasonOf, rpcRefused, translateRpcError } from './errors.ts';
 import { DesktopFrameStore } from './frame-handles.ts';
 import type { StoredFrame } from './frame-handles.ts';
 import { ComputerUseTelemetry } from './telemetry.ts';
@@ -441,10 +441,14 @@ export class DesktopControlManager {
 
   private async call<T>(method: string, params: unknown, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
     if (!this.bridge) throw desktopError('unsupported_platform');
-    return await this.bridge.request<T>(method, params, {
-      timeoutMs: options.timeoutMs ?? COMPUTER_USE_LIMITS.helper.requestTimeoutMs,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    try {
+      return await this.bridge.request<T>(method, params, {
+        timeoutMs: options.timeoutMs ?? COMPUTER_USE_LIMITS.helper.requestTimeoutMs,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      throw translateRpcError(error);
+    }
   }
 
   /** 释放某个会话的租约：冻结派发、取消待审批，等待 helper 确认后才能释放。 */
@@ -1182,12 +1186,14 @@ export class DesktopControlManager {
         elapsedMs: Math.round(performance.now() - started), at: new Date().toISOString(),
       });
     } catch (error) {
-      // 请求已经写给 helper 才失败：结果无法确认，按 unknown 处理，不自动重放。
+      // 请求已经写给 helper 才失败：结果无法确认，按 unknown 处理，不自动重放；
+      // helper 明确答复「没有发出」（目标变化、权限不足、不支持）时才算未派发。
       const written = requestWritten(error);
+      const unknown = written && !rpcRefused(error);
       return this.receiptFor(item, index, {
-        state: written ? 'unknown' : 'not_dispatched',
-        failureReason: written ? 'driver_unavailable' : failureReasonOf(error),
-        error: desktopError('driver_unavailable').message,
+        state: unknown ? 'unknown' : 'not_dispatched',
+        failureReason: unknown ? 'driver_unavailable' : failureReasonOf(error),
+        error: unknown ? desktopError('driver_unavailable').message : errorText(error),
         elapsedMs: Math.round(performance.now() - started), at: new Date().toISOString(),
       });
     } finally {

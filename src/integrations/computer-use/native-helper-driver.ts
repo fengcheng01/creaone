@@ -275,8 +275,9 @@ export class NativeHelperDriver {
     }
     this.pending.clear();
     if (!child) return;
+    // 正常停止、helper 空闲退出或处理完 session/stop 都以 0 退出：只有非零退出或被信号终止才算崩溃。
     this.options.onEvent({
-      type: 'driver_stopped', reason: this.stopping ? 'shutdown' : 'crashed',
+      type: 'driver_stopped', reason: this.stopping || child.exitCode === 0 ? 'shutdown' : 'crashed',
       driverGeneration: this.generation, at: new Date().toISOString(),
     });
   }
