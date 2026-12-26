@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopToolsForStage, isDesktopSensitiveApp,
+  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopToolsForStage, isDesktopSensitiveApp, isReversibleNavigationButton,
 } from '../common/computer-use.ts';
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
@@ -147,6 +147,7 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('click', 'button'), 'impactful');
   assert.equal(classifyDesktopAction('click', 'checkbox'), 'reversible');
   assert.equal(classifyDesktopAction('click', 'tab'), 'reversible');
+  assert.equal(classifyDesktopAction('click', 'tree_item'), 'reversible');
   assert.equal(classifyDesktopAction('click', undefined), 'impactful');
   assert.equal(classifyDesktopAction('set_value', 'text_field'), 'reversible');
   assert.equal(classifyDesktopAction('set_value', 'text_field', 'impactful'), 'impactful');
@@ -154,6 +155,19 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('press', undefined), 'impactful');
   assert.equal(classifyDesktopAction('click_point', undefined), 'impactful');
   assert.equal(classifyDesktopAction('scroll', 'scroll_area'), 'reversible');
+
+  // 无副作用纯导航按钮可复用目标级授权；保存/删除/导出/提交/未知按钮与模型降级一律保持高风险。
+  assert.equal(isReversibleNavigationButton('切换页面'), true);
+  assert.equal(isReversibleNavigationButton(' 下一页 '), true);
+  assert.equal(isReversibleNavigationButton('Next Page'), true);
+  assert.equal(isReversibleNavigationButton('保存'), false);
+  assert.equal(isReversibleNavigationButton('保存并切换页面'), false);
+  assert.equal(isReversibleNavigationButton('导出'), false);
+  assert.equal(isReversibleNavigationButton('删除'), false);
+  assert.equal(isReversibleNavigationButton('自定义按钮'), false);
+  assert.equal(classifyDesktopAction('click', 'button', undefined, { name: '切换页面' }), 'reversible');
+  assert.equal(classifyDesktopAction('click', 'button', 'impactful', { name: '切换页面' }), 'impactful');
+  assert.equal(classifyDesktopAction('click', 'button', 'reversible', { name: '保存' }), 'impactful');
 });
 
 test('视觉工具只在 m3 阶段进入工具清单，敏感应用始终拒绝绑定', () => {

@@ -1153,3 +1153,106 @@ test('全局授权统计与撤销：空闲会话授权计入 activeBindingCount�
     error => ['not_bound', 'grant_expired', 'lease_lost'].includes(code(error)),
   );
 });
+
+test('listTargets 返回窗口标题并支持 query 一次命中；安全导航复用授权而保存保留强确认；M2 微批自动带值观察',
+  { timeout: 25000 }, async t => {
+    const navApps = sampleDesktop();
+    navApps[0].windows[0].elements.push(
+      { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+      { path: [10], role: 'static_text', name: '状态', value: '已保存 0 次', enabled: true, actions: [] },
+    );
+    const rig = await createDesktopRig(t, { config: { stage: 'm2' }, bridge: { apps: navApps } });
+    const scope = userScope(rig.session.id);
+
+    const all = await rig.manager.listTargets(scope, {});
+    const notesApp = all.targets.find(item => item.appId === 'com.example.notes');
+    assert.equal(notesApp.windowTitle, '测试文稿 - Notes');
+    assert.equal(notesApp.windowCount, 1);
+
+    const hit = await rig.manager.listTargets(scope, { query: '测试文稿' });
+    assert.equal(hit.targets.length, 1);
+    assert.equal(hit.targets[0].windows[0].title, '测试文稿 - Notes');
+
+    const observing = rig.manager.observe(scope, {
+      targetRef: hit.targets[0].windows[0].targetRef,
+      scope: { capabilities: ['read', 'act'] },
+    });
+    const bindApproval = await rig.nextApproval();
+    rig.gate.resolve(bindApproval.approvalId, 'allow_session');
+    const obs = await observing;
+    const beforeApprovals = rig.approvals.length;
+
+    const autoSave = obs.elements.find(el => el.name === '自动保存');
+    const titleField = obs.elements.find(el => el.name === '标题');
+    const switchPage = obs.elements.find(el => el.name === '切换页面');
+    const saveBtn = obs.elements.find(el => el.name === '保存');
+
+    // M2 微批：[勾选, 改标题, 切换页面] 全部为可逆动作，不弹强确认且 observeAfter 自动带回最新输入框值。
+    const batch = await rig.manager.act(scope, {
+      windowBindingId: obs.windowBindingId,
+      observationId: obs.observationId,
+      observeAfter: true,
+      steps: [
+        { actionId: 's1', kind: 'click', elementId: autoSave.elementId, purpose: '勾选自动保存' },
+        { actionId: 's2', kind: 'set_value', elementId: titleField.elementId, value: '界面联调', purpose: '修改标题' },
+        { actionId: 's3', kind: 'click', elementId: switchPage.elementId, purpose: '切换页面' },
+      ],
+    });
+    assert.equal(batch.receipts.length, 3);
+    assert.equal(rig.approvals.length, beforeApprovals, '勾选/改标题/切换页面不应弹出额外强确认');
+    assert.equal(batch.observation.elements.find(el => el.name === '标题').value, '界面联调', '含 set_value 的 observeAfter 自动返回最新值');
+
+    // 混入「保存」必须拒绝整批。
+    await assert.rejects(
+      rig.manager.act(scope, {
+        windowBindingId: obs.windowBindingId,
+        observationId: batch.observation.observationId,
+        steps: [
+          { actionId: 'm1', kind: 'click', elementId: switchPage.elementId, purpose: '切换页面' },
+          { actionId: 'm2', kind: 'click', elementId: saveBtn.elementId, purpose: '点击保存' },
+        ],
+      }),
+      error => code(error) === 'action_blocked',
+    );
+
+    // 单独执行「保存」仍必须弹出 L3 强确认。
+    const saving = rig.manager.act(scope, {
+      windowBindingId: obs.windowBindingId,
+      observationId: batch.observation.observationId,
+      action: { actionId: 'save-1', kind: 'click', elementId: saveBtn.elementId, purpose: '点击保存' },
+    });
+    const saveApproval = await rig.nextApproval();
+    assert.equal(saveApproval.toolName, 'desktop_act');
+    assert.match(saveApproval.commandOrPath, /点击保存/u);
+    rig.gate.resolve(saveApproval.approvalId, 'allow_once');
+    await saving;
+  });
+
+test('desktop_read(text) 对无 TextPattern 的静态非敏感标签安全回退显示文本', { timeout: 20000 }, async t => {
+  const apps = sampleDesktop();
+  apps[0].windows[0].elements.push(
+    { path: [9], role: 'static_text', name: '状态', value: '已保存 2 次', enabled: true, actions: [] },
+  );
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      apps,
+      respond: (method, params) => {
+        if (method === DESKTOP_RPC_METHODS.read && params?.mode === 'text' && params?.container?.path?.[0] === 9) {
+          throw Object.assign(new Error('no_pattern'), { rpcCode: 4004 });
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  const p = rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } });
+  const a = await rig.nextApproval();
+  rig.gate.resolve(a.approvalId, 'allow_once');
+  const obs = await p;
+  const label = obs.elements.find(el => el.role === 'static_text' && el.name === '状态');
+  assert.ok(label);
+  const res = await rig.manager.read(scope, { windowBindingId: obs.windowBindingId, mode: 'text', elementId: label.elementId });
+  assert.equal(res.text, '已保存 2 次');
+  assert.equal(res.completeness, 'complete');
+});

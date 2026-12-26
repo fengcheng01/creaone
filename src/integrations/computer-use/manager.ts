@@ -117,6 +117,8 @@ interface SessionContext {
   unreplayed: Map<string, { at: number; state: 'dispatched' | 'unknown' }>;
   reads: Map<string, ReadSnapshot>;
   actions: number;
+  /** 最近一次观察是否显式请求了 includeValues，供动作后自动观察沿用并减少多余往返。 */
+  lastIncludeValues: boolean;
   /** 最近一次窗口捕获返回的逻辑尺寸，用于宿主核对 click_point 坐标是否越界。 */
   windowLogicalSize?: { width: number; height: number };
 }
@@ -313,6 +315,7 @@ export class DesktopControlManager {
       supported: Boolean(this.bridge),
       enabled: this.config().enabled,
       quarantined: this.lock.quarantined,
+      stage: this.stage(),
       tools: this.registeredTools(),
       binding,
       permissions: this.lastPermissions,
@@ -326,7 +329,7 @@ export class DesktopControlManager {
       context = {
         sessionId: id, queue: Promise.resolve(), stoppedTurnIds: new Set(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
         blocking: 'not_bound', missingPermission: null, error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
-        actions: 0,
+        actions: 0, lastIncludeValues: false,
       };
       this.contexts.set(id, context);
     }
@@ -1156,37 +1159,51 @@ export class DesktopControlManager {
 
   // ---------- 目标 ----------
 
-  async listTargets(scope: DesktopScope, input: { appId?: string } = {}): Promise<DesktopTargetListing> {
+  async listTargets(scope: DesktopScope, input: { appId?: string; query?: string } = {}): Promise<DesktopTargetListing> {
     const clocks: Partial<Clocks> = {};
     return this.measured('semantic', clocks, async () => {
       this.guard(scope);
       return this.run(scope.sessionId, async () => {
         await this.ensureDriver(scope.signal);
+        const rpcInput = input.appId ? { appId: input.appId } : {};
         const result = wireTargetListResultSchema.parse(
-          await this.call(DESKTOP_RPC_METHODS.listTargets, input, { signal: scope.signal }));
+          await this.call(DESKTOP_RPC_METHODS.listTargets, rpcInput, { signal: scope.signal }));
         const appId = input.appId?.trim().toLowerCase();
+        const query = input.query?.trim().toLowerCase();
         const targets = result.targets
           .filter(target => !isDesktopSensitiveApp(target.appId) &&
             (!appId || target.appId.toLowerCase() === appId || target.appName.toLowerCase() === appId))
-          .map(target => ({
-            appName: target.appName, appId: target.appId, pid: target.pid,
-            windows: target.windows.map(window => ({
-              targetRef: this.targets.issue({
-                pid: target.pid, processStartTime: target.processStartTime, appId: target.appId,
-                nativeWindowId: window.nativeWindowId, windowEpoch: window.windowEpoch,
-                title: window.title, appName: target.appName,
-              }),
-              title: window.title, windowEpoch: window.windowEpoch,
-              ...(window.minimized !== undefined ? { minimized: window.minimized } : {}),
-              ...(window.onScreen !== undefined ? { onScreen: window.onScreen } : {}),
-            })),
-          }))
+          .map(target => {
+            const matchedWindows = query
+              ? target.windows.filter(window =>
+                target.appName.toLowerCase().includes(query)
+                || target.appId.toLowerCase().includes(query)
+                || window.title.toLowerCase().includes(query))
+              : target.windows;
+            return {
+              appName: target.appName, appId: target.appId, pid: target.pid,
+              totalWindows: target.windows.length,
+              windows: matchedWindows.map(window => ({
+                targetRef: this.targets.issue({
+                  pid: target.pid, processStartTime: target.processStartTime, appId: target.appId,
+                  nativeWindowId: window.nativeWindowId, windowEpoch: window.windowEpoch,
+                  title: window.title, appName: target.appName,
+                }),
+                title: window.title, windowEpoch: window.windowEpoch,
+                ...(window.minimized !== undefined ? { minimized: window.minimized } : {}),
+                ...(window.onScreen !== undefined ? { onScreen: window.onScreen } : {}),
+              })),
+            };
+          })
           .map(target => {
             const main = target.windows.find(window => window.onScreen !== false && !window.minimized) ?? target.windows[0];
             if (!main) return undefined;
-            return appId
-              ? { targetRef: main.targetRef, appName: target.appName, appId: target.appId, pid: target.pid, windows: target.windows }
-              : { targetRef: main.targetRef, appName: target.appName, appId: target.appId, pid: target.pid };
+            const summary = {
+              targetRef: main.targetRef, appName: target.appName, appId: target.appId, pid: target.pid,
+              windowTitle: main.title.slice(0, 120),
+              windowCount: target.totalWindows,
+            };
+            return (appId || query) ? { ...summary, windows: target.windows } : summary;
           })
           .filter((target): target is NonNullable<typeof target> => target !== undefined);
         return { targets, truncated: result.truncated };
@@ -1245,7 +1262,9 @@ export class DesktopControlManager {
         const captured = performance.now();
         let next: { built: BuiltObservation; observation: DesktopObservation };
         try {
-          next = await this.observeWindow(binding, info, context, input.includeValues === true, scope.signal);
+          const includeValues = input.includeValues === true;
+          context.lastIncludeValues = includeValues;
+          next = await this.observeWindow(binding, info, context, includeValues, scope.signal);
         } finally {
           this.settleIdle(context);
         }
@@ -1466,9 +1485,30 @@ export class DesktopControlManager {
           if ((input.offset ?? 0) > 0 || input.cursor) {
             throw desktopError('invalid_request', '继续读取需要提供第一次读取返回的 snapshotId');
           }
-          const elementKey = input.elementId === undefined ? null : this.requireElement(context, input.elementId).key;
+          const targetElement = input.elementId === undefined ? undefined : this.requireElement(context, input.elementId);
+          const elementKey = targetElement?.key ?? null;
           const captured = performance.now();
-          const page = await this.readPage(binding, input.mode, elementKey, scope.signal);
+          let page: WireReadResult;
+          try {
+            page = await this.readPage(binding, input.mode, elementKey, scope.signal);
+          } catch (error) {
+            // 兼容旧版或无 TextPattern 的静态非敏感标签：仅当观察中已有完整非敏感文本且 helper 返回 unsupported(4004) 时回退返回，减少无效重试。
+            const desktopErr = error as { desktopCode?: string; rpcCode?: number } | null;
+            const isStaticText = targetElement && !isDesktopSensitiveElement(targetElement.info)
+              && ['static_text', 'text'].includes(targetElement.info.role)
+              && !targetElement.info.truncated
+              && (desktopErr?.desktopCode === 'capability_insufficient' || desktopErr?.rpcCode === 4004);
+            if (input.mode === 'text' && isStaticText) {
+              const fallbackText = targetElement.info.value ?? targetElement.info.name ?? '';
+              page = {
+                capturedAt: new Date().toISOString(), dataVersion: null, headers: null, rows: [],
+                text: fallbackText, textTotalChars: fallbackText.length, visibleRange: null, expectedTotal: null,
+                endReached: null, pageKey: null, completeness: 'complete', truncatedReason: null, redactions: [],
+              };
+            } else {
+              throw error;
+            }
+          }
           clocks.observeMs = clocks.transportMs = performance.now() - captured;
           const snapshot: ReadSnapshot = {
             id: randomUUID(), createdAt: Date.now(), mode: input.mode, elementKey, redactions: [...page.redactions],
@@ -1529,7 +1569,7 @@ export class DesktopControlManager {
       }
     }
     return {
-      step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk),
+      step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk, { name: element?.info.name }),
       fingerprint: actionFingerprint(element, step),
     };
   }
@@ -1718,7 +1758,7 @@ export class DesktopControlManager {
         const binding = this.assertReady(scope, context);
         if (input.windowBindingId !== binding.windowBindingId) throw desktopError('not_bound');
         if (!bindingCovers(binding, 'act')) {
-          throw desktopError('action_blocked', '当前授权只读；需要操作时请传 scope: { capabilities: ["read", "act"] } 申请');
+          throw desktopError('action_blocked', '当前授权只读；操作类任务请使用后台语义模式传 scope: { capabilities: ["read", "act"] }，无需升级到真实键鼠');
         }
         const latest = context.latest;
         if (!latest || latest.observation.observationId !== input.observationId) throw desktopError('stale_observation');
@@ -1806,7 +1846,9 @@ export class DesktopControlManager {
             const observedAt = performance.now();
             try {
               const info = await this.ensureDriver(scope.signal);
-              const next = await this.observeWindow(binding, info, context, false, scope.signal);
+              // 动作包含 set_value 或此前观察已请求 includeValues 时自动沿用，避免模型多发一次 observe 核对值；密码框仍由 helper 源头脱敏。
+              const includeValues = context.lastIncludeValues || plan.some(item => item.step.kind === 'set_value');
+              const next = await this.observeWindow(binding, info, context, includeValues, scope.signal);
               context.latest = next;
               context.base = next;
               clocks.feedbackMs = performance.now() - observedAt;
