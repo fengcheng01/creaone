@@ -667,6 +667,7 @@ export async function runWindowsScript(
 ) {
   const source = [
     '& "$env:SystemRoot\\System32\\chcp.com" 65001 | Out-Null',
+    '[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$OutputEncoding = [Console]::OutputEncoding',
     script,

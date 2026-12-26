@@ -421,6 +421,7 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned,
   if (typeof saved?.windowModelId === 'string') stats.windowModelId = saved.windowModelId;
   if (saved?.otherContexts && typeof saved.otherContexts === 'object') stats.otherContexts = saved.otherContexts;
   if (saved?.throughput && typeof saved.throughput === 'object') stats.throughput = saved.throughput;
+  if (saved?.lastTurnTelemetry && typeof saved.lastTurnTelemetry === 'object') stats.lastTurnTelemetry = saved.lastTurnTelemetry;
   const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
     ? activeModelSource : undefined;
   return { ...row, ...(row.botId ? { botEnabled: botEnabled === 1 } : {}), ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
@@ -3358,7 +3359,7 @@ export class Store extends DatabaseConnection {
     const context = before === undefined && start ? this.applyReviewChanges(this.readEvents(id, compact, `seq<? AND (
       type IN ('artifact_preview','snapshot_created','checkpoint_created','session_compacted')
       OR (type='tool_result' AND payload_json ->> 'toolName' IN
-        ('write_file','patch_file','office_export_spreadsheet','office_export_word','run_project_action'))
+        ('write_file','patch_file','office_export_spreadsheet','office_export_word','office_format_docx','office_edit_pptx','office_export_pptx','office_update_spreadsheet','run_project_action'))
       OR (type='turn_started' AND payload_json ->> 'turnId' IN
         (SELECT turn_id FROM file_snapshots WHERE session_id=?))
     )`, start, id)) : [];
@@ -4310,9 +4311,38 @@ export class Store extends DatabaseConnection {
 
   scenes(): SceneConfig[] {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='scenes'");
-    const scenes = new Map(DEFAULT_SCENES.map(scene => [scene.id, { ...scene }]));
+    const defaults = new Map(DEFAULT_SCENES.map(scene => [scene.id, { ...scene }]));
+    const scenes = new Map(defaults);
     if (row) {
-      for (const scene of JSON.parse(row.value) as SceneConfig[]) scenes.set(scene.id, scene);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        return [...scenes.values()];
+      }
+      if (Array.isArray(parsed)) {
+        for (const raw of parsed as Partial<SceneConfig>[]) {
+          if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id.trim()) continue;
+          const builtin = defaults.get(raw.id);
+          // 兼容旧版本自定义场景及用户编辑过的内置场景：仅合并用户覆盖项，不丢弃自定义设置。
+          if (builtin && !raw.updatedAt) continue;
+          const mergedLabel = typeof raw.label === 'string' && raw.label.trim() ? raw.label : builtin?.label ?? raw.id;
+          const merged: SceneConfig = {
+            id: raw.id,
+            label: mergedLabel,
+            shortLabel: typeof raw.shortLabel === 'string' && raw.shortLabel.trim()
+              ? raw.shortLabel
+              : builtin?.shortLabel ?? mergedLabel.slice(0, 6),
+            description: typeof raw.description === 'string' ? raw.description : builtin?.description ?? '',
+            toolsBadge: typeof raw.toolsBadge === 'string' ? raw.toolsBadge : builtin?.toolsBadge ?? '',
+            instruction: typeof raw.instruction === 'string' && raw.instruction.trim() ? raw.instruction : builtin?.instruction ?? '',
+            defaultRightTab: typeof raw.defaultRightTab === 'string' ? raw.defaultRightTab : builtin?.defaultRightTab ?? 'diff',
+            isBuiltin: Boolean(builtin),
+            updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+          };
+          scenes.set(raw.id, merged);
+        }
+      }
     }
     return [...scenes.values()];
   }

@@ -499,7 +499,13 @@ export async function verifySmoke() {
     assert.ok(stats.tokensPerSec > 0);
     assert.ok(stats.throughput?.model?.tokensPerSec > 0);
     assert.ok(stats.throughput?.turnAverage?.tokensPerSec > 0);
-    const { throughput: _throughput, ...accounting } = stats;
+    assert.equal(stats.lastTurnTelemetry?.modelRequests, 3);
+    assert.equal(stats.lastTurnTelemetry?.toolCalls, 2);
+    assert.equal(stats.lastTurnTelemetry?.toolFailures, 0);
+    assert.equal(stats.lastTurnTelemetry?.tokens.totalTokens, 3912);
+    assert.equal(stats.lastTurnTelemetry?.tokens.lastContextTokens, 1304);
+    assert.equal(stats.lastTurnTelemetry?.tokens.reasoningTokens, null);
+    const { throughput: _throughput, lastTurnTelemetry: _lastTurnTelemetry, ...accounting } = stats;
     assert.deepEqual({ ...accounting, tokensPerSec: undefined }, {
       rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
       lastContextTokens: 1304, contextWindow: 96000, contextInputLimit: 96000,

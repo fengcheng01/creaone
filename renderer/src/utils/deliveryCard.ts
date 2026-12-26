@@ -190,7 +190,11 @@ export function deriveDeliveryCardState(
         (toolName === "write_file" ||
           toolName === "patch_file" ||
           toolName === "office_export_spreadsheet" ||
-          toolName === "office_export_word")
+          toolName === "office_export_word" ||
+          toolName === "office_format_docx" ||
+          toolName === "office_edit_pptx" ||
+          toolName === "office_export_pptx" ||
+          toolName === "office_update_spreadsheet")
       ) {
         if (ev.seq > lastEditSeq) lastEditSeq = ev.seq;
         const outObj =

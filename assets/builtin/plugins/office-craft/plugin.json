@@ -1,0 +1,99 @@
+{
+  "id": "office-craft",
+  "name": "办公文档专业规范",
+  "version": "1.0.0",
+  "description": "面向 Word、PPT、Excel 与专业写作润色的内置方法：保真排版、克制视觉、公式与数据完整、按需加载。",
+  "skills": [
+    {
+      "id": "office-docx-layout",
+      "name": "Word 文档保真排版",
+      "scene": "office",
+      "description": "用于已有 Word（.docx）文档的保真排版优化与结构检查：严禁改动原文、数据与图片内容，默认另存副本并执行保真验收。",
+      "match": {
+        "strongTriggers": [
+          "word排版", "word 排版", "word文档", "word 文档", "docx排版", "docx 排版", ".docx",
+          "文档排版", "报告排版", "论文排版", "公文排版", "合同排版", "简历排版", "仅优化排版", "只调排版"
+        ],
+        "actions": [
+          "排版", "优化", "美化", "调整", "统一", "检查", "整理", "修复", "另存", "format", "polish", "align", "inspect"
+        ],
+        "targets": [
+          "word", "docx", "doc", "报告", "文档", "论文", "公文", "合同", "方案", "行距", "页边距", "标题层级", "图题", "表题", "页眉", "页脚", "目录"
+        ],
+        "exclude": [
+          "react", "vue", "html", "css", "网页", "登录页", "设置页", "前端界面", "数据库", "后端接口"
+        ]
+      },
+      "path": "skills/docx-layout/SKILL.md"
+    },
+    {
+      "id": "office-pptx-craft",
+      "name": "PPT 演示文稿设计",
+      "scene": "office",
+      "description": "用于 PPT/PPTX 制作、结构检查与版式美化：统一网格、留白与叙事层次，避免 AI 模板感与不可编辑截图页。",
+      "match": {
+        "strongTriggers": [
+          "ppt美化", "ppt 美化", "ppt排版", "ppt 排版", "pptx", ".pptx", ".ppt",
+          "powerpoint", "幻灯片", "演示文稿", "汇报ppt", "汇报 ppt", "路演ppt"
+        ],
+        "actions": [
+          "制作", "新建", "生成", "优化", "美化", "排版", "调整", "统一", "检查", "评审", "导出", "build", "create", "polish", "inspect"
+        ],
+        "targets": [
+          "ppt", "pptx", "slide", "slides", "幻灯片", "演示文稿", "母版", "封面页", "目录页", "汇报材料"
+        ],
+        "exclude": [
+          "react", "vue", "html", "css", "网页", "登录页", "设置页", "数据库", "后端接口"
+        ]
+      },
+      "path": "skills/pptx-craft/SKILL.md"
+    },
+    {
+      "id": "office-xlsx-craft",
+      "name": "Excel 数据与表格规范",
+      "scene": "office",
+      "description": "用于 Excel/CSV 结构检查、公式与合并单元格保留式更新、数据分析与图表配置：数据精度优先于美化。",
+      "match": {
+        "strongTriggers": [
+          "excel图表", "excel 图表", "excel表格", "excel 表格", "excel分析", "excel 分析",
+          ".xlsx", ".xls", "电子表格", "工作簿", "数据透视", "公式检查"
+        ],
+        "actions": [
+          "读取", "检查", "分析", "汇总", "计算", "更新", "修改", "制作", "生成", "美化", "统一", "校验", "导出",
+          "analyze", "inspect", "update", "export", "chart", "summarize"
+        ],
+        "targets": [
+          "excel", "xlsx", "csv", "表格", "工作表", "工作簿", "公式", "单元格", "合并单元格", "条件格式", "数据校验", "数字格式", "图表"
+        ],
+        "exclude": [
+          "数据库表", "建表语句", "sql", "react", "vue", "html", "css", "网页", "登录页", "设置页"
+        ]
+      },
+      "path": "skills/xlsx-craft/SKILL.md"
+    },
+    {
+      "id": "office-writing-style",
+      "name": "专业写作与去 AI 味润色",
+      "scene": "office",
+      "description": "仅在用户明确要求撰写或润色文字内容时生效：自然具体、克制版式、不改事实数据与原意。",
+      "match": {
+        "strongTriggers": [
+          "报告润色", "文档润色", "文案润色", "去 ai 味", "去ai味", "改写正文", "润色文字", "撰写报告", "起草报告"
+        ],
+        "actions": [
+          "润色", "改写", "重写", "撰写", "起草", "精简", "通顺", "rewrite", "polish", "draft"
+        ],
+        "targets": [
+          "文字", "文案", "正文", "段落", "汇报稿", "演讲稿", "总结", "周报", "月报", "年报", "报告内容", "文章"
+        ],
+        "exclude": [
+          "仅排版", "只排版", "只调排版", "不改文字", "不修改文字", "原文不变", "禁止修改文字", "保持原文", "react", "vue", "网页", "界面"
+        ],
+        "contextExclude": [
+          "仅优化排版", "只优化排版", "只调排版", "禁止修改文字", "不修改文字", "不要修改文字", "不改文字", "原文不变", "内容不变", "完全保真排版"
+        ]
+      },
+      "path": "skills/writing-style/SKILL.md"
+    }
+  ]
+}

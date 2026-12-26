@@ -45,16 +45,25 @@ function anyTermMatches(text: string, terms: readonly string[] | undefined): boo
   return Boolean(terms?.some(term => termMatches(text, term)));
 }
 
+function clauseMatchesStrongTrigger(clause: string, rules: SkillMatchRules): boolean {
+  if (!clause || clauseNegation.test(clause)) return false;
+  if (anyTermMatches(clause, rules.exclude)) return false;
+  return anyTermMatches(clause, rules.strongTriggers);
+}
+
 function clauseRequestsSkill(clause: string, rules: SkillMatchRules): boolean {
   if (!clause || clauseNegation.test(clause)) return false;
   if (anyTermMatches(clause, rules.exclude)) return false;
+  if (anyTermMatches(clause, rules.strongTriggers)) return true;
   if (anyTermMatches(clause, rules.triggers)) return true;
   return anyTermMatches(clause, rules.actions) && anyTermMatches(clause, rules.targets);
 }
 
 /**
  * 通用、确定性的 Skill 明确匹配，不调用模型：
- * 技能名称被点名，或插件/团队声明的规则在同一分句命中动作与对象，且该分句没有否定或业务排除语境。
+ * 1. 技能名称被点名（无否定分句）时优先命中；
+ * 2. 若整句命中 contextExclude（如 Word/PPT/Excel 办公语境），仅允许同分句出现 strongTriggers（且无否定与 exclude）时命中；
+ * 3. 否则在同一分句内命中 strongTriggers、triggers 或动作+对象，且无否定或排除语境时命中。
  */
 export function matchesSkillIntent(skill: Pick<Skill, 'name' | 'match'>, text: string): boolean {
   const value = text.trim();
@@ -62,7 +71,12 @@ export function matchesSkillIntent(skill: Pick<Skill, 'name' | 'match'>, text: s
   const clauses = splitClauses(value);
   if (clauses.some(clause => !clauseNegation.test(clause) && termMatches(clause, skill.name))) return true;
   const rules = skill.match;
-  return Boolean(rules) && clauses.some(clause => clauseRequestsSkill(clause, rules!));
+  if (!rules) return false;
+  // 若整句存在跨分句语境排除词，抑制泛用 triggers 与 actions+targets，避免办公文档排版等误触 UI 技能。
+  if (anyTermMatches(value, rules.contextExclude)) {
+    return clauses.some(clause => clauseMatchesStrongTrigger(clause, rules));
+  }
+  return clauses.some(clause => clauseRequestsSkill(clause, rules));
 }
 
 export type SkillRejectionReason = SkillUnavailableReason | 'budget';

@@ -91,7 +91,7 @@ export function indexFileSources(store: Store, sid: string, check?: () => void, 
         add('snapshot', data.snapshot?.filePath, data.snapshot?.id, data.source);
       } else if (row.type === 'tool_result' && data?.ok) {
         if (typeof data.output?.snapshotId === 'string') add('call', '', data.output.snapshotId, data.callId);
-        if (['office_export_word','office_export_spreadsheet'].includes(data.toolName)) {
+        if (['office_export_word','office_export_spreadsheet','office_format_docx','office_edit_pptx','office_export_pptx','office_update_spreadsheet'].includes(data.toolName)) {
           add('export', data.output?.filePath ?? data.output?.path, turn, data.callId);
         }
       }

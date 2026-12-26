@@ -16,7 +16,8 @@ import { operationFingerprint } from './autonomous-collaboration.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { BrowserToolSpec } from '../tools/browser-tools.ts';
 import {
-  exportSpreadsheet, exportWord, officeInputs, readDocument, readSpreadsheet,
+  editPptx, exportPptx, exportSpreadsheet, exportWord, formatDocx, inspectDocx, inspectPptx, inspectSpreadsheet,
+  officeInputs, readDocument, readSpreadsheet, updateSpreadsheet, verifyDocx,
 } from '../tools/office-tools.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import type { DesktopControlManager, DesktopScope } from '../integrations/computer-use/manager.ts';
@@ -474,7 +475,47 @@ export class SessionHostTools {
             kind: 'table', payload: { ...input, kind: 'table' },
           });
         }));
+      tools.push(hostTool('office_inspect_docx', '读取 Word（.docx）结构摘要、页边距、标题大纲、图片尺寸、表格属性与排版隐患',
+        officeInputs.office_inspect_docx, async input => {
+          await this.authorize(context, 'office_inspect_docx', 'L1', input.path);
+          return inspectDocx(root, this.snapshots.home, input, undefined, context.signal);
+        }));
+      tools.push(hostTool('office_verify_docx', '校验两个 Word（.docx）的文本/表格/媒体/页眉页脚保真度与可选渲染验收',
+        officeInputs.office_verify_docx, async input => {
+          await this.authorize(context, 'office_verify_docx', 'L1', input.modifiedPath);
+          return verifyDocx(root, this.snapshots.home, input, undefined, context.signal);
+        }));
+      tools.push(hostTool('office_inspect_pptx', '读取 PowerPoint（.pptx）结构摘要、母版/版式、字体与布局隐患',
+        officeInputs.office_inspect_pptx, async input => {
+          await this.authorize(context, 'office_inspect_pptx', 'L1', input.path);
+          return inspectPptx(root, this.snapshots.home, input, undefined, context.signal);
+        }));
+      tools.push(hostTool('office_inspect_spreadsheet', '深度检查 Excel（.xlsx）工作簿：合并单元格、公式、错误值、校验与条件格式',
+        officeInputs.office_inspect_spreadsheet, async input => {
+          await this.authorize(context, 'office_inspect_spreadsheet', 'L1', input.path);
+          return inspectSpreadsheet(root, this.snapshots.home, input, undefined, context.signal);
+        }));
       if (!readOnly) {
+        tools.push(hostTool('office_format_docx', '原地保真批量排版 Word（.docx），默认另存副本并附带保真校验报告',
+          officeInputs.office_format_docx, async input => {
+            await this.authorize(context, 'office_format_docx', 'L2', input.outputPath);
+            return formatDocx(root, input, exportContext);
+          }));
+        tools.push(hostTool('office_edit_pptx', '原地增量修订 PowerPoint（.pptx），默认另存副本并报告安全边界',
+          officeInputs.office_edit_pptx, async input => {
+            await this.authorize(context, 'office_edit_pptx', 'L2', input.outputPath);
+            return editPptx(root, input, exportContext);
+          }));
+        tools.push(hostTool('office_export_pptx', '导出原生可编辑的 16:9 PowerPoint（.pptx）演示文稿并对文件创建快照',
+          officeInputs.office_export_pptx, async input => {
+            await this.authorize(context, 'office_export_pptx', 'L2', input.path);
+            return exportPptx(root, input, exportContext);
+          }));
+        tools.push(hostTool('office_update_spreadsheet', '保真增量更新已有 Excel（.xlsx），保留原有公式/合并单元格/校验与条件格式',
+          officeInputs.office_update_spreadsheet, async input => {
+            await this.authorize(context, 'office_update_spreadsheet', 'L2', input.outputPath);
+            return updateSpreadsheet(root, input, exportContext);
+          }));
         tools.push(hostTool('office_export_spreadsheet', '导出带格式的 Excel 工作簿并对文件创建快照',
           officeInputs.office_export_spreadsheet, async input => {
             await this.authorize(context, 'office_export_spreadsheet', 'L2', input.path);

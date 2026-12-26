@@ -512,8 +512,8 @@ export const TurnActivity = memo(function TurnActivity({
                       (isComputerUse || isWorkBrowser) ? "执行成功" : tool.riskLevel;
           const argPreview = isCall ? summarizeToolArgs(tool.args) : "";
           const filePath = isResult && tool.status === "done" && tool.ok !== false &&
-            ["write_file", "patch_file", "office_export_spreadsheet", "office_export_word"].includes(tool.toolName) &&
-            typeof tool.args.path === "string" && tool.args.path;
+            ["write_file", "patch_file", "office_export_spreadsheet", "office_export_word", "office_format_docx", "office_edit_pptx", "office_export_pptx", "office_update_spreadsheet"].includes(tool.toolName) &&
+            (typeof tool.args.path === "string" && tool.args.path || typeof tool.args.outputPath === "string" && tool.args.outputPath);
           const hasArgs = tool.argsRef || Object.keys(tool.args).length > 0;
           const argsExpanded = detail?.callId === tool.callId && detail.field === "args";
           const outputExpanded = detail?.callId === tool.callId && detail.field === "output";

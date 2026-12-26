@@ -115,8 +115,10 @@ export const zipBytesLimit = 20 * 1024 * 1024;
 export const teamBundleBytesLimit = 4 * 1024 * 1024;
 const extensionId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u);
 const skillMatchTerm = z.string().trim().min(1).max(64);
-/** Skill 自动匹配规则：分句后按“触发词 / 动作+对象 / 排除语境”判定，规则由插件清单或团队包声明。 */
+/** Skill 自动匹配规则：分句后按“强触发词 / 触发词 / 动作+对象 / 排除语境”判定，规则由插件清单或团队包声明。 */
 export const skillMatchSchema = z.object({
+  /** 高确定性专属触发词；即使整句命中 contextExclude，只要同分句出现强触发词（且无否定与 exclude）仍可触发。 */
+  strongTriggers: z.array(skillMatchTerm).max(64).optional(),
   /** 单独出现即可说明任务适用的强特征词（如“设计系统”“accessibility”）。 */
   triggers: z.array(skillMatchTerm).max(64).optional(),
   /** 需要与 targets 同时出现才表示在操作界面对象的动作词。 */
@@ -125,6 +127,8 @@ export const skillMatchSchema = z.object({
   targets: z.array(skillMatchTerm).max(128).optional(),
   /** 同分句出现即视为业务/接口等非本技能语境的排除词。 */
   exclude: z.array(skillMatchTerm).max(128).optional(),
+  /** 整句语境排除词；整句出现时抑制泛用 triggers 与 actions+targets，防止跨分句误触发。 */
+  contextExclude: z.array(skillMatchTerm).max(128).optional(),
   /** 任何场景下都作为候选（默认仅在与绑定场景一致的会话中候选）。 */
   anyScene: z.boolean().optional(),
 }).strict();
@@ -1841,28 +1845,28 @@ export const DEFAULT_SCENES: readonly Readonly<SceneConfig>[] = [
     id: 'coding', label: '编码工作', shortLabel: '编码',
     description: '项目代码阅读、最小改动修复、自动写前快照与单测验证',
     toolsBadge: '按需挂载: 文件快照 · Shell (UTF-8) · 本地编码工具',
-    instruction: '核对工作空间内的实现，尽量用最小改动解决用户需求。',
+    instruction: '先理解现有设计与调用链，以最小兼容改动完成需求并补齐必要边界验证。简单单文件改动直接实施，复杂任务先简洁规划；不得默认提交、推送、发布或做无关重构，验证结论必须基于真实运行结果。',
     defaultRightTab: 'diff', isBuiltin: true, updatedAt: '',
   },
   {
     id: 'triage', label: '问题排查', shortLabel: '排查',
     description: '依据日志与真实证据定位根因，区分已验证事实与假设',
     toolsBadge: '按需挂载: 日志检索 · 分段读取 · 只读诊断命令',
-    instruction: '按证据定位问题，区分已经验证的事实与待验证的假设。',
+    instruction: '以真实日志、运行状态、版本与复现数据为依据，明确区分已验证事实与待验证假设。优先使用低成本只读检查定位根因后再决定修复方案；禁止反复执行无进展命令。',
     defaultRightTab: 'browser', isBuiltin: true, updatedAt: '',
   },
   {
     id: 'review', label: '需求评审', shortLabel: '评审',
     description: '需求范围核对、边界异常扫描与结构化评审清单输出',
     toolsBadge: '按需挂载: 需求文档解析 · 代码影响面检索 · 结构化评审',
-    instruction: '根据用户提供的材料检查范围、异常场景和验收标准。',
+    instruction: '核查需求范围、接口契约、边界场景、数据一致性、交互逻辑与可验收标准。问题按严重程度排序并附具体证据与改进方向；未经用户授权不得直接修改代码。',
     defaultRightTab: 'review', isBuiltin: true, updatedAt: '',
   },
   {
     id: 'office', label: '办公文档与数据', shortLabel: '办公',
-    description: 'Excel / CSV / Word / PDF 文档处理、图表分析与报告导出',
-    toolsBadge: '按需挂载: 办公文档处理 · 表格汇总与导出',
-    instruction: '整理用户提供的材料，给出清晰可复核的结果。',
+    description: 'Word 保真排版、PPT 制作美化、Excel 公式与数据分析',
+    toolsBadge: '按需挂载: DOCX 保真排版 · PPTX / XLSX 专用工具 · 报告导出',
+    instruction: '先区分任务类型：新建文档、完全保真排版、内容润色、数据分析与图表、基于模板制作报告或演示文稿。仅在用户明确允许时才改动文字或数据内容。已有文档优先调用专用结构检查、原地保真修订（默认另存新文件不覆盖原件）与保真/布局验收工具，禁止退化为临时脚本反复重建；缺少真实渲染器时必须如实标明视觉排版尚未验收。',
     defaultRightTab: 'table', isBuiltin: true, updatedAt: '',
   },
 ];
@@ -1977,6 +1981,37 @@ export interface SessionThroughputStats {
   phase?: ModelMetricPhase;
 }
 
+/** 单轮 Token 用量明细：reasoningTokens 仅在供应商明确上报时填充，绝不虚构或与单次上下文混淆。 */
+export interface TurnTelemetryTokens {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number | null;
+  totalTokens: number;
+  /** 本轮末次请求的单次上下文占用估算/上报值，与会话累计 totalTokens 严格区分。 */
+  lastContextTokens: number;
+  estimated: boolean;
+}
+
+/** 单轮性能可观测性汇总：区分准备、首字等待、生成、工具、审批等待与验证耗时。 */
+export interface TurnTelemetrySummary {
+  taskTier: 'light' | 'standard' | 'complex';
+  officeIntent?: 'create' | 'format_only' | 'polish' | 'data_analysis' | 'template';
+  totalElapsedMs: number;
+  setupMs: number;
+  approvalWaitMs: number;
+  toolDurationMs: number;
+  validationMs: number;
+  modelRequests: number;
+  toolCalls: number;
+  toolFailures: number;
+  retries: number;
+  progressInterventions: number;
+  ttftMs: number | null;
+  modelDecodeMs: number | null;
+  tokens: TurnTelemetryTokens;
+}
+
 export interface SessionStats extends HarnessContextStats {
   contextInputLimit?: number;
   otherContexts?: Record<string, HarnessContextStats>;
@@ -1989,6 +2024,7 @@ export interface SessionStats extends HarnessContextStats {
   cachedInputTokens: number;
   totalTokens: number;
   cacheHitRate: number;
+  lastTurnTelemetry?: TurnTelemetrySummary;
 }
 
 export type ToolMcpSource = 'native' | 'bridge' | 'external' | 'computer_use' | 'work_browser';

@@ -480,7 +480,7 @@ export const BUILTIN_SCENES: SceneConfig[] = [
     shortLabel: "编码",
     description: "项目代码阅读、最小改动修复、自动写前快照与单测验证",
     toolsBadge: "按需挂载: 文件快照 · Shell (UTF-8) · 本地编码工具",
-    instruction: "核对工作空间内的实现，尽量用最小改动解决用户需求。",
+    instruction: "先理解现有设计与调用链，以最小兼容改动完成需求并补齐必要边界验证。简单单文件改动直接实施，复杂任务先简洁规划；不得默认提交、推送、发布或做无关重构，验证结论必须基于真实运行结果。",
     defaultRightTab: "diff",
     isBuiltin: true,
     updatedAt: ""
@@ -491,7 +491,7 @@ export const BUILTIN_SCENES: SceneConfig[] = [
     shortLabel: "排查",
     description: "依据日志与真实证据定位根因，区分已验证事实与假设",
     toolsBadge: "按需挂载: 日志检索 · 分段读取 · 只读诊断命令",
-    instruction: "按证据定位问题，区分已经验证的事实与待验证的假设。",
+    instruction: "以真实日志、运行状态、版本与复现数据为依据，明确区分已验证事实与待验证假设。优先使用低成本只读检查定位根因后再决定修复方案；禁止反复执行无进展命令。",
     defaultRightTab: "browser",
     isBuiltin: true,
     updatedAt: ""
@@ -502,7 +502,7 @@ export const BUILTIN_SCENES: SceneConfig[] = [
     shortLabel: "评审",
     description: "需求范围核对、边界异常扫描与结构化评审清单输出",
     toolsBadge: "按需挂载: 需求文档解析 · 代码影响面检索 · 结构化评审",
-    instruction: "根据用户提供的材料检查范围、异常场景和验收标准。",
+    instruction: "核查需求范围、接口契约、边界场景、数据一致性、交互逻辑与可验收标准。问题按严重程度排序并附具体证据与改进方向；未经用户授权不得直接修改代码。",
     defaultRightTab: "review",
     isBuiltin: true,
     updatedAt: ""
@@ -511,9 +511,9 @@ export const BUILTIN_SCENES: SceneConfig[] = [
     id: "office",
     label: "办公文档与数据",
     shortLabel: "办公",
-    description: "Excel / CSV / Word / PDF 文档处理、图表分析与报告导出",
-    toolsBadge: "按需挂载: 办公文档处理 · 表格汇总与导出",
-    instruction: "整理用户提供的材料，给出清晰可复核的结果。",
+    description: "Word 保真排版、PPT 制作美化、Excel 公式与数据分析",
+    toolsBadge: "按需挂载: DOCX 保真排版 · PPTX / XLSX 专用工具 · 报告导出",
+    instruction: "先区分任务类型：新建文档、完全保真排版、内容润色、数据分析与图表、基于模板制作报告或演示文稿。仅在用户明确允许时才改动文字或数据内容。已有文档优先调用专用结构检查、原地保真修订（默认另存新文件不覆盖原件）与保真/布局验收工具，禁止退化为临时脚本反复重建；缺少真实渲染器时必须如实标明视觉排版尚未验收。",
     defaultRightTab: "table",
     isBuiltin: true,
     updatedAt: ""

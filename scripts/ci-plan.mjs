@@ -158,10 +158,31 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^src\/runtime\/(?:orchestrator-mcp|skill-prompt)\.|^assets\/builtin\/plugins\/ui-design-craft\//u,
+    pattern: /^src\/runtime\/(?:orchestrator-mcp|skill-prompt)\.|^assets\/builtin\/plugins\/(?:ui-design-craft|office-craft)\//u,
     tests: () => [
       'test/ui-design-skill.test.mjs',
+      'test/skill-matching-regression.test.mjs',
       'test/windows-stability.test.mjs',
+    ],
+    platform: true,
+  },
+  {
+    pattern: /^src\/runtime\/(?:execution-policy|progress-guard)\./u,
+    tests: () => [
+      'test/agent-efficiency.test.mjs',
+      'test/agent-loop-errors.test.mjs',
+      'test/agent-loop-telemetry.test.mjs',
+      'test/scenes-agent.test.mjs',
+    ],
+    platform: false,
+  },
+  {
+    pattern: /^(?:src\/tools\/(?:office-tools|ooxml-utils|docx-editor|pptx-tools|xlsx-editor)\.|src\/shared\/office-format\.)/u,
+    tests: () => [
+      'test/office-plugins.test.mjs',
+      'test/docx-fidelity.test.mjs',
+      'test/pptx-xlsx-tools.test.mjs',
+      'test/session-host-tools.test.mjs',
     ],
     platform: true,
   },

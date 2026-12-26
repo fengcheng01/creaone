@@ -1,21 +1,24 @@
 import { mkdirSync } from 'node:fs';
-import { extname, join, relative } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Writable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from 'docx';
 import ExcelJS from 'exceljs';
 import { z } from 'zod';
-import { isPortablePathSegment, resolveHostPath, workspacePath } from '../platform/paths.ts';
+import { hostHomeDirectory, isPortablePathSegment, resolveHostPath, workspacePath } from '../platform/paths.ts';
 import { reviewChecklistSchema, tablePreviewSchema } from '../shared/contract.ts';
 import type { Input, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { readFileState } from '../storage/snapshots.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { documentMime, inspectOfficeZip } from '../shared/office-format.ts';
+import { docxFormatPlanSchema, formatDocxBytes, inspectDocxBytes, verifyDocxBytes } from './docx-editor.ts';
 import type { DocumentRead } from './document-reader.ts';
+import { editPptxBytes, exportPptxBytes, inspectPptxBytes, pptxEditPlanSchema, pptxExportSpecSchema } from './pptx-tools.ts';
 import { parseSpreadsheetBytesSafe } from './spreadsheet-reader.ts';
 import type { SpreadsheetRead } from './spreadsheet-reader.ts';
+import { inspectSpreadsheetBytes, spreadsheetUpdateSchema, updateSpreadsheetBytes } from './xlsx-editor.ts';
 
 const maxOfficeBytes = 20 * 1024 * 1024;
 const path = z.string().min(1).max(4096);
@@ -38,6 +41,37 @@ export const officeInputs = {
       heading: title.optional(), paragraphs: z.array(z.string().max(32_767)).max(200).optional(), table: sectionTable.optional(),
     })).min(1).max(100),
   }),
+  office_inspect_docx: z.object({
+    path,
+    maxSampleParagraphs: z.number().int().min(10).max(200).optional(),
+  }),
+  office_format_docx: z.object({
+    sourcePath: path,
+    outputPath: path,
+    overwriteSource: z.boolean().optional(),
+    plan: docxFormatPlanSchema,
+    renderPreview: z.boolean().optional(),
+  }),
+  office_verify_docx: z.object({
+    originalPath: path,
+    modifiedPath: path,
+    renderPreview: z.boolean().optional(),
+  }),
+  office_inspect_pptx: z.object({ path }),
+  office_edit_pptx: z.object({
+    sourcePath: path,
+    outputPath: path,
+    overwriteSource: z.boolean().optional(),
+    plan: pptxEditPlanSchema,
+  }),
+  office_export_pptx: pptxExportSpecSchema.extend({ path }),
+  office_inspect_spreadsheet: z.object({ path }),
+  office_update_spreadsheet: z.object({
+    sourcePath: path,
+    outputPath: path,
+    overwriteSource: z.boolean().optional(),
+    plan: spreadsheetUpdateSchema,
+  }),
   emit_table_preview: tablePreviewSchema.refine(withinPreviewLimit, '预览数据过大'),
   emit_review_checklist: reviewChecklistSchema.refine(withinPreviewLimit, '评审清单数据过大'),
 };
@@ -56,7 +90,219 @@ type ExportContext = {
 };
 
 export function isOfficeFile(path: string) {
-  return ['.xlsx', '.csv', '.docx', '.pdf'].includes(extname(path).toLowerCase());
+  return ['.xlsx', '.csv', '.docx', '.pptx', '.pdf'].includes(extname(path).toLowerCase());
+}
+
+function sameResolvedPath(a: string, b: string): boolean {
+  const na = resolve(a).replaceAll('\\', '/');
+  const nb = resolve(b).replaceAll('\\', '/');
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+function resolveExistingOfficePath(
+  root: string | null,
+  inputPath: string,
+  protectedHome: string,
+  expectedExts: readonly string[],
+  worktreeRoot?: string,
+): string {
+  const base = root ?? hostHomeDirectory();
+  const { target: file } = resolveHostPath(base, inputPath, {
+    protectedHome,
+    worktreeRoot,
+    ...(root ? {} : { allowOutside: true }),
+  });
+  const ext = extname(file).toLowerCase();
+  if (!expectedExts.includes(ext)) {
+    throw new ApiError(40001, `仅支持 ${expectedExts.join(' / ')} 文件`);
+  }
+  return file;
+}
+
+function saveOfficeOutput(
+  root: string | null,
+  outputPath: string,
+  extension: string,
+  bytes: Buffer,
+  context: ExportContext,
+  options: { sourceFile?: string; overwriteSource?: boolean } = {},
+) {
+  context.signal?.throwIfAborted();
+  if (extname(outputPath).toLowerCase() !== extension) {
+    throw new ApiError(40001, '输出路径必须以 ' + extension + ' 结尾');
+  }
+  if (!root && !isAbsolute(outputPath) && isPortablePathSegment(outputPath)) {
+    return saveExport(null, outputPath, bytes, context);
+  }
+  const base = root ?? hostHomeDirectory();
+  const target = resolveHostPath(base, outputPath, {
+    allowMissing: true,
+    protectedHome: context.snapshots.home,
+    worktreeRoot: context.worktreeRoot,
+    ...(root ? {} : { allowOutside: true }),
+  }).target;
+  if (options.sourceFile && !options.overwriteSource && sameResolvedPath(options.sourceFile, target)) {
+    throw new ApiError(40901, '默认禁止覆盖原文件，请将 outputPath 设为新文件名（如 xxx-排版版' + extension + '），或显式传入 overwriteSource: true');
+  }
+  if (root) {
+    return saveExport(root, relative(root, target), bytes, context);
+  }
+  // 个人空间指定外部绝对路径时直接写入并记录快照（已通过外层 L2 审批与受保护路径校验）。
+  context.beforeSave?.();
+  if (bytes.length > maxOfficeBytes) throw new ApiError(40001, '导出文件超过大小限制');
+  const snapshot = context.snapshots.write(context.sessionId, context.turnId, null, target, bytes, undefined, false, undefined, { personalExport: false });
+  if (snapshot.id) context.onSnapshot?.(snapshot);
+  return { filePath: target, bytes: bytes.length };
+}
+
+export async function inspectDocx(
+  root: string | null,
+  protectedHome: string,
+  input: z.infer<typeof officeInputs.office_inspect_docx>,
+  worktreeRoot?: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const file = resolveExistingOfficePath(root, input.path, protectedHome, ['.docx'], worktreeRoot);
+  const state = readFileState(file, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, 'Word 文档不存在');
+  const inspection = await inspectDocxBytes(state.bytes, { maxSampleParagraphs: input.maxSampleParagraphs });
+  return { filePath: file, bytes: state.bytes.byteLength, ...inspection };
+}
+
+export async function formatDocx(
+  root: string | null,
+  input: z.infer<typeof officeInputs.office_format_docx>,
+  context: ExportContext,
+) {
+  context.signal?.throwIfAborted();
+  const sourceFile = resolveExistingOfficePath(root, input.sourcePath, context.snapshots.home, ['.docx'], context.worktreeRoot);
+  const state = readFileState(sourceFile, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, '源 Word 文档不存在');
+  const formatted = await formatDocxBytes(state.bytes, input.plan);
+  const saved = saveOfficeOutput(root, input.outputPath, '.docx', formatted.bytes, context, {
+    sourceFile,
+    overwriteSource: input.overwriteSource,
+  });
+  const fidelity = await verifyDocxBytes(state.bytes, formatted.bytes, {
+    renderPreview: input.renderPreview,
+    signal: context.signal,
+  });
+  return {
+    sourcePath: sourceFile,
+    filePath: saved.filePath,
+    bytes: saved.bytes,
+    changes: formatted.changes,
+    fidelity,
+  };
+}
+
+export async function verifyDocx(
+  root: string | null,
+  protectedHome: string,
+  input: z.infer<typeof officeInputs.office_verify_docx>,
+  worktreeRoot?: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const origFile = resolveExistingOfficePath(root, input.originalPath, protectedHome, ['.docx'], worktreeRoot);
+  const modFile = resolveExistingOfficePath(root, input.modifiedPath, protectedHome, ['.docx'], worktreeRoot);
+  const origState = readFileState(origFile, maxOfficeBytes);
+  const modState = readFileState(modFile, maxOfficeBytes);
+  if (!origState) throw new ApiError(40401, '原 Word 文档不存在');
+  if (!modState) throw new ApiError(40401, '目标 Word 文档不存在');
+  const report = await verifyDocxBytes(origState.bytes, modState.bytes, {
+    renderPreview: input.renderPreview,
+    signal,
+  });
+  return { originalPath: origFile, modifiedPath: modFile, ...report };
+}
+
+export async function inspectPptx(
+  root: string | null,
+  protectedHome: string,
+  input: z.infer<typeof officeInputs.office_inspect_pptx>,
+  worktreeRoot?: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const file = resolveExistingOfficePath(root, input.path, protectedHome, ['.pptx'], worktreeRoot);
+  const state = readFileState(file, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, 'PPTX 文件不存在');
+  return { filePath: file, bytes: state.bytes.byteLength, ...(await inspectPptxBytes(state.bytes)) };
+}
+
+export async function editPptx(
+  root: string | null,
+  input: z.infer<typeof officeInputs.office_edit_pptx>,
+  context: ExportContext,
+) {
+  context.signal?.throwIfAborted();
+  const sourceFile = resolveExistingOfficePath(root, input.sourcePath, context.snapshots.home, ['.pptx'], context.worktreeRoot);
+  const state = readFileState(sourceFile, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, '源 PPTX 文件不存在');
+  const edited = await editPptxBytes(state.bytes, input.plan);
+  const saved = saveOfficeOutput(root, input.outputPath, '.pptx', edited.bytes, context, {
+    sourceFile,
+    overwriteSource: input.overwriteSource,
+  });
+  return {
+    sourcePath: sourceFile,
+    filePath: saved.filePath,
+    bytes: saved.bytes,
+    changes: edited.changes,
+    limitations: edited.limitations,
+    visualStatus: 'not_rendered' as const,
+    visualMessage: '结构与 XML 校验通过、视觉排版尚未验收（未执行 PowerPoint / LibreOffice 渲染）',
+  };
+}
+
+export async function exportPptx(
+  root: string | null,
+  input: z.infer<typeof officeInputs.office_export_pptx>,
+  context: ExportContext,
+) {
+  context.signal?.throwIfAborted();
+  const { path: outPath, ...spec } = input;
+  const bytes = await exportPptxBytes(spec);
+  return saveOfficeOutput(root, outPath, '.pptx', bytes, context);
+}
+
+export async function inspectSpreadsheet(
+  root: string | null,
+  protectedHome: string,
+  input: z.infer<typeof officeInputs.office_inspect_spreadsheet>,
+  worktreeRoot?: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const file = resolveExistingOfficePath(root, input.path, protectedHome, ['.xlsx'], worktreeRoot);
+  const state = readFileState(file, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, 'Excel 工作簿不存在');
+  return { filePath: file, bytes: state.bytes.byteLength, ...(await inspectSpreadsheetBytes(state.bytes)) };
+}
+
+export async function updateSpreadsheet(
+  root: string | null,
+  input: z.infer<typeof officeInputs.office_update_spreadsheet>,
+  context: ExportContext,
+) {
+  context.signal?.throwIfAborted();
+  const sourceFile = resolveExistingOfficePath(root, input.sourcePath, context.snapshots.home, ['.xlsx'], context.worktreeRoot);
+  const state = readFileState(sourceFile, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, '源 Excel 工作簿不存在');
+  const updated = await updateSpreadsheetBytes(state.bytes, input.plan);
+  const saved = saveOfficeOutput(root, input.outputPath, '.xlsx', updated.bytes, context, {
+    sourceFile,
+    overwriteSource: input.overwriteSource,
+  });
+  return {
+    sourcePath: sourceFile,
+    filePath: saved.filePath,
+    bytes: saved.bytes,
+    changes: updated.changes,
+    integrity: updated.integrity,
+  };
 }
 
 export async function readSpreadsheet(root: string | null, protectedHome: string,

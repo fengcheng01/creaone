@@ -1,0 +1,273 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
+import { AgentLoop } from '../src/runtime/agent-loop.ts';
+import { classifyTaskProfile, detectOfficeIntent } from '../src/runtime/execution-policy.ts';
+import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
+import { classifyToolOutcome, isTempScriptInvocation, TurnProgressGuard, TurnReadCache } from '../src/runtime/progress-guard.ts';
+import { extractReasoningTokens, TurnDiagnosticsMeter } from '../src/runtime/telemetry.ts';
+import { Store } from '../src/storage/db.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
+import { buildSyntheticDocx } from './fixtures/office-fixture.mjs';
+
+test('自适应任务策略正确划分轻/标/复三档与办公 5 类子意图', () => {
+  assert.equal(detectOfficeIntent('仅优化排版，原文和图片内容不变', ['report.docx']), 'format_only');
+  assert.equal(detectOfficeIntent('请帮我给这份报告润色去 AI 味', ['report.docx']), 'polish');
+  assert.equal(detectOfficeIntent('分析这个表格的季度汇总与趋势', ['data.xlsx']), 'data_analysis');
+  assert.equal(detectOfficeIntent('基于已有模板制作季度汇报 PPT'), 'template');
+  assert.equal(detectOfficeIntent('新建一份项目总结报告 Word 文档'), 'create');
+
+  const light = classifyTaskProfile({ scene: 'office', userText: '仅优化这份 Word 文档排版，不改文字', attachmentNames: ['a.docx'] });
+  assert.equal(light.tier, 'light');
+  assert.equal(light.officeIntent, 'format_only');
+  assert.equal(light.preferDirectExecution, true);
+  assert.equal(light.discourageMultiAgent, true);
+
+  const standard = classifyTaskProfile({ scene: 'coding', userText: '给设置页新增一个字段校验并在保存后提示用户' });
+  assert.equal(standard.tier, 'standard');
+
+  const complex = classifyTaskProfile({ scene: 'coding', userText: '重构整个跨平台并发调度与数据库写入架构并完成全量迁移与性能压测' });
+  assert.equal(complex.tier, 'complex');
+  assert.equal(complex.preferDirectExecution, false);
+});
+
+test('结果分类与无进展守卫：重复不可恢复失败立即停止，临时脚本反复失败收敛', () => {
+  assert.equal(classifyToolOutcome({ toolName: 'read_file', input: {}, ok: false, code: 40301, summary: '用户拒绝了该操作' }).category, 'permission_denied');
+  assert.equal(classifyToolOutcome({ toolName: 'office_format_docx', input: {}, ok: false, code: 40001, summary: '参数格式无效' }).category, 'param_error');
+  assert.equal(classifyToolOutcome({ toolName: 'run_shell', input: { command: 'python a.py' }, ok: false, summary: '命令执行超时', timedOut: true }).category, 'uncertain_write');
+  assert.equal(isTempScriptInvocation('run_shell', { command: 'python3 -c "print(1)"' }), true);
+  assert.equal(isTempScriptInvocation('write_file', { path: 'tmp_fix.py', content: '' }), true);
+  assert.equal(isTempScriptInvocation('office_format_docx', { sourcePath: 'a.docx', outputPath: 'b.docx' }), false);
+
+  const guard = new TurnProgressGuard();
+  const deny1 = guard.record({ toolName: 'office_format_docx', input: { outputPath: 'out.docx' }, ok: false, code: 40301, summary: '用户拒绝' });
+  assert.equal(deny1.action, 'continue');
+  const deny2 = guard.record({ toolName: 'office_format_docx', input: { outputPath: 'out.docx' }, ok: false, code: 40301, summary: '用户拒绝' });
+  assert.equal(deny2.action, 'stop');
+
+  const scriptGuard = new TurnProgressGuard();
+  assert.equal(scriptGuard.record({ toolName: 'run_shell', input: { command: 'python3 -c "bad1"' }, ok: false, summary: 'SyntaxError', scene: 'office' }).action, 'continue');
+  const n = scriptGuard.record({ toolName: 'run_shell', input: { command: 'python3 -c "bad2"' }, ok: false, summary: 'ImportError', scene: 'office' });
+  assert.equal(n.action, 'nudge');
+  assert.match(n.reason, /office_/u);
+  const s = scriptGuard.record({ toolName: 'write_file', input: { path: 'try3.py' }, ok: false, summary: 'Failed', scene: 'office' });
+  assert.equal(s.action, 'stop');
+});
+
+test('不确定写操作拦截盲目重试，只读检查后解除拦截', () => {
+  const guard = new TurnProgressGuard();
+  const uncertain = guard.record({
+    toolName: 'office_format_docx', input: { outputPath: 'out.docx' }, ok: false,
+    summary: '写入超时，结果未知', uncertainWrite: true,
+  });
+  assert.equal(uncertain.action, 'nudge');
+  const blocked = guard.checkBeforeExecute('office_format_docx', { outputPath: 'out.docx' });
+  assert.ok(blocked && /结果不确定/u.test(blocked));
+
+  // 先执行只读检查，确认真实状态后才允许再次写入
+  guard.record({ toolName: 'office_inspect_docx', input: { path: 'out.docx' }, ok: true, summary: '操作完成' });
+  assert.equal(guard.checkBeforeExecute('office_format_docx', { outputPath: 'out.docx' }), undefined);
+});
+
+test('同轮只读缓存复用未变化的大结果，文件改动或写操作后立即失效', t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-read-cache-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'doc.txt');
+  writeFileSync(file, 'A'.repeat(3_000));
+
+  const cache = new TurnReadCache(1_000);
+  assert.equal(cache.lookup('read_file', { path: 'doc.txt' }, file).hit, false);
+  cache.store('read_file', { path: 'doc.txt' }, 'A'.repeat(3_000), '读取完成', file);
+  const hit = cache.lookup('read_file', { path: 'doc.txt' }, file);
+  assert.equal(hit.hit, true);
+  assert.match(hit.message, /已复用本轮只读结果/u);
+
+  cache.invalidate(file);
+  assert.equal(cache.lookup('read_file', { path: 'doc.txt' }, file).hit, false);
+});
+
+test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', () => {
+  assert.equal(extractReasoningTokens({ outputTokenDetails: {} }, undefined), undefined);
+  assert.equal(extractReasoningTokens({ outputTokenDetails: { reasoningTokens: 42 } }, undefined), 42);
+
+  const meter = new TurnDiagnosticsMeter('light', 'format_only', 1_000);
+  meter.recordSetup(50);
+  meter.recordModelRequest();
+  meter.recordTool(120, true, false);
+  meter.recordTool(80, true, true);
+  meter.recordApprovalWait(300);
+  meter.recordRetry();
+  meter.recordStepTokens({ inputTokens: 800, cachedInputTokens: 500, outputTokens: 200 });
+  const summary = meter.snapshot({
+    now: 2_000,
+    progressInterventions: 0,
+    lastContextTokens: 1_000,
+    model: { ttftMs: 250, decodeMs: 400 },
+  });
+  assert.equal(summary.taskTier, 'light');
+  assert.equal(summary.officeIntent, 'format_only');
+  assert.equal(summary.totalElapsedMs, 1_000);
+  assert.equal(summary.setupMs, 50);
+  assert.equal(summary.approvalWaitMs, 300);
+  assert.equal(summary.toolDurationMs, 200);
+  assert.equal(summary.validationMs, 80);
+  assert.equal(summary.modelRequests, 1);
+  assert.equal(summary.toolCalls, 2);
+  assert.equal(summary.toolFailures, 0);
+  assert.equal(summary.retries, 1);
+  assert.equal(summary.tokens.reasoningTokens, null);
+  assert.equal(summary.tokens.cachedInputTokens, 500);
+  assert.equal(summary.tokens.lastContextTokens, 1_000);
+});
+
+function toolCallChunk(toolCallId, toolName, input = {}) {
+  return { type: 'tool-call', toolCallId, toolName, input: JSON.stringify(input) };
+}
+
+function finishChunk(unified, inputTokens = 400, outputTokens = 80) {
+  return {
+    type: 'finish',
+    finishReason: { unified },
+    usage: { inputTokens: { total: inputTokens }, outputTokens: { total: outputTokens, reasoning: 0 } },
+  };
+}
+
+function setupAgent(t, model, permissionMode = 'full', scene = 'office') {
+  const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-eff-e2e-')));
+  const dataDir = join(temp, 'data');
+  const root = join(temp, 'workspace');
+  mkdirSync(root, { recursive: true });
+  const store = new Store(dataDir);
+  store.togglePlugin('office-suite', true);
+  store.togglePlugin('coding-essentials', true);
+  const ws = store.createWorkspace({ name: '效率端到端', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: ws.id, scene, permissionMode });
+  const events = [];
+  const emitter = new EventEmitter();
+  const selection = {
+    id: 'mock-model',
+    provider: { id: 'mock', name: 'Mock', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', models: ['mock-model'] },
+  };
+  const agent = new AgentLoop(store, new Snapshots(store, dataDir), {
+    select: () => selection,
+    contextWindow: () => 128_000,
+    maxOutputTokens: sel => resolveDefaultMaxOutputTokens(sel),
+    utility: () => selection,
+    resolveUtility: () => ({ selection, availability: 'ready', detail: 'ok' }),
+    connect: () => model,
+  }, (type, data) => {
+    events.push({ type, data });
+    emitter.emit(type, data);
+    if (type === 'turn_completed' || type === 'turn_error') emitter.emit('terminal', { type, data });
+  });
+  t.after(async () => {
+    for (const { type, data } of events.slice()) {
+      if (type === 'approval_required' && !events.some(ev =>
+        ev.type === 'approval_resolved' && ev.data.approvalId === data.approvalId)) {
+        agent.gate.resolve(data.approvalId, 'reject');
+      }
+    }
+    await agent.close();
+    store.close();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  return { agent, store, session, root, events, emitter };
+}
+
+test('端到端 AgentLoop：临时脚本连续失败 3 次自动触发收敛且推理 Token 保持 null', { timeout: 15_000 }, async t => {
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('s1', 'run_shell', { command: 'python3 -c "import missing_a"' }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('s2', 'run_shell', { command: 'python3 -c "import missing_b"' }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('s3', 'run_shell', { command: 'python3 -c "import missing_c"' }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'ans' },
+        { type: 'text-delta', id: 'ans', delta: '检测到临时脚本连续失败，已停止重试。' },
+        { type: 'text-end', id: 'ans' },
+        finishChunk('stop'),
+      ] }) },
+    ],
+  });
+  const { agent, session, emitter } = setupAgent(t, model, 'full', 'office');
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '仅优化这份 Word 文档排版' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(terminal.data.stats.lastTurnTelemetry.toolFailures, 3);
+  assert.ok(terminal.data.stats.lastTurnTelemetry.progressInterventions >= 2);
+  assert.equal(terminal.data.stats.lastTurnTelemetry.tokens.reasoningTokens, null);
+  assert.equal(model.doStreamCalls.length, 4);
+});
+
+test('端到端 AgentLoop：office_format_docx 触发 L2 审批、保留原件并生成快照；只读模式移除写工具', { timeout: 15_000 }, async t => {
+  const origBytes = await buildSyntheticDocx({ scale: 'normal' });
+  const sourceName = '测试原件.docx';
+  const outName = '测试原件-排版版.docx';
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [
+        toolCallChunk('fmt-1', 'office_format_docx', {
+          sourcePath: sourceName,
+          outputPath: outName,
+          plan: { body: { lineSpacing: 1.3 }, images: { fitToContentWidth: true, center: true } },
+          renderPreview: false,
+        }),
+        finishChunk('tool-calls'),
+      ] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'ans' },
+        { type: 'text-delta', id: 'ans', delta: '排版完成。' },
+        { type: 'text-end', id: 'ans' },
+        finishChunk('stop'),
+      ] }) },
+      // 第二轮：read_only 模式下尝试调用 office_format_docx 应被视为不可用工具。
+      { stream: simulateReadableStream({ chunks: [
+        toolCallChunk('ro-1', 'office_format_docx', {
+          sourcePath: sourceName,
+          outputPath: '只读不应生成.docx',
+          plan: { body: { lineSpacing: 1.3 } },
+        }),
+        finishChunk('tool-calls'),
+      ] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'ans2' },
+        { type: 'text-delta', id: 'ans2', delta: '只读模式已拦截写工具。' },
+        { type: 'text-end', id: 'ans2' },
+        finishChunk('stop'),
+      ] }) },
+    ],
+  });
+  const { agent, session, root, events, emitter } = setupAgent(t, model, 'standard', 'office');
+  writeFileSync(join(root, sourceName), origBytes);
+
+  let approvedEvent;
+  emitter.on('approval_required', data => {
+    approvedEvent = data;
+    assert.equal(data.toolName, 'office_format_docx');
+    assert.equal(data.riskLevel, 'L2');
+    assert.equal(existsSync(join(root, outName)), false, '审批前不得写入输出文件');
+    agent.gate.resolve(data.approvalId, 'allow_once');
+  });
+
+  const firstDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '仅优化排版，另存新文件' });
+  const [t1] = await firstDone;
+  assert.equal(t1.type, 'turn_completed');
+  assert.ok(approvedEvent, 'standard 模式下必须触发 L2 审批');
+  assert.ok(existsSync(join(root, outName)));
+  assert.deepEqual(readFileSync(join(root, sourceName)), origBytes, '原文件必须保持不变');
+  assert.ok(events.some(ev => ev.type === 'snapshot_created' && ev.data.snapshot.filePath === outName));
+  await agent.waitForTurn(session.id);
+
+  const roDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '尝试在只读模式下改文档' }, { permissionCap: 'read_only' });
+  const [t2] = await roDone;
+  assert.equal(t2.type, 'turn_completed');
+  assert.equal(existsSync(join(root, '只读不应生成.docx')), false, '只读保护不得写入文件');
+  const roCall = model.doStreamCalls.at(-2);
+  assert.equal(roCall.tools?.some(tool => tool.name === 'office_format_docx') ?? false, false);
+});

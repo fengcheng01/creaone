@@ -3,6 +3,7 @@ import { ApiError } from './errors.ts';
 export const documentMime = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   pdf: 'application/pdf',
 } as const;
 
@@ -54,6 +55,9 @@ export function inspectOfficeZip(bytes: Buffer, limits: OfficeZipLimits = {}): O
     }
     if (names.has('xl/workbook.xml')) {
       return { mime: documentMime.xlsx, entries, expandedBytes, largestEntryBytes };
+    }
+    if (names.has('ppt/presentation.xml')) {
+      return { mime: documentMime.pptx, entries, expandedBytes, largestEntryBytes };
     }
     break;
   }

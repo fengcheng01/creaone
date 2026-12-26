@@ -1862,9 +1862,20 @@ export const ChatStage: React.FC = () => {
     hasValidContextWindow
       ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextBudget.toLocaleString()} tokens (${percentLabel})`
       : `当前上下文占用：${contextTokens.toLocaleString()} tokens（窗口上限未知）`,
-    `累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
-      cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报"
-    } · 累计输出：${sessionStats.outputTokens.toLocaleString()}`,
+    `会话累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
+      cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：未知（引擎未上报）"
+    } · 会话累计输出：${sessionStats.outputTokens.toLocaleString()}（累计值不等同于单次上下文或实际计费）`,
+    ...(sessionStats.lastTurnTelemetry ? [
+      `最近一轮：${sessionStats.lastTurnTelemetry.taskTier} · 耗时 ${Math.round(sessionStats.lastTurnTelemetry.totalElapsedMs)}ms` +
+        `（准备 ${sessionStats.lastTurnTelemetry.setupMs}ms / 工具 ${sessionStats.lastTurnTelemetry.toolDurationMs}ms / 审批等待 ${sessionStats.lastTurnTelemetry.approvalWaitMs}ms / 验证 ${sessionStats.lastTurnTelemetry.validationMs}ms）`,
+      `最近一轮调用：模型 ${sessionStats.lastTurnTelemetry.modelRequests} 次 · 工具 ${sessionStats.lastTurnTelemetry.toolCalls} 次` +
+        `（失败 ${sessionStats.lastTurnTelemetry.toolFailures} / 重试 ${sessionStats.lastTurnTelemetry.retries} / 干预 ${sessionStats.lastTurnTelemetry.progressInterventions}）`,
+      `最近一轮 Token：输入 ${sessionStats.lastTurnTelemetry.tokens.inputTokens.toLocaleString()}` +
+        ` · 缓存 ${sessionStats.lastTurnTelemetry.tokens.cachedInputTokens.toLocaleString()}` +
+        ` · 输出 ${sessionStats.lastTurnTelemetry.tokens.outputTokens.toLocaleString()}` +
+        ` · 推理 ${sessionStats.lastTurnTelemetry.tokens.reasoningTokens !== null ? sessionStats.lastTurnTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
+        `（末次上下文 ${sessionStats.lastTurnTelemetry.tokens.lastContextTokens.toLocaleString()}）`
+    ] : []),
     usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务用量，旧会话仅估算已加载记录。" : "",
     contextEstimated ? "上下文用量或窗口为估算值，可能不含引擎内部记录" : "",
     telemetrySourceLine,

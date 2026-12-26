@@ -30,7 +30,11 @@ export const DELIVERY_EDIT_TOOLS = new Set([
   "write_file",
   "patch_file",
   "office_export_spreadsheet",
-  "office_export_word"
+  "office_export_word",
+  "office_format_docx",
+  "office_edit_pptx",
+  "office_export_pptx",
+  "office_update_spreadsheet"
 ]);
 
 /** 仅保留 turnHarnessMap 与 deliveryCard 所需的精简元数据，丢弃大体积工具输出正文。 */

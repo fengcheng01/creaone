@@ -11,12 +11,16 @@
       "description": "用于界面创建、重构、视觉精修或 UI 评审，按四步流程在现有设计系统内做小范围、可验证的改进。",
       "match": {
         "anyScene": true,
-        "triggers": [
+        "strongTriggers": [
           "用户界面", "界面设计", "界面视觉", "界面样式", "界面布局", "界面美化", "界面精修", "界面重构", "界面改版",
-          "界面评审", "界面审查", "界面优化", "视觉设计", "视觉风格", "视觉层次", "视觉降噪", "样式设计", "样式优化",
-          "样式精修", "样式重构", "设计系统", "交互设计", "交互优化", "配色", "可访问性", "设计稿", "设计语言",
-          "视觉验收", "排版", "去 ai 味", "去ai味",
-          "visual design", "design system", "design tokens", "typography", "accessibility", "de-ai ui", "ui design", "ux design"
+          "界面评审", "界面审查", "界面优化", "界面排版", "网页排版", "页面样式", "ui 排版", "ui排版", "界面去 ai 味",
+          "设计系统", "设计稿", "设计语言", "设置页", "设置页面", "登录页", "登录页面", "注册页", "仪表盘", "dashboard",
+          "react", "vue", "svelte", "html", "css", "tailwind", "ui", "ux", "组件", "弹窗", "对话框",
+          "侧栏", "导航栏", "可访问性", "accessibility", "de-ai ui", "ui design", "ux design", "design system", "design tokens"
+        ],
+        "triggers": [
+          "视觉设计", "视觉风格", "视觉层次", "视觉降噪", "样式设计", "样式重构",
+          "交互设计", "交互优化", "配色", "视觉验收", "visual design", "dark mode", "light mode"
         ],
         "actions": [
           "创建", "新建", "新增", "实现", "搭建", "开发", "制作", "做", "写", "设计", "重构", "改版", "改造", "美化",
@@ -30,10 +34,10 @@
           "页面", "设置页", "登录页", "注册页", "首页", "主页", "详情页", "列表页", "管理页", "后台页", "前台页",
           "个人中心页", "界面", "组件", "弹窗", "对话框", "表单", "侧栏", "导航栏", "按钮", "图标", "图表", "卡片",
           "列表", "工作台", "布局", "间距", "圆角", "动效", "主题", "字体", "视觉", "样式", "外观", "交互", "配色",
-          "排版", "可访问性", "设计系统", "设计稿", "菜单", "输入框", "下拉框", "选择器", "表格", "抽屉", "提示框",
+          "可访问性", "设计系统", "设计稿", "菜单", "输入框", "下拉框", "选择器", "抽屉", "提示框",
           "徽标", "标签页", "面包屑", "空状态", "加载状态", "ui", "ux", "page", "screen", "dashboard", "component",
-          "modal", "dialog", "form", "sidebar", "navbar", "button", "card", "layout", "theme", "typography", "icon",
-          "chart", "style", "color", "spacing", "font", "menu", "input", "dropdown", "table", "drawer", "toast",
+          "modal", "dialog", "form", "sidebar", "navbar", "button", "card", "layout", "theme", "icon",
+          "chart", "style", "color", "spacing", "font", "menu", "input", "dropdown", "drawer", "toast",
           "tooltip", "badge", "tabs", "grid", "header", "footer", "panel", "widget", "dark mode", "light mode"
         ],
         "exclude": [
@@ -41,10 +45,22 @@
           "查询接口", "查询逻辑", "查询功能", "查询服务", "查询性能", "查询耗时", "查询语句", "分页查询", "列表查询",
           "数据库", "性能", "加载速度", "响应速度", "后端", "命令行", "轮询", "点击逻辑", "状态逻辑", "状态管理",
           "校验", "逻辑", "并发", "内存", "缓存", "网络请求", "单元测试",
+          ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".pdf", ".csv",
+          "word", "word文档", "word 文档", "ppt", "powerpoint", "幻灯片", "演示文稿", "excel", "电子表格", "工作簿",
+          "文档排版", "报告排版", "论文排版", "公文排版", "公文", "合同排版", "简历排版", "报告润色", "文档润色",
+          "仅优化排版", "只调排版", "原文不变", "不改文字",
           "api", "apis", "endpoint", "endpoints", "permission", "permissions", "authentication", "authorization", "auth",
           "backend", "business logic", "loading speed", "response time", "query time", "query logic", "query api",
           "pagination query", "database", "sql", "performance", "validation", "logic", "state logic", "click logic",
           "concurrency", "memory", "cache", "unit test", "network request", "server"
+        ],
+        "contextExclude": [
+          ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".pdf", ".csv",
+          "word文档", "word 文档", "word 排版", "word排版", "word报告", "word 报告",
+          "pptx", "powerpoint", "幻灯片", "演示文稿", "ppt美化", "ppt 美化", "ppt排版", "ppt 排版",
+          "excel表格", "excel 表格", "excel图表", "excel 图表", "电子表格", "工作簿",
+          "文档排版", "报告排版", "论文排版", "公文排版", "公文格式", "合同排版", "简历排版",
+          "报告润色", "文档润色", "仅优化排版", "只优化排版", "只调排版", "不修改文字", "原文不变", "禁止修改文字"
         ]
       },
       "path": "SKILL.md"

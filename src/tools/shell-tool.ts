@@ -1144,6 +1144,9 @@ function shellEnvironment(root: string, protectedHome: string): NodeJS.ProcessEn
   env.GIT_TERMINAL_PROMPT = '0';
   env.GIT_CEILING_DIRECTORIES = dirname(root);
   env.NoDefaultCurrentDirectoryInExePath = '1';
+  // 统一 Python 子进程 UTF-8 I/O，避免 Windows 默认 GBK 导致中文路径与输出乱码。
+  env.PYTHONUTF8 = '1';
+  env.PYTHONIOENCODING = 'utf-8';
   env.NPM_CONFIG_USERCONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
   env.NPM_CONFIG_GLOBALCONFIG = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'NUL') : '/dev/null.global';
   return env;

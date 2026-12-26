@@ -29,7 +29,8 @@ import { redactMcpInput } from '../tools/mcp-manager.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { McpManager } from '../tools/mcp-manager.ts';
 import {
-  exportSpreadsheet, exportWord, isOfficeFile, officeInputs, readDocument, readDocumentBytes, readSpreadsheet,
+  editPptx, exportPptx, exportSpreadsheet, exportWord, formatDocx, inspectDocx, inspectPptx, inspectSpreadsheet,
+  isOfficeFile, officeInputs, readDocument, readDocumentBytes, readSpreadsheet, updateSpreadsheet, verifyDocx,
 } from '../tools/office-tools.ts';
 import {
   executeProjectAction,
@@ -62,8 +63,11 @@ import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import {
-  collectStepStats, throughputStats, turnAverageStats, TurnPerformanceMeter, validTokens,
+  collectStepStats, throughputStats, turnAverageStats, TurnDiagnosticsMeter, TurnPerformanceMeter, validTokens,
 } from './telemetry.ts';
+import { classifyTaskProfile, type TaskProfile } from './execution-policy.ts';
+import { TurnProgressGuard, TurnReadCache } from './progress-guard.ts';
+import { removePathWhenReleased } from '../platform/process.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
@@ -157,6 +161,17 @@ interface Turn {
   releaseModelSlot?: () => void;
   /** 本步电脑操作截图的句柄；画面只在紧随其后的那次模型请求中临时提供。 */
   desktopScreenshots?: string[];
+  /** 本轮任务分级与办公子意图（纯确定性判定，零额外模型请求）。 */
+  taskProfile?: TaskProfile;
+  /** 本轮无进展循环/失败收敛守卫与只读缓存。 */
+  progressGuard?: TurnProgressGuard;
+  readCache?: TurnReadCache;
+  diagnostics?: TurnDiagnosticsMeter;
+  /** 本轮待注入模型的结构化进度提醒或收敛停止原因。 */
+  pendingProgressNotices?: string[];
+  progressStopReason?: string;
+  /** 本轮隔离临时目录（惰性创建，轮次结束后统一清理）。 */
+  tempDir?: string;
 }
 
 type ValidationGrantExecution = {
@@ -750,6 +765,22 @@ export class AgentLoop {
     const scope = { sessionId, turnId };
     const turnStartedAt = performance.now();
     const turnPerformance = new TurnPerformanceMeter();
+    const taskProfile = classifyTaskProfile({
+      scene: session.scene,
+      userText: content,
+      attachmentNames: resolvedAttachments.textBlocks.map(block => block.path)
+        .concat(resolvedAttachments.imageAttachments.map(item => item.meta.name)),
+      hasWorkspace: Boolean(root),
+    });
+    const progressGuard = new TurnProgressGuard();
+    const readCache = new TurnReadCache();
+    const diagnostics = new TurnDiagnosticsMeter(taskProfile.tier, taskProfile.officeIntent, turnStartedAt);
+    turn.taskProfile = taskProfile;
+    turn.progressGuard = progressGuard;
+    turn.readCache = readCache;
+    turn.diagnostics = diagnostics;
+    turn.pendingProgressNotices = [];
+    turn.progressStopReason = undefined;
     let modelRequestSequence = 0;
     let text = '';
     let reasoning = '';
@@ -784,6 +815,7 @@ export class AgentLoop {
       return stats;
     };
     try {
+      const setupStartedAt = performance.now();
       const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
       const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
       this.publish('turn_started', started, undefined, startedEventId);
@@ -850,7 +882,9 @@ export class AgentLoop {
         enabledPlugins.has('coding-essentials') ? files : undefined);
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
-        name === 'emit_table_preview' || name === 'office_export_spreadsheet');
+        name === 'emit_table_preview' || name === 'office_export_spreadsheet' ||
+        name === 'office_format_docx' || name === 'office_edit_pptx' ||
+        name === 'office_export_pptx' || name === 'office_update_spreadsheet');
       const fastshGuidance = turn.permissionCap !== 'read_only' ? this.fastsh?.guidance({
         cwd: root ?? hostHomeDirectory(), workspaceRoot: root,
         ...(turn.worker?.worktreeRoot ? { worktreeRoot: turn.worker.worktreeRoot } : {}),
@@ -858,9 +892,10 @@ export class AgentLoop {
       }) ?? '' : '';
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
         turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
-        turn.permissionCap, turn.botId) +
+        turn.permissionCap, turn.botId, taskProfile.guidance) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
+      diagnostics.recordSetup(performance.now() - setupStartedAt);
       const messages: ModelMessage[] = [];
       // 电脑操作截图只进入紧随其后的那次模型请求：以一条临时的图片消息随请求发送，模型回应后立即移除。
       // 它不进入工具结果（部分供应商会把工具结果里的图像序列化成 Base64 文本），也不写入会话历史或工具事件。
@@ -967,7 +1002,13 @@ export class AgentLoop {
             for (let pulled = 0; pulled < 32; pulled++) {
               const instruction = this.takeInstruction?.(sessionId, turnId);
               if (!instruction) break;
+              turn.progressGuard?.noteProgress();
               messages.push({ role: 'user', content: instruction });
+            }
+            if (turn.pendingProgressNotices?.length) {
+              for (const notice of turn.pendingProgressNotices.splice(0)) {
+                messages.push({ role: 'user', content: notice });
+              }
             }
           }
           // 多步工具循环中动态监控上下文占用，接近窗口上限时裁剪较早的大工具输出，避免中途 context_overflow。
@@ -1059,6 +1100,7 @@ export class AgentLoop {
             // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
             beginModelRequest();
+            diagnostics.recordModelRequest();
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages: [...messages, ...projectedFrames], abortSignal: stepSignal,
@@ -1176,7 +1218,8 @@ export class AgentLoop {
                 outputTokens: resolvedUsage.outputTokens });
             }
             const finishedStats = applyTurnThroughput(pendingToolCalls > 0 ? 'tool' : 'waiting');
-            stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput);
+            stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput,
+              stepTokens => diagnostics.recordStepTokens(stepTokens));
             const finish = await result.finishReason;
             if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
@@ -1215,6 +1258,7 @@ export class AgentLoop {
             const canRetry = streamRetries < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && failureKind === 'retryable_stream';
             if (canRetry) {
               streamRetries++;
+              diagnostics.recordRetry();
               continue;
             }
             throw error;
@@ -1244,6 +1288,7 @@ export class AgentLoop {
           retries = 0;
           lengthContinuations = 0;
           nextSeparate = true;
+          if (turn.progressStopReason) break;
           continue;
         }
         if (finish === 'length') {
@@ -1287,15 +1332,28 @@ export class AgentLoop {
         nextSeparate = true;
         messages.push({ role: 'user', content: '上一轮模型未返回可见内容。请继续完成请求，并给出可见答复。' });
       }
-      const stepLimitReached = step === maxSteps;
-      if (stepLimitReached) {
+      const stepLimitReached = step === maxSteps && !turn.progressStopReason;
+      if (turn.progressStopReason) {
+        releaseProjectedFrames();
+        messages.push({ role: 'user', content: `[执行收敛保护] ${turn.progressStopReason} 请立即停止调用工具，直接汇总已完成进展、验证结果与明确阻塞原因。` });
+        const { stepText } = await streamStep(step, undefined, Boolean(text));
+        if (!stepText.trim()) emitText(turn.progressStopReason, !stepText);
+      } else if (stepLimitReached) {
         releaseProjectedFrames();
         messages.push({ role: 'user', content: stepLimitPrompt });
         const { stepText } = await streamStep(step, undefined, Boolean(text));
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
       stats = applyTurnThroughput('complete');
-      stats = { ...stats, rounds: stats.rounds + 1 };
+      stats = {
+        ...stats,
+        rounds: stats.rounds + 1,
+        lastTurnTelemetry: diagnostics.snapshot({
+          progressInterventions: progressGuard.interventionCount,
+          lastContextTokens: stats.lastContextTokens,
+          model: stats.throughput?.model,
+        }),
+      };
       await afterTurn();
       signal.throwIfAborted();
       if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached)) return;
@@ -1354,6 +1412,11 @@ export class AgentLoop {
         }
         this.publish('turn_metrics', { ...scope, stats });
         this.publish('turn_error', event, undefined, terminalEventId, terminalCreatedAt);
+      }
+    } finally {
+      if (turn.tempDir) {
+        await removePathWhenReleased(turn.tempDir).catch(() => {});
+        turn.tempDir = undefined;
       }
     }
   }
@@ -1433,7 +1496,8 @@ export class AgentLoop {
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
-    resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', botId?: string) {
+    resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', botId?: string,
+    executionGuidance = '') {
     const skillText = resolvedSkillText ?? resolveSkillPrompt({
       skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
@@ -1455,6 +1519,7 @@ export class AgentLoop {
       depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) ? (this.desktop?.promptGuidance(session.id) ?? '') : '',
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
+      executionGuidance,
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
@@ -1528,6 +1593,8 @@ export class AgentLoop {
           if (blockedReason) throw new ApiError(40301, blockedReason);
           if (normalizedInput) executionInput = normalizedInput as I;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
+          const uncertainBlock = !worker ? turn.progressGuard?.checkBeforeExecute(name, input) : undefined;
+          if (uncertainBlock) throw new ApiError(40901, uncertainBlock);
           if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
             const hostname = new URL(request.commandOrPath).hostname;
             if (isLoopbackOrUnspecifiedHost(hostname)) {
@@ -1691,11 +1758,15 @@ export class AgentLoop {
             const queued = Boolean(worker?.taskId ? this.gate.hasPendingTask(worker.taskId)
               : this.gate.hasPendingTurn(session.id, turnId));
             if (queued) worker?.callbacks.approvalPending?.();
+            const approvalWaitStartedAt = performance.now();
             let approved: boolean;
             try {
               approved = await approval;
             } finally {
-              if (queued) worker?.callbacks.approvalSettled?.();
+              if (queued) {
+                turn.diagnostics?.recordApprovalWait(performance.now() - approvalWaitStartedAt);
+                worker?.callbacks.approvalSettled?.();
+              }
             }
             if (worker) {
               worker.callbacks.approvalAudit?.({
@@ -1751,6 +1822,27 @@ export class AgentLoop {
             ok = actionOutput.status === 'passed';
             summary = actionOutput.summary;
           } else {
+            const cacheTarget = (() => {
+              const rec = executionInput as Record<string, unknown>;
+              const rawPath = typeof rec?.path === 'string' ? rec.path : undefined;
+              if (!rawPath) return undefined;
+              try {
+                return resolveHostPath(shellRoot, rawPath, {
+                  allowMissing: true,
+                  allowOutside: !root,
+                  protectedHome: this.snapshots.home,
+                  worktreeRoot,
+                }).target;
+              } catch {
+                return undefined;
+              }
+            })();
+            const cacheHit = !worker ? turn.readCache?.lookup(name, executionInput, cacheTarget) : undefined;
+            if (cacheHit?.hit) {
+              output = cacheHit.message;
+              ok = true;
+              summary = '已复用本轮未变化的只读结果';
+            } else {
             const completed = await run(executionInput);
             signal.throwIfAborted();
             output = completed;
@@ -1793,6 +1885,15 @@ export class AgentLoop {
               summary = ok ? partial ? `部分完成${partial}` : '操作完成'
                 : remoteMcp ? `MCP 工具报告执行失败${partial}` : '命令执行失败或超时';
             }
+            if (!worker && ok) {
+              if (['write_file', 'patch_file', 'office_export_word', 'office_export_spreadsheet', 'office_export_pptx',
+                'office_format_docx', 'office_edit_pptx', 'office_update_spreadsheet', 'run_shell'].includes(name)) {
+                turn.readCache?.invalidate();
+              } else {
+                turn.readCache?.store(name, executionInput, output, summary, cacheTarget);
+              }
+            }
+            }
           }
         } catch (error) {
           if (!signal.aborted && error instanceof WorkerGuidanceError) {
@@ -1811,8 +1912,33 @@ export class AgentLoop {
         }
         const failure = code === undefined ? {} : { code };
         const execution = outputExecution(output);
+        const durationMs = Date.now() - started;
+        if (!worker) {
+          const isValidationTool = name === 'office_verify_docx' || name === 'run_project_action';
+          turn.diagnostics?.recordTool(durationMs, ok, isValidationTool);
+          const uncertainWrite = (name === 'desktop_act' && summary.includes('结果未知'))
+            || (name === 'browser_act' && summary.includes('结果未知'));
+          const timedOut = name === 'run_shell' && Boolean((output as { timedOut?: boolean } | null)?.timedOut);
+          const progressAction = turn.progressGuard?.record({
+            toolName: name,
+            input: executionInput,
+            ok,
+            code,
+            summary,
+            output,
+            aborted: signal.aborted,
+            timedOut,
+            uncertainWrite,
+            scene: session.scene,
+          });
+          if (progressAction?.action === 'nudge') {
+            turn.pendingProgressNotices?.push(`[执行效率提示] ${progressAction.reason}`);
+          } else if (progressAction?.action === 'stop' && !turn.progressStopReason) {
+            turn.progressStopReason = progressAction.reason;
+          }
+        }
         const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
-          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: Date.now() - started };
+          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
           const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
@@ -1915,6 +2041,20 @@ export class AgentLoop {
       this.publish('artifact_preview', { ...event, eventId }, undefined, eventId);
       return { title: event.payload.title, kind: event.kind };
     };
+    const officePathRisk = (riskLevel: Risk, allowMissing = false) => (input: { path?: string; sourcePath?: string; outputPath?: string; originalPath?: string }): ToolAssessment => {
+      const targetInput = input.outputPath ?? input.path ?? input.sourcePath ?? input.originalPath ?? '.';
+      if (!root) {
+        try {
+          const target = resolveHostPath(hostHomeDirectory(), targetInput, {
+            allowMissing, allowOutside: true, protectedHome: this.snapshots.home,
+          }).target;
+          return { riskLevel, commandOrPath: target, outsideWorkspace: true, allowSession: false };
+        } catch {
+          return { riskLevel, commandOrPath: targetInput, outsideWorkspace: true, allowSession: false };
+        }
+      }
+      return { riskLevel, commandOrPath: targetInput };
+    };
     if (officeEnabled) {
       tools.emit_table_preview = define('emit_table_preview', '将结构化表格及可选图表发送到右侧预览', officeInputs.emit_table_preview,
         input => emit({ ...scope, kind: 'table', payload: { ...input, kind: 'table' } }), readOnlyRisk);
@@ -1925,6 +2065,38 @@ export class AgentLoop {
         tools.office_read_document = define('office_read_document', '读取 Word 或 PDF 文本，PDF 按页返回',
           officeInputs.office_read_document, input => readDocument(root, this.snapshots.home, input, signal, worktreeRoot), pathRisk('L1'));
       }
+      tools.office_inspect_docx = define('office_inspect_docx',
+        '读取 Word（.docx）结构摘要、页边距/可用内容宽、标题大纲、图片尺寸、表格属性与排版隐患（不倾倒全文）',
+        officeInputs.office_inspect_docx,
+        input => inspectDocx(root, this.snapshots.home, input, worktreeRoot, signal), officePathRisk('L1'));
+      tools.office_format_docx = define('office_format_docx',
+        '对已有 Word（.docx）原地批量修改样式与布局（严禁改字/改数据/改媒体），默认另存副本不覆盖原件并自动附带保真校验报告',
+        officeInputs.office_format_docx,
+        input => formatDocx(root, input, exportContext), officePathRisk('L2', true));
+      tools.office_verify_docx = define('office_verify_docx',
+        '对比原件与排版后的 Word（.docx）：校验可打开性、XML 良构、文本/表格/媒体 SHA-256/引用顺序/页眉页脚/批注/脚注/超链接保真度与可选渲染验收',
+        officeInputs.office_verify_docx,
+        input => verifyDocx(root, this.snapshots.home, input, worktreeRoot, signal), officePathRisk('L1'));
+      tools.office_inspect_pptx = define('office_inspect_pptx',
+        '读取 PowerPoint（.pptx）结构摘要：尺寸比例、母版/版式、每页文字量与字体、复杂对象与布局隐患',
+        officeInputs.office_inspect_pptx,
+        input => inspectPptx(root, this.snapshots.home, input, worktreeRoot, signal), officePathRisk('L1'));
+      tools.office_edit_pptx = define('office_edit_pptx',
+        '对已有 PowerPoint（.pptx）进行原地增量修订（文本替换/统一主题字体/最小字号保护），默认另存副本不覆盖原件并如实报告安全边界',
+        officeInputs.office_edit_pptx,
+        input => editPptx(root, input, exportContext), officePathRisk('L2', true));
+      tools.office_export_pptx = define('office_export_pptx',
+        root ? '导出原生可编辑的 16:9 PowerPoint（.pptx）演示文稿，并对文件创建快照' : '在个人空间导出原生可编辑的 16:9 PowerPoint（.pptx）演示文稿，并对文件创建快照',
+        officeInputs.office_export_pptx,
+        input => exportPptx(root, input, exportContext), officePathRisk('L2', true));
+      tools.office_inspect_spreadsheet = define('office_inspect_spreadsheet',
+        '深度检查 Excel（.xlsx）工作簿结构：合并单元格、公式数量与样例、公式错误、数据校验、条件格式与数字格式',
+        officeInputs.office_inspect_spreadsheet,
+        input => inspectSpreadsheet(root, this.snapshots.home, input, worktreeRoot, signal), officePathRisk('L1'));
+      tools.office_update_spreadsheet = define('office_update_spreadsheet',
+        '保真增量更新已有 Excel（.xlsx）：修改单元格/公式、追加汇总表或统一格式，保留原有公式/合并单元格/校验与条件格式，默认另存副本',
+        officeInputs.office_update_spreadsheet,
+        input => updateSpreadsheet(root, input, exportContext), officePathRisk('L2', true));
       tools.office_export_spreadsheet = define('office_export_spreadsheet',
         root ? '导出带格式的 Excel 工作簿，并对文件创建快照' : '在个人空间导出带格式的 Excel 工作簿，并对文件创建快照',
         officeInputs.office_export_spreadsheet, input => exportSpreadsheet(root, input, exportContext), pathRisk('L2'));
@@ -1984,10 +2156,17 @@ export class AgentLoop {
       tools.orchestrator_cancel_task = define('orchestrator_cancel_task', cancel_task.description, cancel_task.schema, cancel_task.run, readOnlyRisk);
     }
     if (worker?.mode === 'read_only') {
-      for (const name of ['patch_file', 'write_file', 'run_shell', 'office_export_spreadsheet', 'office_export_word', 'browser_act']) delete tools[name];
+      for (const name of [
+        'patch_file', 'write_file', 'run_shell', 'office_export_spreadsheet', 'office_export_word',
+        'office_format_docx', 'office_edit_pptx', 'office_export_pptx', 'office_update_spreadsheet', 'browser_act',
+      ]) delete tools[name];
     } else if (!worker && turn.permissionCap === 'read_only') {
       // 只读主会话直接移除写盘与项目动作工具，保留受 decideWorkerApproval 约束的只读终端能力。
-      for (const name of ['patch_file', 'write_file', 'office_export_spreadsheet', 'office_export_word', 'browser_act', 'run_project_action']) delete tools[name];
+      for (const name of [
+        'patch_file', 'write_file', 'office_export_spreadsheet', 'office_export_word',
+        'office_format_docx', 'office_edit_pptx', 'office_export_pptx', 'office_update_spreadsheet',
+        'browser_act', 'run_project_action',
+      ]) delete tools[name];
     }
     if (worker?.taskId && this.attachments) {
       const attachmentStore = this.attachments;

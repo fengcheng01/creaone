@@ -115,6 +115,7 @@ export function dynamicProbeGuidance(command: string): DynamicProbeGuidance | un
 const writeToolNames = new Set([
   'write', 'write_file', 'edit', 'edit_file', 'multi_edit', 'multiedit', 'notebook_edit',
   'patch_file', 'apply_patch', 'delete_file', 'move_file', 'office_export_spreadsheet', 'office_export_word',
+  'office_format_docx', 'office_edit_pptx', 'office_export_pptx', 'office_update_spreadsheet',
 ]);
 const fileWriteCmdlet = /^(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Tee-Object)(?:\s|$)/iu;
 

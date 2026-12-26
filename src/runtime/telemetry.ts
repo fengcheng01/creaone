@@ -4,8 +4,9 @@ import type { streamText } from 'ai';
 import type { HarnessUsage } from './harnesses/types.ts';
 import type {
   ModelMetricPhase, ModelMetricSource, ModelThroughputStats, SessionStats, SessionThroughputStats,
-  TurnAverageStats,
+  TurnAverageStats, TurnTelemetrySummary,
 } from '../shared/contract.ts';
+import type { OfficeTaskIntent, TaskExecutionTier } from './execution-policy.ts';
 
 type StepResult = Pick<ReturnType<typeof streamText>, 'usage' | 'totalUsage' | 'providerMetadata'>;
 type ModelRequestOutcome = 'complete' | 'cancelled' | 'error';
@@ -224,9 +225,137 @@ export function throughputStats(
     ...(phase ?? model?.phase ? { phase: phase ?? model?.phase } : {}) };
 }
 
+/** 从 AI SDK usage 与厂商 providerMetadata 中提取显式上报的推理 Token；未上报或适配器默认补零时返回 undefined。 */
+export function extractReasoningTokens(
+  usage: { reasoningTokens?: unknown; outputTokenDetails?: { reasoningTokens?: unknown } } | undefined,
+  metadata: Record<string, Record<string, unknown> | undefined> | undefined,
+): number | undefined {
+  const routerUsage = metadata?.openrouter?.usage as { completion_tokens_details?: { reasoning_tokens?: unknown } } | undefined;
+  const candidate = [
+    usage?.reasoningTokens,
+    usage?.outputTokenDetails?.reasoningTokens,
+    metadata?.openai?.reasoningTokens,
+    metadata?.deepseek?.reasoningTokens,
+    routerUsage?.completion_tokens_details?.reasoning_tokens,
+  ].find((value): value is number => validTokens(value) && value > 0);
+  return candidate;
+}
+
+/**
+ * 单轮诊断性能计量器：
+ * 精确拆分准备、模型首字/解码、工具、审批等待与验证耗时，并记录模型请求数、工具调用/失败/重试次数、
+ * 进度干预次数及本轮独立 Token 明细（绝不与会话累计混淆，未上报指标保持 null）。
+ */
+export class TurnDiagnosticsMeter {
+  readonly taskTier: TaskExecutionTier;
+  readonly officeIntent?: OfficeTaskIntent;
+  readonly startedAt: number;
+  private setupMs = 0;
+  private approvalWaitMs = 0;
+  private toolDurationMs = 0;
+  private validationMs = 0;
+  private modelRequests = 0;
+  private toolCalls = 0;
+  private toolFailures = 0;
+  private retries = 0;
+  private inputTokens = 0;
+  private cachedInputTokens = 0;
+  private outputTokens = 0;
+  private reasoningTokens: number | null = null;
+  private estimated = false;
+
+  constructor(taskTier: TaskExecutionTier, officeIntent?: OfficeTaskIntent, startedAt = performance.now()) {
+    this.taskTier = taskTier;
+    this.officeIntent = officeIntent;
+    this.startedAt = startedAt;
+  }
+
+  recordSetup(durationMs: number) {
+    if (Number.isFinite(durationMs) && durationMs > 0) this.setupMs += durationMs;
+  }
+
+  recordApprovalWait(durationMs: number) {
+    if (Number.isFinite(durationMs) && durationMs > 0) this.approvalWaitMs += durationMs;
+  }
+
+  recordTool(durationMs: number, ok: boolean, isValidation = false) {
+    this.toolCalls++;
+    if (!ok) this.toolFailures++;
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      this.toolDurationMs += durationMs;
+      if (isValidation) this.validationMs += durationMs;
+    }
+  }
+
+  recordModelRequest() {
+    this.modelRequests++;
+  }
+
+  recordRetry() {
+    this.retries++;
+  }
+
+  recordStepTokens(tokens: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    reasoningTokens?: number;
+    estimated?: boolean;
+  }) {
+    if (validTokens(tokens.inputTokens)) this.inputTokens += tokens.inputTokens;
+    if (validTokens(tokens.cachedInputTokens)) this.cachedInputTokens += tokens.cachedInputTokens;
+    if (validTokens(tokens.outputTokens)) this.outputTokens += tokens.outputTokens;
+    if (tokens.reasoningTokens !== undefined && validTokens(tokens.reasoningTokens)) {
+      this.reasoningTokens = (this.reasoningTokens ?? 0) + tokens.reasoningTokens;
+    }
+    if (tokens.estimated) this.estimated = true;
+  }
+
+  snapshot(options: {
+    now?: number;
+    progressInterventions: number;
+    lastContextTokens: number;
+    model?: ModelThroughputStats;
+  }): TurnTelemetrySummary {
+    const now = options.now ?? performance.now();
+    return {
+      taskTier: this.taskTier,
+      ...(this.officeIntent ? { officeIntent: this.officeIntent } : {}),
+      totalElapsedMs: Math.max(0, Math.round(now - this.startedAt)),
+      setupMs: Math.round(this.setupMs),
+      approvalWaitMs: Math.round(this.approvalWaitMs),
+      toolDurationMs: Math.round(this.toolDurationMs),
+      validationMs: Math.round(this.validationMs),
+      modelRequests: this.modelRequests,
+      toolCalls: this.toolCalls,
+      toolFailures: this.toolFailures,
+      retries: this.retries,
+      progressInterventions: options.progressInterventions,
+      ttftMs: options.model?.ttftMs !== undefined ? Math.round(options.model.ttftMs) : null,
+      modelDecodeMs: options.model?.decodeMs !== undefined ? Math.round(options.model.decodeMs) : null,
+      tokens: {
+        inputTokens: this.inputTokens,
+        cachedInputTokens: this.cachedInputTokens,
+        outputTokens: this.outputTokens,
+        reasoningTokens: this.reasoningTokens,
+        totalTokens: this.inputTokens + this.outputTokens,
+        lastContextTokens: options.lastContextTokens,
+        estimated: this.estimated,
+      },
+    };
+  }
+}
+
 export async function collectStepStats(
   stats: SessionStats, result: StepResult, generatedCharacters: number, _generationMs: number,
   throughput?: SessionThroughputStats,
+  onStepTokens?: (tokens: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    reasoningTokens?: number;
+    estimated?: boolean;
+  }) => void,
 ): Promise<SessionStats> {
   const [usage, totalUsage, metadata] = await Promise.all([result.usage, result.totalUsage, result.providerMetadata]);
   const inputTokens = [usage.inputTokens, totalUsage.inputTokens].find(validTokens) ?? 0;
@@ -240,6 +369,17 @@ export async function collectStepStats(
     metadata?.deepseek?.promptCacheHitTokens, routerUsage?.prompt_tokens_details?.cached_tokens,
     totalUsage.cachedInputTokens, totalUsage.inputTokenDetails?.cacheReadTokens,
   ].find((value): value is number => validTokens(value) && value > 0) ?? 0;
+  const reasoningTokens = extractReasoningTokens(
+    usage as { reasoningTokens?: unknown; outputTokenDetails?: { reasoningTokens?: unknown } },
+    metadata as Record<string, Record<string, unknown> | undefined> | undefined,
+  );
+  onStepTokens?.({
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    estimated: reportedOutput === undefined,
+  });
   const cumulativeInput = stats.inputTokens + inputTokens;
   const cumulativeOutput = stats.outputTokens + outputTokens;
   const cumulativeCache = stats.cachedInputTokens + cachedInputTokens;
