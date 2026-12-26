@@ -47,6 +47,9 @@ mac:
   identity: "-"
   hardenedRuntime: false
   notarize: false
+  # helper 已在构建阶段签名，清单摘要也覆盖该签名；跳过二次签名以避免修改 Mach-O 后使摘要失效。
+  signIgnore:
+    - "/desktop-helper/[^/]+/creaone-desktop-helper$"
   artifactName: ${productName}-${version}-mac-${arch}.${ext}
 nsis:
   oneClick: false

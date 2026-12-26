@@ -9,7 +9,7 @@ import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../c
 import { locateDesktopHelper } from '../src/integrations/computer-use/helper-assets.ts';
 import { planCi } from '../scripts/ci-plan.mjs';
 import {
-  DESKTOP_HELPER, buildDesktopHelper, desktopHelperFileName, macosHelperCompilerArgs, windowsHelperBuildArgs,
+  DESKTOP_HELPER, buildDesktopHelper, desktopHelperFileName, macosHelperCompilerArgs, macosHelperSignArgs, windowsHelperBuildArgs,
   writeDesktopHelperManifest,
 } from '../scripts/build-desktop-helper.mjs';
 
@@ -23,6 +23,13 @@ test('安装包把 helper 放在 asar 之外并保留清单；构建主进程时
   assert.ok(pkg.scripts['build:main'].endsWith('&& node scripts/build-desktop-helper.mjs'));
   for (const name of ['verify:computer-use-assets', 'verify:computer-use-mac']) assert.ok(pkg.scripts[name]);
   assert.ok(DESKTOP_HELPER.upstream.commit.length === 40);
+  const ignored = config.mac.signIgnore.map(pattern => new RegExp(pattern));
+  assert.ok(ignored.some(pattern => pattern.test(
+    '/Applications/CreaOne.app/Contents/Resources/desktop-helper/darwin-arm64/creaone-desktop-helper',
+  )), '打包器不能再次修改已写入摘要的 macOS helper');
+  assert.ok(ignored.every(pattern => !pattern.test(
+    '/Applications/CreaOne.app/Contents/Resources/desktop-helper/darwin-arm64/manifest.json',
+  )));
 });
 
 test('候选包校验把 helper 列为必备资源：macOS 与 Windows 上缺 helper 的包不放行，且不新增打包步骤', t => {
@@ -69,8 +76,16 @@ test('清单记录版本、协议、平台、架构与可执行文件摘要，�
 test('编译参数固定目标平台、最低系统版本与锁定的依赖', () => {
   const mac = macosHelperCompilerArgs(['/a/Sources/main.swift'], '/out/helper', 'arm64', '15.0');
   assert.deepEqual(mac, ['-O', '-target', 'arm64-apple-macos15.0', '-o', '/out/helper', '/a/Sources/main.swift']);
+  assert.deepEqual(macosHelperSignArgs('/out/helper'), ['--force', '--sign', '-', '/out/helper']);
   assert.deepEqual(windowsHelperBuildArgs('x86_64-pc-windows-msvc'),
     ['build', '--release', '--locked', '--target', 'x86_64-pc-windows-msvc']);
+});
+
+test('macOS helper 在写清单前完成签名，避免候选包摘要与最终可执行文件不一致', () => {
+  const script = read('scripts/build-desktop-helper.mjs');
+  const sign = script.indexOf('execFileSync(\'codesign\', macosHelperSignArgs(binary)');
+  const manifest = script.indexOf('const manifest = writeDesktopHelperManifest({ directory, file, platform, arch })');
+  assert.ok(sign >= 0 && manifest > sign);
 });
 
 test('缺少工具链时默认只让能力不可用并清掉旧产物；严格模式下构建失败', t => {

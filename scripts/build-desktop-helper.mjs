@@ -23,6 +23,10 @@ export function macosHelperCompilerArgs(sources, output, arch, minimumSystemVers
   return ['-O', '-target', `${arch}-apple-macos${minimumSystemVersion}`, '-o', output, ...sources];
 }
 
+export function macosHelperSignArgs(output) {
+  return ['--force', '--sign', '-', output];
+}
+
 export function windowsHelperBuildArgs(target) {
   return ['build', '--release', '--locked', '--target', target];
 }
@@ -99,6 +103,7 @@ export function buildDesktopHelper({
       execFileSync('xcrun', ['swiftc', ...macosHelperCompilerArgs(sources, binary, arch === 'arm64' ? 'arm64' : 'x86_64')],
         { stdio: 'inherit' });
       chmodSync(binary, 0o755);
+      execFileSync('codesign', macosHelperSignArgs(binary), { stdio: 'inherit' });
     } else {
       toolchain = 'cargo ' + toolVersion('cargo', ['--version']);
       execFileSync('cargo', windowsHelperBuildArgs(DESKTOP_HELPER.windowsTarget), { cwd: windowsCrate, stdio: 'inherit' });
