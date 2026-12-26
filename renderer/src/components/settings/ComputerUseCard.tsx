@@ -134,7 +134,7 @@ export const ComputerUseCard: React.FC = () => {
               {visionOpen && (
                 <div className="computer-use-vision">
                   <label className="form-field computer-use-field">
-                    <span className="form-label">视觉定位模型（可选）</span>
+                    <span className="form-label">视觉定位模型（实验 · 可选）</span>
                     <Select className="form-input" value={visionModelValue(view.config.visionModel)} disabled={visual}
                       aria-label="视觉定位模型"
                       onChange={event => void patch({ visionModel: visionModelTarget(event.target.value, candidates) })}>

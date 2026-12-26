@@ -358,8 +358,16 @@ test('共享连接发现按其自身地址、协议与连接版本写入规格�
 
 test('旧数据库 isUtility 配置幂等迁移到原第一模型的精确选择，并保留密钥与模型列表', t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-migrate-')));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const stores = [];
+  // 先关闭所有 SQLite 连接再清理临时目录，避免 Windows 上 FIFO 钩子触发 EPERM。
+  t.after(() => {
+    for (const s of stores) {
+      try { s.close(); } catch { /* 已关闭 */ }
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
   const legacy = new Store(home);
+  stores.push(legacy);
   const provider = legacy.saveProvider({
     name: '旧辅助', apiType: 'openai-compatible', baseUrl: 'https://legacy.example/v1',
     models: ['legacy-first', 'legacy-second'], apiKey: 'legacy-secret', isDefault: false, isUtility: false,
@@ -370,7 +378,7 @@ test('旧数据库 isUtility 配置幂等迁移到原第一模型的精确选择
   legacy.close();
 
   const migrated = new Store(home);
-  t.after(() => { try { migrated.close(); } catch { /* 已关闭 */ } });
+  stores.push(migrated);
   assert.deepEqual(migrated.utilityModelSelection(), { providerId: provider.id, modelId: 'legacy-first' });
   assert.equal(host.decrypt(migrated.provider(provider.id).keyCipher), 'legacy-secret');
   assert.deepEqual(migrated.provider(provider.id).models, ['legacy-first', 'legacy-second']);
@@ -378,7 +386,7 @@ test('旧数据库 isUtility 配置幂等迁移到原第一模型的精确选择
   migrated.saveUtilityModelSelection({ providerId: provider.id, modelId: 'legacy-second' });
   migrated.close();
   const reopened = new Store(home);
-  t.after(() => { try { reopened.close(); } catch { /* 已关闭 */ } });
+  stores.push(reopened);
   assert.equal(reopened.utilityModelSelection()?.modelId, 'legacy-second', '迁移不得覆盖已存在的新选择');
   assert.equal(reopened.provider(provider.id).isUtility, false, '旧标记迁移后不再保留激活语义');
 

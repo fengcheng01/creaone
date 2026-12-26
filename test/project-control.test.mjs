@@ -18,7 +18,7 @@ import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { Readable } from 'node:stream';
 
 function setup(t) {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-project-control-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-project-control-')));
   const store = new Store(home);
   t.after(() => {
     store.close();
@@ -841,9 +841,15 @@ test('回归 6（P2）：同计划互斥与真实 Git 仓库乱序完成不回�
   assert.equal(startedTurns.length, 0);
 
   // 模拟乱序完成：sha0 → sha2 先完成推进游标到 sha2，再让旧提交 sha1 完成，游标绝不能回退
+  const waitRunSucceeded = async runId => {
+    for (let attempt = 0; attempt < 500 && repository.run(runId).status !== 'succeeded'; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(repository.run(runId).status, 'succeeded', `Run ${runId} 应在超时前完成`);
+  };
   store.run('UPDATE bot_schedules SET last_successful_cursor=? WHERE id=?', sha0, sched.id);
   service.observeEvent('turn_completed', { sessionId: session.id, turnId: 'turn-sha2', finishReason: 'stop' });
-  await new Promise(resolve => setTimeout(resolve, 60));
+  await waitRunSucceeded(activeRun.id);
   assert.equal(repository.schedule(sched.id).lastSuccessfulCursor, sha2, '新提交完成应推进游标至 sha2');
 
   const olderRun = runFor({
@@ -854,7 +860,7 @@ test('回归 6（P2）：同计划互斥与真实 Git 仓库乱序完成不回�
   createRun(repository, olderRun, 'sched-late-sha1');
   repository.finishRun({ type: 'finishRun', runId: olderRun.id, status: 'running', turnId: 'turn-sha1' });
   service.observeEvent('turn_completed', { sessionId: session.id, turnId: 'turn-sha1', finishReason: 'stop' });
-  await new Promise(resolve => setTimeout(resolve, 60));
+  await waitRunSucceeded(olderRun.id);
   assert.equal(repository.schedule(sched.id).lastSuccessfulCursor, sha2, '旧提交迟到完成绝不能覆盖新游标 sha2');
 
   // CAS 直接校验：expectedCursor 与当前库中游标不一致时 SQL 拒绝回退
@@ -1626,7 +1632,7 @@ test('回归 17（P1）：主轮与后台 Worker 同时停止且主轮先退出�
   const ctx = setup(t);
   const controller = new AbortController();
   t.after(() => controller.abort());
-  const repoDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-wt-repo-17-')));
+  const repoDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-wt-repo-17-')));
   t.after(() => rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
@@ -1713,7 +1719,7 @@ test('回归 18（P1）：失败路径（turn_error）在后台 Worker 未退出
   const ctx = setup(t);
   const controller = new AbortController();
   t.after(() => controller.abort());
-  const repoDir = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-wt-repo-18-')));
+  const repoDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-wt-repo-18-')));
   t.after(() => rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
@@ -2490,11 +2496,19 @@ test('Bot 会话创建时即写入 Bot 默认模型、供应商与模型来源',
 
 test('旧库迁移：collaboration_mode manual 收敛为 single，空字符串游标恢复为 NULL', t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-project-control-migrate-')));
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const stores = [];
+  // 先关闭所有 SQLite 连接再清理临时目录，避免 Windows 上 FIFO 钩子触发 EPERM。
+  t.after(() => {
+    for (const s of stores) {
+      try { s.close(); } catch { /* 已关闭 */ }
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
   let botId;
   let scheduleId;
   {
     const store = new Store(home);
+    stores.push(store);
     const repository = new ProjectControlRepository(store);
     const workspace = store.createWorkspace({ name: 'legacy', kind: 'coding', rootPath: home });
     const bot = repository.createBot(crypto.randomUUID(), {
@@ -2512,7 +2526,7 @@ test('旧库迁移：collaboration_mode manual 收敛为 single，空字符串�
     store.close();
   }
   const reopened = new Store(home);
-  t.after(() => reopened.close());
+  stores.push(reopened);
   const repository = new ProjectControlRepository(reopened);
   assert.equal(repository.bot(botId).collaborationMode, 'single');
   const row = reopened.get('SELECT last_successful_cursor AS cursor FROM bot_schedules WHERE id=?', scheduleId);
@@ -2825,6 +2839,8 @@ test('Worker 身份注入：内置引擎由 AgentLoop 处理，外部 Codex Work
       get: id => id === 'creaone-native' ? native : codex,
       cachedInfo: id => ({ id, available: true, authenticated: true,
         capabilities: id === 'creaone-native' ? native.capabilities : codex.capabilities }),
+      resolveExecutable: () => process.execPath,
+      resolveExecutableAsync: async () => process.execPath,
     },
     isMasterActive: () => true,
   });

@@ -4,7 +4,7 @@ import type { DesktopActionPhase, ComputerUseDiagnostics, ComputerUseView } from
 export const COMPUTER_USE_STAGE_OPTIONS = [
   { id: "m1", label: "M1 · 语义观察与操作", description: "观察、直读、状态断言、单步动作与人工接管" },
   { id: "m2", label: "M2 · 差量与微批", description: "在 M1 之上开放差量观察与低风险微批" },
-  { id: "m3", label: "M3 · 按需视觉辅助", description: "在 M2 之上开放按需截图与视觉定位，需单独授权图像去向" },
+  { id: "m3", label: "M3 · 按需视觉辅助（实验）", description: "实验功能：在 M2 之上开放按需截图、视觉定位与坐标键鼠，需单独授权图像去向" },
 ] as const;
 
 export const COMPUTER_USE_PERMISSIONS = [

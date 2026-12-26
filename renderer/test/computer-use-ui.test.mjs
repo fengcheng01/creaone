@@ -77,6 +77,9 @@ test("工具活动用中文动作名展示 desktop_* 与宿主审计记录", () 
   assert.equal(toolAction("desktop_request_handoff"), "请求人工接管");
   assert.equal(toolAction("creaone_computer_use_trace"), "电脑操作");
   assert.equal(COMPUTER_USE_STAGE_OPTIONS.map(option => option.id).join(","), "m1,m2,m3");
+  const m3 = COMPUTER_USE_STAGE_OPTIONS.find(option => option.id === "m3");
+  assert.match(m3.label, /实验/u);
+  assert.match(m3.description, /实验/u);
 });
 
 test("入口只有一张设置卡片：不新增设置页签，卡片挂在「权限与偏好」且只调用设置路由", () => {
