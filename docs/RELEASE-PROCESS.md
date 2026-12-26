@@ -83,6 +83,14 @@
 
 macOS 最低版本集中定义在 `release-compatibility.json`（当前 15.0）。继续只发布 Windows x64 与 macOS ARM64，不生成 Intel 或通用 `darwin` 更新项。
 
+电脑操作原生 helper（`electron/dist/desktop-helper/<platform>-<arch>/`）随 `build:main` 一并构建，经 `extraResources` 放入 `Resources/desktop-helper`（不进入 asar），并附版本、协议、平台、架构与 SHA256 清单。该能力默认关闭：构建 Runner 缺少 Swift 或 Cargo 工具链时，只让安装包内的这项能力显示为不可用，不阻塞候选构建。核验实际候选包内的 helper：
+
+```bash
+npm run verify:computer-use-assets -- --resources "<候选包的 Resources 目录>"
+```
+
+候选工作流目前没有把 helper 的构建与核验列为强制门禁；是否在发版链启用 `CREAONE_REQUIRE_DESKTOP_HELPER=1` 属于治理决策，见 `docs/COMPUTER-USE.md`。
+
 同一 SHA 已有成功、未过期的候选 artifact 时，自动发布直接复用它。候选期中途失败后只能重跑失败/未完成作业；成功的平台构建、安装验收和签名输入会由 GitHub attempt 复用。新 SHA 必须重新构建，不能混用旧包。
 
 ## 正式发布

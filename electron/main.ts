@@ -1127,7 +1127,7 @@ async function bootstrap() {
   browser = createBrowserHost();
   // 电脑操作 helper 只在用户启用并实际调用时才启动；清单核验失败只让这项能力不可用，不阻塞应用启动。
   desktop = createDesktopHost({
-    resourcesPath: app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'build'),
+    resourcesPath: app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'electron', 'dist'),
     hostVersion: app.getVersion(),
   });
   installer = createUpdateInstaller({
