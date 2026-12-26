@@ -22,6 +22,15 @@ export const taskStatusLabels: Record<SessionActivity["status"], string> = {
   failed: "失败", completed: "已完成", cancelled: "已取消"
 };
 
+/** 每个会话只占一项，优先定位需要用户决定的操作。 */
+export function taskActionLabel(row: Pick<SessionActivity, "status" | "recoveryCount">) {
+  if (row.status === "pending") return "去确认";
+  if (row.recoveryCount) return "去核对";
+  if (row.status === "interrupted") return "查看中断";
+  if (row.status === "failed") return "查看原因";
+  return null;
+}
+
 type TaskActivitySearchRow = SessionActivity & {
   session: { title: string; workspaceName: string };
 };

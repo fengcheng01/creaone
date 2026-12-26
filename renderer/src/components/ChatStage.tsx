@@ -5,6 +5,7 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
+import { TaskReturn } from "./TaskCenter";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -2178,6 +2179,7 @@ export const ChatStage: React.FC = () => {
         onDragLeave={handleComposerDragLeave}
         onDrop={handleComposerDrop}
       >
+        <TaskReturn sessionId={activeSession?.id} />
         {!sourceTask && historyJumps !== "hidden" && !loadingSessionData && !pendingApprovals.length && (
           <div className="history-jumps" role="group" aria-label="对话跳转">
             {historyJumps === "both" && (
@@ -2812,6 +2814,16 @@ export const ChatStage: React.FC = () => {
             />
           </div>
 
+          {isStreaming && !isStopping && shouldQueue && (
+            <div className="composer-key-hint">
+              {hasActiveWorkflow ? "编排执行中" : !steeringSupported ? "当前引擎不支持引导"
+                : hasAttachments ? "附件只能排队" : selectedSkillId || inputText.trim().startsWith("/")
+                  ? "技能和命令不支持本轮引导"
+                  : turnInput?.turn?.guidanceReady === false ? "引擎尚未就绪"
+                  : guideShortcutLabel ? `${guideShortcutLabel} 引导本轮` : "引导本轮"}
+              {" · Enter 排队"}{messageQueue?.paused && "（队列已暂停）"}
+            </div>
+          )}
           <div className="composer-bar">
             <div className="composer-tools">
               {/* 触点 1：「+」聚合菜单（附件 / 按需工具 / 协同编排 / 快捷命令） */}
@@ -3677,32 +3689,6 @@ export const ChatStage: React.FC = () => {
                 </button>
               </div>
 
-              {isStreaming && !isStopping && hasComposerContent && !hasActiveWorkflow && (
-                <span className="composer-key-hint" aria-hidden="true">
-                  {steeringSupported && guideShortcutLabel
-                    ? `Enter 排队 · ${guideShortcutLabel} 引导`
-                    : "Enter 排队"}
-                </span>
-              )}
-              {isStreaming && !isStopping && steeringSupported && !hasActiveWorkflow && (
-                <button
-                  type="button"
-                  className="guide-btn"
-                  aria-label="引导本轮"
-                  title={
-                    activeHarness === "creaone-native"
-                      ? `在下一个安全工具节点注入当前轮；未进入工具步骤时会等待本轮结束${guideShortcutSuffix}`
-                      : activeHarness === "pi"
-                        ? `Pi 先受理排队，本轮下个步骤送达后才显示在对话里${guideShortcutSuffix}`
-                        : `立即向当前轮次插入引导${guideShortcutSuffix}`
-                  }
-                  disabled={!canGuide}
-                  onClick={() => void handleGuide()}
-                >
-                  <CornerDownRight size={14} />
-                  {guiding ? "引导中…" : "引导本轮"}
-                </button>
-              )}
               {isStreaming && (
                 <div className="composer-more" ref={moreMenuWrapRef}>
                   <button
@@ -3745,13 +3731,32 @@ export const ChatStage: React.FC = () => {
                 </div>
               )}
               {isStreaming && (
-                <button type="button" className="stop-btn" disabled={isStopping} onClick={() => void abortGeneration()}>
+                <button type="button" className="stop-btn" aria-label={isStopping ? "正在停止" : "停止"} title="停止当前轮" disabled={isStopping} onClick={() => void abortGeneration()}>
                   {isStopping
                     ? <LoaderCircle className="spin" size={13} />
-                    : <Square size={12} fill="currentColor" />} {isStopping ? "正在停止" : "停止"}
+                    : <Square size={12} fill="currentColor" />}
                 </button>
               )}
-              {(!isStreaming || (shouldQueue && hasComposerContent)) && (
+              {isStreaming && !isStopping && steeringSupported && !hasActiveWorkflow && (
+                <button
+                  type="button"
+                  className="guide-btn"
+                  aria-label="引导本轮"
+                  title={
+                    activeHarness === "creaone-native"
+                      ? `在下一个安全工具节点注入当前轮；未进入工具步骤时会等待本轮结束${guideShortcutSuffix}`
+                      : activeHarness === "pi"
+                        ? `Pi 先受理排队，本轮下个步骤送达后才显示在对话里${guideShortcutSuffix}`
+                        : `立即向当前轮次插入引导${guideShortcutSuffix}`
+                  }
+                  disabled={!canGuide}
+                  onClick={() => void handleGuide()}
+                >
+                  <CornerDownRight size={14} />
+                  {guiding ? "引导中…" : "引导本轮"}
+                </button>
+              )}
+              {(!isStreaming || shouldQueue) && (
                 <button
                   type="button"
                   className="send-btn"
@@ -3775,7 +3780,7 @@ export const ChatStage: React.FC = () => {
                       ? "上传中…"
                       : sending
                         ? "发送中…"
-                        : shouldQueue ? <ListPlus size={18} />
+                        : shouldQueue ? <><ListPlus size={16} />{messageQueue?.items.length || messageQueue?.paused ? "加入队列" : "下一轮排队"}</>
                         : preservePausedQueue ? "仅发送这条"
                         : orchestrateBarOpen
                           ? "发起编排"
