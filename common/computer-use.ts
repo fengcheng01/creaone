@@ -120,9 +120,9 @@ export type DesktopActionKind = (typeof desktopActionKinds)[number];
 /** 动作风险：可逆（界面内可恢复的状态变化）或有后果（需独立审批，不进微批）。 */
 export type DesktopActionRisk = 'reversible' | 'impactful';
 
-/** 可进入低风险微批或免逐项审批的点击目标角色。 */
+/** 可进入低风险微批或免逐项审批的可信点击控件语义角色（绝不按普通按钮名称放开免审）。 */
 export const DESKTOP_REVERSIBLE_CLICK_ROLES: ReadonlySet<string> = new Set([
-  'checkbox', 'radio', 'switch', 'tab', 'disclosure', 'popup_button', 'tab_group', 'toolbar_item_toggle',
+  'checkbox', 'radio', 'switch', 'tab', 'disclosure', 'popup_button', 'tab_group', 'toolbar_item_toggle', 'tree_item',
 ]);
 
 /** 不允许读取值或操作的敏感控件；helper 在源头不回传其值。 */
@@ -195,7 +195,11 @@ export interface DesktopTarget {
   appName: string;
   appId: string;
   pid: number;
-  /** 仅在请求该应用窗口时返回。 */
+  /** 主窗口标题（最多 120 字符），便于模型一次选中目标窗口而不盲查。 */
+  windowTitle?: string;
+  /** 该应用当前可授权的窗口数量。 */
+  windowCount?: number;
+  /** 仅在请求该应用窗口或按 query 命中时返回。 */
   windows?: DesktopWindow[];
 }
 
@@ -425,6 +429,7 @@ export interface DesktopStatus {
     grantedAt: string;
     expiresAt: string;
     grantScope?: 'turn' | 'session';
+    taskScope?: DesktopTaskScope;
   } | null;
   /** 全局租约持有者；被其他会话占用时展示占用方。 */
   lease: { sessionId: string; appName: string; since: string } | null;
@@ -616,9 +621,147 @@ export function isComputerUseTool(name: string): name is ComputerUseToolName {
   return (computerUseToolNames as readonly string[]).includes(name);
 }
 
+/** 窗口实际授予的操作确认级别：strict 仅可信语义控件免逐项确认；window_once 为用户明确批准的任务级目标窗口一次授权。 */
+export type DesktopActionGrantLevel = 'strict' | 'window_once';
+
+/** 任务级一次授权可绑定的常规动作类别（高后果动作永不进入该集合）。 */
+export const desktopTaskActionCategories = ['read', 'paginate', 'form_edit', 'navigate', 'save'] as const;
+export type DesktopTaskActionCategory = (typeof desktopTaskActionCategories)[number];
+
+export const desktopTaskActionLabels: Readonly<Record<DesktopTaskActionCategory, string>> = Object.freeze({
+  read: '读取界面与文本表格',
+  paginate: '受控翻页读取',
+  form_edit: '填写表单与切换选项',
+  navigate: '常规点击与界面导航',
+  save: '本地保存当前内容',
+});
+
+export interface DesktopTaskScope {
+  /** 本次授权绑定的任务目标简述。 */
+  summary: string;
+  /** 用户已明确批准的常规动作类别集合。 */
+  allowedActions: DesktopTaskActionCategory[];
+}
+
+const DESKTOP_FORM_CLICK_ROLES: ReadonlySet<string> = new Set([
+  'checkbox', 'radio', 'switch', 'toolbar_item_toggle',
+]);
+
+/** 按固定顺序去重常规动作类别。 */
+export function sortDesktopTaskActions(actions: readonly DesktopTaskActionCategory[]): DesktopTaskActionCategory[] {
+  const unique = new Set(actions);
+  return desktopTaskActionCategories.filter(action => unique.has(action));
+}
+
+/** 格式化任务动作范围文案，供审批卡与状态摘要展示。 */
+export function formatDesktopTaskActions(actions: readonly DesktopTaskActionCategory[]): string {
+  return sortDesktopTaskActions(actions).map(action => desktopTaskActionLabels[action]).join('；');
+}
+
+function defaultTaskSummary(capabilities: readonly DesktopCapability[]): string {
+  const hasAct = capabilities.includes('act') || capabilities.includes('coordinate');
+  const hasPaginate = capabilities.includes('paginate');
+  if (hasAct && hasPaginate) return '在当前窗口读取、翻页并执行常规操作';
+  if (hasAct) return '在当前窗口读取并执行表单与界面操作';
+  if (hasPaginate) return '在当前窗口执行受控翻页读取';
+  return '读取当前窗口内容';
+}
+
+function defaultActionsForCapabilities(capabilities: readonly DesktopCapability[]): DesktopTaskActionCategory[] {
+  const actions: DesktopTaskActionCategory[] = ['read'];
+  if (capabilities.includes('paginate')) actions.push('paginate');
+  if (capabilities.includes('act') || capabilities.includes('coordinate')) {
+    actions.push('form_edit', 'navigate', 'save');
+  }
+  return actions;
+}
+
 /**
- * 宿主判定的动作风险：按动作类型与目标角色判定，不靠按钮名称白名单。
- * 模型可以声明 impactful 提高风险，但不能把宿主判为有后果的动作降为可逆。
+ * 归一化本次授权绑定的任务范围：
+ * - 显式传入 allowedActions 时严格按「已有范围 ∪ read ∪ 显式申请」冻结；
+ * - 未显式传入且存在 existing 时仅针对本次新增能力补对应默认动作，绝不覆盖已有窄范围；
+ * - 首次绑定且未显式传入时按所申请能力推导默认范围。
+ */
+export function normalizeDesktopTaskScope(input: {
+  capabilities: readonly DesktopCapability[];
+  previousCapabilities?: readonly DesktopCapability[];
+  taskSummary?: string;
+  allowedActions?: readonly DesktopTaskActionCategory[];
+  existing?: DesktopTaskScope;
+}): DesktopTaskScope {
+  let allowedActions: DesktopTaskActionCategory[];
+  if (input.allowedActions && input.allowedActions.length > 0) {
+    allowedActions = sortDesktopTaskActions([
+      ...(input.existing?.allowedActions ?? []),
+      'read',
+      ...input.allowedActions,
+    ]);
+  } else if (input.existing) {
+    const prev = new Set(input.previousCapabilities ?? []);
+    const addedCaps = input.capabilities.filter(cap => !prev.has(cap));
+    allowedActions = sortDesktopTaskActions([
+      ...input.existing.allowedActions,
+      'read',
+      ...defaultActionsForCapabilities(addedCaps),
+    ]);
+  } else {
+    allowedActions = sortDesktopTaskActions(defaultActionsForCapabilities(input.capabilities));
+  }
+  const trimmed = input.taskSummary?.trim().slice(0, 200);
+  const summary = trimmed || input.existing?.summary || defaultTaskSummary(input.capabilities);
+  return { summary, allowedActions };
+}
+
+/** 明确高后果动作关键词：命中后即便在任务级目标窗口一次授权下也必须独立审批。 */
+const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开|提交订单|提交支付|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|order|transfer|withdraw|charge|billing|send|publish|broadcast|post|push|export|upload|submit\s+order|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
+
+/** 本地保存动作关键词：用于区分 save 与常规界面导航 navigate。 */
+const DESKTOP_SAVE_ACTION_PATTERN = /保存|暂存|存草稿|\bsave\b/iu;
+
+/**
+ * 将桌面动作归类为任务范围类别或 high_impact（多层判定：硬结构边界 > 控件语义角色 > 关键词细分）：
+ * - 显式 impactful、press/click_point、link 恒为 high_impact；
+ * - set_value/select/toggle 与勾选类点击归为 form_edit；
+ * - scroll/focus 与导航语义点击归为 navigate；
+ * - 按钮/菜单项先拦高后果关键词，再识别保存归为 save，其余常规点击归为 navigate。
+ */
+export function classifyDesktopTaskActionCategory(input: {
+  kind: DesktopActionKind;
+  role: string | undefined;
+  declared?: DesktopActionRisk;
+  name?: string;
+  purpose?: string;
+}): DesktopTaskActionCategory | 'high_impact' {
+  if (input.declared === 'impactful') return 'high_impact';
+  if (input.kind === 'press' || input.kind === 'click_point') return 'high_impact';
+  if (input.kind === 'set_value' || input.kind === 'select' || input.kind === 'toggle') return 'form_edit';
+  if (input.kind === 'scroll' || input.kind === 'focus') return 'navigate';
+  if (input.kind === 'click') {
+    if (input.role === 'link') return 'high_impact';
+    if (input.role !== undefined && DESKTOP_FORM_CLICK_ROLES.has(input.role)) return 'form_edit';
+    if (input.role !== undefined && DESKTOP_REVERSIBLE_CLICK_ROLES.has(input.role)) return 'navigate';
+    const combined = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
+    if (combined && DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined)) return 'high_impact';
+    if (combined && DESKTOP_SAVE_ACTION_PATTERN.test(combined)) return 'save';
+    return 'navigate';
+  }
+  return 'navigate';
+}
+
+/** 判断动作是否需要强制独立确认（复用 classifyDesktopTaskActionCategory 单一事实源）。 */
+export function isDesktopHighImpactAction(input: {
+  kind: DesktopActionKind;
+  role: string | undefined;
+  declared?: DesktopActionRisk;
+  name?: string;
+  purpose?: string;
+}): boolean {
+  return classifyDesktopTaskActionCategory(input) === 'high_impact';
+}
+
+/**
+ * 宿主判定的动作风险（标准/工作区默认规则）：仅信任控件语义角色（DESKTOP_REVERSIBLE_CLICK_ROLES），
+ * 所有普通未知按钮一律判为 impactful 并强制独立审批。模型只能声明 impactful 提高风险，绝不能降级。
  */
 export function classifyDesktopAction(
   kind: DesktopActionKind, role: string | undefined, declared?: DesktopActionRisk,
@@ -627,6 +770,33 @@ export function classifyDesktopAction(
     ? (role !== undefined && DESKTOP_REVERSIBLE_CLICK_ROLES.has(role) ? 'reversible' : 'impactful')
     : kind === 'press' || kind === 'click_point' ? 'impactful' : 'reversible';
   return host === 'impactful' || declared === 'impactful' ? 'impactful' : 'reversible';
+}
+
+/**
+ * 按窗口实际授予的确认级别判定动作风险：
+ * - strict：严格沿用默认语义角色判定，所有按钮、链接、菜单项逐项强确认；
+ * - window_once：用户明确一次确认目标窗口的任务授权范围后，已批准类别内的常规点击、填写、切页与本地保存免重复弹窗；
+ *   若传入 allowedActions 且动作类别不在集合内，也判定为 impactful 需确认追加；
+ *   明确高后果动作（删除/发送/支付/导出/安全配置/退出等）、外部链接、真实键鼠与显式 impactful 声明仍必须单独确认。
+ */
+export function classifyDesktopActionForGrant(
+  grantLevel: DesktopActionGrantLevel,
+  input: {
+    kind: DesktopActionKind;
+    role: string | undefined;
+    declared?: DesktopActionRisk;
+    name?: string;
+    purpose?: string;
+  },
+  allowedActions?: readonly DesktopTaskActionCategory[],
+): DesktopActionRisk {
+  if (grantLevel !== 'window_once') {
+    return classifyDesktopAction(input.kind, input.role, input.declared);
+  }
+  const category = classifyDesktopTaskActionCategory(input);
+  if (category === 'high_impact') return 'impactful';
+  if (allowedActions && !allowedActions.includes(category)) return 'impactful';
+  return 'reversible';
 }
 
 export function isDesktopSensitiveElement(element: { role: string; redacted?: DesktopRedaction }): boolean {

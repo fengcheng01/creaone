@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopToolsForStage, isDesktopSensitiveApp,
+  COMPUTER_USE_LIMITS, classifyDesktopAction, classifyDesktopActionForGrant, classifyDesktopTaskActionCategory,
+  desktopToolsForStage, isDesktopHighImpactAction, isDesktopSensitiveApp, normalizeDesktopTaskScope,
 } from '../common/computer-use.ts';
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
@@ -147,6 +148,7 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('click', 'button'), 'impactful');
   assert.equal(classifyDesktopAction('click', 'checkbox'), 'reversible');
   assert.equal(classifyDesktopAction('click', 'tab'), 'reversible');
+  assert.equal(classifyDesktopAction('click', 'tree_item'), 'reversible');
   assert.equal(classifyDesktopAction('click', undefined), 'impactful');
   assert.equal(classifyDesktopAction('set_value', 'text_field'), 'reversible');
   assert.equal(classifyDesktopAction('set_value', 'text_field', 'impactful'), 'impactful');
@@ -154,6 +156,91 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('press', undefined), 'impactful');
   assert.equal(classifyDesktopAction('click_point', undefined), 'impactful');
   assert.equal(classifyDesktopAction('scroll', 'scroll_area'), 'reversible');
+
+  // 正式环境默认规则仅信任控件语义角色：任何按钮一律判为 impactful，模型仍不可降级。
+  assert.equal(classifyDesktopAction('click', 'button', 'reversible'), 'impactful');
+  assert.equal(classifyDesktopAction('click', 'link'), 'impactful');
+
+  // 按窗口实际授予的确认级别判定：strict 保持默认逐项强确认；window_once 一次确认后放行常规点击、切页与本地保存。
+  assert.equal(classifyDesktopActionForGrant('strict', { kind: 'click', role: 'button', name: '保存' }), 'impactful');
+  assert.equal(classifyDesktopActionForGrant('strict', { kind: 'click', role: 'button', name: '切换页面' }), 'impactful');
+  assert.equal(classifyDesktopActionForGrant('strict', { kind: 'click', role: 'button', name: '下一步' }), 'impactful');
+  for (const routine of ['保存', '切换页面', '下一页', '刷新', '搜索', '取消', '确定', '下一步', '查看详情', '应用筛选', '编辑条目', 'Next Page', 'Save', 'Refresh']) {
+    assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: routine }), 'reversible', `常规按钮免重复弹窗：${routine}`);
+  }
+  assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'menu_item', name: '刷新' }), 'reversible');
+  // 明确高后果动作、外部链接、真实键鼠与显式 impactful 声明在 window_once 下仍一律强制单独确认。
+  for (const dangerous of [
+    '删除', '移除', '清空', '重置', '格式化', '卸载', '覆盖',
+    '支付', '付款', '下单', '转账', '发送', '群发', '发布', '分享给', '导出', '上传',
+    '修改密码', '安全配置', '授权', '关闭应用', '退出登录', '关机', '重启',
+    'Delete Item', 'Export CSV', 'Send Message', 'Pay Now', 'Reset Password',
+  ]) {
+    assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'button', name: dangerous }), true, `高后果按钮必须拦截：${dangerous}`);
+    assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: dangerous }), 'impactful');
+  }
+  assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'link', name: '帮助' }), true);
+  assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'link', name: '帮助' }), 'impactful');
+  assert.equal(isDesktopHighImpactAction({ kind: 'press', role: undefined, name: undefined }), true);
+  assert.equal(isDesktopHighImpactAction({ kind: 'click_point', role: undefined, name: undefined }), true);
+  assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'button', name: '保存', declared: 'impactful' }), true);
+  assert.equal(
+    classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: '保存', purpose: '保存并删除旧文件' }),
+    'impactful',
+    'purpose 命中高后果关键词时必须拦截',
+  );
+  // 显式传入 allowedActions 时，未获批类别必须判定需确认追加。
+  assert.equal(
+    classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: '保存' }, ['read', 'form_edit']),
+    'impactful',
+  );
+  assert.equal(
+    classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: '保存' }, ['read', 'save']),
+    'reversible',
+  );
+});
+
+test('任务动作分类与任务范围归一化：按结构/角色/意图归类并冻结窄范围', () => {
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'set_value', role: 'text_field' }), 'form_edit');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'checkbox', name: '自动保存' }), 'form_edit');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'tab', name: '详情页' }), 'navigate');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'scroll', role: 'scroll_area' }), 'navigate');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'button', name: '保存' }), 'save');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'button', name: '下一步' }), 'navigate');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'link', name: '帮助' }), 'high_impact');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'press', role: undefined }), 'high_impact');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click_point', role: undefined }), 'high_impact');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'button', name: '导出' }), 'high_impact');
+  assert.equal(classifyDesktopTaskActionCategory({ kind: 'click', role: 'button', name: '保存', declared: 'impactful' }), 'high_impact');
+
+  // 首次显式指定窄范围时，严格只保留 read + 显式类别。
+  const narrow = normalizeDesktopTaskScope({
+    capabilities: ['read', 'act'],
+    taskSummary: '仅修改标题并勾选自动保存',
+    allowedActions: ['form_edit'],
+  });
+  assert.equal(narrow.summary, '仅修改标题并勾选自动保存');
+  assert.deepEqual(narrow.allowedActions, ['read', 'form_edit']);
+
+  // 复用已有窄范围且未新增能力、未显式指定 allowedActions 时，绝不自动放宽为全集。
+  const kept = normalizeDesktopTaskScope({
+    capabilities: ['read', 'act'],
+    previousCapabilities: ['read', 'act'],
+    existing: narrow,
+  });
+  assert.deepEqual(kept, narrow);
+
+  // 新增 paginate 能力时，仅补 paginate，不自动补 navigate/save。
+  const widened = normalizeDesktopTaskScope({
+    capabilities: ['read', 'act', 'paginate'],
+    previousCapabilities: ['read', 'act'],
+    existing: narrow,
+  });
+  assert.deepEqual(widened.allowedActions, ['read', 'paginate', 'form_edit']);
+
+  // 首次未指定 allowedActions 时按能力推导完整常规默认范围。
+  const defaults = normalizeDesktopTaskScope({ capabilities: ['read', 'act', 'paginate'] });
+  assert.deepEqual(defaults.allowedActions, ['read', 'paginate', 'form_edit', 'navigate', 'save']);
 });
 
 test('视觉工具只在 m3 阶段进入工具清单，敏感应用始终拒绝绑定', () => {

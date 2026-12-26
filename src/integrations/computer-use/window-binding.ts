@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import {
   COMPUTER_USE_LIMITS,
-  type DesktopCapability, type DesktopMode, type DesktopWindowIdentity,
+  type DesktopActionGrantLevel, type DesktopCapability, type DesktopMode, type DesktopTaskActionCategory,
+  type DesktopTaskScope, type DesktopWindowIdentity,
 } from '../../../common/computer-use.ts';
 
 const targetTtlMs = 10 * 60_000;
@@ -59,6 +60,10 @@ export interface DesktopBinding {
   mode: DesktopMode;
   /** turn 仅本轮有效；session 为用户明确勾选的当前会话常规操作授权。 */
   grantScope: 'turn' | 'session';
+  /** 用户实际授予该窗口的操作确认级别：strict 或 window_once（绝不仅靠当前会话模式推导）。 */
+  actionGrant: DesktopActionGrantLevel;
+  /** 本次授权冻结绑定的任务目标与允许动作范围。 */
+  taskScope: DesktopTaskScope;
   /** 每次授权或扩大范围都递增；旧观察随之失效。 */
   grantEpoch: number;
   driverGeneration: number;
@@ -73,6 +78,10 @@ export interface DesktopSessionGrant {
   identity: DesktopWindowIdentity;
   capabilities: DesktopCapability[];
   mode: DesktopMode;
+  /** 冻结本次跨轮授权的实际确认级别；从 full 收紧回 standard/workspace 时立即失效。 */
+  actionGrant: DesktopActionGrantLevel;
+  /** 冻结本次跨轮授权的任务目标与允许动作范围。 */
+  taskScope: DesktopTaskScope;
   driverGeneration: number;
   grantedAt: string;
   expiresAt: string;
@@ -119,4 +128,11 @@ export function scopeKey(capabilities: readonly DesktopCapability[], mode: Deskt
 
 export function sameScopeCapabilities(requested: readonly DesktopCapability[], granted: readonly DesktopCapability[]): boolean {
   return requested.every(capability => granted.includes(capability));
+}
+
+export function taskScopeCoversActions(
+  scope: DesktopTaskScope,
+  requested?: readonly DesktopTaskActionCategory[],
+): boolean {
+  return !requested || requested.every(action => scope.allowedActions.includes(action));
 }

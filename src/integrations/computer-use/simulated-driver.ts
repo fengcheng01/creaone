@@ -108,11 +108,10 @@ export function createSimulatedDesktop(options: SimulatedDesktopOptions = {}) {
       void _value;
       return { ...rest, secure: true, redacted: 'secure_value' };
     }
-    if (!includeValues) {
+    if (!includeValues && ['text_field', 'textarea', 'search_field'].includes(element.role)) {
       const { value: _value, ...rest } = element;
       void _value;
-      return ['text_field', 'textarea', 'search_field'].includes(element.role) && element.value !== undefined
-        ? { ...rest, redacted: 'field_value' } : rest;
+      return element.value !== undefined ? { ...rest, redacted: 'field_value' } : rest;
     }
     return element;
   }

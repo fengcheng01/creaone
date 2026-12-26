@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import {
-  COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles,
+  COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles, desktopTaskActionCategories,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopCapability, type DesktopErrorCode,
-  type DesktopFailureReason, type DesktopMode, type DesktopWindowIdentity,
+  type DesktopFailureReason, type DesktopMode, type DesktopTaskScope, type DesktopWindowIdentity,
 } from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
 import type { BotSessionKind } from './project-control.ts';
@@ -244,13 +244,22 @@ const desktopMode = z.enum(desktopModes);
 const desktopRole = z.enum(desktopRoles);
 /** 目标引用：宿主签发的不透明标识，本身不是授权。 */
 const desktopTargetRef = z.string().regex(/^[a-f0-9]{32}$/u);
-/** 首次绑定或扩大范围时申请的能力；是否生效由用户在强确认卡上决定。 */
+const desktopTaskAction = z.enum(desktopTaskActionCategories);
+/** 首次绑定或扩大范围时申请的能力与任务范围；是否生效由用户在确认卡上决定。 */
 export const desktopScopeSchema = z.object({
   capabilities: z.array(desktopCapability).min(1).max(desktopCapabilities.length).optional(),
   mode: desktopMode.optional(),
+  /** 本次任务目标简述，供首次授权卡展示并随绑定冻结。 */
+  taskSummary: z.string().trim().min(1).max(200).optional(),
+  /** 本次任务需要允许的常规动作类别集合（高后果动作永不进入该集合）。 */
+  allowedActions: z.array(desktopTaskAction).min(1).max(desktopTaskActionCategories.length).optional(),
 }).strict();
 const desktopBindingFields = { windowBindingId: id.optional(), targetRef: desktopTargetRef.optional() };
-export const desktopListTargetsSchema = z.object({ appId: z.string().trim().min(1).max(256).optional() }).strict();
+export const desktopListTargetsSchema = z.object({
+  appId: z.string().trim().min(1).max(256).optional(),
+  /** 按应用名、appId 或窗口标题关键词过滤，命中时直接返回对应窗口与 targetRef。 */
+  query: z.string().trim().min(1).max(120).optional(),
+}).strict();
 export const desktopObserveSchema = z.object({
   ...desktopBindingFields,
   mode: z.enum(['full', 'delta']).optional(),
@@ -375,6 +384,139 @@ export const desktopScreenshotSchema = z.object({
 export const desktopLocateSchema = z.object({
   windowBindingId: id, screenshotId: id, description: z.string().trim().min(1).max(500),
 }).strict();
+
+const desktopM1Capabilities = ['read', 'act'] as const;
+const desktopM2Capabilities = ['read', 'act', 'paginate'] as const;
+const desktopM1TaskActions = ['read', 'form_edit', 'navigate', 'save'] as const;
+const desktopSemanticModes = ['dry-run', 'background'] as const;
+const desktopSemanticActionKinds = ['click', 'set_value', 'select', 'toggle', 'scroll', 'focus'] as const;
+
+/** 按实际开放阶段生成 scope schema，避免模型申请当前阶段未开放的能力或模式。 */
+export function desktopScopeSchemaForStage(stage: ComputerUseStage) {
+  if (stage === 'm3') return desktopScopeSchema;
+  const caps = stage === 'm2' ? desktopM2Capabilities : desktopM1Capabilities;
+  const actions = stage === 'm2' ? desktopTaskActionCategories : desktopM1TaskActions;
+  return z.object({
+    capabilities: z.array(z.enum(caps)).min(1).max(caps.length).optional(),
+    mode: z.enum(desktopSemanticModes).optional(),
+    taskSummary: z.string().trim().min(1).max(200).optional(),
+    allowedActions: z.array(z.enum(actions)).min(1).max(actions.length).optional(),
+  }).strict();
+}
+
+/** 按实际开放阶段生成 desktop_observe schema：M1 仅开放完整观察，M2/M3 开放 delta 增量观察。 */
+export function desktopObserveSchemaForStage(stage: ComputerUseStage) {
+  if (stage === 'm3') return desktopObserveSchema;
+  const scope = desktopScopeSchemaForStage(stage);
+  if (stage === 'm1') {
+    return z.object({
+      ...desktopBindingFields,
+      includeValues: z.boolean().optional(),
+      scope: scope.optional(),
+    }).strict();
+  }
+  return z.object({
+    ...desktopBindingFields,
+    mode: z.enum(['full', 'delta']).optional(),
+    baseObservationId: id.optional(),
+    includeValues: z.boolean().optional(),
+    scope: scope.optional(),
+  }).strict();
+}
+
+/** 按实际开放阶段生成 desktop_read schema：M1 移除跨页参数，M2/M3 开放受控翻页。 */
+export function desktopReadSchemaForStage(stage: ComputerUseStage) {
+  if (stage === 'm3') return desktopReadSchema;
+  const scope = desktopScopeSchemaForStage(stage);
+  if (stage === 'm1') {
+    return z.object({
+      ...desktopBindingFields,
+      mode: z.enum(['table', 'list', 'tree', 'text']),
+      elementId: id.optional(),
+      snapshotId: id.optional(),
+      offset: z.number().int().min(0).max(1_000_000).optional(),
+      maxChars: z.number().int().min(100).max(COMPUTER_USE_LIMITS.read.maxChars).optional(),
+      maxRows: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxRows).optional(),
+      query: z.string().trim().min(1).max(200).optional(),
+      matchOffset: z.number().int().min(0).max(200_000).optional(),
+      scope: scope.optional(),
+    }).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
+      '继续读取正文需要提供第一次读取返回的 snapshotId')
+      .refine(input => input.query === undefined || input.mode === 'text', '关键词查找仅支持 text 模式')
+      .refine(input => input.matchOffset === undefined || input.query !== undefined, 'matchOffset 仅用于 query 关键词查找');
+  }
+  return z.object({
+    ...desktopBindingFields,
+    mode: z.enum(['table', 'list', 'tree', 'text']),
+    elementId: id.optional(),
+    snapshotId: id.optional(),
+    cursor: z.string().min(1).max(1024).optional(),
+    offset: z.number().int().min(0).max(1_000_000).optional(),
+    maxChars: z.number().int().min(100).max(COMPUTER_USE_LIMITS.read.maxChars).optional(),
+    maxRows: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxRows).optional(),
+    maxPages: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxPages).optional(),
+    query: z.string().trim().min(1).max(200).optional(),
+    matchOffset: z.number().int().min(0).max(200_000).optional(),
+    allowPaginate: z.boolean().optional(),
+    scope: scope.optional(),
+  }).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
+    '继续读取正文需要提供第一次读取返回的 snapshotId')
+    .refine(input => input.query === undefined || input.mode === 'text', '关键词查找仅支持 text 模式')
+    .refine(input => input.matchOffset === undefined || input.query !== undefined, 'matchOffset 仅用于 query 关键词查找');
+}
+
+/** 按实际开放阶段生成动作步骤 schema：M1/M2 移除 press 与 click_point 等真实键鼠字段。 */
+export function desktopActionStepSchemaForStage(stage: ComputerUseStage) {
+  if (stage === 'm3') return desktopActionStepSchema;
+  return z.object({
+    actionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
+    kind: z.enum(desktopSemanticActionKinds),
+    elementId: id,
+    value: z.string().max(4096).optional(),
+    option: z.string().min(1).max(512).optional(),
+    scroll: z.object({
+      direction: z.enum(['down', 'up', 'left', 'right']), amount: z.enum(['line', 'page']).optional(),
+    }).strict().optional(),
+    risk: z.enum(['reversible', 'impactful']).optional(),
+    purpose: z.string().trim().min(1).max(200),
+    expect: z.object({
+      elementId: id.optional(), enabled: z.boolean().optional(), checked: z.boolean().optional(),
+      textContains: z.string().max(256).optional(), valueEquals: z.string().max(256).optional(),
+    }).strict().optional(),
+  }).strict().refine(step => {
+    if (step.kind === 'set_value') return step.value !== undefined;
+    if (step.kind === 'select') return step.option !== undefined;
+    return step.value === undefined && step.option === undefined;
+  }, '动作参数与类型不匹配：set_value 需要 value，select 需要 option');
+}
+
+/** 按实际开放阶段生成 desktop_act schema：M1 仅开放单步 action，M2/M3 开放低风险微批 steps。 */
+export function desktopActSchemaForStage(stage: ComputerUseStage) {
+  if (stage === 'm3') return desktopActSchema;
+  const stepSchema = desktopActionStepSchemaForStage(stage);
+  if (stage === 'm1') {
+    return z.object({
+      windowBindingId: id, observationId: id,
+      action: stepSchema,
+      waitFor: desktopWaitSchema.optional(),
+      observeAfter: z.boolean().optional(),
+      retry: z.boolean().optional(),
+    }).strict();
+  }
+  return z.object({
+    windowBindingId: id, observationId: id,
+    action: stepSchema.optional(),
+    steps: z.array(stepSchema).min(2).max(COMPUTER_USE_LIMITS.batchSteps).optional(),
+    waitFor: desktopWaitSchema.optional(),
+    observeAfter: z.boolean().optional(),
+    retry: z.boolean().optional(),
+  }).strict().refine(input => (input.action === undefined) !== (input.steps === undefined),
+    'action 与 steps 必须且只能提供一个')
+    .refine(input => {
+      const ids = (input.steps ?? (input.action ? [input.action] : [])).map(step => step.actionId);
+      return new Set(ids).size === ids.length;
+    }, '批次内的 actionId 不能重复');
+}
 export const updateConfigSchema = z.object({ feedUrl: httpUrl, autoCheckOnStartup: z.boolean() });
 export const updatePatchSchema = updateConfigSchema.partial().strict();
 export const updateCheckSchema = updateConfigSchema.pick({ feedUrl: true }).partial().strict();
@@ -2641,6 +2783,8 @@ export interface DesktopBindingView {
   expiresAt: string;
   /** turn 仅当前轮次有效；session 当前会话内同一窗口常规操作免重复审批。 */
   grantScope?: 'turn' | 'session';
+  /** 本次授权实际绑定的任务目标与允许动作范围。 */
+  taskScope?: DesktopTaskScope;
 }
 
 export type DesktopActionPhase = 'idle' | 'observing' | 'reading' | 'dispatching' | 'stopping' | 'handoff' | 'quarantined';

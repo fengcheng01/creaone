@@ -52,7 +52,9 @@ async function setup(t, bridge, respond) {
   };
   await api('/models', 'POST', { apiType: 'openai-compatible', baseUrl: fake.baseUrl,
     apiKey: 'smoke-secret', name: '主模型', models: ['primary'], isDefault: true });
-  const session = async () => (await api('/sessions', 'POST', { workspaceId: 'personal', title: '电脑操作测试' })).id;
+  const session = async (permissionMode = 'standard') => (await api('/sessions', 'POST', {
+    workspaceId: 'personal', title: '电脑操作测试', permissionMode,
+  })).id;
   const run = async (sessionId, content, handler) => {
     const live = await stream(await raw('/sessions/' + sessionId + '/stream'));
     await api('/sessions/' + sessionId + '/messages', 'POST', { content });
@@ -438,3 +440,98 @@ test('统一实时提示与自然语言无工具名任务：不额外调用模�
   assert.equal(refreshed.permissions.screenRecording, false);
   assert.equal(refreshed.view.config.enabled, true);
 });
+
+test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M2 开放微批/delta/分页并显著收敛调用次数',
+  { timeout: 60000 }, async t => {
+    const apps = sampleDesktop();
+    apps[0].windows[0].elements.push(
+      { path: [9], role: 'tab', name: '详情页', enabled: true, actions: ['press', 'click'] },
+      { path: [10], role: 'button', name: '查看详情', enabled: true, actions: ['press', 'click'] },
+    );
+    const { bridge } = countedBridge({ apps });
+    const capturedTools = {};
+    const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write }) => {
+      const stageKey = body.tools?.some(tool => tool.function.name === 'desktop_screenshot') ? 'm3'
+        : JSON.stringify(body.tools?.find(tool => tool.function.name === 'desktop_act')?.function?.parameters ?? {}).includes('"steps"') ? 'm2' : 'm1';
+      capturedTools[stageKey] = Object.fromEntries(
+        (body.tools ?? []).filter(tool => tool.function.name.startsWith('desktop_'))
+          .map(tool => [tool.function.name, tool.function.parameters]),
+      );
+      if (stageKey === 'm2') {
+        switch (toolCount) {
+          case 0: writeToolCalls(write, ['desktop_list_targets', { query: '测试文稿' }]); break;
+          case 1: {
+            const ref = lastToolOutput(body).targets[0].windows[0].targetRef;
+            writeToolCalls(write, ['desktop_observe', { targetRef: ref, scope: { capabilities: ['read', 'act'] } }]);
+            break;
+          }
+          case 2: writeToolCalls(write, ['desktop_read', { windowBindingId: boundOutput(body).windowBindingId, mode: 'text', maxChars: 200 }]); break;
+          case 3: writeToolCalls(write, ['desktop_read', { windowBindingId: boundOutput(body).windowBindingId, mode: 'table', maxChars: 500 }]); break;
+          case 4: {
+            const obs = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content).output).find(o => o.observationId);
+            writeToolCalls(write, ['desktop_act', {
+              windowBindingId: obs.windowBindingId, observationId: obs.observationId, observeAfter: true,
+              steps: [
+                { actionId: 'c1', kind: 'click', elementId: obs.elements.find(e => e.name === '自动保存').elementId, purpose: '勾选自动保存' },
+                { actionId: 'c2', kind: 'set_value', elementId: obs.elements.find(e => e.name === '标题').elementId, value: '界面联调', purpose: '修改标题' },
+                { actionId: 'c3', kind: 'click', elementId: obs.elements.find(e => e.name === '详情页').elementId, purpose: '切换详情页' },
+                { actionId: 'c4', kind: 'click', elementId: obs.elements.find(e => e.name === '查看详情').elementId, purpose: '打开常规详情' },
+              ],
+            }]);
+            break;
+          }
+          case 5: {
+            const res = lastToolOutput(body);
+            const save = res.observation.elements.find(e => e.name === '保存');
+            writeToolCalls(write, ['desktop_act', {
+              windowBindingId: res.windowBindingId, observationId: res.observation.observationId, observeAfter: true,
+              action: { actionId: 'save-1', kind: 'click', elementId: save.elementId, purpose: '点击保存' },
+            }]);
+            break;
+          }
+          default: write({ content: 'M2 收敛流程完成。' }, 'stop');
+        }
+        return true;
+      }
+      write({ content: 'ok' }, 'stop');
+      return true;
+    });
+
+    // M1：验证未开放参数与真实键鼠字段全部移除。
+    await api('/computer-use', 'PATCH', { enabled: true, stage: 'm1' });
+    const s1 = await session();
+    await run(s1, '测试 M1 schema');
+    const m1 = capturedTools.m1;
+    assert.ok(m1.desktop_observe.properties.mode === undefined, 'M1 不暴露 delta mode');
+    assert.ok(m1.desktop_observe.properties.baseObservationId === undefined, 'M1 不暴露 baseObservationId');
+    assert.ok(m1.desktop_read.properties.allowPaginate === undefined, 'M1 不暴露 allowPaginate');
+    assert.ok(m1.desktop_read.properties.maxPages === undefined, 'M1 不暴露 maxPages');
+    assert.ok(m1.desktop_read.properties.cursor === undefined, 'M1 不暴露 cursor');
+    assert.ok(m1.desktop_act.properties.steps === undefined, 'M1 不暴露微批 steps');
+    const m1ActStr = JSON.stringify(m1.desktop_act);
+    assert.equal(m1ActStr.includes('click_point'), false, 'M1 不暴露 click_point');
+    assert.equal(m1ActStr.includes('"press"'), false, 'M1 不暴露 press');
+    const m1ScopeStr = JSON.stringify(m1.desktop_observe.properties.scope);
+    assert.equal(m1ScopeStr.includes('drive'), false, 'M1 不暴露 drive 模式');
+    assert.equal(m1ScopeStr.includes('paginate'), false, 'M1 不暴露 paginate 能力');
+    assert.equal(m1ScopeStr.includes('vision'), false, 'M1 不暴露 vision 能力');
+    assert.equal(m1ScopeStr.includes('coordinate'), false, 'M1 不暴露 coordinate 能力');
+
+    // M2：开放微批/delta/翻页；完整访问模式下首次目标窗口授权后，保存不再二次弹窗，全程仅 1 次绑定审批。
+    await api('/computer-use', 'PATCH', { enabled: true, stage: 'm2' });
+    const s2 = await session('full');
+    const m2Approvals = [];
+    const events = await run(s2, '完整测试表单与切换页面并保存', async ({ type, data }) => {
+      if (type === 'approval_required') {
+        m2Approvals.push(data);
+        const decision = data.allowSession ? 'allow_session' : 'allow_once';
+        await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision });
+      }
+    });
+    const m2Calls = events.filter(event => event.type === 'tool_call');
+    assert.equal(m2Calls.length, 6, 'M2 完整读表+读正文+勾选+改标题+切换页面+保存应收敛为 6 次工具调用');
+    assert.equal(m2Approvals.length, 1, '完整访问模式下常规操作与保存应仅在首次目标窗口绑定时确认 1 次');
+    const m2ScopeStr = JSON.stringify(capturedTools.m2.desktop_observe.properties.scope);
+    assert.equal(m2ScopeStr.includes('drive'), false, 'M2 不暴露 drive 模式');
+    assert.equal(m2ScopeStr.includes('vision'), false, 'M2 不暴露 vision 能力');
+  });

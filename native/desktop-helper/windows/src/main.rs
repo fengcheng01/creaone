@@ -547,14 +547,59 @@ fn value_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationValuePat
     unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok()
 }
 
+/// 读取非敏感控件的动态显示文本：依次尝试 ValuePattern、TextPattern 与 WinForms Label 对应的 GetWindowTextW。
+fn control_display_text(element: &IUIAutomationElement) -> Option<String> {
+    if let Some(pattern) = value_pattern(element) {
+        if let Ok(value) = unsafe { pattern.CurrentValue() } {
+            let text = value.to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    if let Ok(pattern) = unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+        if let Ok(range) = unsafe { pattern.DocumentRange() } {
+            if let Ok(value) = unsafe { range.GetText(4096) } {
+                let text = value.to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    if let Ok(hwnd) = unsafe { element.CurrentNativeWindowHandle() } {
+        if !hwnd.is_invalid() {
+            let text = window_title(hwnd);
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// 静态标签动态显示值归一化：仅当与固定 name 不同（或 name 为空）时写入 value，避免重复占字节。
+fn pick_static_label_value(name: &str, display_text: Option<&str>) -> Option<String> {
+    let text = display_text?.trim();
+    if text.is_empty() || text == name.trim() {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 fn describe(element: &IUIAutomationElement) -> Desc {
     let flag = |read: windows::core::Result<windows::core::BOOL>| read.map(|value| value.as_bool());
     let secure = flag(unsafe { element.CurrentIsPassword() }).unwrap_or(false);
     let class = unsafe { element.CurrentClassName() }.map(|value| value.to_string()).unwrap_or_default();
     let role = map_role(control_of(element), secure, &class);
-    // 密码框的值在源头就不读取。
+    let name = unsafe { element.CurrentName() }.map(|value| value.to_string()).unwrap_or_default();
+    // 密码框的值在源头就不读取；静态标签回退 GetWindowTextW 读取 WinForms Label.Text 等动态文本。
     let value = if secure {
         None
+    } else if role == "static_text" || role == "text" {
+        let vp = value_pattern(element).and_then(|pattern| unsafe { pattern.CurrentValue() }.ok()).map(|v| v.to_string());
+        let fallback = vp.or_else(|| control_display_text(element));
+        pick_static_label_value(&name, fallback.as_deref())
     } else {
         value_pattern(element).and_then(|pattern| unsafe { pattern.CurrentValue() }.ok()).map(|value| value.to_string())
     };
@@ -570,7 +615,7 @@ fn describe(element: &IUIAutomationElement) -> Desc {
     });
     Desc {
         role,
-        name: unsafe { element.CurrentName() }.map(|value| value.to_string()).unwrap_or_default(),
+        name,
         value,
         checked,
         enabled: flag(unsafe { element.CurrentIsEnabled() }).unwrap_or(true),
@@ -1019,10 +1064,33 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let is_container = |element: &IUIAutomationElement| {
         wanted.contains(&control_of(element)) || (mode == "text" && describe(element).text)
     };
-    // 指定的控件自己就是目标结构时直接读取，否则只在它的范围内查找。
-    let container = match is_container(&scope) {
-        true => Some(scope.clone()),
-        false => find(walker, &scope, 16, 2000, |element, _| is_container(element)).map(|(element, _)| element),
+    // 指定的控件自己就是目标结构时直接读取；text 模式下指定了静态标签也允许直接读取其显示文本。
+    let container = match (is_container(&scope), mode, requested.is_some()) {
+        (true, _, _) => Some(scope.clone()),
+        (false, "text", true) if matches!(map_role(control_of(&scope), false, ""), "static_text" | "text") => Some(scope.clone()),
+        (false, "text", false) => {
+            // 未指定正文容器时优先挑选非密码的多行文档或面积最大的文本编辑控件，避免误选单行标题/密码框。
+            let mut candidates: Vec<(IUIAutomationElement, i64)> = Vec::new();
+            find(walker, &scope, 16, 2000, |element, _| {
+                if !is_container(element) {
+                    return false;
+                }
+                if unsafe { element.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false) {
+                    return false;
+                }
+                let ctrl = control_of(element);
+                let mut score = if ctrl == DOCUMENT { 1_000_000i64 } else { 0 };
+                if let Ok(r) = unsafe { element.CurrentBoundingRectangle() } {
+                    let h = (r.bottom - r.top).max(0) as i64;
+                    let w = (r.right - r.left).max(0) as i64;
+                    score += h * w;
+                }
+                candidates.push((element.clone(), score));
+                false
+            });
+            candidates.into_iter().max_by_key(|(_, score)| *score).map(|(el, _)| el)
+        }
+        _ => find(walker, &scope, 16, 2000, |element, _| is_container(element)).map(|(element, _)| element),
     };
     let Some(container) = container else {
         return Err(err(UNSUPPORTED, "no_pattern"));
@@ -1203,8 +1271,8 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             if unsafe { container.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false) {
                 return Err(err(NOT_DISPATCHED, "sensitive_target"));
             }
-            // 优先 TextPattern；WinForms/WPF TextBox 与 Win32 Edit 常仅支持 ValuePattern，回退读取。
-            // 两种模式都不可用时返回 UNSUPPORTED("no_pattern")，绝不误报为 NOT_DISPATCHED("target_changed")。
+            // 优先 TextPattern；WinForms/WPF TextBox 与 Win32 Edit 常仅支持 ValuePattern；
+            // 静态标签（static_text/text）进一步回退 GetWindowTextW/Name，避免无谓报错触发重试。
             let full = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
                 Ok(pattern) => {
                     let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
@@ -1212,7 +1280,16 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 }
                 Err(_) => match value_pattern(&container) {
                     Some(pattern) => unsafe { pattern.CurrentValue() }.map_err(com)?.to_string(),
-                    None => return Err(err(UNSUPPORTED, "no_pattern")),
+                    None => {
+                        let role = map_role(control_of(&container), false, "");
+                        if role == "static_text" || role == "text" {
+                            control_display_text(&container)
+                                .or_else(|| unsafe { container.CurrentName() }.ok().map(|v| v.to_string()))
+                                .unwrap_or_default()
+                        } else {
+                            return Err(err(UNSUPPORTED, "no_pattern"));
+                        }
+                    }
                 },
             };
             let total = full.chars().count();
@@ -1661,5 +1738,14 @@ mod tests {
 
         // 空列表返回 None。
         assert_eq!(pick_scroll_target(&[], true), None);
+    }
+
+    #[test]
+    fn pick_static_label_value_returns_dynamic_text_only_when_distinct() {
+        assert_eq!(pick_static_label_value("状态", Some("已保存 1 次")), Some("已保存 1 次".to_string()));
+        assert_eq!(pick_static_label_value("状态", Some("状态")), None);
+        assert_eq!(pick_static_label_value("状态", Some("   ")), None);
+        assert_eq!(pick_static_label_value("", Some("页面：详情页")), Some("页面：详情页".to_string()));
+        assert_eq!(pick_static_label_value("状态", None), None);
     }
 }
