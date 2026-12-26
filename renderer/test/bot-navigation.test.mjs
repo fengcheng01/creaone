@@ -56,14 +56,14 @@ test("真实工作台：Bot 主对话、新建、历史、跨 Bot、重启、执
   });
   writeFileSync(join(home, "index.html"), '<div id="root"></div><script src="navigation.js"></script>');
   const headless = process.platform === "linux" && !process.env.DISPLAY;
-  const args = [here("bot-navigation.electron.mjs"), home];
+  const args = [here("bot-navigation.electron.mjs")];
   const electronArgs = [...(process.platform === "linux" ? ["--no-sandbox"] : []), ...args];
   async function launch(restoreId) {
     runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [], islandBridgePath: null });
     const input = JSON.stringify({ ...fixture, config: runtime.config, restoreId });
     const { stdout } = await promisify(execFile)(headless ? "xvfb-run" : electron,
       headless ? ["-a", electron, ...electronArgs] : electronArgs, {
-        timeout: 60000, env: { ...process.env, BOT_NAV_FIXTURE: input },
+        timeout: 60000, env: { ...process.env, BOT_NAV_FIXTURE: input, BOT_NAV_HOME: home },
       });
     await runtime.close();
     runtime = undefined;

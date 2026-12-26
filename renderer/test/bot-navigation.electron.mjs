@@ -1,7 +1,7 @@
 import { app, BrowserWindow } from "electron";
 import { join } from "node:path";
 
-const home = process.argv[2];
+const home = process.env.BOT_NAV_HOME;
 app.setPath("userData", join(home, "profile"));
 app.disableHardwareAcceleration();
 app.whenReady().then(async () => {
