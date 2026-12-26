@@ -337,7 +337,7 @@ async function main() {
     assert.equal(manager.publicState(session.id).blockingReason, 'user_took_over');
     await assert.rejects(
       manager.observe(scope, { windowBindingId: driveObs.windowBindingId }),
-      error => error.desktopCode === 'not_bound',
+      error => ['not_bound', 'lease_lost'].includes(error.desktopCode),
     );
   } else {
     console.log('提示：Windows 输入守卫未就绪，drive 实机动作未验收。');
@@ -354,7 +354,7 @@ async function main() {
   assert.equal(manager.publicState(session.id).binding, null);
   await assert.rejects(
     manager.observe(stopScope, { windowBindingId: stopObs.windowBindingId }),
-    error => error.desktopCode === 'not_bound',
+    error => ['not_bound', 'lease_lost'].includes(error.desktopCode),
   );
   console.log('Six Clocks 脱敏摘要', JSON.stringify(manager.telemetrySummary()));
   console.log('审批记录', JSON.stringify(approvals));

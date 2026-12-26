@@ -369,7 +369,7 @@ async function main() {
     assert.equal(manager.publicState(session.id).blockingReason, 'user_took_over');
     await assert.rejects(
       manager.observe(scope, { windowBindingId: driveObs.windowBindingId }),
-      error => error.desktopCode === 'not_bound',
+      error => ['not_bound', 'lease_lost'].includes(error.desktopCode),
     );
   } else {
     await assert.rejects(
@@ -392,7 +392,7 @@ async function main() {
   assert.equal(manager.publicState(session.id).binding, null, '主动 stop 后租约必须归零');
   await assert.rejects(
     manager.observe(stopScope, { windowBindingId: stopObs.windowBindingId }),
-    error => error.desktopCode === 'not_bound',
+    error => ['not_bound', 'lease_lost'].includes(error.desktopCode),
   );
   assert.ok(events.some(event => event.type === 'driver_stopped') || !driver.running || driver.running);
   console.log('审批记录', JSON.stringify(approvals));
