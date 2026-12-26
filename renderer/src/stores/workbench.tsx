@@ -1935,6 +1935,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }).catch(() => { /* 保留已确认的绑定；派发前服务端会再次核对。 */ });
     };
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
+      onBotScheduleResult: () => {
+        if (activeSessionIdRef.current !== sid) return;
+        streamBatch.flush();
+        void loadSessionDetail(sid, { preserveHistory: true });
+      },
       onProjectControlUpdated: event => {
         if (event.entity === "bot") refreshBot(event.id);
       },

@@ -8,8 +8,10 @@ export type {
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";
 export type {
-  AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotMemory, BotMemoryKind, BotProfile,
-  BotSchedule, BotScheduleInput, BotSessionBinding, CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput,
+  AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation,
+  BotDelegateInput, BotMemory, BotMemoryKind, BotMemorySuggestion, BotProfile,
+  BotSchedule, BotScheduleDraft, BotScheduleDraftRequest, BotScheduleInput, BotSessionBinding, BotTemplate,
+  BotUsageSummary, CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput,
   ExecutionRun, ExecutionRunStatus, ExecutionTrigger, JobKind, MemoryBudgetSnapshot, PermissionCap, ProjectTask, ProjectTaskEvent,
   ProjectTaskStatus, ScheduleRule, UpdateBotInput,
 } from "../../../src/shared/project-control.ts";

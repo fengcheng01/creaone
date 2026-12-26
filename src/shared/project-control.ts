@@ -4,6 +4,14 @@ const id = z.string().trim().min(1).max(256);
 const text = (max: number) => z.string().trim().min(1).max(max);
 const isoDate = z.string().datetime({ offset: true });
 const stringList = z.array(id).max(128).default([]);
+const ianaTimezone = text(80).refine(value => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}, '请输入有效的 IANA 时区');
 
 /** 全局 SSE 轻量通知：仅带实体标识与动作，前端据此做防抖局部刷新，不携带配置正文。 */
 export interface ProjectControlUpdatedPayload {
@@ -18,6 +26,9 @@ export interface ProjectControlUpdatedPayload {
 
 export const permissionCapSchema = z.enum(['read_only', 'standard']);
 export type PermissionCap = z.infer<typeof permissionCapSchema>;
+
+export const botKindSchema = z.enum(['project', 'personal']);
+export type BotKind = z.infer<typeof botKindSchema>;
 
 export const jobKindSchema = z.enum(['incremental_review', 'regression', 'weekly_report', 'general']);
 export type JobKind = z.infer<typeof jobKindSchema>;
@@ -62,11 +73,15 @@ export const acceptanceCriterionSchema = z.object({
 });
 export type AcceptanceCriterion = z.infer<typeof acceptanceCriterionSchema>;
 
-export const botProfileSchema = z.object({
+const botProfileFields = z.object({
+  kind: botKindSchema.default('project'),
   name: text(128),
   avatar: z.string().trim().max(512).optional(),
   purpose: z.string().trim().max(2_000).default(''),
-  workspaceId: id,
+  /** 项目专家必须绑定工作空间；个人助理只在个人空间运行。 */
+  workspaceId: id.optional(),
+  /** 个人助理获准访问的项目工作空间；每个新会话仍须明确选择，不继承其他 Bot 权限。 */
+  authorizedWorkspaceIds: stringList,
   preferredHarnessId: id.default('creaone-native'),
   providerId: z.string().max(256).default(''),
   modelId: z.string().max(256).default(''),
@@ -79,10 +94,58 @@ export const botProfileSchema = z.object({
   permissionCap: permissionCapSchema.default('read_only'),
   autoCreateTaskCards: z.boolean().default(false),
   toolPolicyId: z.string().trim().max(128).default(''),
+  timezone: ianaTimezone.default('UTC'),
+  dailyTokenBudget: z.number().int().min(1).max(1_000_000_000).nullable().optional(),
+  dailyCallBudget: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  dailyDurationMsBudget: z.number().int().min(1).max(86_400_000).nullable().optional(),
+  dailyCostBudgetUsd: z.number().min(0.0001).max(1_000_000).nullable().optional(),
+  budgetExceededAction: z.enum(['block_new', 'pause_schedules']).default('block_new'),
   enabled: z.boolean().default(true),
 });
+export const botProfileSchema = botProfileFields.superRefine((value, ctx) => {
+  if (value.kind === 'project' && !value.workspaceId) {
+    ctx.addIssue({ code: 'custom', path: ['workspaceId'], message: '项目专家必须绑定工作空间' });
+  }
+  if (value.kind === 'personal' && value.workspaceId && value.workspaceId !== 'personal') {
+    ctx.addIssue({ code: 'custom', path: ['workspaceId'], message: '个人助理必须使用个人空间，项目访问请显式授权' });
+  }
+  if (value.kind === 'project' && value.authorizedWorkspaceIds.length > 0) {
+    ctx.addIssue({ code: 'custom', path: ['authorizedWorkspaceIds'], message: '项目专家只能访问绑定的工作空间' });
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value.timezone }).format();
+  } catch {
+    ctx.addIssue({ code: 'custom', path: ['timezone'], message: '请输入有效的 IANA 时区' });
+  }
+});
 export type CreateBotInput = z.input<typeof botProfileSchema>;
-export const botProfilePatchSchema = botProfileSchema.partial().refine(
+export const botProfilePatchSchema = z.object({
+  kind: botKindSchema.optional(),
+  name: text(128).optional(),
+  avatar: z.string().trim().max(512).optional(),
+  purpose: z.string().trim().max(2_000).optional(),
+  workspaceId: id.optional(),
+  authorizedWorkspaceIds: z.array(id).max(128).optional(),
+  preferredHarnessId: id.optional(),
+  providerId: z.string().max(256).optional(),
+  modelId: z.string().max(256).optional(),
+  modelSource: z.enum(['default', 'native', 'creaone']).optional(),
+  reasoning: z.enum(['auto', 'low', 'medium', 'high']).optional(),
+  skillIds: z.array(id).max(128).optional(),
+  collaborationMode: z.enum(['auto', 'single', 'parallel']).optional(),
+  allowedHarnesses: z.array(id).max(128).optional(),
+  maxConcurrency: z.number().int().min(1).max(16).optional(),
+  permissionCap: permissionCapSchema.optional(),
+  autoCreateTaskCards: z.boolean().optional(),
+  toolPolicyId: z.string().trim().max(128).optional(),
+  timezone: ianaTimezone.optional(),
+  dailyTokenBudget: z.number().int().min(1).max(1_000_000_000).nullable().optional(),
+  dailyCallBudget: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  dailyDurationMsBudget: z.number().int().min(1).max(86_400_000).nullable().optional(),
+  dailyCostBudgetUsd: z.number().min(0.0001).max(1_000_000).nullable().optional(),
+  budgetExceededAction: z.enum(['block_new', 'pause_schedules']).optional(),
+  enabled: z.boolean().optional(),
+}).refine(
   value => Object.values(value).some(item => item !== undefined),
   '至少提供一个待更新字段',
 );
@@ -103,9 +166,24 @@ export const botMemorySchema = z.object({
   enabled: z.boolean().default(true),
   pinned: z.boolean().default(false),
   obsolete: z.boolean().default(false),
+  archived: z.boolean().default(false),
 });
 export type CreateBotMemoryInput = z.input<typeof botMemorySchema>;
-export const botMemoryPatchSchema = botMemorySchema.partial().refine(
+export const botMemoryPatchSchema = z.object({
+  workspaceId: id.optional(),
+  kind: botMemoryKindSchema.optional(),
+  title: text(256).optional(),
+  content: text(32_000).optional(),
+  verified: z.boolean().optional(),
+  sourceSessionId: id.nullable().optional(),
+  sourceTurnId: id.nullable().optional(),
+  sourceTaskId: id.nullable().optional(),
+  sourceCommit: z.string().trim().max(128).nullable().optional(),
+  enabled: z.boolean().optional(),
+  pinned: z.boolean().optional(),
+  obsolete: z.boolean().optional(),
+  archived: z.boolean().optional(),
+}).refine(
   value => Object.values(value).some(item => item !== undefined),
   '至少提供一个待更新字段',
 );
@@ -123,6 +201,12 @@ export const scheduleRuleSchema = z.discriminatedUnion('scheduleType', [
       values => new Set(values).size === values.length,
       '每周运行日不能重复',
     ),
+  }),
+  z.strictObject({ scheduleType: z.literal('once'), runAt: isoDate }),
+  z.strictObject({
+    scheduleType: z.literal('interval'),
+    everyMinutes: z.number().int().min(1).max(525_600),
+    startAt: isoDate.optional(),
   }),
 ]);
 export type ScheduleRule = z.infer<typeof scheduleRuleSchema>;
@@ -145,14 +229,57 @@ function offsetAt(date: Date, timeZone: string) {
 
 function zonedDate(year: number, month: number, day: number, time: string, timeZone: string) {
   const [hour, minute] = time.split(':').map(Number);
+  if (![year, month, day, hour, minute].every(Number.isInteger)
+      || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    throw new RangeError('无效的本地日期时间');
+  }
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (month < 1 || month > 12 || calendar.getUTCFullYear() !== year
+      || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) {
+    throw new RangeError('无效的本地日期');
+  }
   const wall = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  let candidate = wall - offsetAt(new Date(wall), timeZone);
-  candidate = wall - offsetAt(new Date(candidate), timeZone);
-  return new Date(candidate);
+  const offsets = new Set([
+    offsetAt(new Date(wall - 24 * 60 * 60_000), timeZone),
+    offsetAt(new Date(wall), timeZone),
+    offsetAt(new Date(wall + 24 * 60 * 60_000), timeZone),
+  ]);
+  const candidates = [...offsets]
+    .map(offset => new Date(wall - offset))
+    .sort((left, right) => left.getTime() - right.getTime());
+  const localWall = (date: Date) => {
+    const value = zonedParts(date, timeZone);
+    return Date.UTC(value.year, value.month - 1, value.day, value.hour, value.minute);
+  };
+  const exact = candidates.find(candidate => localWall(candidate) === wall);
+  if (exact) return exact;
+  // 夏令时跳过的本地时间落在空档：顺延到跳转后的首个有效时刻，绝不回退到跳转前。
+  const afterGap = candidates.find(candidate => {
+    const resolved = localWall(candidate);
+    return resolved > wall && resolved - wall <= 3 * 60 * 60_000;
+  });
+  if (afterGap) return afterGap;
+  throw new RangeError('该时区无法解析此本地日期时间');
 }
 
-/** 计算 IANA 时区下的下一次本地计划时间；不依赖服务器本地时区。 */
-export function nextScheduleDue(rule: ScheduleRule, timeZone: string, after: Date): string {
+export function zonedDateTimeToIso(
+  year: number, month: number, day: number, time: string, timeZone: string,
+) {
+  return zonedDate(year, month, day, time, timeZone).toISOString();
+}
+
+/** 计算下一次计划时间；日历计划按 IANA 时区解释，间隔与一次性计划按绝对时间计算。 */
+export function nextScheduleDue(rule: ScheduleRule, timeZone: string, after: Date): string | null {
+  if (rule.scheduleType === 'once') {
+    return Date.parse(rule.runAt) > after.getTime() ? new Date(rule.runAt).toISOString() : null;
+  }
+  if (rule.scheduleType === 'interval') {
+    const intervalMs = rule.everyMinutes * 60_000;
+    const start = rule.startAt ? Date.parse(rule.startAt) : after.getTime() + intervalMs;
+    if (!Number.isFinite(start)) throw new Error('无效的间隔计划起始时间');
+    if (start > after.getTime()) return new Date(start).toISOString();
+    return new Date(start + Math.floor((after.getTime() - start) / intervalMs + 1) * intervalMs).toISOString();
+  }
   const base = zonedParts(after, timeZone);
   for (let offset = 0; offset <= 10; offset += 1) {
     const date = new Date(Date.UTC(base.year, base.month - 1, base.day + offset));
@@ -176,19 +303,21 @@ export const botScheduleSchema = z.object({
   template: z.string().trim().max(100_000).default(''),
   targetRef: z.string().trim().max(256).default(''),
   fetchBeforeRun: z.boolean().default(false),
-  timezone: text(80).refine(value => {
-    try {
-      new Intl.DateTimeFormat('en-US', { timeZone: value }).format();
-      return true;
-    } catch {
-      return false;
-    }
-  }, '请输入有效的 IANA 时区'),
+  /** 个人助理可为单条计划显式选择已授权的项目工作空间；缺省沿用 Bot 主空间。 */
+  workspaceId: id.optional(),
+  deliveryMode: z.enum(['origin_chat', 'run_record']).default('run_record'),
+  /** 原始 Bot 对话 ID；只允许绑定到该 Bot，避免计划结果投递到其他身份或工作空间。 */
+  originSessionId: id.nullable().optional(),
+  notifyPolicy: z.enum(['always', 'on_anomaly']).default('always'),
+  timezone: ianaTimezone,
   catchUpPolicy: z.enum(['latest', 'skip']).default('latest'),
   rule: scheduleRuleSchema,
 }).superRefine((value, ctx) => {
   if (value.enabled && value.jobKind === 'incremental_review' && !value.targetRef) {
     ctx.addIssue({ code: 'custom', path: ['targetRef'], message: '增量审查必须指定目标分支' });
+  }
+  if (value.deliveryMode === 'origin_chat' && !value.originSessionId) {
+    ctx.addIssue({ code: 'custom', path: ['originSessionId'], message: '投递到原对话时必须指定该 Bot 的会话' });
   }
 });
 export type BotScheduleInput = z.input<typeof botScheduleSchema>;
@@ -198,7 +327,11 @@ export const botSchedulePatchSchema = z.object({
   template: z.string().trim().max(100_000).optional(),
   targetRef: z.string().trim().max(256).optional(),
   fetchBeforeRun: z.boolean().optional(),
-  timezone: text(80).optional(),
+  workspaceId: id.optional(),
+  deliveryMode: z.enum(['origin_chat', 'run_record']).optional(),
+  originSessionId: id.nullable().optional(),
+  notifyPolicy: z.enum(['always', 'on_anomaly']).optional(),
+  timezone: ianaTimezone.optional(),
   catchUpPolicy: z.enum(['latest', 'skip']).optional(),
   jobKind: jobKindSchema.optional(),
   rule: scheduleRuleSchema.optional(),
@@ -297,11 +430,13 @@ export type ProjectTaskEventKind = z.infer<typeof projectTaskEventKindSchema>;
 
 export interface BotProfile {
   id: string;
+  kind: BotKind;
   name: string;
   avatar: string;
   purpose: string;
   workspaceId: string;
   workspaceName?: string;
+  authorizedWorkspaceIds: string[];
   preferredHarnessId: string;
   providerId: string;
   modelId: string;
@@ -314,6 +449,12 @@ export interface BotProfile {
   permissionCap: PermissionCap;
   autoCreateTaskCards: boolean;
   toolPolicyId: string;
+  timezone: string;
+  dailyTokenBudget?: number;
+  dailyCallBudget?: number;
+  dailyDurationMsBudget?: number;
+  dailyCostBudgetUsd?: number;
+  budgetExceededAction: 'block_new' | 'pause_schedules';
   enabled: boolean;
   revision: number;
   homeSessionId?: string;
@@ -350,6 +491,8 @@ export interface BotMemory {
   enabled: boolean;
   pinned: boolean;
   obsolete: boolean;
+  archivedAt?: string | null;
+  lastUsedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -381,6 +524,10 @@ export interface BotSchedule {
   template: string;
   targetRef: string;
   fetchBeforeRun: boolean;
+  workspaceId: string;
+  deliveryMode: 'origin_chat' | 'run_record';
+  originSessionId: string | null;
+  notifyPolicy: 'always' | 'on_anomaly';
   timezone: string;
   catchUpPolicy: 'latest' | 'skip';
   normalizedRule: ScheduleRule;
@@ -478,4 +625,141 @@ export interface ExecutionOutboxItem {
   receipt: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface BotTemplate {
+  id: 'personal-assistant' | 'code-reviewer' | 'project-guardian' | 'office-assistant';
+  name: string;
+  kind: BotKind;
+  purpose: string;
+  recommendedSkills: string[];
+}
+
+/** 模板只提供职责文案与建议 Skill，不携带引擎授权、项目授权或权限提升。 */
+export const BOT_TEMPLATES: readonly BotTemplate[] = [
+  {
+    id: 'personal-assistant',
+    name: '个人助理',
+    kind: 'personal',
+    purpose: '处理个人偏好、提醒、办公与通用任务；访问项目前由用户明确选择工作空间与范围。',
+    recommendedSkills: [],
+  },
+  {
+    id: 'code-reviewer',
+    name: '代码审查',
+    kind: 'project',
+    purpose: '在指定项目中做只读代码审查，提供带文件与行号证据的结论，不直接修改代码。',
+    recommendedSkills: ['review-triage-kit'],
+  },
+  {
+    id: 'project-guardian',
+    name: '项目守护',
+    kind: 'project',
+    purpose: '持续检查项目变更、任务与验收状态，只在明确授权范围内分派与汇报。',
+    recommendedSkills: ['review-triage-kit'],
+  },
+  {
+    id: 'office-assistant',
+    name: '办公助手',
+    kind: 'personal',
+    purpose: '整理文档、表格与日常办公资料，保留来源与修改记录，不自动获得项目访问权限。',
+    recommendedSkills: ['office-suite'],
+  },
+] as const;
+
+export const botConsultSchema = z.object({
+  question: text(20_000),
+  callerBotId: id.optional(),
+  sourceSessionId: id.optional(),
+  workspaceId: id.optional(),
+  timeoutMs: z.number().int().min(1_000).max(20_000).default(20_000),
+  maxOutputTokens: z.number().int().min(64).max(512).default(256),
+});
+export type BotConsultInput = z.input<typeof botConsultSchema>;
+
+export interface BotConsultation {
+  id: string;
+  botId: string;
+  callerBotId: string | null;
+  sourceSessionId: string | null;
+  workspaceId: string;
+  question: string;
+  answer: string | null;
+  providerId: string;
+  modelId: string;
+  status: 'running' | 'succeeded' | 'failed' | 'timed_out';
+  error: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  durationMs: number;
+  createdAt: string;
+}
+
+export const botDelegateSchema = projectTaskCreateSchema.pick({
+  workspaceId: true,
+  title: true,
+  description: true,
+  priority: true,
+  dueAt: true,
+  acceptanceCriteria: true,
+}).extend({
+  callerBotId: id,
+  sourceSessionId: id.optional(),
+  sourceTaskId: id.optional(),
+  dedupeKey: z.string().trim().max(512).optional(),
+  /** 只有调用方已经获得用户明确授权时才可立即启动；默认只创建任务卡等待宿主确认。 */
+  start: z.boolean().default(false),
+});
+export type BotDelegateInput = z.input<typeof botDelegateSchema>;
+
+export interface BotUsageSummary {
+  botId: string;
+  day: string;
+  timezone: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  durationMs: number;
+  cost: {
+    amountUsd: number | null;
+    status: 'known' | 'unknown';
+    unknownRecords: number;
+  };
+  budgets: {
+    tokens: { used: number; limit: number | null; exceeded: boolean };
+    calls: { used: number; limit: number | null; exceeded: boolean };
+    durationMs: { used: number; limit: number | null; exceeded: boolean };
+    costUsd: { used: number | null; limit: number | null; exceeded: boolean | null };
+  };
+  exceeded: boolean;
+  action: BotProfile['budgetExceededAction'];
+}
+
+export interface BotMemorySuggestion {
+  kind: 'duplicate' | 'obsolete' | 'stale_unverified';
+  memoryIds: string[];
+  reason: string;
+  action: 'review_merge' | 'review_archive' | 'review_verify';
+}
+
+export const botScheduleDraftRequestSchema = z.object({
+  text: text(100_000),
+  timezone: text(80).optional(),
+  now: isoDate.optional(),
+  originSessionId: id.optional(),
+  workspaceId: id.optional(),
+});
+export type BotScheduleDraftRequest = z.input<typeof botScheduleDraftRequestSchema>;
+
+export interface BotScheduleDraft {
+  input: BotScheduleInput;
+  preview: {
+    nextDueAt: string | null;
+    timezone: string;
+    task: string;
+    destination: '原始 Bot 对话' | '独立运行记录';
+    reportPolicy: '每次汇报' | '仅异常通知';
+    authorization: string;
+    confirmationRequired: true;
+  };
 }

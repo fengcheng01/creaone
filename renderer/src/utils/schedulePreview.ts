@@ -18,14 +18,47 @@ function offsetAt(date: Date, timeZone: string) {
 
 function zonedDate(year: number, month: number, day: number, time: string, timeZone: string) {
   const [hour, minute] = time.split(":").map(Number);
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (month < 1 || month > 12 || calendar.getUTCFullYear() !== year
+      || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day
+      || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    throw new RangeError("无效的本地日期时间");
+  }
   const wall = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  let candidate = wall - offsetAt(new Date(wall), timeZone);
-  candidate = wall - offsetAt(new Date(candidate), timeZone);
-  return new Date(candidate);
+  const offsets = new Set([
+    offsetAt(new Date(wall - 24 * 60 * 60_000), timeZone),
+    offsetAt(new Date(wall), timeZone),
+    offsetAt(new Date(wall + 24 * 60 * 60_000), timeZone),
+  ]);
+  const candidates = [...offsets]
+    .map(offset => new Date(wall - offset))
+    .sort((left, right) => left.getTime() - right.getTime());
+  const localWall = (date: Date) => {
+    const value = zonedParts(date, timeZone);
+    return Date.UTC(value.year, value.month - 1, value.day, value.hour, value.minute);
+  };
+  const exact = candidates.find(candidate => localWall(candidate) === wall);
+  if (exact) return exact;
+  const afterGap = candidates.find(candidate => {
+    const resolved = localWall(candidate);
+    return resolved > wall && resolved - wall <= 3 * 60 * 60_000;
+  });
+  if (afterGap) return afterGap;
+  throw new RangeError("该时区无法解析此本地日期时间");
 }
 
 /** 渲染端预览用：计算 IANA 时区下的下一次本地计划时间，不依赖机器本地时区。 */
-export function nextScheduleDuePreview(rule: ScheduleRule, timeZone: string, after: Date): string {
+export function nextScheduleDuePreview(rule: ScheduleRule, timeZone: string, after: Date): string | null {
+  if (rule.scheduleType === "once") {
+    return Date.parse(rule.runAt) > after.getTime() ? new Date(rule.runAt).toISOString() : null;
+  }
+  if (rule.scheduleType === "interval") {
+    const interval = rule.everyMinutes * 60_000;
+    const start = rule.startAt ? Date.parse(rule.startAt) : after.getTime() + interval;
+    if (!Number.isFinite(start)) throw new Error("无效的起始时间");
+    return new Date(start > after.getTime()
+      ? start : start + Math.floor((after.getTime() - start) / interval + 1) * interval).toISOString();
+  }
   const base = zonedParts(after, timeZone);
   for (let offset = 0; offset <= 10; offset += 1) {
     const date = new Date(Date.UTC(base.year, base.month - 1, base.day + offset));

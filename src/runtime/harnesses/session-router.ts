@@ -53,6 +53,7 @@ import type {
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
+import { botUsageDay, summarizeBotUsage } from '../bot-usage.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 
@@ -623,18 +624,27 @@ export class SessionRouter {
        WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
        ORDER BY created_at DESC`, id);
     type BotGuardRow = {
-      botId: string; name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
+      botId: string; kind: 'project' | 'personal'; workspaceId: string; authorizedWorkspaceIdsJson: string;
+      name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
       allowedHarnessesJson: string; preferredHarnessId: string; providerId: string; modelId: string;
       modelSource: 'default' | 'native' | 'creaone'; reasoning: 'auto' | 'low' | 'medium' | 'high';
       skillIdsJson: string; collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number;
+      timezone: string; dailyTokenBudget: number | null; dailyCallBudget: number | null;
+      dailyDurationMsBudget: number | null; dailyCostBudgetUsd: number | null;
+      budgetExceededAction: 'block_new' | 'pause_schedules';
       revision: number; archivedAt: string | null;
     };
     const botContext = this.store.get<BotGuardRow>(
-      `SELECT bs.bot_id AS botId, bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
+      `SELECT bs.bot_id AS botId, bp.bot_kind AS kind, bp.workspace_id AS workspaceId,
+          bp.authorized_workspace_ids_json AS authorizedWorkspaceIdsJson,
+          bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
           bp.allowed_harnesses_json AS allowedHarnessesJson, bp.preferred_harness_id AS preferredHarnessId,
           bp.provider_id AS providerId, bp.model_id AS modelId, bp.model_source AS modelSource,
           bp.reasoning, bp.skill_ids_json AS skillIdsJson, bp.collaboration_mode AS collaborationMode,
           bp.max_concurrency AS maxConcurrency, bp.revision, bp.archived_at AS archivedAt
+          , bp.timezone, bp.daily_token_budget AS dailyTokenBudget, bp.daily_call_budget AS dailyCallBudget,
+          bp.daily_duration_ms_budget AS dailyDurationMsBudget, bp.daily_cost_budget_usd AS dailyCostBudgetUsd,
+          bp.budget_exceeded_action AS budgetExceededAction
         FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
       id, session.botId ?? null);
     if (session.botId && (!botContext || botContext.permissionCap !== session.botPermissionCap)) {
@@ -648,6 +658,33 @@ export class SessionRouter {
         return [];
       }
     };
+    if (botContext) {
+      const authorized = parseList(botContext.authorizedWorkspaceIdsJson);
+      const workspaceAllowed = botContext.kind === 'project'
+        ? session.workspaceId === botContext.workspaceId
+        : session.workspaceId === 'personal' || authorized.includes(session.workspaceId);
+      if (!workspaceAllowed) throw new ApiError(40301, '该 Bot 已无权访问当前会话工作空间');
+      const usageDay = botUsageDay(new Date(), botContext.timezone);
+      const usageRows = this.store.all<{ usageJson: string }>(
+        'SELECT usage_json AS usageJson FROM bot_usage_turns WHERE bot_id=? AND usage_day=?',
+        botContext.botId, usageDay,
+      );
+      const records = usageRows.map(row => {
+        try { return JSON.parse(row.usageJson) as Record<string, unknown>; } catch { return {}; }
+      });
+      const usage = summarizeBotUsage({
+        id: botContext.botId,
+        timezone: botContext.timezone,
+        dailyTokenBudget: botContext.dailyTokenBudget ?? undefined,
+        dailyCallBudget: botContext.dailyCallBudget ?? undefined,
+        dailyDurationMsBudget: botContext.dailyDurationMsBudget ?? undefined,
+        dailyCostBudgetUsd: botContext.dailyCostBudgetUsd ?? undefined,
+        budgetExceededAction: botContext.budgetExceededAction,
+      }, records);
+      if (usage.exceeded) {
+        throw new ApiError(42901, `Bot 今日用量已超过预算（${usageDay}，${botContext.timezone}），已按策略阻止新执行`);
+      }
+    }
     // Bot 主对话默认模型 / 思考等级 / 技能继承：仅在本轮未显式覆盖时生效（与 routeIdentity 共用同一套计算）。
     input = withBotMessageDefaults(rawInput, botContext);
     target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;

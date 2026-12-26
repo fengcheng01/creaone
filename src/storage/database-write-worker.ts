@@ -345,6 +345,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'updateBotMemory':
     case 'createSchedule':
     case 'updateSchedule':
+    case 'deleteSchedule':
     case 'createProjectTask':
     case 'updateProjectTask':
     case 'createExecution':
@@ -360,6 +361,9 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'acceptTask':
     case 'reworkTask':
     case 'advanceSchedule':
+    case 'createConsultation':
+    case 'finishConsultation':
+    case 'recordBotUsage':
     case 'bindRunTurn':
     case 'cancelQueuedRun':
     case 'markSessionStopRequested':

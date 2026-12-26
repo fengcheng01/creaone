@@ -3512,6 +3512,15 @@ export interface StreamEvents {
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
+  bot_schedule_result: {
+    sessionId: string;
+    scheduleId: string;
+    runId: string;
+    outcome: 'succeeded' | 'failed' | 'cancelled';
+    summary: string;
+    runSessionId: string | null;
+    notification: 'always' | 'on_anomaly';
+  };
   /** 本轮显式选择的技能未能加载；由界面直接提示，不依赖模型转述。 */
   skill_unavailable: Turn & { skills: SkillUnavailableNotice[] };
   /** 本轮实际注入正文的技能清单（不含仅放进目录简介的候选技能）。 */

@@ -6,7 +6,8 @@ import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type {
-  BotMemory, BotProfile, BotSchedule, CreateBotInput, ExecutionRun, MemoryBudgetSnapshot, ScheduleRule,
+  BotConsultation, BotMemory, BotMemorySuggestion, BotProfile, BotSchedule, BotUsageSummary,
+  CreateBotInput, ExecutionRun, MemoryBudgetSnapshot, ScheduleRule, UpdateBotInput,
 } from "../types/contract";
 import { nextScheduleDuePreview } from "../utils/schedulePreview";
 import { chooseOption, confirmAction } from "../utils/appDialog";
@@ -42,6 +43,12 @@ function timeLabel(value: string | null | undefined) {
 
 function scheduleSummary(schedule: BotSchedule) {
   const rule = schedule.normalizedRule;
+  if (rule.scheduleType === "once") return `一次 · ${timeLabel(rule.runAt)}`;
+  if (rule.scheduleType === "interval") {
+    const minutes = rule.everyMinutes;
+    return minutes % 1440 === 0 ? `每 ${minutes / 1440} 天` : minutes % 60 === 0
+      ? `每 ${minutes / 60} 小时（${schedule.timezone}）` : `每 ${minutes} 分钟（${schedule.timezone}）`;
+  }
   if (rule.scheduleType === "weekly") {
     return `每周 ${rule.weekdays.map(day => "周" + weekdayLabels[day]).join("、")} ${rule.time}`;
   }
@@ -71,6 +78,11 @@ function BotEditor({ bot, onClose, onSaved }: {
     ? harnesses.map(item => [item.id, item.name, item.capabilities?.enforcedReadOnly === true && item.capabilities?.writesBypassApproval !== true] as [string, string, boolean])
     : harnessOptions.map(([id, label]) => [id, label, id === "creaone-native" || id === "codex"] as [string, string, boolean]));
   const [name, setName] = useState(existing?.name ?? "");
+  const [kind, setKind] = useState<BotProfile["kind"]>(existing?.kind ?? "project");
+  const [templateId, setTemplateId] = useState("");
+  const [templates, setTemplates] = useState<Array<{
+    id: string; name: string; kind: BotProfile["kind"]; purpose: string;
+  }>>([]);
   const [purpose, setPurpose] = useState(existing?.purpose ?? "");
   const [workspaceId, setWorkspaceId] = useState(existing?.workspaceId ?? activeWorkspace?.id ?? workspaces[0]?.id ?? "");
   const [harnessId, setHarnessId] = useState(existing?.preferredHarnessId ?? "creaone-native");
@@ -83,9 +95,39 @@ function BotEditor({ bot, onClose, onSaved }: {
   const [collaborationMode, setCollaborationMode] = useState(existing?.collaborationMode ?? "auto");
   const [maxConcurrency, setMaxConcurrency] = useState(existing?.maxConcurrency ?? 1);
   const [autoCreate, setAutoCreate] = useState(existing?.autoCreateTaskCards ?? false);
+  const [authorizedWorkspaceIds, setAuthorizedWorkspaceIds] = useState<string[]>(
+    existing?.authorizedWorkspaceIds ?? [],
+  );
+  const [timezone, setTimezone] = useState(existing?.timezone ?? (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; }
+  })());
+  const [dailyTokenBudget, setDailyTokenBudget] = useState(existing?.dailyTokenBudget?.toString() ?? "");
+  const [dailyCallBudget, setDailyCallBudget] = useState(existing?.dailyCallBudget?.toString() ?? "");
+  const [dailyDurationMinutes, setDailyDurationMinutes] = useState(
+    existing?.dailyDurationMsBudget ? Math.round(existing.dailyDurationMsBudget / 60_000).toString() : "",
+  );
+  const [dailyCostBudgetUsd, setDailyCostBudgetUsd] = useState(
+    existing?.dailyCostBudgetUsd?.toString() ?? "",
+  );
+  const [budgetAction, setBudgetAction] = useState<BotProfile["budgetExceededAction"]>(
+    existing?.budgetExceededAction ?? "block_new",
+  );
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
   const workspaceLocked = Boolean(existing?.workspaceLocked ?? existing?.homeSessionId);
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void apiClient.botTemplates().then(setTemplates).catch(() => {});
+  }, []);
+
+  const applyTemplate = (id: string) => {
+    setTemplateId(id);
+    const template = templates.find(item => item.id === id);
+    if (!template) return;
+    setName(template.name);
+    setKind(template.kind);
+    setPurpose(template.purpose);
+    if (template.kind === "personal") setAuthorizedWorkspaceIds([]);
+  };
 
   const selectedReadOnlyInvalid = permissionCap === "read_only" && !readOnlySupported(harnessId);
 
@@ -95,12 +137,32 @@ function BotEditor({ bot, onClose, onSaved }: {
     try {
       const mergedAllowed = [...new Set(allowedHarnesses)]
         .filter(id => permissionCap !== "read_only" || readOnlySupported(id));
-      const input: CreateBotInput = {
-        name: name.trim(), purpose: purpose.trim(), workspaceId, preferredHarnessId: harnessId,
+      const baseInput: Omit<CreateBotInput, "dailyTokenBudget" | "dailyCallBudget"
+        | "dailyDurationMsBudget" | "dailyCostBudgetUsd"> = {
+        kind, name: name.trim(), purpose: purpose.trim(),
+        ...(kind === "project" ? { workspaceId } : {}),
+        authorizedWorkspaceIds: kind === "personal" ? authorizedWorkspaceIds : [],
+        timezone: timezone.trim() || "UTC",
+        preferredHarnessId: harnessId,
         permissionCap, modelId: modelId.trim(), reasoning, collaborationMode, maxConcurrency,
+        budgetExceededAction: budgetAction,
         autoCreateTaskCards: autoCreate, enabled, allowedHarnesses: mergedAllowed,
       };
-      const saved = existing ? await apiClient.updateBot(existing.id, input) : await apiClient.createBot(input);
+      const numericBudgets = {
+        ...(dailyTokenBudget ? { dailyTokenBudget: Number(dailyTokenBudget) } : {}),
+        ...(dailyCallBudget ? { dailyCallBudget: Number(dailyCallBudget) } : {}),
+        ...(dailyDurationMinutes ? { dailyDurationMsBudget: Number(dailyDurationMinutes) * 60_000 } : {}),
+        ...(dailyCostBudgetUsd ? { dailyCostBudgetUsd: Number(dailyCostBudgetUsd) } : {}),
+      };
+      const saved = existing
+        ? await apiClient.updateBot(existing.id, {
+          ...baseInput,
+          dailyTokenBudget: numericBudgets.dailyTokenBudget ?? null,
+          dailyCallBudget: numericBudgets.dailyCallBudget ?? null,
+          dailyDurationMsBudget: numericBudgets.dailyDurationMsBudget ?? null,
+          dailyCostBudgetUsd: numericBudgets.dailyCostBudgetUsd ?? null,
+        } satisfies UpdateBotInput)
+        : await apiClient.createBot({ ...baseInput, ...numericBudgets });
       onSaved(saved);
       pushToast(existing ? "Bot 配置已更新" : "Bot 已创建");
       onClose();
@@ -120,22 +182,66 @@ function BotEditor({ bot, onClose, onSaved }: {
           <h3>{existing ? "编辑 Bot" : "创建 Bot"}</h3>
           <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
         </header>
+        {!existing && (
+          <label className="pc-field">
+            <span>从可编辑模板开始</span>
+            <select value={templateId} onChange={event => applyTemplate(event.target.value)}>
+              <option value="">空白 Bot</option>
+              {templates.map(template => (
+                <option key={template.id} value={template.id}>
+                  {template.name} · {template.kind === "personal" ? "个人助理" : "项目专家"}
+                </option>
+              ))}
+            </select>
+            <small className="pc-hint">模板只填充身份和职责，不会自动授予工作空间、引擎、Skill 或更高权限。</small>
+          </label>
+        )}
         <div className="pc-row">
+          <label className="pc-field">
+            <span>Bot 类型</span>
+            <select value={kind} onChange={event => {
+              const next = event.target.value as BotProfile["kind"];
+              setKind(next);
+              if (next === "personal") setAuthorizedWorkspaceIds([]);
+            }}>
+              <option value="project">项目专家（绑定工作空间）</option>
+              <option value="personal">个人助理（独立主对话）</option>
+            </select>
+          </label>
           <label className="pc-field">
             <span>名称 <em>*</em></span>
             <input autoFocus maxLength={128} value={name} placeholder="例如：项目守护 Bot"
               onChange={event => setName(event.target.value)} />
           </label>
           <label className="pc-field">
-            <span>默认工作空间 <em>*</em></span>
-            <select value={workspaceId} disabled={workspaceLocked}
+            <span>{kind === "personal" ? "个人空间" : "默认工作空间"} <em>*</em></span>
+            <select value={kind === "personal" ? "personal" : workspaceId} disabled={kind === "personal" || workspaceLocked}
               title={workspaceLocked ? "已有绑定会话、记忆或活跃执行，不能修改工作空间" : undefined}
               onChange={event => setWorkspaceId(event.target.value)}>
-              {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+              {kind === "personal"
+                ? <option value="personal">个人助手空间（未绑定项目）</option>
+                : workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
             </select>
             {workspaceLocked && <small className="pc-hint">该 Bot 已有绑定会话、记忆或活跃执行，工作空间不可更改。</small>}
           </label>
         </div>
+        {kind === "personal" && (
+          <div className="pc-field">
+            <span>允许访问的项目（每个会话仍需单独选择）</span>
+            <div className="pc-check-row" style={{ flexWrap: "wrap" }}>
+              {workspaces.filter(workspace => workspace.id !== "personal").map(workspace => (
+                <label key={workspace.id}>
+                  <input type="checkbox" checked={authorizedWorkspaceIds.includes(workspace.id)}
+                    onChange={event => setAuthorizedWorkspaceIds(previous => event.target.checked
+                      ? [...new Set([...previous, workspace.id])]
+                      : previous.filter(id => id !== workspace.id))} />
+                  {workspace.name}
+                </label>
+              ))}
+            </div>
+            <small className="pc-hint">不勾选时只能在个人空间工作；授权不会复制其他 Bot 的会话、记忆或权限。</small>
+          </div>
+        )}
         <label className="pc-field">
           <span>职责</span>
           <textarea rows={2} maxLength={2000} value={purpose} placeholder="长期职责、关注范围与工作方式"
@@ -200,6 +306,40 @@ function BotEditor({ bot, onClose, onSaved }: {
               onChange={event => setMaxConcurrency(Math.max(1, Math.min(16, Number(event.target.value) || 1)))} />
           </label>
         </div>
+        <div className="pc-row">
+          <label className="pc-field">
+            <span>用量统计时区</span>
+            <input value={timezone} onChange={event => setTimezone(event.target.value)} placeholder="Asia/Shanghai" />
+          </label>
+          <label className="pc-field">
+            <span>每日 Token 预算（留空不限）</span>
+            <input type="number" min={1} value={dailyTokenBudget}
+              onChange={event => setDailyTokenBudget(event.target.value)} />
+          </label>
+          <label className="pc-field">
+            <span>每日调用预算（留空不限）</span>
+            <input type="number" min={1} value={dailyCallBudget}
+              onChange={event => setDailyCallBudget(event.target.value)} />
+          </label>
+          <label className="pc-field">
+            <span>每日运行时长（分钟，留空不限）</span>
+            <input type="number" min={1} max={1440} value={dailyDurationMinutes}
+              onChange={event => setDailyDurationMinutes(event.target.value)} />
+          </label>
+          <label className="pc-field">
+            <span>每日费用（USD，留空不限）</span>
+            <input type="number" min={0.0001} step={0.01} value={dailyCostBudgetUsd}
+              onChange={event => setDailyCostBudgetUsd(event.target.value)} />
+          </label>
+          <label className="pc-field">
+            <span>超限后</span>
+            <select value={budgetAction}
+              onChange={event => setBudgetAction(event.target.value as BotProfile["budgetExceededAction"])}>
+              <option value="block_new">阻止新执行</option>
+              <option value="pause_schedules">阻止并暂停定时计划</option>
+            </select>
+          </label>
+        </div>
         <div className="pc-check-row" style={{ flexWrap: "wrap" }}>
           <span style={{ fontSize: 12, color: "var(--text-muted)" }}>授权协同池：</span>
           {availableHarnessOptions.map(([value, label, canReadOnly]) => {
@@ -245,7 +385,7 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
   onClose: () => void;
   onSaved: (schedule: BotSchedule) => void;
 }) {
-  const { pushToast } = useWorkbench();
+  const { pushToast, sessions } = useWorkbench();
   const initialRule = schedule?.normalizedRule;
   const [jobKind, setJobKind] = useState<BotSchedule["jobKind"]>(schedule?.jobKind ?? "general");
   const [prompt, setPrompt] = useState(schedule?.prompt ?? "");
@@ -255,24 +395,48 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
     try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai"; } catch { return "Asia/Shanghai"; }
   });
   const [scheduleType, setScheduleType] = useState<ScheduleRule["scheduleType"]>(initialRule?.scheduleType ?? "daily");
-  const [time, setTime] = useState(initialRule?.time ?? "09:00");
+  const [time, setTime] = useState(initialRule && "time" in initialRule ? initialRule.time : "09:00");
+  const [runAt, setRunAt] = useState(initialRule?.scheduleType === "once"
+    ? initialRule.runAt : new Date(Date.now() + 60 * 60_000).toISOString());
+  const [everyMinutes, setEveryMinutes] = useState(
+    initialRule?.scheduleType === "interval" ? initialRule.everyMinutes : 60,
+  );
   const [weekdays, setWeekdays] = useState<number[]>(
     initialRule?.scheduleType === "weekly" ? initialRule.weekdays : [1, 2, 3, 4, 5],
   );
   const [enabled, setEnabled] = useState(schedule?.enabled ?? false);
   const [fetchBeforeRun, setFetchBeforeRun] = useState(schedule?.fetchBeforeRun ?? false);
   const [template, setTemplate] = useState(schedule?.template ?? "");
+  const [workspaceId, setWorkspaceId] = useState(schedule?.workspaceId ?? bot.workspaceId);
+  const [deliveryMode, setDeliveryMode] = useState<BotSchedule["deliveryMode"]>(
+    schedule?.deliveryMode ?? "run_record",
+  );
+  const [notifyPolicy, setNotifyPolicy] = useState<BotSchedule["notifyPolicy"]>(
+    schedule?.notifyPolicy ?? "always",
+  );
+  const [originSessionId, setOriginSessionId] = useState(schedule?.originSessionId
+    ?? sessions.find(session => session.botId === bot.id
+      && session.workspaceId === (schedule?.workspaceId ?? bot.workspaceId))?.id ?? "");
+  const [naturalText, setNaturalText] = useState("");
   const [busy, setBusy] = useState(false);
 
   const targetMissing = jobKind === "incremental_review" && !targetRef.trim();
   const weekdaysMissing = scheduleType === "weekly" && weekdays.length === 0;
-  const previewRule: ScheduleRule | null = weekdaysMissing
+  const originMissing = deliveryMode === "origin_chat" && !originSessionId;
+  const runAtInvalid = scheduleType === "once" && !Number.isFinite(Date.parse(runAt));
+  const intervalInvalid = scheduleType === "interval" && (!Number.isInteger(everyMinutes) || everyMinutes < 1);
+  const previewRule: ScheduleRule | null = weekdaysMissing || runAtInvalid || intervalInvalid
     ? null
     : scheduleType === "weekly"
       ? { scheduleType: "weekly", time, weekdays }
-      : { scheduleType, time } as ScheduleRule;
+      : scheduleType === "once"
+        ? { scheduleType: "once", runAt }
+        : scheduleType === "interval"
+          ? { scheduleType: "interval", everyMinutes }
+          : { scheduleType, time };
   const nextRunPreview = (() => {
-    if (!previewRule) return "请至少选择一个运行日";
+    if (!previewRule) return runAtInvalid ? "请填写有效的 ISO 日期时间" : intervalInvalid
+      ? "间隔必须为正整数分钟" : "请至少选择一个运行日";
     try {
       return timeLabel(nextScheduleDuePreview(previewRule, timezone.trim() || "Asia/Shanghai", new Date()));
     } catch {
@@ -280,17 +444,61 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
     }
   })();
 
+  useEffect(() => {
+    if (deliveryMode !== "origin_chat") return;
+    const candidates = sessions.filter(session => session.botId === bot.id
+      && session.workspaceId === workspaceId);
+    if (candidates.some(session => session.id === originSessionId)) return;
+    if (schedule?.originSessionId === originSessionId && schedule.workspaceId === workspaceId) return;
+    setOriginSessionId(candidates[0]?.id ?? "");
+  }, [bot.id, deliveryMode, originSessionId, schedule?.originSessionId, schedule?.workspaceId,
+    sessions, workspaceId]);
+
+  const draftFromNaturalText = async () => {
+    if (!naturalText.trim() || busy) return;
+    setBusy(true);
+    try {
+      const draft = await apiClient.draftBotSchedule(bot.id, {
+        text: naturalText, timezone: timezone.trim() || undefined,
+        originSessionId: bot.homeSessionId, workspaceId,
+      });
+      setPrompt(draft.input.prompt);
+      setTimezone(draft.input.timezone);
+      setNotifyPolicy(draft.input.notifyPolicy ?? "always");
+      setDeliveryMode(draft.input.deliveryMode ?? "run_record");
+      setWorkspaceId(draft.input.workspaceId ?? bot.workspaceId);
+      setJobKind(draft.input.jobKind ?? "general");
+      const rule = draft.input.rule;
+      setScheduleType(rule.scheduleType);
+      if ("time" in rule) setTime(rule.time);
+      if (rule.scheduleType === "weekly") setWeekdays(rule.weekdays);
+      if (rule.scheduleType === "once") setRunAt(rule.runAt);
+      if (rule.scheduleType === "interval") setEveryMinutes(rule.everyMinutes);
+      pushToast(`已生成草稿：${draft.preview.destination} · ${draft.preview.reportPolicy}；请核对后保存`);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "无法从这段描述生成计划", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const submit = async () => {
-    if (!prompt.trim() || busy || targetMissing || weekdaysMissing) return;
+    if (!prompt.trim() || busy || targetMissing || weekdaysMissing || runAtInvalid || intervalInvalid
+        || originMissing) return;
     setBusy(true);
     try {
       const rule: ScheduleRule = scheduleType === "weekly"
         ? { scheduleType: "weekly", time, weekdays }
-        : { scheduleType, time } as ScheduleRule;
+        : scheduleType === "once"
+          ? { scheduleType: "once", runAt }
+          : scheduleType === "interval"
+            ? { scheduleType: "interval", everyMinutes }
+            : { scheduleType, time };
       const input = {
         jobKind: jobKind as BotSchedule["jobKind"], enabled, prompt: prompt.trim(),
         template: template.trim(), targetRef: targetRef.trim(),
-        fetchBeforeRun, timezone: timezone.trim(),
+        fetchBeforeRun, timezone: timezone.trim(), workspaceId, deliveryMode, notifyPolicy,
+        ...(deliveryMode === "origin_chat" ? { originSessionId } : { originSessionId: null }),
         catchUpPolicy: scheduleCatchUpPolicy(schedule), rule,
       };
       let saved: BotSchedule;
@@ -333,6 +541,17 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
           <h3>{bot.name} · {schedule ? "编辑定时计划" : "新建定时计划"}</h3>
           <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
         </header>
+        <label className="pc-field">
+          <span>用自然语言生成草稿</span>
+          <div className="pc-row">
+            <input value={naturalText} placeholder="例如：每天上午 9 点检查项目，仅异常时通知"
+              onChange={event => setNaturalText(event.target.value)} />
+            <button type="button" disabled={busy || !naturalText.trim()} onClick={() => void draftFromNaturalText()}>
+              生成草稿
+            </button>
+          </div>
+          <small className="pc-hint">只生成可编辑草稿，不会保存或启动；保存前请核对执行时间、时区、结果去向与授权范围。</small>
+        </label>
         <div className="pc-row">
           <label className="pc-field">
             <span>任务类型</span>
@@ -353,6 +572,46 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
             <input type="text" value={timezone} onChange={event => setTimezone(event.target.value)} />
           </label>
         </div>
+        <div className="pc-row">
+          <label className="pc-field">
+            <span>执行工作空间</span>
+            <select value={workspaceId} disabled={Boolean(schedule)} onChange={event => setWorkspaceId(event.target.value)}>
+              <option value={bot.workspaceId}>{bot.kind === "personal" ? "个人空间（无项目）" : "Bot 绑定项目"}</option>
+              {bot.authorizedWorkspaceIds.map(id => <option key={id} value={id}>已授权项目：{id}</option>)}
+            </select>
+          </label>
+          <label className="pc-field">
+            <span>结果去向</span>
+            <select value={deliveryMode} onChange={event => setDeliveryMode(event.target.value as BotSchedule["deliveryMode"])}>
+              <option value="run_record">独立运行记录</option>
+              <option value="origin_chat">原始 Bot 对话</option>
+            </select>
+          </label>
+          <label className="pc-field">
+            <span>汇报策略</span>
+            <select value={notifyPolicy} onChange={event => setNotifyPolicy(event.target.value as BotSchedule["notifyPolicy"])}>
+              <option value="always">每次汇报</option>
+              <option value="on_anomaly">仅异常通知</option>
+            </select>
+          </label>
+        </div>
+        {deliveryMode === "origin_chat" && (
+          <label className="pc-field">
+            <span>结果投递到哪条 Bot 对话</span>
+            <select value={originSessionId} onChange={event => setOriginSessionId(event.target.value)}>
+              {!originSessionId && <option value="">当前工作空间没有该 Bot 的对话</option>}
+              {originSessionId && !sessions.some(session => session.id === originSessionId
+                && session.workspaceId === workspaceId) && (
+                <option value={originSessionId}>已保存的原对话（{originSessionId}）</option>
+              )}
+              {sessions.filter(session => session.botId === bot.id && session.workspaceId === workspaceId)
+                .map(session => (
+                  <option key={session.id} value={session.id}>{session.title || session.id}</option>
+                ))}
+            </select>
+            <small className="pc-hint">结果只会投递到该 Bot 在当前工作空间中的对话。</small>
+          </label>
+        )}
         <label className="pc-field">
           <span>指令</span>
           <textarea rows={3} maxLength={100000} value={prompt} placeholder="定时触发时发送给该 Bot 的明确指令"
@@ -368,12 +627,27 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
             <span>周期</span>
             <select value={scheduleType} onChange={event => setScheduleType(event.target.value as ScheduleRule["scheduleType"])}>
               <option value="daily">每天</option><option value="weekdays">工作日</option><option value="weekly">每周</option>
+              <option value="interval">固定间隔</option><option value="once">一次性</option>
             </select>
           </label>
-          <label className="pc-field">
-            <span>时间</span>
-            <input type="time" value={time} onChange={event => setTime(event.target.value)} />
-          </label>
+          {"time" in (previewRule ?? {}) || scheduleType === "daily" || scheduleType === "weekdays" || scheduleType === "weekly" ? (
+            <label className="pc-field">
+              <span>本地时间</span>
+              <input type="time" value={time} onChange={event => setTime(event.target.value)} />
+            </label>
+          ) : scheduleType === "interval" ? (
+            <label className="pc-field">
+              <span>每多少分钟</span>
+              <input type="number" min={1} max={525600} value={everyMinutes}
+                onChange={event => setEveryMinutes(Number(event.target.value))} />
+            </label>
+          ) : (
+            <label className="pc-field">
+              <span>执行时刻（ISO 8601，含时区）</span>
+              <input value={runAt} placeholder="2026-12-28T09:00:00+08:00"
+                onChange={event => setRunAt(event.target.value)} />
+            </label>
+          )}
           {scheduleType === "weekly" && (
             <div className="pc-field">
               <span>运行日</span>
@@ -393,13 +667,19 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
         <p className="pc-hint" role="status">下次运行预览：<strong>{nextRunPreview}</strong>{enabled ? "" : "（保持暂停）"}</p>
         {targetMissing && <p className="pc-hint pc-hint-error">增量代码审查必须填写目标分支 / ref。</p>}
         {weekdaysMissing && <p className="pc-hint pc-hint-error">每周计划至少选择一个运行日。</p>}
+        {runAtInvalid && <p className="pc-hint pc-hint-error">一次性计划必须填写带时区的有效 ISO 日期时间。</p>}
+        {intervalInvalid && <p className="pc-hint pc-hint-error">间隔必须是正整数分钟。</p>}
+        {originMissing && <p className="pc-hint pc-hint-error">请先在该工作空间打开或新建一条 Bot 对话。</p>}
         <p className="pc-hint">
           定时执行默认关闭。开启前请确认引擎、工作空间、指令、权限上限与下次运行时间。增量审查在无新提交时静默跳过；
           普通对话、回归检查与周报不受空 diff 拦截。
         </p>
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
-          <button type="button" className="primary" disabled={busy || !prompt.trim() || targetMissing || weekdaysMissing} onClick={() => void submit()}>
+          <button type="button" className="primary"
+            disabled={busy || !prompt.trim() || targetMissing || weekdaysMissing || runAtInvalid
+              || intervalInvalid || originMissing}
+            onClick={() => void submit()}>
             {busy ? (schedule ? "正在保存…" : "正在创建…") : (schedule ? "保存修改" : "创建定时计划")}
           </button>
         </footer>
@@ -498,6 +778,169 @@ function MemoryEditor({ bot, memory, onClose, onSaved }: {
   );
 }
 
+function BotCollaborationDialog({ bots, caller, onClose }: {
+  bots: BotProfile[];
+  caller: BotProfile;
+  onClose: () => void;
+}) {
+  const { workspaces, sessions, pushToast } = useWorkbench();
+  const workspaceOptions = caller.kind === "personal"
+    ? [caller.workspaceId, ...caller.authorizedWorkspaceIds]
+    : [caller.workspaceId];
+  const [mode, setMode] = useState<"consult" | "delegate">("consult");
+  const [workspaceId, setWorkspaceId] = useState(workspaceOptions[0] ?? "personal");
+  const canAccess = (bot: BotProfile, targetWorkspaceId: string) => bot.kind === "project"
+    ? bot.workspaceId === targetWorkspaceId
+    : targetWorkspaceId === "personal" || bot.authorizedWorkspaceIds.includes(targetWorkspaceId);
+  const recipients = bots.filter(bot => bot.id !== caller.id && bot.enabled && !bot.archivedAt
+    && canAccess(bot, workspaceId));
+  const [recipientBotId, setRecipientBotId] = useState(recipients[0]?.id ?? "");
+  const [question, setQuestion] = useState("");
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [acceptance, setAcceptance] = useState("");
+  const [start, setStart] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [consultation, setConsultation] = useState<BotConsultation | null>(null);
+  const [createdTaskId, setCreatedTaskId] = useState("");
+  useEffect(() => {
+    if (!recipients.some(bot => bot.id === recipientBotId)) {
+      setRecipientBotId(recipients[0]?.id ?? "");
+    }
+    setConsultation(null);
+    setCreatedTaskId("");
+  }, [workspaceId, mode]);
+  const sourceSessionId = sessions.find(session => session.botId === caller.id
+    && session.workspaceId === workspaceId)?.id;
+
+  const consult = async () => {
+    if (!recipientBotId || !question.trim() || busy) return;
+    setBusy(true);
+    try {
+      const result = await apiClient.consultBot(recipientBotId, {
+        question: question.trim(), callerBotId: caller.id, workspaceId,
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+      });
+      setConsultation(result);
+      if (result.status === "succeeded") pushToast("已收到轻量咨询结果");
+      else pushToast(`咨询未成功：${result.error ?? result.status}`, "error");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "发起咨询失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const delegate = async () => {
+    if (!recipientBotId || !title.trim() || busy) return;
+    setBusy(true);
+    try {
+      const task = await apiClient.delegateBotTask(recipientBotId, {
+        callerBotId: caller.id, workspaceId, title: title.trim(), description: description.trim(),
+        acceptanceCriteria: acceptance.split("\n").map(item => item.trim()).filter(Boolean).map((text, index) => ({
+          id: `criterion-${index + 1}`, text, required: true, status: "unverified" as const, evidenceRefs: [],
+        })),
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        start,
+      });
+      setCreatedTaskId(task.id);
+      pushToast(start ? "委派任务已创建并提交执行" : "委派任务卡已创建，尚未启动");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "创建委派任务失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="pc-modal-backdrop" role="presentation" onMouseDown={event => {
+      if (event.target === event.currentTarget && !busy) onClose();
+    }}>
+      <div className="pc-modal pc-modal-wide" role="dialog" aria-modal="true" aria-label="Bot 轻量咨询与委派">
+        <header>
+          <h3>{caller.name} · 咨询与委派</h3>
+          <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
+        </header>
+        <div className="pc-tabs" role="tablist">
+          <button type="button" role="tab" className={`pc-tab ${mode === "consult" ? "active" : ""}`}
+            aria-selected={mode === "consult"} onClick={() => setMode("consult")}>快速咨询</button>
+          <button type="button" role="tab" className={`pc-tab ${mode === "delegate" ? "active" : ""}`}
+            aria-selected={mode === "delegate"} onClick={() => setMode("delegate")}>独立委派</button>
+        </div>
+        <div className="pc-row">
+          <label className="pc-field">
+            <span>工作空间</span>
+            <select value={workspaceId} onChange={event => setWorkspaceId(event.target.value)}>
+              {workspaceOptions.map(id => (
+                <option key={id} value={id}>{workspaces.find(workspace => workspace.id === id)?.name ?? id}</option>
+              ))}
+            </select>
+          </label>
+          <label className="pc-field">
+            <span>接收 Bot</span>
+            <select value={recipientBotId} disabled={!recipients.length}
+              onChange={event => { setRecipientBotId(event.target.value); setConsultation(null); setCreatedTaskId(""); }}>
+              {!recipients.length && <option value="">该工作空间没有可用的其他 Bot</option>}
+              {recipients.map(bot => (
+                <option key={bot.id} value={bot.id}>{bot.name} · {bot.permissionCap === "read_only" ? "只读保护" : "标准审批"}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {mode === "consult" ? (
+          <>
+            <label className="pc-field">
+              <span>咨询问题</span>
+              <textarea rows={4} maxLength={20000} value={question} placeholder="只获取简短意见，不创建任务，也不会调用工具"
+                onChange={event => setQuestion(event.target.value)} />
+            </label>
+            <p className="pc-hint">单次请求，最长 20 秒、最多 512 输出 Token，不注册工具；会记录调用方、接收方、工作空间和原会话。</p>
+            {consultation && (
+              <div className="bot-box" role="status">
+                <strong>{consultation.status === "succeeded" ? consultation.answer : `未成功：${consultation.error ?? consultation.status}`}</strong>
+                <small>来源 {caller.name} → {bots.find(bot => bot.id === recipientBotId)?.name ?? recipientBotId}
+                  {" · "}模型 {consultation.providerId}/{consultation.modelId}
+                  {" · "}{consultation.status === "timed_out" ? "已超时" : consultation.status}</small>
+              </div>
+            )}
+            <footer>
+              <button type="button" disabled={busy} onClick={onClose}>关闭</button>
+              <button type="button" className="primary" disabled={busy || !recipientBotId || !question.trim()}
+                onClick={() => void consult()}>{busy ? "正在咨询…" : "发送轻量咨询"}</button>
+            </footer>
+          </>
+        ) : (
+          <>
+            <label className="pc-field">
+              <span>任务标题</span>
+              <input maxLength={256} value={title} onChange={event => setTitle(event.target.value)} />
+            </label>
+            <label className="pc-field">
+              <span>任务说明</span>
+              <textarea rows={3} maxLength={100000} value={description} onChange={event => setDescription(event.target.value)} />
+            </label>
+            <label className="pc-field">
+              <span>验收项（每行一项）</span>
+              <textarea rows={3} value={acceptance} onChange={event => setAcceptance(event.target.value)} />
+            </label>
+            <label className="pc-check-row">
+              <input type="checkbox" checked={start} onChange={event => setStart(event.target.checked)} />
+              确认后立即提交执行；不勾选时只创建任务卡，由用户稍后在任务中心启动
+            </label>
+            <p className="pc-hint">任务卡记录调用方、接收方、工作空间与来源会话；不会复制调用方权限、会话或记忆。重复提交会按任务指纹去重，循环委派会被拒绝。</p>
+            {createdTaskId && <p className="pc-hint" role="status">任务卡已创建：<code>{createdTaskId}</code></p>}
+            <footer>
+              <button type="button" disabled={busy} onClick={onClose}>关闭</button>
+              <button type="button" className="primary" disabled={busy || !recipientBotId || !title.trim()}
+                onClick={() => void delegate()}>{busy ? "正在创建…" : start ? "确认并启动任务" : "创建任务卡（不启动）"}</button>
+            </footer>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function BotsPage() {
   const { workspaces, sessions, activeSession, pushToast } = useWorkbench();
   const [bots, setBots] = useState<BotProfile[]>([]);
@@ -510,18 +953,22 @@ export function BotsPage() {
       || b.updatedAt.localeCompare(a.updatedAt)), [sessions, selectedId]);
   const [schedules, setSchedules] = useState<BotSchedule[]>([]);
   const [memories, setMemories] = useState<BotMemory[]>([]);
+  const [memorySuggestions, setMemorySuggestions] = useState<BotMemorySuggestion[]>([]);
   const [runs, setRuns] = useState<ExecutionRun[]>([]);
   const [memoryBudget, setMemoryBudget] = useState<MemoryBudgetSnapshot | null>(null);
+  const [usage, setUsage] = useState<BotUsageSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<BotProfile | "new" | null>(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState<BotSchedule | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [editingMemory, setEditingMemory] = useState<BotMemory | null>(null);
+  const [collaborationOpen, setCollaborationOpen] = useState(false);
   const [tab, setTab] = useState<"overview" | "chats" | "runs" | "memories" | "config">("overview");
   const [live, setLive] = useState(true);
   const [busy, setBusy] = useState(false);
   const [focusRun, setFocusRun] = useState<ExecutionRun | null>(null);
+  const [newChatWorkspaceId, setNewChatWorkspaceId] = useState("personal");
   const botsRequestRef = useRef(0);
   const detailRequestRef = useRef(0);
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -569,16 +1016,20 @@ export function BotsPage() {
   const loadDetail = useCallback(async (botId: string) => {
     const request = ++detailRequestRef.current;
     try {
-      const [nextSchedules, nextMemories, nextRuns] = await Promise.all([
+      const [nextSchedules, nextMemories, nextSuggestions, nextRuns, nextUsage] = await Promise.all([
         apiClient.botSchedules(botId),
         apiClient.botMemories(botId, undefined, true),
+        apiClient.botMemorySuggestions(botId),
         apiClient.executionRuns({ botId, limit: 20 }),
+        apiClient.botUsage(botId),
       ]);
       // 切换 Bot 或已有更新请求时，迟到的旧详情不得覆盖当前选中项。
       if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
       setSchedules(nextSchedules);
       setMemories(nextMemories);
+      setMemorySuggestions(nextSuggestions);
       setRuns(nextRuns.items);
+      setUsage(nextUsage);
     } catch (error) {
       if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
       pushToast(error instanceof Error ? error.message : "读取 Bot 详情失败", "error");
@@ -591,25 +1042,34 @@ export function BotsPage() {
       detailRequestRef.current += 1;
       budgetRequestRef.current += 1;
       setSchedules([]); setMemories([]); setRuns([]);
+      setMemorySuggestions([]);
       setMemoryBudget(null);
+      setUsage(null);
       setScheduleOpen(false);
       setEditingSchedule(null);
       setMemoryOpen(false);
       setEditingMemory(null);
+      setCollaborationOpen(false);
       return;
     }
     setFocusRun(null);
     setRuns([]);
     setSchedules([]);
     setMemories([]);
+    setMemorySuggestions([]);
     setScheduleOpen(false);
     setEditingSchedule(null);
     setMemoryOpen(false);
     setEditingMemory(null);
+    setCollaborationOpen(false);
     budgetRequestRef.current += 1;
     setMemoryBudget(null);
     void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
+
+  useEffect(() => {
+    setNewChatWorkspaceId(selected?.workspaceId ?? "personal");
+  }, [selected?.id, selected?.workspaceId]);
 
   // 记忆预算快照与后端注入使用同一计算口径；记忆编辑/SSE 刷新后重新读取实际注入量。
   useEffect(() => {
@@ -743,6 +1203,27 @@ export function BotsPage() {
     }
   };
 
+  const applyMemorySuggestion = async (suggestion: BotMemorySuggestion) => {
+    if (!selected || suggestion.kind !== "obsolete" || busy) return;
+    if (!(await confirmAction({
+      title: "按建议归档这条记忆？",
+      description: "归档只会停止注入并保留正文，之后可以恢复；不会永久删除。",
+      confirmLabel: "归档记忆",
+    }))) return;
+    setBusy(true);
+    try {
+      const memoryId = suggestion.memoryIds[0];
+      const saved = await apiClient.updateBotMemory(selected.id, memoryId, { archived: true });
+      setMemories(previous => previous.map(item => item.id === saved.id ? saved : item));
+      setMemorySuggestions(previous => previous.filter(item => item !== suggestion));
+      pushToast("过时记忆已归档，可随时恢复");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "归档记忆失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const viewRun = (run: ExecutionRun) => {
     if (!selected || run.botId !== selected.id) return;
     if (!run.sessionId) { setFocusRun(run); return; }
@@ -820,10 +1301,25 @@ export function BotsPage() {
                   <button type="button" className="primary" disabled={opening} onClick={() => void openSession({ kind: "home", bot: selected })}>
                     <Send size={15} />打开对话
                   </button>
-                  <button type="button" disabled={opening} onClick={() => void openSession({ kind: "extra", bot: selected })}>
+                  {selected.kind === "personal" && selected.authorizedWorkspaceIds.length > 0 && (
+                    <select aria-label="新对话工作空间" value={newChatWorkspaceId}
+                      onChange={event => setNewChatWorkspaceId(event.target.value)}>
+                      <option value="personal">个人空间（无项目）</option>
+                      {selected.authorizedWorkspaceIds.map(id => (
+                        <option key={id} value={id}>
+                          {workspaces.find(workspace => workspace.id === id)?.name ?? id}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button type="button" disabled={opening} onClick={() => void openSession({
+                    kind: "extra", bot: selected,
+                    ...(selected.kind === "personal" ? { workspaceId: newChatWorkspaceId } : {}),
+                  })}>
                     <Plus size={14} />新建 Bot 对话
                   </button>
                   <button type="button" onClick={() => setEditing(selected)}><Pencil size={14} />编辑配置</button>
+                  <button type="button" onClick={() => setCollaborationOpen(true)}>咨询 / 委派</button>
                   <button type="button" disabled={busy} onClick={() => void patchBot(selected,
                     { enabled: !selected.enabled }, selected.enabled ? "Bot 已停用" : "Bot 已恢复可用")}>
                     {selected.enabled ? "停用" : "启用"}
@@ -868,6 +1364,28 @@ export function BotsPage() {
                       ? "只读保护：主会话与子任务均沿用只读上限；工作空间外读取在无人值守场景直接拒绝，写入需独立验证任务。"
                       : "标准审批：仍受工作空间边界与现有审批流程约束。"}
                   </p>
+                </section>
+                <section className={`bot-box ${tab === "overview" ? "" : "pc-tab-hidden"}`}>
+                  <h4><ShieldCheck size={15} />今日用量与预算</h4>
+                  {usage ? (
+                    <>
+                      <dl className="pc-meta-grid">
+                        <div><dt>日期与时区</dt><dd>{usage.day} · {usage.timezone}</dd></div>
+                        <div><dt>调用 / 运行时长</dt><dd>{usage.calls} 次 · {Math.round(usage.durationMs / 1000)} 秒</dd></div>
+                        <div><dt>Token</dt><dd>{usage.inputTokens.toLocaleString()} 输入 / {usage.outputTokens.toLocaleString()} 输出</dd></div>
+                        <div><dt>费用</dt><dd>{usage.cost.status === "known" && usage.cost.amountUsd !== null
+                          ? `$${usage.cost.amountUsd.toFixed(4)}` : "金额未知（模型价格或订阅状态未提供）"}</dd></div>
+                        <div><dt>日预算</dt><dd>{usage.exceeded ? "已超限，按策略阻止新执行" : "未超限"}</dd></div>
+                      </dl>
+                      <p className="pc-hint">
+                        {usage.budgets.tokens.limit ? `Token ${usage.budgets.tokens.used}/${usage.budgets.tokens.limit} · ` : ""}
+                        {usage.budgets.calls.limit ? `调用 ${usage.budgets.calls.used}/${usage.budgets.calls.limit} · ` : ""}
+                        {usage.budgets.durationMs.limit ? `时长 ${Math.round(usage.budgets.durationMs.used / 60_000)}/${Math.round(usage.budgets.durationMs.limit / 60_000)} 分钟 · ` : ""}
+                        {usage.budgets.costUsd.limit ? `费用 ${usage.budgets.costUsd.used === null ? "未知" : `$${usage.budgets.costUsd.used.toFixed(4)}`}/$${usage.budgets.costUsd.limit.toFixed(4)} · ` : ""}
+                        {usage.action === "pause_schedules" ? "超限时暂停定时计划" : "超限时仅阻止新执行"}
+                      </p>
+                    </>
+                  ) : <p className="pc-muted">尚未读取今日用量。</p>}
                 </section>
                 <section className={`bot-box ${tab === "overview" ? "" : "pc-tab-hidden"}`}>
                   <h4><Clock3 size={15} />定时与运行规则
@@ -953,6 +1471,30 @@ export function BotsPage() {
                   <h4><ShieldCheck size={15} />记忆管理
                     <button type="button" className="pc-ghost" onClick={() => { setEditingMemory(null); setMemoryOpen(true); }}><Plus size={13} />新建记忆</button>
                   </h4>
+                  {memorySuggestions.length > 0 && (
+                    <div className="pc-budget" aria-label="记忆整理建议">
+                      <div className="pc-budget-head">
+                        <strong>整理建议</strong>
+                        <span>{memorySuggestions.length} 项待核对，默认不会永久删除</span>
+                      </div>
+                      {memorySuggestions.map((suggestion, index) => {
+                        const target = memories.find(memory => memory.id === suggestion.memoryIds[0]);
+                        return (
+                          <div key={`${suggestion.kind}:${suggestion.memoryIds.join(":")}:${index}`} className="pc-schedule">
+                            <strong>{suggestion.kind === "duplicate" ? "可能重复"
+                              : suggestion.kind === "obsolete" ? "已标记过时" : "长期未验证"}</strong>
+                            <small>{suggestion.reason}</small>
+                            {target && <small>涉及：{target.title}</small>}
+                            {suggestion.kind === "obsolete" && (
+                              <button type="button" disabled={busy} onClick={() => void applyMemorySuggestion(suggestion)}>
+                                归档记忆
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                   {memoryBudget && (
                     <div className="pc-budget" aria-label="12KB 分桶记忆预算">
                       <div className="pc-budget-head">
@@ -983,8 +1525,14 @@ export function BotsPage() {
                           {memory.verified && <span className="pc-chip pc-chip-green">已验证</span>}
                           {memory.pinned && <span className="pc-chip pc-chip-blue">常驻</span>}
                           {memory.obsolete && <span className="pc-chip pc-chip-amber">已过时</span>}
+                          {memory.archivedAt && <span className="pc-chip pc-chip-muted">已归档</span>}
                         </div>
                         <p>{memory.content.length > 160 ? memory.content.slice(0, 160) + "…" : memory.content}</p>
+                        <small>
+                          来源 {memory.sourceSessionId ?? memory.sourceTaskId ?? memory.sourceCommit ?? "手动"}
+                          {" · "}更新 {timeLabel(memory.updatedAt)}
+                          {" · "}最近使用 {memory.lastUsedAt ? timeLabel(memory.lastUsedAt) : "尚未使用"}
+                        </small>
                         <div className="pc-schedule-actions">
                           <button type="button" disabled={busy} onClick={() => void apiClient.updateBotMemory(selected.id, memory.id,
                             { enabled: !memory.enabled }).then(saved => {
@@ -997,6 +1545,13 @@ export function BotsPage() {
                               setMemories(prev => prev.map(item => item.id === saved.id ? saved : item));
                             }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"))}>
                             {memory.obsolete ? "恢复" : "标记过时"}
+                          </button>
+                          <button type="button" disabled={busy} onClick={() => void apiClient.updateBotMemory(selected.id, memory.id,
+                            { archived: !memory.archivedAt }).then(saved => {
+                              setMemories(prev => prev.map(item => item.id === saved.id ? saved : item));
+                              pushToast(saved.archivedAt ? "记忆已归档，不再注入或执行" : "记忆已恢复");
+                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"))}>
+                            {memory.archivedAt ? "恢复归档" : "归档"}
                           </button>
                           <button type="button" disabled={busy} onClick={() => { setEditingMemory(memory); setMemoryOpen(true); }}>编辑</button>
                           <button type="button" disabled={busy} onClick={() => void deleteMemory(memory)}>删除</button>
@@ -1059,6 +1614,8 @@ export function BotsPage() {
           setMemories(prev => prev.some(item => item.id === memory.id)
             ? prev.map(item => item.id === memory.id ? memory : item) : [memory, ...prev]);
         }} />}
+      {collaborationOpen && selected && <BotCollaborationDialog bots={bots} caller={selected}
+        onClose={() => setCollaborationOpen(false)} />}
     </section>
   );
 }

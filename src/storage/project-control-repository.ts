@@ -13,6 +13,7 @@ import {
   type CreateBotInput,
   type CreateBotMemoryInput,
   type CreateProjectTaskInput,
+  type BotConsultation,
   type ExecutionOutboxItem,
   type ExecutionRun,
   type ExecutionRunStatus,
@@ -33,23 +34,38 @@ const json = <T>(value: string | null | undefined, fallback: T): T => {
   try { return value ? JSON.parse(value) as T : fallback; } catch { return fallback; }
 };
 const bool = (value: number | null | undefined) => value === 1;
+const assertTimezone = (value: string) => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format();
+  } catch {
+    throw new ApiError(40001, '请输入有效的 IANA 时区');
+  }
+};
 
 type BotRow = Omit<BotProfile,
-  'skillIds' | 'allowedHarnesses' | 'autoCreateTaskCards' | 'enabled' | 'workspaceLocked'
+  'skillIds' | 'allowedHarnesses' | 'autoCreateTaskCards' | 'enabled' | 'workspaceLocked' | 'authorizedWorkspaceIds'
 > & {
   skillIdsJson: string;
   allowedHarnessesJson: string;
+  authorizedWorkspaceIdsJson: string;
   autoCreateTaskCards: number;
   enabled: number;
 };
 
-function botValue({ skillIdsJson, allowedHarnessesJson, autoCreateTaskCards, enabled, ...row }: BotRow): BotProfile {
+function botValue({
+  skillIdsJson, allowedHarnessesJson, authorizedWorkspaceIdsJson, autoCreateTaskCards, enabled, ...row
+}: BotRow): BotProfile {
   return {
     ...row,
     skillIds: json(skillIdsJson, []),
     allowedHarnesses: json(allowedHarnessesJson, []),
+    authorizedWorkspaceIds: json(authorizedWorkspaceIdsJson, []),
     autoCreateTaskCards: bool(autoCreateTaskCards),
     enabled: bool(enabled),
+    dailyTokenBudget: row.dailyTokenBudget ?? undefined,
+    dailyCallBudget: row.dailyCallBudget ?? undefined,
+    dailyDurationMsBudget: row.dailyDurationMsBudget ?? undefined,
+    dailyCostBudgetUsd: row.dailyCostBudgetUsd ?? undefined,
   };
 }
 
@@ -111,7 +127,8 @@ export type ProjectControlWriteOp =
   | { type: 'createBot'; id: string; input: CreateBotInput }
   | { type: 'updateBot'; id: string; input: UpdateBotInput }
   | { type: 'archiveBot'; id: string; expectedRevision?: number }
-  | { type: 'createBotSession'; botId: string; expectedRevision: number; kind: BotSessionBinding['kind']; title: string }
+  | { type: 'createBotSession'; botId: string; expectedRevision: number; kind: BotSessionBinding['kind']; title: string;
+      workspaceId?: string }
   | { type: 'bindBotSession'; binding: BotSessionBinding }
   | { type: 'createBotMemory'; id: string; botId: string; input: CreateBotMemoryInput }
   | { type: 'updateBotMemory'; id: string; input: Record<string, unknown>; expectedBotId?: string }
@@ -138,7 +155,8 @@ export type ProjectControlWriteOp =
       error?: string; run?: Partial<ExecutionRun>; eventMessage?: string }
   | { type: 'finishRun'; runId: string; status: ExecutionRunStatus; reason?: string; evidenceRefs?: string[];
       turnId?: string; sessionId?: string; eventMessage?: string;
-      allowCursorAdvance?: boolean; expectedCursor?: string | null }
+      allowCursorAdvance?: boolean; expectedCursor?: string | null;
+      notifyState?: ExecutionRun['notifyState'] }
   | { type: 'bindRunTurn'; runId: string; turnId: string; sessionId: string; queueItemId?: string | null }
   | { type: 'cancelQueuedRun'; runId: string; reason: string }
   | { type: 'markSessionStopRequested'; sessionId: string; reason: string; turnId?: string }
@@ -148,6 +166,11 @@ export type ProjectControlWriteOp =
   | { type: 'acceptTask'; taskId: string; input: AcceptProjectTaskInput }
   | { type: 'reworkTask'; taskId: string; expectedRevision: number; reason: string }
   | { type: 'advanceSchedule'; scheduleId: string; expectedRevision: number; cursor: string | null; nextDueAt: string | null }
+  | { type: 'createConsultation'; consultation: BotConsultation }
+  | { type: 'finishConsultation'; id: string; patch: Partial<Pick<BotConsultation,
+      'answer' | 'status' | 'error' | 'inputTokens' | 'outputTokens' | 'durationMs'>> }
+  | { type: 'recordBotUsage'; botId: string; sessionId: string; turnId: string; usageDay: string;
+      timezone: string; usage: Record<string, unknown>; revision: number; updatedAt: string }
   | { type: 'recoverAmbiguousOutbox' }
   | { type: 'reconcileAfterRestart' };
 
@@ -190,23 +213,33 @@ export class ProjectControlRepository {
       case 'acceptTask': return this.acceptTask(op.taskId, op.input);
       case 'reworkTask': return this.reworkTask(op.taskId, op.expectedRevision, op.reason);
       case 'advanceSchedule': return this.advanceSchedule(op.scheduleId, op.expectedRevision, op.cursor, op.nextDueAt);
+      case 'createConsultation': return this.createConsultation(op.consultation);
+      case 'finishConsultation': return this.finishConsultation(op.id, op.patch);
+      case 'recordBotUsage': return this.recordBotUsage(op);
       case 'recoverAmbiguousOutbox': return this.recoverAmbiguousOutbox();
       case 'reconcileAfterRestart': return this.reconcileAfterRestart();
     }
   }
 
   bots(workspaceId?: string): BotProfile[] {
-    const where = workspaceId ? ' WHERE b.workspace_id=? AND b.archived_at IS NULL' : ' WHERE b.archived_at IS NULL';
+    const where = workspaceId
+      ? ` WHERE b.archived_at IS NULL AND (b.workspace_id=? OR (b.bot_kind='personal'
+          AND EXISTS (SELECT 1 FROM json_each(b.authorized_workspace_ids_json) WHERE value=?)))`
+      : ' WHERE b.archived_at IS NULL';
     const rows = this.store.all<BotRow & {
       workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState'];
       activeRunCount: number; workspaceLocked: number;
     }>(
-      `SELECT b.id, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
+      `SELECT b.id, b.bot_kind AS kind, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
+        b.authorized_workspace_ids_json AS authorizedWorkspaceIdsJson,
         b.preferred_harness_id AS preferredHarnessId, b.provider_id AS providerId, b.model_id AS modelId,
         b.model_source AS modelSource, b.reasoning, b.skill_ids_json AS skillIdsJson,
         b.collaboration_mode AS collaborationMode, b.allowed_harnesses_json AS allowedHarnessesJson,
         b.max_concurrency AS maxConcurrency, b.permission_cap AS permissionCap,
-        b.auto_create_task_cards AS autoCreateTaskCards, b.tool_policy_id AS toolPolicyId, b.enabled,
+        b.auto_create_task_cards AS autoCreateTaskCards, b.tool_policy_id AS toolPolicyId, b.timezone,
+        b.daily_token_budget AS dailyTokenBudget, b.daily_call_budget AS dailyCallBudget,
+        b.daily_duration_ms_budget AS dailyDurationMsBudget, b.daily_cost_budget_usd AS dailyCostBudgetUsd,
+        b.budget_exceeded_action AS budgetExceededAction, b.enabled,
         b.revision, b.archived_at AS archivedAt, b.created_at AS createdAt, b.updated_at AS updatedAt,
         w.name AS workspaceName,
         (SELECT bs.session_id FROM bot_sessions bs WHERE bs.bot_id=b.id AND bs.kind='home' LIMIT 1) AS homeSessionId,
@@ -221,7 +254,7 @@ export class ProjectControlRepository {
           THEN 1 ELSE 0 END) AS workspaceLocked
         FROM bot_profiles b JOIN workspaces w ON w.id=b.workspace_id${where}
         ORDER BY b.updated_at DESC, b.name COLLATE NOCASE`,
-      ...(workspaceId ? [workspaceId] : []),
+      ...(workspaceId ? [workspaceId, workspaceId] : []),
     );
     return rows.map(row => ({ ...botValue(row), workspaceName: row.workspaceName,
       homeSessionId: row.homeSessionId ?? undefined, scheduleState: row.scheduleState,
@@ -234,35 +267,78 @@ export class ProjectControlRepository {
     return bot;
   }
 
+  botCanAccessWorkspace(bot: Pick<BotProfile, 'kind' | 'workspaceId' | 'authorizedWorkspaceIds'>, workspaceId: string) {
+    if (bot.kind === 'project') return bot.workspaceId === workspaceId;
+    return workspaceId === 'personal' || bot.authorizedWorkspaceIds.includes(workspaceId);
+  }
+
   createBot(id: string, input: CreateBotInput): BotProfile {
-    this.store.workspace(input.workspaceId);
+    const timezone = input.timezone ?? 'UTC';
+    assertTimezone(timezone);
+    const kind = input.kind ?? 'project';
+    if (kind === 'project' && !input.workspaceId) {
+      throw new ApiError(40001, '项目专家必须绑定工作空间');
+    }
+    const workspaceId = kind === 'personal' ? 'personal' : input.workspaceId!;
+    const authorizedWorkspaceIds = kind === 'personal' ? [...new Set(input.authorizedWorkspaceIds ?? [])] : [];
+    this.store.workspace(workspaceId);
+    for (const authorizedId of authorizedWorkspaceIds) {
+      const workspace = this.store.workspace(authorizedId);
+      if (workspace.kind === 'personal') throw new ApiError(40001, '个人助理只能显式授权项目工作空间');
+    }
     const timestamp = now();
     this.store.transaction(() => {
       this.store.run(`INSERT INTO bot_profiles(
-          id,name,avatar,purpose,workspace_id,preferred_harness_id,provider_id,model_id,model_source,reasoning,
+          id,bot_kind,name,avatar,purpose,workspace_id,authorized_workspace_ids_json,
+          preferred_harness_id,provider_id,model_id,model_source,reasoning,
           skill_ids_json,collaboration_mode,allowed_harnesses_json,max_concurrency,permission_cap,
-          auto_create_task_cards,tool_policy_id,enabled,revision,created_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      id, input.name, input.avatar ?? '', input.purpose ?? '', input.workspaceId, input.preferredHarnessId ?? 'creaone-native',
+          auto_create_task_cards,tool_policy_id,timezone,daily_token_budget,daily_call_budget,
+          daily_duration_ms_budget,daily_cost_budget_usd,budget_exceeded_action,
+          enabled,revision,created_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, kind, input.name, input.avatar ?? '', input.purpose ?? '', workspaceId,
+      JSON.stringify(authorizedWorkspaceIds), input.preferredHarnessId ?? 'creaone-native',
       input.providerId ?? '', input.modelId ?? '', input.modelSource ?? 'default', input.reasoning ?? 'auto',
       JSON.stringify(input.skillIds ?? []), input.collaborationMode ?? 'auto', JSON.stringify(input.allowedHarnesses ?? []),
       input.maxConcurrency ?? 1, input.permissionCap ?? 'read_only', input.autoCreateTaskCards ? 1 : 0,
-      input.toolPolicyId ?? '', input.enabled === false ? 0 : 1, 1, timestamp, timestamp);
+      input.toolPolicyId ?? '', timezone, input.dailyTokenBudget ?? null, input.dailyCallBudget ?? null,
+      input.dailyDurationMsBudget ?? null, input.dailyCostBudgetUsd ?? null,
+      input.budgetExceededAction ?? 'block_new', input.enabled === false ? 0 : 1, 1, timestamp, timestamp);
     });
     return this.bot(id);
   }
 
   updateBot(id: string, input: UpdateBotInput): BotProfile {
     const current = this.bot(id);
+    const nextKind = input.kind ?? current.kind;
+    if (nextKind === 'project' && !(input.workspaceId ?? current.workspaceId)) {
+      throw new ApiError(40001, '项目专家必须绑定工作空间');
+    }
+    const desiredWorkspaceId = nextKind === 'personal'
+      ? 'personal'
+      : (input.workspaceId ?? current.workspaceId);
+    if (nextKind === 'personal' && desiredWorkspaceId !== 'personal') {
+      throw new ApiError(40001, '个人助理必须使用个人空间，项目访问请显式授权');
+    }
+    const nextAuthorized = nextKind === 'project'
+      ? [] : [...new Set(input.authorizedWorkspaceIds ?? current.authorizedWorkspaceIds)];
+    for (const authorizedId of nextAuthorized) {
+      const workspace = this.store.workspace(authorizedId);
+      if (workspace.kind === 'personal') throw new ApiError(40001, '个人助理只能显式授权项目工作空间');
+    }
     const columns: string[] = [];
     const values: SQLInputValue[] = [];
     const add = (column: string, value: SQLInputValue) => { columns.push(column + '=?'); values.push(value); };
+    if (input.kind !== undefined) add('bot_kind', nextKind);
     if (input.name !== undefined) add('name', input.name);
     if (input.avatar !== undefined) add('avatar', input.avatar ?? '');
     if (input.purpose !== undefined) add('purpose', input.purpose ?? '');
-    if (input.workspaceId !== undefined) {
-      this.store.workspace(input.workspaceId);
-      if (input.workspaceId !== current.workspaceId) {
+    if (input.authorizedWorkspaceIds !== undefined || nextKind !== current.kind) {
+      add('authorized_workspace_ids_json', JSON.stringify(nextAuthorized));
+    }
+    if (desiredWorkspaceId !== current.workspaceId) {
+      this.store.workspace(desiredWorkspaceId);
+      {
         if ((current.activeRunCount ?? 0) > 0) {
           throw new ApiError(40901, '该 Bot 存在活跃执行，不能更换工作空间');
         }
@@ -274,7 +350,7 @@ export class ProjectControlRepository {
           throw new ApiError(40301, '已存在绑定会话或记忆的 Bot 不能直接更改工作空间');
         }
       }
-      add('workspace_id', input.workspaceId);
+      add('workspace_id', desiredWorkspaceId);
     }
     if (input.preferredHarnessId !== undefined) add('preferred_harness_id', input.preferredHarnessId ?? 'creaone-native');
     if (input.providerId !== undefined) add('provider_id', input.providerId ?? '');
@@ -288,6 +364,15 @@ export class ProjectControlRepository {
     if (input.permissionCap !== undefined) add('permission_cap', input.permissionCap ?? 'read_only');
     if (input.autoCreateTaskCards !== undefined) add('auto_create_task_cards', input.autoCreateTaskCards ? 1 : 0);
     if (input.toolPolicyId !== undefined) add('tool_policy_id', input.toolPolicyId ?? '');
+    if (input.timezone !== undefined) {
+      assertTimezone(input.timezone);
+      add('timezone', input.timezone);
+    }
+    if (input.dailyTokenBudget !== undefined) add('daily_token_budget', input.dailyTokenBudget ?? null);
+    if (input.dailyCallBudget !== undefined) add('daily_call_budget', input.dailyCallBudget ?? null);
+    if (input.dailyDurationMsBudget !== undefined) add('daily_duration_ms_budget', input.dailyDurationMsBudget ?? null);
+    if (input.dailyCostBudgetUsd !== undefined) add('daily_cost_budget_usd', input.dailyCostBudgetUsd ?? null);
+    if (input.budgetExceededAction !== undefined) add('budget_exceeded_action', input.budgetExceededAction);
     if (input.enabled !== undefined) add('enabled', input.enabled ? 1 : 0);
     if (!columns.length) return this.bot(id);
     columns.push('revision=revision+1', 'updated_at=?');
@@ -319,12 +404,16 @@ export class ProjectControlRepository {
       workspaceName: string; homeSessionId: string | null; scheduleState: BotProfile['scheduleState'];
       activeRunCount: number; workspaceLocked: number;
     }>(
-      `SELECT b.id, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
+      `SELECT b.id, b.bot_kind AS kind, b.name, b.avatar, b.purpose, b.workspace_id AS workspaceId,
+        b.authorized_workspace_ids_json AS authorizedWorkspaceIdsJson,
         b.preferred_harness_id AS preferredHarnessId, b.provider_id AS providerId, b.model_id AS modelId,
         b.model_source AS modelSource, b.reasoning, b.skill_ids_json AS skillIdsJson,
         b.collaboration_mode AS collaborationMode, b.allowed_harnesses_json AS allowedHarnessesJson,
         b.max_concurrency AS maxConcurrency, b.permission_cap AS permissionCap,
-        b.auto_create_task_cards AS autoCreateTaskCards, b.tool_policy_id AS toolPolicyId, b.enabled,
+        b.auto_create_task_cards AS autoCreateTaskCards, b.tool_policy_id AS toolPolicyId, b.timezone,
+        b.daily_token_budget AS dailyTokenBudget, b.daily_call_budget AS dailyCallBudget,
+        b.daily_duration_ms_budget AS dailyDurationMsBudget, b.daily_cost_budget_usd AS dailyCostBudgetUsd,
+        b.budget_exceeded_action AS budgetExceededAction, b.enabled,
         b.revision, b.archived_at AS archivedAt, b.created_at AS createdAt, b.updated_at AS updatedAt,
         w.name AS workspaceName,
         (SELECT bs.session_id FROM bot_sessions bs WHERE bs.bot_id=b.id AND bs.kind='home' LIMIT 1) AS homeSessionId,
@@ -379,11 +468,15 @@ export class ProjectControlRepository {
         const existing = this.botSession(bot.id, 'home');
         if (existing) return this.store.session(existing.sessionId);
       }
+      const workspaceId = bot.kind === 'personal' ? (op.workspaceId ?? 'personal') : bot.workspaceId;
+      if (!this.botCanAccessWorkspace(bot, workspaceId)) {
+        throw new ApiError(40301, '该 Bot 未获准访问所选工作空间');
+      }
       const session = this.store.createSession({
-        workspaceId: bot.workspaceId, title: op.title, harnessId: bot.preferredHarnessId, permissionMode: 'standard',
+        workspaceId, title: op.title, harnessId: bot.preferredHarnessId, permissionMode: 'standard',
       });
       this.bindBotSession({
-        botId: bot.id, sessionId: session.id, workspaceId: bot.workspaceId,
+        botId: bot.id, sessionId: session.id, workspaceId,
         kind: op.kind, profileRevision: bot.revision, createdAt: now(),
       });
       return this.store.session(session.id);
@@ -394,8 +487,8 @@ export class ProjectControlRepository {
     return this.store.transaction(() => {
       const bot = this.bot(binding.botId);
       const session = this.store.session(binding.sessionId);
-      if (session.workspaceId !== bot.workspaceId || binding.workspaceId !== bot.workspaceId) {
-        throw new ApiError(40301, '会话与 Bot 不在同一工作空间');
+      if (session.workspaceId !== binding.workspaceId || !this.botCanAccessWorkspace(bot, binding.workspaceId)) {
+        throw new ApiError(40301, '该 Bot 未获准访问会话所在工作空间');
       }
       if (session.botId && (session.botId !== bot.id || session.botSessionKind !== binding.kind)) {
         throw new ApiError(40901, '不能更改既有会话的 Bot 绑定或类型');
@@ -421,8 +514,10 @@ export class ProjectControlRepository {
     return this.store.all<MemoryRow>(
       `SELECT id, bot_id AS botId, workspace_id AS workspaceId, kind, title, content, verified,
         source_session_id AS sourceSessionId, source_turn_id AS sourceTurnId, source_task_id AS sourceTaskId,
-        source_commit AS sourceCommit, enabled, pinned, obsolete, created_at AS createdAt, updated_at AS updatedAt
-       FROM bot_memories WHERE bot_id=? ${workspaceId ? 'AND workspace_id=?' : ''} ${includeDisabled ? '' : 'AND enabled=1'}
+        source_commit AS sourceCommit, enabled, pinned, obsolete, archived_at AS archivedAt,
+        last_used_at AS lastUsedAt, created_at AS createdAt, updated_at AS updatedAt
+       FROM bot_memories WHERE bot_id=? ${workspaceId ? 'AND workspace_id=?' : ''}
+        ${includeDisabled ? '' : 'AND enabled=1 AND archived_at IS NULL'}
        ORDER BY pinned DESC, obsolete ASC, updated_at DESC`,
       ...(workspaceId ? [botId, workspaceId] : [botId]),
     ).map(memoryValue);
@@ -430,7 +525,7 @@ export class ProjectControlRepository {
 
   createBotMemory(id: string, botId: string, input: CreateBotMemoryInput): BotMemory {
     const bot = this.bot(botId);
-    if (input.workspaceId !== bot.workspaceId) throw new ApiError(40301, 'Bot 记忆不能跨工作空间');
+    if (!this.botCanAccessWorkspace(bot, input.workspaceId)) throw new ApiError(40301, 'Bot 记忆不能跨工作空间');
     const timestamp = now();
     this.store.run(`INSERT INTO bot_memories(id,bot_id,workspace_id,kind,title,content,verified,
         source_session_id,source_turn_id,source_task_id,source_commit,enabled,pinned,obsolete,created_at,updated_at)
@@ -449,7 +544,7 @@ export class ProjectControlRepository {
       throw new ApiError(40401, 'Bot 记忆不存在');
     }
     const bot = this.bot(current.botId);
-    if (input.workspaceId !== undefined && input.workspaceId !== bot.workspaceId) {
+    if (input.workspaceId !== undefined && !this.botCanAccessWorkspace(bot, input.workspaceId)) {
       throw new ApiError(40301, 'Bot 记忆不能跨工作空间');
     }
     const columns: string[] = [];
@@ -467,6 +562,7 @@ export class ProjectControlRepository {
     if (input.enabled !== undefined) add('enabled', input.enabled ? 1 : 0);
     if (input.pinned !== undefined) add('pinned', input.pinned ? 1 : 0);
     if (input.obsolete !== undefined) add('obsolete', input.obsolete ? 1 : 0);
+    if (input.archived !== undefined) add('archived_at', input.archived ? now() : null);
     columns.push('updated_at=?'); values.push(now(), id);
     this.store.run(`UPDATE bot_memories SET ${columns.join(', ')} WHERE id=?`, ...values);
     return this.botMemories(current.botId, undefined, true).find(item => item.id === id)!;
@@ -486,7 +582,10 @@ export class ProjectControlRepository {
     this.bot(botId);
     return this.store.all<ScheduleRow>(
       `SELECT id, bot_id AS botId, job_kind AS jobKind, enabled, prompt, template,
-        target_ref AS targetRef, fetch_before_run AS fetchBeforeRun, timezone, catch_up_policy AS catchUpPolicy,
+        target_ref AS targetRef, fetch_before_run AS fetchBeforeRun,
+        COALESCE(workspace_id,(SELECT workspace_id FROM bot_profiles WHERE id=bot_id)) AS workspaceId,
+        delivery_mode AS deliveryMode, origin_session_id AS originSessionId, notify_policy AS notifyPolicy,
+        timezone, catch_up_policy AS catchUpPolicy,
         normalized_rule_json AS normalizedRuleJson, next_due_at AS nextDueAt,
         last_successful_cursor AS lastSuccessfulCursor, cursor_generation AS cursorGeneration,
         revision, created_at AS createdAt, updated_at AS updatedAt
@@ -497,7 +596,10 @@ export class ProjectControlRepository {
   schedule(id: string): BotSchedule {
     const row = this.store.get<ScheduleRow>(
       `SELECT id, bot_id AS botId, job_kind AS jobKind, enabled, prompt, template,
-        target_ref AS targetRef, fetch_before_run AS fetchBeforeRun, timezone, catch_up_policy AS catchUpPolicy,
+        target_ref AS targetRef, fetch_before_run AS fetchBeforeRun,
+        COALESCE(workspace_id,(SELECT workspace_id FROM bot_profiles WHERE id=bot_id)) AS workspaceId,
+        delivery_mode AS deliveryMode, origin_session_id AS originSessionId, notify_policy AS notifyPolicy,
+        timezone, catch_up_policy AS catchUpPolicy,
         normalized_rule_json AS normalizedRuleJson, next_due_at AS nextDueAt,
         last_successful_cursor AS lastSuccessfulCursor, cursor_generation AS cursorGeneration,
         revision, created_at AS createdAt, updated_at AS updatedAt
@@ -508,15 +610,34 @@ export class ProjectControlRepository {
   }
 
   createSchedule(id: string, botId: string, input: BotScheduleInput): BotSchedule {
-    this.bot(botId);
+    assertTimezone(input.timezone);
+    const bot = this.bot(botId);
+    const workspaceId = input.workspaceId ?? bot.workspaceId;
+    if (!this.botCanAccessWorkspace(bot, workspaceId)) {
+      throw new ApiError(40301, '该 Bot 未获准在所选工作空间执行定时任务');
+    }
+    this.store.workspace(workspaceId);
+    if (input.originSessionId) {
+      const session = this.store.session(input.originSessionId);
+      const binding = this.botSessionContext(session.id);
+      if (session.workspaceId !== workspaceId || binding?.botId !== botId) {
+        throw new ApiError(40301, '计划只能投递到该 Bot 在同一工作空间的原对话');
+      }
+    }
     const timestamp = now();
     const rule = input.rule;
     const nextDueAt = input.enabled ? nextScheduleDue(rule, input.timezone, new Date()) : null;
+    if (input.enabled && !nextDueAt) {
+      throw new ApiError(40001, '一次性计划的执行时间已经过去，请指定未来时间');
+    }
     this.store.run(`INSERT INTO bot_schedules(id,bot_id,job_kind,enabled,prompt,template,target_ref,
-        fetch_before_run,timezone,catch_up_policy,normalized_rule_json,next_due_at,revision,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        fetch_before_run,workspace_id,delivery_mode,origin_session_id,notify_policy,
+        timezone,catch_up_policy,normalized_rule_json,next_due_at,revision,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, botId, input.jobKind ?? 'general', input.enabled ? 1 : 0, input.prompt, input.template ?? '',
-    input.targetRef ?? '', input.fetchBeforeRun ? 1 : 0, input.timezone, input.catchUpPolicy ?? 'latest',
+    input.targetRef ?? '', input.fetchBeforeRun ? 1 : 0, workspaceId,
+    input.deliveryMode ?? 'run_record', input.originSessionId ?? null, input.notifyPolicy ?? 'always',
+    input.timezone, input.catchUpPolicy ?? 'latest',
     JSON.stringify(rule), nextDueAt, 1, timestamp, timestamp);
     return this.schedule(id);
   }
@@ -529,13 +650,32 @@ export class ProjectControlRepository {
     }
     const rule = input.rule ?? current.normalizedRule;
     const timezone = input.timezone ?? current.timezone;
+    assertTimezone(timezone);
     const enabled = input.enabled ?? current.enabled;
     const jobKind = input.jobKind ?? current.jobKind;
     const targetRef = input.targetRef ?? current.targetRef;
+    const bot = this.bot(current.botId);
+    const workspaceId = input.workspaceId ?? current.workspaceId;
+    const deliveryMode = input.deliveryMode ?? current.deliveryMode;
+    const originSessionId = input.originSessionId === undefined ? current.originSessionId : input.originSessionId;
+    if (!this.botCanAccessWorkspace(bot, workspaceId)) {
+      throw new ApiError(40301, '该 Bot 未获准在所选工作空间执行定时任务');
+    }
+    this.store.workspace(workspaceId);
+    if (deliveryMode === 'origin_chat') {
+      if (!originSessionId) throw new ApiError(40001, '投递到原对话时必须指定该 Bot 的会话');
+      const session = this.store.session(originSessionId);
+      if (session.workspaceId !== workspaceId || this.botSessionContext(session.id)?.botId !== bot.id) {
+        throw new ApiError(40301, '计划只能投递到该 Bot 在同一工作空间的原对话');
+      }
+    }
     if (enabled && jobKind === 'incremental_review' && !targetRef) {
       throw new ApiError(40001, '增量审查必须指定目标分支');
     }
     const nextDueAt = enabled ? nextScheduleDue(rule, timezone, new Date()) : null;
+    if (enabled && !nextDueAt) {
+      throw new ApiError(40001, '一次性计划的执行时间已经过去，请先修改为未来时间');
+    }
     const columns: string[] = [];
     const values: SQLInputValue[] = [];
     const add = (column: string, value: SQLInputValue) => { columns.push(column + '=?'); values.push(value); };
@@ -544,6 +684,10 @@ export class ProjectControlRepository {
     if (input.template !== undefined) add('template', input.template);
     if (input.targetRef !== undefined) add('target_ref', targetRef);
     if (input.fetchBeforeRun !== undefined) add('fetch_before_run', input.fetchBeforeRun ? 1 : 0);
+    if (input.workspaceId !== undefined) add('workspace_id', workspaceId);
+    if (input.deliveryMode !== undefined) add('delivery_mode', deliveryMode);
+    if (input.originSessionId !== undefined) add('origin_session_id', originSessionId);
+    if (input.notifyPolicy !== undefined) add('notify_policy', input.notifyPolicy);
     if (input.timezone !== undefined) add('timezone', timezone);
     if (input.catchUpPolicy !== undefined) add('catch_up_policy', input.catchUpPolicy);
     if (input.jobKind !== undefined) add('job_kind', jobKind);
@@ -797,7 +941,10 @@ export class ProjectControlRepository {
   dueSchedules(at: string): Array<BotSchedule & { botEnabled: boolean; botRevision: number; permissionCap: 'read_only' | 'standard' }> {
     return this.store.all<ScheduleRow & { botEnabled: number; botRevision: number; permissionCap: 'read_only' | 'standard' }>(
       `SELECT s.id, s.bot_id AS botId, s.job_kind AS jobKind, s.enabled, s.prompt, s.template,
-        s.target_ref AS targetRef, s.fetch_before_run AS fetchBeforeRun, s.timezone, s.catch_up_policy AS catchUpPolicy,
+        s.target_ref AS targetRef, s.fetch_before_run AS fetchBeforeRun,
+        COALESCE(s.workspace_id,b.workspace_id) AS workspaceId,
+        s.delivery_mode AS deliveryMode, s.origin_session_id AS originSessionId, s.notify_policy AS notifyPolicy,
+        s.timezone, s.catch_up_policy AS catchUpPolicy,
         s.normalized_rule_json AS normalizedRuleJson, s.next_due_at AS nextDueAt,
         s.last_successful_cursor AS lastSuccessfulCursor, s.cursor_generation AS cursorGeneration,
         s.revision, s.created_at AS createdAt, s.updated_at AS updatedAt,
@@ -1307,12 +1454,19 @@ export class ProjectControlRepository {
     const timestamp = now();
     this.store.transaction(() => {
       const current = this.run(op.runId);
-      if (TERMINAL_RUN_STATUSES.has(current.status)) return;
+      if (TERMINAL_RUN_STATUSES.has(current.status)) {
+        if (op.notifyState === 'notified' && current.notifyState === 'pending') {
+          this.store.run('UPDATE execution_runs SET notify_state=?, updated_at=? WHERE id=?',
+            op.notifyState, timestamp, op.runId);
+        }
+        return;
+      }
       const columns: string[] = ['status=?', 'reason=?', 'updated_at=?'];
       const values: SQLInputValue[] = [op.status, op.reason ?? current.reason, timestamp];
       if (op.turnId) { columns.push('turn_id=?'); values.push(op.turnId); }
       if (op.sessionId) { columns.push('session_id=?'); values.push(op.sessionId); }
       if (op.evidenceRefs) { columns.push('evidence_refs_json=?'); values.push(JSON.stringify(op.evidenceRefs)); }
+      if (op.notifyState) { columns.push('notify_state=?'); values.push(op.notifyState); }
       if (op.status === 'running') columns.push('started_at=coalesce(started_at,?)'), values.push(timestamp);
       if (TERMINAL_RUN_STATUSES.has(op.status)) {
         columns.push('ended_at=?'); values.push(timestamp);
@@ -1505,5 +1659,87 @@ export class ProjectControlRepository {
     cursor, nextDueAt, now(), scheduleId, expectedRevision);
     if (Number(result.changes) !== 1) throw new ApiError(40901, '定时计划已变化');
     return this.schedule(scheduleId);
+  }
+
+  createConsultation(consultation: BotConsultation): BotConsultation {
+    this.bot(consultation.botId);
+    this.store.workspace(consultation.workspaceId);
+    this.store.run(`INSERT INTO bot_consultations(id,bot_id,caller_bot_id,source_session_id,workspace_id,
+        question,answer,provider_id,model_id,status,error,input_tokens,output_tokens,duration_ms,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    consultation.id, consultation.botId, consultation.callerBotId, consultation.sourceSessionId,
+    consultation.workspaceId, consultation.question, consultation.answer, consultation.providerId,
+    consultation.modelId, consultation.status, consultation.error, consultation.inputTokens,
+    consultation.outputTokens, consultation.durationMs, consultation.createdAt);
+    return consultation;
+  }
+
+  finishConsultation(
+    id: string,
+    patch: Partial<Pick<BotConsultation,
+      'answer' | 'status' | 'error' | 'inputTokens' | 'outputTokens' | 'durationMs'>>,
+  ): BotConsultation {
+    const current = this.store.get<BotConsultation>(
+      `SELECT id, bot_id AS botId, caller_bot_id AS callerBotId, source_session_id AS sourceSessionId,
+        workspace_id AS workspaceId, question, answer, provider_id AS providerId, model_id AS modelId,
+        status, error, input_tokens AS inputTokens, output_tokens AS outputTokens,
+        duration_ms AS durationMs, created_at AS createdAt
+       FROM bot_consultations WHERE id=?`, id,
+    );
+    if (!current) throw new ApiError(40401, '咨询记录不存在');
+    this.store.run(`UPDATE bot_consultations SET answer=?, status=?, error=?, input_tokens=?, output_tokens=?,
+      duration_ms=? WHERE id=?`,
+    patch.answer ?? current.answer, patch.status ?? current.status, patch.error ?? current.error,
+    patch.inputTokens ?? current.inputTokens, patch.outputTokens ?? current.outputTokens,
+    patch.durationMs ?? current.durationMs, id);
+    return this.store.get<BotConsultation>(
+      `SELECT id, bot_id AS botId, caller_bot_id AS callerBotId, source_session_id AS sourceSessionId,
+        workspace_id AS workspaceId, question, answer, provider_id AS providerId, model_id AS modelId,
+        status, error, input_tokens AS inputTokens, output_tokens AS outputTokens,
+        duration_ms AS durationMs, created_at AS createdAt
+       FROM bot_consultations WHERE id=?`, id,
+    )!;
+  }
+
+  recordBotUsage(op: Extract<ProjectControlWriteOp, { type: 'recordBotUsage' }>) {
+    this.store.run(`INSERT INTO bot_usage_turns(session_id,turn_id,bot_id,usage_day,usage_timezone,
+        usage_json,revision,updated_at) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(session_id,turn_id) DO UPDATE SET bot_id=excluded.bot_id, usage_day=excluded.usage_day,
+        usage_timezone=excluded.usage_timezone, usage_json=excluded.usage_json,
+        revision=excluded.revision, updated_at=excluded.updated_at
+      WHERE excluded.revision > bot_usage_turns.revision`,
+    op.sessionId, op.turnId, op.botId, op.usageDay, op.timezone, JSON.stringify(op.usage),
+    op.revision, op.updatedAt);
+    return { recorded: true };
+  }
+
+  botUsageRecords(botId: string, day: string): Array<Record<string, unknown>> {
+    return this.store.all<{ usageJson: string }>(
+      'SELECT usage_json AS usageJson FROM bot_usage_turns WHERE bot_id=? AND usage_day=?',
+      botId, day,
+    ).map(row => json<Record<string, unknown>>(row.usageJson, {}));
+  }
+
+  botConsultationUsageRecords(botId: string, from: string, to: string): Array<{
+    status: BotConsultation['status'];
+    inputTokens: number | null;
+    outputTokens: number | null;
+    durationMs: number;
+    createdAt: string;
+  }> {
+    return this.store.all(
+      `SELECT status, input_tokens AS inputTokens, output_tokens AS outputTokens,
+        duration_ms AS durationMs, created_at AS createdAt
+       FROM bot_consultations WHERE bot_id=? AND created_at>=? AND created_at<=?`,
+      botId, from, to,
+    );
+  }
+
+  taskByDedupe(workspaceId: string, dedupeKey: string): ProjectTask | undefined {
+    const row = this.store.get<{ id: string }>(
+      `SELECT id FROM project_tasks WHERE workspace_id=? AND dedupe_key=? AND archived_at IS NULL`,
+      workspaceId, dedupeKey,
+    );
+    return row ? this.taskDetail(row.id) : undefined;
   }
 }

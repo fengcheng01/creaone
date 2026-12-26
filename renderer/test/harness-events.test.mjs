@@ -816,3 +816,44 @@ test("前端只读展示切换结果，菜单文案自然且 SSE 已接入结果
   assert.doesNotMatch(menuSource, /全新起步|新开会话|选择 Agent 执行引擎/u);
   assert.doesNotMatch(menuSource, /handoff\s*\?\s*handoff\.desc/u);
 });
+
+test("定时任务结果作为持久化系统消息回放，失败与取消原因不被隐藏", () => {
+  const entries = projectEventsToChatEntries([
+    {
+      id: "schedule-result-1",
+      sessionId: "s1",
+      seq: 1,
+      role: "system",
+      type: "bot_schedule_result",
+      payload: {
+        scheduleId: "schedule-1",
+        runId: "run-1",
+        outcome: "failed",
+        summary: "定时任务未成功：审批超时",
+        notification: "on_anomaly"
+      },
+      createdAt: "2026-12-27T10:00:00.000Z"
+    },
+    {
+      id: "schedule-result-2",
+      sessionId: "s1",
+      seq: 2,
+      role: "system",
+      type: "bot_schedule_result",
+      payload: {
+        scheduleId: "schedule-2",
+        runId: "run-2",
+        outcome: "cancelled",
+        summary: "定时任务未成功：用户已取消",
+        notification: "always"
+      },
+      createdAt: "2026-12-27T10:05:00.000Z"
+    }
+  ]);
+
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].role, "system");
+  assert.equal(entries[0].type, "bot_schedule_result");
+  assert.match(entries[0].content, /失败.*仅异常通知.*审批超时/u);
+  assert.match(entries[1].content, /已取消.*每次汇报.*用户已取消/u);
+});

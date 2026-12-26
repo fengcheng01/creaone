@@ -4,6 +4,7 @@ import {
   countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
 } from '../tools/fastsh-protocol.ts';
 import { createHash, randomUUID } from 'node:crypto';
+import type { z } from 'zod';
 import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
@@ -78,6 +79,11 @@ import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
 import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
+import {
+  botProductivityToolSpecs,
+  type BotProductivityController,
+  type BotProductivityContext,
+} from './bot-productivity-tools.ts';
 
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
@@ -335,11 +341,13 @@ export class AgentLoop {
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
   private readonly desktop?: DesktopControlManager;
   private readonly removeTurnTempDir: (path: string) => Promise<void>;
+  private readonly botProductivity?: BotProductivityController;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
-    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>) {
+    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>,
+    botProductivity?: BotProductivityController) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -352,6 +360,7 @@ export class AgentLoop {
     this.browser = browser;
     this.desktop = desktop;
     this.removeTurnTempDir = removeTurnTempDir ?? removePathWhenReleased;
+    this.botProductivity = botProductivity;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -2054,6 +2063,25 @@ export class AgentLoop {
       execute: (input, { toolCallId }) => trackTool(toolCallId,
         async () => readSessionHistory(this.store, session.id, input, signal)),
     });
+    const botId = turn.botId ?? session.botId;
+    if (!worker && botId && this.botProductivity
+        && (session.botSessionKind === 'home' || session.botSessionKind === 'extra')) {
+      const productivityContext: BotProductivityContext = {
+        sessionId: session.id, turnId, botId, signal,
+      };
+      for (const [name, rawSpec] of Object.entries(botProductivityToolSpecs(this.botProductivity, productivityContext))) {
+        const spec = rawSpec as {
+          description: string;
+          schema: z.ZodType;
+          run: (input: unknown) => unknown | Promise<unknown>;
+        };
+        tools[name] = tool({
+          description: spec.description,
+          inputSchema: spec.schema as FlexibleSchema<unknown>,
+          execute: (input, { toolCallId }) => trackTool(toolCallId, () => Promise.resolve(spec.run(input))),
+        });
+      }
+    }
     const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
       enabledPlugins.has('coding-essentials') &&
       (!worker

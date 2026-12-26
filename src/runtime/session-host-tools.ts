@@ -28,6 +28,11 @@ import type { ComputerUseToolName } from '../../common/computer-use.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
 import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
+import {
+  botProductivityToolSpecs,
+  type BotProductivityController,
+  type BotProductivityContext,
+} from './bot-productivity-tools.ts';
 
 type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId'> & {
   signal: AbortSignal;
@@ -99,6 +104,7 @@ export class SessionHostTools {
   private readonly desktop?: DesktopControlManager;
   private readonly gate: PermissionGate;
   private readonly publish: Publish;
+  private readonly botProductivity?: BotProductivityController;
   /** 同轮次被拒操作登记处；与主 Agent、Worker 的审批共用同一份拒绝事实。 */
   private readonly denials?: OperationDenials;
   /** 记录 Host Bridge 转发的共享 MCP 真实元数据（精确名、扁平化名、12 位哈希三索引）。 */
@@ -119,6 +125,7 @@ export class SessionHostTools {
     denials?: OperationDenials;
     platform?: NodeJS.Platform;
     desktop?: DesktopControlManager;
+    botProductivity?: BotProductivityController;
   }) {
     this.store = options.store;
     this.writer = options.writer;
@@ -132,6 +139,7 @@ export class SessionHostTools {
     this.publish = options.publish;
     this.denials = options.denials;
     this.desktop = options.desktop;
+    this.botProductivity = options.botProductivity;
   }
 
   /**
@@ -454,6 +462,10 @@ export class SessionHostTools {
     const root = this.store.workspace(session.workspaceId).rootPath;
     const readOnly = context.permissionCap === 'read_only';
     const isBotTurn = Boolean(context.botId ?? session.botId);
+    const botSessionKind = isBotTurn
+      ? this.store.get<{ kind: string }>('SELECT kind FROM bot_sessions WHERE session_id=? LIMIT 1',
+        context.sessionId)?.kind
+      : undefined;
     const plugins = this.readyPlugins();
     // 按需加载的工具组并入本轮的 MCP 工具清单；这里只认已安装且可用的插件，审批入口不变。
     for (const group of resolveToolGroups(this.store.extensions().plugins, context.toolGroups)) plugins.add(group);
@@ -572,6 +584,24 @@ export class SessionHostTools {
           serverName: 'CreaOne 电脑操作', toolName: name,
         });
         tools.push(this.desktopTool(name, specs[name], context));
+      }
+    }
+    if (context.depth === 0 && isBotTurn && this.botProductivity
+        && (botSessionKind === 'home' || botSessionKind === 'extra')) {
+      const productivityContext: BotProductivityContext = {
+        sessionId: context.sessionId,
+        turnId: context.turnId,
+        ...(context.botId ? { botId: context.botId } : {}),
+        signal: context.signal,
+      };
+      for (const [name, rawSpec] of Object.entries(botProductivityToolSpecs(this.botProductivity, productivityContext))) {
+        const spec = rawSpec as {
+          description: string;
+          schema: z.ZodType;
+          run: (input: unknown) => unknown | Promise<unknown>;
+        };
+        tools.push(hostTool(name, spec.description, spec.schema as z.ZodType<object>,
+          input => Promise.resolve(spec.run(input))));
       }
     }
     return tools;

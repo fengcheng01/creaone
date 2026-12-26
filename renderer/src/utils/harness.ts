@@ -1475,6 +1475,28 @@ export function projectEventsToChatEntries(
       continue;
     }
 
+    if (ev.type === "bot_schedule_result") {
+      const outcome = p.outcome === "succeeded" || p.outcome === "failed" || p.outcome === "cancelled"
+        ? p.outcome
+        : "failed";
+      const policy = p.notification === "on_anomaly" ? "仅异常通知" : "每次汇报";
+      const label = outcome === "succeeded" ? "已完成" : outcome === "cancelled" ? "已取消" : "失败";
+      const summary = typeof p.summary === "string" && p.summary.trim()
+        ? p.summary.trim()
+        : outcome === "succeeded" ? "结果已保存在独立运行记录。" : "未提供失败原因。";
+      entries.push({
+        id: ev.id,
+        role: "system",
+        type: "bot_schedule_result",
+        content: `定时任务${label}（${policy}）：${summary}`,
+        toolCalls: [],
+        approvals: [],
+        eventSeq: ev.seq,
+        createdAt: ev.createdAt
+      });
+      continue;
+    }
+
     if (ev.type === "harness_switched") {
       const fromHarness = normalizeHarnessId(
         typeof p.fromHarness === "string" ? p.fromHarness : undefined

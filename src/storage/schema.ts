@@ -586,10 +586,12 @@ const schema = /* sql */ `
   -- 日志、审批、工件与 Token 仍分别使用既有的 events / permission_gate / task_usage。
   CREATE TABLE IF NOT EXISTS bot_profiles (
     id TEXT PRIMARY KEY,
+    bot_kind TEXT NOT NULL DEFAULT 'project' CHECK(bot_kind IN ('project','personal')),
     name TEXT NOT NULL,
     avatar TEXT NOT NULL DEFAULT '',
     purpose TEXT NOT NULL DEFAULT '',
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    authorized_workspace_ids_json TEXT NOT NULL DEFAULT '[]',
     preferred_harness_id TEXT NOT NULL DEFAULT 'creaone-native',
     provider_id TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT '',
@@ -602,6 +604,12 @@ const schema = /* sql */ `
     permission_cap TEXT NOT NULL DEFAULT 'read_only' CHECK(permission_cap IN ('read_only','standard')),
     auto_create_task_cards INTEGER NOT NULL DEFAULT 0,
     tool_policy_id TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    daily_token_budget INTEGER,
+    daily_call_budget INTEGER,
+    daily_duration_ms_budget INTEGER,
+    daily_cost_budget_usd REAL,
+    budget_exceeded_action TEXT NOT NULL DEFAULT 'block_new',
     enabled INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 1,
     archived_at TEXT,
@@ -638,6 +646,8 @@ const schema = /* sql */ `
     enabled INTEGER NOT NULL DEFAULT 1,
     pinned INTEGER NOT NULL DEFAULT 0,
     obsolete INTEGER NOT NULL DEFAULT 0,
+    archived_at TEXT,
+    last_used_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -680,6 +690,10 @@ const schema = /* sql */ `
     template TEXT NOT NULL DEFAULT '',
     target_ref TEXT NOT NULL DEFAULT '',
     fetch_before_run INTEGER NOT NULL DEFAULT 0,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    delivery_mode TEXT NOT NULL DEFAULT 'run_record',
+    origin_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    notify_policy TEXT NOT NULL DEFAULT 'always',
     timezone TEXT NOT NULL,
     catch_up_policy TEXT NOT NULL DEFAULT 'latest',
     normalized_rule_json TEXT NOT NULL,
@@ -752,6 +766,39 @@ const schema = /* sql */ `
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS execution_outbox_dispatch ON execution_outbox(state, created_at);
+
+  CREATE TABLE IF NOT EXISTS bot_consultations (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
+    caller_bot_id TEXT REFERENCES bot_profiles(id) ON DELETE SET NULL,
+    source_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    question TEXT NOT NULL,
+    answer TEXT,
+    provider_id TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    error TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_consultations_bot ON bot_consultations(bot_id, created_at DESC);
+
+  -- 只保留执行用量数字，不保存消息正文；按 Bot 本地日汇总，金额来源不明时保持 NULL。
+  CREATE TABLE IF NOT EXISTS bot_usage_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
+    usage_day TEXT NOT NULL,
+    usage_timezone TEXT NOT NULL DEFAULT 'UTC',
+    usage_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, turn_id)
+  );
+  CREATE INDEX IF NOT EXISTS bot_usage_turns_daily ON bot_usage_turns(bot_id, usage_day);
 
   CREATE TABLE IF NOT EXISTS project_task_events (
     id TEXT PRIMARY KEY,
@@ -980,7 +1027,30 @@ export function migrate(db: DatabaseSync): void {
       queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
       schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
     });
-    addMissingColumns(db, 'bot_schedules', { cursor_generation: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'bot_profiles', {
+      bot_kind: "TEXT NOT NULL DEFAULT 'project'",
+      authorized_workspace_ids_json: "TEXT NOT NULL DEFAULT '[]'",
+      timezone: "TEXT NOT NULL DEFAULT 'UTC'",
+      daily_token_budget: 'INTEGER',
+      daily_call_budget: 'INTEGER',
+      daily_duration_ms_budget: 'INTEGER',
+      daily_cost_budget_usd: 'REAL',
+      budget_exceeded_action: "TEXT NOT NULL DEFAULT 'block_new'",
+    });
+    addMissingColumns(db, 'bot_memories', {
+      archived_at: 'TEXT',
+      last_used_at: 'TEXT',
+    });
+    addMissingColumns(db, 'bot_schedules', {
+      cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
+      workspace_id: 'TEXT',
+      delivery_mode: "TEXT NOT NULL DEFAULT 'run_record'",
+      origin_session_id: 'TEXT',
+      notify_policy: "TEXT NOT NULL DEFAULT 'always'",
+    });
+    db.exec(`UPDATE bot_schedules SET workspace_id=(
+      SELECT workspace_id FROM bot_profiles WHERE bot_profiles.id=bot_schedules.bot_id
+    ) WHERE workspace_id IS NULL`);
     // Bot 定时计划：旧枚举 manual 收敛为 single；空字符串游标代表从未建立基准，恢复为 NULL。
     db.exec("UPDATE bot_profiles SET collaboration_mode='single' WHERE collaboration_mode='manual'");
     db.exec("UPDATE bot_schedules SET last_successful_cursor=NULL WHERE last_successful_cursor=''");

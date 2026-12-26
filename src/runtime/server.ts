@@ -77,6 +77,7 @@ import { Models } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
+import { BotProductivityController } from './bot-productivity-tools.ts';
 import { FastshRuntime } from './fastsh.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
@@ -374,8 +375,9 @@ export async function startRuntime({
     }
   };
   const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
+  const botProductivity = new BotProductivityController(store, () => projectControl);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
-    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop);
+    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, botProductivity);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -504,7 +506,7 @@ export async function startRuntime({
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
   const sessionHostTools = new SessionHostTools({
-    store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop,
+    store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop, botProductivity,
   });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
@@ -624,7 +626,7 @@ export async function startRuntime({
     guidance,
   });
   projectControl = new ProjectControlService({
-    home, store, writer, agent, queues, registry, publish: publishAll, signal: shutdown.signal,
+    home, store, writer, agent, queues, registry, models, publish: publishAll, signal: shutdown.signal,
     isBusy: sessionId => agent.isActive(sessionId) || pipeline.hasActiveRun(sessionId) ||
       dag?.hasActiveRun(sessionId) === true || orchestrator.hasActiveTasks(sessionId),
     broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
