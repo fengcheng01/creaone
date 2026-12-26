@@ -3,6 +3,11 @@
  * 保证引擎与模型切换为原子操作：失败不落盘模型选择，异步期间跨会话不污染目标会话状态。
  */
 
+/** 输入舱宽度有限：将模型放在前面，优先省略连接/供应商名称。 */
+export function formatComposerModelLabel(model: string, provider?: string): string {
+  return provider ? `${model} · ${provider}` : model;
+}
+
 export type ModelSelectionSource = "default" | "native" | "creaone";
 
 export interface SwitchSessionHarnessOptions {

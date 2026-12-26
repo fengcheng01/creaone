@@ -61,6 +61,7 @@ import { ToolGroupOptionsList } from "./ToolGroupPicker";
 import { toolGroupLabels } from "../utils/toolGroups";
 import {
   commitEngineModelSelection,
+  formatComposerModelLabel,
   nextInputAfterSlashBack,
   nextInputAfterSlashPick,
   resolveSlashMenuState,
@@ -3158,6 +3159,7 @@ export const ChatStage: React.FC = () => {
                       ? [
                           `当前引擎：${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`,
                           `模型：${selectedHarnessModelId || "默认模型"}`,
+                          selectedSharedConnection ? `连接：${selectedSharedConnection.name}` : "",
                           supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
                           currentModelContextResolution
                             ? formatContextWindowTooltip(currentModelContextResolution)
@@ -3201,7 +3203,7 @@ export const ChatStage: React.FC = () => {
                           : selectedSharedModelMissing
                             ? "共享模型不可用"
                             : selectedSharedConnection
-                              ? `${selectedSharedConnection.name} · ${selectedHarnessModelId}`
+                              ? formatComposerModelLabel(selectedHarnessModelId || "默认模型", selectedSharedConnection.name)
                               : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
                       </span>
                       <span className="model-trigger-ctx">
@@ -3212,7 +3214,7 @@ export const ChatStage: React.FC = () => {
                     </>
                   ) : selectedModelMeta ? (
                     <>
-                      <span className="model-trigger-name">{selectedModelMeta.triggerLabel}</span>
+                      <span className="model-trigger-name">{formatComposerModelLabel(selectedModelMeta.triggerLabel, selectedModelMeta.providerName)}</span>
                       <span className="model-trigger-ctx">
                         {selectedModelMeta.contextWindowTag}
                         {selectedModelMeta.contextResolution.conflict ? " ⚠" : ""}

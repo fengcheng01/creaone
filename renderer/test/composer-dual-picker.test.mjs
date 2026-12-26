@@ -13,6 +13,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   commitEngineModelSelection,
+  formatComposerModelLabel,
   nextInputAfterSlashBack,
   nextInputAfterSlashPick,
   resolveAtomicHarnessSwitchPayload,
@@ -212,4 +213,14 @@ test("workbench 与 ChatStage 不再存在切换失败仍写入模型或跨会�
   assert.match(workbench, /if \(activeSessionIdRef\.current !== originSessionId\)/u);
   assert.doesNotMatch(chatStage, /await\s+switchSessionHarness\([^)]*\);\s*setSelectedHarnessModelId/su);
   assert.doesNotMatch(chatStage, /switchSessionHarness\([^)]*\)\.then\(\(\)\s*=>\s*setSelectedModelKey/su);
+});
+
+
+test("输入框优先显示模型名，连接和供应商名称置后，缺省模型不产生多余分隔符", () => {
+  assert.equal(formatComposerModelLabel("DeepSeek-Flash", "MiniMax (国内 · Anthropic)"), "DeepSeek-Flash · MiniMax (国内 · Anthropic)");
+  assert.equal(formatComposerModelLabel("gpt-4.1", "OpenAI"), "gpt-4.1 · OpenAI");
+  assert.equal(formatComposerModelLabel("默认模型"), "默认模型");
+  assert.match(chatStage, /formatComposerModelLabel\(selectedHarnessModelId \|\| "默认模型", selectedSharedConnection\.name\)/u);
+  assert.match(chatStage, /formatComposerModelLabel\(selectedModelMeta\.triggerLabel, selectedModelMeta\.providerName\)/u);
+  assert.doesNotMatch(chatStage, /\$\{selectedSharedConnection\.name\} · \$\{selectedHarnessModelId\}/u);
 });
