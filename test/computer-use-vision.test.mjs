@@ -5,6 +5,7 @@ import { MockLanguageModelV3 } from 'ai/test';
 import { inspectDesktopProfile } from '../src/integrations/computer-use/app-profiles.ts';
 import { annotatePngWithSom, buildSomMarks } from '../src/integrations/computer-use/som.ts';
 import { ComputerUseTelemetry } from '../src/integrations/computer-use/telemetry.ts';
+import { VisionLocator } from '../src/integrations/computer-use/vision-locator.ts';
 import { createDesktopRig, userScope } from './fixtures/desktop-helper.mjs';
 
 function crc32(data) {
@@ -415,4 +416,40 @@ test('高 DPI（150%）下逻辑坐标统一：SoM 标注、定位还原与 clic
     }),
     error => error.desktopCode === 'action_blocked',
   );
+});
+
+test('VisionLocator 过滤敏感控件提示，避免敏感名称或坐标发送给视觉模型', async () => {
+  let capturedPrompt = '';
+  const model = new MockLanguageModelV3({
+    doGenerate: async options => {
+      capturedPrompt = JSON.stringify(options.prompt);
+      return {
+        content: [{ type: 'text', text: '[]' }],
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: { inputTokens: { total: 10 }, outputTokens: { total: 2 } },
+        warnings: [],
+      };
+    },
+  });
+  const locator = new VisionLocator(() => ({ model, providerName: 'mock', modelId: 'mock-vision' }));
+  await locator.locate({
+    image: makeSolidPng(120, 80),
+    mimeType: 'image/png',
+    width: 120,
+    height: 80,
+    description: '登录按钮',
+    elements: [
+      {
+        elementId: 'e-secret', role: 'secure_text_field', name: '银行主密码', depth: 1,
+        actions: ['focus', 'set_value'], enabled: true, box: { x: 10, y: 10, width: 80, height: 24 },
+      },
+      {
+        elementId: 'e-login', role: 'button', name: '登录', depth: 1,
+        actions: ['click'], enabled: true, box: { x: 10, y: 40, width: 80, height: 24 },
+      },
+    ],
+  });
+  assert.equal(capturedPrompt.includes('e-secret'), false, '敏感控件 ID 不得发给视觉模型');
+  assert.equal(capturedPrompt.includes('银行主密码'), false, '敏感控件名称不得发给视觉模型');
+  assert.equal(capturedPrompt.includes('e-login'), true, '普通非敏感控件提示应正常保留');
 });

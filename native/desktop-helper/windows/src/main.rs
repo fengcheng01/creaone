@@ -766,7 +766,16 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         }
     } else {
         // 广度优先：先看到窗口上的主要容器，再逐层深入；达到任一上限即停止并如实标注。
-        let mut queue: Vec<(IUIAutomationElement, Vec<u32>)> = children(walker, &root, max_nodes).into_iter().enumerate().map(|(index, child)| (child, vec![index as u32])).collect();
+        let mut root_children = children(walker, &root, max_nodes.saturating_add(1));
+        if root_children.len() > max_nodes {
+            truncated.get_or_insert("node_limit");
+            root_children.truncate(max_nodes);
+        }
+        let mut queue: Vec<(IUIAutomationElement, Vec<u32>)> = root_children
+            .into_iter()
+            .enumerate()
+            .map(|(index, child)| (child, vec![index as u32]))
+            .collect();
         let mut cursor = 0;
         while cursor < queue.len() {
             let (element, path) = queue[cursor].clone();
@@ -787,7 +796,12 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             elements.push(wire(&desc, &path, include_values, max_chars, origin, scale, &mut redactions));
             if path.len() < max_depth {
                 let room = max_nodes.saturating_mul(8).saturating_sub(queue.len());
-                for (index, child) in children(walker, &element, room).into_iter().enumerate() {
+                let mut next_children = children(walker, &element, room.saturating_add(1));
+                if next_children.len() > room {
+                    truncated.get_or_insert("node_limit");
+                    next_children.truncate(room);
+                }
+                for (index, child) in next_children.into_iter().enumerate() {
                     let mut child_path = path.clone();
                     child_path.push(index as u32);
                     queue.push((child, child_path));
@@ -1368,6 +1382,10 @@ fn selector_matches(selector: Option<&Map<String, Value>>, desc: &Desc) -> bool 
     let Some(selector) = selector else {
         return true;
     };
+    // 禁止通过 desktop_wait 选择器的 value 条件探测安全输入框内容。
+    if desc.role == "secure_text_field" && str_of(selector, "value").is_some() {
+        return false;
+    }
     let role = str_of(selector, "role").map_or(true, |role| role == desc.role);
     let name = str_of(selector, "name").map_or(true, |name| name == desc.name);
     let contains = str_of(selector, "nameContains").map_or(true, |text| desc.name.contains(text));
@@ -1400,6 +1418,9 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             }
         } else if let Some((element, element_path)) = &found {
             let desc = describe(element);
+            if desc.role == "secure_text_field" {
+                return Err(err(NOT_DISPATCHED, "sensitive_target"));
+            }
             if condition_holds(&desc, condition) {
                 let scale = capture::window_scale(&win);
                 let element = wire(&desc, element_path, true, 4096, (win.rect.left, win.rect.top), scale, &mut Vec::new());

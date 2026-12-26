@@ -1,5 +1,6 @@
 import { generateText } from 'ai';
 import type { LanguageModel } from 'ai';
+import { isDesktopSensitiveElement } from '../../../common/computer-use.ts';
 import type { DesktopBox, DesktopElementInfo, DesktopVisionCandidate } from '../../../common/computer-use.ts';
 import { classifyProviderError } from '../../shared/errors.ts';
 import { desktopError } from './errors.ts';
@@ -50,7 +51,7 @@ export class VisionLocator {
     const resolved = this.resolve(input.signal);
     if ('error' in resolved) throw desktopError('vision_unavailable', resolved.error);
     const hints = input.elements
-      .filter(element => element.box && element.actions.length > 0)
+      .filter(element => element.box && element.actions.length > 0 && !isDesktopSensitiveElement(element))
       .slice(0, 80)
       .map(element => ({
         id: element.elementId, role: element.role,

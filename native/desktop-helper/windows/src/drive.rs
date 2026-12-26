@@ -441,6 +441,17 @@ fn point_hits_window(win: &Win, screen_x: i32, screen_y: i32) -> bool {
     root == win.hwnd || hit == win.hwnd
 }
 
+/// 核对当前焦点控件是否为密码框，防止 press 把按键内容注入敏感输入控件。
+fn focused_element_is_password(ctx: &mut Ctx) -> bool {
+    let Ok((automation, _)) = ctx.uia() else {
+        return false;
+    };
+    let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        return false;
+    };
+    unsafe { focused.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false)
+}
+
 /// 在即将进入键鼠注入前同步当前真实光标坐标并激活守卫窗口。
 fn enter_drive_window() {
     let mut pt = POINT::default();
@@ -534,6 +545,9 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
     };
     if !ensure_foreground(win) {
         return Ok(drive_refused("window_changed"));
+    }
+    if focused_element_is_password(ctx) {
+        return Ok(drive_refused("sensitive_target"));
     }
     if DRIVE_ABORTED.load(Ordering::SeqCst) {
         return Ok(drive_refused("user_took_over"));

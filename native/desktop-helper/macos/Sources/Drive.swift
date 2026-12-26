@@ -455,6 +455,18 @@ private func ensureTargetWindowFrontmost(_ window: WindowRef, screenPoint: CGPoi
     return nil
 }
 
+/// 核对目标应用当前焦点控件是否为安全输入框（如密码框），防止按键把内容注入敏感字段。
+private func isFocusedElementSecure(pid: pid_t) -> Bool {
+    let appElement = AXUIElementCreateApplication(pid)
+    var focusedRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(timed(appElement), kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+          let raw = focusedRef, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+        return false
+    }
+    let focused = unsafeBitCast(raw, to: AXUIElement.self)
+    return isSecureElement(focused)
+}
+
 /// 执行真实键鼠动作：仅支持 click_point 与 press，受 InputGuard、窗口边界与敏感区域保护。
 func executeDriveAction(window: WindowRef, action: [String: Any]) throws -> [String: Any] {
     guard AXIsProcessTrusted() else { throw RpcError(Rpc.permissionMissing, "accessibility_missing") }
@@ -518,6 +530,9 @@ func executeDriveAction(window: WindowRef, action: [String: Any]) throws -> [Str
     }
     if let reason = ensureTargetWindowFrontmost(window, screenPoint: nil) {
         return driveNotDispatched(reason)
+    }
+    if isFocusedElementSecure(pid: window.pid) {
+        return driveNotDispatched("sensitive_target")
     }
     if InputGuard.shared.isDriveAborted { return driveNotDispatched("user_took_over") }
 
