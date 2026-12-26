@@ -71,6 +71,18 @@ test('会话置顶与取消置顶持久化状态和时间戳，且不修改 upda
   assert.equal(store.session(session.id).pinned, undefined);
 });
 
+test('外部 Agent 常驻设置按会话持久化，取消后回到默认回收策略', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  let store;
+  store = new Store(fixture(t, () => store?.close()));
+  const session = store.createSession({ workspaceId: store.workspaces()[0].id, title: '长任务会话' });
+  assert.equal(session.agentKeepAlive, undefined);
+  assert.equal(store.updateSession(session.id, { agentKeepAlive: true }).agentKeepAlive, true);
+  assert.equal(store.session(session.id).agentKeepAlive, true);
+  assert.equal(store.updateSession(session.id, { agentKeepAlive: false }).agentKeepAlive, undefined);
+  assert.equal(store.session(session.id).agentKeepAlive, undefined);
+});
+
 test('会话最近轮次取自最新一条带 turnId 的事件', async t => {
   const { Store } = await import('../src/storage/db.ts');
   let store;
@@ -138,6 +150,7 @@ test('旧会话迁移后保留历史摘要，忽略旧执行限制并还原压�
   try {
     const session = initial.session('old-session');
     assert.equal(session.permissionMode, 'standard');
+    assert.equal(session.agentKeepAlive, undefined);
     assert.deepEqual(initial.agentConfig(), { defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false, fastshAccelerationEnabled: true });
     assert.equal(session.summaryText, '旧摘要');
     assert.equal(session.compactedBeforeSeq, 0);

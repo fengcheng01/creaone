@@ -1081,3 +1081,131 @@ test('Codex turn/steer 写出后断线进入待核对，不能按明确拒绝丢
   assert.equal(receipt.receipt, 'unknown');
   assert.equal(await receipt.settled, 'uncertain');
 });
+
+test('Codex 空闲连接按预算回收，并在下一条消息中续接原线程', { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-idle-'));
+  const log = join(directory, 'events.jsonl');
+  const children = [];
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const stub = String.raw`
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const record = value => fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify(value) + '\n');
+record({ event: 'start', pid: process.pid });
+process.on('exit', () => record({ event: 'exit', pid: process.pid }));
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start' || method === 'thread/resume') {
+    record({ event: 'thread', method, pid: process.pid });
+    return send({ id, result: { thread: { id: params.threadId || 'thread-idle' } } });
+  }
+  if (method === 'turn/start') {
+    const turnId = 'turn-' + process.pid;
+    send({ id, result: { turn: { id: turnId } } });
+    setImmediate(() => send({
+      method: 'turn/completed',
+      params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } },
+    }));
+    return;
+  }
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(executable => {
+    const child = spawn(executable, ['-e', stub], {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+      env: { ...process.env, CODEX_TEST_LOG: log },
+    });
+    children.push(child);
+    return child;
+  }, { idleTimeoutMs: 60 });
+  const callbacks = { bind: () => {}, delivered: () => {}, emit: () => {}, approve: () => true };
+  const events = () => {
+    try { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); }
+    catch { return []; }
+  };
+  const waitFor = async predicate => {
+    for (let attempt = 0; attempt < 500; attempt++) {
+      if (predicate()) return;
+      await delay(10);
+    }
+    assert.fail('等待 Codex 空闲进程状态超时');
+  };
+  const exited = child => Boolean(child) && (child.exitCode !== null || child.signalCode !== null);
+  t.after(() => adapter.close());
+  await adapter.run({
+    sessionId: 'session-a', executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '第一轮' }, cwd: process.cwd(),
+  }, callbacks);
+  await waitFor(() => exited(children[0]));
+  const firstPid = children[0].pid;
+  await adapter.run({
+    sessionId: 'session-a', executablePath: process.execPath, signal: new AbortController().signal,
+    modelId: 'codex-test-model', externalSessionId: 'thread-idle', input: { content: '第二轮' }, cwd: process.cwd(),
+  }, callbacks);
+  const calls = events();
+  const resumed = calls.find(event => event.event === 'thread' && event.method === 'thread/resume');
+  assert.ok(resumed);
+  assert.notEqual(resumed.pid, firstPid, '回收后的第一条消息应使用可恢复的新进程');
+});
+
+test('Codex 会话显式常驻时不回收，取消常驻后在空闲时释放', { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-keepalive-'));
+  const log = join(directory, 'events.jsonl');
+  const children = [];
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const stub = String.raw`
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const record = value => fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify(value) + '\n');
+record({ event: 'start', pid: process.pid });
+process.on('exit', () => record({ event: 'exit', pid: process.pid }));
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start' || method === 'thread/resume') {
+    return send({ id, result: { thread: { id: params.threadId || 'thread-keepalive' } } });
+  }
+  if (method === 'turn/start') {
+    const turnId = 'turn-' + process.pid;
+    send({ id, result: { turn: { id: turnId } } });
+    setImmediate(() => send({
+      method: 'turn/completed',
+      params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } },
+    }));
+    return;
+  }
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(executable => {
+    const child = spawn(executable, ['-e', stub], {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+      env: { ...process.env, CODEX_TEST_LOG: log },
+    });
+    children.push(child);
+    return child;
+  }, { idleTimeoutMs: 40 });
+  const callbacks = { bind: () => {}, delivered: () => {}, emit: () => {}, approve: () => true };
+  const request = content => adapter.run({
+    sessionId: 'session-keep', executablePath: process.execPath, signal: new AbortController().signal,
+    modelId: 'codex-test-model', externalSessionId: 'thread-keepalive', input: { content }, cwd: process.cwd(),
+  }, callbacks);
+  const exited = () => children[0]
+    && (children[0].exitCode !== null || children[0].signalCode !== null);
+  t.after(() => adapter.close());
+  adapter.setAgentKeepAlive('session-keep', true);
+  await request('保持连接');
+  await delay(120);
+  assert.equal(exited(), false, '显式常驻会话不得被空闲回收');
+  await request('继续复用');
+  assert.equal(children.length, 1);
+  adapter.setAgentKeepAlive('session-keep', false);
+  for (let attempt = 0; attempt < 500 && !exited(); attempt++) {
+    await delay(10);
+  }
+  assert.equal(exited(), true, '取消常驻后应回到可回收状态');
+});

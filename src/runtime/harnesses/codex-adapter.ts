@@ -670,6 +670,20 @@ class CodexConnection {
   }
 }
 
+type PooledCodexConnection = {
+  value: CodexConnection;
+  users: number;
+  idleWaiters: Set<() => void>;
+  residentSessions: Set<string>;
+  idleTimer?: NodeJS.Timeout;
+  closing?: Promise<void>;
+};
+
+export type CodexAdapterOptions = {
+  /** 可恢复普通连接无活动时的回收延迟；0 表示全局保持常驻，显式会话常驻仍单独豁免。 */
+  idleTimeoutMs?: number;
+};
+
 export class CodexAdapter implements HarnessAdapter {
   readonly id = 'codex';
   readonly name = 'Codex';
@@ -679,12 +693,10 @@ export class CodexAdapter implements HarnessAdapter {
     enforcedReadOnly: true,
   };
   private readonly spawn: CodexProcessFactory;
-  private readonly connections = new Map<string, {
-    value: CodexConnection;
-    users: number;
-    idleWaiters: Set<() => void>;
-    closing?: Promise<void>;
-  }>();
+  private readonly idleTimeoutMs: number;
+  private readonly connections = new Map<string, PooledCodexConnection>();
+  private readonly sessionConnections = new Map<string, PooledCodexConnection>();
+  private readonly residentSessions = new Set<string>();
   private readonly retiring = new Set<Promise<void>>();
   private latestKey?: string;
   private stopped = false;
@@ -692,8 +704,9 @@ export class CodexAdapter implements HarnessAdapter {
   readonly externalSessions: HarnessExternalSessionSource;
 
   constructor(spawn: CodexProcessFactory = (executable, options) =>
-    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], options)) {
+    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], options), options: CodexAdapterOptions = {}) {
     this.spawn = spawn;
+    this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 5 * 60_000));
     this.externalSessions = {
       harnessId: 'codex',
       list: async (_config, options, signal) => {
@@ -773,8 +786,42 @@ export class CodexAdapter implements HarnessAdapter {
     return path + '\0' + revision;
   }
 
+  private clearIdleTimer(connection: PooledCodexConnection) {
+    if (connection.idleTimer) clearTimeout(connection.idleTimer);
+    connection.idleTimer = undefined;
+  }
+
+  private scheduleIdleClose(key: string, connection: PooledCodexConnection) {
+    this.clearIdleTimer(connection);
+    if (this.stopped || this.idleTimeoutMs <= 0 || connection.closing ||
+        connection.users > 0 || connection.residentSessions.size > 0 ||
+        this.connections.get(key) !== connection) return;
+    connection.idleTimer = setTimeout(() => {
+      connection.idleTimer = undefined;
+      if (connection.users > 0 || connection.residentSessions.size > 0 ||
+          this.connections.get(key) !== connection) return;
+      void this.closeConnection(key, connection);
+    }, this.idleTimeoutMs);
+    connection.idleTimer.unref?.();
+  }
+
+  setAgentKeepAlive(sessionId: string, keepAlive: boolean) {
+    if (keepAlive) this.residentSessions.add(sessionId);
+    else this.residentSessions.delete(sessionId);
+    const assigned = this.sessionConnections.get(sessionId);
+    for (const [key, connection] of this.connections) {
+      const owned = connection.residentSessions.delete(sessionId);
+      if (keepAlive && connection === assigned) {
+        connection.residentSessions.add(sessionId);
+        this.clearIdleTimer(connection);
+      } else if (owned && !connection.residentSessions.size && !connection.users) {
+        this.scheduleIdleClose(key, connection);
+      }
+    }
+  }
+
   private async waitForConnectionIdle(
-    connection: { users: number; idleWaiters: Set<() => void> },
+    connection: Pick<PooledCodexConnection, 'users' | 'idleWaiters'>,
     signal?: AbortSignal,
   ) {
     if (!connection.users) return;
@@ -793,11 +840,13 @@ export class CodexAdapter implements HarnessAdapter {
 
   private closeConnection(
     key: string,
-    connection: {
-      value: CodexConnection; users: number; idleWaiters: Set<() => void>; closing?: Promise<void>;
-    },
+    connection: PooledCodexConnection,
   ) {
+    this.clearIdleTimer(connection);
     if (this.connections.get(key) === connection) this.connections.delete(key);
+    for (const [sessionId, assigned] of this.sessionConnections) {
+      if (assigned === connection) this.sessionConnections.delete(sessionId);
+    }
     if (!connection.closing) {
       const closing = connection.value.close().catch(() => {});
       connection.closing = closing;
@@ -832,7 +881,7 @@ export class CodexAdapter implements HarnessAdapter {
     path: string,
     revision: string,
     work: (connection: CodexConnection) => Promise<T>,
-    options: { signal?: AbortSignal; waitForBusyConnections?: boolean } = {},
+    options: { signal?: AbortSignal; waitForBusyConnections?: boolean; sessionId?: string } = {},
   ) {
     if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
     const key = this.connectionKey(path, revision);
@@ -842,9 +891,20 @@ export class CodexAdapter implements HarnessAdapter {
     let connection = this.connections.get(key);
     if (!connection?.value.alive) {
       const value = new CodexConnection(this.spawn(path));
-      connection = { value, users: 0, idleWaiters: new Set() };
+      connection = { value, users: 0, idleWaiters: new Set(), residentSessions: new Set() };
       this.connections.set(key, connection);
       void value.ready.catch(() => value.close());
+    }
+    this.clearIdleTimer(connection);
+    if (options.sessionId) {
+      if (this.residentSessions.has(options.sessionId)) {
+        for (const other of this.connections.values()) {
+          if (other !== connection) other.residentSessions.delete(options.sessionId);
+        }
+      }
+      this.sessionConnections.set(options.sessionId, connection);
+      if (this.residentSessions.has(options.sessionId)) connection.residentSessions.add(options.sessionId);
+      else connection.residentSessions.delete(options.sessionId);
     }
     connection.users++;
     try {
@@ -854,6 +914,7 @@ export class CodexAdapter implements HarnessAdapter {
       if (!connection.users) {
         for (const wake of [...connection.idleWaiters]) wake();
         connection.idleWaiters.clear();
+        this.scheduleIdleClose(key, connection);
       }
       for (const [key, old] of this.connections) {
         if (key !== this.latestKey && !old.users) {
@@ -932,7 +993,11 @@ export class CodexAdapter implements HarnessAdapter {
       request.executablePath,
       nativeConfigRevision(this.id),
       async connection => connection.run(await this.runnableRequest(connection, request), callbacks),
-      { signal: request.signal, waitForBusyConnections: Boolean(request.externalSessionId) },
+      {
+        signal: request.signal,
+        waitForBusyConnections: Boolean(request.externalSessionId),
+        sessionId: request.sessionId,
+      },
     );
   }
 
@@ -940,6 +1005,9 @@ export class CodexAdapter implements HarnessAdapter {
     this.stopped = true;
     const connections = [...this.connections.values()];
     this.connections.clear();
+    this.sessionConnections.clear();
+    this.residentSessions.clear();
+    for (const connection of connections) this.clearIdleTimer(connection);
     await Promise.allSettled([...connections.map(({ value }) => value), ...this.isolated].map(value => value.close()));
     await Promise.allSettled([...this.retiring]);
   }

@@ -36,6 +36,7 @@ import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { operationFingerprint, pathKey, planAutonomousTurn, treePathKey } from '../autonomous-collaboration.ts';
 import type { AutonomousTurnPlan } from '../autonomous-collaboration.ts';
 import { ExternalMeter, switchStats } from '../telemetry.ts';
+import { classifyTaskProfile } from '../execution-policy.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { SessionTitleService } from '../session-title.ts';
@@ -215,6 +216,9 @@ export class SessionRouter {
     });
     this.sharedModels = options.sharedModels;
     this.externalSessionContinuity = options.externalSessionContinuity;
+    for (const { id } of options.store.all<{ id: string }>(
+      'SELECT id FROM sessions WHERE agent_keep_alive=1',
+    )) this.setAgentKeepAlive(id, true);
   }
 
   private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
@@ -228,6 +232,12 @@ export class SessionRouter {
 
   activeTurnId(id: string) {
     return this.active.get(id)?.turnId;
+  }
+
+  setAgentKeepAlive(sessionId: string, keepAlive: boolean) {
+    for (const id of this.registry.ids()) {
+      this.registry.get(id).setAgentKeepAlive?.(sessionId, keepAlive);
+    }
   }
 
   /** 当前轮次对执行中改方向的能力；引导通道是否就绪以实际连接为准，不使用静态能力。 */
@@ -586,7 +596,10 @@ export class SessionRouter {
   }
 
   start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
-    expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string }) {
+    expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string; queuedAt?: string }) {
+    const queuedAtMs = execution?.queuedAt ? Date.parse(execution.queuedAt) : NaN;
+    const queueWaitMs = Number.isFinite(queuedAtMs) ? Math.max(0, Date.now() - queuedAtMs) : undefined;
+    const executionStartedAt = performance.now();
     this.ensureIdle(id);
     const session = this.store.session(id);
     this.checkBotExpectation(session, rawInput);
@@ -940,7 +953,8 @@ export class SessionRouter {
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap) : { text: undefined, unavailable: [], loaded: [] };
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap)
+      : { text: undefined, unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
@@ -1109,6 +1123,7 @@ export class SessionRouter {
     };
     const request: HarnessTurnRequest = {
       sessionId: id, turnId, cwd, input: turnInput,
+      ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
       providerId: providerId ?? undefined,
       ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
@@ -1200,6 +1215,7 @@ export class SessionRouter {
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
         onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
+        startedAt: executionStartedAt, systemTiming: externalPrompt.timing,
         skillUnavailable: externalPrompt.unavailable,
         skillsLoaded: externalPrompt.loaded,
         ...(contextFallback ? {
@@ -1357,6 +1373,8 @@ export class SessionRouter {
               emit: () => {},
             }, {
               controller, beforeTurn, afterTurn, history,
+              startedAt: executionStartedAt,
+              ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
               precommitted: { session: next, userEventId: localUserEventId },
               orchestration,
             });
@@ -1384,7 +1402,11 @@ export class SessionRouter {
           approve: () => false,
           emit: () => {},
         },
-          { controller, onAccept, beforeTurn, afterTurn, history, orchestration });
+          {
+            controller, onAccept, beforeTurn, afterTurn, history, orchestration,
+            startedAt: executionStartedAt,
+            ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+          });
         readiness.resolve();
       }
     } catch (error) {
@@ -1433,13 +1455,23 @@ export class SessionRouter {
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string,
     permissionCap?: 'read_only'):
-    { text: string | undefined; unavailable: SkillUnavailableNotice[]; loaded: LoadedSkillNotice[] } {
+    {
+      text: string | undefined;
+      unavailable: SkillUnavailableNotice[];
+      loaded: LoadedSkillNotice[];
+      timing: { skillMatchMs: number; memoryQueryMs: number };
+    } {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
+    const skillMatchStartedAt = performance.now();
     const skillPrompt = resolveSkillPrompt({
       skills, enabledPluginIds: ready, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
     });
+    const skillMatchMs = performance.now() - skillMatchStartedAt;
+    const memoryQueryStartedAt = performance.now();
+    const memoryContext = buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer);
+    const memoryQueryMs = performance.now() - memoryQueryStartedAt;
     // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
     const orchestration = depth !== 0 ? ''
@@ -1453,7 +1485,7 @@ export class SessionRouter {
         ? workBrowserPreference(true)
         : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer),
+      memoryContext,
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
@@ -1462,7 +1494,10 @@ export class SessionRouter {
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
-    return { text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included };
+    return {
+      text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included,
+      timing: { skillMatchMs, memoryQueryMs },
+    };
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
@@ -1476,6 +1511,8 @@ export class SessionRouter {
       contextFallback?: { reason: HandoffFallbackReason; message: string };
       /** 本轮与引擎线程的衔接方式，送达后据此报告上下文状态。 */
       contextMode?: HandoffMode;
+      startedAt: number;
+      systemTiming: { skillMatchMs: number; memoryQueryMs: number };
       /** 本轮按需加载的工具组：只影响 CreaOne 提供给引擎的 MCP 工具，引擎自带工具不受约束。 */
       toolGroups: readonly ToolGroupId[];
       /** 目标适配器确认收到本轮输入后，写入实际的 Agent 交接结果。 */
@@ -1505,7 +1542,22 @@ export class SessionRouter {
     let fallbackEmitted = false;
     let textGap = false;
     let answerStart = 0;
-    const meter = new ExternalMeter();
+    const taskProfile = classifyTaskProfile({
+      scene: session.scene,
+      userText: request.input.content,
+      attachmentNames: [
+        ...(request.input.attachedFiles ?? []),
+        ...(request.input.attachments ?? []).flatMap(item => 'path' in item ? [item.path] : []),
+      ],
+      hasWorkspace: Boolean(request.cwd),
+    });
+    const meter = new ExternalMeter({
+      startedAt: options.startedAt,
+      ...(request.queueWaitMs !== undefined ? { queueWaitMs: request.queueWaitMs } : {}),
+      taskTier: taskProfile.tier,
+      ...(taskProfile.officeIntent ? { officeIntent: taskProfile.officeIntent } : {}),
+      ...options.systemTiming,
+    });
     let lastMetricsAt = 0;
     const publishMetrics = (force = false) => {
       // 未确认送达的尝试属于可原样重试的临时会话，不能推进当前会话的模型与上下文遥测。
@@ -1561,8 +1613,21 @@ export class SessionRouter {
         text += delta;
       }
       if (type === 'tool_call' || type === 'tool_result') textGap = true;
-      if (type === 'tool_call' && 'callId' in data) meter.tool(String(data.callId));
-      if (type === 'tool_result' && 'callId' in data) meter.toolDone(String(data.callId));
+      if (type === 'text_delta' && 'delta' in data && String(data.delta ?? '').trim()) meter.markOutput();
+      if (type === 'reasoning_delta' && 'delta' in data && String(data.delta ?? '').trim()) meter.markOutput();
+      if (type === 'tool_call' && 'callId' in data) {
+        meter.markOutput();
+        meter.tool(String(data.callId));
+      }
+      if (type === 'tool_result' && 'callId' in data) {
+        const resultData = data as unknown as Omit<StreamEvents['tool_result'], 'sessionId' | 'turnId'>;
+        meter.toolDone(
+          String(resultData.callId),
+          Number(resultData.durationMs) || 0,
+          resultData.ok !== false,
+          resultData.toolName === 'office_verify_docx' || resultData.toolName === 'run_project_action',
+        );
+      }
       if (meter.hasActiveTools()) meter.phase('tool');
       else if (type === 'tool_result') meter.phase('waiting');
       if ('delta' in data) meter.append(String(data.delta));
@@ -1671,7 +1736,15 @@ export class SessionRouter {
       setSteer: updateSteering,
       approve: async (tool, toolSignal) => {
         const approvalSignal = AbortSignal.any([signal, approvals.signal, ...(toolSignal ? [toolSignal] : [])]);
-        if (!await this.approve(session, scope.turnId, request.cwd, tool, approvalSignal, request.permissionCap)) return false;
+        const approvalStartedAt = performance.now();
+        let approved = false;
+        try {
+          approved = await this.approve(
+            session, scope.turnId, request.cwd, tool, approvalSignal, request.permissionCap);
+        } finally {
+          meter.approvalWait(performance.now() - approvalStartedAt);
+        }
+        if (!approved) return false;
         approvalSignal.throwIfAborted();
         const root = this.store.workspace(session.workspaceId).rootPath;
         const toolCwd = resolve(request.cwd, tool.cwd || '.');
@@ -1693,7 +1766,12 @@ export class SessionRouter {
       this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
     }
     try {
-      request.handoffPrefix = await before();
+      const contextAssemblyStartedAt = performance.now();
+      try {
+        request.handoffPrefix = await before();
+      } finally {
+        meter.contextAssembly(performance.now() - contextAssemblyStartedAt);
+      }
       signal.throwIfAborted();
       const mcp = this.orchestratorMcp;
       if (request.depth === 0 && adapter.capabilities?.canBeMaster && mcp) {
@@ -1746,14 +1824,17 @@ export class SessionRouter {
             options.verifyRoute?.();
             // 经过本机 Relay 的请求具有真实发出/首增量时间，优先作为该路径的精确来源；
             // 未经过 Relay 的 Claude Code 等适配器则由各自原生事件补充。
+            const providerWaitStartedAt = performance.now();
             modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
               event => meter.metric(event));
+            meter.providerWait(performance.now() - providerWaitStartedAt);
             request.modelRoute = modelLease;
           }
           // 外部引擎收到引用上下文模板；本地事件与 UI 永远只保存纯净用户正文 + 结构化 replyTo。
           const adapterRequest = request.replyContext
             ? { ...request, input: { ...request.input, content: request.replyContext + request.input.content } }
             : request;
+          meter.markSetup();
           const completedSource = await adapter.run(adapterRequest, callbacks);
           if (completedSource) sourceEvidence = completedSource;
         } finally {
@@ -1785,6 +1866,7 @@ export class SessionRouter {
         }
       }
     }
+    meter.markSetup();
     if (signal.aborted) meter.phase('stopped');
     const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
@@ -2181,7 +2263,10 @@ export class SessionRouter {
         await this.checkpoints.cleanupSession(session.id, root);
       }
       remove();
-      for (const id of ids) this.native.loop.forget(id);
+      for (const id of ids) {
+        this.setAgentKeepAlive(id, false);
+        this.native.loop.forget(id);
+      }
     } finally {
       for (const id of ids) this.exclusive.delete(id);
     }

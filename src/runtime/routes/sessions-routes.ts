@@ -99,6 +99,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       ? await writer.run<ReturnType<typeof store.updateSession>>({ type: 'updateSession', id, input })
       : store.updateSession(id, input);
     if (input.permissionMode === 'full') agent.gate.allowPendingForFullAccess(id);
+    if (input.agentKeepAlive !== undefined) agent.setAgentKeepAlive(id, input.agentKeepAlive);
     if (input.title !== undefined) {
       // 手动改名（title_auto 已置 0）写入时间线并广播，异步自动总结此后不得覆盖。
       const event = { sessionId: id, title: updated.title };

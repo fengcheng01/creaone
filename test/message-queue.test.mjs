@@ -75,6 +75,26 @@ async function fixture(t) {
   };
 }
 
+test('持久队列记录入队时间，并在执行轮的诊断中报告排队等待和发送至首 Token', async t => {
+  const f = await fixture(t);
+  await f.api(f.path + '/messages', { content: '等待' });
+  const queued = await f.add('排队后的任务');
+  assert.match(queued.items[0].queuedAt, /^\d{4}-\d{2}-\d{2}T/u);
+  await delay(80);
+  f.release();
+  let telemetry;
+  await until(async () => {
+    const events = await f.api(f.path + '/events');
+    telemetry = events.flatMap(event => event.type === 'turn_completed'
+      && event.payload.stats?.lastTurnTelemetry?.queueWaitMs >= 60
+      ? [event.payload.stats.lastTurnTelemetry] : [])[0];
+    return Boolean(telemetry);
+  });
+  assert.ok(telemetry.queueWaitMs >= 60, `应记录真实排队时间，实际 ${telemetry.queueWaitMs}ms`);
+  assert.ok(telemetry.firstTokenLatencyMs >= telemetry.queueWaitMs,
+    `发送至首 Token 应包含排队时间：${telemetry.firstTokenLatencyMs} < ${telemetry.queueWaitMs}`);
+});
+
 test('本轮补充仅在工具返回后接收一次，保留普通队列顺序和后续上下文', async t => {
   const { api, path, seen, requests, get, add, edit, release } = await fixture(t);
   const { turnId } = await api(path + '/messages', { content: '查看目录' });

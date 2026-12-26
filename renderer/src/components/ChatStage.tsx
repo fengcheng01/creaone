@@ -346,6 +346,8 @@ export const ChatStage: React.FC = () => {
     createSession,
     switchScene,
     switchPermissionMode,
+    savingAgentKeepAlive,
+    setAgentKeepAlive,
     sendGuidance,
     sendMessage,
     summarizeBackgroundWorkers,
@@ -1858,6 +1860,15 @@ export const ChatStage: React.FC = () => {
     : activeHarness !== "creaone-native" && selectedHarnessModelId
       ? "上下文窗口：等待引擎上报"
       : "上下文窗口：未知（尚未配置模型）";
+  const lastTelemetry = sessionStats.lastTurnTelemetry;
+  const telemetryMs = (value: number | null | undefined, fallback = "未记录") =>
+    typeof value === "number" ? `${Math.round(value)}ms` : fallback;
+  const setupBreakdown = lastTelemetry ? [
+    lastTelemetry.skillMatchMs !== undefined ? `技能匹配 ${telemetryMs(lastTelemetry.skillMatchMs)}` : null,
+    lastTelemetry.memoryQueryMs !== undefined ? `记忆查询 ${telemetryMs(lastTelemetry.memoryQueryMs)}` : null,
+    lastTelemetry.toolBuildMs !== undefined ? `工具构建 ${telemetryMs(lastTelemetry.toolBuildMs)}` : null,
+    lastTelemetry.contextAssemblyMs !== undefined ? `上下文拼接 ${telemetryMs(lastTelemetry.contextAssemblyMs)}` : null,
+  ].filter((part): part is string => part !== null) : [];
   const telemetryDetailTooltip = [
     hasValidContextWindow
       ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextBudget.toLocaleString()} tokens (${percentLabel})`
@@ -1865,16 +1876,30 @@ export const ChatStage: React.FC = () => {
     `会话累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
       cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：未知（引擎未上报）"
     } · 会话累计输出：${sessionStats.outputTokens.toLocaleString()}（累计值不等同于单次上下文或实际计费）`,
-    ...(sessionStats.lastTurnTelemetry ? [
-      `最近一轮：${sessionStats.lastTurnTelemetry.taskTier} · 耗时 ${Math.round(sessionStats.lastTurnTelemetry.totalElapsedMs)}ms` +
-        `（准备 ${sessionStats.lastTurnTelemetry.setupMs}ms / 工具 ${sessionStats.lastTurnTelemetry.toolDurationMs}ms / 审批等待 ${sessionStats.lastTurnTelemetry.approvalWaitMs}ms / 验证 ${sessionStats.lastTurnTelemetry.validationMs}ms）`,
-      `最近一轮调用：模型 ${sessionStats.lastTurnTelemetry.modelRequests} 次 · 工具 ${sessionStats.lastTurnTelemetry.toolCalls} 次` +
-        `（失败 ${sessionStats.lastTurnTelemetry.toolFailures} / 重试 ${sessionStats.lastTurnTelemetry.retries} / 干预 ${sessionStats.lastTurnTelemetry.progressInterventions}）`,
-      `最近一轮 Token：输入 ${sessionStats.lastTurnTelemetry.tokens.inputTokens.toLocaleString()}` +
-        ` · 缓存 ${sessionStats.lastTurnTelemetry.tokens.cachedInputTokens.toLocaleString()}` +
-        ` · 输出 ${sessionStats.lastTurnTelemetry.tokens.outputTokens.toLocaleString()}` +
-        ` · 推理 ${sessionStats.lastTurnTelemetry.tokens.reasoningTokens !== null ? sessionStats.lastTurnTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
-        `（末次上下文 ${sessionStats.lastTurnTelemetry.tokens.lastContextTokens.toLocaleString()}）`
+    ...(lastTelemetry ? [
+      `最近一轮：${lastTelemetry.taskTier} · 耗时 ${Math.round(lastTelemetry.totalElapsedMs)}ms` +
+        `（排队 ${telemetryMs(lastTelemetry.queueWaitMs)} / 准备 ${telemetryMs(lastTelemetry.setupMs)}` +
+        `${setupBreakdown.length ? `（${setupBreakdown.join(" / ")}）` : ""}` +
+        ` / 名额等待 ${telemetryMs(lastTelemetry.providerWaitMs)}）`,
+      `工具执行 ${telemetryMs(lastTelemetry.toolDurationMs)} · 审批等待 ${telemetryMs(lastTelemetry.approvalWaitMs)}` +
+        ` · 验证 ${telemetryMs(lastTelemetry.validationMs)}`,
+      `最近一轮从发送至首 Token：${
+        lastTelemetry.firstTokenLatencyMs === null
+          ? "未观察到有效输出"
+          : lastTelemetry.firstTokenLatencyMs === undefined
+            ? "未记录"
+          : telemetryMs(lastTelemetry.firstTokenLatencyMs)
+      } · 模型请求首字等待：${
+        lastTelemetry.ttftMs === null ? "未知" : telemetryMs(lastTelemetry.ttftMs)
+      }`,
+      `最近一轮调用：模型 ${lastTelemetry.modelRequestsReported === false ? "未报告" : `${lastTelemetry.modelRequests} 次`}` +
+        ` · 工具 ${lastTelemetry.toolCalls} 次` +
+        `（失败 ${lastTelemetry.toolFailures} / 重试 ${lastTelemetry.retries} / 干预 ${lastTelemetry.progressInterventions}）`,
+      `最近一轮 Token：输入 ${lastTelemetry.tokens.inputTokens.toLocaleString()}` +
+        ` · 缓存 ${lastTelemetry.tokens.cachedInputTokens.toLocaleString()}` +
+        ` · 输出 ${lastTelemetry.tokens.outputTokens.toLocaleString()}` +
+        ` · 推理 ${lastTelemetry.tokens.reasoningTokens !== null ? lastTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
+        `（末次上下文 ${lastTelemetry.tokens.lastContextTokens.toLocaleString()}）`
     ] : []),
     usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务用量，旧会话仅估算已加载记录。" : "",
     contextEstimated ? "上下文用量或窗口为估算值，可能不含引擎内部记录" : "",
@@ -3982,6 +4007,27 @@ export const ChatStage: React.FC = () => {
                             })}
                           </div>
                         </div>
+
+                        {activeHarness === "codex" && activeSession && (
+                          <div className="policy-hub-section">
+                            <div className="policy-hub-label">
+                              <span>Codex 连接</span>
+                              <span className="policy-hub-safe-note">仅影响资源回收</span>
+                            </div>
+                            <label className="policy-hub-toggle">
+                              <input
+                                type="checkbox"
+                                checked={activeSession.agentKeepAlive === true}
+                                disabled={savingAgentKeepAlive}
+                                onChange={(event) => void setAgentKeepAlive(event.currentTarget.checked)}
+                              />
+                              <span>保持当前会话连接常驻</span>
+                            </label>
+                            <p className="policy-hub-note">
+                              关闭后空闲约 5 分钟自动回收；发送下一条消息会按原线程恢复，不猜测会话、不扩大权限。
+                            </p>
+                          </div>
+                        )}
 
                         <div className="policy-hub-section">
                           <div className="policy-hub-label">

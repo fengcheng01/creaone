@@ -3937,6 +3937,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [activeSessionId, pushToast]);
 
+  const agentKeepAliveInFlight = useRef(new Set<string>());
+  const [agentKeepAliveSaves, setAgentKeepAliveSaves] = useState<string[]>([]);
+  const setAgentKeepAlive = useCallback(async (keepAlive: boolean) => {
+    const id = activeSessionId;
+    if (!id || agentKeepAliveInFlight.current.has(id)) return;
+    agentKeepAliveInFlight.current.add(id);
+    setAgentKeepAliveSaves((prev) => [...prev, id]);
+    try {
+      const updated = await apiClient.updateSession(id, { agentKeepAlive: keepAlive });
+      setSessions((prev) => prev.map((session) => session.id === id
+        ? { ...session, agentKeepAlive: updated.agentKeepAlive === true } : session));
+    } catch (error) {
+      if (activeSessionIdRef.current === id) {
+        pushToast(error instanceof Error ? error.message : "保存外部 Agent 常驻设置失败", "error");
+      }
+    } finally {
+      agentKeepAliveInFlight.current.delete(id);
+      setAgentKeepAliveSaves((prev) => prev.filter((item) => item !== id));
+    }
+  }, [activeSessionId, pushToast]);
+
   /** 切换当前会话权限模式并持久化（按会话生效，绝不污染全局默认） */
   const permissionSaves = useRef(new Set<string>());
   const switchPermissionMode = useCallback(
@@ -7670,6 +7691,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     switchPermissionMode,
     savingWorkBrowserPreference: activeSessionId !== null && browserPreferenceSaves.includes(activeSessionId),
     setWorkBrowserPreference,
+    savingAgentKeepAlive: activeSessionId !== null && agentKeepAliveSaves.includes(activeSessionId),
+    setAgentKeepAlive,
 
     chatEntries,
     sourceTask: sourceTask?.sessionId === activeSessionId ? sourceTask : null,

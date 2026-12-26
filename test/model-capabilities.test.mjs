@@ -452,10 +452,15 @@ test('提示词润色与会话标题共用同一精确辅助模型入口，非�
     publish: () => {},
   });
   const session = store.createSession({ workspaceId: 'personal', permissionMode: 'standard' });
-  title.schedule(session.id, { prompt: '请帮我验证全局辅助模型路由' });
+  const deterministicSession = store.createSession({ workspaceId: 'personal', permissionMode: 'standard' });
+  title.schedule(session.id, {
+    prompt: '请基于当前发布的多个模块，分析并验证全局辅助模型路由在迁移后的行为、兼容边界与异常恢复',
+  });
+  title.schedule(deterministicSession.id, { prompt: '修复登录页按钮遮挡' });
   await title.waitIdle();
   assert.deepEqual(connected, [{ providerId: chosen.id, modelId: 'chosen-b' }]);
   assert.equal(store.session(session.id).title, '精确辅助模型标题');
+  assert.match(store.session(deterministicSession.id).title, /修复登录页按钮遮挡/u);
 
   // 删除所选模型后标题任务使用本地降级，不跨供应商或换用列表首位。
   saveProvider(store, 'chosen', ['chosen-a'], undefined, chosen.id);

@@ -141,6 +141,50 @@ test('ExternalMeter 整轮平均包含工具等待，模型请求速度不包含
   }
 });
 
+test('ExternalMeter 将排队、模型名额、工具和审批等待写入同一轮诊断', () => {
+  const meter = new ExternalMeter({ queueWaitMs: 400, taskTier: 'light' });
+  meter.markSetup();
+  meter.providerWait(35);
+  meter.approvalWait(80);
+  meter.metric({ type: 'start', requestId: 'r', source: 'adapter', at: performance.now() });
+  meter.tool('c1');
+  meter.toolDone('c1', 120, false, true);
+  meter.markOutput();
+  const stats = meter.snapshot({
+    rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
+    lastContextTokens: 0, contextWindow: 0, tokensPerSec: 0, cacheHitRate: 0,
+  }, 'model', true);
+  const telemetry = stats.lastTurnTelemetry;
+  assert.equal(telemetry.taskTier, 'light');
+  assert.equal(telemetry.queueWaitMs, 400);
+  assert.equal(telemetry.providerWaitMs, 35);
+  assert.equal(telemetry.approvalWaitMs, 80);
+  assert.equal(telemetry.modelRequests, 1);
+  assert.equal(telemetry.modelRequestsReported, true);
+  assert.equal(telemetry.toolCalls, 1);
+  assert.equal(telemetry.toolFailures, 1);
+  assert.equal(telemetry.toolDurationMs, 120);
+  assert.equal(telemetry.validationMs, 120);
+  assert.ok(telemetry.firstTokenLatencyMs >= 400);
+});
+
+test('ExternalMeter 的准备时间不重复计入模型名额等待，并如实标记未报告的模型请求', async () => {
+  const startedAt = performance.now();
+  const meter = new ExternalMeter({ startedAt, taskTier: 'light' });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  meter.providerWait(20);
+  meter.markSetup();
+  const stats = meter.snapshot({
+    rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
+    lastContextTokens: 0, contextWindow: 0, tokensPerSec: 0, cacheHitRate: 0,
+  }, 'model', false);
+  const telemetry = stats.lastTurnTelemetry;
+  assert.ok(telemetry.setupMs + telemetry.providerWaitMs <= telemetry.totalElapsedMs + 2,
+    `准备与名额等待应互斥：${telemetry.setupMs}+${telemetry.providerWaitMs} > ${telemetry.totalElapsedMs}`);
+  assert.equal(telemetry.modelRequests, 0);
+  assert.equal(telemetry.modelRequestsReported, false);
+});
+
 test('切换引擎时不把旧引擎的模型 TPS/TTFT 显示到新上下文，切回后可恢复', () => {
   const base = {
     rounds: 1, steps: 1, inputTokens: 10, outputTokens: 20, cachedInputTokens: 0, totalTokens: 30,

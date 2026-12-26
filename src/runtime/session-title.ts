@@ -1,7 +1,7 @@
 /**
  * 跨引擎统一的会话标题自动总结服务。
  * 触发条件：仅当会话标题仍处于「自动总结」状态（title_auto=1）时触发；写入前经 assignTitle CAS（AND title_auto=1）
- * 保证与用户手动改名并发时不覆盖。生成策略：优先模型异步生成简短中文标题（12s 超时 + 运行时关闭信号联动中止），
+ * 保证与用户手动改名并发时不覆盖。生成策略：短单行需求确定性提炼；其余异步调用模型（6s 超时 + 关闭信号联动中止），
  * 无内置模型供应商、模型返回空串或调用异常（非关闭中止）时降级为从首条需求提炼，严禁回退为「新会话」。
  * 生成成功后写入 events 表并广播 session_title_updated SSE 实时更新。
  */
@@ -19,7 +19,7 @@ export const TITLE_MAX_LENGTH = 80;
 export const FALLBACK_TITLE_MAX_LENGTH = 32;
 /** 无任何需求文本时的默认语义标题（严禁回退为「新会话」） */
 export const DEFAULT_FALLBACK_TITLE = '对话记录';
-const titleGenerationTimeoutMs = 12_000;
+const titleGenerationTimeoutMs = 6_000;
 
 export interface SessionTitleSelection {
   id: string;
@@ -82,6 +82,17 @@ export function deriveFallbackSessionTitle(prompt: string, fallbackLabel: string
   return derived.length <= FALLBACK_TITLE_MAX_LENGTH ? fragment : derived.slice(0, FALLBACK_TITLE_MAX_LENGTH).join('') + '…';
 }
 
+/**
+ * 首条需求本身已经是单行、短且明确的主题时，直接本地提炼即可形成可用标题；
+ * 只有长文本、多行上下文或空正文附件才值得消耗一次辅助模型调用。
+ */
+export function shouldUseDeterministicSessionTitle(prompt: string, fallbackLabel = ''): boolean {
+  const text = String(prompt ?? '').trim();
+  if (!text) return true;
+  if (text.includes('\n') || [...text].length > FALLBACK_TITLE_MAX_LENGTH) return false;
+  return Boolean(deriveFallbackSessionTitle(text, fallbackLabel));
+}
+
 export class SessionTitleService {
   private readonly options: SessionTitleServiceOptions;
   private readonly pending = new Set<Promise<void>>();
@@ -108,10 +119,15 @@ export class SessionTitleService {
     const { store, publish, signal } = this.options;
     if (!store.isSessionTitleAuto(sessionId)) return;
     let title = '';
-    try {
-      title = sanitizeSessionTitle(await this.generate(sessionId, prompt, answer));
-    } catch {
-      if (signal?.aborted) return;
+    const deterministic = shouldUseDeterministicSessionTitle(prompt, fallbackLabel);
+    if (deterministic) {
+      title = deriveFallbackSessionTitle(prompt, fallbackLabel ?? '');
+    } else {
+      try {
+        title = sanitizeSessionTitle(await this.generate(sessionId, prompt, answer));
+      } catch {
+        if (signal?.aborted) return;
+      }
     }
     if (!title) {
       if (signal?.aborted) return;

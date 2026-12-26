@@ -96,7 +96,13 @@ test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', (
   assert.equal(extractReasoningTokens({ outputTokenDetails: { reasoningTokens: 42 } }, undefined), 42);
 
   const meter = new TurnDiagnosticsMeter('light', 'format_only', 1_000);
+  meter.recordQueueWait(200);
+  meter.recordProviderWait(70);
   meter.recordSetup(50);
+  meter.recordSkillMatch(12);
+  meter.recordMemoryQuery(18);
+  meter.recordToolBuild(22);
+  meter.recordContextAssembly(40);
   meter.recordModelRequest();
   meter.recordTool(120, true, false);
   meter.recordTool(80, true, true);
@@ -108,21 +114,74 @@ test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', (
     progressInterventions: 0,
     lastContextTokens: 1_000,
     model: { ttftMs: 250, decodeMs: 400 },
+    firstOutputAt: 1_500,
   });
   assert.equal(summary.taskTier, 'light');
   assert.equal(summary.officeIntent, 'format_only');
-  assert.equal(summary.totalElapsedMs, 1_000);
+  assert.equal(summary.queueWaitMs, 200);
+  assert.equal(summary.providerWaitMs, 70);
+  assert.equal(summary.firstTokenLatencyMs, 700);
+  assert.equal(summary.totalElapsedMs, 1_200);
   assert.equal(summary.setupMs, 50);
+  assert.equal(summary.skillMatchMs, 12);
+  assert.equal(summary.memoryQueryMs, 18);
+  assert.equal(summary.toolBuildMs, 22);
+  assert.equal(summary.contextAssemblyMs, 40);
   assert.equal(summary.approvalWaitMs, 300);
   assert.equal(summary.toolDurationMs, 200);
   assert.equal(summary.validationMs, 80);
   assert.equal(summary.modelRequests, 1);
+  assert.equal(summary.modelRequestsReported, true);
   assert.equal(summary.toolCalls, 2);
   assert.equal(summary.toolFailures, 0);
   assert.equal(summary.retries, 1);
   assert.equal(summary.tokens.reasoningTokens, null);
   assert.equal(summary.tokens.cachedInputTokens, 500);
   assert.equal(summary.tokens.lastContextTokens, 1_000);
+});
+
+test('轻量任务不暴露会启动额外 Agent 的工具，标准任务保留既有编排能力', { timeout: 15_000 }, async t => {
+  const exposedTools = [];
+  const model = new MockLanguageModelV3({
+    doStream: async options => {
+      exposedTools.push((options.tools ?? []).map(tool => tool.name ?? tool.function?.name).filter(Boolean));
+      return { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'light' }, { type: 'text-delta', id: 'light', delta: '完成' },
+        { type: 'text-end', id: 'light' }, finishChunk('stop'),
+      ] }) };
+    },
+  });
+  const { agent, store, session, emitter } = setupAgent(t, model, 'full', 'office');
+  const unavailable = async () => { throw new Error('本用例不执行派单工具'); };
+  const orchestration = turnId => ({
+    engine: {
+      listAgents: unavailable, dispatchTask: unavailable, waitTasks: unavailable,
+      getTaskOutput: unavailable, cancelTask: unavailable, readSessionHistory: unavailable,
+      unfinishedTaskCount: () => 0,
+    },
+    context: {
+      sessionId: session.id, turnId, masterHarness: 'creaone-native', depth: 0,
+      signal: new AbortController().signal, collaborationMode: 'parallel',
+    },
+  });
+
+  const first = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '仅优化排版，不改文字' }, { orchestration: orchestration('light') });
+  assert.equal((await first)[0].type, 'turn_completed');
+
+  const standardSession = store.createSession({
+    workspaceId: session.workspaceId, scene: 'office', permissionMode: 'full',
+  });
+  const second = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(standardSession.id, { content: '给设置页新增一个字段校验并在保存后提示用户' },
+    { orchestration: orchestration('standard') });
+  assert.equal((await second)[0].type, 'turn_completed');
+
+  assert.ok(!exposedTools[0].includes('spawn_subagent'));
+  assert.ok(!exposedTools[0].includes('orchestrator_dispatch_task'));
+  assert.ok(exposedTools[0].includes('read_session_history'));
+  assert.ok(exposedTools[1].includes('spawn_subagent'));
+  assert.ok(exposedTools[1].includes('orchestrator_dispatch_task'));
 });
 
 function toolCallChunk(toolCallId, toolName, input = {}) {
