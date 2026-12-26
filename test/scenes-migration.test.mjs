@@ -8,9 +8,14 @@ import { Store } from '../src/storage/db.ts';
 
 test('旧版未改动的内置场景自动升级，用户编辑过的内置场景与自定义场景完全保留', t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-scenes-migrate-')));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
   const store = new Store(home);
-  t.after(() => store.close());
+  t.after(() => {
+    try {
+      store.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   // 模拟旧版数据库写入：未更新的旧内置条目 + 用户编辑过的 office + 缺少可选字段的自定义场景
   const legacyOverrides = [

@@ -10,13 +10,12 @@ import { formatDocxBytes, inspectDocxBytes, verifyDocxBytes } from '../src/tools
 import { formatDocx, inspectDocx, verifyDocx } from '../src/tools/office-tools.ts';
 import { buildSyntheticDocx } from './fixtures/office-fixture.mjs';
 
-function sandbox(t) {
+function sandbox() {
   const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-docx-')));
   const home = join(temp, 'data');
   const project = join(temp, '中文 项目 目录');
   mkdirSync(project, { recursive: true });
-  t.after(() => rmSync(temp, { recursive: true, force: true }));
-  return { home, project };
+  return { temp, home, project };
 }
 
 test('7 图 + 表格 + 题注 + 页眉页脚 + 分页 + 超链接 DOCX 原地保真排版与校验', async t => {
@@ -80,9 +79,15 @@ test('7 图 + 表格 + 题注 + 页眉页脚 + 分页 + 超链接 DOCX 原地保
 });
 
 test('DOCX 工具链：中文含空格路径、默认禁止覆盖原件、写前快照与路径越界拦截', async t => {
-  const { home, project } = sandbox(t);
+  const { temp, home, project } = sandbox();
   const store = new Store(home);
-  t.after(() => store.close());
+  t.after(() => {
+    try {
+      store.close();
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
   const workspace = store.createWorkspace({ name: '中文办公项目', kind: 'coding', rootPath: project });
   const session = store.createSession({ workspaceId: workspace.id, scene: 'office' });
   const snapshots = new Snapshots(store, home);

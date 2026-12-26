@@ -10,19 +10,24 @@ import { Snapshots } from '../src/storage/snapshots.ts';
 import { editPptx, exportPptx, inspectPptx, inspectSpreadsheet, updateSpreadsheet } from '../src/tools/office-tools.ts';
 import { buildSyntheticPptx, buildSyntheticXlsx } from './fixtures/office-fixture.mjs';
 
-function sandbox(t) {
+function sandbox() {
   const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pptx-xlsx-')));
   const home = join(temp, 'data');
   const project = join(temp, 'office space');
   mkdirSync(project, { recursive: true });
-  t.after(() => rmSync(temp, { recursive: true, force: true }));
-  return { home, project };
+  return { temp, home, project };
 }
 
 test('PPTX 导出、结构检查与原地保真修订（默认不覆盖原件）', async t => {
-  const { home, project } = sandbox(t);
+  const { temp, home, project } = sandbox();
   const store = new Store(home);
-  t.after(() => store.close());
+  t.after(() => {
+    try {
+      store.close();
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
   const ws = store.createWorkspace({ name: '演示项目', kind: 'coding', rootPath: project });
   const session = store.createSession({ workspaceId: ws.id, scene: 'office' });
   const snapshots = new Snapshots(store, home);
@@ -73,9 +78,15 @@ test('PPTX 导出、结构检查与原地保真修订（默认不覆盖原件）
 });
 
 test('Excel 结构检查与保留公式/合并单元格/数据校验/条件格式的增量更新', async t => {
-  const { home, project } = sandbox(t);
+  const { temp, home, project } = sandbox();
   const store = new Store(home);
-  t.after(() => store.close());
+  t.after(() => {
+    try {
+      store.close();
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
   const ws = store.createWorkspace({ name: '表格项目', kind: 'coding', rootPath: project });
   const session = store.createSession({ workspaceId: ws.id, scene: 'office' });
   const snapshots = new Snapshots(store, home);
@@ -131,9 +142,15 @@ test('Excel 结构检查与保留公式/合并单元格/数据校验/条件格�
 });
 
 test('P1-4 Excel 修改数据后重算 SUM、清除不支持公式过期缓存并拦截复杂图表/透视表静默丢失', async t => {
-  const { home, project } = sandbox(t);
+  const { temp, home, project } = sandbox();
   const store = new Store(home);
-  t.after(() => store.close());
+  t.after(() => {
+    try {
+      store.close();
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
   const ws = store.createWorkspace({ name: '公式与复杂表项目', kind: 'coding', rootPath: project });
   const session = store.createSession({ workspaceId: ws.id, scene: 'office' });
   const snapshots = new Snapshots(store, home);
@@ -194,9 +211,15 @@ test('P1-4 Excel 修改数据后重算 SUM、清除不支持公式过期缓存�
 });
 
 test('Excel 公式边界回归：空单元格单引用聚合、共享公式清缓存与极小数精度不截断', async t => {
-  const { home, project } = sandbox(t);
+  const { temp, home, project } = sandbox();
   const store = new Store(home);
-  t.after(() => store.close());
+  t.after(() => {
+    try {
+      store.close();
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
   const ws = store.createWorkspace({ name: '公式边界项目', kind: 'coding', rootPath: project });
   const session = store.createSession({ workspaceId: ws.id, scene: 'office' });
   const snapshots = new Snapshots(store, home);
