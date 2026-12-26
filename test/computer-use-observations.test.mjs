@@ -156,11 +156,9 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('click_point', undefined), 'impactful');
   assert.equal(classifyDesktopAction('scroll', 'scroll_area'), 'reversible');
 
-  // 普通未知按钮绝不按名称免审；仅宿主经应用适配显式标记 trustedNavigation=true 时可复用目标级授权，模型仍不可降级。
-  assert.equal(classifyDesktopAction('click', 'button', undefined, false), 'impactful');
-  assert.equal(classifyDesktopAction('click', 'button', undefined, true), 'reversible');
-  assert.equal(classifyDesktopAction('click', 'button', 'impactful', true), 'impactful');
-  assert.equal(classifyDesktopAction('click', 'button', 'reversible', false), 'impactful');
+  // 正式环境仅信任控件语义角色：任何按钮一律判为 impactful，模型仍不可降级。
+  assert.equal(classifyDesktopAction('click', 'button', 'reversible'), 'impactful');
+  assert.equal(classifyDesktopAction('click', 'link'), 'impactful');
 });
 
 test('视觉工具只在 m3 阶段进入工具清单，敏感应用始终拒绝绑定', () => {

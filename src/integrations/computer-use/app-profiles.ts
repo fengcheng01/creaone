@@ -78,29 +78,3 @@ export function inspectDesktopProfile(
 
   return { profile: 'generic', semanticCoverage: 'normal' };
 }
-
-/**
- * 经人工源码审查的应用适配无副作用导航判定：
- * 仅对静态登记的受信任应用与窗口约束下的精确导航控件返回 true，
- * 禁止配置化、禁止模型动态放宽，也不按普通未知按钮的名称免审。
- */
-export function isTrustedAppNavigation(
-  target: { appId: string; appName: string; title?: string },
-  element: { role: string; name?: string },
-): boolean {
-  if (element.role !== 'button') return false;
-  const appId = target.appId.trim().toLowerCase();
-  const baseAppId = appId.split(/[\\/]/u).pop() ?? appId;
-  const title = target.title?.trim() ?? '';
-  const name = element.name?.trim() ?? '';
-
-  // 1) macOS 隔离测试应用 DesktopTest.app：经源码核实仅在「表单页 / 详情页」之间切换本地视图状态。
-  if (appId === 'com.creaone.desktoptest' && name === '切换页面') {
-    return true;
-  }
-  // 2) Windows 隔离测试应用（test-app.ps1）：必须同时匹配 PowerShell 宿主进程与精确窗口标题 DesktopTest。
-  if ((baseAppId === 'powershell.exe' || baseAppId === 'pwsh.exe') && title === 'DesktopTest' && name === '切换页面') {
-    return true;
-  }
-  return false;
-}

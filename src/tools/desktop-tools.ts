@@ -79,7 +79,7 @@ export function buildComputerUseGuidance(state: ComputerUseGuidanceState): strin
   if (state.tools.length === 0) return '';
   const extras: string[] = [];
   if (state.stage === 'm2') {
-    extras.push('当前为 M2 阶段：可将勾选、填写、切换页面等低风险可逆动作合并进单次 desktop_act({ steps: [...], observeAfter: true }) 微批执行，减少往返。');
+    extras.push('当前为 M2 阶段：可将勾选、填写、切换标签页等可信语义可逆动作合并进单次 desktop_act({ steps: [...], observeAfter: true }) 微批执行，减少往返。');
   } else if (state.stage === 'm3') {
     extras.push('当前为 M3 阶段：语义信息足够时不要截图；真实键鼠（mode: "drive" / coordinate）仅在后台语义动作无法操作自绘控件时按需升级。');
   }
@@ -121,10 +121,10 @@ export function desktopToolSpecs(manager: DesktopControlManager): DesktopToolSpe
     + '结果带 completeness：只有应用明确给出总量并确认读到末尾才是 complete；不是 complete 时必须按已读范围汇报，不能声称取到了全量。';
   const actDesc = '对已授权窗口执行结构化后台语义动作并返回回执 receipt.state：not_dispatched 没有发出，修正后可重试；'
     + 'dispatched 已发出但效果待观察；verified 后置条件已核对成立；unknown 结果无法确认，不要重复，先重新 desktop_observe 确认，未生效再传 retry: true。'
-    + '勾选框、开关、标签页、树节点等可信控件语义，或已适配应用明确识别的无副作用导航在已授权 act 范围内直接执行；保存、提交、删除及普通未知按钮每次都需要用户单独确认。'
+    + '勾选框、开关、输入框、标签页、树节点等可信语义控件在已授权 act 范围内直接执行；按钮、链接等均需用户单独确认。'
     + (allowDrive ? '按键与坐标点击需要真实键鼠模式并单独确认。' : '当前阶段仅支持后台语义动作。')
     + (allowBatch
-      ? '可将多个低风险可逆动作（如勾选、改标题、切换页面）合并进单次 steps 微批（2–4 步）减少往返，保存等有后果动作须单独一步执行。'
+      ? '可将多个可信语义可逆动作（如勾选、填写字段、切换标签页）合并进单次 steps 微批（2–4 步）减少往返，按钮、链接等须单独一步执行。'
       : '当前阶段每次执行单步 action。')
     + '动作后原观察失效，建议传 observeAfter: true 或 waitFor 一次获取最新状态，避免额外 observe 往返。';
   const specs = {

@@ -621,15 +621,15 @@ export function isComputerUseTool(name: string): name is ComputerUseToolName {
 }
 
 /**
- * 宿主判定的动作风险：仅信任控件语义角色或经审查的应用适配明确标记的无副作用导航（trustedNavigation）。
- * 绝不根据普通未知按钮的显示名称决定是否免审；模型只能声明 impactful 提高风险，不能降级。
+ * 宿主判定的动作风险：仅信任控件语义角色（DESKTOP_REVERSIBLE_CLICK_ROLES），
+ * 所有普通未知按钮（无论名称或应用标识）一律判为 impactful 并强制独立审批。
+ * 模型只能声明 impactful 提高风险，绝不能降级。
  */
 export function classifyDesktopAction(
   kind: DesktopActionKind, role: string | undefined, declared?: DesktopActionRisk,
-  trustedNavigation = false,
 ): DesktopActionRisk {
   const host = kind === 'click'
-    ? (role !== undefined && (DESKTOP_REVERSIBLE_CLICK_ROLES.has(role) || trustedNavigation) ? 'reversible' : 'impactful')
+    ? (role !== undefined && DESKTOP_REVERSIBLE_CLICK_ROLES.has(role) ? 'reversible' : 'impactful')
     : kind === 'press' || kind === 'click_point' ? 'impactful' : 'reversible';
   return host === 'impactful' || declared === 'impactful' ? 'impactful' : 'reversible';
 }

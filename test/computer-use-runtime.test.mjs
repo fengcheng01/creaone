@@ -442,11 +442,8 @@ test('统一实时提示与自然语言无工具名任务：不额外调用模�
 test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M2 开放微批/delta/分页并显著收敛调用次数',
   { timeout: 60000 }, async t => {
     const apps = sampleDesktop();
-    apps[0].appId = 'com.creaone.desktoptest';
-    apps[0].appName = 'DesktopTest';
-    apps[0].windows[0].title = '测试文稿 - DesktopTest';
     apps[0].windows[0].elements.push(
-      { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+      { path: [9], role: 'tab', name: '详情页', enabled: true, actions: ['press', 'click'] },
     );
     const { bridge } = countedBridge({ apps });
     const capturedTools = {};
@@ -474,7 +471,7 @@ test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M
               steps: [
                 { actionId: 'c1', kind: 'click', elementId: obs.elements.find(e => e.name === '自动保存').elementId, purpose: '勾选自动保存' },
                 { actionId: 'c2', kind: 'set_value', elementId: obs.elements.find(e => e.name === '标题').elementId, value: '界面联调', purpose: '修改标题' },
-                { actionId: 'c3', kind: 'click', elementId: obs.elements.find(e => e.name === '切换页面').elementId, purpose: '切换页面' },
+                { actionId: 'c3', kind: 'click', elementId: obs.elements.find(e => e.name === '详情页').elementId, purpose: '切换详情页' },
               ],
             }]);
             break;

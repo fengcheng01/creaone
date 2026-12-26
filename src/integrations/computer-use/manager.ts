@@ -23,7 +23,7 @@ import type { PermissionGate } from '../../runtime/permission-gate.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
 import { desktopError, failureReasonOf, rpcRefused, translateRpcError } from './errors.ts';
-import { inspectDesktopProfile, isTrustedAppNavigation } from './app-profiles.ts';
+import { inspectDesktopProfile } from './app-profiles.ts';
 import { DesktopFrameStore } from './frame-handles.ts';
 import type { StoredFrame } from './frame-handles.ts';
 import { annotatePngWithSom, buildSomMarks } from './som.ts';
@@ -1568,9 +1568,8 @@ export class DesktopControlManager {
         throw desktopError('sensitive_target', '目标坐标位于敏感控件区域，禁止自动点击');
       }
     }
-    const trustedNav = Boolean(element && isTrustedAppNavigation(binding.identity, element.info));
     return {
-      step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk, trustedNav),
+      step, element, risk: classifyDesktopAction(step.kind, element?.info.role, step.risk),
       fingerprint: actionFingerprint(element, step),
     };
   }
