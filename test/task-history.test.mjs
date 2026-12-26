@@ -495,3 +495,51 @@ test('任务历史 CSV 导出复用单次查询快照并跨多页保持顺序', 
   assert.match(lines[1], /快照导出任务 0/u);
   assert.match(lines.at(-1), /快照导出任务 449/u);
 });
+
+test('任务历史无搜索词按需回填需求摘要，与搜索模式结果一致且覆盖自由编排与空窗口', t => {
+  const store = fixture(t);
+  const session = store.createSession({ workspaceId: 'personal', title: '回填一致性' });
+  const now = Date.parse('2026-12-20T12:00:00.000Z');
+  const ago = hours => now - hours * 60 * 60 * 1000;
+
+  // 空数据库下各窗口返回空记录和真实 0 计数
+  for (const range of ['24h', '7d', '30d']) {
+    const empty = store.taskHistory(range, now);
+    assert.deepEqual(empty.counts, { all: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0 });
+    assert.deepEqual(empty.records, []);
+    assert.equal(empty.truncated, false);
+    const emptyCsv = store.taskHistoryCsv(range, now);
+    assert.equal(emptyCsv.records, 0);
+    assert.equal(emptyCsv.total, 0);
+    assert.equal(emptyCsv.csv, taskHistoryCsvHeader());
+  }
+
+  // 写入对话、旧编排与自由编排
+  appendTurn(store, session.id, 'turn-a', '关键字对话摘要 ALPHA', 'turn_completed',
+    { finishReason: 'stop' }, ago(2), usage(1200, 20, 10));
+  const wf = store.createWorkflowRun({
+    sessionId: session.id, workspaceId: 'personal', turnId: 'wf-a', mode: 'full',
+    prompt: '关键字旧编排摘要 ALPHA', status: 'planning', currentPhase: 'planning',
+    maxRounds: 1, profileSnapshot: {}
+  });
+  store.updateWorkflowRun(wf.id, { status: 'completed' });
+  store.run('UPDATE workflow_runs SET updated_at=? WHERE id=?', new Date(ago(3)).toISOString(), wf.id);
+  const dagAt = new Date(ago(4)).toISOString();
+  store.run(`INSERT INTO dag_workflow_runs(
+    id,session_id,workspace_id,turn_id,graph_id,graph_revision,graph_snapshot_json,
+    prompt,trigger_source,trigger_reason,status,state_json,error,revision,created_at,updated_at
+  ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  'dag-a', session.id, 'personal', 'dag-turn-a', 'team', 1, '{}',
+  '关键字自由编排摘要 ALPHA', 'manual', 'smoke', 'failed', '{}', '连接超时', 1, dagAt, dagAt);
+
+  const withoutQuery = store.taskHistory('24h', now);
+  const withQuery = store.taskHistory('24h', now, undefined, 'ALPHA');
+  assert.equal(withoutQuery.records.length, 3);
+  assert.deepEqual(withoutQuery.counts, { all: 3, completed: 2, failed: 1, interrupted: 0, cancelled: 0 });
+  assert.deepEqual(
+    withoutQuery.records.map(r => [r.id, r.promptExcerpt, r.status, r.issue]),
+    withQuery.records.map(r => [r.id, r.promptExcerpt, r.status, r.issue])
+  );
+  assert.equal(withoutQuery.records.find(r => r.id === 'dag-a')?.issue, 'timeout');
+  assert.equal(store.taskHistoryCsv('24h', now).csv, store.taskHistoryCsv('24h', now, 'ALPHA').csv);
+});

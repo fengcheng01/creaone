@@ -8,8 +8,10 @@ import {
   TASK_ACTIVITY_FALLBACK_POLL_MS,
   TASK_ACTIVITY_POLL_MS,
   appendTaskHistoryPage,
+  classifyTaskHistoryError,
   filterTaskActivities,
   filterTaskByStatus,
+  isAbortError,
   taskActionLabel,
   filterTaskHistory,
   filterTaskHistoryRecords,
@@ -20,9 +22,12 @@ import {
   summarizeActivity,
   taskHistoryCsv,
   taskHistoryExportName,
+  taskHistoryFilterCountState,
+  taskHistoryMatchesFilters,
   taskActivityPollInterval
 } from "../src/utils/taskActivity.ts";
-import { apiClient } from "../src/api/client.ts";
+import { TASK_HISTORY_TIMEOUT_MS, apiClient } from "../src/api/client.ts";
+import { readFileSync } from "node:fs";
 
 test("需处理按会话定位，审批优先于核对，不将手动暂停算作异常", () => {
   const rows = [
@@ -589,4 +594,73 @@ test("历史查询客户端传递异常分类筛选", async t => {
   assert.equal(url.searchParams.get("status"), "failed");
   assert.equal(url.searchParams.get("issue"), "network");
   assert.equal(url.searchParams.get("before"), "cursor-1");
+});
+
+test("历史查询与导出支持外部取消、超时中文错误转换以及默认超时边界", async t => {
+  assert.ok(TASK_HISTORY_TIMEOUT_MS >= 10_000 && TASK_HISTORY_TIMEOUT_MS <= 15_000);
+  apiClient.setConfig({ baseUrl: "http://127.0.0.1:47123", token: "timeout-token" });
+  t.after(() => apiClient.setConfig({ baseUrl: "", token: "" }));
+
+  t.mock.method(globalThis, "fetch", async (_input, init) => new Promise((_resolve, reject) => {
+    const onAbort = () => reject(init?.signal?.reason ?? new DOMException("已中止", "AbortError"));
+    if (init?.signal?.aborted) onAbort();
+    else init?.signal?.addEventListener("abort", onAbort, { once: true });
+  }));
+
+  await assert.rejects(
+    apiClient.taskHistory("24h", { timeoutMs: 30 }),
+    error => {
+      const classified = classifyTaskHistoryError(error);
+      return classified.state === "timeout" && /超时/u.test(classified.message);
+    }
+  );
+
+  await assert.rejects(
+    apiClient.exportTaskHistory("24h", { timeoutMs: 30 }),
+    error => {
+      const classified = classifyTaskHistoryError(error);
+      return classified.state === "timeout" && /导出任务历史超时/u.test(classified.message);
+    }
+  );
+
+  const controller = new AbortController();
+  const promise = apiClient.taskHistory("7d", { signal: controller.signal, timeoutMs: 5_000 });
+  controller.abort(new DOMException("切换筛选取消旧请求", "AbortError"));
+  await assert.rejects(promise, error => isAbortError(error));
+});
+
+test("任务历史筛选状态辅助函数确保未知数量绝不显示为 0", () => {
+  const sample = historyPage([historyRow("r1", 1)], { range: "24h", query: "foo", status: "all", issue: "all" });
+  assert.equal(taskHistoryMatchesFilters(sample, "24h", "foo", "all", "all"), true);
+  assert.equal(taskHistoryMatchesFilters(sample, "7d", "foo", "all", "all"), false);
+  assert.equal(taskHistoryMatchesFilters(sample, "24h", "bar", "all", "all"), false);
+  assert.equal(taskHistoryMatchesFilters(sample, "24h", "foo", "failed", "all"), false);
+  assert.equal(taskHistoryMatchesFilters(sample, "24h", "foo", "all", "timeout"), false);
+  assert.equal(taskHistoryFilterCountState(null, "loading", true), "loading");
+  assert.equal(taskHistoryFilterCountState(null, "error", true), "unavailable");
+  assert.equal(taskHistoryFilterCountState(null, "timeout", true), "unavailable");
+  assert.equal(taskHistoryFilterCountState(null, "ready", false), "unavailable");
+  assert.equal(taskHistoryFilterCountState(sample, "ready", true), "ready");
+});
+
+test("任务中心主视图挂载时触发历史加载与防竞态取消，筛选栏使用紧凑分隔样式", () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+  const component = read("../src/components/TaskCenter.tsx");
+  const css = read("../src/styles/tasks.css");
+  const controlCss = read("../src/styles/project-control.css");
+
+  assert.match(component, /const taskCenterOpen = visible \|\| mainView === "tasks";/);
+  assert.match(component, /if \(!taskCenterOpen \|\| view !== "history" \|\| !online \|\| !pageVisible\)/);
+  assert.match(component, /apiClient\.listActivity\(taskCenterOpen\)/);
+  assert.match(component, /taskActivityPollInterval\(taskCenterOpen,/);
+  assert.match(component, /historyRequestId\.current !== requestId/);
+  assert.match(component, /className="task-filter-bar"/);
+  assert.match(component, /className=\{`task-filter-chip is-\$\{key\}`\}/);
+  assert.match(component, /task-count-skeleton/);
+  assert.match(component, /className="task-retry-btn"/);
+  assert.match(css, /\.task-page-body > header/);
+  assert.match(css, /\.task-page-body > footer/);
+  assert.match(css, /\.task-filter-chip\s*\{/);
+  assert.match(css, /\.task-filter-count\s*\{/);
+  assert.match(controlCss, /\.task-page-body > \.pc-tasks/);
 });

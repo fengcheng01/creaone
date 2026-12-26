@@ -2,8 +2,59 @@ import {
   TASK_HISTORY_PAGE_SIZE, taskHistoryCsv, taskHistorySearchTerms, taskIssueLabels
 } from "../../../common/task-history.ts";
 import type {
-  MessageQueue, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
+  MessageQueue, SessionActivity, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus
 } from "../types/contract";
+
+export type TaskHistoryLoadState = "idle" | "loading" | "ready" | "error" | "timeout";
+
+/** 判断已加载的历史快照是否与当前界面筛选条件完全一致。 */
+export function taskHistoryMatchesFilters(
+  history: TaskHistory | null,
+  range: TaskHistoryRange,
+  query: string,
+  status: TaskHistoryStatus | "all",
+  issue: TaskHistoryIssue | "all"
+): history is TaskHistory {
+  return Boolean(
+    history && history.range === range && history.query === query
+    && history.status === status && history.issue === issue
+  );
+}
+
+/** 识别调用方主动取消产生的错误，便于与真实失败或超时区分。 */
+export function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "name" in error && (error as { name?: unknown }).name === "AbortError");
+}
+
+/** 将历史请求错误映射为明确的超时或失败状态及中文说明。 */
+export function classifyTaskHistoryError(error: unknown): { state: "timeout" | "error"; message: string } {
+  const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+  const status = error && typeof error === "object" && "status" in error ? (error as { status?: unknown }).status : undefined;
+  const name = error && typeof error === "object" && "name" in error ? (error as { name?: unknown }).name : undefined;
+  const rawMessage = error instanceof Error ? error.message.trim() : "";
+  const timedOut = code === 50401 || status === 408 || name === "TimeoutError" || /超时|timeout/iu.test(rawMessage);
+  if (timedOut) {
+    return {
+      state: "timeout",
+      message: rawMessage || "读取任务历史超时，请检查本地运行状态后重试"
+    };
+  }
+  return {
+    state: "error",
+    message: rawMessage || "暂时无法读取任务历史，请稍后重试"
+  };
+}
+
+/** 决定历史状态筛选项的计数呈现方式：未知数量绝不渲染为 0。 */
+export function taskHistoryFilterCountState(
+  matchingHistory: TaskHistory | null,
+  loadState: TaskHistoryLoadState,
+  online: boolean
+): "loading" | "unavailable" | "ready" {
+  if (matchingHistory) return "ready";
+  if (!online || loadState === "error" || loadState === "timeout") return "unavailable";
+  return "loading";
+}
 
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;

@@ -70,11 +70,11 @@ async function checkUI(width) {
     sidebar.click();
     await sleep(350);
     $('button[aria-label="任务中心"]').click();
-    await wait(() => $('.task-dialog[open]'), '任务中心未打开');
-    const height = $('.task-dialog').offsetHeight;
+    await wait(() => $('.task-main-view'), '任务中心未打开');
+    const height = $('.task-main-view').offsetHeight;
     $('.task-view-tabs button:last-child').click();
     await wait(() => $('.task-history-export:enabled'), '导出未就绪');
-    check(height === $('.task-dialog').offsetHeight, '切换时高度发生变化');
+    check(height === $('.task-main-view').offsetHeight, '切换时高度发生变化');
     check($('.task-trend-detail').textContent.includes('GMT'), '趋势缺少时区');
     $('.task-history-export').click();
     await wait(() => $('.task-history-export:disabled'), '未进入导出中');

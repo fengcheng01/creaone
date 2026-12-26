@@ -382,6 +382,8 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS dag_workflow_runs_session ON dag_workflow_runs(session_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS dag_workflow_runs_session_turn ON dag_workflow_runs(session_id, turn_id);
   CREATE INDEX IF NOT EXISTS dag_workflow_runs_active_status ON dag_workflow_runs(status, updated_at);
+  CREATE INDEX IF NOT EXISTS dag_workflow_runs_history_updated ON dag_workflow_runs(updated_at DESC, id DESC)
+    WHERE status IN ('completed','blocked','failed','cancelled');
   CREATE TABLE IF NOT EXISTS dag_trigger_claims (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     message_id TEXT NOT NULL,

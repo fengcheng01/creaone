@@ -154,21 +154,135 @@ export function getDagNodeBounds(nodes: readonly PositionedNode[]): DagNodeBound
   return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
 }
 
+export type DagFitOptions = {
+  stageOffset?: { x: number; y: number };
+  bottomInset?: number;
+};
+
 export function calculateDagFit(
   nodes: readonly PositionedNode[],
   viewportWidth: number,
   viewportHeight: number,
+  options: DagFitOptions = {},
 ) {
   const bounds = getDagNodeBounds(nodes);
   if (!bounds) return null;
+  const stageOffset = options.stageOffset ?? { x: 40, y: 34 };
+  // 窄/矮视口采用紧凑边距以减少无谓留白，大视口保留舒适留白。
+  const padX = viewportWidth <= 820
+    ? Math.max(24, Math.round(viewportWidth * 0.04))
+    : Math.min(96, Math.max(56, Math.round(viewportWidth * 0.07)));
+  const padY = (viewportHeight <= 420
+    ? Math.max(24, Math.round(viewportHeight * 0.08))
+    : Math.min(88, Math.max(48, Math.round(viewportHeight * 0.12)))) + (options.bottomInset ?? 0);
   const zoom = Math.min(
     1,
-    Math.max(1, viewportWidth - 96) / bounds.width,
-    Math.max(1, viewportHeight - 88) / bounds.height,
+    Math.max(1, viewportWidth - padX) / bounds.width,
+    Math.max(1, viewportHeight - padY) / bounds.height,
   );
   return {
     zoom,
-    contentCenterX: 40 + ((bounds.minX + bounds.maxX) / 2) * zoom,
-    contentCenterY: 34 + ((bounds.minY + bounds.maxY) / 2) * zoom,
+    contentCenterX: stageOffset.x + ((bounds.minX + bounds.maxX) / 2) * zoom,
+    contentCenterY: stageOffset.y + ((bounds.minY + bounds.maxY) / 2) * zoom,
+  };
+}
+
+/** 判断节点整体边界在当前平移与缩放下是否超出可见画布视口。 */
+export function isDagContentOverflowing(
+  nodes: readonly PositionedNode[],
+  viewportWidth: number,
+  viewportHeight: number,
+  pan: { x: number; y: number },
+  zoom: number,
+  stageOffset = { x: 40, y: 34 },
+): boolean {
+  const bounds = getDagNodeBounds(nodes);
+  if (!bounds || viewportWidth <= 0 || viewportHeight <= 0) return false;
+  const left = stageOffset.x + pan.x + bounds.minX * zoom;
+  const right = stageOffset.x + pan.x + bounds.maxX * zoom;
+  const top = stageOffset.y + pan.y + bounds.minY * zoom;
+  const bottom = stageOffset.y + pan.y + bounds.maxY * zoom;
+  const tolerance = 6;
+  return left < -tolerance || top < -tolerance || right > viewportWidth + tolerance || bottom > viewportHeight + tolerance;
+}
+
+export type DagMinimapProjection = {
+  width: number;
+  height: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  nodes: Array<{ id: string; x: number; y: number; width: number; height: number }>;
+  viewport: { x: number; y: number; width: number; height: number };
+};
+
+/** 计算自由流程小地图的节点矩形与当前视口高亮框坐标。 */
+export function computeDagMinimapProjection(
+  nodes: readonly IdentifiedNode[],
+  viewportWidth: number,
+  viewportHeight: number,
+  pan: { x: number; y: number },
+  zoom: number,
+  stageOffset = { x: 40, y: 34 },
+  mapWidth = 148,
+  mapHeight = 64,
+): DagMinimapProjection | null {
+  const bounds = getDagNodeBounds(nodes);
+  if (!bounds || viewportWidth <= 0 || viewportHeight <= 0 || zoom <= 0) return null;
+  const padWorld = 60;
+  const worldLeft = bounds.minX - padWorld;
+  const worldTop = bounds.minY - padWorld;
+  const worldWidth = Math.max(1, bounds.width + padWorld * 2);
+  const worldHeight = Math.max(1, bounds.height + padWorld * 2);
+  const innerPad = 6;
+  const scale = Math.min(
+    Math.max(1, mapWidth - innerPad * 2) / worldWidth,
+    Math.max(1, mapHeight - innerPad * 2) / worldHeight,
+  );
+  const drawnWidth = worldWidth * scale;
+  const drawnHeight = worldHeight * scale;
+  const offsetX = (mapWidth - drawnWidth) / 2 - worldLeft * scale;
+  const offsetY = (mapHeight - drawnHeight) / 2 - worldTop * scale;
+  const viewWorldLeft = (0 - stageOffset.x - pan.x) / zoom;
+  const viewWorldTop = (0 - stageOffset.y - pan.y) / zoom;
+  const viewWorldWidth = viewportWidth / zoom;
+  const viewWorldHeight = viewportHeight / zoom;
+  return {
+    width: mapWidth,
+    height: mapHeight,
+    scale,
+    offsetX,
+    offsetY,
+    nodes: nodes.map(node => ({
+      id: node.id,
+      x: node.x * scale + offsetX,
+      y: node.y * scale + offsetY,
+      width: Math.max(4, DAG_NODE_WIDTH * scale),
+      height: Math.max(3, DAG_NODE_HEIGHT * scale),
+    })),
+    viewport: {
+      x: viewWorldLeft * scale + offsetX,
+      y: viewWorldTop * scale + offsetY,
+      width: Math.max(8, viewWorldWidth * scale),
+      height: Math.max(6, viewWorldHeight * scale),
+    },
+  };
+}
+
+/** 将小地图上的点击坐标转换为居中该点的画布 pan 偏移量。 */
+export function dagMinimapPointToPan(
+  projection: DagMinimapProjection,
+  mapX: number,
+  mapY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  zoom: number,
+  stageOffset = { x: 40, y: 34 },
+): { x: number; y: number } {
+  const worldX = (mapX - projection.offsetX) / projection.scale;
+  const worldY = (mapY - projection.offsetY) / projection.scale;
+  return {
+    x: viewportWidth / 2 - stageOffset.x - worldX * zoom,
+    y: viewportHeight / 2 - stageOffset.y - worldY * zoom,
   };
 }

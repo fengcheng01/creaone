@@ -83,6 +83,7 @@ type TaskHistoryRow = {
   eventType: string | null;
   interrupted: number | null;
   limited: number | null;
+  sourceKind?: 'workflow' | 'dag' | 'turn';
   issue: TaskHistoryIssue | null;
 };
 
@@ -2574,10 +2575,12 @@ export class Store extends DatabaseConnection {
     const from = new Date(fromMs).toISOString();
     const generatedAt = new Date(at).toISOString();
     const searchTerms = taskHistorySearchTerms(normalizedQuery);
+    // 无搜索词时不在临时快照中全量读取并复制 4KB 正文，改在当前分页内按需回填。
+    const includePrompt = searchTerms.length > 0;
     const historyBaseColumns = [
       'id', 'sessionId', 'sessionTitle', 'workspaceName', 'turnId', 'prompt', 'status',
       'updatedAt', 'usageJson', 'workflowId', 'workflowStatus', 'round', 'message',
-      'eventType', 'interrupted', 'limited'
+      'eventType', 'interrupted', 'limited', 'sourceKind'
     ].join(', ');
     const historyColumns = historyBaseColumns + ', issue';
     const issueExpr = `CASE
@@ -2612,7 +2615,7 @@ export class Store extends DatabaseConnection {
     const historyCte = `
       WITH workflow_history AS (
         SELECT w.id AS id, w.session_id AS sessionId, s.title AS sessionTitle,
-          ws.name AS workspaceName, w.turn_id AS turnId, substr(w.prompt, 1, 4096) AS prompt,
+          ws.name AS workspaceName, w.turn_id AS turnId, ${includePrompt ? 'substr(w.prompt, 1, 4096)' : 'NULL'} AS prompt,
           CASE
             WHEN w.status='completed' THEN 'completed'
             WHEN w.status='cancelled' THEN CASE WHEN w.error_message=? THEN 'interrupted' ELSE 'cancelled' END
@@ -2620,7 +2623,8 @@ export class Store extends DatabaseConnection {
           END AS status,
           w.updated_at AS updatedAt, tu.usage_json AS usageJson,
           w.id AS workflowId, w.status AS workflowStatus, w.round AS round,
-          w.error_message AS message, NULL AS eventType, NULL AS interrupted, NULL AS limited
+          w.error_message AS message, NULL AS eventType, NULL AS interrupted, NULL AS limited,
+          'workflow' AS sourceKind
         FROM workflow_runs w
         JOIN sessions s ON s.id=w.session_id
         JOIN workspaces ws ON ws.id=s.workspace_id
@@ -2630,7 +2634,7 @@ export class Store extends DatabaseConnection {
       ),
       dag_history AS (
         SELECT d.id AS id, d.session_id AS sessionId, s.title AS sessionTitle,
-          ws.name AS workspaceName, d.turn_id AS turnId, substr(d.prompt, 1, 4096) AS prompt,
+          ws.name AS workspaceName, d.turn_id AS turnId, ${includePrompt ? 'substr(d.prompt, 1, 4096)' : 'NULL'} AS prompt,
           CASE
             WHEN d.status='completed' THEN 'completed'
             WHEN d.status='cancelled' THEN 'cancelled'
@@ -2639,7 +2643,8 @@ export class Store extends DatabaseConnection {
           d.updated_at AS updatedAt, tu.usage_json AS usageJson,
           NULL AS workflowId, NULL AS workflowStatus, NULL AS round,
           COALESCE(NULLIF(d.error,''), '自由编排 ' || d.graph_revision) AS message,
-          NULL AS eventType, NULL AS interrupted, NULL AS limited
+          NULL AS eventType, NULL AS interrupted, NULL AS limited,
+          'dag' AS sourceKind
         FROM dag_workflow_runs d
         JOIN sessions s ON s.id=d.session_id
         JOIN workspaces ws ON ws.id=s.workspace_id
@@ -2658,10 +2663,10 @@ export class Store extends DatabaseConnection {
           e.payload_json ->> '$.message' AS message, e.created_at AS updatedAt,
           tu.usage_json AS usageJson,
           (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) AS recordId,
-          (SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
+          ${includePrompt ? `(SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
             WHERE um.session_id=e.session_id AND um.type='user_message' AND json_valid(um.payload_json)
               AND json_extract(um.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
-            ORDER BY um.seq DESC LIMIT 1) AS prompt
+            ORDER BY um.seq DESC LIMIT 1)` : 'NULL'} AS prompt
         FROM events e
         JOIN sessions s ON s.id=e.session_id
         JOIN workspaces ws ON ws.id=s.workspace_id
@@ -2698,7 +2703,8 @@ export class Store extends DatabaseConnection {
             ELSE 'failed'
           END AS status,
           updatedAt, usageJson, NULL AS workflowId, NULL AS workflowStatus, NULL AS round,
-          message, eventType, interrupted, limited
+          message, eventType, interrupted, limited,
+          'turn' AS sourceKind
         FROM turn_candidates
       ),
       ${taskHistoryCte}
@@ -2746,12 +2752,55 @@ export class Store extends DatabaseConnection {
     };
   }
 
+  /** 仅为当前分页命中的记录按需回填需求摘要，避免全窗口扫描与复制大文本。 */
+  private hydrateTaskHistoryPrompts(rows: TaskHistoryRow[]) {
+    if (!rows.length) return;
+    const workflowIds = rows.filter(row => row.sourceKind === 'workflow' && row.prompt === null).map(row => row.id);
+    if (workflowIds.length) {
+      const placeholders = workflowIds.map(() => '?').join(',');
+      const found = this.all<{ id: string; prompt: string | null }>(
+        `SELECT id, substr(prompt, 1, 4096) AS prompt FROM workflow_runs WHERE id IN (${placeholders})`,
+        ...workflowIds
+      );
+      const map = new Map(found.map(item => [item.id, item.prompt]));
+      for (const row of rows) {
+        if (row.sourceKind === 'workflow' && row.prompt === null) row.prompt = map.get(row.id) ?? null;
+      }
+    }
+    const dagIds = rows.filter(row => row.sourceKind === 'dag' && row.prompt === null).map(row => row.id);
+    if (dagIds.length) {
+      const placeholders = dagIds.map(() => '?').join(',');
+      const found = this.all<{ id: string; prompt: string | null }>(
+        `SELECT id, substr(prompt, 1, 4096) AS prompt FROM dag_workflow_runs WHERE id IN (${placeholders})`,
+        ...dagIds
+      );
+      const map = new Map(found.map(item => [item.id, item.prompt]));
+      for (const row of rows) {
+        if (row.sourceKind === 'dag' && row.prompt === null) row.prompt = map.get(row.id) ?? null;
+      }
+    }
+    const turnRows = rows.filter(row => row.sourceKind === 'turn' && row.prompt === null);
+    if (turnRows.length) {
+      const lookup = this.db.prepare(`
+        SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) AS prompt
+        FROM events um
+        WHERE um.session_id=? AND um.type='user_message' AND json_valid(um.payload_json)
+          AND json_extract(um.payload_json, '$.turnId')=?
+        ORDER BY um.seq DESC LIMIT 1`);
+      for (const row of turnRows) {
+        const hit = lookup.get(row.sessionId, row.turnId) as { prompt: string | null } | undefined;
+        row.prompt = hit?.prompt ?? null;
+      }
+    }
+  }
+
   /** 在已生成的快照上读取一页记录，导出与常规分页共用同一排序和游标边界。 */
   private readTaskHistoryRows(
     snapshotTable: string,
     status: TaskHistoryStatus | 'all',
     before: TaskHistoryCursor | undefined,
-    limit: number
+    limit: number,
+    hydratePrompts = false
   ): { records: TaskHistoryRecord[]; truncated: boolean; last?: TaskHistoryRow } {
     const statusWhere = status === 'all' ? '' : 'AND status=?';
     const cursorWhere = before
@@ -2768,6 +2817,7 @@ export class Store extends DatabaseConnection {
     limit + 1);
     const truncated = rows.length > limit;
     const pageRows = rows.slice(0, limit);
+    if (hydratePrompts) this.hydrateTaskHistoryPrompts(pageRows);
     return {
       records: pageRows.map(row => this.taskHistoryRecord(row)),
       truncated,
@@ -2929,7 +2979,7 @@ export class Store extends DatabaseConnection {
       };
     });
 
-    const page = this.readTaskHistoryRows(snapshotTable, status, before, limit);
+    const page = this.readTaskHistoryRows(snapshotTable, status, before, limit, !normalizedQuery);
     const history: TaskHistory = {
       range, from, generatedAt, query: normalizedQuery, status, issue, counts,
       summary, trend, truncated: page.truncated, records: page.records
@@ -2977,7 +3027,7 @@ export class Store extends DatabaseConnection {
         let cursor: TaskHistoryCursor | undefined;
         let stopped = false;
         while (!stopped) {
-          const page = this.readTaskHistoryRows(snapshotTable, status, cursor, TASK_HISTORY_PAGE_SIZE);
+          const page = this.readTaskHistoryRows(snapshotTable, status, cursor, TASK_HISTORY_PAGE_SIZE, !normalizedQuery);
           for (const record of page.records) {
             if (records >= maxRecords) {
               stopped = true;

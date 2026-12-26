@@ -208,6 +208,34 @@ export class ApiError extends Error {
   }
 }
 
+export const TASK_HISTORY_TIMEOUT_MS = 12_000;
+export const TASK_HISTORY_EXPORT_TIMEOUT_MS = 30_000;
+
+/** 组合外部取消信号与请求超时，确保能准确区分用户取消和服务端超时。 */
+function composeAbortSignal(external?: AbortSignal, timeoutMs?: number) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) controller.abort(external.reason);
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = timeoutMs && timeoutMs > 0
+    ? setTimeout(() => {
+      timedOut = true;
+      controller.abort(new DOMException("请求超时", "TimeoutError"));
+    }, timeoutMs)
+    : undefined;
+  return {
+    signal: controller.signal,
+    isTimeout: () => timedOut,
+    dispose: () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (external) external.removeEventListener("abort", onExternalAbort);
+    }
+  };
+}
+
 export interface TaskHistoryExportResult {
   csv: string;
   records: number;
@@ -558,6 +586,9 @@ class CreaOneApiClient {
     try {
       response = await fetch(`${this.config.baseUrl}${path}`, { ...init, headers });
     } catch (err) {
+      if (init.signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : "网络请求失败";
       throw new ApiError(50001, `无法连接到本地 Runtime（${msg}）`, 0);
     }
@@ -772,41 +803,67 @@ class CreaOneApiClient {
     return this.request<SessionActivity[]>(metrics ? "/activity?metrics=1" : "/activity", { signal: AbortSignal.timeout(5000) });
   }
 
-  public taskHistory(range: TaskHistoryRange, options: {
+  public async taskHistory(range: TaskHistoryRange, options: {
     before?: string;
     query?: string;
     status?: TaskHistoryStatus | "all";
     issue?: TaskHistoryIssue | "all";
+    signal?: AbortSignal;
+    timeoutMs?: number;
   } = {}): Promise<TaskHistory> {
     const search = new URLSearchParams({ range });
     if (options.before) search.set("before", options.before);
     if (options.query) search.set("q", options.query);
     if (options.status && options.status !== "all") search.set("status", options.status);
     if (options.issue && options.issue !== "all") search.set("issue", options.issue);
-    return this.request<TaskHistory>("/activity/history?" + search.toString(), {
-      signal: AbortSignal.timeout(8000)
-    });
+    const composed = composeAbortSignal(options.signal, options.timeoutMs ?? TASK_HISTORY_TIMEOUT_MS);
+    try {
+      return await this.request<TaskHistory>("/activity/history?" + search.toString(), {
+        signal: composed.signal
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (composed.isTimeout() || (error instanceof Error && error.name === "TimeoutError")) {
+        throw new ApiError(50401, "读取任务历史超时，请检查本地运行状态后重试", 408);
+      }
+      throw error;
+    } finally {
+      composed.dispose();
+    }
   }
 
   public async exportTaskHistory(range: TaskHistoryRange, options: {
     query?: string;
     status?: TaskHistoryStatus | "all";
     issue?: TaskHistoryIssue | "all";
+    signal?: AbortSignal;
+    timeoutMs?: number;
   } = {}): Promise<TaskHistoryExportResult> {
     const search = new URLSearchParams({ range });
     if (options.query) search.set("q", options.query);
     if (options.status && options.status !== "all") search.set("status", options.status);
     if (options.issue && options.issue !== "all") search.set("issue", options.issue);
-    const { text, response } = await this.requestText("/activity/history/export?" + search.toString(), {
-      signal: AbortSignal.timeout(30000)
-    });
-    const parsedRecords = Number(response.headers.get("X-Creaone-Export-Records"));
-    return {
-      csv: text.startsWith("\uFEFF") ? text : `\uFEFF${text}`,
-      records: Number.isSafeInteger(parsedRecords) && parsedRecords >= 0 ? parsedRecords : 0,
-      truncated: response.headers.get("X-Creaone-Export-Truncated") === "1",
-      generatedAt: response.headers.get("X-Creaone-Export-Generated-At") ?? new Date().toISOString()
-    };
+    const composed = composeAbortSignal(options.signal, options.timeoutMs ?? TASK_HISTORY_EXPORT_TIMEOUT_MS);
+    try {
+      const { text, response } = await this.requestText("/activity/history/export?" + search.toString(), {
+        signal: composed.signal
+      });
+      const parsedRecords = Number(response.headers.get("X-Creaone-Export-Records"));
+      return {
+        csv: text.startsWith("\uFEFF") ? text : `\uFEFF${text}`,
+        records: Number.isSafeInteger(parsedRecords) && parsedRecords >= 0 ? parsedRecords : 0,
+        truncated: response.headers.get("X-Creaone-Export-Truncated") === "1",
+        generatedAt: response.headers.get("X-Creaone-Export-Generated-At") ?? new Date().toISOString()
+      };
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (composed.isTimeout() || (error instanceof Error && error.name === "TimeoutError")) {
+        throw new ApiError(50401, "导出任务历史超时，请缩小时间范围或筛选条件后重试", 408);
+      }
+      throw error;
+    } finally {
+      composed.dispose();
+    }
   }
 
   public editReview(sessionId: string, input: Input<"reviewEdit">): Promise<SavedReview> {

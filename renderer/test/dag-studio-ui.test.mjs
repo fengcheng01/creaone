@@ -6,11 +6,14 @@ import {
   DAG_NODE_WIDTH,
   buildDagConnectorGeometry,
   calculateDagFit,
+  computeDagMinimapProjection,
   computeDagZoomAroundPoint,
+  dagMinimapPointToPan,
   findDagNodePosition,
   findSnapConnectionTarget,
   getDagNodeBounds,
   getDagPortPosition,
+  isDagContentOverflowing,
 } from "../src/utils/dagGeometry.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -50,13 +53,51 @@ test("适应画布只按真实节点边界计算，并适配超出视口的大�
 
   const oversized = calculateDagFit([{ x: 0, y: 0 }, { x: 1400, y: 900 }], 680, 400);
   assert.ok(oversized.zoom > 0);
-  assert.ok(oversized.zoom * (1400 + DAG_NODE_WIDTH) <= 680 - 96);
-  assert.ok(oversized.zoom * (900 + DAG_NODE_HEIGHT) <= 400 - 88);
-  assert.match(source, /calculateDagFit\(nodes, viewport\.clientWidth, viewport\.clientHeight\)/);
+  assert.ok(oversized.zoom * (1400 + DAG_NODE_WIDTH) <= 680 - 24);
+  assert.ok(oversized.zoom * (900 + DAG_NODE_HEIGHT) <= 400 - 24);
+
+  // 产品研发团队在 768×488 窄窗（画布约 704px 宽）下应比旧版固定 96px 留白获得更高缩放比例
+  const teamNodes = [0, 220, 440, 660, 880, 1100, 1320].map((x, index) => ({
+    id: `n-${index}`, x, y: index === 3 ? 0 : index === 4 ? 160 : 80,
+  }));
+  const narrowFit = calculateDagFit(teamNodes, 704, 360);
+  const legacyNarrowZoom = Math.min(1, (704 - 96) / (1320 + DAG_NODE_WIDTH), (360 - 88) / (160 + DAG_NODE_HEIGHT));
+  assert.ok(narrowFit.zoom > legacyNarrowZoom, `预期窄窗 Fit 缩放 ${narrowFit.zoom} > 旧版 ${legacyNarrowZoom}`);
+  assert.match(source, /calculateDagFit\(nodes, viewport\.clientWidth, viewport\.clientHeight/);
   assert.match(source, /fitCanvas\(copy\.nodes\)/);
   assert.doesNotMatch(source, /Math\.max\(1000, \.\.\.copy\.nodes/);
   assert.match(source, /fit\.contentCenterX - viewport\.clientWidth \/ 2/);
   assert.match(source, /fit\.contentCenterY - viewport\.clientHeight \/ 2/);
+});
+
+test("放大超出视口时显示小地图并可精准跳转首尾节点，低缩放启用概览标题样式", () => {
+  const teamNodes = [
+    { id: "product", x: 0, y: 80 },
+    { id: "architect", x: 220, y: 80 },
+    { id: "delivery", x: 1320, y: 80 },
+  ];
+  const vpW = 704, vpH = 360;
+  const fit = calculateDagFit(teamNodes, vpW, vpH);
+  const fitPan = { x: -(fit.contentCenterX - vpW / 2), y: -(fit.contentCenterY - vpH / 2) };
+  assert.equal(isDagContentOverflowing(teamNodes, vpW, vpH, fitPan, fit.zoom), false);
+
+  // 放大至 57% 后首尾超出视口，小地图应启用并支持点击定位首/尾节点
+  const zoomed = 0.57;
+  const centeredPan = { x: vpW / 2 - 40 - 764 * zoomed, y: vpH / 2 - 34 - 123 * zoomed };
+  assert.equal(isDagContentOverflowing(teamNodes, vpW, vpH, centeredPan, zoomed), true);
+  const proj = computeDagMinimapProjection(teamNodes, vpW, vpH, centeredPan, zoomed);
+  assert.ok(proj);
+  const deliveryMap = proj.nodes.find(node => node.id === "delivery");
+  const panToDelivery = dagMinimapPointToPan(proj, deliveryMap.x + deliveryMap.width / 2, deliveryMap.y + deliveryMap.height / 2, vpW, vpH, zoomed);
+  const deliveryCenterScreenX = 40 + panToDelivery.x + (1320 + DAG_NODE_WIDTH / 2) * zoomed;
+  assert.ok(Math.abs(deliveryCenterScreenX - vpW / 2) < 1);
+
+  assert.match(source, /DAG_OVERVIEW_ZOOM_THRESHOLD/);
+  assert.match(source, /is-overview/);
+  assert.match(source, /dag-minimap/);
+  assert.match(source, /aria-label="真实比例"/);
+  assert.match(css, /\.dag-canvas-viewport\.is-overview \.dag-node-copy strong/);
+  assert.match(css, /\.dag-minimap\s*\{/);
 });
 
 test("返工虚线从审查节点指向返工目标", () => {
