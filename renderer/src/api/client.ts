@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPublicState } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -116,6 +116,9 @@ import type {
   SseBrowserHandoffRequiredPayload,
   SseBrowserHandoffResolvedPayload,
   SseBrowserStateUpdatedPayload,
+  SseDesktopHandoffRequiredPayload,
+  SseDesktopHandoffResolvedPayload,
+  SseDesktopStateUpdatedPayload,
   SseHeartbeatPayload,
   SseReasoningDeltaPayload,
   SseContextStatusPayload,
@@ -1198,6 +1201,44 @@ class CreaOneApiClient {
     });
   }
 
+  /* -------------------- 电脑操作 -------------------- */
+  public getComputerUse(): Promise<ComputerUseView> {
+    return this.request<ComputerUseView>("/computer-use");
+  }
+
+  public patchComputerUse(patch: ComputerUseConfigPatchInput): Promise<ComputerUseView> {
+    return this.request<ComputerUseView>("/computer-use", { method: "PATCH", body: JSON.stringify(patch) });
+  }
+
+  /** 不传 sessionId 时停止所有会话正在进行的电脑操作。 */
+  public stopComputerUse(sessionId?: string): Promise<unknown> {
+    return this.request("/computer-use/stop", { method: "POST", body: JSON.stringify(sessionId ? { sessionId } : {}) });
+  }
+
+  public clearComputerUseGrants(): Promise<ComputerUseView> {
+    return this.request<ComputerUseView>("/computer-use/clear-grants", { method: "POST", body: "{}" });
+  }
+
+  public acknowledgeComputerUseQuarantine(): Promise<{ acknowledged: boolean }> {
+    return this.request<{ acknowledged: boolean }>("/computer-use/quarantine", { method: "POST", body: "{}" });
+  }
+
+  /** 设置页自检：只验证 helper 握手、权限与应用枚举，不读取窗口内容。 */
+  public runComputerUseDiagnostics(): Promise<ComputerUseDiagnostics> {
+    return this.request<ComputerUseDiagnostics>("/computer-use/diagnostics", { method: "POST", body: "{}" });
+  }
+
+  public getDesktopState(sessionId: string, signal?: AbortSignal): Promise<DesktopPublicState> {
+    return this.request<DesktopPublicState>(`/computer-use/sessions/${encodeURIComponent(sessionId)}`, { signal });
+  }
+
+  public resolveDesktopHandoff(sessionId: string, action: "resume" | "cancel"): Promise<DesktopPublicState> {
+    return this.request<DesktopPublicState>(`/computer-use/sessions/${encodeURIComponent(sessionId)}/handoff`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+  }
+
   public clearUtilityModel(): Promise<UtilityModelState> {
     return this.request<UtilityModelState>("/models/utility", { method: "DELETE" });
   }
@@ -1938,6 +1979,9 @@ class CreaOneApiClient {
       onBrowserStateUpdated?: (p: SseBrowserStateUpdatedPayload) => void;
       onBrowserHandoffRequired?: (p: SseBrowserHandoffRequiredPayload) => void;
       onBrowserHandoffResolved?: (p: SseBrowserHandoffResolvedPayload) => void;
+      onDesktopStateUpdated?: (p: SseDesktopStateUpdatedPayload) => void;
+      onDesktopHandoffRequired?: (p: SseDesktopHandoffRequiredPayload) => void;
+      onDesktopHandoffResolved?: (p: SseDesktopHandoffResolvedPayload) => void;
       onTaskDispatched?: (p: TaskDispatchedPayload) => void;
       onTaskProgress?: (p: TaskProgressPayload) => void;
       onTaskCompleted?: (p: TaskCompletedPayload) => void;
@@ -2003,6 +2047,9 @@ class CreaOneApiClient {
     bind("browser_state_updated", handlers.onBrowserStateUpdated);
     bind("browser_handoff_required", handlers.onBrowserHandoffRequired);
     bind("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
+    bind("desktop_state_updated", handlers.onDesktopStateUpdated);
+    bind("desktop_handoff_required", handlers.onDesktopHandoffRequired);
+    bind("desktop_handoff_resolved", handlers.onDesktopHandoffResolved);
     bind("task_dispatched", handlers.onTaskDispatched);
     bind("task_progress", handlers.onTaskProgress);
     bind("task_completed", handlers.onTaskCompleted);

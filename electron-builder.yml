@@ -22,6 +22,12 @@ files:
   # 不打包 Claude Code SDK 附带的平台运行时（各平台约 360 MB）：内置适配器始终使用本机安装的
   # claude 命令（未安装时可在设置里一键安装），SDK 通过 pathToClaudeCodeExecutable 指向它。
   - "!node_modules/@anthropic-ai/claude-agent-sdk-*/**"
+  # 电脑操作原生 helper 不能放在 asar 里（无法直接执行），经 extraResources 进入 Resources/desktop-helper。
+  - "!electron/dist/desktop-helper/**"
+# helper 可执行文件与清单放在 asar 之外；宿主启动前按清单核验 SHA256、版本、协议、平台与架构。
+extraResources:
+  - from: electron/dist/desktop-helper
+    to: desktop-helper
 asarUnpack:
   - electron/dist/src/storage/artifact-reader.dll
   - electron/dist/src/storage/artifact-reader.dylib

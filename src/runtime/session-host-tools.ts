@@ -19,6 +19,11 @@ import {
   exportSpreadsheet, exportWord, officeInputs, readDocument, readSpreadsheet,
 } from '../tools/office-tools.ts';
 import type { BrowserManager } from './browser-manager.ts';
+import type { DesktopControlManager, DesktopScope } from '../integrations/computer-use/manager.ts';
+import { isDesktopError } from '../integrations/computer-use/errors.ts';
+import { desktopToolSpecs } from '../tools/desktop-tools.ts';
+import type { DesktopToolSpec } from '../tools/desktop-tools.ts';
+import type { ComputerUseToolName } from '../../common/computer-use.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
 import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
@@ -27,11 +32,15 @@ type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'maste
   signal: AbortSignal;
 };
 
+export type SessionHostToolContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+
 export type SessionHostTool = {
   name: string;
   description: string;
   schema: z.ZodType;
   run(input: unknown): Promise<unknown>;
+  /** 结果进入 MCP 通道前的内容投影；缺省为一段 JSON 文本（如按授权把截图句柄投影为标准图片内容）。 */
+  content?(result: unknown): Promise<SessionHostToolContent[]>;
 };
 
 type Risk = 'L1' | 'L2' | 'L3';
@@ -45,6 +54,22 @@ function hostTool<I extends object>(
   return { name, description, schema, run: input => run(schema.parse(input)) };
 }
 
+const projectionDeniedNotice = '截图未投影：未获得向外部 Agent 发送图像的授权，或句柄已失效、目标已变化';
+
+/** 审计记录里对动作回执的一句话概括；不含窗口内容、输入正文、选项内容或坐标。 */
+function desktopReceiptStatus(name: string, result: unknown): { ok: boolean; status: string } {
+  if (name !== 'desktop_act') return { ok: true, status: '' };
+  const receipts = (result as { receipts?: Array<{ state?: string }> } | null)?.receipts ?? [];
+  if (!receipts.length) return { ok: true, status: '' };
+  if (receipts.some(receipt => receipt.state === 'unknown')) return { ok: false, status: '结果待确认' };
+  const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
+  return {
+    ok: sent > 0,
+    status: sent === 0 ? '未发出' : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出`
+      : '已发出，界面效果待核对',
+  };
+}
+
 /**
  * 把 CreaOne 会话拥有的办公导出与工作浏览器能力挂到当前外部 Master 的 MCP 通道。
  * 工具仍使用原会话的 turn、插件开关、文件快照和审批入口，外部引擎不能绕过现有边界。
@@ -56,6 +81,7 @@ export class SessionHostTools {
   private readonly browser: BrowserManager;
   private readonly mcp?: McpManager;
   private readonly fastsh?: FastshRuntime;
+  private readonly desktop?: DesktopControlManager;
   private readonly gate: PermissionGate;
   private readonly publish: Publish;
   /** 同轮次被拒操作登记处；与主 Agent、Worker 的审批共用同一份拒绝事实。 */
@@ -75,6 +101,7 @@ export class SessionHostTools {
     publish: Publish;
     denials?: OperationDenials;
     platform?: NodeJS.Platform;
+    desktop?: DesktopControlManager;
   }) {
     this.store = options.store;
     this.writer = options.writer;
@@ -87,6 +114,7 @@ export class SessionHostTools {
     this.gate = options.gate;
     this.publish = options.publish;
     this.denials = options.denials;
+    this.desktop = options.desktop;
   }
 
   /**
@@ -219,6 +247,72 @@ export class SessionHostTools {
     });
   }
 
+  /**
+   * 电脑操作工具与内置 Agent 共用同一份定义和 DesktopControlManager：授权、租约、审批与回执都由 Manager 完成，
+   * 这里只补外部 Master 通道的同轮拒绝核对、轮次有效性核对与不含窗口内容的审计记录。
+   */
+  private desktopTool<I extends object>(
+    name: ComputerUseToolName,
+    spec: DesktopToolSpec<I>,
+    context: HostToolContext & { stillActive?: () => boolean },
+  ): SessionHostTool {
+    const desktop = this.desktop!;
+    const scope: DesktopScope = {
+      sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
+      applicant: 'user_turn', channel: 'external', active: () => context.stillActive?.() ?? !context.signal.aborted,
+    };
+    const tool = hostTool(name, spec.description, spec.schema, async input => {
+      const started = Date.now();
+      const record = (ok: boolean, status: string) => {
+        const event = {
+          sessionId: context.sessionId, turnId: context.turnId,
+          callId: 'creaone-computer-use:' + randomUUID(), toolName: 'creaone_computer_use_trace',
+          ok, summary: status ? name + ' · ' + status : name, output: null, durationMs: Date.now() - started,
+        };
+        // 来源由实际收到调用的宿主记录；不复制窗口内容、输入正文、选项内容、坐标或截图。
+        try {
+          const eventId = this.appendToolEvent(context.sessionId, 'tool_result', event, context.turnId);
+          this.publish('tool_result', event, undefined, eventId);
+        } catch { /* 审计记录失败不得改变宿主工具已经得到的执行结果。 */ }
+      };
+      try {
+        if (!scope.active()) throw new ApiError(40301, '当前轮次授权已失效');
+        const result = await spec.run(input, scope);
+        const { ok, status } = desktopReceiptStatus(name, result);
+        record(ok, status);
+        return result;
+      } catch (error) {
+        record(false, '未完成');
+        throw error;
+      }
+    });
+    if (name !== 'desktop_screenshot') return tool;
+    return {
+      ...tool,
+      // 只有用户单独授权「向外部 Agent 返回图像」时才把截图作为标准 MCP 图片内容发送；
+      // 未授权、句柄失效或目标已变化时只返回结构化说明，不重新抓屏。
+      content: async (result: unknown) => {
+        const screenshotId = (result as { screenshotId?: string } | null)?.screenshotId;
+        if (!screenshotId) return [{ type: 'text', text: JSON.stringify(result) }];
+        try {
+          const frame = desktop.projectFrame(scope, screenshotId, 'external');
+          return [
+            { type: 'text' as const, text: JSON.stringify(result) },
+            { type: 'image' as const, data: frame.bytes.toString('base64'), mimeType: frame.mimeType },
+          ];
+        } catch (error) {
+          if (!isDesktopError(error)) throw error;
+          return [{ type: 'text', text: JSON.stringify({ ...(result as object | null), projection: 'none', notice: projectionDeniedNotice }) }];
+        }
+      },
+    };
+  }
+
+  /** 令牌撤销即本轮桌面授权结束：冻结旧租约并取消待执行动作；helper 确认前保持停机屏障。 */
+  releaseDesktopTurn(context: Pick<HostToolContext, 'sessionId' | 'turnId'>) {
+    void this.desktop?.settleTurn(context.sessionId, context.turnId);
+  }
+
   /** 按 Host Bridge 工具名（支持标准名、扁平化名与唯一 12 位哈希前缀）反查真实共享 MCP 元数据。 */
   resolveBridgeMcp(bridgeName: string): ToolMcpMeta | undefined {
     const exact = this.bridgeMcpMeta.get(bridgeName);
@@ -319,7 +413,7 @@ export class SessionHostTools {
     this.mcp?.releaseFastshTurn(context.sessionId, context.turnId);
   }
 
-  tools(context: HostToolContext): SessionHostTool[] {
+  tools(context: HostToolContext & { stillActive?: () => boolean }): SessionHostTool[] {
     const session = this.store.session(context.sessionId);
     const root = this.store.workspace(session.workspaceId).rootPath;
     const plugins = this.readyPlugins();
@@ -378,6 +472,11 @@ export class SessionHostTools {
       tools.push(this.browserTool('browser_act', specs.browser_act, context, root, plugins));
       tools.push(this.browserTool('browser_request_human_handoff',
         specs.browser_request_human_handoff, context, root, plugins));
+    }
+    // 电脑操作默认关闭；未启用时既不启动 helper，也不在外部 Agent 的工具清单里出现。
+    if (this.desktop?.toolsAvailable()) {
+      const specs = desktopToolSpecs(this.desktop);
+      for (const name of this.desktop.registeredTools()) tools.push(this.desktopTool(name, specs[name], context));
     }
     return tools;
   }

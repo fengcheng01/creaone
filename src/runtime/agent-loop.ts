@@ -22,6 +22,8 @@ import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
+import { COMPUTER_USE_GUIDANCE, desktopTools } from '../tools/desktop-tools.ts';
+import type { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -153,6 +155,8 @@ interface Turn {
   worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
   /** 当前主模型请求占用供应商名额；工具等待后台结果时主动归还，下一步再重新获取。 */
   releaseModelSlot?: () => void;
+  /** 本步电脑操作截图的句柄；画面只在紧随其后的那次模型请求中临时提供。 */
+  desktopScreenshots?: string[];
 }
 
 type ValidationGrantExecution = {
@@ -312,10 +316,12 @@ export class AgentLoop {
   readonly gate: PermissionGate;
   readonly usage?: TaskUsageTracker;
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
+  private readonly desktop?: DesktopControlManager;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
-    takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter) {
+    takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
+    desktop?: DesktopControlManager) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -326,6 +332,7 @@ export class AgentLoop {
     this.mcp = mcp;
     this.fastsh = mcp ? new FastshRuntime({ mcp, store }) : undefined;
     this.browser = browser;
+    this.desktop = desktop;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -855,6 +862,24 @@ export class AgentLoop {
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
+      // 电脑操作截图只进入紧随其后的那次模型请求：以一条临时的图片消息随请求发送，模型回应后立即移除。
+      // 它不进入工具结果（部分供应商会把工具结果里的图像序列化成 Base64 文本），也不写入会话历史或工具事件。
+      const projectedFrames: ModelMessage[] = [];
+      const releaseProjectedFrames = () => { projectedFrames.length = 0; };
+      const injectProjectedFrames = () => {
+        const images: Array<{ type: 'image'; image: Buffer; mimeType: string }> = [];
+        for (const screenshotId of (turn.desktopScreenshots ?? []).splice(0)) {
+          try {
+            const frame = this.desktop!.projectFrame({ sessionId: session.id, turnId }, screenshotId, 'session');
+            images.push({ type: 'image', image: frame.bytes, mimeType: frame.mimeType });
+          } catch { /* 句柄过期、目标变化或未授权：模型只拿到工具结果里的文本句柄与说明。 */ }
+        }
+        if (images.length) {
+          projectedFrames.push({ role: 'user', content: [
+            { type: 'text', text: '以下是刚截取的目标窗口画面，仅随本次请求提供：' }, ...images,
+          ] });
+        }
+      };
       const fullHistory = uncompressedMessages(past, cursor);
       const promptText = buildPromptText(modelContent, textBlocks, imageAttachments);
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
@@ -892,6 +917,7 @@ export class AgentLoop {
       for (const { role, content } of history) messages.push({ role, content });
       if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
       let imageFallbackApplied = false;
+      let desktopImageFallbackUsed = false;
       const imageParts = buildImageParts(imageAttachments);
       const currentUserMessageIndex = messages.length;
       messages.push(
@@ -949,7 +975,7 @@ export class AgentLoop {
             const estimateMessageTokens = () => messages.reduce((sum, msg) => {
               const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
               return sum + estimateTokens(raw ?? '');
-            }, estimateTokens(system));
+            }, estimateTokens(system) + projectedFrames.length * 1024);
             const threshold = Math.floor((
               windowResolution?.budgetMode === 'input'
                 ? contextWindow
@@ -1035,7 +1061,8 @@ export class AgentLoop {
             beginModelRequest();
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
-              model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
+              model, tools: stepTools, system, messages: [...messages, ...projectedFrames], abortSignal: stepSignal,
+              maxRetries: 0, maxOutputTokens,
               providerOptions,
               onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
             });
@@ -1173,6 +1200,18 @@ export class AgentLoop {
               nextSeparate = true;
               continue;
             }
+            if (!desktopImageFallbackUsed && projectedFrames.length > 0 && !signal.aborted &&
+              !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
+              desktopImageFallbackUsed = true;
+              releaseProjectedFrames();
+              messages.push({
+                role: 'user',
+                content: '（注：当前会话模型不支持图片输入，已省略刚才截取的临时窗口画面。请改用语义观察、结构化直读或视觉定位建议继续处理。）',
+              });
+              separateOnStart = true;
+              nextSeparate = true;
+              continue;
+            }
             const canRetry = streamRetries < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && failureKind === 'retryable_stream';
             if (canRetry) {
               streamRetries++;
@@ -1198,7 +1237,9 @@ export class AgentLoop {
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
         if (toolCount) {
+          releaseProjectedFrames();
           messages.push(...(await result.response).messages);
+          injectProjectedFrames();
           afterTools = true;
           retries = 0;
           lengthContinuations = 0;
@@ -1212,6 +1253,7 @@ export class AgentLoop {
             nextSeparate = false;
             try {
               const responseMessages = (await result.response).messages;
+              releaseProjectedFrames();
               if (responseMessages.length > 0) messages.push(...responseMessages);
             } catch {
               // 若响应消息暂不可读，仍通过续写提示衔接上文。
@@ -1227,6 +1269,7 @@ export class AgentLoop {
           if (!remindedUnfinished && this.hasUnfinishedTasks(turn)) {
             remindedUnfinished = true;
             try {
+              releaseProjectedFrames();
               messages.push(...(await result.response).messages);
             } catch {
               // 响应消息暂不可读时仍通过提醒衔接，模型会基于已有上下文继续。
@@ -1246,6 +1289,7 @@ export class AgentLoop {
       }
       const stepLimitReached = step === maxSteps;
       if (stepLimitReached) {
+        releaseProjectedFrames();
         messages.push({ role: 'user', content: stepLimitPrompt });
         const { stepText } = await streamStep(step, undefined, Boolean(text));
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
@@ -1405,6 +1449,8 @@ export class AgentLoop {
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
+      // 仅对主动用户轮次注入电脑操作指引：只读受限轮次与后台/定时守护 Bot 均不开放。
+      depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktop?.toolsAvailable() ? COMPUTER_USE_GUIDANCE : '',
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
@@ -1511,14 +1557,17 @@ export class AgentLoop {
               }
             }
           });
-          if (denials?.wasDeniedInTurn(session.id, turnId, fingerprint)) {
+          // 电脑操作工具的授权、强确认与同轮拒绝登记全部在 DesktopControlManager 内统一完成；
+          // 主 Agent 这里跳过外层冗余 gate.wait，避免把每次只读观察/状态查询都误拦成强确认。
+          const desktopManaged = !worker && name.startsWith('desktop_');
+          if (!desktopManaged && denials?.wasDeniedInTurn(session.id, turnId, fingerprint)) {
             worker?.callbacks.approvalAudit?.({
               toolName: name, outcome: 'auto_deny',
               reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过',
             });
             throw new ApiError(40301, '用户已在同轮拒绝过该操作，本轮不再重复申请');
           }
-          let autoApprove = false;
+          let autoApprove = desktopManaged;
           let dynamicRetry = false;
           let gatedReason = '该操作需要用户授权';
           let validationExecution: ValidationGrantExecution | undefined;
@@ -1704,6 +1753,18 @@ export class AgentLoop {
               const status = output as { exitCode: number; timedOut: boolean };
               ok = status.exitCode === 0 && !status.timedOut;
               summary = ok ? '操作完成' : '命令执行失败或超时';
+            } else if (name === 'desktop_act') {
+              // 电脑操作回执：已发出或已核实均视为本步成功；结果未知不算成功，也不能当成失败去重试。
+              const actOutput = output as { receipts?: Array<{ state?: string; failureReason?: string }> };
+              const receipts = actOutput.receipts ?? [];
+              const unknown = receipts.some(receipt => receipt.state === 'unknown');
+              const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
+              const allVerified = receipts.length > 0 && receipts.every(receipt => receipt.state === 'verified');
+              ok = receipts.length > 0 && !unknown && sent === receipts.length;
+              summary = unknown ? '动作可能已发出，结果未知；先重新观察，不要重复'
+                : sent === 0 ? `动作未发出：${receipts[0]?.failureReason ?? '原因未知'}`
+                  : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出，其余未派发`
+                    : allVerified ? '动作已核实完成' : '动作已发出，待重新观察确认结果';
             } else if (name === 'browser_act') {
               // 动作回执：已发出才算完成；结果未知不算成功，也不能让模型当成失败去重试。
               const actOutput = output as { receipt: BrowserActionReceipt; observation?: unknown };
@@ -1831,6 +1892,16 @@ export class AgentLoop {
     }
     const scope = { sessionId: session.id, turnId };
     if (this.browser && enabledPlugins.has('work-browser')) Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
+    // 电脑操作只对主动用户轮次开放：Worker、只读受限轮次及后台/定时守护 Bot 均不注册，宿主在执行时还会再核对一次身份。
+    const desktop = !worker && turn.permissionCap !== 'read_only' && !(turn.botId ?? session.botId) && this.desktop?.toolsAvailable()
+      ? this.desktop
+      : undefined;
+    if (desktop) {
+      turn.desktopScreenshots ??= [];
+      Object.assign(tools, desktopTools(define, desktop, {
+        sessionId: session.id, turnId, signal, applicant: 'user_turn', channel: 'session', active: () => !signal.aborted,
+      }, { onScreenshot: screenshotId => turn.desktopScreenshots!.push(screenshotId) }));
+    }
     const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,
       onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot, 'export') };
     const officeEnabled = enabledPlugins.has('office-suite');

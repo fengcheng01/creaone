@@ -23,6 +23,7 @@ import type {
   CreateWorkspaceInput,
   DeliverableContext,
   DesktopConfig,
+  DesktopPublicState,
   DiscoverModelsInput,
   DiscoverModelsResult,
   DraftAttachment,
@@ -441,6 +442,9 @@ export interface WorkbenchContextValue {
   closeBrowserPage: () => Promise<BrowserSessionState | null>;
   resolveBrowserHandoff: (action: "resume" | "cancel") => Promise<BrowserSessionState | null>;
   clearWorkBrowserStorage: () => Promise<boolean>;
+  desktopState: DesktopPublicState | null;
+  resolvingDesktopHandoff: boolean;
+  resolveDesktopHandoff: (action: "resume" | "cancel") => Promise<void>;
 
   // 轻量检查更新状态与配置（Wave 2）
   updateConfig: UpdateConfig | null;

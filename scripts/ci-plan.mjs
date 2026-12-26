@@ -179,6 +179,23 @@ const rules = [
     stabilityFallback: true,
   },
   {
+    // 电脑操作：契约、Manager、原生驱动与宿主桥是平台敏感模块；helper 是子进程生命周期组件，
+    // 源码变更时按保守口径触发现有全部稳定性目标。
+    pattern: /^(?:common\/computer-use\.|src\/integrations\/computer-use\/|src\/tools\/desktop-tools\.|src\/runtime\/routes\/computer-use-routes\.|electron\/desktop-host\.|native\/desktop-helper\/)/u,
+    tests: () => [
+      'test/computer-use-observations.test.mjs',
+      'test/computer-use-read.test.mjs',
+      'test/computer-use-driver.test.mjs',
+      'test/computer-use-manager.test.mjs',
+      'test/computer-use-assets.test.mjs',
+      'test/computer-use-runtime.test.mjs',
+      'test/computer-use-packaging.test.mjs',
+      'test/computer-use-vision.test.mjs',
+    ],
+    platform: true,
+    stabilityFallback: true,
+  },
+  {
     pattern: /^(?:scripts\/(?:package-windows|packaging-instrumentation|release-policy|release-package-layout)\.|src\/update\/|electron\/update)/u,
     tests: () => [
       'test/packaging-update.test.mjs',

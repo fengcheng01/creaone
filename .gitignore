@@ -36,3 +36,6 @@ qa-tmp/
 CreaOne-外部Agent模型共享实施方案.md
 CreaOne-Flow-Neutral.html
 CreaOne-导入与继续外部Agent会话方案.md
+
+# Rust 构建产物
+/native/desktop-helper/windows/target/

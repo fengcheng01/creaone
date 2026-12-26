@@ -166,6 +166,8 @@ export class SessionRouter {
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
   private readonly fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
+  /** 电脑操作工具的使用规则；未启用时返回空串，普通对话不增加提示。 */
+  private readonly desktopGuidance?: (context: { sessionId: string; turnId: string }) => string;
   private readonly releaseFastshSession?: (sessionId: string) => Promise<void> | void;
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
@@ -182,6 +184,7 @@ export class SessionRouter {
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
+    desktopGuidance?: (context: { sessionId: string; turnId: string }) => string;
     releaseFastshSession?: (sessionId: string) => Promise<void> | void;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
@@ -203,6 +206,7 @@ export class SessionRouter {
     this.orchestrator = options.orchestrator;
     this.orchestratorMcp = options.orchestratorMcp;
     this.fastshGuidance = options.fastshGuidance;
+    this.desktopGuidance = options.desktopGuidance;
     this.releaseFastshSession = options.releaseFastshSession;
     this.attachments = options.attachments;
     this.titles = options.titles ?? new SessionTitleService({
@@ -1399,6 +1403,7 @@ export class SessionRouter {
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
       orchestrated && depth === 0 && turnId && this.fastshGuidance?.({ sessionId: session.id, turnId }),
+      depth === 0 && turnId && this.desktopGuidance?.({ sessionId: session.id, turnId }),
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
@@ -1651,7 +1656,8 @@ export class SessionRouter {
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
             request.systemAppend = [request.systemAppend, guidance,
-              this.fastshGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
+              this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
+              this.desktopGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
             return enableMcp();
           };
         } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {

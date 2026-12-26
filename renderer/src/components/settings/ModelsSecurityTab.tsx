@@ -42,6 +42,7 @@ import {
   resolveContextWindow
 } from "../../utils/modelContext";
 import { buildModelKey, useWorkbench } from "../../stores/workbench";
+import { ComputerUseCard } from "./ComputerUseCard";
 import { formatProcessMemoryDiagnostic } from "../../../../common/process-diagnostics";
 import {
   EXPLICIT_REASONING_LEVELS,
@@ -1002,6 +1003,9 @@ export const ModelsSecurityTab: React.FC = () => {
           </div>
         </details>
       </div>
+
+      {/* 电脑操作：默认关闭的桌面能力，授权在对话中逐项确认；这里只做配置与管理 */}
+      <ComputerUseCard />
 
       {/* 后台摘要预生成（实验，默认关闭） */}
       <div className="ext-card">

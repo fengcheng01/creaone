@@ -65,6 +65,9 @@ interface Request {
   attachmentName?: string;
   /** 明确要求人工审批（如只读 Worker 越界读取、预算确认），不受完整访问模式自动放行影响。 */
   requireApproval?: boolean;
+  /** 调用方提供的审批文案（如电脑操作的窗口授权）；只放固定说明，不含窗口内容。 */
+  approvalTitle?: string;
+  approvalDetail?: string;
 }
 
 type PendingWaiter = {
@@ -84,6 +87,8 @@ type PendingEntry = {
 function grantScopeOf(request: Request) {
   if (request.kind === 'mcp') return request.mcpServerId ? `mcp:${request.mcpServerId}` : 'mcp';
   if (request.toolName.startsWith('browser_')) return 'browser';
+  // 桌面授权始终只允许本次放行，不进入任何会话级放行范围。
+  if (request.toolName.startsWith('desktop_')) return 'desktop';
   if (request.toolName === 'run_shell' && request.outsideWorkspace) return 'shell_outside';
   return 'workspace';
 }
@@ -113,6 +118,9 @@ function approvalGroupKey(request: Request) {
 function approvalCopy(request: Request, allowSession: boolean) {
   if (request.kind === 'budget') {
     return { title: '任务已达到预算，是否继续？', detail: '追加额度仅对本任务生效，其他任务的预算保持不变。' };
+  }
+  if (request.approvalTitle && request.approvalDetail) {
+    return { title: request.approvalTitle, detail: request.approvalDetail };
   }
   if (request.grantDirectory) {
     return {
@@ -189,12 +197,14 @@ export class PermissionGate {
     signal.throwIfAborted();
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
+    const isDesktop = scope === 'desktop';
     const isGuardrailForced = request.guardrail === 'force_confirm';
     // MCP 与其它工具一致：完整访问下直接执行非红线操作；标准与工作区模式仍按风险等级审批。
-    const mustApprove = request.requireApproval === true || request.kind === 'budget';
+    // 桌面作用域始终不受完整访问模式放行，且永不允许写入会话级放行记录。
+    const mustApprove = request.requireApproval === true || request.kind === 'budget' || isDesktop;
     // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
     if (permissionMode === 'full' && !mustApprove) return Promise.resolve(true);
-    const forced = isGuardrailForced || request.allowSession === false;
+    const forced = isGuardrailForced || request.allowSession === false || isDesktop;
     const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
     let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;
     let allowSession = !forced && riskLevel === 'L2';

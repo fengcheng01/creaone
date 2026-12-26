@@ -1,0 +1,30 @@
+[package]
+name = "creaone-desktop-helper"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+description = "CreaOne 电脑操作原生 helper（Windows）：经 stdio 按行传输 JSON-RPC，只提供白名单内的语义读取与后台动作"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_System_Com",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -15962,3 +15962,37 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
 }
 
 .orch-round-pill.tone-single.active { background: var(--text-muted); border-color: var(--text-muted); }
+
+/* 电脑操作设置卡片：沿用 IDEA 卡片的状态与说明样式，只补布局细节。 */
+.computer-use-field {
+  margin-top: 10px;
+  max-width: 520px;
+}
+
+.computer-use-field .preference-help {
+  margin-top: 6px;
+}
+
+.computer-use-vision {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
+}
+
+.computer-use-vision > label {
+  margin-top: 0;
+}
+
+.computer-use-permissions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 12px;
+  font-size: 11.5px;
+}
+
+.computer-use-helper {
+  color: var(--text-muted);
+}

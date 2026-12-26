@@ -18,6 +18,7 @@ import { isHttpUrl } from '../src/shared/contract.ts';
 import { isSecureUpdateUrl } from '../src/shared/update-url.ts';
 import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
+import { createDesktopHost } from './desktop-host.ts';
 import { appendCrashLog } from './crash-log.ts';
 import { attachDevTools, devToolsEnabled } from './devtools.ts';
 import { createKeychain } from './keychain.ts';
@@ -58,6 +59,7 @@ let tray: Tray | undefined;
 let runtime: Runtime | undefined;
 let shortcutBinding: ReturnType<typeof createGlobalShortcutBinding> | undefined;
 let browser: ReturnType<typeof createBrowserHost> | undefined;
+let desktop: ReturnType<typeof createDesktopHost> | undefined;
 let installer: UpdateInstaller | undefined;
 let trayLowMemory: TrayLowMemoryController | undefined;
 let lastWindowBounds: { x: number; y: number; width: number; height: number } | undefined;
@@ -1123,13 +1125,18 @@ async function bootstrap() {
   // 将 Electron userData 纳入运行时红线，保护更新脚本与工作浏览器持久化登录态。
   registerProtectedRuntimeDir(app.getPath('userData'));
   browser = createBrowserHost();
+  // 电脑操作 helper 只在用户启用并实际调用时才启动；清单核验失败只让这项能力不可用，不阻塞应用启动。
+  desktop = createDesktopHost({
+    resourcesPath: app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'electron', 'dist'),
+    hostVersion: app.getVersion(),
+  });
   installer = createUpdateInstaller({
     request: url => net.request({ url, method: 'GET', redirect: 'manual' }),
     directory: join(app.getPath('userData'), 'updates'),
     quit: () => app.quit(),
   });
   runtime = await startRuntime({
-    host: { ...createKeychain(safeStorage), browser }, appPath: app.getAppPath(), version: app.getVersion(),
+    host: { ...createKeychain(safeStorage), browser, desktop }, appPath: app.getAppPath(), version: app.getVersion(),
     updateFetch: createUpdateFetcher(),
     requireUpdateSignature: app.isPackaged,
     onUpdateChecked(result) {
@@ -1220,7 +1227,10 @@ if (!app.requestSingleInstanceLock()) {
         const waitWithTimeout = (work?: Promise<void>) => work
           ? Promise.race([work, new Promise<void>(resolve => setTimeout(resolve, 8_000).unref())])
           : Promise.resolve();
-        try { await waitWithTimeout(runtime?.close()); } finally { await waitWithTimeout(browser?.close()); }
+        try { await waitWithTimeout(runtime?.close()); } finally {
+          await waitWithTimeout(browser?.close());
+          await waitWithTimeout(desktop?.stop());
+        }
       } finally {
         stopped = true;
         app.quit();

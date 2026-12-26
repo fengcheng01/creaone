@@ -12,6 +12,9 @@ import { handleIdeaRoutes } from './routes/idea-routes.ts';
 import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
 import { handleComposerRoutes } from './routes/composer-routes.ts';
+import { handleComputerUseRoutes } from './routes/computer-use-routes.ts';
+import { DesktopControlManager } from '../integrations/computer-use/manager.ts';
+import { COMPUTER_USE_GUIDANCE } from '../tools/desktop-tools.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
@@ -309,6 +312,26 @@ export async function startRuntime({
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
     publishAll(type, data, replayTurnId, eventId, createdAt);
   }, pending => island.syncPendingApprovals(pending), writer);
+  // 电脑操作默认关闭：未启用时不启动 helper，也不向任何 Agent 注册 desktop_* 工具。
+  // 审批与同轮拒绝事实和主 Agent、Worker、宿主工具共用同一份登记处（编排引擎稍后创建，这里只在调用时读取）。
+  const desktop = new DesktopControlManager({
+    store, gate, publish: publishAll, writer,
+    ...(host.desktop ? { bridge: host.desktop } : {}),
+    denials: {
+      wasDeniedInTurn: (sessionId, turnId, fingerprint) => orchestrator.wasDeniedInTurn(sessionId, turnId, fingerprint),
+      noteDeniedOperation: (sessionId, turnId, fingerprint) => orchestrator.noteDeniedOperation(sessionId, turnId, fingerprint),
+    },
+    // 视觉定位只用用户明确选择的模型；未配置或不可用时如实返回不支持，不替换成其他模型。
+    vision: () => {
+      const target = store.computerUseConfig().visionModel;
+      if (!target) return { error: '尚未选择视觉模型' };
+      const resolved = models.resolveUtilityTarget(target);
+      if (!resolved.selection || resolved.availability !== 'ready') return { error: '视觉模型不可用：' + resolved.detail };
+      return {
+        model: models.connect(resolved.selection), providerName: resolved.providerName ?? target.providerId, modelId: target.modelId,
+      };
+    },
+  });
   const publishTurn: Publish = (type, data, replayTurnId, eventId, createdAt) => {
     if ('sessionId' in data) {
       if (type === 'turn_completed' && 'finishReason' in data) {
@@ -323,6 +346,10 @@ export async function startRuntime({
     // 内置轮次和外部引擎共用这里的运行事件。状态桥只接收结构化动作摘要。
     if ('turnId' in data && typeof data.turnId === 'string') {
       const { turnId } = data;
+      // 轮次结束（完成、出错或中止）即本轮桌面授权结束：冻结旧租约并释放帧，等待 helper 确认。
+      if ((type === 'turn_completed' || type === 'turn_error') && 'sessionId' in data) {
+        void desktop.settleTurn(data.sessionId, turnId);
+      }
       if (type === 'turn_started' && 'harnessId' in data && 'sessionId' in data) {
         const { harnessId, sessionId } = data;
         const cwd = store.workspace(store.session(sessionId).workspaceId).rootPath ?? undefined;
@@ -349,7 +376,7 @@ export async function startRuntime({
   };
   const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
-    (id, turnId) => queues.takeInstruction(id, turnId), writer);
+    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -477,12 +504,15 @@ export async function startRuntime({
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
-  const sessionHostTools = new SessionHostTools({ store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator });
+  const sessionHostTools = new SessionHostTools({
+    store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop,
+  });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     fastshGuidance: context => sessionHostTools.fastshGuidance(context),
+    desktopGuidance: () => desktop.toolsAvailable() ? COMPUTER_USE_GUIDANCE : '',
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
     externalSessionContinuity: externalSessions,
@@ -815,6 +845,8 @@ export async function startRuntime({
       // 附件清理失败时仍完成会话删除。
     }
     await browser.closeSession(id);
+    // 会话删除后它的桌面授权、帧与待审批一起失效；停机无法确认时仍保留隔离。
+    await desktop.releaseSession(id);
   }
 
   /** 上下文窗口手动覆盖更新后，重算匹配会话的遥测统计并实时推送 turn_metrics */
@@ -1041,6 +1073,7 @@ export async function startRuntime({
       streams.connect('', res);
       return;
     }
+    if (await handleComputerUseRoutes({ req, res, method, resource, id, action, nested, count, desktop, store })) return;
     if (await handleIdeaRoutes({ req, res, method, resource, id, count, idea })) return;
     if (await handleExtensionsRoutes({
       req, res, url, method, resource, id, action, count,
@@ -1088,7 +1121,8 @@ export async function startRuntime({
     island.close();
     dag?.close();
     await pipeline.close();
-    await Promise.allSettled([idea.close(), magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(), modelRelay.close()]);
+    await Promise.allSettled([idea.close(), magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(),
+      desktop.close(), modelRelay.close()]);
     store.close();
     throw error;
   }
@@ -1272,6 +1306,7 @@ export async function startRuntime({
             orchestratorMcp.close(),
             mcp.close(),
             browser.close(),
+            desktop.close(),
             modelRelay.close(),
             ...requests,
           ]);

@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { stream } from '../scripts/verify-smoke.mjs';
+import { OrchestratorMcpServer } from '../src/runtime/orchestrator-mcp.ts';
+import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
+import { createSimulatedDesktop, sampleDesktop } from '../src/integrations/computer-use/simulated-driver.ts';
+import { createDesktopRig } from './fixtures/desktop-helper.mjs';
+import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
+
+const pngPrefix = 'data:image/png;base64,iVBORw0KGgo';
+const m1Tools = ['desktop_list_targets', 'desktop_observe', 'desktop_find', 'desktop_read', 'desktop_act', 'desktop_wait',
+  'desktop_status', 'desktop_stop', 'desktop_request_handoff'];
+
+/** 最近一次工具结果：模型看到的是 { ok, summary, output } 的 JSON 文本。 */
+const lastToolOutput = body => JSON.parse(body.messages.filter(message => message.role === 'tool').at(-1).content).output;
+/** 已返回过的窗口绑定：动作之后原观察失效，后续调用沿用同一轮的 windowBindingId。 */
+const boundOutput = body => body.messages.filter(message => message.role === 'tool')
+  .map(message => JSON.parse(message.content).output).find(output => output.windowBindingId);
+
+function countedBridge(options) {
+  const bridge = createSimulatedDesktop({ apps: sampleDesktop(), ...options });
+  let starts = 0;
+  const start = bridge.start.bind(bridge);
+  bridge.start = async signal => { starts += 1; return start(signal); };
+  return { bridge, starts: () => starts };
+}
+
+async function setup(t, bridge, respond) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-computer-use-e2e-')));
+  const runtime = await startRuntime({ host: { ...createKeychain(), desktop: bridge }, home });
+  const fake = await startFakeModel({ respond });
+  t.after(async () => {
+    await runtime.close();
+    await fake.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
+    method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
+  });
+  const api = async (...args) => {
+    const { code, data, message } = await (await raw(...args)).json();
+    assert.equal(code, 0, message);
+    return data;
+  };
+  await api('/models', 'POST', { apiType: 'openai-compatible', baseUrl: fake.baseUrl,
+    apiKey: 'smoke-secret', name: '主模型', models: ['primary'], isDefault: true });
+  const session = async () => (await api('/sessions', 'POST', { workspaceId: 'personal', title: '电脑操作测试' })).id;
+  const run = async (sessionId, content, handler) => {
+    const live = await stream(await raw('/sessions/' + sessionId + '/stream'));
+    await api('/sessions/' + sessionId + '/messages', 'POST', { content });
+    const events = [];
+    for await (const event of live) {
+      assert.notEqual(event.type, 'turn_error', JSON.stringify(event.data));
+      events.push(event);
+      await handler?.(event);
+      if (event.type === 'turn_completed') return events;
+    }
+    assert.fail('未收到轮次完成事件');
+  };
+  return { api, session, run, fake };
+}
+
+test('默认关闭：普通对话不注册 desktop_* 工具、不启动 helper、不采集画面', { timeout: 30000 }, async t => {
+  const { bridge, starts } = countedBridge();
+  const { api, session, run, fake } = await setup(t, bridge, ({ write }) => { write({ content: '完成' }, 'stop'); return true; });
+  const sessionId = await session();
+  await run(sessionId, '普通对话，不涉及桌面');
+  for (const body of fake.contexts) {
+    const names = (body.tools ?? []).map(tool => tool.function.name);
+    assert.equal(names.some(name => name.startsWith('desktop_')), false, '关闭时不向模型暴露任何 desktop_* 工具');
+    assert.equal(JSON.stringify(body.messages[0]).includes('desktop_list_targets'), false, '关闭时不注入电脑操作指引');
+  }
+  assert.equal(starts(), 0, '普通对话不启动 helper');
+  assert.equal(bridge.simulate.requests.length, 0);
+  assert.equal(bridge.simulate.captures.count, 0);
+
+  const view = await api('/computer-use');
+  assert.equal(view.config.enabled, false);
+  assert.equal(view.config.stage, 'm1');
+  assert.equal(view.host.available, true);
+  assert.deepEqual(view.tools, []);
+  assert.equal(view.lease, null);
+  const state = await api('/computer-use/sessions/' + sessionId);
+  assert.equal(state.supported, true);
+  assert.equal(state.enabled, false);
+  assert.equal(state.binding, null);
+  assert.equal(state.blockingReason, 'not_bound');
+});
+
+test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆动作；语义模式零采集，落库事件不含输入正文',
+  { timeout: 60000 }, async t => {
+    const { bridge, starts } = countedBridge();
+    const approvals = [];
+    const requests = [];
+    const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write }) => {
+      requests.push(body);
+      switch (toolCount) {
+        case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+        case 1: {
+          const { targets } = lastToolOutput(body);
+          writeToolCalls(write, ['desktop_observe', {
+            targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+            scope: { capabilities: ['read', 'act'] },
+          }]);
+          break;
+        }
+        case 2: {
+          const observation = lastToolOutput(body);
+          const toggle = observation.elements.find(element => element.name === '自动保存');
+          writeToolCalls(write, ['desktop_act', {
+            windowBindingId: observation.windowBindingId, observationId: observation.observationId,
+            action: { actionId: 'a1', kind: 'click', elementId: toggle.elementId, purpose: '打开自动保存' },
+          }]);
+          break;
+        }
+        case 3: writeToolCalls(write, ['desktop_read', { windowBindingId: boundOutput(body).windowBindingId, mode: 'text', maxChars: 200 }]);
+          break;
+        case 4: writeToolCalls(write, ['desktop_status', {}]); break;
+        default: write({ content: '已打开自动保存。' }, 'stop');
+      }
+      return true;
+    });
+    const view = await api('/computer-use', 'PATCH', { enabled: true });
+    assert.deepEqual(view.tools, m1Tools, 'M1 阶段只注册语义工具，不出现截图与视觉定位');
+    const sessionId = await session();
+
+    const events = await run(sessionId, '帮我把记事本的自动保存打开', async ({ type, data }) => {
+      if (type === 'approval_required') {
+        approvals.push(data);
+        await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+      }
+    });
+
+    assert.equal(approvals.length, 1, '只在首次绑定时强确认一次');
+    assert.equal(approvals[0].toolName, 'desktop_observe');
+    assert.equal(approvals[0].allowSession, false, '桌面授权不能会话级放行');
+    assert.equal(approvals[0].riskLevel, 'L3');
+    assert.match(approvals[0].detail, /Notes/u, '审批卡写明目标应用与窗口');
+    assert.match(approvals[0].detail, /只对当前这一轮对话有效/u);
+
+    const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
+    const observe = results.find(event => event.toolName === 'desktop_observe');
+    assert.equal(observe.ok, true);
+    assert.ok(observe.output.windowBindingId);
+    const secure = observe.output.elements.find(element => element.name === '密码');
+    assert.equal(secure.role, 'secure_text_field');
+    assert.equal(secure.value, undefined, '安全输入框的值永不返回');
+    assert.equal(secure.actions.length, 0, '安全输入框不允许写入');
+    assert.equal(observe.output.elements.find(element => element.name === '标题').value, undefined, '默认不返回输入框的值');
+    const act = results.find(event => event.toolName === 'desktop_act');
+    assert.equal(act.ok, true);
+    assert.equal(act.output.receipts.length, 1);
+    assert.equal(act.output.receipts[0].state, 'verified');
+    assert.equal(act.output.receipts[0].targetName, '自动保存');
+    const read = results.find(event => event.toolName === 'desktop_read');
+    assert.equal(read.ok, true);
+    assert.ok(read.output.text.length > 0, '直读拿到正文');
+    assert.equal(results.some(event => event.toolName === 'desktop_status'), true);
+
+    const actCall = events.find(event => event.type === 'tool_call' && event.data.toolName === 'desktop_act').data;
+    assert.equal(actCall.args.action.kind, 'click');
+    assert.equal(actCall.args.action.purpose, '打开自动保存');
+    assert.equal(actCall.args.observationId, undefined, '工具调用事件只保留脱敏后的参数');
+
+    assert.equal(starts(), 1, '首次实际调用才启动 helper');
+    assert.equal(bridge.simulate.captures.count, 0, '语义模式不采集画面');
+    assert.equal(requests[0].tools.some(tool => tool.function.name === 'desktop_observe'), true);
+    assert.equal(JSON.stringify(requests[0].messages[0]).includes('desktop_list_targets'), true, '启用后才注入使用规则');
+    assert.equal(requests.some(body => JSON.stringify(body).includes(pngPrefix)), false, '未授权视觉时不向模型发送任何画面');
+
+    // 轮次结束后本轮授权结束：租约经 helper 确认后释放。
+    for (let i = 0; i < 100 && (await api('/computer-use/sessions/' + sessionId)).binding; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const settled = await api('/computer-use/sessions/' + sessionId);
+    assert.equal(settled.binding, null);
+    assert.equal(bridge.simulate.stops() >= 1, true);
+
+    const stored = await api('/sessions/' + sessionId + '/events');
+    const serialized = JSON.stringify(stored);
+    assert.equal(serialized.includes('iVBORw0KGgo'), false, '会话历史不含图像字节');
+    assert.equal(serialized.includes('secret-value'), false, '安全输入框的值不进入会话历史');
+    const storedResults = stored.filter(event => event.type === 'tool_result').map(event => event.payload);
+    assert.equal(storedResults.some(event => event.toolName === 'desktop_observe'), true);
+    assert.match(storedResults.find(event => event.toolName === 'desktop_read').output.text, /正文/u);
+  });
+
+test('M3 截图：画面只进入紧随其后的那次模型请求，历史与工具事件只保留句柄', { timeout: 60000 }, async t => {
+  const { bridge } = countedBridge();
+  const requests = [];
+  const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write }) => {
+    requests.push({ toolCount, hasImage: JSON.stringify(body).includes(pngPrefix), userImages: body.messages
+      .filter(message => message.role === 'user' && Array.isArray(message.content))
+      .flatMap(message => message.content.filter(part => part.type === 'image_url')) });
+    switch (toolCount) {
+      case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+      case 1: {
+        const { targets } = lastToolOutput(body);
+        writeToolCalls(write, ['desktop_observe', {
+          targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+          scope: { capabilities: ['read', 'vision'] },
+        }]);
+        break;
+      }
+      case 2: writeToolCalls(write, ['desktop_screenshot', { windowBindingId: lastToolOutput(body).windowBindingId }]); break;
+      case 3: writeToolCalls(write, ['desktop_status', {}]); break;
+      default: write({ content: '已看清界面。' }, 'stop');
+    }
+    return true;
+  });
+  const view = await api('/computer-use', 'PATCH', { enabled: true, stage: 'm3', sessionImageProjection: true });
+  assert.equal(view.tools.includes('desktop_screenshot'), true);
+  assert.equal(view.tools.includes('desktop_locate'), false, '没有视觉模型时不注册视觉定位');
+  const sessionId = await session();
+  const events = await run(sessionId, '看一下记事本现在长什么样', async ({ type, data }) => {
+    if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+  });
+
+  assert.equal(bridge.simulate.captures.count, 1, '只在视觉观察期捕获一次');
+  const shot = events.find(event => event.type === 'tool_result' && event.data.toolName === 'desktop_screenshot');
+  assert.equal(shot.data.ok, true);
+  assert.ok(shot.data.output.screenshotId);
+  assert.equal(JSON.stringify(shot).includes('iVBORw0KGgo'), false, '工具事件只保存句柄');
+  // 截图后的第一次模型请求带画面（以临时的用户图片消息），再下一步就不再携带。
+  assert.equal(requests.find(request => request.toolCount === 3).hasImage, true);
+  assert.equal(requests.find(request => request.toolCount === 3).userImages.length, 1);
+  assert.equal(requests.find(request => request.toolCount === 2).hasImage, false);
+  assert.equal(requests.find(request => request.toolCount === 4).hasImage, false, '模型回应后画面即释放');
+  assert.equal((await api('/sessions/' + sessionId + '/events')).some(event => JSON.stringify(event).includes('iVBORw0KGgo')), false);
+});
+
+test('外部 Agent 经编排 MCP 使用同一 Manager：授权、审计、图片投影与令牌撤销', { timeout: 60000 }, async t => {
+  const rig = await createDesktopRig(t, { config: { stage: 'm3', sessionImageProjection: true } });
+  const hostTools = new SessionHostTools({
+    store: rig.store, snapshots: new Snapshots(rig.store, rig.home), browser: { get: () => ({ supported: false }) },
+    gate: rig.gate, publish() {}, denials: {
+      wasDeniedInTurn: () => false, noteDeniedOperation() {},
+    }, desktop: rig.manager,
+  });
+  const context = { sessionId: rig.session.id, turnId: 'external-turn', depth: 0, masterHarness: 'codex', signal: new AbortController().signal };
+  const server = await new OrchestratorMcpServer({
+    listAgents: () => [], readSessionHistory: scope => scope,
+  }, scope => scope.turnId === 'external-turn', hostTools).start();
+  t.after(() => server.close());
+  const token = server.issueSessionToken(context);
+  const rpc = async (method, params) => {
+    const response = await fetch(server.url, {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: {
+        'Content-Type': 'application/json', Authorization: 'Bearer ' + token, Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params }),
+    });
+    if (response.status !== 200) return { status: response.status };
+    return (await response.json()).result;
+  };
+
+  const listed = await rpc('tools/list', {});
+  for (const name of [...m1Tools, 'desktop_screenshot']) {
+    assert.equal(listed.tools.some(tool => tool.name === name), true, '外部 Agent 看到与内置 Agent 相同的工具：' + name);
+  }
+  const status = await rpc('tools/call', { name: 'desktop_status', arguments: {} });
+  assert.equal(status.structuredContent.result.supported, true);
+  assert.equal(status.structuredContent.result.binding, null);
+
+  const targets = (await rpc('tools/call', { name: 'desktop_list_targets', arguments: {} })).structuredContent.result;
+  const targetRef = targets.targets.find(target => target.appId === 'com.example.notes').targetRef;
+  const observing = rpc('tools/call', { name: 'desktop_observe', arguments: { targetRef, scope: { capabilities: ['read', 'vision'] } } });
+  const approval = await rig.nextApproval();
+  assert.equal(approval.toolName, 'desktop_observe');
+  rig.gate.resolve(approval.approvalId, 'allow_once');
+  const observation = (await observing).structuredContent.result;
+  assert.ok(observation.windowBindingId);
+  assert.equal(rig.manager.publicState(rig.session.id).binding.windowBindingId, observation.windowBindingId,
+    '外部 Agent 与内置 Agent 共用同一份绑定和租约');
+
+  // 未授权「向外部 Agent 返回图像」：截图只返回句柄与说明，不发送图片内容。
+  rig.store.patchComputerUseConfig({ externalImageProjection: false });
+  const denied = await rpc('tools/call', { name: 'desktop_screenshot', arguments: { windowBindingId: observation.windowBindingId } });
+  assert.equal(denied.content.some(part => part.type === 'image'), false);
+  assert.equal(JSON.stringify(denied.content).includes('iVBORw0KGgo'), false);
+  assert.match(denied.content[0].text, /截图未投影/u);
+
+  rig.store.patchComputerUseConfig({ externalImageProjection: true });
+  const projected = await rpc('tools/call', { name: 'desktop_screenshot', arguments: { windowBindingId: observation.windowBindingId } });
+  assert.equal(projected.structuredContent.result.projection, 'external', '外部 Agent 通道必须准确上报 external 投影去向');
+  const image = projected.content.find(part => part.type === 'image');
+  assert.equal(image.mimeType, 'image/png');
+  assert.equal(image.data, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64').toString('base64'));
+  assert.equal(JSON.stringify(projected.structuredContent).includes('iVBORw0KGgo'), false, '结构化结果只有句柄');
+
+  const trace = rig.store.events(rig.session.id)
+    .filter(event => event.type === 'tool_result' && event.payload.toolName === 'creaone_computer_use_trace').map(event => event.payload);
+  assert.ok(trace.length >= 5, '每次宿主工具调用都有一条审计记录');
+  assert.equal(trace.every(event => event.output === null), true, '审计记录不复制窗口内容、输入或截图');
+  assert.equal(trace.every(event => event.callId.startsWith('creaone-computer-use:')), true);
+  assert.equal(JSON.stringify(trace).includes('测试文稿'), false, '审计记录不含窗口标题');
+  assert.equal(JSON.stringify(trace).includes('iVBOR'), false, '审计记录不含图像');
+
+  // 令牌撤销即本轮授权结束。
+  server.revokeSessionToken(token);
+  for (let i = 0; i < 100 && rig.manager.publicState(rig.session.id).binding; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+  assert.equal((await rpc('tools/list', {})).status, 401);
+});
+
+test('内置 Agent：dispatched 动作记为成功，纯文本模型遇临时截图自动降级继续', { timeout: 60000 }, async t => {
+  const { bridge } = countedBridge();
+  let sawImageRejected = false;
+  const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write, res }) => {
+    const hasImage = JSON.stringify(body).includes(pngPrefix);
+    if (hasImage && !sawImageRejected) {
+      sawImageRejected = true;
+      res.write('data: ' + JSON.stringify({ error: { message: 'This model does not support image input' } }) + '\n\n');
+      res.end();
+      return 'hold';
+    }
+    switch (toolCount) {
+      case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+      case 1: {
+        const { targets } = lastToolOutput(body);
+        writeToolCalls(write, ['desktop_observe', {
+          targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+          scope: { capabilities: ['read', 'act', 'vision'] },
+        }]);
+        break;
+      }
+      case 2: {
+        const observation = lastToolOutput(body);
+        const title = observation.elements.find(element => element.name === '标题');
+        writeToolCalls(write, ['desktop_act', {
+          windowBindingId: observation.windowBindingId, observationId: observation.observationId,
+          action: { actionId: 'scroll-1', kind: 'scroll', elementId: title.elementId, purpose: '滚动标题' },
+        }]);
+        break;
+      }
+      case 3: {
+        writeToolCalls(write, ['desktop_screenshot', { windowBindingId: boundOutput(body).windowBindingId }]);
+        break;
+      }
+      default: write({ content: '已降级纯文本继续完成。' }, 'stop');
+    }
+    return true;
+  });
+  await api('/computer-use', 'PATCH', { enabled: true, stage: 'm3', sessionImageProjection: true });
+  const sessionId = await session();
+  const events = await run(sessionId, '滚动标题并尝试截图', async ({ type, data }) => {
+    if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+  });
+  assert.equal(sawImageRejected, true, '确实触发过一次纯文本模型拒收临时截图');
+  const actEvent = events.find(event => event.type === 'tool_result' && event.data.toolName === 'desktop_act').data;
+  assert.equal(actEvent.output.receipts[0].state, 'dispatched');
+  assert.equal(actEvent.ok, true, 'dispatched 动作在内置 Agent 中应记为成功');
+  assert.equal(actEvent.summary, '动作已发出，待重新观察确认结果');
+  const completed = events.find(event => event.type === 'turn_completed');
+  assert.ok(completed, '降级后轮次应正常完成');
+});
