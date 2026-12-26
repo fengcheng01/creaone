@@ -16,6 +16,20 @@ import { Store } from '../src/storage/db.ts';
 import { McpManager, redactMcpInput } from '../src/tools/mcp-manager.ts';
 import { fakeMcp } from './fixtures/fake-mcp.mjs';
 
+async function waitWithin(promise, label, timeoutMs = 5000) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`等待${label}超时`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test('MCP 审计参数隐藏驼峰凭证选项和带查询参数的地址', () => {
   const secret = 'mock-argv-credential';
   for (const args of [['--accessToken', secret], ['--endpoint=https://example.test/mcp?token=' + secret],
@@ -118,7 +132,6 @@ for (const type of ['streamable-http', 'sse']) {
     });
     const secret = 'Bearer local-mcp-token';
     let transport;
-    let sseClosed;
     let deleteRequests = 0;
     const endpoint = type === 'sse' ? '/sse' : '/mcp';
     const server = createServer((req, res) => {
@@ -127,9 +140,6 @@ for (const type of ['streamable-http', 'sse']) {
         if (type === 'sse') {
           if (req.method === 'GET' && req.url === endpoint) {
             transport = new SSEServerTransport('/messages', res);
-            let close;
-            sseClosed = new Promise(resolve => { close = resolve; });
-            res.once('close', close);
             await remote.connect(transport);
           } else if (transport && req.method === 'POST' && req.url?.startsWith('/messages?sessionId=')) {
             await transport.handlePostMessage(req, res);
@@ -182,12 +192,22 @@ for (const type of ['streamable-http', 'sse']) {
     const controller = new AbortController();
     const waiting = (await manager.tools(controller.signal)).find(t => t.rawName === 'wait');
     const pending = waiting.execute({});
-    await started.promise;
+    await waitWithin(started.promise, '等待工具开始');
     controller.abort();
-    await assert.rejects(pending, { name: 'AbortError' });
-    await cancelled.promise;
-    await manager.close();
-    if (type === 'sse') await sseClosed;
-    else assert.equal(deleteRequests, 1);
+    await assert.rejects(waitWithin(pending, '取消工具调用'), { name: 'AbortError' });
+    await waitWithin(cancelled.promise, '服务端收到取消');
+    const connection = manager.connections.get(saved.id);
+    assert.ok(connection, '关闭前应保留已建立的 MCP 连接');
+    const transportClose = connection.transport.close.bind(connection.transport);
+    let transportClosed = false;
+    connection.transport.close = async () => {
+      await transportClose();
+      transportClosed = true;
+    };
+    await waitWithin(manager.close(), '关闭 MCP 管理器');
+    assert.equal(connection.controller.signal.aborted, true);
+    assert.equal(manager.connections.has(saved.id), false);
+    assert.equal(transportClosed, true);
+    if (type === 'streamable-http') assert.equal(deleteRequests, 1);
   });
 }
