@@ -40,6 +40,10 @@ export const COMPUTER_USE_LIMITS = Object.freeze({
 export const desktopCapabilities = ['read', 'act', 'paginate', 'vision', 'coordinate'] as const;
 export type DesktopCapability = (typeof desktopCapabilities)[number];
 
+/** 系统级权限固定枚举：与原生 helper 返回及 macOS 系统设置页跳转一一对应。 */
+export const DESKTOP_PERMISSION_KEYS = ['accessibility', 'screenRecording', 'inputObservation'] as const;
+export type DesktopPermissionKey = (typeof DESKTOP_PERMISSION_KEYS)[number];
+
 export const desktopModes = ['dry-run', 'background', 'drive'] as const;
 /** 桌面操作模式：执行引擎内部状态，不是让用户切换的独立界面。 */
 export type DesktopMode = (typeof desktopModes)[number];

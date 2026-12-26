@@ -7034,6 +7034,29 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [activeSessionId, pushToast, resolvingDesktopHandoff]);
 
+  /** 刷新电脑操作系统权限并同步当前会话状态；支持安全重启原生 helper。 */
+  const refreshDesktopPermissions = useCallback(async (restartHelper = false) => {
+    if (!activeSessionId) return null;
+    try {
+      const result = await apiClient.refreshComputerUsePermissions({ restartHelper, sessionId: activeSessionId });
+      const latest = await apiClient.getDesktopState(activeSessionId);
+      if (activeSessionIdRef.current === activeSessionId) {
+        setDesktopState(latest);
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "检测系统权限失败";
+      pushToast(msg, "error");
+      return null;
+    }
+  }, [activeSessionId, pushToast]);
+
+  /** 权限授权完成后继续当前任务：不要求用户重发提示词，但仍严格经过原有窗口绑定与审批。 */
+  const continueAfterDesktopPermission = useCallback(async (): Promise<void> => {
+    if (!activeSessionId) return;
+    await sendMessage("我已完成系统权限授权，请继续执行我刚才的请求，并按正常流程请求窗口绑定与审批。");
+  }, [activeSessionId, sendMessage]);
+
   /** 清空持久化工作区（persist:creaone-work）的登录态、Cookie 与本地缓存 */
   const clearWorkBrowserStorage = useCallback(async (): Promise<boolean> => {
     setBrowserBusy(true);
@@ -7696,6 +7719,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     resolveDesktopHandoff,
     revokeDesktopGrant,
     stopDesktopSession,
+    refreshDesktopPermissions,
+    continueAfterDesktopPermission,
 
     updateConfig,
     updateCheckResult,

@@ -22,7 +22,7 @@ import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
-import { COMPUTER_USE_GUIDANCE, desktopTools } from '../tools/desktop-tools.ts';
+import { desktopTools } from '../tools/desktop-tools.ts';
 import type { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
@@ -1451,8 +1451,8 @@ export class AgentLoop {
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
-      // 仅对主动用户轮次注入电脑操作指引：只读受限轮次与后台/定时守护 Bot 均不开放。
-      depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktop?.toolsAvailable() ? COMPUTER_USE_GUIDANCE : '',
+      // 仅对主动用户轮次注入实时电脑操作指引：只读受限轮次与后台/定时守护 Bot 均不开放；未启用时不含 desktop_* 工具名。
+      depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) ? (this.desktop?.promptGuidance(session.id) ?? '') : '',
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,

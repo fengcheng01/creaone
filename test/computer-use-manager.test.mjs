@@ -5,6 +5,7 @@ import { sampleDesktop } from '../src/integrations/computer-use/simulated-driver
 import { DESKTOP_RPC_METHODS } from '../src/integrations/computer-use/protocol.ts';
 import { desktopReadSchema } from '../src/shared/contract.ts';
 import { isDesktopSensitiveApp } from '../common/computer-use.ts';
+import { openMacOsPrivacySettings, resolveMacOsPrivacyUrl } from '../electron/macos-permissions.ts';
 
 const code = error => error.desktopCode ?? error.code;
 const notes = 'com.example.notes';
@@ -1038,4 +1039,72 @@ test('会话授权完整失效矩阵：切换窗口、扩大范围、窗口关�
     await assert.rejects(rig.manager.observe(scope, { windowBindingId: freshObs.windowBindingId }),
       error => ['cancelled', 'not_bound', 'lease_lost'].includes(code(error)));
   }
+});
+
+test('macOS 系统设置跳转严格限制固定枚举，非 darwin 或非法 URL 一律拒绝', async () => {
+  assert.equal(
+    resolveMacOsPrivacyUrl('accessibility', 'darwin'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+  );
+  assert.equal(
+    resolveMacOsPrivacyUrl('screenRecording', 'darwin'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+  );
+  assert.equal(
+    resolveMacOsPrivacyUrl('inputObservation', 'darwin'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
+  );
+  for (const invalid of ['https://evil.example', 'file:///etc/passwd', 'x-apple.systempreferences:other', '', null, undefined, 123]) {
+    assert.equal(resolveMacOsPrivacyUrl(invalid, 'darwin'), null);
+  }
+  assert.equal(resolveMacOsPrivacyUrl('accessibility', 'win32'), null);
+  assert.equal(resolveMacOsPrivacyUrl('accessibility', 'linux'), null);
+
+  const opened = [];
+  assert.deepEqual(await openMacOsPrivacySettings('accessibility', async url => { opened.push(url); }, 'darwin'), { opened: true });
+  assert.equal(opened.length, 1);
+  assert.deepEqual(await openMacOsPrivacySettings('accessibility', async url => { opened.push(url); }, 'win32'),
+    { opened: false, reason: 'unsupported_platform' });
+  assert.deepEqual(await openMacOsPrivacySettings('http://example.com', async url => { opened.push(url); }, 'darwin'),
+    { opened: false, reason: 'invalid_pane' });
+  assert.equal(opened.length, 1, '非法枚举与非 macOS 均不得调用 opener');
+  assert.deepEqual(await openMacOsPrivacySettings('screenRecording', async () => { throw new Error('boom'); }, 'darwin'),
+    { opened: false, reason: 'open_failed' });
+});
+
+test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授权恢复后清除 missingPermission', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: { permissions: { accessibility: false, screenRecording: false, inputObservation: false } },
+  });
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  await assert.rejects(
+    rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } }),
+    error => code(error) === 'permission_missing',
+  );
+  const blocked = rig.manager.publicState(rig.session.id);
+  assert.equal(blocked.missingPermission, 'accessibility');
+  assert.equal(blocked.blockingReason, 'permission_missing');
+  assert.match(rig.manager.promptGuidance(rig.session.id), /缺少系统「辅助功能」权限/u);
+
+  // 模拟用户在系统设置中授予辅助功能并安全重启 helper 刷新，无需重启整个应用。
+  const rigOk = await createDesktopRig(t, {
+    platform: 'darwin',
+    bridge: { permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
+  });
+  const refreshed = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
+  assert.equal(refreshed.permissions.accessibility, true);
+  assert.equal(refreshed.restartNeeded, false);
+  const afterSecond = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
+  assert.equal(afterSecond.restartNeeded, true, 'macOS 下 helper 运行中且存在未授权项时提示可安全重启 helper');
+  const restarted = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
+  assert.equal(restarted.restarted, true);
+  assert.equal(restarted.restartNeeded, false);
+
+  // 活跃租约期间禁止重启 helper，避免中断正在进行的窗口操作。
+  const activeScope = userScope(rigOk.session.id);
+  await rigOk.bind(activeScope, ['read']);
+  const duringLease = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
+  assert.equal(duringLease.restarted, false);
+  assert.equal(duringLease.restartBlockedReason, 'lease_active');
 });

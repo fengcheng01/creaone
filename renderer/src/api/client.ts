@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPublicState } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionRefreshResult, DesktopPublicState } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -1226,6 +1226,14 @@ class CreaOneApiClient {
   /** 设置页自检：只验证 helper 握手、权限与应用枚举，不读取窗口内容。 */
   public runComputerUseDiagnostics(): Promise<ComputerUseDiagnostics> {
     return this.request<ComputerUseDiagnostics>("/computer-use/diagnostics", { method: "POST", body: "{}" });
+  }
+
+  /** 刷新系统权限并按需安全重启原生 helper，不要求重启整个 CreaOne 应用。 */
+  public refreshComputerUsePermissions(input: { restartHelper?: boolean; sessionId?: string } = {}): Promise<DesktopPermissionRefreshResult> {
+    return this.request<DesktopPermissionRefreshResult>("/computer-use/permissions/refresh", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   }
 
   public getDesktopState(sessionId: string, signal?: AbortSignal): Promise<DesktopPublicState> {

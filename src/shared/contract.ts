@@ -1532,6 +1532,10 @@ export const computerUseConfigSchema = z.object({
 export const computerUseConfigPatchSchema = computerUseConfigSchema.partial().strict()
   .refine(patch => Object.values(patch).some(value => value !== undefined), '至少提供一项配置');
 export const computerUseStopSchema = z.object({ sessionId: id.optional() }).strict();
+export const computerUseRefreshPermissionsSchema = z.object({
+  restartHelper: z.boolean().optional(),
+  sessionId: id.optional(),
+}).strict();
 export const computerUseHandoffResolveSchema = z.object({ action: handoffAction }).strict();
 
 const movePath = z.string().min(1).max(4096);
@@ -2612,9 +2616,24 @@ export interface DesktopPublicState {
   actionPhase: DesktopActionPhase;
   blockingReason: DesktopFailureReason | DesktopErrorCode | 'busy' | 'handoff_pending' | 'not_bound' | null;
   driverGeneration: number;
+  /** 宿主运行平台（如 darwin / win32 / linux），供前端按系统差异展示权限引导。 */
+  platform?: string;
+  /** 当前会话最近一次因缺少系统权限被拦截的权限键；恢复后清除。 */
+  missingPermission?: import('../../common/computer-use.ts').DesktopPermissionKey | null;
+  /** 宿主缓存的系统权限快照，仅用于状态提示，不代表跳过授权核验。 */
+  permissions?: DesktopHostStatus['permissions'] | null;
   /** 上一次工具调用的固定文案结果，不含控件内容。 */
   error: string | null;
   updatedAt: string;
+}
+
+/** 刷新系统权限结果：支持按需安全重启原生 helper，不要求重启整个 CreaOne 应用。 */
+export interface DesktopPermissionRefreshResult {
+  view: ComputerUseView;
+  permissions: DesktopHostStatus['permissions'];
+  restarted: boolean;
+  restartNeeded: boolean;
+  restartBlockedReason: 'lease_active' | 'quarantined' | 'disabled' | 'host_unavailable' | null;
 }
 
 /** 电脑操作设置页视图：能力开关、平台、驱动与系统权限状态、运行中的目标及视觉配置。 */
@@ -3894,6 +3913,8 @@ export interface CreaOneHostBridge {
   diagnoseProcesses?(): Promise<ProcessMemoryDiagnostic>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
+  /** 打开受信任的系统权限设置页（仅允许固定权限枚举，不开放任意 URL Scheme）。 */
+  openDesktopPermissionSettings?(pane: import('../../common/computer-use.ts').DesktopPermissionKey): Promise<{ opened: boolean; reason?: string }>;
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */
   setGlobalShortcut(accelerator: string): Promise<{ ok: boolean }>;
   /** 在工作台内下载当前平台的更新安装包；未提供时界面回退为浏览器下载。 */

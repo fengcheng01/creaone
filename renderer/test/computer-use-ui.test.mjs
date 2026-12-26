@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { toolAction } from "../src/utils/chatUi.ts";
 import {
-  COMPUTER_USE_STAGE_OPTIONS, computerUseAppearance, diagnosticsSummary, formatDesktopGrantSummary,
+  COMPUTER_USE_STAGE_OPTIONS, buildDesktopPermissionRows, computerUseAppearance,
+  computerUseMissingRequiredPermissions, diagnosticsSummary, formatDesktopGrantSummary,
   permissionText, visionModelLabel,
 } from "../src/utils/computerUse.ts";
 
@@ -97,8 +98,14 @@ test("入口只有一张设置卡片：不新增设置页签，卡片挂在「�
   const card = read("../src/components/settings/ComputerUseCard.tsx");
   const calls = [...card.matchAll(/apiClient\.(\w+)\(/gu)].map(match => match[1]).sort();
   assert.deepEqual([...new Set(calls)], ["acknowledgeComputerUseQuarantine", "clearComputerUseGrants", "getComputerUse",
-    "getUtilityModelState", "patchComputerUse", "runComputerUseDiagnostics", "stopComputerUse"]);
+    "getUtilityModelState", "patchComputerUse", "refreshComputerUsePermissions", "runComputerUseDiagnostics", "stopComputerUse"]);
   assert.equal(/desktop_(?:observe|act|read|screenshot)/u.test(card), false, "设置页不直接读取窗口或执行动作");
+  assert.match(card, /完成权限设置/u);
+  assert.match(card, /前往授权/u);
+  assert.match(card, /检测权限/u);
+  assert.match(card, /重启 helper 并重新检测/u);
+  assert.match(card, /不代表所有应用均已获准操作/u);
+  assert.match(card, /window\.addEventListener\("focus"/u);
 
   const activity = read("../src/components/chat/TurnActivity.tsx");
   assert.match(activity, /creaone_computer_use_trace/u);
@@ -140,4 +147,34 @@ test("人工接管闭环：client、workbench 与 ChatStage 已接通 desktop_ha
   assert.match(workbench, /apiClient\.revokeDesktopGrant\(/u);
   assert.match(stage, /desktop-grant-bar/u);
   assert.match(stage, /撤销授权/u);
+  assert.match(stage, /desktop-permission-banner/u);
+  assert.match(stage, /继续当前任务/u);
+  assert.match(stage, /openDesktopPermissionSettings/u);
+});
+
+test("独立权限行模型：未知不当作已通过，语义模式不强制屏幕录制与输入监控，Windows 不显示 macOS 专属向导", () => {
+  const m1MacRows = buildDesktopPermissionRows(base);
+  assert.equal(m1MacRows.length, 3);
+  assert.equal(m1MacRows[0].status, "granted");
+  assert.equal(m1MacRows[0].requirement, "required");
+  assert.equal(m1MacRows[1].status, "unknown");
+  assert.equal(m1MacRows[1].statusLabel, "未知");
+  assert.equal(m1MacRows[1].requirement, "on_demand");
+  assert.equal(m1MacRows[2].status, "denied");
+  assert.equal(m1MacRows[2].requirement, "on_demand");
+  assert.equal(m1MacRows.every(row => row.canOpenSystemSettings), true);
+  assert.deepEqual(computerUseMissingRequiredPermissions(base), [], "辅助功能已授权时语义模式不再要求其他权限");
+
+  const unknownAcc = { ...base, host: { ...host, permissions: { accessibility: null, screenRecording: null, inputObservation: null } } };
+  assert.equal(computerUseMissingRequiredPermissions(unknownAcc).length, 1, "未知态必须视为尚未确认通过");
+
+  const m3Vision = {
+    ...base,
+    config: { ...base.config, stage: "m3", sessionImageProjection: true },
+    host: { ...host, permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
+  };
+  assert.deepEqual(computerUseMissingRequiredPermissions(m3Vision).map(row => row.key), ["screenRecording"]);
+
+  const winRows = buildDesktopPermissionRows({ ...base, platform: "win32" });
+  assert.equal(winRows.every(row => row.canOpenSystemSettings === false), true, "Windows 不显示 macOS 专属跳转");
 });

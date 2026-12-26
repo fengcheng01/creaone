@@ -1,7 +1,10 @@
 /** Wire types come from the runtime contract. The remaining models describe renderer state. */
 export type {
+  DesktopPermissionKey,
+} from "../../../common/computer-use.ts";
+export type {
   ComputerUseConfig, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase,
-  DesktopPublicState,
+  DesktopPermissionRefreshResult, DesktopPublicState,
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";
 export type {

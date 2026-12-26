@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  computerUseConfigPatchSchema, computerUseHandoffResolveSchema, computerUseStopSchema, emptyBodySchema,
+  computerUseConfigPatchSchema, computerUseHandoffResolveSchema, computerUseRefreshPermissionsSchema,
+  computerUseStopSchema, emptyBodySchema,
 } from '../../shared/contract.ts';
 import type { DesktopControlManager } from '../../integrations/computer-use/manager.ts';
 import type { Store } from '../../storage/db.ts';
@@ -64,6 +65,12 @@ export async function handleComputerUseRoutes(ctx: ComputerUseRouteContext): Pro
       send(res, await desktop.diagnose());
       return true;
     }
+  }
+  if (count === 3 && id === 'permissions' && action === 'refresh' && method === 'POST') {
+    const input = await readBody(req, computerUseRefreshPermissionsSchema);
+    if (input.sessionId) store.session(input.sessionId);
+    send(res, await desktop.refreshPermissions(input));
+    return true;
   }
   if (id === 'sessions' && action) {
     store.session(action);

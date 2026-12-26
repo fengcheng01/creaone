@@ -58,14 +58,14 @@ import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '..
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
-  '当前连通的 CreaOne 工具还会直接提供 office_read_*、office_export_*、emit_table_preview 与 browser_*；' +
-  '它们由当前会话执行并遵守当前审批权限，工具以本次实际提供的列表为准。' +
-  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用这些工具，也可派单给 creaone-native。' +
+  '当前连通的 CreaOne 工具还会按当前启用状态直接提供 office_read_*、office_export_*、emit_table_preview、browser_* 及已授权时的本机桌面窗口工具；' +
+  '它们由当前会话执行并遵守当前审批权限，工具可用性以本次实际提供的列表为准。' +
+  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用对应工具，也可派单给 creaone-native。' +
   '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
-/** 会话内直接提供的办公与浏览器工具说明；自主协同指引与单 Agent 模式都保留这一段。 */
-const hostToolInstructions = '当前连通的 CreaOne 工具还会直接提供 office_read_*、office_export_*、emit_table_preview 与 browser_*；' +
-  '它们由当前会话执行并遵守当前审批权限，工具以本次实际提供的列表为准。' +
-  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用这些工具。';
+/** 会话内直接提供的办公、浏览器与桌面工具说明；自主协同指引与单 Agent 模式都保留这一段。 */
+const hostToolInstructions = '当前连通的 CreaOne 工具还会按当前启用状态直接提供 office_read_*、office_export_*、emit_table_preview、browser_* 及已授权时的本机桌面窗口工具；' +
+  '它们由当前会话执行并遵守当前审批权限，工具可用性以本次实际提供的列表为准。' +
+  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用对应工具。';
 /** 单 Agent 模式：撤除派单工具后仍保留的会话内能力说明。 */
 const singleAgentInstructions = '可通过 read_session_history 按序号回查当前会话。' + hostToolInstructions;
 type Active = {
@@ -1399,14 +1399,14 @@ export class SessionRouter {
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && (session.preferWorkBrowser
         ? workBrowserPreference(true)
-        : defaultWorkBrowserGuidance(ready.has('work-browser'))),
+        : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
       orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && this.fastshGuidance?.({ sessionId: session.id, turnId }),
-      depth === 0 && turnId && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktopGuidance?.({ sessionId: session.id, turnId }),
+      orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktopGuidance?.({ sessionId: session.id, turnId }),
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
@@ -1658,16 +1658,27 @@ export class SessionRouter {
             type: 'http' as const, url: mcp.url, headers: { Authorization: 'Bearer ' + token },
           } };
         };
+        const appendHostGuidance = () => {
+          const allowFastsh = request.permissionCap !== 'read_only';
+          const allowDesktop = allowFastsh && !(request.botId ?? session.botId);
+          const workBrowserReady = !session.preferWorkBrowser && this.store.extensions().plugins.some(
+            plugin => plugin.id === 'work-browser' && plugin.enabled && plugin.status === 'ready');
+          request.systemAppend = [
+            request.systemAppend,
+            guidance,
+            workBrowserReady && defaultWorkBrowserGuidance(true),
+            allowFastsh && this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
+            allowDesktop && this.desktopGuidance?.({ sessionId, turnId: request.turnId }),
+          ].filter(Boolean).join('\n\n');
+        };
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
-            const allowFastsh = request.permissionCap !== 'read_only';
-            const allowDesktop = allowFastsh && !(request.botId ?? session.botId);
-            request.systemAppend = [request.systemAppend, guidance,
-              allowFastsh && this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
-              allowDesktop && this.desktopGuidance?.({ sessionId, turnId: request.turnId })].filter(Boolean).join('\n\n');
+            appendHostGuidance();
             return enableMcp();
           };
         } else if (adapter.capabilities.canInjectMcp || adapter.id === 'pi' && (await this.registry.probe(adapter.id)).capabilities.canInjectMcp) {
+          // 像 pi 这样需要运行时 probe 才能确认 MCP 能力的引擎，在确认可注入后补齐统一宿主能力提示。
+          if (!adapter.capabilities.canInjectMcp) appendHostGuidance();
           request.mcpServers = enableMcp();
         }
       }

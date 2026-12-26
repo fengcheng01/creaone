@@ -143,6 +143,7 @@ const bridge: Host = {
   diagnoseProcesses: () => ipcRenderer.invoke('creaone:diagnose-processes'),
   getPlatformInfo: () => ipcRenderer.invoke('creaone:platform'),
   openExternal: url => ipcRenderer.invoke('creaone:open-external', url),
+  openDesktopPermissionSettings: pane => ipcRenderer.invoke('creaone:open-desktop-permission-settings', pane),
   setGlobalShortcut: accelerator => ipcRenderer.invoke('creaone:shortcut', accelerator),
   downloadUpdate: (asset, onProgress, version) => {
     const pending = version === undefined

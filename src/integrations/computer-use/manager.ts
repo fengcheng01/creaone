@@ -5,16 +5,17 @@ import {
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionReceipt,
   type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo, type DesktopElementSelector,
   type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
-  type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
+  type DesktopPermissionKey, type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
   type DesktopWaitResult, type DesktopWindowIdentity, type DesktopActResult,
   type DesktopFindResult, type DesktopScreenshotResult, type DesktopLocateResult,
 } from '../../../common/computer-use.ts';
 import type {
   ActDesktopInput, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionStepInput, DesktopDriverEvent,
-  DesktopDriverInfo, DesktopHostBridge, DesktopPublicState, DesktopScopeInput, DesktopWaitConditionInput,
+  DesktopDriverInfo, DesktopHostBridge, DesktopHostStatus, DesktopPermissionRefreshResult, DesktopPublicState, DesktopScopeInput, DesktopWaitConditionInput,
   FindDesktopInput, LocateDesktopInput, ObserveDesktopInput, Publish, ReadDesktopInput, ScreenshotDesktopInput,
   WaitDesktopInput,
 } from '../../shared/contract.ts';
+import { buildComputerUseGuidance } from '../../tools/desktop-tools.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { OperationDenials } from '../../runtime/worker-approval.ts';
 import { operationFingerprint } from '../../runtime/autonomous-collaboration.ts';
@@ -106,6 +107,7 @@ interface SessionContext {
   revision: number;
   phase: Phase;
   blocking: Blocking;
+  missingPermission: DesktopPermissionKey | null;
   error: string | null;
   handoff?: Handoff;
   approvalAbort: AbortController;
@@ -223,6 +225,7 @@ export class DesktopControlManager {
   private readonly telemetry = new ComputerUseTelemetry();
   private readonly unsubscribe?: () => void;
   private driver?: DesktopDriverInfo;
+  private lastPermissions: DesktopHostStatus['permissions'] | null = null;
   private helperRunning = false;
   private closing = false;
 
@@ -286,13 +289,43 @@ export class DesktopControlManager {
 
   // ---------- 上下文、事件与审计 ----------
 
+  /** 生成给内置 Agent 与外部引擎共用的实时能力提示；绝不触发 helper 启动。 */
+  promptGuidance(sessionId?: string): string {
+    const context = sessionId ? this.contexts.get(sessionId) : undefined;
+    const activeBinding = this.lock.phaseState === 'active' ? context?.binding : undefined;
+    const sessionGrant = activeBinding ? undefined : this.validSessionGrant(context);
+    const binding = activeBinding
+      ? {
+          appName: activeBinding.identity.appName,
+          title: activeBinding.identity.title,
+          windowBindingId: activeBinding.windowBindingId,
+          capabilities: activeBinding.capabilities,
+        }
+      : sessionGrant
+        ? {
+            appName: sessionGrant.identity.appName,
+            title: sessionGrant.identity.title,
+            windowBindingId: sessionGrant.windowBindingId,
+            capabilities: sessionGrant.capabilities,
+          }
+        : null;
+    return buildComputerUseGuidance({
+      supported: Boolean(this.bridge),
+      enabled: this.config().enabled,
+      quarantined: this.lock.quarantined,
+      tools: this.registeredTools(),
+      binding,
+      permissions: this.lastPermissions,
+    });
+  }
+
   private context(id: string): SessionContext {
     this.store.session(id);
     let context = this.contexts.get(id);
     if (!context) {
       context = {
         sessionId: id, queue: Promise.resolve(), stoppedTurnIds: new Set(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
-        blocking: 'not_bound', error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
+        blocking: 'not_bound', missingPermission: null, error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
         actions: 0,
       };
       this.contexts.set(id, context);
@@ -387,6 +420,9 @@ export class DesktopControlManager {
           : activeBinding ? context?.blocking ?? null
             : sessionGrant ? null : context?.blocking ?? 'not_bound',
       driverGeneration: this.driver?.driverGeneration ?? 0,
+      platform: this.platform,
+      missingPermission: context?.missingPermission ?? null,
+      permissions: this.lastPermissions,
       error: context?.error ?? null,
       updatedAt: new Date().toISOString(),
     };
@@ -448,8 +484,13 @@ export class DesktopControlManager {
   }
 
   private handleDriverEvent(event: DesktopDriverEvent & { driverGeneration: number; at: string }): void {
+    if (event.type === 'permission_changed') {
+      this.lastPermissions = event.permissions;
+      return;
+    }
     if (event.type === 'driver_stopped') {
       this.helperRunning = false;
+      this.lastPermissions = null;
       for (const context of this.contexts.values()) {
         context.sessionGrant = undefined;
       }
@@ -770,6 +811,7 @@ export class DesktopControlManager {
   private async shutdownHelper(): Promise<void> {
     if (!this.bridge || !this.helperRunning) return;
     this.helperRunning = false;
+    this.lastPermissions = null;
     try { await this.bridge.stop(); } catch { /* 崩溃的 helper 由驱动层负责清理 */ }
   }
 
@@ -995,15 +1037,28 @@ export class DesktopControlManager {
     const info = await this.ensureDriver(input.signal);
     const permissions = wirePermissionsResultSchema.parse(
       await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: input.signal }));
+    this.lastPermissions = permissions;
     if (permissions.accessibility !== true) {
-      throw desktopError('permission_missing', '缺少系统「辅助功能」权限，无法读取或操作桌面窗口；请在系统设置中授权后重试');
+      const message = '缺少系统「辅助功能」权限，无法读取或操作桌面窗口；请在系统设置中授权后重试';
+      context.missingPermission = 'accessibility';
+      this.setPhase(context, 'idle', 'permission_missing', message);
+      throw desktopError('permission_missing', message);
     }
     if (requested.includes('vision') && permissions.screenRecording !== true) {
-      throw desktopError('permission_missing', '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试');
+      const message = '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试';
+      context.missingPermission = 'screenRecording';
+      this.setPhase(context, 'idle', 'permission_missing', message);
+      throw desktopError('permission_missing', message);
     }
     if ((mode === 'drive' || requested.includes('coordinate')) && (!info.capabilities.inputGuard || permissions.inputObservation !== true)) {
-      throw desktopError('mode_not_granted', '缺少系统「输入监听」权限或输入守卫不可用，无法可靠区分用户输入，禁止真实键鼠');
+      const message = '缺少系统「输入监听」权限或输入守卫不可用，无法可靠区分用户输入，禁止真实键鼠';
+      if (permissions.inputObservation !== true) {
+        context.missingPermission = 'inputObservation';
+        this.setPhase(context, 'idle', 'permission_missing', message);
+      }
+      throw desktopError('mode_not_granted', message);
     }
+    context.missingPermission = null;
     // 复用会话授权前仍要重新核验窗口真实身份与驱动代次；不一致立即失效并拒绝。
     try {
       await this.verifyWindow(identity, input.signal);
@@ -1916,7 +1971,12 @@ export class DesktopControlManager {
           throw desktopError('vision_unavailable', '未选择任何图像去向，截图不会发送给任何模型');
         }
         const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: scope.signal }));
-        if (permissions.screenRecording !== true) throw desktopError('permission_missing');
+        this.lastPermissions = permissions;
+        if (permissions.screenRecording !== true) {
+          context.missingPermission = 'screenRecording';
+          this.setPhase(context, 'idle', 'permission_missing', '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试');
+          throw desktopError('permission_missing');
+        }
         // 视觉观察期：只在这一刻捕获目标窗口；语义模式从不走到这里。
         const captured = performance.now();
         const result = wireCaptureResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.capture, {
@@ -2087,6 +2147,7 @@ export class DesktopControlManager {
       const permissionStarted = performance.now();
       const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}));
       result.durationMs.permissions = Math.round(performance.now() - permissionStarted);
+      this.lastPermissions = permissions;
       result.permissions = permissions;
       result.stage = 'targets';
       const targetStarted = performance.now();
@@ -2100,6 +2161,95 @@ export class DesktopControlManager {
       result.reason = failureReasonOf(error);
     }
     return finish();
+  }
+
+  /**
+   * 刷新系统权限并按需安全重启原生 helper：
+   * - 不重启整个 CreaOne 应用；
+   * - 未启用时不启动 helper；隔离或活跃租约期间禁止重启 helper；
+   * - 若先前被拦截的缺失权限已恢复，自动清除 blocking 状态并推送桌面状态更新。
+   */
+  async refreshPermissions(options: { restartHelper?: boolean; sessionId?: string } = {}): Promise<DesktopPermissionRefreshResult> {
+    const unknown: DesktopHostStatus['permissions'] = { accessibility: null, screenRecording: null, inputObservation: null };
+    if (!this.config().enabled) {
+      return {
+        view: await this.view(),
+        permissions: this.lastPermissions ?? unknown,
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: 'disabled',
+      };
+    }
+    if (!this.bridge) {
+      return {
+        view: await this.view(),
+        permissions: this.lastPermissions ?? unknown,
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: 'host_unavailable',
+      };
+    }
+    if (this.lock.quarantined) {
+      return {
+        view: await this.view(),
+        permissions: this.lastPermissions ?? unknown,
+        restarted: false,
+        restartNeeded: true,
+        restartBlockedReason: 'quarantined',
+      };
+    }
+    const statusBefore = await this.bridge.status();
+    if (!statusBefore.available) {
+      return {
+        view: await this.view(),
+        permissions: statusBefore.permissions ?? unknown,
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: 'host_unavailable',
+      };
+    }
+    const wasRunning = this.helperRunning || statusBefore.running;
+    let restarted = false;
+    let restartBlockedReason: DesktopPermissionRefreshResult['restartBlockedReason'] = null;
+    if (options.restartHelper) {
+      if (this.lock.phaseState === 'active' || this.lock.phaseState === 'stopping') {
+        restartBlockedReason = 'lease_active';
+      } else {
+        await this.shutdownHelper();
+        restarted = true;
+      }
+    }
+    let permissions: DesktopHostStatus['permissions'] = this.lastPermissions ?? unknown;
+    try {
+      await this.ensureDriver();
+      permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}));
+      this.lastPermissions = permissions;
+    } catch {
+      // helper 启动或查询失败时保留未知/旧值，不把失败误判为已授权。
+    }
+    const targets = options.sessionId
+      ? (this.contexts.has(options.sessionId) ? [this.contexts.get(options.sessionId)!] : [])
+      : [...this.contexts.values()];
+    for (const context of targets) {
+      const missing = context.missingPermission;
+      if (missing && permissions[missing] === true) {
+        context.missingPermission = null;
+        if (context.blocking === 'permission_missing' || context.phase === 'idle') {
+          this.setPhase(context, 'idle', context.binding ? null : 'not_bound', null);
+        }
+      }
+    }
+    const hasDenied = permissions.accessibility === false
+      || permissions.screenRecording === false
+      || permissions.inputObservation === false;
+    const restartNeeded = this.platform === 'darwin' && wasRunning && !restarted && hasDenied;
+    return {
+      view: await this.view(),
+      permissions,
+      restarted,
+      restartNeeded: restartNeeded || restartBlockedReason === 'lease_active',
+      restartBlockedReason,
+    };
   }
 
   /** 配置变化立即生效：关闭能力或收紧图像去向时撤销全部授权并停掉 helper。 */

@@ -447,6 +447,8 @@ export interface WorkbenchContextValue {
   resolveDesktopHandoff: (action: "resume" | "cancel") => Promise<void>;
   revokeDesktopGrant: () => Promise<void>;
   stopDesktopSession: () => Promise<void>;
+  refreshDesktopPermissions: (restartHelper?: boolean) => Promise<import("../types/contract").DesktopPermissionRefreshResult | null>;
+  continueAfterDesktopPermission: () => Promise<void>;
 
   // 轻量检查更新状态与配置（Wave 2）
   updateConfig: UpdateConfig | null;

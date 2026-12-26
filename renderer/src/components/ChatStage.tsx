@@ -67,7 +67,8 @@ import {
   resolveSlashMenuState,
   type SwitchSessionHarnessOptions
 } from "../utils/harnessModelSelection";
-import { formatDesktopGrantSummary } from "../utils/computerUse";
+import { desktopPermissionMeta, formatDesktopGrantSummary } from "../utils/computerUse";
+import type { DesktopPermissionKey } from "../types/contract";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -365,6 +366,8 @@ export const ChatStage: React.FC = () => {
     resolveDesktopHandoff,
     revokeDesktopGrant,
     stopDesktopSession,
+    refreshDesktopPermissions,
+    continueAfterDesktopPermission,
     sessionTasks,
     taskProgress,
     chatFeed,
@@ -2140,6 +2143,78 @@ export const ChatStage: React.FC = () => {
     );
   };
 
+  const [permissionChecking, setPermissionChecking] = useState(false);
+  const [readyPermissionKey, setReadyPermissionKey] = useState<DesktopPermissionKey | null>(null);
+  const lastMissingPermissionRef = useRef<DesktopPermissionKey | null>(null);
+  const lastPermissionCheckRef = useRef(0);
+  const openedSystemPermissionRef = useRef(false);
+
+  const missingDesktopPermission = desktopState?.enabled && !desktopState.handoffRequired
+    ? (desktopState.missingPermission ?? (desktopState.blockingReason === "permission_missing" ? "accessibility" : null))
+    : null;
+
+  useEffect(() => {
+    if (missingDesktopPermission) {
+      lastMissingPermissionRef.current = missingDesktopPermission;
+      setReadyPermissionKey(null);
+      return;
+    }
+    const prev = lastMissingPermissionRef.current;
+    if (prev && desktopState?.permissions?.[prev] === true) {
+      setReadyPermissionKey(prev);
+      lastMissingPermissionRef.current = null;
+      openedSystemPermissionRef.current = false;
+    }
+  }, [missingDesktopPermission, desktopState?.permissions]);
+
+  const handleRecheckDesktopPermission = useCallback(async (restartHelper = true) => {
+    if (permissionChecking) return;
+    setPermissionChecking(true);
+    try {
+      const result = await refreshDesktopPermissions(restartHelper);
+      const target = lastMissingPermissionRef.current;
+      if (result && target && result.permissions[target] === true) {
+        setReadyPermissionKey(target);
+        lastMissingPermissionRef.current = null;
+        openedSystemPermissionRef.current = false;
+      }
+    } finally {
+      setPermissionChecking(false);
+    }
+  }, [permissionChecking, refreshDesktopPermissions]);
+
+  useEffect(() => {
+    if (!missingDesktopPermission) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastPermissionCheckRef.current < 1200) return;
+      lastPermissionCheckRef.current = now;
+      void handleRecheckDesktopPermission(openedSystemPermissionRef.current && desktopState?.platform === "darwin");
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onFocus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    const unsubscribeWindow = window.creaoneHost?.onWorkbenchWindowState?.(snapshot => {
+      if (snapshot.state === "visible") onFocus();
+    });
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribeWindow?.();
+    };
+  }, [missingDesktopPermission, desktopState?.platform, handleRecheckDesktopPermission]);
+
+  const handleOpenDesktopPermissionSettings = useCallback(async (pane: DesktopPermissionKey) => {
+    const opener = window.creaoneHost?.openDesktopPermissionSettings;
+    if (!opener) return;
+    const res = await opener(pane);
+    if (res.opened) {
+      openedSystemPermissionRef.current = true;
+    }
+  }, []);
+
   return (
     <TaskContext.Provider value={taskContext}>
     <main className={`main-stage ${welcome ? "welcome" : ""} ${boundBot ? "bot-chat" : ""}`}>
@@ -2427,6 +2502,71 @@ export const ChatStage: React.FC = () => {
             <ShieldAlert size={15} /> {pendingApprovals.length} 项操作等待确认 · 查看
           </button>
         )}
+        {(missingDesktopPermission || readyPermissionKey) && !desktopState?.handoffRequired && !loadingSessionData && (() => {
+          const isReady = !missingDesktopPermission && Boolean(readyPermissionKey);
+          const meta = desktopPermissionMeta(missingDesktopPermission ?? readyPermissionKey!);
+          const isMacDesktop = desktopState?.platform === "darwin";
+          return (
+            <div className={`desktop-permission-banner${isReady ? " is-ready" : ""}`} role={isReady ? "status" : "alert"} aria-live="polite">
+              <div className="desktop-permission-head">
+                <strong>
+                  {isReady
+                    ? `系统「${meta.label}」权限已就绪`
+                    : `需要系统「${meta.label}」权限`}
+                </strong>
+                {isReady && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    onClick={() => setReadyPermissionKey(null)}
+                  >
+                    关闭
+                  </button>
+                )}
+              </div>
+              <div>
+                {isReady
+                  ? "可以继续刚才的任务；真实操作仍会在对话中请你确认应用、窗口与范围。"
+                  : `${meta.purpose}。注意：授予系统权限不代表所有应用均已获准操作，后续仍须在对话中确认具体窗口。`}
+              </div>
+              <div className="desktop-permission-actions">
+                {isReady ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={isStreaming}
+                    onClick={() => {
+                      setReadyPermissionKey(null);
+                      void continueAfterDesktopPermission();
+                    }}
+                  >
+                    继续当前任务
+                  </button>
+                ) : (
+                  <>
+                    {isMacDesktop && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void handleOpenDesktopPermissionSettings(meta.key)}
+                      >
+                        前往授权
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={permissionChecking}
+                      onClick={() => void handleRecheckDesktopPermission(isMacDesktop)}
+                    >
+                      {permissionChecking ? "正在检测…" : "重新检测权限"}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })()}
         {desktopState?.binding && !desktopState.handoffRequired && !loadingSessionData && (() => {
           const summary = formatDesktopGrantSummary(desktopState.binding);
           const running = desktopState.actionPhase === "observing" || desktopState.actionPhase === "reading" || desktopState.actionPhase === "dispatching";
