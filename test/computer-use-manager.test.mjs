@@ -53,8 +53,10 @@ test('默认关闭：不注册工具、不启动 helper；开启后首次观察�
   assert.equal(approval.allowSession, true, '常规窗口绑定支持仅本次或当前会话允许常规操作');
   assert.equal(approval.sessionGrantLabel, '当前会话允许该窗口常规操作');
   assert.equal(approval.title, '允许真实电脑操作（一次确认本任务授权范围）？');
+  assert.match(approval.detail, /任务目标：/u);
+  assert.match(approval.detail, /允许动作范围：/u);
   assert.match(approval.detail, /将不再逐项弹窗/u);
-  assert.match(approval.detail, /超出本窗口或原授权范围/u);
+  assert.match(approval.detail, /超出本窗口或已批准动作范围将集中确认追加/u);
   assert.match(approval.detail, /支付、对外发送、发布、导出、上传、删除/u);
   assert.match(approval.commandOrPath, /应用：Notes ｜ 窗口：测试文稿 - Notes/u);
   // 会话是完整访问模式，但未授权桌面窗口仍然弹出首次确认：完整访问不自动放行未选择窗口。
@@ -1660,4 +1662,166 @@ test('权限模式切换与实际授权隔离：standard→full 不静默提权�
       assert.equal(rig.manager.publicState(rig.session.id).binding, null);
       assert.equal((await rig.manager.view()).activeBindingCount, 0);
     }
+  });
+
+test('任务范围实际绑定与超范围集中追加确认：按已批准动作范围约束执行，缺口集中确认一次而非逐按钮弹窗',
+  { timeout: 30000 }, async t => {
+    const apps = sampleDesktop();
+    apps[0].windows[0].elements.push(
+      { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+      { path: [10], role: 'button', name: '下一步', enabled: true, actions: ['press', 'click'] },
+      { path: [11], role: 'button', name: '删除项目', enabled: true, actions: ['press', 'click'] },
+      { path: [12], role: 'list', name: '分页列表', enabled: true, actions: ['scroll'] },
+    );
+    apps[0].windows[0].tables = {
+      ...(apps[0].windows[0].tables ?? {}),
+      '12': {
+        headers: null, expectedTotal: null, endReached: null, pageSize: 2, overlap: 1,
+        rows: ['一', '二', '三', '四'].map(value => ({ id: null, index: null, values: [value] })),
+      },
+    };
+
+    // 1. 首次明确限定窄任务范围：['read', 'form_edit']；审批卡必须准确展示，且跨轮复用保持冻结。
+    const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+    const turn1 = userScope(rig.session.id);
+    const targetRef = await rig.listMainTarget(turn1);
+    const bindP = rig.manager.observe(turn1, {
+      targetRef,
+      scope: {
+        capabilities: ['read', 'act', 'paginate'],
+        taskSummary: '仅修改标题并勾选自动保存',
+        allowedActions: ['read', 'form_edit'],
+      },
+    });
+    const firstApproval = await rig.nextApproval();
+    assert.match(firstApproval.detail, /任务目标：仅修改标题并勾选自动保存/u);
+    assert.match(firstApproval.detail, /允许动作范围：读取界面与文本表格；填写表单与切换选项。/u);
+    assert.equal(firstApproval.detail.includes('本地保存当前内容'), false);
+    assert.equal(firstApproval.detail.includes('常规点击与界面导航'), false);
+    rig.gate.resolve(firstApproval.approvalId, 'allow_session');
+    const obs1 = await bindP;
+    assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope, {
+      summary: '仅修改标题并勾选自动保存',
+      allowedActions: ['read', 'form_edit'],
+    });
+
+    // 已批准范围内的 form_edit 动作：0 次额外弹窗。
+    const formBatch = await rig.manager.act(turn1, {
+      windowBindingId: obs1.windowBindingId,
+      observationId: obs1.observationId,
+      observeAfter: true,
+      steps: [
+        { actionId: 'fe-1', kind: 'click', elementId: obs1.elements.find(el => el.name === '自动保存').elementId, purpose: '勾选自动保存' },
+        { actionId: 'fe-2', kind: 'set_value', elementId: obs1.elements.find(el => el.name === '标题').elementId, value: '窄范围标题', purpose: '修改标题' },
+      ],
+    });
+    assert.equal(formBatch.receipts.length, 2);
+    assert.equal(rig.approvals.length, 1);
+
+    // 跨轮复用且不传新 scope：taskScope 必须保持冻结，不得静默扩权。
+    await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+    const turn2 = userScope(rig.session.id);
+    const obs2 = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+    assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope?.allowedActions, ['read', 'form_edit']);
+    assert.equal(rig.approvals.length, 1);
+
+    // 2. 微批同时触发 navigate 与 save 两个未批准类别：只弹 1 张集中追加确认卡！
+    const expandBatchP = rig.manager.act(turn2, {
+      windowBindingId: obs2.windowBindingId,
+      observationId: obs2.observationId,
+      observeAfter: true,
+      steps: [
+        { actionId: 'ex-nav', kind: 'click', elementId: obs2.elements.find(el => el.name === '切换页面').elementId, purpose: '切换页面' },
+        { actionId: 'ex-save', kind: 'click', elementId: obs2.elements.find(el => el.name === '保存').elementId, purpose: '保存结果' },
+      ],
+    });
+    const expandApproval = await rig.nextApproval();
+    assert.equal(expandApproval.title, '允许追加本任务窗口的动作范围？');
+    assert.equal(expandApproval.riskLevel, 'L2');
+    assert.equal(expandApproval.allowSession, false);
+    assert.match(expandApproval.detail, /常规点击与界面导航；本地保存当前内容/u);
+    rig.gate.resolve(expandApproval.approvalId, 'allow_once');
+    const afterExpand = await expandBatchP;
+    assert.equal(afterExpand.receipts.length, 2);
+    assert.equal(rig.approvals.length, 2, '同时缺失两个类别应只集中弹 1 次追加确认');
+    assert.deepEqual(
+      rig.manager.publicState(rig.session.id).binding?.taskScope?.allowedActions,
+      ['read', 'form_edit', 'navigate', 'save'],
+    );
+
+    // 追加批准后，后续同类别常规按钮（「下一步」与再次「保存」）：0 次额外弹窗。
+    const nextBtn = afterExpand.observation.elements.find(el => el.name === '下一步');
+    const afterNext = await rig.manager.act(turn2, {
+      windowBindingId: obs2.windowBindingId,
+      observationId: afterExpand.observation.observationId,
+      observeAfter: true,
+      action: { actionId: 'after-ex-next', kind: 'click', elementId: nextBtn.elementId, purpose: '进入下一步' },
+    });
+    const saveAgain = afterNext.observation.elements.find(el => el.name === '保存');
+    await rig.manager.act(turn2, {
+      windowBindingId: obs2.windowBindingId,
+      observationId: afterNext.observation.observationId,
+      retry: true,
+      action: { actionId: 'after-ex-save', kind: 'click', elementId: saveAgain.elementId, purpose: '再次保存' },
+    });
+    assert.equal(rig.approvals.length, 2, '已并入任务范围的常规动作后续不再逐按钮弹窗');
+
+    // 未在 allowedActions 内的 paginate 首次翻页：集中追加 1 次 paginate，随后多页不再逐页弹窗。
+    const obsPage = await rig.manager.observe(turn2, { windowBindingId: obs2.windowBindingId });
+    const listEl = obsPage.elements.find(el => el.role === 'list' && el.name === '分页列表');
+    const pageP = rig.manager.read(turn2, {
+      windowBindingId: obsPage.windowBindingId, mode: 'list', elementId: listEl.elementId, allowPaginate: true,
+    });
+    const pageExpandA = await rig.nextApproval();
+    assert.equal(pageExpandA.title, '允许追加本任务窗口的动作范围？');
+    assert.match(pageExpandA.detail, /受控翻页读取/u);
+    rig.gate.resolve(pageExpandA.approvalId, 'allow_once');
+    const paged = await pageP;
+    assert.ok(paged.pagesRead >= 2);
+    assert.equal(rig.approvals.length, 3, '翻页仅集中追加 1 次确认，多页滚动不逐页弹窗');
+    assert.deepEqual(
+      rig.manager.publicState(rig.session.id).binding?.taskScope?.allowedActions,
+      ['read', 'paginate', 'form_edit', 'navigate', 'save'],
+    );
+
+    // 高后果动作仍永不进入 taskScope，始终独立 L3 强确认且禁入微批。
+    const obsHi = await rig.manager.observe(turn2, { windowBindingId: obs2.windowBindingId });
+    const delBtn = obsHi.elements.find(el => el.name === '删除项目');
+    const hiP = rig.manager.act(turn2, {
+      windowBindingId: obsHi.windowBindingId,
+      observationId: obsHi.observationId,
+      action: { actionId: 'hi-del-task', kind: 'click', elementId: delBtn.elementId, purpose: '删除项目' },
+    });
+    const hiA = await rig.nextApproval();
+    assert.equal(hiA.riskLevel, 'L3');
+    assert.equal(hiA.title, '允许执行该电脑操作？');
+    rig.gate.resolve(hiA.approvalId, 'allow_once');
+    await hiP;
+    assert.equal(
+      rig.manager.publicState(rig.session.id).binding?.taskScope?.allowedActions.includes('high_impact'),
+      false,
+    );
+
+    // 3. 拒绝集中追加确认：不派发动作且 taskScope 保持不变。
+    const rejRig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+    const rejTurn = userScope(rejRig.session.id);
+    const rejRef = await rejRig.listMainTarget(rejTurn);
+    const rejBindP = rejRig.manager.observe(rejTurn, {
+      targetRef: rejRef,
+      scope: { capabilities: ['read', 'act'], taskSummary: '仅填表不保存', allowedActions: ['read', 'form_edit'] },
+    });
+    const rejBindA = await rejRig.nextApproval();
+    rejRig.gate.resolve(rejBindA.approvalId, 'allow_once');
+    const rejObs = await rejBindP;
+    const rejSaveP = rejRig.manager.act(rejTurn, {
+      windowBindingId: rejObs.windowBindingId,
+      observationId: rejObs.observationId,
+      action: { actionId: 'rej-save', kind: 'click', elementId: rejObs.elements.find(el => el.name === '保存').elementId, purpose: '尝试保存' },
+    });
+    const rejExpandA = await rejRig.nextApproval();
+    assert.equal(rejExpandA.title, '允许追加本任务窗口的动作范围？');
+    rejRig.gate.resolve(rejExpandA.approvalId, 'reject');
+    await assert.rejects(rejSaveP, error => code(error) === 'approval_denied');
+    assert.equal(rejRig.sim.requests.some(request => request.method === 'window/act'), false, '拒绝追加不得派发任何动作');
+    assert.deepEqual(rejRig.manager.publicState(rejRig.session.id).binding?.taskScope?.allowedActions, ['read', 'form_edit']);
   });

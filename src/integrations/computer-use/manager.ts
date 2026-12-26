@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopActionForGrant, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
-  isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement,
+  COMPUTER_USE_LIMITS, classifyDesktopActionForGrant, classifyDesktopTaskActionCategory, desktopActGuidance,
+  desktopCapabilityLabels, desktopModeLabels, formatDesktopTaskActions,
+  isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement, normalizeDesktopTaskScope, sortDesktopTaskActions,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionGrantLevel,
   type DesktopActionReceipt, type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo,
   type DesktopElementSelector,
   type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
-  type DesktopPermissionKey, type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
+  type DesktopPermissionKey, type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing,
+  type DesktopTaskActionCategory, type DesktopTaskScope, type DesktopVisionCandidate,
   type DesktopWaitResult, type DesktopWindowIdentity, type DesktopActResult,
   type DesktopFindResult, type DesktopScreenshotResult, type DesktopLocateResult,
 } from '../../../common/computer-use.ts';
@@ -45,7 +47,7 @@ import type { ReadMergeState } from './reader.ts';
 import { DesktopSessionLock } from './session-lock.ts';
 import {
   DesktopTargetRegistry, bindingCovers, bindingExpired, grantExpired, grantExpiry, newBindingId, sameWindow, scopeKey,
-  sessionGrantExpiry,
+  sessionGrantExpiry, taskScopeCoversActions,
 } from './window-binding.ts';
 import type { DesktopBinding, DesktopSessionGrant } from './window-binding.ts';
 import { VisionLocator } from './vision-locator.ts';
@@ -127,6 +129,7 @@ interface SessionContext {
 interface PlannedStep {
   step: DesktopActionStepInput;
   element?: BuiltElement;
+  category: DesktopTaskActionCategory | 'high_impact';
   risk: DesktopActionRisk;
   fingerprint: string;
 }
@@ -405,6 +408,10 @@ export class DesktopControlManager {
           title: activeBinding.identity.title, appId: activeBinding.identity.appId, mode: activeBinding.mode,
           capabilities: [...activeBinding.capabilities], grantedAt: activeBinding.grantedAt,
           expiresAt: activeBinding.expiresAt, grantScope: activeBinding.grantScope,
+          taskScope: {
+            summary: activeBinding.taskScope.summary,
+            allowedActions: [...activeBinding.taskScope.allowedActions],
+          },
         }
       : sessionGrant
         ? {
@@ -412,6 +419,10 @@ export class DesktopControlManager {
             title: sessionGrant.identity.title, appId: sessionGrant.identity.appId, mode: sessionGrant.mode,
             capabilities: [...sessionGrant.capabilities], grantedAt: sessionGrant.grantedAt,
             expiresAt: sessionGrant.expiresAt, grantScope: 'session' as const,
+            taskScope: {
+              summary: sessionGrant.taskScope.summary,
+              allowedActions: [...sessionGrant.taskScope.allowedActions],
+            },
           }
         : null;
     return {
@@ -970,6 +981,40 @@ export class DesktopControlManager {
     scope.signal.throwIfAborted();
   }
 
+  /** 当 window_once 下操作超出当前任务已批准的常规动作范围时，集中确认一次并并入任务范围。 */
+  private async approveTaskScopeExpansion(
+    scope: DesktopScope,
+    context: SessionContext,
+    binding: DesktopBinding,
+    missingCategories: readonly DesktopTaskActionCategory[],
+    purposes: string,
+    toolName: GateToolName,
+  ): Promise<void> {
+    const missing = sortDesktopTaskActions(missingCategories);
+    if (!missing.length) return;
+    const missingLabels = formatDesktopTaskActions(missing);
+    const target = `应用：${binding.identity.appName} ｜ 窗口：${binding.identity.title.slice(0, 120)} ｜ 追加：${missingLabels}`;
+    await this.approve(scope, context, {
+      toolName,
+      commandOrPath: target,
+      title: '允许追加本任务窗口的动作范围？',
+      detail: `当前任务「${binding.taskScope.summary}」请求集中追加以下常规动作范围：${missingLabels}`
+        + `${purposes ? `（本次涉及：${purposes}）` : ''}。`
+        + '批准后将一次性并入当前任务授权范围，后续同类常规操作不再重复弹窗；支付、对外发送、删除等高后果操作仍会单独确认。',
+      riskLevel: 'L2',
+      allowSession: false,
+      guardrailReason: '操作超出当前已批准的任务动作范围，需要集中确认追加',
+      targetIdentity: binding.identity,
+    });
+    await this.verifyWindow(binding.identity, scope.signal);
+    const merged = sortDesktopTaskActions([...binding.taskScope.allowedActions, ...missing]);
+    binding.taskScope = { summary: binding.taskScope.summary, allowedActions: merged };
+    if (binding.grantScope === 'session' && context.sessionGrant?.windowBindingId === binding.windowBindingId) {
+      context.sessionGrant.taskScope = { summary: context.sessionGrant.taskScope.summary, allowedActions: [...merged] };
+    }
+    this.emit(context);
+  }
+
   /** 请求 helper 确认目标窗口此刻仍然是同一个窗口。 */
   private async verifyWindow(identity: DesktopWindowIdentity, signal?: AbortSignal): Promise<void> {
     const result = wireVerifyWindowResultSchema.parse(
@@ -997,11 +1042,19 @@ export class DesktopControlManager {
         savedGrant?.windowBindingId !== input.windowBindingId) {
       throw desktopError('not_bound');
     }
-    const requested = [...new Set([...(input.requested?.capabilities ?? []), ...input.needs, 'read' as const])];
+    const requestedActions = input.requested?.allowedActions;
+    const impliedCapabilities: DesktopCapability[] = [];
+    if (requestedActions?.includes('paginate')) impliedCapabilities.push('paginate');
+    if (requestedActions?.some(action => action === 'form_edit' || action === 'navigate' || action === 'save')) {
+      impliedCapabilities.push('act');
+    }
+    const requested = [...new Set([...(input.requested?.capabilities ?? []), ...impliedCapabilities, ...input.needs, 'read' as const])];
     const mode: DesktopMode = input.requested?.mode ?? existing?.mode ?? savedGrant?.mode ?? 'background';
     const sameTurn = Boolean(existing && existing.turnId === scope.turnId && existing.sessionId === scope.sessionId);
     const covered = sameTurn && !bindingExpired(existing!) &&
-      requested.every(capability => existing!.capabilities.includes(capability)) && mode === existing!.mode;
+      requested.every(capability => existing!.capabilities.includes(capability)) &&
+      mode === existing!.mode &&
+      taskScopeCoversActions(existing!.taskScope, requestedActions);
     if (existing && covered && !input.targetRef) return existing;
     // 先看租约是否可用，再决定要不要打扰用户。
     if (this.lock.quarantined) throw desktopError('lease_quarantined');
@@ -1017,28 +1070,43 @@ export class DesktopControlManager {
     let identity: DesktopWindowIdentity;
     let expansion = false;
     let reusingSessionGrant = false;
+    let baseForExpansion: DesktopBinding | DesktopSessionGrant | undefined;
     if (input.targetRef) {
       const record = this.targets.resolve(input.targetRef);
       if (!record) throw desktopError('target_not_found');
       identity = record.identity;
       if (isDesktopSensitiveApp(identity.appId)) throw desktopError('sensitive_target');
       if (existing && sameWindow(existing.identity, identity) && sameTurn) {
-        expansion = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+        const capChanged = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+        const actionExpanded = !taskScopeCoversActions(existing.taskScope, requestedActions);
+        expansion = capChanged || actionExpanded;
+        if (expansion) baseForExpansion = existing;
       } else if (savedGrant && sameWindow(savedGrant.identity, identity)) {
         const coveredByGrant = mode === savedGrant.mode &&
-          requested.every(capability => savedGrant.capabilities.includes(capability));
+          requested.every(capability => savedGrant.capabilities.includes(capability)) &&
+          taskScopeCoversActions(savedGrant.taskScope, requestedActions);
         if (coveredByGrant) reusingSessionGrant = true;
-        else expansion = true;
+        else {
+          expansion = true;
+          baseForExpansion = savedGrant;
+        }
       }
     } else if (existing && sameTurn) {
       identity = existing.identity;
-      expansion = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+      const capChanged = scopeKey(requested, mode) !== scopeKey(existing.capabilities, existing.mode);
+      const actionExpanded = !taskScopeCoversActions(existing.taskScope, requestedActions);
+      expansion = capChanged || actionExpanded;
+      if (expansion) baseForExpansion = existing;
     } else if (savedGrant && (input.windowBindingId === undefined || input.windowBindingId === savedGrant.windowBindingId)) {
       identity = savedGrant.identity;
       const coveredByGrant = mode === savedGrant.mode &&
-        requested.every(capability => savedGrant.capabilities.includes(capability));
+        requested.every(capability => savedGrant.capabilities.includes(capability)) &&
+        taskScopeCoversActions(savedGrant.taskScope, requestedActions);
       if (coveredByGrant) reusingSessionGrant = true;
-      else expansion = true;
+      else {
+        expansion = true;
+        baseForExpansion = savedGrant;
+      }
     } else if (existing) {
       // 仅本轮授权已随上一轮结束：在新一轮必须重新确认。
       throw desktopError('grant_expired');
@@ -1104,8 +1172,12 @@ export class DesktopControlManager {
       context.binding = {
         windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
         capabilities: [...savedGrant.capabilities], mode: savedGrant.mode, grantScope: 'session',
-        // 跨轮复用原样继承实际授予的确认级别，绝不因当前会话模式变更而静默提权。
+        // 跨轮复用原样继承实际授予的确认级别与冻结任务范围，绝不因当前会话模式变更而静默提权。
         actionGrant: savedGrant.actionGrant,
+        taskScope: {
+          summary: savedGrant.taskScope.summary,
+          allowedActions: [...savedGrant.taskScope.allowedActions],
+        },
         grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
         grantedAt: savedGrant.grantedAt, expiresAt: savedGrant.expiresAt,
       };
@@ -1123,7 +1195,21 @@ export class DesktopControlManager {
     const hasPaginate = requested.includes('paginate');
     const permissionMode = this.sessionPermissionMode(scope.sessionId);
     const fullWindowOnce = permissionMode === 'full' && !isDrive && allowSession && (hasAct || hasPaginate);
+    const nextTaskScope: DesktopTaskScope = normalizeDesktopTaskScope({
+      capabilities: requested,
+      ...(baseForExpansion ? {
+        previousCapabilities: baseForExpansion.capabilities,
+        existing: baseForExpansion.taskScope,
+      } : {}),
+      taskSummary: input.requested?.taskSummary,
+      allowedActions: requestedActions,
+    });
+    const addedActions = baseForExpansion
+      ? nextTaskScope.allowedActions.filter(action => !baseForExpansion.taskScope.allowedActions.includes(action))
+      : [];
     const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
+    const taskScopeText = `任务目标：${nextTaskScope.summary}。允许动作范围：${formatDesktopTaskActions(nextTaskScope.allowedActions)}。`
+      + (addedActions.length > 0 ? `本次集中追加：${formatDesktopTaskActions(addedActions)}。` : '');
     const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
     const title = isDrive
       ? '允许真实电脑操作（真实键鼠控制）？'
@@ -1139,7 +1225,7 @@ export class DesktopControlManager {
       : '与隔离的「工作浏览器」不同，此请求将访问你的真实桌面应用窗口。';
     const validity = allowSession
       ? (fullWindowOnce
-          ? '当前为完整访问模式，本次一次确认该窗口的整套任务授权范围：授权后本窗口内的读取、表单填写、常规点击、滚动、已授权的翻页与本地保存将不再逐项弹窗；超出本窗口或原授权范围、真实键鼠、敏感数据，以及支付、对外发送、发布、导出、上传、删除、修改安全配置、外部链接等高后果操作仍会再次确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
+          ? '当前为完整访问模式，本次一次确认上述任务目标与允许动作范围：授权后已批准范围内的常规操作将不再逐项弹窗；超出本窗口或已批准动作范围将集中确认追加；真实键鼠、敏感数据，以及支付、对外发送、发布、导出、上传、删除、修改安全配置、外部链接等高后果操作仍会单独确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
           : '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。')
       : '本次授权仅对当前这一轮对话有效；有后果的操作每次仍需单独确认。';
     const sessionGrantLabel = fullWindowOnce ? '当前会话允许该窗口常规操作' : '当前会话允许常规操作';
@@ -1147,7 +1233,7 @@ export class DesktopControlManager {
       toolName: input.toolName,
       commandOrPath: target,
       title,
-      detail: `${why}${expansion ? '扩大后的能力范围：' : '授权后可执行：'}${caps}。模式：${desktopModeLabels[mode]}。${validity}`,
+      detail: `${why}${taskScopeText}${expansion ? '扩大后的能力范围：' : '授权后可执行：'}${caps}。模式：${desktopModeLabels[mode]}。${validity}`,
       riskLevel: allowSession ? 'L2' : 'L3',
       allowSession,
       ...(allowSession ? { sessionGrantLabel } : {}),
@@ -1168,17 +1254,23 @@ export class DesktopControlManager {
     });
     if (!holder) throw desktopError(this.lock.quarantined ? 'lease_quarantined' : 'lease_busy');
     const actionGrant: DesktopActionGrantLevel = fullWindowOnce ? 'window_once' : 'strict';
+    const frozenTaskScope: DesktopTaskScope = {
+      summary: nextTaskScope.summary,
+      allowedActions: [...nextTaskScope.allowedActions],
+    };
     const grantedAt = new Date().toISOString();
     const expiresAt = grantScope === 'session' ? sessionGrantExpiry() : grantExpiry();
     context.binding = {
       windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
-      capabilities: requested, mode, grantScope, actionGrant, grantEpoch: (existing?.grantEpoch ?? 0) + 1,
-      driverGeneration: info.driverGeneration, grantedAt, expiresAt,
+      capabilities: requested, mode, grantScope, actionGrant, taskScope: frozenTaskScope,
+      grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration, grantedAt, expiresAt,
     };
     if (grantScope === 'session') {
       context.sessionGrant = {
         windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, identity,
-        capabilities: [...requested], mode, actionGrant, driverGeneration: info.driverGeneration, grantedAt, expiresAt,
+        capabilities: [...requested], mode, actionGrant,
+        taskScope: { summary: frozenTaskScope.summary, allowedActions: [...frozenTaskScope.allowedActions] },
+        driverGeneration: info.driverGeneration, grantedAt, expiresAt,
       };
     } else if (savedGrant && !sameWindow(savedGrant.identity, identity)) {
       // 用户对另一窗口选择「仅本次」时，清除旧窗口的会话授权，保持单目标边界清晰。
@@ -1412,7 +1504,11 @@ export class DesktopControlManager {
         await this.pageTurnApproval(scope, context);
         this.assertReady(scope, context);
       } else {
-        await this.verifyWindow(binding.identity, scope.signal);
+        if (!binding.taskScope.allowedActions.includes('paginate')) {
+          await this.approveTaskScopeExpansion(scope, context, binding, ['paginate'], '受控翻页读取更多条目', 'desktop_read');
+        } else {
+          await this.verifyWindow(binding.identity, scope.signal);
+        }
         this.assertReady(scope, context);
       }
       const scroll = wireScrollResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.scroll, {
@@ -1610,8 +1706,12 @@ export class DesktopControlManager {
         throw desktopError('sensitive_target', '目标坐标位于敏感控件区域，禁止自动点击');
       }
     }
+    const category = classifyDesktopTaskActionCategory({
+      kind: step.kind, role: element?.info.role, declared: step.risk,
+      name: element?.info.name, purpose: step.purpose,
+    });
     return {
-      step, element, risk: classifyDesktopActionForGrant(this.effectiveActionGrant(binding), {
+      step, element, category, risk: classifyDesktopActionForGrant(this.effectiveActionGrant(binding), {
         kind: step.kind, role: element?.info.role, declared: step.risk,
         name: element?.info.name, purpose: step.purpose,
       }),
@@ -1813,6 +1913,7 @@ export class DesktopControlManager {
         await this.ensureDriver(scope.signal);
         this.assertReady(scope, context);
         // 整体预检：schema、租约、范围、目标关联与每项前置条件；任何一步不合法则整批不派发。
+        const effectiveGrant = this.effectiveActionGrant(binding);
         const plan = steps.map(step => this.planStep(context, binding, step));
         const impactful = plan.filter(item => item.risk === 'impactful');
         if (plan.length > 1 && impactful.length) {
@@ -1840,6 +1941,19 @@ export class DesktopControlManager {
           // 审批后重新核验：窗口还是同一个，观察仍然是最新。
           await this.verifyWindow(binding.identity, scope.signal);
           if (context.latest?.observation.observationId !== input.observationId) throw desktopError('stale_observation');
+        } else if (effectiveGrant === 'window_once') {
+          const missingCategories = [...new Set(
+            plan.map(item => item.category)
+              .filter((cat): cat is DesktopTaskActionCategory => cat !== 'high_impact' && !binding.taskScope.allowedActions.includes(cat)),
+          )];
+          if (missingCategories.length > 0) {
+            await this.approveTaskScopeExpansion(
+              scope, context, binding, missingCategories,
+              plan.map(item => item.step.purpose).join('、').slice(0, 160),
+              'desktop_act',
+            );
+            if (context.latest?.observation.observationId !== input.observationId) throw desktopError('stale_observation');
+          }
         }
         this.setPhase(context, 'dispatching', null);
         const receipts: DesktopActionReceipt[] = [];

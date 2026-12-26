@@ -143,6 +143,14 @@ test("人工接管闭环：client、workbench 与 ChatStage 已接通 desktop_ha
   assert.equal(summary.target, "Notes · 测试文稿");
   assert.equal(summary.scope, "读取 / 常规操作");
   assert.match(summary.expiry, /当前会话有效/u);
+  const taskSummary = formatDesktopGrantSummary({
+    windowBindingId: "b2", appName: "Notes", title: "测试文稿", appId: "com.example.notes",
+    mode: "background", capabilities: ["read", "act"], grantedAt: "2026-12-26T10:00:00.000Z",
+    expiresAt: "2026-12-26T10:30:00.000Z", grantScope: "session",
+    taskScope: { summary: "修改标题并保存", allowedActions: ["read", "form_edit", "save"] },
+  });
+  assert.equal(taskSummary.taskSummary, "修改标题并保存");
+  assert.equal(taskSummary.scope, "读取 / 表单编辑 / 本地保存");
   assert.match(client, /revokeDesktopGrant\(/u);
   assert.match(workbench, /apiClient\.revokeDesktopGrant\(/u);
   assert.match(stage, /desktop-grant-bar/u);

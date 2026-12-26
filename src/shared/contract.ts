@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import {
-  COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles,
+  COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles, desktopTaskActionCategories,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopCapability, type DesktopErrorCode,
-  type DesktopFailureReason, type DesktopMode, type DesktopWindowIdentity,
+  type DesktopFailureReason, type DesktopMode, type DesktopTaskScope, type DesktopWindowIdentity,
 } from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
 import type { BotSessionKind } from './project-control.ts';
@@ -240,10 +240,15 @@ const desktopMode = z.enum(desktopModes);
 const desktopRole = z.enum(desktopRoles);
 /** 目标引用：宿主签发的不透明标识，本身不是授权。 */
 const desktopTargetRef = z.string().regex(/^[a-f0-9]{32}$/u);
-/** 首次绑定或扩大范围时申请的能力；是否生效由用户在强确认卡上决定。 */
+const desktopTaskAction = z.enum(desktopTaskActionCategories);
+/** 首次绑定或扩大范围时申请的能力与任务范围；是否生效由用户在确认卡上决定。 */
 export const desktopScopeSchema = z.object({
   capabilities: z.array(desktopCapability).min(1).max(desktopCapabilities.length).optional(),
   mode: desktopMode.optional(),
+  /** 本次任务目标简述，供首次授权卡展示并随绑定冻结。 */
+  taskSummary: z.string().trim().min(1).max(200).optional(),
+  /** 本次任务需要允许的常规动作类别集合（高后果动作永不进入该集合）。 */
+  allowedActions: z.array(desktopTaskAction).min(1).max(desktopTaskActionCategories.length).optional(),
 }).strict();
 const desktopBindingFields = { windowBindingId: id.optional(), targetRef: desktopTargetRef.optional() };
 export const desktopListTargetsSchema = z.object({
@@ -378,6 +383,7 @@ export const desktopLocateSchema = z.object({
 
 const desktopM1Capabilities = ['read', 'act'] as const;
 const desktopM2Capabilities = ['read', 'act', 'paginate'] as const;
+const desktopM1TaskActions = ['read', 'form_edit', 'navigate', 'save'] as const;
 const desktopSemanticModes = ['dry-run', 'background'] as const;
 const desktopSemanticActionKinds = ['click', 'set_value', 'select', 'toggle', 'scroll', 'focus'] as const;
 
@@ -385,9 +391,12 @@ const desktopSemanticActionKinds = ['click', 'set_value', 'select', 'toggle', 's
 export function desktopScopeSchemaForStage(stage: ComputerUseStage) {
   if (stage === 'm3') return desktopScopeSchema;
   const caps = stage === 'm2' ? desktopM2Capabilities : desktopM1Capabilities;
+  const actions = stage === 'm2' ? desktopTaskActionCategories : desktopM1TaskActions;
   return z.object({
     capabilities: z.array(z.enum(caps)).min(1).max(caps.length).optional(),
     mode: z.enum(desktopSemanticModes).optional(),
+    taskSummary: z.string().trim().min(1).max(200).optional(),
+    allowedActions: z.array(z.enum(actions)).min(1).max(actions.length).optional(),
   }).strict();
 }
 
@@ -2738,6 +2747,8 @@ export interface DesktopBindingView {
   expiresAt: string;
   /** turn 仅当前轮次有效；session 当前会话内同一窗口常规操作免重复审批。 */
   grantScope?: 'turn' | 'session';
+  /** 本次授权实际绑定的任务目标与允许动作范围。 */
+  taskScope?: DesktopTaskScope;
 }
 
 export type DesktopActionPhase = 'idle' | 'observing' | 'reading' | 'dispatching' | 'stopping' | 'handoff' | 'quarantined';

@@ -162,11 +162,12 @@ export function diagnosticsSummary(result: ComputerUseDiagnostics) {
   return `自检未通过（${stage[result.stage]}）：${result.error ?? "未知原因"}`;
 }
 
-/** 对话输入区上方的简洁授权状态摘要：清晰展示应用、窗口、范围与有效期。 */
+/** 对话输入区上方的简洁授权状态摘要：清晰展示应用、窗口、任务范围与有效期。 */
 export function formatDesktopGrantSummary(binding: NonNullable<DesktopPublicState["binding"]>): {
   target: string;
   scope: string;
   expiry: string;
+  taskSummary?: string;
 } {
   const capLabels: Record<string, string> = {
     read: "读取",
@@ -175,7 +176,16 @@ export function formatDesktopGrantSummary(binding: NonNullable<DesktopPublicStat
     vision: "视觉",
     coordinate: "真实键鼠",
   };
-  const scope = binding.capabilities.map(cap => capLabels[cap] ?? cap).join(" / ");
+  const actionLabels: Record<string, string> = {
+    read: "读取",
+    paginate: "翻页",
+    form_edit: "表单编辑",
+    navigate: "常规导航",
+    save: "本地保存",
+  };
+  const scope = binding.taskScope?.allowedActions?.length
+    ? binding.taskScope.allowedActions.map(action => actionLabels[action] ?? action).join(" / ")
+    : binding.capabilities.map(cap => capLabels[cap] ?? cap).join(" / ");
   const date = new Date(binding.expiresAt);
   const hhmm = Number.isFinite(date.getTime())
     ? `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`
@@ -184,5 +194,10 @@ export function formatDesktopGrantSummary(binding: NonNullable<DesktopPublicStat
     ? (hhmm ? `当前会话有效（至 ${hhmm}）` : "当前会话有效")
     : "仅本轮有效";
   const target = binding.title ? `${binding.appName} · ${binding.title}` : binding.appName;
-  return { target, scope, expiry };
+  return {
+    target,
+    scope,
+    expiry,
+    ...(binding.taskScope?.summary ? { taskSummary: binding.taskScope.summary } : {}),
+  };
 }
