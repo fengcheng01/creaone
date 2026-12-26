@@ -871,6 +871,15 @@ export class DesktopControlManager {
     return binding;
   }
 
+  /** 计算当前绑定此刻实际生效的确认级别：必须同时满足签发为 window_once、非 drive 且会话仍处于 full；任一收紧立即回落 strict。 */
+  private effectiveActionGrant(binding: DesktopBinding): DesktopActionGrantLevel {
+    return binding.mode !== 'drive'
+      && binding.actionGrant === 'window_once'
+      && this.sessionPermissionMode(binding.sessionId) === 'full'
+      ? 'window_once'
+      : 'strict';
+  }
+
   private sessionPermissionMode(sessionId: string): 'standard' | 'workspace' | 'full' {
     try {
       const mode = this.store.session(sessionId).permissionMode;
@@ -1111,16 +1120,17 @@ export class DesktopControlManager {
     const isDrive = mode === 'drive' || requested.includes('coordinate');
     const allowSession = !isDrive && mode === 'background';
     const hasAct = requested.some(capability => capability === 'act' || capability === 'coordinate');
+    const hasPaginate = requested.includes('paginate');
     const permissionMode = this.sessionPermissionMode(scope.sessionId);
-    const fullWindowOnce = permissionMode === 'full' && !isDrive && hasAct && allowSession;
+    const fullWindowOnce = permissionMode === 'full' && !isDrive && allowSession && (hasAct || hasPaginate);
     const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
     const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
     const title = isDrive
       ? '允许真实电脑操作（真实键鼠控制）？'
       : expansion
-        ? (fullWindowOnce ? '允许扩大该窗口授权范围（目标窗口一次授权）？' : '允许扩大该应用窗口的授权范围？')
+        ? (fullWindowOnce ? '允许扩大该窗口授权范围（一次确认本任务授权）？' : '允许扩大该应用窗口的授权范围？')
         : fullWindowOnce
-          ? '允许真实电脑操作（目标窗口一次授权）？'
+          ? '允许真实电脑操作（一次确认本任务授权范围）？'
           : hasAct
             ? '允许真实电脑操作：读取并操作该窗口？'
             : '允许真实电脑操作：读取该应用窗口？';
@@ -1129,7 +1139,7 @@ export class DesktopControlManager {
       : '与隔离的「工作浏览器」不同，此请求将访问你的真实桌面应用窗口。';
     const validity = allowSession
       ? (fullWindowOnce
-          ? '当前为完整访问模式，授权后本窗口内的读取、表单填写、滚动、切页、刷新与本地保存等可预期常规操作将不再逐项弹窗；无法可靠判断后果的未知/确认按钮、删除、发送、支付、导出、修改安全配置等明确高后果动作、链接、菜单项、切换未授权窗口或扩大到真实键鼠仍会单独确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
+          ? '当前为完整访问模式，本次一次确认该窗口的整套任务授权范围：授权后本窗口内的读取、表单填写、常规点击、滚动、已授权的翻页与本地保存将不再逐项弹窗；超出本窗口或原授权范围、真实键鼠、敏感数据，以及支付、对外发送、发布、导出、上传、删除、修改安全配置、外部链接等高后果操作仍会再次确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
           : '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。')
       : '本次授权仅对当前这一轮对话有效；有后果的操作每次仍需单独确认。';
     const sessionGrantLabel = fullWindowOnce ? '当前会话允许该窗口常规操作' : '当前会话允许常规操作';
@@ -1387,7 +1397,9 @@ export class DesktopControlManager {
   }
 
   /**
-   * 受控分页：每页都经过审批、租约、停机屏障与回执检查；任何一项不满足就停止并注明范围。
+   * 受控分页：每页都经过租约、停机屏障、窗口核验与回执检查；任何一项不满足就停止并注明范围。
+   * strict 模式下每次翻页都走 pageTurnApproval 强确认；仅当 effectiveActionGrant 为 window_once 且
+   * binding 已获用户首次任务授权包含 paginate 时跳过逐页弹窗。
    * 末尾未知（endReached 为 null）时同样要翻：虚拟化列表拿不到总量，只能靠实际翻页确认后面还有没有内容，
    * 翻不动或翻不出新行时由合并逻辑停止。
    */
@@ -1396,8 +1408,13 @@ export class DesktopControlManager {
         snapshot.state.pagesRead < limits.maxPages && Date.now() < deadline) {
       const current: ReadMergeState = snapshot.state;
       this.assertReady(scope, context);
-      await this.pageTurnApproval(scope, context);
-      this.assertReady(scope, context);
+      if (this.effectiveActionGrant(binding) !== 'window_once') {
+        await this.pageTurnApproval(scope, context);
+        this.assertReady(scope, context);
+      } else {
+        await this.verifyWindow(binding.identity, scope.signal);
+        this.assertReady(scope, context);
+      }
       const scroll = wireScrollResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.scroll, {
         window: binding.identity, container: encodePath(snapshot.elementKey), direction: 'down', amount: 'page',
       }, { signal: scope.signal }));
@@ -1593,14 +1610,8 @@ export class DesktopControlManager {
         throw desktopError('sensitive_target', '目标坐标位于敏感控件区域，禁止自动点击');
       }
     }
-    const permissionMode = this.sessionPermissionMode(binding.sessionId);
-    // 必须同时满足：用户实际授予了该窗口的 window_once、当前会话仍处于 full 且非 drive 模式；任一收紧立即回落 strict。
-    const effectiveGrant: DesktopActionGrantLevel =
-      binding.mode !== 'drive' && binding.actionGrant === 'window_once' && permissionMode === 'full'
-        ? 'window_once'
-        : 'strict';
     return {
-      step, element, risk: classifyDesktopActionForGrant(effectiveGrant, {
+      step, element, risk: classifyDesktopActionForGrant(this.effectiveActionGrant(binding), {
         kind: step.kind, role: element?.info.role, declared: step.risk,
         name: element?.info.name, purpose: step.purpose,
       }),

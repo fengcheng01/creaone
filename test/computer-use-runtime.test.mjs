@@ -446,6 +446,7 @@ test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M
     const apps = sampleDesktop();
     apps[0].windows[0].elements.push(
       { path: [9], role: 'tab', name: '详情页', enabled: true, actions: ['press', 'click'] },
+      { path: [10], role: 'button', name: '查看详情', enabled: true, actions: ['press', 'click'] },
     );
     const { bridge } = countedBridge({ apps });
     const capturedTools = {};
@@ -474,6 +475,7 @@ test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M
                 { actionId: 'c1', kind: 'click', elementId: obs.elements.find(e => e.name === '自动保存').elementId, purpose: '勾选自动保存' },
                 { actionId: 'c2', kind: 'set_value', elementId: obs.elements.find(e => e.name === '标题').elementId, value: '界面联调', purpose: '修改标题' },
                 { actionId: 'c3', kind: 'click', elementId: obs.elements.find(e => e.name === '详情页').elementId, purpose: '切换详情页' },
+                { actionId: 'c4', kind: 'click', elementId: obs.elements.find(e => e.name === '查看详情').elementId, purpose: '打开常规详情' },
               ],
             }]);
             break;

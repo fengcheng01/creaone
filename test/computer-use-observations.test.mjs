@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   COMPUTER_USE_LIMITS, classifyDesktopAction, classifyDesktopActionForGrant, desktopToolsForStage,
-  isDesktopHighImpactAction, isDesktopSensitiveApp, isPredictableWindowRoutineClick,
+  isDesktopHighImpactAction, isDesktopSensitiveApp,
 } from '../common/computer-use.ts';
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
@@ -161,27 +161,26 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('click', 'button', 'reversible'), 'impactful');
   assert.equal(classifyDesktopAction('click', 'link'), 'impactful');
 
-  // 按窗口实际授予的确认级别判定：strict 保持默认逐项强确认；window_once 仅放行可预期常规交互。
+  // 按窗口实际授予的确认级别判定：strict 保持默认逐项强确认；window_once 一次确认后放行常规点击、切页与本地保存。
   assert.equal(classifyDesktopActionForGrant('strict', { kind: 'click', role: 'button', name: '保存' }), 'impactful');
   assert.equal(classifyDesktopActionForGrant('strict', { kind: 'click', role: 'button', name: '切换页面' }), 'impactful');
-  for (const routine of ['保存', '切换页面', '下一页', '刷新', '搜索', '取消', 'Next Page', 'Save', 'Refresh']) {
-    assert.equal(isPredictableWindowRoutineClick({ kind: 'click', role: 'button', name: routine }), true, `可预期常规按钮：${routine}`);
-    assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: routine }), 'reversible');
+  assert.equal(classifyDesktopActionForGrant('strict', { kind: 'click', role: 'button', name: '下一步' }), 'impactful');
+  for (const routine of ['保存', '切换页面', '下一页', '刷新', '搜索', '取消', '确定', '下一步', '查看详情', '应用筛选', '编辑条目', 'Next Page', 'Save', 'Refresh']) {
+    assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: routine }), 'reversible', `常规按钮免重复弹窗：${routine}`);
   }
-  // 无法可靠判断后果的按钮（无名称/未知业务/模糊确认词）、菜单项、链接与明确高后果动作一律强制单独确认。
-  for (const unpredictable of ['', undefined, '立即办理', '同步到线上', '执行任务', '确定', '确认', '继续', '应用', '提交', 'OK', 'Apply', 'Submit', 'Continue']) {
-    assert.equal(
-      classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: unpredictable }),
-      'impactful',
-      `无法可靠判断后果的按钮必须单独确认：${String(unpredictable)}`,
-    );
-  }
-  for (const dangerous of ['删除', '清空', '重置', '导出', '上传', '发送', '支付', '退出登录', '修改密码', 'Delete Item', 'Export CSV']) {
+  assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'menu_item', name: '刷新' }), 'reversible');
+  // 明确高后果动作、外部链接、真实键鼠与显式 impactful 声明在 window_once 下仍一律强制单独确认。
+  for (const dangerous of [
+    '删除', '移除', '清空', '重置', '格式化', '卸载', '覆盖',
+    '支付', '付款', '下单', '转账', '发送', '群发', '发布', '分享给', '导出', '上传',
+    '修改密码', '安全配置', '授权', '关闭应用', '退出登录', '关机', '重启',
+    'Delete Item', 'Export CSV', 'Send Message', 'Pay Now', 'Reset Password',
+  ]) {
     assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'button', name: dangerous }), true, `高后果按钮必须拦截：${dangerous}`);
     assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'button', name: dangerous }), 'impactful');
   }
-  assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'menu_item', name: '刷新' }), 'impactful');
   assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'link', name: '帮助' }), true);
+  assert.equal(classifyDesktopActionForGrant('window_once', { kind: 'click', role: 'link', name: '帮助' }), 'impactful');
   assert.equal(isDesktopHighImpactAction({ kind: 'press', role: undefined, name: undefined }), true);
   assert.equal(isDesktopHighImpactAction({ kind: 'click_point', role: undefined, name: undefined }), true);
   assert.equal(isDesktopHighImpactAction({ kind: 'click', role: 'button', name: '保存', declared: 'impactful' }), true);

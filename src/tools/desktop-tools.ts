@@ -116,12 +116,12 @@ export function desktopToolSpecs(manager: DesktopControlManager): DesktopToolSpe
   const readDesc = '直接读取应用公开的表格、列表、树或文本内容（非 OCR）。表格返回表头与原始显示值，保留前导零、小数精度与空值；'
     + 'text 模式支持 snapshotId、offset、maxChars 分页与 query 关键词查找（每批最多 20 个匹配，nextMatchOffset 非空时传 matchOffset 续读）。'
     + (allowPaginate
-      ? '默认只读当前可见范围；allowPaginate: true 需要用户已授权跨页（scope.capabilities 含 paginate），每次翻页都会经过审批与停机检查。'
+      ? '默认只读当前可见范围；allowPaginate: true 需要用户已授权跨页（scope.capabilities 含 paginate）。标准/工作区模式下每次翻页都会经过审批；完整访问下首次任务窗口授权已包含 paginate 时可直接受控翻页（仍受页数/行数/字节预算、窗口核验与停机检查约束）。'
       : '当前阶段读取可见范围，不含滚动翻页。')
     + '结果带 completeness：只有应用明确给出总量并确认读到末尾才是 complete；不是 complete 时必须按已读范围汇报，不能声称取到了全量。';
   const actDesc = '对已授权窗口执行结构化后台语义动作并返回回执 receipt.state：not_dispatched 没有发出，修正后可重试；'
     + 'dispatched 已发出但效果待观察；verified 后置条件已核对成立；unknown 结果无法确认，不要重复，先重新 desktop_observe 确认，未生效再传 retry: true。'
-    + '标准/工作区模式下按钮与链接每次单独确认；仅当用户明确批准完整访问下的目标窗口一次授权后，可预期常规操作（读取、表单填写、滚动、切页、刷新、本地保存等）不再逐项弹窗；无法可靠判断后果的未知/确认按钮、明确高后果动作（删除/发送/支付/导出/安全配置等）、链接与菜单项仍需单独确认。'
+    + '标准/工作区模式下按钮与链接每次单独确认；完整访问下用户一次确认目标窗口任务授权后，本窗口内的常规点击、填写、滚动、切页与本地保存不再逐按钮弹窗，只有超出原范围、真实键鼠、外部链接及支付/对外发送/发布/导出/删除/安全配置等高后果操作才再次确认。'
     + (allowDrive ? '按键与坐标点击需要真实键鼠模式并单独确认。' : '当前阶段仅支持后台语义动作。')
     + (allowBatch
       ? '可将多个可信语义可逆动作（如勾选、填写字段、切换标签页）合并进单次 steps 微批（2–4 步）减少往返，按钮、链接等须单独一步执行。'
