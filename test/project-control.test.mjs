@@ -1748,13 +1748,17 @@ test('回归 17（P1）：主轮与后台 Worker 同时停止且主轮先退出�
   service.observeEvent('task_completed', {
     sessionId: session.id, turnId: 'turn-joint-stop', task: { id: 'joint-w1', status: 'cancelled' },
   }, { authoritative: true, taskResult: undefined });
-  for (let i = 0; i < 100 && existsSync(wt.worktreePath); i += 1) {
+  for (let i = 0; i < 200 && (
+    existsSync(wt.worktreePath) ||
+    ctx.repository.run(run.id).worktreePath !== null
+  ); i += 1) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(ctx.repository.run(run.id).status, 'cancelled');
   assert.equal(ctx.repository.taskDetail(task.id).status, 'cancelled');
   assert.equal(ctx.repository.taskDetail(task.id).activeRunId, null);
   assert.equal(existsSync(wt.worktreePath), false, '全部退出后应清理临时 Worktree');
+  assert.equal(ctx.repository.run(run.id).worktreePath, null, 'Git 清理未完成前不能释放 Worktree 记录');
 });
 
 test('回归 18（P1）：失败路径（turn_error）在后台 Worker 未退出前同样等待，全部退出后再释放 Run 与 Worktree', async t => {
@@ -1834,7 +1838,10 @@ test('回归 18（P1）：失败路径（turn_error）在后台 Worker 未退出
   service.observeEvent('task_completed', {
     sessionId: session.id, turnId: 'turn-err-wait', task: { id: 'err-w1', status: 'completed' },
   });
-  for (let i = 0; i < 100 && existsSync(wt.worktreePath); i += 1) {
+  for (let i = 0; i < 200 && (
+    existsSync(wt.worktreePath) ||
+    ctx.repository.run(run.id).worktreePath !== null
+  ); i += 1) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(ctx.repository.run(run.id).status, 'failed');
@@ -1842,6 +1849,7 @@ test('回归 18（P1）：失败路径（turn_error）在后台 Worker 未退出
   assert.equal(ctx.repository.taskDetail(task.id).status, 'failed');
   assert.equal(ctx.repository.taskDetail(task.id).activeRunId, null);
   assert.equal(existsSync(wt.worktreePath), false);
+  assert.equal(ctx.repository.run(run.id).worktreePath, null, 'Git 清理未完成前不能释放 Worktree 记录');
 });
 
 test('回归 19（P1）：模拟 Orchestrator 先发 task_completed 再微任务移出 active，succeeded 与 failed 均不卡死', async t => {
