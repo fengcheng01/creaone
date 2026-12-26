@@ -191,6 +191,261 @@ export function resolveDefaultMaxOutputTokens({
   return 16384;
 }
 
+/** 按 DNS 标签边界严格匹配域名或子域名，防止子串伪造。 */
+function matchesDomain(hostname: string, domain: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.+$/u, '');
+  return normalized === domain || normalized.endsWith('.' + domain);
+}
+
+/** 判定供应商地址是否属于 MiniMax 官方域名（严格按域名边界校验，不依赖名称或模型名猜测）。 */
+export function isMiniMaxProvider(provider?: { name?: string; baseUrl?: string }): boolean {
+  if (!provider?.baseUrl) return false;
+  let host = '';
+  try { host = new URL(provider.baseUrl).hostname; } catch { return false; }
+  return matchesDomain(host, 'minimaxi.com') || matchesDomain(host, 'minimax.io');
+}
+
+/** 判定是否属于可信的本地 Magpie 路由（与 Models.discover 口径一致）。 */
+function isTrustedMagpieRoute(selection: Pick<ModelSelection, 'provider' | 'transport'>, baseUrl: string): boolean {
+  if (selection.provider.id === 'magpie-router') return true;
+  if (!isLoopbackUrl(baseUrl)) return false;
+  try { return new URL(baseUrl).port === '3425'; } catch { return false; }
+}
+
+const minimaxDeepSeekFlashRoutePattern = /^(?:remote-magpie\/)?minimax(?:-[a-z0-9-]+)?\/deepseek-flash$/u;
+
+/**
+ * 判定目标是否属于经 Anthropic Messages 协议调用的 MiniMax 托管 DeepSeek-Flash。
+ * 绝不仅凭模型名匹配 DeepSeek 官方端点、任意公网网关或原生 MiniMax 模型。
+ */
+export function isMiniMaxHostedDeepSeekFlash(
+  selection: Pick<ModelSelection, 'id' | 'provider' | 'transport'>,
+): boolean {
+  const protocol = selection.transport?.protocol
+    ?? (selection.provider.apiType === 'anthropic' ? 'anthropic-messages' : undefined);
+  if (protocol !== 'anthropic-messages') return false;
+  const effectiveBaseUrl = selection.transport?.baseUrl ?? selection.provider.baseUrl;
+  const normalizedId = selection.id.trim().toLowerCase();
+  if (minimaxDeepSeekFlashRoutePattern.test(normalizedId)) {
+    return isTrustedMagpieRoute(selection, effectiveBaseUrl);
+  }
+  if (normalizedId !== 'deepseek-flash') return false;
+  return isMiniMaxProvider({ baseUrl: effectiveBaseUrl });
+}
+
+/**
+ * 将 JSON Schema 正则 pattern 中未转义且非八进制序列的 `\0` 规范化为 `\x00`，
+ * 避免 MiniMax 托管的 DeepSeek-Flash 返回 HTTP 400 (2013)；保留字面量 `\\0`。
+ */
+export function normalizeJsonSchemaPatternNullEscape(pattern: string): string {
+  if (!pattern.includes('\\0')) return pattern;
+  let result = '';
+  let changed = false;
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      let slashCount = 0;
+      while (i + slashCount < pattern.length && pattern[i + slashCount] === '\\') {
+        slashCount++;
+      }
+      const next = pattern[i + slashCount];
+      const afterNext = pattern[i + slashCount + 1];
+      const isOctalFollow = afterNext !== undefined && afterNext >= '0' && afterNext <= '7';
+      if (slashCount % 2 === 1 && next === '0' && !isOctalFollow) {
+        result += pattern.slice(i, i + slashCount - 1) + '\\x00';
+        changed = true;
+        i += slashCount + 1;
+        continue;
+      }
+      result += pattern.slice(i, i + slashCount);
+      i += slashCount;
+      continue;
+    }
+    result += ch;
+    i++;
+  }
+  return changed ? result : pattern;
+}
+
+const MAX_SCHEMA_SANITIZE_DEPTH = 32;
+
+const SINGLE_SUBSCHEMA_KEYS = new Set([
+  'additionalProperties', 'additionalItems', 'contains', 'propertyNames', 'not',
+  'if', 'then', 'else', 'unevaluatedItems', 'unevaluatedProperties', 'contentSchema',
+]);
+const ARRAY_SUBSCHEMA_KEYS = new Set(['anyOf', 'oneOf', 'allOf', 'prefixItems']);
+const MAP_SUBSCHEMA_KEYS = new Set(['properties', '$defs', 'definitions', 'dependentSchemas']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeSubschemaArray(
+  items: unknown[], seen: WeakSet<object>, depth: number,
+): { value: unknown[]; changed: boolean } {
+  let changed = false;
+  const next = items.map(item => {
+    if (!isPlainObject(item)) return item;
+    const res = sanitizeJsonSchemaPatterns(item, seen, depth);
+    if (res.changed) changed = true;
+    return res.value;
+  });
+  return changed ? { value: next, changed: true } : { value: items, changed: false };
+}
+
+function sanitizeSubschemaMap(
+  map: Record<string, unknown>, seen: WeakSet<object>, depth: number,
+): { value: Record<string, unknown>; changed: boolean } {
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [propKey, propSchema] of Object.entries(map)) {
+    if (isPlainObject(propSchema)) {
+      const res = sanitizeJsonSchemaPatterns(propSchema, seen, depth);
+      next[propKey] = res.value;
+      if (res.changed) changed = true;
+    } else {
+      next[propKey] = propSchema;
+    }
+  }
+  return changed ? { value: next, changed: true } : { value: map, changed: false };
+}
+
+function sanitizePatternProperties(
+  map: Record<string, unknown>, seen: WeakSet<object>, depth: number,
+): { value: Record<string, unknown>; changed: boolean } {
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [rawKey, propSchema] of Object.entries(map)) {
+    const normalizedKey = normalizeJsonSchemaPatternNullEscape(rawKey);
+    // 改写后的正则键若与原对象其他既有键冲突，保守保留原键以免覆盖定义。
+    const targetKey = normalizedKey !== rawKey && !Object.hasOwn(map, normalizedKey) && !Object.hasOwn(next, normalizedKey)
+      ? normalizedKey
+      : rawKey;
+    if (targetKey !== rawKey) changed = true;
+    if (isPlainObject(propSchema)) {
+      const res = sanitizeJsonSchemaPatterns(propSchema, seen, depth);
+      next[targetKey] = res.value;
+      if (res.changed) changed = true;
+    } else {
+      next[targetKey] = propSchema;
+    }
+  }
+  return changed ? { value: next, changed: true } : { value: map, changed: false };
+}
+
+/**
+ * 仅沿 JSON Schema 语法树遍历真正的正则节点与子模式位置，
+ * 绝不触碰 const、enum、default、examples、description、title 或自定义数据字段。
+ */
+function sanitizeJsonSchemaPatterns(
+  schema: Record<string, unknown>, seen: WeakSet<object>, depth: number,
+): { value: Record<string, unknown>; changed: boolean } {
+  if (depth > MAX_SCHEMA_SANITIZE_DEPTH || seen.has(schema)) {
+    return { value: schema, changed: false };
+  }
+  seen.add(schema);
+  try {
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(schema)) {
+      if (key === 'pattern' && typeof entry === 'string') {
+        const normalized = normalizeJsonSchemaPatternNullEscape(entry);
+        next[key] = normalized;
+        if (normalized !== entry) changed = true;
+      } else if (SINGLE_SUBSCHEMA_KEYS.has(key) && isPlainObject(entry)) {
+        const res = sanitizeJsonSchemaPatterns(entry, seen, depth + 1);
+        next[key] = res.value;
+        if (res.changed) changed = true;
+      } else if (ARRAY_SUBSCHEMA_KEYS.has(key) && Array.isArray(entry)) {
+        const res = sanitizeSubschemaArray(entry, seen, depth + 1);
+        next[key] = res.value;
+        if (res.changed) changed = true;
+      } else if (MAP_SUBSCHEMA_KEYS.has(key) && isPlainObject(entry)) {
+        const res = sanitizeSubschemaMap(entry, seen, depth + 1);
+        next[key] = res.value;
+        if (res.changed) changed = true;
+      } else if (key === 'items') {
+        if (isPlainObject(entry)) {
+          const res = sanitizeJsonSchemaPatterns(entry, seen, depth + 1);
+          next[key] = res.value;
+          if (res.changed) changed = true;
+        } else if (Array.isArray(entry)) {
+          const res = sanitizeSubschemaArray(entry, seen, depth + 1);
+          next[key] = res.value;
+          if (res.changed) changed = true;
+        } else {
+          next[key] = entry;
+        }
+      } else if (key === 'dependencies' && isPlainObject(entry)) {
+        const res = sanitizeSubschemaMap(entry, seen, depth + 1);
+        next[key] = res.value;
+        if (res.changed) changed = true;
+      } else if (key === 'patternProperties' && isPlainObject(entry)) {
+        const res = sanitizePatternProperties(entry, seen, depth + 1);
+        next[key] = res.value;
+        if (res.changed) changed = true;
+      } else {
+        next[key] = entry;
+      }
+    }
+    return changed ? { value: next, changed: true } : { value: schema, changed: false };
+  } finally {
+    seen.delete(schema);
+  }
+}
+
+/**
+ * 清洗发往 MiniMax 托管 DeepSeek-Flash 的 Anthropic 请求体：
+ * 1. 移除工具上的非标准扩展字段 `eager_input_streaming`；
+ * 2. 规范化工具 `input_schema` 内嵌套 `pattern` 中的 `\0` 转义为 `\x00`。
+ * 不修改 `max_tokens`、`thinking`、`output_config`、`tool_choice`、`messages`、`system`。
+ */
+export function sanitizeMiniMaxDeepSeekFlashAnthropicBody(body: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(body.tools)) return body;
+  let changed = false;
+  const nextTools = body.tools.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const toolRecord = item as Record<string, unknown>;
+    const hasEagerStreaming = Object.hasOwn(toolRecord, 'eager_input_streaming');
+    const schemaResult = isPlainObject(toolRecord.input_schema)
+      ? sanitizeJsonSchemaPatterns(toolRecord.input_schema, new WeakSet(), 0)
+      : { value: toolRecord.input_schema, changed: false };
+    if (!hasEagerStreaming && !schemaResult.changed) return item;
+    changed = true;
+    const copy: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(toolRecord)) {
+      if (key === 'eager_input_streaming') continue;
+      copy[key] = key === 'input_schema' ? schemaResult.value : entry;
+    }
+    return copy;
+  });
+  return changed ? { ...body, tools: nextTools } : body;
+}
+
+/**
+ * 为 MiniMax 托管 DeepSeek-Flash 包装 fetch，仅改写出站 JSON 请求体中的工具兼容字段；
+ * 禁止记录请求头、API Key 或请求正文。
+ */
+export function createMiniMaxDeepSeekFlashFetch(baseFetch: typeof fetch = globalThis.fetch): typeof fetch {
+  return (input: RequestInfo | URL, init?: RequestInit) => {
+    const method = init?.method?.toUpperCase();
+    const rawBody = init?.body;
+    if ((!method || method === 'POST') && typeof rawBody === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(rawBody);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const sanitized = sanitizeMiniMaxDeepSeekFlashAnthropicBody(parsed as Record<string, unknown>);
+          if (sanitized !== parsed) {
+            return baseFetch(input, { ...init, body: JSON.stringify(sanitized) });
+          }
+        }
+      } catch { /* 非 JSON 请求体原样透传 */ }
+    }
+    return baseFetch(input, init);
+  };
+}
+
 function deepseekCache(value: unknown) {
   const usage = (value as { usage?: { prompt_cache_hit_tokens?: unknown } } | null)?.usage;
   const count = usage?.prompt_cache_hit_tokens;
@@ -622,10 +877,13 @@ export class Models {
       const apiKey = provider.keyCipher ? this.host.decrypt(provider.keyCipher)
         : isLoopbackUrl(transport.baseUrl) || provider.id === 'magpie-router' ? 'magpie' : undefined;
       if (transport.protocol === 'anthropic-messages') {
+        const compatFetch = isMiniMaxHostedDeepSeekFlash({ id, provider, transport })
+          ? createMiniMaxDeepSeekFlashFetch()
+          : undefined;
         if (transport.authMode === 'bearer') {
-          return createAnthropic({ baseURL, authToken: apiKey ?? 'local-no-key' })(id);
+          return createAnthropic({ baseURL, authToken: apiKey ?? 'local-no-key', ...(compatFetch ? { fetch: compatFetch } : {}) })(id);
         }
-        return createAnthropic({ baseURL, apiKey: apiKey ?? 'local-no-key' })(id);
+        return createAnthropic({ baseURL, apiKey: apiKey ?? 'local-no-key', ...(compatFetch ? { fetch: compatFetch } : {}) })(id);
       }
       if (transport.protocol === 'openai-responses') {
         if (transport.authMode !== 'bearer') {
@@ -648,7 +906,12 @@ export class Models {
     const apiKey = provider.keyCipher ? this.host.decrypt(provider.keyCipher)
       : isLoopbackUrl(provider.baseUrl) || provider.id === 'magpie-router' ? 'magpie' : undefined;
     // 禁止 SDK 隐式拾取宿主环境中的供应商凭证。
-    if (provider.apiType === 'anthropic') return createAnthropic({ baseURL, apiKey: apiKey ?? 'local-no-key' })(id);
+    if (provider.apiType === 'anthropic') {
+      const compatFetch = isMiniMaxHostedDeepSeekFlash({ id, provider })
+        ? createMiniMaxDeepSeekFlashFetch()
+        : undefined;
+      return createAnthropic({ baseURL, apiKey: apiKey ?? 'local-no-key', ...(compatFetch ? { fetch: compatFetch } : {}) })(id);
+    }
     if (provider.apiType === 'openai') return createOpenAI({ baseURL, apiKey: apiKey ?? 'local-no-key' }).chat(id);
     return createOpenAICompatible({
       name: 'creaone', baseURL, apiKey, includeUsage: true, metadataExtractor: compatibleMetadata,

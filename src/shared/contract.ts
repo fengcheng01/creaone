@@ -74,7 +74,7 @@ const mcpUrl = z.url().refine(value => {
 const mcpFields = z.object({
   command: z.string().trim().min(1).max(4096).refine(value => !value.includes('\0')).optional(),
   args: z.array(z.string().max(16384).refine(value => !value.includes('\0'))).max(128).optional(),
-  env: z.record(z.string().regex(/^[^=\0]+$/u), z.string().max(16384).refine(value => !value.includes('\0'))).optional(),
+  env: z.record(z.string().regex(/^[^=\x00]+$/u), z.string().max(16384).refine(value => !value.includes('\0'))).optional(),
   url: mcpUrl.optional(),
   headers: z.record(z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u), z.string().max(16384)
     .regex(/^[\t\x20-\x7e\xa0-\xff]*$/u)).optional(),
