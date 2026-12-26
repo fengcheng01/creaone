@@ -1154,12 +1154,48 @@ test('全局授权统计与撤销：空闲会话授权计入 activeBindingCount�
   );
 });
 
-test('listTargets 返回窗口标题并支持 query 一次命中；安全导航复用授权而保存保留强确认；M2 微批自动带值观察',
+test('listTargets 返回窗口标题并支持 query 一次命中；仅已适配测试应用导航复用授权，普通按钮保留强确认；M2 微批自动带值观察',
   { timeout: 25000 }, async t => {
     const navApps = sampleDesktop();
+    // 1) 普通未适配应用 com.example.notes：即便按钮名为「切换页面」也必须保留 L3 强确认。
     navApps[0].windows[0].elements.push(
       { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
       { path: [10], role: 'static_text', name: '状态', value: '已保存 0 次', enabled: true, actions: [] },
+    );
+    // 2) 已适配的 macOS DesktopTest 与 Windows DesktopTest；以及未匹配标题的普通 powershell.exe。
+    navApps.push(
+      {
+        pid: 2001, processStartTime: 1_700_000_000_002, appId: 'com.creaone.desktoptest', appName: 'DesktopTest',
+        windows: [{
+          nativeWindowId: 'mac-dt-1', windowEpoch: 1, title: '测试文稿 - DesktopTest', onScreen: true,
+          elements: [
+            { path: [0], role: 'text_field', name: '标题', value: '季度报表', enabled: true, actions: ['focus', 'set_value'] },
+            { path: [1], role: 'checkbox', name: '自动保存', value: '0', enabled: true, checked: 'unchecked', actions: ['press', 'click'] },
+            { path: [2], role: 'button', name: '保存', enabled: true, actions: ['press', 'click'] },
+            { path: [3], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+            { path: [4], role: 'button', name: '导出', enabled: true, actions: ['press', 'click'] },
+          ],
+        }],
+      },
+      {
+        pid: 2002, processStartTime: 1_700_000_000_003, appId: 'powershell.exe', appName: 'PowerShell',
+        windows: [{
+          nativeWindowId: 'win-ps-other', windowEpoch: 1, title: '管理员控制台', onScreen: true,
+          elements: [
+            { path: [12], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+          ],
+        }],
+      },
+      {
+        pid: 2003, processStartTime: 1_700_000_000_004, appId: 'powershell.exe', appName: 'PowerShell',
+        windows: [{
+          nativeWindowId: 'win-dt-1', windowEpoch: 1, title: 'DesktopTest', onScreen: true,
+          elements: [
+            { path: [13], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+            { path: [14], role: 'button', name: '保存', enabled: true, actions: ['press', 'click'] },
+          ],
+        }],
+      },
     );
     const rig = await createDesktopRig(t, { config: { stage: 'm2' }, bridge: { apps: navApps } });
     const scope = userScope(rig.session.id);
@@ -1169,9 +1205,9 @@ test('listTargets 返回窗口标题并支持 query 一次命中；安全导航�
     assert.equal(notesApp.windowTitle, '测试文稿 - Notes');
     assert.equal(notesApp.windowCount, 1);
 
-    const hit = await rig.manager.listTargets(scope, { query: '测试文稿' });
+    const hit = await rig.manager.listTargets(scope, { query: '测试文稿 - DesktopTest' });
     assert.equal(hit.targets.length, 1);
-    assert.equal(hit.targets[0].windows[0].title, '测试文稿 - Notes');
+    assert.equal(hit.targets[0].windows[0].title, '测试文稿 - DesktopTest');
 
     const observing = rig.manager.observe(scope, {
       targetRef: hit.targets[0].windows[0].targetRef,
@@ -1186,8 +1222,9 @@ test('listTargets 返回窗口标题并支持 query 一次命中；安全导航�
     const titleField = obs.elements.find(el => el.name === '标题');
     const switchPage = obs.elements.find(el => el.name === '切换页面');
     const saveBtn = obs.elements.find(el => el.name === '保存');
+    const exportBtn = obs.elements.find(el => el.name === '导出');
 
-    // M2 微批：[勾选, 改标题, 切换页面] 全部为可逆动作，不弹强确认且 observeAfter 自动带回最新输入框值。
+    // M2 微批（已适配 com.creaone.desktoptest）：[勾选, 改标题, 切换页面] 不弹强确认且 observeAfter 自动带回最新输入框值。
     const batch = await rig.manager.act(scope, {
       windowBindingId: obs.windowBindingId,
       observationId: obs.observationId,
@@ -1199,10 +1236,10 @@ test('listTargets 返回窗口标题并支持 query 一次命中；安全导航�
       ],
     });
     assert.equal(batch.receipts.length, 3);
-    assert.equal(rig.approvals.length, beforeApprovals, '勾选/改标题/切换页面不应弹出额外强确认');
+    assert.equal(rig.approvals.length, beforeApprovals, '已适配测试应用的勾选/改标题/切换页面不应弹出额外强确认');
     assert.equal(batch.observation.elements.find(el => el.name === '标题').value, '界面联调', '含 set_value 的 observeAfter 自动返回最新值');
 
-    // 混入「保存」必须拒绝整批。
+    // 混入「保存」或「导出」必须拒绝整批。
     await assert.rejects(
       rig.manager.act(scope, {
         windowBindingId: obs.windowBindingId,
@@ -1210,6 +1247,17 @@ test('listTargets 返回窗口标题并支持 query 一次命中；安全导航�
         steps: [
           { actionId: 'm1', kind: 'click', elementId: switchPage.elementId, purpose: '切换页面' },
           { actionId: 'm2', kind: 'click', elementId: saveBtn.elementId, purpose: '点击保存' },
+        ],
+      }),
+      error => code(error) === 'action_blocked',
+    );
+    await assert.rejects(
+      rig.manager.act(scope, {
+        windowBindingId: obs.windowBindingId,
+        observationId: batch.observation.observationId,
+        steps: [
+          { actionId: 'm3', kind: 'click', elementId: switchPage.elementId, purpose: '切换页面' },
+          { actionId: 'm4', kind: 'click', elementId: exportBtn.elementId, purpose: '点击导出' },
         ],
       }),
       error => code(error) === 'action_blocked',
@@ -1226,6 +1274,61 @@ test('listTargets 返回窗口标题并支持 query 一次命中；安全导航�
     assert.match(saveApproval.commandOrPath, /点击保存/u);
     rig.gate.resolve(saveApproval.approvalId, 'allow_once');
     await saving;
+
+    // 负向安全验证：未适配的 com.example.notes 中同名「切换页面」按钮必须仍需 L3 强确认。
+    const notesRef = all.targets.find(item => item.appId === 'com.example.notes').targetRef;
+    const notesObsP = rig.manager.observe(scope, { targetRef: notesRef, scope: { capabilities: ['read', 'act'] } });
+    const notesBindA = await rig.nextApproval();
+    rig.gate.resolve(notesBindA.approvalId, 'allow_once');
+    const notesObs = await notesObsP;
+    const notesSwitch = notesObs.elements.find(el => el.name === '切换页面');
+    const notesClickP = rig.manager.act(scope, {
+      windowBindingId: notesObs.windowBindingId,
+      observationId: notesObs.observationId,
+      action: { actionId: 'untrusted-nav', kind: 'click', elementId: notesSwitch.elementId, purpose: '切换页面' },
+    });
+    const untrustedA = await rig.nextApproval();
+    assert.equal(untrustedA.toolName, 'desktop_act', '普通未适配应用的同名按钮绝不得免审');
+    rig.gate.resolve(untrustedA.approvalId, 'allow_once');
+    await notesClickP;
+
+    // 负向安全验证：标题不是 DesktopTest 的 powershell.exe 窗口同名按钮同样必须强确认。
+    const psOtherHit = await rig.manager.listTargets(scope, { query: '管理员控制台' });
+    const psOtherObsP = rig.manager.observe(scope, {
+      targetRef: psOtherHit.targets[0].windows[0].targetRef, scope: { capabilities: ['read', 'act'] },
+    });
+    const psOtherBindA = await rig.nextApproval();
+    rig.gate.resolve(psOtherBindA.approvalId, 'allow_once');
+    const psOtherObs = await psOtherObsP;
+    const psOtherClickP = rig.manager.act(scope, {
+      windowBindingId: psOtherObs.windowBindingId,
+      observationId: psOtherObs.observationId,
+      action: { actionId: 'ps-other-nav', kind: 'click', elementId: psOtherObs.elements[0].elementId, purpose: '切换页面' },
+    });
+    const psOtherA = await rig.nextApproval();
+    assert.equal(psOtherA.toolName, 'desktop_act', '非 DesktopTest 窗口的 PowerShell 同名按钮绝不得免审');
+    rig.gate.resolve(psOtherA.approvalId, 'allow_once');
+    await psOtherClickP;
+
+    // 正向验证：Windows DesktopTest 窗口（powershell.exe + 标题 DesktopTest）的「切换页面」复用授权，而「保存」仍强确认。
+    const winDtHit = await rig.manager.listTargets(scope, { query: 'DesktopTest' });
+    const winDtTarget = winDtHit.targets.find(item => item.appId === 'powershell.exe').windows[0].targetRef;
+    const winDtObsP = rig.manager.observe(scope, { targetRef: winDtTarget, scope: { capabilities: ['read', 'act'] } });
+    const winDtBindA = await rig.nextApproval();
+    rig.gate.resolve(winDtBindA.approvalId, 'allow_session');
+    const winDtObs = await winDtObsP;
+    const winDtApprovalsBefore = rig.approvals.length;
+    await rig.manager.act(scope, {
+      windowBindingId: winDtObs.windowBindingId,
+      observationId: winDtObs.observationId,
+      observeAfter: true,
+      action: {
+        actionId: 'win-dt-nav', kind: 'click',
+        elementId: winDtObs.elements.find(el => el.name === '切换页面').elementId,
+        purpose: '切换页面',
+      },
+    });
+    assert.equal(rig.approvals.length, winDtApprovalsBefore, 'Windows 隔离测试应用适配的切换页面应复用授权');
   });
 
 test('desktop_read(text) 对无 TextPattern 的静态非敏感标签安全回退显示文本', { timeout: 20000 }, async t => {

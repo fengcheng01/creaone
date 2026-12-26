@@ -121,7 +121,7 @@ export function desktopToolSpecs(manager: DesktopControlManager): DesktopToolSpe
     + '结果带 completeness：只有应用明确给出总量并确认读到末尾才是 complete；不是 complete 时必须按已读范围汇报，不能声称取到了全量。';
   const actDesc = '对已授权窗口执行结构化后台语义动作并返回回执 receipt.state：not_dispatched 没有发出，修正后可重试；'
     + 'dispatched 已发出但效果待观察；verified 后置条件已核对成立；unknown 结果无法确认，不要重复，先重新 desktop_observe 确认，未生效再传 retry: true。'
-    + '勾选框、开关、标签页与无副作用导航按钮（如「切换页面」）在已授权 act 范围内直接执行；保存、提交、删除等有后果按钮每次都需要用户单独确认。'
+    + '勾选框、开关、标签页、树节点等可信控件语义，或已适配应用明确识别的无副作用导航在已授权 act 范围内直接执行；保存、提交、删除及普通未知按钮每次都需要用户单独确认。'
     + (allowDrive ? '按键与坐标点击需要真实键鼠模式并单独确认。' : '当前阶段仅支持后台语义动作。')
     + (allowBatch
       ? '可将多个低风险可逆动作（如勾选、改标题、切换页面）合并进单次 steps 微批（2–4 步）减少往返，保存等有后果动作须单独一步执行。'

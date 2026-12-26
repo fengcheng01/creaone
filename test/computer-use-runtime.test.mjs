@@ -442,6 +442,9 @@ test('统一实时提示与自然语言无工具名任务：不额外调用模�
 test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M2 开放微批/delta/分页并显著收敛调用次数',
   { timeout: 60000 }, async t => {
     const apps = sampleDesktop();
+    apps[0].appId = 'com.creaone.desktoptest';
+    apps[0].appName = 'DesktopTest';
+    apps[0].windows[0].title = '测试文稿 - DesktopTest';
     apps[0].windows[0].elements.push(
       { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
     );

@@ -120,30 +120,10 @@ export type DesktopActionKind = (typeof desktopActionKinds)[number];
 /** 动作风险：可逆（界面内可恢复的状态变化）或有后果（需独立审批，不进微批）。 */
 export type DesktopActionRisk = 'reversible' | 'impactful';
 
-/** 可进入低风险微批或免逐项审批的点击目标角色。 */
+/** 可进入低风险微批或免逐项审批的可信点击控件语义角色（绝不按普通按钮名称放开免审）。 */
 export const DESKTOP_REVERSIBLE_CLICK_ROLES: ReadonlySet<string> = new Set([
   'checkbox', 'radio', 'switch', 'tab', 'disclosure', 'popup_button', 'tab_group', 'toolbar_item_toggle', 'tree_item',
 ]);
-
-/** 严格的有后果/高危按钮关键词黑名单：任何命中都必须强制单步人工确认。 */
-const DESKTOP_IMPACTFUL_BUTTON_PATTERN = /保存|提交|确认|确定|删除|移除|清空|重置|发送|发布|支付|付款|购买|下单|转账|导出|导入|上传|下载|安装|卸载|关闭|退出|注销|授权|允许|同意|执行|运行|覆盖|修改|\b(?:apply|save|submit|confirm|ok|delete|remove|clear|reset|send|publish|pay|buy|export|import|upload|download|install|uninstall|close|quit|exit|logout|allow|grant|run|execute)\b/iu;
-
-/** 严格的无副作用纯视图/分页导航按钮白名单：仅精确匹配这些标签时才允许复用目标级授权。 */
-const DESKTOP_NAVIGATION_BUTTON_LABELS: ReadonlySet<string> = new Set([
-  '切换页面', '下一页', '上一页', '首页', '尾页', '第一页', '最后一页', '上一项', '下一项',
-  '切换视图', '切换标签', '展开', '收起', '展开详情', '收起详情', '显示详情', '隐藏详情', '查看详情', '返回列表',
-  'switch page', 'next page', 'previous page', 'prev page', 'first page', 'last page',
-  'switch view', 'switch tab', 'expand', 'collapse', 'show details', 'hide details', 'back to list',
-]);
-
-/** 判断按钮名称是否属于宿主可可靠判定的无副作用导航动作（先过黑名单，再做精确白名单匹配）。 */
-export function isReversibleNavigationButton(name: string | undefined): boolean {
-  if (!name) return false;
-  const normalized = name.trim().replace(/^[\s·•:：\-—()[\]【】<>《》]+|[\s·•:：\-—()[\]【】<>《》]+$/gu, '').replace(/\s+/gu, ' ');
-  if (!normalized || normalized.length > 24) return false;
-  if (DESKTOP_IMPACTFUL_BUTTON_PATTERN.test(normalized)) return false;
-  return DESKTOP_NAVIGATION_BUTTON_LABELS.has(normalized.toLowerCase());
-}
 
 /** 不允许读取值或操作的敏感控件；helper 在源头不回传其值。 */
 export const DESKTOP_SENSITIVE_ROLES: ReadonlySet<string> = new Set(['secure_text_field', 'password', 'credential']);
@@ -641,16 +621,15 @@ export function isComputerUseTool(name: string): name is ComputerUseToolName {
 }
 
 /**
- * 宿主判定的动作风险：按动作类型、目标角色与受控导航白名单判定，绝不放开所有按钮。
- * 模型可以声明 impactful 提高风险，但不能把宿主判为有后果的动作降为可逆。
+ * 宿主判定的动作风险：仅信任控件语义角色或经审查的应用适配明确标记的无副作用导航（trustedNavigation）。
+ * 绝不根据普通未知按钮的显示名称决定是否免审；模型只能声明 impactful 提高风险，不能降级。
  */
 export function classifyDesktopAction(
   kind: DesktopActionKind, role: string | undefined, declared?: DesktopActionRisk,
-  element?: { name?: string },
+  trustedNavigation = false,
 ): DesktopActionRisk {
   const host = kind === 'click'
-    ? (role !== undefined && (DESKTOP_REVERSIBLE_CLICK_ROLES.has(role)
-      || (role === 'button' && isReversibleNavigationButton(element?.name))) ? 'reversible' : 'impactful')
+    ? (role !== undefined && (DESKTOP_REVERSIBLE_CLICK_ROLES.has(role) || trustedNavigation) ? 'reversible' : 'impactful')
     : kind === 'press' || kind === 'click_point' ? 'impactful' : 'reversible';
   return host === 'impactful' || declared === 'impactful' ? 'impactful' : 'reversible';
 }

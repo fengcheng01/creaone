@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopToolsForStage, isDesktopSensitiveApp, isReversibleNavigationButton,
+  COMPUTER_USE_LIMITS, classifyDesktopAction, desktopToolsForStage, isDesktopSensitiveApp,
 } from '../common/computer-use.ts';
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
@@ -156,18 +156,11 @@ test('动作风险按类型与目标角色判定，模型只能提升不能降�
   assert.equal(classifyDesktopAction('click_point', undefined), 'impactful');
   assert.equal(classifyDesktopAction('scroll', 'scroll_area'), 'reversible');
 
-  // 无副作用纯导航按钮可复用目标级授权；保存/删除/导出/提交/未知按钮与模型降级一律保持高风险。
-  assert.equal(isReversibleNavigationButton('切换页面'), true);
-  assert.equal(isReversibleNavigationButton(' 下一页 '), true);
-  assert.equal(isReversibleNavigationButton('Next Page'), true);
-  assert.equal(isReversibleNavigationButton('保存'), false);
-  assert.equal(isReversibleNavigationButton('保存并切换页面'), false);
-  assert.equal(isReversibleNavigationButton('导出'), false);
-  assert.equal(isReversibleNavigationButton('删除'), false);
-  assert.equal(isReversibleNavigationButton('自定义按钮'), false);
-  assert.equal(classifyDesktopAction('click', 'button', undefined, { name: '切换页面' }), 'reversible');
-  assert.equal(classifyDesktopAction('click', 'button', 'impactful', { name: '切换页面' }), 'impactful');
-  assert.equal(classifyDesktopAction('click', 'button', 'reversible', { name: '保存' }), 'impactful');
+  // 普通未知按钮绝不按名称免审；仅宿主经应用适配显式标记 trustedNavigation=true 时可复用目标级授权，模型仍不可降级。
+  assert.equal(classifyDesktopAction('click', 'button', undefined, false), 'impactful');
+  assert.equal(classifyDesktopAction('click', 'button', undefined, true), 'reversible');
+  assert.equal(classifyDesktopAction('click', 'button', 'impactful', true), 'impactful');
+  assert.equal(classifyDesktopAction('click', 'button', 'reversible', false), 'impactful');
 });
 
 test('视觉工具只在 m3 阶段进入工具清单，敏感应用始终拒绝绑定', () => {
