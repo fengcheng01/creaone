@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEINPUT,
@@ -23,21 +23,35 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    BringWindowToTop, CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
 #[derive(Clone, Copy)]
-enum GuardEvent {
-    EmergencyStop,
-    UserInput,
+struct GuardEvent {
+    emergency: bool,
+    src: &'static str,
+    flags: u32,
+    injected: bool,
+    magic_match: bool,
+    dist: u32,
 }
 
+/// 32 位安全非零进程魔数：即使底层钩子/虚拟化/远程桌面驱动截断 dwExtraInfo 高 32 位仍可稳定匹配。
 fn self_magic() -> usize {
-    0x4352_4541_0000_0000usize ^ (std::process::id() as usize)
+    ((0x4352_0000u32 ^ (std::process::id() & 0xFFFF)) | 0x2000_0000) as usize
+}
+
+/// 严格判定是否为本组件注入事件：必须同时带 INJECTED 标志且魔数匹配（支持低 32 位透传）。
+/// 未带 INJECTED 标志或魔数不符（含其他程序注入）一律判定为外部输入。
+fn is_self_injected(flags: u32, injected_bit: u32, extra_info: usize, magic: usize) -> bool {
+    if (flags & injected_bit) == 0 {
+        return false;
+    }
+    extra_info == magic || (extra_info as u32) == (magic as u32)
 }
 
 static GUARD_STARTED: AtomicBool = AtomicBool::new(false);
@@ -82,7 +96,11 @@ unsafe extern "system" fn keyboard_hook(ncode: i32, wparam: WPARAM, lparam: LPAR
         let msg = wparam.0 as u32;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let is_self = (kb.flags.0 & LLKHF_INJECTED.0) != 0 && kb.dwExtraInfo == self_magic();
+            let magic = self_magic();
+            let flags = kb.flags.0;
+            let injected = (flags & LLKHF_INJECTED.0) != 0;
+            let magic_match = kb.dwExtraInfo == magic || (kb.dwExtraInfo as u32) == (magic as u32);
+            let is_self = is_self_injected(flags, LLKHF_INJECTED.0, kb.dwExtraInfo, magic);
             if !is_self {
                 let now = now_ms();
                 if kb.vkCode == u32::from(VK_ESCAPE.0) {
@@ -91,16 +109,16 @@ unsafe extern "system" fn keyboard_hook(ncode: i32, wparam: WPARAM, lparam: LPAR
                         LAST_ESCAPE_MS.store(0, Ordering::SeqCst);
                         DRIVE_ABORTED.store(true, Ordering::SeqCst);
                         DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                        post_guard_event(GuardEvent::EmergencyStop);
+                        post_guard_event(GuardEvent { emergency: true, src: "key", flags, injected, magic_match, dist: 0 });
                     } else if DRIVE_ACTIVE.load(Ordering::SeqCst) {
                         DRIVE_ABORTED.store(true, Ordering::SeqCst);
                         DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                        post_guard_event(GuardEvent::UserInput);
+                        post_guard_event(GuardEvent { emergency: false, src: "key", flags, injected, magic_match, dist: 0 });
                     }
                 } else if DRIVE_ACTIVE.load(Ordering::SeqCst) {
                     DRIVE_ABORTED.store(true, Ordering::SeqCst);
                     DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                    post_guard_event(GuardEvent::UserInput);
+                    post_guard_event(GuardEvent { emergency: false, src: "key", flags, injected, magic_match, dist: 0 });
                 }
             }
         }
@@ -111,13 +129,16 @@ unsafe extern "system" fn keyboard_hook(ncode: i32, wparam: WPARAM, lparam: LPAR
 unsafe extern "system" fn mouse_hook(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if ncode >= 0 {
         let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        let is_self = (ms.flags & LLMHF_INJECTED) != 0 && ms.dwExtraInfo == self_magic();
+        let magic = self_magic();
+        let flags = ms.flags;
+        let injected = (flags & LLMHF_INJECTED) != 0;
+        let magic_match = ms.dwExtraInfo == magic || (ms.dwExtraInfo as u32) == (magic as u32);
+        let is_self = is_self_injected(flags, LLMHF_INJECTED, ms.dwExtraInfo, magic);
         let msg = wparam.0 as u32;
         if is_self {
-            if msg == WM_MOUSEMOVE {
-                if let Ok(mut guard) = last_mouse().try_lock() {
-                    *guard = Some((ms.pt.x, ms.pt.y));
-                }
+            // 本组件注入的鼠标事件均同步最新光标位置，避免后续位移基线错位。
+            if let Ok(mut guard) = last_mouse().try_lock() {
+                *guard = Some((ms.pt.x, ms.pt.y));
             }
         } else {
             let active = DRIVE_ACTIVE.load(Ordering::SeqCst);
@@ -143,7 +164,10 @@ unsafe extern "system" fn mouse_hook(ncode: i32, wparam: WPARAM, lparam: LPARAM)
                                 DRIVE_ABORTED.store(true, Ordering::SeqCst);
                                 DRIVE_ACTIVE.store(false, Ordering::SeqCst);
                                 drop(guard);
-                                post_guard_event(GuardEvent::UserInput);
+                                post_guard_event(GuardEvent {
+                                    emergency: false, src: "mouse_move", flags, injected, magic_match,
+                                    dist: dist.round() as u32,
+                                });
                                 return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
                             }
                         } else {
@@ -156,7 +180,7 @@ unsafe extern "system" fn mouse_hook(ncode: i32, wparam: WPARAM, lparam: LPARAM)
             } else if active && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
                 DRIVE_ABORTED.store(true, Ordering::SeqCst);
                 DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                post_guard_event(GuardEvent::UserInput);
+                post_guard_event(GuardEvent { emergency: false, src: "mouse_button", flags, injected, magic_match, dist: 0 });
             }
         }
     }
@@ -171,18 +195,20 @@ pub(crate) fn ensure_input_guard() -> bool {
     if GUARD_STARTED.swap(true, Ordering::SeqCst) {
         return GUARD_ACTIVE.load(Ordering::SeqCst);
     }
-    // 异步派发线程：在钩子回调之外安全释放本组件持有输入并向 stdout 输出事件。
+    // 异步派发线程：在钩子回调之外安全释放本组件持有输入、记录脱敏诊断并向 stdout 输出事件。
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<GuardEvent>();
     if let Ok(mut guard) = event_tx().lock() {
         *guard = Some(ev_tx);
     }
     std::thread::spawn(move || {
         while let Ok(event) = ev_rx.recv() {
+            let kind = if event.emergency { "emergency_stop" } else { "user_input" };
+            eprintln!(
+                "[drive-guard] event={kind} src={} flags=0x{:x} injected={} magic={} dist={}",
+                event.src, event.flags, event.injected, event.magic_match, event.dist
+            );
             release_held_input();
-            match event {
-                GuardEvent::EmergencyStop => emit(json!({ "type": "emergency_stop" })),
-                GuardEvent::UserInput => emit(json!({ "type": "user_input" })),
-            }
+            emit(json!({ "type": kind }));
         }
     });
 
@@ -386,6 +412,35 @@ fn parse_key_spec(raw: &str) -> Option<(Vec<u16>, u16)> {
     Some((mods, main_vk))
 }
 
+/// 纯鼠标按键注入（不带 ABSOLUTE/VIRTUALDESK），避免无 MOVE 时部分驱动触发 (0,0) 坐标回跳。
+fn send_mouse_button(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> u32 {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: self_magic(),
+            },
+        },
+    };
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) }
+}
+
+/// 在即将进入键鼠注入前同步当前真实光标坐标并激活守卫窗口。
+fn enter_drive_window() {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        if let Ok(mut guard) = last_mouse().lock() {
+            *guard = Some((pt.x, pt.y));
+        }
+    }
+    DRIVE_ACTIVE.store(true, Ordering::SeqCst);
+}
+
 /// 执行真实键鼠动作：仅支持 click_point 与 press，受输入守卫、窗口边界与敏感区域保护。
 pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String, Value>) -> Result<Value, RpcError> {
     if !ensure_input_guard() {
@@ -402,7 +457,6 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
         return Ok(drive_refused("unsupported_action"));
     }
 
-    DRIVE_ACTIVE.store(true, Ordering::SeqCst);
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     struct FlightGuard;
     impl Drop for FlightGuard {
@@ -444,16 +498,17 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
         if DRIVE_ABORTED.load(Ordering::SeqCst) {
             return Ok(drive_refused("user_took_over"));
         }
+        enter_drive_window();
         if send_mouse_abs(screen_x, screen_y, MOUSEEVENTF_MOVE) == 0 {
             return Ok(drive_refused("not_operable"));
         }
         HELD_LEFT_BUTTON.store(true, Ordering::SeqCst);
-        if send_mouse_abs(screen_x, screen_y, MOUSEEVENTF_LEFTDOWN) == 0 {
+        if send_mouse_button(MOUSEEVENTF_LEFTDOWN) == 0 {
             HELD_LEFT_BUTTON.store(false, Ordering::SeqCst);
             return Ok(drive_refused("not_operable"));
         }
         std::thread::sleep(Duration::from_millis(25));
-        let _ = send_mouse_abs(screen_x, screen_y, MOUSEEVENTF_LEFTUP);
+        let _ = send_mouse_button(MOUSEEVENTF_LEFTUP);
         HELD_LEFT_BUTTON.store(false, Ordering::SeqCst);
         return Ok(json!({ "state": if DRIVE_ABORTED.load(Ordering::SeqCst) { "unknown" } else { "dispatched" } }));
     }
@@ -469,6 +524,7 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
     if DRIVE_ABORTED.load(Ordering::SeqCst) {
         return Ok(drive_refused("user_took_over"));
     }
+    enter_drive_window();
     for &mod_vk in &mods {
         if let Ok(mut guard) = held_keys().lock() {
             guard.push(mod_vk);
@@ -495,4 +551,23 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
         }
     }
     Ok(json!({ "state": if DRIVE_ABORTED.load(Ordering::SeqCst) { "unknown" } else { "dispatched" } }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_self_injected_requires_flag_and_magic() {
+        let magic = self_magic();
+        // 同时带 INJECTED 标志与完整魔数 -> 确认为本组件事件。
+        assert!(is_self_injected(LLMHF_INJECTED, LLMHF_INJECTED, magic, magic));
+        // 低 32 位透传 -> 仍匹配（兼容截断高 32 位的钩子/远程桌面驱动）。
+        assert!(is_self_injected(LLMHF_INJECTED, LLMHF_INJECTED, (magic as u32) as usize, magic));
+        // 未带 INJECTED 标志（真实用户输入）-> 绝不放行。
+        assert!(!is_self_injected(0, LLMHF_INJECTED, magic, magic));
+        // 带 INJECTED 标志但魔数不同（其他程序注入）-> 绝不放行。
+        assert!(!is_self_injected(LLMHF_INJECTED, LLMHF_INJECTED, magic ^ 1, magic));
+        assert!(!is_self_injected(LLKHF_INJECTED.0, LLKHF_INJECTED.0, 0, magic));
+    }
 }

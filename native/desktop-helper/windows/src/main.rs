@@ -823,18 +823,43 @@ fn clip_utf8(source: &str, max_bytes: usize) -> (String, bool) {
     (source[..end].to_string(), true)
 }
 
+/// 读取 UI Automation FrameworkId（如 "WinForm" / "WPF" / "Win32"）。
+fn framework_id(element: &IUIAutomationElement) -> String {
+    unsafe { element.CurrentFrameworkId() }
+        .map(|value| value.to_string())
+        .unwrap_or_default()
+}
+
+/// 判断控件是否属于 .NET WinForms 框架：其 DataGridView 空单元格固定返回 "(null)"。
+fn is_winforms(element: &IUIAutomationElement) -> bool {
+    let id = framework_id(element);
+    id.eq_ignore_ascii_case("winform") || id.eq_ignore_ascii_case("winforms")
+}
+
+/// 归一化单元格值：WinForms DataGridView 空单元格在 UIA ValuePattern 中固定暴露为 "(null)"，
+/// 仅在确认是 WinForms 表格时还原为空串；其他应用保留字面 "(null)"、前导零、小数与空串。
+fn normalize_cell_value(value: Option<&str>, name: &str, winforms_table: bool) -> String {
+    match value {
+        Some(raw) => {
+            if winforms_table && raw == "(null)" {
+                String::new()
+            } else {
+                raw.to_string()
+            }
+        }
+        None => name.to_string(),
+    }
+}
+
 /// 单个单元格取值：密码框标记脱敏并返回空串；支持 ValuePattern（Some）时保留空串/前导零/小数，
-/// 绝不把空单元格误回退为控件名称；仅不支持 ValuePattern（None）时回退 name。
-fn cell_text(desc: &Desc, redactions: &mut Vec<&'static str>) -> String {
+/// WinForms 空单元格 "(null)" 归一化为空串；仅不支持 ValuePattern（None）时回退 name。
+fn cell_text(desc: &Desc, winforms_table: bool, redactions: &mut Vec<&'static str>) -> String {
     if desc.role == "secure_text_field" {
         mark(redactions, "secure_value");
         return String::new();
     }
-    let raw = match &desc.value {
-        Some(value) => value.as_str(),
-        None => desc.name.as_str(),
-    };
-    clip(raw, 8192).0
+    let normalized = normalize_cell_value(desc.value.as_deref(), desc.name.as_str(), winforms_table);
+    clip(&normalized, 8192).0
 }
 
 /// 判断节点是否为 WinForms DataGridView 等暴露为 Custom/Group/Pane 的表格行容器。
@@ -848,15 +873,27 @@ fn is_custom_table_row(walker: &IUIAutomationTreeWalker, element: &IUIAutomation
 }
 
 /// 行或条目的显示文本：跳过行头列（HEADER_ITEM），逐列读取单元格文本。
-fn item_texts(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, redactions: &mut Vec<&'static str>) -> Vec<String> {
+fn item_texts(
+    walker: &IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    winforms_table: bool,
+    redactions: &mut Vec<&'static str>,
+) -> Vec<String> {
     let cells: Vec<IUIAutomationElement> = children(walker, element, 256)
         .into_iter()
         .filter(|cell| control_of(cell) != HEADER_ITEM)
         .collect();
     if cells.is_empty() {
-        return vec![cell_text(&describe(element), redactions)];
+        let cell_wf = winforms_table || is_winforms(element);
+        return vec![cell_text(&describe(element), cell_wf, redactions)];
     }
-    cells.into_iter().map(|cell| cell_text(&describe(&cell), redactions)).collect()
+    cells
+        .into_iter()
+        .map(|cell| {
+            let cell_wf = winforms_table || is_winforms(&cell);
+            cell_text(&describe(&cell), cell_wf, redactions)
+        })
+        .collect()
 }
 
 fn row_json(values: Vec<String>) -> Value {
@@ -983,6 +1020,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     object.insert("dataVersion".into(), Value::Null);
     match mode {
         "table" | "list" => {
+            let winforms_table = mode == "table" && is_winforms(&container);
             let mut headers: Vec<String> = Vec::new();
             if mode == "table" {
                 // 优先取 HEADER_ITEM 列标题，避免把 WinForms Header 容器名（如 "Top Row"）混入表头。
@@ -1036,7 +1074,8 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                             for c in 0..cc {
                                 match unsafe { grid.GetItem(r as i32, c as i32) } {
                                     Ok(cell) if !cell.as_raw().is_null() => {
-                                        vals.push(cell_text(&describe(&cell), &mut redactions));
+                                        let cell_wf = winforms_table || is_winforms(&cell);
+                                        vals.push(cell_text(&describe(&cell), cell_wf, &mut redactions));
                                     }
                                     _ => {
                                         grid_ok = false;
@@ -1082,7 +1121,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 rows = items
                     .iter()
                     .take(max_rows)
-                    .map(|row| row_json(item_texts(walker, row, &mut redactions)))
+                    .map(|row| row_json(item_texts(walker, row, winforms_table, &mut redactions)))
                     .collect();
             }
 
@@ -1524,4 +1563,23 @@ fn main() {
         }
     }
     drive::release_held_input();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cell_value_handles_winforms_null_placeholder() {
+        // WinForms DataGridView 空单元格固定暴露 "(null)"，应归一化为空串。
+        assert_eq!(normalize_cell_value(Some("(null)"), "备注", true), "");
+        // 非 WinForms 应用保留字面 "(null)"，不得误伤业务内容。
+        assert_eq!(normalize_cell_value(Some("(null)"), "备注", false), "(null)");
+        // 前导零、小数精度与真实空串必须原样保留。
+        assert_eq!(normalize_cell_value(Some("007"), "编号", true), "007");
+        assert_eq!(normalize_cell_value(Some("12.50"), "金额", true), "12.50");
+        assert_eq!(normalize_cell_value(Some(""), "备注", true), "");
+        // 不支持 ValuePattern（None）时才回退 name。
+        assert_eq!(normalize_cell_value(None, "文本项", true), "文本项");
+    }
 }

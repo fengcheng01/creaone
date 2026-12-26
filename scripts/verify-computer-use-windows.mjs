@@ -95,6 +95,7 @@ function assertBoxMaskedBlack(pngBytes, box, scale, roi) {
 function hostBridge(command) {
   const listeners = new Set();
   const events = [];
+  const logs = [];
   driver = new NativeHelperDriver({
     command,
     env: {
@@ -107,10 +108,15 @@ function hostBridge(command) {
       events.push(event);
       for (const listener of [...listeners]) listener(event);
     },
+    onLog: line => {
+      logs.push(line);
+      if (logs.length > 50) logs.shift();
+    },
   });
   let permissions = { accessibility: null, screenRecording: null, inputObservation: null };
   return {
     events,
+    logs,
     bridge: {
       status: async () => ({
         available: true,
@@ -177,8 +183,9 @@ async function main() {
       setImmediate(() => gate.resolve(data.approvalId, 'allow_once'));
     }
   }, 0);
-  const { bridge, emitDriverEvent } = hostBridge(asset.command);
-  manager = new DesktopControlManager({ store, gate, publish() {}, bridge });
+  const { bridge, events, logs, emitDriverEvent } = hostBridge(asset.command);
+  try {
+    manager = new DesktopControlManager({ store, gate, publish() {}, bridge });
   store.patchComputerUseConfig({ enabled: true, stage: 'm3', sessionImageProjection: true });
   const session = store.createSession({ workspaceId: 'personal', permissionMode: 'full', title: 'Windows 电脑操作实机验收' });
   const controller = new AbortController();
@@ -352,6 +359,15 @@ async function main() {
   console.log('Six Clocks 脱敏摘要', JSON.stringify(manager.telemetrySummary()));
   console.log('审批记录', JSON.stringify(approvals));
   return 'passed';
+  } catch (error) {
+    if (events.length) {
+      console.error('已收到的驱动事件：', events.map(e => `${e.type}${e.reason ? `(${e.reason})` : ''}`).join(', '));
+    }
+    if (logs.length) {
+      console.error('最近 helper 脱敏日志：\n' + logs.slice(-10).join('\n'));
+    }
+    throw error;
+  }
 }
 
 try {
