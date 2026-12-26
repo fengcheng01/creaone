@@ -324,6 +324,7 @@ export class AgentLoop {
   private readonly projectActionExecutor?: ProjectActionExecutor;
   private readonly attachments?: AttachmentStore;
   private readonly active = new Map<string, ActiveTurn>();
+  private readonly pendingTurnTempCleanups = new Set<Promise<void>>();
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly titles: SessionTitleService;
   private readonly backgroundSummaries: BackgroundSummarizer;
@@ -333,11 +334,12 @@ export class AgentLoop {
   readonly usage?: TaskUsageTracker;
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
   private readonly desktop?: DesktopControlManager;
+  private readonly removeTurnTempDir: (path: string) => Promise<void>;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
-    desktop?: DesktopControlManager) {
+    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -349,6 +351,7 @@ export class AgentLoop {
     this.fastsh = mcp ? new FastshRuntime({ mcp, store }) : undefined;
     this.browser = browser;
     this.desktop = desktop;
+    this.removeTurnTempDir = removeTurnTempDir ?? removePathWhenReleased;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -515,6 +518,22 @@ export class AgentLoop {
 
   waitForTurn(sessionId: string) {
     return this.active.get(sessionId)?.task ?? Promise.resolve();
+  }
+
+  async waitForTurnTempDirectoryCleanups() {
+    while (this.pendingTurnTempCleanups.size) {
+      await Promise.allSettled([...this.pendingTurnTempCleanups]);
+    }
+  }
+
+  private queueTurnTempDirectoryCleanup(path: string) {
+    const cleanup = Promise.resolve()
+      .then(() => this.removeTurnTempDir(path))
+      .catch(() => {})
+      .then(() => {
+        this.pendingTurnTempCleanups.delete(cleanup);
+      });
+    this.pendingTurnTempCleanups.add(cleanup);
   }
 
   async runWorker(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
@@ -748,6 +767,7 @@ export class AgentLoop {
     for (const { controller } of this.active.values()) controller.abort();
     await Promise.allSettled([...this.active.values()].map(({ task }) => task));
     await Promise.allSettled(this.compactions.values());
+    await this.waitForTurnTempDirectoryCleanups();
     await this.backgroundSummaries.close();
     await this.titles.waitIdle();
   }
@@ -1432,8 +1452,9 @@ export class AgentLoop {
       }
     } finally {
       if (turn.tempDir) {
-        await removePathWhenReleased(turn.tempDir).catch(() => {});
+        const tempDir = turn.tempDir;
         turn.tempDir = undefined;
+        this.queueTurnTempDirectoryCleanup(tempDir);
       }
     }
   }

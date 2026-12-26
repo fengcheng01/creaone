@@ -158,13 +158,6 @@ async function startFixture(t, data, respond, cleanup) {
   };
   await api('/models', 'POST', { name: '测试模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl,
     apiKey: 'smoke-secret', models: ['primary'], isDefault: true });
-  async function waitUntilIdle(route) {
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      if (!(await api(route + '/turn-input')).turn) return;
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    assert.fail('轮次完成事件后会话未退出活动状态');
-  }
   async function turn(route, message, decision) {
     const live = stream(await request(route + '/stream'));
     const { turnId } = await api(route + '/messages', 'POST', message);
@@ -176,10 +169,7 @@ async function startFixture(t, data, respond, cleanup) {
         await api('/approvals/' + event.data.approvalId + '/resolve', 'POST', { decision: await decision(event.data) });
       }
       if (event.type === 'turn_error') assert.fail(event.data.message);
-      if (event.type === 'turn_completed') {
-        await waitUntilIdle(route);
-        return events;
-      }
+      if (event.type === 'turn_completed') return events;
     }
     assert.fail('未收到轮次完成事件');
   }

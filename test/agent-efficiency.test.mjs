@@ -136,7 +136,7 @@ function finishChunk(unified, inputTokens = 400, outputTokens = 80) {
   };
 }
 
-function setupAgent(t, model, permissionMode = 'full', scene = 'office') {
+function setupAgent(t, model, permissionMode = 'full', scene = 'office', removeTurnTempDir) {
   const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-eff-e2e-')));
   const dataDir = join(temp, 'data');
   const root = join(temp, 'workspace');
@@ -163,7 +163,7 @@ function setupAgent(t, model, permissionMode = 'full', scene = 'office') {
     events.push({ type, data });
     emitter.emit(type, data);
     if (type === 'turn_completed' || type === 'turn_error') emitter.emit('terminal', { type, data });
-  });
+  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, removeTurnTempDir);
   t.after(async () => {
     for (const { type, data } of events.slice()) {
       if (type === 'approval_required' && !events.some(ev =>
@@ -408,8 +408,65 @@ test('P2-3 run_shell 使用任务隔离临时目录并在轮次结束后自动�
   const [terminal] = await done;
   assert.equal(terminal.type, 'turn_completed');
   await agent.waitForTurn(session.id);
+  await agent.waitForTurnTempDirectoryCleanups();
   const shRes = events.find(ev => ev.type === 'tool_result' && ev.data.callId === 'sh-tmp');
   const reportedDir = String(shRes?.data?.output?.stdout ?? '').trim();
   assert.match(reportedDir, /creaone-turn-/u, `TMPDIR 应指向任务隔离目录，实际：${reportedDir}`);
   assert.equal(existsSync(reportedDir), false, '轮次结束后隔离临时目录必须被自动清理');
+});
+
+test('轮次终态不等待临时目录清理，下一轮可立即开始且关闭时仍等待清理完成', { timeout: 15_000 }, async t => {
+  const cleanupStarted = Promise.withResolvers();
+  const releaseCleanup = Promise.withResolvers();
+  const cleanedDirs = [];
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [
+        toolCallChunk('cleanup-1', 'run_shell', { command: 'echo cleanup-ok' }),
+        finishChunk('tool-calls'),
+      ] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'a1' }, { type: 'text-delta', id: 'a1', delta: '第一轮完成' },
+        { type: 'text-end', id: 'a1' }, finishChunk('stop'),
+      ] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'a2' }, { type: 'text-delta', id: 'a2', delta: '第二轮完成' },
+        { type: 'text-end', id: 'a2' }, finishChunk('stop'),
+      ] }) },
+    ],
+  });
+  const { agent, store, session, emitter } = setupAgent(t, model, 'full', 'coding', async path => {
+    cleanedDirs.push(path);
+    cleanupStarted.resolve(path);
+    await releaseCleanup.promise;
+    rmSync(path, { recursive: true, force: true });
+  });
+  store.updateSession(session.id, { title: '固定标题' });
+
+  const firstDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '检查临时目录' });
+  const [first] = await firstDone;
+  assert.equal(first.type, 'turn_completed');
+  await cleanupStarted.promise;
+  await agent.waitForTurn(session.id);
+  assert.equal(agent.isActive(session.id), false);
+  assert.equal(cleanedDirs.length, 1);
+  assert.equal(existsSync(cleanedDirs[0]), true, '测试场景应保持后台清理尚未完成');
+
+  const secondDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '立即开始下一轮' });
+  const [second] = await secondDone;
+  assert.equal(second.type, 'turn_completed');
+  await agent.waitForTurn(session.id);
+
+  let closed = false;
+  const closing = agent.close().then(() => {
+    closed = true;
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closed, false, '关闭必须等待后台临时目录清理完成');
+  releaseCleanup.resolve();
+  await closing;
+  assert.equal(closed, true);
+  assert.equal(existsSync(cleanedDirs[0]), false);
 });
