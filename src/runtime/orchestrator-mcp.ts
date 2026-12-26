@@ -125,6 +125,7 @@ export class OrchestratorMcpServer {
     this.tickets.delete(token);
     clearTimeout(ticket.timer);
     this.hostTools?.releaseFastshTurn(ticket.context);
+    this.hostTools?.releaseDesktopTurn(ticket.context);
     ticket.controller.abort();
   }
 
@@ -207,7 +208,11 @@ export class OrchestratorMcpServer {
         const parsed = tool.schema.safeParse(input);
         if (!parsed.success) throw new ApiError(40001, '工具参数不符合要求');
         const result = await (tool.run as (args: unknown) => unknown)(parsed.data);
-        return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: { result } };
+        // 语义结果保持紧凑 JSON 文本；截图只有在用户单独授权后才以标准图片内容随文本一起返回。
+        const content = 'content' in tool && tool.content
+          ? await tool.content(result)
+          : [{ type: 'text' as const, text: JSON.stringify(result) }];
+        return { content, structuredContent: { result } };
       } catch (error) {
         const { code, message } = apiError(error);
         return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ code, message }) }] };

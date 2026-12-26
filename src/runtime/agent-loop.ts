@@ -6,7 +6,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
-import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
+import type { FlexibleSchema, ModelMessage, Tool, ToolSet } from 'ai';
 import { extname, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
@@ -21,6 +21,8 @@ import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
+import { COMPUTER_USE_GUIDANCE, desktopTools } from '../tools/desktop-tools.ts';
+import type { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -70,6 +72,9 @@ import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
 import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
+
+/** 工具结果在模型请求边界投影出的标准内容（与 AI SDK tool.toModelOutput 的返回值一致）。 */
+type ModelToolOutput = Awaited<ReturnType<NonNullable<Tool['toModelOutput']>>>;
 
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
@@ -300,10 +305,12 @@ export class AgentLoop {
   readonly gate: PermissionGate;
   readonly usage?: TaskUsageTracker;
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
+  private readonly desktop?: DesktopControlManager;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
-    takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter) {
+    takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
+    desktop?: DesktopControlManager) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -314,6 +321,7 @@ export class AgentLoop {
     this.mcp = mcp;
     this.fastsh = mcp ? new FastshRuntime({ mcp, store }) : undefined;
     this.browser = browser;
+    this.desktop = desktop;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -834,6 +842,23 @@ export class AgentLoop {
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
+      // 电脑操作截图只在紧随其后的那次模型请求中投影：模型一旦回应，内存消息里就只留下文本句柄。
+      const releaseProjectedFrames = () => {
+        for (let i = 0; i < messages.length; i++) {
+          const message = messages[i];
+          if (message.role !== 'tool') continue;
+          let changed = false;
+          const content = message.content.map(part => {
+            if (part.type !== 'tool-result' || typeof part.output !== 'object' || part.output === null ||
+              part.output.type !== 'content' || !Array.isArray(part.output.value)) return part;
+            const value = part.output.value.filter(item => item.type !== 'image-data');
+            if (value.length === part.output.value.length) return part;
+            changed = true;
+            return { ...part, output: { ...part.output, value } };
+          });
+          if (changed) messages[i] = { ...message, content };
+        }
+      };
       const fullHistory = uncompressedMessages(past, cursor);
       const promptText = buildPromptText(content, textBlocks, imageAttachments);
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
@@ -1177,6 +1202,7 @@ export class AgentLoop {
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
         if (toolCount) {
+          releaseProjectedFrames();
           messages.push(...(await result.response).messages);
           afterTools = true;
           retries = 0;
@@ -1191,6 +1217,7 @@ export class AgentLoop {
             nextSeparate = false;
             try {
               const responseMessages = (await result.response).messages;
+              releaseProjectedFrames();
               if (responseMessages.length > 0) messages.push(...responseMessages);
             } catch {
               // 若响应消息暂不可读，仍通过续写提示衔接上文。
@@ -1206,6 +1233,7 @@ export class AgentLoop {
           if (!remindedUnfinished && this.hasUnfinishedTasks(turn)) {
             remindedUnfinished = true;
             try {
+              releaseProjectedFrames();
               messages.push(...(await result.response).messages);
             } catch {
               // 响应消息暂不可读时仍通过提醒衔接，模型会基于已有上下文继续。
@@ -1384,6 +1412,7 @@ export class AgentLoop {
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
+      depth === 0 && this.desktop?.toolsAvailable() ? COMPUTER_USE_GUIDANCE : '',
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
@@ -1417,6 +1446,16 @@ export class AgentLoop {
         if (projectAction) turn.projectActions.delete(pending);
       });
     };
+    // 截图等工具在模型请求边界按需投影为标准内容；持久化的工具事件仍然只保存句柄与摘要。
+    const projectToolOutput = <I extends object>(
+      defined: Tool<I, { ok: boolean; summary: string; output: unknown }>,
+      toModelOutput?: (result: { ok: boolean; summary: string; output: unknown }) => ModelToolOutput | Promise<ModelToolOutput>,
+    ): Tool<I, { ok: boolean; summary: string; output: unknown }> => {
+      if (!toModelOutput) return defined;
+      const projection: Tool<I, { ok: boolean; summary: string; output: unknown }>['toModelOutput'] =
+        options => toModelOutput(options.output);
+      return { ...defined, toModelOutput: projection };
+    };
     const define = <I extends object, O>(
       name: string, description: string, inputSchema: FlexibleSchema<I>,
       run: (input: I) => O | Promise<O>,
@@ -1424,7 +1463,8 @@ export class AgentLoop {
       redact?: (input: I) => object,
       mcpServerId?: string,
       mcpMeta?: ToolMcpMeta,
-    ) => tool({
+      toModelOutput?: (result: { ok: boolean; summary: string; output: unknown }) => ModelToolOutput | Promise<ModelToolOutput>,
+    ) => projectToolOutput(tool({
       description, inputSchema,
       execute: (input, { toolCallId: callId }) => trackTool(callId, async () => {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
@@ -1653,6 +1693,17 @@ export class AgentLoop {
               const status = output as { exitCode: number; timedOut: boolean };
               ok = status.exitCode === 0 && !status.timedOut;
               summary = ok ? '操作完成' : '命令执行失败或超时';
+            } else if (name === 'desktop_act') {
+              // 电脑操作回执：逐项核实才算完成；结果未知不算成功，也不能让模型当成失败去重试。
+              const actOutput = output as { receipts?: Array<{ state?: string; failureReason?: string }> };
+              const receipts = actOutput.receipts ?? [];
+              const unknown = receipts.some(receipt => receipt.state === 'unknown');
+              const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
+              ok = receipts.length > 0 && !unknown && sent === receipts.length && receipts.every(receipt => receipt.state === 'verified');
+              summary = unknown ? '动作可能已发出，结果未知；先重新观察，不要重复'
+                : sent === 0 ? `动作未发出：${receipts[0]?.failureReason ?? '原因未知'}`
+                  : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出，其余未派发`
+                    : '动作已发出，待重新观察确认结果';
             } else if (name === 'browser_act') {
               // 动作回执：已发出才算完成；结果未知不算成功，也不能让模型当成失败去重试。
               const actOutput = output as { receipt: BrowserActionReceipt; observation?: unknown };
@@ -1703,7 +1754,7 @@ export class AgentLoop {
         }
         return { ok, summary, output, ...failure };
       }),
-    });
+    }), toModelOutput);
     const pathRisk = (riskLevel: Risk) => (input: { path?: string }) => ({ riskLevel, commandOrPath: input.path ?? '.' });
     const fileRisk = (riskLevel: Risk, allowMissing = false) => (input: { path?: string }): ToolAssessment => {
       const path = input.path ?? '.';
@@ -1780,6 +1831,13 @@ export class AgentLoop {
     }
     const scope = { sessionId: session.id, turnId };
     if (this.browser && enabledPlugins.has('work-browser')) Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
+    // 电脑操作只对主动用户轮次开放：Worker、后台与定时任务不注册，宿主在执行时还会再核对一次身份。
+    const desktop = !worker && this.desktop?.toolsAvailable() ? this.desktop : undefined;
+    if (desktop) {
+      Object.assign(tools, desktopTools(define, desktop, {
+        sessionId: session.id, turnId, signal, applicant: 'user_turn', active: () => !signal.aborted,
+      }));
+    }
     const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,
       onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot, 'export') };
     const officeEnabled = enabledPlugins.has('office-suite');

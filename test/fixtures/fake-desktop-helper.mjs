@@ -46,6 +46,10 @@ reader.on('line', line => {
     return;
   }
   if (method === 'ping') { send({ jsonrpc: '2.0', id, result: { pong: true, inFlight: 0 } }); return; }
+  if (method === 'permissions/get') {
+    send({ jsonrpc: '2.0', id, result: { accessibility: true, screenRecording: true, inputObservation: true } });
+    return;
+  }
   if (method === 'session/stop') {
     send({ jsonrpc: '2.0', id, result: { released: true, inFlight: 0 } });
     process.exit(0);

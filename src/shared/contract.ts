@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
   COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles,
-  type ComputerUseConfig, type ComputerUseStage, type DesktopCapability, type DesktopErrorCode,
+  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopCapability, type DesktopErrorCode,
   type DesktopFailureReason, type DesktopMode, type DesktopWindowIdentity,
 } from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
@@ -2562,6 +2562,8 @@ export interface DesktopHostBridge {
   request<T = unknown>(method: string, params: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T>;
   /** 订阅 helper 主动上报的事件。 */
   onEvent?(listener: (event: DesktopDriverEvent & { driverGeneration: number; at: string }) => void): () => void;
+  /** 最近若干行已脱敏截断的 helper 诊断输出，供设置页排障；不含窗口内容。 */
+  recentLog?(): string[];
 }
 
 export interface DesktopBindingView {
@@ -2608,6 +2610,35 @@ export interface ComputerUseView {
   activeBindingCount: number;
   /** Six Clocks 脱敏汇总：只有耗时、次数与失败原因分类。 */
   telemetry: ComputerUseTelemetrySummary;
+  /** 当前配置与阶段下会注册的 desktop_* 工具。 */
+  tools: ComputerUseToolName[];
+  /** 最近若干行已脱敏的 helper 诊断输出。 */
+  helperLog: string[];
+}
+
+/** 设置页自检：只验证安装包内的 helper 能否完成握手、读出系统权限并列出可授权应用数；不读窗口内容、不截图。 */
+export interface ComputerUseDiagnostics {
+  ok: boolean;
+  at: string;
+  /** 自检进行到哪一步后结束。 */
+  stage: 'assets' | 'start' | 'permissions' | 'targets' | 'done';
+  error: string | null;
+  reason: DesktopFailureReason | null;
+  helperVersion: string | null;
+  protocolVersion: number | null;
+  platform: string | null;
+  arch: string | null;
+  driverGeneration: number;
+  capabilities: DesktopDriverInfo['capabilities'] | null;
+  permissions: DesktopHostStatus['permissions'] | null;
+  /** 可授权的应用数量；自检不返回应用名称。 */
+  targetCount: number | null;
+  /** 各步耗时（毫秒）。 */
+  durationMs: { start: number; permissions: number; targets: number };
+  /** 自检不读取窗口内容，也不截图：两项恒为 0。 */
+  observations: number;
+  captures: number;
+  helperLog: string[];
 }
 
 export interface ComputerUseClockSample {

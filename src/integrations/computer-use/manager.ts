@@ -10,7 +10,7 @@ import {
   type DesktopFindResult, type DesktopScreenshotResult, type DesktopLocateResult,
 } from '../../../common/computer-use.ts';
 import type {
-  ActDesktopInput, ComputerUseConfigPatchInput, ComputerUseView, DesktopActionStepInput, DesktopDriverEvent,
+  ActDesktopInput, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionStepInput, DesktopDriverEvent,
   DesktopDriverInfo, DesktopHostBridge, DesktopPublicState, DesktopScopeInput, DesktopWaitConditionInput,
   FindDesktopInput, LocateDesktopInput, ObserveDesktopInput, Publish, ReadDesktopInput, ScreenshotDesktopInput,
   WaitDesktopInput,
@@ -495,6 +495,16 @@ export class DesktopControlManager {
     return this.run(scope.sessionId, async context => {
       await this.releaseLease(context, 'not_bound', reason ? '用户已停止电脑操作' : '');
       return this.publicState(scope.sessionId);
+    });
+  }
+
+  /** 设置页按会话停止：只停该会话正在进行的电脑操作；这是用户的直接操作，不需要轮次身份。 */
+  stopSession(sessionId: string, reason: string): Promise<DesktopPublicState> {
+    const context = this.contexts.get(sessionId);
+    if (!context) return Promise.resolve(this.publicState(sessionId));
+    return this.run(sessionId, async current => {
+      await this.releaseLease(current, 'not_bound', reason);
+      return this.publicState(sessionId);
     });
   }
 
@@ -1579,7 +1589,62 @@ export class DesktopControlManager {
       quarantined: this.lock.quarantined,
       activeBindingCount: [...this.contexts.values()].filter(item => item.binding).length,
       telemetry: this.telemetry.summary(),
+      tools: this.registeredTools(),
+      helperLog: this.bridge?.recentLog?.() ?? [],
     };
+  }
+
+  /**
+   * 设置页自检：核验安装包内的 helper 后按需启动，读出系统权限与可授权应用数量。
+   * 只走握手、权限查询和应用枚举：不读取任何窗口内容，不截图，不申请租约。
+   */
+  async diagnose(): Promise<ComputerUseDiagnostics> {
+    const result: ComputerUseDiagnostics = {
+      ok: false, at: new Date().toISOString(), stage: 'assets', error: null, reason: null,
+      helperVersion: null, protocolVersion: null, platform: null, arch: null, driverGeneration: 0,
+      capabilities: null, permissions: null, targetCount: null,
+      durationMs: { start: 0, permissions: 0, targets: 0 }, observations: 0, captures: 0, helperLog: [],
+    };
+    const finish = () => ({ ...result, helperLog: this.bridge?.recentLog?.() ?? [] });
+    try {
+      if (!this.bridge) {
+        result.reason = 'driver_unavailable';
+        result.error = '当前运行时未接入电脑操作宿主';
+        return finish();
+      }
+      const status = await this.bridge.status();
+      if (!status.available) {
+        result.reason = 'driver_unavailable';
+        result.error = status.detail ?? '安装包内没有可用的电脑操作 helper';
+        return finish();
+      }
+      result.stage = 'start';
+      const started = performance.now();
+      const info = await this.ensureDriver();
+      result.durationMs.start = Math.round(performance.now() - started);
+      result.helperVersion = info.helperVersion;
+      result.protocolVersion = info.protocolVersion;
+      result.platform = info.platform;
+      result.arch = info.arch;
+      result.driverGeneration = info.driverGeneration;
+      result.capabilities = info.capabilities;
+      result.stage = 'permissions';
+      const permissionStarted = performance.now();
+      const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}));
+      result.durationMs.permissions = Math.round(performance.now() - permissionStarted);
+      result.permissions = permissions;
+      result.stage = 'targets';
+      const targetStarted = performance.now();
+      const targets = wireTargetListResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.listTargets, {}));
+      result.durationMs.targets = Math.round(performance.now() - targetStarted);
+      result.targetCount = targets.targets.length;
+      result.stage = 'done';
+      result.ok = true;
+    } catch (error) {
+      result.error = error instanceof ApiError ? error.message : '电脑操作自检失败';
+      result.reason = failureReasonOf(error);
+    }
+    return finish();
   }
 
   /** 配置变化立即生效：关闭能力或收紧图像去向时撤销全部授权并停掉 helper。 */
