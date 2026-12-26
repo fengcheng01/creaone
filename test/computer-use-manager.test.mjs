@@ -53,7 +53,8 @@ test('默认关闭：不注册工具、不启动 helper；开启后首次观察�
   assert.equal(approval.allowSession, true, '常规窗口绑定支持仅本次或当前会话允许常规操作');
   assert.equal(approval.sessionGrantLabel, '当前会话允许该窗口常规操作');
   assert.equal(approval.title, '允许真实电脑操作（目标窗口一次授权）？');
-  assert.match(approval.detail, /目标窗口|本窗口内的读取、表单填写、常规点击、滚动与切页/u);
+  assert.match(approval.detail, /可预期常规操作将不再逐项弹窗/u);
+  assert.match(approval.detail, /无法可靠判断后果的未知\/确认按钮/u);
   assert.match(approval.detail, /删除、发送、支付、导出/u);
   assert.match(approval.commandOrPath, /应用：Notes ｜ 窗口：测试文稿 - Notes/u);
   // 会话是完整访问模式，但未授权桌面窗口仍然弹出首次确认：完整访问不自动放行未选择窗口。
@@ -315,7 +316,7 @@ test('只读授权不能执行动作；扩大范围要再次强确认；敏感�
   assert.match(approval.title, /扩大/u);
   assert.equal(approval.riskLevel, 'L2');
   assert.equal(approval.allowSession, true);
-  assert.equal(approval.sessionGrantLabel, '当前会话允许常规操作');
+  assert.equal(approval.sessionGrantLabel, '当前会话允许该窗口常规操作');
   rig.gate.resolve(approval.approvalId, 'allow_once');
   const bound = await expanding;
   const secret = bound.elements.find(element => element.role === 'secure_text_field');
@@ -1442,4 +1443,116 @@ test('完整访问模式目标窗口一次授权：本轮及跨轮常规点击�
     assert.equal(driveApproval.allowSession, false);
     driveRig.gate.resolve(driveApproval.approvalId, 'reject');
     await assert.rejects(driveP, error => code(error) === 'approval_denied');
+  });
+
+test('权限模式切换与实际授权隔离：standard→full 不静默提权，full→standard 立即收紧且会话授权失效，未知后果按钮仍单独确认',
+  { timeout: 30000 }, async t => {
+    const apps = sampleDesktop();
+    apps[0].windows[0].elements.push(
+      { path: [9], role: 'button', name: '切换页面', enabled: true, actions: ['press', 'click'] },
+      { path: [10], role: 'button', name: '立即办理', enabled: true, actions: ['press', 'click'] },
+      { path: [11], role: 'button', name: '确定', enabled: true, actions: ['press', 'click'] },
+      { path: [12], role: 'button', enabled: true, actions: ['press', 'click'] },
+      { path: [13], role: 'menu_item', name: '刷新', enabled: true, actions: ['press', 'click'] },
+    );
+
+    // 1. standard → full：旧 strict 授权绝不因会话切到 full 而静默提权。
+    {
+      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'standard', bridge: { apps } });
+      const turn1 = userScope(rig.session.id);
+      const targetRef = await rig.listMainTarget(turn1);
+      const bindP = rig.manager.observe(turn1, { targetRef, scope: { capabilities: ['read', 'act'] } });
+      const bindA = await rig.nextApproval();
+      assert.equal(bindA.sessionGrantLabel, '当前会话允许常规操作');
+      rig.gate.resolve(bindA.approvalId, 'allow_session');
+      const obs1 = await bindP;
+
+      // 将会话切换到完整访问，本轮及跨轮复用旧授权仍必须按 strict 执行。
+      rig.store.updateSession(rig.session.id, { permissionMode: 'full' });
+      const clickTurn1P = rig.manager.act(turn1, {
+        windowBindingId: obs1.windowBindingId,
+        observationId: obs1.observationId,
+        action: { actionId: 'std-nav-1', kind: 'click', elementId: obs1.elements.find(el => el.name === '切换页面').elementId, purpose: '切换页面' },
+      });
+      const a1 = await rig.nextApproval();
+      assert.equal(a1.riskLevel, 'L3', 'standard 签发的 strict 授权切到 full 后本轮仍须独立确认');
+      rig.gate.resolve(a1.approvalId, 'allow_once');
+      await clickTurn1P;
+
+      await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+      const turn2 = userScope(rig.session.id);
+      const obs2 = await rig.manager.observe(turn2, { windowBindingId: obs1.windowBindingId });
+      const clickTurn2P = rig.manager.act(turn2, {
+        windowBindingId: obs2.windowBindingId,
+        observationId: obs2.observationId,
+        action: { actionId: 'std-save-2', kind: 'click', elementId: obs2.elements.find(el => el.name === '保存').elementId, purpose: '保存' },
+      });
+      const a2 = await rig.nextApproval();
+      assert.equal(a2.riskLevel, 'L3', '跨轮复用旧 strict 授权绝不得静默提权');
+      rig.gate.resolve(a2.approvalId, 'allow_once');
+      await clickTurn2P;
+    }
+
+    // 2. full → standard：立即收紧并使原 window_once 会话授权失效；未知后果按钮在 full 下仍单独确认。
+    {
+      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+      const turn1 = userScope(rig.session.id);
+      const targetRef = await rig.listMainTarget(turn1);
+      const bindP = rig.manager.observe(turn1, { targetRef, scope: { capabilities: ['read', 'act'] } });
+      const bindA = await rig.nextApproval();
+      assert.equal(bindA.title, '允许真实电脑操作（目标窗口一次授权）？');
+      rig.gate.resolve(bindA.approvalId, 'allow_session');
+      const obs1 = await bindP;
+
+      // full 授权下，无名称按钮、模糊确认按钮「确定」、未知业务按钮「立即办理」及 menu_item 仍必须逐项 L3 强确认且禁入微批。
+      const saveBtn = obs1.elements.find(el => el.name === '保存');
+      const unknownBtn = obs1.elements.find(el => el.name === '立即办理');
+      await assert.rejects(
+        rig.manager.act(turn1, {
+          windowBindingId: obs1.windowBindingId,
+          observationId: obs1.observationId,
+          steps: [
+            { actionId: 'u-mix-1', kind: 'click', elementId: saveBtn.elementId, purpose: '保存' },
+            { actionId: 'u-mix-2', kind: 'click', elementId: unknownBtn.elementId, purpose: '立即办理' },
+          ],
+        }),
+        error => code(error) === 'action_blocked',
+      );
+      for (const [id, match, purpose] of [
+        ['unk-biz', el => el.name === '立即办理', '立即办理'],
+        ['unk-confirm', el => el.name === '确定', '确定'],
+        ['unk-unnamed', el => el.role === 'button' && !el.name, '点击无名图标'],
+        ['unk-menu', el => el.role === 'menu_item', '菜单刷新'],
+      ]) {
+        const fresh = await rig.manager.observe(turn1, { windowBindingId: obs1.windowBindingId });
+        const target = fresh.elements.find(match);
+        const p = rig.manager.act(turn1, {
+          windowBindingId: fresh.windowBindingId,
+          observationId: fresh.observationId,
+          action: { actionId: id, kind: 'click', elementId: target.elementId, purpose },
+        });
+        const appr = await rig.nextApproval();
+        assert.equal(appr.riskLevel, 'L3', `${purpose} 无法可靠判断后果，必须独立 L3 强确认`);
+        rig.gate.resolve(appr.approvalId, 'allow_once');
+        await p;
+      }
+
+      // 将会话收紧回 standard：本轮内立即回落 strict，切换页面按钮必须弹 L3 强确认。
+      const beforeTighten = await rig.manager.observe(turn1, { windowBindingId: obs1.windowBindingId });
+      rig.store.updateSession(rig.session.id, { permissionMode: 'standard' });
+      const tightenedP = rig.manager.act(turn1, {
+        windowBindingId: beforeTighten.windowBindingId,
+        observationId: beforeTighten.observationId,
+        action: { actionId: 'tight-nav', kind: 'click', elementId: beforeTighten.elements.find(el => el.name === '切换页面').elementId, purpose: '切换页面' },
+      });
+      const tightA = await rig.nextApproval();
+      assert.equal(tightA.riskLevel, 'L3', '从 full 切回 standard 后本轮应立即收紧');
+      rig.gate.resolve(tightA.approvalId, 'allow_once');
+      await tightenedP;
+
+      // 轮次结束后原 window_once 会话授权必须已失效，不得残留。
+      await rig.manager.settleTurn(turn1.sessionId, turn1.turnId);
+      assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+      assert.equal((await rig.manager.view()).activeBindingCount, 0);
+    }
   });

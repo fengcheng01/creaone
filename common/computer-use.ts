@@ -620,10 +620,51 @@ export function isComputerUseTool(name: string): name is ComputerUseToolName {
   return (computerUseToolNames as readonly string[]).includes(name);
 }
 
-/** 明确高后果动作关键词：即便在完整访问模式的目标窗口一次授权下，命中后仍必须独立审批。 */
+/** 窗口实际授予的操作确认级别：strict 仅可信语义控件免逐项确认；window_once 为用户明确批准的目标窗口一次授权。 */
+export type DesktopActionGrantLevel = 'strict' | 'window_once';
+
+/** 明确高后果动作与模糊上下文确认关键词：命中后即便在目标窗口一次授权下也必须独立审批。 */
 const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开|提交订单|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|order|transfer|withdraw|charge|billing|send|publish|broadcast|post|push|export|upload|submit\s+order|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
 
-/** 判断是否属于完整访问模式下也必须单独确认的明确高后果动作。 */
+/** 语义依赖当前弹窗/上下文的模糊确认动作：宿主无法可靠判断后果，一律强制独立审批。 */
+const DESKTOP_AMBIGUOUS_CONFIRM_PATTERN = /^(?:确定|确认|继续|执行|应用|提交|同意|允许|完成|好的|是|ok|okay|yes|continue|proceed|apply|submit|done|finish|confirm)$/iu;
+
+/** 宿主在用户明确授予 window_once 后可可靠判断后果的本地常规表单/视图按钮标签。 */
+const DESKTOP_WINDOW_ONCE_ROUTINE_BUTTON_LABELS: ReadonlySet<string> = new Set([
+  '切换页面', '下一页', '上一页', '首页', '尾页', '第一页', '最后一页', '上一项', '下一项',
+  '切换视图', '切换标签', '展开', '收起', '展开详情', '收起详情', '显示详情', '隐藏详情', '查看详情',
+  '返回列表', '返回', '取消', '刷新', '搜索', '查询', '筛选', '排序', '预览', '保存',
+  'switch page', 'next page', 'previous page', 'prev page', 'first page', 'last page',
+  'switch view', 'switch tab', 'expand', 'collapse', 'show details', 'hide details', 'back to list',
+  'back', 'cancel', 'refresh', 'search', 'filter', 'sort', 'preview', 'save',
+]);
+
+function normalizeButtonLabel(text: string | undefined): string {
+  if (!text) return '';
+  return text.trim().replace(/^[\s·•:：\-—()[\]【】<>《》]+|[\s·•:：\-—()[\]【】<>《》]+$/gu, '').replace(/\s+/gu, ' ');
+}
+
+/** 严格正交判定：仅在可信语义控件或明确可预期的本地常规按钮时返回 true；无法可靠判断后果的动作一律返回 false。 */
+export function isPredictableWindowRoutineClick(input: {
+  kind: DesktopActionKind;
+  role: string | undefined;
+  name?: string;
+  purpose?: string;
+}): boolean {
+  if (input.kind !== 'click') return false;
+  if (input.role !== undefined && DESKTOP_REVERSIBLE_CLICK_ROLES.has(input.role)) {
+    return true;
+  }
+  if (input.role !== 'button') return false;
+  const label = normalizeButtonLabel(input.name);
+  if (!label || label.length > 24) return false;
+  const combined = `${label} ${input.purpose ?? ''}`.trim();
+  if (DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined)) return false;
+  if (DESKTOP_AMBIGUOUS_CONFIRM_PATTERN.test(label)) return false;
+  return DESKTOP_WINDOW_ONCE_ROUTINE_BUTTON_LABELS.has(label.toLowerCase());
+}
+
+/** 判断动作是否需要强制独立确认（包含明确高后果、模糊确认、未知后果按钮、链接、菜单项与真实键鼠）。 */
 export function isDesktopHighImpactAction(input: {
   kind: DesktopActionKind;
   role: string | undefined;
@@ -633,11 +674,7 @@ export function isDesktopHighImpactAction(input: {
 }): boolean {
   if (input.declared === 'impactful') return true;
   if (input.kind === 'press' || input.kind === 'click_point') return true;
-  if (input.kind === 'click' && input.role === 'link') return true;
-  if (input.kind === 'click' && (input.role === undefined || !DESKTOP_REVERSIBLE_CLICK_ROLES.has(input.role))) {
-    const label = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
-    if (label && DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(label)) return true;
-  }
+  if (input.kind === 'click') return !isPredictableWindowRoutineClick(input);
   return false;
 }
 
@@ -655,13 +692,13 @@ export function classifyDesktopAction(
 }
 
 /**
- * 按会话权限模式判定桌面动作风险：
- * - standard / workspace：严格沿用默认语义角色判定，所有按钮与链接逐项强确认；
- * - full（完整访问）：目标窗口已获一次授权后，常规点击/表单填写/滚动/切页不再逐项弹窗，
- *   但明确高后果动作、链接、真实键鼠与模型显式 impactful 声明仍必须单独确认。
+ * 按窗口实际授予的确认级别判定动作风险：
+ * - strict：严格沿用默认语义角色判定，所有按钮、链接、菜单项逐项强确认；
+ * - window_once：仅当用户明确批准目标窗口一次授权后，可信语义控件与明确可预期的本地常规按钮免重复弹窗；
+ *   任何高后果、模糊确认、无名称/未知业务按钮、链接、菜单项、真实键鼠与显式 impactful 声明仍必须单独确认。
  */
-export function classifyDesktopActionForMode(
-  mode: 'standard' | 'workspace' | 'full',
+export function classifyDesktopActionForGrant(
+  grantLevel: DesktopActionGrantLevel,
   input: {
     kind: DesktopActionKind;
     role: string | undefined;
@@ -670,7 +707,7 @@ export function classifyDesktopActionForMode(
     purpose?: string;
   },
 ): DesktopActionRisk {
-  if (mode !== 'full') {
+  if (grantLevel !== 'window_once') {
     return classifyDesktopAction(input.kind, input.role, input.declared);
   }
   return isDesktopHighImpactAction(input) ? 'impactful' : 'reversible';

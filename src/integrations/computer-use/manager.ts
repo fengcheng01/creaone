@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopActionForMode, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
+  COMPUTER_USE_LIMITS, classifyDesktopActionForGrant, desktopActGuidance, desktopCapabilityLabels, desktopModeLabels,
   isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement,
-  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionReceipt,
-  type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo, type DesktopElementSelector,
+  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionGrantLevel,
+  type DesktopActionReceipt, type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo,
+  type DesktopElementSelector,
   type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
   type DesktopPermissionKey, type DesktopReadResult, type DesktopRedaction, type DesktopTargetListing, type DesktopVisionCandidate,
   type DesktopWaitResult, type DesktopWindowIdentity, type DesktopActResult,
@@ -371,7 +372,7 @@ export class DesktopControlManager {
     }
   }
 
-  /** 判断当前会话的跨轮授权是否仍然有效（未过期、驱动代次未变、未隔离）。 */
+  /** 判断当前会话的跨轮授权是否仍然有效（未过期、驱动代次未变、未隔离、且权限模式未收紧）。 */
   private validSessionGrant(context: SessionContext | undefined): DesktopSessionGrant | undefined {
     const grant = context?.sessionGrant;
     if (!grant || this.lock.quarantined) return undefined;
@@ -380,6 +381,11 @@ export class DesktopControlManager {
       return undefined;
     }
     if (this.driver && grant.driverGeneration !== this.driver.driverGeneration) {
+      context!.sessionGrant = undefined;
+      return undefined;
+    }
+    // 用户将完整访问收紧回标准/工作区后，原 window_once 会话授权立即失效，防止残留宽松权限。
+    if (grant.actionGrant === 'window_once' && this.sessionPermissionMode(context!.sessionId) !== 'full') {
       context!.sessionGrant = undefined;
       return undefined;
     }
@@ -1089,6 +1095,8 @@ export class DesktopControlManager {
       context.binding = {
         windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
         capabilities: [...savedGrant.capabilities], mode: savedGrant.mode, grantScope: 'session',
+        // 跨轮复用原样继承实际授予的确认级别，绝不因当前会话模式变更而静默提权。
+        actionGrant: savedGrant.actionGrant,
         grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
         grantedAt: savedGrant.grantedAt, expiresAt: savedGrant.expiresAt,
       };
@@ -1104,13 +1112,13 @@ export class DesktopControlManager {
     const allowSession = !isDrive && mode === 'background';
     const hasAct = requested.some(capability => capability === 'act' || capability === 'coordinate');
     const permissionMode = this.sessionPermissionMode(scope.sessionId);
-    const fullWindowOnce = permissionMode === 'full' && !isDrive && hasAct && allowSession && !expansion;
+    const fullWindowOnce = permissionMode === 'full' && !isDrive && hasAct && allowSession;
     const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
     const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
     const title = isDrive
       ? '允许真实电脑操作（真实键鼠控制）？'
       : expansion
-        ? '允许扩大该应用窗口的授权范围？'
+        ? (fullWindowOnce ? '允许扩大该窗口授权范围（目标窗口一次授权）？' : '允许扩大该应用窗口的授权范围？')
         : fullWindowOnce
           ? '允许真实电脑操作（目标窗口一次授权）？'
           : hasAct
@@ -1121,7 +1129,7 @@ export class DesktopControlManager {
       : '与隔离的「工作浏览器」不同，此请求将访问你的真实桌面应用窗口。';
     const validity = allowSession
       ? (fullWindowOnce
-          ? '当前为完整访问模式，授权后本窗口内的读取、表单填写、常规点击、滚动与切页将不再逐项弹窗；切换未授权窗口、扩大到真实键鼠、涉及敏感数据或删除、发送、支付、导出、修改安全配置等明确高后果动作仍会单独确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
+          ? '当前为完整访问模式，授权后本窗口内的读取、表单填写、滚动、切页、刷新与本地保存等可预期常规操作将不再逐项弹窗；无法可靠判断后果的未知/确认按钮、删除、发送、支付、导出、修改安全配置等明确高后果动作、链接、菜单项、切换未授权窗口或扩大到真实键鼠仍会单独确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
           : '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。')
       : '本次授权仅对当前这一轮对话有效；有后果的操作每次仍需单独确认。';
     const sessionGrantLabel = fullWindowOnce ? '当前会话允许该窗口常规操作' : '当前会话允许常规操作';
@@ -1149,17 +1157,18 @@ export class DesktopControlManager {
       title: identity.title.slice(0, 256), mode,
     });
     if (!holder) throw desktopError(this.lock.quarantined ? 'lease_quarantined' : 'lease_busy');
+    const actionGrant: DesktopActionGrantLevel = fullWindowOnce ? 'window_once' : 'strict';
     const grantedAt = new Date().toISOString();
     const expiresAt = grantScope === 'session' ? sessionGrantExpiry() : grantExpiry();
     context.binding = {
       windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
-      capabilities: requested, mode, grantScope, grantEpoch: (existing?.grantEpoch ?? 0) + 1,
+      capabilities: requested, mode, grantScope, actionGrant, grantEpoch: (existing?.grantEpoch ?? 0) + 1,
       driverGeneration: info.driverGeneration, grantedAt, expiresAt,
     };
     if (grantScope === 'session') {
       context.sessionGrant = {
         windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, identity,
-        capabilities: [...requested], mode, driverGeneration: info.driverGeneration, grantedAt, expiresAt,
+        capabilities: [...requested], mode, actionGrant, driverGeneration: info.driverGeneration, grantedAt, expiresAt,
       };
     } else if (savedGrant && !sameWindow(savedGrant.identity, identity)) {
       // 用户对另一窗口选择「仅本次」时，清除旧窗口的会话授权，保持单目标边界清晰。
@@ -1585,10 +1594,13 @@ export class DesktopControlManager {
       }
     }
     const permissionMode = this.sessionPermissionMode(binding.sessionId);
-    // 真实键鼠模式即使在完整访问下也强制走严格逐项确认。
-    const effectiveMode = binding.mode === 'drive' ? 'standard' : permissionMode;
+    // 必须同时满足：用户实际授予了该窗口的 window_once、当前会话仍处于 full 且非 drive 模式；任一收紧立即回落 strict。
+    const effectiveGrant: DesktopActionGrantLevel =
+      binding.mode !== 'drive' && binding.actionGrant === 'window_once' && permissionMode === 'full'
+        ? 'window_once'
+        : 'strict';
     return {
-      step, element, risk: classifyDesktopActionForMode(effectiveMode, {
+      step, element, risk: classifyDesktopActionForGrant(effectiveGrant, {
         kind: step.kind, role: element?.info.role, declared: step.risk,
         name: element?.info.name, purpose: step.purpose,
       }),
