@@ -747,10 +747,10 @@ test('工作浏览器审批文案、作用域隔离、并发同域放行、脱�
 
   const required = events.filter(e => e.type === 'approval_required').map(e => e.payload);
   assert.equal(required.length, 3);
-  assert.equal(required[0].title, '允许打开工作浏览器网页？');
-  assert.equal(required[0].detail, '将在内置工作浏览器中访问该地址，不会修改本地文件。');
-  assert.equal(required[2].title, '允许操作工作浏览器页面？');
-  assert.equal(required[2].detail, '将在当前工作浏览器页面执行交互动作，不会修改本地文件。');
+  assert.equal(required[0].title, 'CreaOne 工作浏览器：允许打开网页？');
+  assert.equal(required[0].detail, '将在隔离的内置工作浏览器中访问该地址，不会操作真实桌面或修改本地文件。');
+  assert.equal(required[2].title, 'CreaOne 工作浏览器：允许操作页面？');
+  assert.equal(required[2].detail, '将在隔离的内置工作浏览器页面执行交互动作，不会操作真实桌面或修改本地文件。');
 
   // 放行第 1 张 browser 审批卡，同会话同批其余 browser L2 卡应同步自动放行。
   gate.resolve(required[0].approvalId, 'allow_session');
