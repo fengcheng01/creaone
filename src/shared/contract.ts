@@ -25,7 +25,7 @@ export type {
   OfficialModelSpec, ResolveContextWindowInput, RoutingCapacityConfidence,
 } from '../../common/model-specs.ts';
 
-export const VERSION = '1.3.30';
+export const VERSION = '2.0.1';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = FALLBACK_CONTEXT_WINDOW;
