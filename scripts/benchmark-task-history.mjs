@@ -63,11 +63,11 @@ try {
   };
   const measureExport = () => {
     const maxRecords = Math.min(count, 20_000);
-    store.taskHistoryCsv('30d', now, 'maven', 'all', { maxRecords });
+    store.taskHistoryCsv('30d', now, 'maven', 'all', 'all', { maxRecords });
     const samples = [];
     for (let index = 0; index < runs; index++) {
       const started = performance.now();
-      const exported = store.taskHistoryCsv('30d', now, 'maven', 'all', { maxRecords });
+      const exported = store.taskHistoryCsv('30d', now, 'maven', 'all', 'all', { maxRecords });
       samples.push(performance.now() - started);
       assert.equal(exported.records, maxRecords);
       assert.equal(exported.total, count);
