@@ -62,12 +62,25 @@ export const desktopModeLabels: Readonly<Record<DesktopMode, string>> = Object.f
  */
 export const desktopSensitiveAppPrefixes: readonly string[] = Object.freeze([
   'com.apple.securityagent', 'com.apple.loginwindow', 'com.apple.screensaver', 'com.apple.keychainscreenlockout',
+  'com.apple.keychainaccess', 'com.apple.systempreferences', 'com.apple.systemsettings',
   'com.1password', 'com.agilebits', 'com.bitwarden', 'com.keepass', 'org.keepassx', 'com.lastpass', 'com.dashlane',
+  'ch.protonpass',
+]);
+
+/** Windows 高敏感可执行文件（密码管理器、系统凭据与提权安全界面）。 */
+export const desktopSensitiveWindowsExecutables: readonly string[] = Object.freeze([
+  '1password.exe', 'bitwarden.exe', 'keepass.exe', 'keepassxc.exe', 'lastpass.exe', 'dashlane.exe', 'protonpass.exe',
+  'credentialuibroker.exe', 'consent.exe', 'logonui.exe', 'lockapp.exe', 'secpol.msc',
 ]);
 
 export function isDesktopSensitiveApp(appId: string): boolean {
   const id = appId.trim().toLowerCase();
-  return desktopSensitiveAppPrefixes.some(prefix => id === prefix || id.startsWith(prefix + '.') || id.startsWith(prefix + '-'));
+  if (!id) return false;
+  if (desktopSensitiveAppPrefixes.some(prefix => id === prefix || id.startsWith(prefix + '.') || id.startsWith(prefix + '-'))) {
+    return true;
+  }
+  const base = id.split(/[\\/]/u).pop() ?? id;
+  return desktopSensitiveWindowsExecutables.some(name => base === name);
 }
 
 /** 首次绑定时按工具用途申请的默认能力包。 */
@@ -354,6 +367,8 @@ export interface DesktopScreenshotResult {
   roi: DesktopBox | null;
   /** 图像是否会投影给模型：none 只返回元数据，session 发给内置 Agent 的会话模型，external 返回给外部 Agent。 */
   projection: 'none' | 'session' | 'external';
+  /** 截图时已遮罩的敏感区域类别。 */
+  redactions?: DesktopRedaction[];
 }
 
 export interface DesktopLocateResult {
@@ -464,7 +479,7 @@ export const DESKTOP_ERROR_STATUS: Readonly<Record<DesktopErrorCode, DesktopApiC
 
 /** 固定文案：不含窗口标题、控件值或任何应用原文。 */
 export const DESKTOP_ERROR_MESSAGE: Readonly<Record<DesktopErrorCode, string>> = Object.freeze({
-  disabled: '电脑操作能力未启用，请在设置的「插件与技能」中开启',
+  disabled: '电脑操作能力未启用，请在设置的「权限与偏好」中开启',
   unsupported_platform: '当前平台不支持电脑操作的原生驱动',
   helper_unavailable: '电脑操作原生驱动不可用：安装包未包含或无法启动',
   helper_mismatch: '电脑操作原生驱动与宿主版本或协议不匹配，已拒绝加载',

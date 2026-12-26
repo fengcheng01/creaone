@@ -1,6 +1,7 @@
 /** Wire types come from the runtime contract. The remaining models describe renderer state. */
 export type {
   ComputerUseConfig, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase,
+  DesktopPublicState,
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";
 import type {
@@ -158,6 +159,9 @@ export type SseArtifactPreviewPayload = Wire.StreamEvents["artifact_preview"];
 export type SseBrowserHandoffRequiredPayload = Wire.StreamEvents["browser_handoff_required"];
 export type SseBrowserHandoffResolvedPayload = Wire.StreamEvents["browser_handoff_resolved"];
 export type SseBrowserStateUpdatedPayload = Wire.StreamEvents["browser_state_updated"];
+export type SseDesktopStateUpdatedPayload = Wire.StreamEvents["desktop_state_updated"];
+export type SseDesktopHandoffRequiredPayload = Wire.StreamEvents["desktop_handoff_required"];
+export type SseDesktopHandoffResolvedPayload = Wire.StreamEvents["desktop_handoff_resolved"];
 export type SseHeartbeatPayload = Wire.StreamEvents["heartbeat"];
 export type SseReasoningDeltaPayload = Wire.StreamEvents["reasoning_delta"];
 export type SseSessionCompactedPayload = Wire.StreamEvents["session_compacted"];

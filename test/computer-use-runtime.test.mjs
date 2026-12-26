@@ -291,6 +291,7 @@ test('外部 Agent 经编排 MCP 使用同一 Manager：授权、审计、图片
 
   rig.store.patchComputerUseConfig({ externalImageProjection: true });
   const projected = await rpc('tools/call', { name: 'desktop_screenshot', arguments: { windowBindingId: observation.windowBindingId } });
+  assert.equal(projected.structuredContent.result.projection, 'external', '外部 Agent 通道必须准确上报 external 投影去向');
   const image = projected.content.find(part => part.type === 'image');
   assert.equal(image.mimeType, 'image/png');
   assert.equal(image.data, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64').toString('base64'));
@@ -311,4 +312,56 @@ test('外部 Agent 经编排 MCP 使用同一 Manager：授权、审计、图片
   }
   assert.equal(rig.manager.publicState(rig.session.id).binding, null);
   assert.equal((await rpc('tools/list', {})).status, 401);
+});
+
+test('内置 Agent：dispatched 动作记为成功，纯文本模型遇临时截图自动降级继续', { timeout: 60000 }, async t => {
+  const { bridge } = countedBridge();
+  let sawImageRejected = false;
+  const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write, res }) => {
+    const hasImage = JSON.stringify(body).includes(pngPrefix);
+    if (hasImage && !sawImageRejected) {
+      sawImageRejected = true;
+      res.write('data: ' + JSON.stringify({ error: { message: 'This model does not support image input' } }) + '\n\n');
+      res.end();
+      return 'hold';
+    }
+    switch (toolCount) {
+      case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+      case 1: {
+        const { targets } = lastToolOutput(body);
+        writeToolCalls(write, ['desktop_observe', {
+          targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+          scope: { capabilities: ['read', 'act', 'vision'] },
+        }]);
+        break;
+      }
+      case 2: {
+        const observation = lastToolOutput(body);
+        const title = observation.elements.find(element => element.name === '标题');
+        writeToolCalls(write, ['desktop_act', {
+          windowBindingId: observation.windowBindingId, observationId: observation.observationId,
+          action: { actionId: 'scroll-1', kind: 'scroll', elementId: title.elementId, purpose: '滚动标题' },
+        }]);
+        break;
+      }
+      case 3: {
+        writeToolCalls(write, ['desktop_screenshot', { windowBindingId: boundOutput(body).windowBindingId }]);
+        break;
+      }
+      default: write({ content: '已降级纯文本继续完成。' }, 'stop');
+    }
+    return true;
+  });
+  await api('/computer-use', 'PATCH', { enabled: true, stage: 'm3', sessionImageProjection: true });
+  const sessionId = await session();
+  const events = await run(sessionId, '滚动标题并尝试截图', async ({ type, data }) => {
+    if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+  });
+  assert.equal(sawImageRejected, true, '确实触发过一次纯文本模型拒收临时截图');
+  const actEvent = events.find(event => event.type === 'tool_result' && event.data.toolName === 'desktop_act').data;
+  assert.equal(actEvent.output.receipts[0].state, 'dispatched');
+  assert.equal(actEvent.ok, true, 'dispatched 动作在内置 Agent 中应记为成功');
+  assert.equal(actEvent.summary, '动作已发出，待重新观察确认结果');
+  const completed = events.find(event => event.type === 'turn_completed');
+  assert.ok(completed, '降级后轮次应正常完成');
 });

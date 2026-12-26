@@ -259,10 +259,9 @@ export class SessionHostTools {
     const desktop = this.desktop!;
     const scope: DesktopScope = {
       sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
-      applicant: 'user_turn', active: () => context.stillActive?.() ?? !context.signal.aborted,
+      applicant: 'user_turn', channel: 'external', active: () => context.stillActive?.() ?? !context.signal.aborted,
     };
     const tool = hostTool(name, spec.description, spec.schema, async input => {
-      const assessment = spec.assess(input);
       const started = Date.now();
       const record = (ok: boolean, status: string) => {
         const event = {
@@ -277,7 +276,6 @@ export class SessionHostTools {
         } catch { /* 审计记录失败不得改变宿主工具已经得到的执行结果。 */ }
       };
       try {
-        await this.authorize(context, name, assessment.riskLevel, assessment.commandOrPath);
         if (!scope.active()) throw new ApiError(40301, '当前轮次授权已失效');
         const result = await spec.run(input, scope);
         const { ok, status } = desktopReceiptStatus(name, result);

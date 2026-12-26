@@ -107,6 +107,7 @@ export class DesktopSessionLock {
   /** 无法确认停机：保持占用并进入隔离，不伪造成功回执。 */
   quarantine(): DesktopLeaseHolder | null {
     if (!this.holder) return null;
+    this.origin = this.origin ?? this.holder;
     this.phase = 'quarantined';
     return this.quarantineOrigin;
   }

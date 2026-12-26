@@ -1,5 +1,6 @@
 // 按需窗口捕获：只在宿主明确请求时捕获指定窗口的指定区域。无法确认窗口边界时拒绝，绝不回退为整屏。
 import AppKit
+import ApplicationServices
 import Foundation
 import ScreenCaptureKit
 
@@ -66,11 +67,83 @@ private func downscaled(_ image: CGImage, maxLongEdge: Int) -> CGImage {
     return context.makeImage() ?? image
 }
 
+/** 收集目标窗口内安全输入框（如密码框）的相对窗口逻辑坐标矩形，用于截图像素涂黑。 */
+private func collectSecureBoxes(root: AXUIElement, windowFrame: CGRect) -> [CGRect] {
+    var boxes: [CGRect] = []
+    var queue: [(AXUIElement, Int, String?)] = axChildren(root).map { ($0, 1, "window") }
+    var cursor = 0
+    var visited = 0
+    let maxDepth = 24
+    let maxNodes = 600
+    while cursor < queue.count && visited < maxNodes {
+        let (element, depth, parentRole) = queue[cursor]
+        cursor += 1
+        visited += 1
+        let rawRole = axString(element, kAXRoleAttribute) ?? ""
+        let role = mappedRole(element, parentRole: parentRole)
+        if rawRole == "AXSecureTextField" || role == "secure_text_field" {
+            if let frame = axFrame(element), !frame.isEmpty {
+                boxes.append(CGRect(
+                    x: frame.minX - windowFrame.minX,
+                    y: frame.minY - windowFrame.minY,
+                    width: frame.width,
+                    height: frame.height
+                ))
+            }
+            continue
+        }
+        if depth < maxDepth && queue.count < maxNodes * 8 {
+            for child in axChildren(element) {
+                queue.append((child, depth + 1, role))
+            }
+        }
+    }
+    return boxes
+}
+
+/** 在图像像素空间涂黑与 roi 相交的安全控件区域（CoreGraphics 左下原点，Y 轴需翻转）。 */
+private func maskSecureRegions(_ image: CGImage, boxes: [CGRect], roi: CGRect) -> (CGImage, Int) {
+    let intersecting = boxes.map { $0.intersection(roi) }.filter { !$0.isNull && !$0.isEmpty }
+    guard !intersecting.isEmpty, roi.width > 0, roi.height > 0 else { return (image, 0) }
+    let width = image.width, height = image.height
+    guard let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return (image, 0) }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+    let scaleX = CGFloat(width) / roi.width
+    let scaleY = CGFloat(height) / roi.height
+    let pad: CGFloat = 2
+    let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+    var count = 0
+    for rect in intersecting {
+        let relMinX = rect.minX - roi.minX
+        let relMaxY = rect.maxY - roi.minY
+        let raw = CGRect(
+            x: relMinX * scaleX - pad,
+            y: CGFloat(height) - (relMaxY * scaleY) - pad,
+            width: rect.width * scaleX + pad * 2,
+            height: rect.height * scaleY + pad * 2
+        )
+        let clipped = raw.intersection(bounds)
+        if !clipped.isNull && !clipped.isEmpty {
+            context.fill(clipped)
+            count += 1
+        }
+    }
+    guard let masked = context.makeImage() else { return (image, 0) }
+    return (masked, count)
+}
+
 var frameRevisionCounter = 0
 
 func captureWindow(_ params: [String: Any]) throws -> [String: Any] {
     let identity = try paramObject(params["window"], "window")
     let window = try resolveWindow(identity)
+    // 必须具备辅助功能权限以识别敏感输入框区域，无法核验时拒绝输出截图。
+    guard AXIsProcessTrusted() else { throw RpcError(Rpc.permissionMissing, "accessibility_missing") }
     guard CGPreflightScreenCaptureAccess() else { throw RpcError(Rpc.permissionMissing, "screen_recording_missing") }
     let maxLongEdge = paramInt(params["maxLongEdge"], 1280)
     // 只截取窗口内的区域：请求的 roi 用窗口逻辑坐标表示，越界部分裁掉。
@@ -96,7 +169,9 @@ func captureWindow(_ params: [String: Any]) throws -> [String: Any] {
     configuration.capturesAudio = false
     configuration.captureResolution = .best
     let filter = SCContentFilter(desktopIndependentWindow: shareable)
-    let image = downscaled(try captureSync(filter: filter, configuration: configuration), maxLongEdge: maxLongEdge)
+    let rawImage = downscaled(try captureSync(filter: filter, configuration: configuration), maxLongEdge: maxLongEdge)
+    let secureBoxes = collectSecureBoxes(root: window.element, windowFrame: window.frame)
+    let (image, maskedCount) = maskSecureRegions(rawImage, boxes: secureBoxes, roi: roi)
     guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
         throw RpcError(Rpc.notDispatched, "encode_failed")
     }
@@ -107,5 +182,6 @@ func captureWindow(_ params: [String: Any]) throws -> [String: Any] {
         "scale": Double(image.width) / max(roi.width, 1), "roi": [
             "x": roi.minX, "y": roi.minY, "width": roi.width, "height": roi.height,
         ],
+        "redactions": maskedCount > 0 ? ["image_region"] : [],
     ]
 }

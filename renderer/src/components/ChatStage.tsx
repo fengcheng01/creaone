@@ -354,6 +354,9 @@ export const ChatStage: React.FC = () => {
     resolvingApprovalIds,
     resolveApproval,
     recheckApprovals,
+    desktopState,
+    resolvingDesktopHandoff,
+    resolveDesktopHandoff,
     sessionTasks,
     taskProgress,
     chatFeed,
@@ -2148,6 +2151,41 @@ export const ChatStage: React.FC = () => {
                   onResolveApproval={resolveApproval}
                 />
               ))}
+            </div>
+          </div>
+        )}
+        {desktopState?.handoffRequired && (
+          <div className="msg-row anim-in">
+            <div className="msg-assistant desktop-handoff-wrap">
+              <div className="browser-handoff-banner" role="alert" aria-live="polite">
+                <div className="browser-handoff-head">
+                  <strong>电脑操作需要人工接管</strong>
+                  {desktopState.binding && (
+                    <span>{desktopState.binding.appName}{desktopState.binding.title ? ` · ${desktopState.binding.title}` : ""}</span>
+                  )}
+                </div>
+                <div className="browser-handoff-reason">
+                  {desktopState.handoffReason || "请手动完成登录后点击“已完成，交还给 Agent”。"}
+                </div>
+                <div className="browser-handoff-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={resolvingDesktopHandoff}
+                    onClick={() => void resolveDesktopHandoff("resume")}
+                  >
+                    已完成，交还给 Agent
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={resolvingDesktopHandoff}
+                    onClick={() => void resolveDesktopHandoff("cancel")}
+                  >
+                    取消本次接管
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         )}

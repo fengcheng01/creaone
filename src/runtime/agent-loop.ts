@@ -896,6 +896,7 @@ export class AgentLoop {
       for (const { role, content } of history) messages.push({ role, content });
       if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
       let imageFallbackApplied = false;
+      let desktopImageFallbackUsed = false;
       const imageParts = buildImageParts(imageAttachments);
       const currentUserMessageIndex = messages.length;
       messages.push(
@@ -1174,6 +1175,18 @@ export class AgentLoop {
                   '\n\n（注：' + unsupportedImagePrompt + '）',
               };
               emitText('> ' + unsupportedImagePrompt + '\n\n', false);
+              separateOnStart = true;
+              nextSeparate = true;
+              continue;
+            }
+            if (!desktopImageFallbackUsed && projectedFrames.length > 0 && !signal.aborted &&
+              !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
+              desktopImageFallbackUsed = true;
+              releaseProjectedFrames();
+              messages.push({
+                role: 'user',
+                content: '（注：当前会话模型不支持图片输入，已省略刚才截取的临时窗口画面。请改用语义观察、结构化直读或视觉定位建议继续处理。）',
+              });
               separateOnStart = true;
               nextSeparate = true;
               continue;
@@ -1521,14 +1534,17 @@ export class AgentLoop {
               }
             }
           });
-          if (denials?.wasDeniedInTurn(session.id, turnId, fingerprint)) {
+          // 电脑操作工具的授权、强确认与同轮拒绝登记全部在 DesktopControlManager 内统一完成；
+          // 主 Agent 这里跳过外层冗余 gate.wait，避免把每次只读观察/状态查询都误拦成强确认。
+          const desktopManaged = !worker && name.startsWith('desktop_');
+          if (!desktopManaged && denials?.wasDeniedInTurn(session.id, turnId, fingerprint)) {
             worker?.callbacks.approvalAudit?.({
               toolName: name, outcome: 'auto_deny',
               reason: '用户已在同轮拒绝过同类操作，不再重复申请；不会通过改派或自行执行绕过',
             });
             throw new ApiError(40301, '用户已在同轮拒绝过该操作，本轮不再重复申请');
           }
-          let autoApprove = false;
+          let autoApprove = desktopManaged;
           let dynamicRetry = false;
           let gatedReason = '该操作需要用户授权';
           let validationExecution: ValidationGrantExecution | undefined;
@@ -1686,16 +1702,17 @@ export class AgentLoop {
               ok = status.exitCode === 0 && !status.timedOut;
               summary = ok ? '操作完成' : '命令执行失败或超时';
             } else if (name === 'desktop_act') {
-              // 电脑操作回执：逐项核实才算完成；结果未知不算成功，也不能让模型当成失败去重试。
+              // 电脑操作回执：已发出或已核实均视为本步成功；结果未知不算成功，也不能当成失败去重试。
               const actOutput = output as { receipts?: Array<{ state?: string; failureReason?: string }> };
               const receipts = actOutput.receipts ?? [];
               const unknown = receipts.some(receipt => receipt.state === 'unknown');
               const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
-              ok = receipts.length > 0 && !unknown && sent === receipts.length && receipts.every(receipt => receipt.state === 'verified');
+              const allVerified = receipts.length > 0 && receipts.every(receipt => receipt.state === 'verified');
+              ok = receipts.length > 0 && !unknown && sent === receipts.length;
               summary = unknown ? '动作可能已发出，结果未知；先重新观察，不要重复'
                 : sent === 0 ? `动作未发出：${receipts[0]?.failureReason ?? '原因未知'}`
                   : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出，其余未派发`
-                    : '动作已发出，待重新观察确认结果';
+                    : allVerified ? '动作已核实完成' : '动作已发出，待重新观察确认结果';
             } else if (name === 'browser_act') {
               // 动作回执：已发出才算完成；结果未知不算成功，也不能让模型当成失败去重试。
               const actOutput = output as { receipt: BrowserActionReceipt; observation?: unknown };
@@ -1828,7 +1845,7 @@ export class AgentLoop {
     if (desktop) {
       turn.desktopScreenshots ??= [];
       Object.assign(tools, desktopTools(define, desktop, {
-        sessionId: session.id, turnId, signal, applicant: 'user_turn', active: () => !signal.aborted,
+        sessionId: session.id, turnId, signal, applicant: 'user_turn', channel: 'session', active: () => !signal.aborted,
       }, { onScreenshot: screenshotId => turn.desktopScreenshots!.push(screenshotId) }));
     }
     const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,

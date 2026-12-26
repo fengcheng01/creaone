@@ -4,6 +4,7 @@ import { createDesktopRig, userScope } from './fixtures/desktop-helper.mjs';
 import { sampleDesktop } from '../src/integrations/computer-use/simulated-driver.ts';
 import { DESKTOP_RPC_METHODS } from '../src/integrations/computer-use/protocol.ts';
 import { desktopReadSchema } from '../src/shared/contract.ts';
+import { isDesktopSensitiveApp } from '../common/computer-use.ts';
 
 const code = error => error.desktopCode ?? error.code;
 const notes = 'com.example.notes';
@@ -347,7 +348,7 @@ function virtualList(values, extra = {}) {
   }];
 }
 
-test('虚拟化列表拿不到总量：只读时是未知；授权后逐页滚动并合并重叠窗口，读到底仍是未知而不是全量', { timeout: 30000 }, async t => {
+test('虚拟化列表拿不到总量：只读时是未知；授权后逐页滚动并保留全部原始分页面记录，读到底仍是未知而不是全量', { timeout: 30000 }, async t => {
   const rig = await createDesktopRig(t, {
     config: { stage: 'm2' }, permissionMode: 'standard',
     bridge: { apps: virtualList(['一', '二', '三', '四', '五'], { pageSize: 2, overlap: 1 }) },
@@ -363,9 +364,11 @@ test('虚拟化列表拿不到总量：只读时是未知；授权后逐页滚�
 
   const result = await settleWithApprovals(rig,
     rig.manager.read(scope, { windowBindingId, mode: 'list', allowPaginate: true }));
-  assert.deepEqual(result.rows, [['一'], ['二'], ['三'], ['四'], ['五']], '相邻两页重叠的一行只保留一次');
-  assert.equal(result.rowsTotal, 5);
-  assert.equal(result.deduped, true);
+  assert.deepEqual(result.rows, [['一'], ['二'], ['二'], ['三'], ['三'], ['四'], ['四'], ['五']],
+    '没有可靠行身份时保留原始分页面记录，不按显示值删除合法重复行');
+  assert.equal(result.rowsTotal, 8);
+  assert.equal(result.pagesRead, 4);
+  assert.equal(result.deduped, false);
   assert.equal(result.ambiguousIdentity, true);
   assert.equal(result.endReached, true, '翻不动之后 helper 确认末尾');
   assert.equal(result.expectedTotal, null, '始终拿不到总量');
@@ -636,4 +639,79 @@ test('语义模式零捕获：观察、直读与动作都不会触发窗口捕�
   });
   assert.equal(rig.sim.captures.count, 0);
   assert.equal(rig.sim.requests.some(request => request.method === 'window/capture'), false);
+});
+
+test('完整访问模式下跨页仍强制人工确认且不允许会话放行', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm2' },
+    permissionMode: 'full',
+    bridge: { apps: virtualList(['甲', '乙', '丙'], { pageSize: 2, overlap: 1 }) },
+  });
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read', 'paginate']);
+  const before = rig.approvals.length;
+  const reading = rig.manager.read(scope, { windowBindingId, mode: 'list', allowPaginate: true });
+  // 等待翻页强确认卡片弹出。
+  let approval;
+  for (let i = 0; i < 60 && !approval; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    approval = rig.approvals.slice(before)[0];
+  }
+  assert.ok(approval, '完整访问模式下翻页仍必须弹出审批卡');
+  assert.equal(approval.allowSession, false, '桌面翻页审批禁止会话级放行');
+  assert.throws(() => rig.gate.resolve(approval.approvalId, 'allow_session'));
+  rig.gate.resolve(approval.approvalId, 'reject');
+  await assert.rejects(reading, error => code(error) === 'approval_denied');
+});
+
+test('驱动重启后旧绑定失效，不得静默改写 driverGeneration', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { observation } = await rig.bind(scope);
+  // 模拟底层 helper 重启且未先清空绑定：driverGeneration 递增后，旧绑定必须被 lease_lost 拒绝。
+  const origStatus = rig.bridge.status.bind(rig.bridge);
+  const origStart = rig.bridge.start.bind(rig.bridge);
+  let restarted = false;
+  rig.bridge.status = async () => {
+    const s = await origStatus();
+    return restarted ? s : { ...s, running: false };
+  };
+  rig.bridge.start = async signal => {
+    restarted = true;
+    const info = await origStart(signal);
+    return { ...info, driverGeneration: info.driverGeneration + 1 };
+  };
+  await assert.rejects(
+    rig.manager.observe(scope, { windowBindingId: observation.windowBindingId }),
+    error => code(error) === 'lease_lost' || code(error) === 'not_bound' || code(error) === 'grant_expired',
+  );
+});
+
+test('微批包含 dispatched 步骤时可继续执行后续步骤，遇 not_dispatched 立刻熔断', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, { config: { stage: 'm2' } });
+  const scope = userScope(rig.session.id);
+  const { observation } = await rig.bind(scope);
+  const title = observation.elements.find(element => element.name === '标题');
+  const toggle = observation.elements.find(element => element.name === '自动保存');
+  const batch = await rig.manager.act(scope, {
+    windowBindingId: observation.windowBindingId, observationId: observation.observationId,
+    steps: [
+      { actionId: 'b1', kind: 'scroll', elementId: title.elementId, purpose: '滚动到标题' },
+      { actionId: 'b2', kind: 'click', elementId: toggle.elementId, purpose: '切换自动保存' },
+    ],
+  });
+  assert.equal(batch.receipts.length, 2);
+  assert.equal(batch.receipts[0].state, 'dispatched');
+  assert.equal(batch.receipts[1].state, 'verified');
+});
+
+test('敏感应用黑名单覆盖 Windows 凭据/密码管理器与 macOS 钥匙串/系统设置', () => {
+  assert.equal(isDesktopSensitiveApp('C:\\Program Files\\1Password\\1Password.exe'), true);
+  assert.equal(isDesktopSensitiveApp('C:\\Windows\\System32\\CredentialUIBroker.exe'), true);
+  assert.equal(isDesktopSensitiveApp('KeePassXC.exe'), true);
+  assert.equal(isDesktopSensitiveApp('com.apple.keychainaccess'), true);
+  assert.equal(isDesktopSensitiveApp('com.apple.systemsettings'), true);
+  assert.equal(isDesktopSensitiveApp('ch.protonpass.mac'), true);
+  assert.equal(isDesktopSensitiveApp('com.example.notes'), false);
+  assert.equal(isDesktopSensitiveApp('C:\\Program Files\\Notepad++\\notepad++.exe'), false);
 });

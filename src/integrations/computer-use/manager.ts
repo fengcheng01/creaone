@@ -57,6 +57,8 @@ export interface DesktopScope {
   applicant: 'user_turn';
   /** 当前轮次是否仍是活跃的用户主轮次；每次派发前重新核对。 */
   active: () => boolean;
+  /** 调用通道：内置会话模型或外部 Agent 编排 MCP，用于准确报告截图投影去向。 */
+  channel?: 'session' | 'external';
 }
 
 type Phase = DesktopPublicState['actionPhase'];
@@ -371,13 +373,12 @@ export class DesktopControlManager {
 
   private onGeneration(info: DesktopDriverInfo): void {
     this.driver = info;
-    // 旧观察与读取快照全部失效；重新握手不自动恢复结果未知的动作。
+    // 旧观察、读取快照与截图帧全部失效；不篡改已有绑定的驱动代次，重新握手后旧绑定必须重新确认。
     for (const context of this.contexts.values()) {
       context.latest = undefined;
       context.base = undefined;
       context.reads.clear();
       this.frames.releaseSession(context.sessionId);
-      if (context.binding) context.binding = { ...context.binding, driverGeneration: info.driverGeneration };
     }
   }
 
@@ -608,6 +609,9 @@ export class DesktopControlManager {
     if (context.handoff) throw desktopError('handoff_pending', context.handoff.reason);
     if (this.lock.quarantined) throw desktopError('lease_quarantined');
     if (!this.lock.ownedBy(scope.sessionId, scope.turnId) || this.lock.frozen) throw desktopError('lease_lost');
+    if (this.driver && binding.driverGeneration !== this.driver.driverGeneration) {
+      throw desktopError('lease_lost', '电脑操作原生驱动已重启，请重新绑定窗口并确认');
+    }
     return binding;
   }
 
@@ -634,7 +638,7 @@ export class DesktopControlManager {
     scope.signal.throwIfAborted();
   }
 
-  /** 翻页是单独的界面状态变更：每页都经过 PermissionGate，但不强制每次弹窗。 */
+  /** 翻页是单独的界面状态变更：每次翻页都走 PermissionGate 强确认，不进入会话级放行。 */
   private async pageTurnApproval(scope: DesktopScope, context: SessionContext): Promise<void> {
     const session = this.store.session(scope.sessionId);
     const commandOrPath = '电脑操作 · 翻页读取';
@@ -642,8 +646,9 @@ export class DesktopControlManager {
     if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) throw desktopError('approval_denied');
     const waiting = this.gate.wait({
       sessionId: session.id, turnId: scope.turnId, workspaceId: session.workspaceId,
-      callId: randomUUID(), toolName: 'desktop_read', riskLevel: 'L2', commandOrPath,
-      permissionMode: session.permissionMode,
+      callId: randomUUID(), toolName: 'desktop_read', riskLevel: 'L3', commandOrPath,
+      permissionMode: 'standard', requireApproval: true, guardrail: 'force_confirm', allowSession: false,
+      guardrailReason: '翻页会改变界面滚动状态，需要确认',
       approvalTitle: '允许电脑操作翻页读取？', approvalDetail: '将在已授权的窗口内滚动或翻页以继续读取；不点击、不提交任何内容。',
     }, AbortSignal.any([scope.signal, context.approvalAbort.signal]), { rejectOnTimeout: true });
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
@@ -842,6 +847,7 @@ export class DesktopControlManager {
           throw desktopError('capability_insufficient', '当前阶段未开放增量观察');
         }
         const info = await this.ensureDriver(scope.signal);
+        this.assertReady(scope, context);
         this.setPhase(context, 'observing', null);
         const base = context.base;
         const baseOk = Boolean(base && (input.baseObservationId === undefined || input.baseObservationId === base.observation.observationId) &&
@@ -1034,6 +1040,7 @@ export class DesktopControlManager {
         });
         this.assertReady(scope, context);
         const info = await this.ensureDriver(scope.signal);
+        this.assertReady(scope, context);
         if (input.allowPaginate === true && !bindingCovers(binding, 'paginate')) {
           throw desktopError('pagination_not_allowed',
             '需要跨页时请传 scope: { capabilities: ["read", "paginate"] } 申请，由用户确认后才能翻页');
@@ -1300,6 +1307,7 @@ export class DesktopControlManager {
           throw desktopError('capability_insufficient', '当前阶段未开放微批');
         }
         await this.ensureDriver(scope.signal);
+        this.assertReady(scope, context);
         // 整体预检：schema、租约、范围、目标关联与每项前置条件；任何一步不合法则整批不派发。
         const plan = steps.map(step => this.planStep(context, binding, step));
         const impactful = plan.filter(item => item.risk === 'impactful');
@@ -1334,8 +1342,8 @@ export class DesktopControlManager {
           clocks.dispatchMs = performance.now() - dispatchStarted;
           this.trackReplay(context, item, receipt);
           receipts.push(receipt);
-          // 只有经过核实的步骤才允许继续；界面变化、歧义、效果未知或未达断言都停止剩余步骤。
-          if (receipt.state !== 'verified') break;
+          // 只有已发出或已核实的步骤才允许继续；未派发或结果未知立刻停止剩余步骤。
+          if (receipt.state !== 'verified' && receipt.state !== 'dispatched') break;
         }
         while (receipts.length < plan.length) {
           receipts.push(this.refused(plan[receipts.length], receipts.length, 'action_blocked', 'precondition_failed',
@@ -1402,6 +1410,7 @@ export class DesktopControlManager {
           throw desktopError('stale_observation');
         }
         await this.ensureDriver(scope.signal);
+        this.assertReady(scope, context);
         const started = performance.now();
         const result = await this.waitOnce(scope, context, binding, input.condition);
         clocks.appResponseMs = performance.now() - started;
@@ -1500,6 +1509,7 @@ export class DesktopControlManager {
         this.assertReady(scope, context);
         if (!atLeast(this.stage(), 'm3')) throw desktopError('vision_unavailable', '当前阶段未开放视觉辅助');
         const info = await this.ensureDriver(scope.signal);
+        this.assertReady(scope, context);
         if (!info.capabilities.vision) throw desktopError('vision_unavailable', '当前平台驱动不支持窗口捕获');
         const config = this.config();
         if (!config.sessionImageProjection && !config.externalImageProjection && !this.locateAvailable()) {
@@ -1521,12 +1531,15 @@ export class DesktopControlManager {
             grantEpoch: binding.grantEpoch, driverGeneration: info.driverGeneration,
           },
         });
-        const projection: DesktopScreenshotResult['projection'] = config.sessionImageProjection ? 'session' : 'none';
+        const projection: DesktopScreenshotResult['projection'] = scope.channel === 'external'
+          ? (config.externalImageProjection ? 'external' : 'none')
+          : (config.sessionImageProjection ? 'session' : 'none');
         return {
           screenshotId: frame.handle.screenshotId, width: frame.handle.width, height: frame.handle.height,
           mimeType: frame.handle.mimeType, frameRevision: frame.handle.frameRevision, capturedAt: frame.handle.capturedAt,
           expiresAt: frame.handle.expiresAt, window: { width: result.windowWidth, height: result.windowHeight, scale: result.scale },
           roi: result.roi, projection,
+          ...(result.redactions?.length ? { redactions: result.redactions } : {}),
         };
       });
     });

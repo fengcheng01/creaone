@@ -6,7 +6,7 @@ import type { WireReadResult } from './protocol.ts';
  * 结构化直读的合并逻辑：把 helper 返回的当前页（或翻页后的下一页）合成一份快照。
  * 规则：
  * - 行只在有可靠身份（绝对索引或应用提供的行标识）时按身份去重，内容相同的合法多条记录不按值合并；
- * - 没有可靠身份时，只去掉与已合并行首尾完全重叠的那一段（滚动翻页把可见窗口平移造成的重叠），并如实标记歧义；
+ * - 没有可靠身份时，绝不按显示值删除跨页行或推断重叠：原样保留各页原始记录并如实标记歧义；
  * - 表头变化、数据版本变化、重复页、顺序变化、预算用尽时停止并如实标记范围；
  * - 只有 helper 明确给出总量、确认到达末尾、且合并后的行数与总量一致时才能声明 complete；
  *   总量或末尾没有可靠依据时返回 unknown，已知缺行时返回 partial。
@@ -29,6 +29,8 @@ export interface ReadMergeState {
   rowKeys: Array<string | null>;
   pagesRead: number;
   pageKeys: string[];
+  /** 上一页原始行值签名；仅用于识别无行身份且原地停滞/收尾的重复读回。 */
+  lastPageSignature: string | null;
   visibleRange: { start: number; end: number } | null;
   /** 上一页自己的可见范围：用来发现翻页方向倒退。合并后的总范围不能用来判断。 */
   lastRange: { start: number; end: number } | null;
@@ -45,7 +47,8 @@ export interface ReadMergeState {
 
 export function newReadState(mode: ReadMode): ReadMergeState {
   return {
-    mode, headers: null, rows: [], rowKeys: [], pagesRead: 0, pageKeys: [], visibleRange: null, lastRange: null,
+    mode, headers: null, rows: [], rowKeys: [], pagesRead: 0, pageKeys: [], lastPageSignature: null,
+    visibleRange: null, lastRange: null,
     expectedTotal: null, endReached: null, deduped: false, ambiguousIdentity: false, redactions: new Set(),
     dataVersion: null, capturedAt: new Date().toISOString(), stopped: undefined,
   };
@@ -59,26 +62,6 @@ function rowKey(row: { id: string | null; index: number | null }): string | null
 
 function bytesOf(state: ReadMergeState): number {
   return state.rows.reduce((sum, row) => sum + row.reduce((line, cell) => line + cell.length, 0), 0);
-}
-
-function sameRow(merged: string[], values: string[]): boolean {
-  return merged.length === values.length && merged.every((cell, column) => cell === values[column]);
-}
-
-/**
- * 新页面与已合并行首尾重叠的行数：已合并行的后缀等于新页面的前缀时取最长的一段。
- * 只用于没有可靠身份的页面；找不到重叠返回 0，调用方原样追加。
- */
-function overlapRows(merged: string[][], page: WireReadResult['rows']): number {
-  const bound = Math.min(merged.length, page.length);
-  for (let size = bound; size > 0; size--) {
-    let same = true;
-    for (let index = 0; index < size; index++) {
-      if (!sameRow(merged[merged.length - size + index], page[index].values)) { same = false; break; }
-    }
-    if (same) return size;
-  }
-  return 0;
 }
 
 /**
@@ -107,28 +90,32 @@ export function mergeReadPage(
   if (!first(next) && page.visibleRange && next.lastRange && page.visibleRange.end <= next.lastRange.start) {
     return { ...next, stopped: 'page_mismatch' };
   }
+  // 无可靠身份且未产生新页标识（或页标识已见过）时，整页与上一页完全一致说明滚动停在原地：
+  // 已确认末尾则直接收尾不重复追加，未确认末尾则按重复页停止。
+  // 不同 pageKey 的同值无身份记录会被视为合法新页并完整保留。
+  const pageSignature = JSON.stringify(page.rows.map(row => row.values));
+  const sameSpotPage = !first(next) && page.rows.length > 0 && page.rows.every(row => rowKey(row) === null) &&
+    (page.pageKey === null || next.pageKeys.includes(page.pageKey)) && pageSignature === state.lastPageSignature;
+  if (sameSpotPage) {
+    if (page.endReached === true) {
+      return { ...next, endReached: true, capturedAt: page.capturedAt, lastRange: page.visibleRange };
+    }
+    return { ...next, stopped: 'repeated_page' };
+  }
   next.lastRange = page.visibleRange;
   next.capturedAt = page.capturedAt;
   next.dataVersion = page.dataVersion;
+  next.lastPageSignature = pageSignature;
   if (page.headers !== null) next.headers = page.headers;
   next.pagesRead += 1;
   if (page.pageKey !== null) next.pageKeys.push(page.pageKey);
   const seen = new Map<string, string>();
   next.rowKeys.forEach((key, index) => { if (key !== null) seen.set(key, JSON.stringify(next.rows[index])); });
-  // 整页都有可靠身份时只按身份合并；否则先量出与已合并行的重叠段。
-  let skip = page.rows.every(row => rowKey(row) !== null) ? 0 : overlapRows(next.rows, page.rows);
   for (const row of page.rows) {
     const key = rowKey(row);
-    if (key === null) next.ambiguousIdentity = true;
-    if (skip > 0 && (key === null || seen.has(key))) {
-      skip -= 1;
-      next.deduped = true;
-      continue;
-    }
-    // 重叠段到此为止（或出现了重叠段之外的新行），其余行按身份处理。
-    skip = 0;
     if (key === null) {
-      // 没有可靠身份：如实标记歧义，原样追加，不按值合并也不虚构缺失行。
+      // 没有可靠身份：绝不按显示值去重，原样保留并如实标记歧义。
+      next.ambiguousIdentity = true;
       next.rowKeys.push(null);
       next.rows.push(row.values);
       continue;
@@ -181,7 +168,7 @@ export function readCompleteness(state: ReadMergeState): ReadCompleteness {
   if (state.stopped) return { completeness: 'partial', truncatedReason: state.stopped };
   // 末尾未确认：明确还有下一页而这次没有翻完，是已知的部分。
   if (state.endReached === false) return { completeness: 'partial', truncatedReason: 'page_budget' };
-  // 跨页行没有可靠身份：重叠段按值去掉只是推断，无法证明每行都准确、也没有漏行。
+  // 跨页行没有可靠身份：保留原始分页记录但无法证明没有重复或漏行，不能声明 complete。
   if (state.ambiguousIdentity && state.pagesRead > 1) return { completeness: 'unknown', truncatedReason: 'ambiguous_identity' };
   const total = state.expectedTotal;
   if (total === null || state.endReached !== true) return { completeness: 'unknown', truncatedReason: undefined };

@@ -197,12 +197,14 @@ export class PermissionGate {
     signal.throwIfAborted();
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
+    const isDesktop = scope === 'desktop';
     const isGuardrailForced = request.guardrail === 'force_confirm';
     // MCP 与其它工具一致：完整访问下直接执行非红线操作；标准与工作区模式仍按风险等级审批。
-    const mustApprove = request.requireApproval === true || request.kind === 'budget';
+    // 桌面作用域始终不受完整访问模式放行，且永不允许写入会话级放行记录。
+    const mustApprove = request.requireApproval === true || request.kind === 'budget' || isDesktop;
     // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
     if (permissionMode === 'full' && !mustApprove) return Promise.resolve(true);
-    const forced = isGuardrailForced || request.allowSession === false;
+    const forced = isGuardrailForced || request.allowSession === false || isDesktop;
     const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
     let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;
     let allowSession = !forced && riskLevel === 'L2';

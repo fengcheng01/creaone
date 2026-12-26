@@ -100,3 +100,26 @@ test("入口只有一张设置卡片：不新增设置页签，卡片挂在「�
   assert.match(activity, /creaone_computer_use_trace/u);
   assert.match(activity, /isComputerUseHostTrace\) && tool\.summary\?\.endsWith\(" · 结果待确认"\)/u);
 });
+
+test("人工接管闭环：client、workbench 与 ChatStage 已接通 desktop_handoff 事件与交还操作", () => {
+  const client = read("../src/api/client.ts");
+  assert.match(client, /getDesktopState\(/u);
+  assert.match(client, /resolveDesktopHandoff\(/u);
+  assert.match(client, /bind\("desktop_handoff_required"/u);
+  assert.match(client, /bind\("desktop_handoff_resolved"/u);
+  assert.match(client, /bind\("desktop_state_updated"/u);
+
+  const workbench = read("../src/stores/workbench.tsx");
+  assert.match(workbench, /onDesktopHandoffRequired:/u);
+  assert.match(workbench, /onDesktopHandoffResolved:/u);
+  assert.match(workbench, /onDesktopStateUpdated:/u);
+  assert.match(workbench, /apiClient\.resolveDesktopHandoff\(/u);
+
+  const stage = read("../src/components/ChatStage.tsx");
+  assert.match(stage, /desktopState\?\.handoffRequired/u);
+  assert.match(stage, /resolveDesktopHandoff\("resume"\)/u);
+  assert.match(stage, /resolveDesktopHandoff\("cancel"\)/u);
+
+  const card = read("../src/components/settings/ComputerUseCard.tsx");
+  assert.match(card, /支持图片输入/u);
+});

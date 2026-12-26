@@ -150,7 +150,7 @@ export const ComputerUseCard: React.FC = () => {
                       })}
                     </Select>
                     <span className="preference-help">
-                      只用来给出定位建议，不拥有执行权限。当前：{visionModelLabel(view.config.visionModel, candidates)}
+                      只用来给出定位建议，不拥有执行权限。请确认所选模型支持图片输入；不支持图片或未配置时定位将返回不可用，不会静默替换模型。当前：{visionModelLabel(view.config.visionModel, candidates)}
                     </span>
                   </label>
                   <Switch checked={view.config.sessionImageProjection} disabled={visual}

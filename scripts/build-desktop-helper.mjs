@@ -112,7 +112,8 @@ export function buildDesktopHelper({
     log(`电脑操作 helper 已构建：${label} ${manifest.version}（协议 ${manifest.protocolVersion}，${size} 字节）`);
     return status;
   } catch (error) {
-    return fail('toolchain_missing', existsSync(directory) ? String(error.message).split(/\r?\n/u)[0].slice(0, 200) : '未知错误');
+    rmSync(directory, { force: true, recursive: true });
+    return fail('toolchain_missing', String(error.message).split(/\r?\n/u)[0].slice(0, 200) || '未知错误');
   }
 }
 

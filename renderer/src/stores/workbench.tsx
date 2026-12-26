@@ -54,6 +54,7 @@ import {
   type ApproveWorkflowInput,
   type BrowserMode,
   type BrowserSessionState,
+  type DesktopPublicState,
   type ChatAttachment,
   type ChatEntry,
   type CollaborationMode,
@@ -538,6 +539,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   } | null>(null);
   const [browserState, setBrowserState] = useState<BrowserSessionState | null>(null);
   const [browserBusy, setBrowserBusy] = useState(false);
+  const [desktopState, setDesktopState] = useState<DesktopPublicState | null>(null);
+  const [resolvingDesktopHandoff, setResolvingDesktopHandoff] = useState(false);
   const [updateConfig, setUpdateConfig] = useState<UpdateConfig | null>(null);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
@@ -1325,6 +1328,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setTablePreviews([]);
     setReviewChecklists([]);
     setBrowserState(null);
+    setDesktopState(null);
     setStreamingTurnId(null);
     setStoppingTurnId(null);
     setStoppingBackgroundWorkers(false);
@@ -1697,6 +1701,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const browserTask = apiClient.getBrowserState(sessionId, signal)
         .then((next) => { if (current()) setBrowserState(next); })
         .catch(() => undefined);
+      const desktopTask = apiClient.getDesktopState(sessionId, signal)
+        .then((next) => { if (current()) setDesktopState(next); })
+        .catch(() => undefined);
       const approvalsTicket = approvalSnapshotRef.current!.beginLoad(sessionId, { forceLoading: true });
       const approvalsTask = syncPendingApprovalsWithOutcome(sessionId);
 
@@ -1707,6 +1714,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         tasksTask,
         workflowsTask,
         browserTask,
+        desktopTask,
         approvalsTask
       ]);
       if (current()) {
@@ -2731,6 +2739,63 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           .then((latest) => {
             if (activeSessionIdRef.current === p.sessionId) {
               setBrowserState(latest);
+            }
+          })
+          .catch(() => {});
+      },
+      onDesktopStateUpdated: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        const { turnId: _ignoredTurnId, ...cleanState } = p;
+        setDesktopState(cleanState);
+      },
+      onDesktopHandoffRequired: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setDesktopState((prev) => ({
+          sessionId: p.sessionId,
+          supported: prev?.supported ?? true,
+          enabled: prev?.enabled ?? true,
+          stage: prev?.stage ?? "m1",
+          binding: prev?.binding ?? {
+            windowBindingId: p.windowBindingId,
+            appName: p.appName,
+            title: p.title,
+            appId: "",
+            mode: "background",
+            capabilities: ["read"],
+            grantedAt: new Date().toISOString(),
+            expiresAt: new Date().toISOString(),
+          },
+          leaseBusy: false,
+          handoffRequired: true,
+          handoffReason: p.reason || "请完成登录或验证操作后交还给 Agent",
+          actionPhase: "handoff",
+          blockingReason: "handoff_pending",
+          driverGeneration: prev?.driverGeneration ?? 0,
+          error: null,
+          updatedAt: new Date().toISOString(),
+        }));
+        pushToast(
+          `电脑操作需要人工接管：${p.reason || "请手动完成后点击“交还给 Agent”"}`,
+          "info"
+        );
+      },
+      onDesktopHandoffResolved: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setDesktopState((prev) => (prev ? {
+          ...prev,
+          handoffRequired: false,
+          handoffReason: null,
+          actionPhase: prev.actionPhase === "handoff" ? "idle" : prev.actionPhase,
+          blockingReason: prev.blockingReason === "handoff_pending" ? null : prev.blockingReason,
+        } : prev));
+        pushToast(
+          p.action === "resume" ? "已将电脑操作交还给 Agent 继续执行" : "已取消本次电脑操作接管"
+        );
+        void apiClient
+          .getDesktopState(p.sessionId)
+          .then((latest) => {
+            if (activeSessionIdRef.current === p.sessionId) {
+              setDesktopState(latest);
             }
           })
           .catch(() => {});
@@ -6901,6 +6966,31 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, pushToast]
   );
 
+  /** 处置电脑操作人工接管状态（交还给 Agent 或取消接管） */
+  const resolveDesktopHandoff = useCallback(
+    async (action: "resume" | "cancel"): Promise<void> => {
+      if (!activeSessionId || resolvingDesktopHandoff) return;
+      setResolvingDesktopHandoff(true);
+      try {
+        const next = await apiClient.resolveDesktopHandoff(activeSessionId, action);
+        if (activeSessionIdRef.current === activeSessionId) {
+          setDesktopState(next);
+        }
+        pushToast(
+          action === "resume"
+            ? "已交还电脑操作给 Agent 继续执行"
+            : "已取消本次电脑操作接管"
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "处理电脑操作接管失败";
+        pushToast(msg, "error");
+      } finally {
+        setResolvingDesktopHandoff(false);
+      }
+    },
+    [activeSessionId, pushToast, resolvingDesktopHandoff]
+  );
+
   /** 清空持久化工作区（persist:creaone-work）的登录态、Cookie 与本地缓存 */
   const clearWorkBrowserStorage = useCallback(async (): Promise<boolean> => {
     setBrowserBusy(true);
@@ -7558,6 +7648,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     closeBrowserPage,
     resolveBrowserHandoff,
     clearWorkBrowserStorage,
+    desktopState,
+    resolvingDesktopHandoff,
+    resolveDesktopHandoff,
 
     updateConfig,
     updateCheckResult,

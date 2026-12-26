@@ -35,39 +35,53 @@ test('跨页只按可靠身份去重：内容相同的合法多条记录不会�
   assert.deepEqual(second.rows.map(item => item[0]), ['008', '009', '010'], '值相同的不同记录全部保留');
 });
 
-test('没有可靠身份的行如实标记歧义：跨页只去掉首尾重叠的可见窗口，不按值合并也不虚构缺失行', () => {
+test('没有可靠身份的行如实标记歧义：跨页保留全部原始记录，绝不按值删除合法重复行', () => {
   // 没有行号、行标识与可见范围：辅助功能只给当前可访问条目时的真实形状。
   const loose = (values, extra = {}) => page(values.map(value => row(null, [value])), {
     headers: null, pageKey: null, visibleRange: null, ...extra,
   });
+  // 复审核心用例：两页四条记录（A、same / same、B）必须完整保留四条。
+  const p1 = mergeReadPage(newReadState('list'), loose(['A', 'same']), limits);
+  const p2 = mergeReadPage(p1, loose(['same', 'B']), limits);
+  assert.deepEqual(p2.rows, [['A'], ['same'], ['same'], ['B']], '无可靠身份时不能按显示值去掉合法重复行');
+  assert.equal(p2.deduped, false);
+  assert.equal(p2.ambiguousIdentity, true);
+  assert.deepEqual(readCompleteness(p2), { completeness: 'unknown', truncatedReason: 'ambiguous_identity' });
+
   const first = mergeReadPage(newReadState('list'), loose(['A', 'A']), limits);
   assert.equal(first.rows.length, 2);
   assert.equal(first.ambiguousIdentity, true);
   assert.equal(first.deduped, false);
   assert.equal(readCompleteness(first).completeness, 'unknown', '总数与末尾都未知时不能声明完整');
 
-  // 滚动翻页后可见窗口只平移了一行：重叠的一行去掉，新出现的一行追加。
+  // 第 2 页首行与第 1 页末行相同：仍须完整保留全部四条记录。
   const second = mergeReadPage(first, loose(['A', 'B']), limits);
-  assert.deepEqual(second.rows, [['A'], ['A'], ['B']]);
-  assert.equal(second.deduped, true);
-  assert.deepEqual(readCompleteness(second), { completeness: 'unknown', truncatedReason: 'ambiguous_identity' },
-    '跨页行没有可靠身份：重叠只是推断，不能证明每行都准确');
+  assert.deepEqual(second.rows, [['A'], ['A'], ['A'], ['B']]);
+  assert.equal(second.deduped, false);
+  assert.deepEqual(readCompleteness(second), { completeness: 'unknown', truncatedReason: 'ambiguous_identity' });
 
-  // 与已合并行不重叠的相同记录原样保留，不按值合并。
+  // 与已合并行不重叠的相同记录原样保留。
   const fresh = mergeReadPage(first, loose(['C', 'C']), limits);
   assert.deepEqual(fresh.rows, [['A'], ['A'], ['C'], ['C']]);
 
-  // 翻页后没有任何新行、helper 也没确认末尾：再翻也不会有新内容。
-  const stuck = mergeReadPage(second, loose(['B']), limits);
+  // 无 pageKey 且整页与上一页完全一致、helper 未确认末尾：按原地重复页停止且不追加。
+  const stuck = mergeReadPage(second, loose(['A', 'B']), limits);
   assert.equal(stuck.stopped, 'repeated_page');
-  assert.deepEqual(stuck.rows, [['A'], ['A'], ['B']], '停止时已合并的行保留');
+  assert.deepEqual(stuck.rows, [['A'], ['A'], ['A'], ['B']], '停止时已合并的行保留且不重复追加');
 
-  // 再次读到同一页，但滚动步骤已确认翻不动：这是正常收尾，不是重复页。
-  const done = mergeReadPage(second, loose(['B'], { endReached: true }), limits);
+  // 无 pageKey 且整页与上一页完全一致、但滚动步骤已确认到达末尾：正常收尾且不重复追加。
+  const done = mergeReadPage(second, loose(['A', 'B'], { endReached: true }), limits);
   assert.equal(done.stopped, undefined);
   assert.equal(done.endReached, true);
-  assert.deepEqual(done.rows, [['A'], ['A'], ['B']]);
+  assert.deepEqual(done.rows, [['A'], ['A'], ['A'], ['B']]);
   assert.deepEqual(readCompleteness(done), { completeness: 'unknown', truncatedReason: 'ambiguous_identity' });
+
+  // 不同 pageKey 的两页全同无身份记录视为合法新页，全部保留。
+  const k1 = mergeReadPage(newReadState('list'), loose(['same', 'same'], { pageKey: 'p0' }), limits);
+  const k2 = mergeReadPage(k1, loose(['same', 'same'], { pageKey: 'p1' }), limits);
+  assert.deepEqual(k2.rows, [['same'], ['same'], ['same'], ['same']]);
+  assert.equal(k2.stopped, undefined);
+  assert.equal(k2.deduped, false);
 });
 
 test('complete 需要总量与末尾同时有依据：只确认末尾或只给出总量都是 unknown，行数对不上是 partial', () => {

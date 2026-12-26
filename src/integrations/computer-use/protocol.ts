@@ -222,6 +222,8 @@ export const wireCaptureResultSchema = z.object({
   scale: z.number().positive(),
   /** 实际截取的区域（窗口逻辑坐标）。 */
   roi: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).strict(),
+  /** 截图时已涂黑遮罩的敏感区域类别。 */
+  redactions: z.array(z.enum(['secure_value', 'sensitive_value', 'field_value', 'long_text', 'image_region'])).optional(),
 }).strict();
 export type WireCaptureResult = z.infer<typeof wireCaptureResultSchema>;
 

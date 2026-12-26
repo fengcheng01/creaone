@@ -38,9 +38,9 @@ private func windowNumber(_ window: AXUIElement, pid: pid_t, title: String, fram
     return 1_000_000_000 + fnv1a("\(pid)|\(title)|\(Int(frame.width))x\(Int(frame.height))") % 900_000_000
 }
 
-/// 窗口代次：由不随移动、改名变化的属性计算；同一窗口号被新窗口复用时代次不同。
-private func windowEpoch(_ id: Int, window: AXUIElement, frame: CGRect) -> Int {
-    let text = "\(id)|\(axString(window, kAXRoleAttribute) ?? "")|\(axString(window, kAXSubroleAttribute) ?? "")|\(Int(frame.width))x\(Int(frame.height))"
+/// 窗口代次：只由不随缩放、移动、改名变化的属性计算；同一窗口号被新窗口复用时代次不同。
+private func windowEpoch(_ id: Int, window: AXUIElement, frame _: CGRect) -> Int {
+    let text = "\(id)|\(axString(window, kAXRoleAttribute) ?? "")|\(axString(window, kAXSubroleAttribute) ?? "")"
     return fnv1a(text)
 }
 
