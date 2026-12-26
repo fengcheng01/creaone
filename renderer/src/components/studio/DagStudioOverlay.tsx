@@ -17,10 +17,14 @@ import {
   DAG_PORT_OFFSET_Y,
   buildDagConnectorGeometry,
   calculateDagFit,
+  computeDagMinimapProjection,
   computeDagZoomAroundPoint,
+  dagMinimapPointToPan,
   findDagNodePosition,
   findSnapConnectionTarget,
+  getDagNodeBounds,
   getDagPortPosition,
+  isDagContentOverflowing,
 } from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { confirmAction, promptInput } from "../../utils/appDialog";
@@ -143,6 +147,7 @@ type DragItemPayload =
   | { kind: "module"; moduleId: string };
 
 const DAG_DRAG_MIME = "application/x-creaone-dag-item";
+const DAG_OVERVIEW_ZOOM_THRESHOLD = 0.72;
 const DAG_STAGE_OFFSET = { x: 40, y: 34 };
 const DRAG_ACTIVATION_PX = 4;
 
@@ -324,6 +329,8 @@ export const DagStudioOverlay: React.FC<Props> = ({
   ));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
+  const minimapDragRef = useRef<number | null>(null);
   const [selectedRunNodeId, setSelectedRunNodeId] = useState<string>();
   const [inspectorOpen, setInspectorOpen] = useState(() => (
     typeof window === "undefined" || !window.matchMedia("(max-width: 900px)").matches
@@ -1360,7 +1367,12 @@ export const DagStudioOverlay: React.FC<Props> = ({
   const fitCanvas = (nodes: readonly DagNode[] = workflow.nodes) => {
     const viewport = canvasViewportRef.current;
     if (!viewport) return;
-    const fit = calculateDagFit(nodes, viewport.clientWidth, viewport.clientHeight);
+    const hint = viewport.querySelector<HTMLElement>(".dag-canvas-hint");
+    const bottomInset = hint && getComputedStyle(hint).display !== "none" ? 26 : 0;
+    const fit = calculateDagFit(nodes, viewport.clientWidth, viewport.clientHeight, {
+      stageOffset: DAG_STAGE_OFFSET,
+      bottomInset,
+    });
     if (!fit) return;
     autoFitCanvas.current = true;
     setZoom(fit.zoom);
@@ -1373,7 +1385,16 @@ export const DagStudioOverlay: React.FC<Props> = ({
   useEffect(() => {
     const viewport = canvasViewportRef.current;
     if (!viewport || tab !== "design") return;
+    const syncSize = () => {
+      setViewportSize(current => (
+        current.width === viewport.clientWidth && current.height === viewport.clientHeight
+          ? current
+          : { width: viewport.clientWidth, height: viewport.clientHeight }
+      ));
+    };
+    syncSize();
     const observer = new ResizeObserver(() => {
+      syncSize();
       if (autoFitCanvas.current) fitCanvas(workflow.nodes);
     });
     observer.observe(viewport);
@@ -1422,16 +1443,95 @@ export const DagStudioOverlay: React.FC<Props> = ({
     setPan(zoomed.pan);
   };
 
+  const visibleCanvasCenter = (viewport: HTMLDivElement) => {
+    const inspector = document.getElementById("dag-design-inspector");
+    const overlayWidth = inspector && inspectorOpen && getComputedStyle(inspector).position === "absolute"
+      ? inspector.getBoundingClientRect().width
+      : 0;
+    const usableWidth = Math.max(120, viewport.clientWidth - overlayWidth);
+    return { x: usableWidth / 2, y: viewport.clientHeight / 2 };
+  };
+
   const focusNode = () => {
     if (!selectedNode) return;
     autoFitCanvas.current = false;
     setZoom(1);
     const viewport = canvasViewportRef.current;
     if (!viewport) return;
+    const center = visibleCanvasCenter(viewport);
     setPan({
-      x: viewport.clientWidth / 2 - DAG_STAGE_OFFSET.x - (selectedNode.x + DAG_NODE_WIDTH / 2),
-      y: viewport.clientHeight / 2 - DAG_STAGE_OFFSET.y - (selectedNode.y + DAG_NODE_HEIGHT / 2),
+      x: center.x - DAG_STAGE_OFFSET.x - (selectedNode.x + DAG_NODE_WIDTH / 2),
+      y: center.y - DAG_STAGE_OFFSET.y - (selectedNode.y + DAG_NODE_HEIGHT / 2),
     });
+  };
+
+  const resetZoomToActual = () => {
+    autoFitCanvas.current = false;
+    const viewport = canvasViewportRef.current;
+    if (!viewport) {
+      setZoom(1);
+      return;
+    }
+    const center = visibleCanvasCenter(viewport);
+    if (selectedNode) {
+      setZoom(1);
+      setPan({
+        x: center.x - DAG_STAGE_OFFSET.x - (selectedNode.x + DAG_NODE_WIDTH / 2),
+        y: center.y - DAG_STAGE_OFFSET.y - (selectedNode.y + DAG_NODE_HEIGHT / 2),
+      });
+      return;
+    }
+    const zoomed = computeDagZoomAroundPoint(
+      panRef.current,
+      zoomRef.current || 1,
+      1,
+      center.x,
+      center.y,
+      DAG_STAGE_OFFSET,
+    );
+    const bounds = getDagNodeBounds(workflow.nodes);
+    setZoom(zoomed.zoom);
+    if (bounds && !isDagContentOverflowing(workflow.nodes, viewport.clientWidth, viewport.clientHeight, zoomed.pan, 1, DAG_STAGE_OFFSET)) {
+      setPan(zoomed.pan);
+    } else if (bounds) {
+      // 未选中节点时按 100% 展示，优先确保流程中心仍在可见画布附近。
+      setPan({
+        x: center.x - DAG_STAGE_OFFSET.x - (bounds.minX + bounds.maxX) / 2,
+        y: center.y - DAG_STAGE_OFFSET.y - (bounds.minY + bounds.maxY) / 2,
+      });
+    } else {
+      setPan(zoomed.pan);
+    }
+  };
+
+  const isOverviewZoom = zoom < DAG_OVERVIEW_ZOOM_THRESHOLD;
+  const contentOverflows = useMemo(
+    () => isDagContentOverflowing(workflow.nodes, viewportSize.width, viewportSize.height, pan, zoom, DAG_STAGE_OFFSET),
+    [workflow.nodes, viewportSize.width, viewportSize.height, pan, zoom],
+  );
+  const minimapProjection = useMemo(
+    () => contentOverflows
+      ? computeDagMinimapProjection(workflow.nodes, viewportSize.width, viewportSize.height, pan, zoom, DAG_STAGE_OFFSET)
+      : null,
+    [contentOverflows, workflow.nodes, viewportSize.width, viewportSize.height, pan, zoom],
+  );
+
+  const panToMinimapEvent = (event: React.PointerEvent<SVGSVGElement>) => {
+    if (!minimapProjection) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const mapX = ((event.clientX - rect.left) / rect.width) * minimapProjection.width;
+    const mapY = ((event.clientY - rect.top) / rect.height) * minimapProjection.height;
+    autoFitCanvas.current = false;
+    setPan(dagMinimapPointToPan(
+      minimapProjection,
+      mapX,
+      mapY,
+      viewportSize.width,
+      viewportSize.height,
+      zoomRef.current || 1,
+      DAG_STAGE_OFFSET,
+    ));
   };
 
   const openLibrary = (section: typeof libraryTab) => {
@@ -1709,7 +1809,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
           </div>}
 
           <div
-            className={`dag-canvas-viewport ${canvasPanning ? "is-panning" : ""} ${spacePanMode ? "is-space-pan" : ""} ${connecting ? "is-connecting" : ""} ${canvasDropActive ? "is-drop-active" : ""}`}
+            className={`dag-canvas-viewport ${isOverviewZoom ? "is-overview" : ""} ${canvasPanning ? "is-panning" : ""} ${spacePanMode ? "is-space-pan" : ""} ${connecting ? "is-connecting" : ""} ${canvasDropActive ? "is-drop-active" : ""}`}
             ref={canvasViewportRef}
             style={{
               backgroundPosition: `${DAG_STAGE_OFFSET.x + pan.x}px ${DAG_STAGE_OFFSET.y + pan.y}px`,
@@ -1788,6 +1888,8 @@ export const DagStudioOverlay: React.FC<Props> = ({
                     key={node.id}
                     className={`dag-node ${node.id === selectedNodeId ? "is-selected" : ""} ${moduleNodeIds.has(node.id) ? "is-module-selected" : ""} ${draggingNodeId === node.id ? "is-dragging" : ""} ${isConnectSource ? "is-connect-source" : ""} ${targetStateClass} is-${node.kind}`}
                     data-access={node.access}
+                    data-node-id={node.id}
+                    title={node.title}
                     style={{ left: node.x, top: node.y }}
                     onPointerDown={event => handleNodePointerDown(event, node)}
                   >
@@ -1903,6 +2005,50 @@ export const DagStudioOverlay: React.FC<Props> = ({
               </div>
             </div>
             <div className="dag-canvas-hint">拖动画布空白处平移 · 滚轮缩放 · 拖动卡片移动 · 从右侧圆点拖出连线 · 选中连线按 Delete 断开</div>
+            {minimapProjection && (
+              <div className="dag-minimap" aria-label="画布小地图，点击或拖动跳转位置">
+                <svg
+                  viewBox={`0 0 ${minimapProjection.width} ${minimapProjection.height}`}
+                  role="img"
+                  aria-label="流程缩略图与当前视口"
+                  onPointerDown={event => {
+                    event.stopPropagation();
+                    minimapDragRef.current = event.pointerId;
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    panToMinimapEvent(event);
+                  }}
+                  onPointerMove={event => {
+                    if (minimapDragRef.current !== event.pointerId) return;
+                    event.stopPropagation();
+                    panToMinimapEvent(event);
+                  }}
+                  onPointerUp={event => {
+                    if (minimapDragRef.current === event.pointerId) minimapDragRef.current = null;
+                  }}
+                  onPointerCancel={() => { minimapDragRef.current = null; }}
+                >
+                  {minimapProjection.nodes.map(item => (
+                    <rect
+                      key={item.id}
+                      className={`dag-minimap-node${item.id === selectedNodeId ? " is-selected" : ""}`}
+                      x={item.x}
+                      y={item.y}
+                      width={item.width}
+                      height={item.height}
+                      rx={2}
+                    />
+                  ))}
+                  <rect
+                    className="dag-minimap-viewport"
+                    x={minimapProjection.viewport.x}
+                    y={minimapProjection.viewport.y}
+                    width={minimapProjection.viewport.width}
+                    height={minimapProjection.viewport.height}
+                    rx={2}
+                  />
+                </svg>
+              </div>
+            )}
           </div>
 
           {!validation.ok && showValidationDetails && <section className="dag-validation-panel" role="alert" aria-label="编排校验问题">
@@ -1938,6 +2084,8 @@ export const DagStudioOverlay: React.FC<Props> = ({
               <button type="button" aria-label="缩小画布" onClick={() => adjustZoom(-0.1)}><Minus size={14} /></button>
               <span>{Math.round(zoom * 100)}%</span>
               <button type="button" aria-label="放大画布" onClick={() => adjustZoom(+0.1)}><Plus size={14} /></button>
+              <button type="button" className="dag-zoom-actual" onClick={resetZoomToActual}
+                aria-label="真实比例" title="按 100% 真实比例显示">1:1</button>
               <button type="button" aria-label="适应画布" title="返回全图" onClick={() => fitCanvas()}><Maximize2 size={14} /></button>
             </div>
           </footer>

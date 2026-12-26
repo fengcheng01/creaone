@@ -571,3 +571,66 @@ test('内置轮次完成事务回滚后保留正文并只发布失败，下一�
   assert.equal(store.events(id).at(-1).type, 'turn_completed');
   assert.equal(store.sessionActivity()[0].status, 'completed');
 });
+
+test('工具执行中停止会中止当前轮次并写入已取消终态，后续仍可正常续发', { timeout: 10_000 }, async t => {
+  const toolStarted = Promise.withResolvers();
+  let toolAborted = false;
+  const mcp = {
+    listPublicServers: () => [],
+    releaseFastshTurn: () => {},
+    upsertAndMaybeTest: () => assert.fail('不应触发 MCP 配置更新'),
+    tools: async (signal) => [{
+      name: 'mcp__mock__slow_mock_tool',
+      description: '用于验证执行中停止的模拟耗时工具',
+      inputSchema: { type: 'object' },
+      riskLevel: 'L1',
+      target: '慢速模拟工具',
+      execute: async () => {
+        toolStarted.resolve();
+        await new Promise((resolve) => {
+          if (signal?.aborted) {
+            toolAborted = true;
+            resolve();
+            return;
+          }
+          const timer = setTimeout(resolve, 10_000);
+          signal?.addEventListener('abort', () => {
+            toolAborted = true;
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+        return { content: [{ type: 'text', text: toolAborted ? '已中止' : '已完成' }] };
+      },
+    }],
+  };
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [toolCall('call-slow', 'mcp__mock__slow_mock_tool', {}), finish('tool-calls')] }) },
+      textResponse(),
+    ],
+  });
+  const fixture = setup(t, model, mcp, 'openai-compatible', false, 128_000, false);
+  const { agent, session, emitter } = fixture;
+  const firstDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '调用慢工具' });
+  await Promise.race([
+    toolStarted.promise,
+    firstDone.then(([ev]) => { throw new Error('工具启动前轮次已结束: ' + JSON.stringify(ev)); }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('模拟工具未进入执行态')), 3000)),
+  ]);
+  const aborted = agent.abort(session.id);
+  assert.equal(aborted, true);
+  const [firstTerminal] = await firstDone;
+  assert.equal(firstTerminal.type, 'turn_completed');
+  assert.equal(firstTerminal.data.finishReason, 'aborted');
+  assert.equal(toolAborted, true);
+  await agent.waitForTurn(session.id);
+
+  // 停止后下一轮续发应正常完成
+  const secondDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '停止后续发' });
+  const [secondTerminal] = await secondDone;
+  assert.equal(secondTerminal.type, 'turn_completed');
+  assert.equal(secondTerminal.data.finishReason, 'stop');
+});

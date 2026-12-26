@@ -865,6 +865,65 @@ html[data-theme="dark"] .dag-connect-badge.is-valid { color: #101935; }
 }
 .dag-node:hover .dag-node-grip { opacity: 1; }
 .dag-node-grip span { width: 3px; height: 3px; border-radius: 50%; background: var(--text-muted); }
+
+/* 低缩放概览态（zoom < 72%）：隐藏细小副信息，放大节点标题提升窄屏可读性，不改变节点拓扑尺寸。 */
+.dag-canvas-viewport.is-overview .dag-node-meta,
+.dag-canvas-viewport.is-overview .dag-node-copy small,
+.dag-canvas-viewport.is-overview .dag-node-state { display: none; }
+.dag-canvas-viewport.is-overview .dag-node-main {
+  height: 100%;
+  padding: 10px 12px;
+  gap: 10px;
+}
+.dag-canvas-viewport.is-overview .dag-node-icon {
+  width: 28px;
+  height: 28px;
+  font-size: 13px;
+}
+.dag-canvas-viewport.is-overview .dag-node-copy strong {
+  font-size: 18px;
+  line-height: 1.24;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dag-minimap {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 16;
+  width: 148px;
+  height: 64px;
+  padding: 2px;
+  border: 1px solid var(--dag-line-strong);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--dag-surface) 92%, transparent);
+  box-shadow: 0 6px 18px -10px var(--dag-shadow-strong);
+  backdrop-filter: blur(8px);
+  overflow: hidden;
+}
+.dag-minimap svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  touch-action: none;
+}
+.dag-minimap-node {
+  fill: color-mix(in srgb, var(--text-muted) 42%, transparent);
+}
+.dag-minimap-node.is-selected {
+  fill: var(--accent);
+}
+.dag-minimap-viewport {
+  fill: color-mix(in srgb, var(--accent) 14%, transparent);
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
 .dag-canvas-empty { position: absolute; left: 50%; top: 50%; width: 240px; display: grid; justify-items: center; gap: 7px; color: var(--text-muted); text-align: center; transform: translate(-50%, -50%); }
 .dag-canvas-empty strong { color: var(--text-secondary); }
 .dag-canvas-empty span { font-size: 11px; line-height: 1.5; }
@@ -911,6 +970,14 @@ html[data-theme="dark"] .dag-connect-badge.is-valid { color: #101935; }
   color: var(--accent);
   background: var(--accent-soft);
 }
+.dag-zoom-controls .dag-zoom-actual {
+  width: auto;
+  min-width: 28px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+}
 .dag-zoom-controls button:hover { background: var(--dag-surface); color: var(--text-primary); }
 .dag-zoom-controls span { min-width: 40px; color: var(--text-secondary); font-size: 10.5px; font-weight: 700; text-align: center; }
 
@@ -952,7 +1019,7 @@ html[data-theme="dark"] .dag-connect-badge.is-valid { color: #101935; }
 .dag-inspector,
 .dag-run-inspector { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--dag-surface); border-left: 1px solid var(--dag-line); }
 .dag-inspector-scroll,
-.dag-run-inspector-scroll { min-height: 0; flex: 1; overflow: auto; padding: 0 16px 20px; animation: dag-detail-in 0.32s cubic-bezier(0.3, 1.1, 0.4, 1) both; }
+.dag-run-inspector-scroll { min-height: 0; flex: 1; overflow: auto; padding: 0 16px 28px; animation: dag-detail-in 0.32s cubic-bezier(0.3, 1.1, 0.4, 1) both; }
 @keyframes dag-detail-in { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
 .dag-pane-heading.is-inspector,
 .dag-pane-heading.is-run-inspector { padding: 17px 0 12px; }
@@ -1186,7 +1253,7 @@ html[data-theme="dark"] .dag-connect-badge.is-valid { color: #101935; }
   .dag-library-full { min-width: 190px; }
   .dag-config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dag-canvas-toolbar { align-items: center; }
-  .dag-toolbar-group.is-connector span { display: none; }
+  .dag-toolbar-group.is-connector > span { display: none; }
   .dag-run-actions { flex-direction: column; align-items: stretch; }
 }
 
@@ -1257,6 +1324,16 @@ html[data-theme="dark"] .dag-connect-badge.is-valid { color: #101935; }
 
 @media (max-width: 750px) {
   .dag-version-pill { display: none; }
+}
+
+@media (max-width: 900px), (max-height: 560px) {
+  .ux.dag-studio { grid-template-rows: 48px minmax(0, 1fr); }
+  .dag-canvas-toolbar { min-height: 44px; padding: 6px 10px; }
+  .dag-canvas-footer { min-height: 36px; height: 36px; padding: 4px 10px; }
+  .dag-inspector,
+  .dag-run-inspector { top: 44px; bottom: 36px; }
+  .dag-canvas-hint { display: none; }
+  .dag-minimap { right: 8px; bottom: 8px; width: 136px; height: 58px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -21,16 +21,20 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 0 26px 22px;
+  padding: 0 0 18px;
 }
 .task-page-body > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 20px 0 12px;
+  padding: 18px 24px 12px;
 }
 .task-page-body > header h2 { margin: 0; font-size: 20px; font-weight: 650; }
-.task-page-body .task-view-tabs { margin-bottom: 12px; }
+.task-page-body .task-view-tabs { margin-bottom: 10px; }
+.task-page-body > .pc-tasks { padding: 0 24px; }
+@media (max-width: 520px) {
+  .task-page-body > .pc-tasks { padding: 0 12px; }
+}
 
 button.primary {
   display: inline-flex;
