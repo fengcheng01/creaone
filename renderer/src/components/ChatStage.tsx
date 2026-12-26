@@ -12,6 +12,7 @@ import {
   Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
   Plus, Quote, ShieldCheck, ShieldAlert, Square, Workflow, Wrench, X
 } from "lucide-react";
+import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
@@ -393,7 +394,8 @@ export const ChatStage: React.FC = () => {
     appShortcuts,
     osStyle,
     setMainView,
-    selectSession,
+    runFocus,
+    clearRunFocus,
     pushToast
   } = useWorkbench();
   const sessionInteractionBlocked = loadingSessionData
@@ -442,10 +444,13 @@ export const ChatStage: React.FC = () => {
   const replyQuotes = useComposerQuotes(activeDraftSessionId);
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
-  const [boundBot, setBoundBot] = useState<BotProfile | null>(null);
-  const [boundBotTaskId, setBoundBotTaskId] = useState<string | null>(null);
-  const [botChatBusy, setBotChatBusy] = useState(false);
-  const [runFocus, setRunFocus] = useState<{ runId: string; label: string } | null>(null);
+  const { openSession, opening } = useOpenSession(activeDraftSessionId);
+  const [botDetail, setBotDetail] = useState<{ sessionId: string; bot: BotProfile; taskId?: string } | null>(null);
+  const boundBot = activeSession?.botId ? { id: activeSession.botId, workspaceId: activeSession.workspaceId } : null;
+  const detail = botDetail && botDetail.sessionId === activeSession?.id && botDetail.bot.id === activeSession.botId
+    ? botDetail : null;
+  const boundBotTaskId = detail?.taskId;
+  const readOnlyBot = Boolean(boundBot && (detail?.bot.permissionCap ?? activeSession?.botPermissionCap) === "read_only");
   const [replyTarget, setReplyTarget] = useState<{
     messageId: string; role: "user" | "assistant"; excerpt: string;
   } | null>(null);
@@ -455,19 +460,19 @@ export const ChatStage: React.FC = () => {
   useEffect(() => { setReplyTarget(null); }, [activeSession?.id]);
 
   useEffect(() => {
+    setBotDetail(null);
+    if (!activeSession?.botId) return;
+    const { id, botId } = activeSession;
     let cancelled = false;
-    if (!activeSession?.id) { setBoundBot(null); setBoundBotTaskId(null); return; }
-    apiClient.botBySession(activeSession.id).then(bot => {
-      if (cancelled) return;
-      setBoundBot(bot);
-      if (!bot) { setBoundBotTaskId(null); return; }
-      // 精确按当前会话查询绑定的执行记录，避免跳到同 Bot 其他会话的任务卡。
-      void apiClient.executionRuns({ sessionId: activeSession.id, limit: 10 }).then(page => {
-        if (!cancelled) setBoundBotTaskId(page.items.find(run => run.taskId)?.taskId ?? null);
-      }).catch(() => { if (!cancelled) setBoundBotTaskId(null); });
-    }).catch(() => { if (!cancelled) { setBoundBot(null); setBoundBotTaskId(null); } });
+    void apiClient.botBySession(id).then(async bot => {
+      if (cancelled || !bot || bot.id !== botId) return;
+      setBotDetail({ sessionId: id, bot });
+      const page = await apiClient.executionRuns({ sessionId: id, limit: 10 });
+      const taskId = page.items.find(run => run.taskId && run.botId === botId)?.taskId;
+      if (!cancelled && taskId) setBotDetail({ sessionId: id, bot, taskId });
+    }).catch(() => { /* 会话自身的持久绑定仍可显示身份与权限。 */ });
     return () => { cancelled = true; };
-  }, [activeSession?.id]);
+  }, [activeSession?.id, activeSession?.botId]);
 
   const botPanelCollapsedFor = useRef<string | null>(null);
   useEffect(() => {
@@ -476,29 +481,8 @@ export const ChatStage: React.FC = () => {
     if (!rightCollapsed) toggleRightPanel();
     // 仅在进入 Bot 会话时默认收起一次，之后再手动展开不被打断。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [boundBot, activeSession?.id]);
+  }, [activeSession?.botId, activeSession?.id]);
 
-  useEffect(() => {
-    const read = () => {
-      try {
-        const raw = sessionStorage.getItem("creaone:run-focus");
-        if (!raw) return;
-        const detail = JSON.parse(raw) as { runId?: string; sessionId?: string; label?: string };
-        if (detail.runId && (!detail.sessionId || detail.sessionId === activeSession?.id)) {
-          setRunFocus({ runId: detail.runId, label: detail.label ?? "执行记录" });
-        }
-      } catch { /* 忽略无效的本地定位信息。 */ }
-    };
-    read();
-    const onFocus = (event: Event) => {
-      const detail = (event as CustomEvent<{ runId?: string; sessionId?: string; label?: string }>).detail;
-      if (detail?.runId && (!detail.sessionId || detail.sessionId === activeSession?.id)) {
-        setRunFocus({ runId: detail.runId, label: detail.label ?? "执行记录" });
-      }
-    };
-    window.addEventListener("creaone:run-focus", onFocus);
-    return () => window.removeEventListener("creaone:run-focus", onFocus);
-  }, [activeSession?.id]);
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
@@ -770,20 +754,6 @@ export const ChatStage: React.FC = () => {
 
   /** 链接打开失败的统一提示；引用保持稳定，历史消息卡片才能跳过重渲染 */
   const handleLinkError = useCallback((message: string) => pushToast(message, "error"), [pushToast]);
-
-  const startNewBotChat = useCallback(async () => {
-    if (!boundBot || botChatBusy) return;
-    setBotChatBusy(true);
-    try {
-      const session = await apiClient.newBotChat(boundBot.id);
-      setMainView("chat");
-      await selectSession(session.id);
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : "新建 Bot 对话失败", "error");
-    } finally {
-      setBotChatBusy(false);
-    }
-  }, [boundBot, botChatBusy, pushToast, selectSession, setMainView]);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2158,10 +2128,12 @@ export const ChatStage: React.FC = () => {
         <div className="bot-chat-identity">
           <span className="bot-avatar"><Bot size={16} /></span>
           <div>
-            <strong>{boundBot.name}</strong>
+            <strong>{detail?.bot.name ?? activeSession?.botName ?? boundBot.id}</strong>
             <small>
-              {boundBot.enabled ? "可用" : "已停用"} · {boundBot.permissionCap === "read_only" ? "只读保护" : "标准审批"}
-              {boundBot.workspaceName ? ` · ${boundBot.workspaceName}` : ""}
+              {detail && (detail.bot.enabled ? "可用 · " : "已停用 · ")}
+              {readOnlyBot ? "只读保护" : "标准审批"} · {activeSession?.workspaceName}
+              {activeSession?.botSessionKind === "home" ? " · 主对话"
+                : activeSession?.botSessionKind === "extra" ? " · 额外对话" : " · 执行会话"}
             </small>
           </div>
           <button type="button" className="btn btn-subtle"
@@ -2170,8 +2142,8 @@ export const ChatStage: React.FC = () => {
               window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId: boundBot.id } }));
               setMainView("bots");
             }}>Bot 详情</button>
-          <button type="button" className="btn btn-subtle" disabled={botChatBusy}
-            onClick={() => void startNewBotChat()}>新建 Bot 对话</button>
+          <button type="button" className="btn btn-subtle" disabled={opening}
+            onClick={() => void openSession({ kind: "extra", bot: boundBot })}>新建 Bot 对话</button>
           <button type="button" className="btn btn-subtle"
             onClick={() => toggleRightPanel()}>{rightCollapsed ? "上下文" : "收起上下文"}</button>
           {boundBotTaskId && (
@@ -2187,10 +2159,7 @@ export const ChatStage: React.FC = () => {
       {runFocus && (
         <div className="run-focus-banner" role="status">
           <span>正在查看执行记录 <code>{runFocus.runId.slice(0, 8)}</code> · {runFocus.label}</span>
-          <button type="button" className="btn btn-subtle" onClick={() => {
-            setRunFocus(null);
-            try { sessionStorage.removeItem("creaone:run-focus"); } catch { /* 忽略存储不可用。 */ }
-          }}>关闭定位</button>
+          <button type="button" className="btn btn-subtle" onClick={clearRunFocus}>关闭定位</button>
         </div>
       )}
 
@@ -3650,7 +3619,7 @@ export const ChatStage: React.FC = () => {
               <div className="composer-perm-wrap" ref={permPopoverWrapRef}>
                 <button
                   type="button"
-                  className={`composer-perm-trigger mode-${activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
+                  className={`composer-perm-trigger mode-${readOnlyBot ? "standard" : activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     setPlusPopoverOpen(false);
@@ -3658,10 +3627,10 @@ export const ChatStage: React.FC = () => {
                     setPendingFullConfirm(false);
                     setPermPopoverOpen((v) => !v);
                   }}
-                  title={`场景：${activeSceneMeta.label} · 权限：${activePermMeta.label} · 协同：${collabMeta.label}\n${activePermMeta.guardrailSummary}`}
+                  title={readOnlyBot ? "Bot 只读保护" : `场景：${activeSceneMeta.label} · 权限：${activePermMeta.label} · 协同：${collabMeta.label}\n${activePermMeta.guardrailSummary}`}
                 >
-                  {activePermissionMode === "full" ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
-                  <span className="perm-trigger-name">{activePermMeta.shortLabel}</span>
+                  {!readOnlyBot && activePermissionMode === "full" ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
+                  <span className="perm-trigger-name">{readOnlyBot ? "只读保护" : activePermMeta.shortLabel}</span>
                   <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
@@ -3678,7 +3647,7 @@ export const ChatStage: React.FC = () => {
                       }
                     }}
                   >
-                    {pendingFullConfirm ? (
+                    {pendingFullConfirm && !readOnlyBot ? (
                       <div className="perm-confirm-box">
                         <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
                         <div className="perm-confirm-desc">
@@ -3755,7 +3724,7 @@ export const ChatStage: React.FC = () => {
                             <span className="policy-hub-safe-note">硬护栏始终生效</span>
                           </div>
                           <div className="policy-hub-stack">
-                            {PERMISSION_MODE_OPTIONS.map((opt) => {
+                            {readOnlyBot ? <span>Bot 只读保护</span> : PERMISSION_MODE_OPTIONS.map((opt) => {
                               const isCur = opt.id === activePermissionMode;
                               return (
                                 <button

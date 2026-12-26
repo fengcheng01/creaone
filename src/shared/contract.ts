@@ -5,6 +5,7 @@ import {
   type DesktopFailureReason, type DesktopMode, type DesktopWindowIdentity,
 } from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
+import type { BotSessionKind } from './project-control.ts';
 import type { DagWorkflowRun } from './workflow-dag.ts';
 import {
   FALLBACK_CONTEXT_WINDOW,
@@ -1922,6 +1923,7 @@ export interface Session {
   activeModelSource?: z.infer<typeof sessionModelSourceSchema>;
   /** 由持久 Bot 会话绑定投影；客户端只读，不能据此提升权限。 */
   botId?: string;
+  botSessionKind?: BotSessionKind;
   botName?: string;
   botPermissionCap?: 'read_only' | 'standard';
 }

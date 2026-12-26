@@ -176,6 +176,7 @@ import {
   type AttachmentDraftMap,
   type ComposerReplyQuote
 } from "../utils/composerDraft";
+import { rememberBotSession, restoreBotSession } from "../utils/botFocus";
 import { clearTraySnapshot, patchTraySnapshot, readTraySnapshot } from "../utils/traySnapshot";
 import { composerTextStore } from "./composerDrafts";
 import {
@@ -321,6 +322,7 @@ import {
   initialHistory,
   type AppUpdateDownloadState,
   type HistoryState,
+  type RunFocus,
   type WorkbenchContextValue
 } from "./workbenchTypes";
 export { buildModelKey, parseModelKey };
@@ -379,6 +381,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const sessionListRevision = useRef(0);
+  const [runFocus, setRunFocus] = useState<RunFocus | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeScene, setActiveScene] = useState<SceneType>("coding");
   const [activePermissionMode, setActivePermissionMode] = useState<PermissionMode>("standard");
@@ -665,6 +669,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 同步更新活跃会话 Ref 并立即中断旧会话详情请求与待应用的流式增量，消除切换竞态。 */
   const switchActiveSessionId = useCallback((nextId: string | null) => {
     clearApprovalResync();
+    setRunFocus(null);
     activeSessionIdRef.current = nextId;
     streamBatchRef.current?.clear();
     sessionLoadEpochRef.current!.activate(nextId);
@@ -1778,6 +1783,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         workspaceListRevisionRef.current++;
         workspaceConfirmedOrderRef.current = wsList;
         setWorkspaces(wsList);
+        sessionListRevision.current++;
         setSessions(sessList);
         mergeSessionsStats(sessList);
         pruneAllDrafts(new Set(sessList.map((s) => s.id)));
@@ -1785,18 +1791,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         resetActiveSessionData();
         setRuntimeStatus("online");
 
-        // 托盘释放界面后优先回到原会话；普通冷启动仍沿用会话列表顺序。
+        // 精确恢复允许进入 Bot；没有明确目标时只从普通项目会话中选择。
         const traySnapshot = readTraySnapshot();
         const restoredSession = traySnapshot?.activeSessionId
           ? sessList.find((session) => session.id === traySnapshot.activeSessionId)
-          : undefined;
+          : traySnapshot?.activeWorkspaceId ? undefined : restoreBotSession(sessList);
         const restoredWorkspace = traySnapshot?.activeWorkspaceId
           ? wsList.find((workspace) => workspace.id === traySnapshot.activeWorkspaceId)
           : undefined;
         if (traySnapshot?.activeSessionId && !restoredSession) clearTraySnapshot();
         const firstSession = restoredSession
-          ?? (restoredWorkspace ? sessList.find((session) => session.workspaceId === restoredWorkspace.id) : undefined)
-          ?? sessList[0] ?? null;
+          ?? sessList.find(session => !session.botId && (!restoredWorkspace || session.workspaceId === restoredWorkspace.id))
+          ?? null;
         const targetWorkspaceId = firstSession?.workspaceId ?? restoredWorkspace?.id ?? wsList[0]?.id ?? null;
         setActiveWorkspaceId(targetWorkspaceId);
 
@@ -2647,10 +2653,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               : e
           )
         );
-        // 刷新会话列表更新时间与右侧快照，搜索只影响侧栏显示
+        // 请求在新会话并入前发出时，旧快照不能覆盖刚激活的会话。
+        const revision = ++sessionListRevision.current;
         void apiClient
           .listSessions()
           .then((list) => {
+            if (revision !== sessionListRevision.current) return;
             setSessions(list);
             mergeSessionsStats(list);
           })
@@ -3074,6 +3082,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [sessions, activeSessionId]
   );
 
+  useEffect(() => {
+    if (runtimeStatus === "online") rememberBotSession(activeSession);
+  }, [runtimeStatus, activeSession?.id, activeSession?.botId]);
+
   const activeHarness = useMemo<HarnessId>(
     () => normalizeHarnessId(activeSession?.activeHarness ?? draftHarnessId),
     [activeSession?.activeHarness, draftHarnessId]
@@ -3338,13 +3350,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, [activeSessionId, sessionStatsMap, activeSession, currentModelContextResolution, activeHarness]);
 
-  /** 选择会话 */
-  const selectSession = useCallback(
-    async (sessionId: string) => {
-      const target = sessions.find((s) => s.id === sessionId);
-      if (!target) return;
+  const activateSession = useCallback(
+    async (target: Session, focus?: RunFocus) => {
       if (activeSessionIdRef.current !== target.id) resetActiveSessionData();
       switchActiveSessionId(target.id);
+      setRunFocus(focus ?? null);
+      setMainView("chat");
       setActiveWorkspaceId(target.workspaceId);
       setActiveScene(target.scene);
       setActivePermissionMode(normalizePermissionMode(target.permissionMode));
@@ -3356,8 +3367,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setStudioSelectedRunId(null);
       await loadSessionDetail(target.id);
     },
-    [sessions, loadSessionDetail, resetActiveSessionData]
+    [loadSessionDetail, resetActiveSessionData, switchActiveSessionId]
   );
+
+  const selectSession = useCallback(async (id: string) => {
+    const target = sessionsRef.current.find(item => item.id === id);
+    if (target) await activateSession(target);
+  }, [activateSession]);
+
+  /** 直接接收服务端会话，激活时不回查旧列表。迟到的创建响应只补入缺失历史。 */
+  const receiveSession = useCallback(async (target: Session, options: { activate: boolean; focus?: RunFocus }) => {
+    if (!options.activate && sessionsRef.current.some(item => item.id === target.id)) return;
+    sessionListRevision.current++;
+    const upsert = (list: Session[]) => [target, ...list.filter(item => item.id !== target.id)];
+    sessionsRef.current = upsert(sessionsRef.current);
+    setSessions(upsert);
+    mergeSessionsStats([target]);
+    if (options.activate) await activateSession(target, options.focus);
+  }, [activateSession, mergeSessionsStats]);
 
   const consumeStorageRequest = useCallback((sessionId: string) => {
     setStorageRequest(previous => previous?.sessionId === sessionId ? null : previous);
@@ -3387,10 +3414,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!ws) return;
       setActiveWorkspaceId(ws.id);
       setCollapsedSpaces((prev) => ({ ...prev, [ws.id]: false }));
-      const firstSess = sessions.find((s) => s.workspaceId === ws.id);
+      const firstSess = sessions.find((s) => !s.botId && s.workspaceId === ws.id);
       if (firstSess) {
         await selectSession(firstSess.id);
       } else {
+        setMainView("chat");
         switchActiveSessionId(null);
         const nextScene: SceneType = ws.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
@@ -3530,6 +3558,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           (workspace) => workspace.id !== id
         );
         setWorkspaces(remaining);
+        sessionListRevision.current++;
         setSessions((prev) => prev.filter((s) => s.workspaceId !== id));
         if (activeWorkspaceId === id) {
           if (remaining.length) {
@@ -3583,6 +3612,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           moveDraftsForNewSession(NEW_SESSION_DRAFT_KEY, created.id);
         }
         setSearchQuery("");
+        sessionListRevision.current++;
         setSessions((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.workspaceId);
         const previousSessionId = activeSessionIdRef.current;
@@ -3649,6 +3679,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ? prev.map((item) => item.id === workspace.id ? workspace : item)
             : [workspace, ...prev];
         });
+        sessionListRevision.current++;
         setSessions((prev) => [session, ...prev.filter((item) => item.id !== session.id)]);
         setActiveWorkspaceId(workspace.id);
         // 切换前记住旧会话 ID：resetActiveSessionData 会用它将旧消息写回旧缓存，
@@ -3772,9 +3803,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         hydratedSessionIdsRef.current.delete(sessionId);
         sessionTurnRuntimeRef.current!.deleteSession(sessionId);
         dropSessionDrafts(sessionId);
+        sessionListRevision.current++;
         setSessions((prev) => prev.filter((s) => s.id !== sessionId));
         if (activeSessionIdRef.current === sessionId) {
-          const next = sessionsRef.current.find((s) => s.workspaceId === activeWorkspaceId && s.id !== sessionId);
+          const next = sessionsRef.current.find((s) => !s.botId && s.workspaceId === activeWorkspaceId && s.id !== sessionId);
           if (next) {
             await selectSession(next.id);
           } else {
@@ -5456,6 +5488,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           pushToast("未能删除该 ACP 引擎", "error");
           return false;
         }
+        const revision = ++sessionListRevision.current;
         const [latestHarnesses, latestSessions] = await Promise.all([
           apiClient.listHarnesses().catch(() => null),
           apiClient.listSessions().catch(() => null)
@@ -5465,7 +5498,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         } else {
           setHarnesses((prev) => prev.filter((h) => h.id !== id));
         }
-        if (latestSessions) {
+        if (latestSessions && revision === sessionListRevision.current) {
           setSessions(latestSessions);
           mergeSessionsStats(latestSessions);
         } else {
@@ -7474,6 +7507,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteWorkspace,
     reorderWorkspaces,
     selectSession,
+    receiveSession,
+    runFocus,
+    clearRunFocus: () => setRunFocus(null),
     createSession,
     importExternalSession,
     renameSession,

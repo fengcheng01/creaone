@@ -3,6 +3,7 @@ import {
   AlertTriangle, Archive, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
   RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square, User, X,
 } from "lucide-react";
+import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { AcceptanceCriterion, BotProfile, ProjectTask, ProjectTaskStatus } from "../types/contract";
@@ -318,7 +319,7 @@ function criterionBadge(criterion: AcceptanceCriterion) {
 }
 
 export function ProjectTasksPane() {
-  const { workspaces, activeWorkspace, selectSession, setMainView, pushToast } = useWorkbench();
+  const { workspaces, activeWorkspace, setMainView, pushToast } = useWorkbench();
   const [workspaceId, setWorkspaceId] = useState(activeWorkspace?.id ?? "");
   const [status, setStatus] = useState<ProjectTaskStatus | "all">("all");
   const [query, setQuery] = useState("");
@@ -330,6 +331,7 @@ export function ProjectTasksPane() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(() => peekTaskFocus());
+  const { openSession } = useOpenSession(selectedId);
   const [detail, setDetail] = useState<ProjectTask | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -591,11 +593,6 @@ export function ProjectTasksPane() {
     });
   };
 
-  const openSession = async (sessionId: string) => {
-    setMainView("chat");
-    await selectSession(sessionId);
-  };
-
   const openBot = (botId: string) => {
     rememberBotFocus(botId);
     window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId } }));
@@ -755,9 +752,9 @@ export function ProjectTasksPane() {
                       <div><dt>优先级</dt><dd>{task.priority === "urgent" ? "紧急" : task.priority === "high" ? "高"
                         : task.priority === "low" ? "低" : "普通"}</dd></div>
                       <div><dt>关联会话</dt><dd>{task.linkedSessionId
-                        ? <button type="button" className="pc-link" onClick={() => void openSession(task.linkedSessionId!)}>打开会话</button>
+                        ? <button type="button" className="pc-link" onClick={() => void openSession({ kind: "existing", id: task.linkedSessionId! })}>打开会话</button>
                         : activeRun?.sessionId
-                          ? <button type="button" className="pc-link" onClick={() => void openSession(activeRun.sessionId!)}>打开执行会话</button>
+                          ? <button type="button" className="pc-link" onClick={() => void openSession({ kind: "existing", id: activeRun.sessionId! })}>打开执行会话</button>
                           : "—"}</dd></div>
                       <div><dt>当前版本</dt><dd>{activeRun?.targetSha
                         ? <code title={activeRun.targetSha}>{shortSha(activeRun.targetSha)}</code> : "—"}</dd></div>

@@ -89,6 +89,10 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     send(res, writer ? await writer.run({ type: 'createSession', input }) : store.createSession(input));
     return true;
   }
+  if (count === 2 && method === 'GET' && id) {
+    send(res, store.session(id));
+    return true;
+  }
   if (count === 2 && method === 'PATCH' && id) {
     const input = await readBody(req, schemas.sessionUpdate);
     const updated = writer

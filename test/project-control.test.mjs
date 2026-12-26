@@ -329,6 +329,30 @@ function makeService(t, opts = {}) {
   };
 }
 
+test('Bot 并发打开共用固定主对话，独立空对话和运行会话在重读后仍精确绑定', async t => {
+  const { service, store, workspace, repository } = makeService(t);
+  const plain = store.createSession({ workspaceId: workspace.id });
+  const bot = await service.createBot({ name: '守护', workspaceId: workspace.id, permissionCap: 'read_only' });
+  const [home, concurrent] = await Promise.all([service.openBotChat(bot.id), service.openBotChat(bot.id)]);
+  assert.equal(home.id, concurrent.id);
+  const first = await service.newBotChat(bot.id, home.title);
+  const second = await service.newBotChat(bot.id);
+  const run = store.createSession({ workspaceId: workspace.id });
+  repository.bindBotSession({ botId: bot.id, sessionId: run.id, workspaceId: workspace.id,
+    kind: 'run', profileRevision: bot.revision, createdAt: run.updatedAt });
+  assert.equal((await service.openBotChat(bot.id)).id, home.id);
+  const sessions = store.sessions(workspace.id);
+  assert.equal(sessions.length, 5);
+  assert.ok(!sessions.find(session => session.id === plain.id).botId);
+  for (const [session, kind] of [[home, 'home'], [first, 'extra'], [second, 'extra'], [store.session(run.id), 'run']]) {
+    assert.equal(session.botSessionKind, kind);
+    assert.equal(session.botId, bot.id);
+    assert.equal(session.botName, bot.name);
+    assert.equal(session.botPermissionCap, 'read_only');
+    assert.deepEqual(sessions.find(item => item.id === session.id), session);
+  }
+});
+
 test('assignTask 与 reassignTask 写回执行者，停止失败回滚且不启动新 Run，自然退出竞态可安全完成转派', async t => {
   const { service, repository, workspace, setActive, setAbortOk, startedTurns } = makeService(t);
   const task = await service.createTask({ workspaceId: workspace.id, title: '执行者写回测试' });
