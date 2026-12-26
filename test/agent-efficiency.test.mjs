@@ -8,7 +8,7 @@ import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { classifyTaskProfile, detectOfficeIntent } from '../src/runtime/execution-policy.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
-import { classifyToolOutcome, isTempScriptInvocation, TurnProgressGuard, TurnReadCache } from '../src/runtime/progress-guard.ts';
+import { cacheableStaticFileReadTools, classifyToolOutcome, isTempScriptInvocation, TurnProgressGuard, TurnReadCache } from '../src/runtime/progress-guard.ts';
 import { extractReasoningTokens, TurnDiagnosticsMeter } from '../src/runtime/telemetry.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -270,4 +270,146 @@ test('端到端 AgentLoop：office_format_docx 触发 L2 审批、保留原件�
   assert.equal(existsSync(join(root, '只读不应生成.docx')), false, '只读保护不得写入文件');
   const roCall = model.doStreamCalls.at(-2);
   assert.equal(roCall.tools?.some(tool => tool.name === 'office_format_docx') ?? false, false);
+});
+
+test('P1-1 动态观察工具绝不命中 TurnReadCache；静态文件修改后立即失效', t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-cache-whitelist-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'static.txt');
+  writeFileSync(file, 'S'.repeat(3_000));
+
+  for (const dynamicTool of ['desktop_observe', 'desktop_read', 'browser_observe', 'browser_read', 'list_dir', 'search_text', 'office_verify_docx']) {
+    assert.equal(cacheableStaticFileReadTools.has(dynamicTool), false, `${dynamicTool} 不得加入静态缓存白名单`);
+  }
+
+  const cache = new TurnReadCache(1_000);
+  const bigPayload = { state: 'window-v1', text: 'X'.repeat(5_000) };
+  for (const dynamicTool of ['desktop_observe', 'browser_observe', 'desktop_read']) {
+    cache.store(dynamicTool, { windowBindingId: 'win-1' }, bigPayload, '观察成功', file);
+    assert.equal(cache.lookup(dynamicTool, { windowBindingId: 'win-1' }, file).hit, false, `${dynamicTool} 不得返回旧缓存`);
+  }
+
+  // 静态文件白名单且无路径时同样不缓存
+  cache.store('read_file', { path: 'static.txt' }, bigPayload, '读取成功', undefined);
+  assert.equal(cache.lookup('read_file', { path: 'static.txt' }, undefined).hit, false);
+
+  // 真实静态文件未变时命中缓存；修改文件后 mtime/size 变化必须立即失效
+  cache.store('read_file', { path: 'static.txt' }, bigPayload, '读取成功', file);
+  assert.equal(cache.lookup('read_file', { path: 'static.txt' }, file).hit, true);
+  writeFileSync(file, 'M'.repeat(3_500));
+  assert.equal(cache.lookup('read_file', { path: 'static.txt' }, file).hit, false);
+});
+
+test('P1-2 连续读取同一文件不同分页或观察到新内容绝不被误判无进展', () => {
+  const guard = new TurnProgressGuard();
+  for (let page = 0; page < 20; page++) {
+    const startLine = page * 100 + 1;
+    const endLine = startLine + 99;
+    const res = guard.record({
+      toolName: 'read_file',
+      input: { path: 'large.log', startLine, endLine },
+      ok: true,
+      summary: '操作完成',
+      output: `page-${page}-content`,
+    });
+    assert.equal(res.action, 'continue', `第 ${page + 1} 页读取不应被误停`);
+  }
+
+  // 相同参数的实时观察只要返回新内容，同样视为有效进展
+  for (let i = 0; i < 15; i++) {
+    const res = guard.record({
+      toolName: 'desktop_observe',
+      input: { windowBindingId: 'win-1' },
+      ok: true,
+      summary: '操作完成',
+      output: { observationId: `obs-${i}`, elements: [`btn-${i}`] },
+    });
+    assert.equal(res.action, 'continue', `第 ${i + 1} 次新观察不应被误停`);
+  }
+
+  // 仅当同一完整参数 + 同一写版本 + 完全相同的输出反复出现 >= 12 次才触发停止
+  let stopped = false;
+  for (let i = 0; i < 13; i++) {
+    const res = guard.record({
+      toolName: 'read_file',
+      input: { path: 'same.txt', startLine: 1, endLine: 20 },
+      ok: true,
+      summary: '操作完成',
+      output: 'identical-body',
+    });
+    if (res.action === 'stop') stopped = true;
+  }
+  assert.equal(stopped, true);
+});
+
+test('P2-2 审批等待与工具执行耗时拆分；中断与失败轮次均保存 lastTurnTelemetry', { timeout: 15_000 }, async t => {
+  const origBytes = await buildSyntheticDocx({ scale: 'normal' });
+  const sourceName = 'timing.docx';
+  const outName = 'timing-out.docx';
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [
+        toolCallChunk('t-fmt', 'office_format_docx', {
+          sourcePath: sourceName, outputPath: outName,
+          plan: { body: { lineSpacing: 1.25 } }, renderPreview: false,
+        }),
+        finishChunk('tool-calls'),
+      ] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'a1' }, { type: 'text-delta', id: 'a1', delta: '完成' },
+        { type: 'text-end', id: 'a1' }, finishChunk('stop'),
+      ] }) },
+      // 第二轮：模拟上游模型直接报错（turn_error）
+      { stream: simulateReadableStream({ chunks: [{ type: 'error', error: { statusCode: 500, message: 'boom' } }] }) },
+    ],
+  });
+  const { agent, store, session, root, emitter } = setupAgent(t, model, 'standard', 'office');
+  writeFileSync(join(root, sourceName), origBytes);
+
+  emitter.on('approval_required', data => {
+    setTimeout(() => agent.gate.resolve(data.approvalId, 'allow_once'), 100);
+  });
+
+  const done1 = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '仅优化排版' });
+  const [t1] = await done1;
+  assert.equal(t1.type, 'turn_completed');
+  const tel1 = t1.data.stats.lastTurnTelemetry;
+  assert.ok(tel1.approvalWaitMs >= 70, `审批等待应被独立记录（实际 ${tel1.approvalWaitMs}ms）`);
+  assert.ok(tel1.toolDurationMs < tel1.totalElapsedMs, '工具纯耗时不应包含审批等待');
+  await agent.waitForTurn(session.id);
+
+  // 触发 turn_error
+  const done2 = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '触发模型异常' });
+  const [t2] = await done2;
+  assert.equal(t2.type, 'turn_error');
+  const savedAfterError = store.session(session.id).stats.lastTurnTelemetry;
+  assert.ok(savedAfterError, 'turn_error 轮次也必须持久化 lastTurnTelemetry');
+  assert.ok(savedAfterError.modelRequests >= 1);
+});
+
+test('P2-3 run_shell 使用任务隔离临时目录并在轮次结束后自动清理', { timeout: 15_000 }, async t => {
+  const cmd = process.platform === 'win32'
+    ? 'Write-Output $env:TMP'
+    : 'printf "%s" "$TMPDIR" && echo "ok" > "$TMPDIR/scratch.tmp"';
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('sh-tmp', 'run_shell', { command: cmd }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'a' }, { type: 'text-delta', id: 'a', delta: '完成' },
+        { type: 'text-end', id: 'a' }, finishChunk('stop'),
+      ] }) },
+    ],
+  });
+  const { agent, session, events, emitter } = setupAgent(t, model, 'full', 'coding');
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  agent.start(session.id, { content: '检查临时目录' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  await agent.waitForTurn(session.id);
+  const shRes = events.find(ev => ev.type === 'tool_result' && ev.data.callId === 'sh-tmp');
+  const reportedDir = String(shRes?.data?.output?.stdout ?? '').trim();
+  assert.match(reportedDir, /creaone-turn-/u, `TMPDIR 应指向任务隔离目录，实际：${reportedDir}`);
+  assert.equal(existsSync(reportedDir), false, '轮次结束后隔离临时目录必须被自动清理');
 });

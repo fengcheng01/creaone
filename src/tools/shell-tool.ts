@@ -1085,12 +1085,13 @@ export function verifyGitRepositoryMetadata(root: string, protectedHome: string,
 export async function runShell(
   { command, timeoutMs = 15_000 }: z.infer<typeof shellInput>,
   root: string, protectedHome: string, _files: FileTools | undefined, signal: AbortSignal, worktreeRoot?: string, repoRoot?: string,
+  tempDir?: string,
 ) {
   signal.throwIfAborted();
   resolveHostPath(root, '.', { protectedHome, worktreeRoot });
   const assessment = assessShellCommand(command, root, protectedHome, worktreeRoot);
   if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
-  const env = shellEnvironment(root, protectedHome);
+  const env = shellEnvironment(root, protectedHome, tempDir);
   if ((assessment.riskLevel === 'L1' || assessment.workerSafeCompound === 'read_only') && usesReadOnlyGit(command)) {
     env.GIT_CEILING_DIRECTORIES = verifyGitRepositoryMetadata(root, protectedHome,
       worktreeRoot && repoRoot ? { worktreeRoot, repoRoot } : undefined).ceilingDirectory;
@@ -1124,12 +1125,17 @@ function unixShell(root: string, env: NodeJS.ProcessEnv) {
   throw new ApiError(50001, '未找到可用的终端程序');
 }
 
-function shellEnvironment(root: string, protectedHome: string): NodeJS.ProcessEnv {
+function shellEnvironment(root: string, protectedHome: string, tempDir?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (/^(?:systemroot|systemdrive|windir|comspec|pathext|temp|tmp|tmpdir|home|userprofile|homedrive|homepath|appdata|localappdata|programdata|programfiles(?:\(x86\))?|lang|lc_[a-z_]+|java_home|maven_home|gradle_home|dotnet_root|goroot|gopath|cargo_home|rustup_home|pnpm_home|npm_config_cache|https?_proxy|no_proxy)$/iu.test(key)) {
       env[key] = value;
     }
+  }
+  if (tempDir) {
+    env.TMPDIR = tempDir;
+    env.TEMP = tempDir;
+    env.TMP = tempDir;
   }
   const path = Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
   env.PATH = path.split(delimiter).flatMap(part => {

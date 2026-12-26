@@ -87,6 +87,7 @@ type ExportContext = {
   beforeSave?: () => void;
   signal?: AbortSignal;
   worktreeRoot?: string;
+  scratchDir?: string;
 };
 
 export function isOfficeFile(path: string) {
@@ -180,14 +181,36 @@ export async function formatDocx(
   const state = readFileState(sourceFile, maxOfficeBytes);
   if (!state) throw new ApiError(40401, '源 Word 文档不存在');
   const formatted = await formatDocxBytes(state.bytes, input.plan);
+  // 严格先执行内容与结构保真校验，未通过时绝不落盘、绝不创建快照、绝不标记成功。
+  const preWriteFidelity = await verifyDocxBytes(state.bytes, formatted.bytes, {
+    renderPreview: false,
+    signal: context.signal,
+  });
+  if (!preWriteFidelity.passed) {
+    const reasons: string[] = [];
+    if (!preWriteFidelity.openable) reasons.push('输出文档无法打开');
+    if (!preWriteFidelity.xmlValid) reasons.push('XML 良构校验失败');
+    if (!preWriteFidelity.mammothReadable) reasons.push('mammoth 无法读取');
+    if (!preWriteFidelity.textIdentical) reasons.push('正文文本发生变化');
+    if (!preWriteFidelity.tablesIdentical) reasons.push('表格数据发生变化');
+    if (!preWriteFidelity.mediaIdentical) reasons.push('媒体文件发生变化');
+    if (!preWriteFidelity.mediaRefOrderIdentical) reasons.push('图片引用关系或顺序发生变化');
+    if (!preWriteFidelity.structureIdentical) reasons.push('文档块结构顺序或嵌套内容发生变化');
+    if (!preWriteFidelity.hyperlinkBindingsIdentical) reasons.push('超链接目标绑定发生变化');
+    if (!preWriteFidelity.partsIdentical) reasons.push('页眉/页脚/脚注/批注/超链接部件发生变化');
+    throw new ApiError(50001, `排版后保真校验未通过，已中止写入新文件：${reasons.join('；') || '未知差异'}`);
+  }
   const saved = saveOfficeOutput(root, input.outputPath, '.docx', formatted.bytes, context, {
     sourceFile,
     overwriteSource: input.overwriteSource,
   });
-  const fidelity = await verifyDocxBytes(state.bytes, formatted.bytes, {
-    renderPreview: input.renderPreview,
-    signal: context.signal,
-  });
+  const fidelity = input.renderPreview
+    ? await verifyDocxBytes(state.bytes, formatted.bytes, {
+      renderPreview: true,
+      signal: context.signal,
+      scratchDir: context.scratchDir,
+    })
+    : preWriteFidelity;
   return {
     sourcePath: sourceFile,
     filePath: saved.filePath,
@@ -203,6 +226,7 @@ export async function verifyDocx(
   input: z.infer<typeof officeInputs.office_verify_docx>,
   worktreeRoot?: string,
   signal?: AbortSignal,
+  scratchDir?: string,
 ) {
   signal?.throwIfAborted();
   const origFile = resolveExistingOfficePath(root, input.originalPath, protectedHome, ['.docx'], worktreeRoot);
@@ -214,6 +238,7 @@ export async function verifyDocx(
   const report = await verifyDocxBytes(origState.bytes, modState.bytes, {
     renderPreview: input.renderPreview,
     signal,
+    scratchDir,
   });
   return { originalPath: origFile, modifiedPath: modFile, ...report };
 }

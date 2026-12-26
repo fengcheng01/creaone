@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import JSZip from 'jszip';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { formatDocxBytes, inspectDocxBytes, verifyDocxBytes } from '../src/tools/docx-editor.ts';
@@ -144,4 +145,54 @@ test('verifyDocxBytes 识别损坏文档并诚实拒绝通过', async () => {
   assert.equal(report.passed, false);
   assert.equal(report.openable, false);
   assert.equal(report.xmlValid, false);
+});
+
+test('P1-3 交换 .rels 中两张图片的实际指向、篡改超链接目标或调换块顺序均必须判定保真失败', async () => {
+  const orig = await buildSyntheticDocx({ scale: 'normal' });
+
+  // 1) 交换 word/_rels/document.xml.rels 中两张图片的 Target（审查复现用例）
+  const swappedZip = await JSZip.loadAsync(orig);
+  const relsXml = await swappedZip.file('word/_rels/document.xml.rels').async('string');
+  const imageTargets = [...relsXml.matchAll(/<Relationship\b[^>]*?Type="[^"]*\/image"[^>]*?Target="([^"]+)"[^>]*\/>/gu)]
+    .map(m => m[1]);
+  assert.ok(imageTargets.length >= 2, '测试夹具至少包含 2 张图片关系');
+  const [imgA, imgB] = imageTargets;
+  const swappedRels = relsXml
+    .replace(`Target="${imgA}"`, 'Target="__SWAP_TMP__"')
+    .replace(`Target="${imgB}"`, `Target="${imgA}"`)
+    .replace('Target="__SWAP_TMP__"', `Target="${imgB}"`);
+  swappedZip.file('word/_rels/document.xml.rels', swappedRels);
+  const swappedBytes = await swappedZip.generateAsync({ type: 'nodebuffer' });
+
+  const swapReport = await verifyDocxBytes(orig, swappedBytes, { renderPreview: false });
+  assert.equal(swapReport.mediaIdentical, true, '媒体文件集合本身未变');
+  assert.equal(swapReport.mediaRefOrderIdentical, false, '实际图片引用映射交换必须被检出');
+  assert.ok(swapReport.mediaBindingDiffSamples.length >= 2);
+  assert.equal(swapReport.passed, false, '交换图片引用关系绝不能返回 passed=true');
+
+  // 2) 篡改超链接目标 URL
+  const linkZip = await JSZip.loadAsync(orig);
+  const origRels = await linkZip.file('word/_rels/document.xml.rels').async('string');
+  linkZip.file('word/_rels/document.xml.rels', origRels.replace('https://example.org/spec', 'https://tampered.invalid/x'));
+  const linkBytes = await linkZip.generateAsync({ type: 'nodebuffer' });
+  const linkReport = await verifyDocxBytes(orig, linkBytes, { renderPreview: false });
+  assert.equal(linkReport.hyperlinkBindingsIdentical, false);
+  assert.equal(linkReport.passed, false);
+
+  // 3) 交换段落与表格交错顺序（文本序列本身各自没变但块顺序变化）
+  const orderZip = await JSZip.loadAsync(orig);
+  const docXml = await orderZip.file('word/document.xml').async('string');
+  const tblStart = docXml.indexOf('<w:tbl');
+  const tblEnd = docXml.indexOf('</w:tbl>', tblStart) + '</w:tbl>'.length;
+  const tblXml = docXml.slice(tblStart, tblEnd);
+  const afterTbl = docXml.slice(tblEnd);
+  const nextPStart = afterTbl.indexOf('<w:p');
+  const nextPEnd = afterTbl.indexOf('</w:p>', nextPStart) + '</w:p>'.length;
+  const nextPXml = afterTbl.slice(nextPStart, nextPEnd);
+  const reorderedDoc = docXml.slice(0, tblStart) + nextPXml + tblXml + afterTbl.slice(nextPEnd);
+  orderZip.file('word/document.xml', reorderedDoc);
+  const orderBytes = await orderZip.generateAsync({ type: 'nodebuffer' });
+  const orderReport = await verifyDocxBytes(orig, orderBytes, { renderPreview: false });
+  assert.equal(orderReport.structureIdentical, false, '调换段落与表格顺序必须被检出');
+  assert.equal(orderReport.passed, false);
 });

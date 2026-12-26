@@ -57,12 +57,41 @@ const writeTools = new Set([
   'office_format_docx', 'office_edit_pptx', 'office_update_spreadsheet', 'browser_act', 'desktop_act',
 ]);
 
+/** 仅允许缓存可验证真实文件版本（mtimeMs / size / ctimeMs）的静态只读文件工具；严禁缓存实时桌面/浏览器观察或动态命令。 */
+export const cacheableStaticFileReadTools = new Set([
+  'read_file',
+  'office_read_document',
+  'office_read_spreadsheet',
+  'office_inspect_docx',
+  'office_inspect_pptx',
+  'office_inspect_spreadsheet',
+]);
+
 const tempScriptPathPattern = /\.(?:py|ps1|js|mjs|cjs|sh|bash|vbs)$/iu;
 const inlineScriptCommandPattern = /(?:^|\s)(?:python3?|py)\s+(?:-c\b|[^\s]*\.py\b)|(?:^|\s)node\s+(?:-e\b|--eval\b|[^\s]*\.(?:m|c)?js\b)|(?:^|\s)(?:pwsh|powershell)\s+(?:-c\b|-command\b|-file\b|[^\s]*\.ps1\b)|(?:^|\s)(?:bash|sh|zsh)\s+[^\s]*\.sh\b/iu;
 
+/** 对普通对象按键排序序列化，避免 JSON 属性顺序差异影响参数/输出摘要比对。 */
+function canonicalJson(value: unknown, seen = new WeakSet<object>()): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (seen.has(value)) return '"[Circular]"';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return '[' + value.map(item => canonicalJson(item, seen)).join(',') + ']';
+    }
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return '{' + keys.map(key => `${JSON.stringify(key)}:${canonicalJson(record[key], seen)}`).join(',') + '}';
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function stableDigest(value: unknown): string {
   try {
-    return createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value) ?? '').digest('hex').slice(0, 16);
+    const raw = typeof value === 'string' ? value : canonicalJson(value);
+    return createHash('sha256').update(raw).digest('hex').slice(0, 16);
   } catch {
     return 'unserializable';
   }
@@ -151,7 +180,7 @@ export function classifyToolOutcome(record: ToolRecordInput): ClassifiedToolOutc
 export class TurnProgressGuard {
   private readonly failureCounts = new Map<string, number>();
   private readonly uncertainTargets = new Map<string, { toolName: string; target: string; reason: string }>();
-  private readonly executedReadSignatures = new Map<string, number>();
+  private readonly executedReadOutputs = new Map<string, { outputDigest: string; repeatCount: number }>();
   private readonly writeResultHashes = new Map<string, string>();
   private consecutiveScriptFailures = 0;
   private consecutiveNoProgress = 0;
@@ -263,12 +292,23 @@ export class TurnProgressGuard {
       }
 
       if (readOnlyTools.has(record.toolName)) {
-        const readKey = `${record.toolName}:${target}:${this.writeVersion}`;
-        const count = (this.executedReadSignatures.get(readKey) ?? 0) + 1;
-        this.executedReadSignatures.set(readKey, count);
-        if (count > 1) {
+        const inputDigest = stableDigest(record.input);
+        const outputDigest = stableDigest(record.output ?? record.summary);
+        const readKey = `${record.toolName}:${target}:${inputDigest}:${this.writeVersion}`;
+        const prev = this.executedReadOutputs.get(readKey);
+        if (!prev) {
+          // 新参数/新分页/新游标：视作有效推进，立即重置无进展计数。
+          this.executedReadOutputs.set(readKey, { outputDigest, repeatCount: 1 });
+          this.consecutiveNoProgress = 0;
+        } else if (prev.outputDigest !== outputDigest) {
+          // 相同参数但取得了真实新内容（如动态观察或状态变化）：视作有效推进并重置计数。
+          this.executedReadOutputs.set(readKey, { outputDigest, repeatCount: 1 });
+          this.consecutiveNoProgress = 0;
+        } else {
+          prev.repeatCount++;
           this.consecutiveNoProgress++;
-          // 注意：保留对低次数重复读取的宽容（兼容既有 8 步长链路回归测试），仅在连续大量无变化重复读取时才提示收敛。
+          // 仅当同一工具、同一完整参数、同一写版本且返回内容摘要也完全不变时才累计无进展；
+          // 保留对低次数重复读取的宽容（兼容既有 8 步长链路回归测试）。
           if (this.consecutiveNoProgress >= 12) {
             this.interventions++;
             return {
@@ -277,8 +317,6 @@ export class TurnProgressGuard {
               reason: '已连续多次重复读取未变化的内容且无实质进展，请停止重复读取，直接基于已获取信息汇总结果或说明阻塞。',
             };
           }
-        } else {
-          this.consecutiveNoProgress = 0;
         }
       }
       return { action: 'continue' };
@@ -346,16 +384,18 @@ export class TurnProgressGuard {
 }
 
 interface CachedReadEntry {
-  mtimeMs: number | null;
-  size: number | null;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
   outputChars: number;
   summary: string;
   digest: string;
 }
 
 /**
- * 同轮只读复用缓存：文件未变化且重复读取大输出（>2000 字符）时，
- * 返回轻量复用提示，避免将相同大文件全文或大结构摘要反复注入模型上下文。
+ * 同轮静态文件只读复用缓存：
+ * 仅允许缓存白名单内的静态文件工具，且必须能够通过 statSync 验证真实文件版本未变化；
+ * 严禁缓存 desktop_* / browser_* / mcp_* 等动态状态观察工具。
  */
 export class TurnReadCache {
   private readonly entries = new Map<string, CachedReadEntry>();
@@ -365,48 +405,50 @@ export class TurnReadCache {
     this.reuseThresholdChars = reuseThresholdChars;
   }
 
-  private statFile(resolvedPath: string | undefined): { mtimeMs: number | null; size: number | null } {
-    if (!resolvedPath) return { mtimeMs: null, size: null };
+  private statStaticFile(resolvedPath: string | undefined): { mtimeMs: number; ctimeMs: number; size: number } | null {
+    if (!resolvedPath || typeof resolvedPath !== 'string') return null;
     try {
       const info = statSync(resolvedPath);
-      return { mtimeMs: info.mtimeMs, size: info.size };
+      if (!info.isFile()) return null;
+      return { mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size };
     } catch {
-      return { mtimeMs: null, size: null };
+      return null;
     }
   }
 
-  private key(toolName: string, input: unknown, resolvedPath?: string): string {
-    return `${toolName}:${resolvedPath ?? ''}:${stableDigest(input)}`;
+  private key(toolName: string, input: unknown, resolvedPath: string): string {
+    return `${toolName}:${resolvedPath.replaceAll('\\', '/')}:${stableDigest(input)}`;
   }
 
   lookup(toolName: string, input: unknown, resolvedPath?: string): { hit: true; message: string } | { hit: false } {
-    if (!readOnlyTools.has(toolName)) return { hit: false };
+    if (!cacheableStaticFileReadTools.has(toolName)) return { hit: false };
+    const current = this.statStaticFile(resolvedPath);
+    if (!current || !resolvedPath) return { hit: false };
     const k = this.key(toolName, input, resolvedPath);
     const entry = this.entries.get(k);
     if (!entry || entry.outputChars < this.reuseThresholdChars) return { hit: false };
-    const current = this.statFile(resolvedPath);
-    if (resolvedPath && (current.mtimeMs !== entry.mtimeMs || current.size !== entry.size)) {
+    if (current.mtimeMs !== entry.mtimeMs || current.ctimeMs !== entry.ctimeMs || current.size !== entry.size) {
       this.entries.delete(k);
       return { hit: false };
     }
     return {
       hit: true,
-      message: `[已复用本轮只读结果] 目标自上次读取后未变化（约 ${entry.outputChars} 字符，摘要：${entry.summary}，指纹：${entry.digest}）。请直接基于上下文中已获取的内容继续执行，无需重复读取。`,
+      message: `[已复用本轮只读结果] 目标文件自上次读取后未变化（约 ${entry.outputChars} 字符，摘要：${entry.summary}，指纹：${entry.digest}）。请直接基于上下文中已获取的内容继续执行，无需重复读取。`,
     };
   }
 
   store(toolName: string, input: unknown, output: unknown, summary: string, resolvedPath?: string) {
-    if (!readOnlyTools.has(toolName)) return;
+    if (!cacheableStaticFileReadTools.has(toolName)) return;
+    const version = this.statStaticFile(resolvedPath);
+    if (!version || !resolvedPath) return;
     let serialized = '';
     try {
-      serialized = typeof output === 'string' ? output : JSON.stringify(output) ?? '';
+      serialized = typeof output === 'string' ? output : canonicalJson(output);
     } catch {
       return;
     }
-    const { mtimeMs, size } = this.statFile(resolvedPath);
     this.entries.set(this.key(toolName, input, resolvedPath), {
-      mtimeMs,
-      size,
+      ...version,
       outputChars: serialized.length,
       summary: summary.slice(0, 120),
       digest: stableDigest(serialized),

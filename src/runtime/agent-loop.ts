@@ -4,10 +4,11 @@ import {
   countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
 } from '../tools/fastsh-protocol.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
-import { extname, relative, resolve } from 'node:path';
+import { extname, join, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
@@ -66,7 +67,7 @@ import {
   collectStepStats, throughputStats, turnAverageStats, TurnDiagnosticsMeter, TurnPerformanceMeter, validTokens,
 } from './telemetry.ts';
 import { classifyTaskProfile, type TaskProfile } from './execution-policy.ts';
-import { TurnProgressGuard, TurnReadCache } from './progress-guard.ts';
+import { cacheableStaticFileReadTools, TurnProgressGuard, TurnReadCache } from './progress-guard.ts';
 import { removePathWhenReleased } from '../platform/process.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
@@ -1383,8 +1384,24 @@ export class AgentLoop {
       }
       if (controller.signal.aborted && !checkpointFailed) {
         stats = applyTurnThroughput('stopped');
+        stats = {
+          ...stats,
+          lastTurnTelemetry: diagnostics.snapshot({
+            progressInterventions: progressGuard.interventionCount,
+            lastContextTokens: stats.lastContextTokens,
+            model: stats.throughput?.model,
+          }),
+        };
         await this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
+        stats = {
+          ...stats,
+          lastTurnTelemetry: diagnostics.snapshot({
+            progressInterventions: progressGuard.interventionCount,
+            lastContextTokens: stats.lastContextTokens,
+            model: stats.throughput?.model,
+          }),
+        };
         const { code, message } = apiError(error);
         const event = { ...scope, code, message };
         let terminalEventId: string | undefined;
@@ -1575,6 +1592,7 @@ export class AgentLoop {
         let ok = false;
         let code: number | undefined;
         let executionInput = input;
+        let toolApprovalWaitMs = 0;
         try {
           const permissionMode = currentMode();
           let assessment: ToolAssessment | undefined;
@@ -1764,7 +1782,9 @@ export class AgentLoop {
               approved = await approval;
             } finally {
               if (queued) {
-                turn.diagnostics?.recordApprovalWait(performance.now() - approvalWaitStartedAt);
+                const waitMs = performance.now() - approvalWaitStartedAt;
+                toolApprovalWaitMs += waitMs;
+                turn.diagnostics?.recordApprovalWait(waitMs);
                 worker?.callbacks.approvalSettled?.();
               }
             }
@@ -1822,13 +1842,14 @@ export class AgentLoop {
             ok = actionOutput.status === 'passed';
             summary = actionOutput.summary;
           } else {
-            const cacheTarget = (() => {
+            const isCacheableStaticRead = !worker && cacheableStaticFileReadTools.has(name);
+            const cacheTarget = isCacheableStaticRead ? (() => {
               const rec = executionInput as Record<string, unknown>;
               const rawPath = typeof rec?.path === 'string' ? rec.path : undefined;
               if (!rawPath) return undefined;
               try {
                 return resolveHostPath(shellRoot, rawPath, {
-                  allowMissing: true,
+                  allowMissing: false,
                   allowOutside: !root,
                   protectedHome: this.snapshots.home,
                   worktreeRoot,
@@ -1836,8 +1857,8 @@ export class AgentLoop {
               } catch {
                 return undefined;
               }
-            })();
-            const cacheHit = !worker ? turn.readCache?.lookup(name, executionInput, cacheTarget) : undefined;
+            })() : undefined;
+            const cacheHit = isCacheableStaticRead ? turn.readCache?.lookup(name, executionInput, cacheTarget) : undefined;
             if (cacheHit?.hit) {
               output = cacheHit.message;
               ok = true;
@@ -1889,7 +1910,7 @@ export class AgentLoop {
               if (['write_file', 'patch_file', 'office_export_word', 'office_export_spreadsheet', 'office_export_pptx',
                 'office_format_docx', 'office_edit_pptx', 'office_update_spreadsheet', 'run_shell'].includes(name)) {
                 turn.readCache?.invalidate();
-              } else {
+              } else if (isCacheableStaticRead) {
                 turn.readCache?.store(name, executionInput, output, summary, cacheTarget);
               }
             }
@@ -1912,10 +1933,11 @@ export class AgentLoop {
         }
         const failure = code === undefined ? {} : { code };
         const execution = outputExecution(output);
-        const durationMs = Date.now() - started;
+        const totalDurationMs = Date.now() - started;
+        const executionDurationMs = Math.max(0, totalDurationMs - Math.round(toolApprovalWaitMs));
         if (!worker) {
           const isValidationTool = name === 'office_verify_docx' || name === 'run_project_action';
-          turn.diagnostics?.recordTool(durationMs, ok, isValidationTool);
+          turn.diagnostics?.recordTool(executionDurationMs, ok, isValidationTool);
           const uncertainWrite = (name === 'desktop_act' && summary.includes('结果未知'))
             || (name === 'browser_act' && summary.includes('结果未知'));
           const timedOut = name === 'run_shell' && Boolean((output as { timedOut?: boolean } | null)?.timedOut);
@@ -1938,7 +1960,7 @@ export class AgentLoop {
           }
         }
         const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
-          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs };
+          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: totalDurationMs };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
           const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
@@ -1947,6 +1969,10 @@ export class AgentLoop {
         return { ok, summary, output, ...failure };
       }),
     });
+    const ensureTurnTempDir = () => {
+      if (!turn.tempDir) turn.tempDir = mkdtempSync(join(tmpdir(), 'creaone-turn-'));
+      return turn.tempDir;
+    };
     const pathRisk = (riskLevel: Risk) => (input: { path?: string }) => ({ riskLevel, commandOrPath: input.path ?? '.' });
     const fileRisk = (riskLevel: Risk, allowMissing = false) => (input: { path?: string }): ToolAssessment => {
       const path = input.path ?? '.';
@@ -1987,7 +2013,8 @@ export class AgentLoop {
             return attachExecution(result.output, result.execution);
           }
           const nativeStarted = Date.now();
-          const native = await runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot);
+          const native = await runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot,
+            !worker ? ensureTurnTempDir() : undefined);
           return attachExecution(native, {
             backend: 'native',
             durationMs: Date.now() - nativeStarted,
@@ -2070,13 +2097,17 @@ export class AgentLoop {
         officeInputs.office_inspect_docx,
         input => inspectDocx(root, this.snapshots.home, input, worktreeRoot, signal), officePathRisk('L1'));
       tools.office_format_docx = define('office_format_docx',
-        '对已有 Word（.docx）原地批量修改样式与布局（严禁改字/改数据/改媒体），默认另存副本不覆盖原件并自动附带保真校验报告',
+        '对已有 Word（.docx）原地批量修改样式与布局（严禁改字/改数据/改媒体），默认另存副本不覆盖原件并先完成保真校验再落盘',
         officeInputs.office_format_docx,
-        input => formatDocx(root, input, exportContext), officePathRisk('L2', true));
+        input => formatDocx(root, input, {
+          ...exportContext,
+          ...(input.renderPreview && !worker ? { scratchDir: ensureTurnTempDir() } : {}),
+        }), officePathRisk('L2', true));
       tools.office_verify_docx = define('office_verify_docx',
-        '对比原件与排版后的 Word（.docx）：校验可打开性、XML 良构、文本/表格/媒体 SHA-256/引用顺序/页眉页脚/批注/脚注/超链接保真度与可选渲染验收',
+        '对比原件与排版后的 Word（.docx）：校验可打开性、XML 良构、文本/表格/媒体 SHA-256/真实引用映射/结构顺序/超链接绑定与可选渲染验收',
         officeInputs.office_verify_docx,
-        input => verifyDocx(root, this.snapshots.home, input, worktreeRoot, signal), officePathRisk('L1'));
+        input => verifyDocx(root, this.snapshots.home, input, worktreeRoot, signal,
+          input.renderPreview && !worker ? ensureTurnTempDir() : undefined), officePathRisk('L1'));
       tools.office_inspect_pptx = define('office_inspect_pptx',
         '读取 PowerPoint（.pptx）结构摘要：尺寸比例、母版/版式、每页文字量与字体、复杂对象与布局隐患',
         officeInputs.office_inspect_pptx,

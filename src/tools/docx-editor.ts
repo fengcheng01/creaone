@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import JSZip from 'jszip';
 import mammoth from 'mammoth';
+import { getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { runProcess } from '../platform/process.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -183,6 +184,10 @@ export interface DocxFidelityReport {
   mediaCountBefore: number;
   mediaCountAfter: number;
   mediaRefOrderIdentical: boolean;
+  mediaBindingDiffSamples: Array<{ index: number; before: string; after: string }>;
+  structureIdentical: boolean;
+  structureDiffSamples: Array<{ path: string; before: string; after: string }>;
+  hyperlinkBindingsIdentical: boolean;
   partsIdentical: boolean;
   partCounts: {
     headers: [number, number];
@@ -193,10 +198,12 @@ export interface DocxFidelityReport {
     hyperlinks: [number, number];
   };
   remainingIssues: DocxLayoutIssue[];
-  visualStatus: 'verified' | 'preview_only' | 'not_rendered' | 'render_failed';
+  visualStatus: 'rendered_unverified' | 'preview_only' | 'not_rendered' | 'render_failed';
   visualMessage: string;
   renderer?: string;
   renderedPreviewFiles?: string[];
+  renderedPageCount?: number;
+  paginationWarnings?: string[];
   passed: boolean;
 }
 
@@ -361,13 +368,190 @@ function countPartNotes(xml: string | undefined, tag: string): number {
   }).length;
 }
 
-function collectEmbeddedImageRefs(docXml: string): string[] {
-  const refs: string[] = [];
-  for (const blip of findElements(docXml, 'a:blip')) {
-    const rId = getAttr(blip.attrs, 'r:embed');
-    if (rId) refs.push(rId);
+function normalizeZipPartTarget(ownerPartName: string, target: string): string {
+  if (/^https?:|^mailto:|^file:/iu.test(target)) return target;
+  const cleaned = target.replaceAll('\\', '/');
+  if (cleaned.startsWith('/')) return posix.normalize(cleaned.slice(1));
+  const baseDir = dirname(ownerPartName).replaceAll('\\', '/');
+  return posix.normalize(posix.join(baseDir === '.' ? '' : baseDir, cleaned));
+}
+
+function relsPathForPart(partName: string): string {
+  const normalized = partName.replaceAll('\\', '/');
+  const slash = normalized.lastIndexOf('/');
+  if (slash < 0) return `_rels/${normalized}.rels`;
+  return `${normalized.slice(0, slash)}/_rels/${normalized.slice(slash + 1)}.rels`;
+}
+
+/** 按精确出现顺序枚举父 XML 中的直接子元素（保留不同标签间的交错顺序）。 */
+function listDirectChildBlocks(parentInner: string, allowedTags: ReadonlySet<string>): XmlElementRange[] {
+  const results: XmlElementRange[] = [];
+  let cursor = 0;
+  let depth = 0;
+  while (cursor < parentInner.length) {
+    const lt = parentInner.indexOf('<', cursor);
+    if (lt < 0) break;
+    if (parentInner.startsWith('<!--', lt)) {
+      const ce = parentInner.indexOf('-->', lt + 4);
+      if (ce < 0) break;
+      cursor = ce + 3;
+      continue;
+    }
+    if (parentInner.startsWith('<![CDATA[', lt)) {
+      const ce = parentInner.indexOf(']]>', lt + 9);
+      if (ce < 0) break;
+      cursor = ce + 3;
+      continue;
+    }
+    if (parentInner.startsWith('<?', lt)) {
+      const pe = parentInner.indexOf('?>', lt + 2);
+      if (pe < 0) break;
+      cursor = pe + 2;
+      continue;
+    }
+    let gt = -1;
+    let quote: '"' | "'" | undefined;
+    for (let i = lt + 1; i < parentInner.length; i++) {
+      const ch = parentInner[i];
+      if (quote) {
+        if (ch === quote) quote = undefined;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        gt = i;
+        break;
+      }
+    }
+    if (gt < 0) break;
+    const raw = parentInner.slice(lt + 1, gt).trim();
+    if (raw.startsWith('/')) {
+      depth = Math.max(0, depth - 1);
+      cursor = gt + 1;
+      continue;
+    }
+    const selfClosing = raw.endsWith('/');
+    const name = raw.split(/[\s/]/u)[0];
+    if (depth === 0 && allowedTags.has(name)) {
+      if (selfClosing) {
+        const openEnd = gt + 1;
+        results.push({
+          start: lt, openEnd, closeStart: openEnd, end: openEnd,
+          selfClosing: true, tag: name, attrs: raw.slice(name.length, -1), inner: '',
+        });
+        cursor = openEnd;
+        continue;
+      }
+      const matched = findFirstElement(parentInner, name, lt);
+      if (matched) {
+        results.push(matched);
+        cursor = matched.end;
+        continue;
+      }
+    }
+    if (!selfClosing) depth++;
+    cursor = gt + 1;
   }
-  return refs;
+  return results;
+}
+
+const blockTagSet = new Set(['w:p', 'w:tbl', 'w:sdt']);
+
+function extractResolvedMediaBindingsFromXml(
+  partName: string,
+  xml: string,
+  rels: Map<string, { target: string; type: string }>,
+  mediaHashes: Map<string, string>,
+): string[] {
+  const bindings: string[] = [];
+  const collectAt = (scopePath: string, fragment: string) => {
+    for (const blip of findElements(fragment, 'a:blip')) {
+      const rId = getAttr(blip.attrs, 'r:embed') ?? getAttr(blip.attrs, 'r:link');
+      if (!rId) continue;
+      const target = rels.get(rId)?.target ?? '';
+      const resolved = target ? normalizeZipPartTarget(partName, target) : '';
+      const hash = mediaHashes.get(resolved) ?? `MISSING:${resolved || rId}`;
+      bindings.push(`${scopePath}|blip|${resolved}|${hash}`);
+    }
+    for (const vml of findElements(fragment, 'v:imagedata')) {
+      const rId = getAttr(vml.attrs, 'r:id') ?? getAttr(vml.attrs, 'o:relid');
+      if (!rId) continue;
+      const target = rels.get(rId)?.target ?? '';
+      const resolved = target ? normalizeZipPartTarget(partName, target) : '';
+      const hash = mediaHashes.get(resolved) ?? `MISSING:${resolved || rId}`;
+      bindings.push(`${scopePath}|vml|${resolved}|${hash}`);
+    }
+  };
+  const walkContainer = (containerInner: string, prefix: string) => {
+    const blocks = listDirectChildBlocks(containerInner, blockTagSet);
+    if (!blocks.length) {
+      collectAt(prefix, containerInner);
+      return;
+    }
+    blocks.forEach((blk, idx) => {
+      const path = `${prefix}/${blk.tag}[${idx}]`;
+      if (blk.tag === 'w:p') {
+        collectAt(path, blk.inner);
+      } else if (blk.tag === 'w:tbl') {
+        const rows = findDirectChildren(blk.inner, blk, 'w:tr');
+        rows.forEach((row, rIdx) => {
+          const cells = findDirectChildren(row.inner, row, 'w:tc');
+          cells.forEach((cell, cIdx) => {
+            walkContainer(cell.inner, `${path}/r[${rIdx}]/c[${cIdx}]`);
+          });
+        });
+      } else if (blk.tag === 'w:sdt') {
+        const content = findFirstElement(blk.inner, 'w:sdtContent');
+        if (content) walkContainer(content.inner, `${path}/sdtContent`);
+      }
+    });
+  };
+  const body = findFirstElement(xml, 'w:body');
+  walkContainer(body ? body.inner : xml, partName);
+  return bindings;
+}
+
+function extractDocumentStructureSnapshot(
+  docXml: string,
+  rels: Map<string, { target: string; type: string }>,
+): {
+  blocks: Array<{ path: string; kind: string; text: string }>;
+  hyperlinks: Array<{ text: string; target: string }>;
+  textboxes: string[];
+} {
+  const blocks: Array<{ path: string; kind: string; text: string }> = [];
+  const walk = (containerInner: string, prefix: string) => {
+    for (const [idx, blk] of listDirectChildBlocks(containerInner, blockTagSet).entries()) {
+      const path = `${prefix}/${blk.tag}[${idx}]`;
+      if (blk.tag === 'w:p') {
+        blocks.push({ path, kind: 'p', text: extractXmlText(blk.inner) });
+      } else if (blk.tag === 'w:tbl') {
+        blocks.push({ path, kind: 'tbl', text: `tbl:${findDirectChildren(blk.inner, blk, 'w:tr').length}` });
+        const rows = findDirectChildren(blk.inner, blk, 'w:tr');
+        rows.forEach((row, rIdx) => {
+          const cells = findDirectChildren(row.inner, row, 'w:tc');
+          cells.forEach((cell, cIdx) => {
+            walk(cell.inner, `${path}/r[${rIdx}]/c[${cIdx}]`);
+          });
+        });
+      } else if (blk.tag === 'w:sdt') {
+        blocks.push({ path, kind: 'sdt', text: 'sdt' });
+        const content = findFirstElement(blk.inner, 'w:sdtContent');
+        if (content) walk(content.inner, `${path}/sdtContent`);
+      }
+    }
+  };
+  const body = findFirstElement(docXml, 'w:body');
+  if (body) walk(body.inner, 'body');
+
+  const hyperlinks = findElements(docXml, 'w:hyperlink').map(link => {
+    const rId = getAttr(link.attrs, 'r:id') ?? '';
+    const anchor = getAttr(link.attrs, 'w:anchor') ?? '';
+    const target = rId ? (rels.get(rId)?.target ?? `MISSING:${rId}`) : `#${anchor}`;
+    return { text: extractXmlText(link.inner), target };
+  });
+
+  const textboxes = findElements(docXml, 'w:txbxContent').map(box => extractXmlText(box.inner));
+  return { blocks, hyperlinks, textboxes };
 }
 
 function extractBodySnapshot(docXml: string) {
@@ -1042,7 +1226,8 @@ async function tryRenderDocx(
   bytes: Buffer,
   signal?: AbortSignal,
   timeoutMs = 20_000,
-): Promise<Pick<DocxFidelityReport, 'visualStatus' | 'visualMessage' | 'renderer' | 'renderedPreviewFiles'>> {
+  scratchDir?: string,
+): Promise<Pick<DocxFidelityReport, 'visualStatus' | 'visualMessage' | 'renderer' | 'renderedPreviewFiles' | 'renderedPageCount' | 'paginationWarnings'>> {
   const renderer = detectOfficeRenderer();
   if (!renderer.available) {
     return {
@@ -1050,7 +1235,8 @@ async function tryRenderDocx(
       visualMessage: `结构与内容校验通过、视觉排版尚未验收（${renderer.reason}）`,
     };
   }
-  const workDir = mkdtempSync(join(tmpdir(), 'creaone-docx-render-'));
+  const baseDir = scratchDir && existsSync(scratchDir) ? scratchDir : tmpdir();
+  const workDir = mkdtempSync(join(baseDir, 'creaone-docx-render-'));
   try {
     const inputPath = join(workDir, 'input.docx');
     writeFileSync(inputPath, bytes);
@@ -1060,18 +1246,49 @@ async function tryRenderDocx(
         ['--headless', '--convert-to', 'pdf', '--outdir', workDir, inputPath],
         workDir, signal ?? AbortSignal.timeout(timeoutMs), timeoutMs,
       );
-      if (pdfRes.exitCode !== 0 || pdfRes.timedOut || !existsSync(join(workDir, 'input.pdf'))) {
+      const pdfPath = join(workDir, 'input.pdf');
+      if (pdfRes.exitCode !== 0 || pdfRes.timedOut || !existsSync(pdfPath)) {
         return {
           visualStatus: 'render_failed',
           visualMessage: '结构与内容校验通过，但 LibreOffice 渲染失败，视觉排版尚未验收',
           renderer: renderer.executable,
         };
       }
+      // 使用 unpdf 解析实际页数与每页文本密度，识别空白页或疑似孤行尾页；
+      // 仅完成渲染与基础分页检查不等于视觉版面完全验收通过。
+      let renderedPageCount: number | undefined;
+      const paginationWarnings: string[] = [];
+      try {
+        const pdfBytes = readFileSync(pdfPath);
+        const pdf = await getDocumentProxy(new Uint8Array(pdfBytes));
+        try {
+          renderedPageCount = pdf.numPages;
+          const lengths: number[] = [];
+          for (let page = 1; page <= pdf.numPages; page++) {
+            const proxy = await pdf.getPage(page);
+            const { items } = await proxy.getTextContent();
+            const txt = items.map(item => 'str' in item ? item.str : '').join('').trim();
+            lengths.push(txt.length);
+            if (txt.length === 0) paginationWarnings.push(`第 ${page} 页未检测到文本（可能为空白页或纯图页）`);
+          }
+          if (pdf.numPages >= 2 && lengths.at(-1)! > 0 && lengths.at(-1)! < 40) {
+            paginationWarnings.push(`末页（第 ${pdf.numPages} 页）仅 ${lengths.at(-1)} 个字符，可能存在孤行尾页`);
+          }
+        } finally {
+          await pdf.loadingTask.destroy();
+        }
+      } catch {
+        paginationWarnings.push('未能解析渲染后 PDF 的页数与文本分布');
+      }
       return {
-        visualStatus: 'verified',
-        visualMessage: '已完成 LibreOffice PDF 渲染校验（可进一步检查分页与溢出）',
+        visualStatus: 'rendered_unverified',
+        visualMessage: renderedPageCount !== undefined
+          ? `已通过 LibreOffice 渲染为 ${renderedPageCount} 页 PDF 并完成基础分页文本检查${paginationWarnings.length ? `（发现 ${paginationWarnings.length} 条分页提醒）` : ''}；视觉版式与图文对齐仍待人工或视觉审查确认`
+          : '已通过 LibreOffice 生成 PDF，但未完成分页与视觉版面审查',
         renderer: renderer.executable,
         renderedPreviewFiles: ['input.pdf'],
+        ...(renderedPageCount !== undefined ? { renderedPageCount } : {}),
+        paginationWarnings,
       };
     }
     // macOS qlmanage 仅生成预览缩略图，无法验证精确分页与跨页断行，因此诚实标为 preview_only。
@@ -1116,7 +1333,7 @@ async function tryRenderDocx(
 export async function verifyDocxBytes(
   originalBytes: Buffer,
   modifiedBytes: Buffer,
-  options: { renderPreview?: boolean; signal?: AbortSignal } = {},
+  options: { renderPreview?: boolean; signal?: AbortSignal; scratchDir?: string } = {},
 ): Promise<DocxFidelityReport> {
   let openable = false;
   let xmlValid = false;
@@ -1146,7 +1363,10 @@ export async function verifyDocxBytes(
       openable: false, xmlValid: false, xmlErrors, mammothReadable: false,
       textIdentical: false, paragraphCountBefore: 0, paragraphCountAfter: 0, textDiffSamples: [],
       tablesIdentical: false, tableCountBefore: 0, tableCountAfter: 0, tableDiffSamples: [],
-      mediaIdentical: false, mediaCountBefore: 0, mediaCountAfter: 0, mediaRefOrderIdentical: false,
+      mediaIdentical: false, mediaCountBefore: 0, mediaCountAfter: 0,
+      mediaRefOrderIdentical: false, mediaBindingDiffSamples: [],
+      structureIdentical: false, structureDiffSamples: [],
+      hyperlinkBindingsIdentical: false,
       partsIdentical: false,
       partCounts: { headers: [0, 0], footers: [0, 0], footnotes: [0, 0], endnotes: [0, 0], comments: [0, 0], hyperlinks: [0, 0] },
       remainingIssues: [],
@@ -1225,10 +1445,70 @@ export async function verifyDocxBytes(
   const mediaIdentical = origMedia.size === modMedia.size &&
     [...origMedia.entries()].every(([name, hash]) => modMedia.get(name) === hash);
 
-  const origRefs = collectEmbeddedImageRefs(origDocXml);
-  const modRefs = collectEmbeddedImageRefs(modDocXml);
-  const mediaRefOrderIdentical = origRefs.length === modRefs.length &&
-    origRefs.every((ref, idx) => modRefs[idx] === ref);
+  const origRels = parseRelsMap((await origZip.file('word/_rels/document.xml.rels')?.async('string')) ?? '');
+  const modRels = parseRelsMap((await modZip.file('word/_rels/document.xml.rels')?.async('string')) ?? '');
+
+  // 逐部件解析真实图片引用映射（位置 + 目标媒体路径 + 媒体 SHA-256），彻底拦截 .rels 交换图片目标的假通过。
+  const collectAllMediaBindings = async (zip: JSZip, mediaHashes: Map<string, string>, docRels: Map<string, { target: string; type: string }>) => {
+    const result: string[] = [];
+    const docXml = (await zip.file('word/document.xml')?.async('string')) ?? '';
+    result.push(...extractResolvedMediaBindingsFromXml('word/document.xml', docXml, docRels, mediaHashes));
+    const headerFooterParts = Object.keys(zip.files)
+      .filter(name => /^word\/(?:header|footer)\d*\.xml$/iu.test(name))
+      .sort();
+    for (const part of headerFooterParts) {
+      const partXml = await zip.file(part)!.async('string');
+      const partRelsXml = (await zip.file(relsPathForPart(part))?.async('string')) ?? '';
+      const partRels = parseRelsMap(partRelsXml);
+      result.push(...extractResolvedMediaBindingsFromXml(part, partXml, partRels, mediaHashes));
+    }
+    return result;
+  };
+  const [origBindings, modBindings] = await Promise.all([
+    collectAllMediaBindings(origZip, origMedia, origRels),
+    collectAllMediaBindings(modZip, modMedia, modRels),
+  ]);
+  const mediaBindingDiffSamples: DocxFidelityReport['mediaBindingDiffSamples'] = [];
+  const maxB = Math.max(origBindings.length, modBindings.length);
+  for (let i = 0; i < maxB; i++) {
+    if (origBindings[i] !== modBindings[i] && mediaBindingDiffSamples.length < 10) {
+      mediaBindingDiffSamples.push({
+        index: i,
+        before: origBindings[i] ?? '<missing>',
+        after: modBindings[i] ?? '<missing>',
+      });
+    }
+  }
+  const mediaRefOrderIdentical = origBindings.length === modBindings.length && mediaBindingDiffSamples.length === 0;
+
+  // 递归比对正文块交错顺序（p / tbl / sdt）、嵌套表格、内容控件与文本框内容及超链接锚点→URL 绑定。
+  const origStruct = extractDocumentStructureSnapshot(origDocXml, origRels);
+  const modStruct = extractDocumentStructureSnapshot(modDocXml, modRels);
+  const structureDiffSamples: DocxFidelityReport['structureDiffSamples'] = [];
+  const maxBlocks = Math.max(origStruct.blocks.length, modStruct.blocks.length);
+  for (let i = 0; i < maxBlocks; i++) {
+    const b = origStruct.blocks[i];
+    const a = modStruct.blocks[i];
+    if (!b || !a || b.path !== a.path || b.kind !== a.kind || b.text !== a.text) {
+      if (structureDiffSamples.length < 10) {
+        structureDiffSamples.push({
+          path: b?.path ?? a?.path ?? `index[${i}]`,
+          before: b ? `${b.kind}:${b.text.slice(0, 60)}` : '<missing>',
+          after: a ? `${a.kind}:${a.text.slice(0, 60)}` : '<missing>',
+        });
+      }
+    }
+  }
+  const textboxesIdentical = JSON.stringify(origStruct.textboxes) === JSON.stringify(modStruct.textboxes);
+  if (!textboxesIdentical && structureDiffSamples.length < 10) {
+    structureDiffSamples.push({
+      path: 'textboxes',
+      before: JSON.stringify(origStruct.textboxes).slice(0, 60),
+      after: JSON.stringify(modStruct.textboxes).slice(0, 60),
+    });
+  }
+  const structureIdentical = structureDiffSamples.length === 0 && textboxesIdentical;
+  const hyperlinkBindingsIdentical = JSON.stringify(origStruct.hyperlinks) === JSON.stringify(modStruct.hyperlinks);
 
   const [origHeaders, modHeaders, origFooters, modFooters] = await Promise.all([
     extractPartTexts(origZip, 'header'),
@@ -1242,8 +1522,6 @@ export async function verifyDocxBytes(
   const modEndnotes = await modZip.file('word/endnotes.xml')?.async('string');
   const origComments = await origZip.file('word/comments.xml')?.async('string');
   const modComments = await modZip.file('word/comments.xml')?.async('string');
-  const origRels = parseRelsMap((await origZip.file('word/_rels/document.xml.rels')?.async('string')) ?? '');
-  const modRels = parseRelsMap((await modZip.file('word/_rels/document.xml.rels')?.async('string')) ?? '');
   const origLinks = [...origRels.values()].filter(r => r.type.includes('/hyperlink')).map(r => r.target).sort();
   const modLinks = [...modRels.values()].filter(r => r.type.includes('/hyperlink')).map(r => r.target).sort();
 
@@ -1262,18 +1540,20 @@ export async function verifyDocxBytes(
     (origFootnotes ?? '') === (modFootnotes ?? '') &&
     (origEndnotes ?? '') === (modEndnotes ?? '') &&
     (origComments ?? '') === (modComments ?? '') &&
-    JSON.stringify(origLinks) === JSON.stringify(modLinks);
+    JSON.stringify(origLinks) === JSON.stringify(modLinks) &&
+    hyperlinkBindingsIdentical;
 
   const afterInspection = await inspectDocxBytes(modifiedBytes, { maxSampleParagraphs: 10 });
   const render = options.renderPreview
-    ? await tryRenderDocx(modifiedBytes, options.signal)
+    ? await tryRenderDocx(modifiedBytes, options.signal, 20_000, options.scratchDir)
     : {
       visualStatus: 'not_rendered' as const,
       visualMessage: '结构与内容校验通过、视觉排版尚未验收（未执行渲染预览）',
     };
 
   const passed = openable && xmlValid && mammothReadable && textIdentical &&
-    tablesIdentical && mediaIdentical && mediaRefOrderIdentical && partsIdentical;
+    tablesIdentical && mediaIdentical && mediaRefOrderIdentical &&
+    structureIdentical && hyperlinkBindingsIdentical && partsIdentical;
 
   return {
     openable, xmlValid, xmlErrors, mammothReadable,
@@ -1289,6 +1569,10 @@ export async function verifyDocxBytes(
     mediaCountBefore: origMedia.size,
     mediaCountAfter: modMedia.size,
     mediaRefOrderIdentical,
+    mediaBindingDiffSamples,
+    structureIdentical,
+    structureDiffSamples,
+    hyperlinkBindingsIdentical,
     partsIdentical,
     partCounts,
     remainingIssues: afterInspection.issues,
