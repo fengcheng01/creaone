@@ -395,6 +395,8 @@ test("真实 BotsPage：切换 Bot 关闭记忆弹窗，旧 Bot 的保存回调�
     async bots() { return bots; },
     async botSchedules() { return []; },
     async botMemories(botId) { return botId === "bot-b" ? [memoryB] : []; },
+    async botMemorySuggestions() { return []; },
+    async botUsage() { return null; },
     async executionRuns() { return { items: [], total: 0 }; },
     async botMemoryBudget() {
       return {
