@@ -2102,7 +2102,9 @@ export class DesktopControlManager {
         appName: holder.appName, title: holder.title.slice(0, 256), since: holder.acquiredAt, phase: context.phase,
       } : null,
       quarantined: this.lock.quarantined,
-      activeBindingCount: [...this.contexts.values()].filter(item => item.binding).length,
+      activeBindingCount: [...this.contexts.values()].filter(
+        item => Boolean(item.binding || this.validSessionGrant(item)),
+      ).length,
       telemetry: this.telemetry.summary(),
       tools: this.registeredTools(),
       helperLog: this.bridge?.recentLog?.() ?? [],

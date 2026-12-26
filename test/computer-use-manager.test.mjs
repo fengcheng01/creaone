@@ -1108,3 +1108,29 @@ test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授�
   assert.equal(duringLease.restarted, false);
   assert.equal(duringLease.restartBlockedReason, 'lease_active');
 });
+
+test('全局授权统计与撤销：空闲会话授权计入 activeBindingCount，revokeAll 后清零且不可复用', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  const observing = rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } });
+  const approval = await rig.nextApproval();
+  assert.equal(approval.allowSession, true);
+  rig.gate.resolve(approval.approvalId, 'allow_session');
+  const obs = await observing;
+
+  // 轮次结束释放活跃租约，但仍保留空闲态会话授权。
+  await rig.manager.settleTurn(scope.sessionId, scope.turnId);
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.grantScope, 'session');
+  assert.equal((await rig.manager.view()).activeBindingCount, 1, '空闲有效会话授权必须计入可清除数量');
+
+  await rig.manager.revokeAll();
+  assert.equal((await rig.manager.view()).activeBindingCount, 0, 'revokeAll 后可清除数量必须清零');
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+
+  const nextScope = userScope(rig.session.id);
+  await assert.rejects(
+    rig.manager.observe(nextScope, { windowBindingId: obs.windowBindingId }),
+    error => ['not_bound', 'grant_expired', 'lease_lost'].includes(code(error)),
+  );
+});
