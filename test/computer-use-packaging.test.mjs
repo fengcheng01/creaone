@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse } from 'yaml';
 import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
+import { locateDesktopHelper } from '../src/integrations/computer-use/helper-assets.ts';
 import { planCi } from '../scripts/ci-plan.mjs';
 import {
   DESKTOP_HELPER, buildDesktopHelper, desktopHelperFileName, macosHelperCompilerArgs, windowsHelperBuildArgs,
@@ -22,6 +23,32 @@ test('安装包把 helper 放在 asar 之外并保留清单；构建主进程时
   assert.ok(pkg.scripts['build:main'].endsWith('&& node scripts/build-desktop-helper.mjs'));
   for (const name of ['verify:computer-use-assets', 'verify:computer-use-mac']) assert.ok(pkg.scripts[name]);
   assert.ok(DESKTOP_HELPER.upstream.commit.length === 40);
+});
+
+test('候选包校验把 helper 列为必备资源：macOS 与 Windows 上缺 helper 的包不放行，且不新增打包步骤', t => {
+  // 沿用已有的 package-verify 阶段：它针对实际候选包的 Resources 目录，不需要改工作流，也不重复打包。
+  const script = read('scripts/verify-package.mjs');
+  assert.match(script, /process\.platform === 'darwin' \|\| process\.platform === 'win32'[\s\S]*locateDesktopHelper\(\{ resourcesPath: resources/u);
+  const workflow = read('.github/workflows/release-candidate.yml');
+  assert.match(workflow, /--stage package-verify[\s\S]{0,300}verify-package\.mjs/u);
+
+  // 候选包里的 helper 目录用与正式包相同的布局：缺少可执行文件、摘要不符都算不齐。
+  const resources = mkdtempSync(join(tmpdir(), 'creaone-helper-resources-'));
+  t.after(() => rmSync(resources, { recursive: true, force: true }));
+  const directory = join(resources, 'desktop-helper', 'darwin-arm64');
+  mkdirSync(directory, { recursive: true });
+  const binary = join(directory, 'creaone-desktop-helper');
+  writeFileSync(binary, 'fake helper');
+  chmodSync(binary, 0o755);
+  writeDesktopHelperManifest({ directory, file: 'creaone-desktop-helper', platform: 'darwin', arch: 'arm64' });
+  const complete = locateDesktopHelper({ resourcesPath: resources, platform: 'darwin', arch: 'arm64' });
+  assert.equal(complete.reason, undefined);
+  rmSync(binary);
+  const missing = locateDesktopHelper({ resourcesPath: resources, platform: 'darwin', arch: 'arm64' });
+  assert.equal(missing.reason, 'helper_unavailable');
+  assert.equal(locateDesktopHelper({ resourcesPath: resources, platform: 'win32', arch: 'x64' }).reason, 'helper_unavailable');
+  assert.equal(locateDesktopHelper({ resourcesPath: resources, platform: 'linux', arch: 'x64' }).reason, 'unsupported_platform',
+    '其他平台不打包 helper，候选校验也不检查');
 });
 
 test('清单记录版本、协议、平台、架构与可执行文件摘要，并保留上游引用', t => {

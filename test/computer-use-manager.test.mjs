@@ -2,9 +2,33 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDesktopRig, userScope } from './fixtures/desktop-helper.mjs';
 import { sampleDesktop } from '../src/integrations/computer-use/simulated-driver.ts';
+import { DESKTOP_RPC_METHODS } from '../src/integrations/computer-use/protocol.ts';
+import { desktopReadSchema } from '../src/shared/contract.ts';
 
 const code = error => error.desktopCode ?? error.code;
 const notes = 'com.example.notes';
+
+/** 标准模式下每次翻页都要经过 PermissionGate：逐张放行，直到这次读取结束。 */
+async function settleWithApprovals(rig, reading) {
+  const handled = new Set(rig.approvals.map(item => item.approvalId));
+  let settled = false;
+  const approver = (async () => {
+    while (!settled) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      const pending = rig.approvals.find(item => !handled.has(item.approvalId));
+      if (pending) {
+        handled.add(pending.approvalId);
+        rig.gate.resolve(pending.approvalId, 'allow_once');
+      }
+    }
+  })();
+  try {
+    return await reading;
+  } finally {
+    settled = true;
+    await approver;
+  }
+}
 
 test('默认关闭：不注册工具、不启动 helper；开启后首次观察必须强确认，拒绝时不读取任何内容', { timeout: 20000 }, async t => {
   const rig = await createDesktopRig(t, { enabled: false });
@@ -304,6 +328,144 @@ test('受控分页：授权后才可翻页，每页经过审批，重复页或�
   assert.equal(result.rows[0][0], '1');
   assert.equal(result.completeness, 'complete');
   assert.equal(handled.size - 1, 2, '两次翻页各经过一次审批');
+});
+
+/** 拿不到总量、行也没有可靠身份的列表：辅助功能只暴露当前可访问条目时的真实形状。 */
+function virtualList(values, extra = {}) {
+  return [{
+    pid: 3002, appId: notes, appName: 'Mail',
+    windows: [{
+      nativeWindowId: 'w-10', windowEpoch: 1, title: '收件箱', onScreen: true,
+      elements: [{ path: [0], role: 'list', name: '邮件', enabled: true, actions: ['scroll'] }],
+      tables: {
+        '0': {
+          headers: null, expectedTotal: null, endReached: null,
+          rows: values.map(value => ({ id: null, index: null, values: [value] })), ...extra,
+        },
+      },
+    }],
+  }];
+}
+
+test('虚拟化列表拿不到总量：只读时是未知；授权后逐页滚动并合并重叠窗口，读到底仍是未知而不是全量', { timeout: 30000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm2' }, permissionMode: 'standard',
+    bridge: { apps: virtualList(['一', '二', '三', '四', '五'], { pageSize: 2, overlap: 1 }) },
+  });
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read', 'paginate']);
+  const visible = await rig.manager.read(scope, { windowBindingId, mode: 'list' });
+  assert.deepEqual(visible.rows, [['一'], ['二']]);
+  assert.equal(visible.completeness, 'unknown', '当前可访问的两条不是全部数据，不能说成全量');
+  assert.equal(visible.expectedTotal, null);
+  assert.equal(visible.endReached, null);
+  assert.equal(rig.sim.requests.filter(request => request.method === DESKTOP_RPC_METHODS.scroll).length, 0, '没有授权翻页时不滚动');
+
+  const result = await settleWithApprovals(rig,
+    rig.manager.read(scope, { windowBindingId, mode: 'list', allowPaginate: true }));
+  assert.deepEqual(result.rows, [['一'], ['二'], ['三'], ['四'], ['五']], '相邻两页重叠的一行只保留一次');
+  assert.equal(result.rowsTotal, 5);
+  assert.equal(result.deduped, true);
+  assert.equal(result.ambiguousIdentity, true);
+  assert.equal(result.endReached, true, '翻不动之后 helper 确认末尾');
+  assert.equal(result.expectedTotal, null, '始终拿不到总量');
+  assert.equal(result.completeness, 'unknown');
+  assert.equal(result.truncatedReason, 'ambiguous_identity');
+  assert.equal(result.nextCursor, null);
+  assert.equal(rig.sim.requests.filter(request => request.method === DESKTOP_RPC_METHODS.scroll).length, 4,
+    '三次翻页加一次翻不动的收尾');
+});
+
+test('拿不到总量又无法受控翻页时如实标注：读取停在当前可见范围，不猜测后面的内容', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm2' }, permissionMode: 'standard',
+    bridge: {
+      apps: virtualList(['一', '二', '三'], { pageSize: 2 }),
+      respond: method => method === DESKTOP_RPC_METHODS.scroll
+        ? { state: 'not_dispatched', reason: 'unsupported_action', pageKey: null, endReached: null }
+        : undefined,
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read', 'paginate']);
+  const result = await settleWithApprovals(rig,
+    rig.manager.read(scope, { windowBindingId, mode: 'list', allowPaginate: true }));
+  assert.deepEqual(result.rows, [['一'], ['二']]);
+  assert.equal(result.pagesRead, 1);
+  assert.equal(result.completeness, 'partial');
+  assert.equal(result.truncatedReason, 'pagination_unavailable');
+  assert.equal(result.endReached, null);
+  assert.equal(result.nextCursor, null);
+});
+
+test('正文关键词查找每批 20 个，nextMatchOffset 作为 matchOffset 续读；偏移按原文字符计算', { timeout: 20000 }, async t => {
+  const hits = Array.from({ length: 25 }, (_, index) => `第${index + 1}条命中`).join('\n');
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      apps: [{
+        pid: 3003, appId: notes, appName: 'Log',
+        windows: [{
+          nativeWindowId: 'w-11', windowEpoch: 1, title: '日志', onScreen: true,
+          elements: [
+            { path: [0], role: 'textarea', name: '正文', enabled: true, actions: ['focus', 'set_value'] },
+            { path: [1], role: 'textarea', name: '城市', enabled: true, actions: ['focus', 'set_value'] },
+          ],
+          texts: { '0': hits, '1': 'İstanbul 命中 命中' },
+        }],
+      }],
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { observation, windowBindingId } = await rig.bind(scope, ['read']);
+  const body = observation.elements.find(element => element.name === '正文').elementId;
+  const first = await rig.manager.read(scope, { windowBindingId, mode: 'text', elementId: body, query: '命中' });
+  assert.equal(first.matchCount, 25);
+  assert.equal(first.matches.length, 20);
+  assert.deepEqual(first.matches.slice(0, 2).map(match => match.offset), [3, 9]);
+  assert.equal(first.nextMatchOffset, 20);
+  const rest = await rig.manager.read(scope, {
+    windowBindingId, mode: 'text', snapshotId: first.snapshotId, query: '命中', matchOffset: first.nextMatchOffset,
+  });
+  assert.equal(rest.matchCount, 25);
+  assert.equal(rest.matches.length, 5);
+  // 第 21 行开头在正文里的位置再加「第21条」四个字符。
+  const lineStart = Array.from(hits.split('\n').slice(0, 20).join('\n')).length + 1;
+  assert.equal(rest.matches[0].offset, lineStart + 4, '接着第 20 个匹配之后继续');
+  assert.equal(rest.nextMatchOffset, null);
+
+  // 原文里的小写化会改变长度的字符（İ）不能让后面的偏移错位。
+  const city = observation.elements.find(element => element.name === '城市').elementId;
+  const unicode = await rig.manager.read(scope, { windowBindingId, mode: 'text', elementId: city, query: '命中' });
+  assert.deepEqual(unicode.matches.map(match => match.offset), [9, 12], '匹配偏移与正文一致');
+
+  const without = desktopReadSchema.safeParse({ mode: 'text', matchOffset: 5 });
+  assert.equal(without.success, false);
+  assert.match(without.error.issues.map(issue => issue.message).join('|'), /matchOffset 仅用于/u);
+  assert.equal(desktopReadSchema.safeParse({ mode: 'text', query: '命中', matchOffset: 5 }).success, true);
+});
+
+test('正文由子文本收集、无法确认是否全部暴露时声明未知，不给出字符总量', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      apps: [{
+        pid: 3004, appId: notes, appName: 'Web',
+        windows: [{
+          nativeWindowId: 'w-12', windowEpoch: 1, title: '页面', onScreen: true,
+          elements: [{ path: [0], role: 'group', name: '内容', enabled: true, actions: [] }],
+          texts: { '0': { text: '屏幕内可见的文本', textTotalChars: null } },
+        }],
+      }],
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { observation, windowBindingId } = await rig.bind(scope, ['read']);
+  const result = await rig.manager.read(scope, {
+    windowBindingId, mode: 'text', elementId: observation.elements.find(element => element.name === '内容').elementId,
+  });
+  assert.equal(result.text, '屏幕内可见的文本');
+  assert.equal(result.textTotalChars, null);
+  assert.equal(result.completeness, 'unknown');
+  assert.equal(result.truncatedReason, undefined);
 });
 
 test('前置条件不成立时本步不派发；微批在 m1 不开放', { timeout: 20000 }, async t => {

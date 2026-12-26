@@ -225,13 +225,15 @@ export interface DesktopReadResult {
   items?: string[];
   /** text 模式分段返回的正文。 */
   text?: string;
-  textTotalChars?: number;
+  /** 正文的字符总数；由子文本收集而成、无法确认是否全部暴露时为 null。 */
+  textTotalChars?: number | null;
   rowsRead: number;
   visibleRange: { start: number; end: number } | null;
-  /** 已知总数未知时为 null。 */
+  /** 应用明确声明的总行数；只拿到当前可访问条目、无法确认总量时为 null。 */
   expectedTotal: number | null;
   completeness: DesktopCompleteness;
-  truncatedReason?: DesktopTruncatedReason | 'page_budget' | 'row_budget' | 'byte_budget' | 'order_changed' | 'repeated_page' | 'page_mismatch' | 'header_changed' | 'unsupported_virtualized';
+  truncatedReason?: DesktopTruncatedReason | 'page_budget' | 'row_budget' | 'byte_budget' | 'order_changed' | 'repeated_page'
+    | 'page_mismatch' | 'header_changed' | 'unsupported_virtualized' | 'ambiguous_identity' | 'pagination_unavailable';
   pagesRead: number;
   offset: number;
   /** 本页返回的行数与快照内已合并的总行数。 */
@@ -247,7 +249,9 @@ export interface DesktopReadResult {
   redactions: DesktopRedaction[];
   /** text 模式按 query 查找到的匹配（字符偏移），每次最多 20 个。 */
   matches?: Array<{ offset: number; length: number; snippet: string }>;
+  /** 完整命中数。 */
   matchCount?: number;
+  /** 还有后续匹配时非空，作为 matchOffset 继续取下一批。 */
   nextMatchOffset?: number | null;
 }
 

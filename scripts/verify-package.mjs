@@ -52,6 +52,16 @@ for (const file of unpacked) {
   assert.equal(statFile(archive, native).unpacked, true, '文件应在 ASAR 外解包：' + file);
   assert.ok(statSync(join(resources, 'app.asar.unpacked', native)).isFile());
 }
+// 电脑操作只在 macOS 与 Windows 开放：这两个平台的候选包必须带齐 helper。
+// 清单、平台、架构、协议版本、版本号与 SHA256 由同一套定位逻辑核验，缺任何一项都不放行；其他平台不打包 helper，不检查。
+if (process.platform === 'darwin' || process.platform === 'win32') {
+  const { locateDesktopHelper } = await import('../src/integrations/computer-use/helper-assets.ts');
+  const expectedArch = process.env.CREAONE_EXPECTED_MACOS_ARCH?.trim();
+  const helper = locateDesktopHelper({ resourcesPath: resources, ...(expectedArch ? { arch: expectedArch } : {}) });
+  assert.equal(helper.reason, undefined, `候选包缺少可用的电脑操作 helper：${helper.detail ?? ''}`);
+  console.log(`电脑操作 helper 已核验：${helper.manifest.platform}-${helper.manifest.arch} ${helper.manifest.version} ` +
+    `sha256=${helper.manifest.sha256.slice(0, 12)}`);
+}
 if (process.platform === 'darwin') {
   const macos = verifyMacPackageLayout({ resources });
   const report = process.env.CREAONE_PACKAGE_VERIFY_REPORT?.trim();

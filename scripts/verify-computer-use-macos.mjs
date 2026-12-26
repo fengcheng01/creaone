@@ -172,11 +172,16 @@ async function main() {
     manager.read(scope, { windowBindingId: observation.windowBindingId, mode: 'table', elementId: table.elementId }));
   assert.deepEqual(rows.headers, ['编号', '金额', '备注']);
   assert.deepEqual(rows.rows, [['007', '12.50', ''], ['008', '3.10', '重复'], ['009', '3.10', '重复']], '保留前导零、小数精度与空值');
-  assert.equal(rows.completeness, 'complete');
+  // macOS 的辅助功能不声明总量：读到的是当前可访问的行，完整性如实为未知，不能说成全量。
+  assert.equal(rows.completeness, 'unknown');
+  assert.equal(rows.expectedTotal, null);
+  assert.equal(rows.endReached, null);
 
   const textResult = await step('结构化直读正文 window/read', () =>
     manager.read(scope, { windowBindingId: observation.windowBindingId, mode: 'text', elementId: text.elementId }));
   assert.equal(textResult.text, '第一段正文。\n第二段正文。');
+  // 正文取自控件自身的值时是完整的；如果 helper 是从滚动区域逐个收集子文本，总量无法确认，只能如实为未知。
+  assert.ok(['complete', 'unknown'].includes(textResult.completeness), `正文完整性应为 complete 或 unknown，实际 ${textResult.completeness}`);
 
   const binding = observation.windowBindingId;
   let latest = observation;

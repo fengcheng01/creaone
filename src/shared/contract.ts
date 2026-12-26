@@ -282,13 +282,16 @@ export const desktopReadSchema = z.object({
   maxRows: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxRows).optional(),
   maxPages: z.number().int().min(1).max(COMPUTER_USE_LIMITS.read.maxPages).optional(),
   query: z.string().trim().min(1).max(200).optional(),
+  /** 从第几个匹配开始返回；把上一次返回的 nextMatchOffset 传回来即可继续取下一批。 */
+  matchOffset: z.number().int().min(0).max(200_000).optional(),
   /** 只有用户已授权跨页且显式为 true 时才允许受控滚动翻页。 */
   allowPaginate: z.boolean().optional(),
   /** 首次绑定或申请跨页等能力；是否生效由用户在强确认卡上决定。 */
   scope: desktopScopeSchema.optional(),
 }).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
   '继续读取正文需要提供第一次读取返回的 snapshotId')
-  .refine(input => input.query === undefined || input.mode === 'text', '关键词查找仅支持 text 模式');
+  .refine(input => input.query === undefined || input.mode === 'text', '关键词查找仅支持 text 模式')
+  .refine(input => input.matchOffset === undefined || input.query !== undefined, 'matchOffset 仅用于 query 关键词查找');
 export const desktopWaitSchema = z.object({
   exists: desktopSelectorSchema.optional(), gone: desktopSelectorSchema.optional(),
   elementId: id.optional(),

@@ -18,16 +18,19 @@ export interface SimulatedWindow {
   onScreen?: boolean;
   elements: WireElement[];
   tables?: Record<string, SimulatedTable>;
-  texts?: Record<string, string>;
+  /** 正文；给出对象表示由子文本收集而成、无法确认是否全部暴露。 */
+  texts?: Record<string, string | { text: string; textTotalChars: null }>;
 }
 
 export interface SimulatedTable {
   headers: string[] | null;
   rows: Array<{ id: string | null; index: number | null; values: string[] }>;
-  /** 每页可见行数；缺省一次读完。 */
+  /** 每页可见行数；缺省一次读完。pageSize 小于 rows.length 时相邻两页重叠 overlap 行，模拟滚动窗口平移。 */
   pageSize?: number;
+  overlap?: number;
+  /** 应用明确声明的总行数；拿不到时为 null。 */
   expectedTotal: number | null;
-  /** 虚拟化列表无法确认末尾时为 null。 */
+  /** 虚拟化列表无法确认末尾时为 null；此时只有翻不动了才报告末尾。 */
   endReached: boolean | null;
   /** 当前页码（受控翻页会推进）。 */
   page?: number;
@@ -114,16 +117,32 @@ export function createSimulatedDesktop(options: SimulatedDesktopOptions = {}) {
     return element;
   }
 
+  function pageCount(table: SimulatedTable): number {
+    const size = table.pageSize ?? Math.max(1, table.rows.length);
+    const step = Math.max(1, size - (table.overlap ?? 0));
+    return 1 + Math.ceil(Math.max(0, table.rows.length - size) / step);
+  }
+
   function tablePage(table: SimulatedTable): Pick<WireReadResult, 'rows' | 'expectedTotal' | 'endReached' | 'pageKey' | 'visibleRange'> {
     const page = table.page ?? 0;
     const size = table.pageSize ?? Math.max(1, table.rows.length);
-    const pages = Math.max(1, Math.ceil(table.rows.length / size));
-    const rows = table.rows.slice(page * size, (page + 1) * size);
+    // 窗口每次向前移动 size - overlap 行，和真实滚动窗口一样带着一段重叠。
+    const step = Math.max(1, size - (table.overlap ?? 0));
+    const start = page * step;
+    const end = Math.min(table.rows.length, start + size);
+    const rows = table.rows.slice(start, end);
     return {
       rows, expectedTotal: table.expectedTotal,
-      endReached: table.endReached === null ? null : page + 1 >= pages,
-      pageKey: 'page:' + page, visibleRange: { start: page * size, end: page * size + rows.length },
+      endReached: table.endReached === null ? null : page + 1 >= pageCount(table),
+      pageKey: 'page:' + page,
+      visibleRange: rows.length && rows.every(row => row.index !== null)
+        ? { start: rows[0].index!, end: rows.at(-1)!.index! + 1 } : null,
     };
+  }
+
+  function readCompletenessOf(table: SimulatedTable) {
+    if (table.expectedTotal === null && table.endReached === null) return 'unknown';
+    return table.endReached === false ? 'partial' : 'complete';
   }
 
   function elementAt(path: number[]): { element: WireElement; window: SimulatedWindow } | undefined {
@@ -224,16 +243,21 @@ export function createSimulatedDesktop(options: SimulatedDesktopOptions = {}) {
         // 不指定容器时按读取模式取第一个支持该模式的容器。
         const key = container ? container.path.join('/') : (input.mode === 'text' ? firstText : firstTable);
         if (input.mode === 'text') {
-          const text = found.texts?.[key];
-          if (text === undefined) throw rpcError(DESKTOP_RPC_ERROR.unsupported, 'no_text');
-          return { capturedAt: new Date().toISOString(), dataVersion: null, headers: null, rows: [], text, textTotalChars: text.length,
-            visibleRange: null, expectedTotal: null, endReached: null, pageKey: null, completeness: 'complete', truncatedReason: null, redactions: [] };
+          const source = found.texts?.[key];
+          if (source === undefined) throw rpcError(DESKTOP_RPC_ERROR.unsupported, 'no_text');
+          const text = typeof source === 'string' ? source : source.text;
+          const collected = typeof source !== 'string';
+          return {
+            capturedAt: new Date().toISOString(), dataVersion: null, headers: null, rows: [], text,
+            textTotalChars: collected ? null : text.length, visibleRange: null, expectedTotal: null, endReached: null,
+            pageKey: null, completeness: collected ? 'unknown' : 'complete', truncatedReason: null, redactions: [],
+          };
         }
         const table = found.tables?.[key];
         if (!table) throw rpcError(DESKTOP_RPC_ERROR.unsupported, 'no_pattern');
         return {
           capturedAt: new Date().toISOString(), dataVersion: null, headers: table.headers,
-          ...tablePage(table), completeness: 'complete', truncatedReason: null, redactions: [],
+          ...tablePage(table), completeness: readCompletenessOf(table), truncatedReason: null, redactions: [],
         };
       }
       case DESKTOP_RPC_METHODS.scroll: {
@@ -243,7 +267,12 @@ export function createSimulatedDesktop(options: SimulatedDesktopOptions = {}) {
         const key = container ? container.path.join('/') : Object.keys(found.tables ?? {})[0];
         const table = found.tables?.[key];
         if (!table) return { state: 'not_dispatched', reason: 'unsupported_action', pageKey: null, endReached: null };
-        table.page = (table.page ?? 0) + 1;
+        const last = (table.page ?? 0) + 1 >= pageCount(table);
+        if (table.endReached === null && last) {
+          // 末尾无法从数据确认：已经翻不动时才报告末尾，翻页后一律未知。
+          return { state: 'dispatched', pageKey: tablePage(table).pageKey, endReached: true };
+        }
+        table.page = Math.min((table.page ?? 0) + 1, pageCount(table) - 1);
         return { state: 'dispatched', pageKey: tablePage(table).pageKey, endReached: tablePage(table).endReached };
       }
       case DESKTOP_RPC_METHODS.act: {

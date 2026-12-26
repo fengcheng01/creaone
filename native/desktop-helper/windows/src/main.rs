@@ -24,10 +24,12 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationScrollItemPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, CUIAutomation, ToggleState_Off, ToggleState_On, UIA_InvokePatternId,
-    UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomation, IUIAutomationElement, IUIAutomationGridPattern, IUIAutomationInvokePattern,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    CUIAutomation, ToggleState_Off, ToggleState_On, UIA_GridPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetWindowTextLengthW,
@@ -824,21 +826,71 @@ fn item_texts(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, 
     values
 }
 
-fn row_json(index: usize, values: Vec<String>) -> Value {
-    // 行标识只在应用提供可靠身份时才有意义：本版本一律为空，宿主不会把显示值相同的行合并。
-    json!({ "id": null, "index": index, "values": values })
+fn row_json(values: Vec<String>) -> Value {
+    // 行标识与绝对行号只在有可靠依据时才有意义：UI Automation 的行不带这两项，本版本一律为空。
+    // 页内位置不是行号，宿主不会把它当作身份，也不会把显示值相同的行合并。
+    json!({ "id": null, "index": null, "values": values })
 }
 
-/** 把一次读取的结果补全为协议形状：总数已知时如实报告范围与末尾，否则只说明是否触及上限。 */
-fn finish_paged(object: &mut Map<String, Value>, rows_read: usize, total: Option<usize>, limit_hit: bool, ranged: bool) {
-    object.insert(
-        "visibleRange".into(),
-        if ranged { json!({ "start": 0, "end": rows_read }) } else { Value::Null },
-    );
+/// 页键只用来发现「翻页后内容没有变化」：由行数与首末行的显示值算出，不含位置信息。
+fn content_key(rows: &[Value]) -> String {
+    let line = |row: &Value| {
+        row.get("values").and_then(Value::as_array).map(|cells| cells.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\u{1F}")).unwrap_or_default()
+    };
+    let edge = |index: usize| rows.get(index).map(line).unwrap_or_default();
+    format!("{}:{}:{}", rows.len(), fnv1a(&edge(0)), fnv1a(&edge(rows.len().saturating_sub(1))))
+}
+
+/// 滚动条给出的末尾依据。只有 UI Automation 明确报告「这个方向不能滚动」或「已经滚到底」才算有依据。
+#[derive(Clone, Copy, PartialEq)]
+enum ScrollEnd {
+    NoScroll,
+    Bottom,
+    Middle,
+}
+
+/// 从 element 沿父级向上找最近的滚动容器，读取它的垂直滚动位置；拿不到滚动模式时返回 None。
+/// 条目的滚动动作滚动的正是最近的滚动容器，所以结论对这一组条目成立。
+fn scroll_end(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement) -> Option<ScrollEnd> {
+    let mut current = element.clone();
+    for _ in 0..16 {
+        if let Ok(pattern) = unsafe { current.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) } {
+            let percent = unsafe { pattern.CurrentVerticalScrollPercent() }.ok()?;
+            return Some(if percent == UIA_ScrollPatternNoScroll {
+                ScrollEnd::NoScroll
+            } else if percent >= 100.0 {
+                ScrollEnd::Bottom
+            } else {
+                ScrollEnd::Middle
+            });
+        }
+        current = unsafe { walker.GetParentElement(&current) }.ok()?;
+    }
+    None
+}
+
+/**
+ * 把一次读取的结果补全为协议形状。total、end、from_start 是 helper 对「总量、末尾、是否从第一条开始」
+ * 有把握的结论；没有依据时传 None。当前可访问的条目数不是数据总量，宿主据此只会返回 unknown。
+ */
+fn finish_paged(
+    object: &mut Map<String, Value>, rows_read: usize, total: Option<usize>, end: Option<bool>, from_start: bool,
+    limit_hit: bool, page_key: String,
+) {
+    let end = if limit_hit { Some(false) } else { end };
+    let short = total.map(|total| rows_read < total).unwrap_or(false);
+    let completeness = if limit_hit || end == Some(false) || short {
+        "partial"
+    } else if end == Some(true) && total.is_some() {
+        "complete"
+    } else {
+        "unknown"
+    };
+    object.insert("visibleRange".into(), if from_start { json!({ "start": 0, "end": rows_read }) } else { Value::Null });
     object.insert("expectedTotal".into(), total.map(|total| json!(total)).unwrap_or(Value::Null));
-    object.insert("endReached".into(), json!(!limit_hit));
-    object.insert("pageKey".into(), if ranged { json!(format!("0-{}", total.unwrap_or(0).saturating_sub(1))) } else { Value::Null });
-    object.insert("completeness".into(), json!(if limit_hit { "partial" } else { "complete" }));
+    object.insert("endReached".into(), json!(end));
+    object.insert("pageKey".into(), json!(page_key));
+    object.insert("completeness".into(), json!(completeness));
     object.insert("truncatedReason".into(), if limit_hit { json!("node_limit") } else { Value::Null });
 }
 
@@ -899,20 +951,40 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 .into_iter()
                 .filter(|row| mode == "list" || matches!(control_of(row), LIST_ITEM | TREE_ITEM | DATA_ITEM))
                 .collect();
-            let total = items.len();
             let rows: Vec<Value> = items
                 .iter()
                 .take(max_rows)
-                .enumerate()
-                .map(|(index, row)| row_json(index, item_texts(walker, row, &mut redactions)))
+                .map(|row| row_json(item_texts(walker, row, &mut redactions)))
                 .collect();
             let rows_read = rows.len();
+            // 总量与末尾只采信 UI Automation 明确给出的依据，不把当前可访问的条目数当作数据总量。
+            // 表格优先用网格声明的行数；没有网格时看滚动条：不能滚动说明内容已全部可见，在中间说明后面还有。
+            let grid_rows = if mode == "table" {
+                unsafe { container.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId) }
+                    .ok()
+                    .and_then(|grid| unsafe { grid.CurrentRowCount() }.ok())
+                    .filter(|count| *count >= 0)
+                    .map(|count| count as usize)
+            } else {
+                None
+            };
+            let limit_hit = items.len() > max_rows;
+            let (total, end, from_start) = match grid_rows {
+                Some(count) => (Some(count), Some(rows_read >= count), rows_read >= count),
+                None => match scroll_end(walker, &container) {
+                    Some(ScrollEnd::NoScroll) => (Some(rows_read), Some(true), true),
+                    Some(ScrollEnd::Bottom) => (None, Some(true), false),
+                    Some(ScrollEnd::Middle) => (None, Some(false), false),
+                    None => (None, None, false),
+                },
+            };
             object.insert("headers".into(), if headers.is_empty() { Value::Null } else { json!(headers) });
+            let page_key = content_key(&rows);
             object.insert("rows".into(), json!(rows));
-            finish_paged(&mut object, rows_read, Some(total), total > max_rows, true);
+            finish_paged(&mut object, rows_read, total, end, from_start, limit_hit, page_key);
         }
         "tree" => {
-            // 树形条目带层级路径；总数与末尾无法从大纲本身确认，只说明是否触及上限。
+            // 树形条目带层级路径。
             fn walk(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, prefix: &str, depth: usize, rows: &mut Vec<Value>, redactions: &mut Vec<&'static str>) {
                 if depth > 64 {
                     return;
@@ -927,17 +999,18 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                     }
                     let text = clip(&desc.value.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| desc.name.clone()), 8192).0;
                     let path = if prefix.is_empty() { text } else { format!("{prefix}/{text}") };
-                    let index = rows.len();
-                    rows.push(row_json(index, vec![path.clone()]));
+                    rows.push(row_json(vec![path.clone()]));
                     walk(walker, &child, &path, depth + 1, rows, redactions);
                 }
             }
             let mut rows = Vec::new();
             walk(walker, &container, "", 0, &mut rows, &mut redactions);
             let rows_read = rows.len();
+            let page_key = content_key(&rows);
             object.insert("headers".into(), Value::Null);
             object.insert("rows".into(), json!(rows));
-            finish_paged(&mut object, rows_read, None, rows_read >= 2000, false);
+            // 折叠的分组不会出现在树里：总数与末尾都无法从树本身确认。
+            finish_paged(&mut object, rows_read, None, None, false, rows_read >= 2000, page_key);
         }
         _ => {
             let pattern = unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.map_err(com)?;
@@ -1149,6 +1222,16 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     Ok(json!({ "matched": false, "elapsedMs": elapsed_ms(started) }))
 }
 
+/// 把滚动条的结论换算成「是否到达末尾」：滚到底为 true，还在中间为 false；
+/// 没有滚动条或这个方向不能滚动时无法判断，返回 None。
+fn scroll_verdict(walker: &IUIAutomationTreeWalker, item: &IUIAutomationElement) -> Option<bool> {
+    match scroll_end(walker, item) {
+        Some(ScrollEnd::Bottom) => Some(true),
+        Some(ScrollEnd::Middle) => Some(false),
+        _ => None,
+    }
+}
+
 /// 翻页：把紧邻可见范围的下一个屏幕外条目滚动到可见，再报告是否到达末尾。
 fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
@@ -1184,13 +1267,18 @@ fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         }
     }
     if offscreen.is_empty() {
-        return Ok(json!({ "state": "dispatched", "reason": null, "pageKey": "end", "endReached": true }));
+        // 没有屏幕外条目可滚：滚动条说还在中间时不猜测滚动量；否则已经翻不动，如实报告末尾。
+        return Ok(match scroll_verdict(walker, &items[0]) {
+            Some(false) => unsupported,
+            other => json!({ "state": "dispatched", "reason": null, "pageKey": "end", "endReached": other }),
+        });
     }
     let target = if forward { offscreen[0] } else { *offscreen.last().expect("non-empty") };
     let item = unsafe { items[target].GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
         .map_err(|_| err(UNSUPPORTED, "scroll_unavailable"))?;
     unsafe { item.ScrollIntoView() }.map_err(com)?;
-    Ok(json!({ "state": "dispatched", "reason": null, "pageKey": format!("item:{target}"), "endReached": offscreen.len() == 1 }))
+    // 滚动后可能实体化出新的屏幕外条目，是否到末尾只采信滚动条此刻的明确结论。
+    Ok(json!({ "state": "dispatched", "reason": null, "pageKey": format!("item:{target}"), "endReached": scroll_verdict(walker, &items[target]) }))
 }
 
 // ---------- 请求分发 ----------

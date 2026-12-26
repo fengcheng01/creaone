@@ -183,12 +183,11 @@ func scrollWindow(_ params: [String: Any]) throws -> [String: Any] {
         if forward { return horizontal ? frame.minX >= edgeFrame.maxX - 1 : frame.minY >= edgeFrame.maxY - 1 }
         return horizontal ? frame.maxX <= edgeFrame.minX + 1 : frame.maxY <= edgeFrame.minY + 1
     }
-    // 已经在末尾：不再滚动，但如实报告已到达末尾，宿主据此结束翻页。
+    // 可见范围之后已经没有可访问的条目：翻不动了，如实报告末尾。虚拟化列表可能还有未实体化的行，
+    // 而这里给不出总量，宿主仍只会返回 unknown，不会说成全量。
     if next == nil { return ["state": "dispatched", "reason": NSNull(), "pageKey": "item:\(edge)", "endReached": true] }
     let result = AXUIElementPerformAction(timed(items[next!]), axScrollToVisibleAction as CFString)
     if result != .success { throw rpcError(result, "scroll_failed") }
-    return [
-        "state": "dispatched", "reason": NSNull(), "pageKey": "item:\(next!)",
-        "endReached": forward ? next == items.count - 1 : next == 0,
-    ]
+    // 滚动之后可能实体化出新的条目，是否到末尾要等下一次翻页翻不动时才能确认。
+    return ["state": "dispatched", "reason": NSNull(), "pageKey": "item:\(next!)", "endReached": NSNull()]
 }

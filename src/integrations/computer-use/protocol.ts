@@ -154,7 +154,8 @@ export const wireReadResultSchema = z.object({
   /** table 为多列单元格；list/tree 为单列条目（树形条目带层级路径），每行尽量带可靠身份。 */
   rows: z.array(wireReadRowSchema),
   text: z.string().max(4 * 1024 * 1024).optional(),
-  textTotalChars: z.number().int().nonnegative().optional(),
+  /** 正文字符总数；由子文本收集而成、无法确认是否全部暴露时为 null。 */
+  textTotalChars: z.number().int().nonnegative().nullable().optional(),
   visibleRange: z.object({ start: z.number().int().nonnegative(), end: z.number().int().nonnegative() }).strict().nullable(),
   expectedTotal: z.number().int().nonnegative().nullable(),
   endReached: z.boolean().nullable(),

@@ -74,9 +74,10 @@ export function desktopToolSpecs(manager: DesktopControlManager): DesktopToolSpe
     } satisfies DesktopToolSpec<z.infer<typeof desktopFindSchema>, unknown>,
     desktop_read: {
       description: '直接读取应用公开的表格、列表、树或文本内容（非 OCR）。表格返回表头与原始显示值，保留前导零、小数精度与空值；'
-        + 'text 模式按 snapshotId、offset、maxChars 分页，可用 query 查找。默认只读当前可见范围；'
-        + 'allowPaginate: true 需要用户已授权跨页（scope.capabilities 含 paginate），每次翻页都会经过审批与停机检查。'
-        + '结果带 completeness：只有总量、范围与分页完结都可靠时才是 complete；completeness 不是 complete 时必须按已读范围汇报，不能声称取到了全量。',
+        + 'text 模式按 snapshotId、offset、maxChars 分页，可用 query 查找：每次最多 20 个匹配，nextMatchOffset 非空时作为 matchOffset 继续取下一批。'
+        + '默认只读当前可见范围；allowPaginate: true 需要用户已授权跨页（scope.capabilities 含 paginate），每次翻页都会经过审批与停机检查。'
+        + '结果带 completeness：只有应用明确给出总量、并确认读到末尾才是 complete；partial 表示已知缺行，truncatedReason 说明原因；'
+        + 'unknown 表示总量或末尾无法确认。不是 complete 时必须按已读范围汇报，不能声称取到了全量。',
       schema: desktopReadSchema,
       run: (input, scope) => manager.read(scope, input),
       assess: () => risk('读取应用内容'),

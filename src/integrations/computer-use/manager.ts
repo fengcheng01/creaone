@@ -70,7 +70,8 @@ interface ReadSnapshot {
   elementKey: PathKey | null;
   state?: ReadMergeState;
   text?: string;
-  textTotalChars?: number;
+  /** null 表示 helper 无法确认正文是否全部暴露。 */
+  textTotalChars?: number | null;
   redactions: DesktopRedaction[];
   dataVersion: string | null;
   capturedAt: string;
@@ -116,6 +117,8 @@ const snapshotsPerBinding = 4;
 const maxActionsPerBinding = 200;
 const defaultPageRows = 500;
 const defaultTextChars = 8000;
+/** text 模式关键词查找每批返回的匹配数，后续匹配用 matchOffset 续读。 */
+const matchPageLimit = 20;
 const stageOrder: readonly ComputerUseStage[] = ['m1', 'm2', 'm3'];
 
 function atLeast(stage: ComputerUseStage, minimum: ComputerUseStage): boolean {
@@ -933,9 +936,13 @@ export class DesktopControlManager {
     }, { signal, timeoutMs: COMPUTER_USE_LIMITS.helper.requestTimeoutMs }));
   }
 
-  /** 受控分页：每页都经过审批、租约、停机屏障与回执检查；任何一项不满足就停止并注明范围。 */
+  /**
+   * 受控分页：每页都经过审批、租约、停机屏障与回执检查；任何一项不满足就停止并注明范围。
+   * 末尾未知（endReached 为 null）时同样要翻：虚拟化列表拿不到总量，只能靠实际翻页确认后面还有没有内容，
+   * 翻不动或翻不出新行时由合并逻辑停止。
+   */
   private async paginate(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, snapshot: ReadSnapshot, limits: { maxRows: number; maxPages: number }, deadline: number): Promise<void> {
-    while (snapshot.state && !snapshot.state.stopped && snapshot.state.endReached === false &&
+    while (snapshot.state && !snapshot.state.stopped && snapshot.state.endReached !== true &&
         snapshot.state.pagesRead < limits.maxPages && Date.now() < deadline) {
       const current: ReadMergeState = snapshot.state;
       this.assertReady(scope, context);
@@ -945,15 +952,13 @@ export class DesktopControlManager {
         window: binding.identity, container: encodePath(snapshot.elementKey), direction: 'down', amount: 'page',
       }, { signal: scope.signal }));
       if (scroll.state !== 'dispatched' && scroll.state !== 'verified') {
-        snapshot.state = { ...current, stopped: 'page_mismatch' };
+        snapshot.state = { ...current, stopped: 'pagination_unavailable' };
         return;
       }
       const page = await this.readPage(binding, snapshot.mode, snapshot.elementKey, scope.signal);
+      // 滚动步骤确认已经翻不动时，这一次读到的就是最后一页。
+      if (scroll.endReached === true) page.endReached = true;
       snapshot.state = mergeReadPage(current, page, limits);
-      if (scroll.endReached === true && !snapshot.state.stopped) {
-        snapshot.state = { ...snapshot.state, endReached: true };
-        return;
-      }
     }
     if (snapshot.state && !snapshot.state.stopped && Date.now() >= deadline) {
       snapshot.state = { ...snapshot.state, stopped: 'page_budget' };
@@ -982,32 +987,39 @@ export class DesktopControlManager {
     const characters = Array.from(text);
     const maxChars = input.maxChars ?? defaultTextChars;
     const page = characters.slice(offset, offset + maxChars).join('');
-    const total = snapshot.textTotalChars ?? characters.length;
-    const complete = total <= characters.length;
+    // 正文总量由 helper 给出；收集子文本而无法确认时为 null，这时只能声明未知。
+    const total = snapshot.textTotalChars === undefined ? characters.length : snapshot.textTotalChars;
+    const complete = total !== null && total <= characters.length;
+    const unknown = total === null;
     const base: DesktopReadResult = {
       sourceType: 'semantic', snapshotId: snapshot.id, capturedAt: snapshot.capturedAt, dataVersion: snapshot.dataVersion,
       mode: 'text', headers: null, rows: [], rowsRead: 0, rowsTotal: 0, visibleRange: null, expectedTotal: null,
-      endReached: null, completeness: complete ? 'complete' : 'partial',
-      ...(complete ? {} : { truncatedReason: 'byte_budget' }), pagesRead: 1, offset, rowsReturned: 0,
+      endReached: null, completeness: complete ? 'complete' : unknown ? 'unknown' : 'partial',
+      ...(complete || unknown ? {} : { truncatedReason: 'byte_budget' }), pagesRead: 1, offset, rowsReturned: 0,
       text: page, textTotalChars: total,
       nextCursor: offset + maxChars < characters.length ? encodeCursor(snapshot.id, offset + maxChars) : null,
       deduped: false, ambiguousIdentity: false, redactions: [...snapshot.redactions],
     };
     const query = input.query?.trim();
     if (!query) return base;
-    const needle = query.toLocaleLowerCase();
-    const haystack = text.toLocaleLowerCase();
-    const all = [...haystack.matchAll(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))];
-    const matchOffset = 0;
-    const matches = all.slice(matchOffset, matchOffset + 20).map(match => ({
-      offset: Array.from(text.slice(0, match.index)).length,
-      length: Array.from(match[0]).length,
-      snippet: text.slice(Math.max(0, match.index - 40), match.index + match[0].length + 40),
-    }));
+    // 用不改变字符串长度的忽略大小写匹配：转小写会改变部分字符的长度，匹配偏移会对不上正文。
+    const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'giu');
+    const matchOffset = input.matchOffset ?? 0;
+    const matches: Array<{ offset: number; length: number; snippet: string }> = [];
+    let count = 0;
+    for (const match of text.matchAll(pattern)) {
+      // 这一页收集够了也要数完，matchCount 必须是完整命中数。
+      if (count++ < matchOffset || matches.length >= matchPageLimit) continue;
+      matches.push({
+        offset: Array.from(text.slice(0, match.index)).length,
+        length: Array.from(match[0]).length,
+        snippet: text.slice(Math.max(0, match.index - 40), match.index + match[0].length + 40),
+      });
+    }
+    const next = matchOffset + matches.length;
     return {
-      ...base,
-      matches, matchCount: all.length,
-      nextMatchOffset: matchOffset + matches.length < all.length ? matchOffset + matches.length : null,
+      ...base, matches, matchCount: count,
+      nextMatchOffset: next < count ? next : null,
     };
   }
 
@@ -1036,7 +1048,7 @@ export class DesktopControlManager {
             if (snapshot.mode !== input.mode) throw desktopError('invalid_request', '续读模式与快照不一致');
             const offset = input.cursor ? decodeCursor(input.cursor, snapshot.id) : input.offset ?? 0;
             if (snapshot.mode === 'text') return this.textResult(snapshot, input, offset);
-            if (input.allowPaginate === true && offset >= snapshot.state!.rows.length && snapshot.state!.endReached === false &&
+            if (input.allowPaginate === true && offset >= snapshot.state!.rows.length && snapshot.state!.endReached !== true &&
                 !snapshot.state!.stopped) {
               await this.paginate(scope, context, binding, snapshot, readLimits, deadline);
             }
@@ -1056,7 +1068,7 @@ export class DesktopControlManager {
           };
           if (input.mode === 'text') {
             snapshot.text = page.text ?? '';
-            snapshot.textTotalChars = page.textTotalChars ?? snapshot.text.length;
+            snapshot.textTotalChars = page.textTotalChars === undefined ? snapshot.text.length : page.textTotalChars;
             this.rememberSnapshot(context, snapshot);
             return this.textResult(snapshot, input, 0);
           }

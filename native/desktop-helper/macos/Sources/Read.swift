@@ -40,15 +40,39 @@ private func rowIdentity(_ element: AXUIElement) -> Any {
     return String(identifier.prefix(256))
 }
 
-private func paged(rows: [[String: Any]], total: Int, truncated: Bool, headers: Any, redactions: Set<String>,
-                   visible: Bool) -> [String: Any] {
-    var result: [String: Any] = [
-        "headers": headers, "rows": rows, "expectedTotal": total, "endReached": !truncated, "visibleRange": NSNull(),
-        "pageKey": "0-\(max(total - 1, 0))", "completeness": truncated ? "partial" : "complete",
+/// 应用常给每一行配同一个标识（如 "row"）：重复的标识不是可靠身份，这时整页都不带行标识。
+private func uniqueIdentities(_ rows: [[String: Any]]) -> [[String: Any]] {
+    let ids = rows.compactMap { $0["id"] as? String }
+    guard Set(ids).count != ids.count else { return rows }
+    return rows.map { row in
+        var copy = row
+        copy["id"] = NSNull()
+        return copy
+    }
+}
+
+/// 页键只用来发现「翻页后内容没有变化」：由行数与首末行的显示值算出，不含任何位置信息。
+private func contentKey(_ rows: [[String: Any]]) -> Any {
+    let values = { (row: [String: Any]) in (row["values"] as? [String] ?? []).joined(separator: "\u{1F}") }
+    guard let first = rows.first, let last = rows.last else { return NSNull() }
+    return "\(rows.count):\(fnv1a(values(first))):\(fnv1a(values(last)))"
+}
+
+/// 一行或一个条目。不带绝对行号：辅助功能给不出「这是全部数据里的第几条」，页内位置不能冒充。
+private func entry(_ identity: Any, _ values: [String]) -> [String: Any] {
+    return ["id": identity, "index": NSNull(), "values": values]
+}
+
+/// 读取范围：辅助功能只暴露当前可访问的条目，应用没有声明总量时，总数与末尾都无法确认。
+/// 这里不把可访问条目数当作总量；宿主据此返回 unknown，不会把可见部分说成全量。
+/// truncated 表示还有可访问条目没放进本次结果，这时末尾明确未到达。
+private func paged(rows: [[String: Any]], headers: Any, truncated: Bool, redactions: Set<String>) -> [String: Any] {
+    return [
+        "headers": headers, "rows": rows, "expectedTotal": NSNull(), "visibleRange": NSNull(),
+        "endReached": truncated ? (false as Any) : NSNull(), "pageKey": contentKey(rows),
+        "completeness": truncated ? "partial" : "unknown",
         "truncatedReason": truncated ? "node_limit" : NSNull(), "redactions": Array(redactions).sorted(),
     ]
-    if visible { result["visibleRange"] = ["start": 0, "end": rows.count] }
-    return result
 }
 
 // ---------- 表格、列表、树 ----------
@@ -65,47 +89,36 @@ private func readTable(_ table: AXUIElement, maxRows: Int) -> [String: Any] {
     }
     let source = (axAttribute(table, kAXRowsAttribute) as? [AXUIElement]) ??
         axChildren(table).filter { axString($0, kAXRoleAttribute) == "AXRow" }
-    var rows: [[String: Any]] = []
-    for (index, row) in source.prefix(maxRows).enumerated() {
-        rows.append(["id": rowIdentity(row), "index": index,
-                     "values": axChildren(row).map { clipped(displayText($0, redactions: &redactions)) }])
+    let rows = source.prefix(maxRows).map { item in
+        entry(rowIdentity(item), axChildren(item).map { clipped(displayText($0, redactions: &redactions)) })
     }
-    return paged(rows: rows, total: source.count, truncated: source.count > maxRows, headers: headers,
-                 redactions: redactions, visible: true)
+    return paged(rows: uniqueIdentities(rows), headers: headers, truncated: source.count > maxRows, redactions: redactions)
 }
 
 private func readList(_ list: AXUIElement, maxRows: Int) -> [String: Any] {
     var redactions = Set<String>()
     let items = axChildren(list)
-    var rows: [[String: Any]] = []
-    for (index, item) in items.prefix(maxRows).enumerated() {
-        rows.append(["id": rowIdentity(item), "index": index, "values": [clipped(displayText(item, redactions: &redactions))]])
-    }
-    return paged(rows: rows, total: items.count, truncated: items.count > maxRows, headers: NSNull(),
-                 redactions: redactions, visible: true)
+    let rows = items.prefix(maxRows).map { entry(rowIdentity($0), [clipped(displayText($0, redactions: &redactions))]) }
+    return paged(rows: uniqueIdentities(rows), headers: NSNull(), truncated: items.count > maxRows, redactions: redactions)
 }
 
 private func readTree(_ outline: AXUIElement, maxRows: Int) -> [String: Any] {
     var redactions = Set<String>()
     var rows: [[String: Any]] = []
-    // 树形条目带层级路径；折叠的分组按应用实际暴露的层级展开，总数与末尾无法从大纲本身确认。
+    // 树形条目带层级路径；折叠的分组按应用实际暴露的层级展开。
     func walk(_ element: AXUIElement, _ prefix: String, _ depth: Int) -> Void {
         guard depth <= 64 else { return }
         for child in axChildren(element) {
             if rows.count >= maxRows { return }
             let text = clipped(ownText(child, redactions: &redactions))
             let path = prefix.isEmpty ? text : prefix + "/" + text
-            rows.append(["id": NSNull(), "index": rows.count, "values": [path]])
+            rows.append(entry(NSNull(), [path]))
             walk(child, path, depth + 1)
         }
     }
     walk(outline, "", 0)
-    let truncated = rows.count >= maxRows
-    return [
-        "headers": NSNull(), "rows": rows, "visibleRange": NSNull(), "expectedTotal": NSNull(), "endReached": !truncated,
-        "pageKey": NSNull(), "completeness": truncated ? "partial" : "complete",
-        "truncatedReason": truncated ? "node_limit" : NSNull(), "redactions": Array(redactions).sorted(),
-    ]
+    // 折叠的分组不会出现在大纲里：总数与末尾都无法从大纲本身确认。
+    return paged(rows: rows, headers: NSNull(), truncated: rows.count >= maxRows, redactions: redactions)
 }
 
 // ---------- 文本 ----------
@@ -113,11 +126,14 @@ private func readTree(_ outline: AXUIElement, maxRows: Int) -> [String: Any] {
 private func readText(_ root: AXUIElement) -> [String: Any] {
     var redactions = Set<String>()
     var text = ""
+    // 控件自身的值就是它的完整内容；按子文本收集时，屏幕外的内容未必已经暴露，总量无法确认。
+    var collected = false
     if axString(root, kAXRoleAttribute) == "AXSecureTextField" {
         redactions.insert("secure_value")
     } else if let value = axString(root, kAXValueAttribute), !value.isEmpty {
         text = value
     } else {
+        collected = true
         // 没有直接正文时，按显示顺序收集子文本。
         var parts: [String] = []
         var queue = axChildren(root)
@@ -137,10 +153,13 @@ private func readText(_ root: AXUIElement) -> [String: Any] {
     }
     let total = text.count
     let partial = total > textLimit
+    var textTotal: Any = total
+    if collected { textTotal = NSNull() }
     return [
         "headers": NSNull(), "rows": [] as [[String: Any]], "visibleRange": NSNull(), "expectedTotal": NSNull(),
-        "endReached": NSNull(), "pageKey": NSNull(), "text": String(text.prefix(textLimit)), "textTotalChars": total,
-        "completeness": partial ? "partial" : "complete", "truncatedReason": partial ? "byte_limit" : NSNull(),
+        "endReached": NSNull(), "pageKey": NSNull(), "text": String(text.prefix(textLimit)), "textTotalChars": textTotal,
+        "completeness": partial ? "partial" : (collected ? "unknown" : "complete"),
+        "truncatedReason": partial ? "byte_limit" : NSNull(),
         "redactions": Array(redactions).sorted(),
     ]
 }

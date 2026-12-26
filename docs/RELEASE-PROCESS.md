@@ -83,13 +83,13 @@
 
 macOS 最低版本集中定义在 `release-compatibility.json`（当前 15.0）。继续只发布 Windows x64 与 macOS ARM64，不生成 Intel 或通用 `darwin` 更新项。
 
-电脑操作原生 helper（`electron/dist/desktop-helper/<platform>-<arch>/`）随 `build:main` 一并构建，经 `extraResources` 放入 `Resources/desktop-helper`（不进入 asar），并附版本、协议、平台、架构与 SHA256 清单。该能力默认关闭：构建 Runner 缺少 Swift 或 Cargo 工具链时，只让安装包内的这项能力显示为不可用，不阻塞候选构建。核验实际候选包内的 helper：
+电脑操作原生 helper（`electron/dist/desktop-helper/<platform>-<arch>/`）随 `build:main` 一并构建，经 `extraResources` 放入 `Resources/desktop-helper`（不进入 asar），并附版本、协议、平台、架构与 SHA256 清单。构建 Runner 缺少 Swift 或 Cargo 工具链时构建步骤本身不失败，只让安装包内的这项能力显示为不可用；但 macOS 与 Windows 的候选包在已有的 package-verify 阶段会被 `scripts/verify-package.mjs` 拦下：候选包内缺少 helper，或清单、版本、协议、架构、SHA256 任一不符，整包不放行。其他平台不打包 helper，也不检查。手动核验实际候选包内的 helper（含真实进程握手）：
 
 ```bash
 npm run verify:computer-use-assets -- --resources "<候选包的 Resources 目录>"
 ```
 
-候选工作流目前没有把 helper 的构建与核验列为强制门禁；是否在发版链启用 `CREAONE_REQUIRE_DESKTOP_HELPER=1` 属于治理决策，见 `docs/COMPUTER-USE.md`。
+构建步骤是否改为严格模式（`CREAONE_REQUIRE_DESKTOP_HELPER=1`，需要改候选工作流的构建步骤）仍是治理决策，见 `docs/COMPUTER-USE.md`；现有工作流没有为此新增步骤。
 
 同一 SHA 已有成功、未过期的候选 artifact 时，自动发布直接复用它。候选期中途失败后只能重跑失败/未完成作业；成功的平台构建、安装验收和签名输入会由 GitHub attempt 复用。新 SHA 必须重新构建，不能混用旧包。
 
