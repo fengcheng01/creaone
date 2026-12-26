@@ -440,7 +440,9 @@ export class DesktopControlManager {
         context.base = undefined;
         context.reads.clear();
         this.frames.releaseSession(context.sessionId);
-        this.setPhase(context, 'idle', 'not_bound');
+        // 保留用户接管原因，避免停机屏障释放租约时把 user_took_over 覆盖为 not_bound。
+        const nextBlocking = context.blocking === 'user_took_over' ? 'user_took_over' : 'not_bound';
+        this.setPhase(context, 'idle', nextBlocking);
       }
       return;
     }

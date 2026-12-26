@@ -209,12 +209,15 @@ async function main() {
   assert.equal(approvals.length, 1, '首次绑定必须弹出强确认卡');
   assert.equal(approvals[0].allowSession, false);
   assert.equal(JSON.stringify(observation).includes('secret-value'), false, '密码框明文不得出现');
-  const byName = name => observation.elements.find(element => element.name === name);
-  const secure = byName('密码');
-  const table = byName('明细');
-  const autoSave = byName('自动保存');
-  const save = byName('保存');
-  const body = byName('正文');
+  const byRoleAndName = (elements, roles, name) => {
+    const allowed = Array.isArray(roles) ? roles : [roles];
+    return elements.find(element => element.name === name && allowed.includes(element.role));
+  };
+  const secure = byRoleAndName(observation.elements, 'secure_text_field', '密码');
+  const table = byRoleAndName(observation.elements, ['table', 'data_grid', 'scroll_area'], '明细');
+  const autoSave = byRoleAndName(observation.elements, ['checkbox', 'switch'], '自动保存');
+  const save = byRoleAndName(observation.elements, 'button', '保存');
+  const body = byRoleAndName(observation.elements, ['textarea', 'text_field', 'scroll_area'], '正文');
   assert.equal(secure?.role, 'secure_text_field');
   assert.equal(secure.redacted, 'secure_value');
   assert.deepEqual(secure.actions, []);
@@ -241,7 +244,7 @@ async function main() {
     const toggled = await act('动作：勾选自动保存 window/act', { actionId: 'win-toggle', kind: 'click', elementId: autoSave.elementId, purpose: '勾选自动保存' });
     assert.ok(['verified', 'dispatched'].includes(toggled.receipts[0].state));
   }
-  const title = latest.elements.find(element => element.name === '标题');
+  const title = byRoleAndName(latest.elements, ['text_field', 'textarea'], '标题');
   if (title) {
     const typed = await act('动作：写入标题 window/act', { actionId: 'win-title', kind: 'set_value', elementId: title.elementId, value: '年度总结', purpose: '填写标题' });
     assert.equal(typed.receipts[0].state, 'verified');
@@ -274,7 +277,7 @@ async function main() {
   if (permissions.inputObservation === true) {
     const driveObs = await step('申请 drive 模式强确认绑定', () =>
       manager.observe(scope, { targetRef: winRef.targetRef, scope: { mode: 'drive', capabilities: ['read', 'act', 'coordinate', 'vision'] } }));
-    const driveSecure = driveObs.elements.find(element => element.name === '密码');
+    const driveSecure = byRoleAndName(driveObs.elements, 'secure_text_field', '密码');
     if (driveSecure?.box) {
       await assert.rejects(
         manager.act(scope, {
@@ -289,7 +292,7 @@ async function main() {
         error => error.desktopCode === 'sensitive_target',
       );
     }
-    const driveToggle = driveObs.elements.find(element => element.name === '自动保存');
+    const driveToggle = byRoleAndName(driveObs.elements, ['checkbox', 'switch'], '自动保存');
     assert.ok(driveToggle?.box, 'drive 测试必须找到自动保存复选框坐标');
     const beforeChecked = driveToggle.checked;
     const clickedDrive = await step('drive 点击复选框 window/act', () =>
@@ -306,7 +309,7 @@ async function main() {
     assert.ok(['verified', 'dispatched'].includes(clickedDrive.receipts[0].state),
       `Windows drive click_point 必须实际派发，实际 ${clickedDrive.receipts[0].state}`);
     const afterDriveObs = clickedDrive.observation ?? await manager.observe(scope, { windowBindingId: driveObs.windowBindingId });
-    const afterDriveToggle = afterDriveObs.elements.find(element => element.name === '自动保存');
+    const afterDriveToggle = byRoleAndName(afterDriveObs.elements, ['checkbox', 'switch'], '自动保存');
     assert.notEqual(afterDriveToggle?.checked, beforeChecked, 'Windows drive 点击必须真实翻转复选框状态');
 
     const driveTab = await step('drive 按键 Tab window/act', () =>

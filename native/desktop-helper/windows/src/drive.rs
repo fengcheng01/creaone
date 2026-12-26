@@ -9,9 +9,11 @@ use crate::capture::{collect_secure_rects, window_scale};
 use crate::{emit, err, now_ms, str_of, Ctx, RpcError, Win, INVALID_REQUEST};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEINPUT,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
@@ -21,12 +23,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, GetSystemMetrics, SetForegroundWindow,
-    SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
-    MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    BringWindowToTop, CallNextHookEx, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
+
+#[derive(Clone, Copy)]
+enum GuardEvent {
+    EmergencyStop,
+    UserInput,
+}
 
 fn self_magic() -> usize {
     0x4352_4541_0000_0000usize ^ (std::process::id() as usize)
@@ -39,8 +47,10 @@ static DRIVE_ABORTED: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LAST_ESCAPE_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_MOUSE: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+static LAST_SELF_MOUSE: OnceLock<Mutex<Option<(i32, i32, i64)>>> = OnceLock::new();
 static HELD_KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
 static HELD_LEFT_BUTTON: AtomicBool = AtomicBool::new(false);
+static EVENT_TX: OnceLock<Mutex<Option<Sender<GuardEvent>>>> = OnceLock::new();
 
 fn held_keys() -> &'static Mutex<Vec<u16>> {
     HELD_KEYS.get_or_init(|| Mutex::new(Vec::new()))
@@ -48,6 +58,23 @@ fn held_keys() -> &'static Mutex<Vec<u16>> {
 
 fn last_mouse() -> &'static Mutex<Option<(i32, i32)>> {
     LAST_MOUSE.get_or_init(|| Mutex::new(None))
+}
+
+fn last_self_mouse() -> &'static Mutex<Option<(i32, i32, i64)>> {
+    LAST_SELF_MOUSE.get_or_init(|| Mutex::new(None))
+}
+
+fn event_tx() -> &'static Mutex<Option<Sender<GuardEvent>>> {
+    EVENT_TX.get_or_init(|| Mutex::new(None))
+}
+
+/// 仅通过非阻塞 channel 投递守卫事件，绝不在低级钩子回调内调用 SendInput 或抢占 stdout 锁。
+fn post_guard_event(event: GuardEvent) {
+    if let Ok(guard) = event_tx().try_lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(event);
+        }
+    }
 }
 
 unsafe extern "system" fn keyboard_hook(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -64,19 +91,16 @@ unsafe extern "system" fn keyboard_hook(ncode: i32, wparam: WPARAM, lparam: LPAR
                         LAST_ESCAPE_MS.store(0, Ordering::SeqCst);
                         DRIVE_ABORTED.store(true, Ordering::SeqCst);
                         DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                        release_held_input();
-                        emit(json!({ "type": "emergency_stop" }));
+                        post_guard_event(GuardEvent::EmergencyStop);
                     } else if DRIVE_ACTIVE.load(Ordering::SeqCst) {
                         DRIVE_ABORTED.store(true, Ordering::SeqCst);
                         DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                        release_held_input();
-                        emit(json!({ "type": "user_input" }));
+                        post_guard_event(GuardEvent::UserInput);
                     }
                 } else if DRIVE_ACTIVE.load(Ordering::SeqCst) {
                     DRIVE_ABORTED.store(true, Ordering::SeqCst);
                     DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                    release_held_input();
-                    emit(json!({ "type": "user_input" }));
+                    post_guard_event(GuardEvent::UserInput);
                 }
             }
         }
@@ -88,21 +112,38 @@ unsafe extern "system" fn mouse_hook(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     if ncode >= 0 {
         let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let is_self = (ms.flags & LLMHF_INJECTED) != 0 && ms.dwExtraInfo == self_magic();
-        if !is_self {
-            let msg = wparam.0 as u32;
+        let msg = wparam.0 as u32;
+        if is_self {
+            if msg == WM_MOUSEMOVE {
+                if let Ok(mut guard) = last_mouse().try_lock() {
+                    *guard = Some((ms.pt.x, ms.pt.y));
+                }
+            }
+        } else {
             let active = DRIVE_ACTIVE.load(Ordering::SeqCst);
             if msg == WM_MOUSEMOVE {
-                if let Ok(mut guard) = last_mouse().lock() {
+                // 抑制 300ms 内落在最近注入坐标 16px 范围内的系统/远程桌面光标同步回显。
+                let now = now_ms();
+                let self_echo = last_self_mouse()
+                    .try_lock()
+                    .ok()
+                    .and_then(|guard| *guard)
+                    .is_some_and(|(sx, sy, ts)| {
+                        now - ts <= 300 && (f64::from(ms.pt.x - sx).hypot(f64::from(ms.pt.y - sy)) <= 16.0)
+                    });
+                if self_echo {
+                    if let Ok(mut guard) = last_mouse().try_lock() {
+                        *guard = Some((ms.pt.x, ms.pt.y));
+                    }
+                } else if let Ok(mut guard) = last_mouse().try_lock() {
                     if active {
                         if let Some((px, py)) = *guard {
-                            let dx = f64::from(ms.pt.x - px);
-                            let dy = f64::from(ms.pt.y - py);
-                            if (dx * dx + dy * dy).sqrt() > 12.0 {
+                            let dist = f64::from(ms.pt.x - px).hypot(f64::from(ms.pt.y - py));
+                            if dist > 16.0 {
                                 DRIVE_ABORTED.store(true, Ordering::SeqCst);
                                 DRIVE_ACTIVE.store(false, Ordering::SeqCst);
                                 drop(guard);
-                                release_held_input();
-                                emit(json!({ "type": "user_input" }));
+                                post_guard_event(GuardEvent::UserInput);
                                 return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
                             }
                         } else {
@@ -115,15 +156,14 @@ unsafe extern "system" fn mouse_hook(ncode: i32, wparam: WPARAM, lparam: LPARAM)
             } else if active && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
                 DRIVE_ABORTED.store(true, Ordering::SeqCst);
                 DRIVE_ACTIVE.store(false, Ordering::SeqCst);
-                release_held_input();
-                emit(json!({ "type": "user_input" }));
+                post_guard_event(GuardEvent::UserInput);
             }
         }
     }
     unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
 }
 
-/// 启动低级键鼠输入守卫线程；失败时如实返回 false。
+/// 启动低级键鼠输入守卫线程与异步事件派发线程；失败时如实返回 false。
 pub(crate) fn ensure_input_guard() -> bool {
     if GUARD_ACTIVE.load(Ordering::SeqCst) {
         return true;
@@ -131,10 +171,26 @@ pub(crate) fn ensure_input_guard() -> bool {
     if GUARD_STARTED.swap(true, Ordering::SeqCst) {
         return GUARD_ACTIVE.load(Ordering::SeqCst);
     }
+    // 异步派发线程：在钩子回调之外安全释放本组件持有输入并向 stdout 输出事件。
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<GuardEvent>();
+    if let Ok(mut guard) = event_tx().lock() {
+        *guard = Some(ev_tx);
+    }
+    std::thread::spawn(move || {
+        while let Ok(event) = ev_rx.recv() {
+            release_held_input();
+            match event {
+                GuardEvent::EmergencyStop => emit(json!({ "type": "emergency_stop" })),
+                GuardEvent::UserInput => emit(json!({ "type": "user_input" })),
+            }
+        }
+    });
+
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     std::thread::spawn(move || unsafe {
-        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0);
-        let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0);
+        let hmod: Option<HINSTANCE> = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hmod, 0);
+        let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hmod, 0);
         let (kb_hook, ms_hook) = match (kb, ms) {
             (Ok(k), Ok(m)) => (k, m),
             (kb_res, ms_res) => {
@@ -191,6 +247,9 @@ fn send_key_input(vk: u16, key_up: bool) -> u32 {
 }
 
 fn send_mouse_abs(screen_x: i32, screen_y: i32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> u32 {
+    if let Ok(mut guard) = last_self_mouse().lock() {
+        *guard = Some((screen_x, screen_y, now_ms()));
+    }
     let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
@@ -253,6 +312,10 @@ fn ensure_foreground(win: &Win) -> bool {
             return true;
         }
         let _ = SetForegroundWindow(win.hwnd);
+        if GetForegroundWindow() != win.hwnd {
+            let _ = BringWindowToTop(win.hwnd);
+            let _ = SetForegroundWindow(win.hwnd);
+        }
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if GetForegroundWindow() == win.hwnd {

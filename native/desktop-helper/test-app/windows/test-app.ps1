@@ -1,4 +1,4 @@
-# Windows 隔离验收测试应用（零外部依赖 PowerShell WinForms），与 macOS DesktopTest.app 对齐：
+﻿# Windows 隔离验收测试应用（零外部依赖 PowerShell WinForms），与 macOS DesktopTest.app 对齐：
 # 包含：标题文本框、自动保存复选框、保存按钮、状态标签、密码框（secret-value）、
 # 明细表格（表头 编号/金额/备注，3 行含前导零/小数/空值/重复行）与正文多行文本框。
 
@@ -15,7 +15,7 @@ $form.TopMost = $false
 
 # 标题
 $titleLabel = New-Object System.Windows.Forms.Label
-$titleLabel.Text = '标题'
+$titleLabel.Text = '标题：'
 $titleLabel.Location = New-Object System.Drawing.Point(16, 16)
 $titleLabel.AutoSize = $true
 $form.Controls.Add($titleLabel)
@@ -30,7 +30,7 @@ $form.Controls.Add($titleBox)
 
 # 密码框（敏感控件）
 $pwdLabel = New-Object System.Windows.Forms.Label
-$pwdLabel.Text = '密码'
+$pwdLabel.Text = '密码：'
 $pwdLabel.Location = New-Object System.Drawing.Point(16, 50)
 $pwdLabel.AutoSize = $true
 $form.Controls.Add($pwdLabel)

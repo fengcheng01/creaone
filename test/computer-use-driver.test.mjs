@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { NativeHelperDriver } from '../src/integrations/computer-use/native-helper-driver.ts';
 import { COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
 
-const helper = new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url).pathname;
+const helper = fileURLToPath(new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url));
 
 function driver(t, args = [], options = {}) {
   const events = [];

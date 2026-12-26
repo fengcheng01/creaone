@@ -4,12 +4,13 @@ import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
 import { helperEnvironment, locateDesktopHelper } from '../src/integrations/computer-use/helper-assets.ts';
 import { createDesktopHost } from '../electron/desktop-host.ts';
 
 const platform = process.platform === 'win32' ? 'win32' : 'darwin';
-const fakeHelper = new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url).pathname;
+const fakeHelper = fileURLToPath(new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url));
 
 /** 在临时目录里按安装包布局放一个 helper：清单 + 可执行文件。 */
 function assets(t, { binary = Buffer.from('#!/bin/sh\nexit 0\n'), manifest = {}, mode = 0o755, name = 'creaone-desktop-helper' } = {}) {

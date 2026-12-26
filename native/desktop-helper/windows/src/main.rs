@@ -52,8 +52,8 @@ const UNSUPPORTED: i32 = 4004;
 const UIA_TIMEOUT: HRESULT = HRESULT(0x8013_1505u32 as i32);
 /// 观察单次调用的时间预算：超过后停止并如实标注为能力受限。
 const OBSERVE_BUDGET: Duration = Duration::from_secs(6);
-/** 正文上限：超出部分按「部分」如实标注，宿主再按 maxChars 分页读取。 */
-const TEXT_LIMIT: usize = 200_000;
+/** 正文 UTF-8 字节预算上限：超出部分按「部分」如实标注，宿主再按 maxChars 分页读取。 */
+const TEXT_BYTE_LIMIT: usize = 256 * 1024;
 
 /// 可以经 Invoke 或 SelectionItem 执行点击的角色。
 const CLICKABLE: &[&str] = &[
@@ -807,22 +807,56 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     }))
 }
 
-/// 行或条目的显示文本：自身的值优先，没有时合并子控件的文本。
-fn item_texts(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, redactions: &mut Vec<&'static str>) -> Vec<String> {
-    let own = |desc: &Desc| desc.value.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| desc.name.clone());
-    let cells = children(walker, element, 256);
-    if cells.is_empty() {
-        return vec![clip(&own(&describe(element)), 8192).0];
+/// 按完整字符边界按 UTF-8 字节预算截断，返回 (截断文本, 是否截断)。
+fn clip_utf8(source: &str, max_bytes: usize) -> (String, bool) {
+    if source.len() <= max_bytes {
+        return (source.to_string(), false);
     }
-    let mut values = Vec::new();
-    for cell in cells {
-        let desc = describe(&cell);
-        if desc.role == "secure_text_field" {
-            mark(redactions, "secure_value");
+    let mut end = 0usize;
+    for (index, ch) in source.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
         }
-        values.push(clip(&own(&desc), 8192).0);
+        end = next;
     }
-    values
+    (source[..end].to_string(), true)
+}
+
+/// 单个单元格取值：密码框标记脱敏并返回空串；支持 ValuePattern（Some）时保留空串/前导零/小数，
+/// 绝不把空单元格误回退为控件名称；仅不支持 ValuePattern（None）时回退 name。
+fn cell_text(desc: &Desc, redactions: &mut Vec<&'static str>) -> String {
+    if desc.role == "secure_text_field" {
+        mark(redactions, "secure_value");
+        return String::new();
+    }
+    let raw = match &desc.value {
+        Some(value) => value.as_str(),
+        None => desc.name.as_str(),
+    };
+    clip(raw, 8192).0
+}
+
+/// 判断节点是否为 WinForms DataGridView 等暴露为 Custom/Group/Pane 的表格行容器。
+fn is_custom_table_row(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement) -> bool {
+    let ct = control_of(element);
+    if matches!(ct, HEADER | HEADER_ITEM | 50014) {
+        return false;
+    }
+    let sub = children(walker, element, 64);
+    sub.iter().any(|cell| matches!(control_of(cell), DATA_ITEM | 50004 | 50020 | 50025))
+}
+
+/// 行或条目的显示文本：跳过行头列（HEADER_ITEM），逐列读取单元格文本。
+fn item_texts(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, redactions: &mut Vec<&'static str>) -> Vec<String> {
+    let cells: Vec<IUIAutomationElement> = children(walker, element, 256)
+        .into_iter()
+        .filter(|cell| control_of(cell) != HEADER_ITEM)
+        .collect();
+    if cells.is_empty() {
+        return vec![cell_text(&describe(element), redactions)];
+    }
+    cells.into_iter().map(|cell| cell_text(&describe(&cell), redactions)).collect()
 }
 
 fn row_json(values: Vec<String>) -> Value {
@@ -951,39 +985,109 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         "table" | "list" => {
             let mut headers: Vec<String> = Vec::new();
             if mode == "table" {
-                // 表头只取应用声明的标题项；没有表头时返回 null。
+                // 优先取 HEADER_ITEM 列标题，避免把 WinForms Header 容器名（如 "Top Row"）混入表头。
+                let mut header_items: Vec<String> = Vec::new();
+                let mut header_groups: Vec<String> = Vec::new();
                 find(walker, &container, 5, 400, |element, _| {
-                    if matches!(control_of(element), HEADER | HEADER_ITEM) {
+                    let ct = control_of(element);
+                    if ct == HEADER_ITEM {
                         let name = describe(element).name;
                         if !name.is_empty() {
-                            headers.push(clip(&name, 4096).0);
+                            header_items.push(clip(&name, 4096).0);
+                        }
+                    } else if ct == HEADER {
+                        let name = describe(element).name;
+                        if !name.is_empty() {
+                            header_groups.push(clip(&name, 4096).0);
                         }
                     }
                     false
                 });
+                headers = if !header_items.is_empty() { header_items } else { header_groups };
             }
-            let items: Vec<IUIAutomationElement> = children(walker, &container, max_rows + 1)
-                .into_iter()
-                .filter(|row| mode == "list" || matches!(control_of(row), LIST_ITEM | TREE_ITEM | DATA_ITEM))
-                .collect();
-            let rows: Vec<Value> = items
-                .iter()
-                .take(max_rows)
-                .map(|row| row_json(item_texts(walker, row, &mut redactions)))
-                .collect();
-            let rows_read = rows.len();
-            // 总量与末尾只采信 UI Automation 明确给出的依据，不把当前可访问的条目数当作数据总量。
-            // 表格优先用网格声明的行数；没有网格时看滚动条：不能滚动说明内容已全部可见，在中间说明后面还有。
-            let grid_rows = if mode == "table" {
-                unsafe { container.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId) }
-                    .ok()
-                    .and_then(|grid| unsafe { grid.CurrentRowCount() }.ok())
-                    .filter(|count| *count >= 0)
-                    .map(|count| count as usize)
+            let grid_pattern = if mode == "table" {
+                unsafe { container.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId) }.ok()
             } else {
                 None
             };
-            let limit_hit = items.len() > max_rows;
+            let grid_rows = grid_pattern
+                .as_ref()
+                .and_then(|grid| unsafe { grid.CurrentRowCount() }.ok())
+                .filter(|count| *count >= 0)
+                .map(|count| count as usize);
+            let grid_cols = grid_pattern
+                .as_ref()
+                .and_then(|grid| unsafe { grid.CurrentColumnCount() }.ok())
+                .filter(|count| *count >= 0)
+                .map(|count| count as usize);
+
+            // 表格提取顺序：1) GridPattern::GetItem 逐单元格直读；2) 标准直接行控件；
+            // 3) WinForms DataGridView 等 Custom/Group 行容器；4) 容器下最多 3 层后代行。
+            let mut rows: Vec<Value> = Vec::new();
+            let mut limit_hit = false;
+            if mode == "table" {
+                if let (Some(grid), Some(rc), Some(cc)) = (&grid_pattern, grid_rows, grid_cols) {
+                    if rc > 0 && cc > 0 {
+                        let take_rows = rc.min(max_rows);
+                        let mut grid_ok = true;
+                        let mut extracted: Vec<Value> = Vec::with_capacity(take_rows);
+                        for r in 0..take_rows {
+                            let mut vals = Vec::with_capacity(cc);
+                            for c in 0..cc {
+                                match unsafe { grid.GetItem(r as i32, c as i32) } {
+                                    Ok(cell) if !cell.as_raw().is_null() => {
+                                        vals.push(cell_text(&describe(&cell), &mut redactions));
+                                    }
+                                    _ => {
+                                        grid_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !grid_ok {
+                                break;
+                            }
+                            extracted.push(row_json(vals));
+                        }
+                        if grid_ok {
+                            rows = extracted;
+                            limit_hit = rc > max_rows;
+                        }
+                    }
+                }
+            }
+
+            if rows.is_empty() {
+                let direct = children(walker, &container, max_rows + 64);
+                let mut items: Vec<IUIAutomationElement> = direct
+                    .iter()
+                    .filter(|row| mode == "list" || matches!(control_of(row), LIST_ITEM | TREE_ITEM | DATA_ITEM))
+                    .cloned()
+                    .collect();
+                if mode == "table" && items.is_empty() {
+                    items = direct
+                        .into_iter()
+                        .filter(|row| is_custom_table_row(walker, row))
+                        .collect();
+                }
+                if mode == "table" && items.is_empty() {
+                    find(walker, &container, 3, max_rows.saturating_mul(8).min(4000), |element, _| {
+                        if matches!(control_of(element), LIST_ITEM | DATA_ITEM) {
+                            items.push(element.clone());
+                        }
+                        false
+                    });
+                }
+                limit_hit = items.len() > max_rows;
+                rows = items
+                    .iter()
+                    .take(max_rows)
+                    .map(|row| row_json(item_texts(walker, row, &mut redactions)))
+                    .collect();
+            }
+
+            let rows_read = rows.len();
+            // 总量与末尾只采信 UI Automation 明确给出的依据，不把当前可访问的条目数当作数据总量。
             let (total, end, from_start) = match grid_rows {
                 Some(count) => (Some(count), Some(rows_read >= count), rows_read >= count),
                 None => match scroll_end(walker, &container) {
@@ -1028,18 +1132,30 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             finish_paged(&mut object, rows_read, None, None, false, rows_read >= 2000, page_key);
         }
         _ => {
-            let pattern = unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.map_err(com)?;
-            let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
-            let full = unsafe { range.GetText(-1) }.map_err(com)?.to_string();
+            if unsafe { container.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false) {
+                return Err(err(NOT_DISPATCHED, "sensitive_target"));
+            }
+            // 优先 TextPattern；WinForms/WPF TextBox 与 Win32 Edit 常仅支持 ValuePattern，回退读取。
+            // 两种模式都不可用时返回 UNSUPPORTED("no_pattern")，绝不误报为 NOT_DISPATCHED("target_changed")。
+            let full = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+                Ok(pattern) => {
+                    let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
+                    unsafe { range.GetText(-1) }.map_err(com)?.to_string()
+                }
+                Err(_) => match value_pattern(&container) {
+                    Some(pattern) => unsafe { pattern.CurrentValue() }.map_err(com)?.to_string(),
+                    None => return Err(err(UNSUPPORTED, "no_pattern")),
+                },
+            };
             let total = full.chars().count();
-            let partial = total > TEXT_LIMIT;
+            let (clipped, partial) = clip_utf8(&full, TEXT_BYTE_LIMIT);
             object.insert("headers".into(), Value::Null);
             object.insert("rows".into(), json!([]));
             object.insert("visibleRange".into(), Value::Null);
             object.insert("expectedTotal".into(), Value::Null);
             object.insert("endReached".into(), Value::Null);
             object.insert("pageKey".into(), Value::Null);
-            object.insert("text".into(), json!(full.chars().take(TEXT_LIMIT).collect::<String>()));
+            object.insert("text".into(), json!(clipped));
             object.insert("textTotalChars".into(), json!(total));
             object.insert("completeness".into(), json!(if partial { "partial" } else { "complete" }));
             object.insert("truncatedReason".into(), if partial { json!("byte_limit") } else { Value::Null });
@@ -1101,8 +1217,11 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     // 回执里的控件状态不带字段值，只用于核对动作是否生效。
     let scale = capture::window_scale(&win);
     let receipt = |state: &str| {
-        let after = if path.is_empty() { Value::Null } else { wire(&describe(&target), &path, false, 256, origin, scale, &mut Vec::new()) };
-        json!({ "state": state, "after": after })
+        if path.is_empty() {
+            json!({ "state": state })
+        } else {
+            json!({ "state": state, "after": wire(&describe(&target), &path, false, 256, origin, scale, &mut Vec::new()) })
+        }
     };
     match kind {
         "click" | "toggle" => {
@@ -1269,7 +1388,7 @@ fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         return Err(err(NOT_DISPATCHED, "target_changed"));
     }
     let scope = scope.unwrap_or_else(|| root.clone());
-    // 收集容器里的条目；没有可靠条目结构时不猜测滚动量，直接返回不支持。
+    // 收集容器里的条目；没有标准条目时兼容 WinForms DataGridView 的 Custom 行容器。
     let mut items: Vec<IUIAutomationElement> = Vec::new();
     find(walker, &scope, 16, 3000, |element, _| {
         if matches!(control_of(element), LIST_ITEM | TREE_ITEM | DATA_ITEM) {
@@ -1277,6 +1396,12 @@ fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         }
         false
     });
+    if items.is_empty() {
+        items = children(walker, &scope, 3000)
+            .into_iter()
+            .filter(|row| is_custom_table_row(walker, row))
+            .collect();
+    }
     if items.is_empty() {
         return Ok(unsupported);
     }

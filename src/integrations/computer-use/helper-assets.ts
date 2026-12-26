@@ -82,8 +82,8 @@ export function locateDesktopHelper(options: {
     const stats = lstatSync(command);
     // 不接受符号链接：可执行文件必须是安装包内经过摘要核验的普通文件。
     if (!stats.isFile()) return { reason: 'helper_unavailable', detail: '电脑操作 helper 不是普通文件', manifest };
-    // 类 Unix 系统上没有任何可执行位时无法启动，如实报告而不是等到 spawn 失败。
-    if (platform !== 'win32' && !(stats.mode & 0o111)) {
+    // 类 Unix 系统上没有任何可执行位时无法启动；Windows NTFS 无 POSIX 可执行位，跨平台测试亦跳过。
+    if (process.platform !== 'win32' && platform !== 'win32' && !(stats.mode & 0o111)) {
       return { reason: 'helper_unavailable', detail: '电脑操作 helper 没有可执行权限', manifest };
     }
     size = stats.size;
