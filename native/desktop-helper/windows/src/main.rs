@@ -1,0 +1,1280 @@
+//! 电脑操作原生 helper（Windows）：经 stdio 按行传输 JSON-RPC，只实现白名单内的语义读取与后台动作。
+//! 设计参考 Freefall（MIT License, Copyright (c) 2026 Freefall contributors）的边界划分，本文件为独立实现。
+//! 协议见 src/integrations/computer-use/protocol.ts。
+//!
+//! 安全边界：
+//! - 不提供通用命令执行、不读写文件、不联网；只访问宿主明确指定的窗口与控件；
+//! - 不截图：窗口捕获尚未实现，视觉能力如实上报为不支持；
+//! - 密码框的值在源头就不回传；输入类字段的值只在宿主要求时读取；
+//! - 只支持后台语义操作（background）：不注入键鼠，drive 模式一律不派发。
+
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::{BSTR, Error as ComError, HRESULT, Interface, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationScrollItemPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, CUIAutomation, ToggleState_Off, ToggleState_On, UIA_InvokePatternId,
+    UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+};
+
+const HELPER_VERSION: &str = "0.1.0";
+const PROTOCOL_VERSION: i64 = 1;
+const INVALID_REQUEST: i32 = -32602;
+const METHOD_NOT_FOUND: i32 = -32601;
+const NOT_DISPATCHED: i32 = 4001;
+const UNKNOWN_OUTCOME: i32 = 4002;
+const PERMISSION_MISSING: i32 = 4003;
+const UNSUPPORTED: i32 = 4004;
+/// UIA_E_TIMEOUT：请求已交给目标应用但没有得到答复，结果无法确认。
+const UIA_TIMEOUT: HRESULT = HRESULT(0x8013_1505u32 as i32);
+/// 观察单次调用的时间预算：超过后停止并如实标注为能力受限。
+const OBSERVE_BUDGET: Duration = Duration::from_secs(6);
+/** 正文上限：超出部分按「部分」如实标注，宿主再按 maxChars 分页读取。 */
+const TEXT_LIMIT: usize = 200_000;
+
+/// 可以经 Invoke 或 SelectionItem 执行点击的角色。
+const CLICKABLE: &[&str] = &[
+    "button", "checkbox", "radio", "tab", "link", "menu_item", "row", "tree_item", "cell", "toolbar_item_toggle",
+];
+/// 输入类字段：默认不回传值，宿主显式要求时才读取。
+const FIELD_ROLES: &[&str] = &["text_field", "textarea", "search_field", "combobox", "date_field", "spinner"];
+// UI Automation 控件类型（UIA_*ControlTypeId）。
+const BUTTON: i32 = 50000;
+const LIST_ITEM: i32 = 50007;
+const LIST: i32 = 50008;
+const TREE: i32 = 50023;
+const TREE_ITEM: i32 = 50024;
+const DATA_GRID: i32 = 50028;
+const DATA_ITEM: i32 = 50029;
+const DOCUMENT: i32 = 50030;
+const HEADER: i32 = 50034;
+const HEADER_ITEM: i32 = 50035;
+const TABLE: i32 = 50036;
+
+struct RpcError(i32, String);
+
+fn err(code: i32, message: &str) -> RpcError {
+    RpcError(code, message.to_string())
+}
+
+/// UIA 调用失败：超时意味着结果未知，其余失败按「目标应用没有处理」对待。
+fn com(error: ComError) -> RpcError {
+    if error.code() == UIA_TIMEOUT {
+        err(UNKNOWN_OUTCOME, "uia_timeout")
+    } else {
+        err(NOT_DISPATCHED, "uia_rejected")
+    }
+}
+
+type R = Result<Value, RpcError>;
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+fn send(value: &Value) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+fn emit(params: Value) {
+    send(&json!({ "jsonrpc": "2.0", "method": "event", "params": params }));
+}
+
+/// 按字符数截断，返回是否发生了截断。
+fn clip(source: &str, max: usize) -> (String, bool) {
+    match source.char_indices().nth(max) {
+        Some((index, _)) => (source[..index].to_string(), true),
+        None => (source.to_string(), false),
+    }
+}
+
+/// ISO 8601 时间戳：不引入额外依赖，由系统时间拼出。
+fn timestamp() -> String {
+    let ms = now_ms();
+    let (year, month, day, hour, minute, second) = civil_from(ms.div_euclid(1000));
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z", ms.rem_euclid(1000))
+}
+
+/// Unix 秒转公历日期与时间（Howard Hinnant 的 days_from_civil 逆运算）。
+fn civil_from(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32, (time / 3600) as u32, (time % 3600 / 60) as u32, (time % 60) as u32)
+}
+
+// ---------- 参数 ----------
+
+fn int_of(map: &Map<String, Value>, key: &str, fallback: i64) -> i64 {
+    map.get(key).and_then(Value::as_i64).unwrap_or(fallback)
+}
+
+fn str_of<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str)
+}
+
+fn path_of(value: Option<&Value>) -> Option<Vec<u32>> {
+    let items = value?.as_array()?;
+    let mut path = Vec::new();
+    for item in items.iter().take(32) {
+        let index = u32::try_from(item.as_u64()?).ok()?;
+        if index > 4096 {
+            return None;
+        }
+        path.push(index);
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+// ---------- 进程与窗口 ----------
+
+struct Win {
+    hwnd: HWND,
+    pid: u32,
+    id: String,
+    epoch: i64,
+    title: String,
+    rect: RECT,
+    minimized: bool,
+    on_screen: bool,
+}
+
+/// 进程创建时间（Unix 秒）。同一 pid 被新进程复用时启动时间不同，旧窗口身份随之失效。
+fn start_time(pid: u32) -> Option<i64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        let read = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if !read {
+            return None;
+        }
+        let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        Some(i64::try_from(ticks / 10_000_000).ok()? - 11_644_473_600)
+    }
+}
+
+/// 可执行文件的完整路径；读不到时返回 None。
+fn image_path(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let read = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length).is_ok();
+        let _ = CloseHandle(handle);
+        if !read {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+/// 应用标识与显示名：可执行文件名（小写）与不带扩展名的文件名。读不到路径时退回 pid，保证标识非空。
+fn app_identity(pid: u32) -> (String, String) {
+    let name = image_path(pid)
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    if name.is_empty() {
+        return (format!("pid-{pid}"), format!("进程 {pid}"));
+    }
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem.to_string()).unwrap_or_else(|| name.clone());
+    (name.to_lowercase(), stem)
+}
+
+fn class_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut buffer = [0u16; 256];
+        let length = GetClassNameW(hwnd, &mut buffer);
+        String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+    }
+}
+
+fn window_title(hwnd: HWND) -> String {
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut buffer);
+        String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
+    }
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    unsafe {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let _ = GetWindowRect(hwnd, &mut rect);
+        rect
+    }
+}
+
+fn fnv1a(source: &str) -> i64 {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in source.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    i64::from(hash & 0x7fff_ffff)
+}
+
+fn on_screen(hwnd: HWND, rect: RECT, minimized: bool) -> bool {
+    if minimized || rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    unsafe {
+        // 窗口所在显示器不存在（例如已断开的显示器）时 MonitorFromWindow 返回空句柄。
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if monitor.is_invalid() {
+            return false;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+    }
+}
+
+/// 被系统合成器隐藏的窗口（虚拟桌面之外的窗口等）不可授权。
+fn cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut value = 0u32;
+        let read = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut value as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        read.is_err() || value != 0
+    }
+}
+
+unsafe extern "system" fn collect_handle(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
+    // SAFETY: 回调只在 EnumWindows 调用期间同步执行，state 指向调用方栈上的句柄列表。
+    unsafe { &mut *(state.0 as *mut Vec<HWND>) }.push(hwnd);
+    true.into()
+}
+
+/// 枚举当前桌面会话的顶层窗口并按进程筛选；不列出工具窗口、被系统隐藏的窗口与本进程自己的窗口。
+fn windows_of(pid: Option<u32>) -> Vec<Win> {
+    let mut handles: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect_handle), LPARAM(&mut handles as *mut Vec<HWND> as isize));
+    }
+    handles
+        .into_iter()
+        .filter(|hwnd| !hwnd.0.is_null() && unsafe { IsWindow(Some(*hwnd)) }.as_bool())
+        .filter_map(|hwnd| {
+            let mut owner = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+            if owner == 0 || owner == std::process::id() || pid.is_some_and(|wanted| wanted != owner) {
+                return None;
+            }
+            let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            let tool = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            if !visible || tool || cloaked(hwnd) {
+                return None;
+            }
+            let rect = window_rect(hwnd);
+            let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+            let start = start_time(owner);
+            Some(Win {
+                hwnd,
+                pid: owner,
+                id: (hwnd.0 as isize).to_string(),
+                // 窗口代次：由类名、进程与启动时间计算。窗口号被新窗口复用时代次不同。
+                epoch: fnv1a(&format!("{}|{owner}|{}", class_name(hwnd), start.unwrap_or(0))),
+                title: window_title(hwnd),
+                rect,
+                minimized,
+                on_screen: on_screen(hwnd, rect, minimized),
+            })
+        })
+        .collect()
+}
+
+fn window_identity(win: &Win) -> Value {
+    let (app_id, app_name) = app_identity(win.pid);
+    json!({
+        "pid": win.pid,
+        "processStartTime": start_time(win.pid),
+        "appId": app_id,
+        "nativeWindowId": win.id,
+        "windowEpoch": win.epoch,
+        "title": clip(&win.title, 1024).0,
+        "appName": clip(&app_name, 256).0,
+    })
+}
+
+fn window_closed_event(identity: &Map<String, Value>) -> Value {
+    json!({
+        "type": "window_closed",
+        "window": {
+            "pid": int_of(identity, "pid", 0),
+            "appId": str_of(identity, "appId").unwrap_or(""),
+            "nativeWindowId": str_of(identity, "nativeWindowId").unwrap_or(""),
+            "windowEpoch": int_of(identity, "windowEpoch", 0),
+        },
+    })
+}
+
+/// 找到身份对应的当前真实窗口；进程或窗口代次变化按未发出处理，找不到时上报 window_closed。
+fn resolve(identity: &Map<String, Value>) -> Result<Win, RpcError> {
+    let pid = u32::try_from(int_of(identity, "pid", 0)).map_err(|_| err(INVALID_REQUEST, "invalid_window"))?;
+    let wanted = str_of(identity, "nativeWindowId").ok_or_else(|| err(INVALID_REQUEST, "invalid_window"))?.to_string();
+    if let Some(expected) = identity.get("processStartTime").and_then(Value::as_i64) {
+        if start_time(pid).is_some_and(|start| start != expected) {
+            return Err(err(NOT_DISPATCHED, "process_changed"));
+        }
+    }
+    let found = windows_of(Some(pid)).into_iter().find(|win| win.id == wanted);
+    let Some(found) = found else {
+        emit(window_closed_event(identity));
+        return Err(err(NOT_DISPATCHED, "window_not_found"));
+    };
+    let epoch = int_of(identity, "windowEpoch", -1);
+    if epoch >= 0 && epoch != found.epoch {
+        return Err(err(NOT_DISPATCHED, "window_changed"));
+    }
+    Ok(found)
+}
+
+// ---------- UI Automation ----------
+
+struct Ctx {
+    automation: Option<IUIAutomation>,
+    walker: Option<IUIAutomationTreeWalker>,
+    idle_exit_ms: Arc<AtomicI64>,
+    last_message_ms: Arc<AtomicI64>,
+}
+
+impl Ctx {
+    /// 首次使用时初始化 COM 与 UI Automation；失败只让语义能力不可用，不影响协议本身。
+    fn uia(&mut self) -> Result<(&IUIAutomation, &IUIAutomationTreeWalker), RpcError> {
+        if self.automation.is_none() {
+            let unavailable = |_| err(PERMISSION_MISSING, "uia_unavailable");
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None::<&windows::core::IUnknown>, CLSCTX_INPROC_SERVER).map_err(unavailable)?;
+                let walker = automation.ControlViewWalker().map_err(unavailable)?;
+                self.automation = Some(automation);
+                self.walker = Some(walker);
+            }
+        }
+        let automation = self.automation.as_ref().expect("automation initialized");
+        let walker = self.walker.as_ref().expect("walker initialized");
+        Ok((automation, walker))
+    }
+}
+
+fn first_child(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    unsafe { walker.GetFirstChildElement(element) }.ok().filter(|child| !child.as_raw().is_null())
+}
+
+fn next_sibling(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    unsafe { walker.GetNextSiblingElement(element) }.ok().filter(|sibling| !sibling.as_raw().is_null())
+}
+
+/// 按控件视图列出直接子控件，最多 limit 个。
+fn children(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, limit: usize) -> Vec<IUIAutomationElement> {
+    let mut result = Vec::new();
+    let mut cursor = first_child(walker, element);
+    while let Some(child) = cursor {
+        if result.len() >= limit {
+            break;
+        }
+        cursor = next_sibling(walker, &child);
+        result.push(child);
+    }
+    result
+}
+
+/// 沿子索引路径定位控件；窗口本身不是路径的一部分，第一层子控件的路径是 [i]。
+fn navigate(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement, path: &[u32]) -> Option<IUIAutomationElement> {
+    let mut current = root.clone();
+    for index in path {
+        let mut cursor = first_child(walker, &current);
+        for _ in 0..*index {
+            cursor = cursor.and_then(|sibling| next_sibling(walker, &sibling));
+        }
+        current = cursor?;
+    }
+    Some(current)
+}
+
+/// 广度优先遍历（带路径），回调返回 true 表示找到并停止；遍历范围由深度与节点数上限约束。
+fn find(
+    walker: &IUIAutomationTreeWalker,
+    root: &IUIAutomationElement,
+    max_depth: usize,
+    max_nodes: usize,
+    mut visit: impl FnMut(&IUIAutomationElement, &[u32]) -> bool,
+) -> Option<(IUIAutomationElement, Vec<u32>)> {
+    let mut queue: Vec<(IUIAutomationElement, Vec<u32>)> =
+        children(walker, root, max_nodes).into_iter().map(|child| (child, Vec::new())).collect();
+    // 第一层的路径是它在窗口下的子索引。
+    for (index, (_, path)) in queue.iter_mut().enumerate() {
+        path.push(index as u32);
+    }
+    let mut cursor = 0;
+    while cursor < queue.len() && cursor < max_nodes {
+        let (element, path) = queue[cursor].clone();
+        cursor += 1;
+        if visit(&element, &path) {
+            return Some((element, path));
+        }
+        if path.len() < max_depth {
+            let base = path.clone();
+            let room = max_nodes.saturating_sub(queue.len());
+            for (index, child) in children(walker, &element, room).into_iter().enumerate() {
+                let mut child_path = base.clone();
+                child_path.push(index as u32);
+                queue.push((child, child_path));
+            }
+        }
+    }
+    None
+}
+
+fn control_of(element: &IUIAutomationElement) -> i32 {
+    unsafe { element.CurrentControlType() }.map(|value| value.0).unwrap_or(50025)
+}
+
+/// 把 UI Automation 控件类型映射到跨平台统一角色；密码框一律是安全输入框。
+fn map_role(control: i32, secure: bool, class: &str) -> &'static str {
+    if secure {
+        return "secure_text_field";
+    }
+    match control {
+        BUTTON => "button",                        // Button
+        50001 => "date_field",                    // Calendar
+        50002 => "checkbox",                      // CheckBox
+        50003 => "combobox",                      // ComboBox
+        50004 => "text_field",                    // Edit
+        50005 => "link",                          // Hyperlink
+        50006 => "image",                         // Image
+        LIST_ITEM => "row",                       // ListItem
+        LIST => "list",                           // List
+        50009 | 50010 => "menu_bar",              // Menu, MenuBar
+        50011 => "menu_item",                     // MenuItem
+        50012 => "progress_bar",                  // ProgressBar
+        50013 => "radio",                         // RadioButton
+        50014 => "scroll_bar",                    // ScrollBar
+        50015 => "slider",                        // Slider
+        50016 => "spinner",                       // Spinner
+        50017 | 50022 | 50026 | 50027 => "group", // StatusBar, ToolTip, Group, Pane
+        50018 => "tab_group",                     // Tab
+        50019 => "tab",                           // TabItem
+        50020 => "static_text",                   // Text
+        50021 => "toolbar",                       // ToolBar
+        TREE => "tree",                           // Tree
+        TREE_ITEM => "tree_item",                 // TreeItem
+        50025 => "generic",                       // Custom
+        DATA_GRID => "table",                     // DataGrid
+        DATA_ITEM => "cell",                      // DataItem
+        DOCUMENT => "scroll_area",                // Document
+        50031 => "splitter",                      // SplitButton
+        50032 if class == "#32770" => "dialog",
+        50032 | 50033 => "window",                // Window
+        HEADER | HEADER_ITEM => "column_header",
+        TABLE => "table",                         // Table
+        _ => "generic",
+    }
+}
+
+/// 控件此刻的完整描述：每个属性只向目标应用读取一次。
+struct Desc {
+    role: &'static str,
+    name: String,
+    value: Option<String>,
+    checked: Option<&'static str>,
+    enabled: bool,
+    offscreen: bool,
+    rect: Option<RECT>,
+    invoke: bool,
+    selectable: bool,
+    scrollable: bool,
+    focusable: bool,
+    writable: bool,
+    text: bool,
+}
+
+fn value_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationValuePattern> {
+    unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok()
+}
+
+fn describe(element: &IUIAutomationElement) -> Desc {
+    let flag = |read: windows::core::Result<windows::core::BOOL>| read.map(|value| value.as_bool());
+    let secure = flag(unsafe { element.CurrentIsPassword() }).unwrap_or(false);
+    let class = unsafe { element.CurrentClassName() }.map(|value| value.to_string()).unwrap_or_default();
+    let role = map_role(control_of(element), secure, &class);
+    // 密码框的值在源头就不读取。
+    let value = if secure {
+        None
+    } else {
+        value_pattern(element).and_then(|pattern| unsafe { pattern.CurrentValue() }.ok()).map(|value| value.to_string())
+    };
+    let toggle = unsafe { element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }.ok();
+    let checked = toggle.as_ref().and_then(|pattern| unsafe { pattern.CurrentToggleState() }.ok()).map(|state| {
+        if state == ToggleState_On {
+            "checked"
+        } else if state == ToggleState_Off {
+            "unchecked"
+        } else {
+            "mixed"
+        }
+    });
+    Desc {
+        role,
+        name: unsafe { element.CurrentName() }.map(|value| value.to_string()).unwrap_or_default(),
+        value,
+        checked,
+        enabled: flag(unsafe { element.CurrentIsEnabled() }).unwrap_or(true),
+        offscreen: flag(unsafe { element.CurrentIsOffscreen() }).unwrap_or(false),
+        rect: unsafe { element.CurrentBoundingRectangle() }.ok().filter(|rect| rect.right > rect.left && rect.bottom > rect.top),
+        invoke: unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.is_ok(),
+        selectable: unsafe { element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }.is_ok(),
+        scrollable: unsafe { element.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }.is_ok(),
+        focusable: flag(unsafe { element.CurrentIsKeyboardFocusable() }).unwrap_or(false),
+        writable: value_pattern(element).is_some_and(|pattern| {
+            flag(unsafe { pattern.CurrentIsReadOnly() }).map(|read_only| !read_only).unwrap_or(false)
+        }),
+        text: unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.is_ok(),
+    }
+}
+
+/// 控件声明的可执行动作：只来自应用真实支持的模式，密码框不声明任何动作。
+fn actions(desc: &Desc) -> Vec<&'static str> {
+    if desc.role == "secure_text_field" {
+        return Vec::new();
+    }
+    let mut actions = Vec::new();
+    if CLICKABLE.contains(&desc.role) && (desc.invoke || desc.selectable) {
+        actions.push("click");
+    }
+    if desc.checked.is_some() {
+        actions.push("toggle");
+    }
+    if FIELD_ROLES.contains(&desc.role) && desc.writable {
+        actions.push("set_value");
+    }
+    if desc.role == "combobox" {
+        actions.push("select");
+    }
+    if desc.scrollable {
+        actions.push("scroll");
+    }
+    if desc.focusable {
+        actions.push("focus");
+    }
+    actions
+}
+
+fn mark(redactions: &mut Vec<&'static str>, kind: &'static str) {
+    if !redactions.contains(&kind) {
+        redactions.push(kind);
+    }
+}
+
+/// 由控件描述生成线元素：应用值策略、长度上限，并在窗口坐标系里给出位置。
+fn wire(desc: &Desc, path: &[u32], include_values: bool, max_chars: usize, origin: (i32, i32), redactions: &mut Vec<&'static str>) -> Value {
+    let mut object = Map::new();
+    object.insert("path".into(), json!(path));
+    object.insert("role".into(), json!(desc.role));
+    let (name, name_cut) = clip(&desc.name, max_chars);
+    if !name.is_empty() {
+        object.insert("name".into(), json!(name));
+    }
+    let mut redacted: Option<&'static str> = name_cut.then_some("long_text");
+    if desc.role == "secure_text_field" {
+        object.insert("secure".into(), json!(true));
+        redacted = Some("secure_value");
+    } else if FIELD_ROLES.contains(&desc.role) && !include_values {
+        if desc.value.as_deref().is_some_and(|value| !value.is_empty()) {
+            redacted = Some("field_value");
+        }
+    } else if let Some(value) = desc.value.as_deref().filter(|value| !value.is_empty()) {
+        let (value, cut) = clip(value, max_chars);
+        object.insert("value".into(), json!(value));
+        if cut {
+            redacted = Some("long_text");
+        }
+    }
+    if let Some(kind) = redacted {
+        object.insert("redacted".into(), json!(kind));
+        mark(redactions, kind);
+    }
+    if let Some(checked) = desc.checked {
+        object.insert("checked".into(), json!(checked));
+    }
+    object.insert("enabled".into(), json!(desc.enabled));
+    if desc.offscreen {
+        object.insert("offscreen".into(), json!(true));
+    }
+    if let Some(rect) = desc.rect {
+        object.insert(
+            "box".into(),
+            json!({
+                "x": rect.left - origin.0,
+                "y": rect.top - origin.1,
+                "width": rect.right - rect.left,
+                "height": rect.bottom - rect.top,
+            }),
+        );
+    }
+    object.insert("actions".into(), json!(actions(desc)));
+    Value::Object(object)
+}
+
+fn window_root(ctx: &mut Ctx, win: &Win) -> Result<(IUIAutomationElement, RECT), RpcError> {
+    let (automation, _) = ctx.uia()?;
+    let element = unsafe { automation.ElementFromHandle(win.hwnd) }.map_err(com)?;
+    Ok((element, win.rect))
+}
+
+// ---------- 方法 ----------
+
+fn permissions_value(ctx: &mut Ctx) -> Value {
+    // 辅助功能以「UI Automation 能否创建」为准；本版本没有窗口捕获，也不监听输入，两项如实为未知。
+    json!({ "accessibility": ctx.uia().is_ok(), "screenRecording": null, "inputObservation": null })
+}
+
+fn targets(ctx: &mut Ctx) -> R {
+    ctx.uia()?;
+    let mut apps: Vec<Value> = Vec::new();
+    let mut index: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut truncated = false;
+    for win in windows_of(None) {
+        let entry = match index.get(&win.pid) {
+            Some(position) => *position,
+            None => {
+                if apps.len() >= 128 {
+                    truncated = true;
+                    break;
+                }
+                let (app_id, app_name) = app_identity(win.pid);
+                index.insert(win.pid, apps.len());
+                apps.push(json!({
+                    "pid": win.pid,
+                    "processStartTime": start_time(win.pid),
+                    "appId": app_id,
+                    "appName": clip(&app_name, 256).0,
+                    "windows": [],
+                }));
+                apps.len() - 1
+            }
+        };
+        let Some(windows) = apps[entry].get_mut("windows").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        windows.push(json!({
+            "nativeWindowId": win.id,
+            "windowEpoch": win.epoch,
+            "title": clip(&win.title, 1024).0,
+            "minimized": win.minimized,
+            "onScreen": win.on_screen,
+        }));
+    }
+    Ok(json!({ "targets": apps, "truncated": truncated }))
+}
+
+/// 派发前核对窗口身份：同一进程、同一窗口、同一代次，且没有被最小化或移出屏幕。
+fn verify(params: &Map<String, Value>) -> R {
+    let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
+    match resolve(identity) {
+        Ok(win) if win.minimized => Ok(json!({ "ok": false, "reason": "minimized" })),
+        Ok(win) if !win.on_screen => Ok(json!({ "ok": false, "reason": "off_screen" })),
+        Ok(win) => Ok(json!({ "ok": true, "window": window_identity(&win) })),
+        Err(RpcError(NOT_DISPATCHED, message)) => Ok(json!({ "ok": false, "reason": match message.as_str() {
+            "process_changed" => "process_changed",
+            "window_changed" => "window_changed",
+            _ => "not_found",
+        } })),
+        Err(error) => Err(error),
+    }
+}
+
+fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
+    let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
+    let win = resolve(identity)?;
+    let (root, rect) = window_root(ctx, &win)?;
+    let (_, walker) = ctx.uia()?;
+    let limits = params.get("limits").and_then(Value::as_object);
+    let limit = |key: &str, fallback: i64, max: i64| {
+        limits.map(|limits| int_of(limits, key, fallback)).unwrap_or(fallback).clamp(1, max) as usize
+    };
+    let max_depth = limit("maxDepth", 24, 64);
+    let max_nodes = limit("maxNodes", 600, 2000);
+    let max_chars = limit("maxStringChars", 256, 8192);
+    let include_values = params.get("includeValues").and_then(Value::as_bool).unwrap_or(false);
+    let origin = (rect.left, rect.top);
+    let mut redactions: Vec<&'static str> = Vec::new();
+    let mut elements: Vec<Value> = Vec::new();
+    let mut truncated: Option<&'static str> = None;
+    let started = Instant::now();
+
+    if let Some(path) = path_of(params.get("focus").and_then(|focus| focus.get("path"))) {
+        // 定点回读：只返回该控件及其直接子控件，供宿主在派发前核对目标此刻的状态。
+        if let Some(element) = navigate(walker, &root, &path) {
+            let desc = describe(&element);
+            elements.push(wire(&desc, &path, include_values, max_chars, origin, &mut redactions));
+            for (index, child) in children(walker, &element, max_nodes).into_iter().enumerate() {
+                let mut child_path = path.clone();
+                child_path.push(index as u32);
+                let desc = describe(&child);
+                elements.push(wire(&desc, &child_path, include_values, max_chars, origin, &mut redactions));
+            }
+        }
+    } else {
+        // 广度优先：先看到窗口上的主要容器，再逐层深入；达到任一上限即停止并如实标注。
+        let mut queue: Vec<(IUIAutomationElement, Vec<u32>)> = children(walker, &root, max_nodes).into_iter().enumerate().map(|(index, child)| (child, vec![index as u32])).collect();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (element, path) = queue[cursor].clone();
+            cursor += 1;
+            if elements.len() >= max_nodes {
+                truncated.get_or_insert("node_limit");
+                break;
+            }
+            if path.len() > max_depth {
+                truncated.get_or_insert("depth_limit");
+                continue;
+            }
+            if started.elapsed() > OBSERVE_BUDGET {
+                truncated.get_or_insert("capability");
+                break;
+            }
+            let desc = describe(&element);
+            elements.push(wire(&desc, &path, include_values, max_chars, origin, &mut redactions));
+            if path.len() < max_depth {
+                let room = max_nodes.saturating_mul(8).saturating_sub(queue.len());
+                for (index, child) in children(walker, &element, room).into_iter().enumerate() {
+                    let mut child_path = path.clone();
+                    child_path.push(index as u32);
+                    queue.push((child, child_path));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "capturedAt": timestamp(),
+        "dataVersion": null,
+        "window": window_identity(&win),
+        "completeness": if truncated.is_none() { "complete" } else { "partial" },
+        "truncatedReason": truncated,
+        "redactions": redactions,
+        "elements": elements,
+    }))
+}
+
+/// 行或条目的显示文本：自身的值优先，没有时合并子控件的文本。
+fn item_texts(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, redactions: &mut Vec<&'static str>) -> Vec<String> {
+    let own = |desc: &Desc| desc.value.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| desc.name.clone());
+    let cells = children(walker, element, 256);
+    if cells.is_empty() {
+        return vec![clip(&own(&describe(element)), 8192).0];
+    }
+    let mut values = Vec::new();
+    for cell in cells {
+        let desc = describe(&cell);
+        if desc.role == "secure_text_field" {
+            mark(redactions, "secure_value");
+        }
+        values.push(clip(&own(&desc), 8192).0);
+    }
+    values
+}
+
+fn row_json(index: usize, values: Vec<String>) -> Value {
+    // 行标识只在应用提供可靠身份时才有意义：本版本一律为空，宿主不会把显示值相同的行合并。
+    json!({ "id": null, "index": index, "values": values })
+}
+
+/** 把一次读取的结果补全为协议形状：总数已知时如实报告范围与末尾，否则只说明是否触及上限。 */
+fn finish_paged(object: &mut Map<String, Value>, rows_read: usize, total: Option<usize>, limit_hit: bool, ranged: bool) {
+    object.insert(
+        "visibleRange".into(),
+        if ranged { json!({ "start": 0, "end": rows_read }) } else { Value::Null },
+    );
+    object.insert("expectedTotal".into(), total.map(|total| json!(total)).unwrap_or(Value::Null));
+    object.insert("endReached".into(), json!(!limit_hit));
+    object.insert("pageKey".into(), if ranged { json!(format!("0-{}", total.unwrap_or(0).saturating_sub(1))) } else { Value::Null });
+    object.insert("completeness".into(), json!(if limit_hit { "partial" } else { "complete" }));
+    object.insert("truncatedReason".into(), if limit_hit { json!("node_limit") } else { Value::Null });
+}
+
+fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
+    let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
+    let win = resolve(identity)?;
+    let (root, _) = window_root(ctx, &win)?;
+    let (_, walker) = ctx.uia()?;
+    let mode = str_of(params, "mode").unwrap_or("table");
+    let wanted: &[i32] = match mode {
+        "table" => &[DATA_GRID, TABLE],
+        "list" => &[LIST],
+        "tree" => &[TREE],
+        // 正文优先取文档控件；没有文档时取带文本模式的编辑框。
+        "text" => &[DOCUMENT, 50004],
+        _ => return Err(err(INVALID_REQUEST, "invalid_mode")),
+    };
+    let max_rows = params.get("limits").and_then(|limits| limits.get("maxRows")).and_then(Value::as_i64).unwrap_or(2000).clamp(1, 2000) as usize;
+    let requested = path_of(params.get("container").and_then(|container| container.get("path")));
+    let scope = requested.as_deref().and_then(|path| navigate(walker, &root, path));
+    // 指定的控件此刻不存在：旧观察已失效，不读取任何内容。
+    if requested.is_some() && scope.is_none() {
+        return Err(err(NOT_DISPATCHED, "target_changed"));
+    }
+    let scope = scope.unwrap_or_else(|| root.clone());
+    let is_container = |element: &IUIAutomationElement| {
+        wanted.contains(&control_of(element)) || (mode == "text" && describe(element).text)
+    };
+    // 指定的控件自己就是目标结构时直接读取，否则只在它的范围内查找。
+    let container = match is_container(&scope) {
+        true => Some(scope.clone()),
+        false => find(walker, &scope, 16, 2000, |element, _| is_container(element)).map(|(element, _)| element),
+    };
+    let Some(container) = container else {
+        return Err(err(UNSUPPORTED, "no_pattern"));
+    };
+
+    let mut redactions: Vec<&'static str> = Vec::new();
+    let mut object = Map::new();
+    object.insert("capturedAt".into(), json!(timestamp()));
+    object.insert("dataVersion".into(), Value::Null);
+    match mode {
+        "table" | "list" => {
+            let mut headers: Vec<String> = Vec::new();
+            if mode == "table" {
+                // 表头只取应用声明的标题项；没有表头时返回 null。
+                find(walker, &container, 5, 400, |element, _| {
+                    if matches!(control_of(element), HEADER | HEADER_ITEM) {
+                        let name = describe(element).name;
+                        if !name.is_empty() {
+                            headers.push(clip(&name, 4096).0);
+                        }
+                    }
+                    false
+                });
+            }
+            let items: Vec<IUIAutomationElement> = children(walker, &container, max_rows + 1)
+                .into_iter()
+                .filter(|row| mode == "list" || matches!(control_of(row), LIST_ITEM | TREE_ITEM | DATA_ITEM))
+                .collect();
+            let total = items.len();
+            let rows: Vec<Value> = items
+                .iter()
+                .take(max_rows)
+                .enumerate()
+                .map(|(index, row)| row_json(index, item_texts(walker, row, &mut redactions)))
+                .collect();
+            let rows_read = rows.len();
+            object.insert("headers".into(), if headers.is_empty() { Value::Null } else { json!(headers) });
+            object.insert("rows".into(), json!(rows));
+            finish_paged(&mut object, rows_read, Some(total), total > max_rows, true);
+        }
+        "tree" => {
+            // 树形条目带层级路径；总数与末尾无法从大纲本身确认，只说明是否触及上限。
+            fn walk(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, prefix: &str, depth: usize, rows: &mut Vec<Value>, redactions: &mut Vec<&'static str>) {
+                if depth > 64 {
+                    return;
+                }
+                for child in children(walker, element, 2000) {
+                    if rows.len() >= 2000 {
+                        return;
+                    }
+                    let desc = describe(&child);
+                    if desc.role == "secure_text_field" {
+                        mark(redactions, "secure_value");
+                    }
+                    let text = clip(&desc.value.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| desc.name.clone()), 8192).0;
+                    let path = if prefix.is_empty() { text } else { format!("{prefix}/{text}") };
+                    let index = rows.len();
+                    rows.push(row_json(index, vec![path.clone()]));
+                    walk(walker, &child, &path, depth + 1, rows, redactions);
+                }
+            }
+            let mut rows = Vec::new();
+            walk(walker, &container, "", 0, &mut rows, &mut redactions);
+            let rows_read = rows.len();
+            object.insert("headers".into(), Value::Null);
+            object.insert("rows".into(), json!(rows));
+            finish_paged(&mut object, rows_read, None, rows_read >= 2000, false);
+        }
+        _ => {
+            let pattern = unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.map_err(com)?;
+            let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
+            let full = unsafe { range.GetText(-1) }.map_err(com)?.to_string();
+            let total = full.chars().count();
+            let partial = total > TEXT_LIMIT;
+            object.insert("headers".into(), Value::Null);
+            object.insert("rows".into(), json!([]));
+            object.insert("visibleRange".into(), Value::Null);
+            object.insert("expectedTotal".into(), Value::Null);
+            object.insert("endReached".into(), Value::Null);
+            object.insert("pageKey".into(), Value::Null);
+            object.insert("text".into(), json!(full.chars().take(TEXT_LIMIT).collect::<String>()));
+            object.insert("textTotalChars".into(), json!(total));
+            object.insert("completeness".into(), json!(if partial { "partial" } else { "complete" }));
+            object.insert("truncatedReason".into(), if partial { json!("byte_limit") } else { Value::Null });
+        }
+    }
+    object.insert("redactions".into(), json!(redactions));
+    Ok(Value::Object(object))
+}
+
+// ---------- 动作与断言 ----------
+
+fn not_dispatched(reason: Option<&str>) -> Value {
+    json!({ "state": "not_dispatched", "reason": reason })
+}
+
+fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
+    let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
+    let win = resolve(identity)?;
+    let (root, rect) = window_root(ctx, &win)?;
+    let (_, walker) = ctx.uia()?;
+    let action = params.get("action").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_action"))?;
+    let kind = str_of(action, "kind").unwrap_or("");
+    let mode = str_of(params, "mode").unwrap_or("background");
+    let origin = (rect.left, rect.top);
+    let mut target = root.clone();
+    let mut path: Vec<u32> = Vec::new();
+    let mut role = "window";
+    if let Some(reference) = params.get("element").and_then(Value::as_object) {
+        path = path_of(reference.get("path")).ok_or_else(|| err(INVALID_REQUEST, "invalid_element"))?;
+        let Some(element) = navigate(walker, &root, &path) else {
+            return Ok(not_dispatched(Some("target_changed")));
+        };
+        let desc = describe(&element);
+        // 宿主给出的角色或名称与此刻的真实控件不一致：不派发，要求重新观察。
+        let mismatched = str_of(reference, "role").is_some_and(|expected| expected != desc.role)
+            || str_of(reference, "name").is_some_and(|expected| expected != desc.name);
+        if mismatched {
+            return Ok(not_dispatched(Some("target_changed")));
+        }
+        role = desc.role;
+        target = element;
+    }
+    if role == "secure_text_field" {
+        return Ok(not_dispatched(Some("sensitive_target")));
+    }
+    // 仅评估模式不执行；本版本不支持真实键鼠，drive 模式与按键、坐标点击一律不派发。
+    if mode == "dry-run" {
+        return Ok(not_dispatched(None));
+    }
+    if mode == "drive" || kind == "press" || kind == "click_point" {
+        return Ok(not_dispatched(Some("unsupported_action")));
+    }
+    if kind != "focus" && !describe(&target).enabled {
+        return Ok(not_dispatched(Some("not_enabled")));
+    }
+    // 回执里的控件状态不带字段值，只用于核对动作是否生效。
+    let receipt = |state: &str| {
+        let after = if path.is_empty() { Value::Null } else { wire(&describe(&target), &path, false, 256, origin, &mut Vec::new()) };
+        json!({ "state": state, "after": after })
+    };
+    match kind {
+        "click" | "toggle" => {
+            let before = describe(&target).checked.map(str::to_string);
+            let invoked = unsafe { target.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+                .ok()
+                .map(|pattern| unsafe { pattern.Invoke() });
+            match invoked {
+                Some(result) => result.map_err(com)?,
+                None => {
+                    // 没有点击动作的条目（列表项、标签页）改为选中，开关类控件切换状态。
+                    if let Ok(selection) = unsafe { target.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) } {
+                        unsafe { selection.Select() }.map_err(com)?;
+                    } else if let Ok(toggle) = unsafe { target.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) } {
+                        unsafe { toggle.Toggle() }.map_err(com)?;
+                    } else {
+                        return Ok(not_dispatched(Some("unsupported_action")));
+                    }
+                }
+            }
+            // 开关类控件可以用前后状态核对；普通按钮的效果无法从控件本身确认，只能交给重新观察。
+            let verified = before.is_some() && describe(&target).checked.map(str::to_string) != before;
+            Ok(receipt(if verified { "verified" } else { "dispatched" }))
+        }
+        "set_value" => {
+            let value = str_of(action, "value").ok_or_else(|| err(INVALID_REQUEST, "missing_value"))?;
+            let pattern = value_pattern(&target).ok_or_else(|| err(UNSUPPORTED, "value_unavailable"))?;
+            unsafe { pattern.SetValue(&BSTR::from(value)) }.map_err(com)?;
+            let read_back = unsafe { pattern.CurrentValue() }.map(|value| value.to_string()).unwrap_or_default();
+            Ok(receipt(if read_back == value { "verified" } else { "dispatched" }))
+        }
+        "select" => {
+            let option = str_of(action, "option").filter(|option| !option.is_empty()).ok_or_else(|| err(INVALID_REQUEST, "missing_option"))?;
+            // 在目标控件的三层子级里按名称找选项；找不到时直接写入值并读回核对。
+            let item = find(walker, &target, 3, 400, |element, _| {
+                unsafe { element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }.is_ok()
+                    && describe(element).name == option
+            });
+            if let Some((item, _)) = item {
+                let selection = unsafe { item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }.map_err(com)?;
+                unsafe { selection.Select() }.map_err(com)?;
+                return Ok(receipt("dispatched"));
+            }
+            let pattern = value_pattern(&target).ok_or_else(|| err(UNSUPPORTED, "option_not_found"))?;
+            unsafe { pattern.SetValue(&BSTR::from(option)) }.map_err(com)?;
+            let read_back = unsafe { pattern.CurrentValue() }.map(|value| value.to_string()).unwrap_or_default();
+            Ok(receipt(if read_back == option { "verified" } else { "dispatched" }))
+        }
+        "focus" => {
+            unsafe { target.SetFocus() }.map_err(com)?;
+            let focused = unsafe { target.CurrentHasKeyboardFocus() }.map(|value| value.as_bool()).unwrap_or(false);
+            Ok(receipt(if focused { "verified" } else { "dispatched" }))
+        }
+        "scroll" => {
+            // 把目标控件滚动到可见范围；不改变它的内容，也不触发点击。
+            let item = unsafe { target.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
+                .map_err(|_| err(UNSUPPORTED, "scroll_unavailable"))?;
+            unsafe { item.ScrollIntoView() }.map_err(com)?;
+            Ok(receipt("dispatched"))
+        }
+        _ => Ok(not_dispatched(Some("unsupported_action"))),
+    }
+}
+
+fn condition_holds(desc: &Desc, condition: &Map<String, Value>) -> bool {
+    if let Some(text) = str_of(condition, "textContains") {
+        if !format!("{}{}", desc.name, desc.value.as_deref().unwrap_or("")).contains(text) {
+            return false;
+        }
+    }
+    if let Some(expected) = str_of(condition, "valueEquals") {
+        if desc.value.as_deref() != Some(expected) {
+            return false;
+        }
+    }
+    if let Some(expected) = condition.get("enabled").and_then(Value::as_bool) {
+        if desc.enabled != expected {
+            return false;
+        }
+    }
+    if let Some(expected) = condition.get("checked").and_then(Value::as_bool) {
+        if (desc.checked == Some("checked")) != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn selector_matches(selector: Option<&Map<String, Value>>, desc: &Desc) -> bool {
+    let Some(selector) = selector else {
+        return true;
+    };
+    let role = str_of(selector, "role").map_or(true, |role| role == desc.role);
+    let name = str_of(selector, "name").map_or(true, |name| name == desc.name);
+    let contains = str_of(selector, "nameContains").map_or(true, |text| desc.name.contains(text));
+    let value = str_of(selector, "value").map_or(true, |value| desc.value.as_deref() == Some(value));
+    role && name && contains && value
+}
+
+fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
+    let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
+    let win = resolve(identity)?;
+    let (root, _) = window_root(ctx, &win)?;
+    let (_, walker) = ctx.uia()?;
+    let condition = params.get("condition").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_condition"))?;
+    let timeout = int_of(params, "timeoutMs", 3000).clamp(0, 5000);
+    let path = path_of(condition.get("path"));
+    let selector = condition.get("selector").and_then(Value::as_object);
+    let gone = condition.get("gone").and_then(Value::as_bool).unwrap_or(false);
+    let started = Instant::now();
+    loop {
+        let found = if let Some(path) = &path {
+            navigate(walker, &root, path).map(|element| (element, path.clone()))
+        } else if selector.is_some() {
+            find(walker, &root, 20, 2000, |element, _| selector_matches(selector, &describe(element)))
+        } else {
+            None
+        };
+        if gone {
+            if found.is_none() {
+                return Ok(json!({ "matched": true, "elapsedMs": elapsed_ms(started) }));
+            }
+        } else if let Some((element, element_path)) = &found {
+            let desc = describe(element);
+            if condition_holds(&desc, condition) {
+                let element = wire(&desc, element_path, true, 4096, (0, 0), &mut Vec::new());
+                return Ok(json!({ "matched": true, "elapsedMs": elapsed_ms(started), "element": element }));
+            }
+        }
+        if elapsed_ms(started) >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    // 超时不等于断言成立：由宿主让旧观察失效并要求重新观察。
+    Ok(json!({ "matched": false, "elapsedMs": elapsed_ms(started) }))
+}
+
+/// 翻页：把紧邻可见范围的下一个屏幕外条目滚动到可见，再报告是否到达末尾。
+fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
+    let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
+    let win = resolve(identity)?;
+    let (root, _) = window_root(ctx, &win)?;
+    let (_, walker) = ctx.uia()?;
+    let unsupported = json!({ "state": "not_dispatched", "reason": "unsupported_action", "pageKey": null, "endReached": null });
+    if !matches!(str_of(params, "direction").unwrap_or("down"), "down" | "up" | "left" | "right") {
+        return Ok(unsupported);
+    }
+    let forward = matches!(str_of(params, "direction").unwrap_or("down"), "down" | "right");
+    let requested = path_of(params.get("container").and_then(|container| container.get("path")));
+    let scope = requested.as_deref().and_then(|path| navigate(walker, &root, path));
+    if requested.is_some() && scope.is_none() {
+        return Err(err(NOT_DISPATCHED, "target_changed"));
+    }
+    let scope = scope.unwrap_or_else(|| root.clone());
+    // 收集容器里的条目；没有可靠条目结构时不猜测滚动量，直接返回不支持。
+    let mut items: Vec<IUIAutomationElement> = Vec::new();
+    find(walker, &scope, 16, 3000, |element, _| {
+        if matches!(control_of(element), LIST_ITEM | TREE_ITEM | DATA_ITEM) {
+            items.push(element.clone());
+        }
+        false
+    });
+    if items.is_empty() {
+        return Ok(unsupported);
+    }
+    let mut offscreen: Vec<usize> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if unsafe { item.CurrentIsOffscreen() }.map(|value| value.as_bool()).unwrap_or(false) {
+            offscreen.push(index);
+        }
+    }
+    if offscreen.is_empty() {
+        return Ok(json!({ "state": "dispatched", "reason": null, "pageKey": "end", "endReached": true }));
+    }
+    let target = if forward { offscreen[0] } else { *offscreen.last().expect("non-empty") };
+    let item = unsafe { items[target].GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
+        .map_err(|_| err(UNSUPPORTED, "scroll_unavailable"))?;
+    unsafe { item.ScrollIntoView() }.map_err(com)?;
+    Ok(json!({ "state": "dispatched", "reason": null, "pageKey": format!("item:{target}"), "endReached": offscreen.len() == 1 }))
+}
+
+// ---------- 请求分发 ----------
+
+fn handle(ctx: &mut Ctx, method: &str, params: &Value) -> R {
+    let map = params.as_object().cloned().unwrap_or_default();
+    match method {
+        "initialize" => {
+            ctx.idle_exit_ms.store(int_of(&map, "idleExitMs", 20_000).max(0), Ordering::SeqCst);
+            let arch = if cfg!(target_arch = "x86_64") { "x64" } else if cfg!(target_arch = "aarch64") { "arm64" } else { "unknown" };
+            let ready = ctx.uia().is_ok();
+            Ok(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "helperVersion": HELPER_VERSION,
+                "platform": "win32",
+                "arch": arch,
+                "pid": std::process::id(),
+                "permissions": {
+                    "accessibility": ready,
+                    "screenRecording": null,
+                    "inputObservation": null,
+                },
+                // 只支持后台语义操作，也没有窗口捕获：drive 模式与视觉能力如实上报为不支持。
+                "capabilities": { "modes": ["background"], "reads": ["table", "list", "tree", "text"], "vision": false, "inputGuard": false },
+            }))
+        }
+        "permissions/get" => Ok(permissions_value(ctx)),
+        "targets/list" => targets(ctx),
+        "window/verify" => verify(&map),
+        "window/observe" => observe(ctx, &map),
+        "window/read" => read(ctx, &map),
+        "window/act" => act(ctx, &map),
+        "window/wait" => wait(ctx, &map),
+        "window/scroll" => scroll(ctx, &map),
+        "window/capture" => Err(err(UNSUPPORTED, "capture_unsupported")),
+        "session/stop" => Ok(json!({ "released": true, "inFlight": 0 })),
+        "ping" => Ok(json!({ "pong": true, "inFlight": 0 })),
+        _ => Err(err(METHOD_NOT_FOUND, "method_not_found")),
+    }
+}
+
+fn main() {
+    let idle_exit_ms = Arc::new(AtomicI64::new(0));
+    let last_message_ms = Arc::new(AtomicI64::new(now_ms()));
+    // 空闲退出看门狗：宿主崩溃或断开后，helper 不会无限期驻留。
+    let watchdog_idle = Arc::clone(&idle_exit_ms);
+    let watchdog_last = Arc::clone(&last_message_ms);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let limit = watchdog_idle.load(Ordering::SeqCst);
+        if limit > 0 && now_ms() - watchdog_last.load(Ordering::SeqCst) > limit {
+            // 后台语义操作不持有任何输入状态：直接退出即可。
+            std::process::exit(0);
+        }
+    });
+    let mut ctx = Ctx { automation: None, walker: None, idle_exit_ms, last_message_ms };
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // stdin 关闭：宿主已退出或主动断开，正常结束。
+        if !matches!(reader.read_line(&mut line), Ok(count) if count > 0) {
+            break;
+        }
+        ctx.last_message_ms.store(now_ms(), Ordering::SeqCst);
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            continue;
+        }
+        // helper 不接收客户端通知：没有 id 的消息直接忽略。
+        let Some(id) = message.get("id") else {
+            continue;
+        };
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        match handle(&mut ctx, &method, &params) {
+            Ok(result) => send(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+            Err(RpcError(code, message)) => send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
+        }
+        if method == "session/stop" {
+            break;
+        }
+    }
+}
