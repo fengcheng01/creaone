@@ -12,6 +12,7 @@ import { cacheableStaticFileReadTools, classifyToolOutcome, isTempScriptInvocati
 import { extractReasoningTokens, TurnDiagnosticsMeter } from '../src/runtime/telemetry.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
+import { removePathWhenReleased } from '../src/platform/process.ts';
 import { buildSyntheticDocx } from './fixtures/office-fixture.mjs';
 
 test('自适应任务策略正确划分轻/标/复三档与办公 5 类子意图', () => {
@@ -134,6 +135,20 @@ function finishChunk(unified, inputTokens = 400, outputTokens = 80) {
     finishReason: { unified },
     usage: { inputTokens: { total: inputTokens }, outputTokens: { total: outputTokens, reasoning: 0 } },
   };
+}
+
+async function waitForPromiseWithTimeout(promise, milliseconds, message) {
+  let timer;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function setupAgent(t, model, permissionMode = 'full', scene = 'office', removeTurnTempDir) {
@@ -418,6 +433,7 @@ test('P2-3 run_shell 使用任务隔离临时目录并在轮次结束后自动�
 test('轮次终态不等待临时目录清理，下一轮可立即开始且关闭时仍等待清理完成', { timeout: 15_000 }, async t => {
   const cleanupStarted = Promise.withResolvers();
   const releaseCleanup = Promise.withResolvers();
+  t.after(() => releaseCleanup.resolve());
   const cleanedDirs = [];
   const model = new MockLanguageModelV3({
     doStream: [
@@ -439,7 +455,7 @@ test('轮次终态不等待临时目录清理，下一轮可立即开始且关�
     cleanedDirs.push(path);
     cleanupStarted.resolve(path);
     await releaseCleanup.promise;
-    rmSync(path, { recursive: true, force: true });
+    await removePathWhenReleased(path);
   });
   store.updateSession(session.id, { title: '固定标题' });
 
@@ -448,7 +464,7 @@ test('轮次终态不等待临时目录清理，下一轮可立即开始且关�
   const [first] = await firstDone;
   assert.equal(first.type, 'turn_completed');
   await cleanupStarted.promise;
-  await agent.waitForTurn(session.id);
+  await waitForPromiseWithTimeout(agent.waitForTurn(session.id), 1_000, '临时目录清理不得阻塞轮次完成');
   assert.equal(agent.isActive(session.id), false);
   assert.equal(cleanedDirs.length, 1);
   assert.equal(existsSync(cleanedDirs[0]), true, '测试场景应保持后台清理尚未完成');
@@ -457,7 +473,7 @@ test('轮次终态不等待临时目录清理，下一轮可立即开始且关�
   agent.start(session.id, { content: '立即开始下一轮' });
   const [second] = await secondDone;
   assert.equal(second.type, 'turn_completed');
-  await agent.waitForTurn(session.id);
+  await waitForPromiseWithTimeout(agent.waitForTurn(session.id), 1_000, '下一轮终态不得被旧清理阻塞');
 
   let closed = false;
   const closing = agent.close().then(() => {
@@ -466,7 +482,7 @@ test('轮次终态不等待临时目录清理，下一轮可立即开始且关�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(closed, false, '关闭必须等待后台临时目录清理完成');
   releaseCleanup.resolve();
-  await closing;
+  await waitForPromiseWithTimeout(closing, 5_000, '临时目录清理释放后关闭应及时完成');
   assert.equal(closed, true);
   assert.equal(existsSync(cleanedDirs[0]), false);
 });
