@@ -1074,6 +1074,7 @@ test('macOS 系统设置跳转严格限制固定枚举，非 darwin 或非法 UR
 
 test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授权恢复后清除 missingPermission', { timeout: 20000 }, async t => {
   const rig = await createDesktopRig(t, {
+    manager: { platform: 'darwin' },
     bridge: { permissions: { accessibility: false, screenRecording: false, inputObservation: false } },
   });
   const scope = userScope(rig.session.id);
@@ -1089,7 +1090,7 @@ test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授�
 
   // 模拟用户在系统设置中授予辅助功能并安全重启 helper 刷新，无需重启整个应用。
   const rigOk = await createDesktopRig(t, {
-    platform: 'darwin',
+    manager: { platform: 'darwin' },
     bridge: { permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
   });
   const refreshed = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
@@ -1107,6 +1108,24 @@ test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授�
   const duringLease = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
   assert.equal(duringLease.restarted, false);
   assert.equal(duringLease.restartBlockedReason, 'lease_active');
+});
+
+test('refreshPermissions：Windows 与 Linux 不套用 macOS helper 重启提示，显式重启仍可用', { timeout: 20000 }, async t => {
+  for (const platform of ['win32', 'linux']) {
+    const rig = await createDesktopRig(t, {
+      manager: { platform },
+      bridge: { permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
+    });
+
+    const first = await rig.manager.refreshPermissions({ restartHelper: false, sessionId: rig.session.id });
+    assert.equal(first.permissions.screenRecording, false, `${platform} 应保留未授权项作为测试前提`);
+    assert.equal(first.restartNeeded, false, `${platform} 首次刷新不应要求重启 helper`);
+    const running = await rig.manager.refreshPermissions({ restartHelper: false, sessionId: rig.session.id });
+    assert.equal(running.restartNeeded, false, `${platform} helper 运行中也不得套用 macOS 重启提示`);
+    const restarted = await rig.manager.refreshPermissions({ restartHelper: true, sessionId: rig.session.id });
+    assert.equal(restarted.restarted, true, `${platform} 显式重启请求仍应执行`);
+    assert.equal(restarted.restartNeeded, false);
+  }
 });
 
 test('全局授权统计与撤销：空闲会话授权计入 activeBindingCount，revokeAll 后清零且不可复用', { timeout: 20000 }, async t => {
