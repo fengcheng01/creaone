@@ -663,7 +663,7 @@ test('发布前验证与候选打包分离，固定 macOS 15 并按平台冻结�
     ['windows-2025', 'macos-15']);
   assert.equal(validation.jobs.full, undefined);
   assert.equal(validation.jobs.stability, undefined);
-  assert.match(validationText, /run-full-tests\.mjs --timeout-ms 180000/u);
+  assert.match(validationText, /run-full-tests\.mjs --timeout-ms 300000/u);
   assert.match(validationText, /npm run test:renderer/u);
   assert.match(validationText, /run-stability\.mjs "qa-tmp\/reports\/stability-\$\{\{ matrix\.platform \}\}\.json"/u);
   assert.match(validationText, /finalize-validation-evidence\.mjs/u);

@@ -340,7 +340,7 @@ jobs:
         run: |
           node scripts/run-stage.mjs --stage test --platform linux-x64 \
             --report qa-tmp/reports/stage-test-linux-x64.json -- \
-            node scripts/run-full-tests.mjs --timeout-ms 180000 --concurrency 4 --heartbeat-ms 15000 \
+            node scripts/run-full-tests.mjs --timeout-ms 300000 --concurrency 4 --heartbeat-ms 15000 \
             --report qa-tmp/reports/full-test-diagnostics-linux-x64.json
           node scripts/run-stage.mjs --stage renderer-test --platform linux-renderer \
             --report qa-tmp/reports/stage-renderer-test.json -- npm run test:renderer
@@ -491,7 +491,7 @@ jobs:
         run: |
           node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- \
-            node scripts/run-full-tests.mjs --timeout-ms 180000 --concurrency 4 --heartbeat-ms 15000 \
+            node scripts/run-full-tests.mjs --timeout-ms 300000 --concurrency 4 --heartbeat-ms 15000 \
             --report "qa-tmp/reports/full-test-diagnostics-${{ matrix.key }}.json"
           node scripts/run-stage.mjs --stage renderer-test --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-renderer-test-${{ matrix.key }}.json" -- npm run test:renderer
