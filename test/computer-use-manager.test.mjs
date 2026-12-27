@@ -6,6 +6,7 @@ import { DESKTOP_RPC_METHODS } from '../src/integrations/computer-use/protocol.t
 import { desktopReadSchema } from '../src/shared/contract.ts';
 import { isDesktopSensitiveApp } from '../common/computer-use.ts';
 import { openMacOsPrivacySettings, resolveMacOsPrivacyUrl } from '../electron/macos-permissions.ts';
+import { TurnDiagnosticsMeter } from '../src/runtime/telemetry.ts';
 
 const code = error => error.desktopCode ?? error.code;
 const notes = 'com.example.notes';
@@ -2061,4 +2062,29 @@ test('macOS 枚举被拒时指出辅助功能，保留权限错误类型，不�
   await assert.rejects(rig.manager.listTargets(userScope(rig.session.id)), {
     desktopCode: 'permission_missing', message: /辅助功能.*无需录屏.*不要换关键词/u,
   });
+});
+
+test('人工接管等待与工具执行分开计量，取消交还也正确结算', async t => {
+  const rig = await createDesktopRig(t);
+  const setupScope = userScope(rig.session.id);
+  const { observation } = await rig.bind(setupScope);
+  const meter = new TurnDiagnosticsMeter('standard', undefined, performance.now());
+  const tool = meter.beginTool('desktop_request_handoff');
+  const scope = { ...setupScope, timing: tool };
+  const pending = rig.manager.requestHandoff(scope, { windowBindingId: observation.windowBindingId, reason: '请人工检查' });
+  for (let i = 0; i < 100 && !rig.manager.publicState(rig.session.id).handoffRequired; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(rig.manager.publicState(rig.session.id).handoffRequired, true);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  rig.manager.resolveHandoff(rig.session.id, 'cancel');
+  await assert.rejects(pending, error => code(error) === 'cancelled');
+  tool.finish(false);
+  const summary = meter.snapshot({ progressInterventions: 0, lastContextTokens: 0 });
+  assert.equal(summary.toolCalls, 1);
+  assert.equal(summary.toolFailures, 1);
+  assert.equal(summary.approvals, 0);
+  assert.ok(summary.handoffMs >= 100, '人工接管等待应单独累计');
+  assert.ok(summary.toolDurationMs < summary.handoffMs, '工具执行耗时不能包含人工接管等待');
+  assert.ok(summary.handoffMs + summary.toolDurationMs <= summary.totalElapsedMs);
 });
