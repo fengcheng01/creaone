@@ -1677,7 +1677,7 @@ export class ProjectControlService {
       }
     }
     const notification = scheduled && shouldNotify && scheduled.deliveryMode === 'origin_chat'
-      ? this.scheduleNotificationResult(scheduled, run, outcome, businessResult)
+      ? this.scheduleNotificationResult(scheduled, run, outcome, businessResult, reason)
       : undefined;
     await this.write({
       type: 'finishRun', runId: run.id, status: outcome, reason,
@@ -1731,10 +1731,11 @@ export class ProjectControlService {
     outcome: ScheduleResultNotification['outcome'],
     report: BotScheduleResultReport | undefined,
     answer: string | undefined,
+    reason = run.reason,
   ) {
     const detail = report?.summary || answer || '';
     return outcome !== 'succeeded'
-      ? `定时任务未成功：${run.reason ?? (outcome === 'cancelled' ? '已取消' : '未知错误')}`
+      ? `定时任务未成功：${reason ?? (outcome === 'cancelled' ? '已取消' : '未知错误')}`
       : report?.status === 'anomaly'
         ? `定时检查发现业务异常：${detail}${answer && answer !== detail ? `\n\n${answer}` : ''}`
         : report?.status === 'unknown' || !report
@@ -1748,6 +1749,7 @@ export class ProjectControlService {
     run: ExecutionRun,
     outcome: ScheduleResultNotification['outcome'],
     report?: BotScheduleResultReport,
+    reason?: string,
   ): ScheduleResultNotification | undefined {
     if (!schedule.originSessionId) return undefined;
     return {
@@ -1755,7 +1757,9 @@ export class ProjectControlService {
       scheduleId: schedule.id,
       runId: run.id,
       outcome,
-      summary: this.scheduleNotificationSummary(run, outcome, report, this.latestAssistantMessage(run.sessionId)),
+      summary: this.scheduleNotificationSummary(
+        run, outcome, report, this.latestAssistantMessage(run.sessionId), reason ?? run.reason,
+      ),
       runSessionId: run.sessionId,
       notification: schedule.notifyPolicy,
       businessStatus: report?.status ?? (outcome === 'succeeded' ? 'unknown' : undefined),

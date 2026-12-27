@@ -529,7 +529,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     }
     if (item.reason === "unresolved") {
       return <div className="file-status" role="status">
-        <p>未能确定文件位置。</p>
+        <p>{item.message || "未能确定文件位置。"}</p>
         <div className="file-buttons">
           {canSelectExternal && (
             <button type="button" disabled={selecting} onClick={() => void handleSelectExternal(undefined)}>

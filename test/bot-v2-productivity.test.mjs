@@ -998,6 +998,46 @@ test('原对话删除后待重试通知进入失败终态并保留原因', async
   assert.equal(service.repository.run(run.id).notifyState, 'failed');
 });
 
+test('执行失败通知快照使用本次具体失败原因，而不是写入前的旧 run.reason', async t => {
+  const { store, service, workspace } = setup(t);
+  const bot = await service.createBot({
+    name: '失败通知 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const origin = await service.openBotChat(bot.id);
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'general', enabled: true, prompt: '检查任务', timezone: 'Asia/Shanghai',
+    deliveryMode: 'origin_chat', originSessionId: origin.id, notifyPolicy: 'always',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  const run = await service.runScheduleNow(schedule.id, bot.id);
+  const failureReason = '模型提供方返回 502，定时检查未完成';
+  service.observeEvent('turn_error', {
+    sessionId: run.sessionId, turnId: run.turnId, recoverable: false, message: failureReason,
+  });
+  await waitFor(() => service.repository.run(run.id).status === 'failed'
+    && service.repository.run(run.id).notifyState === 'notified',
+  '失败执行应完成收尾并投递通知');
+
+  assert.equal(service.repository.run(run.id).reason, failureReason);
+  const delivered = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_result'
+       AND json_extract(payload_json,'$.runId')=?`,
+    origin.id, run.id,
+  );
+  assert.ok(delivered);
+  const payload = JSON.parse(delivered.payloadJson);
+  assert.ok(payload.summary.includes(failureReason), '失败通知必须带本次具体失败原因');
+  assert.equal(payload.summary.includes('未知错误'), false);
+  const outbox = store.get(
+    `SELECT payload_json AS payloadJson FROM execution_outbox
+     WHERE run_id=? AND delivery_kind='schedule_notification'`, run.id,
+  );
+  assert.ok(JSON.parse(outbox.payloadJson).summary.includes(failureReason),
+    'Outbox 的不可变快照必须直接记录具体失败原因');
+});
+
 test('DatabaseWriter 分发定时通知领取、重试、完成与失败终态', { timeout: 15_000 }, async t => {
   const { home, store, service, run, outbox } = await pendingScheduleNotification(t);
   const writer = new DatabaseWriter(home);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_FALLBACK_TITLE, deriveFallbackSessionTitle, sanitizeSessionTitle,
+  shouldUseDeterministicSessionTitle,
 } from '../src/runtime/session-title.ts';
 
 test('sanitizeSessionTitle 先去尾部标点再剥引号，「标题」。不残留右引号', () => {
@@ -31,4 +32,15 @@ test('deriveFallbackSessionTitle 提取首行或首句，多行提示词不混�
   assert.equal(deriveFallbackSessionTitle('', ''), DEFAULT_FALLBACK_TITLE);
   assert.notEqual(deriveFallbackSessionTitle('', ''), '新会话');
   assert.notEqual(deriveFallbackSessionTitle('', '新会话'), '新会话');
+});
+
+test('简短单行需求确定性生成标题，长文本和多行请求才调用辅助模型', () => {
+  assert.equal(shouldUseDeterministicSessionTitle('你好'), true);
+  assert.equal(shouldUseDeterministicSessionTitle('修复登录问题。还有性能优化。'), true);
+  assert.equal(shouldUseDeterministicSessionTitle('', '附件分析'), true);
+  assert.equal(shouldUseDeterministicSessionTitle(
+    '请分析这次跨平台迁移中多个模块的兼容性、并发边界、失败恢复与回归验证范围'), false);
+  assert.equal(shouldUseDeterministicSessionTitle(
+    '请分析这次跨平台迁移中多个模块的兼容性、并发边界、失败恢复与回归验证范围', '协同编排任务'), false);
+  assert.equal(shouldUseDeterministicSessionTitle('第一行\n第二行'), false);
 });

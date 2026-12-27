@@ -13,6 +13,7 @@ import remarkGfm from "remark-gfm";
 import type { PluggableList } from "unified";
 import { CodeQuoteLink, FileLink } from "./Deliverable";
 import { deliverableKind, deliverablePath } from "../../../common/deliverable";
+import { gfmOptions } from "../../../common/markdown-gfm.ts";
 import { openExternalSafe } from "../utils/browserUpdate";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
 import { remarkFileRefs } from "../utils/remarkFileRefs";
@@ -218,8 +219,8 @@ const CodeBlockCard: React.FC<{ language: string; code: string; block: string; o
 const InLink = React.createContext(false);
 /** 只有段落、列表和表格单元格里的行内代码才尝试解析代码引用，围栏代码块保持原样。 */
 const InlineCodeContext = React.createContext(false);
-const remarkPlugins = [remarkGfm];
-const fileRefPlugins: PluggableList = [remarkGfm, remarkFileRefs];
+const remarkPlugins = [[remarkGfm, gfmOptions]] as PluggableList;
+const fileRefPlugins: PluggableList = [[remarkGfm, gfmOptions], remarkFileRefs];
 
 export function AnswerProse({
   content,

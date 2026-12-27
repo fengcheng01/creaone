@@ -120,7 +120,7 @@ export class MessageQueues {
     if (hasPending(id)) q.paused = approval;
     else if (!this.isBusy(id)) q.paused ??= '当前轮已结束，请确认后继续';
     q.items.push({
-      id: randomUUID(), kind: 'message',
+      id: randomUUID(), kind: 'message', queuedAt: new Date().toISOString(),
       ...(options?.executionRunId ? { executionRunId: options.executionRunId } : {}),
       // 入队瞬间冻结协同快照：之后改设置只影响后续新提交的消息；队列文本编辑只改正文，不替换快照。
       // 已带快照的输入（如从“停止当前轮并发送”转为排队）沿用原快照。
@@ -374,6 +374,7 @@ export class MessageQueues {
           retiredStep = { id: item.id, message: change.op === 'remove'
             ? '这条引导已在队列中撤回，没有送达' : '这条引导没有送达本轮，已转为排队' };
         }
+        if (change.op === 'requeue' && item.kind === 'message') item.queuedAt = new Date().toISOString();
         if (item.kind === 'message') delete item.targetTurnId;
       }
       if (change.op === 'edit') {
@@ -488,7 +489,10 @@ export class MessageQueues {
         // 避免本轮结束后自动推进又把必然失败的请求连续重试。
         const current = this.get(id);
         if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
-      }, undefined, head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : undefined);
+      }, undefined, {
+        ...(head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : {}),
+        ...(head.queuedAt ? { queuedAt: head.queuedAt } : {}),
+      });
       // 续接最终核对失败时由 reject 回调暂停队首；这里消费同一 Promise，并保持 starting 保护至落定。
       void started.ready.catch(() => {}).finally(() => {
         this.starting.delete(id);

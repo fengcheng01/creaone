@@ -10,10 +10,17 @@ test('将完整的文件名、路径和编码后的 Markdown 目标识别为产�
     assert.equal(deliverablePath(file), file);
   }
   assert.equal(deliverablePath('reports/%E8%A1%A8%201.xlsx', true), 'reports/表 1.xlsx');
-  for (const text of ['https://example.com/a.zip', '//example.com/a.txt', 'v2.0.1', 'git diff -- file.ts', 'window.location', 'a\nb.txt', 'a/../x.txt', 'file:///tmp/a.pdf', 'value = a.json']) {
+  for (const text of [
+    'https://example.com/a.zip', '//example.com/a.txt', 'v2.0.1', 'git diff -- file.ts',
+    'window.location', 'a\nb.txt', 'a/../x.txt', 'file:///tmp/a.pdf', 'value = a.json',
+    'node.exe', 'python.exe', 'report1-5.pdf', 'archive/…/report.docx',
+    'reports/report-[1-3].docx', '{name}.docx',
+  ]) {
     assert.equal(deliverablePath(text), undefined);
   }
   assert.equal(deliverablePath('%2e%2e/test.png', true), undefined);
+  assert.equal(deliverablePath('node.exe', true), 'node.exe');
+  assert.equal(deliverablePath('report1-5.pdf', true), 'report1-5.pdf');
 });
 
 test('会话文件分类兼容中文、混合大小写和多重扩展名', () => {
@@ -95,6 +102,7 @@ test('消息引用透传上下文，失败状态不再无条件挂载版本面�
   assert.match(cards, /const fileContext = useMemo.*messageId: entry\.messageEventId, turnId: entry\.turnId/u);
   assert.match(cards, /<AnswerProse .*fileContext=\{fileContext\}/u);
   assert.match(deliverable, /failure\?\.reason === "missing" && failure\.hasHistoryHint/u);
+  assert.match(deliverable, /item\.message \|\| "未能确定文件位置。"/u);
   assert.match(deliverable, /info\?\.referencePath \?\? failure\?\.resolvedPath \?\? file\.path/u);
   assert.doesNotMatch(deliverable, /\(history && info\) \|\| error/u);
   assert.match(versions, /仅在回复中提及，未保存可恢复的历史版本。/u);
@@ -114,6 +122,7 @@ test('前后台 Markdown 链接解析一致（含中文、空格、括号、换�
   const { unified } = await import('unified');
   const { default: remarkParse } = await import('remark-parse');
   const { default: remarkGfm } = await import('remark-gfm');
+  const { gfmOptions } = await import('../../common/markdown-gfm.ts');
   const { extractMarkdownFileRefs } = await import('../../common/markdown-file-refs.ts');
 
   const markdown = [
@@ -144,7 +153,7 @@ test('前后台 Markdown 链接解析一致（含中文、空格、括号、换�
     '```',
   ].join('\n');
 
-  const processor = unified().use(remarkParse).use(remarkGfm);
+  const processor = unified().use(remarkParse).use(remarkGfm, gfmOptions);
   const tree = processor.parse(markdown);
   const definitions = new Map();
   const collectDefs = node => {
@@ -198,6 +207,7 @@ test('普通文本、列表、表格与行内代码共用识别规则，过滤�
   const { unified } = await import('unified');
   const { default: remarkParse } = await import('remark-parse');
   const { default: remarkGfm } = await import('remark-gfm');
+  const { gfmOptions } = await import('../../common/markdown-gfm.ts');
   const { applyFileRefs } = await import('../src/utils/remarkFileRefs.ts');
   const { extractMarkdownFileRefs } = await import('../../common/markdown-file-refs.ts');
   const { findDeliverableReferences, deliverableKind, deliverablePath } = await import('../../common/deliverable.ts');
@@ -216,6 +226,8 @@ test('普通文本、列表、表格与行内代码共用识别规则，过滤�
     '',
     '[发布说明](docs/发布%20说明.md)',
     '[固件目录](build/meta/)',
+    '整段省略 docs/...（草稿）.docx 与 docs/figures/fig1~fig6.png 不生成局部链接。',
+    '真实文件 docs/report.docx 仍应识别。',
     '普通文本 boot.map 与 build/meta/app.exe。',
     'Array.map、arr.map()、`Array.map`、node.js、window.location、v1.2.3、0x0800FC00。',
     '命令 `git diff -- demo.bin` 与 https://example.com/fw.bin、file:///tmp/fw.bin。',
@@ -224,7 +236,7 @@ test('普通文本、列表、表格与行内代码共用识别规则，过滤�
     '```',
   ].join('\n');
 
-  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown);
+  const tree = unified().use(remarkParse).use(remarkGfm, gfmOptions).parse(markdown);
   applyFileRefs(tree);
   const frontendRefs = [];
   const walk = node => {
@@ -261,11 +273,15 @@ test('普通文本、列表、表格与行内代码共用识别规则，过滤�
     'A & B/table-cell.map',
     'build/out/update.uf2',
     'docs/发布 说明.md',
+    'docs/report.docx',
     'build/meta/',
     'boot.map',
     'build/meta/app.exe',
   ]) assert.ok(backendRefs.includes(expected), `缺少 ${expected}`);
-  for (const ignored of ['Array.map', 'arr.map', 'v1.2.3', '0x0800FC00', 'demo.bin', 'secret.bin', 'node.js', 'window.location']) {
+  for (const ignored of [
+    'Array.map', 'arr.map', 'v1.2.3', '0x0800FC00', 'demo.bin', 'secret.bin', 'node.js', 'window.location',
+    'docs/', 'fig6.png', 'docs/figures/fig1~fig6.png', 'docs/...（草稿）.docx',
+  ]) {
     assert.ok(!backendRefs.includes(ignored), `误识别 ${ignored}`);
   }
   assert.ok(!backendRefs.some(item => item.includes('example.com') || item.startsWith('file:')));

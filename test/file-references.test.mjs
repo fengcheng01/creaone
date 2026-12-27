@@ -158,7 +158,7 @@ test('裸文件名优先使用同一回复与同一轮的目录上下文，组�
 
   const fullPathMessage = store.append(id, 'assistant', 'assistant_message', {
     turnId: 'turn-parent-dir',
-    content: '已生成 `build/metalio/firmware/other.bin`，另附 `metalio_s31.bin`。',
+    content: '产物目录 `build/metalio/firmware/`，另附 `metalio_s31.bin`。',
   });
   assert.equal(
     resolveDeliverable(store, home, id, 'metalio_s31.bin', { messageId: fullPathMessage.id, turnId: 'turn-parent-dir' }).target,
@@ -236,6 +236,245 @@ test('回复明确的目录上下文优先于根目录同名文件，多个目�
     }),
     error => error?.code === 40401 && error.deliverableReason === 'unresolved' && error.canSelectFile === true,
   );
+});
+
+test('根目录文件不会被同一回复中的无关子目录干扰，明确子目录同名文件不会被根目录副本替代', t => {
+  const { root, home, store, id } = fixture(t);
+  const reportName = '报告（最终）.docx';
+  const rootFile = join(root, reportName);
+  writeFileSync(rootFile, 'root');
+  mkdirSync(join(root, 'logs'), { recursive: true });
+  mkdirSync(join(root, 'archive', '2026'), { recursive: true });
+  mkdirSync(join(root, 'tmp'), { recursive: true });
+  writeFileSync(join(root, 'logs', 'run.log'), 'log');
+  writeFileSync(join(root, 'archive', 'old.pdf'), 'pdf');
+  writeFileSync(join(root, 'tmp', 'config.json'), '{}');
+
+  const mixed = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-root-mixed',
+    content: [
+      `根目录已生成 \`${reportName}\`。`,
+      '其他产物：`logs/run.log`、`archive/old.pdf`、`tmp/config.json`。',
+    ].join('\n'),
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, reportName, { messageId: mixed.id, turnId: 'turn-root-mixed' }).target,
+    rootFile,
+  );
+
+  const implicitRoot = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-root-implicit',
+    content: [
+      `已生成 \`${reportName}\`。`,
+      '其他产物：`logs/run.log`、`archive/old.pdf`、`tmp/config.json`。',
+    ].join('\n'),
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, reportName, {
+      messageId: implicitRoot.id,
+      turnId: 'turn-root-implicit',
+    }).target,
+    rootFile,
+  );
+
+  const unrelatedDirectory = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-root-unrelated-directory',
+    content: `已生成 ${reportName}，日志目录 logs/ 有 run.log。`,
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, reportName, {
+      messageId: unrelatedDirectory.id,
+      turnId: 'turn-root-unrelated-directory',
+    }).target,
+    rootFile,
+  );
+
+  const nested = join(root, 'archive', '2026', reportName);
+  writeFileSync(nested, 'nested');
+  const explicitNested = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-explicit-nested',
+    content: `更新版位于 \`archive/2026/${reportName}\`，简称 \`${reportName}\`。`,
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, reportName, {
+      messageId: explicitNested.id,
+      turnId: 'turn-explicit-nested',
+    }).target,
+    nested,
+  );
+
+  const directoryNested = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-directory-nested',
+    content: `归档目录 archive/2026/\n文件：${reportName}`,
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, reportName, {
+      messageId: directoryNested.id,
+      turnId: 'turn-directory-nested',
+    }).target,
+    nested,
+  );
+
+  const unqualified = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-root-conflict',
+    content: `已生成 \`${reportName}\`。`,
+  });
+  assert.throws(
+    () => resolveDeliverable(store, home, id, reportName, {
+      messageId: unqualified.id,
+      turnId: 'turn-root-conflict',
+    }),
+    error => error?.code === 40901 && error.deliverableReason === 'ambiguous'
+      && error.candidates?.includes(rootFile) && error.candidates?.includes(nested),
+  );
+});
+
+test('已删除的指定目标不静默打开同名副本，唯一有效候选可打开，冲突和边界错误分别提示', t => {
+  const { root, home, store, id } = fixture(t);
+  const retained = join(root, '保留.docx');
+  writeFileSync(retained, 'root-copy');
+  store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-retained-history',
+    content: '旧产物位于根目录：保留.docx',
+  });
+  mkdirSync(join(root, 'archive', 'deleted'), { recursive: true });
+  const deletedMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-deleted-context',
+    content: '产物目录 archive/deleted/\n文件：保留.docx',
+  });
+  assert.throws(
+    () => resolveDeliverable(store, home, id, '保留.docx', {
+      messageId: deletedMessage.id,
+      turnId: 'turn-deleted-context',
+    }),
+    error => error?.code === 40401 && error.deliverableReason === 'unresolved'
+      && /指定的目录/u.test(error.message) && error.candidates === undefined,
+  );
+  assert.throws(
+    () => resolveDeliverable(store, home, id, 'archive/deleted/保留.docx'),
+    error => error?.code === 40401 && error.deliverableReason === 'missing'
+      && error.resolvedPath === 'archive/deleted/保留.docx',
+  );
+
+  mkdirSync(join(root, 'archive', 'out'), { recursive: true });
+  const unique = join(root, 'archive', 'out', '唯一.docx');
+  writeFileSync(unique, 'unique');
+  const uniqueMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-unique-context',
+    content: '可能位于 missing/out/ 或 archive/out/，文件 唯一.docx。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, '唯一.docx', {
+      messageId: uniqueMessage.id,
+      turnId: 'turn-unique-context',
+    }).target,
+    unique,
+  );
+
+  mkdirSync(join(root, 'tmp', 'out'), { recursive: true });
+  const first = join(root, 'archive', 'out', '冲突.docx');
+  const second = join(root, 'tmp', 'out', '冲突.docx');
+  writeFileSync(first, 'first');
+  writeFileSync(second, 'second');
+  const conflictMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-conflict-context',
+    content: '产物目录 archive/out/ 与 tmp/out/，文件 冲突.docx。',
+  });
+  assert.throws(
+    () => resolveDeliverable(store, home, id, '冲突.docx', {
+      messageId: conflictMessage.id,
+      turnId: 'turn-conflict-context',
+    }),
+    error => error?.code === 40901 && error.deliverableReason === 'ambiguous'
+      && error.candidates?.includes(first) && error.candidates?.includes(second),
+  );
+});
+
+test('历史回复和同轮前序消息仍按各自相邻语境绑定，不随后续引用漂移', t => {
+  const { root, home, store, id } = fixture(t);
+  mkdirSync(join(root, 'archive', 'history'), { recursive: true });
+  const historical = join(root, 'archive', 'history', '历史.docx');
+  const rootCopy = join(root, '历史.docx');
+  writeFileSync(historical, 'historical');
+  writeFileSync(rootCopy, 'root');
+  const oldMessage = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-history',
+    content: '产物目录 archive/history/\n文件：历史.docx',
+  });
+  store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-later',
+    content: '新的根目录文件：历史.docx',
+  });
+  store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-later',
+    content: '另见 archive/elsewhere/历史.docx。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, '历史.docx', {
+      messageId: oldMessage.id,
+      turnId: 'turn-history',
+    }).target,
+    historical,
+  );
+
+  store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-cross-history',
+    content: '本轮产物目录 archive/history/',
+  });
+  const second = store.append(id, 'assistant', 'assistant_message', {
+    turnId: 'turn-cross-history',
+    content: '已导出 历史.docx，供查看。',
+  });
+  assert.equal(
+    resolveDeliverable(store, home, id, '历史.docx', {
+      messageId: second.id,
+      turnId: 'turn-cross-history',
+    }).target,
+    historical,
+  );
+});
+
+test('省略路径、文件名范围、通配符与进程名不伪装成可点击文件引用', () => {
+  const markdown = [
+    '运行 node.exe 与 PowerShell.EXE，查阅 2025-12-27会议纪要.docx。',
+    '省略路径 archive/…/报告.docx 与 .../报告.docx。',
+    '整段省略：docs/...（草稿）.docx、docs/…report.docx 与 docs/报告…docx。',
+    '通配符 reports/*.docx、reports/report-[1-3].docx、{name}.docx。',
+    '范围 report1-5.pdf 与 report_1~3.xlsx。',
+    '路径中的范围：docs/figures/fig1~fig6.png、docs/figures/fig1～fig6.png 与 docs/figures/fig1 - fig6.png。',
+    '范围示意后仍有真实文件 docs/report.docx。',
+    '明确路径 tools/node.exe 与 C:\\Program Files\\App\\tool.exe。',
+    '跨平台路径 /Users/demo/报告.docx 与 D:\\资料\\汇总.docx。',
+    '显式链接：[可执行文件](logs/node.exe)、[范围报告](reports/report1-5.pdf)，行内代码 `node.exe` 与 `report-[1-3].docx`。',
+  ].join('\n');
+  const refs = [...extractMarkdownFileRefs(markdown)];
+  for (const expected of [
+    '2025-12-27会议纪要.docx', 'tools/node.exe', 'C:\\Program Files\\App\\tool.exe',
+    '/Users/demo/报告.docx', 'D:\\资料\\汇总.docx', 'logs/node.exe', 'reports/report1-5.pdf',
+    'docs/report.docx',
+  ]) {
+    assert.ok(refs.includes(expected), `缺少真实或显式引用：${expected}`);
+  }
+  for (const ignored of [
+    'node.exe', 'PowerShell.EXE', 'archive/…/报告.docx', '.../报告.docx',
+    'docs/...（草稿）.docx', 'docs/…report.docx', 'docs/报告…docx',
+    'reports/*.docx', 'reports/report-[1-3].docx', '{name}.docx', 'report1-5.pdf', 'report_1~3.xlsx',
+    'docs/figures/fig1~fig6.png', 'docs/figures/fig1～fig6.png', 'docs/figures/fig1 - fig6.png',
+    'docs/', 'fig6.png',
+  ]) {
+    assert.ok(!refs.includes(ignored), `伪引用不应生成链接：${ignored}`);
+  }
+  assert.deepEqual(findDeliverableReferences('docs/...（草稿）.docx'), []);
+  assert.deepEqual(findDeliverableReferences('docs/figures/fig1~fig6.png'), []);
+  assert.deepEqual(findDeliverableReferences('docs/figures/fig1 - fig6.png'), []);
+  assert.equal(deliverablePath('node.exe'), undefined);
+  assert.equal(deliverablePath('report1-5.pdf'), undefined);
+  assert.equal(deliverablePath('docs/...（草稿）.docx'), undefined);
+  assert.equal(deliverablePath('docs/figures/fig1~fig6.png'), undefined);
+  assert.equal(deliverablePath('docs/figures/fig1~fig6.png', true), 'docs/figures/fig1~fig6.png');
+  assert.equal(deliverablePath('docs/2025-12-27会议纪要.docx'), 'docs/2025-12-27会议纪要.docx');
+  assert.equal(deliverablePath('node.exe', true), 'node.exe');
+  assert.equal(deliverablePath('report1-5.pdf', true), 'report1-5.pdf');
 });
 
 test('大量引用扫描保持线性去重且结果完整', () => {
