@@ -928,7 +928,7 @@ export class DesktopControlManager {
       ...(allowSession && request.sessionGrantLabel ? { sessionGrantLabel: request.sessionGrantLabel } : {}),
       ...(request.guardrailReason ? { guardrailReason: request.guardrailReason } : {}),
       approvalTitle: request.title, approvalDetail: request.detail,
-    }, signal, { rejectOnTimeout: true, onPending: scope.timing?.onPending });
+    }, signal, { rejectOnTimeout: true }, scope.timing?.onPending);
     // 审批卡确实弹出过（而不是被自动放行）且用户拒绝时，登记到同轮拒绝事实。
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
     let decision: 'allow_once' | 'allow_session' | 'reject';
@@ -963,7 +963,7 @@ export class DesktopControlManager {
       permissionMode: 'standard', requireApproval: true, guardrail: 'force_confirm', allowSession: false,
       guardrailReason: '翻页会改变界面滚动状态，需要确认',
       approvalTitle: '允许电脑操作翻页读取？', approvalDetail: '将在已授权的窗口内滚动或翻页以继续读取；不点击、不提交任何内容。',
-    }, AbortSignal.any([scope.signal, approvalSignal]), { rejectOnTimeout: true, onPending: scope.timing?.onPending });
+    }, AbortSignal.any([scope.signal, approvalSignal]), { rejectOnTimeout: true }, scope.timing?.onPending);
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
     let approved: boolean;
     try {

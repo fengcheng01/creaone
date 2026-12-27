@@ -1810,7 +1810,7 @@ export class AgentLoop {
               } : {}),
               workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
               mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
-            { rejectOnTimeout: true, onPending: timing?.onPending, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
+            { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) }, timing?.onPending);
             // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限；
             // 主 Agent 没有任务号，按本轮自身是否挂起判断，人工拒绝同样要登记为拒绝事实。
             const queued = Boolean(worker?.taskId ? this.gate.hasPendingTask(worker.taskId)
@@ -2426,7 +2426,7 @@ export class AgentLoop {
               applicant: { taskId: worker.taskId, role: worker.role, cwd: workingDir },
             } : {}),
             workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
-          }, signal, { rejectOnTimeout: true, onPending: timing?.onPending, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
+          }, signal, { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) }, timing?.onPending);
           queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
           if (queued) worker?.callbacks.approvalPending?.();
           try {

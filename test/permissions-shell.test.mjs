@@ -231,22 +231,22 @@ test('审批超时、主动拒绝和中止分别发布终态，每项仅结算�
   let pending = 0;
   let settled = 0;
   const onPending = () => { pending++; return () => { settled++; }; };
-  const timeout = gate.wait(request, signal, { timeoutMs: 20, rejectOnTimeout: true, onPending });
+  const timeout = gate.wait(request, signal, { timeoutMs: 20, rejectOnTimeout: true }, onPending);
   const timedOut = assert.rejects(timeout, { code: 40301, message: /审批等待超时/u });
   t.mock.timers.tick(20);
   const clearedOnTime = !gate.hasPending('s');
   t.mock.timers.tick(80);
   await timedOut;
   assert.equal(clearedOnTime, true);
-  const denial = gate.wait(request, signal, { onPending });
+  const denial = gate.wait(request, signal, {}, onPending);
   gate.resolve(events.at(-1).approvalId, 'reject');
   assert.equal(await denial, false);
   const controller = new AbortController();
-  const aborted = assert.rejects(gate.wait(request, controller.signal, { onPending }), { name: 'AbortError' });
+  const aborted = assert.rejects(gate.wait(request, controller.signal, {}, onPending), { name: 'AbortError' });
   controller.abort();
   await aborted;
   t.mock.timers.tick(100);
-  assert.equal(await gate.wait({ ...request, permissionMode: 'full' }, signal, { onPending }), true);
+  assert.equal(await gate.wait({ ...request, permissionMode: 'full' }, signal, {}, onPending), true);
   assert.equal(pending, 3, '自动放行不能触发计时');
   assert.equal(settled, 3, '超时、拒绝、取消分别结算且仅一次');
   assert.deepEqual(events.filter(event => event.type === 'approval_resolved').map(event => [event.decision, event.reason]),

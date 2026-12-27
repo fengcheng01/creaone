@@ -73,9 +73,10 @@ interface Request {
 type WaitOptions = {
   timeoutMs?: number;
   rejectOnTimeout?: boolean;
-  /** 只在实际挂起时开始计时，由该等待者的唯一结算入口停止。 */
-  onPending?: () => () => void;
 };
+
+/** 计时独立于审批策略，只在实际挂起时开始，由该等待者的唯一结算入口停止。 */
+type PendingTimer = () => () => void;
 
 type PendingWaiter = {
   requestedAt: string;
@@ -206,11 +207,12 @@ export class PermissionGate {
     this.onPendingChanged = onPendingChanged;
   }
 
-  async wait(request: Request, signal: AbortSignal, options: WaitOptions = {}): Promise<boolean> {
-    return (await this.waitDecision(request, signal, options)) !== 'reject';
+  async wait(request: Request, signal: AbortSignal, options: WaitOptions = {}, onPending?: PendingTimer): Promise<boolean> {
+    return (await this.waitDecision(request, signal, options, onPending)) !== 'reject';
   }
 
-  waitDecision(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false, onPending }: WaitOptions = {}): Promise<Decision> {
+  waitDecision(request: Request, signal: AbortSignal,
+    { timeoutMs = this.timeoutMs, rejectOnTimeout = false }: WaitOptions = {}, onPending?: PendingTimer): Promise<Decision> {
     signal.throwIfAborted();
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
