@@ -5,13 +5,22 @@ import {
   taskHistoryTrendLayout
 } from "../../common/task-history.ts";
 import {
+  DISMISSED_TASK_ATTENTION_KEY,
+  DISMISSED_TASK_ATTENTION_LIMIT,
   TASK_ACTIVITY_FALLBACK_POLL_MS,
   TASK_ACTIVITY_POLL_MS,
   appendTaskHistoryPage,
+  canDismissTaskAttention,
   classifyTaskHistoryError,
+  dismissTaskAttention,
   filterTaskActivities,
   filterTaskByStatus,
   isAbortError,
+  isTaskAttentionDismissed,
+  needsTaskAttention,
+  pruneDismissedTaskAttention,
+  readDismissedTaskAttention,
+  restoreTaskAttention,
   taskActionLabel,
   filterTaskHistory,
   filterTaskHistoryRecords,
@@ -24,7 +33,8 @@ import {
   taskHistoryExportName,
   taskHistoryFilterCountState,
   taskHistoryMatchesFilters,
-  taskActivityPollInterval
+  taskActivityPollInterval,
+  writeDismissedTaskAttention
 } from "../src/utils/taskActivity.ts";
 import { TASK_HISTORY_TIMEOUT_MS, apiClient } from "../src/api/client.ts";
 import { readFileSync } from "node:fs";
@@ -663,4 +673,122 @@ test("任务中心主视图挂载时触发历史加载与防竞态取消，筛�
   assert.match(css, /\.task-filter-chip\s*\{/);
   assert.match(css, /\.task-filter-count\s*\{/);
   assert.match(controlCss, /\.task-page-body > \.pc-tasks/);
+});
+
+test("仅无待核对写入的失败与已中断终态异常支持忽略，新异常会自动恢复提醒", () => {
+  const t1 = "2026-12-26T10:30:00.000Z";
+  const t2 = "2026-12-27T09:00:00.000Z";
+  const failed = { sessionId: "s-failed", status: "failed", recoveryCount: 0, updatedAt: t1 };
+  const interrupted = { sessionId: "s-interrupted", status: "interrupted", recoveryCount: 0, updatedAt: t1 };
+  const pending = { sessionId: "s-pending", status: "pending", recoveryCount: 0, updatedAt: t1 };
+  const writes = { sessionId: "s-writes", status: "interrupted", recoveryCount: 2, updatedAt: t1 };
+  const running = { sessionId: "s-running", status: "running", recoveryCount: 0, updatedAt: t1 };
+  const paused = { sessionId: "s-paused", status: "paused", recoveryCount: 0, updatedAt: t1 };
+  const completed = { sessionId: "s-completed", status: "completed", recoveryCount: 0, updatedAt: t1 };
+  const cancelled = { sessionId: "s-cancelled", status: "cancelled", recoveryCount: 0, updatedAt: t1 };
+
+  assert.equal(canDismissTaskAttention(failed), true);
+  assert.equal(canDismissTaskAttention(interrupted), true);
+  assert.equal(canDismissTaskAttention(pending), false);
+  assert.equal(canDismissTaskAttention(writes), false);
+  assert.equal(canDismissTaskAttention(running), false);
+  assert.equal(canDismissTaskAttention(paused), false);
+  assert.equal(canDismissTaskAttention(completed), false);
+  assert.equal(canDismissTaskAttention(cancelled), false);
+
+  // 批量忽略会自动跳过待确认与写入待核对
+  const dismissed = dismissTaskAttention({}, [failed, interrupted, pending, writes, running]);
+  assert.deepEqual(Object.keys(dismissed), ["s-failed", "s-interrupted"]);
+  assert.equal(isTaskAttentionDismissed(failed, dismissed), true);
+  assert.equal(needsTaskAttention(failed, dismissed), false);
+  assert.equal(isTaskAttentionDismissed(interrupted, dismissed), true);
+  assert.equal(needsTaskAttention(interrupted, dismissed), false);
+  assert.equal(needsTaskAttention(pending, dismissed), true);
+  assert.equal(needsTaskAttention(writes, dismissed), true);
+
+  // 重复忽略相同指纹保持引用不变
+  assert.equal(dismissTaskAttention(dismissed, [failed, pending]), dismissed);
+
+  // 同一会话产生新异常时间或状态变化后，旧忽略指纹自动失效
+  const newerFailure = { ...failed, updatedAt: t2 };
+  const statusChanged = { ...failed, status: "interrupted" };
+  assert.equal(isTaskAttentionDismissed(newerFailure, dismissed), false);
+  assert.equal(needsTaskAttention(newerFailure, dismissed), true);
+  assert.equal(isTaskAttentionDismissed(statusChanged, dismissed), false);
+  assert.equal(needsTaskAttention(statusChanged, dismissed), true);
+
+  // 恢复单条提醒
+  const restored = restoreTaskAttention(dismissed, "s-failed");
+  assert.equal(needsTaskAttention(failed, restored), true);
+  assert.equal(needsTaskAttention(interrupted, restored), false);
+  assert.equal(restoreTaskAttention(restored, "s-not-exists"), restored);
+
+  // 根据最新快照清理已删除、已恢复或已变更指纹的过期记录
+  assert.equal(pruneDismissedTaskAttention(dismissed, [failed, interrupted]), dismissed);
+  const pruned = pruneDismissedTaskAttention(dismissed, [
+    { ...failed, updatedAt: t2 },
+    { ...interrupted, status: "completed" }
+  ]);
+  assert.deepEqual(pruned, {});
+
+  // 批量忽略遵守容量上限，保留最新记录
+  const many = Array.from({ length: DISMISSED_TASK_ATTENTION_LIMIT + 5 }, (_, index) => ({
+    sessionId: `s-${index}`,
+    status: "failed",
+    recoveryCount: 0,
+    updatedAt: t1
+  }));
+  const capped = dismissTaskAttention({}, many);
+  assert.equal(Object.keys(capped).length, DISMISSED_TASK_ATTENTION_LIMIT);
+  assert.equal("s-0" in capped, false);
+  assert.equal(`s-${DISMISSED_TASK_ATTENTION_LIMIT + 4}` in capped, true);
+});
+
+test("忽略异常持久化读写能安全处理空值、损坏数据与异常存储", () => {
+  const map = new Map();
+  const storage = {
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, value) => map.set(key, value),
+    removeItem: key => map.delete(key)
+  };
+  writeDismissedTaskAttention({ s1: "failed:2026-12-26T10:30:00.000Z" }, storage);
+  assert.deepEqual(readDismissedTaskAttention(storage), { s1: "failed:2026-12-26T10:30:00.000Z" });
+  writeDismissedTaskAttention({}, storage);
+  assert.equal(map.has(DISMISSED_TASK_ATTENTION_KEY), false);
+
+  map.set(DISMISSED_TASK_ATTENTION_KEY, "{broken");
+  assert.deepEqual(readDismissedTaskAttention(storage), {});
+  map.set(DISMISSED_TASK_ATTENTION_KEY, JSON.stringify(["not-object"]));
+  assert.deepEqual(readDismissedTaskAttention(storage), {});
+  map.set(DISMISSED_TASK_ATTENTION_KEY, JSON.stringify({ valid: "failed:t1", bad: 123, "": "x" }));
+  assert.deepEqual(readDismissedTaskAttention(storage), { valid: "failed:t1" });
+
+  const throwingStorage = {
+    getItem: () => { throw new Error("blocked"); },
+    setItem: () => { throw new Error("blocked"); },
+    removeItem: () => { throw new Error("blocked"); }
+  };
+  assert.deepEqual(readDismissedTaskAttention(throwingStorage), {});
+  assert.doesNotThrow(() => writeDismissedTaskAttention({ s1: "failed:t1" }, throwingStorage));
+});
+
+test("任务中心与左侧会话状态均已接入需处理忽略、恢复与全部忽略", () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+  const component = read("../src/components/TaskCenter.tsx");
+  const css = read("../src/styles/tasks.css");
+
+  assert.match(component, /isTaskAttentionDismissed\(activity, dismissed\)/);
+  assert.match(component, /rows\.filter\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
+  assert.match(component, /searchedCurrent\.filter\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
+  assert.match(component, /sorted\.some\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
+  assert.match(component, /pruneDismissedTaskAttention\(current, next\)/);
+  assert.match(component, /className="task-dismiss-all"/);
+  assert.match(component, /className="task-dismiss-action"/);
+  assert.match(component, /className="task-dismiss-action is-dismissed"/);
+  assert.match(component, /className="task-dismiss-spacer"/);
+  assert.match(component, /className="task-dismissed-badge"/);
+  assert.match(css, /\.task-dismiss-all\s*\{/);
+  assert.match(css, /\.task-dismiss-action,/);
+  assert.match(css, /\.task-dismiss-spacer\s*\{/);
+  assert.match(css, /\.task-dismissed-badge\s*\{/);
 });

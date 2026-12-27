@@ -3,8 +3,8 @@ import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
 import {
-  AlertCircle, ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
-  ClipboardList, Pause, Pencil, Play, RotateCw, Search, X
+  AlertCircle, ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, Bell, BellOff, CheckCheck, ChevronDown, ChevronUp, Download, EyeOff, History, ListOrdered, ListTodo,
+  ClipboardList, Pause, Pencil, Play, RotateCw, Search, Undo2, X
 } from "lucide-react";
 import { ProjectTasksPane } from "./ProjectTasksPane";
 import type {
@@ -33,11 +33,19 @@ import {
 } from "../utils/messageQueue";
 import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
 import {
+  DISMISSED_TASK_ATTENTION_KEY,
   appendTaskHistoryPage,
+  canDismissTaskAttention,
   classifyTaskHistoryError,
+  dismissTaskAttention,
   filterTaskActivities,
   filterTaskByStatus,
   isAbortError,
+  isTaskAttentionDismissed,
+  needsTaskAttention,
+  pruneDismissedTaskAttention,
+  readDismissedTaskAttention,
+  restoreTaskAttention,
   taskActionLabel,
   filterTaskHistoryRecords,
   issueLabels,
@@ -52,6 +60,8 @@ import {
   taskStatusLabels,
   taskActivityPollInterval,
   triggerCsvDownload,
+  writeDismissedTaskAttention,
+  type DismissedTaskAttention,
   type TaskHistoryLoadState
 } from "../utils/taskActivity";
 import {
@@ -173,11 +183,12 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
 
 const ActivityContext = createContext<{
   bySession: Map<string, SessionActivity>;
+  dismissed: DismissedTaskAttention;
   stale: boolean;
   returnSession?: string | null;
   open: () => void;
   page: React.ReactNode;
-}>({ bySession: new Map(), stale: false, open: () => {}, page: null });
+}>({ bySession: new Map(), dismissed: {}, stale: false, open: () => {}, page: null });
 
 /** 任务中心作为主工作区视图时由该组件承载，与弹窗共享同一份活动状态。 */
 export function TaskCenterMainView() {
@@ -206,9 +217,12 @@ export function useSessionActivity(sessionId: string) {
 }
 
 export function SessionStatus({ id, time }: { id: string; time: string }) {
-  const { bySession, stale } = useContext(ActivityContext);
-  const state = bySession.get(id)?.status;
-  return !stale && state && !["completed", "cancelled"].includes(state)
+  const { bySession, dismissed, stale } = useContext(ActivityContext);
+  const activity = bySession.get(id);
+  const state = activity?.status;
+  // 已忽略的终态异常恢复显示相对时间，避免左侧会话列表持续提示旧故障。
+  const hideStatus = activity ? isTaskAttentionDismissed(activity, dismissed) : false;
+  return !stale && state && !hideStatus && !["completed", "cancelled"].includes(state)
     ? <span className={`session-time task-state ${state}`}>{labels[state]}</span>
     : <span className="session-time">{time}</span>;
 }
@@ -221,9 +235,9 @@ export function TaskReturn({ sessionId }: { sessionId?: string }) {
 }
 
 export function TaskButton({ compact = false }: { compact?: boolean }) {
-  const { bySession, stale, open } = useContext(ActivityContext);
+  const { bySession, dismissed, stale, open } = useContext(ActivityContext);
   const rows = Array.from(bySession.values());
-  const attention = rows.filter(taskActionLabel).length;
+  const attention = rows.filter((row) => needsTaskAttention(row, dismissed)).length;
   const paused = rows.filter((row) => row.queuePaused).length;
   const running = rows.filter((row) => row.status === "running").length;
   return (
@@ -244,6 +258,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     selectSession, openOrchestratorStudio, openDagStudio, setMainView, pushToast, rightCollapsed, setRightTab,
     toggleRightPanel } = useWorkbench();
   const [rows, setRows] = useState<SessionActivity[]>([]);
+  const [dismissed, setDismissed] = useState<DismissedTaskAttention>(() => readDismissedTaskAttention());
   const [stale, setStale] = useState(false);
   const [visible, setVisible] = useState(false);
   const [view, setView] = useState<TaskCenterView>("current");
@@ -292,6 +307,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const historyExportRequestId = useRef(0);
   const historyExportAbortRef = useRef<AbortController | null>(null);
   const queueBusyRef = useRef(false);
+  const activityLoadedRef = useRef(false);
   const taskCenterOpen = visible || mainView === "tasks";
   const historySessionIds = useMemo(() => new Set(sessions.map(session => session.id)), [sessions]);
   const historySessionIdsRef = useRef<ReadonlySet<string>>(historySessionIds);
@@ -345,8 +361,27 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     return () => { disposed = true; };
   }, []);
 
+  const updateDismissed = useCallback((updater: (current: DismissedTaskAttention) => DismissedTaskAttention) => {
+    setDismissed((current) => {
+      const next = updater(current);
+      if (next !== current) writeDismissedTaskAttention(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === DISMISSED_TASK_ATTENTION_KEY || event.key === null) {
+        setDismissed(readDismissedTaskAttention());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
   useEffect(() => {
     if (!online) {
+      activityLoadedRef.current = false;
       setRows([]);
       return;
     }
@@ -365,8 +400,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       try {
         const next = await apiClient.listActivity(taskCenterOpen);
         if (disposed) return;
+        activityLoadedRef.current = true;
         setStale(false);
-        setRows((prev) => JSON.stringify(next) === JSON.stringify(prev) ? prev : next);
+        setRows((prev) => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+        updateDismissed((current) => pruneDismissedTaskAttention(current, next));
       } catch {
         if (!disposed) setStale(true);
       } finally {
@@ -388,7 +425,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       unsubscribeActivity?.();
       window.removeEventListener("focus", refresh);
     };
-  }, [online, runtimeBaseUrl, taskCenterOpen, pageVisible]);
+  }, [online, runtimeBaseUrl, taskCenterOpen, pageVisible, updateDismissed]);
 
   const abortHistoryRequests = useCallback(() => {
     historyRequestId.current++;
@@ -699,8 +736,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     ? filterTaskHistoryRecords(matchingHistory.records, matchingHistory.from, matchingHistory.generatedAt, historySessionIds)
     : [], [matchingHistory, historySessionIds]);
   const searchedCurrent = filterTaskActivities(search, sorted);
-  const attention = searchedCurrent.filter(taskActionLabel);
+  const attention = searchedCurrent.filter((row) => needsTaskAttention(row, dismissed));
+  const dismissibleAttention = attention.filter(canDismissTaskAttention);
   const shownCurrent = filter === "attention" ? attention : filterTaskByStatus(searchedCurrent, filter);
+  const hasDismissibleRow = shownCurrent.some(canDismissTaskAttention);
   const shownHistory = historyRows;
   const taskFilterCount = (key: typeof filter): number | null => {
     if (key === "attention") return attention.length;
@@ -1021,16 +1060,49 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         : "系统支持通知。未收到时，请检查通知权限和勿扰模式。";
   const mutedSessionIds = taskNotify.mutedSessionIds ?? [];
 
+  const dismissAttentionRow = (row: SessionActivity) => {
+    if (!canDismissTaskAttention(row)) return;
+    let changed = false;
+    updateDismissed((current) => {
+      const next = dismissTaskAttention(current, [row]);
+      changed = next !== current;
+      return next;
+    });
+    if (changed) pushToast("已忽略该异常提醒", "info");
+  };
+
+  const restoreAttentionRow = (row: SessionActivity) => {
+    let changed = false;
+    updateDismissed((current) => {
+      const next = restoreTaskAttention(current, row.sessionId);
+      changed = next !== current;
+      return next;
+    });
+    if (changed) pushToast("已恢复到需处理", "info");
+  };
+
+  const dismissAllAttentionRows = () => {
+    const count = dismissibleAttention.length;
+    if (!count) return;
+    let changed = false;
+    updateDismissed((current) => {
+      const next = dismissTaskAttention(current, dismissibleAttention);
+      changed = next !== current;
+      return next;
+    });
+    if (changed) pushToast(`已忽略 ${count} 条异常提醒`, "info");
+  };
+
   const openTaskCenter = useCallback(() => {
     setView("current");
     if (returnSession !== activeSession?.id) {
-      setFilter(online && !stale && sorted.some(taskActionLabel) ? "attention" : "all");
+      setFilter(online && !stale && sorted.some((row) => needsTaskAttention(row, dismissed)) ? "attention" : "all");
       setSearch("");
     }
     setReturnSession(null);
     setVisible(false);
     setMainView("tasks");
-  }, [activeSession?.id, online, sorted, stale, returnSession, setMainView]);
+  }, [activeSession?.id, dismissed, online, sorted, stale, returnSession, setMainView]);
   // 通知深链 / 外部跳转聚焦某个任务卡时，必须切回「任务清单」页签；
   // 否则用户停留在「最近任务」或「历史与趋势」时看不到目标任务卡。
   useEffect(() => {
@@ -1159,6 +1231,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 </button>
               );
             })}
+            {view === "current" && online && !stale && dismissibleAttention.length > 0 && (
+              <button
+                type="button"
+                className="task-dismiss-all"
+                title="忽略当前列表中的全部失败与中断提醒，不删除会话；若有新异常将重新提醒"
+                aria-label={`全部忽略当前 ${dismissibleAttention.length} 条可忽略的异常提醒`}
+                onClick={dismissAllAttentionRows}
+              >
+                <CheckCheck size={14} />
+                <span>全部忽略（{dismissibleAttention.length}）</span>
+              </button>
+            )}
           </nav>
           {summary && summary.measured > 0 && (
             <div className="task-metrics" aria-label="筛选结果用量">
@@ -1194,7 +1278,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             {view === "current" ? (
               stale || !online ? <p>暂时无法同步，连接恢复后将自动更新。</p>
                 : shownCurrent.length === 0 ? <p>{searching ? "没有符合条件的搜索和筛选结果。"
-                  : filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
+                  : filter === "attention" ? "当前没有需要处理的任务。"
+                    : filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
                 : shownCurrent.map((r) => {
                   const queue = queueActivitySummary(r);
                   const expanded = expandedQueue === r.sessionId;
@@ -1202,8 +1287,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   const editingAny = Boolean(queueEditing);
                   const action = queueActionMeta(r, Boolean(queueBusy) || editingAny);
                   const sessionMuted = mutedSessionIds.includes(r.sessionId);
+                  const canDismiss = canDismissTaskAttention(r);
+                  const rowDismissed = canDismiss && isTaskAttentionDismissed(r, dismissed);
                   return (
-                    <div key={r.sessionId} className="task-row-card">
+                    <div key={r.sessionId} className={`task-row-card${rowDismissed ? " is-dismissed" : ""}`}>
                       <div className="task-row-shell">
                         <button className="task-row" onClick={() => jump(r)}>
                           <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
@@ -1216,7 +1303,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                               : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
                               {queue ? ` · ${queue.label}${queue.composition ? `（${queue.composition}）` : ""}` : null}</small>
                             {queue?.reason && <span className="task-queue-reason" title={queue.reason}>{queue.reason}</span>}
-                            {(r.issue || r.usage) && <span className="task-detail">
+                            {(rowDismissed || r.issue || r.usage) && <span className="task-detail">
+                              {rowDismissed && <span className="task-dismissed-badge">已忽略</span>}
                               {r.issue && <em>{issueLabels[r.issue]}</em>}
                               {r.usage && <UsageDetail usage={r.usage} />}
                             </span>}
@@ -1226,6 +1314,21 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                           })}</time>
                           <span className="task-jump">{taskActionLabel(r)}<ArrowUpRight size={15} /></span>
                         </button>
+                        {canDismiss ? (rowDismissed ? (
+                          <button type="button" className="task-dismiss-action is-dismissed"
+                            title="恢复到需处理提醒"
+                            aria-label={`恢复异常提醒：${r.session.title}`}
+                            onClick={() => restoreAttentionRow(r)}>
+                            <Undo2 size={14} /><span>恢复提醒</span>
+                          </button>
+                        ) : (
+                          <button type="button" className="task-dismiss-action"
+                            title="忽略此异常提醒（不删除会话；再次异常时重新提醒）"
+                            aria-label={`忽略异常提醒：${r.session.title}`}
+                            onClick={() => dismissAttentionRow(r)}>
+                            <EyeOff size={14} /><span>忽略</span>
+                          </button>
+                        )) : hasDismissibleRow ? <span className="task-dismiss-spacer" aria-hidden="true" /> : null}
                         {window.creaoneHost?.setTaskNotifications && <button type="button"
                           className={`task-session-notify ${sessionMuted ? "muted" : ""}`}
                           aria-pressed={sessionMuted}
@@ -1512,11 +1615,12 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   );
   const activityContextValue = useMemo(() => ({
     bySession,
+    dismissed,
     stale: stale || !online,
     returnSession,
     open: openTaskCenter,
     page,
-  }), [bySession, stale, online, returnSession, openTaskCenter, page]);
+  }), [bySession, dismissed, stale, online, returnSession, openTaskCenter, page]);
 
   return (
     <ActivityContext.Provider value={activityContextValue}>

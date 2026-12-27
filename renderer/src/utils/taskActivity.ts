@@ -59,6 +59,148 @@ export function taskHistoryFilterCountState(
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;
 
+/** 已忽略的终态异常提醒存储键与容量上限。 */
+export const DISMISSED_TASK_ATTENTION_KEY = "creaone.taskCenter.dismissedAttention";
+export const DISMISSED_TASK_ATTENTION_LIMIT = 500;
+const DISMISSED_TASK_KEY_MAX_LENGTH = 128;
+const DISMISSED_TASK_VALUE_MAX_LENGTH = 128;
+
+/** 记录每个会话被忽略的异常指纹（sessionId -> status:updatedAt）。 */
+export type DismissedTaskAttention = Record<string, string>;
+
+type DismissibleTaskRow = Pick<SessionActivity, "status" | "recoveryCount" | "updatedAt">;
+type AttentionTaskRow = Pick<SessionActivity, "sessionId" | "status" | "recoveryCount" | "updatedAt">;
+type AttentionStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+/** 仅允许忽略无待核对写入的失败或已中断终态异常；待确认审批和写入待核对不可忽略。 */
+export function canDismissTaskAttention(row: DismissibleTaskRow): boolean {
+  return Boolean(row.updatedAt) && !row.recoveryCount && (row.status === "failed" || row.status === "interrupted");
+}
+
+/** 生成与当次异常绑定的忽略指纹，后续同一会话产生新异常时自动失效。 */
+export function taskAttentionDismissToken(row: DismissibleTaskRow): string | null {
+  return canDismissTaskAttention(row) ? `${row.status}:${row.updatedAt}` : null;
+}
+
+/** 判断指定会话当前的异常提醒是否已被用户忽略。 */
+export function isTaskAttentionDismissed(row: AttentionTaskRow, dismissed: DismissedTaskAttention): boolean {
+  const token = taskAttentionDismissToken(row);
+  return token !== null && dismissed[row.sessionId] === token;
+}
+
+/** 判断指定会话是否仍需在「需处理」角标与列表中提醒用户。 */
+export function needsTaskAttention(row: AttentionTaskRow, dismissed: DismissedTaskAttention): boolean {
+  return Boolean(taskActionLabel(row)) && !isTaskAttentionDismissed(row, dismissed);
+}
+
+/** 将可忽略的异常写入忽略表；若无新增或变更则保留原引用，超出上限时丢弃最早条目。 */
+export function dismissTaskAttention(
+  dismissed: DismissedTaskAttention,
+  rows: readonly AttentionTaskRow[]
+): DismissedTaskAttention {
+  let next: DismissedTaskAttention | null = null;
+  for (const row of rows) {
+    const token = taskAttentionDismissToken(row);
+    if (token === null) continue;
+    const base = next ?? dismissed;
+    if (base[row.sessionId] === token) continue;
+    if (!next) next = { ...dismissed };
+    // 先删后插以把最新忽略/更新的会话放到对象末尾，便于超限时移除最早记录。
+    if (row.sessionId in next) delete next[row.sessionId];
+    next[row.sessionId] = token;
+  }
+  if (!next) return dismissed;
+  const keys = Object.keys(next);
+  if (keys.length > DISMISSED_TASK_ATTENTION_LIMIT) {
+    const excess = keys.length - DISMISSED_TASK_ATTENTION_LIMIT;
+    for (let i = 0; i < excess; i++) delete next[keys[i]];
+  }
+  return next;
+}
+
+/** 取消单条会话的忽略状态，恢复其「需处理」提醒。 */
+export function restoreTaskAttention(
+  dismissed: DismissedTaskAttention,
+  sessionId: string
+): DismissedTaskAttention {
+  if (!(sessionId in dismissed)) return dismissed;
+  const next = { ...dismissed };
+  delete next[sessionId];
+  return next;
+}
+
+/** 根据最新活动快照清理已删除、已恢复或已产生新异常指纹的过期忽略记录。 */
+export function pruneDismissedTaskAttention(
+  dismissed: DismissedTaskAttention,
+  rows: readonly AttentionTaskRow[]
+): DismissedTaskAttention {
+  const existingKeys = Object.keys(dismissed);
+  if (!existingKeys.length) return dismissed;
+  const tokens = new Map<string, string>();
+  for (const row of rows) {
+    const token = taskAttentionDismissToken(row);
+    if (token !== null) tokens.set(row.sessionId, token);
+  }
+  let changed = false;
+  const next: DismissedTaskAttention = {};
+  for (const key of existingKeys) {
+    const currentToken = tokens.get(key);
+    if (currentToken !== undefined && currentToken === dismissed[key]) {
+      next[key] = dismissed[key];
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : dismissed;
+}
+
+function defaultAttentionStorage(): AttentionStorage | undefined {
+  return typeof localStorage !== "undefined" ? localStorage : undefined;
+}
+
+/** 安全读取本地持久化的已忽略异常表，解析失败或环境不支持时降级为空对象。 */
+export function readDismissedTaskAttention(storage: AttentionStorage | undefined = defaultAttentionStorage()): DismissedTaskAttention {
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(DISMISSED_TASK_ATTENTION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const entries: Array<[string, string]> = [];
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        key && key.length <= DISMISSED_TASK_KEY_MAX_LENGTH &&
+        typeof value === "string" && value && value.length <= DISMISSED_TASK_VALUE_MAX_LENGTH
+      ) {
+        entries.push([key, value]);
+      }
+    }
+    const start = Math.max(0, entries.length - DISMISSED_TASK_ATTENTION_LIMIT);
+    const result: DismissedTaskAttention = {};
+    for (let i = start; i < entries.length; i++) {
+      const [key, value] = entries[i];
+      result[key] = value;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+/** 安全持久化已忽略异常表；为空时移除存储键以保持本地存储整洁。 */
+export function writeDismissedTaskAttention(
+  dismissed: DismissedTaskAttention,
+  storage: AttentionStorage | undefined = defaultAttentionStorage()
+): void {
+  if (!storage) return;
+  try {
+    if (!Object.keys(dismissed).length) storage.removeItem(DISMISSED_TASK_ATTENTION_KEY);
+    else storage.setItem(DISMISSED_TASK_ATTENTION_KEY, JSON.stringify(dismissed));
+  } catch {
+    // 本地存储不可用时仍允许当前会话内生效，但不保证重启后保留。
+  }
+}
+
 /** 任务中心打开时保持实时刷新；桌面端关闭面板后由事件补全，网页端降频兜底。 */
 export function taskActivityPollInterval(panelOpen: boolean, hasEventChannel: boolean): number | null {
   if (panelOpen) return TASK_ACTIVITY_POLL_MS;

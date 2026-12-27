@@ -504,6 +504,33 @@
   background: color-mix(in srgb, var(--green) 20%, transparent);
   color: var(--green);
 }
+.task-dismiss-all {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--ui-font-control);
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.task-dismiss-all:hover:enabled {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.task-dismiss-all:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .task-rows {
   flex: 1 1 auto;
   min-height: 120px;
@@ -520,6 +547,17 @@
 .task-row { text-align: left; width: 100%; border-radius: 9px; padding: 8px; gap: 14px; color: var(--text-primary); min-height: 72px; }
 .task-row .task-state { width: 48px; font-size: var(--ui-font-sm); }
 .task-row > span:nth-child(2) { flex: 1; min-width: 0; }
+.task-row time {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.task-row .task-jump {
+  flex: none;
+  justify-content: flex-end;
+  min-width: 78px;
+}
 .task-queue-action {
   flex: none;
   display: inline-flex;
@@ -551,6 +589,37 @@
 }
 .task-queue-toggle:hover:enabled { background: var(--bg-hover); color: var(--text-primary); }
 .task-queue-toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+.task-row-card.is-dismissed .task-state { opacity: 0.58; }
+.task-dismiss-action,
+.task-dismiss-spacer {
+  flex: none;
+  width: 84px;
+}
+.task-dismiss-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 6px;
+  border-radius: 9px;
+  color: var(--text-secondary);
+  font-size: var(--ui-font-detail);
+  white-space: nowrap;
+}
+.task-dismiss-action:hover { background: var(--bg-hover); color: var(--text-primary); }
+.task-dismiss-action:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.task-dismiss-action.is-dismissed { color: var(--accent); }
+.task-dismiss-action.is-dismissed:hover { background: var(--accent-soft); color: var(--accent); }
+.task-dismissed-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  color: var(--text-muted);
+  font-size: var(--ui-font-xxs);
+  font-weight: 500;
+}
 .task-session-notify {
   flex: none;
   display: inline-flex;
@@ -769,6 +838,9 @@
   .task-rows { padding-inline: 8px; }
   .task-page-body > header, .task-page-body > footer { padding-inline: 12px; }
   .task-row-shell { gap: 2px; }
+  .task-row .task-jump { min-width: 0; }
+  .task-dismiss-action, .task-dismiss-spacer { width: 30px; padding: 0; }
+  .task-dismiss-action span { display: none; }
   .task-session-notify { width: 30px; }
   .task-queue-action { min-width: 0; padding: 0 8px; }
   .task-queue-action span { display: none; }
