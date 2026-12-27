@@ -650,6 +650,12 @@ function buildExecutionPlan(risk, paths, options) {
     runPlatforms.flatMap(platform => platformTestsByPlatform[platform] || []),
   )].sort();
   const full = linuxFull || Object.values(platformFullByPlatform).some(Boolean);
+  const coveredPlatformSet = new Set(coveredPlatforms);
+  const coveredTargetSet = new Set(
+    coveredStabilityTargets.map(target => `${target.platform}/${target.id}`),
+  );
+  const coverageComplete = requiredPlatforms.every(platform => coveredPlatformSet.has(platform))
+    && requiredStabilityTargets.every(target => coveredTargetSet.has(`${target.platform}/${target.id}`));
   return {
     ...risk,
     docsOnly,
@@ -672,6 +678,7 @@ function buildExecutionPlan(risk, paths, options) {
     coveredPlatforms: bothPlatforms.filter(platform => coveredPlatforms.includes(platform)),
     requiredStabilityTargets,
     coveredStabilityTargets,
+    coverageComplete,
   };
 }
 
@@ -740,19 +747,19 @@ export async function resolveSameShaCiEvidence({
   if (!repository || !sha || !nodeVersion || !downloadDir) {
     throw new Error('解析同 SHA CI 证据需要 repository、sha、node-version 与 download-dir');
   }
-  const failedConclusions = new Set([
-    'failure', 'timed_out', 'startup_failure', 'action_required',
-  ]);
   const runs = ghJson([
     'api',
     `repos/${repository}/actions/runs?head_sha=${sha}&per_page=100`,
   ]).workflow_runs || [];
-  const relevant = runs.find(run =>
-    run.status === 'completed'
-    && run.head_branch === 'main'
-    && run.head_sha === sha
-    && run.path === '.github/workflows/ci.yml'
-    && (run.conclusion === 'success' || failedConclusions.has(run.conclusion)));
+  const relevant = runs
+    .filter(run =>
+      run.status === 'completed'
+      && run.head_branch === 'main'
+      && run.head_sha === sha
+      && run.path === '.github/workflows/ci.yml')
+    .sort((left, right) =>
+      (Date.parse(right.created_at) || 0) - (Date.parse(left.created_at) || 0)
+      || Number(right.id) - Number(left.id))[0];
   if (!relevant || relevant.conclusion !== 'success') return plan;
 
   const artifacts = ghJson([
@@ -984,6 +991,7 @@ async function main() {
     covered_platforms: JSON.stringify(coveredPlatforms),
     required_stability_targets: JSON.stringify(requiredStabilityTargets),
     covered_stability_targets: JSON.stringify(coveredStabilityTargets),
+    coverage_complete: String(plan.coverageComplete ?? true),
     reason: plan.reason,
   };
   if (process.env.GITHUB_OUTPUT) {

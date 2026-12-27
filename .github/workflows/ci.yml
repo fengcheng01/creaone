@@ -29,11 +29,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'schedule' && 'nightly' || 'branch' }}
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'schedule' && 'nightly' || 'branch' }}
   cancel-in-progress: true
 
 env:
   NODE_VERSION: 24.14.0
+  CI_TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   plan:
@@ -68,9 +69,11 @@ jobs:
       covered_platforms: ${{ steps.plan.outputs.covered_platforms }}
       required_stability_targets: ${{ steps.plan.outputs.required_stability_targets }}
       covered_stability_targets: ${{ steps.plan.outputs.covered_stability_targets }}
+      coverage_complete: ${{ steps.plan.outputs.coverage_complete }}
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ env.CI_TESTED_SHA }}
           fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
@@ -80,6 +83,7 @@ jobs:
         env:
           CI_SCOPE: ${{ inputs.scope || '' }}
           GH_TOKEN: ${{ github.token }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "schedule" ]] || [[ "$CI_SCOPE" == "nightly-stability" ]]; then
@@ -111,6 +115,7 @@ jobs:
               echo "covered_platforms=[\"win32\",\"darwin\"]"
               echo "required_stability_targets=[]"
               echo "covered_stability_targets=[]"
+              echo "coverage_complete=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -148,6 +153,7 @@ jobs:
               echo "covered_platforms=[\"win32\"]"
               echo "required_stability_targets=[]"
               echo "covered_stability_targets=[]"
+              echo "coverage_complete=false"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -181,12 +187,13 @@ jobs:
               echo "covered_platforms=[]"
               echo "required_stability_targets=[]"
               echo "covered_stability_targets=[]"
+              echo "coverage_complete=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "scheduled=false" >> "$GITHUB_OUTPUT"
           execution="development"
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          if [[ "${{ github.event_name }}" == "pull_request" && "$PR_DRAFT" != "true" ]]; then
             execution="merge"
           elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
             execution="merge"
@@ -203,15 +210,23 @@ jobs:
             head_rev="$(git rev-parse HEAD)"
             git diff --name-only "$base_rev" "$head_rev" > changed.txt
           elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > changed.txt
-            base_rev="${{ github.event.pull_request.base.sha }}"
+            base_rev="$(git merge-base "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
             head_rev="${{ github.event.pull_request.head.sha }}"
+            git diff --name-only "$base_rev" "$head_rev" > changed.txt
           elif [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
             git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" > changed.txt
             base_rev="${{ github.event.before }}"
             head_rev="${{ github.sha }}"
           else
-            git diff-tree --no-commit-id --name-only -r "${{ github.sha }}" > changed.txt
+            base_rev="$(git merge-base origin/main "${{ github.sha }}" || true)"
+            head_rev="${{ github.sha }}"
+            if [[ -n "$base_rev" && "$base_rev" != "$head_rev" ]]; then
+              git diff --name-only "$base_rev" "$head_rev" > changed.txt
+            else
+              base_rev=""
+              head_rev=""
+              : > changed.txt
+            fi
           fi
           evidence_args=()
           if [[ "$execution" == "merge" && "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
@@ -238,6 +253,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CI_TESTED_SHA }}
       - name: 文档检查
         if: needs.plan.outputs.docs_only == 'true'
         env:
@@ -315,7 +332,7 @@ jobs:
               --suite full --gate-id linuxFull --platform linux --arch x64 \
               --node-version "$NODE_VERSION" --runner-image ubuntu-24.04 \
               --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
-              --sha "$GITHUB_SHA" \
+              --sha "$CI_TESTED_SHA" \
               --output evidence.json
           )
       - name: 保存可复用 Linux 全量证据
@@ -360,6 +377,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CI_TESTED_SHA }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -462,7 +481,7 @@ jobs:
               --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
               --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
               --workflow .github/workflows/ci.yml --files "$(printf '%s\n' *.json)" \
-              --sha "$GITHUB_SHA" \
+              --sha "$CI_TESTED_SHA" \
               --output evidence.json
           )
       - name: 保存可复用全量证据
@@ -487,7 +506,7 @@ jobs:
             --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" \
             --node-version "$NODE_VERSION" --runner-image "${{ matrix.os }}" \
             --gate-id "${{ matrix.key == 'win32-x64' && 'winStability' || 'macStability' }}" \
-            --workflow .github/workflows/ci.yml --sha "$GITHUB_SHA" \
+            --workflow .github/workflows/ci.yml --sha "$CI_TESTED_SHA" \
             --output-root "$evidence_dir"
       - name: 保存可复用稳定性证据
         if: needs.plan.outputs[matrix.stability_output] == 'true'
@@ -506,7 +525,7 @@ jobs:
           retention-days: 3
 
   merge-ready:
-    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.scope != 'rehearsal-release' && inputs.scope != 'failure-fastsh' && inputs.scope != 'failure-ui-skill' && inputs.scope != 'nightly-stability'))
+    if: always()
     needs: [plan, quick, platform]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -514,9 +533,11 @@ jobs:
       - name: 校验最终验证覆盖与真实结果
         shell: bash
         env:
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
           PLAN_RESULT: ${{ needs.plan.result }}
           QUICK_RESULT: ${{ needs.quick.result }}
           PLATFORM_RESULT: ${{ needs.platform.result }}
+          COVERAGE_COMPLETE: ${{ needs.plan.outputs.coverage_complete }}
           RUN_LINUX: ${{ needs.plan.outputs.run_linux }}
           COVERED_LINUX: ${{ needs.plan.outputs.covered_linux }}
           RUN_PLATFORM: ${{ needs.plan.outputs.platform }}
@@ -527,7 +548,14 @@ jobs:
         run: |
           node - <<'NODE'
           const failures = [];
+          const allowedModes = new Set(['development', 'merge', 'windows', 'macos', 'both', 'full', 'nightly']);
+          if (!allowedModes.has(process.env.PLAN_MODE)) {
+            failures.push(`mode=${process.env.PLAN_MODE || 'missing'}`);
+          }
           if (process.env.PLAN_RESULT !== 'success') failures.push(`plan=${process.env.PLAN_RESULT}`);
+          if (process.env.COVERAGE_COMPLETE !== 'true') {
+            failures.push('最终验证覆盖不完整');
+          }
           if (process.env.COVERED_LINUX !== 'true') failures.push('Linux 全量覆盖缺失');
           if (process.env.RUN_LINUX === 'true' && process.env.QUICK_RESULT !== 'success') {
             failures.push(`quick=${process.env.QUICK_RESULT}`);
@@ -568,6 +596,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CI_TESTED_SHA }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
