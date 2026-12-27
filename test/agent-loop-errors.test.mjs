@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -724,13 +724,14 @@ test('后台 Worker 的审批等待只从自身回执扣除，不污染父轮次
     if (!JSON.stringify(prompt).includes('执行后台受限工具')) return textResponse();
     if (workerModelCalls++ === 0) {
       return { stream: simulateReadableStream({ chunks: [
-        toolCall('worker-approval', 'run_shell', { command: 'node -e "process.exit(0)"' }), finish('tool-calls'),
+        toolCall('worker-approval', 'read_file', { path: '../outside.txt' }), finish('tool-calls'),
       ] }) };
     }
     return textResponse();
   } });
   const fixture = setup(t, model, undefined, 'openai-compatible', true);
   const { agent, emitter, root, session, store } = fixture;
+  writeFileSync(join(root, '..', 'outside.txt'), '工作空间外内容');
   agent.start(session.id, { content: '父轮次摘要' });
   await agent.waitForTurn(session.id);
   const parentMetrics = store.session(session.id).stats.lastTurnTelemetry;
@@ -757,7 +758,7 @@ test('后台 Worker 的审批等待只从自身回执扣除，不污染父轮次
   assert.ok(approvalResolvedAt > approvalRequestedAt, '后台审批应确实等待到人工放行');
   const result = workerEvents.find(event => event.type === 'tool_result' && event.data.callId === 'worker-approval');
   assert.equal(result.data.ok, true);
-  assert.ok(result.data.durationMs < approvalResolvedAt - approvalRequestedAt - 100,
+  assert.ok(result.data.durationMs < 100,
     '后台工具回执不能包含约 500ms 审批等待');
   assert.deepEqual(store.session(session.id).stats.lastTurnTelemetry, parentMetrics, '后台工具不能改写父轮次统计');
 });
