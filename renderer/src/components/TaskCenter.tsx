@@ -55,6 +55,14 @@ import {
   type TaskHistoryLoadState
 } from "../utils/taskActivity";
 import {
+  countAttentionBuckets,
+  createAttentionOrderTracker,
+  formatAttentionSummary,
+  selectPendingAttentionItems,
+  type PendingAttentionItem,
+} from "../utils/attentionQueue";
+import { cancelDockApprovalFocus, requestDockApprovalFocus } from "../utils/approvalDecision";
+import {
   APPROVAL_NOTIFICATION_KEY,
   DEFAULT_TASK_QUIET_HOURS,
   TASK_NOTIFICATION_MUTED_SESSION_LIMIT,
@@ -72,7 +80,12 @@ const order = Object.keys(labels) as Status[];
 type TaskCenterView = "cards" | "current" | "history";
 type TaskFocusTarget = {
   fromList?: boolean;
+  isReturningToSource?: boolean;
+  /** 返回原会话动作的来源快照：仅在返回导航被取消或失败时恢复入口，正常完成后不保留，避免循环。 */
+  restorableSource?: { id: string; title: string; scrollTop: number };
   sessionId: string;
+  sourceSessionId?: string;
+  sourceScrollTop?: number;
   projectTaskId?: string;
   botId?: string;
   approvalId?: string;
@@ -174,10 +187,38 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
 const ActivityContext = createContext<{
   bySession: Map<string, SessionActivity>;
   stale: boolean;
+  pendingItems: PendingAttentionItem[];
   returnSession?: string | null;
+  sourceSession: { id: string; title: string; scrollTop: number } | null;
   open: () => void;
+  openFilter: (filter: Status | "all" | "attention") => void;
+  jumpPending: (item: PendingAttentionItem, specificTarget?: PendingApprovalTarget) => void;
+  returnToSource: () => void;
   page: React.ReactNode;
-}>({ bySession: new Map(), stale: false, open: () => {}, page: null });
+}>({
+  bySession: new Map(),
+  stale: false,
+  pendingItems: [],
+  sourceSession: null,
+  open: () => {},
+  openFilter: () => {},
+  jumpPending: () => {},
+  returnToSource: () => {},
+  page: null,
+});
+
+export function TaskSourceReturn({ sessionId }: { sessionId?: string }) {
+  const { sourceSession, returnToSource } = useContext(ActivityContext);
+  return sourceSession && sourceSession.id !== sessionId ? (
+    <button type="button" className="task-return" onClick={returnToSource}>
+      <ArrowLeft size={14} />返回「{sourceSession.title}」
+    </button>
+  ) : null;
+}
+
+export function useTaskActivityState() {
+  return useContext(ActivityContext);
+}
 
 /** 任务中心作为主工作区视图时由该组件承载，与弹窗共享同一份活动状态。 */
 export function TaskCenterMainView() {
@@ -221,17 +262,21 @@ export function TaskReturn({ sessionId }: { sessionId?: string }) {
 }
 
 export function TaskButton({ compact = false }: { compact?: boolean }) {
-  const { bySession, stale, open } = useContext(ActivityContext);
+  const { bySession, stale, openFilter } = useContext(ActivityContext);
   const rows = Array.from(bySession.values());
-  const attention = rows.filter(taskActionLabel).length;
+  const counts = countAttentionBuckets(rows);
+  const attention = counts.pending + counts.failed + counts.verify + counts.interrupted;
+  const summary = formatAttentionSummary(counts);
   const paused = rows.filter((row) => row.queuePaused).length;
   const running = rows.filter((row) => row.status === "running").length;
   return (
-    <button className={compact ? "icon-btn task-compact" : "task-open"} onClick={open}
+    <button className={compact ? "icon-btn task-compact" : "task-open"} onClick={() => openFilter("attention")}
       aria-label="任务中心" title="任务中心" aria-haspopup="dialog">
       <ListTodo size={16} />{!compact && "任务中心"}
-      <span aria-live="polite">
-        {stale ? "未同步" : attention ? <b className="task-state pending">{attention} 需处理</b>
+      <span aria-live="polite" title={compact && summary ? summary : undefined}>
+        {stale ? "未同步" : summary
+          ? <b className="task-state pending" title={`共 ${attention} 个会话需处理`}>{compact ? `${attention} 需处理` : summary}</b>
+          : attention ? <b className="task-state pending">{attention} 需处理</b>
           : running ? <b className="task-state running">{running} 运行中</b>
           : paused ? <b className="task-state paused">{paused} 已暂停</b> : null}
       </span>
@@ -249,6 +294,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [view, setView] = useState<TaskCenterView>("current");
   const [filter, setFilter] = useState<Status | "all" | "attention">("all");
   const [returnSession, setReturnSession] = useState<string | null>(null);
+  const [sourceSession, setSourceSession] = useState<{ id: string; title: string; scrollTop: number } | null>(null);
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
   const [historyIssueFilter, setHistoryIssueFilter] = useState<TaskHistoryIssue | "all">("all");
@@ -280,6 +326,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [navigationTarget, setNavigationTarget] = useState<PendingTaskNavigation | null>(null);
   const navigationQueue = useRef(new TaskNavigationQueue<TaskFocusTarget>());
   const navigationRequestId = useRef(0);
+  const attentionOrderRef = useRef(createAttentionOrderTracker());
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const dialog = useRef<HTMLDialogElement>(null);
@@ -289,6 +336,13 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const historyAbortRef = useRef<AbortController | null>(null);
   const historyMoreRequest = useRef(0);
   const historyMoreAbortRef = useRef<AbortController | null>(null);
+  const pendingScrollRestoreRef = useRef<{ sessionId: string; scrollTop: number; expiresAt: number } | null>(null);
+  const staleApprovalFallbackTimersRef = useRef<number[]>([]);
+  const clearStaleApprovalFallbacks = useCallback(() => {
+    for (const timer of staleApprovalFallbackTimersRef.current) window.clearTimeout(timer);
+    staleApprovalFallbackTimersRef.current = [];
+  }, []);
+  useEffect(() => () => clearStaleApprovalFallbacks(), [clearStaleApprovalFallbacks]);
   const historyExportRequestId = useRef(0);
   const historyExportAbortRef = useRef<AbortController | null>(null);
   const queueBusyRef = useRef(false);
@@ -483,6 +537,11 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     historyIssueFilter, historySessionKey, historyRetryNonce, abortHistoryRequests]);
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
+  const sessionsById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const pendingItems = useMemo(
+    () => selectPendingAttentionItems(rows, sessionsById, attentionOrderRef.current),
+    [rows, sessionsById]
+  );
   const expandedRevision = expandedQueue ? bySession.get(expandedQueue)?.queueRevision : undefined;
   const applyQueueResult = (sessionId: string, queue: MessageQueue) => {
     setRows(previous => previous.map(item => item.sessionId !== sessionId
@@ -733,7 +792,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const searching = Boolean(search.trim());
   const filterKeys = view === "history"
     ? ["all", "completed", "failed", "interrupted", "cancelled"] as const
-    : ["attention", "all", ...order] as const;
+    : [...new Set<Status | "all" | "attention">(["attention", "all", "pending", ...order])] as (Status | "all" | "attention")[];
   const trend = matchingHistory?.trend ?? [];
 
   useEffect(() => {
@@ -792,10 +851,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     void (async () => {
       const ok = await confirmLeaveBeforeNavigation();
       if (!ok) {
+        const stillCurrent = isCurrent();
         queue.cancel(requestId);
+        if (stillCurrent) {
+          if (next.restorableSource && sessionsRef.current.some(s => s.id === next.restorableSource!.id)) {
+            setSourceSession(next.restorableSource);
+          }
+          if (pendingScrollRestoreRef.current?.sessionId === next.sessionId) pendingScrollRestoreRef.current = null;
+        }
         return;
       }
-      if (!isCurrent()) return;
+      if (!isCurrent()) {
+        if (next.isReturningToSource) pendingScrollRestoreRef.current = null;
+        return;
+      }
       setVisible(false);
       setMainView("chat");
       let desired = next;
@@ -804,6 +873,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         if (queued) desired = queued;
         if (!sessionsRef.current.some((session) => session.id === desired.sessionId)) {
           queue.cancel(requestId);
+          pendingScrollRestoreRef.current = null;
           setSearch("");
           setVisible(true);
           pushToast("通知对应的会话已不存在，已打开任务中心", "info");
@@ -812,13 +882,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         try {
           await selectSession(desired.sessionId);
         } catch (error) {
-          if (!isCurrent()) return;
+          if (!isCurrent()) {
+            if (next.isReturningToSource) pendingScrollRestoreRef.current = null;
+            return;
+          }
           const replacement = queue.takeLatest();
           if (replacement) {
             desired = replacement;
             continue;
           }
           queue.cancel(requestId);
+          if (next.restorableSource && sessionsRef.current.some(s => s.id === next.restorableSource!.id)) {
+            setSourceSession(next.restorableSource);
+          }
+          pendingScrollRestoreRef.current = null;
           setSearch("");
           setVisible(true);
           pushToast(error instanceof Error ? error.message : "无法打开通知对应的会话", "error");
@@ -843,18 +920,44 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!target || loadingSessionData) return;
     setTarget(null);
+    // 先取消上一笔迟到的审批定位重试与兜底提示，确保过期请求绝不抢焦点。
+    cancelDockApprovalFocus();
+    clearStaleApprovalFallbacks();
     if (target.sessionId !== activeSession?.id) return;
     if (target.navigationRequestId !== undefined && target.navigationRequestId !== navigationRequestId.current) return;
     setReturnSession(target.fromList ? target.sessionId : null);
+    if (target.sourceSessionId && target.sourceSessionId !== target.sessionId) {
+      const source = sessionsRef.current.find(session => session.id === target.sourceSessionId);
+      setSourceSession(source ? {
+        id: source.id,
+        title: source.title,
+        scrollTop: target.sourceScrollTop ?? 0,
+      } : null);
+    } else {
+      setSourceSession(null);
+    }
     const approvalId = target.approvalId;
     if (target.dagRunId) {
       openDagStudio({ runId: target.dagRunId, nodeId: target.dagNodeId });
     } else if (approvalId) {
+      // 底部停靠区内部会跨会话切换持续定位；若仍未挂载则回退到历史只读锚点。
+      requestDockApprovalFocus(approvalId);
       const card = document.getElementById("approval-" + approvalId);
       if (card) {
         card.focus({ preventScroll: true });
         card.scrollIntoView({ block: "center" });
-      } else pushToast("该操作已结束或过期，请查看会话最新状态", "info");
+      } else {
+        const timer = window.setTimeout(() => {
+          if (document.getElementById("approval-" + approvalId)) return;
+          const anchor = document.getElementById("approval-anchor-" + approvalId);
+          if (anchor) {
+            anchor.scrollIntoView({ block: "center" });
+          } else {
+            pushToast("该操作已结束或过期，请查看会话最新状态", "info");
+          }
+        }, 3500);
+        staleApprovalFallbackTimersRef.current.push(timer);
+      }
     } else if (target.recoveryCount || (target.status === "interrupted" && !target.workflowId)) {
       setRightTab("diff");
       if (rightCollapsed) toggleRightPanel();
@@ -862,7 +965,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       openOrchestratorStudio("runtime", null, target.workflowId);
     }
   }, [target, loadingSessionData, activeSession?.id, openDagStudio, openOrchestratorStudio, pushToast, rightCollapsed,
-    setRightTab, toggleRightPanel]);
+    setRightTab, toggleRightPanel, clearStaleApprovalFallbacks]);
 
   const jump = (row: SessionActivity, specific?: PendingApprovalTarget) => {
     const firstTarget = specific ?? row.approvalTargets?.[0];
@@ -1031,6 +1134,64 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     setVisible(false);
     setMainView("tasks");
   }, [activeSession?.id, online, sorted, stale, returnSession, setMainView]);
+  const openTaskCenterFilter = useCallback((nextFilter: Status | "all" | "attention") => {
+    setView("current");
+    setFilter(nextFilter);
+    setSearch("");
+    setReturnSession(null);
+    setVisible(false);
+    setMainView("tasks");
+  }, [setMainView]);
+  const jumpPending = useCallback((item: PendingAttentionItem, specificTarget?: PendingApprovalTarget) => {
+    const { row, session } = item;
+    const specific = specificTarget ?? item.target;
+    const sourceEl = document.querySelector<HTMLElement>(".chat-scroll");
+    enqueueNavigation({
+      sessionId: session.id,
+      sourceSessionId: activeSession && activeSession.id !== session.id ? activeSession.id : undefined,
+      sourceScrollTop: sourceEl?.scrollTop ?? 0,
+      approvalId: specific?.approvalId ?? row.approvalIds[0],
+      workflowId: specific?.dagRunId ? undefined : (specific?.workflowId ?? row.workflowId),
+      dagRunId: specific?.dagRunId,
+      dagNodeId: specific?.dagNodeId,
+      status: row.status,
+      recoveryCount: row.recoveryCount,
+      queueCount: row.queueCount,
+    });
+  }, [activeSession, enqueueNavigation]);
+  const returnToSource = useCallback(() => {
+    const targetSession = sourceSession;
+    if (!targetSession) return;
+    // 先立即消费来源记录，避免导航成功后再次设置成「返回当前 B」造成 A↔B 循环。
+    // 若用户在离开确认弹窗取消或会话已删除，再恢复原来源记录或安全清空。
+    setSourceSession(null);
+    if (!sessionsRef.current.some(session => session.id === targetSession.id)) {
+      pushToast("原会话已不存在，已留在当前会话", "info");
+      return;
+    }
+    enqueueNavigation({
+      sessionId: targetSession.id,
+      isReturningToSource: true,
+      restorableSource: targetSession,
+      fromList: false,
+    });
+    pendingScrollRestoreRef.current = { sessionId: targetSession.id, scrollTop: targetSession.scrollTop, expiresAt: Date.now() + 5000 };
+  }, [enqueueNavigation, pushToast, sourceSession]);
+
+  useEffect(() => {
+    const pending = pendingScrollRestoreRef.current;
+    if (!pending || loadingSessionData) return;
+    if (Date.now() > pending.expiresAt || activeSession?.id !== pending.sessionId) {
+      pendingScrollRestoreRef.current = null;
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const scroller = document.querySelector<HTMLElement>(".chat-scroll");
+      if (scroller) scroller.scrollTop = pending.scrollTop;
+      pendingScrollRestoreRef.current = null;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [loadingSessionData, activeSession?.id]);
   // 通知深链 / 外部跳转聚焦某个任务卡时，必须切回「任务清单」页签；
   // 否则用户停留在「最近任务」或「历史与趋势」时看不到目标任务卡。
   useEffect(() => {
@@ -1513,10 +1674,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const activityContextValue = useMemo(() => ({
     bySession,
     stale: stale || !online,
+    pendingItems,
     returnSession,
+    sourceSession,
     open: openTaskCenter,
+    openFilter: openTaskCenterFilter,
+    jumpPending,
+    returnToSource,
     page,
-  }), [bySession, stale, online, returnSession, openTaskCenter, page]);
+  }), [bySession, stale, online, pendingItems, returnSession, sourceSession, openTaskCenter, openTaskCenterFilter, jumpPending, returnToSource, page]);
 
   return (
     <ActivityContext.Provider value={activityContextValue}>

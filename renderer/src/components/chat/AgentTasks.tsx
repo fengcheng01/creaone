@@ -1,9 +1,9 @@
 import React, { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChevronDown, Square } from "lucide-react";
+import { ArrowDown, ChevronDown, Square } from "lucide-react";
 import type { AgentTaskRecord, ApprovalCardItem, HarnessInfo, WorkflowStageRecord } from "../../types/contract";
 import type { TaskProgress } from "../../stores/taskProgress";
 import { resolveHarnessDisplayMeta } from "../../utils/harness";
-import { approvalButtonLabel } from "../../utils/approvals";
+import { requestDockApprovalFocus } from "../../utils/approvalDecision";
 import { shouldFollowChatBottom } from "../../utils/chatScroll";
 import { mergeDiffTimeline } from "../../utils/diffTimeline";
 import {
@@ -42,7 +42,6 @@ interface Props {
   summarizeTurnId?: string;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
-  onResolveApproval?: ResolveTaskApproval;
   onSummarize?: (turnId: string) => Promise<boolean>;
 }
 
@@ -61,7 +60,7 @@ function useTicker(active: boolean): number {
 
 export const AgentTaskCardsBlock = memo(function AgentTaskCardsBlock({
   tasks, title, approvals, turnEnded = false, masterExitedEarly = false, summarizeTurnId,
-  onResolveApproval, onSummarize, ...props
+  onSummarize, ...props
 }: Props) {
   const context = useContext(TaskContext);
   const { summary, expandedByDefault, awaitingWorkers, showSummarize: summarizeReady } = useMemo(
@@ -98,7 +97,6 @@ export const AgentTaskCardsBlock = memo(function AgentTaskCardsBlock({
       </button>
       {!collapsed && <div className="agent-tasks-list">
         {tasks.map(task => <TaskRow key={task.id} {...props} task={task} approvals={approvals}
-          onResolveApproval={onResolveApproval}
           progress={context.progress} waiting={context.waiting.has(task.id)} requestedAt={context.waiting.get(task.id)}
           stage={context.stages.get(task.id)} />)}
       </div>}
@@ -171,7 +169,7 @@ const APPROVAL_STATUS_LABEL: Record<ApprovalCardItem["status"], string> = {
   pending: "待确认", allow_once: "已允许", allow_session: "本轮已允许", reject: "已拒绝"
 };
 
-const TaskRow = memo(function TaskRow({ task, stage, waiting, requestedAt, progress, harnesses, approvals, onResolveApproval, onCancelTask, onViewDiff }:
+const TaskRow = memo(function TaskRow({ task, stage, waiting, requestedAt, progress, harnesses, approvals, onCancelTask, onViewDiff }:
   Omit<Props, "tasks" | "title" | "turnEnded" | "masterExitedEarly" | "onSummarize"> & {
     task: AgentTaskRecord; stage?: WorkflowStageRecord; waiting: boolean; requestedAt?: string; progress: TaskProgress;
   }) {
@@ -211,28 +209,22 @@ const TaskRow = memo(function TaskRow({ task, stage, waiting, requestedAt, progr
         {outOfScope.length > 0 && `真实 Diff 含 ${outOfScope.length} 个超出声明范围的文件，已阻断采纳合并`}
       </div>}
       {expanded && <TaskDetail task={task} stage={stage} current={current} diffs={diffs} approvals={approvals}
-        outOfScope={outOfScope} onResolveApproval={onResolveApproval} onViewDiff={onViewDiff} />}
+        outOfScope={outOfScope} onViewDiff={onViewDiff} />}
     </div>
   );
 });
 
-const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, approvals, outOfScope, onResolveApproval, onViewDiff }: {
+const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, approvals, outOfScope, onViewDiff }: {
   task: AgentTaskRecord; stage?: WorkflowStageRecord; current: ReturnType<TaskProgress["read"]>;
   diffs: ReturnType<typeof mergeDiffTimeline>["items"]; approvals?: readonly ApprovalCardItem[]; outOfScope: string[];
-  onResolveApproval?: ResolveTaskApproval; onViewDiff: () => void;
+  onViewDiff: () => void;
 }) {
   const [tab, setTab] = useHistoryState<DetailTab>("task-tab-" + task.id, "log");
   const [file, setFile] = useHistoryState("diff-" + task.id, "");
-  const [submitting, setSubmitting] = useState<string | null>(null);
   const taskApprovals = useMemo(() => (approvals ?? []).filter(item => approvalBelongsToTask(item, task.id)), [approvals, task.id]);
   const pendingApprovals = taskApprovals.filter(item => item.status === "pending");
   const logText = stage?.output || current?.log.join("\n") || "";
   const mergeBlocked = isAgentTaskMergeBlocked(task);
-  const decide = async (approvalId: string, decision: "allow_once" | "allow_session" | "reject") => {
-    if (!onResolveApproval) return;
-    setSubmitting(approvalId);
-    try { await onResolveApproval(approvalId, decision); } finally { setSubmitting(null); }
-  };
   return (
     <div className="task-body">
       <div className="agent-task-meta">
@@ -283,19 +275,13 @@ const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, appro
             </div>
             {(item.commandOrPath || item.detail) && <code className="agent-task-approval-command" title={item.commandOrPath}>{item.commandOrPath || item.detail}</code>}
             {item.guardrailReason && <span className="agent-task-approval-note">{item.guardrailReason}</span>}
-            {item.status === "pending" && onResolveApproval && <>
+            {item.status === "pending" && <>
               {(item.applicants?.length ?? 0) > 1 && <span className="agent-task-approval-note">
                 同一操作由 {item.applicants!.length} 个子 Agent 合并申请，这里的决定对全部申请者生效。
               </span>}
               <div className="agent-task-approval-actions">
-                <button type="button" className="btn btn-subtle" disabled={submitting !== null} onClick={() => void decide(item.approvalId, "reject")}>
-                  {approvalButtonLabel("reject", item.applicants)}
-                </button>
-                {item.allowSession && <button type="button" className="btn btn-subtle" disabled={submitting !== null} onClick={() => void decide(item.approvalId, "allow_session")}>
-                  {approvalButtonLabel("allow_session", item.applicants, { sessionGrantLabel: item.sessionGrantLabel })}
-                </button>}
-                <button type="button" className="btn btn-accent" disabled={submitting !== null} onClick={() => void decide(item.approvalId, "allow_once")}>
-                  {submitting === item.approvalId ? "提交中…" : approvalButtonLabel("allow_once", item.applicants)}
+                <button type="button" className="btn btn-subtle" onClick={() => requestDockApprovalFocus(item.approvalId)}>
+                  前往底部确认 <ArrowDown size={12} aria-hidden="true" />
                 </button>
               </div>
             </>}

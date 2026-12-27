@@ -5,13 +5,13 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { resolveSceneMeta, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
+import { resolveSceneMeta, type PendingApprovalTarget, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
-  ArrowDownWideNarrow, Bot, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Pin, PinOff, Plus,
-  History, Search, Settings2, Trash2, UserRound, X
+  ArrowDownWideNarrow, Bot, ChevronDown, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Pin, PinOff, Plus,
+  History, Search, Settings2, ShieldAlert, Trash2, UserRound, X
 } from "lucide-react";
 
-import { TaskButton, SessionStatus } from "./TaskCenter";
+import { TaskButton, SessionStatus, useTaskActivityState } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
@@ -24,6 +24,12 @@ import {
 } from "../utils/browserUpdate";
 import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
 import { partitionPinnedSessions, previewSessionGroup, SESSION_GROUP_PREVIEW_LIMIT } from "../utils/sessionGroups";
+import {
+  ATTENTION_PREVIEW_LIMIT,
+  attentionTargetsForItem,
+  attentionTargetSummary,
+  excludeSessionIds,
+} from "../utils/attentionQueue";
 import {
   hasWorkspaceDragMoved,
   moveWorkspaceByOffset,
@@ -326,6 +332,10 @@ export const Sidebar: React.FC = () => {
   const [spaceRootPath, setSpaceRootPath] = useState("");
   const [submittingSpace, setSubmittingSpace] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [attentionCollapsed, setAttentionCollapsed] = useState(false);
+  const [expandedAttentionSessionId, setExpandedAttentionSessionId] = useState<string | null>(null);
+  const { pendingItems, stale: activityStale, jumpPending, openFilter } = useTaskActivityState();
+  const sidebarScrollSavedRef = useRef<number | null>(null);
   const [expandedSessionGroups, setExpandedSessionGroups] = useState<Record<string, boolean>>({});
   const [workspaceDragView, setWorkspaceDragView] = useState<WorkspaceDragView | null>(null);
   const [workspacePreviewOrder, setWorkspacePreviewOrder] = useState<string[] | null>(null);
@@ -433,15 +443,32 @@ export const Sidebar: React.FC = () => {
     () => partitionPinnedSessions(sessions),
     [sessions]
   );
+  // 活动快照未同步时，待确认列表可能是不完整或过期快照：绝不据此去重隐藏原会话行或置顶区。
+  const attentionItems = useMemo(
+    () => (query || activityStale ? [] : pendingItems.slice(0, ATTENTION_PREVIEW_LIMIT)),
+    [pendingItems, query, activityStale]
+  );
+  const attentionIds = useMemo(
+    () => new Set(!attentionCollapsed ? attentionItems.map(item => item.session.id) : []),
+    [attentionItems, attentionCollapsed]
+  );
+  const visiblePinnedSessions = useMemo(
+    () => excludeSessionIds(pinnedSessions, attentionIds),
+    [pinnedSessions, attentionIds]
+  );
+  const visibleUnpinnedSessions = useMemo(
+    () => excludeSessionIds(unpinnedSessions, attentionIds),
+    [unpinnedSessions, attentionIds]
+  );
   const groups = useMemo(() => {
     const map = new Map<string, Session[]>();
-    for (const s of unpinnedSessions) {
+    for (const s of visibleUnpinnedSessions) {
       const group = map.get(s.workspaceId) ?? [];
       group.push(s);
       map.set(s.workspaceId, group);
     }
     return map;
-  }, [unpinnedSessions]);
+  }, [visibleUnpinnedSessions]);
   const bySpace = sessionGroupMode === "space";
   const canReorderWorkspaces = bySpace && !query && workspaces.length > 1 && runtimeStatus === "online";
   const orderedWorkspaces = useMemo(() => {
@@ -796,6 +823,16 @@ export const Sidebar: React.FC = () => {
     />
   );
 
+  useEffect(() => {
+    const saved = sidebarScrollSavedRef.current;
+    if (saved === null) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (sidebarScrollRef.current) sidebarScrollRef.current.scrollTop = saved;
+      sidebarScrollSavedRef.current = null;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeSession?.id]);
+
   return (
     <>
       <aside className={`sidebar ${workspaceDragView ? "is-workspace-dragging" : ""}`}>
@@ -832,11 +869,113 @@ export const Sidebar: React.FC = () => {
           <span className="sidebar-order-status" role="status" aria-live="polite">
             {workspaceOrderAnnouncement}
           </span>
-          {pinnedSessions.length > 0 && (
+          {!query && (activityStale || attentionItems.length > 0) && (
+            <section className="attention-section" aria-label="待确认会话">
+              <button
+                type="button"
+                className="attention-section-head"
+                aria-expanded={!attentionCollapsed}
+                onClick={() => setAttentionCollapsed(value => !value)}
+              >
+                <ShieldAlert size={14} aria-hidden="true" />
+                <span className="attention-section-title">待确认</span>
+                {activityStale
+                  ? <span className="attention-stale">未同步</span>
+                  : <span className="attention-count">{pendingItems.length}</span>}
+                {attentionCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              </button>
+              {activityStale ? (
+                <div className="attention-stale-body">
+                  <span className="attention-stale-desc">待确认状态未同步，下方会话列表已完整保留</span>
+                  <button type="button" className="attention-stale-note" onClick={() => openFilter("attention")}>
+                    打开任务中心核对 →
+                  </button>
+                </div>
+              ) : !attentionCollapsed && (
+                <div className="attention-list">
+                  {attentionItems.map((item) => {
+                    const targets = attentionTargetsForItem(item);
+                    const multiTarget = item.totalTargets > 1 && targets.length > 1;
+                    const targetsOpen = multiTarget && expandedAttentionSessionId === item.session.id;
+                    return (
+                      <div key={item.session.id} className="attention-entry">
+                        <div className="attention-row-shell">
+                          <button
+                            type="button"
+                            className={`attention-item ${activeSession?.id === item.session.id ? "active" : ""}`}
+                            aria-current={activeSession?.id === item.session.id ? "page" : undefined}
+                            title={`${item.session.title} · ${item.session.workspaceName} · ${attentionTargetSummary(item)}`}
+                            onClick={() => {
+                              sidebarScrollSavedRef.current = sidebarScrollRef.current?.scrollTop ?? 0;
+                              if (multiTarget) {
+                                setExpandedAttentionSessionId(targetsOpen ? null : item.session.id);
+                              } else {
+                                setExpandedAttentionSessionId(null);
+                                jumpPending(item, targets[0]);
+                              }
+                            }}
+                          >
+                            <span className="attention-item-title">{item.session.title}</span>
+                            <span className="attention-item-meta">
+                              <span>{item.session.workspaceName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="attention-item-action">{attentionTargetSummary(item)}</span>
+                            </span>
+                          </button>
+                          {multiTarget && (
+                            <button
+                              type="button"
+                              className="attention-target-toggle"
+                              aria-expanded={targetsOpen}
+                              aria-label={`选择「${item.session.title}」的具体待确认目标`}
+                              onClick={() => setExpandedAttentionSessionId(targetsOpen ? null : item.session.id)}
+                            >
+                              {targetsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            </button>
+                          )}
+                        </div>
+                        {targetsOpen && (
+                          <div className="attention-target-list" role="group" aria-label={`${item.session.title} 的待确认目标`}>
+                            {targets.map((target: PendingApprovalTarget) => (
+                              <button
+                                key={target.approvalId}
+                                type="button"
+                                className="attention-target-btn"
+                                onClick={() => {
+                                  sidebarScrollSavedRef.current = sidebarScrollRef.current?.scrollTop ?? 0;
+                                  setExpandedAttentionSessionId(null);
+                                  jumpPending(item, target);
+                                }}
+                              >
+                                <span className="attention-target-label">
+                                  {target.label || (target.dagNodeId ? `人工确认节点 ${target.dagNodeId}` : target.approvalId)}
+                                </span>
+                                {target.dagNodeId && <span className="attention-target-tag">流程节点</span>}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {pendingItems.length > ATTENTION_PREVIEW_LIMIT && (
+                    <button
+                      type="button"
+                      className="attention-more"
+                      onClick={() => openFilter("pending")}
+                    >
+                      查看其余 {pendingItems.length - ATTENTION_PREVIEW_LIMIT} 项待确认 →
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+          {visiblePinnedSessions.length > 0 && (
             <section className="pinned-sessions-section" aria-label="置顶会话">
               <div className="pinned-section-title">置顶</div>
               <div className="pinned-sessions-list">
-                {pinnedSessions.map((session) => renderSession(session, true))}
+                {visiblePinnedSessions.map((session) => renderSession(session, true))}
               </div>
             </section>
           )}
@@ -853,9 +992,9 @@ export const Sidebar: React.FC = () => {
           {query && !sessions.length ? (
             <p className="nav-empty">{matches?.query === query ? "没有匹配的会话" : "正在搜索…"}</p>
           ) : !bySpace ? (
-            unpinnedSessions.length
-              ? unpinnedSessions.map((session) => renderSession(session))
-              : (!pinnedSessions.length ? <p className="nav-empty">暂无会话</p> : null)
+            visibleUnpinnedSessions.length
+              ? visibleUnpinnedSessions.map((session) => renderSession(session))
+              : (!visiblePinnedSessions.length && !attentionItems.length ? <p className="nav-empty">暂无会话</p> : null)
           ) : orderedWorkspaces.map((ws) => {
             const items = groups.get(ws.id) ?? [];
             if (query && !items.length) return null;

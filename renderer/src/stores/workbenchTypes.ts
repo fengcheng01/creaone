@@ -145,6 +145,22 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   closeDagStudio: () => void;
   toggleRightPanel: () => void;
   setRightTab: (tab: RightTabType) => void;
+  /** 从本轮回复定位「变更」面板对应轮次的请求；只在精确匹配到组时高亮，找不到不自动选最新组。 */
+  diffFocusRequest: {
+    sessionId: string;
+    turnId: string;
+    source?: "main" | "worktree";
+    groupKey?: string;
+    nonce: number;
+  } | null;
+  openTurnDiff: (turnId: string, options?: { source?: "main" | "worktree"; groupKey?: string }) => void;
+  clearDiffFocusRequest: () => void;
+  /** 本轮回复定位表格预览（保留已有筛选与排序）。 */
+  tableFocusRequest: { sessionId: string; turnId: string; nonce: number } | null;
+  openTurnTable: (turnId: string) => void;
+  clearTableFocusRequest: () => void;
+  tablePreviewTurnIds: (string | undefined)[];
+  tablePreviewEventIds: (string | undefined)[];
   openSettings: (tab?: SettingsTabType) => void;
   closeSettings: () => void;
   setSettingsTab: (tab: SettingsTabType) => void;
@@ -282,7 +298,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   resolveTurnInput: (requestId: string, revision: number, action: TurnInputAction) => Promise<boolean>;
   pendingApprovals: PendingApprovalRecord[];
   resolvingApprovalIds: Record<string, boolean>;
-  resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
+  resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<ApprovalDecision | "expired" | null>;
   /** 手动重新拉取当前会话的待审批快照（审批接口短暂故障后可主动恢复）。 */
   recheckApprovals: () => void;
 
