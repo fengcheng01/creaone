@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -13,17 +13,29 @@ const require = createRequire(import.meta.url);
 const here = name => fileURLToPath(new URL(name, import.meta.url));
 
 function resolveElectron() {
-  try {
-    const candidate = require("electron");
-    if (typeof candidate === "string" && existsSync(candidate)) return candidate;
-  } catch {
-    // renderer 独立安装依赖时可能没有根目录 electron。
-  }
-  try {
-    const candidate = require(join("..", "..", "node_modules", "electron"));
-    if (typeof candidate === "string" && existsSync(candidate)) return candidate;
-  } catch {
-    // 忽略，交给 skip。
+  // 只使用已经就绪的 Electron 二进制，绝不触发 electron/index.js 的自动下载，
+  // 避免与全量套件中其他 Electron 测试并发下载/解压同一二进制导致 ETXTBSY。
+  for (const candidate of [
+    process.env.ELECTRON_BINARY,
+    join(dirname(dirname(here("package.json"))), "node_modules", "electron", "path.txt"),
+    join(here("."), "..", "..", "node_modules", "electron", "path.txt"),
+  ]) {
+    if (!candidate) continue;
+    try {
+      if (candidate.endsWith("path.txt")) {
+        const relativeExecutable = readFileSync(candidate, "utf8").trim();
+        const executable = join(dirname(candidate), "dist", relativeExecutable);
+        if (relativeExecutable && existsSync(executable)) {
+          accessSync(executable, constants.X_OK);
+          return executable;
+        }
+      } else if (existsSync(candidate)) {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // 继续查找下一个候选路径。
+    }
   }
   return null;
 }
