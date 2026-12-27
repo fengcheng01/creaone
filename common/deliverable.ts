@@ -26,6 +26,7 @@ const plainTextMapReceivers = new Set([
   'arr', 'array', 'list', 'items', 'entries', 'rows', 'values', 'keys', 'files',
   'nodes', 'children', 'elements', 'records', 'results', 'data', 'map',
 ]);
+const plainTextProcessName = /^(?:bash|brave|chrome|cmd|code|cscript|dotnet|electron|explorer|ffmpeg|ffprobe|firefox|git|java|javaw|msedge|node|nodejs|npm|npx|opera|pnpm|powershell|pwsh|py|python(?:\d(?:\.\d+)?)?w?|regedit|rg|sh|ssh|taskmgr|wscript|yarn)\.exe$/iu;
 const videoMimeByExtension = new Map([
   [".mp4", "video/mp4"],
   [".m4v", "video/mp4"],
@@ -44,6 +45,23 @@ export type DeliverableKind = 'file' | 'directory';
 
 function normalizedPath(value: string): string {
   return value.trim().replaceAll('\\', '/');
+}
+
+/** 省略路径、占位符与范围写法只是示意，不是可点击的真实路径。 */
+function illustrativePath(value: string): boolean {
+  if (value.includes('…') || /\.{3,}/u.test(value)) return true;
+  if (/\$?\{[^{}\n/]+\}/u.test(value)) return true;
+  if (/%[a-zA-Z_][a-zA-Z0-9_]*%/u.test(value) || /%[sd](?=[/._-]|$)/u.test(value)) return true;
+  if (/\[[^\]\n]*(?:-|\.\.|,|~|～|至|到)[^\]\n]*\]/u.test(value)) return true;
+  return false;
+}
+
+/** 文件名里的数字范围通常是“报告 1-3.pdf”式示意；日期样式保留。 */
+function illustrativeFileRange(name: string): boolean {
+  const stem = name.replace(/\.[^.]+$/u, '');
+  if (/(?:^|[-_.])(?:19|20)\d{2}[-_.]\d{1,2}[-_.]\d{1,2}(?:$|[-_.])/u.test(stem)) return false;
+  const range = /(?<!\d)(\d{1,4})\s*(?:-|~|～|–|—|至|到)\s*[^\d\s]{0,16}?(\d{1,4})$/u.exec(stem);
+  return Boolean(range && Number(range[1]) < Number(range[2]));
 }
 
 /** 末尾带目录分隔符且至少包含一个有效路径段时，视为明确的目录引用。 */
@@ -98,8 +116,11 @@ export function deliverablePath(value: string, link = false): string | undefined
       /^[A-Za-z]:\/\//u.test(local) ||
       /[<>"|?*\x00-\x1f:]/u.test(local.replace(/^[A-Za-z]:\//u, "")) ||
       /^(?:(?:git|npm|pnpm|node|python3?|cat|echo|cp|mv|rm|open|cd|ls|curl|bash|sh|java|tar|unzip)\s+|\$ |~\/)|\s--?\w|[=;`]/u.test(local)) return;
+  if (!link && illustrativePath(local)) return;
   if (isDirectoryReference(local)) return path;
   const base = local.split("/").at(-1) ?? "";
+  const bare = !local.includes("/");
+  if (!link && bare && plainTextProcessName.test(base)) return;
   if (/\.map$/iu.test(local) && !local.includes('/')) {
     const stem = base.slice(0, -4);
     if (/^[A-Z]/u.test(stem) || plainTextMapReceivers.has(stem.toLowerCase())) return;
@@ -107,6 +128,7 @@ export function deliverablePath(value: string, link = false): string | undefined
   if (fileExtension.test(local)) {
     const ext = fileExtension.exec(local)?.[0] ?? "";
     if (base.length <= ext.length) return;
+    if (!link && illustrativeFileRange(base)) return;
     return path;
   }
   if (!(local.includes("/") && genericPathFile.test(local))) return;
@@ -141,6 +163,7 @@ const hardDelimiter = /[\s,;!?()[\]{}<>"'`，。；：、！？（）【】《�
 const asciiPathRun = /[A-Za-z0-9_./\\:~%+@#$&*-]+/gu;
 const pathClause = /[^,;!?，。；：、\n\r]+/gu;
 const MAX_WHITESPACE_PATH_WORDS = 12;
+const numericRangeExpression = /(?<!\d)(\d{1,4})\s*(?:-|~|～|–|—|至|到)\s*[^\d\s]{0,16}?(\d{1,4})/gu;
 const pathConnectorWords = new Set([
   'and', 'or', 'with', 'to', 'for', 'in', 'on', 'at', 'by', 'from',
   '和', '与', '及', '跟', '同', '或', '以及', '还有', '然后', '并且',
@@ -150,6 +173,20 @@ const pathConnectorWords = new Set([
 function plainTextPathAllowed(path: string, text: string, start: number, end: number): boolean {
   if (text[start - 1] === '…' || text[start - 1] === '⋯') return false;
   if (blockedPlainTextContext(text, start)) return false;
+  let chunkStart = start;
+  while (chunkStart > 0 && !hardDelimiter.test(text[chunkStart - 1])) chunkStart--;
+  let chunkEnd = end;
+  while (chunkEnd < text.length && !hardDelimiter.test(text[chunkEnd])) chunkEnd++;
+  const chunk = text.slice(chunkStart, chunkEnd);
+  if (chunk.includes('…') || /\.{3,}/u.test(chunk)) return false;
+  if (text[start - 1] === '{' || text[end] === '{') return false;
+  const windowStart = Math.max(0, start - 32);
+  const window = text.slice(windowStart, Math.min(text.length, end + 16));
+  for (const match of window.matchAll(numericRangeExpression)) {
+    if (Number(match[1]) >= Number(match[2])) continue;
+    const matchStart = windowStart + match.index!;
+    if (matchStart < end && matchStart + match[0].length > start) return false;
+  }
   const bare = !path.includes('/') && !path.includes('\\');
   if (bare && plainTextProductNames.has(path.toLowerCase())) return false;
   if (bare && looksLikePlainTextMapSymbol(path, text, end)) return false;
@@ -164,6 +201,9 @@ function pushReference(
   plainText: boolean,
 ) {
   while (start < end && hardDelimiter.test(text[start])) start++;
+  // 省略号在裁掉结尾标点前就应整段拒绝，避免把 docs/... 截成可点击的 docs/。
+  const candidate = text.slice(start, end);
+  if (plainText && (candidate.includes('…') || /\.{3,}/u.test(candidate))) return;
   while (end > start && /[.,;:!?]/u.test(text[end - 1])) end--;
   if (end <= start) return;
   const raw = text.slice(start, end);

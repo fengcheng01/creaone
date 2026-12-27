@@ -53,7 +53,7 @@ test('产物按会话授权，支持反斜线和中文，安装包只返回元�
   assert.equal((await inspectDeliverable(file('binary.md'))).text, undefined);
 });
 
-test('回复只写裸文件名时按本会话记录定位子目录，同名冲突时不猜测', async t => {
+test('裸文件名合并当前根目录与会话清单，唯一候选可打开且同名冲突不猜测', async t => {
   const { root, home, store, file, id } = fixture(t);
   const snapshots = new Snapshots(store, home);
   const jobs = new DatabaseJobs(home);
@@ -72,7 +72,14 @@ test('回复只写裸文件名时按本会话记录定位子目录，同名冲�
     mkdirSync(join(root, 'other'));
     writeFileSync(join(root, 'other', 'root.txt'), 'nested');
     snapshots.write(id, 'other', root, 'other/root.txt', 'nested');
-    assert.equal(file('root.txt').target, join(root, 'root.txt'));
+    assert.throws(() => file('root.txt'), error =>
+      error?.code === 40901 && error.deliverableReason === 'ambiguous'
+        && error.candidates?.includes(join(root, 'root.txt'))
+        && error.candidates?.includes(join(root, 'other', 'root.txt')));
+    await assert.rejects(
+      resolveDeliverableWithJobs(store, home, id, 'root.txt', jobs),
+      error => error?.code === 40901 && error.deliverableReason === 'ambiguous',
+    );
 
     mkdirSync(join(root, 'one'));
     mkdirSync(join(root, 'two'));
@@ -102,7 +109,7 @@ test('回复只写裸文件名时按本会话记录定位子目录，同名冲�
   }
 });
 
-test('带目录引用只按完整路径或唯一目录后缀定位，不误开其他目录的同名文件', async t => {
+test('带目录引用只按明确位置定位，不再退回任意目录后缀或同名文件', async t => {
   const { root, home, store, file, id } = fixture(t);
   const nested = join(root, 'archive', 'Q40', '需求澄清与资料核对.md');
   mkdirSync(join(root, 'archive', 'Q40'), { recursive: true });
@@ -114,22 +121,23 @@ test('带目录引用只按完整路径或唯一目录后缀定位，不误开�
   snapshots.write(id, 'q39', root, 'archive/Q39/report.md', 'Q39');
 
   assert.equal(file('archive/Q40/需求澄清与资料核对.md').target, nested);
-  assert.equal(file('Q40/需求澄清与资料核对.md').target, nested);
+  assert.throws(() => file('Q40/需求澄清与资料核对.md'), error =>
+    error?.code === 40401 && error.deliverableReason === 'missing');
   assert.throws(() => file('Q40/report.md'), { code: 40401 });
   mkdirSync(join(root, 'archive', 'Q40'), { recursive: true });
   writeFileSync(join(root, 'archive', 'Q40', 'report.md'), 'Q40');
   snapshots.write(id, 'q40', root, 'archive/Q40/report.md', 'Q40');
-  assert.equal(file('Q40/report.md').target, join(root, 'archive', 'Q40', 'report.md'));
+  assert.throws(() => file('Q40/report.md'), { code: 40401 });
   mkdirSync(join(root, 'other', 'Q40'), { recursive: true });
   writeFileSync(join(root, 'other', 'Q40', 'report.md'), 'other Q40');
   snapshots.write(id, 'other-q40', root, 'other/Q40/report.md', 'other Q40');
-  assert.throws(() => file('Q40/report.md'), error =>
-    error?.code === 40901 && /多个同名文件/u.test(error.message));
+  assert.throws(() => file('Q40/report.md'), { code: 40401 });
+  assert.equal(file('archive/Q40/report.md').target, join(root, 'archive', 'Q40', 'report.md'));
 
   const jobs = new DatabaseJobs(home);
   try {
     assert.equal(
-      (await resolveDeliverableWithJobs(store, home, id, 'Q40/需求澄清与资料核对.md', jobs)).target,
+      (await resolveDeliverableWithJobs(store, home, id, 'archive/Q40/需求澄清与资料核对.md', jobs)).target,
       nested,
     );
   } finally {
@@ -162,7 +170,7 @@ test('带目录引用只按完整路径或唯一目录后缀定位，不误开�
       ],
       limited: false,
     }, 'q40/report.md', true),
-    { status: 'ambiguous' },
+    { status: 'missing' },
   );
   assert.deepEqual(
     lookupSessionFile({
@@ -221,10 +229,10 @@ test('产物清单被截断时，裸文件名在工作线程查找且不阻塞�
       resolveDeliverableWithJobs(store, home, id, 'report.txt', jobs),
       error => error?.code === 40901 && /清单不完整/u.test(error.message),
     );
-  await assert.rejects(
-    resolveDeliverableWithJobs(store, home, id, 'old/report.txt', jobs),
-    error => error?.code === 40901 && /清单不完整/u.test(error.message),
-  );
+    await assert.rejects(
+      resolveDeliverableWithJobs(store, home, id, 'old/report.txt', jobs),
+      error => error?.code === 40401 && error.deliverableReason === 'missing',
+    );
   } finally {
     clearInterval(timer);
     await jobs.close();
