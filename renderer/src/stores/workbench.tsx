@@ -261,6 +261,7 @@ import {
   settleEndedTurnPendingApprovals,
   upsertPendingApproval
 } from "../utils/approvals";
+import { isUncertainApprovalSubmitError } from "../utils/approvalDecision";
 import { ApprovalSnapshotCoordinator } from "../utils/approvalSync";
 import {
   MAX_CACHE_RECONCILE_PAGES,
@@ -402,6 +403,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [pendingApprovals, setPendingApprovalsState] = useState<PendingApprovalRecord[]>([]);
   const pendingApprovalsRef = useRef<PendingApprovalRecord[]>([]);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
+  const resolvingApprovalIdsRef = useRef<Record<string, boolean>>({});
+  const uncertainApprovalIdsRef = useRef<Set<string>>(new Set());
+  const markApprovalResolving = useCallback((approvalId: string, submitting: boolean) => {
+    const current = resolvingApprovalIdsRef.current;
+    if (submitting) {
+      if (current[approvalId]) return false;
+      resolvingApprovalIdsRef.current = { ...current, [approvalId]: true };
+    } else {
+      if (!current[approvalId]) return true;
+      const next = { ...current };
+      delete next[approvalId];
+      resolvingApprovalIdsRef.current = next;
+    }
+    setResolvingApprovalIds(resolvingApprovalIdsRef.current);
+    return true;
+  }, []);
   const [loadingSessionData, setLoadingSessionData] = useState(false);
   const loadingSessionDataRef = useRef(loadingSessionData);
   loadingSessionDataRef.current = loadingSessionData;
@@ -489,6 +506,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [sessionWorkflows, setSessionWorkflows] = useState<WorkflowRun[]>([]);
   const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
   const [tablePreviews, setTablePreviews] = useState<TablePreviewPayload[]>([]);
+  const [tablePreviewTurnIds, setTablePreviewTurnIds] = useState<(string | undefined)[]>([]);
+  const [tablePreviewEventIds, setTablePreviewEventIds] = useState<(string | undefined)[]>([]);
+  const [diffFocusRequest, setDiffFocusRequest] = useState<WorkbenchContextValue["diffFocusRequest"]>(null);
+  const [tableFocusRequest, setTableFocusRequest] = useState<WorkbenchContextValue["tableFocusRequest"]>(null);
+  const evidenceFocusNonceRef = useRef(0);
   const pendingReview = useRef<Promise<SavedReview> | null>(null);
   const [savingReview, setSavingReview] = useState(false);
   const [reviewChecklists, setReviewChecklists] = useState<SavedReview[]>([]);
@@ -1317,6 +1339,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setHistory(initialHistory);
     setPendingApprovals([]);
     setResolvingApprovalIds({});
+    resolvingApprovalIdsRef.current = {};
+    uncertainApprovalIdsRef.current.clear();
+    setDiffFocusRequest(null);
+    setTableFocusRequest(null);
     setSessionEvents([]);
     setSnapshots([]);
     setCheckpoints([]);
@@ -1324,6 +1350,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSessionWorkflows([]);
     taskProgress.clear();
     setTablePreviews([]);
+    setTablePreviewTurnIds([]);
+    setTablePreviewEventIds([]);
     setReviewChecklists([]);
     setBrowserState(null);
     setDesktopState(null);
@@ -1336,6 +1364,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     workflowCheckpointSyncRef.current = {};
   }, [clearApprovalResync, markPendingApprovalsChanged]);
 
+  /** 快照确认后收敛提交锁：已消失的审批解锁；结果未知且仍挂起的解锁供人工重试（不自动重交）。 */
+  const reconcileResolvingApprovalsOnSnapshot = useCallback((next: PendingApprovalRecord[]) => {
+    const activeIds = new Set(next.map(item => item.approvalId));
+    const previousResolving = resolvingApprovalIdsRef.current;
+    const nextResolving: Record<string, boolean> = {};
+    const releasedUncertainIds: string[] = [];
+    for (const id of Object.keys(previousResolving)) {
+      if (!activeIds.has(id)) {
+        uncertainApprovalIdsRef.current.delete(id);
+        continue;
+      }
+      if (uncertainApprovalIdsRef.current.delete(id)) {
+        releasedUncertainIds.push(id);
+        continue;
+      }
+      nextResolving[id] = true;
+    }
+    resolvingApprovalIdsRef.current = nextResolving;
+    return { nextResolving, releasedUncertainIds };
+  }, []);
+
   /** 以服务端当前挂起集合为准；同一会话只保留一个在途补拉，旧快照作废后合并重查。 */
   const syncPendingApprovalsWithOutcome = useCallback((sessionId: string) =>
     approvalSnapshotRef.current!.syncWithOutcome({
@@ -1344,16 +1393,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       load: id => apiClient.listPendingApprovals(id),
       apply: next => {
         clearApprovalResync();
+        const { nextResolving, releasedUncertainIds } = reconcileResolvingApprovalsOnSnapshot(next);
         setPendingApprovals(next);
         setApprovalLoadState("ready");
-        setResolvingApprovalIds(prev => {
-          const activeIds = new Set(next.map(item => item.approvalId));
-          const entries = Object.entries(prev).filter(([id, submitting]) => submitting && activeIds.has(id));
-          return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
+        setResolvingApprovalIds(nextResolving);
+        setChatEntries(prev => {
+          let entries = reconcileChatEntriesWithActiveApprovals(prev, next);
+          for (const id of releasedUncertainIds) {
+            entries = settleChatEntryApprovalSubmitting(entries, id, false);
+          }
+          return entries;
         });
-        setChatEntries(prev => reconcileChatEntriesWithActiveApprovals(prev, next));
       }
-    }), [clearApprovalResync, setApprovalLoadState]);
+    }), [clearApprovalResync, reconcileResolvingApprovalsOnSnapshot, setApprovalLoadState]);
 
   /**
    * 审批快照拉取失败后按共享有界退避预算自动重试，避免并发触发后无人接管导致发送一直卡死。
@@ -1587,6 +1639,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           .filter((ev): ev is SessionEventRecord => ev !== null)
           .slice(-MAX_SESSION_EVENTS)
       );
+      const tableEvents = events
+        .filter(ev => ev.type === "artifact_preview")
+        .sort((a, b) => a.seq - b.seq)
+        .filter(ev => {
+          const p = (ev.payload ?? {}) as Record<string, unknown>;
+          const inner = (typeof p.payload === "object" && p.payload !== null ? p.payload : p) as Record<string, unknown>;
+          return (p.kind === "table" || p.kind === "review" ? p.kind : inner.kind) === "table";
+        });
+      setTablePreviewTurnIds(tableEvents.map(ev => typeof ev.payload?.turnId === "string" ? ev.payload.turnId : undefined));
+      setTablePreviewEventIds(tableEvents.map(ev => {
+        const p = (ev.payload ?? {}) as Record<string, unknown>;
+        return typeof p.eventId === "string" ? p.eventId : ev.id;
+      }));
       setTablePreviews(previews.tables);
       setReviewChecklists(previews.reviews);
       setStreamingTurnId(previewMerged.streamingTurnId);
@@ -2411,12 +2476,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
         markPendingApprovalsChanged();
         setPendingApprovals((prev) => removePendingApproval(prev, p.approvalId));
-        setResolvingApprovalIds((prev) => {
-          if (!prev[p.approvalId]) return prev;
-          const next = { ...prev };
-          delete next[p.approvalId];
-          return next;
-        });
+        uncertainApprovalIdsRef.current.delete(p.approvalId);
+        markApprovalResolving(p.approvalId, false);
         setChatEntries((prev) =>
           reconcileChatEntryApprovalStatus(prev, p.approvalId, {
             status: p.decision,
@@ -2564,6 +2625,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (p.kind === "table") {
           const normalized = normalizeTablePreviewPayload(p.payload as unknown as Record<string, unknown>);
           setTablePreviews((prev) => [...prev, normalized]);
+          setTablePreviewTurnIds((prev) => [...prev, p.turnId]);
+          setTablePreviewEventIds((prev) => [...prev, p.eventId ?? undefined]);
           setRightTab(tab => tab === "files" ? tab : "table");
           pushToast(`已生成表格预览「${normalized.title}」`);
         } else if (p.kind === "review") {
@@ -3449,6 +3512,40 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       nonce: Date.now(),
     });
   }, [selectSession]);
+
+  /** 本轮回复直达右侧「变更」并定位对应轮次组；不改动用户原有的右栏折叠偏好以外的折叠状态。 */
+  const openTurnDiff = useCallback((turnId: string, options?: { source?: "main" | "worktree"; groupKey?: string }) => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || !turnId) return;
+    setDeliverable(null);
+    setRightTab("diff");
+    setRightCollapsed(false);
+    try { localStorage.setItem("creaone.panelOpen", "true"); } catch { /* 忽略存储失败 */ }
+    evidenceFocusNonceRef.current += 1;
+    setDiffFocusRequest({
+      sessionId,
+      turnId,
+      ...(options?.source ? { source: options.source } : {}),
+      ...(options?.groupKey ? { groupKey: options.groupKey } : {}),
+      nonce: evidenceFocusNonceRef.current,
+    });
+  }, []);
+
+  const clearDiffFocusRequest = useCallback(() => setDiffFocusRequest(null), []);
+
+  /** 本轮回复直达表格预览；RightPanel 只切换选中表格，保留用户筛选与排序。 */
+  const openTurnTable = useCallback((turnId: string) => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || !turnId) return;
+    setDeliverable(null);
+    setRightTab("table");
+    setRightCollapsed(false);
+    try { localStorage.setItem("creaone.panelOpen", "true"); } catch { /* 忽略存储失败 */ }
+    evidenceFocusNonceRef.current += 1;
+    setTableFocusRequest({ sessionId, turnId, nonce: evidenceFocusNonceRef.current });
+  }, []);
+
+  const clearTableFocusRequest = useCallback(() => setTableFocusRequest(null), []);
 
   /** 选择工作空间 */
   const selectWorkspace = useCallback(
@@ -4475,6 +4572,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         restoreTextIfNeeded();
         return null;
       }
+      if (pendingApprovalsRef.current.length > 0 || approvalLoadStateRef.current !== "ready") {
+        pushToast("请先处理当前待确认操作，确认完成前输入内容仅保留草稿", "info");
+        restoreTextIfNeeded();
+        return null;
+      }
       if (hasActiveWorkflowRun(sessionWorkflows, targetSessionId)) {
         pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止", "error");
         restoreTextIfNeeded();
@@ -4754,6 +4856,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (loadingSessionDataRef.current
           || (activeSessionIdRef.current && approvalLoadStateRef.current !== "ready")) {
         pushToast("正在核对会话与审批状态，请稍候再发送", "info");
+        restoreTextIfNeeded(initialDraftKey);
+        return false;
+      }
+      // 普通待审批时输入内容仅作为草稿，禁止发送或排队绕过确认。
+      if (pendingApprovalsRef.current.length > 0) {
+        pushToast("请先处理当前待确认操作，确认完成前输入内容仅保留草稿", "info");
         restoreTextIfNeeded(initialDraftKey);
         return false;
       }
@@ -5160,17 +5268,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const resolveApproval = useCallback(
     async (approvalId: string, decision: ApprovalDecision, reason?: string) => {
       const originSessionId = activeSessionIdRef.current;
-      if (approvalLoadState !== "ready") {
+      if (!originSessionId || approvalLoadStateRef.current !== "ready") {
         pushToast("正在核对最新审批状态，请稍候再处理", "info");
-        return;
+        return null;
       }
-      setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
+      if (!markApprovalResolving(approvalId, true)) return null;
+      uncertainApprovalIdsRef.current.delete(approvalId);
       setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, true));
       try {
         const resolved = await apiClient.resolveApproval(approvalId, { decision, reason });
-        if (activeSessionIdRef.current !== originSessionId) return;
+        if (activeSessionIdRef.current !== originSessionId) return null;
         markPendingApprovalsChanged();
         setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
+        markApprovalResolving(approvalId, false);
         setChatEntries((prev) =>
           reconcileChatEntryApprovalStatus(prev, approvalId, {
             status: resolved.decision,
@@ -5179,8 +5289,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             expired: false
           })
         );
+        return resolved.decision;
       } catch (err) {
-        if (activeSessionIdRef.current !== originSessionId) return;
+        if (activeSessionIdRef.current !== originSessionId) return null;
         if (isApprovalExpiredOrNotFoundError(err)) {
           markPendingApprovalsChanged();
           setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
@@ -5192,23 +5303,35 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             })
           );
           pushToast("该审批已超时或已结束，已自动更新状态", "info");
+          markApprovalResolving(approvalId, false);
+          return "expired";
+        } else if (isUncertainApprovalSubmitError(err)) {
+          uncertainApprovalIdsRef.current.add(approvalId);
+          // 立即进入核对状态：底部展示核对横幅与重新检查入口，并暂停其他审批提交、发送、排队和引导。
+          // track.state 同步置为 loading，使后续重拉失败可以经 canMarkError 收敛到 error。
+          approvalSnapshotRef.current!.beginLoad(originSessionId, { forceLoading: true });
+          setApprovalLoadState("loading");
+          setPendingApprovals(prev => prev.map(item =>
+            item.approvalId === approvalId ? { ...item, submitting: true } : item
+          ));
+          pushToast("审批提交结果未确认，已暂停其他审批与发送并核对服务端状态", "info");
+          scheduleApprovalResync(originSessionId, { immediate: true, resetBudget: true });
+          return null;
         } else {
           const msg = err instanceof Error ? err.message : "提交审批结果失败";
           pushToast(msg, "error");
+          markApprovalResolving(approvalId, false);
           setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, false));
+          return null;
         }
       } finally {
-        if (activeSessionIdRef.current === originSessionId) {
-          setResolvingApprovalIds((prev) => {
-            if (!prev[approvalId]) return prev;
-            const next = { ...prev };
-            delete next[approvalId];
-            return next;
-          });
+        if (activeSessionIdRef.current === originSessionId
+            && !uncertainApprovalIdsRef.current.has(approvalId)) {
+          markApprovalResolving(approvalId, false);
         }
       }
     },
-    [approvalLoadState, markPendingApprovalsChanged, pushToast]
+    [markApprovalResolving, markPendingApprovalsChanged, pushToast, scheduleApprovalResync]
   );
 
   /** 调用后端辅助模型压缩当前会话历史并更新统计 */
@@ -7629,6 +7752,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     openDeliverable,
     closeDeliverable,
     setRightTab,
+    diffFocusRequest,
+    openTurnDiff,
+    clearDiffFocusRequest,
+    tableFocusRequest,
+    openTurnTable,
+    clearTableFocusRequest,
+    tablePreviewTurnIds,
+    tablePreviewEventIds,
     openSettings,
     closeSettings,
     setSettingsTab,

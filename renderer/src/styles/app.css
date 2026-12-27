@@ -1690,6 +1690,227 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
   border-left-color: var(--red);
 }
 
+/* P0 · 底部单一审批停靠区：紧贴输入区上方，限制高度不挤压对话记录 */
+.approval-dock-wrap {
+  max-width: var(--conversation-width);
+  margin: 0 auto 8px;
+  position: relative;
+  z-index: 6;
+  max-height: min(40vh, 360px);
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+
+.approval-dock-wrap:focus-within {
+  outline: 2px solid color-mix(in srgb, var(--amber) 35%, transparent);
+  outline-offset: 2px;
+}
+
+.approval-card-dock {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+}
+
+.approval-card-dock:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.approval-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--ui-font-sm);
+}
+
+.approval-detail {
+  font-size: var(--ui-font-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.approval-scope-note {
+  font-size: var(--ui-font-xs);
+  color: var(--text-muted);
+}
+
+.approval-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: var(--ui-font-xs);
+}
+
+.approval-dock-bar-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.approval-dock-bar-nav .btn-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 7px;
+  font-size: var(--ui-font-xs);
+}
+
+.approval-live-region {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.approval-dock-sync {
+  max-width: var(--conversation-width);
+  margin: 0 auto 8px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid rgba(194, 120, 18, 0.4);
+  border-left: 3.5px solid var(--amber);
+  border-radius: var(--radius-md);
+  background: var(--amber-soft);
+  color: var(--text-primary);
+}
+
+.approval-dock-sync strong {
+  font-size: var(--ui-font-sm);
+  color: var(--amber);
+}
+
+.approval-dock-sync p {
+  margin: 3px 0 0;
+  font-size: var(--ui-font-xs);
+  color: var(--text-secondary);
+}
+
+/* 原消息位置的只读审批锚点 */
+.approval-history-anchor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: var(--conversation-width);
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed rgba(194, 120, 18, 0.45);
+  background: var(--amber-soft);
+  color: var(--text-secondary);
+  font-size: var(--ui-font-xs);
+}
+
+.approval-history-anchor svg {
+  flex-shrink: 0;
+  color: var(--amber);
+}
+
+.approval-history-anchor .grow {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.approval-history-anchor small {
+  color: var(--text-muted);
+  font-size: var(--ui-font-xs);
+}
+
+.approval-history-anchor .btn-sm {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  font-size: var(--ui-font-xs);
+}
+
+/* 本轮回复下方的变更 / 表格预览直达入口 */
+.turn-evidence-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.turn-evidence-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--ui-font-xs);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.turn-evidence-btn:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.turn-evidence-btn.is-worktree {
+  border-style: dashed;
+}
+
+.turn-evidence-stat {
+  display: inline-flex;
+  gap: 5px;
+  font-family: var(--font-mono);
+}
+
+.turn-evidence-stat .add { color: var(--green); font-weight: 500; }
+.turn-evidence-stat .del { color: var(--red); font-weight: 500; }
+.turn-evidence-tag { color: var(--accent); }
+
+.is-turn-focused {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+
+/* 矮窗口：改为整页连续滚动，避免聊天记录只剩一行 */
+@media (max-height: 755px) {
+  .main-stage {
+    overflow-y: auto;
+  }
+
+  .main-stage .chat-scroll {
+    flex: none;
+    overflow: visible;
+    min-height: 140px;
+  }
+
+  .main-stage .composer-wrap {
+    position: static;
+  }
+
+  .main-stage .composer-wrap::before {
+    display: none;
+  }
+}
+
 .approval-reason-toggle {
   display: inline-flex;
   align-items: center;
