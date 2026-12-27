@@ -289,7 +289,7 @@ export const OrchestrationTab: React.FC = () => {
         <div className="ext-top">
           <div>
             <strong>自主协同（普通聊天）</strong>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", marginTop: 2 }}>
               只作用于普通对话里主 Agent 自主派出的 Worker 与内置子代理，不影响固定编排与自由 DAG。
               每条消息发送时冻结配置，运行中修改不影响在途与排队任务。
             </div>
@@ -298,8 +298,8 @@ export const OrchestrationTab: React.FC = () => {
 
         <div className="orch-rounds-row">
           <div>
-            <strong style={{ fontSize: 12.5 }}>默认模式</strong>
-            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <strong style={{ fontSize: "var(--ui-font-control)" }}>默认模式</strong>
+            <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
               新会话的初始模式；输入框左下角的开关可按会话临时切换。
             </div>
           </div>
@@ -323,8 +323,8 @@ export const OrchestrationTab: React.FC = () => {
 
         <div className="orch-rounds-row">
           <div>
-            <strong style={{ fontSize: 12.5 }}>最大并发数</strong>
-            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <strong style={{ fontSize: "var(--ui-font-control)" }}>最大并发数</strong>
+            <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
               普通聊天中 Worker 与内置子代理共用的并发上限（1 ~ 4，默认 4）。
             </div>
           </div>
@@ -428,7 +428,7 @@ export const OrchestrationTab: React.FC = () => {
         <div className="ext-top">
           <div>
             <strong>编排规则预设模板</strong>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", marginTop: 2 }}>
               点击预设一键选择流程拓扑和各步骤执行引擎；也可在下方自由微调形成自定义组合。
             </div>
           </div>
@@ -441,7 +441,7 @@ export const OrchestrationTab: React.FC = () => {
             <button
               type="button"
               className="btn btn-subtle"
-              style={{ padding: "4px 10px", fontSize: 12 }}
+              style={{ padding: "4px 10px", fontSize: "var(--ui-font-sm)" }}
               onClick={() => {
                 closeSettings();
                 openOrchestratorStudio("design");
@@ -538,7 +538,7 @@ export const OrchestrationTab: React.FC = () => {
                       <strong>{roleMeta.label}</strong>
                       <span className="source-tag">{roleMeta.constraintTag}</span>
                     </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                    <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)", marginTop: 2 }}>
                       {roleMeta.description}
                     </div>
                   </div>
@@ -693,7 +693,7 @@ export const OrchestrationTab: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-subtle"
-                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                       onClick={() => setSettingsTab("harnesses")}
                     >
                       前往引擎设置检查
@@ -737,7 +737,7 @@ export const OrchestrationTab: React.FC = () => {
         <div className="ext-top">
           <div>
             <strong>闭环流程控制与 Master 同步策略</strong>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", marginTop: 2 }}>
               所有配置、规格书、审测单与流水线实例均保存在 CreaOne 本地数据库，绝不在目标业务仓库写入临时文件。
             </div>
           </div>
@@ -745,8 +745,8 @@ export const OrchestrationTab: React.FC = () => {
 
         <div className="orch-rounds-row">
           <div>
-            <strong style={{ fontSize: 12.5 }}>最大审测返工轮次（1 ~ 5）</strong>
-            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <strong style={{ fontSize: "var(--ui-font-control)" }}>最大审测返工轮次（1 ~ 5）</strong>
+            <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
               审测未通过时按责任方派发修复后复审；超过上限将自动触发熔断保护。
             </div>
           </div>
@@ -839,7 +839,7 @@ export const OrchestrationTab: React.FC = () => {
 
       {/* 4. 底部保存操作栏 */}
       <div className="orch-save-bar">
-        <span style={{ fontSize: 12, color: isDirty ? "var(--amber)" : "var(--text-secondary)" }}>
+        <span style={{ fontSize: "var(--ui-font-sm)", color: isDirty ? "var(--amber)" : "var(--text-secondary)" }}>
           {isDirty ? "存在未保存的编排规则修改" : "当前编排规则已与本地配置库同步"}
         </span>
         <div style={{ display: "flex", gap: 8 }}>

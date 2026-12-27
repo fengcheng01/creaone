@@ -3,7 +3,7 @@
   align-items: center;
   gap: 5px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--ui-font-xs);
   font-weight: 450;
   padding: 3px 6px;
   border-radius: 6px;
@@ -15,7 +15,7 @@
   margin: auto;
   width: min(428px, 92vw);
   color: var(--text-primary);
-  font: 13px/1.55 var(--font-sans);
+  font: var(--ui-font-md)/1.55 var(--font-sans);
   background: var(--bg-panel);
   border: 1px solid var(--border-hairline);
   border-radius: 16px;
@@ -26,11 +26,11 @@
 .usage-dialog::backdrop { background: rgb(15 20 35 / 30%); }
 .usage-dialog > div { padding: 20px; }
 .usage-dialog header { display: flex; align-items: center; justify-content: space-between; }
-.usage-dialog h2 { font-size: 16px; }
+.usage-dialog h2 { font-size: calc(var(--ui-font-size) + 2.5px); }
 .usage-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
 .usage-metrics > div { padding: 10px 14px; background: var(--bg-muted); border-radius: 10px; }
-.usage-metrics, .usage-dialog p, .usage-dialog th { font-size: 12px; color: var(--text-secondary); }
-.usage-metrics strong { display: block; font-size: 20px; color: var(--text-primary); }
+.usage-metrics, .usage-dialog p, .usage-dialog th { font-size: var(--ui-font-sm); color: var(--text-secondary); }
+.usage-metrics strong { display: block; font-size: calc(var(--ui-font-size) + 6.5px); color: var(--text-primary); }
 .usage-dialog table { width: 100%; border-collapse: collapse; }
 .usage-dialog :is(td, th) { text-align: right; padding: 7px 2px; border-bottom: 1px solid var(--border-hairline); }
 .usage-dialog :is(td, th):first-child { text-align: left; }

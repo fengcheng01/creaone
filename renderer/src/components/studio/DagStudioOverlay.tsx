@@ -1555,7 +1555,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       node?.scrollIntoView({
         block: "center",
         inline: "center",
-        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        behavior: document.documentElement.dataset.reducedMotion === "on" ? "auto" : "smooth",
       });
       node?.focus({ preventScroll: true });
     });

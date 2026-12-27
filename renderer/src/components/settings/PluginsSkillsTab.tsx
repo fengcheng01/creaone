@@ -210,7 +210,7 @@ export const PluginsSkillsTab: React.FC = () => {
       />
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
           支持本地 <code>.zip</code> 插件热安装与故障隔离；新扫描本机 Skill 默认未启用，按需开启使用
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -297,7 +297,7 @@ export const PluginsSkillsTab: React.FC = () => {
         </form>
       )}
 
-      <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-muted)", marginTop: 4 }}>
+      <div style={{ fontSize: "var(--ui-font-detail)", fontWeight: 700, color: "var(--text-muted)", marginTop: 4 }}>
         已加载插件 ({plugins.length})
       </div>
       {plugins.map((p) => {
@@ -308,7 +308,7 @@ export const PluginsSkillsTab: React.FC = () => {
             <div className="ext-top">
               <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                 <strong>{p.name}</strong>
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
                   v{p.version}
                 </span>
                 <span className={`source-tag ${p.source}`}>
@@ -325,7 +325,7 @@ export const PluginsSkillsTab: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-danger"
-                    style={{ padding: "2px 8px", fontSize: 11 }}
+                    style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)" }}
                     disabled={deletingPluginId === p.id}
                     onClick={() => void handleDeletePlugin(p.id)}
                   >
@@ -345,7 +345,7 @@ export const PluginsSkillsTab: React.FC = () => {
             </div>
             <div
               style={{
-                fontSize: 12,
+                fontSize: "var(--ui-font-sm)",
                 color: errored ? "var(--red)" : "var(--text-secondary)"
               }}
             >
@@ -448,7 +448,7 @@ export const PluginsSkillsTab: React.FC = () => {
                     title={sk.always
                       ? "在所属场景中每轮自动加载此 Skill 正文；关闭后仅在选择或任务明确匹配时加载"
                       : "按需加载：选择或任务明确匹配时才加载正文；开启后在所属场景中每轮常驻"}
-                    style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-muted)" }}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}
                   >
                     <span>常驻</span>
                     <Switch
@@ -462,7 +462,7 @@ export const PluginsSkillsTab: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-subtle"
-                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)" }}
                       onClick={() => openEditSkillForm(sk.id)}
                     >
                       编辑

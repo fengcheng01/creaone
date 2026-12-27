@@ -606,11 +606,11 @@ export const HarnessesTab: React.FC = () => {
             </div>
             <span className="source-tag">{savingFastsh ? "保存中…" : "仅 Windows"}</span>
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
             复用已在 CreaOne 中配置并连接的 fastsh MCP，不安装程序、不修改外部 Agent 全局配置，也不会重复启动服务。
             只有工具定义通过官方协议校验、当前权限和工作目录范围可验证时才用于兼容的只读查询；PowerShell 专用命令和写入命令继续走原生终端。
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 7 }}>
+          <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)", marginTop: 7 }}>
             {fastshStatus.state === "available" && fastshStatus.serverName
               ? `已验证服务「${fastshStatus.serverName}」的 run / run_batch / session 定义。`
               : fastshStatus.reason}
@@ -634,15 +634,15 @@ export const HarnessesTab: React.FC = () => {
         <form className="ext-card acp-create-card anim-in" onSubmit={(e) => void handleCreateAcp(e)}>
           <div className="ext-top">
             <div>
-              <strong style={{ fontSize: 13.5 }}>接入自定义本地 ACP 引擎（JSON-RPC 2.0 over stdio）</strong>
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+              <strong style={{ fontSize: "var(--ui-font-size)" }}>接入自定义本地 ACP 引擎（JSON-RPC 2.0 over stdio）</strong>
+              <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)", marginTop: 2 }}>
                 选择内置快捷预设或手动填写任意兼容 Agent Client Protocol 的本地命令行工具。
               </div>
             </div>
             <button
               type="button"
               className="btn btn-subtle"
-              style={{ fontSize: 11.5, padding: "4px 9px" }}
+              style={{ fontSize: "var(--ui-font-detail)", padding: "4px 9px" }}
               onClick={() => setAddFormOpen(false)}
             >
               ✕ 关闭

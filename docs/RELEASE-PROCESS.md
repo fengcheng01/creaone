@@ -11,6 +11,7 @@
 - 文档变更只跑文档检查。
 - 明确的单模块变更只跑映射测试；Linux 跑后端受影响用例和完整 lint/typecheck，Windows x64 与 macOS 15 ARM64 跑受影响的跨平台专项。
 - 无法证明影响范围、依赖、锁文件、构建/测试工具链或共享配置变化时自动回退 Linux 全量；跨平台平台作业也执行完整测试，禁止把空测试集视为通过。
+- 系统字体枚举由 `scripts/build-system-fonts.mjs` 在构建主进程时编译，macOS 使用 Swift/CoreText，Windows 使用 MSVC/DirectWrite。候选包通过 `asarUnpack` 携带当前平台的 `creaone-system-fonts` 可执行文件，不分发字体。双平台专项 `test/system-fonts.test.mjs` 在临时目录独立验证编译、枚举及元数据。打包演练需在安装后从「外观与字体」读取本机并重新扫描，确认两个入口可用。
 - fastsh、UI Skill、MCP、ACP、IDEA、安装/升级、更新调度、打包、窗口与进程生命周期有显式平台映射。新增未知平台模块不会静默跳过。
 - 普通 renderer UI 变更在 Linux 回退全量，但不重复稳定性检查，也不无条件让两个可选平台各跑一遍全量。
 - 数据库、队列、ACP/Pi 取消恢复、进程生命周期、窗口恢复及打包取消等高风险改动，按各目标真实依赖闭包只补对应目标的连续 10 次稳定性测试。

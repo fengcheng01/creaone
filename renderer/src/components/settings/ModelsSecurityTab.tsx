@@ -138,7 +138,7 @@ const DiscoveredModelPicker: React.FC<{
           <button
             type="button"
             className="btn btn-subtle"
-            style={{ padding: "3px 8px", fontSize: 11 }}
+            style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
             onClick={() => onSelectAll(filtered.map((m) => m.id))}
           >
             全选当前 ({filtered.length})
@@ -146,7 +146,7 @@ const DiscoveredModelPicker: React.FC<{
           <button
             type="button"
             className="btn btn-subtle"
-            style={{ padding: "3px 8px", fontSize: 11 }}
+            style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
             onClick={onClearAll}
           >
             清空已选
@@ -155,7 +155,7 @@ const DiscoveredModelPicker: React.FC<{
             <button
               type="button"
               className="icon-btn"
-              style={{ padding: "2px 6px", fontSize: 11 }}
+              style={{ padding: "2px 6px", fontSize: "var(--ui-font-xs)" }}
               onClick={onClose}
             >
               收起
@@ -165,7 +165,7 @@ const DiscoveredModelPicker: React.FC<{
       </div>
 
       {filtered.length === 0 ? (
-        <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "6px 2px" }}>
+        <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)", padding: "6px 2px" }}>
           无匹配模型，请调整筛选关键词。
         </div>
       ) : (
@@ -198,7 +198,7 @@ const DiscoveredModelPicker: React.FC<{
 
       {footerActions && (
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
-          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+          <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
             已选 {selectedIds.length} 个模型
           </span>
           <div style={{ display: "flex", gap: 6 }}>{footerActions}</div>
@@ -1042,7 +1042,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </span>
           </div>
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
           关闭窗口并隐藏到托盘一段时间后，先保存输入草稿、当前会话和聊天位置，再释放工作台界面。
           本地 Runtime、后台 Agent、消息队列和待审批任务继续运行，不会因为释放界面而停止。
         </div>
@@ -1074,7 +1074,7 @@ export const ModelsSecurityTab: React.FC = () => {
               </label>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              <span style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)" }}>
                 从托盘重新打开时会恢复界面；后台运行和审批提醒不受影响。
               </span>
               <button type="submit" className="btn btn-accent" disabled={!trayDirty || savingTrayLowMemory}>
@@ -1083,7 +1083,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </div>
           </>
         ) : (
-          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>托盘低内存模式仅在桌面端可用。</div>
+          <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>托盘低内存模式仅在桌面端可用。</div>
         )}
       </form>
 
@@ -1112,7 +1112,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </button>
           </div>
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
           查看主进程、界面、GPU、Utility 与 Codex、Qoder、Java 等外部子进程的当前占用。
           只在点击时读取一次，不会定时轮询，也不会自动结束 Agent 进程。
           全部合计是各进程工作集直接相加，未扣除共享内存。
@@ -1166,13 +1166,13 @@ export const ModelsSecurityTab: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger"
-            style={{ padding: "4px 10px", fontSize: 11.5 }}
+            style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
             onClick={clearAllDrafts}
           >
             清空全部草稿
           </button>
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
           本机最多保存 30 个会话的草稿文本和已就绪的附件信息。添加的文件会先交给本机运行时保存，清空草稿不会删除已上传的文件。
         </div>
       </div>
@@ -1183,7 +1183,7 @@ export const ModelsSecurityTab: React.FC = () => {
     <>
       {/* 普通供应商标题与添加按钮 */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
           API Key 在本机加密保存。本地网关可留空。
         </span>
         <button type="button" className="btn btn-accent" onClick={openNewModelForm}>
@@ -1205,7 +1205,7 @@ export const ModelsSecurityTab: React.FC = () => {
                     : "读取中"}
             </span>
           </div>
-          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+          <span style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)" }}>
             提示词润色 · 会话标题 · 上下文摘要
           </span>
         </div>
@@ -1259,7 +1259,7 @@ export const ModelsSecurityTab: React.FC = () => {
         </div>
 
         {selectedUtilityCandidate && (
-          <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+          <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
             当前规格：{formatContextWindowTag(selectedUtilityCandidate.context.tokens)}
             {" · "}{formatContextWindowSourceLabel(selectedUtilityCandidate.context.source)}
           </div>
@@ -1292,7 +1292,7 @@ export const ModelsSecurityTab: React.FC = () => {
               取消配置
             </button>
           )}
-          <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)" }}>
+          <span style={{ marginLeft: "auto", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
             只使用这里选中的具体连接和模型，不跟随模型列表顺序或主模型切换。
           </span>
         </div>
@@ -1398,7 +1398,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "3px 9px", fontSize: 11.5 }}
+                  style={{ padding: "3px 9px", fontSize: "var(--ui-font-detail)" }}
                   disabled={discoveringForm}
                   onClick={() => void handleDiscoverInForm()}
                 >
@@ -1425,7 +1425,7 @@ export const ModelsSecurityTab: React.FC = () => {
               )}
             </div>
 
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12 }}>
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: "var(--ui-font-sm)" }}>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                 <input
                   type="checkbox"
@@ -1478,7 +1478,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 </span>
               </div>
 
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
                 接口地址：<code>{m.baseUrl}</code>
               </div>
               <div className="model-ctx-list">
@@ -1503,7 +1503,7 @@ export const ModelsSecurityTab: React.FC = () => {
                         className="model-ctx-info"
                         title={formatContextWindowTooltip(resolution, { offlineEstimated })}
                       >
-                        <code style={{ fontSize: 12 }}>{modelId}</code>
+                        <code style={{ fontSize: "var(--ui-font-sm)" }}>{modelId}</code>
                         <span className="model-ctx-tag">
                           {formatContextWindowTag(resolution.tokens)}
                         </span>
@@ -1556,7 +1556,7 @@ export const ModelsSecurityTab: React.FC = () => {
                             <button
                               type="button"
                               className="btn btn-subtle"
-                              style={{ padding: "3px 8px", fontSize: 11 }}
+                              style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                               disabled={isSaving || !isDirty}
                               onClick={() => void handleSaveContextOverride(m.id, modelId)}
                             >
@@ -1567,7 +1567,7 @@ export const ModelsSecurityTab: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-subtle"
-                          style={{ padding: "3px 8px", fontSize: 11 }}
+                          style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                           disabled={isSaving}
                           onClick={() => setEditingCtxKey(isEditing ? null : key)}
                         >
@@ -1577,7 +1577,7 @@ export const ModelsSecurityTab: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-subtle"
-                            style={{ padding: "3px 8px", fontSize: 11 }}
+                            style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                             disabled={isSaving}
                             onClick={() => void handleResetContextOverride(m.id, modelId)}
                           >
@@ -1595,7 +1595,7 @@ export const ModelsSecurityTab: React.FC = () => {
                             gap: 6,
                             flexWrap: "wrap",
                             paddingTop: 2,
-                            fontSize: 11,
+                            fontSize: "var(--ui-font-xs)",
                             color: "var(--text-muted)"
                           }}
                         >
@@ -1615,7 +1615,7 @@ export const ModelsSecurityTab: React.FC = () => {
                                 disabled={saving}
                                 style={{
                                   padding: "2px 7px",
-                                  fontSize: 10.5,
+                                  fontSize: "var(--ui-font-caption)",
                                   ...(active
                                     ? {
                                         borderColor: "var(--accent)",
@@ -1642,7 +1642,7 @@ export const ModelsSecurityTab: React.FC = () => {
                               type="button"
                               className="btn btn-subtle"
                               disabled={savingReasoningKeys.has(key)}
-                              style={{ padding: "2px 7px", fontSize: 10.5 }}
+                              style={{ padding: "2px 7px", fontSize: "var(--ui-font-caption)" }}
                               onClick={() => void handleSetProviderReasoningLevels(m.id, modelId, [])}
                             >
                               清除
@@ -1691,7 +1691,7 @@ export const ModelsSecurityTab: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-accent"
-                      style={{ padding: "4px 10px", fontSize: 11.5 }}
+                      style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                       disabled={savingCardId === m.id || discoveredEntry.selected.length === 0}
                       onClick={() => void handleApplyCardModels(m)}
                     >
@@ -1717,7 +1717,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   disabled={testingKey !== null || !testModelId}
                   onClick={() => void handleTestProvider(m, testModelId)}
                   title="点击后才会向该模型发送最多三次极短的真实请求（可能产生少量 API 费用）；工具只验证名称与参数，不执行任何动作"
@@ -1727,7 +1727,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   disabled={refreshingProviderId === m.id}
                   onClick={() => void handleRefreshProviderModels(m)}
                 >
@@ -1736,7 +1736,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   onClick={() => openEditModelForm(m)}
                 >
                   编辑
@@ -1744,7 +1744,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-danger"
-                  style={{ padding: "4px 10px", fontSize: 11.5, marginLeft: "auto" }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)", marginLeft: "auto" }}
                   onClick={() => void deleteModel(m.id)}
                 >
                   删除
@@ -1792,7 +1792,7 @@ export const ModelsSecurityTab: React.FC = () => {
             <button
               type="button"
               className="btn btn-subtle"
-              style={{ padding: "4px 9px", fontSize: 11.5 }}
+              style={{ padding: "4px 9px", fontSize: "var(--ui-font-detail)" }}
               disabled={magpieRefreshing}
               onClick={() => void handleProbeMagpie()}
             >
@@ -1801,7 +1801,7 @@ export const ModelsSecurityTab: React.FC = () => {
             <button
               type="button"
               className="btn btn-accent"
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
+              style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
               onClick={() => void handleToggleMagpieManager()}
             >
               {magpieManageOpen ? "收起同步面板" : "管理 / 同步 Magpie 模型"}
@@ -1824,7 +1824,7 @@ export const ModelsSecurityTab: React.FC = () => {
           <button
             type="button"
             className="btn btn-subtle"
-            style={{ padding: "1px 7px", fontSize: 11 }}
+            style={{ padding: "1px 7px", fontSize: "var(--ui-font-xs)" }}
             onClick={() => void handleCopyMagpieDashboard()}
           >
             复制控制台地址
@@ -1861,7 +1861,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                   onClick={() => {
                     const groups = (magpieStatus?.models ?? [])
                       .filter((m) => m.isRoutingGroup)
@@ -1874,7 +1874,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                   onClick={() =>
                     setSelectedMagpieIds(filteredMagpieModels.map((m) => m.id))
                   }
@@ -1884,7 +1884,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                   onClick={() => setSelectedMagpieIds([])}
                 >
                   清空
@@ -1893,7 +1893,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </div>
 
             {(magpieStatus?.models ?? []).length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 2px" }}>
+              <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)", padding: "6px 2px" }}>
                 当前未从 Magpie 获取到可用模型，请确认 Magpie 网关已在线并至少启用了 1 个模型或路由组。
               </div>
             ) : (
@@ -1916,9 +1916,9 @@ export const ModelsSecurityTab: React.FC = () => {
                             {item.routingKind === "auto" || item.id.startsWith("auto/") ? "自动路由" : "路由组"}
                           </span>
                         )}
-                        <strong style={{ fontSize: 12 }}>{item.displayName || item.id}</strong>
+                        <strong style={{ fontSize: "var(--ui-font-sm)" }}>{item.displayName || item.id}</strong>
                         {item.displayName !== item.id && (
-                          <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.id}</code>
+                          <code style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>{item.id}</code>
                         )}
                       </div>
                       <span className="magpie-model-owner">
@@ -1934,7 +1934,7 @@ export const ModelsSecurityTab: React.FC = () => {
             )}
 
             <div className="magpie-sync-footer">
-              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: "var(--ui-font-sm)" }}>
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
                   <input
                     type="checkbox"

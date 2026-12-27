@@ -2,7 +2,7 @@
 .turn-input {
   max-width: var(--conversation-width, 1120px);
   margin: 0 auto 6px;
-  font-size: 12px;
+  font-size: var(--ui-font-sm);
   color: var(--text-secondary);
   background: var(--bg-muted);
   border-radius: 10px;
@@ -103,13 +103,13 @@
   padding: 8px 10px;
   border-radius: 8px;
   text-align: left;
-  font-size: 12.5px;
+  font-size: var(--ui-font-control);
   color: var(--text-primary);
 }
 
 .composer-more-menu button small {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: var(--ui-font-xs);
   white-space: normal;
 }
 

@@ -219,5 +219,5 @@ test("ChatStage 与克制样式表契约：去扫光与降透明、保留旋转�
   assert.match(polishCss, /@container composer \(max-width:\s*500px\)/u);
   assert.match(polishCss, /@container composer \(max-width:\s*360px\)/u);
   assert.match(polishCss, /@container composer \(max-width:\s*320px\)/u);
-  assert.match(polishCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/u);
+  assert.match(polishCss, /html\[data-reduced-motion="on"\]/u);
 });

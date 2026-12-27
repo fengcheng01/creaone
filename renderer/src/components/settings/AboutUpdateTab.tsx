@@ -140,8 +140,8 @@ export const AboutUpdateTab: React.FC = () => {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <div className="about-version-pill">{currentVersionText}</div>
             <div>
-              <strong style={{ display: "block", fontSize: 13.5 }}>CreaOne 桌面工作台</strong>
-              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              <strong style={{ display: "block", fontSize: "var(--ui-font-size)" }}>CreaOne 桌面工作台</strong>
+              <span style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
                 运行平台：{platformText}
               </span>
             </div>
@@ -157,7 +157,7 @@ export const AboutUpdateTab: React.FC = () => {
           </button>
         </div>
 
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
           {inAppUpdateSupported
             ? "检测到新版本后可在应用内下载并校验安装包，下载、校验与安装全程显示进度，重启前会由你确认，不做后台静默替换。"
             : "当前运行方式不支持应用内下载，将引导到浏览器下载安装包；桌面端可在应用内完成下载与重启安装。"}
@@ -172,11 +172,11 @@ export const AboutUpdateTab: React.FC = () => {
               <span className="source-tag team">更新失败</span>
               <strong>更新失败，已恢复旧版</strong>
             </div>
-            <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+            <span style={{ fontSize: "var(--ui-font-xs)", fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
               {formatDateTime(updateRollback.at)}
             </span>
           </div>
-          <p style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>
+          <p style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>
             {updateRollback.version
               ? `${formatVersionTag(updateRollback.version)} `
               : ""}
@@ -212,7 +212,7 @@ export const AboutUpdateTab: React.FC = () => {
           <div className="ext-top">
             <strong style={{ color: "var(--red)" }}>检查更新失败</strong>
           </div>
-          <div style={{ fontSize: 12, color: "var(--red)" }}>{updateError}</div>
+          <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--red)" }}>{updateError}</div>
         </div>
       )}
 
@@ -249,13 +249,13 @@ export const AboutUpdateTab: React.FC = () => {
                   : formatVersionTag(updateCheckResult.currentVersion)}
               </strong>
             </div>
-            <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+            <span style={{ fontSize: "var(--ui-font-xs)", fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
               检测时间：{formatDateTime(updateCheckResult.checkedAt)}
             </span>
           </div>
 
           {updateCheckResult.publishedAt && (
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)" }}>
               发布时间：{formatDateTime(updateCheckResult.publishedAt)}
             </div>
           )}
@@ -395,7 +395,7 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
 
         <div className="form-grid">
-          <p style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>
+          <p style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>
             更新源由部署方统一配置，界面不展示也无需填写；团队使用内网镜像时，由管理员在启动应用前配置好即可。
           </p>
 
@@ -424,7 +424,7 @@ export const AboutUpdateTab: React.FC = () => {
           <span className="source-tag builtin">Win / Mac 两步放行</span>
         </summary>
         <div className="about-install-details-body">
-          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          <div style={{ fontSize: "var(--ui-font-control)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
             当前内测包暂未购买商业代码签名证书，首次运行若被系统安全策略拦截，请按对应平台两步放行即可正常使用：
           </div>
           <div className="about-guide-grid">

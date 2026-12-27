@@ -219,7 +219,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
         const section = drawerBodyRef.current?.querySelector<HTMLElement>(
           `[data-runtime-section="${viewRequest.section}"]`
         );
-        const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        const reduceMotion = document.documentElement.dataset.reducedMotion === "on";
         section?.scrollIntoView({
           block: "start",
           behavior: reduceMotion ? "auto" : "smooth"
@@ -648,11 +648,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               activeRun?.status === "awaiting_approval" &&
               onGateDecision && (
                 <div className="studio-gate-drawer-box">
-                  <div style={{ fontSize: 12, fontWeight: 700, color: "var(--amber)" }}>
+                  <div style={{ fontSize: "var(--ui-font-sm)", fontWeight: 700, color: "var(--amber)" }}>
                     规划规格已就绪，等待人工确认放行
                   </div>
                   {runtimeNode.invariant && (
-                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                    <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-secondary)" }}>
                       门禁不变量：{runtimeNode.invariant}
                     </div>
                   )}
@@ -720,7 +720,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                           display: "flex",
                           justifyContent: "space-between",
                           alignItems: "center",
-                          fontSize: 11,
+                          fontSize: "var(--ui-font-xs)",
                           fontWeight: 700
                         }}
                       >
@@ -795,7 +795,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                               <span
                                 style={{
                                   fontFamily: "var(--font-mono)",
-                                  fontSize: 10.5,
+                                  fontSize: "var(--ui-font-caption)",
                                   color: tr.status === "error" ? "var(--red)" : "var(--text-muted)",
                                   flexShrink: 0
                                 }}
@@ -923,7 +923,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                         flexWrap: "wrap"
                       }}
                     >
-                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--green)" }}>
+                      <span style={{ fontSize: "var(--ui-font-detail)", fontWeight: 700, color: "var(--green)" }}>
                         ✓ 已关联 {activeRun.checkpointIds.length} 个 Git Checkpoint 保护
                       </span>
                       {onJumpToRightDiff && (
@@ -949,7 +949,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                                 <span
                                   style={{
                                     marginLeft: 6,
-                                    fontSize: 11,
+                                    fontSize: "var(--ui-font-xs)",
                                     color: "var(--text-muted)"
                                   }}
                                 >
@@ -1003,7 +1003,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                             })}
                           </div>
                         ) : (
-                          <div style={{ padding: 8, fontSize: 11, color: "var(--text-muted)" }}>
+                          <div style={{ padding: 8, fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
                             共变更 +{file.additions} / -{file.deletions} 行（详见工作台 Diff 面板）。
                           </div>
                         )}
@@ -1121,7 +1121,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     ? "↻ 重跑全部审测" : "↻ 重跑本阶段"}
                 </button>
               </div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+              <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)", marginTop: 4 }}>
                 {retryPlanBlocked
                   ? "当前计划尚未批准或规划已变化，只能查看和调整节点配置；请先确认计划后再重跑实现。"
                   : "切换引擎后「模型」会列出该引擎可用模型；「保存配置」写入该节点，「重跑本阶段」按当前选择重跑。实现阶段在隔离工作树下会自动合并改动，其余阶段保持不变。"}
@@ -1134,7 +1134,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             <div className="studio-sync-notice">
               ✓ 画布规则保存后自动双向同步至全局编排配置与日常 Master 提示词
             </div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.65 }}>
+            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.65 }}>
               1. 点击左侧拓扑模板可一键切换四角色异构引擎组合，或新建自定义可编辑副本；
               <br />
               2. 拖动节点卡片标题可自由调整坐标，Git Worktree 并行隔离舱随节点位置自动伸缩；

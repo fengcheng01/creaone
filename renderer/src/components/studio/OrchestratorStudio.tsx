@@ -1155,7 +1155,7 @@ export const OrchestratorStudio: React.FC = () => {
               </div>
 
               <div className="studio-run-summary-box">
-                <div style={{ fontSize: 12.5, fontWeight: 700 }}>
+                <div style={{ fontSize: "var(--ui-font-control)", fontWeight: 700 }}>
                   {observedRun
                     ? `${runStatusMeta?.label ?? ""} · ${resolveWorkflowCurrentPhaseLabel(
                         observedRun.currentPhase,
@@ -1163,7 +1163,7 @@ export const OrchestratorStudio: React.FC = () => {
                       )}`
                     : "当前会话暂无流水线"}
                 </div>
-                <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
                   {observedRun
                     ? observedRun.prompt
                     : "在对话输入 /orchestrate 或点击上方「启动任务」后，将在此实时呈现每一步执行轨迹。"}
@@ -1231,7 +1231,7 @@ export const OrchestratorStudio: React.FC = () => {
                 <span
                   key={eng.id}
                   className="studio-engine-badge"
-                  style={{ background: eng.softBg, color: eng.color, fontSize: 10.5 }}
+                  style={{ background: eng.softBg, color: eng.color, fontSize: "var(--ui-font-caption)" }}
                 >
                   <i style={{ background: eng.color }} />
                   {eng.shortLabel}
@@ -1815,7 +1815,7 @@ export const OrchestratorStudio: React.FC = () => {
                 ✕
               </button>
             </div>
-            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            <p style={{ fontSize: "var(--ui-font-control)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
               {conflictPrompt.message}
             </p>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

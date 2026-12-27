@@ -100,6 +100,7 @@ import type {
   WorkflowRun,
   Workspace
 } from "../types/contract";
+import type { useAppearance } from "./useAppearance";
 import type { TaskProgress } from "./taskProgress";
 import type { ChatFeed } from "./chatFeed";
 import type { CodeLocation } from "../utils/codeQuote";
@@ -117,9 +118,8 @@ export interface RunFocus {
   label: string;
 }
 
-export interface WorkbenchContextValue {
+export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> {
   // 界面与主题状态
-  theme: "light" | "dark";
   osStyle: "mac" | "win";
   mainView: "chat" | "studio" | "tasks" | "bots";
   studioMode: "design" | "runtime";
@@ -134,7 +134,6 @@ export interface WorkbenchContextValue {
   closeDeliverable: () => void;
   settingsOpen: boolean;
   settingsTab: SettingsTabType;
-  toggleTheme: () => void;
   toggleOsStyle: () => void;
   setMainView: (view: "chat" | "studio" | "tasks" | "bots") => void;
   setStudioMode: (mode: "design" | "runtime") => void;

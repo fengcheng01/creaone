@@ -14,7 +14,7 @@ type LeaveDirection = "down" | "left" | "right";
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" &&
-    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    document.documentElement.dataset.reducedMotion === "on";
 }
 
 const ToastCard: React.FC<{

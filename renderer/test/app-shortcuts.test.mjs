@@ -105,5 +105,5 @@ test("快捷键设置样式覆盖录制态、冲突提示、窄屏与减弱动�
   assert.match(css, /\.shortcut-conflict/);
   assert.match(css, /\.shortcut-keycaps kbd/);
   assert.match(css, /@media \(max-width: 720px\)[\s\S]*\.shortcut-row/);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.shortcut-recorder/);
+  assert.match(css, /html\[data-reduced-motion="on"\][\s\S]*\.shortcut-recorder/);
 });

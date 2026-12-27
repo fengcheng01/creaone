@@ -56,6 +56,7 @@ function buildChartOption(
   const secondary = cssToken(rootStyles, "--text-secondary", "#565e6d");
   const muted = cssToken(rootStyles, "--text-muted", "#757d8a");
   const font = cssToken(rootStyles, "--font-sans", "sans-serif");
+  const uiSize = parseFloat(cssToken(rootStyles, "--ui-font-size", "13.5px"));
   const palette = [
     accent,
     cssToken(rootStyles, "--green", "#1d7a56"),
@@ -65,7 +66,7 @@ function buildChartOption(
   ];
   const labels = points.map(point => point.label);
   const values = points.map(point => point.value);
-  const textStyle = { color: secondary, fontFamily: font, fontSize: 11 };
+  const textStyle = { color: secondary, fontFamily: font, fontSize: Math.max(10, Math.min(13.5, uiSize - 2.5)) };
   const tooltip = {
     trigger: type === "donut" ? "item" : "axis",
     confine: type !== "horizontalBar",
@@ -76,7 +77,7 @@ function buildChartOption(
     borderWidth: 1,
     padding: [8, 12],
     extraCssText: "font-variant-numeric: tabular-nums;",
-    textStyle: { color: primary, fontFamily: font, fontSize: 12 },
+    textStyle: { color: primary, fontFamily: font, fontSize: Math.max(11, Math.min(15, uiSize - 1.5)) },
     valueFormatter: (value: unknown) => {
       if (typeof value !== "number" || !Number.isFinite(value)) return "—";
       return `${value}${unit ? ` ${unit}` : ""}`;
@@ -97,7 +98,7 @@ function buildChartOption(
         itemWidth: 8,
         itemHeight: 8,
         itemGap: 10,
-        textStyle: { color: secondary, fontFamily: font, fontSize: 12 },
+        textStyle: { color: secondary, fontFamily: font, fontSize: Math.max(11, Math.min(15, uiSize - 1.5)) },
         pageTextStyle: { color: muted },
         pageIconColor: accent,
         pageIconInactiveColor: muted
@@ -246,7 +247,7 @@ export const TablePreviewChart: React.FC<{
     const resize = new ResizeObserver(() => instance.resize());
     resize.observe(element);
     const themeObserver = new MutationObserver(() => setThemeRevision(value => value + 1));
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "data-reduced-motion"] });
     return () => {
       resize.disconnect();
       themeObserver.disconnect();
@@ -257,7 +258,7 @@ export const TablePreviewChart: React.FC<{
 
   useEffect(() => {
     if (!chartRef.current) return;
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduceMotion = document.documentElement.dataset.reducedMotion === "on";
     chartRef.current.setOption(
       buildChartOption(type, points, chart.valueKey, chart.unit, reduceMotion),
       { notMerge: true, lazyUpdate: true }

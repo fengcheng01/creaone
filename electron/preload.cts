@@ -102,6 +102,7 @@ const bridge: Host = {
   getRuntimeConfig: () => ipcRenderer.invoke('creaone:runtime'),
   pickDirectory: () => ipcRenderer.invoke('creaone:directory'),
   windowControl: action => ipcRenderer.invoke('creaone:window', action),
+  listSystemFonts: options => ipcRenderer.invoke('creaone:list-system-fonts', options),
   setWindowTheme: theme => ipcRenderer.invoke('creaone:window-theme', theme),
   getWorkbenchWindowState: () => ipcRenderer.invoke('creaone:workbench-window-state'),
   onWorkbenchWindowState: listener => {

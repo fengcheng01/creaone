@@ -347,7 +347,7 @@ export const ShortcutsTab: React.FC = () => {
                 <input
                   type="text"
                   className="form-input"
-                  style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                  style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-sm)" }}
                   value={globalValue}
                   onChange={(event) => {
                     setGlobalDraft(event.target.value);
@@ -402,7 +402,7 @@ export const ShortcutsTab: React.FC = () => {
             </div>
           </>
         ) : (
-          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>全局唤起快捷键仅在桌面端可用。</div>
+          <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>全局唤起快捷键仅在桌面端可用。</div>
         )}
       </form>
     </div>

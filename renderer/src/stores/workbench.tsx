@@ -1,3 +1,4 @@
+import { useAppearance } from "./useAppearance";
 import { createChatFeed } from "./chatFeed";
 import { createTaskProgress } from "./taskProgress";
 import { activityPoint } from "../utils/turnActivity";
@@ -339,10 +340,7 @@ const BACKGROUND_SUMMARY_PROMPT =
 
 export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 1. 界面外观状态
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
-    const saved = localStorage.getItem("creaone.theme");
-    return saved === "dark" ? "dark" : "light";
-  });
+  const appearanceState = useAppearance();
   const [osStyle, setOsStyle] = useState<"mac" | "win">(() => {
     const platform = typeof navigator === "undefined"
       ? ""
@@ -896,13 +894,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     pushToast("已清空全部本机输入框草稿");
   }, [pushToast]);
 
-  /** 同步主题与 OS 属性到 <html> 根节点 */
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("creaone.theme", theme);
-    void window.creaoneHost?.setWindowTheme?.(theme).catch(() => undefined);
-  }, [theme]);
-
   useEffect(() => {
     document.documentElement.setAttribute("data-os", osStyle);
   }, [osStyle]);
@@ -1017,10 +1008,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       // 本地存储不可用时跳过完成提示。
     }
   }, [platformInfo?.version, health?.version, pushToast]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "light" ? "dark" : "light"));
-  }, []);
 
   const toggleOsStyle = useCallback(() => {
     setOsStyle((prev) => (prev === "mac" ? "win" : "mac"));
@@ -7590,7 +7577,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const value: WorkbenchContextValue = {
-    theme,
+    ...appearanceState,
     osStyle,
     mainView,
     studioMode,
@@ -7602,7 +7589,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     rightTab,
     settingsOpen,
     settingsTab,
-    toggleTheme,
     toggleOsStyle,
     setMainView,
     setStudioMode,

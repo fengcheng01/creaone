@@ -98,7 +98,7 @@ function CodePreview({
     const frame = requestAnimationFrame(() => {
       ran = true;
       locatedRef.current = key;
-      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const reduceMotion = document.documentElement.dataset.reducedMotion === "on";
       const behavior: ScrollBehavior = reduceMotion ? "auto" : "smooth";
       const scroller = target.closest<HTMLElement>(".right-content");
       if (!scroller) {

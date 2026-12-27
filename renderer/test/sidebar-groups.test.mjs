@@ -221,7 +221,7 @@ test("侧栏接入会话收缩、即时拖拽、FLIP 让位、键盘排序与可
   assert.match(css, /\.group-name[\s\S]*touch-action:\s*pan-y/);
   assert.match(css, /\.group-drag-handle[\s\S]*touch-action:\s*none/);
   assert.match(css, /\.sidebar\.is-workspace-dragging[\s\S]*user-select:\s*none/);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*workspace-drag-overlay/);
+  assert.match(css, /html\[data-reduced-motion="on"\][\s\S]*workspace-drag-overlay/);
 });
 
 test("工作空间重排先乐观更新、串行提交并在连续失败时恢复确认顺序", () => {

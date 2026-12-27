@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  normalizeWorkbenchTheme,
+  readWindowPreference, saveWindowAppearance, syncWindowAppearance, normalizeWorkbenchTheme,
   workbenchBackgroundColor,
 } from '../electron/window-appearance.ts';
 
@@ -17,8 +19,29 @@ test('工作台窗口背景跟随主题并使用不透明的界面底色', () =>
   assert.equal(normalizeWorkbenchTheme('dark'), 'dark');
   assert.equal(normalizeWorkbenchTheme('light'), 'light');
   assert.equal(normalizeWorkbenchTheme('unexpected'), 'light');
-  assert.equal(workbenchBackgroundColor('light'), '#f6f7f9');
-  assert.equal(workbenchBackgroundColor('dark'), '#17191e');
+  assert.equal(workbenchBackgroundColor('light'), '#f5f5f5');
+  assert.equal(workbenchBackgroundColor('dark'), '#101010');
+});
+
+test('创建窗口前读取启动主题，系统模式按当前系统解析，兼容旧消息和损坏配置', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'appearance-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const native = { themeSource: 'light', shouldUseDarkColors: true };
+  assert.equal(readWindowPreference(dir), 'system');
+  const current = syncWindowAppearance({ preference: 'system', resolved: 'light' }, native);
+  assert.deepEqual(current, { themePreference: 'system', resolvedTheme: 'dark' });
+  assert.equal(native.themeSource, 'system');
+  saveWindowAppearance(dir, current);
+  native.shouldUseDarkColors = false;
+  assert.equal(syncWindowAppearance(readWindowPreference(dir), native).resolvedTheme, 'light');
+  saveWindowAppearance(dir, syncWindowAppearance('dark', native));
+  const restored = syncWindowAppearance(readWindowPreference(dir), native);
+  assert.equal(native.themeSource, 'dark');
+  assert.equal(workbenchBackgroundColor(restored.resolvedTheme), '#101010');
+  writeFileSync(join(dir, 'window-appearance.json'), '{');
+  assert.equal(readWindowPreference(dir), 'system');
+  const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
+  assert.match(main, /syncWindowAppearance\(readWindowPreference[\s\S]*?new BrowserWindow\(\{/u);
 });
 
 test('Windows 恢复最小化窗口时按对照模式管理节流与重绘，并同步主窗口底色', () => {

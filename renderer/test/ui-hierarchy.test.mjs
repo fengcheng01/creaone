@@ -74,7 +74,7 @@ test("运行视图用单次流转信号替换无限虚线，并尊重减少动�
   assert.match(graph, /export const WORKFLOW_FLOW_MOTION_MS = 450;/);
   assert.match(graph, /getPointAtLength\(headAt\)/);
   assert.match(graph, /requestAnimationFrame\(tick\)/);
-  assert.match(graph, /prefers-reduced-motion: reduce/);
+  assert.match(graph, /const prefersReducedMotion = useReducedMotion\(\)/);
   assert.match(graph, /prefersReducedMotion[\s\S]*selectNewWorkflowFlowTokens/);
   assert.match(graph, /if \(isDesign \|\| !runId \|\| prefersReducedMotion\)[\s\S]*setFlowMotions/);
   assert.match(graph, /selectNewWorkflowFlowTokens\(previousFlowTokensRef\.current, currentFlowTokens\)/);

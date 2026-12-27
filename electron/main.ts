@@ -10,7 +10,7 @@ import { describeDeliverable, inspectDeliverable, serializeDeliverableError } fr
 import { basename, extname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, safeStorage, screen, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerMonitor, safeStorage, screen, shell, Tray } from 'electron';
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
@@ -33,7 +33,8 @@ import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
 import { APP_USER_MODEL_ID } from './app-identity.ts';
-import { normalizeWorkbenchTheme, workbenchBackgroundColor } from './window-appearance.ts';
+import { createFontCatalog } from './system-fonts.ts';
+import { readWindowPreference, saveWindowAppearance, syncWindowAppearance, workbenchBackgroundColor } from './window-appearance.ts';
 import type { WorkbenchTheme } from './window-appearance.ts';
 import {
   createWorkbenchRestoreController,
@@ -65,7 +66,7 @@ let installer: UpdateInstaller | undefined;
 let trayLowMemory: TrayLowMemoryController | undefined;
 let lastWindowBounds: { x: number; y: number; width: number; height: number } | undefined;
 let lastWindowMaximized = false;
-let workbenchTheme: WorkbenchTheme = 'light';
+let workbenchTheme: WorkbenchTheme;
 // 启动时等工作台读取并同步本地偏好，避免抢在用户已关闭的设置之前发送。
 let approvalNotificationsEnabled = false;
 let approvalReminders: ApprovalReminderState | undefined;
@@ -303,6 +304,7 @@ async function createWorkbenchWindow() {
     // 打包版彻底忽略开发服务器地址，避免外部环境变量绕过 ASAR 完整性与 Fuses。
     const dev = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
     const devTools = devToolsEnabled(dev, process.env.CREAONE_DEVTOOLS);
+    workbenchTheme = syncWindowAppearance(readWindowPreference(app.getPath('userData')), nativeTheme).resolvedTheme;
     const target = new BrowserWindow({
       ...workbenchBounds(), minWidth: 840, minHeight: 600, show: false, frame: false,
       backgroundColor: workbenchBackgroundColor(workbenchTheme),
@@ -668,8 +670,19 @@ function setupIpc() {
   });
   ipcMain.handle('creaone:window-theme', (event, rawTheme: unknown) => {
     trusted(event);
-    workbenchTheme = normalizeWorkbenchTheme(rawTheme);
+    const appearance = syncWindowAppearance(rawTheme, nativeTheme);
+    workbenchTheme = appearance.resolvedTheme;
     window!.setBackgroundColor(workbenchBackgroundColor(workbenchTheme));
+    try {
+      saveWindowAppearance(app.getPath('userData'), appearance);
+    } catch {
+      writeCrashLog('window-appearance', { message: '保存启动主题失败' });
+    }
+  });
+  const listSystemFonts = createFontCatalog();
+  ipcMain.handle('creaone:list-system-fonts', (event, options: unknown) => {
+    trusted(event);
+    return listSystemFonts(!!options && typeof options === 'object' && 'refresh' in options && options.refresh === true);
   });
   ipcMain.handle('creaone:workbench-window-state', event => {
     trusted(event);

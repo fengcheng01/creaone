@@ -854,11 +854,11 @@ export function DatabaseStorage() {
         {(stats.limited || stats.attachments.incomplete || stats.exports.incomplete || stats.history.incomplete) &&
           <p role="alert">部分目录超过扫描上限或无法安全核对，以上统计仅包含已扫描的内容。</p>}
       </>}
-      {!stats && loading && <div role="status" style={{ fontSize: 12 }}>正在统计本地存储…</div>}
-      <div style={{ color: "var(--text-muted)", fontSize: 12, lineHeight: 1.5 }}>
+      {!stats && loading && <div role="status" style={{ fontSize: "var(--ui-font-sm)" }}>正在统计本地存储…</div>}
+      <div style={{ color: "var(--text-muted)", fontSize: "var(--ui-font-sm)", lineHeight: 1.5 }}>
         本页统计数据库、历史副本、附件和导出目录，不包含项目工作空间与 Git 对象。删除附件会同步移除关联元数据；删除导出文件不会清除已有回滚快照。整理数据库会清除可重建缓存并压缩空闲页，保留会话、附件和回滚记录，整理期间暂停写入。
       </div>
-      {message && <div role="status" style={{ fontSize: 12 }}>{message}</div>}
+      {message && <div role="status" style={{ fontSize: "var(--ui-font-sm)" }}>{message}</div>}
     </div>
   );
 }
