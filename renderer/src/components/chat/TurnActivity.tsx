@@ -10,7 +10,10 @@ import { Elapsed } from "./Elapsed";
 import { useHistoryState } from "./HistoryState";
 import { ReasoningText } from "./ReasoningText";
 import { apiClient } from "../../api/client";
-import type { ChatEntry, DeliverableContext, LoadedSkillNotice, SessionEventRecord } from "../../types/contract";
+import type {
+  ChatEntry, DeliverableContext, DesktopActionPhase, LoadedSkillNotice, SessionEventRecord,
+} from "../../types/contract";
+import { DESKTOP_CAPABILITY_KIND_LABELS, summarizeComputerUseTurn } from "../../utils/computerUse";
 import { projectEventsToChatEntries } from "../../utils/harness";
 import { resolveActivityPagination } from "../../utils/activityPagination";
 import {
@@ -49,6 +52,11 @@ interface Props {
   fileContext: DeliverableContext;
   onLinkError: (message: string) => void;
   onDraftRecovery?: (text: string) => void;
+  desktopLiveState?: {
+    actionPhase?: DesktopActionPhase;
+    missingPermission?: boolean;
+    handoffRequired?: boolean;
+  };
 }
 
 const pageSize = 40;
@@ -140,7 +148,7 @@ class ActivityPanel extends React.Component<PanelProps, { first: number; count: 
 
 export const TurnActivity = memo(function TurnActivity({
   id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, deferredActivity, loadedSkills, start, end,
-  live, failed, stopping, answering, fileContext, onLinkError, onDraftRecovery
+  live, failed, stopping, answering, fileContext, onLinkError, onDraftRecovery, desktopLiveState
 }: Props) {
   const panelId = React.useId();
   const [expanded, setExpanded] = useHistoryState(id + ":activity", !!sourceCall);
@@ -195,14 +203,6 @@ export const TurnActivity = memo(function TurnActivity({
   const StateIcon = state === "running" ? LoaderCircle : state === "waiting" ? ShieldAlert
     : state === "error" ? CircleAlert : state === "interrupted" ? CirclePause
     : hasIssues ? TriangleAlert : CircleCheck;
-  const label = waiting ? "等待审批" : stopping ? "正在停止" : failed ? "执行异常"
-    : effectiveTrace?.state === "running" ? effectiveTrace.label : live ? answering ? "正在生成回复" : "思考中"
-    : (effectiveTrace?.issues || deferredActivity?.failedSteps) ? "执行有异常" : (effectiveTrace || deferredActivity) ? "执行结束" : "活动记录";
-  const counts = effectiveTrace?.counts;
-  const displayDoneCount = counts?.done ?? (deferredActivity ? Math.max(0, deferredActivity.totalSteps - deferredActivity.failedSteps) : 0);
-  const displayErrorCount = counts?.error ?? (deferredActivity?.failedSteps ?? 0);
-  const recent = live && !sourceCall;
-  const filtering = issuesOnly && !!(effectiveTrace?.issues);
   const capabilitySteps = useMemo(() => {
     const base = effectiveTrace?.steps ?? [];
     if (!hasDeferred || loadedEvents.length === 0 || !trace?.steps?.length) return base;
@@ -210,6 +210,28 @@ export const TurnActivity = memo(function TurnActivity({
     const extra = trace.steps.filter(s => !seen.has("callId" in s ? s.callId : s.subagentId));
     return extra.length > 0 ? [...base, ...extra] : base;
   }, [effectiveTrace?.steps, hasDeferred, loadedEvents.length, trace?.steps]);
+  const computerUseSummary = useMemo(
+    () => summarizeComputerUseTurn(capabilitySteps, {
+      live,
+      waitingApproval: waiting,
+      stopping,
+      failed,
+      missingPermission: Boolean(live && desktopLiveState?.missingPermission),
+      handoffRequired: Boolean(live && desktopLiveState?.handoffRequired),
+      desktopPhase: live ? desktopLiveState?.actionPhase : undefined,
+    }),
+    [capabilitySteps, live, waiting, stopping, failed, desktopLiveState?.missingPermission, desktopLiveState?.handoffRequired, desktopLiveState?.actionPhase],
+  );
+  const label = computerUseSummary.hasComputerUse
+    ? computerUseSummary.compactLabel
+    : waiting ? "等待审批" : stopping ? "正在停止" : failed ? "执行异常"
+      : effectiveTrace?.state === "running" ? effectiveTrace.label : live ? answering ? "正在生成回复" : "思考中"
+      : (effectiveTrace?.issues || deferredActivity?.failedSteps) ? "执行有异常" : (effectiveTrace || deferredActivity) ? "执行结束" : "活动记录";
+  const counts = effectiveTrace?.counts;
+  const displayDoneCount = counts?.done ?? (deferredActivity ? Math.max(0, deferredActivity.totalSteps - deferredActivity.failedSteps) : 0);
+  const displayErrorCount = counts?.error ?? (deferredActivity?.failedSteps ?? 0);
+  const recent = live && !sourceCall;
+  const filtering = issuesOnly && !!(effectiveTrace?.issues);
   const capabilities = useMemo(
     () => summarizeTurnCapabilities(
       capabilitySteps,
@@ -263,17 +285,20 @@ export const TurnActivity = memo(function TurnActivity({
           </span>
           {recent && <span className="activity-preview" aria-hidden={expanded || !preview || !visiblePreview}>
             {!expanded && preview && visiblePreview ? (
-              <>
-                {visiblePreview.badgeKind && visiblePreview.badgeLabel && (
-                  <span className={`cap-src-chip ${visiblePreview.badgeKind}`}>
-                    {visiblePreview.badgeKind === "computer_use" ? <MonitorSmartphone size={11} />
-                      : visiblePreview.badgeKind === "work_browser" ? <Globe size={11} />
+              visiblePreview.badgeKind === "computer_use" ? (
+                <span className="activity-preview-text">{computerUseSummary.compactLabel || "正在操作应用"}</span>
+              ) : (
+                <>
+                  {visiblePreview.badgeKind && visiblePreview.badgeLabel && (
+                    <span className={`cap-src-chip ${visiblePreview.badgeKind}`}>
+                      {visiblePreview.badgeKind === "work_browser" ? <Globe size={11} />
                         : visiblePreview.badgeKind === "mcp" ? <Plug size={11} /> : <Zap size={11} />}
-                    {visiblePreview.badgeLabel}
-                  </span>
-                )}
-                <span className="activity-preview-text">{visiblePreview.text}</span>
-              </>
+                      {visiblePreview.badgeLabel}
+                    </span>
+                  )}
+                  <span className="activity-preview-text">{visiblePreview.text}</span>
+                </>
+              )
             ) : ""}
           </span>}
           {recent ? <span className="activity-expand">
@@ -357,6 +382,19 @@ export const TurnActivity = memo(function TurnActivity({
       )}
       {expanded && <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
         recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
+        {computerUseSummary.hasComputerUse && computerUseSummary.toolCount > 0 && (
+          <div className="computer-use-summary-strip" role="region" aria-label="电脑操作执行摘要">
+            <span className="cu-sum-caps">
+              能力：{computerUseSummary.capabilityLabels.join(" · ") || "语义"}
+            </span>
+            <span className="cu-sum-metrics">
+              工具 {computerUseSummary.toolCount} 次
+              {" · "}耗时 {formatStepTime(computerUseSummary.durationMs)}
+              {" · "}失败 {computerUseSummary.failureCount} 次
+              {" · "}截图 {computerUseSummary.screenshotCount} 次
+            </span>
+          </div>
+        )}
         {effectiveTrace && <>
           <div className="trace-heading">
             <strong>执行时间线 · {displayedStepCount} 步</strong>
@@ -530,12 +568,21 @@ export const TurnActivity = memo(function TurnActivity({
                 {number}
                 <span className={badgeClass}>{statusLabel}</span>
                 {isSubagentTool && <span className="badge sub">Subagent</span>}
-                {stepCap?.kind === "computer_use" && (
-                  <span className="badge cap-computer-use" title="CreaOne 电脑操作（经授权桌面窗口）">
-                    <MonitorSmartphone size={10} aria-hidden="true" />
-                    CreaOne 电脑操作
-                  </span>
-                )}
+                {stepCap?.kind === "computer_use" && (() => {
+                  const capKind = tool.execution?.computerUse?.capability
+                    ?? (stepCap.tool === "desktop_screenshot" || stepCap.tool === "desktop_locate" ? "visual" : "semantic");
+                  return (
+                    <>
+                      <span className="badge cap-computer-use" title="CreaOne 电脑操作（经授权桌面窗口）">
+                        <MonitorSmartphone size={10} aria-hidden="true" />
+                        CreaOne 电脑操作
+                      </span>
+                      <span className={`badge cap-cu-${capKind}`}>
+                        {DESKTOP_CAPABILITY_KIND_LABELS[capKind]}
+                      </span>
+                    </>
+                  );
+                })()}
                 {stepCap?.kind === "work_browser" && (
                   <span className="badge cap-work-browser" title="CreaOne 内置工作浏览器">
                     <Globe size={10} aria-hidden="true" />
@@ -617,6 +664,11 @@ export const TurnActivity = memo(function TurnActivity({
                   <span className="time">{formatStepTime(displayDurationMs)}</span>
                 )}
               </div>
+              {isResult && tool.status === "error" && tool.execution?.computerUse?.recoveryHint && (
+                <div className="trace-recovery-hint">
+                  建议：{tool.execution.computerUse.recoveryHint}
+                </div>
+              )}
               {detail?.callId === tool.callId && (argsExpanded ? isCall : isResult) && (
                 <ToolDetail key={detail.field} sessionId={sessionId} field={detail.field}
                   eventId={argsExpanded ? tool.argsRef : tool.outputRef} inline={argsExpanded ? tool.args : tool.output} />

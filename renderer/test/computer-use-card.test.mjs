@@ -309,6 +309,7 @@ function makeView(overrides = {}) {
   return {
     config: {
       enabled: true,
+      stagePolicy: "adaptive",
       stage: "m3",
       visionModel: null,
       sessionImageProjection: false,
@@ -327,7 +328,7 @@ function makeView(overrides = {}) {
   };
 }
 
-test("真实 ComputerUseCard：M3 高级视觉权限展示三个可见标签，开关独立更新且保留已有配置", async t => {
+test("真实 ComputerUseCard：移除 M1/M2/M3 下拉，高级视觉权限展示三个可见标签，开关独立更新且保留已有配置", async t => {
   const ComputerUseCard = await loadCardComponent(t);
   const dom = installDomGlobals(t);
   const runtime = createHookRuntime();
@@ -405,7 +406,7 @@ test("真实 ComputerUseCard：M3 高级视觉权限展示三个可见标签，�
   const descriptions = toggleRows.map(row => textContent(findAll(row, n => n.props?.className === "computer-use-toggle-desc")[0]));
   assert.match(descriptions[0], /当前会话模型服务/u);
   assert.match(descriptions[1], /外部 Agent.*对话历史|外部日志/u);
-  assert.match(descriptions[2], /所选视觉定位模型.*模型服务/u);
+  assert.match(descriptions[2], /手动指定的视觉定位覆盖模型/u);
 
   const switches = toggleRows.map(row => findAll(row, n => n.props?.role === "switch")[0]);
   assert.equal(switches[0].props["aria-checked"], false);
@@ -432,42 +433,67 @@ test("真实 ComputerUseCard：M3 高级视觉权限展示三个可见标签，�
   assert.equal(state.config.sessionImageProjection, true);
   assert.equal(state.config.externalImageProjection, true);
 
-  // 常规区域不应堆砌 M1/M2/M3 与 desktop_* 工具注册列表，技术信息应归入高级诊断。
+  // 常规区域不再暴露 M1/M2/M3 开放能力下拉，技术信息归入高级诊断。
   const stageSelect = findAll(expand(runtime.tree), node => node.props?.["aria-label"] === "电脑操作开放能力")[0];
-  const stageText = textContent(stageSelect);
-  assert.doesNotMatch(stageText, /\bM[123]\b/u, "开放能力下拉不应堆砌 M1/M2/M3 术语");
+  assert.equal(stageSelect, undefined, "设置页不应再渲染 M1/M2/M3 开放能力下拉");
   const diagNode = findAll(expand(runtime.tree), node => String(node.props?.className).includes("computer-use-diagnostics"))[0];
   assert.ok(diagNode, "应提供高级诊断折叠区");
-  assert.match(textContent(diagNode), /技术阶段：M3/u);
+  assert.match(textContent(diagNode), /调度策略：统一自适应/u);
   assert.match(textContent(diagNode), /desktop_observe/u);
 });
 
-test("真实 ComputerUseCard：M1 阶段不展示视觉配置；权限探测失败显示检测失败而非已授权", async t => {
+test("真实 ComputerUseCard：Mac 辅助功能未授权时顶部状态显示待授权而非绿色已就绪；探测失败显示检测失败", async t => {
   const ComputerUseCard = await loadCardComponent(t);
   const dom = installDomGlobals(t);
   const runtime = createHookRuntime();
   globalThis.__computerUseCardHooks = runtime;
-  const state = makeView({ config: { stage: "m1" }, tools: ["desktop_observe", "desktop_act"] });
+  const state = makeView({
+    host: {
+      available: true,
+      helperVersion: "0.1.0",
+      protocolVersion: 1,
+      arch: "arm64",
+      running: false,
+      driverGeneration: 0,
+      permissions: { accessibility: false, screenRecording: false, inputObservation: false },
+      signing: { mode: "adhoc", appIdentifier: "com.creaone.workbench", helperIdentifier: "com.creaone.workbench.desktop-helper", teamId: null, stableAcrossUpdates: false },
+    },
+    tools: ["desktop_observe", "desktop_act"],
+  });
   let resolveProbe = null;
+  let probeCall = 0;
   globalThis.__computerUseCardApi = {
     async getComputerUse() { return structuredClone(state); },
     async getUtilityModelState() { return { candidates: [] }; },
     async refreshComputerUsePermissions() {
-      return await new Promise(resolve => {
-        resolveProbe = () => resolve({
-          view: structuredClone({
-            ...state,
-            host: { ...state.host, permissions: { accessibility: null, screenRecording: null, inputObservation: null } },
-          }),
-          permissions: { accessibility: null, screenRecording: null, inputObservation: null },
-          restarted: false,
-          restartNeeded: false,
-          restartBlockedReason: null,
-          restartTarget: null,
-          probeStatus: "failed",
-          probeError: "helper 响应超时",
+      probeCall += 1;
+      if (probeCall === 1) {
+        return await new Promise(resolve => {
+          resolveProbe = () => resolve({
+            view: structuredClone(state),
+            permissions: state.host.permissions,
+            restarted: false,
+            restartNeeded: false,
+            restartBlockedReason: null,
+            restartTarget: null,
+            probeStatus: "ok",
+            probeError: null,
+          });
         });
-      });
+      }
+      return {
+        view: structuredClone({
+          ...state,
+          host: { ...state.host, permissions: { accessibility: null, screenRecording: null, inputObservation: null } },
+        }),
+        permissions: { accessibility: null, screenRecording: null, inputObservation: null },
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: null,
+        restartTarget: null,
+        probeStatus: "failed",
+        probeError: "helper 响应超时",
+      };
     },
     async patchComputerUse(patch) { return { ...state, config: { ...state.config, ...patch } }; },
     async runComputerUseDiagnostics() { throw new Error("unused"); },
@@ -484,15 +510,29 @@ test("真实 ComputerUseCard：M1 阶段不展示视觉配置；权限探测失�
 
   runtime.mount(ComputerUseCard, {});
   await waitFor(() => typeof resolveProbe === "function", "进入设置页自动发起权限探测");
-  const checkingText = textContent(expand(runtime.tree));
-  assert.doesNotMatch(checkingText, /视觉辅助与图像授权/u, "M1 阶段不得展示视觉模型与图像授权");
-  assert.match(checkingText, /检测中…/u, "探测期间应显示检测中状态");
+  const checkingRoot = expand(runtime.tree);
+  assert.match(textContent(checkingRoot), /检测中…/u, "探测期间应显示检测中状态");
+  const checkingBadge = findAll(checkingRoot, node => String(node.props?.className ?? "").includes("idea-state-"))[0];
+  assert.equal(textContent(checkingBadge), "已启用");
+  assert.doesNotMatch(checkingBadge.props.className, /idea-state-ok/u, "检测中不得显示绿色状态");
 
   resolveProbe();
+  await waitFor(() => textContent(expand(runtime.tree)).includes("待授权"), "Mac 辅助功能未授权应显示待授权");
+  const deniedRoot = expand(runtime.tree);
+  const deniedBadge = findAll(deniedRoot, node => String(node.props?.className ?? "").includes("idea-state-"))[0];
+  assert.equal(textContent(deniedBadge), "待授权");
+  assert.match(deniedBadge.props.className, /idea-state-warn/u);
+  assert.doesNotMatch(deniedBadge.props.className, /idea-state-ok/u, "辅助功能未授权绝不得显示绿色");
+
+  const recheckBtn = findAll(deniedRoot, node => node.type === "button" && textContent(node).includes("重新检测权限"))[0];
+  assert.ok(recheckBtn);
+  recheckBtn.props.onClick();
   await waitFor(() => textContent(expand(runtime.tree)).includes("检测系统权限失败"), "探测失败状态渲染");
   const failedRoot = expand(runtime.tree);
+  const failedBadge = findAll(failedRoot, node => String(node.props?.className ?? "").includes("idea-state-"))[0];
+  assert.equal(textContent(failedBadge), "检测失败");
+  assert.match(failedBadge.props.className, /idea-state-error/u);
   const failedText = textContent(failedRoot);
-  assert.match(failedText, /检测失败/u);
   assert.match(failedText, /helper 响应超时/u);
   const statusLabels = findAll(failedRoot, node => String(node.props?.className ?? "").includes("computer-use-perm-status"))
     .map(node => textContent(node));

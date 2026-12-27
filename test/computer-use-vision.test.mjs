@@ -142,7 +142,7 @@ test('desktop_locate 返回 SoM markId 映射、歧义评估并剔除落入敏�
       visionServiceAllowed: true,
       sessionImageProjection: true,
     },
-    manager: { vision: () => ({ model, providerName: 'P1', modelId: 'vision-1' }) },
+    manager: { vision: () => ({ model, providerId: 'p1', providerName: 'P1', modelId: 'vision-1', source: 'override' }) },
     bridge: {
       apps: [{
         pid: 2001, processStartTime: 1_700_000_000_000, appId: 'com.example.canvas', appName: 'CanvasApp',
@@ -169,7 +169,7 @@ test('desktop_locate 返回 SoM markId 映射、歧义评估并剔除落入敏�
   rig.store.saveProvider({
     name: 'P1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', apiKey: 'test-key', models: ['vision-1'],
   }, { encrypt: value => value, decrypt: value => value }, 'p1');
-  rig.store.patchComputerUseConfig({ visionModel: { providerId: 'p1', modelId: 'vision-1' } });
+  rig.store.patchComputerUseConfig({ visionModel: { providerId: 'p1', modelId: 'vision-1' }, visionServiceAllowed: true });
 
   const scope = userScope(rig.session.id);
   const targets = await rig.manager.listTargets(scope);
@@ -344,7 +344,7 @@ test('高 DPI（150%）下逻辑坐标统一：SoM 标注、定位还原与 clic
   });
   const rig = await createDesktopRig(t, {
     config: { stage: 'm3', sessionImageProjection: true, visionServiceAllowed: true },
-    manager: { vision: () => ({ model, providerName: 'DPI', modelId: 'dpi-v' }) },
+    manager: { vision: () => ({ model, providerId: 'dpi-p', providerName: 'DPI', modelId: 'dpi-v', source: 'override' }) },
     bridge: {
       apps: [{
         pid: 4001, processStartTime: 1_700_000_000_000, appId: 'com.example.dpi', appName: 'DpiApp',
@@ -372,7 +372,7 @@ test('高 DPI（150%）下逻辑坐标统一：SoM 标注、定位还原与 clic
   rig.store.saveProvider({
     name: 'DPI', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', apiKey: 'test-key', models: ['dpi-v'],
   }, { encrypt: value => value, decrypt: value => value }, 'dpi-p');
-  rig.store.patchComputerUseConfig({ visionModel: { providerId: 'dpi-p', modelId: 'dpi-v' } });
+  rig.store.patchComputerUseConfig({ visionModel: { providerId: 'dpi-p', modelId: 'dpi-v' }, visionServiceAllowed: true });
 
   const scope = userScope(rig.session.id);
   const targets = await rig.manager.listTargets(scope);
@@ -452,4 +452,29 @@ test('VisionLocator 过滤敏感控件提示，避免敏感名称或坐标发送
   assert.equal(capturedPrompt.includes('e-secret'), false, '敏感控件 ID 不得发给视觉模型');
   assert.equal(capturedPrompt.includes('银行主密码'), false, '敏感控件名称不得发给视觉模型');
   assert.equal(capturedPrompt.includes('e-login'), true, '普通非敏感控件提示应正常保留');
+});
+
+test('VisionLocator 遇 unsupported_vision 时触发反馈回调', async () => {
+  let feedbackCalled = false;
+  const model = new MockLanguageModelV3({
+    doGenerate: async () => {
+      throw new Error('image input is not supported for this model');
+    },
+  });
+  const locator = new VisionLocator(() => ({
+    model,
+    providerId: 'p-text',
+    providerName: 'TextOnly',
+    modelId: 'text-only-1',
+    source: 'session',
+    onUnsupportedVision: () => { feedbackCalled = true; },
+  }));
+  await assert.rejects(
+    locator.locate({
+      image: makeSolidPng(100, 60), mimeType: 'image/png', width: 100, height: 60,
+      description: '找按钮', elements: [],
+    }),
+    error => error.desktopCode === 'vision_unavailable',
+  );
+  assert.equal(feedbackCalled, true, '供应商拒绝图片时必须通知运行时缓存能力反馈');
 });

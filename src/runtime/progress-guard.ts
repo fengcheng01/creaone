@@ -354,6 +354,19 @@ export class TurnProgressGuard {
       }
     }
 
+    // 电脑操作缺系统权限时第 1 次立即收敛停止并等待用户决定，避免模型反复空转重试。
+    if (record.toolName.startsWith('desktop_') && !record.ok
+        && (outcome.category === 'permission_denied' || /缺少系统|辅助功能|屏幕录制|输入监控/u.test(record.summary))) {
+      if (/缺少系统|辅助功能|屏幕录制|输入监控/u.test(record.summary)) {
+        this.interventions++;
+        return {
+          action: 'stop',
+          kind: 'repeated_failure',
+          reason: `电脑操作缺少系统权限（${record.summary}），已停止重复尝试。请等待用户完成授权后再继续。`,
+        };
+      }
+    }
+
     // 不可恢复错误（权限拒绝、参数不合法、路径越界、文件不存在等）第 2 次出现立即收敛停止。
     if (!outcome.recoverable && count >= 2) {
       this.interventions++;

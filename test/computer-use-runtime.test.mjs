@@ -87,7 +87,8 @@ test('默认关闭：普通对话不注册 desktop_* 工具、不启动 helper�
 
   const view = await api('/computer-use');
   assert.equal(view.config.enabled, false);
-  assert.equal(view.config.stage, 'm1');
+  assert.equal(view.config.stagePolicy, 'adaptive');
+  assert.equal(view.config.stage, 'm3');
   assert.equal(view.host.available, true);
   assert.deepEqual(view.tools, []);
   assert.equal(view.lease, null);
@@ -132,7 +133,7 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
       return true;
     }, 30000);
     const view = await api('/computer-use', 'PATCH', { enabled: true });
-    assert.deepEqual(view.tools, m1Tools, 'M1 阶段只注册语义工具，不出现截图与视觉定位');
+    assert.deepEqual(view.tools, m1Tools, '无视觉模型且未开图像去向时仅注册 9 个核心语义工具');
     const sessionId = await session();
 
     const events = await run(sessionId, '帮我把记事本的自动保存打开', async ({ type, data }) => {
@@ -434,7 +435,7 @@ test('内置 Agent：dispatched 动作记为成功，纯文本模型遇临时截
   const actEvent = events.find(event => event.type === 'tool_result' && event.data.toolName === 'desktop_act').data;
   assert.equal(actEvent.output.receipts[0].state, 'dispatched');
   assert.equal(actEvent.ok, true, 'dispatched 动作在内置 Agent 中应记为成功');
-  assert.equal(actEvent.summary, '动作已发出，待重新观察确认结果');
+  assert.equal(actEvent.summary, '动作已发出，请用附带观察核对结果');
   const completed = events.find(event => event.type === 'turn_completed');
   assert.ok(completed, '降级后轮次应正常完成');
 });
@@ -603,4 +604,34 @@ test('阶段感知工具 schema：M1 不暴露未开放参数与真实键鼠；M
     const m2ScopeStr = JSON.stringify(capturedTools.m2.desktop_observe.properties.scope);
     assert.equal(m2ScopeStr.includes('drive'), false, 'M2 不暴露 drive 模式');
     assert.equal(m2ScopeStr.includes('vision'), false, 'M2 不暴露 vision 能力');
+  });
+
+test('内置与外部 Agent 统一契约与遥测：execution.computerUse 一致记录，缺权限第 1 次即收敛停止',
+  { timeout: 60000 }, async t => {
+    const { bridge } = countedBridge({
+      permissions: { accessibility: false, screenRecording: false, inputObservation: false },
+    });
+    const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write }) => {
+      switch (toolCount) {
+        case 0: writeToolCalls(write, ['desktop_list_targets', { query: '测试文稿' }]); break;
+        case 1: {
+          const ref = lastToolOutput(body).targets[0].windows[0].targetRef;
+          writeToolCalls(write, ['desktop_observe', { targetRef: ref, scope: { capabilities: ['read'] } }]);
+          break;
+        }
+        default: write({ content: '检测到缺少辅助功能权限，请授权后继续。' }, 'stop');
+      }
+      return true;
+    });
+    await api('/computer-use', 'PATCH', { enabled: true });
+    const s = await session();
+    const events = await run(s, '读取测试文稿窗口内容');
+    const obsRes = events.find(event => event.type === 'tool_result' && event.data.toolName === 'desktop_observe');
+    assert.ok(obsRes);
+    assert.equal(obsRes.data.ok, false);
+    assert.equal(obsRes.data.execution?.backend, 'desktop');
+    assert.equal(obsRes.data.execution?.computerUse?.capability, 'semantic');
+    assert.ok(obsRes.data.execution?.computerUse?.recoveryHint, '失败应附带可读恢复建议');
+    const observeCalls = events.filter(event => event.type === 'tool_call' && event.data.toolName === 'desktop_observe');
+    assert.equal(observeCalls.length, 1, '缺系统权限第 1 次应立即收敛停止，不反复重试');
   });

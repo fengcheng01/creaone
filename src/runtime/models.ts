@@ -12,6 +12,7 @@ import type {
 import {
   DISCOVERED_CTX_TTL_MS, parseDiscoveredModelMetadata, resolveContextWindow as resolveContextWindowResolution,
 } from '../shared/context-window.ts';
+import { resolveModelVisionSupport, type VisionSupportResolution } from '../../common/model-specs.ts';
 import {
   normalizeExplicitReasoningLevels, supportedOpenAiReasoningLevels, supportsAnthropicThinkingModel,
 } from '../shared/reasoning-capabilities.ts';
@@ -541,6 +542,8 @@ export class Models {
     baseUrl: string;
     models: Record<string, ModelConnectionMetadata>;
   }>();
+  /** 运行时实测的视觉输入支持度（键为 providerId::modelId），优先于静态规格与型号族推断。 */
+  private readonly runtimeVisionSupport = new Map<string, boolean>();
   private readonly requestLimiter: ProviderRequestLimiter;
   private sharedUtilityResolver?: (
     connectionId: string,
@@ -726,6 +729,23 @@ export class Models {
 
   contextWindow(selection: ModelSelection) {
     return this.resolveContextWindow(selection).tokens;
+  }
+
+  /** 记录供应商在真实调用中反馈的图片输入能力（如 unsupported_vision）。 */
+  markVisionSupport(providerId: string, modelId: string, supported: boolean): void {
+    if (!providerId || !modelId) return;
+    this.runtimeVisionSupport.set(`${providerId}::${modelId}`, supported);
+  }
+
+  /** 统一解析单个模型是否支持图片输入：运行时实测 > /models 声明 > 官方规格 > 保守型号族 > unknown。 */
+  resolveVisionSupport(selection: ModelSelection): VisionSupportResolution {
+    const runtimeVerified = this.runtimeVisionSupport.get(`${selection.provider.id}::${selection.id}`);
+    return resolveModelVisionSupport({
+      modelId: selection.id,
+      discovered: this.discoveredMetadata(selection),
+      provider: { name: selection.provider.name, baseUrl: selection.transport?.baseUrl ?? selection.provider.baseUrl },
+      ...(runtimeVerified !== undefined ? { runtimeVerified } : {}),
+    });
   }
 
   resolveUtilityTarget(target: UtilityModelTarget): {

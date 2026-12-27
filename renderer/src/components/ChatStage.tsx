@@ -68,7 +68,7 @@ import {
   resolveSlashMenuState,
   type SwitchSessionHarnessOptions
 } from "../utils/harnessModelSelection";
-import { desktopPermissionMeta, formatDesktopGrantSummary } from "../utils/computerUse";
+import { desktopPermissionMeta, formatDesktopGrantSummary, macOsUpgradePermissionHint } from "../utils/computerUse";
 import type { DesktopPermissionKey } from "../types/contract";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
@@ -2354,6 +2354,11 @@ export const ChatStage: React.FC = () => {
           onOpenTurnDiff={openTurnDiff}
           onOpenTurnTable={openTurnTable}
           onSummarize={summarizeBackgroundWorkers}
+          desktopLiveState={entry.isStreaming && desktopState?.enabled ? {
+            actionPhase: desktopState.actionPhase,
+            missingPermission: Boolean(desktopState.missingPermission || desktopState.blockingReason === "permission_missing"),
+            handoffRequired: desktopState.handoffRequired,
+          } : undefined}
         />
       </React.Fragment>
     );
@@ -2848,6 +2853,10 @@ export const ChatStage: React.FC = () => {
                   ? "可以继续刚才的任务；真实操作仍会在对话中请你确认应用、窗口与范围。"
                   : `${meta.purpose}。注意：授予系统权限不代表所有应用均已获准操作，后续仍须在对话中确认具体窗口。`}
               </div>
+              {!isReady && isMacDesktop && (() => {
+                const hint = macOsUpgradePermissionHint(desktopState?.platform, desktopState?.permissions);
+                return hint ? <div className="computer-use-setup-note">{hint}</div> : null;
+              })()}
               <div className="desktop-permission-actions">
                 {isReady ? (
                   <button

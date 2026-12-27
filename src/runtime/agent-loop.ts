@@ -25,7 +25,8 @@ import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
-import { desktopTools } from '../tools/desktop-tools.ts';
+import { buildDesktopExecutionTrace, desktopTools } from '../tools/desktop-tools.ts';
+import { isComputerUseTool } from '../../common/computer-use.ts';
 import type { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
@@ -1303,6 +1304,7 @@ export class AgentLoop {
             const failureKind = classifyProviderError(error);
             if (!imageFallbackApplied && imageParts.length > 0 && step === 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
+              this.models.markVisionSupport?.(selection.provider.id, selection.id, false);
               retryRequest = true;
               imageFallbackApplied = true;
               messages[currentUserMessageIndex] = {
@@ -1317,6 +1319,7 @@ export class AgentLoop {
             }
             if (!desktopImageFallbackUsed && projectedFrames.length > 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
+              this.models.markVisionSupport?.(selection.provider.id, selection.id, false);
               retryRequest = true;
               desktopImageFallbackUsed = true;
               releaseProjectedFrames();
@@ -1682,6 +1685,7 @@ export class AgentLoop {
         let ok = false;
         let code: number | undefined;
         let executionInput = input;
+        let caughtError: unknown;
         try {
           const permissionMode = currentMode();
           let assessment: ToolAssessment | undefined;
@@ -2013,6 +2017,7 @@ export class AgentLoop {
             }
           }
         } catch (error) {
+          caughtError = error;
           if (!signal.aborted && error instanceof WorkerGuidanceError) {
             worker?.callbacks.approvalAudit?.({
               toolName: name,
@@ -2028,7 +2033,16 @@ export class AgentLoop {
           }
         }
         const failure = code === undefined ? {} : { code };
-        const execution = outputExecution(output);
+        const baseExecution = outputExecution(output);
+        const desktopTrace = isComputerUseTool(name)
+          ? buildDesktopExecutionTrace(
+              name, executionInput, output, caughtError,
+              this.desktop?.publicState(session.id).binding?.mode,
+            )
+          : undefined;
+        const execution = desktopTrace
+          ? { ...(baseExecution ?? { backend: 'desktop' as const }), computerUse: desktopTrace }
+          : baseExecution;
         if (!worker) {
           const uncertainWrite = (name === 'desktop_act'
             && (summary.includes('结果未知') || summary.includes('后置条件未核实')))

@@ -54,11 +54,13 @@ test('默认关闭：不注册工具、不启动 helper；开启后首次观察�
   assert.equal(approval.allowSession, true, '常规窗口绑定支持仅本次或当前会话允许常规操作');
   assert.equal(approval.sessionGrantLabel, '当前会话允许该窗口常规操作');
   assert.equal(approval.title, '允许真实电脑操作（一次确认本任务授权范围）？');
-  assert.match(approval.detail, /任务目标：/u);
-  assert.match(approval.detail, /允许动作范围：/u);
-  assert.match(approval.detail, /将不再逐项弹窗/u);
-  assert.match(approval.detail, /超出本窗口或已批准动作范围将集中确认追加/u);
-  assert.match(approval.detail, /支付、对外发送、发布、导出、上传、删除/u);
+  assert.match(approval.detail, /目标应用：/u);
+  assert.match(approval.detail, /任务目的：/u);
+  assert.match(approval.detail, /预期操作范围：/u);
+  assert.match(approval.detail, /数据去向：/u);
+  assert.match(approval.detail, /不会因切换工具重复询问/u);
+  assert.match(approval.detail, /超出范围会集中说明追加/u);
+  assert.match(approval.detail, /支付\/发送\/删除等高后果操作仍会单独确认/u);
   assert.match(approval.commandOrPath, /应用：Notes ｜ 窗口：测试文稿 - Notes/u);
   // 会话是完整访问模式，但未授权桌面窗口仍然弹出首次确认：完整访问不自动放行未选择窗口。
   assert.equal(rig.session.permissionMode, 'full');
@@ -549,8 +551,8 @@ test('正文由子文本收集、无法确认是否全部暴露时声明未知�
   assert.equal(result.truncatedReason, undefined);
 });
 
-test('前置条件不成立时本步不派发；微批在 m1 不开放', { timeout: 20000 }, async t => {
-  const rig = await createDesktopRig(t);
+test('前置条件不成立时本步不派发；显式 legacy m1 回退不开放微批', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, { config: { stagePolicy: 'legacy', stage: 'm1' } });
   const scope = userScope(rig.session.id);
   const { observation } = await rig.bind(scope);
   const title = observation.elements.find(element => element.name === '标题');
@@ -1422,7 +1424,7 @@ test('完整访问模式任务级一次授权：正常低风险任务全程只�
     const firstApproval = await rig.nextApproval();
     assert.equal(firstApproval.title, '允许真实电脑操作（一次确认本任务授权范围）？');
     assert.equal(firstApproval.sessionGrantLabel, '当前会话允许该窗口常规操作');
-    assert.match(firstApproval.detail, /支付、对外发送、发布、导出、上传、删除/u);
+    assert.match(firstApproval.detail, /支付\/发送\/删除等高后果操作仍会单独确认/u);
     rig.gate.resolve(firstApproval.approvalId, 'allow_session');
     const obs1 = await bindP;
 
@@ -2143,4 +2145,391 @@ test('人工接管等待与工具执行分开计量，取消交还也正确结�
   assert.ok(summary.handoffMs >= 100, '人工接管等待应单独累计');
   assert.ok(summary.toolDurationMs < summary.handoffMs, '工具执行耗时不能包含人工接管等待');
   assert.ok(summary.handoffMs + summary.toolDurationMs <= summary.totalElapsedMs);
+});
+
+test('统一自适应调度：默认支持 delta/分页/8 步微批与自动附带最新观察，重传 targetRef 不重复弹窗', { timeout: 30000 }, async t => {
+  const apps = sampleDesktop();
+  apps[0].windows[0].elements.push(
+    { path: [9], role: 'text_field', name: '字段A', value: '', enabled: true, actions: ['set_value'] },
+    { path: [10], role: 'text_field', name: '字段B', value: '', enabled: true, actions: ['set_value'] },
+    { path: [11], role: 'text_field', name: '字段C', value: '', enabled: true, actions: ['set_value'] },
+    { path: [12], role: 'text_field', name: '字段D', value: '', enabled: true, actions: ['set_value'] },
+    { path: [13], role: 'text_field', name: '字段E', value: '', enabled: true, actions: ['set_value'] },
+    { path: [14], role: 'text_field', name: '字段F', value: '', enabled: true, actions: ['set_value'] },
+  );
+  const rig = await createDesktopRig(t, { permissionMode: 'full', bridge: { apps } });
+  assert.equal(rig.manager.isAdaptive(), true);
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  const bindP = rig.manager.observe(scope, {
+    targetRef,
+    scope: { capabilities: ['read', 'act', 'paginate'], taskSummary: '批量填写 6 个表单字段' },
+  });
+  const approval = await rig.nextApproval();
+  assert.match(approval.detail, /目标应用：/u);
+  assert.match(approval.detail, /任务目的：/u);
+  assert.match(approval.detail, /预期操作范围：/u);
+  assert.match(approval.detail, /数据去向：/u);
+  rig.gate.resolve(approval.approvalId, 'allow_once');
+  const obs1 = await bindP;
+
+  // 同轮重复传相同 targetRef 应直接复用授权，不弹第二张确认卡。
+  const obsAgain = await rig.manager.observe(scope, { targetRef, mode: 'delta', baseObservationId: obs1.observationId });
+  assert.equal(rig.approvals.length, 1);
+  assert.equal(obsAgain.windowBindingId, obs1.windowBindingId);
+
+  // 单轮微批填写 6 个字段（> 原上限 4），且不传 observeAfter 也默认附带最新观察。
+  const batch = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: obsAgain.observationId,
+    steps: ['字段A', '字段B', '字段C', '字段D', '字段E', '字段F'].map((name, idx) => ({
+      actionId: `fill-${idx}`,
+      kind: 'set_value',
+      elementId: obs1.elements.find(el => el.name === name).elementId,
+      value: `值${idx}`,
+      purpose: `填写${name}`,
+    })),
+  });
+  assert.equal(batch.receipts.length, 6);
+  assert.equal(batch.receipts.every(r => r.state === 'verified'), true);
+  assert.ok(batch.observation, '自适应模式下 act 默认附带最新观察');
+
+  // observeAfter: false 可显式关闭附带观察。
+  const titleEl = batch.observation.elements.find(el => el.name === '标题');
+  const noObs = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: batch.observation.observationId,
+    observeAfter: false,
+    action: { actionId: 'no-obs', kind: 'set_value', elementId: titleEl.elementId, value: '无自动观察', purpose: '改标题' },
+  });
+  assert.equal(noObs.observation, undefined);
+
+  // wait 命中时直接附带 observation，避免 wait -> observe 往返。
+  const freshObs = await rig.manager.observe(scope, { windowBindingId: obs1.windowBindingId, includeValues: true });
+  const waited = await rig.manager.wait(scope, {
+    windowBindingId: freshObs.windowBindingId,
+    observationId: freshObs.observationId,
+    condition: { elementId: freshObs.elements.find(el => el.name === '标题').elementId, valueEquals: '无自动观察', timeoutMs: 1000 },
+  });
+  assert.equal(waited.matched, true);
+  assert.ok(waited.observation?.observationId, 'desktop_wait 命中应直接附带最新 observation');
+});
+
+test('缺权限本轮只提醒一次，权限恢复后自动清除限制', { timeout: 20000 }, async t => {
+  let accGranted = false;
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      permissions: { accessibility: false },
+      respond(method) {
+        if (method === DESKTOP_RPC_METHODS.permissions) {
+          return { accessibility: accGranted, screenRecording: false, inputObservation: false };
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  await assert.rejects(
+    rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } }),
+    error => code(error) === 'permission_missing' && !/已在本轮提醒过一次/u.test(error.message),
+  );
+  const updatesAfterFirst = rig.published.filter(item => item.type === 'desktop_state_updated' && item.data.blockingReason === 'permission_missing').length;
+  assert.equal(updatesAfterFirst, 1);
+
+  // 同轮第二次再调用：不再刷屏发状态事件，只提示已提醒等待决定。
+  await assert.rejects(
+    rig.manager.observe(scope, { targetRef, scope: { capabilities: ['read'] } }),
+    error => code(error) === 'permission_missing' && /已在本轮提醒过一次/u.test(error.message),
+  );
+  const updatesAfterSecond = rig.published.filter(item => item.type === 'desktop_state_updated' && item.data.blockingReason === 'permission_missing').length;
+  assert.equal(updatesAfterSecond, 1, '同轮缺权限只提醒一次');
+
+  // 恢复权限并刷新。
+  accGranted = true;
+  await rig.manager.refreshPermissions({ sessionId: rig.session.id });
+  assert.equal(rig.manager.publicState(rig.session.id).missingPermission, null);
+});
+
+test('防盲点坐标硬门禁：语义能力充足且命中可用语义控件时拒绝 click_point', { timeout: 20000 }, async t => {
+  const apps = sampleDesktop();
+  apps[0].windows[0].elements[0].box = { x: 10, y: 10, width: 80, height: 30 };
+  const rig = await createDesktopRig(t, {
+    config: { sessionImageProjection: true },
+    bridge: {
+      apps,
+      capabilities: { inputGuard: true, modes: ['background', 'drive'], vision: true },
+      permissions: { accessibility: true, screenRecording: true, inputObservation: true },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(scope);
+  const bindP = rig.manager.observe(scope, {
+    targetRef,
+    scope: { mode: 'drive', capabilities: ['read', 'act', 'coordinate'] },
+  });
+  const approval = await rig.nextApproval();
+  rig.gate.resolve(approval.approvalId, 'allow_once');
+  const obs = await bindP;
+
+  // 落在非敏感语义控件框内 -> 拒绝盲点坐标。
+  await assert.rejects(
+    rig.manager.act(scope, {
+      windowBindingId: obs.windowBindingId,
+      observationId: obs.observationId,
+      action: { actionId: 'blind-on-semantic', kind: 'click_point', point: { x: 20, y: 20 }, purpose: '尝试盲点' },
+    }),
+    error => code(error) === 'action_blocked',
+  );
+  // 语义能力充足且无语义不足依据 -> 拒绝盲点空白坐标。
+  await assert.rejects(
+    rig.manager.act(scope, {
+      windowBindingId: obs.windowBindingId,
+      observationId: obs.observationId,
+      action: { actionId: 'blind-normal', kind: 'click_point', point: { x: 200, y: 200 }, purpose: '盲点空白处' },
+    }),
+    error => code(error) === 'action_blocked' && /语义能力充足/u.test(error.message),
+  );
+});
+
+test('截图目的地未经授权时独立确认：拒绝后不发图且仍可继续语义操作', { timeout: 20000 }, async t => {
+  const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  const rig = await createDesktopRig(t, {
+    config: { sessionImageProjection: false, externalImageProjection: false, visionServiceAllowed: false },
+    bridge: {
+      capabilities: { inputGuard: false, modes: ['background'], vision: true },
+      permissions: { accessibility: true, screenRecording: true, inputObservation: false },
+      respond(method) {
+        if (method === 'window/capture') {
+          return {
+            mimeType: 'image/png', width: 100, height: 60, bytes: pngBytes, frameRevision: 1,
+            windowWidth: 100, windowHeight: 60, scale: 1, roi: { x: 0, y: 0, width: 100, height: 60 },
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { observation } = await rig.bind(scope, ['read', 'act', 'vision']);
+  const shotP = rig.manager.screenshot(scope, { windowBindingId: observation.windowBindingId });
+  const destApproval = await rig.nextApproval();
+  assert.equal(destApproval.title, '允许将窗口截图发送到以下服务？');
+  assert.equal(destApproval.allowSession, false);
+  rig.gate.resolve(destApproval.approvalId, 'reject');
+  await assert.rejects(shotP, error => code(error) === 'vision_unavailable' && /已拒绝/u.test(error.message));
+  assert.equal(rig.sim.captures.count, 0, '拒绝目的地后不应触发截图采集');
+  assert.equal(rig.store.computerUseConfig().sessionImageProjection, false, '不修改全局隐私设置');
+
+  // 仍可继续不依赖视觉的语义观察。
+  const obs2 = await rig.manager.observe(scope, { windowBindingId: observation.windowBindingId });
+  assert.ok(obs2.observationId);
+});
+
+test('跨页读取遇到 window/scroll 返回 RPC 4004（scroll_unavailable）时保留已读行并标注 pagination_unavailable', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      respond(method) {
+        if (method === 'window/read') {
+          return {
+            capturedAt: new Date().toISOString(),
+            dataVersion: null,
+            headers: ['编号', '金额'],
+            rows: [
+              { id: 'row-1', index: 0, values: ['001', '10.00'] },
+              { id: 'row-2', index: 1, values: ['002', '20.00'] },
+            ],
+            visibleRange: null,
+            expectedTotal: 10,
+            endReached: null,
+            pageKey: 'p1',
+            completeness: 'unknown',
+            truncatedReason: null,
+            redactions: [],
+          };
+        }
+        if (method === 'window/scroll') {
+          throw Object.assign(new Error('scroll_unavailable'), { rpcCode: 4004, written: true });
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read', 'paginate']);
+  const result = await rig.manager.read(scope, { windowBindingId, mode: 'table', allowPaginate: true });
+  assert.equal(result.rowsTotal, 2, '应保留首屏已读行');
+  assert.deepEqual(result.rows, [['001', '10.00'], ['002', '20.00']]);
+  assert.equal(result.completeness, 'partial');
+  assert.equal(result.truncatedReason, 'pagination_unavailable');
+});
+
+test('视觉授权边界：更换覆盖模型自动重置授权，辅助模型与新服务绝不继承旧授权', { timeout: 20000 }, async t => {
+  const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  let activeSource = 'utility';
+  let activeProviderId = 'prov-utility';
+  let activeProviderName = '辅助厂商';
+  let activeModelId = 'utility-vision';
+  const fakeModel = {
+    specificationVersion: 'v2',
+    provider: 'fake',
+    modelId: 'fake',
+    supportedUrls: {},
+    doGenerate: async () => ({
+      content: [{ type: 'text', text: '[]' }],
+      finishReason: 'stop',
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      warnings: [],
+    }),
+    doStream: async () => { throw new Error('unused'); },
+  };
+  const rig = await createDesktopRig(t, {
+    config: { sessionImageProjection: false, externalImageProjection: false, visionServiceAllowed: false },
+    manager: {
+      vision: () => ({
+        model: fakeModel,
+        providerId: activeProviderId,
+        providerName: activeProviderName,
+        modelId: activeModelId,
+        source: activeSource,
+      }),
+      visionStatus: () => ({
+        available: true,
+        source: activeSource,
+        support: 'supported',
+        locateModel: { providerId: activeProviderId, providerName: activeProviderName, modelId: activeModelId },
+        sessionModel: null,
+        utilityModel: null,
+        requiresDestinationConfirm: activeSource === 'utility',
+        summary: `${activeModelId} · ${activeProviderName}`,
+      }),
+    },
+    bridge: {
+      capabilities: { inputGuard: false, modes: ['background'], vision: true },
+      permissions: { accessibility: true, screenRecording: true, inputObservation: false },
+      respond(method) {
+        if (method === 'window/capture') {
+          return {
+            mimeType: 'image/png', width: 100, height: 60, bytes: pngBytes, frameRevision: 1,
+            windowWidth: 100, windowHeight: 60, scale: 1, roi: { x: 0, y: 0, width: 100, height: 60 },
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+
+  // 1) 在 store 中创建两个供应商模型，验证更换或清空覆盖模型时 visionServiceAllowed 自动重置为 false。
+  const cipher = { encrypt: value => value, decrypt: value => value };
+  const pA = rig.store.saveProvider({ name: '服务A', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'test-key', models: ['vision-a'] }, cipher);
+  const pB = rig.store.saveProvider({ name: '服务B', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'test-key', models: ['vision-b'] }, cipher);
+  const grantedA = rig.store.patchComputerUseConfig({
+    visionModel: { providerId: pA.id, modelId: 'vision-a' },
+    visionServiceAllowed: true,
+  });
+  assert.equal(grantedA.visionServiceAllowed, true);
+  const switchedB = rig.store.patchComputerUseConfig({
+    visionModel: { providerId: pB.id, modelId: 'vision-b' },
+  });
+  assert.equal(switchedB.visionServiceAllowed, false, '更换覆盖模型必须重置视觉定位服务授权');
+  rig.store.patchComputerUseConfig({ visionServiceAllowed: true });
+  const cleared = rig.store.patchComputerUseConfig({ visionModel: null });
+  assert.equal(cleared.visionServiceAllowed, false, '清空为自动模式必须重置视觉定位服务授权');
+
+  // 2) 即使覆盖服务 A 已预授权，当实际解析到辅助模型服务 B 时也绝不继承旧授权，必须弹出强确认。
+  rig.store.patchComputerUseConfig({ visionModel: { providerId: pA.id, modelId: 'vision-a' }, visionServiceAllowed: true });
+  activeSource = 'utility';
+  activeProviderId = pB.id;
+  activeProviderName = '服务B';
+  activeModelId = 'vision-b';
+  const scope = userScope(rig.session.id);
+  const { observation } = await rig.bind(scope, ['read', 'act', 'vision']);
+  const shotP = rig.manager.screenshot(scope, { windowBindingId: observation.windowBindingId });
+  const shotApproval = await rig.nextApproval();
+  assert.match(shotApproval.commandOrPath, /当前会话模型/u);
+  rig.gate.resolve(shotApproval.approvalId, 'allow_once');
+  const shot = await shotP;
+
+  assert.equal(rig.manager.canProjectFrame(scope, shot.screenshotId, 'vision'), false, '辅助模型绝不能继承对覆盖服务 A 的授权');
+  const locateUtilityP = rig.manager.locate(scope, { windowBindingId: observation.windowBindingId, screenshotId: shot.screenshotId, description: '按钮' });
+  const utilApproval = await rig.nextApproval();
+  assert.match(utilApproval.commandOrPath, /辅助视觉模型（vision-b · 服务B）/u, '授权卡片必须展示实际接收服务且模型名在前');
+  assert.equal(utilApproval.allowSession, false);
+  rig.gate.resolve(utilApproval.approvalId, 'reject');
+  await assert.rejects(locateUtilityP, error => code(error) === 'vision_unavailable');
+
+  // 3) 新一轮明确批准服务 B 后，切换实际服务为服务 C 仍必须重新确认，不能复用旧批准。
+  await rig.manager.settleTurn(scope.sessionId, scope.turnId);
+  const scope2 = userScope(rig.session.id);
+  const { observation: obs2 } = await rig.bind(scope2, ['read', 'act', 'vision']);
+  const shot2P = rig.manager.screenshot(scope2, { windowBindingId: obs2.windowBindingId });
+  const shot2Approval = await rig.nextApproval();
+  rig.gate.resolve(shot2Approval.approvalId, 'allow_once');
+  const shot2 = await shot2P;
+
+  const locateUtilityAllowP = rig.manager.locate(scope2, { windowBindingId: obs2.windowBindingId, screenshotId: shot2.screenshotId, description: '另一控件' });
+  const utilApproval2 = await rig.nextApproval();
+  assert.match(utilApproval2.commandOrPath, /vision-b · 服务B/u);
+  rig.gate.resolve(utilApproval2.approvalId, 'allow_once');
+  await locateUtilityAllowP;
+  assert.equal(rig.manager.canProjectFrame(scope2, shot2.screenshotId, 'vision'), true);
+
+  activeProviderId = 'prov-c';
+  activeProviderName = '服务C';
+  activeModelId = 'vision-c';
+  assert.equal(rig.manager.canProjectFrame(scope2, shot2.screenshotId, 'vision'), false, '切换到未批准的服务 C 必须立即拒绝投影');
+  const locateCP = rig.manager.locate(scope2, { windowBindingId: obs2.windowBindingId, screenshotId: shot2.screenshotId, description: '控件C' });
+  const approvalC = await rig.nextApproval();
+  assert.match(approvalC.commandOrPath, /vision-c · 服务C/u);
+  rig.gate.resolve(approvalC.approvalId, 'reject');
+  await assert.rejects(locateCP, error => code(error) === 'vision_unavailable');
+});
+
+test('会话模型临时授权绑定精确模型：切换会话模型后必须重新确认', { timeout: 20000 }, async t => {
+  const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  let currentSessionModel = { providerId: 'prov-1', providerName: '厂商一', modelId: 'model-a', support: 'supported' };
+  const rig = await createDesktopRig(t, {
+    config: { sessionImageProjection: false, externalImageProjection: false, visionServiceAllowed: false },
+    manager: {
+      visionStatus: () => ({
+        available: true,
+        source: 'session',
+        support: 'supported',
+        locateModel: { providerId: currentSessionModel.providerId, providerName: currentSessionModel.providerName, modelId: currentSessionModel.modelId },
+        sessionModel: currentSessionModel,
+        utilityModel: null,
+        requiresDestinationConfirm: true,
+        summary: `${currentSessionModel.modelId} · ${currentSessionModel.providerName}`,
+      }),
+    },
+    bridge: {
+      capabilities: { inputGuard: false, modes: ['background'], vision: true },
+      permissions: { accessibility: true, screenRecording: true, inputObservation: false },
+      respond(method) {
+        if (method === 'window/capture') {
+          return {
+            mimeType: 'image/png', width: 100, height: 60, bytes: pngBytes, frameRevision: 1,
+            windowWidth: 100, windowHeight: 60, scale: 1, roi: { x: 0, y: 0, width: 100, height: 60 },
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { observation } = await rig.bind(scope, ['read', 'act', 'vision']);
+  const shot1P = rig.manager.screenshot(scope, { windowBindingId: observation.windowBindingId });
+  const app1 = await rig.nextApproval();
+  assert.match(app1.commandOrPath, /model-a · 厂商一/u);
+  rig.gate.resolve(app1.approvalId, 'allow_once');
+  const shot1 = await shot1P;
+  assert.equal(rig.manager.canProjectFrame(scope, shot1.screenshotId, 'session'), true);
+
+  currentSessionModel = { providerId: 'prov-2', providerName: '厂商二', modelId: 'model-b', support: 'supported' };
+  assert.equal(rig.manager.canProjectFrame(scope, shot1.screenshotId, 'session'), false, '切换会话模型后不得沿用旧模型临时授权');
+  const shot2P = rig.manager.screenshot(scope, { windowBindingId: observation.windowBindingId });
+  const app2 = await rig.nextApproval();
+  assert.match(app2.commandOrPath, /model-b · 厂商二/u);
+  rig.gate.resolve(app2.approvalId, 'reject');
+  await assert.rejects(shot2P, error => code(error) === 'vision_unavailable');
 });

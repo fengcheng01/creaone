@@ -58,6 +58,51 @@ export function desktopErrorCode(error: unknown): DesktopErrorCode | undefined {
   return isDesktopError(error) ? error.desktopCode : undefined;
 }
 
+/** 根据稳定错误码或回执失败原因返回可读、脱敏的恢复建议。 */
+export function desktopRecoveryHint(code?: DesktopErrorCode | string, failureReason?: DesktopFailureReason): string {
+  const key = code ?? failureReason ?? '';
+  switch (key) {
+    case 'stale_observation':
+      return '当前界面观察已过期：请直接使用最近一次动作/等待附带的观察 ID，或重新 desktop_observe 核对状态后再操作。';
+    case 'target_changed':
+    case 'window_changed':
+      return '目标窗口或控件已变化：请重新列出/观察目标窗口确认身份，不要沿用旧引用重试。';
+    case 'ambiguous_target':
+      return '匹配到多个控件：请补充角色或更精确的名称后再定位，不要猜测目标。';
+    case 'capability_insufficient':
+    case 'pattern_unsupported':
+    case 'unsupported_action':
+      return '目标控件缺少语义能力：不要反复换参数或盲点坐标；如已授权视觉辅助可按需定位，否则请请求人工接管。';
+    case 'permission_missing':
+      return '缺少系统权限：已提醒一次，请等待用户在系统设置中完成授权后再继续，不要反复重试。';
+    case 'approval_denied':
+    case 'action_blocked':
+    case 'pagination_not_allowed':
+      return '当前操作未获授权或超出范围：请向用户说明原因并等待确认，不要更换工具绕过。';
+    case 'replay_blocked':
+      return '上一个相同动作结果未知：禁止直接重放或盲点坐标，请先重新 desktop_observe 核实实际效果；确认未生效后再显式传 retry: true。';
+    case 'vision_unavailable':
+      return '视觉辅助当前不可用或目的地未获授权：请继续不依赖视觉的语义操作，或提醒用户在设置中配置/确认。';
+    case 'mode_not_granted':
+      return '当前未授予真实键鼠模式：请优先使用语义操作；确需真实键鼠时请先说明原因并等待用户独立确认。';
+    case 'timeout':
+      return '目标应用响应超时：请先重新观察确认是否已生效，不要立即重复提交。';
+    case 'sensitive_target':
+      return '目标属于敏感控件（如密码或凭据）：请请求人工接管，由用户亲自完成输入。';
+    case 'user_took_over':
+    case 'handoff_pending':
+      return '当前正等待用户接管处理：请暂停操作并等待用户交还。';
+    case 'cancelled':
+      return '用户已停止本轮电脑操作：如需继续，请等待用户发起新一轮指令。';
+    case 'lease_busy':
+      return '其他会话正在占用桌面：请等待对方结束或由用户停止后再试。';
+    case 'lease_quarantined':
+      return '上次停机未确认，桌面已隔离：请提示用户核对桌面状态并在设置中解除隔离。';
+    default:
+      return '请核对当前窗口状态与错误原因，避免无进展的重复重试。';
+  }
+}
+
 /** 把任意失败归类成回执使用的稳定原因码；原始错误文本不外泄。 */
 export function failureReasonOf(error: unknown): DesktopFailureReason {
   if (error === undefined || error === null) return 'not_dispatched';

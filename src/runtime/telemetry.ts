@@ -566,7 +566,11 @@ export class ExternalMeter {
   private toolDurationMs = 0;
   private validationMs = 0;
   private approvalWaitMs = 0;
+  private handoffMs = 0;
   private providerWaitMs = 0;
+  private desktopActions = 0;
+  private desktopScreenshots = 0;
+  private approvals = 0;
   private firstOutputAt?: number;
 
   constructor(options: {
@@ -637,6 +641,13 @@ export class ExternalMeter {
     if (Number.isFinite(durationMs) && durationMs > 0) this.approvalWaitMs += durationMs;
   }
 
+  recordDesktopTelemetry(event: { actions?: number; screenshots?: number; approvals?: number; handoffMs?: number }) {
+    if (event.actions && event.actions > 0) this.desktopActions += Math.trunc(event.actions);
+    if (event.screenshots && event.screenshots > 0) this.desktopScreenshots += Math.trunc(event.screenshots);
+    if (event.approvals && event.approvals > 0) this.approvals += Math.trunc(event.approvals);
+    if (event.handoffMs && event.handoffMs > 0) this.handoffMs += Math.round(event.handoffMs);
+  }
+
   providerWait(durationMs: number) {
     if (Number.isFinite(durationMs) && durationMs > 0) this.providerWaitMs += durationMs;
   }
@@ -699,13 +710,21 @@ export class ExternalMeter {
       outputTokens: output,
       estimated: usage.inputTokens === undefined || usage.outputTokens === undefined,
     });
-    const lastTurnTelemetry = diagnostics.snapshot({
-      progressInterventions: 0,
-      lastContextTokens,
-      model,
-      ...(this.firstOutputAt !== undefined ? { firstOutputAt: this.firstOutputAt } : {}),
-      modelRequestsReported: this.modelRequestIds.size > 0,
-    });
+    const lastTurnTelemetry = {
+      ...diagnostics.snapshot({
+        progressInterventions: 0,
+        lastContextTokens,
+        model,
+        ...(this.firstOutputAt !== undefined ? { firstOutputAt: this.firstOutputAt } : {}),
+        modelRequestsReported: this.modelRequestIds.size > 0,
+      }),
+      ...(this.handoffMs > 0 ? { handoffMs: this.handoffMs } : {}),
+      ...(this.approvals > 0 ? { approvals: this.approvals } : {}),
+      ...(this.desktopActions > 0 || this.desktopScreenshots > 0 || this.approvals > 0 ? {
+        desktopActions: this.desktopActions,
+        desktopScreenshots: this.desktopScreenshots,
+      } : {}),
+    };
     return {
       ...base, rounds: base.rounds + Number(completed), steps: base.steps + this.calls.size,
       inputTokens, outputTokens, cachedInputTokens, totalTokens: inputTokens + outputTokens,

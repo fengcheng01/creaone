@@ -163,6 +163,7 @@ export class SessionRouter {
   private readonly handoff = new HandoffBuilder();
   private readonly active = new Map<string, Active>();
   private readonly exclusive = new Set<string>();
+  private readonly activeExternalMeters = new Map<string, ExternalMeter>();
   private readonly workspaceWrites = new WorkspaceWriteLock();
   private readonly shutdown = new AbortController();
   private readonly orchestrator?: OrchestratorEngine;
@@ -235,6 +236,18 @@ export class SessionRouter {
 
   activeTurnId(id: string) {
     return this.active.get(id)?.turnId;
+  }
+
+  /** 接收来自 SessionHostTools 的外部 Agent 桌面操作遥测（与内置 Agent 同口径统计）。 */
+  recordDesktopTelemetry(event: {
+    sessionId: string;
+    turnId: string;
+    actions?: number;
+    screenshots?: number;
+    approvals?: number;
+    handoffMs?: number;
+  }) {
+    this.activeExternalMeters.get(`${event.sessionId}:${event.turnId}`)?.recordDesktopTelemetry(event);
   }
 
   setAgentKeepAlive(sessionId: string, keepAlive: boolean) {
@@ -1564,6 +1577,8 @@ export class SessionRouter {
       ...(taskProfile.officeIntent ? { officeIntent: taskProfile.officeIntent } : {}),
       ...options.systemTiming,
     });
+    const meterKey = `${sessionId}:${scope.turnId}`;
+    this.activeExternalMeters.set(meterKey, meter);
     let lastMetricsAt = 0;
     const publishMetrics = (force = false) => {
       // 未确认送达的尝试属于可原样重试的临时会话，不能推进当前会话的模型与上下文遥测。
@@ -1631,7 +1646,7 @@ export class SessionRouter {
           String(resultData.callId),
           Number(resultData.durationMs) || 0,
           resultData.ok !== false,
-          resultData.toolName === 'office_verify_docx' || resultData.toolName === 'run_project_action',
+          resultData.toolName === 'office_verify_docx' || resultData.toolName === 'run_project_action' || resultData.toolName === 'desktop_wait',
         );
       }
       if (meter.hasActiveTools()) meter.phase('tool');
@@ -1855,6 +1870,7 @@ export class SessionRouter {
     } catch (error) {
       if (!signal.aborted) failure = this.errorPayload(error);
     } finally {
+      this.activeExternalMeters.delete(meterKey);
       if (token) this.orchestratorMcp?.revokeSessionToken(token);
       approvals.abort();
       updateSteering(undefined);

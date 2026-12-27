@@ -34,14 +34,26 @@ export { settleEndedTurnApprovals, settleEndedTurnTraces };
 function toolExecution(value: unknown): ToolExecutionTrace | undefined {
   if (!value || typeof value !== "object") return undefined;
   const candidate = value as Partial<ToolExecutionTrace>;
-  if (candidate.backend !== "fastsh" && candidate.backend !== "native") return undefined;
+  if (candidate.backend !== "fastsh" && candidate.backend !== "native" && candidate.backend !== "desktop") return undefined;
+  const rawCu = candidate.computerUse;
+  const computerUse = rawCu && typeof rawCu === "object"
+    && (rawCu.capability === "semantic" || rawCu.capability === "visual" || rawCu.capability === "drive")
+    ? {
+        capability: rawCu.capability,
+        ...(typeof rawCu.actions === "number" ? { actions: rawCu.actions } : {}),
+        ...(typeof rawCu.screenshots === "number" ? { screenshots: rawCu.screenshots } : {}),
+        ...(typeof rawCu.failureReason === "string" ? { failureReason: rawCu.failureReason } : {}),
+        ...(typeof rawCu.recoveryHint === "string" ? { recoveryHint: rawCu.recoveryHint } : {}),
+      }
+    : undefined;
   return {
     backend: candidate.backend,
     ...(typeof candidate.durationMs === "number" ? { durationMs: candidate.durationMs } : {}),
     ...(typeof candidate.commandCount === "number" ? { commandCount: candidate.commandCount } : {}),
     ...(typeof candidate.fallbackReason === "string" ? { fallbackReason: candidate.fallbackReason } : {}),
     ...(typeof candidate.failedCount === "number" ? { failedCount: candidate.failedCount } : {}),
-    ...(typeof candidate.skippedCount === "number" ? { skippedCount: candidate.skippedCount } : {})
+    ...(typeof candidate.skippedCount === "number" ? { skippedCount: candidate.skippedCount } : {}),
+    ...(computerUse ? { computerUse } : {}),
   };
 }
 

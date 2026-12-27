@@ -5,6 +5,7 @@ import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, computerUseConfigPatchSchema, computerUseConfigSchema, DEFAULT_AGENT_CONFIG,
   DEFAULT_COMPUTER_USE_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
+  migrateComputerUseConfig, sameVisionModelTarget,
   DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
   PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, skillMatchSchema, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
@@ -4046,9 +4047,18 @@ export class Store extends DatabaseConnection {
       const row = this.get<{ value: string }>(
         "SELECT value_json AS value FROM app_settings WHERE key='computer_use_config_v1'",
       );
-      const parsed = row ? computerUseConfigSchema.safeParse(JSON.parse(row.value)) : undefined;
-      // 旧版本或损坏的配置一律回到默认关闭，不因解析失败让能力意外开启。
-      return parsed?.success ? parsed.data : { ...DEFAULT_COMPUTER_USE_CONFIG };
+      if (!row) return { ...DEFAULT_COMPUTER_USE_CONFIG };
+      const { config, migrated } = migrateComputerUseConfig(JSON.parse(row.value));
+      if (migrated) {
+        // v1 旧配置平滑升级为 v2 统一自适应，同时写回迁移结果避免重复判断。
+        try {
+          this.run(
+            "INSERT INTO app_settings VALUES ('computer_use_config_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+            JSON.stringify(config),
+          );
+        } catch { /* 只读场景忽略写回失败，仍返回安全迁移结果 */ }
+      }
+      return config;
     } catch {
       return { ...DEFAULT_COMPUTER_USE_CONFIG };
     }
@@ -4066,7 +4076,25 @@ export class Store extends DatabaseConnection {
         throw new ApiError(40001, '所选视觉模型不在该供应商的模型列表中');
       }
     }
-    const config = computerUseConfigSchema.parse({ ...this.computerUseConfig(), ...parsed.data });
+    const current = this.computerUseConfig();
+    const nextStagePolicy = parsed.data.stagePolicy !== undefined
+      ? parsed.data.stagePolicy
+      : (parsed.data.stage === 'm1' || parsed.data.stage === 'm2')
+        ? 'legacy'
+        : (current.stagePolicy ?? 'adaptive');
+    // 更换或清空视觉覆盖模型时自动撤销原有的视觉定位服务预授权，防止授权静默延续到其他服务。
+    const modelChanged = parsed.data.visionModel !== undefined
+      && !sameVisionModelTarget(current.visionModel, parsed.data.visionModel);
+    const nextVisionServiceAllowed = modelChanged && parsed.data.visionServiceAllowed !== true
+      ? false
+      : (parsed.data.visionServiceAllowed ?? current.visionServiceAllowed);
+    const config = computerUseConfigSchema.parse({
+      ...current,
+      ...parsed.data,
+      configVersion: 2,
+      stagePolicy: nextStagePolicy,
+      visionServiceAllowed: nextVisionServiceAllowed,
+    });
     this.run(
       "INSERT INTO app_settings VALUES ('computer_use_config_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
       JSON.stringify(config),

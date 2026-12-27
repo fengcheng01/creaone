@@ -1,36 +1,14 @@
 import type {
-  ComputerUseConfig, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase, DesktopPermissionKey,
-  DesktopPublicState, UtilityModelCandidate,
+  ComputerUseConfig, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase, DesktopCapabilityKind,
+  DesktopPermissionKey, DesktopPublicState, SubagentTraceItem, ToolTraceItem, UtilityModelCandidate,
 } from "../types/contract";
-
-/** 能力分阶段开放；常规设置页显示普通用户可理解的能力名称，M1/M2/M3 仅在高级诊断展示。 */
-export const COMPUTER_USE_STAGE_OPTIONS = [
-  {
-    id: "m1",
-    technicalCode: "M1",
-    label: "基础窗口操作",
-    description: "查看已授权窗口中的界面元素并执行单步常规操作（默认推荐）",
-  },
-  {
-    id: "m2",
-    technicalCode: "M2",
-    label: "连续操作与翻页",
-    description: "支持增量感知界面变化、受控翻页读取与低风险连续操作",
-  },
-  {
-    id: "m3",
-    technicalCode: "M3",
-    label: "视觉辅助与坐标操作（实验）",
-    description: "实验功能：按需截图辅助定位界面控件与坐标键鼠操作，图像去向需单独授权",
-  },
-] as const;
 
 export type ComputerUseVisionToggleKey =
   | "sessionImageProjection"
   | "externalImageProjection"
   | "visionServiceAllowed";
 
-/** 高级视觉权限三项独立开关元数据：明确用途、图像去向与外部历史留存风险。 */
+/** 高级视觉权限三项独立开关元数据：明确名称、用途、图像去向与外部历史留存风险。 */
 export const COMPUTER_USE_VISION_TOGGLES: ReadonlyArray<{
   key: ComputerUseVisionToggleKey;
   title: string;
@@ -39,17 +17,17 @@ export const COMPUTER_USE_VISION_TOGGLES: ReadonlyArray<{
   {
     key: "sessionImageProjection",
     title: "会话模型读取截图",
-    description: "用途：在必要时向当前对话的内置模型临时提供目标窗口画面。图像去向：仅发送给当前会话模型服务，不写入本地磁盘。",
+    description: "用途：在必要时向当前对话的内置模型临时提供目标窗口画面。图像去向：仅发送给当前会话模型服务，不写入本地磁盘（关闭时每次发送前会单独确认）。",
   },
   {
     key: "externalImageProjection",
     title: "外部 Agent 接收截图",
-    description: "用途：向外部 Agent 返回目标窗口画面。图像去向与风险：截图会交给外部 Agent 处理，可能被写入其自身对话历史或外部日志。",
+    description: "用途：向外部 Agent 返回目标窗口画面。图像去向与风险：截图会交给外部 Agent 处理，可能被写入其自身对话历史或外部日志（关闭时每次发送前会单独确认）。",
   },
   {
     key: "visionServiceAllowed",
     title: "视觉定位模型服务接收截图",
-    description: "用途：将目标窗口画面交给所选视觉定位模型用于识别控件位置。图像去向：仅发送给上方选定的模型服务（本地或云端），不附带对话历史。",
+    description: "用途：将目标窗口画面交给上方手动指定的视觉定位覆盖模型用于识别控件位置。图像去向：仅对上方选定的覆盖模型生效，更换模型或自动匹配辅助模型时首次发送前仍会单独确认。",
   },
 ];
 
@@ -59,8 +37,8 @@ export const COMPUTER_USE_PERMISSIONS: ReadonlyArray<{
   purpose: string;
 }> = [
   { key: "accessibility", label: "辅助功能", purpose: "读取已授权窗口的控件结构，并执行语义点击、输入与状态校验" },
-  { key: "screenRecording", label: "屏幕与系统音频录制", purpose: "仅在视觉辅助模式下按需截取目标窗口局部画面（语义模式不需要）" },
-  { key: "inputObservation", label: "输入监控", purpose: "仅在真实键鼠模式下识别用户手动接管并立即让出控制权（语义模式不需要）" },
+  { key: "screenRecording", label: "屏幕与系统音频录制", purpose: "仅在需要视觉辅助截取目标窗口画面时使用（纯语义操作不需要）" },
+  { key: "inputObservation", label: "输入监控", purpose: "仅在真实键鼠模式下识别用户手动接管并立即让出控制权（语义操作不需要）" },
 ];
 
 export type DesktopPermissionStatus =
@@ -111,21 +89,26 @@ export function permissionStatusOf(value: boolean | null | undefined): DesktopPe
   return value === true ? "granted" : value === false ? "denied" : "unknown";
 }
 
-/** 构造独立权限行模型：区分检测中、已授权、未授权、需重启、检测失败与未检测，语义模式不强制要求屏幕录制和输入监控。 */
+/**
+ * 构造独立权限行模型：
+ * 区分检测中、已授权、未授权、需重启、检测失败与未检测；
+ * 按实际用途引导（未启用视觉时不强制要求屏幕录制，仅真实键鼠需要时提示输入监控）。
+ */
 export function buildDesktopPermissionRows(
   view: ComputerUseView,
   probe?: DesktopPermissionProbeContext,
 ): DesktopPermissionRow[] {
   const isMac = view.platform === "darwin";
-  const m3 = view.config.stage === "m3";
-  const needsVisionCapture = m3 && (
+  const isAdaptive = view.config.stagePolicy !== "legacy";
+  const effectiveM3 = isAdaptive || view.config.stage === "m3";
+  const needsVisionCapture = effectiveM3 && (
     view.config.sessionImageProjection
     || view.config.externalImageProjection
     || Boolean(view.config.visionModel && view.config.visionServiceAllowed)
   );
   return COMPUTER_USE_PERMISSIONS.map(item => {
     let requirement: DesktopPermissionRequirement = "on_demand";
-    let requirementLabel = "按需 · 语义模式不需要";
+    let requirementLabel = "按需";
     if (item.key === "accessibility") {
       requirement = "required";
       requirementLabel = "必需";
@@ -133,16 +116,13 @@ export function buildDesktopPermissionRows(
       if (needsVisionCapture) {
         requirement = "required";
         requirementLabel = "必需 · 视觉辅助";
-      } else if (m3) {
-        requirement = "optional";
-        requirementLabel = "可选 · 按需";
       } else {
         requirement = "on_demand";
-        requirementLabel = "按需 · 语义模式不需要";
+        requirementLabel = "按需 · 未启用视觉时不需要";
       }
     } else if (item.key === "inputObservation") {
       requirement = "on_demand";
-      requirementLabel = m3 ? "按需 · 真实键鼠模式" : "按需 · 语义模式不需要";
+      requirementLabel = "按需 · 仅真实键鼠操作时需要";
     }
     const raw = view.host?.permissions[item.key];
     let status: DesktopPermissionStatus;
@@ -188,6 +168,27 @@ export function buildDesktopPermissionRows(
   });
 }
 
+/** macOS 覆盖升级导致系统授权失效时的引导提示（不伪报已授权）。 */
+export function macOsUpgradePermissionHint(
+  platform: string | undefined,
+  permissions: DesktopPublicState["permissions"],
+): string | null {
+  if (platform !== "darwin") return null;
+  if (permissions?.accessibility !== false && permissions?.screenRecording !== false && permissions?.inputObservation !== false) {
+    return null;
+  }
+  return "如果近期进行过覆盖升级，macOS 可能使旧的系统授权失效。请前往「系统设置 → 隐私与安全性」关闭并重新开启 CreaOne（或移除后重新添加），再点击「重新检测权限」。";
+}
+
+/** 格式化视觉能力自动探测文案（模型名在前、厂商名在后），明确说明普通语义操作无需先选视觉模型。 */
+export function formatVisionStatusText(view: ComputerUseView): string {
+  if (view.visionStatus?.summary) return view.visionStatus.summary;
+  if (view.config.visionModel) {
+    return `已在高级设置指定视觉覆盖模型：${view.config.visionModel.modelId} · ${view.config.visionModel.providerId}`;
+  }
+  return "未检测到已配置的视觉模型；普通语义操作可直接正常使用，需要视觉辅助时可在高级设置中指定。";
+}
+
 /** 返回当前配置下必需且尚未确认授权的权限行；未知/检测失败/需重启均视作尚未通过。 */
 export function computerUseMissingRequiredPermissions(
   view: ComputerUseView,
@@ -196,8 +197,16 @@ export function computerUseMissingRequiredPermissions(
   return buildDesktopPermissionRows(view, probe).filter(row => row.requirement === "required" && row.status !== "granted");
 }
 
-/** 设置卡片的一句话状态：隔离与不可用优先于「使用中」，避免把暂停的能力显示为正常。 */
-export function computerUseAppearance(view: ComputerUseView): { label: string; tone: "ok" | "warn" | "error" | "muted"; detail: string } {
+/**
+ * 设置卡片的一句话状态与语义色：
+ * - 隔离与组件不可用优先；
+ * - 开启后严格区分「检测失败」「待授权」「已启用（检测中或未确认）」「已就绪」「使用中」；
+ * - 必需权限未授权或未检测时绝不显示绿色「已就绪」。
+ */
+export function computerUseAppearance(
+  view: ComputerUseView,
+  probe?: DesktopPermissionProbeContext,
+): { label: string; tone: "ok" | "warn" | "error" | "muted"; detail: string } {
   if (view.quarantined) {
     return {
       label: "已隔离", tone: "error",
@@ -222,11 +231,50 @@ export function computerUseAppearance(view: ComputerUseView): { label: string; t
       detail: `${view.lease.appName} · ${view.lease.title}（${phaseText(view.lease.phase)}，会话「${view.lease.sessionTitle}」）`,
     };
   }
+  if (probe?.failed) {
+    return {
+      label: "检测失败", tone: "error",
+      detail: `无法探测系统权限（${probe.error || "请点击重新检测"}）；未确认必需权限前暂不可操作应用窗口。`,
+    };
+  }
+  if (probe?.checking) {
+    return {
+      label: "已启用", tone: "muted",
+      detail: "功能已启用，正在检测系统权限状态，请稍候…",
+    };
+  }
+  const requiredRows = buildDesktopPermissionRows(view, probe).filter(row => row.requirement === "required");
+  const needsRestartRows = requiredRows.filter(row => row.status === "needs_restart");
+  const deniedRows = requiredRows.filter(row => row.status === "denied");
+  if (needsRestartRows.length > 0 || deniedRows.length > 0) {
+    const missingNames = [...deniedRows, ...needsRestartRows].map(row => `「${row.label}」`).join("、");
+    const restartSuffix = needsRestartRows.length > 0
+      ? (probe?.restartTarget === "app"
+        ? "；授权已修改但尚未生效，请退出并重新打开 CreaOne 后重试。"
+        : "；如刚在系统设置中勾选，请重启 helper 并重新检测。")
+      : "，当前无法操作应用窗口，请先完成系统授权。";
+    return {
+      label: "待授权", tone: "warn",
+      detail: `缺少必需系统权限：${missingNames}${restartSuffix}`,
+    };
+  }
+  const unknownRows = requiredRows.filter(row => row.status === "unknown");
+  if (unknownRows.length > 0) {
+    const names = unknownRows.map(row => `「${row.label}」`).join("、");
+    return {
+      label: "已启用", tone: "warn",
+      detail: `功能已启用，但尚未确认必需系统权限（${names}），请点击「重新检测权限」确认就绪状态。`,
+    };
+  }
+  if (!view.tools.length) {
+    return {
+      label: "已启用", tone: "warn",
+      detail: "当前配置没有可注册的操作工具。",
+    };
+  }
   return {
-    label: "已开启", tone: "ok",
-    detail: view.tools.length
-      ? "首次操作具体应用窗口前，都会在对话中请你确认应用、窗口与操作范围。"
-      : "当前能力阶段没有可用的操作能力。",
+    label: "已就绪", tone: "ok",
+    detail: `必需系统权限已就绪，当前可注册 ${view.tools.length} 个工具；首次操作具体应用窗口前，都会在对话中请你确认应用、窗口与操作范围。`,
   };
 }
 
@@ -245,9 +293,9 @@ export function formatVisionModelOption(candidate: UtilityModelCandidate): strin
     : `${candidate.target.modelId} · ${candidate.providerName}`;
 }
 
-/** 视觉模型只用于定位建议；统一为「模型名 · 厂商名」，未选择时明确说明视觉定位不可用。 */
+/** 视觉模型覆盖选项展示：统一为「模型名 · 厂商名」，自动模式不强制用户先选模型即可使用语义操作。 */
 export function visionModelLabel(target: ComputerUseConfig["visionModel"], candidates: readonly unknown[] = []) {
-  if (!target) return "未选择（视觉定位不可用）";
+  if (!target) return "自动（优先当前会话模型或辅助模型）";
   const list = candidates as Array<{
     target?: { providerId: string; modelId: string; connectionId?: string };
     providerName?: string;
@@ -311,5 +359,149 @@ export function formatDesktopGrantSummary(binding: NonNullable<DesktopPublicStat
     scope,
     expiry,
     ...(binding.taskScope?.summary ? { taskSummary: binding.taskScope.summary } : {}),
+  };
+}
+
+export const DESKTOP_CAPABILITY_KIND_LABELS: Readonly<Record<DesktopCapabilityKind, string>> = {
+  semantic: "语义",
+  visual: "视觉",
+  drive: "键鼠",
+};
+
+export interface ComputerUseTurnSummary {
+  hasComputerUse: boolean;
+  compactLabel: string;
+  usedCapabilities: DesktopCapabilityKind[];
+  capabilityLabels: string[];
+  toolCount: number;
+  durationMs: number;
+  failureCount: number;
+  screenshotCount: number;
+  actionCount: number;
+}
+
+function isComputerUseTraceStep(step: ToolTraceItem | SubagentTraceItem): step is ToolTraceItem {
+  if (!("toolName" in step)) return false;
+  return step.toolName.startsWith("desktop_")
+    || step.mcp?.source === "computer_use"
+    || (step.toolName === "creaone_computer_use_trace" && step.callId.startsWith("creaone-computer-use:"));
+}
+
+function inferCapabilityFromStep(step: ToolTraceItem): DesktopCapabilityKind {
+  const explicit = step.execution?.computerUse?.capability;
+  if (explicit === "semantic" || explicit === "visual" || explicit === "drive") return explicit;
+  const name = step.mcp?.toolName || (step.toolName === "creaone_computer_use_trace"
+    ? step.summary?.split(" · ")[0]?.trim() || ""
+    : step.toolName);
+  if (name === "desktop_screenshot" || name === "desktop_locate") return "visual";
+  if (name === "desktop_act") {
+    const args = step.args as { action?: { kind?: string }; steps?: Array<{ kind?: string }> } | undefined;
+    const steps = args?.steps ?? (args?.action ? [args.action] : []);
+    if (steps.some(item => item?.kind === "click_point" || item?.kind === "press")) return "drive";
+  }
+  return "semantic";
+}
+
+function resolvedDesktopToolName(step: ToolTraceItem): string {
+  if (step.toolName === "creaone_computer_use_trace") {
+    return step.mcp?.toolName || step.summary?.split(" · ")[0]?.trim() || step.toolName;
+  }
+  return step.toolName;
+}
+
+/**
+ * 汇总普通对话中的电脑操作状态与展开明细（兼容内置 Agent 与外部 Agent，自动去重避免双计）：
+ * - 收起态仅输出「正在读取窗口」「正在操作应用」「等待权限」「已完成」等精简文案；
+ * - 展开态准确统计实际使用的能力类型、工具次数、耗时、失败次数与截图次数。
+ */
+export function summarizeComputerUseTurn(
+  steps: readonly (ToolTraceItem | SubagentTraceItem)[],
+  options: {
+    live?: boolean;
+    waitingApproval?: boolean;
+    stopping?: boolean;
+    failed?: boolean;
+    missingPermission?: boolean;
+    handoffRequired?: boolean;
+    desktopPhase?: DesktopActionPhase;
+  } = {},
+): ComputerUseTurnSummary {
+  const rawSteps = steps.filter(isComputerUseTraceStep);
+  const hasNative = rawSteps.some(step => step.toolName !== "creaone_computer_use_trace");
+  const cuSteps = hasNative
+    ? rawSteps.filter(step => step.toolName !== "creaone_computer_use_trace")
+    : rawSteps;
+
+  if (cuSteps.length === 0 && !options.missingPermission && !options.handoffRequired) {
+    return {
+      hasComputerUse: false, compactLabel: "", usedCapabilities: [], capabilityLabels: [],
+      toolCount: 0, durationMs: 0, failureCount: 0, screenshotCount: 0, actionCount: 0,
+    };
+  }
+
+  const capSet = new Set<DesktopCapabilityKind>();
+  let durationMs = 0;
+  let failureCount = 0;
+  let screenshotCount = 0;
+  let actionCount = 0;
+
+  for (const step of cuSteps) {
+    capSet.add(inferCapabilityFromStep(step));
+    if (typeof step.durationMs === "number" && Number.isFinite(step.durationMs) && step.durationMs > 0) {
+      durationMs += Math.round(step.durationMs);
+    }
+    if (step.status === "error" || step.ok === false) {
+      failureCount += 1;
+    }
+    const cu = step.execution?.computerUse;
+    if (typeof cu?.screenshots === "number") {
+      screenshotCount += cu.screenshots;
+    } else if (resolvedDesktopToolName(step) === "desktop_screenshot" && step.status === "done" && step.ok !== false) {
+      screenshotCount += 1;
+    }
+    if (typeof cu?.actions === "number") {
+      actionCount += cu.actions;
+    } else if (resolvedDesktopToolName(step) === "desktop_act" && step.status === "done" && step.ok !== false) {
+      actionCount += 1;
+    }
+  }
+
+  const order: DesktopCapabilityKind[] = ["semantic", "visual", "drive"];
+  const usedCapabilities = order.filter(cap => capSet.has(cap));
+  const capabilityLabels = usedCapabilities.map(cap => DESKTOP_CAPABILITY_KIND_LABELS[cap]);
+
+  let compactLabel = "已完成";
+  if (options.waitingApproval || options.missingPermission) {
+    compactLabel = "等待权限";
+  } else if (options.handoffRequired) {
+    compactLabel = "等待人工接管";
+  } else if (options.stopping) {
+    compactLabel = "正在停止";
+  } else if (options.live) {
+    const runningStep = [...cuSteps].reverse().find(step => step.status === "running");
+    const activeTool = runningStep ? resolvedDesktopToolName(runningStep) : "";
+    if (activeTool === "desktop_act" || options.desktopPhase === "dispatching") {
+      compactLabel = "正在操作应用";
+    } else if (activeTool === "desktop_request_handoff" || options.desktopPhase === "handoff") {
+      compactLabel = "等待人工接管";
+    } else {
+      compactLabel = "正在读取窗口";
+    }
+  } else if (options.failed) {
+    compactLabel = "执行异常";
+  } else if (failureCount > 0 || cuSteps.some(step => step.status === "interrupted")) {
+    compactLabel = "执行有异常";
+  }
+
+  return {
+    hasComputerUse: true,
+    compactLabel,
+    usedCapabilities,
+    capabilityLabels,
+    toolCount: cuSteps.length,
+    durationMs,
+    failureCount,
+    screenshotCount,
+    actionCount,
   };
 }

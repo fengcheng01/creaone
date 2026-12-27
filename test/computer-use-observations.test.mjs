@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  COMPUTER_USE_LIMITS, classifyDesktopAction, classifyDesktopActionForGrant, classifyDesktopTaskActionCategory,
-  desktopToolsForStage, isDesktopHighImpactAction, isDesktopSensitiveApp, normalizeDesktopTaskScope,
+  COMPUTER_USE_LIMITS, DEFAULT_COMPUTER_USE_CONFIG, classifyDesktopAction, classifyDesktopActionForGrant,
+  classifyDesktopTaskActionCategory, desktopToolsForStage, isDesktopHighImpactAction, isDesktopSensitiveApp,
+  migrateComputerUseConfig, normalizeDesktopTaskScope,
 } from '../common/computer-use.ts';
+import { parseDiscoveredModelMetadata, resolveModelVisionSupport } from '../common/model-specs.ts';
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
 } from '../src/integrations/computer-use/observations.ts';
@@ -250,4 +252,91 @@ test('视觉工具只在 m3 阶段进入工具清单，敏感应用始终拒绝�
   assert.equal(isDesktopSensitiveApp('com.apple.SecurityAgent'), true);
   assert.equal(isDesktopSensitiveApp('com.1password.1password'), true);
   assert.equal(isDesktopSensitiveApp('com.example.notes'), false);
+});
+
+test('旧 M1/M2/M3 配置平滑迁移：保留启用状态，收紧残留图像开关，不扩大既有授权', () => {
+  // 损坏或非法数据一律回到默认关闭。
+  assert.deepEqual(migrateComputerUseConfig(null).config, DEFAULT_COMPUTER_USE_CONFIG);
+  assert.deepEqual(migrateComputerUseConfig({ enabled: true, stage: 'm9' }).config, DEFAULT_COMPUTER_USE_CONFIG);
+  assert.deepEqual(migrateComputerUseConfig('invalid').config, DEFAULT_COMPUTER_USE_CONFIG);
+
+  // 旧 m1 配置即使残留打开了图像外发开关，迁移后也强制归 false。
+  const fromM1 = migrateComputerUseConfig({
+    enabled: true,
+    stage: 'm1',
+    visionModel: { providerId: 'p1', modelId: 'gpt-4o' },
+    sessionImageProjection: true,
+    externalImageProjection: true,
+    visionServiceAllowed: true,
+  });
+  assert.equal(fromM1.migrated, true);
+  assert.equal(fromM1.config.configVersion, 2);
+  assert.equal(fromM1.config.stagePolicy, 'adaptive');
+  assert.equal(fromM1.config.migratedFromStage, 'm1');
+  assert.equal(fromM1.config.enabled, true);
+  assert.equal(fromM1.config.sessionImageProjection, false);
+  assert.equal(fromM1.config.externalImageProjection, false);
+  assert.equal(fromM1.config.visionServiceAllowed, false);
+  assert.deepEqual(fromM1.config.visionModel, { providerId: 'p1', modelId: 'gpt-4o' });
+
+  // 旧 m2 配置保持关闭状态且收紧残留图像开关。
+  const fromM2 = migrateComputerUseConfig({
+    enabled: false,
+    stage: 'm2',
+    visionModel: null,
+    sessionImageProjection: true,
+    externalImageProjection: false,
+    visionServiceAllowed: true,
+  });
+  assert.equal(fromM2.migrated, true);
+  assert.equal(fromM2.config.enabled, false);
+  assert.equal(fromM2.config.migratedFromStage, 'm2');
+  assert.equal(fromM2.config.sessionImageProjection, false);
+  assert.equal(fromM2.config.visionServiceAllowed, false);
+
+  // 旧 m3 配置原样保留用户已经明确授予或关闭的图像限制。
+  const fromM3 = migrateComputerUseConfig({
+    enabled: true,
+    stage: 'm3',
+    visionModel: { providerId: 'p1', modelId: 'gpt-4o' },
+    sessionImageProjection: true,
+    externalImageProjection: false,
+    visionServiceAllowed: true,
+  });
+  assert.equal(fromM3.migrated, true);
+  assert.equal(fromM3.config.migratedFromStage, 'm3');
+  assert.equal(fromM3.config.sessionImageProjection, true);
+  assert.equal(fromM3.config.externalImageProjection, false);
+  assert.equal(fromM3.config.visionServiceAllowed, true);
+
+  // 旧 m3 但无指定覆盖模型时，悬空的 visionServiceAllowed 必须收紧为 false，避免静默放行自动匹配的辅助模型。
+  const fromM3NoModel = migrateComputerUseConfig({
+    enabled: true,
+    stage: 'm3',
+    visionModel: null,
+    sessionImageProjection: false,
+    externalImageProjection: false,
+    visionServiceAllowed: true,
+  });
+  assert.equal(fromM3NoModel.migrated, true);
+  assert.equal(fromM3NoModel.config.visionServiceAllowed, false);
+
+  // v2 幂等。
+  const v2 = migrateComputerUseConfig(fromM3.config);
+  assert.equal(v2.migrated, false);
+  assert.deepEqual(v2.config, fromM3.config);
+});
+
+test('模型视觉能力自动判断：遵循 运行时实测 > /models 声明 > 官方规格 > 型号族 > unknown', () => {
+  const discovered = parseDiscoveredModelMetadata({
+    id: 'custom-vision',
+    input_modalities: ['text', 'image'],
+  });
+  assert.equal(discovered.supportsVision, true);
+  assert.equal(resolveModelVisionSupport({ modelId: 'custom-vision', discovered }).support, 'supported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'custom-vision', discovered, runtimeVerified: false }).support, 'unsupported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'gpt-4o' }).support, 'supported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'deepseek-flash', provider: { name: 'DeepSeek' } }).support, 'unsupported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'unknown-internal-model-v1' }).support, 'unknown');
+  assert.equal(COMPUTER_USE_LIMITS.batchSteps, 8);
 });

@@ -10,8 +10,41 @@
 export const COMPUTER_USE_PROTOCOL_VERSION = 1 as const;
 /** 与本宿主配套的 helper 版本范围（manifest.version 必须命中）。 */
 export const COMPUTER_USE_HELPER_VERSION = '0.1.0' as const;
-/** 工具开放的阶段：M1 语义与断言，M2 增量、微批与分页，M3 视觉。 */
+/** 工具开放的阶段：M1 语义与断言，M2 增量、微批与分页，M3 视觉（保留用于内部兼容、诊断与回退）。 */
 export type ComputerUseStage = 'm1' | 'm2' | 'm3';
+
+/** 调度策略：adaptive 为默认统一自适应体验；legacy 仅用于内部回退或历史回归。 */
+export type ComputerUseStagePolicy = 'adaptive' | 'legacy';
+
+/** 电脑操作能力大类：供对话展开明细、状态统计与执行追踪共用。 */
+export type DesktopCapabilityKind = 'semantic' | 'visual' | 'drive';
+
+/** 模型图片输入能力判断结果。 */
+export type VisionCapabilitySupport = 'supported' | 'unsupported' | 'unknown';
+
+/** 视觉定位模型解析来源：高级覆盖 > 当前会话模型 > 全局辅助模型 > 无。 */
+export type VisionModelSource = 'override' | 'session' | 'utility' | 'none';
+
+/** 视觉能力自动探测状态（只读，供设置页与对话区如实展示）。 */
+export interface ComputerUseVisionStatus {
+  available: boolean;
+  source: VisionModelSource;
+  support: VisionCapabilitySupport;
+  locateModel: { providerId: string; providerName: string; modelId: string; connectionId?: string } | null;
+  sessionModel: { providerId: string; providerName: string; modelId: string; support: VisionCapabilitySupport } | null;
+  utilityModel: { providerId: string; providerName: string; modelId: string; support: VisionCapabilitySupport } | null;
+  requiresDestinationConfirm: boolean;
+  summary: string;
+}
+
+/** 电脑操作单步工具执行追踪元数据（不含窗口原文、输入正文或截图）。 */
+export interface DesktopExecutionTrace {
+  capability: DesktopCapabilityKind;
+  actions?: number;
+  screenshots?: number;
+  failureReason?: string;
+  recoveryHint?: string;
+}
 
 export const COMPUTER_USE_LIMITS = Object.freeze({
   /** 单次观察的深度、节点数、单条字符串与总字节上限。 */
@@ -19,7 +52,7 @@ export const COMPUTER_USE_LIMITS = Object.freeze({
   /** 结构化直读的行数、页数、字符与总字节预算。 */
   read: Object.freeze({ maxRows: 2000, maxPages: 50, maxChars: 20_000, maxBytes: 256 * 1024, timeoutMs: 60_000 }),
   /** 低风险微批的默认步数上限；数量上限不是授权依据。 */
-  batchSteps: 4,
+  batchSteps: 8,
   /** 单次 wait 的默认与最长等待。 */
   waitMs: Object.freeze({ default: 3000, max: 5000, pollMs: 80 }),
   /** 同一绑定保留的未确认动作指纹数量。 */
@@ -304,7 +337,7 @@ export const desktopActGuidance: Readonly<Record<DesktopActionReceiptState, stri
   not_dispatched: '目标应用没有收到任何输入。按 failureReason 修正后重新 desktop_observe 定位目标即可再次执行。',
   dispatched: '输入已经交给应用，但后置条件尚未确认；请重新 desktop_observe 核对实际效果，不要因为界面没有立刻变化就重复操作。',
   verified: '后置条件已核对成立。目标已满足时结束，无需重复观察。原观察已失效，只有继续操作且无附带观察时才重新 desktop_observe。',
-  unknown: '动作可能已经发出但结果无法确认（超时、断线或被中断）：不要重复该动作，也不能当作失败直接重试。'
+  unknown: '动作可能已经发出但结果无法确认（超时、断线或被中断）：不要重复该动作，禁止直接盲点坐标，也不能当作失败直接重试。'
     + '先重新 desktop_observe 确认是否已经生效；确认未生效后传 retry: true 显式重试，无法确认时请 desktop_request_handoff 交给用户检查。',
 });
 
@@ -355,6 +388,8 @@ export interface DesktopWaitResult {
   observationId: string | null;
   revision: number | null;
   evidence?: DesktopElementInfo;
+  /** 独立调用 desktop_wait 命中时直接附带最新观察，避免再补一次 desktop_observe。 */
+  observation?: DesktopObservation;
 }
 
 export interface DesktopFindResult {
@@ -572,12 +607,18 @@ export interface ComputerUseVisionModelTarget {
 export interface ComputerUseConfig {
   /** 默认关闭；关闭时不注册工具、不启动 helper、不采集屏幕。 */
   enabled: boolean;
+  /** 配置版本：v2 为统一自适应调度，缺省或 1 视为旧版 M1/M2/M3 配置。 */
+  configVersion?: 1 | 2;
+  /** 调度策略：默认 adaptive（移除用户可见档位）；legacy 仅保留为内部兼容与回退。 */
+  stagePolicy?: ComputerUseStagePolicy;
   /**
-   * 开放阶段：m1 仅语义观察、直读、断言与单步动作；m2 增加增量观察、微批与跨页；
-   * m3 增加按需视觉。默认停在 m1，后续里程碑各自验收后再打开。
+   * 内部兼容阶段：adaptive 下默认保持 m3（实际仍按权限与授权动态开放）；
+   * legacy 回退模式下按 m1/m2/m3 阶段闸门收敛工具参数。
    */
   stage: ComputerUseStage;
-  /** 视觉辅助模型；未配置为 null，此时 desktop_locate 返回不可用。 */
+  /** 从 v1 配置平滑迁移时保留的原阶段，仅供诊断查看。 */
+  migratedFromStage?: ComputerUseStage;
+  /** 视觉辅助覆盖模型；未配置为 null，优先自动判断当前会话模型或已配置辅助模型。 */
   visionModel: ComputerUseVisionModelTarget | null;
   /** 内置 Agent：把目标窗口截图发送给当前会话的模型（默认关闭，需用户明确选择）。 */
   sessionImageProjection: boolean;
@@ -589,12 +630,112 @@ export interface ComputerUseConfig {
 
 export const DEFAULT_COMPUTER_USE_CONFIG: Readonly<ComputerUseConfig> = Object.freeze({
   enabled: false,
-  stage: 'm1',
+  configVersion: 2,
+  stagePolicy: 'adaptive',
+  stage: 'm3',
   visionModel: null,
   sessionImageProjection: false,
   externalImageProjection: false,
   visionServiceAllowed: false,
 });
+
+function isComputerUseStage(value: unknown): value is ComputerUseStage {
+  return value === 'm1' || value === 'm2' || value === 'm3';
+}
+
+function normalizeVisionModelTarget(raw: unknown): ComputerUseVisionModelTarget | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const providerId = typeof record.providerId === 'string' ? record.providerId.trim() : '';
+  const modelId = typeof record.modelId === 'string' ? record.modelId.trim() : '';
+  if (!providerId || !modelId) return null;
+  const connectionId = typeof record.connectionId === 'string' && record.connectionId.trim()
+    ? record.connectionId.trim()
+    : undefined;
+  return { providerId, modelId, ...(connectionId ? { connectionId } : {}) };
+}
+
+/** 比较两个视觉定位模型目标是否指向完全相同的服务与模型（含共享连接 ID）。 */
+export function sameVisionModelTarget(
+  a: ComputerUseVisionModelTarget | null | undefined,
+  b: ComputerUseVisionModelTarget | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.providerId === b.providerId
+    && a.modelId === b.modelId
+    && (a.connectionId ?? '') === (b.connectionId ?? '');
+}
+
+/**
+ * 平滑迁移电脑操作配置（v1 M1/M2/M3 -> v2 统一自适应）：
+ * - 非法或损坏数据一律回到默认关闭；
+ * - 严格保留原有 enabled 开关状态；
+ * - 旧 stage 为 m1/m2 时，强制把三个图像外发开关置为 false，防止残留开关在升级后自动开启截图外发；
+ * - 旧 stage 为 m3 时，原样保留已有的视觉授权限制，绝不扩大授权。
+ */
+export function migrateComputerUseConfig(raw: unknown): { config: ComputerUseConfig; migrated: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { config: { ...DEFAULT_COMPUTER_USE_CONFIG }, migrated: false };
+  }
+  const record = raw as Record<string, unknown>;
+  if (typeof record.enabled !== 'boolean') {
+    return { config: { ...DEFAULT_COMPUTER_USE_CONFIG }, migrated: false };
+  }
+  if (!isComputerUseStage(record.stage)) {
+    return { config: { ...DEFAULT_COMPUTER_USE_CONFIG }, migrated: false };
+  }
+  if (typeof record.sessionImageProjection !== 'boolean'
+      || typeof record.externalImageProjection !== 'boolean'
+      || typeof record.visionServiceAllowed !== 'boolean') {
+    return { config: { ...DEFAULT_COMPUTER_USE_CONFIG }, migrated: false };
+  }
+  const visionModel = record.visionModel === null ? null : normalizeVisionModelTarget(record.visionModel);
+  if (record.visionModel !== null && visionModel === null) {
+    return { config: { ...DEFAULT_COMPUTER_USE_CONFIG }, migrated: false };
+  }
+  const migratedFromStage = isComputerUseStage(record.migratedFromStage) ? record.migratedFromStage : undefined;
+
+  if (record.configVersion === 2) {
+    const stagePolicy: ComputerUseStagePolicy = record.stagePolicy === 'legacy' ? 'legacy' : 'adaptive';
+    return {
+      config: {
+        enabled: record.enabled,
+        configVersion: 2,
+        stagePolicy,
+        stage: record.stage,
+        ...(migratedFromStage ? { migratedFromStage } : {}),
+        visionModel,
+        sessionImageProjection: record.sessionImageProjection,
+        externalImageProjection: record.externalImageProjection,
+        visionServiceAllowed: record.visionServiceAllowed,
+      },
+      migrated: false,
+    };
+  }
+
+  // v1（缺 configVersion 或 configVersion === 1）：平滑迁入 v2 自适应，收紧旧 m1/m2 残留图像开关及无目标悬空服务授权。
+  if (record.configVersion !== undefined && record.configVersion !== 1) {
+    return { config: { ...DEFAULT_COMPUTER_USE_CONFIG }, migrated: false };
+  }
+  const oldStage = record.stage;
+  const keepVisionFlags = oldStage === 'm3';
+  return {
+    config: {
+      enabled: record.enabled,
+      configVersion: 2,
+      stagePolicy: 'adaptive',
+      stage: 'm3',
+      migratedFromStage: oldStage,
+      visionModel,
+      sessionImageProjection: keepVisionFlags ? record.sessionImageProjection : false,
+      externalImageProjection: keepVisionFlags ? record.externalImageProjection : false,
+      // 视觉服务预授权必须绑定明确的覆盖模型，避免无目标授权在升级后静默放行自动匹配的辅助模型。
+      visionServiceAllowed: keepVisionFlags && visionModel !== null ? record.visionServiceAllowed : false,
+    },
+    migrated: true,
+  };
+}
 
 export const computerUseToolNames = [
   'desktop_list_targets', 'desktop_observe', 'desktop_find', 'desktop_read', 'desktop_act', 'desktop_wait',

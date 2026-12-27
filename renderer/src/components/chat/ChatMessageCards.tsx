@@ -508,6 +508,12 @@ export const AssistantMessageCard: React.FC<{
   onOpenTurnTable?: (turnId: string) => void;
   /** 主 Agent 提前退出后，对指定轮次发起收口汇总；引用保持稳定。 */
   onSummarize?: (turnId: string) => Promise<boolean>;
+  /** 仅流式轮次透传的电脑操作精简实时状态。 */
+  desktopLiveState?: {
+    actionPhase?: import("../../types/contract").DesktopActionPhase;
+    missingPermission?: boolean;
+    handoffRequired?: boolean;
+  };
 }> = memo(function AssistantMessageCard({
   sourceCall,
   sessionId,
@@ -534,7 +540,8 @@ export const AssistantMessageCard: React.FC<{
   turnEvidence,
   onOpenTurnDiff,
   onOpenTurnTable,
-  onSummarize
+  onSummarize,
+  desktopLiveState
 }) {
   const entry = React.useSyncExternalStore(feed?.subscribe ?? noSubscription,
     () => feed?.current.find(item => item.id === initial.id) ?? initial);
@@ -608,6 +615,7 @@ export const AssistantMessageCard: React.FC<{
           points={entry.activity} approvals={approvals} start={entry.createdAt} end={entry.endedAt}
           deferredActivity={entry.deferredActivity} loadedSkills={entry.loadedSkills}
           live={!!entry.isStreaming} failed={!!entry.errorMessage} stopping={stopping} answering={!!answer}
+          desktopLiveState={entry.isStreaming ? desktopLiveState : undefined}
           fileContext={fileContext} onLinkError={onLinkError} onDraftRecovery={onDraftRecovery} />}
 
         {/* 多 Agent 协同任务卡片列表 */}

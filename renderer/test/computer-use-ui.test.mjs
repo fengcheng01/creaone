@@ -3,21 +3,25 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { toolAction } from "../src/utils/chatUi.ts";
 import {
-  COMPUTER_USE_STAGE_OPTIONS, COMPUTER_USE_VISION_TOGGLES, buildDesktopPermissionRows, computerUseAppearance,
-  computerUseMissingRequiredPermissions, diagnosticsSummary, formatDesktopGrantSummary, formatVisionModelOption,
-  permissionText, visionModelLabel,
+  COMPUTER_USE_VISION_TOGGLES, buildDesktopPermissionRows, computerUseAppearance,
+  computerUseMissingRequiredPermissions, diagnosticsSummary, formatDesktopGrantSummary,
+  formatVisionModelOption, formatVisionStatusText, macOsUpgradePermissionHint,
+  permissionText, summarizeComputerUseTurn, visionModelLabel,
 } from "../src/utils/computerUse.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const host = { available: true, helperVersion: "0.1.0", protocolVersion: 1, arch: "arm64", running: false,
   permissions: { accessibility: true, screenRecording: null, inputObservation: false } };
 const base = {
-  config: { enabled: true, stage: "m1", visionModel: null, sessionImageProjection: false, externalImageProjection: false, visionServiceAllowed: false },
+  config: {
+    enabled: true, stagePolicy: "adaptive", stage: "m3", visionModel: null,
+    sessionImageProjection: false, externalImageProjection: false, visionServiceAllowed: false,
+  },
   platform: "darwin", host, lease: null, quarantined: false, activeBindingCount: 0, telemetry: { categories: [] },
   tools: ["desktop_observe", "desktop_act"],
 };
 
-test("状态文案：隔离与不可用优先，关闭时说明不会启动 helper", () => {
+test("状态文案：隔离与不可用优先，严格区分已启用、待授权、已就绪和检测失败", () => {
   const closed = computerUseAppearance({ ...base, config: { ...base.config, enabled: false } });
   assert.equal(closed.label, "已关闭");
   assert.equal(closed.tone, "muted");
@@ -29,19 +33,62 @@ test("状态文案：隔离与不可用优先，关闭时说明不会启动 help
 
   const unavailable = computerUseAppearance({ ...base, host: { ...host, available: false, detail: "清单摘要不符" } });
   assert.equal(unavailable.label, "不可用");
+  assert.equal(unavailable.tone, "error");
   assert.equal(unavailable.detail, "清单摘要不符");
 
   const missingHost = computerUseAppearance({ ...base, host: null });
   assert.equal(missingHost.label, "宿主未接入");
+  assert.equal(missingHost.tone, "warn");
 
-  const open = computerUseAppearance(base);
-  assert.equal(open.label, "已开启");
-  assert.match(open.detail, /确认应用、窗口与操作范围/u);
+  // 必需系统权限已全部授权 -> 绿色「已就绪」。
+  const ready = computerUseAppearance(base);
+  assert.equal(ready.label, "已就绪");
+  assert.equal(ready.tone, "ok");
+  assert.match(ready.detail, /确认应用、窗口与操作范围/u);
+
+  // Mac 辅助功能未授权 -> 琥珀色「待授权」，绝不显示绿色「已开启 / 已就绪」。
+  const macDenied = computerUseAppearance({
+    ...base,
+    host: { ...host, permissions: { accessibility: false, screenRecording: false, inputObservation: false } },
+  });
+  assert.equal(macDenied.label, "待授权");
+  assert.equal(macDenied.tone, "warn");
+  assert.match(macDenied.detail, /辅助功能/u);
+
+  // 权限已修改但需重启 helper/应用生效 -> 仍为非绿色「待授权」。
+  const needsRestart = computerUseAppearance({
+    ...base,
+    host: { ...host, permissions: { accessibility: false, screenRecording: false, inputObservation: false } },
+  }, { restartTarget: "helper" });
+  assert.equal(needsRestart.label, "待授权");
+  assert.equal(needsRestart.tone, "warn");
+  assert.match(needsRestart.detail, /重启 helper/u);
+
+  // 必需权限尚未检测（null）或检测中 -> 非绿色「已启用」。
+  const unknownPerm = computerUseAppearance({
+    ...base,
+    host: { ...host, permissions: { accessibility: null, screenRecording: null, inputObservation: null } },
+  });
+  assert.equal(unknownPerm.label, "已启用");
+  assert.equal(unknownPerm.tone, "warn");
+  assert.match(unknownPerm.detail, /尚未确认必需系统权限/u);
+
+  const checking = computerUseAppearance(base, { checking: true });
+  assert.equal(checking.label, "已启用");
+  assert.equal(checking.tone, "muted");
+  assert.match(checking.detail, /正在检测/u);
+
+  // 权限探测失败 -> 红色「检测失败」。
+  const probeFailed = computerUseAppearance(base, { failed: true, error: "helper 超时" });
+  assert.equal(probeFailed.label, "检测失败");
+  assert.equal(probeFailed.tone, "error");
+  assert.match(probeFailed.detail, /helper 超时/u);
 
   const busy = computerUseAppearance({ ...base, lease: {
     sessionId: "s", sessionTitle: "周报", appName: "Notes", title: "测试文稿", since: "2026-12-26T00:00:00.000Z", phase: "dispatching",
   } });
   assert.equal(busy.label, "使用中");
+  assert.equal(busy.tone, "ok");
   assert.match(busy.detail, /Notes · 测试文稿（执行中/u);
 });
 
@@ -50,7 +97,7 @@ test("系统权限如实显示已授权、未授权与未检测；视觉模型�
   assert.equal(permissionText(false), "未授权");
   assert.equal(permissionText(null), "未检测");
   assert.equal(permissionText(undefined), "未检测");
-  assert.match(visionModelLabel(null), /未选择/u);
+  assert.match(visionModelLabel(null), /自动/u);
   assert.equal(visionModelLabel({ providerId: "p1", modelId: "vision-x" }, []), "vision-x · p1");
   assert.equal(visionModelLabel({ providerId: "p1", modelId: "vision-x" },
     [{ target: { providerId: "p1", modelId: "vision-x" }, providerName: "示例服务" }]), "vision-x · 示例服务");
@@ -80,22 +127,54 @@ test("自检说明只陈述走到哪一步，未通过时不会说成通过", ()
   assert.doesNotMatch(failed, /自检通过/u);
 });
 
-test("工具活动用中文动作名展示 desktop_* 与宿主审计记录", () => {
+test("工具活动用中文动作名展示 desktop_* 与宿主审计记录，并输出精简对话状态与展开明细", () => {
   assert.equal(toolAction("desktop_observe"), "观察应用窗口");
   assert.equal(toolAction("desktop_act"), "操作应用界面");
   assert.equal(toolAction("desktop_request_handoff"), "请求人工接管");
   assert.equal(toolAction("creaone_computer_use_trace"), "电脑操作");
-  assert.equal(COMPUTER_USE_STAGE_OPTIONS.map(option => option.id).join(","), "m1,m2,m3");
-  assert.equal(COMPUTER_USE_STAGE_OPTIONS.map(option => option.technicalCode).join(","), "M1,M2,M3");
-  assert.equal(COMPUTER_USE_STAGE_OPTIONS.every(option => !/\bM[123]\b/u.test(option.label)), true, "常规阶段名不应堆砌 M1/M2/M3");
-  const m3 = COMPUTER_USE_STAGE_OPTIONS.find(option => option.id === "m3");
-  assert.match(m3.label, /实验/u);
-  assert.match(m3.description, /实验/u);
   assert.deepEqual(COMPUTER_USE_VISION_TOGGLES.map(item => item.title), [
     "会话模型读取截图",
     "外部 Agent 接收截图",
     "视觉定位模型服务接收截图",
   ]);
+
+  const steps = [
+    {
+      callId: "c1", toolName: "desktop_observe", args: {}, riskLevel: "L1", status: "done", ok: true, durationMs: 120,
+      execution: { backend: "desktop", computerUse: { capability: "semantic" } },
+    },
+    {
+      callId: "c2", toolName: "desktop_act", args: {}, riskLevel: "L1", status: "done", ok: true, durationMs: 240,
+      execution: { backend: "desktop", computerUse: { capability: "semantic", actions: 3 } },
+    },
+    {
+      callId: "c3", toolName: "desktop_screenshot", args: {}, riskLevel: "L1", status: "done", ok: true, durationMs: 180,
+      execution: { backend: "desktop", computerUse: { capability: "visual", screenshots: 1 } },
+    },
+    // 同轮重复宿主 trace 必须被去重，不能双计工具次数。
+    {
+      callId: "creaone-computer-use:dup", toolName: "creaone_computer_use_trace", args: {}, riskLevel: "L1",
+      status: "done", ok: true, durationMs: 10, summary: "desktop_act · 执行成功",
+      mcp: { source: "computer_use", serverId: "creaone-computer-use", serverName: "CreaOne 电脑操作", toolName: "desktop_act" },
+    },
+  ];
+  const doneSummary = summarizeComputerUseTurn(steps, { live: false });
+  assert.equal(doneSummary.compactLabel, "已完成");
+  assert.deepEqual(doneSummary.capabilityLabels, ["语义", "视觉"]);
+  assert.equal(doneSummary.toolCount, 3);
+  assert.equal(doneSummary.durationMs, 540);
+  assert.equal(doneSummary.failureCount, 0);
+  assert.equal(doneSummary.screenshotCount, 1);
+  assert.equal(doneSummary.actionCount, 3);
+
+  assert.equal(summarizeComputerUseTurn([
+    { callId: "r1", toolName: "desktop_observe", args: {}, riskLevel: "L1", status: "running" },
+  ], { live: true }).compactLabel, "正在读取窗口");
+  assert.equal(summarizeComputerUseTurn([
+    { callId: "r2", toolName: "desktop_act", args: {}, riskLevel: "L1", status: "running" },
+  ], { live: true }).compactLabel, "正在操作应用");
+  assert.equal(summarizeComputerUseTurn([], { live: true, missingPermission: true }).compactLabel, "等待权限");
+  assert.equal(summarizeComputerUseTurn(steps, { live: true, waitingApproval: true }).compactLabel, "等待权限");
 });
 
 test("入口只有一张设置卡片：电脑操作不新增独立页签，卡片挂在「权限与偏好」且只调用设置路由", () => {
@@ -117,6 +196,10 @@ test("入口只有一张设置卡片：电脑操作不新增独立页签，卡�
   assert.deepEqual([...new Set(calls)], ["acknowledgeComputerUseQuarantine", "clearComputerUseGrants", "getComputerUse",
     "getUtilityModelState", "patchComputerUse", "refreshComputerUsePermissions", "runComputerUseDiagnostics", "stopComputerUse"]);
   assert.equal(/desktop_(?:observe|act|read|screenshot)/u.test(card), false, "设置页不直接读取窗口或执行动作");
+  assert.equal(card.includes("COMPUTER_USE_STAGE_OPTIONS"), false, "用户设置页不再暴露 M1/M2/M3 档位选择");
+  assert.equal(card.includes("电脑操作开放能力"), false, "移除开放能力下拉框");
+  assert.match(card, /COMPUTER_USE_VISION_TOGGLES/u, "复用带名称和用途说明的高级视觉开关行");
+  assert.match(card, /formatVisionModelOption/u, "模型下拉框使用模型名在前格式");
   assert.match(card, /完成权限设置/u);
   assert.match(card, /前往系统设置/u);
   assert.match(card, /重新检测权限/u);
@@ -180,18 +263,18 @@ test("人工接管闭环：client、workbench 与 ChatStage 已接通 desktop_ha
 });
 
 test("独立权限行模型：区分检测中、失败、需重启与未检测，语义模式不强制屏幕录制与输入监控，Windows 不显示 macOS 专属向导", () => {
-  const m1MacRows = buildDesktopPermissionRows(base);
-  assert.equal(m1MacRows.length, 3);
-  assert.equal(m1MacRows[0].status, "granted");
-  assert.equal(m1MacRows[0].requirement, "required");
-  assert.equal(m1MacRows[1].status, "unknown");
-  assert.equal(m1MacRows[1].statusLabel, "未检测");
-  assert.equal(m1MacRows[1].requirement, "on_demand");
-  assert.equal(m1MacRows[2].status, "denied");
-  assert.equal(m1MacRows[2].requirement, "on_demand");
-  assert.equal(m1MacRows.every(row => row.canOpenSystemSettings), true);
-  assert.equal(m1MacRows[0].grantTargetHint, null, "已授权项不应再提示前往勾选");
-  assert.match(m1MacRows[2].grantTargetHint ?? "", /CreaOne/u);
+  const macRows = buildDesktopPermissionRows(base);
+  assert.equal(macRows.length, 3);
+  assert.equal(macRows[0].status, "granted");
+  assert.equal(macRows[0].requirement, "required");
+  assert.equal(macRows[1].status, "unknown");
+  assert.equal(macRows[1].statusLabel, "未检测");
+  assert.equal(macRows[1].requirement, "on_demand");
+  assert.equal(macRows[2].status, "denied");
+  assert.equal(macRows[2].requirement, "on_demand");
+  assert.equal(macRows.every(row => row.canOpenSystemSettings), true);
+  assert.equal(macRows[0].grantTargetHint, null, "已授权项不应再提示前往勾选");
+  assert.match(macRows[2].grantTargetHint ?? "", /CreaOne/u);
   assert.deepEqual(computerUseMissingRequiredPermissions(base), [], "辅助功能已授权时语义模式不再要求其他权限");
 
   const checkingRows = buildDesktopPermissionRows(base, { checking: true });
@@ -204,16 +287,20 @@ test("独立权限行模型：区分检测中、失败、需重启与未检测�
   const unknownAcc = { ...base, host: { ...host, permissions: { accessibility: null, screenRecording: null, inputObservation: null } } };
   assert.equal(computerUseMissingRequiredPermissions(unknownAcc).length, 1, "未检测态必须视为尚未确认通过");
 
-  const m3Vision = {
+  const visionOn = {
     ...base,
-    config: { ...base.config, stage: "m3", sessionImageProjection: true },
+    config: { ...base.config, sessionImageProjection: true },
     host: { ...host, permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
   };
-  assert.deepEqual(computerUseMissingRequiredPermissions(m3Vision).map(row => row.key), ["screenRecording"]);
-  const appRestartRows = buildDesktopPermissionRows(m3Vision, { restartTarget: "app" });
+  assert.deepEqual(computerUseMissingRequiredPermissions(visionOn).map(row => row.key), ["screenRecording"]);
+  const appRestartRows = buildDesktopPermissionRows(visionOn, { restartTarget: "app" });
   assert.equal(appRestartRows[1].status, "needs_restart");
   assert.equal(appRestartRows[1].statusLabel, "需重启应用");
 
   const winRows = buildDesktopPermissionRows({ ...base, platform: "win32" });
   assert.equal(winRows.every(row => row.canOpenSystemSettings === false && row.grantTargetHint === null), true, "Windows 不显示 macOS 专属跳转");
+
+  assert.match(macOsUpgradePermissionHint("darwin", { accessibility: false, screenRecording: null, inputObservation: null }), /覆盖升级/u);
+  assert.equal(macOsUpgradePermissionHint("win32", { accessibility: false, screenRecording: false, inputObservation: false }), null);
+  assert.match(formatVisionStatusText(base), /普通语义操作可直接正常使用/u);
 });

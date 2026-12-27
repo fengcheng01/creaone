@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import {
   COMPUTER_USE_LIMITS, desktopActionKinds, desktopCapabilities, desktopModes, desktopRoles, desktopTaskActionCategories,
-  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopCapability, type DesktopErrorCode,
-  type DesktopFailureReason, type DesktopMode, type DesktopTaskScope, type DesktopWindowIdentity,
+  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName,
+  type ComputerUseVisionStatus, type DesktopCapability, type DesktopErrorCode,
+  type DesktopExecutionTrace, type DesktopFailureReason, type DesktopMode, type DesktopTaskScope,
+  type DesktopWindowIdentity,
 } from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
 import type { BotSessionKind } from './project-control.ts';
@@ -1670,7 +1672,10 @@ export const utilityModelTargetSchema = z.strictObject({
 /** 电脑操作能力的全局配置；默认关闭，关闭时不注册工具、不启动 helper、不采集屏幕。 */
 export const computerUseConfigSchema = z.object({
   enabled: z.boolean(),
+  configVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+  stagePolicy: z.enum(['adaptive', 'legacy']).optional(),
   stage: z.enum(['m1', 'm2', 'm3']),
+  migratedFromStage: z.enum(['m1', 'm2', 'm3']).optional(),
   visionModel: utilityModelTargetSchema.nullable(),
   sessionImageProjection: z.boolean(),
   externalImageProjection: z.boolean(),
@@ -2026,12 +2031,13 @@ export type Input<K extends keyof typeof schemas> = z.infer<(typeof schemas)[K]>
 export type MessageInput = Input<'message'> & { autonomousSnapshot?: AutonomousTurnSnapshot };
 export type Risk = z.infer<typeof risk>;
 export type ToolExecutionTrace = {
-  backend: 'fastsh' | 'native';
+  backend: 'fastsh' | 'native' | 'desktop';
   durationMs?: number;
   commandCount?: number;
   fallbackReason?: string;
   failedCount?: number;
   skippedCount?: number;
+  computerUse?: DesktopExecutionTrace;
 };
 export type Role = 'user' | 'assistant' | 'tool' | 'system';
 
@@ -2602,14 +2608,15 @@ export type StopDesktopInput = z.input<typeof desktopStopSchema>;
 export type HandoffDesktopInput = z.input<typeof desktopHandoffSchema>;
 export type ScreenshotDesktopInput = z.input<typeof desktopScreenshotSchema>;
 export type LocateDesktopInput = z.input<typeof desktopLocateSchema>;
-export { DEFAULT_COMPUTER_USE_CONFIG } from '../../common/computer-use.ts';
+export { DEFAULT_COMPUTER_USE_CONFIG, migrateComputerUseConfig, sameVisionModelTarget } from '../../common/computer-use.ts';
 export type {
-  ComputerUseConfig, ComputerUseStage, ComputerUseToolName, DesktopActionKind, DesktopActionReceipt,
-  DesktopActionReceiptState, DesktopActionRisk, DesktopBox, DesktopCapability, DesktopCompleteness,
-  DesktopElementInfo, DesktopElementSelector, DesktopErrorCode, DesktopFailureReason, DesktopFindResult,
-  DesktopFrameHandle, DesktopMode, DesktopObservation, DesktopObservationDelta, DesktopReadResult,
-  DesktopRedaction, DesktopRole, DesktopTarget, DesktopTargetListing, DesktopTruncatedReason, DesktopVisionCandidate,
-  DesktopWaitCondition, DesktopWaitResult, DesktopWindow, DesktopWindowIdentity,
+  ComputerUseConfig, ComputerUseStage, ComputerUseStagePolicy, ComputerUseToolName, ComputerUseVisionStatus,
+  DesktopActionKind, DesktopActionReceipt, DesktopActionReceiptState, DesktopActionRisk, DesktopBox,
+  DesktopCapability, DesktopCapabilityKind, DesktopCompleteness, DesktopElementInfo, DesktopElementSelector,
+  DesktopErrorCode, DesktopExecutionTrace, DesktopFailureReason, DesktopFindResult, DesktopFrameHandle,
+  DesktopMode, DesktopObservation, DesktopObservationDelta, DesktopReadResult, DesktopRedaction, DesktopRole,
+  DesktopTarget, DesktopTargetListing, DesktopTruncatedReason, DesktopVisionCandidate, DesktopWaitCondition,
+  DesktopWaitResult, DesktopWindow, DesktopWindowIdentity, VisionCapabilitySupport, VisionModelSource,
 } from '../../common/computer-use.ts';
 
 export interface BrowserElementInfo {
@@ -2854,6 +2861,8 @@ export interface DesktopPublicState {
   missingPermission?: import('../../common/computer-use.ts').DesktopPermissionKey | null;
   /** 宿主缓存的系统权限快照，仅用于状态提示，不代表跳过授权核验。 */
   permissions?: DesktopHostStatus['permissions'] | null;
+  /** 视觉能力自动检测状态摘要（只读）。 */
+  visionStatus?: Pick<ComputerUseVisionStatus, 'available' | 'source' | 'support' | 'summary'>;
   /** 上一次工具调用的固定文案结果，不含控件内容。 */
   error: string | null;
   updatedAt: string;
@@ -2888,6 +2897,8 @@ export interface ComputerUseView {
   telemetry: ComputerUseTelemetrySummary;
   /** 当前配置与阶段下会注册的 desktop_* 工具。 */
   tools: ComputerUseToolName[];
+  /** 视觉能力自动探测状态（优先当前会话模型与辅助模型，高级设置可覆盖）。 */
+  visionStatus?: ComputerUseVisionStatus;
   /** 最近若干行已脱敏的 helper 诊断输出。 */
   helperLog: string[];
 }

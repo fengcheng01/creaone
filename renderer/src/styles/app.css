@@ -1729,6 +1729,7 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
   font-size: var(--ui-font-sm);
   color: var(--text-secondary);
   line-height: 1.55;
+  white-space: pre-line;
 }
 
 .approval-scope-note {
@@ -16492,6 +16493,89 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
 
 .computer-use-diag-tools {
   overflow-wrap: anywhere;
+}
+
+.computer-use-vision-auto {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 65%, transparent);
+  font-size: var(--ui-font-detail);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.computer-use-vision-auto strong {
+  color: var(--text-primary);
+}
+
+.computer-use-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+  font-size: var(--ui-font-detail);
+  color: var(--text-secondary);
+}
+
+.cu-sum-caps {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cu-sum-metrics {
+  color: var(--text-muted);
+}
+
+.trace-step .badge.cap-cu-semantic {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.10);
+  border: 1px solid rgba(13, 148, 136, 0.25);
+}
+
+.trace-step .badge.cap-cu-visual {
+  color: #6d28d9;
+  background: rgba(109, 40, 217, 0.10);
+  border: 1px solid rgba(109, 40, 217, 0.25);
+}
+
+.trace-step .badge.cap-cu-drive {
+  color: #c2410c;
+  background: rgba(194, 65, 12, 0.10);
+  border: 1px solid rgba(194, 65, 12, 0.25);
+}
+
+html[data-theme="dark"] .trace-step .badge.cap-cu-semantic {
+  color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.12);
+  border-color: rgba(45, 212, 191, 0.30);
+}
+
+html[data-theme="dark"] .trace-step .badge.cap-cu-visual {
+  color: #c4b5fd;
+  background: rgba(167, 139, 250, 0.14);
+  border-color: rgba(167, 139, 250, 0.32);
+}
+
+html[data-theme="dark"] .trace-step .badge.cap-cu-drive {
+  color: #fdba74;
+  background: rgba(251, 146, 60, 0.14);
+  border-color: rgba(251, 146, 60, 0.32);
+}
+
+.trace-recovery-hint {
+  margin-top: 3px;
+  padding-left: 18px;
+  font-size: var(--ui-font-xs);
+  color: var(--amber);
+  line-height: 1.4;
 }
 
 .computer-use-setup-guide {

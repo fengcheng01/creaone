@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import {
   COMPUTER_USE_LIMITS, classifyDesktopActionForGrant, classifyDesktopTaskActionCategory, desktopActGuidance,
   desktopCapabilityLabels, desktopModeLabels, formatDesktopTaskActions,
-  isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement, normalizeDesktopTaskScope, sortDesktopTaskActions,
-  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type DesktopActionGrantLevel,
+  isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement, normalizeDesktopTaskScope,
+  sameVisionModelTarget, sortDesktopTaskActions,
+  type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type ComputerUseVisionStatus,
+  type DesktopActionGrantLevel,
   type DesktopActionReceipt, type DesktopActionRisk, type DesktopBox, type DesktopCapability, type DesktopElementInfo,
   type DesktopElementSelector,
   type DesktopErrorCode, type DesktopFailureReason, type DesktopMode, type DesktopObservation,
@@ -26,7 +28,7 @@ import type { ToolTiming } from '../../runtime/telemetry.ts';
 import type { PermissionGate } from '../../runtime/permission-gate.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
-import { DesktopError, desktopError, failureReasonOf, rpcRefused, translateRpcError } from './errors.ts';
+import { DesktopError, desktopError, desktopRecoveryHint, failureReasonOf, rpcErrorCode, rpcRefused, translateRpcError } from './errors.ts';
 import { inspectDesktopProfile } from './app-profiles.ts';
 import { DesktopFrameStore } from './frame-handles.ts';
 import type { StoredFrame } from './frame-handles.ts';
@@ -51,8 +53,8 @@ import {
   sessionGrantExpiry, taskScopeCoversActions,
 } from './window-binding.ts';
 import type { DesktopBinding, DesktopSessionGrant } from './window-binding.ts';
-import { VisionLocator } from './vision-locator.ts';
-import type { VisionModelResolver } from './vision-locator.ts';
+import { VisionLocator, invokeVisionResolver } from './vision-locator.ts';
+import type { VisionModelResolution, VisionModelResolver } from './vision-locator.ts';
 
 export * from './errors.ts';
 
@@ -126,6 +128,16 @@ interface SessionContext {
   lastIncludeValues: boolean;
   /** 最近一次窗口捕获返回的逻辑尺寸，用于宿主核对 click_point 坐标是否越界。 */
   windowLogicalSize?: { width: number; height: number };
+  /** 按轮次记录已提醒过的缺失系统权限，防止同一轮次重复弹窗或提醒。 */
+  notifiedMissingPermissions: Map<string, Set<DesktopPermissionKey>>;
+  /** 按轮次记录连续失败计数（键为 tool:code），用于限制无进展重试。 */
+  turnFailureCounts: Map<string, Map<string, number>>;
+  /** 最近一次语义操作失败记录，用于禁止语义失败后直接盲点坐标。 */
+  lastSemanticFailure?: { at: number; observationId?: string; reason: DesktopFailureReason; tool: string };
+  /** 当前绑定窗口是否已实际观测到语义能力不足（如自绘控件或接口不支持）。 */
+  semanticInsufficientObserved: boolean;
+  /** 最近一次视觉定位结果，用于核验坐标点击是否确有定位依据。 */
+  lastLocate?: { screenshotId: string; frameRevision: number; observationId?: string; candidates: DesktopVisionCandidate[]; at: number };
 }
 
 interface PlannedStep {
@@ -208,6 +220,8 @@ export interface DesktopControlOptions {
   denials?: OperationDenials;
   /** 视觉定位模型解析器；未提供时 desktop_locate 返回不可用。 */
   vision?: VisionModelResolver;
+  /** 视觉能力自动探测状态提供器（只读，不启动 helper 或发出网络请求）。 */
+  visionStatus?: (sessionId?: string) => ComputerUseVisionStatus;
   platform?: NodeJS.Platform;
 }
 
@@ -225,6 +239,8 @@ export class DesktopControlManager {
   private readonly writer?: DatabaseWriter;
   private readonly denials?: OperationDenials;
   private readonly vision?: VisionLocator;
+  private readonly visionResolver?: VisionModelResolver;
+  private readonly visionStatusProvider?: (sessionId?: string) => ComputerUseVisionStatus;
   private readonly platform: string;
   private readonly contexts = new Map<string, SessionContext>();
   private readonly lock = new DesktopSessionLock();
@@ -244,7 +260,9 @@ export class DesktopControlManager {
     this.bridge = options.bridge;
     this.writer = options.writer;
     this.denials = options.denials;
+    this.visionResolver = options.vision;
     this.vision = options.vision ? new VisionLocator(options.vision) : undefined;
+    this.visionStatusProvider = options.visionStatus;
     this.platform = options.platform ?? process.platform;
     this.unsubscribe = this.bridge?.onEvent?.(event => this.handleDriverEvent(event));
   }
@@ -253,8 +271,51 @@ export class DesktopControlManager {
     return this.store.computerUseConfig();
   }
 
+  /** 是否处于默认统一自适应策略；legacy 仅用于内部兼容回退。 */
+  isAdaptive(): boolean {
+    return this.config().stagePolicy !== 'legacy';
+  }
+
+  /** 内部实际生效的阶段门禁：自适应模式下统一开放完整能力（仍受权限与独立授权约束）。 */
+  effectiveStage(): ComputerUseStage {
+    return this.isAdaptive() ? 'm3' : this.config().stage;
+  }
+
   private stage(): ComputerUseStage {
-    return this.config().stage;
+    return this.effectiveStage();
+  }
+
+  /** 解析视觉能力状态（不触发模型调用、不启动 helper）。 */
+  resolveVisionStatus(sessionId?: string): ComputerUseVisionStatus {
+    if (this.visionStatusProvider) return this.visionStatusProvider(sessionId);
+    const config = this.config();
+    if (config.visionModel && this.vision) {
+      return {
+        available: true,
+        source: 'override',
+        support: 'unknown',
+        locateModel: {
+          providerId: config.visionModel.providerId,
+          providerName: config.visionModel.providerId,
+          modelId: config.visionModel.modelId,
+          ...(config.visionModel.connectionId ? { connectionId: config.visionModel.connectionId } : {}),
+        },
+        sessionModel: null,
+        utilityModel: null,
+        requiresDestinationConfirm: !config.visionServiceAllowed,
+        summary: `已配置视觉覆盖模型：${config.visionModel.modelId} · ${config.visionModel.providerId}`,
+      };
+    }
+    return {
+      available: false,
+      source: 'none',
+      support: 'unknown',
+      locateModel: null,
+      sessionModel: null,
+      utilityModel: null,
+      requiresDestinationConfirm: true,
+      summary: '尚未检测到支持图片的视觉模型；视觉定位暂不可用，但普通语义操作可直接使用。',
+    };
   }
 
   /** 当前配置下是否可以为这一轮注册桌面工具：默认关闭，关闭时不启动 helper。 */
@@ -262,33 +323,165 @@ export class DesktopControlManager {
     return this.config().enabled && Boolean(this.bridge) && !this.closing;
   }
 
-  /** 某个工具在当前阶段与配置下是否注册；视觉工具在未开放或未配置时不出现。 */
-  toolRegistered(name: ComputerUseToolName): boolean {
+  /** 某个工具在当前策略与配置下是否注册；未启用视觉能力时保持工具集精简。 */
+  toolRegistered(name: ComputerUseToolName, sessionId?: string): boolean {
     const config = this.config();
     if (!config.enabled || !this.bridge || this.closing) return false;
+    const effective = this.effectiveStage();
     if (name === 'desktop_screenshot') {
-      return atLeast(config.stage, 'm3') &&
-        (config.sessionImageProjection || config.externalImageProjection || this.locateAvailable());
+      if (!atLeast(effective, 'm3')) return false;
+      if (config.sessionImageProjection || config.externalImageProjection || this.locateAvailable(sessionId)) return true;
+      return this.isAdaptive() && this.resolveVisionStatus(sessionId).available;
     }
-    if (name === 'desktop_locate') return atLeast(config.stage, 'm3') && this.locateAvailable();
+    if (name === 'desktop_locate') {
+      return atLeast(effective, 'm3') && this.locateAvailable(sessionId);
+    }
     return true;
   }
 
   /** 当前配置下注册的桌面工具名。 */
-  registeredTools(): ComputerUseToolName[] {
+  registeredTools(sessionId?: string): ComputerUseToolName[] {
     const config = this.config();
     if (!config.enabled || !this.bridge || this.closing) return [];
-    const ceiling: ComputerUseToolName[] = atLeast(config.stage, 'm3')
+    const effective = this.effectiveStage();
+    const ceiling: ComputerUseToolName[] = atLeast(effective, 'm3')
       ? ['desktop_list_targets', 'desktop_observe', 'desktop_find', 'desktop_read', 'desktop_act', 'desktop_wait',
         'desktop_status', 'desktop_stop', 'desktop_request_handoff', 'desktop_screenshot', 'desktop_locate']
       : ['desktop_list_targets', 'desktop_observe', 'desktop_find', 'desktop_read', 'desktop_act', 'desktop_wait',
         'desktop_status', 'desktop_stop', 'desktop_request_handoff'];
-    return ceiling.filter(name => this.toolRegistered(name));
+    return ceiling.filter(name => this.toolRegistered(name, sessionId));
   }
 
-  private locateAvailable(): boolean {
+  private locateAvailable(sessionId?: string): boolean {
+    if (!this.bridge || !this.vision) return false;
+    if (!this.isAdaptive()) {
+      const config = this.config();
+      return Boolean(config.visionModel && config.visionServiceAllowed);
+    }
+    return this.resolveVisionStatus(sessionId).available;
+  }
+
+  /** 计算视觉模型服务的精确目的地键（包含服务 ID、模型名与可选共享连接 ID）。 */
+  private visionDestinationKey(target: {
+    providerId?: string;
+    providerName?: string;
+    modelId: string;
+    connectionId?: string;
+  }): string {
+    return `vision:${target.providerId ?? target.providerName ?? ''}:${target.modelId}${target.connectionId ? `:${target.connectionId}` : ''}`;
+  }
+
+  /** 计算当前会话模型的精确目的地键，避免切换模型后复用旧模型的本轮临时授权。 */
+  private sessionDestinationKey(sessionId?: string): string {
+    const model = this.resolveVisionStatus(sessionId).sessionModel;
+    return model ? `session:${model.providerId}:${model.modelId}` : 'session';
+  }
+
+  /**
+   * 仅当用户显式开启 visionServiceAllowed、配置了明确的覆盖模型，
+   * 且实际接收截图的目标与该覆盖模型完全一致时，才视为已预授权。
+   * 自动匹配的辅助模型（source='utility'）与其他模型服务绝不继承该授权。
+   */
+  private isPreauthorizedOverrideVision(
+    config: ComputerUseConfig,
+    target: { providerId?: string; modelId: string; connectionId?: string; source?: 'override' | 'session' | 'utility' },
+  ): boolean {
+    if (!config.visionServiceAllowed || !config.visionModel) return false;
+    if (target.source !== 'override' || !target.providerId) return false;
+    return sameVisionModelTarget(config.visionModel, {
+      providerId: target.providerId,
+      modelId: target.modelId,
+      ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+    });
+  }
+
+  private hasPreauthorizedOverrideVision(sessionId?: string): boolean {
     const config = this.config();
-    return Boolean(this.bridge && this.vision && config.visionModel && config.visionServiceAllowed);
+    if (!config.visionServiceAllowed || !config.visionModel) return false;
+    const status = this.resolveVisionStatus(sessionId);
+    return Boolean(
+      status.available
+      && status.source === 'override'
+      && status.locateModel
+      && this.isPreauthorizedOverrideVision(config, { ...status.locateModel, source: 'override' }),
+    );
+  }
+
+  /** 判断当前轮次是否已获准将指定截图投影给目标受众（严格核对实际接收目的地）。 */
+  canProjectFrame(scope: Pick<DesktopScope, 'sessionId' | 'turnId'>, screenshotId: string, audience: 'session' | 'external' | 'vision'): boolean {
+    const context = this.contexts.get(scope.sessionId);
+    const binding = context?.binding;
+    if (!binding || binding.turnId !== scope.turnId) return false;
+    try {
+      this.frames.get(screenshotId, {
+        sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
+        grantEpoch: binding.grantEpoch, driverGeneration: binding.driverGeneration,
+      });
+    } catch {
+      return false;
+    }
+    const config = this.config();
+    if (audience === 'session') {
+      return config.sessionImageProjection
+        || binding.authorizedVisionDestinations.has(this.sessionDestinationKey(scope.sessionId));
+    }
+    if (audience === 'external') {
+      return config.externalImageProjection || binding.authorizedVisionDestinations.has('external');
+    }
+    const status = this.resolveVisionStatus(scope.sessionId);
+    if (!status.available || !status.locateModel) return false;
+    if (status.source === 'session') {
+      return config.sessionImageProjection
+        || binding.authorizedVisionDestinations.has(`session:${status.locateModel.providerId}:${status.locateModel.modelId}`);
+    }
+    if (status.source === 'override') {
+      return this.isPreauthorizedOverrideVision(config, { ...status.locateModel, source: 'override' })
+        || binding.authorizedVisionDestinations.has(this.visionDestinationKey(status.locateModel));
+    }
+    // source === 'utility'：仅允许本轮明确批准过该精确辅助模型，不继承全局覆盖授权。
+    return binding.authorizedVisionDestinations.has(this.visionDestinationKey(status.locateModel));
+  }
+
+  /** 缺权限本轮单次提醒：首次设置状态并提醒用户，同轮再次遇到只返回等待提示不再刷屏。 */
+  private reportMissingPermission(context: SessionContext, turnId: string, key: DesktopPermissionKey, message: string): never {
+    let seen = context.notifiedMissingPermissions.get(turnId);
+    if (!seen) {
+      seen = new Set();
+      context.notifiedMissingPermissions.set(turnId, seen);
+    }
+    const hint = desktopRecoveryHint('permission_missing');
+    if (seen.has(key)) {
+      throw desktopError('permission_missing', `${message}（已在本轮提醒过一次，请等待用户完成授权决定，不要重复重试）`);
+    }
+    seen.add(key);
+    context.missingPermission = key;
+    this.setPhase(context, 'idle', 'permission_missing', `${message}。${hint}`);
+    throw desktopError('permission_missing', `${message}。${hint}`);
+  }
+
+  /** 记录本轮某类连续失败并限制无进展重试；成功推进时重置。 */
+  private noteTurnFailure(context: SessionContext, turnId: string, tool: string, error: unknown): void {
+    const code = error instanceof DesktopError ? error.desktopCode : undefined;
+    const key = `${tool}:${code ?? 'unknown'}`;
+    const recoverable = code === 'stale_observation' || code === 'timeout' || code === 'driver_unavailable';
+    let counts = context.turnFailureCounts.get(turnId);
+    if (!counts) {
+      counts = new Map();
+      context.turnFailureCounts.set(turnId, counts);
+    }
+    const next = (counts.get(key) ?? 0) + 1;
+    counts.set(key, next);
+    const limit = recoverable ? 3 : 2;
+    if (next >= limit && error instanceof DesktopError && code) {
+      const hint = desktopRecoveryHint(code, failureReasonOf(error));
+      if (!error.message.includes('不要无进展')) {
+        throw desktopError(code, `同类错误已连续出现 ${next} 次，请停止无进展重试并向用户说明。${hint}`);
+      }
+    }
+  }
+
+  private clearTurnFailures(context: SessionContext, turnId: string): void {
+    context.turnFailureCounts.delete(turnId);
   }
 
   telemetrySummary(): ComputerUseView['telemetry'] {
@@ -321,8 +514,10 @@ export class DesktopControlManager {
       supported: Boolean(this.bridge),
       enabled: this.config().enabled,
       quarantined: this.lock.quarantined,
-      stage: this.stage(),
-      tools: this.registeredTools(),
+      stage: this.effectiveStage(),
+      adaptive: this.isAdaptive(),
+      visionAvailable: this.resolveVisionStatus(sessionId).available,
+      tools: this.registeredTools(sessionId),
       binding,
       permissions: this.lastPermissions,
     });
@@ -335,7 +530,8 @@ export class DesktopControlManager {
       context = {
         sessionId: id, queue: Promise.resolve(), stoppedTurnIds: new Set(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
         blocking: 'not_bound', missingPermission: null, error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
-        actions: 0, lastIncludeValues: false,
+        actions: 0, lastIncludeValues: false, notifiedMissingPermissions: new Map(), turnFailureCounts: new Map(),
+        semanticInsufficientObserved: false,
       };
       this.contexts.set(id, context);
     }
@@ -427,6 +623,7 @@ export class DesktopControlManager {
             },
           }
         : null;
+    const visionStatus = this.resolveVisionStatus(sessionId);
     return {
       sessionId,
       supported: Boolean(this.bridge),
@@ -445,6 +642,12 @@ export class DesktopControlManager {
       platform: this.platform,
       missingPermission: context?.missingPermission ?? null,
       permissions: this.lastPermissions,
+      visionStatus: {
+        available: visionStatus.available,
+        source: visionStatus.source,
+        support: visionStatus.support,
+        summary: visionStatus.summary,
+      },
       error: context?.error ?? null,
       updatedAt: new Date().toISOString(),
     };
@@ -673,6 +876,8 @@ export class DesktopControlManager {
   settleTurn(sessionId: string, turnId: string): Promise<void> {
     const context = this.contexts.get(sessionId);
     if (!context) return Promise.resolve();
+    context.notifiedMissingPermissions.delete(turnId);
+    context.turnFailureCounts.delete(turnId);
     const hasBinding = context.binding?.turnId === turnId;
     const hasPending = context.pendingApprovalTurnId === turnId;
     const hasHandoff = context.handoff?.turnId === turnId;
@@ -1055,7 +1260,13 @@ export class DesktopControlManager {
       requested.every(capability => existing!.capabilities.includes(capability)) &&
       mode === existing!.mode &&
       taskScopeCoversActions(existing!.taskScope, requestedActions);
-    if (existing && covered && !input.targetRef) return existing;
+    if (existing && covered) {
+      if (!input.targetRef) return existing;
+      const targetRecord = this.targets.resolve(input.targetRef);
+      if (targetRecord && sameWindow(targetRecord.identity, existing.identity)) {
+        return existing;
+      }
+    }
     // 先看租约是否可用，再决定要不要打扰用户。
     if (this.lock.quarantined) throw desktopError('lease_quarantined');
     if (this.lock.phaseState === 'stopping') throw desktopError('lease_busy');
@@ -1148,26 +1359,35 @@ export class DesktopControlManager {
       await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: input.signal }));
     this.lastPermissions = permissions;
     if (permissions.accessibility !== true) {
-      const message = '缺少系统「辅助功能」权限，无法读取或操作桌面窗口；请在系统设置中授权后重试';
-      context.missingPermission = 'accessibility';
-      this.setPhase(context, 'idle', 'permission_missing', message);
-      throw desktopError('permission_missing', message);
+      this.reportMissingPermission(
+        context, scope.turnId, 'accessibility',
+        '缺少系统「辅助功能」权限，无法读取或操作桌面窗口；请在系统设置中授权后重试',
+      );
     }
     if (requested.includes('vision') && permissions.screenRecording !== true) {
-      const message = '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试';
-      context.missingPermission = 'screenRecording';
-      this.setPhase(context, 'idle', 'permission_missing', message);
-      throw desktopError('permission_missing', message);
+      this.reportMissingPermission(
+        context, scope.turnId, 'screenRecording',
+        '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试',
+      );
     }
     if ((mode === 'drive' || requested.includes('coordinate')) && (!info.capabilities.inputGuard || permissions.inputObservation !== true)) {
       const message = '缺少系统「输入监听」权限或输入守卫不可用，无法可靠区分用户输入，禁止真实键鼠';
       if (permissions.inputObservation !== true) {
-        context.missingPermission = 'inputObservation';
-        this.setPhase(context, 'idle', 'permission_missing', message);
+        let seen = context.notifiedMissingPermissions.get(scope.turnId);
+        if (!seen) {
+          seen = new Set();
+          context.notifiedMissingPermissions.set(scope.turnId, seen);
+        }
+        if (!seen.has('inputObservation')) {
+          seen.add('inputObservation');
+          context.missingPermission = 'inputObservation';
+          this.setPhase(context, 'idle', 'permission_missing', message);
+        }
       }
       throw desktopError('mode_not_granted', message);
     }
     context.missingPermission = null;
+    context.notifiedMissingPermissions.delete(scope.turnId);
     // 复用会话授权前仍要重新核验窗口真实身份与驱动代次；不一致立即失效并拒绝。
     try {
       await this.verifyWindow(identity, input.signal);
@@ -1194,10 +1414,14 @@ export class DesktopControlManager {
         },
         grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration,
         grantedAt: savedGrant.grantedAt, expiresAt: savedGrant.expiresAt,
+        authorizedVisionDestinations: new Set(),
       };
       context.latest = undefined;
       context.base = undefined;
       context.reads.clear();
+      context.lastSemanticFailure = undefined;
+      context.semanticInsufficientObserved = false;
+      context.lastLocate = undefined;
       this.frames.releaseBinding(context.binding.windowBindingId);
       this.setPhase(context, 'idle', null);
       return context.binding;
@@ -1207,8 +1431,10 @@ export class DesktopControlManager {
     const allowSession = !isDrive && mode === 'background';
     const hasAct = requested.some(capability => capability === 'act' || capability === 'coordinate');
     const hasPaginate = requested.includes('paginate');
+    const hasVision = requested.includes('vision');
     const permissionMode = this.sessionPermissionMode(scope.sessionId);
-    const fullWindowOnce = permissionMode === 'full' && !isDrive && allowSession && (hasAct || hasPaginate);
+    const fullWindowOnce = permissionMode === 'full' && !isDrive && allowSession
+      && (this.isAdaptive() || hasAct || hasPaginate);
     const nextTaskScope: DesktopTaskScope = normalizeDesktopTaskScope({
       capabilities: requested,
       ...(baseForExpansion ? {
@@ -1222,8 +1448,34 @@ export class DesktopControlManager {
       ? nextTaskScope.allowedActions.filter(action => !baseForExpansion.taskScope.allowedActions.includes(action))
       : [];
     const caps = requested.map(capability => desktopCapabilityLabels[capability]).join('；');
-    const taskScopeText = `任务目标：${nextTaskScope.summary}。允许动作范围：${formatDesktopTaskActions(nextTaskScope.allowedActions)}。`
-      + (addedActions.length > 0 ? `本次集中追加：${formatDesktopTaskActions(addedActions)}。` : '');
+    const dataDestination = !hasVision
+      ? '仅读取当前窗口控件文本与结构用于本次对话，不截屏，不发送画面给视觉模型或第三方服务。'
+      : (() => {
+          const visionStatus = this.resolveVisionStatus(scope.sessionId);
+          const cfg = this.config();
+          const parts: string[] = [];
+          if (scope.channel === 'external') {
+            parts.push(cfg.externalImageProjection ? '允许向外部 Agent 返回窗口局部截图' : '向外部 Agent 发送截图前仍会单独确认');
+          } else {
+            parts.push(cfg.sessionImageProjection ? '允许临时向当前会话模型提供窗口局部截图' : '向当前会话模型发送截图前仍会单独确认');
+          }
+          if (visionStatus.locateModel) {
+            const preauthorized = visionStatus.source === 'override'
+              ? this.isPreauthorizedOverrideVision(cfg, { ...visionStatus.locateModel, source: 'override' })
+              : visionStatus.source === 'session'
+                ? cfg.sessionImageProjection
+                : false;
+            parts.push(`视觉定位目标服务：${visionStatus.locateModel.modelId} · ${visionStatus.locateModel.providerName}${preauthorized ? '' : '（发送前单独确认）'}`);
+          }
+          return `${parts.join('；')}。密码框等敏感区域会自动遮罩。`;
+        })();
+    const taskScopeLines = [
+      `目标应用：${identity.appName}（窗口：${identity.title.slice(0, 120)}）`,
+      `任务目的：任务目标：${nextTaskScope.summary}`,
+      `预期操作范围：允许动作范围：${formatDesktopTaskActions(nextTaskScope.allowedActions)}。${expansion ? '扩大后的能力范围：' : '能力明细：'}${caps}。模式：${desktopModeLabels[mode]}。`,
+      ...(addedActions.length > 0 ? [`本次集中追加：${formatDesktopTaskActions(addedActions)}。`] : []),
+      `数据去向：${dataDestination}`,
+    ];
     const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
     const title = isDrive
       ? '允许真实电脑操作（真实键鼠控制）？'
@@ -1232,14 +1484,14 @@ export class DesktopControlManager {
         : fullWindowOnce
           ? '允许真实电脑操作（一次确认本任务授权范围）？'
           : hasAct
-            ? '允许真实电脑操作：读取并操作该窗口？'
-            : '允许真实电脑操作：读取该应用窗口？';
+            ? `允许在「${identity.appName}」读取并操作该窗口？`
+            : `允许在「${identity.appName}」读取该窗口？`;
     const why = isDrive
       ? '当前操作需要控制真实键鼠，仅对本次轮次有效。'
       : '与隔离的「工作浏览器」不同，此请求将访问你的真实桌面应用窗口。';
     const validity = allowSession
       ? (fullWindowOnce
-          ? '当前为完整访问模式，本次一次确认上述任务目标与允许动作范围：授权后已批准范围内的常规操作将不再逐项弹窗；超出本窗口或已批准动作范围将集中确认追加；真实键鼠、敏感数据，以及支付、对外发送、发布、导出、上传、删除、修改安全配置、外部链接等高后果操作仍会单独确认或拒绝。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（同一窗口 30 分钟内免重复确认，随时可撤销）。'
+          ? '当前为完整访问模式：一次确认后，在已批准的窗口与任务范围内可直接读取、填写、导航、受控翻页与执行可逆操作，不会因切换工具重复询问；超出范围会集中说明追加；真实键鼠、敏感数据、截图发往新服务及支付/发送/删除等高后果操作仍会单独确认。可选「允许本次」（仅本轮有效）或「当前会话允许该窗口常规操作」（30 分钟内有效，随时可撤销）。'
           : '可选「允许本次」（仅本轮有效）或「当前会话允许常规操作」（同一窗口 30 分钟内免重复确认）。有后果的操作每次仍需单独确认。')
       : '本次授权仅对当前这一轮对话有效；有后果的操作每次仍需单独确认。';
     const sessionGrantLabel = fullWindowOnce ? '当前会话允许该窗口常规操作' : '当前会话允许常规操作';
@@ -1247,7 +1499,7 @@ export class DesktopControlManager {
       toolName: input.toolName,
       commandOrPath: target,
       title,
-      detail: `${why}${taskScopeText}${expansion ? '扩大后的能力范围：' : '授权后可执行：'}${caps}。模式：${desktopModeLabels[mode]}。${validity}`,
+      detail: [why, ...taskScopeLines, validity].join('\n'),
       riskLevel: allowSession ? 'L2' : 'L3',
       allowSession,
       ...(allowSession ? { sessionGrantLabel } : {}),
@@ -1278,6 +1530,9 @@ export class DesktopControlManager {
       windowBindingId: holder.windowBindingId, sessionId: scope.sessionId, turnId: scope.turnId, identity,
       capabilities: requested, mode, grantScope, actionGrant, taskScope: frozenTaskScope,
       grantEpoch: (existing?.grantEpoch ?? 0) + 1, driverGeneration: info.driverGeneration, grantedAt, expiresAt,
+      authorizedVisionDestinations: new Set(
+        existing && sameWindow(existing.identity, identity) ? existing.authorizedVisionDestinations : [],
+      ),
     };
     if (grantScope === 'session') {
       context.sessionGrant = {
@@ -1293,6 +1548,9 @@ export class DesktopControlManager {
     context.latest = undefined;
     context.base = undefined;
     context.reads.clear();
+    context.lastSemanticFailure = undefined;
+    context.semanticInsufficientObserved = false;
+    context.lastLocate = undefined;
     this.frames.releaseBinding(context.binding.windowBindingId);
     this.setPhase(context, 'idle', null);
     return context.binding;
@@ -1311,7 +1569,11 @@ export class DesktopControlManager {
           await this.call(DESKTOP_RPC_METHODS.listTargets, rpcInput, { signal: scope.signal }).catch(error => {
             // macOS 的窗口枚举只检查 AX 权限，换查询词或申请录屏都无法解决。
             if (info.platform === 'darwin' && error instanceof DesktopError && error.desktopCode === 'permission_missing') {
-              throw desktopError('permission_missing', '请在系统设置中允许 CreaOne 使用辅助功能后再定位窗口。无需录屏权限，不要换关键词重试。');
+              const context = this.context(scope.sessionId);
+              this.reportMissingPermission(
+                context, scope.turnId, 'accessibility',
+                '请在系统设置中允许 CreaOne 使用辅助功能后再定位窗口。无需录屏权限，不要换关键词重试',
+              );
             }
             throw error;
           }));
@@ -1417,6 +1679,10 @@ export class DesktopControlManager {
         }
         clocks.observeMs = clocks.transportMs = performance.now() - captured;
         const profile = inspectDesktopProfile(binding.identity, next.observation.elements);
+        if (profile.semanticCoverage === 'limited') {
+          context.semanticInsufficientObserved = true;
+        }
+        this.clearTurnFailures(context, scope.turnId);
         const enriched: DesktopObservation = {
           ...next.observation,
           semanticCoverage: profile.semanticCoverage,
@@ -1531,9 +1797,20 @@ export class DesktopControlManager {
         }
         this.assertReady(scope, context);
       }
-      const scroll = wireScrollResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.scroll, {
-        window: binding.identity, container: encodePath(snapshot.elementKey), direction: 'down', amount: 'page',
-      }, { signal: scope.signal }));
+      let scroll;
+      try {
+        scroll = wireScrollResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.scroll, {
+          window: binding.identity, container: encodePath(snapshot.elementKey), direction: 'down', amount: 'page',
+        }, { signal: scope.signal }));
+      } catch (error) {
+        // 目标控件缺少可滚动模式（如部分 WinForms DataGridView Custom 行返回 RPC 4004）时，
+        // 保留已读取的页并如实标注 pagination_unavailable，不丢弃首屏数据。
+        if ((error instanceof DesktopError && error.desktopCode === 'capability_insufficient') || rpcErrorCode(error) === 4004) {
+          snapshot.state = { ...current, stopped: 'pagination_unavailable' };
+          return;
+        }
+        throw error;
+      }
       if (scroll.state !== 'dispatched' && scroll.state !== 'verified') {
         snapshot.state = { ...current, stopped: 'pagination_unavailable' };
         return;
@@ -1665,6 +1942,11 @@ export class DesktopControlManager {
                 endReached: null, pageKey: null, completeness: 'complete', truncatedReason: null, redactions: [],
               };
             } else {
+              const errCode = desktopErr?.desktopCode;
+              if (errCode === 'capability_insufficient' || errCode === 'pattern_unsupported') {
+                context.semanticInsufficientObserved = true;
+              }
+              this.noteTurnFailure(context, scope.turnId, 'desktop_read', error);
               throw error;
             }
           }
@@ -1725,6 +2007,31 @@ export class DesktopControlManager {
           x >= item.box.x && x <= item.box.x + item.box.width &&
           y >= item.box.y && y <= item.box.y + item.box.height)) {
         throw desktopError('sensitive_target', '目标坐标位于敏感控件区域，禁止自动点击');
+      }
+      // 防盲点坐标硬门禁：必须在敏感框与越界校验之后执行。
+      const latestObs = context.latest?.observation;
+      if (context.unreplayed.size > 0
+          || (context.lastSemanticFailure && context.lastSemanticFailure.observationId === latestObs?.observationId)) {
+        throw desktopError('replay_blocked', '不允许因语义操作失败或结果不确定就直接盲点坐标；请先重新 desktop_observe 核实界面状态');
+      }
+      const coverage = latestObs?.semanticCoverage ?? 'normal';
+      const clickableSemanticHit = coverage !== 'limited' && elements.find(item =>
+        !isDesktopSensitiveElement(item)
+        && item.enabled
+        && item.actions.includes('click')
+        && item.box
+        && x >= item.box.x && x <= item.box.x + item.box.width
+        && y >= item.box.y && y <= item.box.y + item.box.height,
+      );
+      if (clickableSemanticHit) {
+        throw desktopError('action_blocked', '目标位置存在可用的语义控件，请优先使用语义操作，不要直接盲点坐标');
+      }
+      const matchedLocate = context.lastLocate && context.lastLocate.candidates.some(candidate =>
+        x >= candidate.x && x <= candidate.x + candidate.width
+        && y >= candidate.y && y <= candidate.y + candidate.height,
+      );
+      if (coverage === 'normal' && !context.semanticInsufficientObserved && !matchedLocate) {
+        throw desktopError('action_blocked', '当前窗口语义能力充足，禁止直接盲点坐标；仅在语义不足并核实后才可使用坐标点击');
       }
     }
     const category = classifyDesktopTaskActionCategory({
@@ -1910,6 +2217,7 @@ export class DesktopControlManager {
     return {
       matched: true, timedOut: false, elapsedMs, reason: 'condition_met',
       observationId: next.observation.observationId, revision: next.observation.revision,
+      observation: next.observation,
       ...(evidence ? { evidence } : {}),
     };
   }
@@ -1988,7 +2296,24 @@ export class DesktopControlManager {
             const dispatchStarted = performance.now();
             const receipt = await this.dispatchStep(scope, context, binding, item, index);
             clocks.dispatchMs = performance.now() - dispatchStarted;
-            if (receipt.state === 'dispatched' || receipt.state === 'verified') scope.timing?.onAction();
+            if (receipt.state === 'dispatched' || receipt.state === 'verified') {
+              scope.timing?.onAction();
+              this.clearTurnFailures(context, scope.turnId);
+              if (context.lastSemanticFailure?.observationId === input.observationId) {
+                context.lastSemanticFailure = undefined;
+              }
+            } else if (receipt.failureReason) {
+              if (receipt.failureReason === 'unsupported_action' || receipt.failureReason === 'pattern_unsupported'
+                  || receipt.failureReason === 'capability_insufficient') {
+                context.semanticInsufficientObserved = true;
+              }
+              if (item.step.kind !== 'click_point' && item.step.kind !== 'press') {
+                context.lastSemanticFailure = {
+                  at: Date.now(), observationId: input.observationId,
+                  reason: receipt.failureReason, tool: 'desktop_act',
+                };
+              }
+            }
             this.trackReplay(context, item, receipt);
             receipts.push(receipt);
             // 只有已发出或已核实的步骤才允许继续；未派发或结果未知立刻停止剩余步骤。
@@ -2005,9 +2330,18 @@ export class DesktopControlManager {
             const waitStarted = performance.now();
             const endValidation = scope.timing?.onValidation();
             try {
-              wait = await this.waitOnce(scope, context, binding, input.waitFor, includeValues);
+              const rawWait = await this.waitOnce(scope, context, binding, input.waitFor, includeValues);
+              // act 已通过顶层 observation 返回最新观察，wait 子字段不重复塞同一份大对象。
+              if (rawWait.observation) {
+                observation = rawWait.observation;
+                const { observation: _omitted, ...waitMeta } = rawWait;
+                void _omitted;
+                wait = waitMeta;
+              } else {
+                wait = rawWait;
+              }
               // waitOnce 命中时已核验窗口并刷新观察，回执与后续动作必须沿用同一个 ID。
-              if (wait.matched && context.latest?.observation.observationId === wait.observationId) {
+              if (wait.matched && !observation && context.latest?.observation.observationId === wait.observationId) {
                 observation = context.latest.observation;
               }
               postcondition = wait.matched
@@ -2040,7 +2374,10 @@ export class DesktopControlManager {
             context.base = undefined;
             context.reads.clear();
           }
-          if (!observation && (input.observeAfter || input.waitFor) && last.state !== 'not_dispatched' && (!wait || wait.matched) && !postActionNote) {
+          const shouldObserveAfter = this.isAdaptive()
+            ? input.observeAfter !== false
+            : Boolean(input.observeAfter || input.waitFor);
+          if (!observation && shouldObserveAfter && last.state !== 'not_dispatched' && last.state !== 'unknown' && (!wait || wait.matched) && !postActionNote) {
             const observedAt = performance.now();
             const endValidation = scope.timing?.onValidation();
             try {
@@ -2076,7 +2413,7 @@ export class DesktopControlManager {
           } else if (wait?.timedOut) {
             next = '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态，不要重复动作。';
           } else if (observation) {
-            next = '请用附带的最新观察核对尚未确认的结果，继续操作时直接使用其 observationId，不重复观察。';
+            next = '已附带最新观察，继续操作时直接使用其 observationId，无需重复观察。';
           }
         }
         return {
@@ -2202,6 +2539,63 @@ export class DesktopControlManager {
 
   // ---------- 视觉辅助（按需） ----------
 
+  /**
+   * 校验截图发送目的地是否已获授权：
+   * - 已开启对应全局开关且实际接收目的地与已批准目标完全一致时直接放行；
+   * - 本轮已独立确认过同一精确目的地时直接复用；
+   * - 自适应模式下未经授权时请求一次 L3 强确认（绝不静默发送，也不修改全局设置）；
+   * - legacy 模式下保持原有行为（直接返回不可用）。
+   */
+  private async ensureVisionDestinationAuthorized(
+    scope: DesktopScope,
+    context: SessionContext,
+    binding: DesktopBinding,
+    destination: {
+      kind: 'session' | 'external' | 'vision_service';
+      key: string;
+      label: string;
+      preauthorized?: boolean;
+      externalHistoryWarning?: boolean;
+    },
+  ): Promise<boolean> {
+    const config = this.config();
+    if (destination.kind === 'session' && config.sessionImageProjection) return true;
+    if (destination.kind === 'external' && config.externalImageProjection) return true;
+    if (destination.kind === 'vision_service' && destination.preauthorized === true) return true;
+    if (binding.authorizedVisionDestinations.has(destination.key)) return true;
+    if (!this.isAdaptive()) return false;
+    const target = `窗口截图 -> ${destination.label}`;
+    const fingerprint = operationFingerprint('desktop_screenshot', target);
+    if (this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, fingerprint)) {
+      throw desktopError('vision_unavailable', `已拒绝将截图发送到「${destination.label}」；你可以继续不依赖视觉的语义工作，或请求人工接管`);
+    }
+    const warning = destination.externalHistoryWarning
+      ? '注意：外部 Agent 收到图片后可能会写入其自身会话历史。'
+      : '仅发送本次任务所需的局部/窗口截图（密码框等敏感区域已自动遮罩），不会修改全局设置，也不会发往其他未授权服务。';
+    try {
+      await this.approve(scope, context, {
+        toolName: 'desktop_screenshot',
+        commandOrPath: target,
+        title: '允许将窗口截图发送到以下服务？',
+        detail: `目标应用：${binding.identity.appName}（窗口：${binding.identity.title.slice(0, 120)}）\n`
+          + `数据去向：${destination.label}\n`
+          + `说明：${warning}\n`
+          + '仅对本轮当前目的地有效；更换服务或拒绝后可继续不依赖视觉的语义操作。',
+        riskLevel: 'L3',
+        allowSession: false,
+        guardrailReason: '截图将发送给新的模型或外部 Agent，需要明确确认数据去向',
+        targetIdentity: binding.identity,
+      });
+    } catch (error) {
+      if (error instanceof DesktopError && error.desktopCode === 'approval_denied') {
+        throw desktopError('vision_unavailable', `已拒绝将截图发送到「${destination.label}」；可继续不依赖视觉的语义操作`);
+      }
+      throw error;
+    }
+    binding.authorizedVisionDestinations.add(destination.key);
+    return true;
+  }
+
   async screenshot(scope: DesktopScope, input: ScreenshotDesktopInput): Promise<DesktopScreenshotResult> {
     const clocks: Partial<Clocks> = {};
     return this.measured('visual', clocks, async () => {
@@ -2216,15 +2610,54 @@ export class DesktopControlManager {
         this.assertReady(scope, context);
         if (!info.capabilities.vision) throw desktopError('vision_unavailable', '当前平台驱动不支持窗口捕获');
         const config = this.config();
-        if (!config.sessionImageProjection && !config.externalImageProjection && !this.locateAvailable()) {
-          throw desktopError('vision_unavailable', '未选择任何图像去向，截图不会发送给任何模型');
+        const isExternal = scope.channel === 'external';
+        let projection: DesktopScreenshotResult['projection'] = 'none';
+        if (this.isAdaptive()) {
+          if (isExternal) {
+            if (config.externalImageProjection || binding.authorizedVisionDestinations.has('external')) {
+              projection = 'external';
+            } else if (config.sessionImageProjection || this.hasPreauthorizedOverrideVision(scope.sessionId) || this.locateAvailable(scope.sessionId)) {
+              // 已有其他视觉定位或会话用途时仅返回句柄，绝不静默将图片发往外部 Agent；后续 locate 仍精确核对目的地。
+              projection = 'none';
+            } else {
+              const allowed = await this.ensureVisionDestinationAuthorized(scope, context, binding, {
+                kind: 'external', key: 'external', label: '当前外部 Agent（MCP 通道）', externalHistoryWarning: true,
+              });
+              if (allowed) projection = 'external';
+            }
+          } else {
+            const sessionDestKey = this.sessionDestinationKey(scope.sessionId);
+            if (config.sessionImageProjection || binding.authorizedVisionDestinations.has(sessionDestKey)) {
+              projection = 'session';
+            } else if (this.hasPreauthorizedOverrideVision(scope.sessionId)) {
+              // 已预授权指定覆盖模型但关闭了会话投影：保留句柄给该覆盖服务使用，不静默发给会话模型。
+              projection = 'none';
+            } else {
+              const status = this.resolveVisionStatus(scope.sessionId);
+              const label = status.sessionModel
+                ? `当前会话模型（${status.sessionModel.modelId} · ${status.sessionModel.providerName}）`
+                : '当前会话模型';
+              const allowed = await this.ensureVisionDestinationAuthorized(scope, context, binding, {
+                kind: 'session', key: sessionDestKey, label,
+              });
+              if (allowed) projection = 'session';
+            }
+          }
+        } else {
+          if (!config.sessionImageProjection && !config.externalImageProjection && !this.locateAvailable(scope.sessionId)) {
+            throw desktopError('vision_unavailable', '未选择任何图像去向，截图不会发送给任何模型');
+          }
+          projection = isExternal
+            ? (config.externalImageProjection ? 'external' : 'none')
+            : (config.sessionImageProjection ? 'session' : 'none');
         }
         const permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}, { signal: scope.signal }));
         this.lastPermissions = permissions;
         if (permissions.screenRecording !== true) {
-          context.missingPermission = 'screenRecording';
-          this.setPhase(context, 'idle', 'permission_missing', '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试');
-          throw desktopError('permission_missing');
+          this.reportMissingPermission(
+            context, scope.turnId, 'screenRecording',
+            '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试',
+          );
         }
         // 视觉观察期：只在这一刻捕获目标窗口；语义模式从不走到这里。
         const captured = performance.now();
@@ -2242,9 +2675,6 @@ export class DesktopControlManager {
             grantEpoch: binding.grantEpoch, driverGeneration: info.driverGeneration,
           },
         });
-        const projection: DesktopScreenshotResult['projection'] = scope.channel === 'external'
-          ? (config.externalImageProjection ? 'external' : 'none')
-          : (config.sessionImageProjection ? 'session' : 'none');
         return {
           screenshotId: frame.handle.screenshotId, width: frame.handle.width, height: frame.handle.height,
           mimeType: frame.handle.mimeType, frameRevision: frame.handle.frameRevision, capturedAt: frame.handle.capturedAt,
@@ -2268,9 +2698,7 @@ export class DesktopControlManager {
       sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
       grantEpoch: binding.grantEpoch, driverGeneration: binding.driverGeneration,
     });
-    const config = this.config();
-    const allowed = audience === 'session' ? config.sessionImageProjection
-      : audience === 'external' ? config.externalImageProjection : this.locateAvailable();
+    const allowed = this.canProjectFrame(scope, screenshotId, audience);
     if (!allowed) throw desktopError('vision_unavailable', '未授权把截图发送到该去向');
     return { bytes: frame.bytes, mimeType: frame.handle.mimeType };
   }
@@ -2282,8 +2710,35 @@ export class DesktopControlManager {
       return this.run(scope.sessionId, async context => {
         const binding = this.assertReady(scope, context);
         if (binding.windowBindingId !== input.windowBindingId) throw desktopError('not_bound');
-        if (!this.locateAvailable()) throw desktopError('vision_unavailable');
+        if (!this.vision || !this.visionResolver) throw desktopError('vision_unavailable');
+        if (!this.locateAvailable(scope.sessionId)) throw desktopError('vision_unavailable', this.resolveVisionStatus(scope.sessionId).summary);
         if (!bindingCovers(binding, 'vision')) throw desktopError('vision_unavailable', '当前授权不包含视觉辅助');
+        const resolved = invokeVisionResolver(this.visionResolver, { sessionId: scope.sessionId, signal: scope.signal });
+        if ('error' in resolved) throw desktopError('vision_unavailable', resolved.error);
+        const config = this.config();
+        const destLabel = `${resolved.modelId} · ${resolved.providerName}`;
+        if (resolved.source === 'session') {
+          const sessionDestKey = `session:${resolved.providerId ?? resolved.providerName}:${resolved.modelId}`;
+          const allowed = await this.ensureVisionDestinationAuthorized(scope, context, binding, {
+            kind: 'session',
+            key: sessionDestKey,
+            label: `当前会话模型（${destLabel}）`,
+          });
+          if (!allowed) throw desktopError('vision_unavailable', '未授权将截图发送给当前会话模型');
+        } else {
+          const destKey = this.visionDestinationKey(resolved);
+          const preauthorized = this.isPreauthorizedOverrideVision(config, resolved);
+          const label = resolved.source === 'utility'
+            ? `辅助视觉模型（${destLabel}）`
+            : `视觉定位覆盖模型（${destLabel}）`;
+          const allowed = await this.ensureVisionDestinationAuthorized(scope, context, binding, {
+            kind: 'vision_service',
+            key: destKey,
+            label,
+            preauthorized,
+          });
+          if (!allowed) throw desktopError('vision_unavailable', `未授权将截图发送给「${destLabel}」`);
+        }
         const frame = this.frames.get(input.screenshotId, {
           sessionId: scope.sessionId, turnId: scope.turnId, windowBindingId: binding.windowBindingId,
           grantEpoch: binding.grantEpoch, driverGeneration: binding.driverGeneration,
@@ -2308,6 +2763,8 @@ export class DesktopControlManager {
           sensitiveBoxes,
           ...(profile.hint ? { profileHint: profile.hint } : {}),
           signal: scope.signal,
+          resolved: resolved as VisionModelResolution,
+          sessionId: scope.sessionId,
         });
         clocks.inferenceMs = performance.now() - started;
         // 截图像素换算为窗口逻辑坐标，保留帧代次与授权信息供后续核对。
@@ -2318,6 +2775,16 @@ export class DesktopControlManager {
           width: Math.max(1, Math.round(candidate.width / frame.scale)),
           height: Math.max(1, Math.round(candidate.height / frame.scale)),
         }));
+        if (candidates.some(candidate => !candidate.matchedElementId)) {
+          context.semanticInsufficientObserved = true;
+        }
+        context.lastLocate = {
+          screenshotId: frame.handle.screenshotId,
+          frameRevision: frame.handle.frameRevision,
+          ...(context.latest?.observation.observationId ? { observationId: context.latest.observation.observationId } : {}),
+          candidates,
+          at: Date.now(),
+        };
         return {
           screenshotId: frame.handle.screenshotId,
           candidates,
@@ -2357,6 +2824,7 @@ export class DesktopControlManager {
       ).length,
       telemetry: this.telemetry.summary(),
       tools: this.registeredTools(),
+      visionStatus: this.resolveVisionStatus(),
       helperLog: this.bridge?.recentLog?.() ?? [],
     };
   }
@@ -2422,7 +2890,7 @@ export class DesktopControlManager {
   private requiredPermissionKeys(sessionId?: string): DesktopPermissionKey[] {
     const keys = new Set<DesktopPermissionKey>(['accessibility']);
     const config = this.config();
-    const needsVisionCapture = atLeast(config.stage, 'm3') && (
+    const needsVisionCapture = atLeast(this.effectiveStage(), 'm3') && (
       config.sessionImageProjection
       || config.externalImageProjection
       || Boolean(config.visionModel && config.visionServiceAllowed)
@@ -2537,6 +3005,8 @@ export class DesktopControlManager {
       const missing = context.missingPermission;
       if (missing && permissions[missing] === true) {
         context.missingPermission = null;
+        for (const seen of context.notifiedMissingPermissions.values()) seen.delete(missing);
+        context.turnFailureCounts.clear();
         if (context.blocking === 'permission_missing' || context.phase === 'idle') {
           this.setPhase(context, 'idle', context.binding ? null : 'not_bound', null);
         }
@@ -2572,15 +3042,17 @@ export class DesktopControlManager {
     };
   }
 
-  /** 配置变化立即生效：关闭能力或收紧图像去向时撤销全部授权并停掉 helper。 */
+  /** 配置变化立即生效：关闭能力、收紧策略或收紧图像去向时撤销全部授权并停掉 helper。 */
   async patchConfig(patch: ComputerUseConfigPatchInput): Promise<ComputerUseConfig> {
     const before = this.config();
     const next = this.store.patchComputerUseConfig(patch);
-    const tightened = next.enabled === false || (before.stage !== next.stage) ||
-      (before.visionModel?.providerId !== next.visionModel?.providerId || before.visionModel?.modelId !== next.visionModel?.modelId) ||
-      (before.visionServiceAllowed && !next.visionServiceAllowed) ||
-      (before.sessionImageProjection && !next.sessionImageProjection) ||
-      (before.externalImageProjection && !next.externalImageProjection);
+    const tightened = next.enabled === false
+      || (before.stagePolicy !== 'legacy' && next.stagePolicy === 'legacy')
+      || (before.stage !== next.stage && next.stagePolicy === 'legacy')
+      || !sameVisionModelTarget(before.visionModel, next.visionModel)
+      || (before.visionServiceAllowed && !next.visionServiceAllowed)
+      || (before.sessionImageProjection && !next.sessionImageProjection)
+      || (before.externalImageProjection && !next.externalImageProjection);
     if (tightened) await this.revokeAll();
     return next;
   }

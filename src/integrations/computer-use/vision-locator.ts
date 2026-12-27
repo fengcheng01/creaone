@@ -24,9 +24,28 @@ export interface VisionLocateInput {
   signal?: AbortSignal;
 }
 
-export type VisionModelResolver = (signal?: AbortSignal) =>
-  | { model: LanguageModel; providerName: string; modelId: string }
+export interface VisionModelResolution {
+  model: LanguageModel;
+  providerId?: string;
+  providerName: string;
+  modelId: string;
+  connectionId?: string;
+  source?: 'override' | 'session' | 'utility';
+  /** 供应商明确返回不支持图片输入时回调，供运行时缓存真实能力反馈。 */
+  onUnsupportedVision?: () => void;
+}
+
+export type VisionModelResolver = (context?: { sessionId?: string; signal?: AbortSignal }) =>
+  | VisionModelResolution
   | { error: string };
+
+/** 供运行时与 Manager 在调用视觉定位前解析实际目标模型，保证目的地确认与实际发送严格一致。 */
+export function invokeVisionResolver(
+  resolve: VisionModelResolver,
+  context?: { sessionId?: string; signal?: AbortSignal },
+): VisionModelResolution | { error: string } {
+  return resolve(context);
+}
 
 const timeoutMs = 20_000;
 const maxCandidates = 8;
@@ -43,12 +62,12 @@ export class VisionLocator {
     this.resolve = resolve;
   }
 
-  async locate(input: VisionLocateInput): Promise<{
+  async locate(input: VisionLocateInput & { resolved?: VisionModelResolution; sessionId?: string }): Promise<{
     candidates: DesktopVisionCandidate[];
     inferenceMs: number;
     ambiguity: 'none' | 'possible' | 'high';
   }> {
-    const resolved = this.resolve(input.signal);
+    const resolved = input.resolved ?? invokeVisionResolver(this.resolve, { sessionId: input.sessionId, signal: input.signal });
     if ('error' in resolved) throw desktopError('vision_unavailable', resolved.error);
     const hints = input.elements
       .filter(element => element.box && element.actions.length > 0 && !isDesktopSensitiveElement(element))
@@ -92,6 +111,7 @@ export class VisionLocator {
       text = result.text;
     } catch (error) {
       if (classifyProviderError(error) === 'unsupported_vision') {
+        resolved.onUnsupportedVision?.();
         throw desktopError('vision_unavailable', '所选视觉模型不支持图片输入');
       }
       throw desktopError('vision_unavailable', '视觉模型请求失败');

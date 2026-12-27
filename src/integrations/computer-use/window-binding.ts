@@ -69,6 +69,8 @@ export interface DesktopBinding {
   driverGeneration: number;
   grantedAt: string;
   expiresAt: string;
+  /** 本轮用户已独立确认过的截图发送目的地指纹（仅内存保存，不落库、不扩大全局设置）。 */
+  authorizedVisionDestinations: Set<string>;
 }
 
 /** 当前会话内跨轮复用的单目标桌面授权记录（仅限常规 background 模式，不含 drive / 高风险动作）。 */

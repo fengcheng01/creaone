@@ -35,6 +35,7 @@ import type {
   SessionStats, StreamEvents, UpdateCheckResult, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
+import type { ComputerUseVisionStatus, VisionCapabilitySupport } from '../../common/computer-use.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { pendingDagApprovalTargets, startDagWorkflowSchema, type DagWorkflowRun } from '../shared/workflow-dag.ts';
@@ -323,6 +324,154 @@ export async function startRuntime({
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
     publishAll(type, data, replayTurnId, eventId, createdAt);
   }, pending => island.syncPendingApprovals(pending), writer);
+  // 解析当前会话模型（内置会话按 activeProvider/activeModel 或默认模型；共享连接按 models.resolveUtilityTarget 校验）。
+  const resolveSessionVisionModel = (sessionId?: string): {
+    selection?: ReturnType<Models['select']>;
+    providerId: string;
+    providerName: string;
+    modelId: string;
+    support: VisionCapabilitySupport;
+    detail: string;
+  } | null => {
+    try {
+      if (sessionId) {
+        const session = store.session(sessionId);
+        if (session.activeHarness && session.activeHarness !== 'creaone-native') {
+          return null;
+        }
+        const selection = session.activeProvider && session.activeModel
+          ? models.select(session.activeProvider, session.activeModel)
+          : models.select();
+        const vision = models.resolveVisionSupport(selection);
+        return {
+          selection,
+          providerId: selection.provider.id,
+          providerName: selection.provider.name,
+          modelId: selection.id,
+          support: vision.support,
+          detail: vision.detail,
+        };
+      }
+      const selection = models.select();
+      const vision = models.resolveVisionSupport(selection);
+      return {
+        selection,
+        providerId: selection.provider.id,
+        providerName: selection.provider.name,
+        modelId: selection.id,
+        support: vision.support,
+        detail: vision.detail,
+      };
+    } catch {
+      return null;
+    }
+  };
+  const resolveUtilityVisionModel = () => {
+    const utility = models.resolveUtility();
+    if (!utility.target || utility.availability !== 'ready' || !utility.selection) return null;
+    const vision = models.resolveVisionSupport(utility.selection);
+    return {
+      selection: utility.selection,
+      providerId: utility.selection.provider.id,
+      providerName: utility.providerName ?? utility.selection.provider.name,
+      modelId: utility.selection.id,
+      ...(utility.target.connectionId ? { connectionId: utility.target.connectionId } : {}),
+      support: vision.support,
+      detail: vision.detail,
+    };
+  };
+  const computeVisionStatus = (sessionId?: string): ComputerUseVisionStatus => {
+    const cuConfig = store.computerUseConfig();
+    const sessionModel = resolveSessionVisionModel(sessionId);
+    const utilityModel = resolveUtilityVisionModel();
+    const base = {
+      sessionModel: sessionModel ? {
+        providerId: sessionModel.providerId,
+        providerName: sessionModel.providerName,
+        modelId: sessionModel.modelId,
+        support: sessionModel.support,
+      } : null,
+      utilityModel: utilityModel ? {
+        providerId: utilityModel.providerId,
+        providerName: utilityModel.providerName,
+        modelId: utilityModel.modelId,
+        support: utilityModel.support,
+      } : null,
+    };
+    if (cuConfig.visionModel) {
+      const target = cuConfig.visionModel;
+      const resolved = models.resolveUtilityTarget(target);
+      if (!resolved.selection || resolved.availability !== 'ready') {
+        return {
+          ...base, available: false, source: 'override', support: 'unknown',
+          locateModel: null, requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
+          summary: `高级设置指定的视觉模型不可用：${resolved.detail}。普通语义操作不受影响。`,
+        };
+      }
+      const vision = models.resolveVisionSupport(resolved.selection);
+      const providerName = resolved.providerName ?? target.providerId;
+      if (vision.support === 'unsupported') {
+        return {
+          ...base, available: false, source: 'override', support: 'unsupported',
+          locateModel: {
+            providerId: target.providerId,
+            providerName,
+            modelId: target.modelId,
+            ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+          },
+          requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
+          summary: `高级设置指定的模型「${target.modelId} · ${providerName}」不支持图片输入（${vision.detail}）。普通语义操作不受影响。`,
+        };
+      }
+      return {
+        ...base, available: true, source: 'override', support: vision.support,
+        locateModel: {
+          providerId: target.providerId,
+          providerName,
+          modelId: target.modelId,
+          ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+        },
+        requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
+        summary: `已使用高级设置指定的视觉模型：${target.modelId} · ${providerName}${cuConfig.visionServiceAllowed ? '' : '（首次发送截图前会请你确认）'}`,
+      };
+    }
+    if (sessionModel?.support === 'supported') {
+      return {
+        ...base, available: true, source: 'session', support: 'supported',
+        locateModel: {
+          providerId: sessionModel.providerId,
+          providerName: sessionModel.providerName,
+          modelId: sessionModel.modelId,
+        },
+        requiresDestinationConfirm: !cuConfig.sessionImageProjection,
+        summary: `已自动检测到当前模型支持图片输入：${sessionModel.modelId} · ${sessionModel.providerName}${cuConfig.sessionImageProjection ? '' : '（首次发送截图前会请你确认）'}`,
+      };
+    }
+    if (utilityModel?.support === 'supported') {
+      return {
+        ...base, available: true, source: 'utility', support: 'supported',
+        locateModel: {
+          providerId: utilityModel.providerId,
+          providerName: utilityModel.providerName,
+          modelId: utilityModel.modelId,
+          ...(utilityModel.connectionId ? { connectionId: utilityModel.connectionId } : {}),
+        },
+        // 自动匹配的辅助模型绝不继承对其他覆盖模型的预授权，首次发送前必须单独确认目的地。
+        requiresDestinationConfirm: true,
+        summary: `当前会话模型不支持图片输入或能力未知，已自动匹配辅助模型：${utilityModel.modelId} · ${utilityModel.providerName}（首次发送截图前会请你确认）`,
+      };
+    }
+    const reason = sessionModel
+      ? (sessionModel.support === 'unsupported'
+          ? `当前会话模型「${sessionModel.modelId} · ${sessionModel.providerName}」不支持图片输入`
+          : `暂无法确认当前模型「${sessionModel.modelId} · ${sessionModel.providerName}」的图片能力`)
+      : '未检测到可用于视觉定位的会话模型';
+    return {
+      ...base, available: false, source: 'none', support: sessionModel?.support ?? 'unknown',
+      locateModel: null, requiresDestinationConfirm: true,
+      summary: `${reason}，且未配置支持图片的辅助模型或覆盖模型；视觉定位暂不可用，但普通语义操作可直接使用。`,
+    };
+  };
   // 电脑操作默认关闭：未启用时不启动 helper，也不向任何 Agent 注册 desktop_* 工具。
   // 审批与同轮拒绝事实和主 Agent、Worker、宿主工具共用同一份登记处（编排引擎稍后创建，这里只在调用时读取）。
   const desktop = new DesktopControlManager({
@@ -332,15 +481,53 @@ export async function startRuntime({
       wasDeniedInTurn: (sessionId, turnId, fingerprint) => orchestrator.wasDeniedInTurn(sessionId, turnId, fingerprint),
       noteDeniedOperation: (sessionId, turnId, fingerprint) => orchestrator.noteDeniedOperation(sessionId, turnId, fingerprint),
     },
-    // 视觉定位只用用户明确选择的模型；未配置或不可用时如实返回不支持，不替换成其他模型。
-    vision: () => {
-      const target = store.computerUseConfig().visionModel;
-      if (!target) return { error: '尚未选择视觉模型' };
-      const resolved = models.resolveUtilityTarget(target);
-      if (!resolved.selection || resolved.availability !== 'ready') return { error: '视觉模型不可用：' + resolved.detail };
-      return {
-        model: models.connect(resolved.selection), providerName: resolved.providerName ?? target.providerId, modelId: target.modelId,
-      };
+    visionStatus: computeVisionStatus,
+    // 视觉定位按「高级覆盖 > 当前会话支持视觉模型 > 全局辅助支持视觉模型」自动解析，不静默使用不支持视觉的模型。
+    vision: context => {
+      const cuConfig = store.computerUseConfig();
+      if (cuConfig.visionModel) {
+        const target = cuConfig.visionModel;
+        const resolved = models.resolveUtilityTarget(target);
+        if (!resolved.selection || resolved.availability !== 'ready') return { error: '视觉模型不可用：' + resolved.detail };
+        const vision = models.resolveVisionSupport(resolved.selection);
+        const providerName = resolved.providerName ?? target.providerId;
+        if (vision.support === 'unsupported') {
+          return { error: `高级设置指定的模型「${target.modelId} · ${providerName}」不支持图片输入` };
+        }
+        return {
+          model: models.connect(resolved.selection),
+          providerId: target.providerId,
+          providerName,
+          modelId: target.modelId,
+          ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+          source: 'override',
+          onUnsupportedVision: () => models.markVisionSupport(target.providerId, target.modelId, false),
+        };
+      }
+      const sessionModel = resolveSessionVisionModel(context?.sessionId);
+      if (sessionModel?.selection && sessionModel.support === 'supported') {
+        return {
+          model: models.connect(sessionModel.selection),
+          providerId: sessionModel.providerId,
+          providerName: sessionModel.providerName,
+          modelId: sessionModel.modelId,
+          source: 'session',
+          onUnsupportedVision: () => models.markVisionSupport(sessionModel.providerId, sessionModel.modelId, false),
+        };
+      }
+      const utilityModel = resolveUtilityVisionModel();
+      if (utilityModel?.selection && utilityModel.support === 'supported') {
+        return {
+          model: models.connect(utilityModel.selection),
+          providerId: utilityModel.providerId,
+          providerName: utilityModel.providerName,
+          modelId: utilityModel.modelId,
+          ...(utilityModel.connectionId ? { connectionId: utilityModel.connectionId } : {}),
+          source: 'utility',
+          onUnsupportedVision: () => models.markVisionSupport(utilityModel.providerId, utilityModel.modelId, false),
+        };
+      }
+      return { error: computeVisionStatus(context?.sessionId).summary };
     },
   });
   const publishTurn: Publish = (type, data, replayTurnId, eventId, createdAt) => {
@@ -519,6 +706,7 @@ export async function startRuntime({
   });
   const sessionHostTools = new SessionHostTools({
     store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop, botProductivity,
+    onDesktopTelemetry: event => agent.recordDesktopTelemetry(event),
   });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);

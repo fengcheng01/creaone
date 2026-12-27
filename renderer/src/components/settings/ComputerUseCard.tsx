@@ -7,14 +7,16 @@ import type {
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
 import {
-  COMPUTER_USE_STAGE_OPTIONS, COMPUTER_USE_VISION_TOGGLES, buildDesktopPermissionRows, computerUseAppearance,
-  computerUseMissingRequiredPermissions, diagnosticsSummary, formatVisionModelOption, visionModelLabel,
+  COMPUTER_USE_VISION_TOGGLES, buildDesktopPermissionRows, computerUseAppearance,
+  computerUseMissingRequiredPermissions, diagnosticsSummary, formatVisionModelOption,
+  formatVisionStatusText, macOsUpgradePermissionHint, visionModelLabel,
 } from "../../utils/computerUse";
 
 type Busy = "load" | "patch" | "stop" | "clear" | "diagnose" | "ack" | "refresh" | null;
 
 /**
- * 电脑操作设置卡片：总开关、开放能力、系统权限分组、视觉辅助与图像授权分组、高级诊断。
+ * 电脑操作设置卡片：总开关、自动视觉状态、系统权限分组、高级视觉设置与图像授权分组、高级诊断。
+ * 移除用户可见的 M1/M2/M3 档位，完整保留 macOS 权限探测、签名提示与高级视觉说明行；
  * 读取窗口与执行动作一律经对话中的工具与审批，设置页只做配置、状态探测与管理。
  */
 export const ComputerUseCard: React.FC = () => {
@@ -223,9 +225,7 @@ export const ComputerUseCard: React.FC = () => {
     }
   };
 
-  const state = view ? computerUseAppearance(view) : null;
   const enabled = Boolean(view?.config.enabled);
-  const visionOpen = view?.config.stage === "m3";
   const visual = !view || busy !== null;
   const isMac = view?.platform === "darwin";
   const probeContext = {
@@ -235,11 +235,10 @@ export const ComputerUseCard: React.FC = () => {
     restartTarget: isMac ? restartTarget : null,
     returnedPane,
   };
+  const state = view ? computerUseAppearance(view, probeContext) : null;
   const permissionRows = view ? buildDesktopPermissionRows(view, probeContext) : [];
   const missingRequired = view ? computerUseMissingRequiredPermissions(view, probeContext) : [];
-  const activeStage = view
-    ? COMPUTER_USE_STAGE_OPTIONS.find(option => option.id === view.config.stage)
-    : undefined;
+  const upgradeHint = view ? macOsUpgradePermissionHint(view.platform, view.host?.permissions) : null;
   const showMacSetupGuide = Boolean(
     enabled && isMac && view?.host?.available && !probeChecking && !probeFailed
     && (missingRequired.length > 0 || (justEnabled && missingRequired.length > 0)),
@@ -303,19 +302,12 @@ export const ComputerUseCard: React.FC = () => {
 
           {enabled && (
             <>
-              <label className="form-field computer-use-field">
-                <span className="form-label">开放能力</span>
-                <Select className="form-input" value={view.config.stage} disabled={visual}
-                  aria-label="电脑操作开放能力"
-                  onChange={event => void patch({ stage: event.target.value as ComputerUseView["config"]["stage"] })}>
-                  {COMPUTER_USE_STAGE_OPTIONS.map(option => (
-                    <Select.Option key={option.id} value={option.id}>{option.label}</Select.Option>
-                  ))}
-                </Select>
-                <span className="preference-help">{activeStage?.description}。</span>
-              </label>
+              <div className="computer-use-vision-auto" role="status">
+                <strong>视觉能力：</strong>
+                <span>{formatVisionStatusText(view)}</span>
+              </div>
 
-              {/* 分组一：操作系统级权限（独立于下方图像去向授权） */}
+              {/* 分组一：操作系统级权限（独立于下方视觉与图像去向授权） */}
               <div className="computer-use-section" aria-label="系统权限">
                 <div className="computer-use-section-head">
                   <div className="computer-use-section-title">
@@ -343,12 +335,14 @@ export const ComputerUseCard: React.FC = () => {
                     <p className="computer-use-setup-note">
                       当前模式下必须开启：{missingRequired.map(item => `「${item.label}」`).join("、")}。
                       请在「系统设置 → 隐私与安全性」中勾选 <strong>CreaOne</strong>（如列表中出现 <code>creaone-desktop-helper</code> 也请一并勾选）。
-                      基础窗口操作无需强制开启屏幕录制和输入监控。
+                      未启用视觉时不强制要求屏幕录制；仅在真实键鼠操作时提示输入监控。
                     </p>
-                    {signingInfo?.mode === "adhoc" && (
+                    {signingInfo?.mode === "adhoc" ? (
                       <p className="computer-use-setup-note computer-use-signing-note">
                         说明：当前安装包采用 ad-hoc 签名，版本覆盖升级后 macOS 可能不会继承旧授权。若系统设置已勾选但仍显示未授权，请先移除旧条目再重新添加。
                       </p>
+                    ) : upgradeHint && (
+                      <p className="computer-use-setup-note">{upgradeHint}</p>
                     )}
                   </div>
                 )}
@@ -427,77 +421,79 @@ export const ComputerUseCard: React.FC = () => {
                 </div>
               </div>
 
-              {/* 分组二：视觉辅助与图像授权（仅视觉辅助阶段展示，独立于上方系统权限） */}
-              {visionOpen && (
-                <div className="computer-use-section computer-use-vision" aria-label="视觉辅助与图像授权">
-                  <div className="computer-use-section-head">
-                    <div className="computer-use-section-title">
-                      <strong>视觉辅助与图像授权</strong>
-                      <span className="computer-use-section-desc">
-                        独立于上方系统权限，仅控制目标窗口截图的去向与视觉定位模型选择。
-                      </span>
-                    </div>
-                  </div>
-
-                  <label className="form-field computer-use-field">
-                    <span className="form-label">视觉定位模型（实验 · 可选）</span>
-                    <Select className="form-input" value={visionModelValue(view.config.visionModel)} disabled={visual}
-                      aria-label="视觉定位模型"
-                      onChange={event => void patch({ visionModel: visionModelTarget(event.target.value, candidates) })}>
-                      <Select.Option value="">未选择</Select.Option>
-                      {candidates.map((item, index) => {
-                        const target = item.target as { providerId: string; modelId: string; connectionId?: string };
-                        return (
-                          <Select.Option key={`${target.providerId}/${target.modelId}/${target.connectionId ?? ""}/${index}`}
-                            value={visionModelValue(target)}>
-                            {formatVisionModelOption(item)}
-                          </Select.Option>
-                        );
-                      })}
-                    </Select>
-                    <span className="preference-help">
-                      仅用于给出界面控件定位建议，不拥有执行权限。系统不会预先假定所选模型支持图片输入，请确认所选模型具备视觉能力；不支持或未配置时定位将返回不可用，不会静默替换模型。当前：{visionModelLabel(view.config.visionModel, candidates)}
+              {/* 分组二：高级视觉设置与图像隐私授权（默认折叠，复用带名称与用途说明的设置行） */}
+              <div className="computer-use-section computer-use-vision" aria-label="视觉辅助与图像授权">
+                <div className="computer-use-section-head">
+                  <div className="computer-use-section-title">
+                    <strong>视觉辅助与图像授权</strong>
+                    <span className="computer-use-section-desc">
+                      独立于上方系统权限，默认无需手选视觉模型即可使用语义操作；仅控制目标窗口截图的去向与视觉定位覆盖模型。
                     </span>
-                  </label>
-
-                  <details className="computer-use-collapsible">
-                    <summary>
-                      <span>
-                        <strong>高级视觉权限</strong>
-                        <small>已开启 {enabledVisionToggleCount} / {COMPUTER_USE_VISION_TOGGLES.length} 项</small>
-                      </span>
-                    </summary>
-                    <div className="computer-use-toggle-list">
-                      {COMPUTER_USE_VISION_TOGGLES.map(item => (
-                        <div key={item.key} className="computer-use-toggle-row">
-                          <div className="computer-use-toggle-main">
-                            <span className="computer-use-toggle-title">{item.title}</span>
-                            <span className="computer-use-toggle-desc">{item.description}</span>
-                          </div>
-                          <Switch
-                            checked={Boolean(view.config[item.key])}
-                            disabled={visual}
-                            label={item.title}
-                            onClick={() => void patch({ [item.key]: !view.config[item.key] } as ComputerUseConfigPatchInput)}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </details>
+                  </div>
                 </div>
-              )}
 
-              {/* 分组三：高级诊断（技术阶段、工具注册列表、helper 信息、macOS 签名与自检） */}
+                <details className="computer-use-collapsible">
+                  <summary>
+                    <span>
+                      <strong>高级视觉权限与模型覆盖</strong>
+                      <small>已开启 {enabledVisionToggleCount} / {COMPUTER_USE_VISION_TOGGLES.length} 项</small>
+                    </span>
+                  </summary>
+                  <div className="computer-use-diag-body">
+                    <label className="form-field computer-use-field">
+                      <span className="form-label">视觉定位模型覆盖（可选）</span>
+                      <Select className="form-input" value={visionModelValue(view.config.visionModel)} disabled={visual}
+                        aria-label="视觉定位模型"
+                        onChange={event => void patch({ visionModel: visionModelTarget(event.target.value, candidates) })}>
+                        <Select.Option value="">自动（优先当前会话模型或辅助模型）</Select.Option>
+                        {candidates.map((item, index) => {
+                          const target = item.target as { providerId: string; modelId: string; connectionId?: string };
+                          return (
+                            <Select.Option key={`${target.providerId}/${target.modelId}/${target.connectionId ?? ""}/${index}`}
+                              value={visionModelValue(target)}>
+                              {formatVisionModelOption(item)}
+                            </Select.Option>
+                          );
+                        })}
+                      </Select>
+                      <span className="preference-help">
+                        仅用于给出界面控件定位建议，不拥有执行权限。系统不会预先假定所选模型支持图片输入，请确认所选模型具备视觉能力；更换覆盖模型后，下方视觉定位服务授权会自动重置为需重新确认。当前：{visionModelLabel(view.config.visionModel, candidates)}
+                      </span>
+                    </label>
+                  </div>
+                  <div className="computer-use-toggle-list">
+                    {COMPUTER_USE_VISION_TOGGLES.map(item => (
+                      <div key={item.key} className="computer-use-toggle-row">
+                        <div className="computer-use-toggle-main">
+                          <span className="computer-use-toggle-title">{item.title}</span>
+                          <span className="computer-use-toggle-desc">{item.description}</span>
+                        </div>
+                        <Switch
+                          checked={Boolean(view.config[item.key])}
+                          disabled={visual}
+                          label={item.title}
+                          onClick={() => void patch({ [item.key]: !view.config[item.key] } as ComputerUseConfigPatchInput)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              </div>
+
+              {/* 分组三：高级诊断（内部策略、工具注册列表、helper 信息、macOS 签名与自检） */}
               <details className="computer-use-collapsible computer-use-diagnostics">
                 <summary>
                   <span>
                     <strong>高级诊断</strong>
-                    <small>阶段代号、工具注册、底层组件与自检</small>
+                    <small>调度策略、工具注册、底层组件与自检</small>
                   </span>
                 </summary>
                 <div className="computer-use-diag-body">
                   <div className="computer-use-diag-meta">
-                    <span>技术阶段：{activeStage?.technicalCode ?? view.config.stage.toUpperCase()}</span>
+                    <span>
+                      调度策略：{view.config.stagePolicy === "legacy" ? `兼容回退（${view.config.stage.toUpperCase()}）` : "统一自适应"}
+                      {view.config.migratedFromStage ? ` · 已从旧版 ${view.config.migratedFromStage.toUpperCase()} 平滑迁移` : ""}
+                    </span>
                     {view.host && (
                       <span className="computer-use-helper">
                         helper {view.host.helperVersion ?? "—"} · 协议 {view.host.protocolVersion ?? "—"} · {view.host.arch ?? "—"}

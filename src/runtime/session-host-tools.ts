@@ -22,7 +22,7 @@ import {
 import type { BrowserManager } from './browser-manager.ts';
 import type { DesktopControlManager, DesktopScope } from '../integrations/computer-use/manager.ts';
 import { isDesktopError } from '../integrations/computer-use/errors.ts';
-import { desktopToolSpecs } from '../tools/desktop-tools.ts';
+import { desktopToolSpecs, buildDesktopExecutionTrace } from '../tools/desktop-tools.ts';
 import type { DesktopToolSpec } from '../tools/desktop-tools.ts';
 import type { ComputerUseToolName } from '../../common/computer-use.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
@@ -106,6 +106,15 @@ export class SessionHostTools {
   private readonly gate: PermissionGate;
   private readonly publish: Publish;
   private readonly botProductivity?: BotProductivityController;
+  /** 外部 Agent 轮次的桌面遥测事件回传钩子（由 SessionRouter/ExternalMeter 订阅，保持与内置一致的统计口径）。 */
+  private readonly onDesktopTelemetry?: (event: {
+    sessionId: string;
+    turnId: string;
+    actions?: number;
+    screenshots?: number;
+    approvals?: number;
+    handoffMs?: number;
+  }) => void;
   /** 同轮次被拒操作登记处；与主 Agent、Worker 的审批共用同一份拒绝事实。 */
   private readonly denials?: OperationDenials;
   /** 记录 Host Bridge 转发的共享 MCP 真实元数据（精确名、扁平化名、12 位哈希三索引）。 */
@@ -127,6 +136,7 @@ export class SessionHostTools {
     platform?: NodeJS.Platform;
     desktop?: DesktopControlManager;
     botProductivity?: BotProductivityController;
+    onDesktopTelemetry?: SessionHostTools['onDesktopTelemetry'];
   }) {
     this.store = options.store;
     this.writer = options.writer;
@@ -141,6 +151,7 @@ export class SessionHostTools {
     this.denials = options.denials;
     this.desktop = options.desktop;
     this.botProductivity = options.botProductivity;
+    this.onDesktopTelemetry = options.onDesktopTelemetry;
   }
 
   /**
@@ -292,13 +303,33 @@ export class SessionHostTools {
     context: HostToolContext & { stillActive?: () => boolean },
   ): SessionHostTool {
     const desktop = this.desktop!;
+    const notify = (patch: { actions?: number; screenshots?: number; approvals?: number; handoffMs?: number }) => {
+      this.onDesktopTelemetry?.({ sessionId: context.sessionId, turnId: context.turnId, ...patch });
+    };
+    const timing: DesktopScope['timing'] = {
+      onPending: () => {
+        notify({ approvals: 1 });
+        return () => {};
+      },
+      onValidation: () => () => {},
+      onHandoff: () => {
+        const startedAt = performance.now();
+        return () => notify({ handoffMs: Math.round(performance.now() - startedAt) });
+      },
+      onAction: () => notify({ actions: 1 }),
+      onScreenshot: () => notify({ screenshots: 1 }),
+    };
     const scope: DesktopScope = {
       sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
       applicant: 'user_turn', channel: 'external', active: () => context.stillActive?.() ?? !context.signal.aborted,
+      timing,
     };
     const tool = hostTool(name, spec.description, spec.schema, async input => {
       const started = Date.now();
-      const record = (ok: boolean, status: string) => {
+      const record = (ok: boolean, status: string, result?: unknown, error?: unknown) => {
+        const computerUse = buildDesktopExecutionTrace(
+          name, input, result, error, desktop.publicState(context.sessionId).binding?.mode,
+        );
         const event = {
           sessionId: context.sessionId, turnId: context.turnId,
           callId: 'creaone-computer-use:' + randomUUID(), toolName: 'creaone_computer_use_trace',
@@ -306,6 +337,7 @@ export class SessionHostTools {
             source: 'computer_use' as const, serverId: 'creaone-computer-use',
             serverName: 'CreaOne 电脑操作', toolName: name,
           },
+          execution: { backend: 'desktop' as const, computerUse },
           ok, summary: status ? name + ' · ' + status : name, output: null, durationMs: Date.now() - started,
         };
         // 来源由实际收到调用的宿主记录；不复制窗口内容、输入正文、选项内容、坐标或截图。
@@ -322,10 +354,10 @@ export class SessionHostTools {
         }
         const result = await spec.run(input, scope);
         const { ok, status } = desktopReceiptStatus(name, result);
-        record(ok, status);
+        record(ok, status, result);
         return result;
       } catch (error) {
-        record(false, hostToolErrorStatus(error, context.signal));
+        record(false, hostToolErrorStatus(error, context.signal), undefined, error);
         throw error;
       }
     });
@@ -579,7 +611,7 @@ export class SessionHostTools {
     // 电脑操作默认关闭；未启用、只读受限轮次或守护 Bot 均不向外部 Agent 注册 desktop_* 工具。
     if (context.depth === 0 && !readOnly && !isBotTurn && this.desktop?.toolsAvailable()) {
       const specs = desktopToolSpecs(this.desktop);
-      for (const name of this.desktop.registeredTools()) {
+      for (const name of this.desktop.registeredTools(context.sessionId)) {
         this.hostToolMeta.set(name, {
           source: 'computer_use', serverId: 'creaone-computer-use',
           serverName: 'CreaOne 电脑操作', toolName: name,

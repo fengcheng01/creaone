@@ -15,6 +15,8 @@ export interface ModelConnectionMetadata {
   routingKind?: 'model' | 'auto' | 'group';
   routingCapacityConfidence?: RoutingCapacityConfidence;
   routingMemberCount?: number;
+  /** /models 接口直接声明的图片输入/视觉支持情况。 */
+  supportsVision?: boolean;
 }
 
 export interface OfficialModelSpec {
@@ -23,6 +25,8 @@ export interface OfficialModelSpec {
   totalContextWindow?: number;
   maxInputTokens?: number;
   maxOutputTokens?: number;
+  /** 官方文档明确标注是否支持图片输入。 */
+  supportsVision?: boolean;
   sourceUrl: string;
   verifiedAt: string;
 }
@@ -57,42 +61,42 @@ type OfficialSpecSeed = Omit<OfficialModelSpec, 'id' | 'verifiedAt'> & { ids: re
 const modelSpecSeeds: readonly OfficialSpecSeed[] = [
   {
     ids: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
-    provider: 'OpenAI', totalContextWindow: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000,
+    provider: 'OpenAI', totalContextWindow: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000, supportsVision: true,
     sourceUrl: 'https://developers.openai.com/api/docs/models.md',
   },
   {
     ids: ['gpt-5.4'],
-    provider: 'OpenAI', totalContextWindow: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000,
+    provider: 'OpenAI', totalContextWindow: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000, supportsVision: true,
     sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-5.4.md',
   },
   {
     ids: ['gpt-5.4-mini'],
-    provider: 'OpenAI', totalContextWindow: 400_000, maxInputTokens: 272_000, maxOutputTokens: 128_000,
+    provider: 'OpenAI', totalContextWindow: 400_000, maxInputTokens: 272_000, maxOutputTokens: 128_000, supportsVision: true,
     sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-5.4-mini.md',
   },
   {
     ids: ['gpt-5.2'],
-    provider: 'OpenAI', totalContextWindow: 400_000, maxInputTokens: 272_000, maxOutputTokens: 128_000,
+    provider: 'OpenAI', totalContextWindow: 400_000, maxInputTokens: 272_000, maxOutputTokens: 128_000, supportsVision: true,
     sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-5.2.md',
   },
   {
     ids: ['gpt-4.1', 'gpt-4.1-mini'],
-    provider: 'OpenAI', totalContextWindow: 1_047_576, maxOutputTokens: 32_768,
+    provider: 'OpenAI', totalContextWindow: 1_047_576, maxOutputTokens: 32_768, supportsVision: true,
     sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-4.1.md',
   },
   {
     ids: ['gpt-4o', 'gpt-4o-mini'],
-    provider: 'OpenAI', totalContextWindow: 128_000, maxOutputTokens: 16_384,
+    provider: 'OpenAI', totalContextWindow: 128_000, maxOutputTokens: 16_384, supportsVision: true,
     sourceUrl: 'https://developers.openai.com/api/docs/models/gpt-4o.md',
   },
   {
     ids: ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2'],
-    provider: 'Anthropic', totalContextWindow: 1_000_000, maxOutputTokens: 128_000,
+    provider: 'Anthropic', totalContextWindow: 1_000_000, maxOutputTokens: 128_000, supportsVision: true,
     sourceUrl: 'https://platform.claude.com/docs/en/models/overview',
   },
   {
     ids: ['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-5'],
-    provider: 'Anthropic', totalContextWindow: 200_000, maxOutputTokens: 64_000,
+    provider: 'Anthropic', totalContextWindow: 200_000, maxOutputTokens: 64_000, supportsVision: true,
     sourceUrl: 'https://platform.claude.com/docs/en/about-claude/models/overview',
   },
   {
@@ -122,7 +126,7 @@ const modelSpecSeeds: readonly OfficialSpecSeed[] = [
   },
   {
     ids: ['deepseek-flash', 'deepseek-v4-pro'],
-    provider: 'DeepSeek', totalContextWindow: 1_048_576, maxOutputTokens: 393_216,
+    provider: 'DeepSeek', totalContextWindow: 1_048_576, maxOutputTokens: 393_216, supportsVision: false,
     sourceUrl: 'https://api-docs.deepseek.com/api/list-models.md',
   },
   {
@@ -168,6 +172,11 @@ const officialSpecCandidates: OfficialModelSpec[] = modelSpecSeeds.flatMap(seed 
     ...(seed.totalContextWindow !== undefined ? { totalContextWindow: seed.totalContextWindow } : {}),
     ...(seed.maxInputTokens !== undefined ? { maxInputTokens: seed.maxInputTokens } : {}),
     ...(seed.maxOutputTokens !== undefined ? { maxOutputTokens: seed.maxOutputTokens } : {}),
+    ...(seed.supportsVision !== undefined ? { supportsVision: seed.supportsVision } : (
+      id === 'claude-3-5-sonnet-latest' ? { supportsVision: true }
+        : id === 'claude-3-5-haiku-latest' ? { supportsVision: false }
+          : {}
+    )),
     sourceUrl: seed.sourceUrl,
     verifiedAt: OFFICIAL_MODEL_SPECS_VERIFIED_AT,
   } satisfies OfficialModelSpec)));
@@ -325,12 +334,14 @@ export function parseDiscoveredModelMetadata(value: unknown): ModelConnectionMet
   const sanitizedTheoretical = theoreticalMaxContextWindow !== undefined && sanitizedTotal !== undefined &&
       theoreticalMaxContextWindow < sanitizedTotal
     ? undefined : theoreticalMaxContextWindow;
+  const supportsVision = parseDiscoveredVisionSupport(raw, containers);
   const metadata: ModelConnectionMetadata = {
     ...(sanitizedTotal !== undefined ? { totalContextWindow: sanitizedTotal } : {}),
     ...(sanitizedInput !== undefined ? { maxInputTokens: sanitizedInput } : {}),
     ...(sanitizedOutput !== undefined ? { maxOutputTokens: sanitizedOutput } : {}),
     ...(sanitizedTheoretical !== undefined ? { theoreticalMaxContextWindow: sanitizedTheoretical } : {}),
     ...(routingKind ? { routingKind } : {}),
+    ...(supportsVision !== undefined ? { supportsVision } : {}),
   };
   if (routingKind !== 'model' && routingKind !== undefined) {
     const members = routingMembers(raw);
@@ -509,4 +520,82 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
     FALLBACK_CONTEXT_WINDOW, 'fallback', '规格未知 · 临时预算 128K', 'total', metadata, official, true,
     defaultMaxOutputTokens,
   );
+}
+
+/** 从 /models 返回的常见字段中解析视觉/图片输入支持度；无法明确判断时返回 undefined。 */
+function parseDiscoveredVisionSupport(
+  raw: Record<string, unknown>,
+  containers: readonly Record<string, unknown>[],
+): boolean | undefined {
+  for (const container of containers) {
+    for (const key of ['supports_vision', 'supportsVision', 'vision', 'image_input', 'imageInput', 'multimodal']) {
+      const value = container[key];
+      if (typeof value === 'boolean') return value;
+    }
+    const inputModalities = container.input_modalities ?? container.inputModalities;
+    if (Array.isArray(inputModalities)) {
+      const normalized = inputModalities.filter((item): item is string => typeof item === 'string').map(item => item.toLowerCase());
+      if (normalized.length > 0) return normalized.includes('image') || normalized.includes('vision');
+    }
+  }
+  const modalities = objectRecord(raw.modalities);
+  if (modalities && Array.isArray(modalities.input)) {
+    const normalized = modalities.input.filter((item): item is string => typeof item === 'string').map(item => item.toLowerCase());
+    if (normalized.length > 0) return normalized.includes('image') || normalized.includes('vision');
+  }
+  const architecture = objectRecord(raw.architecture);
+  if (architecture && typeof architecture.modality === 'string' && architecture.modality.includes('->')) {
+    const inputPart = architecture.modality.split('->')[0].toLowerCase();
+    return inputPart.includes('image') || inputPart.includes('vision');
+  }
+  return undefined;
+}
+
+const KNOWN_VISION_MODEL_PATTERN = /(?:^|[/:-])(?:gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3-5-sonnet|claude-3-7|claude-(?:opus|sonnet|haiku|fable)-(?:4|5)|gemini-(?:1\.5|2|3)|qwen[^/]*vl|qvq|glm-4[^/]*v|internvl|llava|pixtral|llama-3\.2-[^/]*vision|llama-4)/iu;
+const KNOWN_TEXT_ONLY_MODEL_PATTERN = /(?:^|[/:-])(?:deepseek-(?:chat|reasoner|r1|v3|v4-pro|flash|coder)|qwen[^/]*coder|codestral|o1-mini|o3-mini|claude-3-5-haiku)/iu;
+
+export interface VisionSupportResolution {
+  support: 'supported' | 'unsupported' | 'unknown';
+  source: 'runtime' | 'discovered' | 'official' | 'heuristic' | 'unknown';
+  detail: string;
+}
+
+/**
+ * 统一解析模型是否支持图片输入：
+ * 优先级为 运行时实测 > /models 接口声明 > 官方规格库 > 保守型号族规则 > unknown。
+ * 不确定时保持 unknown，绝不把未知模型误报为已支持。
+ */
+export function resolveModelVisionSupport(input: {
+  modelId: string;
+  discovered?: ModelConnectionMetadata;
+  provider?: { name?: string; baseUrl?: string };
+  runtimeVerified?: boolean;
+}): VisionSupportResolution {
+  if (input.runtimeVerified === true) {
+    return { support: 'supported', source: 'runtime', detail: '运行时已验证支持图片输入' };
+  }
+  if (input.runtimeVerified === false) {
+    return { support: 'unsupported', source: 'runtime', detail: '供应商返回不支持图片输入' };
+  }
+  if (input.discovered?.supportsVision === true) {
+    return { support: 'supported', source: 'discovered', detail: '接口声明支持图片输入（/models）' };
+  }
+  if (input.discovered?.supportsVision === false) {
+    return { support: 'unsupported', source: 'discovered', detail: '接口声明仅支持文本输入（/models）' };
+  }
+  const normalizedId = (input.modelId ?? '').trim().toLowerCase();
+  const official = normalizedId ? officialSpecFor(normalizedId, input.provider) : undefined;
+  if (official?.supportsVision === true) {
+    return { support: 'supported', source: 'official', detail: `官方规格支持图片输入：${official.provider}` };
+  }
+  if (official?.supportsVision === false) {
+    return { support: 'unsupported', source: 'official', detail: `官方规格不支持图片输入：${official.provider}` };
+  }
+  if (normalizedId && KNOWN_VISION_MODEL_PATTERN.test(normalizedId)) {
+    return { support: 'supported', source: 'heuristic', detail: '按型号族推断支持图片输入' };
+  }
+  if (normalizedId && KNOWN_TEXT_ONLY_MODEL_PATTERN.test(normalizedId)) {
+    return { support: 'unsupported', source: 'heuristic', detail: '按型号族推断仅支持文本输入' };
+  }
+  return { support: 'unknown', source: 'unknown', detail: '暂无法确认该模型是否支持图片输入' };
 }
