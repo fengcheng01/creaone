@@ -2083,6 +2083,9 @@ export interface Session {
   botSessionKind?: BotSessionKind;
   botEnabled?: boolean;
   botName?: string;
+  botAvatar?: string;
+  botPurpose?: string;
+  botKind?: 'project' | 'personal';
   botPermissionCap?: 'read_only' | 'standard';
 }
 
@@ -3580,6 +3583,8 @@ export interface StreamEvents {
   harnesses_updated: { at: string; harnessIds: HarnessId[] };
   /** 项目守护 Bot / 任务卡 / 定时计划 / 执行记录的轻量变更通知，前端按选中项局部刷新。 */
   project_control_updated: import('./project-control.ts').ProjectControlUpdatedPayload;
+  /** 圆桌讨论成员的逐字流式增量事件，复用现有全局 SSE 通道实时展示。 */
+  roundtable_turn_delta: import('./bot-roundtable.ts').RoundtableTurnDeltaPayload;
   heartbeat: { ts: number; replayGap?: boolean };
 }
 

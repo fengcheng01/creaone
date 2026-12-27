@@ -303,7 +303,13 @@ function hasFlagValue(args: string[], names: string[], value: string) {
 }
 
 /** 隔离会导致重复系统通知的插件、扩展与 hooks；CreaOne 仍从协议事件统一发送提醒。 */
-export function acpRuntimeArgs(config: Pick<AcpConfig, 'presetId' | 'args'>, depth: number, isolatedGeminiDir?: string): string[] {
+export function acpRuntimeArgs(
+  config: Pick<AcpConfig, 'presetId' | 'args'>,
+  depth: number,
+  isolatedGeminiDir?: string,
+  readOnly = false,
+  forceIsolate = false,
+): string[] {
   const extra: string[] = [];
   if (config.presetId === 'omp' && !hasFlag(config.args, '--no-extensions', '-ne')) {
     extra.push('--no-extensions');
@@ -321,7 +327,10 @@ export function acpRuntimeArgs(config: Pick<AcpConfig, 'presetId' | 'args'>, dep
         (arg === '--include-default-customizations' && config.args[index + 1] === 'false'))) {
     extra.push('--include-default-customizations=false');
   }
-  if (config.presetId === 'antigravity' && depth > 0 && isolatedGeminiDir &&
+  if (config.presetId === 'antigravity' && readOnly && !hasFlag(config.args, '--sandbox')) {
+    extra.push('--sandbox');
+  }
+  if (config.presetId === 'antigravity' && (depth > 0 || forceIsolate) && isolatedGeminiDir &&
       !hasFlag(config.args, '--gemini-dir', '--gemini_dir')) {
     extra.push('--gemini-dir', isolatedGeminiDir);
   }
@@ -555,8 +564,11 @@ export class AcpAdapter implements HarnessAdapter {
     this.omp = isOmpCommand(config.command);
     this.mimo = config.presetId === 'mimo-code';
     // 写入约束只取决于启动命令与参数，不等探测：重启后尚未探测时也不能把 OMP 派成写入型 Worker。
+    const antigravityReadOnly = config.presetId === 'antigravity'
+      && !hasFlag(config.args, '--dangerously-skip-permissions');
     this.capabilities = {
       ...this.capabilities,
+      ...(antigravityReadOnly ? { enforcedReadOnly: true } : {}),
       ...(ompLaunchPolicy(config.command, config.args) === 'bypasses_approval' ? { writesBypassApproval: true } : {}),
       ...(this.omp ? { supportsWriteWorker: false } : {}),
     };
@@ -626,10 +638,13 @@ export class AcpAdapter implements HarnessAdapter {
     const canLoad = agent.loadSession === true;
     const canResume = Boolean(sessionCaps.resume);
     const canClose = Boolean(sessionCaps.close);
+    const antigravityReadOnly = this.config.presetId === 'antigravity'
+      && !hasFlag(this.config.args, '--dangerously-skip-permissions');
     const capabilities = {
       ...externalCapabilities, supportsResume: canLoad || canResume,
       canInjectMcp: object(agent.mcpCapabilities).http === true,
       supportsOfficeAndBrowser: object(agent.mcpCapabilities).http === true,
+      ...(antigravityReadOnly ? { enforcedReadOnly: true } : {}),
       ...(ompLaunchPolicy(this.config.command, this.config.args) === 'bypasses_approval' ? { writesBypassApproval: true } : {}),
       // 受限预设不是沙箱：与启动参数无关，OMP 一律不承担写入型 Worker。
       ...(this.omp ? { supportsWriteWorker: false } : {}),
@@ -946,7 +961,7 @@ export class AcpAdapter implements HarnessAdapter {
       }
     }
     const workerAssessmentRoot = request.worker?.worktreeRoot ??
-      (request.worker?.mode === 'read_only' ? request.cwd : undefined);
+      (request.permissionCap === 'read_only' || request.worker?.mode === 'read_only' ? request.cwd : undefined);
     const { approval, hardDeny } = toolDetails(tool, request.cwd, workerAssessmentRoot);
     const options = records(params.options);
     const once = (kind: 'allow_once' | 'reject_once') => options.find(option => option.kind === kind && string(option.optionId));
@@ -967,18 +982,19 @@ export class AcpAdapter implements HarnessAdapter {
       payloadHash: hashToolPayload(tool),
     });
     const isReadOnlyWorker = (request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only';
-    const cwdOutsideForReadOnly = Boolean(isReadOnlyWorker && approval.cwd && (() => {
+    const isReadOnly = request.permissionCap === 'read_only' || isReadOnlyWorker;
+    const cwdOutsideForReadOnly = Boolean(isReadOnly && approval.cwd && (() => {
       const workspaceReal = safeRealPath(resolve(request.cwd)) ?? resolve(request.cwd);
       const toolReal = safeRealPath(resolve(workspaceReal, expandHostPath(approval.cwd)));
       return !toolReal || !within(workspaceReal, toolReal);
     })());
     if (hardDeny) {
       approved = false;
-    } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
+    } else if (!isReadOnly && localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
       approval.toolName !== 'run_shell' && !approval.writePaths && !requestedSandboxPermission) {
       approved = true;
-    } else if (allow && !(isReadOnlyWorker &&
-      (approval.riskLevel !== 'L1' || Boolean(approval.writePaths?.length) ||
+    } else if (allow && !(isReadOnly &&
+      (approval.riskLevel !== 'L1' || approval.kind === 'mcp' || Boolean(approval.writePaths?.length) ||
         approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace) ||
         cwdOutsideForReadOnly || Boolean(requestedSandboxPermission)))) {
       // 同一 callId 且关键审批参数完全一致时合并重复审批（例如 DSH 提权写入的二次回调），绝不跨 callId 复用。
@@ -1007,9 +1023,10 @@ export class AcpAdapter implements HarnessAdapter {
     const approvedCalls = new Map<string, string>();
     const depth = request.depth ?? 0;
     const workerAssessmentRoot = request.worker?.worktreeRoot ??
-      (request.worker?.mode === 'read_only' ? request.cwd : undefined);
+      (request.permissionCap === 'read_only' || request.worker?.mode === 'read_only' ? request.cwd : undefined);
     let ompOverlay: string | undefined;
     let isolatedGeminiDir: string | undefined;
+    let ownsIsolatedGeminiDir = false;
     let openCodeRuntime: ReturnType<typeof prepareOpenCodeNotificationIsolation> | undefined;
     let geminiRuntime: ReturnType<typeof prepareGeminiNotificationIsolation> | undefined;
     let sharedRuntime: AcpSharedModelRuntime | undefined;
@@ -1079,7 +1096,8 @@ export class AcpAdapter implements HarnessAdapter {
     let rpc: JsonRpcStdio | undefined;
     let offeredServers: HarnessTurnRequest['mcpServers'];
     const setupSession = (canInjectMcp: boolean) => {
-      const servers = !request.worker && request.depth === 0 && canInjectMcp
+      const servers = !request.worker && !request.disableOrchestration && request.permissionCap !== 'read_only'
+        && request.depth === 0 && canInjectMcp
         ? offeredServers ??= request.mcpServers ?? request.enableMcp?.() ?? {} : {};
       localMcp = Object.hasOwn(servers, ORCHESTRATOR_MCP_NAME);
       const mcpServers = Object.entries(servers).map(([name, server]) => ({
@@ -1089,8 +1107,13 @@ export class AcpAdapter implements HarnessAdapter {
       return { cwd, mcpServers };
     };
     try {
-      if (this.config.presetId === 'antigravity' && depth > 0 && !hasFlag(this.config.args, '--gemini-dir', '--gemini_dir')) {
-        isolatedGeminiDir = mkdtempSync(join(tmpdir(), 'creaone-agy-worker-'));
+      if (this.config.presetId === 'antigravity' && !hasFlag(this.config.args, '--gemini-dir', '--gemini_dir')) {
+        if (request.isolatedStateDir) {
+          isolatedGeminiDir = request.isolatedStateDir;
+        } else if (depth > 0) {
+          isolatedGeminiDir = mkdtempSync(join(tmpdir(), 'creaone-agy-worker-'));
+          ownsIsolatedGeminiDir = true;
+        }
       }
       const baseEnv = environment(this.config.readEnv?.() ?? {});
       const route = request.modelRoute;
@@ -1152,7 +1175,12 @@ export class AcpAdapter implements HarnessAdapter {
         runtimeEnv ??= baseEnv;
         runtimeEnv.PI_CONFIG_FILES = [runtimeEnv.PI_CONFIG_FILES, overlay].filter(Boolean).join(delimiter);
       }
-      const extraArgs = [...acpRuntimeArgs(this.config, depth, isolatedGeminiDir), ...sharedExtraArgs];
+      const isReadOnlyTurn = request.permissionCap === 'read_only'
+        || ((request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only');
+      const extraArgs = [
+        ...acpRuntimeArgs(this.config, depth, isolatedGeminiDir, isReadOnlyTurn, Boolean(request.isolatedStateDir)),
+        ...sharedExtraArgs,
+      ];
       rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
       let init: Awaited<ReturnType<AcpAdapter['initialize']>>;
       try {
@@ -1217,6 +1245,18 @@ export class AcpAdapter implements HarnessAdapter {
         if (externalSessionId) trackedCallbacks.resumeFallback?.();
       }
       trackedCallbacks.bind(sessionId);
+      if (this.config.presetId === 'antigravity' && isReadOnlyTurn) {
+        // Antigravity 在默认模式下可能自动批准工作区编辑；只读轮次必须强制切入原生 plan 模式 + --sandbox。
+        const modes = object(session.modes);
+        const availableModes = records(modes.availableModes);
+        const planMode = availableModes.find(item => string(item.id) === 'plan');
+        if (!planMode) {
+          throw new ApiError(40301, 'Antigravity 未提供 plan 只读模式，已阻止在只读保护下执行');
+        }
+        if (string(modes.currentModeId) !== 'plan') {
+          await rpc.request('session/set_mode', { sessionId, modeId: 'plan' }, signal, sessionCreateTimeout);
+        }
+      }
       if (route && expectedSharedAcpModelId) {
         const { selection, currentModelId, values } = acpSessionModelValues(session);
         const normalize = (value: string) => value.replaceAll('\\', '/');
@@ -1378,7 +1418,7 @@ export class AcpAdapter implements HarnessAdapter {
         if (rpc) await this.disconnect(rpc);
       } finally {
         if (ompOverlay) await removePathWhenReleased(ompOverlay).catch(() => {});
-        if (isolatedGeminiDir) {
+        if (isolatedGeminiDir && ownsIsolatedGeminiDir) {
           await removePathWhenReleased(isolatedGeminiDir);
         }
         await openCodeRuntime?.dispose();

@@ -599,7 +599,15 @@ export class SessionRouter {
   }
 
   start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
-    expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string; queuedAt?: string }) {
+    expectedRoute?: string, execution?: {
+      executionRunId?: string;
+      queueItemId?: string;
+      queuedAt?: string;
+      forceReadOnly?: boolean;
+      disableOrchestration?: boolean;
+      isolatedStateDir?: string;
+      systemAppendExtra?: string;
+    }) {
     const queuedAtMs = execution?.queuedAt ? Date.parse(execution.queuedAt) : NaN;
     const queueWaitMs = Number.isFinite(queuedAtMs) ? Math.max(0, Date.now() - queuedAtMs) : undefined;
     const executionStartedAt = performance.now();
@@ -696,7 +704,7 @@ export class SessionRouter {
     for (const run of guardRuns) {
       if (run.botId) guardBotIds.add(run.botId);
     }
-    let isReadOnly = botContext?.permissionCap === 'read_only';
+    let isReadOnly = botContext?.permissionCap === 'read_only' || execution?.forceReadOnly === true;
     for (const run of guardRuns) {
       if (run.trigger === 'scheduled') isReadOnly = true;
       try {
@@ -709,7 +717,7 @@ export class SessionRouter {
     // 多个约束来源（会话绑定 Bot / 执行 Run 归属 Bot）取最严交集：授权池取交、并发取下界、任一方 single 即 single。
     let botAllowed: string[] | undefined;
     let botMaxConcurrency: number | undefined;
-    let botForceSingle = false;
+    let botForceSingle = execution?.disableOrchestration === true;
     let primaryBotMode: 'auto' | 'single' | 'parallel' | undefined;
     const primaryBotId = exactRun?.botId ?? botContext?.botId;
     for (const guardBotId of guardBotIds) {
@@ -939,8 +947,8 @@ export class SessionRouter {
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap)
+      !execution?.disableOrchestration && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra)
       : { text: undefined, unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
@@ -1116,6 +1124,9 @@ export class SessionRouter {
       ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
       permissionMode: input.permissionMode ?? session.permissionMode,
       ...(permissionCap ? { permissionCap } : {}),
+      ...(execution?.isolatedStateDir ? { isolatedStateDir: execution.isolatedStateDir } : {}),
+      ...(execution?.disableOrchestration ? { disableOrchestration: true } : {}),
+      ...(!external && execution?.systemAppendExtra ? { systemAppend: execution.systemAppendExtra } : {}),
       ...(effectiveBotId ? { botId: effectiveBotId } : {}),
       ...(rootPath ? { frozenRoot: rootPath } : {}),
       ...(replyTo ? { replyTo } : {}),
@@ -1164,7 +1175,7 @@ export class SessionRouter {
       ...(botAllowed !== undefined ? { allowedHarnesses: botAllowed } : {}) };
     // 主 Agent 的协同指引：单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     const autonomyPrompt = autonomy.guidance + '\n' + (autonomy.mode === 'single' ? singleAgentInstructions : hostToolInstructions);
-    const orchestration = this.orchestrator && adapter.capabilities?.canBeMaster
+    const orchestration = !execution?.disableOrchestration && this.orchestrator && adapter.capabilities?.canBeMaster
       ? { engine: this.orchestrator, context, guidance: autonomyPrompt } : undefined;
     const synchronize = (externalSessionId: string, syncedSeq?: number) => this.store.saveHarnessBinding(id, target, {
       externalSessionId, lastSyncedSeq: syncedSeq ?? this.store.latestEventSeq(id),
@@ -1280,7 +1291,8 @@ export class SessionRouter {
       if (effectiveBotId) {
         budgetReservation = this.botBudget.reserve(effectiveBotId, { sessionId: id, turnId });
       }
-      releaseWorkspace = workspaceKey
+      // 严格只读会话（已过 enforcedReadOnly 门禁）不会写入工作空间，不占用排他写锁，以支持圆桌多成员并行只读分析。
+      releaseWorkspace = workspaceKey && permissionCap !== 'read_only'
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
       if (importedSource) {
         releaseExternalTurn = this.externalSessionContinuity?.beginTurn(id);
@@ -1447,7 +1459,7 @@ export class SessionRouter {
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string,
-    permissionCap?: 'read_only'):
+    permissionCap?: 'read_only', extraSystemAppend?: string):
     {
       text: string | undefined;
       unavailable: SkillUnavailableNotice[];
@@ -1477,8 +1489,9 @@ export class SessionRouter {
       depth === 0 && (session.preferWorkBrowser
         ? workBrowserPreference(true)
         : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
-      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
+      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId, permissionCap),
       memoryContext,
+      extraSystemAppend,
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
@@ -1767,7 +1780,7 @@ export class SessionRouter {
       }
       signal.throwIfAborted();
       const mcp = this.orchestratorMcp;
-      if (request.depth === 0 && adapter.capabilities?.canBeMaster && mcp) {
+      if (request.depth === 0 && !request.disableOrchestration && adapter.capabilities?.canBeMaster && mcp) {
         const { autonomy, autonomyPrompt: guidance } = options;
         const enableMcp = () => {
           token = mcp.issueSessionToken({
@@ -2124,6 +2137,12 @@ export class SessionRouter {
   /** 指定轮次是否仍有后台 Worker 在运行或排队；不带轮次时看整个会话。 */
   hasBackgroundTasks(id: string, turnId?: string) {
     return this.orchestrator?.hasActiveTasks(id, turnId) ?? false;
+  }
+
+  /** 等待指定会话的当前活跃轮次彻底退出并释放租约（用于提前定稿/切换轮次前防原生会话并发冲突）。 */
+  async waitUntilSettled(id: string) {
+    const active = this.active.get(id);
+    if (active) await active.task.catch(() => {});
   }
 
   /**

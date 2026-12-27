@@ -5,7 +5,7 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useEffect, useMemo, useState } from "react";
 import {
-  Check, CirclePause, Copy, CornerUpLeft, LoaderCircle, Quote, RotateCcw
+  Bot, Check, CirclePause, Copy, CornerUpLeft, LoaderCircle, Quote, RotateCcw
 } from "lucide-react";
 import { useHistoryState } from "./HistoryState";
 import { TurnActivity } from "./TurnActivity";
@@ -441,6 +441,8 @@ export const AssistantMessageCard: React.FC<{
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
+  /** Bot 会话归属投影：存在时以自定义 Bot 身份作主作者，引擎与模型放次级信息；普通项目对话保持原样。 */
+  botAuthor?: { id: string; name: string; avatar?: string };
   /** 主 Agent 提前退出后，对指定轮次发起收口汇总；引用保持稳定。 */
   onSummarize?: (turnId: string) => Promise<boolean>;
 }> = memo(function AssistantMessageCard({
@@ -465,6 +467,7 @@ export const AssistantMessageCard: React.FC<{
   onResolveApproval,
   onCancelTask,
   onViewDiff,
+  botAuthor,
   onSummarize
 }) {
   const entry = React.useSyncExternalStore(feed?.subscribe ?? noSubscription,
@@ -506,9 +509,24 @@ export const AssistantMessageCard: React.FC<{
     <div className="msg-row anim-in" data-message-id={entry.id}>
       <div className="msg-assistant">
         <div className="msg-head">
-          <img className="agent-avatar" alt="" src={brandIcon} />
-          <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
-          {entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
+          {botAuthor ? (
+            <>
+              <span className="bot-msg-avatar" aria-hidden="true">
+                {botAuthor.avatar?.trim() ? botAuthor.avatar.trim().slice(0, 2) : <Bot size={13} />}
+              </span>
+              <strong>{botAuthor.name}</strong>
+              <span className="bot-msg-tag">Bot</span>
+              <span className="bot-msg-engine">
+                · {harnessMeta.id === "creaone-native" ? "CreaOne 内置" : harnessMeta.shortLabel}
+              </span>
+            </>
+          ) : (
+            <>
+              <img className="agent-avatar" alt="" src={brandIcon} />
+              <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
+            </>
+          )}
+          {!botAuthor && entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
           {entry.turnId && <UsageBadge turnId={entry.turnId} />}
         </div>

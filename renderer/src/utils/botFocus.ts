@@ -1,9 +1,13 @@
 const BOT_FOCUS_KEY = "creaone:open-bot-target";
+const BOT_FOCUS_TAB_KEY = "creaone:open-bot-tab";
+export type BotFocusTab = "overview" | "chats" | "runs" | "memories" | "config";
 
-/** 记住待定位的 Bot，供尚未挂载的“我的 Bot”页面在首次加载后选中。 */
-export function rememberBotFocus(botId: string) {
+/** 记住待定位的 Bot（及可选详情分区），供尚未挂载的“我的 Bot”页面在首次加载后选中。 */
+export function rememberBotFocus(botId: string, tab?: BotFocusTab) {
   try {
     sessionStorage.setItem(BOT_FOCUS_KEY, botId);
+    if (tab) sessionStorage.setItem(BOT_FOCUS_TAB_KEY, tab);
+    else sessionStorage.removeItem(BOT_FOCUS_TAB_KEY);
   } catch {
     /* 会话存储不可用时仅保留当前页面内的事件跳转。 */
   }
@@ -17,9 +21,22 @@ export function peekBotFocus(): string | null {
   }
 }
 
+export function peekBotFocusTab(): BotFocusTab | null {
+  try {
+    const value = sessionStorage.getItem(BOT_FOCUS_TAB_KEY);
+    if (value === "overview" || value === "chats" || value === "runs" || value === "memories" || value === "config") {
+      return value;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function clearBotFocus() {
   try {
     sessionStorage.removeItem(BOT_FOCUS_KEY);
+    sessionStorage.removeItem(BOT_FOCUS_TAB_KEY);
   } catch {
     /* 忽略存储不可用。 */
   }

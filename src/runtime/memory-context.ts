@@ -6,22 +6,34 @@ import {
 } from '../../common/memory-budget.ts';
 import { clipContextText } from './context-text.ts';
 
-/** Bot 身份与长期职责提示（上限 2KB）。只作行为指引，不放宽运行时权限上限。 */
+/** Bot 身份与长期职责提示（上限 2KB）。高于底层执行引擎默认自我介绍，只作行为指引，不放宽运行时权限上限。 */
 export function buildBotIdentityContext(
-  store: Pick<Store, 'get'>, _workspaceId: string, botId?: string,
+  store: Pick<Store, 'get'>, workspaceId: string, botId?: string, effectivePermissionCap?: 'read_only',
 ): string {
   if (!botId) return '';
-  const bot = store.get<{ name: string; purpose: string; permissionCap: string }>(
-    `SELECT name, purpose, permission_cap AS permissionCap FROM bot_profiles
+  const bot = store.get<{ name: string; botKind: string; purpose: string; permissionCap: string }>(
+    `SELECT name, bot_kind AS botKind, purpose, permission_cap AS permissionCap FROM bot_profiles
       WHERE id=? AND archived_at IS NULL`, botId,
   );
   if (!bot) return '';
-  const capLabel = bot.permissionCap === 'read_only' ? '只读保护' : '标准审批';
-  const purpose = bot.purpose.trim();
-  const text = purpose
-    ? `当前 Bot 身份：${bot.name}（权限上限：${capLabel}）\n长期职责与边界：${purpose}`
-    : `当前 Bot 身份：${bot.name}（权限上限：${capLabel}）`;
-  return clipContextText(text, 2_048, true);
+  const workspace = store.get<{ name: string }>('SELECT name FROM workspaces WHERE id=?', workspaceId);
+  const effectiveCap = effectivePermissionCap === 'read_only' || bot.permissionCap === 'read_only'
+    ? 'read_only'
+    : 'standard';
+  const capLabel = effectiveCap === 'read_only' ? '只读保护' : '标准审批';
+  const kindLabel = bot.botKind === 'personal' ? '个人助理 Bot' : '项目专家 Bot';
+  const capDesc = effectiveCap === 'read_only'
+    ? '只读保护（仅可在授权范围内分析与阅读，禁止修改文件、提交代码、运行破坏性命令或宣称拥有写入权限）'
+    : '标准审批（受工作空间边界与用户审批约束，不宣称未经授权的操作能力）';
+  const purpose = bot.purpose.trim() || '在授权工作空间内围绕用户需求提供专业分析与协助。';
+  const lines = [
+    `当前 Bot 身份：${bot.name}（权限上限：${capLabel}，类型：CreaOne ${kindLabel}）`,
+    workspace?.name ? `当前授权工作空间：${workspace.name}` : '',
+    `生效权限边界：${capDesc}`,
+    `长期职责与边界：${purpose}`,
+    `回答原则（优先级高于底层执行引擎默认自我介绍）：当用户询问“你是谁”或“可以帮我干什么”时，必须以「${bot.name}」的身份结合上述职责与真实权限边界作答；不要把底层执行引擎（如 Codex、Antigravity、Claude Code）当作你的产品身份，也不得宣称拥有未授权的能力。切换底层引擎后，你的 Bot 身份、职责与独立记忆保持不变。`,
+  ].filter(Boolean).join('\n');
+  return clipContextText(lines, 2_048, true);
 }
 
 function collectMemoryBudgetInput(

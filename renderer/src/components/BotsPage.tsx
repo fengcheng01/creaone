@@ -12,7 +12,9 @@ import type {
 import { nextScheduleDuePreview } from "../utils/schedulePreview";
 import { chooseOption, confirmAction } from "../utils/appDialog";
 import "../styles/project-control.css";
-import { clearBotFocus, peekBotFocus } from "../utils/botFocus";
+import "../styles/bot-roundtable.css";
+import { clearBotFocus, peekBotFocus, peekBotFocusTab, type BotFocusTab } from "../utils/botFocus";
+import { BotRoundtableView } from "./BotRoundtableView";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS, createLiveOpenHandler, isCurrentLiveResponse, memoryBudgetPercent,
   resolveBotSelection, scheduleCatchUpPolicy, scheduleCursorSensitiveChange,
@@ -965,7 +967,8 @@ export function BotsPage() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [editingMemory, setEditingMemory] = useState<BotMemory | null>(null);
   const [collaborationOpen, setCollaborationOpen] = useState(false);
-  const [tab, setTab] = useState<"overview" | "chats" | "runs" | "memories" | "config">("overview");
+  const [section, setSection] = useState<"bots" | "roundtable">("bots");
+  const [tab, setTab] = useState<BotFocusTab>(() => peekBotFocusTab() ?? "overview");
   const [live, setLive] = useState(true);
   const [busy, setBusy] = useState(false);
   const [focusRun, setFocusRun] = useState<ExecutionRun | null>(null);
@@ -1005,8 +1008,15 @@ export function BotsPage() {
 
   useEffect(() => {
     const open = (event: Event) => {
-      const botId = (event as CustomEvent<{ botId?: string }>).detail?.botId;
-      if (botId) { setWorkspaceFilter(""); setSelectedId(botId); clearBotFocus(); }
+      const detail = (event as CustomEvent<{ botId?: string; tab?: BotFocusTab; section?: "bots" | "roundtable" }>).detail;
+      if (detail?.section) setSection(detail.section);
+      if (detail?.botId) {
+        setSection("bots");
+        setWorkspaceFilter("");
+        setSelectedId(detail.botId);
+        if (detail.tab) setTab(detail.tab);
+        clearBotFocus();
+      }
     };
     window.addEventListener("creaone:open-bot", open);
     return () => window.removeEventListener("creaone:open-bot", open);
@@ -1099,7 +1109,16 @@ export function BotsPage() {
     const unsubscribe = apiClient.subscribeSessionStream(null, {
       onOpen: () => { setLive(true); handleOpen(); },
       onReconnect: () => setLive(false),
-      onProjectControlUpdated: () => refresh(),
+      onProjectControlUpdated: payload => {
+        if (payload?.entity === "roundtable") {
+          window.dispatchEvent(new CustomEvent("creaone:project-control-updated", { detail: payload }));
+          return;
+        }
+        refresh();
+      },
+      onRoundtableTurnDelta: payload => {
+        window.dispatchEvent(new CustomEvent("creaone:roundtable-turn-delta", { detail: payload }));
+      },
     });
     return () => {
       unsubscribe();
@@ -1235,15 +1254,30 @@ export function BotsPage() {
   };
 
   return (
-    <section className="bots-page" aria-label="我的 Bot">
+    <section className="bots-page" aria-label={section === "roundtable" ? "圆桌讨论" : "我的 Bot"}>
       <header className="pc-page-head">
         <div>
           <span className="pc-eyebrow">全局</span>
-          <h2>我的 Bot</h2>
-          <p>持久职责、独立会话与记忆；空闲时仅保存元数据，不启动后台进程。</p>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <h2>{section === "roundtable" ? "圆桌讨论" : "我的 Bot"}</h2>
+            <div className="bots-mode-switch" role="tablist" aria-label="Bot 页面视图">
+              <button type="button" role="tab" aria-selected={section === "bots"}
+                onClick={() => setSection("bots")}>我的 Bot</button>
+              <button type="button" role="tab" aria-selected={section === "roundtable"}
+                onClick={() => setSection("roundtable")}>圆桌讨论</button>
+            </div>
+          </div>
+          <p>{section === "roundtable"
+            ? "选择 2–5 个真实引擎 Bot 围绕同一需求开展独立提案、交叉评审与主持定稿，默认只读。"
+            : "持久职责、独立会话与记忆；空闲时仅保存元数据，不启动后台进程。"}</p>
         </div>
-        <button type="button" className="primary" onClick={() => setEditing("new")}><Plus size={15} />新建 Bot</button>
+        {section === "bots" && (
+          <button type="button" className="primary" onClick={() => setEditing("new")}><Plus size={15} />新建 Bot</button>
+        )}
       </header>
+      {section === "roundtable" ? (
+        <BotRoundtableView bots={bots} />
+      ) : (
       <div className="bots-body">
         <aside className="bots-list" aria-label="Bot 列表">
           <div className="bots-list-head">
@@ -1594,6 +1628,7 @@ export function BotsPage() {
           )}
         </div>
       </div>
+      )}
       {editing && <BotEditor bot={editing} onClose={() => setEditing(null)} onSaved={saved => {
         setBots(prev => prev.some(item => item.id === saved.id)
           ? prev.map(item => item.id === saved.id ? saved : item) : [saved, ...prev]);

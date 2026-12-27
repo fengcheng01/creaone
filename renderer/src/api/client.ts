@@ -176,9 +176,14 @@ import type {
 } from "../types/contract";
 import type {
   AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation, BotDelegateInput,
-  BotMemory, BotMemorySuggestion, BotProfile, BotSchedule, BotScheduleDraft,
+  BotMemory, BotMemorySuggestion, BotProfile,
+  BotRoundtableArtifact, BotRoundtableDetail, BotRoundtableRound, BotRoundtableSummary,
+  BotSchedule, BotScheduleDraft,
   BotScheduleDraftRequest, BotScheduleInput, BotTemplate, BotUsageSummary,
-  CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, ExecutionRun, MemoryBudgetSnapshot, ProjectTask, UpdateBotInput,
+  CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, CreateRoundtableInput,
+  ExecutionRun, MemoryBudgetSnapshot, ProjectTask,
+  RoundtableControlInput, RoundtableCreateTaskInput, RoundtableMemberAddInput,
+  RoundtableMemberRemoveInput, RoundtableMessageInput, UpdateBotInput, UpdateRoundtableInput,
 } from "../types/contract";
 import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
 import { SseFrameParser } from "../utils/sseParser.ts";
@@ -455,6 +460,112 @@ class CreaOneApiClient {
   public async runBotScheduleNow(id: string, scheduleId: string): Promise<ExecutionRun> {
     return this.request<ExecutionRun>(
       `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}/run-now`, { method: "POST" },
+    );
+  }
+
+  public async botRoundtables(query: { workspaceId?: string; includeArchived?: boolean } = {}): Promise<BotRoundtableSummary[]> {
+    const params = new URLSearchParams();
+    if (query.workspaceId) params.set("workspaceId", query.workspaceId);
+    if (query.includeArchived) params.set("includeArchived", "1");
+    const suffix = params.toString();
+    return this.request<BotRoundtableSummary[]>(`/bot-roundtables${suffix ? `?${suffix}` : ""}`);
+  }
+
+  public async createBotRoundtable(input: CreateRoundtableInput): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>("/bot-roundtables", {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async botRoundtable(id: string): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}`);
+  }
+
+  public async updateBotRoundtable(id: string, input: UpdateRoundtableInput): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(input),
+    });
+  }
+
+  public async addBotRoundtableMember(id: string, input: RoundtableMemberAddInput): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}/members`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async removeBotRoundtableMember(
+    id: string,
+    botId: string,
+    input: RoundtableMemberRemoveInput = {},
+  ): Promise<BotRoundtableDetail> {
+    const params = new URLSearchParams();
+    if (input.newHostBotId) params.set("newHostBotId", input.newHostBotId);
+    if (input.expectedRevision !== undefined) params.set("expectedRevision", String(input.expectedRevision));
+    const suffix = params.toString();
+    return this.request<BotRoundtableDetail>(
+      `/bot-roundtables/${encodeURIComponent(id)}/members/${encodeURIComponent(botId)}${suffix ? `?${suffix}` : ""}`,
+      { method: "DELETE" },
+    );
+  }
+
+  public async sendBotRoundtableMessage(
+    id: string,
+    input: RoundtableMessageInput,
+  ): Promise<{ roundtable: BotRoundtableDetail; round: BotRoundtableRound }> {
+    return this.request(`/bot-roundtables/${encodeURIComponent(id)}/messages`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async controlBotRoundtable(id: string, input: RoundtableControlInput): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}/control`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async retryBotRoundtableTurn(id: string, turnId: string): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>(
+      `/bot-roundtables/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/retry`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  public async skipBotRoundtableTurn(id: string, turnId: string): Promise<BotRoundtableDetail> {
+    return this.request<BotRoundtableDetail>(
+      `/bot-roundtables/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/skip`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  public async confirmBotRoundtableArtifact(
+    id: string,
+    artifactId: string,
+    confirmed = true,
+  ): Promise<BotRoundtableArtifact> {
+    return this.request<BotRoundtableArtifact>(
+      `/bot-roundtables/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/confirm`,
+      { method: "POST", body: JSON.stringify({ confirmed }) },
+    );
+  }
+
+  public async exportBotRoundtableArtifact(
+    id: string,
+    artifactId: string,
+  ): Promise<{ filename: string; markdown: string }> {
+    return this.request(
+      `/bot-roundtables/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/export`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  public async createTaskFromRoundtableArtifact(
+    id: string,
+    artifactId: string,
+    input: RoundtableCreateTaskInput,
+  ): Promise<{ task: ProjectTask; artifact: BotRoundtableArtifact; deduplicated: boolean }> {
+    return this.request(
+      `/bot-roundtables/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/create-task`,
+      { method: "POST", body: JSON.stringify(input) },
     );
   }
 
@@ -2074,6 +2185,7 @@ class CreaOneApiClient {
       onMcpServersUpdated?: () => void;
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onProjectControlUpdated?: (p: StreamEvents["project_control_updated"]) => void;
+      onRoundtableTurnDelta?: (p: StreamEvents["roundtable_turn_delta"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
@@ -2144,6 +2256,7 @@ class CreaOneApiClient {
     bind("mcp_servers_updated", handlers.onMcpServersUpdated);
     bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("project_control_updated", handlers.onProjectControlUpdated);
+    bind("roundtable_turn_delta", handlers.onRoundtableTurnDelta);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
     bind("task_usage", handlers.onTaskUsage);

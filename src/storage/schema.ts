@@ -621,7 +621,7 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS bot_sessions (
     bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra')),
+    kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra','roundtable')),
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     profile_revision INTEGER NOT NULL,
     created_at TEXT NOT NULL,
@@ -801,6 +801,116 @@ const schema = /* sql */ `
     PRIMARY KEY(session_id, turn_id)
   );
   CREATE INDEX IF NOT EXISTS bot_usage_turns_daily ON bot_usage_turns(bot_id, usage_day);
+
+  -- 跨引擎多 Bot 圆桌讨论（兼容未来共享目标白板演进，不改变既有会话与任务表语义）。
+  CREATE TABLE IF NOT EXISTS bot_roundtables (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'deep' CHECK(mode IN ('deep','light')),
+    planned_rounds INTEGER NOT NULL DEFAULT 2 CHECK(planned_rounds BETWEEN 1 AND 3),
+    host_bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
+    fallback_provider_id TEXT NOT NULL DEFAULT '',
+    fallback_model_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'idle'
+      CHECK(status IN ('idle','proposing','reviewing','synthesizing','paused','stopped','interrupted','budget_exhausted','completed','failed')),
+    archived_at TEXT,
+    max_concurrency INTEGER NOT NULL DEFAULT 3 CHECK(max_concurrency BETWEEN 1 AND 5),
+    member_timeout_ms INTEGER NOT NULL DEFAULT 180000,
+    token_budget INTEGER,
+    synthesis_token_reserve INTEGER NOT NULL DEFAULT 8000,
+    call_budget INTEGER NOT NULL DEFAULT 24,
+    synthesis_call_reserve INTEGER NOT NULL DEFAULT 1,
+    goal_task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+    latest_artifact_id TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_roundtables_ws ON bot_roundtables(workspace_id, archived_at, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS bot_roundtable_members (
+    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
+    role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('host','member')),
+    member_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    isolated_state_dir TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY(roundtable_id, bot_id)
+  );
+  CREATE INDEX IF NOT EXISTS bot_roundtable_members_session ON bot_roundtable_members(member_session_id);
+
+  CREATE TABLE IF NOT EXISTS bot_roundtable_rounds (
+    id TEXT PRIMARY KEY,
+    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
+    round_index INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'full' CHECK(kind IN ('full','mention')),
+    stage TEXT NOT NULL DEFAULT 'proposing'
+      CHECK(stage IN ('proposing','reviewing','synthesizing','paused','completed','stopped','interrupted','budget_exhausted','failed')),
+    paused_from_stage TEXT CHECK(paused_from_stage IN ('proposing','reviewing','synthesizing')),
+    review_pass INTEGER NOT NULL DEFAULT 0,
+    planned_review_passes INTEGER NOT NULL DEFAULT 1,
+    host_bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
+    user_prompt TEXT NOT NULL,
+    target_bot_id TEXT,
+    confirmed_decisions_json TEXT NOT NULL DEFAULT '[]',
+    dispute_digest_json TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(roundtable_id, round_index)
+  );
+
+  CREATE TABLE IF NOT EXISTS bot_roundtable_turns (
+    id TEXT PRIMARY KEY,
+    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
+    round_id TEXT NOT NULL REFERENCES bot_roundtable_rounds(id) ON DELETE CASCADE,
+    bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
+    member_session_id TEXT NOT NULL REFERENCES sessions(id),
+    stage TEXT NOT NULL CHECK(stage IN ('proposing','reviewing','synthesizing','mention')),
+    review_pass INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','timed_out','skipped','cancelled','interrupted')),
+    execution_mode TEXT NOT NULL CHECK(execution_mode IN ('deep_harness','light_consult')),
+    harness_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    external_session_id TEXT,
+    session_turn_id TEXT,
+    content_markdown TEXT NOT NULL DEFAULT '',
+    summary_text TEXT NOT NULL DEFAULT '',
+    error_message TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    finished_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_roundtable_turns_round ON bot_roundtable_turns(round_id, stage, review_pass, created_at);
+
+  CREATE TABLE IF NOT EXISTS bot_roundtable_artifacts (
+    id TEXT PRIMARY KEY,
+    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
+    round_id TEXT NOT NULL REFERENCES bot_roundtable_rounds(id) ON DELETE CASCADE,
+    source_turn_id TEXT NOT NULL REFERENCES bot_roundtable_turns(id),
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    consensus_json TEXT NOT NULL DEFAULT '[]',
+    dissents_json TEXT NOT NULL DEFAULT '[]',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    confirmed_by_user INTEGER NOT NULL DEFAULT 0,
+    linked_task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+    supersedes_id TEXT REFERENCES bot_roundtable_artifacts(id),
+    created_at TEXT NOT NULL,
+    UNIQUE(roundtable_id, version)
+  );
 
   CREATE TABLE IF NOT EXISTS project_task_events (
     id TEXT PRIMARY KEY,
@@ -1055,6 +1165,28 @@ export function migrate(db: DatabaseSync): void {
       origin_session_id: 'TEXT',
       notify_policy: "TEXT NOT NULL DEFAULT 'always'",
     });
+    // 老库平滑升级：扩展 bot_sessions.kind 约束加入 'roundtable'，避免已有库插入圆桌成员会话失败。
+    const botSessionsDef = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='bot_sessions'").get() as { sql?: string } | undefined;
+    if (botSessionsDef?.sql && !botSessionsDef.sql.includes("'roundtable'")) {
+      db.exec(`
+        ALTER TABLE bot_sessions RENAME TO bot_sessions_legacy;
+        CREATE TABLE bot_sessions (
+          bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra','roundtable')),
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+          profile_revision INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(bot_id, session_id)
+        );
+        INSERT INTO bot_sessions(bot_id, session_id, kind, workspace_id, profile_revision, created_at)
+          SELECT bot_id, session_id, kind, workspace_id, profile_revision, created_at FROM bot_sessions_legacy;
+        DROP TABLE bot_sessions_legacy;
+        CREATE UNIQUE INDEX IF NOT EXISTS bot_sessions_one_home ON bot_sessions(bot_id) WHERE kind='home';
+        CREATE INDEX IF NOT EXISTS bot_sessions_session ON bot_sessions(session_id);
+        CREATE INDEX IF NOT EXISTS bot_sessions_workspace ON bot_sessions(workspace_id, bot_id);
+      `);
+    }
     db.exec(`UPDATE bot_schedules SET workspace_id=(
       SELECT workspace_id FROM bot_profiles WHERE bot_profiles.id=bot_schedules.bot_id
     ) WHERE workspace_id IS NULL`);
