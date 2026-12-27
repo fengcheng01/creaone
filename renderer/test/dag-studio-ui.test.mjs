@@ -127,7 +127,7 @@ test("资源库和检查器的展开与收回都有双向过渡，并尊重减�
   assert.match(css, /\.dag-resource-pane\.is-collapsed \.dag-rail \{[\s\S]*width: 64px;[\s\S]*opacity: 1;/);
   assert.match(css, /@media \(max-width: 900px\)[\s\S]*\.dag-inspector,[\s\S]*transition: transform 0\.34s/);
   assert.match(css, /\.dag-studio\.is-inspector-collapsed \.dag-run-inspector \{[^}]*transform: translateX\(calc\(100% \+ 18px\)\);/);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*transition-duration: 0\.001ms !important;/);
+  assert.match(css, /html\[data-reduced-motion="on"\][\s\S]*transition-duration: 0\.001ms !important;/);
 });
 
 test("等待审批使用明确中文状态、琥珀色入口并定位到待审批节点", () => {

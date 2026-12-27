@@ -32,7 +32,7 @@ dialog.message-finder { width: min(500px, calc(100vw - 32px)); }
   border-radius: var(--radius-sm);
   text-align: left;
   overflow-wrap: anywhere;
-  font-size: 13px;
+  font-size: var(--ui-font-md);
   line-height: 1.5;
 }
 .message-results button:hover { background: var(--bg-muted); }
@@ -44,7 +44,7 @@ dialog.message-finder { width: min(500px, calc(100vw - 32px)); }
   align-items: center;
   justify-content: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: var(--ui-font-sm);
   color: var(--text-secondary);
   padding: 6px 12px;
   border-radius: 16px;
@@ -65,6 +65,6 @@ dialog.message-finder { width: min(500px, calc(100vw - 32px)); }
 }
 .history-earlier:hover { color: var(--accent); background: var(--bg-hover); }
 .history-jumps button:is(:hover, :focus-visible) { color: var(--accent); background: var(--bg-muted); }
-@media (prefers-reduced-motion: no-preference) {
+html[data-reduced-motion="off"] {
   .history-jumps button { animation: fadeSlideUp 150ms ease-out; }
 }

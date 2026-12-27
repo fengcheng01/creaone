@@ -847,7 +847,7 @@ export const RightPanel: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-subtle"
-                        style={{ padding: "3px 8px", fontSize: 11 }}
+                        style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                         onClick={() => setDeliveryLogExpanded((v) => !v)}
                       >
                         {deliveryLogExpanded ? "收起失败摘要 ▲" : "展开失败摘要 ▼"}
@@ -868,7 +868,7 @@ export const RightPanel: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-subtle"
-                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                     disabled={!activeSession}
                     onClick={() =>
                       void Promise.all([refreshSnapshots(), refreshCheckpoints(), refreshSessionTasks()])
@@ -879,7 +879,7 @@ export const RightPanel: React.FC = () => {
                 </div>
 
                 {diffTimeline.groups.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.6 }}>
+                  <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)", lineHeight: 1.6 }}>
                     暂无变更。Agent 修改文件后，可在这里对比、采纳或回滚。
                   </div>
                 ) : (
@@ -912,7 +912,7 @@ export const RightPanel: React.FC = () => {
                               justifyContent: "space-between",
                               gap: 6,
                               padding: "2px 4px",
-                              fontSize: 11,
+                              fontSize: "var(--ui-font-xs)",
                               flexWrap: "wrap"
                             }}
                           >
@@ -970,7 +970,7 @@ export const RightPanel: React.FC = () => {
                               <button
                                 type="button"
                                 className="btn btn-danger"
-                                style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                                style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)", flexShrink: 0 }}
                                 disabled={isBusyGroup}
                                 onClick={() =>
                                   void handleRevertTurnGroup({
@@ -1028,8 +1028,8 @@ export const RightPanel: React.FC = () => {
                                 </div>
 
                                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                                  <span style={{ fontSize: 11, color: "var(--green)" }}>+{item.additions}</span>
-                                  <span style={{ fontSize: 11, color: "var(--red)" }}>-{item.deletions}</span>
+                                  <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--green)" }}>+{item.additions}</span>
+                                  <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--red)" }}>-{item.deletions}</span>
                                   {item.source === "worktree_task" ? (
                                     <span className="source-tag">
                                       {item.taskStatus === "merged"
@@ -1044,7 +1044,7 @@ export const RightPanel: React.FC = () => {
                                     <button
                                       type="button"
                                       className="btn btn-subtle"
-                                      style={{ padding: "2px 7px", fontSize: 11 }}
+                                      style={{ padding: "2px 7px", fontSize: "var(--ui-font-xs)" }}
                                       disabled={busyRevertId === item.key}
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -1102,10 +1102,10 @@ export const RightPanel: React.FC = () => {
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {tablePreviews.length > 1 && (
                     <div className="preview-switcher">
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>切换表格：</span>
+                      <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>切换表格：</span>
                       <Select
                         className="form-select"
-                        style={{ flex: 1, padding: "3px 8px", fontSize: 11.5 }}
+                        style={{ flex: 1, padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                         value={safeTableIdx}
                         onChange={(e) => {
                           setSelectedTableIndex(Number(e.target.value));
@@ -1245,16 +1245,16 @@ export const RightPanel: React.FC = () => {
               </div>
 
               {activeReview && (
-                <p style={{ color: "var(--text-secondary)", fontSize: 12, marginBottom: 8 }}>
+                <p style={{ color: "var(--text-secondary)", fontSize: "var(--ui-font-sm)", marginBottom: 8 }}>
                   {savingReview ? "正在保存…" : "更改自动保存到当前会话"}
                 </p>
               )}
               {reviewChecklists.length > 1 && (
                 <div className="preview-switcher" style={{ marginBottom: 10 }}>
-                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>切换清单：</span>
+                  <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>切换清单：</span>
                   <Select
                     className="form-select"
-                    style={{ flex: 1, padding: "3px 8px", fontSize: 11.5 }}
+                    style={{ flex: 1, padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                     value={safeReviewIdx}
                     onChange={(e) => setSelectedReviewIndex(Number(e.target.value))}
                   >
@@ -1305,7 +1305,7 @@ export const RightPanel: React.FC = () => {
               <form onSubmit={handleAddCheck} className="review-add-form">
                 <Select
                   className="form-select"
-                  style={{ width: 78, padding: "5px 6px", fontSize: 11.5 }}
+                  style={{ width: 78, padding: "5px 6px", fontSize: "var(--ui-font-detail)" }}
                   value={newItemLevel}
                   onChange={(e) => setNewItemLevel(e.target.value as ReviewItemLevel)}
                 >
@@ -1378,7 +1378,7 @@ export const RightPanel: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-subtle"
-                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                    style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)", flexShrink: 0 }}
                     onClick={() => openSettings("plugins")}
                   >
                     去启用
@@ -1455,7 +1455,7 @@ export const RightPanel: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-subtle"
-                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      style={{ padding: "2px 7px", fontSize: "var(--ui-font-xs)" }}
                       disabled={!activeSession || browserBusy}
                       onClick={() => void refreshBrowserState()}
                       title="同步最新浏览器状态"
@@ -1512,7 +1512,7 @@ export const RightPanel: React.FC = () => {
                   <input
                     type="text"
                     className="form-input"
-                    style={{ flex: 1, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                    style={{ flex: 1, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-sm)" }}
                     value={browserUrlInput}
                     onFocus={() => setEditingBrowserUrl(true)}
                     onBlur={() => setEditingBrowserUrl(false)}
@@ -1612,7 +1612,7 @@ export const RightPanel: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-danger"
-                        style={{ padding: "2px 8px", fontSize: 11 }}
+                        style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)" }}
                         disabled={browserBusy}
                         onClick={() => {
                           setConfirmClearWork(false);
@@ -1624,7 +1624,7 @@ export const RightPanel: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-subtle"
-                        style={{ padding: "2px 7px", fontSize: 11 }}
+                        style={{ padding: "2px 7px", fontSize: "var(--ui-font-xs)" }}
                         onClick={() => setConfirmClearWork(false)}
                       >
                         取消
@@ -1670,7 +1670,7 @@ export const RightPanel: React.FC = () => {
                         obs:{browserState.lastObservationId.slice(0, 8)}
                       </span>
                     )}
-                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-caption)", color: "var(--text-muted)" }}>
                       {formatBrowserUpdatedAt(browserState?.updatedAt)}
                     </span>
                   </div>
@@ -1724,7 +1724,7 @@ export const RightPanel: React.FC = () => {
                   <span>
                     页面语义交互元素 ({browserState?.elements.length ?? 0})
                   </span>
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
                     {elementsCollapsed ? "▸ 展开" : "▾ 收起"}
                   </span>
                 </button>
@@ -1735,7 +1735,7 @@ export const RightPanel: React.FC = () => {
                       <input
                         type="text"
                         className="form-input"
-                        style={{ padding: "4px 8px", fontSize: 11.5 }}
+                        style={{ padding: "4px 8px", fontSize: "var(--ui-font-detail)" }}
                         value={elementFilter}
                         onChange={(e) => setElementFilter(e.target.value)}
                         placeholder="按 targetId / role / 名称过滤语义元素…"
@@ -1743,7 +1743,7 @@ export const RightPanel: React.FC = () => {
                     )}
 
                     {filteredBrowserElements.length === 0 ? (
-                      <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "4px 2px" }}>
+                      <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)", padding: "4px 2px" }}>
                         {(browserState?.elements.length ?? 0) === 0
                           ? "暂无语义交互元素，打开网页或点击「刷新观察」后自动采集 AXTree。"
                           : "当前筛选条件下无匹配元素。"}
@@ -1835,7 +1835,7 @@ export const RightPanel: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-accent"
-                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                       onClick={() =>
                         openOrchestratorStudio(latestWorkflowRun ? "runtime" : "design")
                       }
@@ -1846,7 +1846,7 @@ export const RightPanel: React.FC = () => {
                 </div>
 
                 {latestWorkflowRun ? (
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
                     <div>
                       <strong style={{ color: "var(--text-primary)" }}>
                         {resolveWorkflowCurrentPhaseLabel(
@@ -1873,7 +1873,7 @@ export const RightPanel: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
                     当前会话尚未启动闭环流水线，以下为当前激活编排图「
                     <strong style={{ color: "var(--text-primary)" }}>{miniDisplayGraph.name}</strong>
                     」结构预览。在对话输入 <code>/orchestrate</code> 即可启动。
@@ -1952,7 +1952,7 @@ export const RightPanel: React.FC = () => {
                       <input
                         type="text"
                         className="form-input"
-                        style={{ fontSize: 11.5, padding: "4px 8px" }}
+                        style={{ fontSize: "var(--ui-font-detail)", padding: "4px 8px" }}
                         value={miniGateFeedback}
                         onChange={(e) => setMiniGateFeedback(e.target.value)}
                         disabled={submittingMiniGate}
@@ -2053,7 +2053,7 @@ export const RightPanel: React.FC = () => {
 
                       {extraNodes.length > 0 && (
                         <div className="mini-extra-nodes">
-                          <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginBottom: 4 }}>
+                          <div style={{ fontSize: "var(--ui-font-caption)", color: "var(--text-muted)", marginBottom: 4 }}>
                             自定义扩展节点 ({extraNodes.length})
                           </div>
                           {extraNodes.map((n) => renderMiniNode(n.id))}
@@ -2144,15 +2144,15 @@ export const RightPanel: React.FC = () => {
                 ✕
               </button>
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            <div style={{ fontSize: "var(--ui-font-control)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
               <p>{conflictAction.message}</p>
               {(conflictAction.kind === "single_snapshot" || conflictAction.kind === "single_checkpoint") && (
-                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
+                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
                   目标文件：{conflictAction.filePath}
                 </p>
               )}
               {conflictAction.kind === "worktree_merge" && (
-                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
+                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
                   子任务：{conflictAction.taskRole}
                   {conflictAction.worktreeBranch ? ` (${conflictAction.worktreeBranch})` : ""}
                 </p>

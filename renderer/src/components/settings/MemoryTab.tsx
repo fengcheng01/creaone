@@ -8,7 +8,7 @@ import React, { useState } from "react";
 import type { MemoryItem } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 
-const smallButtonStyle: React.CSSProperties = { padding: "2px 8px", fontSize: 11 };
+const smallButtonStyle: React.CSSProperties = { padding: "2px 8px", fontSize: "var(--ui-font-xs)" };
 
 export const MemoryTab: React.FC = () => {
   const { activeWorkspace, memories, createMemory, updateMemory, deleteMemory, pushToast } = useWorkbench();
@@ -93,7 +93,7 @@ export const MemoryTab: React.FC = () => {
   return (
     <>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
           个人记忆跨空间自动注入；项目记忆仅在当前工作空间（
           <code>{activeWorkspace?.name ?? "未选"}</code>）生效。常驻记忆优先注入，停用的记忆保留但不再注入。
         </span>
@@ -265,7 +265,7 @@ export const MemoryTab: React.FC = () => {
                   </label>
                 </form>
               ) : (
-                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
+                <div style={{ fontSize: "var(--ui-font-control)", color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
                   {mem.content}
                 </div>
               )}

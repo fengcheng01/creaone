@@ -4071,7 +4071,11 @@ export interface CreaOneHostBridge {
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   /** 同步当前主题，避免 Windows 恢复最小化窗口时先露出默认白底。 */
-  setWindowTheme?(theme: 'light' | 'dark'): Promise<void>;
+  setWindowTheme?(theme: 'light' | 'dark' | {
+    preference: import('../../common/appearance.ts').ThemePreference;
+    resolved: import('../../common/appearance.ts').ResolvedTheme;
+  }): Promise<void>;
+  listSystemFonts?(options?: { refresh?: boolean }): Promise<import('../../common/appearance.ts').SystemFontMeta[]>;
   /** 查询当前工作台真实窗口状态（用于关闭后台节流后仍准确暂停最小化/托盘轮询）。 */
   getWorkbenchWindowState?(): Promise<WorkbenchVisibilitySnapshot | null>;
   /** 订阅主进程推送的工作台真实窗口状态。 */

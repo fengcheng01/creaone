@@ -322,7 +322,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     if (!videoExpanded || videoClosingRef.current) return;
     const preview = videoPreviewRef.current;
     const restore = videoRestoreRectRef.current;
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reducedMotion = document.documentElement.dataset.reducedMotion === "on";
     if (!preview || !restore || reducedMotion) {
       setVideoExpanded(false);
       videoRestoreRectRef.current = null;
@@ -366,7 +366,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     const preview = videoPreviewRef.current;
     const restore = videoRestoreRectRef.current;
     if (!preview) return;
-    if (restore && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (restore && document.documentElement.dataset.reducedMotion !== "on") {
       const target = preview.getBoundingClientRect();
       preview.animate([
         {

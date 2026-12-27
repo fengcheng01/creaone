@@ -23,6 +23,7 @@ const platformSuite = [
   'test/database-writer.test.mjs',
   'test/package-cancel-cleanup.test.mjs',
   'test/window-appearance.test.mjs',
+  'test/system-fonts.test.mjs',
   'test/windows-stability.test.mjs',
   'test/packaging-update.test.mjs',
   'test/autonomous-collaboration-runtime.test.mjs',
@@ -50,7 +51,12 @@ const platformSuite = [
 ];
 const rules = [
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
+    pattern: /^(?:common\/appearance\.|electron\/(?:window-appearance|system-fonts)\.|native\/system-fonts\/)/u,
+    tests: () => ['test/window-appearance.test.mjs', 'test/system-fonts.test.mjs', 'test/foundation.test.mjs', 'renderer/test/appearance.test.mjs'],
+    platform: true,
+  },
+  {
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },

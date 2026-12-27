@@ -1,7 +1,7 @@
 .message-queue {
   max-width: var(--conversation-width, 1120px);
   margin: 0 auto 6px;
-  font-size: 12px;
+  font-size: var(--ui-font-sm);
   color: var(--text-secondary);
   background: var(--bg-muted);
   border-radius: 10px;
@@ -49,7 +49,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   border-radius: 999px;
   color: var(--accent);
-  font-size: 10px;
+  font-size: var(--ui-font-xxs);
   line-height: 1.4;
   vertical-align: 1px;
 }

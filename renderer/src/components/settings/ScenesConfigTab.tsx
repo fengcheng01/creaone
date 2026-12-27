@@ -120,7 +120,7 @@ export const ScenesConfigTab: React.FC = () => {
     <>
       {/* 1. 工作场景列表头部与新增入口 */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
-        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+        <span style={{ fontSize: "var(--ui-font-control)", fontWeight: 600 }}>
           工作场景配置（共 {scenes.length} 个，可在对话输入框底部下拉切换）
         </span>
         <button
@@ -248,7 +248,7 @@ export const ScenesConfigTab: React.FC = () => {
                 <div className="ext-top">
                   <strong>
                     编辑场景：{sc.label}{" "}
-                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
                       ({sc.id})
                     </span>
                   </strong>
@@ -342,7 +342,7 @@ export const ScenesConfigTab: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-subtle"
-                        style={{ padding: "3px 8px", fontSize: 11.5 }}
+                        style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                         onClick={() => void switchScene(sc.id)}
                       >
                         设为当前
@@ -351,7 +351,7 @@ export const ScenesConfigTab: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-subtle"
-                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                       onClick={() => startEditScene(sc)}
                     >
                       编辑
@@ -359,7 +359,7 @@ export const ScenesConfigTab: React.FC = () => {
                     {!sc.isBuiltin &&
                       (confirmDeleteId === sc.id ? (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ fontSize: 11, color: "var(--red)" }}>
+                          <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--red)" }}>
                             {(() => {
                               const cnt = sessions.filter((s) => s.scene === sc.id).length;
                               return cnt > 0
@@ -370,7 +370,7 @@ export const ScenesConfigTab: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-danger"
-                            style={{ padding: "3px 8px", fontSize: 11.5 }}
+                            style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                             disabled={deletingId === sc.id}
                             onClick={() => {
                               setDeletingId(sc.id);
@@ -385,7 +385,7 @@ export const ScenesConfigTab: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-subtle"
-                            style={{ padding: "3px 8px", fontSize: 11.5 }}
+                            style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                             disabled={deletingId === sc.id}
                             onClick={() => setConfirmDeleteId(null)}
                           >
@@ -396,7 +396,7 @@ export const ScenesConfigTab: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-danger"
-                          style={{ padding: "3px 8px", fontSize: 11.5 }}
+                          style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
                           onClick={() => setConfirmDeleteId(sc.id)}
                         >
                           删除
@@ -405,7 +405,7 @@ export const ScenesConfigTab: React.FC = () => {
                   </div>
                 </div>
                 {sc.description && (
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{sc.description}</div>
+                  <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>{sc.description}</div>
                 )}
                 <div className="scene-instruction-preview">指令：{sc.instruction}</div>
               </>

@@ -1,4 +1,5 @@
-import { defineConfig } from "vite";
+import { fileURLToPath } from "node:url";
+import { build, defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 
@@ -41,8 +42,44 @@ export function contentSecurityPolicyPlugin(): Plugin {
   };
 }
 
+// 首屏和 React 共用同一套校验与 CSS 变量逻辑。同步脚本独立打包，生产 CSP 仍只允许 self。
+async function appearanceScript() {
+  const output = await build({
+    configFile: false, publicDir: false, logLevel: "silent",
+    build: {
+      write: false,
+      lib: {
+        entry: fileURLToPath(new URL("./src/appearance-init.ts", import.meta.url)),
+        name: "appearanceInit", formats: ["iife"]
+      }
+    }
+  });
+  if (!Array.isArray(output)) throw new Error("无法生成外观初始化脚本");
+  return output[0].output[0].code;
+}
+
+function appearancePlugin(): Plugin {
+  const fileName = "appearance-init.js";
+  return {
+    name: "creaone-appearance",
+    async generateBundle() {
+      this.emitFile({ type: "asset", fileName, source: await appearanceScript() });
+    },
+    configureServer(server) {
+      server.middlewares.use("/" + fileName, async (_request, response, next) => {
+        try {
+          response.setHeader("Content-Type", "text/javascript");
+          response.end(await appearanceScript());
+        } catch (error) {
+          next(error);
+        }
+      });
+    }
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), contentSecurityPolicyPlugin()],
+  plugins: [react(), contentSecurityPolicyPlugin(), appearancePlugin()],
   base: "./",
   build: {
     outDir: "dist",

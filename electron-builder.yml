@@ -29,6 +29,7 @@ extraResources:
   - from: electron/dist/desktop-helper
     to: desktop-helper
 asarUnpack:
+  - electron/dist/electron/creaone-system-fonts*
   - electron/dist/src/storage/artifact-reader.dll
   - electron/dist/src/storage/artifact-reader.dylib
   - assets/builtin/**/*

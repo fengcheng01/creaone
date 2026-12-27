@@ -205,6 +205,7 @@ export type UpsertSkillInput = Wire.Input<"skill">;
 export type SettingsTabType =
   | "plugins"
   | "models"
+  | "appearance"
   | "preferences"
   | "shortcuts"
   | "mcp"

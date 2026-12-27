@@ -894,7 +894,7 @@ export const ChatStage: React.FC = () => {
     if (!el) return;
     const top = toLatest ? el.scrollHeight - el.clientHeight : 0;
     const smooth = !isStreaming && Math.abs(top - el.scrollTop) <= el.clientHeight * 4 &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      document.documentElement.dataset.reducedMotion !== "on";
     chatStickToBottomRef.current = toLatest;
     if (activeSession?.id) {
       chatScrollBySessionRef.current.set(activeSession.id, {
@@ -2205,7 +2205,7 @@ export const ChatStage: React.FC = () => {
           <button
             type="button"
             className="btn btn-subtle"
-            style={{ padding: "3px 9px", fontSize: 11 }}
+            style={{ padding: "3px 9px", fontSize: "var(--ui-font-xs)" }}
             disabled={opening}
             onClick={() => boundBot ? void openSession({ kind: "extra", bot: boundBot }) : void refreshContextCache()}
           >
@@ -2350,7 +2350,7 @@ export const ChatStage: React.FC = () => {
         {orphanApprovals.length > 0 && (
           <div className="msg-row anim-in">
             <div className="msg-assistant" style={{ gap: 10 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--amber)" }}>
+              <div style={{ fontSize: "var(--ui-font-sm)", fontWeight: 700, color: "var(--amber)" }}>
                 🛡️ 编排/子任务待确认审批（{orphanApprovals.length} 项）
               </div>
               {orphanApprovals.map((appr, idx) => (
@@ -2980,7 +2980,7 @@ export const ChatStage: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-accent"
-                  style={{ marginLeft: "auto", padding: "3px 10px", fontSize: 11.5 }}
+                  style={{ marginLeft: "auto", padding: "3px 10px", fontSize: "var(--ui-font-detail)" }}
                   disabled={
                     runtimeStatus !== "online" ||
                     orchestrating ||
@@ -3525,13 +3525,13 @@ export const ChatStage: React.FC = () => {
 
                         {!browsingHarnessInfo.available || !browsingHarnessInfo.authenticated ? (
                           <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
                               {browsingHarnessInfo.reason || `尚未检测到可用的 ${browsingHarnessMeta.shortLabel}，请前往设置安装并完成认证。`}
                             </div>
                             <button
                               type="button"
                               className="btn btn-accent"
-                              style={{ padding: "5px 10px", fontSize: 12 }}
+                              style={{ padding: "5px 10px", fontSize: "var(--ui-font-sm)" }}
                               onClick={() => {
                                 setModelPopoverOpen(false);
                                 openSettings("harnesses");
@@ -3574,14 +3574,14 @@ export const ChatStage: React.FC = () => {
 
                             {activeHarness === browsingHarnessId && selectedNativeModelMissing && (
                               <div className="model-popover-empty">
-                                <div style={{ fontSize: 12, color: "var(--amber)" }}>
+                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--amber)" }}>
                                   固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
                                 </div>
                               </div>
                             )}
                             {activeHarness === browsingHarnessId && selectedSharedModelMissing && (
                               <div className="model-popover-empty">
-                                <div style={{ fontSize: 12, color: "var(--amber)" }}>
+                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--amber)" }}>
                                   共享模型「{selectedHarnessModelId}」已不在所选连接的清单中。请重选模型或连接。
                                 </div>
                               </div>
@@ -3589,13 +3589,13 @@ export const ChatStage: React.FC = () => {
 
                             {(browsingHarnessInfo.models ?? []).length === 0 && browsingSharedConnections.length === 0 ? (
                               <div className="model-popover-empty">
-                                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
                                   未检测到 {browsingHarnessMeta.shortLabel} 预置模型清单，可直接使用默认配置。
                                 </div>
                                 <button
                                   type="button"
                                   className="btn btn-accent"
-                                  style={{ padding: "5px 10px", fontSize: 12 }}
+                                  style={{ padding: "5px 10px", fontSize: "var(--ui-font-sm)" }}
                                   onClick={() => {
                                     setModelPopoverOpen(false);
                                     openSettings("harnesses");
@@ -3606,7 +3606,7 @@ export const ChatStage: React.FC = () => {
                               </div>
                             ) : browsingExternalModels.length === 0 && browsingSharedConnections.length === 0 ? (
                               <div className="model-popover-empty">
-                                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
                                   未匹配到相关模型，请尝试其他关键词。
                                 </div>
                               </div>
@@ -3624,7 +3624,7 @@ export const ChatStage: React.FC = () => {
                                     </div>
                                     {browsingOpenCodeSharedVersionBlocked && (
                                       <div className="model-popover-empty" style={{ padding: "4px 8px" }}>
-                                        <div style={{ fontSize: 12, color: "var(--amber)" }}>
+                                        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--amber)" }}>
                                           {browsingOpenCodeSharedVersionError}
                                         </div>
                                       </div>
@@ -3734,13 +3734,13 @@ export const ChatStage: React.FC = () => {
                           </>
                         ) : modelOptions.length === 0 ? (
                           <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
                               {showMagpie ? "尚未配置可用模型或 Magpie 本地路由。" : "尚未配置可用模型。"}
                             </div>
                             <button
                               type="button"
                               className="btn btn-accent"
-                              style={{ padding: "5px 10px", fontSize: 12 }}
+                              style={{ padding: "5px 10px", fontSize: "var(--ui-font-sm)" }}
                               onClick={() => {
                                 setModelPopoverOpen(false);
                                 openSettings("models");
@@ -3751,7 +3751,7 @@ export const ChatStage: React.FC = () => {
                           </div>
                         ) : groupedModelOptions.length === 0 ? (
                           <div className="model-popover-empty">
-                            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
                               未匹配到相关模型，请尝试其他关键词。
                             </div>
                           </div>

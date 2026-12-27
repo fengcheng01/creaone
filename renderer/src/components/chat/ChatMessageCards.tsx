@@ -314,13 +314,13 @@ export const PendingApprovalCard: React.FC<{
       <div className="approval-top">
         <span>
           {approval.title || "操作风险审批"}
-          {!budget && <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}> · {approval.toolName}</code>}
+          {!budget && <code style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}> · {approval.toolName}</code>}
         </span>
         <span className={`risk-pill ${isL3 && !budget ? "high" : ""}`}>{budget ? "预算确认" : badgeText}</span>
       </div>
 
       {approval.detail && (
-        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{approval.detail}</div>
+        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>{approval.detail}</div>
       )}
 
       <ApprovalApplicants applicants={approval.applicants} />
@@ -392,7 +392,7 @@ export const PendingApprovalCard: React.FC<{
                 ref={reasonInputRef}
                 type="text"
                 className="form-input"
-                style={{ fontSize: 12, padding: "5px 8px", flex: 1 }}
+                style={{ fontSize: "var(--ui-font-sm)", padding: "5px 8px", flex: 1 }}
                 placeholder="可选：填写给 Agent 的调整说明，Enter 直接拒绝…"
                 value={rejectReason}
                 onChange={(e) => setRejectReason(e.target.value)}
@@ -561,7 +561,7 @@ export const AssistantMessageCard: React.FC<{
               <button
                 type="button"
                 className="btn btn-subtle"
-                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                 disabled={streamingBusy}
                 onClick={onContinueSteps}
               >
@@ -583,7 +583,7 @@ export const AssistantMessageCard: React.FC<{
               <button
                 type="button"
                 className="btn btn-subtle"
-                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                 disabled={streamingBusy}
                 onClick={onContinueSteps}
               >

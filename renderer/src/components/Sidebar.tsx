@@ -179,7 +179,7 @@ const SessionRow: React.FC<SessionRowProps> = React.memo(function SessionRow({
           />
           <div className="session-meta">
             <span className="scene-chip">{sceneShortLabel}</span>
-            <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+            <span style={{ fontSize: "var(--ui-font-caption)", color: "var(--text-muted)" }}>
               Enter 保存 · Esc 取消
             </span>
           </div>
@@ -493,7 +493,7 @@ export const Sidebar: React.FC = () => {
     const scrollerTop = scroller?.getBoundingClientRect().top ?? 0;
     const previousTops = workspaceFlipFromRef.current;
     workspaceFlipFromRef.current = null;
-    if (!previousTops || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (!previousTops || document.documentElement.dataset.reducedMotion === "on") return;
 
     for (const [id, previousTop] of previousTops) {
       const element = workspaceGroupRefs.current.get(id);

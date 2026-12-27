@@ -1,3 +1,4 @@
+import { useReducedMotion } from "../../stores/useReducedMotion";
 /**
  * 原生 SVG + React 双层建筑制图点阵编排画布组件
  * 零 ReactFlow 依赖，支持标尺刻度、Git Worktree 动态隔离舱、三次贝塞尔与回跳弧线、
@@ -137,22 +138,6 @@ function renderRuntimeStatusChipText(
   return "○ 未触发";
 }
 
-function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = React.useState(() =>
-    typeof window !== "undefined" && window.matchMedia
-      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      : false
-  );
-  React.useEffect(() => {
-    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const sync = () => setReduced(media.matches);
-    sync();
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
-  }, []);
-  return reduced;
-}
-
 /**
  * 单次流转信号：沿现有边路径推进约 450ms，短尾跟随并在到站时卸载。
  * 使用独立 SVG 叠加层，不修改节点、边或视口坐标。
@@ -254,7 +239,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const [connectFrom, setConnectFrom] = useState<string | null>(null);
 
   const isDesign = mode === "design";
-  const prefersReducedMotion = usePrefersReducedMotion();
+  const prefersReducedMotion = useReducedMotion();
   const [flowMotions, setFlowMotions] = useState<ActiveFlowMotion[]>([]);
   const previousFlowRunRef = useRef<string | null>(null);
   const previousFlowTokensRef = useRef<WorkflowFlowSignalToken[] | null>(null);

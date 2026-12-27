@@ -177,7 +177,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <button
                 type="button"
                 className="btn btn-subtle"
-                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                style={{ padding: "4px 9px", fontSize: "var(--ui-font-detail)" }}
                 onClick={onOpenStudio}
                 title="切换到全屏编排指挥台观测实时拓扑、三泳道轨迹与文件 Diff"
               >
@@ -188,7 +188,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <button
                 type="button"
                 className="btn btn-subtle"
-                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                style={{ padding: "4px 9px", fontSize: "var(--ui-font-detail)" }}
                 disabled={exporting}
                 onClick={() => void handleExport()}
                 title="在浏览器中导出完整规格书、审测记录与终审报告 .md（绝不写入目标仓库）"
@@ -200,7 +200,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <button
                 type="button"
                 className="btn btn-danger"
-                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                style={{ padding: "4px 9px", fontSize: "var(--ui-font-detail)" }}
                 disabled={aborting}
                 onClick={() => void handleAbort()}
               >
@@ -462,7 +462,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                           {review.passed ? "✓ 审测通过" : "✕ 存在问题需处理"}
                         </span>
                       </div>
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
                         共 {review.issues.length} 条记录
                       </span>
                     </div>
@@ -518,7 +518,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                 </code>
               ))}
               {run.checkpointIds.length > 4 && (
-                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
                   +{run.checkpointIds.length - 4}
                 </span>
               )}
@@ -526,7 +526,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
             <button
               type="button"
               className="btn btn-subtle"
-              style={{ padding: "3px 8px", fontSize: 11.5 }}
+              style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
               onClick={onOpenDiffPanel}
             >
               查看 Diff 与回滚 →

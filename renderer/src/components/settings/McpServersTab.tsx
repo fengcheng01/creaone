@@ -302,7 +302,7 @@ export const McpServersTab: React.FC = () => {
       />
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
           支持标准 <code>stdio</code> / <code>Streamable HTTP</code> / <code>SSE</code> MCP 服务；启用后工具将以 <code>mcp__*</code> 挂载并受风险策略管控
         </span>
         <button type="button" className="btn btn-accent" onClick={openNewForm}>
@@ -495,7 +495,7 @@ export const McpServersTab: React.FC = () => {
               </>
             )}
 
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--ui-font-sm)", cursor: "pointer" }}>
               <input
                 type="checkbox"
                 checked={enabled}
@@ -565,7 +565,7 @@ export const McpServersTab: React.FC = () => {
               {srv.lastError && (
                 <div
                   style={{
-                    fontSize: 11.5,
+                    fontSize: "var(--ui-font-detail)",
                     padding: "6px 8px",
                     borderRadius: "var(--radius-sm)",
                     background: "var(--red-soft)",
@@ -580,7 +580,7 @@ export const McpServersTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   disabled={testingId === srv.id}
                   onClick={() => void handleTest(srv)}
                 >
@@ -589,7 +589,7 @@ export const McpServersTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   onClick={() => openEditForm(srv)}
                 >
                   编辑
@@ -597,7 +597,7 @@ export const McpServersTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   onClick={() => toggleToolsExpanded(srv.id)}
                 >
                   工具列表 ({srv.tools.length}) {toolsOpen ? "▾" : "▸"}
@@ -605,7 +605,7 @@ export const McpServersTab: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-danger"
-                  style={{ padding: "4px 10px", fontSize: 11.5, marginLeft: "auto" }}
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)", marginLeft: "auto" }}
                   onClick={() => void deleteMcpServer(srv.id)}
                 >
                   删除
@@ -615,7 +615,7 @@ export const McpServersTab: React.FC = () => {
               {toolsOpen && (
                 <div className="mcp-tools-list">
                   {srv.tools.length === 0 ? (
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)" }}>
                       暂无工具。启用服务后将自动刷新。
                     </div>
                   ) : (
@@ -656,7 +656,7 @@ export const McpServersTab: React.FC = () => {
               <span className="source-tag team">{teamBundleConfig.teamName}</span>
             )}
           </div>
-          <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+          <span style={{ fontSize: "var(--ui-font-xs)", fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
             {teamBundleConfig?.lastSyncedAt
               ? `上次同步：${new Date(teamBundleConfig.lastSyncedAt).toLocaleString("zh-CN")}`
               : "尚未同步"}

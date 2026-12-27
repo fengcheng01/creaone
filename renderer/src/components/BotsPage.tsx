@@ -201,7 +201,7 @@ function BotEditor({ bot, onClose, onSaved }: {
           </label>
         </div>
         <div className="pc-check-row" style={{ flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>授权协同池：</span>
+          <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>授权协同池：</span>
           {availableHarnessOptions.map(([value, label, canReadOnly]) => {
             const blocked = permissionCap === "read_only" && !canReadOnly;
             const checked = allowedHarnesses.includes(value);

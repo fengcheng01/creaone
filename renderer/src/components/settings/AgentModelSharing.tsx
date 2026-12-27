@@ -361,12 +361,12 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
                 </button>
               </div>
               {selection.connectionId && openCodeVersionReason && (
-                <div className="agent-model-test-fail" style={{ fontSize: 12, marginTop: 4 }}>
+                <div className="agent-model-test-fail" style={{ fontSize: "var(--ui-font-sm)", marginTop: 4 }}>
                   {openCodeVersionReason}
                 </div>
               )}
               {selection.connectionId && id === "deepseek-harness" && (
-                <div className="agent-model-form-help" style={{ fontSize: 12, marginTop: 4 }}>
+                <div className="agent-model-form-help" style={{ fontSize: "var(--ui-font-sm)", marginTop: 4 }}>
                   共享模式使用独立的隔离 DSH_HOME（不复用原生凭据目录），原有原生 ACP 插件不会自动继承。
                 </div>
               )}

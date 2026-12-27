@@ -16,7 +16,7 @@ export function ApprovalApplicants({ applicants }: { applicants?: readonly Appro
         borderRadius: "var(--radius-sm)",
         background: "var(--bg-shell)",
         border: "1px solid var(--border-hairline)",
-        fontSize: 11.5,
+        fontSize: "var(--ui-font-detail)",
       }}
     >
       <strong>{shared ? `${applicants.length} 个 Worker 申请同一操作` : "申请 Worker"}</strong>

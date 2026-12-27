@@ -84,10 +84,13 @@ test("工具活动用中文动作名展示 desktop_* 与宿主审计记录", () 
   assert.match(m3.description, /实验/u);
 });
 
-test("入口只有一张设置卡片：不新增设置页签，卡片挂在「权限与偏好」且只调用设置路由", () => {
+test("入口只有一张设置卡片：电脑操作不新增独立页签，卡片挂在「权限与偏好」且只调用设置路由", () => {
   const modal = read("../src/components/SettingsModal.tsx");
-  const tabs = [...modal.matchAll(/\{ id: "[a-z]+", label: "[^"]+", icon:/gu)];
-  assert.equal(tabs.length, 10, "不新增设置页签");
+  const tabs = [...modal.matchAll(/\{ id: "([a-z]+)", label: "[^"]+", icon:/gu)];
+  assert.deepEqual(tabs.map(tab => tab[1]), [
+    "models", "harnesses", "preferences", "appearance", "shortcuts", "scenes",
+    "memory", "plugins", "mcp", "orchestration", "about"
+  ], "电脑操作仅挂在权限与偏好，外观与字体使用独立页签");
   assert.equal(modal.includes("computer-use"), false);
 
   const preferences = read("../src/components/settings/ModelsSecurityTab.tsx");

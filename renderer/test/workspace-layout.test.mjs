@@ -55,7 +55,7 @@ test("视频全屏层保留播放位置，支持 Esc、焦点恢复与减弱动�
   assert.match(source, /controlsList="nofullscreen"/);
   assert.match(source, /event\.key === "Escape"/);
   assert.match(source, /duration: 520/);
-  assert.match(source, /prefers-reduced-motion: reduce/);
+  assert.match(source, /dataset\.reducedMotion === "on"/);
   assert.match(source, /videoCloseButtonRef\.current\?\.focus/);
   assert.match(source, /videoExpandButtonRef\.current\?\.focus/);
   assert.match(source, /event\.shiftKey &&[\s\S]*document\.activeElement === videoCloseButtonRef\.current/);
@@ -117,7 +117,7 @@ test("工作台侧栏、视频放大与缩略导航保留 Lucian 许可证和减
   assert.match(css, /\.u061\.file-video-preview\.is-expanded/);
   assert.match(css, /\.u101-sep\.right-panel-resizer/);
   assert.match(css, /\.u104\.studio-minimap/);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /html\[data-reduced-motion="on"\]/);
 });
 
 test("工作台三列锁定在同一网格行，右栏拖动手柄不会把右栏挤到第二行", () => {
