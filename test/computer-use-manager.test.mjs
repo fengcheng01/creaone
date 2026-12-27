@@ -618,6 +618,30 @@ test('低风险微批逐步核实：有后果的动作不能混入批次，中�
   assert.match(stale.next, /没有派发|没有发出/u);
 });
 
+test('act 的 waitFor 已核实后复用同一份观察，保留新值并支持后续动作', async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { observation, windowBindingId } = await rig.bind(scope);
+  const title = observation.elements.find(item => item.name === '标题');
+  const result = await rig.manager.act(scope, {
+    windowBindingId, observationId: observation.observationId, observeAfter: true,
+    action: { actionId: 'a1', kind: 'set_value', elementId: title.elementId, value: '007', purpose: '改标题' },
+    waitFor: { elementId: title.elementId, valueEquals: '007', timeoutMs: 300 },
+  });
+  assert.equal(result.wait.matched, true);
+  assert.equal(result.wait.observationId, result.observation.observationId);
+  assert.equal(result.observation.elements.find(item => item.name === '标题').value, '007');
+  const afterWait = rig.sim.requests.slice(rig.sim.requests.findIndex(r => r.method === 'window/wait') + 1);
+  assert.equal(afterWait.filter(r => r.method === 'window/observe').length, 1);
+  const toggle = result.observation.elements.find(item => item.name === '自动保存');
+  const next = await rig.manager.act(scope, {
+    windowBindingId, observationId: result.wait.observationId,
+    action: { actionId: 'a2', kind: 'click', elementId: toggle.elementId, purpose: '勾选' },
+  });
+  assert.equal(next.receipts[0].state, 'verified');
+  assert.match(next.next, /无需重复观察/u);
+});
+
 test('wait 断言：命中返回新观察，超时让旧观察失效并让测试失败', { timeout: 20000 }, async t => {
   const rig = await createDesktopRig(t);
   const scope = userScope(rig.session.id);
@@ -2027,3 +2051,14 @@ test('授权有效期收口：仅本次追加不延续到后续任务，换任�
       );
     }
   });
+
+test('macOS 枚举被拒时指出辅助功能，保留权限错误类型，不要求录屏或换词重试', async t => {
+  const rig = await createDesktopRig(t, { bridge: { respond(method) {
+    if (method === DESKTOP_RPC_METHODS.listTargets) throw Object.assign(new Error(), { rpcCode: 4003 });
+  } } });
+  const start = rig.bridge.start.bind(rig.bridge);
+  rig.bridge.start = async signal => ({ ...await start(signal), platform: 'darwin' });
+  await assert.rejects(rig.manager.listTargets(userScope(rig.session.id)), {
+    desktopCode: 'permission_missing', message: /辅助功能.*无需录屏.*不要换关键词/u,
+  });
+});

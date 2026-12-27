@@ -286,6 +286,11 @@ test('致命流错误中止并等待并发工具及审批清理，再写入 turn
   assert.equal(terminal.type, 'turn_error');
   assert.equal(terminal.data.message, '模型服务暂时异常（HTTP 500），请稍后重试');
   assert.equal(agent.gate.hasPending(session.id), false);
+  const metrics = store.session(session.id).stats.lastTurnTelemetry;
+  assert.equal(metrics.approvals, 2);
+  assert.equal(metrics.toolCalls, 3);
+  assert.equal(metrics.toolFailures, 3);
+  assert.ok(metrics.approvalWaitMs + metrics.modelRequestMs + metrics.toolDurationMs <= metrics.totalElapsedMs);
   const expected = ['approval_resolved', 'approval_resolved', 'tool_result', 'tool_result', 'tool_result', 'turn_error'];
   for (const source of [events, store.events(session.id)]) {
     assert.deepEqual(source.map(({ type }) => type).filter(type => expected.includes(type)), expected);
@@ -352,6 +357,10 @@ test('无输出无工具调用的响应流中断自动重试 1 次；连续失�
   const [terminal1] = await done1;
   assert.equal(terminal1.type, 'turn_completed');
   assert.equal(recoveredModel.doStreamCalls.length, 2);
+  const telemetry = terminal1.data.stats.lastTurnTelemetry;
+  assert.equal(telemetry.modelRequests, 2);
+  assert.equal(telemetry.retries, 1);
+  assert.ok(telemetry.retryMs + telemetry.modelRequestMs <= telemetry.totalElapsedMs);
 
   const alwaysFailModel = new MockLanguageModelV3({
     modelId: 'MiniMax-M3.1-Flash',

@@ -1858,6 +1858,7 @@ export const ChatStage: React.FC = () => {
     : activeHarness !== "creaone-native" && selectedHarnessModelId
       ? "上下文窗口：等待引擎上报"
       : "上下文窗口：未知（尚未配置模型）";
+  const turnMetrics = sessionStats.lastTurnTelemetry;
   const telemetryDetailTooltip = [
     hasValidContextWindow
       ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextBudget.toLocaleString()} tokens (${percentLabel})`
@@ -1865,16 +1866,23 @@ export const ChatStage: React.FC = () => {
     `会话累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
       cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：未知（引擎未上报）"
     } · 会话累计输出：${sessionStats.outputTokens.toLocaleString()}（累计值不等同于单次上下文或实际计费）`,
-    ...(sessionStats.lastTurnTelemetry ? [
-      `最近一轮：${sessionStats.lastTurnTelemetry.taskTier} · 耗时 ${Math.round(sessionStats.lastTurnTelemetry.totalElapsedMs)}ms` +
-        `（准备 ${sessionStats.lastTurnTelemetry.setupMs}ms / 工具 ${sessionStats.lastTurnTelemetry.toolDurationMs}ms / 审批等待 ${sessionStats.lastTurnTelemetry.approvalWaitMs}ms / 验证 ${sessionStats.lastTurnTelemetry.validationMs}ms）`,
-      `最近一轮调用：模型 ${sessionStats.lastTurnTelemetry.modelRequests} 次 · 工具 ${sessionStats.lastTurnTelemetry.toolCalls} 次` +
-        `（失败 ${sessionStats.lastTurnTelemetry.toolFailures} / 重试 ${sessionStats.lastTurnTelemetry.retries} / 干预 ${sessionStats.lastTurnTelemetry.progressInterventions}）`,
-      `最近一轮 Token：输入 ${sessionStats.lastTurnTelemetry.tokens.inputTokens.toLocaleString()}` +
-        ` · 缓存 ${sessionStats.lastTurnTelemetry.tokens.cachedInputTokens.toLocaleString()}` +
-        ` · 输出 ${sessionStats.lastTurnTelemetry.tokens.outputTokens.toLocaleString()}` +
-        ` · 推理 ${sessionStats.lastTurnTelemetry.tokens.reasoningTokens !== null ? sessionStats.lastTurnTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
-        `（末次上下文 ${sessionStats.lastTurnTelemetry.tokens.lastContextTokens.toLocaleString()}）`
+    ...(turnMetrics ? [
+      `最近一轮：${turnMetrics.taskTier} · 耗时 ${Math.round(turnMetrics.totalElapsedMs)}ms` +
+        `（准备 ${turnMetrics.setupMs}ms` +
+        (turnMetrics.modelRequestMs === undefined ? "" : ` / 模型 ${turnMetrics.modelRequestMs}ms / 重试 ${turnMetrics.retryMs}ms`) +
+        ` / 工具 ${turnMetrics.toolDurationMs}ms / 审批等待 ${turnMetrics.approvalWaitMs}ms` +
+        (turnMetrics.handoffMs ? ` / 人工接管 ${turnMetrics.handoffMs}ms` : "") +
+        ` / 验证 ${turnMetrics.validationMs}ms）`,
+      `最近一轮调用：模型 ${turnMetrics.modelRequests} 次 · 工具 ${turnMetrics.toolCalls} 次` +
+        `（失败 ${turnMetrics.toolFailures} / 重试 ${turnMetrics.retries} / 干预 ${turnMetrics.progressInterventions}）`,
+      ...(turnMetrics.desktopActions === undefined ? [] : [
+        `界面动作 ${turnMetrics.desktopActions} 次 · 审批 ${turnMetrics.approvals} 次 · 截图 ${turnMetrics.desktopScreenshots} 次`
+      ]),
+      `最近一轮 Token：输入 ${turnMetrics.tokens.inputTokens.toLocaleString()}` +
+        ` · 缓存 ${turnMetrics.tokens.cachedInputTokens.toLocaleString()}` +
+        ` · 输出 ${turnMetrics.tokens.outputTokens.toLocaleString()}` +
+        ` · 推理 ${turnMetrics.tokens.reasoningTokens !== null ? turnMetrics.tokens.reasoningTokens.toLocaleString() : "未知"}` +
+        `（末次上下文 ${turnMetrics.tokens.lastContextTokens.toLocaleString()}）`
     ] : []),
     usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务用量，旧会话仅估算已加载记录。" : "",
     contextEstimated ? "上下文用量或窗口为估算值，可能不含引擎内部记录" : "",

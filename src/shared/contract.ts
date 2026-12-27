@@ -2141,6 +2141,14 @@ export interface TurnTelemetrySummary {
   officeIntent?: 'create' | 'format_only' | 'polish' | 'data_analysis' | 'template';
   totalElapsedMs: number;
   setupMs: number;
+  /** 各阶段按互斥墙钟时间计量。旧会话没有新增字段，不能按 0 解读。 */
+  modelRequestMs?: number;
+  retryMs?: number;
+  handoffMs?: number;
+  approvals?: number;
+  /** 只统计明确已派发或已核实的界面动作，包含受控翻页。 */
+  desktopActions?: number;
+  desktopScreenshots?: number;
   approvalWaitMs: number;
   toolDurationMs: number;
   validationMs: number;

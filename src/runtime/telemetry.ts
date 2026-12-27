@@ -241,6 +241,13 @@ export function extractReasoningTokens(
   return candidate;
 }
 
+// 同一时刻只记一次，人工等待优先，其次是验证和工具，最后才是包住工具回调的 SDK 流。
+const phasePriority = ['approvalWaitMs', 'handoffMs', 'validationMs', 'toolDurationMs',
+  'retryMs', 'modelRequestMs', 'setupMs'] as const;
+type Phase = typeof phasePriority[number];
+
+export type ToolTiming = ReturnType<TurnDiagnosticsMeter['beginTool']>;
+
 /**
  * 单轮诊断性能计量器：
  * 精确拆分准备、模型首字/解码、工具、审批等待与验证耗时，并记录模型请求数、工具调用/失败/重试次数、
@@ -250,10 +257,14 @@ export class TurnDiagnosticsMeter {
   readonly taskTier: TaskExecutionTier;
   readonly officeIntent?: OfficeTaskIntent;
   readonly startedAt: number;
-  private setupMs = 0;
-  private approvalWaitMs = 0;
-  private toolDurationMs = 0;
-  private validationMs = 0;
+  private readonly active = new Map<Phase, number>();
+  private readonly durations = {
+    setupMs: 0, modelRequestMs: 0, approvalWaitMs: 0, handoffMs: 0, toolDurationMs: 0, validationMs: 0, retryMs: 0,
+  };
+  private cursor = 0;
+  private approvals = 0;
+  private desktopActions = 0;
+  private desktopScreenshots = 0;
   private modelRequests = 0;
   private toolCalls = 0;
   private toolFailures = 0;
@@ -270,29 +281,62 @@ export class TurnDiagnosticsMeter {
     this.startedAt = startedAt;
   }
 
-  recordSetup(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.setupMs += durationMs;
+  private advance(now: number) {
+    // 先舍入相对时间戳再作差，避免多段毫秒取整后超过墙钟跨度。
+    const next = Math.max(this.cursor, Math.round(now - this.startedAt));
+    const phase = phasePriority.find(key => this.active.has(key));
+    if (phase) this.durations[phase] += next - this.cursor;
+    this.cursor = next;
   }
 
-  recordApprovalWait(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.approvalWaitMs += durationMs;
+  begin(phase: Phase, now = performance.now()) {
+    this.advance(now);
+    this.active.set(phase, (this.active.get(phase) ?? 0) + 1);
+    let ended = false;
+    return (end = performance.now()) => {
+      if (ended) return;
+      ended = true;
+      this.advance(end);
+      const remaining = this.active.get(phase)! - 1;
+      if (remaining) this.active.set(phase, remaining);
+      else this.active.delete(phase);
+    };
   }
 
-  recordTool(durationMs: number, ok: boolean, isValidation = false) {
-    this.toolCalls++;
-    if (!ok) this.toolFailures++;
-    if (Number.isFinite(durationMs) && durationMs > 0) {
-      this.toolDurationMs += durationMs;
-      if (isValidation) this.validationMs += durationMs;
-    }
-  }
-
-  recordModelRequest() {
+  beginModelRequest(retry: boolean, now = performance.now()) {
     this.modelRequests++;
+    if (retry) this.retries++;
+    return this.begin(retry ? 'retryMs' : 'modelRequestMs', now);
   }
 
-  recordRetry() {
-    this.retries++;
+  beginTool(name: string, retry = false, started = performance.now()) {
+    this.toolCalls++;
+    if (retry) this.retries++;
+    const validation = name === 'office_verify_docx' || name === 'run_project_action' || name === 'desktop_wait';
+    const end = this.begin(validation ? 'validationMs' : retry ? 'retryMs' : 'toolDurationMs', started);
+    // 单条回执只扣自己的人工等待，不能拿整个轮次的并行等待作差。
+    let waitingMs = 0;
+    const wait = (phase: 'approvalWaitMs' | 'handoffMs') => {
+      const start = performance.now();
+      const stop = this.begin(phase, start);
+      return () => {
+        const now = performance.now();
+        waitingMs += now - start;
+        stop(now);
+      };
+    };
+    return {
+      onPending: () => { this.approvals++; return wait('approvalWaitMs'); },
+      onHandoff: () => wait('handoffMs'),
+      onValidation: () => this.begin('validationMs'),
+      onAction: () => { this.desktopActions++; },
+      onScreenshot: () => { this.desktopScreenshots++; },
+      elapsedMs: () => Math.max(0, Math.round(performance.now() - started - waitingMs)),
+      finish: (ok: boolean, now = performance.now()) => {
+        if (!ok) this.toolFailures++;
+        end(now);
+      },
+    };
   }
 
   recordStepTokens(tokens: {
@@ -317,15 +361,15 @@ export class TurnDiagnosticsMeter {
     lastContextTokens: number;
     model?: ModelThroughputStats;
   }): TurnTelemetrySummary {
-    const now = options.now ?? performance.now();
+    this.advance(options.now ?? performance.now());
     return {
       taskTier: this.taskTier,
       ...(this.officeIntent ? { officeIntent: this.officeIntent } : {}),
-      totalElapsedMs: Math.max(0, Math.round(now - this.startedAt)),
-      setupMs: Math.round(this.setupMs),
-      approvalWaitMs: Math.round(this.approvalWaitMs),
-      toolDurationMs: Math.round(this.toolDurationMs),
-      validationMs: Math.round(this.validationMs),
+      totalElapsedMs: this.cursor,
+      ...this.durations,
+      approvals: this.approvals,
+      desktopActions: this.desktopActions,
+      desktopScreenshots: this.desktopScreenshots,
       modelRequests: this.modelRequests,
       toolCalls: this.toolCalls,
       toolFailures: this.toolFailures,

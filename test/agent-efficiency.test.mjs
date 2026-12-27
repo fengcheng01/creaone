@@ -96,12 +96,16 @@ test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', (
   assert.equal(extractReasoningTokens({ outputTokenDetails: { reasoningTokens: 42 } }, undefined), 42);
 
   const meter = new TurnDiagnosticsMeter('light', 'format_only', 1_000);
-  meter.recordSetup(50);
-  meter.recordModelRequest();
-  meter.recordTool(120, true, false);
-  meter.recordTool(80, true, true);
-  meter.recordApprovalWait(300);
-  meter.recordRetry();
+  meter.begin('setupMs', 1000)(1050);
+  const model = meter.beginModelRequest(false, 1050);
+  const first = meter.beginTool('desktop_act', false, 1200);
+  const parallel = meter.beginTool('desktop_read', false, 1210);
+  meter.begin('approvalWaitMs', 1220)(1520);
+  parallel.finish(true, 1540);
+  first.finish(true, 1620);
+  meter.beginTool('desktop_wait', false, 1620).finish(true, 1700);
+  model(1800);
+  meter.beginModelRequest(true, 1800)(2000);
   meter.recordStepTokens({ inputTokens: 800, cachedInputTokens: 500, outputTokens: 200 });
   const summary = meter.snapshot({
     now: 2_000,
@@ -114,10 +118,14 @@ test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', (
   assert.equal(summary.totalElapsedMs, 1_000);
   assert.equal(summary.setupMs, 50);
   assert.equal(summary.approvalWaitMs, 300);
-  assert.equal(summary.toolDurationMs, 200);
+  assert.equal(summary.toolDurationMs, 120);
+  assert.equal(summary.modelRequestMs, 250);
+  assert.equal(summary.retryMs, 200);
+  assert.equal(summary.setupMs + summary.modelRequestMs + summary.retryMs + summary.toolDurationMs +
+    summary.approvalWaitMs + summary.validationMs, summary.totalElapsedMs);
   assert.equal(summary.validationMs, 80);
-  assert.equal(summary.modelRequests, 1);
-  assert.equal(summary.toolCalls, 2);
+  assert.equal(summary.modelRequests, 2);
+  assert.equal(summary.toolCalls, 3);
   assert.equal(summary.toolFailures, 0);
   assert.equal(summary.retries, 1);
   assert.equal(summary.tokens.reasoningTokens, null);

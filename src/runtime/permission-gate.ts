@@ -70,6 +70,13 @@ interface Request {
   approvalDetail?: string;
 }
 
+type WaitOptions = {
+  timeoutMs?: number;
+  rejectOnTimeout?: boolean;
+  /** 只在实际挂起时开始计时，由该等待者的唯一结算入口停止。 */
+  onPending?: () => () => void;
+};
+
 type PendingWaiter = {
   requestedAt: string;
   request: Request;
@@ -199,11 +206,11 @@ export class PermissionGate {
     this.onPendingChanged = onPendingChanged;
   }
 
-  async wait(request: Request, signal: AbortSignal, options = {}): Promise<boolean> {
+  async wait(request: Request, signal: AbortSignal, options: WaitOptions = {}): Promise<boolean> {
     return (await this.waitDecision(request, signal, options)) !== 'reject';
   }
 
-  waitDecision(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false } = {}): Promise<Decision> {
+  waitDecision(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false, onPending }: WaitOptions = {}): Promise<Decision> {
     signal.throwIfAborted();
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
@@ -259,11 +266,13 @@ export class PermissionGate {
     const approvalId = joinable?.id ?? randomUUID();
 
     return new Promise((resolve, reject) => {
+      const endWait = onPending?.();
       const waiterId = Symbol('approval-waiter');
       let settled = false;
       const complete = (decision: Decision, { error }: ApprovalCompletion = {}) => {
         if (settled) return;
         settled = true;
+        endWait?.();
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
         if (error !== undefined) reject(error);
