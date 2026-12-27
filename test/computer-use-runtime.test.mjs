@@ -31,7 +31,7 @@ function countedBridge(options) {
   return { bridge, starts: () => starts };
 }
 
-async function setup(t, bridge, respond) {
+async function setup(t, bridge, respond, streamTimeoutMs = 8000) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-computer-use-e2e-')));
   const runtime = await startRuntime({ host: { ...createKeychain(), desktop: bridge }, home });
   const fake = await startFakeModel({ respond });
@@ -43,7 +43,7 @@ async function setup(t, bridge, respond) {
   const { baseUrl, token } = runtime.config;
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
-    method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
+    method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(path.endsWith('/stream') ? streamTimeoutMs : 8000),
   });
   const api = async (...args) => {
     const { code, data, message } = await (await raw(...args)).json();
@@ -130,7 +130,7 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
         default: write({ content: '已打开自动保存。' }, 'stop');
       }
       return true;
-    });
+    }, 30000);
     const view = await api('/computer-use', 'PATCH', { enabled: true });
     assert.deepEqual(view.tools, m1Tools, 'M1 阶段只注册语义工具，不出现截图与视觉定位');
     const sessionId = await session();
@@ -138,6 +138,7 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
     const events = await run(sessionId, '帮我把记事本的自动保存打开', async ({ type, data }) => {
       if (type === 'approval_required') {
         approvals.push(data);
+        await new Promise(resolve => setTimeout(resolve, 10_000));
         await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
       }
     });
@@ -153,6 +154,17 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
     const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
     const observe = results.find(event => event.toolName === 'desktop_observe');
     assert.equal(observe.ok, true);
+    const metrics = events.at(-1).data.stats.lastTurnTelemetry;
+    t.diagnostic(JSON.stringify({ metrics, observeMs: observe.durationMs }));
+    assert.equal(metrics.approvals, 1);
+    assert.equal(metrics.desktopActions, 1);
+    assert.equal(metrics.desktopScreenshots, 0);
+    assert.equal(metrics.modelRequests, requests.length);
+    assert.equal(metrics.toolCalls, results.length);
+    assert.ok(metrics.approvalWaitMs >= 9900 && metrics.approvalWaitMs < 12000);
+    assert.ok(observe.durationMs < 2000 && metrics.toolDurationMs < 2000, '工具与单条回执均排除 10 秒人工等待');
+    assert.ok(metrics.setupMs + metrics.approvalWaitMs + metrics.modelRequestMs + metrics.retryMs +
+      metrics.toolDurationMs + metrics.validationMs <= metrics.totalElapsedMs);
     assert.ok(observe.output.windowBindingId);
     const secure = observe.output.elements.find(element => element.name === '密码');
     assert.equal(secure.role, 'secure_text_field');
@@ -197,6 +209,62 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
     assert.match(storedResults.find(event => event.toolName === 'desktop_read').output.text, /正文/u);
   });
 
+test('正常对话入口：后置验证异常记为失败，保留单次派发且模型不会自动重做动作',
+  { timeout: 60000 }, async t => {
+    const { bridge } = countedBridge({
+      respond(method) {
+        if (method === 'window/wait') throw new Error('postcondition unavailable');
+        return undefined;
+      },
+    });
+    const modelRequests = [];
+    const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write }) => {
+      modelRequests.push(toolCount);
+      switch (toolCount) {
+        case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+        case 1: {
+          const { targets } = lastToolOutput(body);
+          writeToolCalls(write, ['desktop_observe', {
+            targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+            scope: { capabilities: ['read', 'act'] },
+          }]);
+          break;
+        }
+        case 2: {
+          const observation = lastToolOutput(body);
+          const title = observation.elements.find(element => element.name === '标题');
+          writeToolCalls(write, ['desktop_act', {
+            windowBindingId: observation.windowBindingId, observationId: observation.observationId,
+            action: { actionId: 'postcondition-error', kind: 'set_value', elementId: title.elementId, value: '007', purpose: '改标题' },
+            waitFor: { elementId: title.elementId, valueEquals: '007', timeoutMs: 200 },
+          }]);
+          break;
+        }
+        default: write({ content: '动作已派发，但结果尚未核实。' }, 'stop');
+      }
+      return true;
+    });
+    await api('/computer-use', 'PATCH', { enabled: true });
+    const sessionId = await session();
+    const events = await run(sessionId, '把记事本标题改为 007 并确认结果', async ({ type, data }) => {
+      if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+    });
+    const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
+    const acts = results.filter(event => event.toolName === 'desktop_act');
+    assert.equal(acts.length, 1);
+    assert.equal(acts[0].ok, false, '后置验证异常不能统计为工具成功');
+    assert.match(acts[0].summary, /动作已派发.*后置条件未核实.*不要重复动作/u);
+    assert.equal(acts[0].output.receipts[0].state, 'verified', '动作自身回执仍是真实的已核实派发结果');
+    assert.deepEqual(acts[0].output.postcondition, { status: 'unverified', reason: 'verification_error' });
+    assert.equal(bridge.simulate.requests.filter(request => request.method === 'window/act').length, 1,
+      '验证异常后不得自动重复派发动作');
+    assert.equal(modelRequests.length, 4, '模型只收到一次失败回执并直接结束，没有追加动作');
+    const metrics = events.at(-1).data.stats.lastTurnTelemetry;
+    assert.equal(metrics.desktopActions, 1);
+    assert.equal(metrics.toolFailures, 1);
+    assert.equal(metrics.toolCalls, results.length);
+  });
+
 test('M3 截图：画面只进入紧随其后的那次模型请求，历史与工具事件只保留句柄', { timeout: 60000 }, async t => {
   const { bridge } = countedBridge();
   const requests = [];
@@ -228,6 +296,7 @@ test('M3 截图：画面只进入紧随其后的那次模型请求，历史与�
     if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
   });
 
+  assert.equal(events.at(-1).data.stats.lastTurnTelemetry.desktopScreenshots, 1);
   assert.equal(bridge.simulate.captures.count, 1, '只在视觉观察期捕获一次');
   const shot = events.find(event => event.type === 'tool_result' && event.data.toolName === 'desktop_screenshot');
   assert.equal(shot.data.ok, true);

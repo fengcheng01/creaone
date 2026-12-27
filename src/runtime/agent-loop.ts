@@ -66,7 +66,7 @@ import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import {
-  collectStepStats, throughputStats, turnAverageStats, TurnDiagnosticsMeter, TurnPerformanceMeter, validTokens,
+  collectStepStats, throughputStats, turnAverageStats, TurnDiagnosticsMeter, TurnPerformanceMeter, validTokens, type ToolTiming,
 } from './telemetry.ts';
 import { classifyTaskProfile, type TaskProfile } from './execution-policy.ts';
 import { cacheableStaticFileReadTools, TurnProgressGuard, TurnReadCache } from './progress-guard.ts';
@@ -563,6 +563,8 @@ export class AgentLoop {
     const executionSignal = AbortSignal.any([this.shutdown.signal, request.signal, executionController.signal]);
     const turn: Turn = {
       session, turnId, controller, executionController, executionSignal, worker: { ...worker, callbacks },
+      // 后台回执扣除自身审批，不能借用或覆盖用户轮次的计数和耗时。
+      diagnostics: new TurnDiagnosticsMeter('standard'),
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
       permissionCap: worker.mode === 'read_only' || request.permissionCap === 'read_only' ? 'read_only' : undefined,
       botId: request.botId,
@@ -821,12 +823,10 @@ export class AgentLoop {
     turn.progressStopReason = undefined;
     let modelRequestSequence = 0;
     let firstOutputAt: number | undefined;
-    const setupStartedAt = turnStartedAt;
-    let setupRecorded = false;
-    const recordSetup = () => {
-      if (setupRecorded) return;
-      setupRecorded = true;
-      diagnostics.recordSetup(performance.now() - setupStartedAt);
+    let finishSetup: (() => void) | undefined;
+    const endSetup = () => {
+      finishSetup?.();
+      finishSetup = undefined;
     };
     let text = '';
     let reasoning = '';
@@ -861,6 +861,7 @@ export class AgentLoop {
       return stats;
     };
     try {
+      finishSetup = diagnostics.begin('setupMs', turnStartedAt);
       const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
       const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
       this.publish('turn_started', started, undefined, startedEventId);
@@ -1016,7 +1017,7 @@ export class AgentLoop {
           : { role: 'user', content: promptText },
       );
       diagnostics.recordContextAssembly(performance.now() - contextAssemblyStartedAt);
-      recordSetup();
+      endSetup();
       let retries = 0;
       let lengthContinuations = 0;
       let nextSeparate = false;
@@ -1049,6 +1050,7 @@ export class AgentLoop {
       let afterTools = false;
       const streamStep = async (step: number, stepTools: ToolSet | undefined, separateOnStart: boolean) => {
         stats = { ...stats, steps: stats.steps + 1 };
+        let retryRequest = retries > 0;
         for (let streamRetries = 0; ;) {
           signal.throwIfAborted();
           this.usage?.before(scope, 'main');
@@ -1118,7 +1120,11 @@ export class AgentLoop {
           const toolArgumentDeltas = new Set<string>();
           let releaseModelSlot = () => {};
           let releaseTurnSlot: (() => void) | undefined;
+          let endRequest: (() => void) | undefined;
           const beginModelRequest = () => {
+            endRequest?.();
+            endRequest = diagnostics.beginModelRequest(retryRequest);
+            retryRequest = false;
             if (modelRequestId && !modelRequestFinished) {
               turnPerformance.accept({ type: 'finish', requestId: modelRequestId, outcome: 'error' });
             }
@@ -1144,9 +1150,12 @@ export class AgentLoop {
             }, modelIdleTimeoutMs);
           };
           try {
-            const providerWaitStartedAt = performance.now();
-            releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'foreground', stepSignal);
-            diagnostics.recordProviderWait(performance.now() - providerWaitStartedAt);
+            const endProviderWait = diagnostics.begin('providerWaitMs');
+            try {
+              releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'foreground', stepSignal);
+            } finally {
+              endProviderWait();
+            }
             signal.throwIfAborted();
             releaseTurnSlot = () => releaseModelSlot();
             turn.releaseModelSlot = releaseTurnSlot;
@@ -1159,7 +1168,6 @@ export class AgentLoop {
             // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
             beginModelRequest();
-            diagnostics.recordModelRequest();
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages: [...messages, ...projectedFrames], abortSignal: stepSignal,
@@ -1192,6 +1200,7 @@ export class AgentLoop {
                   beginModelRequest();
                 }
               } else if (part.type === 'finish-step') {
+                endRequest?.();
                 if (modelRequestId && !modelRequestFinished) {
                   if (part.usage.outputTokens !== undefined) {
                     turnPerformance.accept({ type: 'usage', requestId: modelRequestId,
@@ -1232,6 +1241,7 @@ export class AgentLoop {
                 armIdleTimeout();
               }
               if (part.type === 'tool-error' && !executedCallIds.has(part.toolCallId)) {
+                diagnostics.beginTool(part.toolName).finish(false);
                 const toolName = stepTools && Object.hasOwn(stepTools, part.toolName) ? part.toolName : 'unknown_tool';
                 const common = { ...scope, callId: part.toolCallId, toolName, ...turn.outputPosition?.() };
                 const call = { ...common, args: {}, riskLevel: 'L1' as const };
@@ -1293,6 +1303,7 @@ export class AgentLoop {
             const failureKind = classifyProviderError(error);
             if (!imageFallbackApplied && imageParts.length > 0 && step === 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
+              retryRequest = true;
               imageFallbackApplied = true;
               messages[currentUserMessageIndex] = {
                 role: 'user',
@@ -1306,6 +1317,7 @@ export class AgentLoop {
             }
             if (!desktopImageFallbackUsed && projectedFrames.length > 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
+              retryRequest = true;
               desktopImageFallbackUsed = true;
               releaseProjectedFrames();
               messages.push({
@@ -1319,7 +1331,7 @@ export class AgentLoop {
             const canRetry = streamRetries < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && failureKind === 'retryable_stream';
             if (canRetry) {
               streamRetries++;
-              diagnostics.recordRetry();
+              retryRequest = true;
               continue;
             }
             throw error;
@@ -1329,6 +1341,7 @@ export class AgentLoop {
                 outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error' });
               if (signal.aborted) applyTurnThroughput('stopped');
             }
+            endRequest?.();
             if (turn.releaseModelSlot === releaseTurnSlot) turn.releaseModelSlot = undefined;
             releaseModelSlot();
             clearIdleTimeout();
@@ -1406,9 +1419,11 @@ export class AgentLoop {
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
       stats = applyTurnThroughput('complete');
+      stats = { ...stats, rounds: stats.rounds + 1 };
+      await afterTurn();
+      signal.throwIfAborted();
       stats = {
         ...stats,
-        rounds: stats.rounds + 1,
         lastTurnTelemetry: diagnostics.snapshot({
           progressInterventions: progressGuard.interventionCount,
           lastContextTokens: stats.lastContextTokens,
@@ -1416,8 +1431,6 @@ export class AgentLoop {
           ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
         }),
       };
-      await afterTurn();
-      signal.throwIfAborted();
       if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
@@ -1433,7 +1446,7 @@ export class AgentLoop {
         });
       }
     } catch (error) {
-      recordSetup();
+      endSetup();
       turn.executionController.abort();
       turn.subagentController.abort();
       await Promise.allSettled([...turn.inFlightTools, ...turn.subagents, ...turn.projectActions]);
@@ -1621,14 +1634,23 @@ export class AgentLoop {
     const shellRoot = root ?? hostHomeDirectory();
     const worktreeRoot = worker?.worktreeRoot;
     const assessmentWorktreeRoot = worktreeRoot ?? (root && worker?.mode === 'read_only' ? root : undefined);
-    const trackTool = <T>(callId: string, execute: () => Promise<T>, projectAction = false) => {
+    const trackTool = <T>(callId: string, name: string, execute: (timing?: ToolTiming) => Promise<T>, retry = false) => {
+      const projectAction = name === 'run_project_action';
       signal.throwIfAborted();
       // 模型已经产出工具调用，后续执行与审批不属于上游推理，先归还请求名额。
       turn.releaseModelSlot?.();
       executedCallIds.add(callId);
-      const pending = Promise.resolve().then(() => {
-        signal.throwIfAborted();
-        return execute();
+      const pending = Promise.resolve().then(async () => {
+        const timing = turn.diagnostics?.beginTool(name, retry);
+        let ok = false;
+        try {
+          signal.throwIfAborted();
+          const result = await execute(timing);
+          ok = (result as { ok?: boolean } | null)?.ok !== false;
+          return result;
+        } finally {
+          timing?.finish(ok);
+        }
       });
       turn.inFlightTools.add(pending);
       if (projectAction) turn.projectActions.add(pending);
@@ -1639,14 +1661,14 @@ export class AgentLoop {
     };
     const define = <I extends object, O>(
       name: string, description: string, inputSchema: FlexibleSchema<I>,
-      run: (input: I) => O | Promise<O>,
+      run: (input: I, timing?: ToolTiming) => O | Promise<O>,
       assess: (input: I) => ToolAssessment,
       redact?: (input: I) => object,
       mcpServerId?: string,
       mcpMeta?: ToolMcpMeta,
     ) => tool({
       description, inputSchema,
-      execute: (input, { toolCallId: callId }) => trackTool(callId, async () => {
+      execute: (input, { toolCallId: callId }) => trackTool(callId, name, async timing => {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
         const remoteMcp = name.startsWith('mcp__');
@@ -1660,7 +1682,6 @@ export class AgentLoop {
         let ok = false;
         let code: number | undefined;
         let executionInput = input;
-        let toolApprovalWaitMs = 0;
         try {
           const permissionMode = currentMode();
           let assessment: ToolAssessment | undefined;
@@ -1838,23 +1859,17 @@ export class AgentLoop {
               } : {}),
               workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
               mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
-            { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
+            { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) }, timing?.onPending);
             // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限；
             // 主 Agent 没有任务号，按本轮自身是否挂起判断，人工拒绝同样要登记为拒绝事实。
             const queued = Boolean(worker?.taskId ? this.gate.hasPendingTask(worker.taskId)
               : this.gate.hasPendingTurn(session.id, turnId));
             if (queued) worker?.callbacks.approvalPending?.();
-            const approvalWaitStartedAt = performance.now();
             let approved: boolean;
             try {
               approved = await approval;
             } finally {
-              if (queued) {
-                const waitMs = performance.now() - approvalWaitStartedAt;
-                toolApprovalWaitMs += waitMs;
-                turn.diagnostics?.recordApprovalWait(waitMs);
-                worker?.callbacks.approvalSettled?.();
-              }
+              if (queued) worker?.callbacks.approvalSettled?.();
             }
             if (worker) {
               worker.callbacks.approvalAudit?.({
@@ -1932,7 +1947,7 @@ export class AgentLoop {
               ok = true;
               summary = '已复用本轮未变化的只读结果';
             } else {
-            const completed = await run(executionInput);
+            const completed = await run(executionInput, timing);
             signal.throwIfAborted();
             output = completed;
             if (name === 'run_shell') {
@@ -1940,17 +1955,30 @@ export class AgentLoop {
               ok = status.exitCode === 0 && !status.timedOut;
               summary = ok ? '操作完成' : '命令执行失败或超时';
             } else if (name === 'desktop_act') {
-              // 电脑操作回执：已发出或已核实均视为本步成功；结果未知不算成功，也不能当成失败去重试。
-              const actOutput = output as { receipts?: Array<{ state?: string; failureReason?: string }> };
+              // 动作回执与后置条件分别判断。后置验证失败保留真实派发状态，但不能报成已核实成功。
+              const actOutput = output as {
+                receipts?: Array<{ state?: string; failureReason?: string }>;
+                observation?: unknown;
+                wait?: { matched: boolean };
+                postcondition?: { status?: string; reason?: string };
+              };
               const receipts = actOutput.receipts ?? [];
               const unknown = receipts.some(receipt => receipt.state === 'unknown');
+              const postconditionFailed = actOutput.postcondition?.status === 'unverified';
               const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
               const allVerified = receipts.length > 0 && receipts.every(receipt => receipt.state === 'verified');
-              ok = receipts.length > 0 && !unknown && sent === receipts.length;
+              ok = receipts.length > 0 && !unknown && !postconditionFailed
+                && sent === receipts.length && actOutput.wait?.matched !== false;
               summary = unknown ? '动作可能已发出，结果未知；先重新观察，不要重复'
                 : sent === 0 ? `动作未发出：${receipts[0]?.failureReason ?? '原因未知'}`
+                  : postconditionFailed ? '动作已派发，但后置条件未核实；请先重新观察，不要重复动作'
                   : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出，其余未派发`
-                    : allVerified ? '动作已核实完成' : '动作已发出，待重新观察确认结果';
+                    : actOutput.wait?.matched === false ? '动作已发出，但等待条件超时，需核实'
+                      : allVerified ? '动作已核实完成'
+                        : actOutput.observation ? '动作已发出，请用附带观察核对结果' : '动作已发出，待重新观察确认结果';
+            } else if (name === 'desktop_wait') {
+              ok = (output as { matched: boolean }).matched;
+              summary = ok ? '已核实目标状态' : '等待超时，目标状态未核实';
             } else if (name === 'browser_act') {
               // 动作回执：已发出才算完成；结果未知不算成功，也不能让模型当成失败去重试。
               const actOutput = output as { receipt: BrowserActionReceipt; observation?: unknown };
@@ -2001,12 +2029,9 @@ export class AgentLoop {
         }
         const failure = code === undefined ? {} : { code };
         const execution = outputExecution(output);
-        const totalDurationMs = Date.now() - started;
-        const executionDurationMs = Math.max(0, totalDurationMs - Math.round(toolApprovalWaitMs));
         if (!worker) {
-          const isValidationTool = name === 'office_verify_docx' || name === 'run_project_action';
-          turn.diagnostics?.recordTool(executionDurationMs, ok, isValidationTool);
-          const uncertainWrite = (name === 'desktop_act' && summary.includes('结果未知'))
+          const uncertainWrite = (name === 'desktop_act'
+            && (summary.includes('结果未知') || summary.includes('后置条件未核实')))
             || (name === 'browser_act' && summary.includes('结果未知'));
           const timedOut = name === 'run_shell' && Boolean((output as { timedOut?: boolean } | null)?.timedOut);
           const progressAction = turn.progressGuard?.record({
@@ -2028,14 +2053,14 @@ export class AgentLoop {
           }
         }
         const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
-          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: totalDurationMs };
+          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: timing?.elapsedMs() ?? Date.now() - started };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
           const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
           this.publish('tool_result', result, undefined, resultEventId);
         }
         return { ok, summary, output, ...failure };
-      }),
+      }, name === 'desktop_act' && 'retry' in input && input.retry === true),
     });
     const ensureTurnTempDir = () => {
       if (!turn.tempDir) turn.tempDir = mkdtempSync(join(tmpdir(), 'creaone-turn-'));
@@ -2098,7 +2123,7 @@ export class AgentLoop {
     if (!worker) tools.read_session_history = tool({
       description: sessionHistoryDescription,
       inputSchema: sessionHistorySchema,
-      execute: (input, { toolCallId }) => trackTool(toolCallId,
+      execute: (input, { toolCallId }) => trackTool(toolCallId, 'read_session_history',
         async () => readSessionHistory(this.store, session.id, input, signal)),
     });
     const botId = turn.botId ?? session.botId;
@@ -2116,7 +2141,7 @@ export class AgentLoop {
         tools[name] = tool({
           description: spec.description,
           inputSchema: spec.schema as FlexibleSchema<unknown>,
-          execute: (input, { toolCallId }) => trackTool(toolCallId, () => Promise.resolve(spec.run(input))),
+          execute: (input, { toolCallId }) => trackTool(toolCallId, name, () => Promise.resolve(spec.run(input))),
         });
       }
     }
@@ -2131,8 +2156,8 @@ export class AgentLoop {
           ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译、指定测试类或 npm ci/build/test 准备与验证动作，使用当前 Worktree 和冻结预设。未获批动作仍需用户确认。'
           : '运行本机配置中的 Maven 编译或指定测试类验证预设。标准/工作区模式下每次执行须获得用户批准，完整访问下直接执行。',
         inputSchema: projectActionInputSchema,
-        execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId,
-          () => this.runProjectAction(turn, root, actionId, toolCallId), true),
+        execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId, 'run_project_action',
+          timing => this.runProjectAction(turn, root, actionId, toolCallId, timing)),
       });
     }
     const scope = { sessionId: session.id, turnId };
@@ -2451,7 +2476,7 @@ export class AgentLoop {
     return { grant, config, projectRoot: resolve(root) };
   }
 
-  private async runProjectAction(turn: Turn, root: string, actionId: ProjectActionId, callId: string) {
+  private async runProjectAction(turn: Turn, root: string, actionId: ProjectActionId, callId: string, timing?: ToolTiming) {
     const { session, turnId, executionSignal: signal } = turn;
     const { id: sessionId, workspaceId } = session;
     const worker = turn.worker;
@@ -2510,7 +2535,7 @@ export class AgentLoop {
               applicant: { taskId: worker.taskId, role: worker.role, cwd: workingDir },
             } : {}),
             workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
-          }, signal, { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
+          }, signal, { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) }, timing?.onPending);
           queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
           if (queued) worker?.callbacks.approvalPending?.();
           try {
@@ -2537,7 +2562,7 @@ export class AgentLoop {
           });
         }
         signal.throwIfAborted();
-        result.durationMs = Date.now() - started;
+        result.durationMs = timing?.elapsedMs() ?? Date.now() - started;
         if (approved) {
           const approvedConfig = JSON.stringify(config);
           const approvedNpmDigest = currentNpm?.configurationDigest;
@@ -2564,7 +2589,7 @@ export class AgentLoop {
     }
     const { summary } = output;
     const response = { ok: output.status === 'passed', summary, output };
-    const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: Date.now() - started };
+    const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: timing?.elapsedMs() ?? Date.now() - started };
     if (worker) worker.callbacks.emit('tool_result', event);
     else {
       const resultEventId = this.appendEvent(sessionId, 'tool', 'tool_result', event);

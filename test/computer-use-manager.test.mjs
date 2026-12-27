@@ -6,6 +6,7 @@ import { DESKTOP_RPC_METHODS } from '../src/integrations/computer-use/protocol.t
 import { desktopReadSchema } from '../src/shared/contract.ts';
 import { isDesktopSensitiveApp } from '../common/computer-use.ts';
 import { openMacOsPrivacySettings, resolveMacOsPrivacyUrl } from '../electron/macos-permissions.ts';
+import { TurnDiagnosticsMeter } from '../src/runtime/telemetry.ts';
 
 const code = error => error.desktopCode ?? error.code;
 const notes = 'com.example.notes';
@@ -616,6 +617,55 @@ test('低风险微批逐步核实：有后果的动作不能混入批次，中�
   });
   assert.deepEqual(stale.receipts.map(receipt => receipt.state), ['not_dispatched', 'not_dispatched']);
   assert.match(stale.next, /没有派发|没有发出/u);
+});
+
+test('act 的 waitFor 已核实后复用同一份观察，保留新值并支持后续动作', async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { observation, windowBindingId } = await rig.bind(scope);
+  const title = observation.elements.find(item => item.name === '标题');
+  const result = await rig.manager.act(scope, {
+    windowBindingId, observationId: observation.observationId, observeAfter: true,
+    action: { actionId: 'a1', kind: 'set_value', elementId: title.elementId, value: '007', purpose: '改标题' },
+    waitFor: { elementId: title.elementId, valueEquals: '007', timeoutMs: 300 },
+  });
+  assert.equal(result.wait.matched, true);
+  assert.equal(result.wait.observationId, result.observation.observationId);
+  assert.equal(result.observation.elements.find(item => item.name === '标题').value, '007');
+  const afterWait = rig.sim.requests.slice(rig.sim.requests.findIndex(r => r.method === 'window/wait') + 1);
+  assert.equal(afterWait.filter(r => r.method === 'window/observe').length, 1);
+  const toggle = result.observation.elements.find(item => item.name === '自动保存');
+  const next = await rig.manager.act(scope, {
+    windowBindingId, observationId: result.wait.observationId,
+    action: { actionId: 'a2', kind: 'click', elementId: toggle.elementId, purpose: '勾选' },
+  });
+  assert.equal(next.receipts[0].state, 'verified');
+  assert.match(next.next, /无需重复观察/u);
+});
+
+test('act 的后置条件接口异常保留已派发回执，明确未核实且不自动重做动作', async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      respond(method) {
+        if (method === 'window/wait') throw new Error('postcondition unavailable');
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { observation, windowBindingId } = await rig.bind(scope);
+  const title = observation.elements.find(item => item.name === '标题');
+  const result = await rig.manager.act(scope, {
+    windowBindingId, observationId: observation.observationId,
+    action: { actionId: 'postcondition-error', kind: 'set_value', elementId: title.elementId, value: '007', purpose: '改标题' },
+    waitFor: { elementId: title.elementId, valueEquals: '007', timeoutMs: 200 },
+  });
+  assert.equal(result.receipts[0].state, 'verified', '动作自身的派发回执保持真实结果');
+  assert.deepEqual(result.postcondition, { status: 'unverified', reason: 'verification_error' });
+  assert.match(result.next, /重新 desktop_observe/u);
+  assert.match(result.next, /不要重复动作/u);
+  assert.equal(rig.sim.requests.filter(request => request.method === 'window/act').length, 1,
+    '后置验证异常不得触发动作重放');
 });
 
 test('wait 断言：命中返回新观察，超时让旧观察失效并让测试失败', { timeout: 20000 }, async t => {
@@ -2027,3 +2077,39 @@ test('授权有效期收口：仅本次追加不延续到后续任务，换任�
       );
     }
   });
+
+test('macOS 枚举被拒时指出辅助功能，保留权限错误类型，不要求录屏或换词重试', async t => {
+  const rig = await createDesktopRig(t, { bridge: { respond(method) {
+    if (method === DESKTOP_RPC_METHODS.listTargets) throw Object.assign(new Error(), { rpcCode: 4003 });
+  } } });
+  const start = rig.bridge.start.bind(rig.bridge);
+  rig.bridge.start = async signal => ({ ...await start(signal), platform: 'darwin' });
+  await assert.rejects(rig.manager.listTargets(userScope(rig.session.id)), {
+    desktopCode: 'permission_missing', message: /辅助功能.*无需录屏.*不要换关键词/u,
+  });
+});
+
+test('人工接管等待与工具执行分开计量，取消交还也正确结算', async t => {
+  const rig = await createDesktopRig(t);
+  const setupScope = userScope(rig.session.id);
+  const { observation } = await rig.bind(setupScope);
+  const meter = new TurnDiagnosticsMeter('standard', undefined, performance.now());
+  const tool = meter.beginTool('desktop_request_handoff');
+  const scope = { ...setupScope, timing: tool };
+  const pending = rig.manager.requestHandoff(scope, { windowBindingId: observation.windowBindingId, reason: '请人工检查' });
+  for (let i = 0; i < 100 && !rig.manager.publicState(rig.session.id).handoffRequired; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(rig.manager.publicState(rig.session.id).handoffRequired, true);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  rig.manager.resolveHandoff(rig.session.id, 'cancel');
+  await assert.rejects(pending, error => code(error) === 'cancelled');
+  tool.finish(false);
+  const summary = meter.snapshot({ progressInterventions: 0, lastContextTokens: 0 });
+  assert.equal(summary.toolCalls, 1);
+  assert.equal(summary.toolFailures, 1);
+  assert.equal(summary.approvals, 0);
+  assert.ok(summary.handoffMs >= 100, '人工接管等待应单独累计');
+  assert.ok(summary.toolDurationMs < summary.handoffMs, '工具执行耗时不能包含人工接管等待');
+  assert.ok(summary.handoffMs + summary.toolDurationMs <= summary.totalElapsedMs);
+});

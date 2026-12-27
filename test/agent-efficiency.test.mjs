@@ -91,10 +91,53 @@ test('同轮只读缓存复用未变化的大结果，文件改动或写操作�
   assert.equal(cache.lookup('read_file', { path: 'doc.txt' }, file).hit, false);
 });
 
-test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', () => {
+test('TurnDiagnosticsMeter 按互斥墙钟阶段计量并行操作和人工等待', () => {
   assert.equal(extractReasoningTokens({ outputTokenDetails: {} }, undefined), undefined);
   assert.equal(extractReasoningTokens({ outputTokenDetails: { reasoningTokens: 42 } }, undefined), 42);
 
+  const meter = new TurnDiagnosticsMeter('light', 'format_only', 1_000);
+  meter.begin('setupMs', 1000)(1050);
+  const model = meter.beginModelRequest(false, 1050);
+  const first = meter.beginTool('desktop_act', false, 1200);
+  const parallel = meter.beginTool('desktop_read', false, 1210);
+  meter.begin('approvalWaitMs', 1220)(1520);
+  parallel.finish(true, 1540);
+  first.finish(true, 1620);
+  meter.beginTool('desktop_wait', false, 1620).finish(true, 1700);
+  model(1800);
+  meter.beginModelRequest(true, 1800)(2000);
+  meter.recordStepTokens({ inputTokens: 800, cachedInputTokens: 500, outputTokens: 200 });
+  const summary = meter.snapshot({
+    now: 2_000,
+    progressInterventions: 0,
+    lastContextTokens: 1_000,
+    model: { ttftMs: 250, decodeMs: 400 },
+    firstOutputAt: 1_500,
+  });
+  assert.equal(summary.taskTier, 'light');
+  assert.equal(summary.officeIntent, 'format_only');
+  assert.equal(summary.queueWaitMs, 0);
+  assert.equal(summary.firstTokenLatencyMs, 500);
+  assert.equal(summary.totalElapsedMs, 1_000);
+  assert.equal(summary.setupMs, 50);
+  assert.equal(summary.approvalWaitMs, 300);
+  assert.equal(summary.toolDurationMs, 120);
+  assert.equal(summary.modelRequestMs, 250);
+  assert.equal(summary.retryMs, 200);
+  assert.equal(summary.unclassifiedMs, 0);
+  assert.equal(summary.setupMs + summary.modelRequestMs + summary.retryMs + summary.toolDurationMs +
+    summary.approvalWaitMs + summary.validationMs + summary.unclassifiedMs, summary.totalElapsedMs);
+  assert.equal(summary.validationMs, 80);
+  assert.equal(summary.modelRequests, 2);
+  assert.equal(summary.toolCalls, 3);
+  assert.equal(summary.toolFailures, 0);
+  assert.equal(summary.retries, 1);
+  assert.equal(summary.tokens.reasoningTokens, null);
+  assert.equal(summary.tokens.cachedInputTokens, 500);
+  assert.equal(summary.tokens.lastContextTokens, 1_000);
+});
+
+test('TurnDiagnosticsMeter 保留排队与准备分项且验证耗时不会再次计入工具', () => {
   const meter = new TurnDiagnosticsMeter('light', 'format_only', 1_000);
   meter.recordQueueWait(200);
   meter.recordProviderWait(70);
@@ -116,8 +159,6 @@ test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', (
     model: { ttftMs: 250, decodeMs: 400 },
     firstOutputAt: 1_500,
   });
-  assert.equal(summary.taskTier, 'light');
-  assert.equal(summary.officeIntent, 'format_only');
   assert.equal(summary.queueWaitMs, 200);
   assert.equal(summary.providerWaitMs, 70);
   assert.equal(summary.firstTokenLatencyMs, 700);
@@ -128,16 +169,16 @@ test('TurnDiagnosticsMeter 严格区分本轮用量与推理 Token 未知值', (
   assert.equal(summary.toolBuildMs, 22);
   assert.equal(summary.contextAssemblyMs, 40);
   assert.equal(summary.approvalWaitMs, 300);
-  assert.equal(summary.toolDurationMs, 200);
+  assert.equal(summary.toolDurationMs, 120);
   assert.equal(summary.validationMs, 80);
+  assert.equal(summary.unclassifiedMs, 380);
+  assert.equal((summary.queueWaitMs ?? 0) + summary.providerWaitMs + summary.setupMs + summary.approvalWaitMs +
+    summary.toolDurationMs + summary.validationMs + summary.unclassifiedMs, summary.totalElapsedMs);
   assert.equal(summary.modelRequests, 1);
   assert.equal(summary.modelRequestsReported, true);
   assert.equal(summary.toolCalls, 2);
   assert.equal(summary.toolFailures, 0);
   assert.equal(summary.retries, 1);
-  assert.equal(summary.tokens.reasoningTokens, null);
-  assert.equal(summary.tokens.cachedInputTokens, 500);
-  assert.equal(summary.tokens.lastContextTokens, 1_000);
 });
 
 test('轻量任务不暴露会启动额外 Agent 的工具，标准任务保留既有编排能力', { timeout: 15_000 }, async t => {

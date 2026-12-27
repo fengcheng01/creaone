@@ -101,7 +101,7 @@ test("聊天骨架只看消息就绪，审批未知时仍门禁发送与排队�
   const store = read("../src/stores/workbench.tsx");
   assert.match(chat, /\{loadingSessionMessages \? \(\s*<div className="chat-skeleton"/);
   assert.match(chat, /const sessionInteractionBlocked = loadingSessionData[\s\S]*approvalLoadState !== "ready"/);
-  assert.match(chat, /const handleSubmit = \(\) => \{\s*if \(runtimeStatus !== "online" \|\| sessionInteractionBlocked\) return;/);
+  assert.match(chat, /const handleSubmit = \(\) => \{\s*if \(runtimeStatus !== "online" \|\| sessionInteractionBlocked(?: \|\| composerDraftOnly)?\) return;/);
   assert.match(chat, /disabled=\{[\s\S]*sessionInteractionBlocked/);
   assert.match(store, /const approvalsTask = syncPendingApprovalsWithOutcome\(sessionId\);/);
 });

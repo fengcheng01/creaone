@@ -241,6 +241,13 @@ export function extractReasoningTokens(
   return candidate;
 }
 
+// 同一时刻只记一次，人工等待优先，其次是验证和工具，最后才是包住工具回调的 SDK 流。
+const phasePriority = ['approvalWaitMs', 'handoffMs', 'validationMs', 'toolDurationMs',
+  'retryMs', 'modelRequestMs', 'providerWaitMs', 'setupMs'] as const;
+type Phase = typeof phasePriority[number];
+
+export type ToolTiming = ReturnType<TurnDiagnosticsMeter['beginTool']>;
+
 /**
  * 单轮诊断性能计量器：
  * 精确拆分准备、模型首字/解码、工具、审批等待与验证耗时，并记录模型请求数、工具调用/失败/重试次数、
@@ -250,16 +257,20 @@ export class TurnDiagnosticsMeter {
   readonly taskTier: TaskExecutionTier;
   readonly officeIntent?: OfficeTaskIntent;
   readonly startedAt: number;
+  private readonly active = new Map<Phase, number>();
+  private readonly durations = {
+    setupMs: 0, modelRequestMs: 0, providerWaitMs: 0, approvalWaitMs: 0, handoffMs: 0,
+    toolDurationMs: 0, validationMs: 0, retryMs: 0,
+  };
+  private cursor = 0;
   private queueWaitMs = 0;
-  private providerWaitMs = 0;
-  private setupMs = 0;
   private skillMatchMs = 0;
   private memoryQueryMs = 0;
   private toolBuildMs = 0;
   private contextAssemblyMs = 0;
-  private approvalWaitMs = 0;
-  private toolDurationMs = 0;
-  private validationMs = 0;
+  private approvals = 0;
+  private desktopActions = 0;
+  private desktopScreenshots = 0;
   private modelRequests = 0;
   private toolCalls = 0;
   private toolFailures = 0;
@@ -276,52 +287,82 @@ export class TurnDiagnosticsMeter {
     this.startedAt = startedAt;
   }
 
+  private advance(now: number) {
+    // 先舍入相对时间戳再作差，避免多段毫秒取整后超过墙钟跨度。
+    const next = Math.max(this.cursor, Math.round(now - this.startedAt));
+    const phase = phasePriority.find(key => this.active.has(key));
+    if (phase) this.durations[phase] += next - this.cursor;
+    this.cursor = next;
+  }
+
+  begin(phase: Phase, now = performance.now()) {
+    this.advance(now);
+    this.active.set(phase, (this.active.get(phase) ?? 0) + 1);
+    let ended = false;
+    return (end = performance.now()) => {
+      if (ended) return;
+      ended = true;
+      this.advance(end);
+      const remaining = this.active.get(phase)! - 1;
+      if (remaining) this.active.set(phase, remaining);
+      else this.active.delete(phase);
+    };
+  }
+
   recordQueueWait(durationMs: number) {
     if (Number.isFinite(durationMs) && durationMs > 0) this.queueWaitMs += durationMs;
   }
 
   recordProviderWait(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.providerWaitMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.durations.providerWaitMs += Math.round(durationMs);
   }
 
   recordSetup(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.setupMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.durations.setupMs += Math.round(durationMs);
   }
 
   recordSkillMatch(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.skillMatchMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.skillMatchMs += Math.round(durationMs);
   }
 
   recordMemoryQuery(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.memoryQueryMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.memoryQueryMs += Math.round(durationMs);
   }
 
   recordToolBuild(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.toolBuildMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.toolBuildMs += Math.round(durationMs);
   }
 
   recordContextAssembly(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.contextAssemblyMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.contextAssemblyMs += Math.round(durationMs);
   }
 
   recordApprovalWait(durationMs: number) {
-    if (Number.isFinite(durationMs) && durationMs > 0) this.approvalWaitMs += durationMs;
+    if (Number.isFinite(durationMs) && durationMs > 0) this.durations.approvalWaitMs += Math.round(durationMs);
   }
 
   recordTool(durationMs: number, ok: boolean, isValidation = false) {
     this.toolCalls++;
     if (!ok) this.toolFailures++;
     if (Number.isFinite(durationMs) && durationMs > 0) {
-      this.toolDurationMs += durationMs;
-      if (isValidation) this.validationMs += durationMs;
+      const duration = Math.round(durationMs);
+      if (isValidation) this.durations.validationMs += duration;
+      else this.durations.toolDurationMs += duration;
     }
   }
 
   recordToolSummary(calls: number, failures: number, durationMs: number, validationMs = 0) {
-    this.toolCalls += Math.max(0, Math.trunc(calls));
-    this.toolFailures += Math.max(0, Math.min(this.toolCalls, Math.trunc(failures)));
-    if (Number.isFinite(durationMs) && durationMs > 0) this.toolDurationMs += durationMs;
-    if (Number.isFinite(validationMs) && validationMs > 0) this.validationMs += validationMs;
+    const normalizedCalls = Math.max(0, Math.trunc(calls));
+    this.toolCalls += normalizedCalls;
+    this.toolFailures += Math.max(0, Math.min(normalizedCalls, Math.trunc(failures)));
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      const duration = Math.round(durationMs);
+      const validation = Number.isFinite(validationMs)
+        ? Math.min(duration, Math.max(0, Math.round(validationMs))) : 0;
+      // validationMs 是工具总耗时的子集；转存时拆成互斥阶段，避免和 totalElapsedMs 重复相加。
+      this.durations.toolDurationMs += duration - validation;
+      this.durations.validationMs += validation;
+    }
   }
 
   recordModelRequest() {
@@ -330,6 +371,42 @@ export class TurnDiagnosticsMeter {
 
   recordRetry() {
     this.retries++;
+  }
+
+  beginModelRequest(retry: boolean, now = performance.now()) {
+    this.modelRequests++;
+    if (retry) this.retries++;
+    return this.begin(retry ? 'retryMs' : 'modelRequestMs', now);
+  }
+
+  beginTool(name: string, retry = false, started = performance.now()) {
+    this.toolCalls++;
+    if (retry) this.retries++;
+    const validation = name === 'office_verify_docx' || name === 'run_project_action' || name === 'desktop_wait';
+    const end = this.begin(validation ? 'validationMs' : retry ? 'retryMs' : 'toolDurationMs', started);
+    // 单条回执只扣自己的人工等待，不能拿整个轮次的并行等待作差。
+    let waitingMs = 0;
+    const wait = (phase: 'approvalWaitMs' | 'handoffMs') => {
+      const start = performance.now();
+      const stop = this.begin(phase, start);
+      return () => {
+        const now = performance.now();
+        waitingMs += now - start;
+        stop(now);
+      };
+    };
+    return {
+      onPending: () => { this.approvals++; return wait('approvalWaitMs'); },
+      onHandoff: () => wait('handoffMs'),
+      onValidation: () => this.begin('validationMs'),
+      onAction: () => { this.desktopActions++; },
+      onScreenshot: () => { this.desktopScreenshots++; },
+      elapsedMs: () => Math.max(0, Math.round(performance.now() - started - waitingMs)),
+      finish: (ok: boolean, now = performance.now()) => {
+        if (!ok) this.toolFailures++;
+        end(now);
+      },
+    };
   }
 
   recordStepTokens(tokens: {
@@ -356,26 +433,28 @@ export class TurnDiagnosticsMeter {
     firstOutputAt?: number;
     modelRequestsReported?: boolean;
   }): TurnTelemetrySummary {
-    const now = options.now ?? performance.now();
-    const runtimeElapsedMs = Math.max(0, now - this.startedAt);
+    this.advance(options.now ?? performance.now());
+    const runtimeElapsedMs = this.cursor;
+    const queueWaitMs = Math.round(this.queueWaitMs);
+    const categorizedMs = phasePriority.reduce((sum, phase) => sum + this.durations[phase], 0);
     const firstTokenLatencyMs = options.firstOutputAt === undefined
       ? null
-      : Math.max(0, this.queueWaitMs + options.firstOutputAt - this.startedAt);
+      : Math.max(0, Math.round(this.queueWaitMs + options.firstOutputAt - this.startedAt));
     return {
       taskTier: this.taskTier,
       ...(this.officeIntent ? { officeIntent: this.officeIntent } : {}),
-      queueWaitMs: Math.round(this.queueWaitMs),
-      providerWaitMs: Math.round(this.providerWaitMs),
-      firstTokenLatencyMs: firstTokenLatencyMs === null ? null : Math.round(firstTokenLatencyMs),
-      totalElapsedMs: Math.max(0, Math.round(runtimeElapsedMs + this.queueWaitMs)),
-      setupMs: Math.round(this.setupMs),
-      skillMatchMs: Math.round(this.skillMatchMs),
-      memoryQueryMs: Math.round(this.memoryQueryMs),
-      toolBuildMs: Math.round(this.toolBuildMs),
-      contextAssemblyMs: Math.round(this.contextAssemblyMs),
-      approvalWaitMs: Math.round(this.approvalWaitMs),
-      toolDurationMs: Math.round(this.toolDurationMs),
-      validationMs: Math.round(this.validationMs),
+      queueWaitMs,
+      firstTokenLatencyMs,
+      totalElapsedMs: queueWaitMs + runtimeElapsedMs,
+      ...this.durations,
+      unclassifiedMs: Math.max(0, runtimeElapsedMs - categorizedMs),
+      skillMatchMs: this.skillMatchMs,
+      memoryQueryMs: this.memoryQueryMs,
+      toolBuildMs: this.toolBuildMs,
+      contextAssemblyMs: this.contextAssemblyMs,
+      approvals: this.approvals,
+      desktopActions: this.desktopActions,
+      desktopScreenshots: this.desktopScreenshots,
       modelRequests: this.modelRequests,
       modelRequestsReported: options.modelRequestsReported ?? true,
       toolCalls: this.toolCalls,

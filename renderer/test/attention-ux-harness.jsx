@@ -1,0 +1,213 @@
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { WorkbenchProvider, useWorkbench } from "../src/stores/workbench";
+import { TaskCenter, TaskCenterMainView } from "../src/components/TaskCenter";
+import { DeliverableProvider } from "../src/components/Deliverable";
+import { Sidebar } from "../src/components/Sidebar";
+import { ChatStage } from "../src/components/ChatStage";
+import { RightPanel } from "../src/components/RightPanel";
+import { AppDialogHost } from "../src/components/AppDialogHost";
+
+let workbench = null;
+
+function Shell() {
+  workbench = useWorkbench();
+  return (
+    <div className="app-shell">
+      {workbench.mainView === "studio" ? (
+        <div data-testid="dag-studio-probe">DAG Studio 已打开</div>
+      ) : workbench.mainView === "tasks" ? (
+        <div className="workspace-layout">
+          <Sidebar />
+          <TaskCenterMainView />
+        </div>
+      ) : (
+        <div className="workspace-layout">
+          <Sidebar />
+          <DeliverableProvider>
+            <ChatStage />
+            <RightPanel />
+          </DeliverableProvider>
+        </div>
+      )}
+      <AppDialogHost />
+    </div>
+  );
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function waitFor(predicate, description, timeoutMs = 10000) {
+  const end = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= end) throw new Error(`等待超时：${description}`);
+    await sleep(25);
+  }
+}
+
+const all = selector => Array.from(document.querySelectorAll(selector));
+const find = selector => document.querySelector(selector);
+const buttonsByText = text => all("button").filter(button => button.textContent.includes(text) && button.offsetParent !== null);
+
+async function clickWhenEnabled(getButton, description) {
+  await waitFor(() => {
+    const button = getButton();
+    return Boolean(button && !button.disabled);
+  }, description);
+  getButton().click();
+}
+
+window.runAttentionUxScenarios = async () => {
+  const checks = [];
+  const check = (condition, label) => {
+    if (!condition) throw new Error(`断言失败：${label}`);
+    checks.push(label);
+  };
+  window.creaoneHost = {
+    getRuntimeConfig: async () => ({ baseUrl: "http://creaone-ux-mock.test/api/v1", token: "" }),
+    getPlatformInfo: async () => ({ platform: "darwin", version: "test" }),
+  };
+  localStorage.clear();
+  localStorage.setItem("creaone.panelOpen", "true");
+
+  const root = createRoot(document.getElementById("root"));
+  root.render(<WorkbenchProvider><TaskCenter><Shell /></TaskCenter></WorkbenchProvider>);
+
+  await waitFor(() => window.__uxControl?.ready && workbench?.activeSession?.id === "s-a", "初始进入会话 A");
+  await waitFor(() => workbench.approvalLoadState === "ready" && !workbench.loadingSessionData, "会话 A 审批就绪");
+
+  // 问题 2：普通待审批时，草稿保留，发送、排队与引导行为一致暂停。
+  check(all(".approval-dock-wrap .approval-card").length === 1, "底部只有单一停靠审批卡");
+  const composer = find(".composer-input");
+  composer.focus();
+  const setDraft = value => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(composer, value);
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  setDraft("这是尚未提交的草稿");
+  await sleep(50);
+  check(composer.value === "这是尚未提交的草稿", "草稿已写入输入框");
+  check(find(".send-btn").disabled, "普通待审批时发送按钮禁用");
+  composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  await sleep(80);
+  check(composer.value === "这是尚未提交的草稿", "按 Enter 后草稿未被发送或清空");
+  check(window.__uxControl.state.messagePosts.length === 0, "普通待审批时没有发送请求到后端");
+  const directSend = await workbench.sendMessage("直接调用 sendMessage 草稿");
+  check(directSend === false && window.__uxControl.state.messagePosts.length === 0, "Store sendMessage 也拒绝绕过待审批");
+  setDraft("");
+  await sleep(50);
+
+  // 问题 1：提交与后续查询均失败时进入核对态，暂停其他审批、发送，恢复后核对成功且不自动重交。
+  window.__uxControl.set({ failApprovalSubmit: true, failApprovalsGet: true });
+  const firstAllow = all(".approval-dock-wrap button.btn-accent")[0];
+  firstAllow.click();
+  await waitFor(() => find(".approval-dock-sync") && find(".send-btn")?.disabled, "审批提交结果未知后立即进入核对状态");
+  check(Boolean(find(".approval-sync-retry")) && find(".approval-sync-retry").textContent.includes("重新检查"), "底部出现重新检查入口");
+  check(all(".approval-dock-wrap .approval-card").length === 0, "核对期间不再展示可提交的审批卡");
+  find(".approval-sync-retry").click();
+  await sleep(50);
+  check(window.__uxControl.state.approvalPosts.length === 1, "重复点击或重拉不会自动重交审批");
+  await waitFor(() => find(".approval-dock-sync")?.textContent.includes("暂时无法确认服务端待确认列表"), "持续 500 后核对横幅明确说明已暂停审批与发送", 15000);
+  check(find(".send-btn").disabled, "核对失败态下发送按钮仍禁用");
+  setDraft("核对期间的草稿");
+  await sleep(30);
+  check(composer.value === "核对期间的草稿", "核对失败态下输入内容保留为草稿");
+  window.__uxControl.set({ failApprovalSubmit: false, failApprovalsGet: false });
+  await clickWhenEnabled(() => find(".approval-sync-retry"), "恢复后可点击重新检查");
+  await waitFor(() => workbench.approvalLoadState === "ready" && find(".approval-dock-wrap .approval-card"), "核对成功后回到可确认状态", 10000);
+  check(all(".approval-dock-wrap .approval-card").length === 1, "服务端仍在挂起的审批重新出现在停靠区");
+  check(window.__uxControl.state.approvalPosts.length === 1, "恢复核对后未自动重交原审批");
+  check(composer.value === "核对期间的草稿", "审批核对恢复后草稿仍保留");
+  setDraft("");
+
+  // 问题 3：活动接口失败标为未同步时，原会话与置顶会话完整保留在下方普通列表。
+  await waitFor(() => all(".attention-item").length >= 3, "侧栏待确认分组展示多个会话");
+  const hiddenDuringSync = all(".session-title").map(node => node.textContent);
+  check(!hiddenDuringSync.includes("导出渠道周报") && !hiddenDuringSync.includes("修复搜索结果乱序"), "同步正常时待确认会话与普通列表去重");
+  window.__uxControl.set({ failActivity: true });
+  window.dispatchEvent(new Event("focus"));
+  await waitFor(() => find(".attention-stale"), "侧栏待确认显示未同步");
+  await waitFor(() => {
+    const titles = all(".session-title").map(node => node.textContent);
+    return titles.includes("导出渠道周报") && titles.includes("修复搜索结果乱序") && titles.includes("整理 README");
+  }, "未同步时原会话恢复到下方普通列表");
+  check(document.body.textContent.includes("置顶"), "置顶区未因未同步而消失");
+
+  // 问题 5：同会话多个审批目标时展开列表并选择 DAG 人工节点，而不是总是第一项。
+  window.__uxControl.set({ failActivity: false });
+  window.dispatchEvent(new Event("focus"));
+  await waitFor(() => !find(".attention-stale") && all(".attention-item").length >= 3, "活动接口恢复后待确认列表重新同步");
+  await waitFor(() => buttonsByText("共 2 项").length > 0, "侧栏出现多审批目标摘要");
+  const multiEntry = all(".attention-row-shell").find(row => row.textContent.includes("导出渠道周报"));
+  multiEntry.querySelector(".attention-item").click();
+  await sleep(80);
+  const targetButtons = all(".attention-target-btn");
+  check(targetButtons.length === 2, "点击多目标会话展开具体目标列表");
+  targetButtons[1].click();
+  await waitFor(() => workbench.mainView === "studio" && workbench.dagStudioTarget?.runId === "dag-run-9", "选择第二个 DAG 目标后打开对应流程画布");
+  await waitFor(() => workbench.activeSession?.id === "s-b", "已切换到目标所属会话");
+  check(workbench.dagStudioTarget.nodeId === "node-review", "打开的是指定 DAG 节点而非第一项普通审批");
+  await workbench.selectSession("s-a");
+  workbench.setMainView("chat");
+  await waitFor(() => workbench.mainView === "chat" && workbench.activeSession?.id === "s-a" && !workbench.loadingSessionData, "切回会话 A 准备测试返回入口");
+
+  // 问题 4：A -> B -> 返回 A 后不再出现「返回 B」。
+  window.__uxControl.set({ failActivity: false });
+  window.dispatchEvent(new Event("focus"));
+  await waitFor(() => all(".attention-item").some(el => el.textContent.includes("同步设计变量")), "恢复侧栏待确认列表");
+  all(".attention-item").find(el => el.textContent.includes("同步设计变量")).click();
+  await waitFor(() => workbench.activeSession?.id === "s-c" && !workbench.loadingSessionData, "从 A 跳到会话 C");
+  await waitFor(() => buttonsByText("返回「修复搜索结果乱序」").length === 1, "出现返回 A 入口");
+  buttonsByText("返回「修复搜索结果乱序」")[0].click();
+  await waitFor(() => workbench.activeSession?.id === "s-a" && !workbench.loadingSessionData, "成功返回会话 A");
+  await sleep(150);
+  check(buttonsByText("返回「同步设计变量」").length === 0, "返回 A 后不再出现返回 B 的循环按钮");
+
+  // 取消离开确认时恢复来源记录，不残留过期定位，也不循环。
+  all(".attention-item").find(el => el.textContent.includes("同步设计变量")).click();
+  await waitFor(() => workbench.activeSession?.id === "s-c" && !workbench.loadingSessionData, "再次从 A 到 C");
+  await waitFor(() => buttonsByText("返回「修复搜索结果乱序」").length === 1, "再次显示返回 A");
+  const fakeStudio = document.createElement("div");
+  fakeStudio.className = "studio-root";
+  fakeStudio.dataset.unsaved = "true";
+  document.body.appendChild(fakeStudio);
+  buttonsByText("返回「修复搜索结果乱序」")[0].click();
+  await waitFor(() => buttonsByText("继续编辑").length === 1, "弹出离开确认");
+  buttonsByText("继续编辑")[0].click();
+  fakeStudio.remove();
+  await sleep(200);
+  check(workbench.activeSession?.id === "s-c", "取消返回后仍停留在当前会话 C");
+  check(buttonsByText("返回「修复搜索结果乱序」").length === 1, "取消返回后来源记录正确恢复且仅保留一份");
+  buttonsByText("返回「修复搜索结果乱序」")[0].click();
+  await waitFor(() => workbench.activeSession?.id === "s-a" && !workbench.loadingSessionData, "取消后再次返回 A 成功");
+  await sleep(150);
+  check(buttonsByText("返回「同步设计变量」").length === 0, "取消后再次返回也不会循环");
+
+  // 问题 6：隔离 Worktree 证据按钮精确聚焦对应 worktree 组，不选中主工作区变更。
+  await waitFor(() => buttonsByText("未并入主目录").length === 2, "本轮证据区按组展示两个隔离 Worktree 入口");
+  const secondWorktreeButton = buttonsByText("未并入主目录").find(button => button.textContent.includes("测试实现"));
+  check(Boolean(secondWorktreeButton), "找到第二个 Worktree（测试实现）入口");
+  secondWorktreeButton.click();
+  await waitFor(() => find('[data-diff-group-key="wt:task-wt-2"].is-turn-focused'), "右侧变更面板精确高亮目标 Worktree 组");
+  check(find('[data-diff-group-key="wt:task-wt-1"]')?.classList.contains("is-turn-focused") === false, "不选中同轮另一个 Worktree 组");
+  check(all('[data-diff-group-key]:not(.worktree-diff-group).is-turn-focused').length === 0, "不选中主工作区普通变更组");
+  check(find('[data-diff-group-key="wt:task-wt-2"]')?.textContent.includes("src/other-wt.ts"), "聚焦组内展示隔离 Worktree 文件");
+
+  // 合并回归：终态异常的忽略/恢复与新侧栏分类摘要必须使用一致口径。
+  await waitFor(() => find(".task-open")?.textContent.includes("1 失败"), "任务中心摘要显示终态失败");
+  find(".task-open").click();
+  await waitFor(() => find(".task-main-view .task-dismiss-action:not(.is-dismissed)"), "进入需处理列表并可忽略终态失败");
+  find(".task-main-view .task-dismiss-action:not(.is-dismissed)").click();
+  await waitFor(() => !find(".task-open")?.textContent.includes("1 失败"), "忽略后任务中心摘要不再计入该失败");
+  check(find(".task-open").textContent.includes("3 待确认"), "忽略终态异常不会减少待确认计数");
+  check(find(".task-main-view .task-filter-chip.is-attention .task-filter-count")?.textContent === "3", "任务中心需处理计数与侧栏摘要一致");
+  find(".task-main-view .task-filter-chip.is-all").click();
+  await waitFor(() => find(".task-main-view .task-dismiss-action.is-dismissed"), "全部任务仍保留被忽略记录");
+  check(Boolean(find(".task-main-view .task-dismissed-badge")), "被忽略任务仍可追溯");
+  find(".task-main-view .task-dismiss-action.is-dismissed").click();
+  await waitFor(() => find(".task-open")?.textContent.includes("1 失败"), "恢复异常后分类摘要重新计入");
+
+  root.unmount();
+  return { ok: true, checks };
+};

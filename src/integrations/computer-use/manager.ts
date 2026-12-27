@@ -22,10 +22,11 @@ import { buildComputerUseGuidance } from '../../tools/desktop-tools.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { OperationDenials } from '../../runtime/worker-approval.ts';
 import { operationFingerprint } from '../../runtime/autonomous-collaboration.ts';
+import type { ToolTiming } from '../../runtime/telemetry.ts';
 import type { PermissionGate } from '../../runtime/permission-gate.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store } from '../../storage/db.ts';
-import { desktopError, failureReasonOf, rpcRefused, translateRpcError } from './errors.ts';
+import { DesktopError, desktopError, failureReasonOf, rpcRefused, translateRpcError } from './errors.ts';
 import { inspectDesktopProfile } from './app-profiles.ts';
 import { DesktopFrameStore } from './frame-handles.ts';
 import type { StoredFrame } from './frame-handles.ts';
@@ -66,6 +67,7 @@ export interface DesktopScope {
   active: () => boolean;
   /** 调用通道：内置会话模型或外部 Agent 编排 MCP，用于准确报告截图投影去向。 */
   channel?: 'session' | 'external';
+  timing?: Pick<ToolTiming, 'onPending' | 'onValidation' | 'onHandoff' | 'onAction' | 'onScreenshot'>;
 }
 
 type Phase = DesktopPublicState['actionPhase'];
@@ -926,7 +928,7 @@ export class DesktopControlManager {
       ...(allowSession && request.sessionGrantLabel ? { sessionGrantLabel: request.sessionGrantLabel } : {}),
       ...(request.guardrailReason ? { guardrailReason: request.guardrailReason } : {}),
       approvalTitle: request.title, approvalDetail: request.detail,
-    }, signal, { rejectOnTimeout: true });
+    }, signal, { rejectOnTimeout: true }, scope.timing?.onPending);
     // 审批卡确实弹出过（而不是被自动放行）且用户拒绝时，登记到同轮拒绝事实。
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
     let decision: 'allow_once' | 'allow_session' | 'reject';
@@ -961,7 +963,7 @@ export class DesktopControlManager {
       permissionMode: 'standard', requireApproval: true, guardrail: 'force_confirm', allowSession: false,
       guardrailReason: '翻页会改变界面滚动状态，需要确认',
       approvalTitle: '允许电脑操作翻页读取？', approvalDetail: '将在已授权的窗口内滚动或翻页以继续读取；不点击、不提交任何内容。',
-    }, AbortSignal.any([scope.signal, approvalSignal]), { rejectOnTimeout: true });
+    }, AbortSignal.any([scope.signal, approvalSignal]), { rejectOnTimeout: true }, scope.timing?.onPending);
     const shown = this.gate.hasPendingTurn(scope.sessionId, scope.turnId);
     let approved: boolean;
     try {
@@ -1303,10 +1305,16 @@ export class DesktopControlManager {
     return this.measured('semantic', clocks, async () => {
       this.guard(scope);
       return this.run(scope.sessionId, async () => {
-        await this.ensureDriver(scope.signal);
+        const info = await this.ensureDriver(scope.signal);
         const rpcInput = input.appId ? { appId: input.appId } : {};
         const result = wireTargetListResultSchema.parse(
-          await this.call(DESKTOP_RPC_METHODS.listTargets, rpcInput, { signal: scope.signal }));
+          await this.call(DESKTOP_RPC_METHODS.listTargets, rpcInput, { signal: scope.signal }).catch(error => {
+            // macOS 的窗口枚举只检查 AX 权限，换查询词或申请录屏都无法解决。
+            if (info.platform === 'darwin' && error instanceof DesktopError && error.desktopCode === 'permission_missing') {
+              throw desktopError('permission_missing', '请在系统设置中允许 CreaOne 使用辅助功能后再定位窗口。无需录屏权限，不要换关键词重试。');
+            }
+            throw error;
+          }));
         const appId = input.appId?.trim().toLowerCase();
         const query = input.query?.trim().toLowerCase();
         const targets = result.targets
@@ -1530,6 +1538,7 @@ export class DesktopControlManager {
         snapshot.state = { ...current, stopped: 'pagination_unavailable' };
         return;
       }
+      scope.timing?.onAction();
       const page = await this.readPage(binding, snapshot.mode, snapshot.elementKey, scope.signal);
       // 滚动步骤确认已经翻不动时，这一次读到的就是最后一页。
       if (scroll.endReached === true) page.endReached = true;
@@ -1852,7 +1861,7 @@ export class DesktopControlManager {
     }
   }
 
-  private async waitOnce(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, condition: DesktopWaitConditionInput): Promise<DesktopWaitResult> {
+  private async waitOnce(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, condition: DesktopWaitConditionInput, includeValues = false): Promise<DesktopWaitResult> {
     const timeoutMs = Math.min(condition.timeoutMs ?? COMPUTER_USE_LIMITS.waitMs.default, COMPUTER_USE_LIMITS.waitMs.max);
     const element = condition.elementId === undefined ? undefined : this.requireElement(context, condition.elementId);
     if ([condition.textContains, condition.valueEquals, condition.enabled, condition.checked].some(value => value !== undefined) && !element) {
@@ -1892,7 +1901,7 @@ export class DesktopControlManager {
     }
     context.reads.clear();
     const info = await this.ensureDriver(scope.signal);
-    const next = await this.observeWindow(binding, info, context, false, scope.signal);
+    const next = await this.observeWindow(binding, info, context, includeValues, scope.signal);
     context.latest = next;
     context.base = next;
     const evidence = result.element && !result.element.secure
@@ -1971,6 +1980,7 @@ export class DesktopControlManager {
         const receipts: DesktopActionReceipt[] = [];
         let wait: DesktopWaitResult | undefined;
         let observation: DesktopObservation | undefined;
+        let postcondition: DesktopActResult['postcondition'];
         let postActionNote: string | undefined;
         let settleError: string | null = null;
         try {
@@ -1978,6 +1988,7 @@ export class DesktopControlManager {
             const dispatchStarted = performance.now();
             const receipt = await this.dispatchStep(scope, context, binding, item, index);
             clocks.dispatchMs = performance.now() - dispatchStarted;
+            if (receipt.state === 'dispatched' || receipt.state === 'verified') scope.timing?.onAction();
             this.trackReplay(context, item, receipt);
             receipts.push(receipt);
             // 只有已发出或已核实的步骤才允许继续；未派发或结果未知立刻停止剩余步骤。
@@ -1989,18 +2000,34 @@ export class DesktopControlManager {
           }
           // 动作发出后原观察与读取快照失效；waitFor 要用原观察定位控件，所以先等待再清空。
           const last = receipts[receipts.length - 1];
+          const includeValues = context.lastIncludeValues || plan.some(item => item.step.kind === 'set_value');
           if (input.waitFor && last.state !== 'not_dispatched') {
             const waitStarted = performance.now();
+            const endValidation = scope.timing?.onValidation();
             try {
-              wait = await this.waitOnce(scope, context, binding, input.waitFor);
-              clocks.appResponseMs = performance.now() - waitStarted;
-            } catch {
-              clocks.appResponseMs = performance.now() - waitStarted;
+              wait = await this.waitOnce(scope, context, binding, input.waitFor, includeValues);
+              // waitOnce 命中时已核验窗口并刷新观察，回执与后续动作必须沿用同一个 ID。
+              if (wait.matched && context.latest?.observation.observationId === wait.observationId) {
+                observation = context.latest.observation;
+              }
+              postcondition = wait.matched
+                ? { status: 'verified' }
+                : { status: 'unverified', reason: 'timeout' };
+            } catch (error) {
               // 动作已经发出：不能让后置等待的异常冒泡到外层工具包装，避免已生效动作被误报为 not_dispatched。
-              postActionNote = '动作已发出，但等待后置条件时目标窗口变化或中断；请重新 desktop_observe 核对实际效果。';
+              const reason = scope.signal.aborted || failureReasonOf(error) === 'cancelled'
+                ? 'interrupted'
+                : ['window_changed', 'target_changed'].includes(failureReasonOf(error))
+                  ? 'window_changed'
+                  : 'verification_error';
+              postcondition = { status: 'unverified', reason };
+              postActionNote = '动作已发出，但后置条件未核实；请重新 desktop_observe 核对实际效果，不要重复动作。';
               context.latest = undefined;
               context.base = undefined;
               context.reads.clear();
+            } finally {
+              endValidation?.();
+              clocks.appResponseMs = performance.now() - waitStarted;
             }
           }
           // 有动作发出（或派发前发现目标、窗口已变化）时原观察与读取快照失效；
@@ -2008,29 +2035,30 @@ export class DesktopControlManager {
           const dispatched = receipts.some(receipt => receipt.state !== 'not_dispatched');
           const invalidated = receipts.some(receipt => ['target_changed', 'window_changed', 'lease_lost', 'user_took_over', 'driver_unavailable']
             .includes(receipt.failureReason ?? ''));
-          if (dispatched || invalidated) {
+          if ((dispatched || invalidated) && !observation) {
             context.latest = undefined;
             context.base = undefined;
             context.reads.clear();
           }
-          if ((input.observeAfter || input.waitFor) && last.state !== 'not_dispatched' && (!wait || wait.matched) && !postActionNote) {
+          if (!observation && (input.observeAfter || input.waitFor) && last.state !== 'not_dispatched' && (!wait || wait.matched) && !postActionNote) {
             const observedAt = performance.now();
+            const endValidation = scope.timing?.onValidation();
             try {
               const info = await this.ensureDriver(scope.signal);
-              // 动作包含 set_value 或此前观察已请求 includeValues 时自动沿用，避免模型多发一次 observe 核对值；密码框仍由 helper 源头脱敏。
-              const includeValues = context.lastIncludeValues || plan.some(item => item.step.kind === 'set_value');
               const next = await this.observeWindow(binding, info, context, includeValues, scope.signal);
               context.latest = next;
               context.base = next;
-              clocks.feedbackMs = performance.now() - observedAt;
               observation = next.observation;
             } catch {
-              clocks.feedbackMs = performance.now() - observedAt;
               // 动作已经发出（例如点击关闭按钮）：刷新观察失败时保留真实回执，绝不伪装成未派发。
-              postActionNote = '动作已发出，但动作后刷新观察失败（目标窗口可能已关闭或变化）；请核对后再操作。';
+              postcondition ??= { status: 'unverified', reason: 'observation_error' };
+              postActionNote = '动作已发出，但动作后观察失败（目标窗口可能已关闭或变化）；请核对后再操作，不要重复动作。';
               context.latest = undefined;
               context.base = undefined;
               context.reads.clear();
+            } finally {
+              endValidation?.();
+              clocks.feedbackMs = performance.now() - observedAt;
             }
           }
           settleError = last.state === 'unknown' ? desktopError('driver_unavailable').message : null;
@@ -2040,17 +2068,21 @@ export class DesktopControlManager {
         const last = receipts[receipts.length - 1];
         const failedAt = receipts.findIndex(receipt => receipt.state === 'not_dispatched');
         const sent = receipts.filter(receipt => receipt.state !== 'not_dispatched').length;
-        const next = postActionNote
-          ? postActionNote
-          : observation
-            ? (wait?.timedOut ? '动作已发出，但等待条件超时；已附带最新观察，请核对后继续。' : desktopActGuidance[last.state])
-            : last.state === 'unknown' ? desktopActGuidance.unknown
-              : failedAt >= 0 ? desktopActGuidance.not_dispatched
-                : wait?.timedOut ? '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态。'
-                  : desktopActGuidance[last.state];
+        let next = desktopActGuidance[last.state];
+        if (postActionNote) next = postActionNote;
+        else if (last.state !== 'unknown') {
+          if (last.failureReason === 'unsupported_action' || receipts[failedAt]?.failureReason === 'unsupported_action') {
+            next = '目标控件不支持此动作，不要重复尝试同一动作或变换无效参数。请说明能力限制。';
+          } else if (wait?.timedOut) {
+            next = '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态，不要重复动作。';
+          } else if (observation) {
+            next = '请用附带的最新观察核对尚未确认的结果，继续操作时直接使用其 observationId，不重复观察。';
+          }
+        }
         return {
           windowBindingId: binding.windowBindingId, appName: binding.identity.appName, title: binding.identity.title.slice(0, 256),
           receipts, ...(observation ? { observation } : {}), ...(wait ? { wait } : {}),
+          ...(postcondition ? { postcondition } : {}),
           next: plan.length > 1 && failedAt >= 0
             ? next + ` 本批 ${plan.length} 步中 ${sent} 步已发出，${plan.length - sent} 步没有派发；只继续尚未完成的步骤，不要重跑整批。`
             : next,
@@ -2116,13 +2148,17 @@ export class DesktopControlManager {
       return context.handoff;
     });
     let onAbort: (() => void) | undefined;
+    const endHandoff = scope.timing?.onHandoff();
     const action = await Promise.race([
       pending.done,
       new Promise<'cancel'>((_resolve, reject) => {
         onAbort = () => reject(scope.signal.reason);
         scope.signal.addEventListener('abort', onAbort, { once: true });
       }),
-    ]).finally(() => { if (onAbort) scope.signal.removeEventListener('abort', onAbort); });
+    ]).finally(() => {
+      endHandoff?.();
+      if (onAbort) scope.signal.removeEventListener('abort', onAbort);
+    });
     scope.signal.throwIfAborted();
     // 用户交还后旧观察全部失效，必须重新观察才能继续。
     // 不可硬写 idle/null：期间若已进入 quarantined、stopping 或 user_took_over，必须保留原有安全状态。
@@ -2196,6 +2232,7 @@ export class DesktopControlManager {
           window: binding.identity, roi: input.roi ?? null, maxLongEdge: COMPUTER_USE_LIMITS.frame.maxLongEdge,
         }, { signal: scope.signal, timeoutMs: 8000 }));
         clocks.observeMs = clocks.transportMs = performance.now() - captured;
+        scope.timing?.onScreenshot();
         context.windowLogicalSize = { width: result.windowWidth, height: result.windowHeight };
         const frame = this.frames.put({
           bytes: Buffer.from(result.bytes, 'base64'), mimeType: result.mimeType, width: result.width, height: result.height,

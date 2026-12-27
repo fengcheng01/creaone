@@ -2151,6 +2151,7 @@ export interface TurnTelemetrySummary {
   providerWaitMs?: number;
   /** 从用户发送/入队到本轮首个有效模型输出（正文、思考或工具参数）的端到端时间。 */
   firstTokenLatencyMs?: number | null;
+  /** 排队等待加实际运行墙钟时间。 */
   totalElapsedMs: number;
   setupMs: number;
   /** 准备耗时的可追溯分项；属于 setupMs 的子集，旧记录或外部引擎未处理的阶段缺省。 */
@@ -2158,9 +2159,19 @@ export interface TurnTelemetrySummary {
   memoryQueryMs?: number;
   toolBuildMs?: number;
   contextAssemblyMs?: number;
+  /** 各阶段按互斥墙钟时间计量。旧会话没有新增字段，不能按 0 解读。 */
+  modelRequestMs?: number;
+  retryMs?: number;
+  handoffMs?: number;
+  approvals?: number;
+  /** 只统计明确已派发或已核实的界面动作，包含受控翻页。 */
+  desktopActions?: number;
+  desktopScreenshots?: number;
   approvalWaitMs: number;
   toolDurationMs: number;
   validationMs: number;
+  /** 实际运行墙钟中未被上述互斥阶段归类的等待，不含排队时间。 */
+  unclassifiedMs?: number;
   modelRequests: number;
   /** false 表示外部引擎没有报告请求级指标；旧记录缺省。 */
   modelRequestsReported?: boolean;

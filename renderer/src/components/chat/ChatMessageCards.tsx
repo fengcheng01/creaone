@@ -5,8 +5,10 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useEffect, useMemo, useState } from "react";
 import {
-  Bot, Check, CirclePause, Copy, CornerUpLeft, LoaderCircle, Quote, RotateCcw
+  ArrowDown, Bot, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2
 } from "lucide-react";
+import { requestDockApprovalFocus } from "../../utils/approvalDecision";
+import type { TurnEvidenceSummary } from "../../utils/turnEvidence";
 import { useHistoryState } from "./HistoryState";
 import { TurnActivity } from "./TurnActivity";
 import { UsageBadge } from "../UsageBadge";
@@ -273,11 +275,12 @@ export const HarnessSwitchedCard: React.FC<{
   );
 });
 
-/** 单个待确认 L2 / L3 风险审批卡片（同时供助手消息卡片与流水线孤立审批区复用） */
+/** 单个待确认 L2 / L3 风险审批卡片：只在底部审批停靠区挂载可交互实例。 */
 export const PendingApprovalCard: React.FC<{
   approval: Pick<
     ApprovalCardItem,
     | "approvalId"
+    | "callId"
     | "toolName"
     | "riskLevel"
     | "title"
@@ -291,28 +294,53 @@ export const PendingApprovalCard: React.FC<{
   >;
   badgeText: string;
   submitting: boolean;
+  scopeLabel?: string;
   onResolveApproval: (
     approvalId: string,
     decision: "allow_once" | "allow_session" | "reject",
     reason?: string
   ) => Promise<void>;
-}> = ({ approval, badgeText, submitting, onResolveApproval }) => {
+}> = ({ approval, badgeText, submitting, scopeLabel, onResolveApproval }) => {
   const budget = approval.budget;
   const isL3 = approval.riskLevel === "L3";
+  const decisionLockRef = React.useRef(false);
   const [rejectReason, setRejectReason] = useState("");
   const [reasonOpen, setReasonOpen] = useState(false);
   const [pendingDecision, setPendingDecision] = useState<"allow_once" | "allow_session" | "reject" | null>(null);
   const reasonInputRef = React.useRef<HTMLInputElement>(null);
   const decide = (decision: "allow_once" | "allow_session" | "reject", reason?: string) => {
+    if (submitting || decisionLockRef.current) return;
+    decisionLockRef.current = true;
     setPendingDecision(decision);
     void onResolveApproval(approval.approvalId, decision, reason).finally(() => {
+      decisionLockRef.current = false;
       setPendingDecision((prev) => (prev === decision ? null : prev));
     });
   };
+  useEffect(() => {
+    if (!submitting) decisionLockRef.current = false;
+  }, [submitting]);
+  const workingDirectory = approval.applicants?.length === 1
+    ? approval.applicants[0].cwd
+    : scopeLabel;
+  const scopeText = budget
+    ? "预算额度调整 · 追加额度后任务继续执行"
+    : approval.allowSession
+      ? `本次决定作用于当前申请${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`
+      : `仅授权这一次操作${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`;
+
   return (
-    <div className={`approval-card ${isL3 && !budget ? "risk-l3" : ""}`} id={`approval-${approval.approvalId}`} tabIndex={-1}>
+    <section
+      className={`approval-card approval-card-dock ${isL3 && !budget ? "risk-l3" : ""}`}
+      id={`approval-${approval.approvalId}`}
+      data-approval-id={approval.approvalId}
+      tabIndex={-1}
+      aria-label={`待确认操作：${approval.title || approval.toolName}`}
+      aria-busy={submitting || undefined}
+    >
       <div className="approval-top">
-        <span>
+        <span className="approval-title">
+          <ShieldAlert size={15} aria-hidden="true" />
           {approval.title || "操作风险审批"}
           {!budget && <code style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}> · {approval.toolName}</code>}
         </span>
@@ -320,7 +348,7 @@ export const PendingApprovalCard: React.FC<{
       </div>
 
       {approval.detail && (
-        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>{approval.detail}</div>
+        <div className="approval-detail">{approval.detail}</div>
       )}
 
       <ApprovalApplicants applicants={approval.applicants} />
@@ -333,23 +361,26 @@ export const PendingApprovalCard: React.FC<{
       )}
 
       {approval.commandOrPath && <div className="cmd-box">{approval.commandOrPath}</div>}
+      <div className="approval-scope-note">{scopeText}</div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <div className="approval-actions">
           <button
             type="button"
             className="btn btn-accent"
-            disabled={submitting}
+            disabled={submitting || pendingDecision !== null}
             onClick={() => decide("allow_once")}
           >
             {submitting && pendingDecision === "allow_once" && <LoaderCircle className="spin" size={13} />}
-            {approvalButtonLabel("allow_once", approval.applicants, { budget })}
+            {submitting && pendingDecision === "allow_once"
+              ? "提交中…"
+              : approvalButtonLabel("allow_once", approval.applicants, { budget })}
           </button>
           {canAllowSessionForApproval(approval) && (
             <button
               type="button"
               className="btn btn-subtle"
-              disabled={submitting}
+              disabled={submitting || pendingDecision !== null}
               onClick={() => decide("allow_session")}
             >
               {submitting && pendingDecision === "allow_session" && <LoaderCircle className="spin" size={13} />}
@@ -361,24 +392,24 @@ export const PendingApprovalCard: React.FC<{
           <button
             type="button"
             className="btn btn-danger"
-            disabled={submitting}
+            disabled={submitting || pendingDecision !== null}
             onClick={() => decide("reject", rejectReason.trim() || undefined)}
           >
             {submitting && pendingDecision === "reject" && <LoaderCircle className="spin" size={13} />}
-            {approvalButtonLabel("reject", approval.applicants, { budget })}
+            {submitting && pendingDecision === "reject"
+              ? "提交中…"
+              : approvalButtonLabel("reject", approval.applicants, { budget })}
           </button>
           {!budget && (
             <button
               type="button"
               className="approval-reason-toggle"
               aria-expanded={reasonOpen}
-              disabled={submitting}
+              disabled={submitting || pendingDecision !== null}
               onClick={() => {
-                setReasonOpen((prev) => {
-                  const next = !prev;
-                  if (next) window.setTimeout(() => reasonInputRef.current?.focus(), 160);
-                  return next;
-                });
+                const next = !reasonOpen;
+                setReasonOpen(next);
+                if (next) window.setTimeout(() => reasonInputRef.current?.focus(), 160);
               }}
             >
               {reasonOpen ? "收起说明" : "附说明"}
@@ -392,25 +423,53 @@ export const PendingApprovalCard: React.FC<{
                 ref={reasonInputRef}
                 type="text"
                 className="form-input"
+                aria-label="拒绝调整说明"
                 style={{ fontSize: "var(--ui-font-sm)", padding: "5px 8px", flex: 1 }}
-                placeholder="可选：填写给 Agent 的调整说明，Enter 直接拒绝…"
+                placeholder="可选：填写给 Agent 的调整说明，点击「拒绝」提交"
                 value={rejectReason}
                 onChange={(e) => setRejectReason(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !submitting) {
+                  // 审批提交必须由明确按钮触发；Enter 只换行外不授权也不直接拒绝。
+                  if (e.key === "Enter") {
                     e.preventDefault();
-                    decide("reject", rejectReason.trim() || undefined);
+                    e.stopPropagation();
                   }
                 }}
-                disabled={submitting || !reasonOpen}
+                disabled={submitting || pendingDecision !== null || !reasonOpen}
                 tabIndex={reasonOpen ? 0 : -1}
               />
             </div>
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
+};
+
+/** 原消息位置的只读审批锚点，绝不渲染重复按钮，避免同一 approvalId 出现多个提交入口。 */
+export const ApprovalHistoryAnchor: React.FC<{
+  approval: ApprovalCardItem;
+  activeInDock?: boolean;
+  positionText?: string;
+  onLocateApproval?: (approvalId: string) => void;
+}> = ({ approval, activeInDock = false, positionText, onLocateApproval }) => {
+  if (approval.status === "pending") {
+    return (
+      <div className="approval-history-anchor pending" id={`approval-anchor-${approval.approvalId}`}>
+        <ShieldAlert size={14} aria-hidden="true" />
+        <span className="grow">
+          已申请 · {approval.title || approval.toolName}
+          {positionText ? <small>{positionText}</small> : null}
+        </span>
+        {activeInDock && onLocateApproval && (
+          <button type="button" className="btn btn-subtle btn-sm" onClick={() => onLocateApproval(approval.approvalId)}>
+            查看当前审批 <ArrowDown size={13} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    );
+  }
+  return null;
 };
 
 const noSubscription = () => () => {};
@@ -438,11 +497,15 @@ export const AssistantMessageCard: React.FC<{
   onLinkError: (msg: string) => void;
   onQuoteReply: (text: string) => void;
   onReplyTo?: () => void;
-  onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
   /** Bot 会话归属投影：存在时以自定义 Bot 身份作主作者，引擎与模型放次级信息；普通项目对话保持原样。 */
   botAuthor?: { id: string; name: string; avatar?: string };
+  /** 当前仍在底部审批停靠区中的 approvalId 集合；历史消息只渲染只读锚点。 */
+  dockApprovalIds: ReadonlySet<string>;
+  turnEvidence?: { summary: TurnEvidenceSummary; tableTitle?: string };
+  onOpenTurnDiff?: (turnId: string, options?: { source?: "main" | "worktree"; groupKey?: string }) => void;
+  onOpenTurnTable?: (turnId: string) => void;
   /** 主 Agent 提前退出后，对指定轮次发起收口汇总；引用保持稳定。 */
   onSummarize?: (turnId: string) => Promise<boolean>;
 }> = memo(function AssistantMessageCard({
@@ -464,10 +527,13 @@ export const AssistantMessageCard: React.FC<{
   onLinkError,
   onQuoteReply,
   onReplyTo,
-  onResolveApproval,
   onCancelTask,
   onViewDiff,
   botAuthor,
+  dockApprovalIds,
+  turnEvidence,
+  onOpenTurnDiff,
+  onOpenTurnTable,
   onSummarize
 }) {
   const entry = React.useSyncExternalStore(feed?.subscribe ?? noSubscription,
@@ -554,7 +620,6 @@ export const AssistantMessageCard: React.FC<{
             masterExitedEarly={Boolean(entry.awaitingWorkers)}
             onCancelTask={onCancelTask}
             onViewDiff={onViewDiff}
-            onResolveApproval={onResolveApproval}
             summarizeTurnId={entry.turnId}
             onSummarize={onSummarize}
           />
@@ -563,6 +628,54 @@ export const AssistantMessageCard: React.FC<{
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {answer && (
           <AnswerProse content={answer} fileContext={fileContext} stateKey={entry.id} streaming={entry.isStreaming} onLinkError={onLinkError} onQuote={onQuoteReply} />
+        )}
+
+        {/* 本轮证据直达：只显示与当前 turnId 精确匹配的记录，预览与落盘分别表达 */}
+        {!sourceCall && entry.turnId && turnEvidence && (
+          <div className="turn-evidence-row" aria-label="本轮变更与产物预览">
+            {turnEvidence.summary.diffFileCount > 0 && (
+              <button
+                type="button"
+                className="turn-evidence-btn"
+                onClick={() => onOpenTurnDiff?.(entry.turnId!)}
+              >
+                <FileDiff size={13} aria-hidden="true" />
+                <span>本轮变更 · {turnEvidence.summary.diffFileCount} 个文件</span>
+                <span className="turn-evidence-stat">
+                  <b className="add">+{turnEvidence.summary.additions}</b>
+                  <b className="del">−{turnEvidence.summary.deletions}</b>
+                </span>
+              </button>
+            )}
+            {turnEvidence.summary.worktreeGroups.map(wt => (
+              <button
+                key={wt.key}
+                type="button"
+                className="turn-evidence-btn is-worktree"
+                title="隔离 Worktree 中的改动，尚未合并进主工作区"
+                onClick={() => onOpenTurnDiff?.(entry.turnId!, { source: "worktree", groupKey: wt.key })}
+              >
+                <FileDiff size={13} aria-hidden="true" />
+                <span>隔离 Worktree{wt.label ? `（${wt.label}）` : ""} · {wt.fileCount} 文件（未并入主目录）</span>
+              </button>
+            ))}
+            {turnEvidence.summary.tableCount > 0 && (
+              <button
+                type="button"
+                className="turn-evidence-btn"
+                title="打开本轮生成的表格预览（不代表已导出落盘）"
+                onClick={() => onOpenTurnTable?.(entry.turnId!)}
+              >
+                <Table2 size={13} aria-hidden="true" />
+                <span>
+                  {turnEvidence.summary.tableCount > 1
+                    ? `${turnEvidence.summary.tableCount} 份表格预览`
+                    : `表格预览${turnEvidence.tableTitle ? `「${turnEvidence.tableTitle}」` : ""}`}
+                </span>
+                <span className="turn-evidence-tag">预览</span>
+              </button>
+            )}
+          </div>
         )}
 
         {!hasActivity && (stopping || entry.isStreaming) && (
@@ -675,18 +788,14 @@ export const AssistantMessageCard: React.FC<{
           </div>
         )}
 
-        {/* 待确认的 L2 / L3 风险审批交互卡片（置于正文与提示下方，避免被历史审批遮挡） */}
-        {pendingApprovals.map((appr: ApprovalCardItem, idx) => (
-          <PendingApprovalCard
+        {/* 原消息位置只保留只读定位锚点，可提交的审批卡统一挂在底部审批停靠区 */}
+        {pendingApprovals.map((appr: ApprovalCardItem) => (
+          <ApprovalHistoryAnchor
             key={appr.approvalId}
             approval={appr}
-            badgeText={
-              pendingApprovals.length > 1
-                ? `${appr.riskLevel} 待确认 ${idx + 1}/${pendingApprovals.length}`
-                : `${appr.riskLevel} 等待确认`
-            }
-            submitting={Boolean(appr.submitting)}
-            onResolveApproval={onResolveApproval}
+            activeInDock={dockApprovalIds.has(appr.approvalId)}
+            positionText={dockApprovalIds.has(appr.approvalId) ? "当前在输入区上方等待确认" : "正在核对或已移至底部审批区"}
+            onLocateApproval={requestDockApprovalFocus}
           />
         ))}
       </div>

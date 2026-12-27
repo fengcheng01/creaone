@@ -141,7 +141,7 @@ test('ExternalMeter 整轮平均包含工具等待，模型请求速度不包含
   }
 });
 
-test('ExternalMeter 将排队、模型名额、工具和审批等待写入同一轮诊断', () => {
+test('ExternalMeter 将排队、模型名额、工具、验证和审批等待写入同一轮诊断', () => {
   const meter = new ExternalMeter({ queueWaitMs: 400, taskTier: 'light' });
   meter.markSetup();
   meter.providerWait(35);
@@ -163,7 +163,7 @@ test('ExternalMeter 将排队、模型名额、工具和审批等待写入同一
   assert.equal(telemetry.modelRequestsReported, true);
   assert.equal(telemetry.toolCalls, 1);
   assert.equal(telemetry.toolFailures, 1);
-  assert.equal(telemetry.toolDurationMs, 120);
+  assert.equal(telemetry.toolDurationMs, 0);
   assert.equal(telemetry.validationMs, 120);
   assert.ok(telemetry.firstTokenLatencyMs >= 400);
 });

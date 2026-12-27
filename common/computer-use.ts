@@ -303,7 +303,7 @@ export type DesktopActionReceiptState = 'not_dispatched' | 'dispatched' | 'verif
 export const desktopActGuidance: Readonly<Record<DesktopActionReceiptState, string>> = Object.freeze({
   not_dispatched: '目标应用没有收到任何输入。按 failureReason 修正后重新 desktop_observe 定位目标即可再次执行。',
   dispatched: '输入已经交给应用，但后置条件尚未确认；请重新 desktop_observe 核对实际效果，不要因为界面没有立刻变化就重复操作。',
-  verified: '后置条件已核对成立。动作发出后原观察已失效，继续操作前请重新 desktop_observe（或使用随回执附带的新观察）。',
+  verified: '后置条件已核对成立。目标已满足时结束，无需重复观察。原观察已失效，只有继续操作且无附带观察时才重新 desktop_observe。',
   unknown: '动作可能已经发出但结果无法确认（超时、断线或被中断）：不要重复该动作，也不能当作失败直接重试。'
     + '先重新 desktop_observe 确认是否已经生效；确认未生效后传 retry: true 显式重试，无法确认时请 desktop_request_handoff 交给用户检查。',
 });
@@ -378,6 +378,11 @@ export interface DesktopActResult {
   observation?: DesktopObservation;
   /** 传 waitFor 时的等待结果。 */
   wait?: DesktopWaitResult;
+  /** 动作派发后的核验结论；核验异常或超时不会改写动作回执，也不会触发自动重放。 */
+  postcondition?: {
+    status: 'verified' | 'unverified';
+    reason?: 'timeout' | 'window_changed' | 'interrupted' | 'verification_error' | 'observation_error';
+  };
   /** 下一步说明。 */
   next: string;
 }
@@ -525,7 +530,7 @@ export const DESKTOP_ERROR_MESSAGE: Readonly<Record<DesktopErrorCode, string>> =
   unsupported_platform: '当前平台不支持电脑操作的原生驱动',
   helper_unavailable: '电脑操作原生驱动不可用：安装包未包含或无法启动',
   helper_mismatch: '电脑操作原生驱动与宿主版本或协议不匹配，已拒绝加载',
-  permission_missing: '系统尚未授予辅助功能或屏幕录制权限，请在系统设置中允许 CreaOne 后重试',
+  permission_missing: '当前操作缺少系统权限，请在 CreaOne 的电脑操作设置中检查所需权限',
   not_authorized: '尚未获得该应用窗口的操作授权，请先在对话中完成确认',
   grant_expired: '该应用窗口的授权已过期，请重新发起观察以再次确认',
   grant_denied: '用户拒绝了该应用窗口的授权',

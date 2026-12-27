@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -286,6 +286,11 @@ test('致命流错误中止并等待并发工具及审批清理，再写入 turn
   assert.equal(terminal.type, 'turn_error');
   assert.equal(terminal.data.message, '模型服务暂时异常（HTTP 500），请稍后重试');
   assert.equal(agent.gate.hasPending(session.id), false);
+  const metrics = store.session(session.id).stats.lastTurnTelemetry;
+  assert.equal(metrics.approvals, 2);
+  assert.equal(metrics.toolCalls, 3);
+  assert.equal(metrics.toolFailures, 3);
+  assert.ok(metrics.approvalWaitMs + metrics.modelRequestMs + metrics.toolDurationMs <= metrics.totalElapsedMs);
   const expected = ['approval_resolved', 'approval_resolved', 'tool_result', 'tool_result', 'tool_result', 'turn_error'];
   for (const source of [events, store.events(session.id)]) {
     assert.deepEqual(source.map(({ type }) => type).filter(type => expected.includes(type)), expected);
@@ -352,6 +357,10 @@ test('无输出无工具调用的响应流中断自动重试 1 次；连续失�
   const [terminal1] = await done1;
   assert.equal(terminal1.type, 'turn_completed');
   assert.equal(recoveredModel.doStreamCalls.length, 2);
+  const telemetry = terminal1.data.stats.lastTurnTelemetry;
+  assert.equal(telemetry.modelRequests, 2);
+  assert.equal(telemetry.retries, 1);
+  assert.ok(telemetry.retryMs + telemetry.modelRequestMs <= telemetry.totalElapsedMs);
 
   const alwaysFailModel = new MockLanguageModelV3({
     modelId: 'MiniMax-M3.1-Flash',
@@ -625,6 +634,12 @@ test('工具执行中停止会中止当前轮次并写入已取消终态，后�
   assert.equal(firstTerminal.type, 'turn_completed');
   assert.equal(firstTerminal.data.finishReason, 'aborted');
   assert.equal(toolAborted, true);
+  const cancelledMetrics = firstTerminal.data.stats.lastTurnTelemetry;
+  assert.equal(cancelledMetrics.modelRequests, 1);
+  assert.equal(cancelledMetrics.toolCalls, 1);
+  assert.equal(cancelledMetrics.toolFailures, 1);
+  assert.equal(cancelledMetrics.approvals, 0);
+  assert.ok(cancelledMetrics.toolDurationMs <= cancelledMetrics.totalElapsedMs);
   await agent.waitForTurn(session.id);
 
   // 停止后下一轮续发应正常完成
@@ -633,4 +648,117 @@ test('工具执行中停止会中止当前轮次并写入已取消终态，后�
   const [secondTerminal] = await secondDone;
   assert.equal(secondTerminal.type, 'turn_completed');
   assert.equal(secondTerminal.data.finishReason, 'stop');
+});
+
+test('人工拒绝计入审批等待和失败次数，不计入工具执行耗时', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [
+    { stream: simulateReadableStream({ chunks: [toolCall('approval-reject', 'mcp__guarded', {}), finish('tool-calls')] }) },
+    textResponse(),
+  ] });
+  const fixture = setup(t, model, {
+    releaseFastshTurn: () => {},
+    tools: async () => [{
+      name: 'mcp__guarded', description: '需要人工批准', inputSchema: { type: 'object' }, riskLevel: 'L3', target: '隔离测试',
+      execute: () => assert.fail('被拒绝的工具不得执行'),
+    }],
+    listPublicServers: () => [],
+    upsertAndMaybeTest: () => assert.fail('不应配置 MCP'),
+  });
+  const { agent, emitter, session, store } = fixture;
+  let approvalRequestedAt = 0;
+  let approvalResolvedAt = 0;
+  emitter.once('approval_required', approval => {
+    approvalRequestedAt = performance.now();
+    setTimeout(() => {
+      approvalResolvedAt = performance.now();
+      agent.gate.resolve(approval.approvalId, 'reject');
+    }, 120);
+  });
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '调用需批准工具' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  assert.ok(approvalResolvedAt > approvalRequestedAt, '审批应确实等待到人工拒绝');
+  const metrics = terminal.data.stats.lastTurnTelemetry;
+  const result = store.events(session.id).find(event => event.type === 'tool_result' && event.payload.callId === 'approval-reject');
+  assert.equal(result.payload.ok, false);
+  assert.equal(metrics.approvals, 1);
+  assert.equal(metrics.toolCalls, 1);
+  assert.equal(metrics.toolFailures, 1);
+  assert.equal(metrics.modelRequests, 2);
+  assert.equal(metrics.retries, 0);
+  assert.ok(metrics.approvalWaitMs >= Math.floor(approvalResolvedAt - approvalRequestedAt) - 2);
+  assert.ok(metrics.toolDurationMs < metrics.approvalWaitMs, '工具执行耗时不能包含人工拒绝前的等待');
+  assert.ok(result.payload.durationMs < metrics.approvalWaitMs);
+  assert.ok(metrics.approvalWaitMs + metrics.toolDurationMs + metrics.modelRequestMs + metrics.setupMs <= metrics.totalElapsedMs);
+});
+
+test('成功轮次在收尾结束后记录总耗时，并把等待明确计入未归类时间', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: textResponse() });
+  const { agent, emitter, session } = setup(t, model);
+  const startedAt = performance.now();
+  let afterTurnFinishedAt = 0;
+  const terminal = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '完成一个带收尾工作的普通任务' }, {
+    afterTurn: async () => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      afterTurnFinishedAt = performance.now();
+    },
+  });
+  const [event] = await terminal;
+  assert.equal(event.type, 'turn_completed');
+  assert.ok(afterTurnFinishedAt - startedAt >= 280, '模拟收尾确实等待约 300ms');
+  const metrics = event.data.stats.lastTurnTelemetry;
+  assert.ok(metrics.totalElapsedMs >= afterTurnFinishedAt - startedAt - 10,
+    `总耗时应覆盖收尾：${metrics.totalElapsedMs}ms < ${afterTurnFinishedAt - startedAt}ms`);
+  assert.ok(metrics.unclassifiedMs >= 280, `收尾等待应记入未归类时间，实际 ${metrics.unclassifiedMs}ms`);
+  const categorizedMs = metrics.setupMs + metrics.modelRequestMs + metrics.retryMs + metrics.toolDurationMs +
+    metrics.approvalWaitMs + metrics.validationMs + metrics.handoffMs + metrics.providerWaitMs;
+  assert.equal((metrics.queueWaitMs ?? 0) + categorizedMs + metrics.unclassifiedMs, metrics.totalElapsedMs,
+    '排队、互斥阶段和未归类时间必须准确覆盖总墙钟时间');
+});
+
+test('后台 Worker 的审批等待只从自身回执扣除，不污染父轮次统计', { timeout: 10_000 }, async t => {
+  let workerModelCalls = 0;
+  const model = new MockLanguageModelV3({ doStream: async ({ prompt }) => {
+    if (!JSON.stringify(prompt).includes('执行后台受限工具')) return textResponse();
+    if (workerModelCalls++ === 0) {
+      return { stream: simulateReadableStream({ chunks: [
+        toolCall('worker-approval', 'read_file', { path: '../outside.txt' }), finish('tool-calls'),
+      ] }) };
+    }
+    return textResponse();
+  } });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true);
+  const { agent, emitter, root, session, store } = fixture;
+  writeFileSync(join(root, '..', 'outside.txt'), '工作空间外内容');
+  agent.start(session.id, { content: '父轮次摘要' });
+  await agent.waitForTurn(session.id);
+  const parentMetrics = store.session(session.id).stats.lastTurnTelemetry;
+  assert.equal(parentMetrics.toolCalls, 0);
+  const workerEvents = [];
+  let approvalRequestedAt = 0;
+  let approvalResolvedAt = 0;
+  emitter.once('approval_required', approval => {
+    approvalRequestedAt = performance.now();
+    setTimeout(() => {
+      approvalResolvedAt = performance.now();
+      agent.gate.resolve(approval.approvalId, 'allow_once');
+    }, 500);
+  });
+  await agent.runWorker({
+    sessionId: session.id, turnId: 'worker-timing', cwd: root, input: { content: '执行后台受限工具' },
+    signal: AbortSignal.timeout(5000), depth: 1,
+    worker: { taskId: 'task-timing', mode: 'workspace_write', hasWorkspace: true, approvalTimeoutMs: 5000 },
+  }, {
+    emit: (type, data) => workerEvents.push({ type, data }),
+    bind: () => {},
+    approve: () => assert.fail('内置 Worker 审批应走统一闸门'),
+  });
+  assert.ok(approvalResolvedAt > approvalRequestedAt, '后台审批应确实等待到人工放行');
+  const result = workerEvents.find(event => event.type === 'tool_result' && event.data.callId === 'worker-approval');
+  assert.equal(result.data.ok, true);
+  assert.ok(result.data.durationMs < 100,
+    '后台工具回执不能包含约 500ms 审批等待');
+  assert.deepEqual(store.session(session.id).stats.lastTurnTelemetry, parentMetrics, '后台工具不能改写父轮次统计');
 });
