@@ -5,7 +5,7 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
-import { TaskReturn } from "./TaskCenter";
+import { TaskReturn, TaskSourceReturn } from "./TaskCenter";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -144,6 +144,15 @@ import {
   summarizeEditTargetPreview
 } from "../utils/chatUi";
 import { collectOrphanPendingApprovals } from "../utils/approvals";
+import {
+  CANCEL_DOCK_APPROVAL_FOCUS_EVENT,
+  LOCATE_DOCK_APPROVAL_EVENT,
+  clampApprovalIndex,
+  collectDockApprovals,
+  requestDockApprovalFocus,
+} from "../utils/approvalDecision";
+import { mergeDiffTimeline } from "../utils/diffTimeline";
+import { summarizeTurnEvidence } from "../utils/turnEvidence";
 import { useAttachmentPreviewUrls } from "../hooks/usePreviewTickets";
 import {
   isAgentTaskActive, resolveBackgroundWorkerState
@@ -163,6 +172,7 @@ import { reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
 import { AgentTaskCardsBlock, TaskContext } from "./chat/AgentTasks";
 import {
   AssistantMessageCard,
+  ApprovalHistoryAnchor,
   CompactedSummaryCard,
   HarnessSwitchedCard,
   LiveActivity,
@@ -387,6 +397,13 @@ export const ChatStage: React.FC = () => {
     toggleRightPanel,
     closeDeliverable,
     setRightTab,
+    snapshots,
+    checkpoints,
+    turnHarnessMap,
+    tablePreviews,
+    tablePreviewTurnIds,
+    openTurnDiff,
+    openTurnTable,
     addAttachments,
     removeAttachment,
     retryAttachment,
@@ -407,6 +424,17 @@ export const ChatStage: React.FC = () => {
   } = useWorkbench();
   const sessionInteractionBlocked = loadingSessionData
     || (Boolean(activeSession?.id) && approvalLoadState !== "ready");
+  /** 普通待审批或审批状态未核对完成时：发送、排队、引导本轮均暂停，输入框内容仅作草稿。 */
+  const composerDraftOnly = Boolean(activeSession?.id) && !loadingSessionData
+    && (approvalLoadState !== "ready" || pendingApprovals.length > 0);
+  /** 待审批或审批未核对完成时：输入框内容只作为草稿保留，placeholder 和提示明确表达“仅草稿”。 */
+  const composerDraftOnlyHint = !activeSession?.id
+    ? null
+    : approvalLoadState !== "ready"
+      ? "审批状态核对中 · 当前输入仅保留草稿…"
+      : pendingApprovals.length > 0
+        ? "请先处理上方待确认操作 · 当前输入仅保留草稿…"
+        : null;
 
   const chatEntries = useMemo(() => mergeHarnessHandoffEntries(
     history.pages.length ? history.pages.flat().concat(liveEntries) : liveEntries
@@ -697,6 +725,159 @@ export const ChatStage: React.FC = () => {
     () => collectOrphanPendingApprovals(pendingApprovals, chatEntries),
     [chatEntries, pendingApprovals]
   );
+
+  /** 单一审批停靠区：所有可提交的待确认审批（含孤立编排审批）只在输入区上方挂载一次 */
+  const dockApprovals = useMemo(
+    () => collectDockApprovals(pendingApprovals, resolvingApprovalIds),
+    [pendingApprovals, resolvingApprovalIds]
+  );
+  const dockApprovalIds = useMemo(
+    () => new Set(dockApprovals.map(item => item.approvalId)),
+    [dockApprovals]
+  );
+  const [dockIndex, setDockIndex] = useState(0);
+  const [announcement, setAnnouncement] = useState("");
+  const approvalDockRef = useRef<HTMLDivElement | null>(null);
+  const prevDockIdsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    setDockIndex(prev => clampApprovalIndex(prev, dockApprovals.length));
+  }, [dockApprovals.length]);
+
+  // 当前卡片被处理后：保留原位置指向下一项（clampApprovalIndex 已保证不越界），不自动跳到无关会话
+  useEffect(() => {
+    const prevIds = prevDockIdsRef.current;
+    prevDockIdsRef.current = dockApprovals.map(item => item.approvalId);
+    if (prevIds.length > 0 && dockApprovals.length > 0) {
+      setDockIndex(prev => clampApprovalIndex(prev, dockApprovals.length));
+    }
+  }, [dockApprovals]);
+
+  const dockApprovalsRef = useRef(dockApprovals);
+  dockApprovalsRef.current = dockApprovals;
+  const pendingDockFocusRef = useRef<{ approvalId: string; attempts: number; timer: number | null }>({
+    approvalId: "",
+    attempts: 0,
+    timer: null,
+  });
+
+  const focusDockApproval = useCallback((approvalId: string) => {
+    const pending = pendingDockFocusRef.current;
+    if (pending.timer !== null) window.clearTimeout(pending.timer);
+    pending.approvalId = approvalId;
+    pending.attempts = 0;
+
+    const tick = () => {
+      pending.timer = null;
+      if (pending.approvalId !== approvalId) return;
+      pending.attempts += 1;
+      const list = dockApprovalsRef.current;
+      const idx = list.findIndex(item => item.approvalId === approvalId);
+      if (idx >= 0) setDockIndex(idx);
+      const card = document.getElementById(`approval-${approvalId}`);
+      if (card && idx >= 0) {
+        // 矮窗口下主区域连续滚动，确保定位卡片而不是只滚动内部容器
+        card.scrollIntoView({ block: "center", behavior: "smooth" });
+        card.focus({ preventScroll: true });
+        pending.approvalId = "";
+        return;
+      }
+      if (pending.attempts < 30) pending.timer = window.setTimeout(tick, 100);
+      else pending.approvalId = "";
+    };
+    tick();
+    return true;
+  }, []);
+
+  useEffect(() => () => {
+    const pending = pendingDockFocusRef.current;
+    if (pending.timer !== null) window.clearTimeout(pending.timer);
+  }, []);
+
+  useEffect(() => {
+    const onLocate = (event: Event) => {
+      const approvalId = (event as CustomEvent<{ approvalId?: string }>).detail?.approvalId;
+      if (approvalId) focusDockApproval(approvalId);
+    };
+    const onCancel = () => {
+      const pending = pendingDockFocusRef.current;
+      pending.approvalId = "";
+      if (pending.timer !== null) {
+        window.clearTimeout(pending.timer);
+        pending.timer = null;
+      }
+    };
+    window.addEventListener(LOCATE_DOCK_APPROVAL_EVENT, onLocate);
+    window.addEventListener(CANCEL_DOCK_APPROVAL_FOCUS_EVENT, onCancel);
+    return () => {
+      window.removeEventListener(LOCATE_DOCK_APPROVAL_EVENT, onLocate);
+      window.removeEventListener(CANCEL_DOCK_APPROVAL_FOCUS_EVENT, onCancel);
+    };
+  }, [focusDockApproval]);
+
+  const handleResolveDockApproval = useCallback(async (
+    approvalId: string,
+    decision: "allow_once" | "allow_session" | "reject",
+    reason?: string
+  ) => {
+    if (approvalLoadState !== "ready") {
+      pushToast("正在核对审批状态，请重新检查完成后再确认", "info");
+      return;
+    }
+    const resolved = await resolveApproval(approvalId, decision, reason);
+    if (!resolved) {
+      if (approvalLoadStateRefForAnnouncement.current !== "ready") return;
+      setAnnouncement("提交未完成，正在核对状态；若审批仍在列表中可再次手动提交");
+      return;
+    }
+    setAnnouncement(
+      resolved === "expired"
+        ? "该审批已超时或结束，已更新状态"
+        : resolved === "reject"
+          ? "已拒绝本次操作"
+          : resolved === "allow_session"
+            ? "已在本会话放行，后续执行以工具结果为准"
+            : "已允许本次，后续执行以工具结果为准"
+    );
+  }, [approvalLoadState, pushToast, resolveApproval]);
+  const approvalLoadStateRefForAnnouncement = useRef(approvalLoadState);
+  approvalLoadStateRefForAnnouncement.current = approvalLoadState;
+
+  const safeDockIndex = clampApprovalIndex(dockIndex, dockApprovals.length);
+  const currentDockApproval = dockApprovals[safeDockIndex];
+  const dockPositionLabel = dockApprovals.length > 1
+    ? `第 ${safeDockIndex + 1}/${dockApprovals.length} 项`
+    : undefined;
+
+  const diffTimelineForEvidence = useMemo(
+    () => mergeDiffTimeline(snapshots, checkpoints, turnHarnessMap, sessionTasks),
+    [snapshots, checkpoints, turnHarnessMap, sessionTasks]
+  );
+  const turnEvidenceByTurnId = useMemo(() => {
+    const map = new Map<string, { summary: ReturnType<typeof summarizeTurnEvidence>; tableTitle?: string }>();
+    const turnIds = new Set<string>();
+    for (const entry of chatEntries) if (entry.role === "assistant" && entry.turnId) turnIds.add(entry.turnId);
+    for (const turnId of turnIds) {
+      const summary = summarizeTurnEvidence(turnId, diffTimelineForEvidence.groups, tablePreviewTurnIds);
+      if (!summary.diffFileCount && !summary.worktreeFileCount && !summary.tableCount) continue;
+      const firstTableIndex = tablePreviewTurnIds.findIndex(id => id === turnId);
+      map.set(turnId, {
+        summary,
+        tableTitle: firstTableIndex >= 0 ? tablePreviews[firstTableIndex]?.title : undefined,
+      });
+    }
+    return map;
+  }, [chatEntries, diffTimelineForEvidence.groups, tablePreviewTurnIds, tablePreviews]);
+  const turnEvidenceByEntryId = useMemo(() => {
+    const map = new Map<string, { summary: ReturnType<typeof summarizeTurnEvidence>; tableTitle?: string }>();
+    for (const entry of chatEntries) {
+      if (entry.role === "assistant" && entry.turnId) {
+        const item = turnEvidenceByTurnId.get(entry.turnId);
+        if (item) map.set(entry.id, item);
+      }
+    }
+    return map;
+  }, [chatEntries, turnEvidenceByTurnId]);
 
   /** 将普通对话条目与多 Agent 闭环流水线卡片按时间顺序穿插归并展示 */
   const timelineItems = useMemo(() => {
@@ -1438,6 +1619,7 @@ export const ChatStage: React.FC = () => {
   const guidanceReady =
     runtimeStatus === "online" &&
     !sessionInteractionBlocked &&
+    !composerDraftOnly &&
     isStreaming &&
     !isStopping &&
     Boolean(streamingTurnId) &&
@@ -1455,7 +1637,7 @@ export const ChatStage: React.FC = () => {
   const canGuide = guidanceReady && steeringSupported && (turnInput?.turn?.guidanceReady ?? true);
 
   const handleGuide = async () => {
-    if (guiding) return;
+    if (guiding || composerDraftOnly) return;
     if (!isStreaming || !streamingTurnId) return;
     polish.cancelAll(true);
     if (hasAttachments || selectedSkillId) {
@@ -1998,7 +2180,7 @@ export const ChatStage: React.FC = () => {
     && !replyTarget;
   const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
   const handleSubmit = () => {
-    if (runtimeStatus !== "online" || sessionInteractionBlocked) return;
+    if (runtimeStatus !== "online" || sessionInteractionBlocked || composerDraftOnly) return;
     if (needsModel && !orchestrateBarOpen && !parseOrchestrateCommand(inputText).matched) {
       openSettings("models");
       return;
@@ -2139,9 +2321,12 @@ export const ChatStage: React.FC = () => {
             role: "assistant",
             excerpt: entry.content.replace(/\s+/gu, " ").trim().slice(0, 120) || "（无正文）",
           })}
-          onResolveApproval={resolveApproval}
           onCancelTask={cancelAgentTask}
           onViewDiff={handleOpenTaskDiffPanel}
+          dockApprovalIds={dockApprovalIds}
+          turnEvidence={turnEvidenceByEntryId.get(entry.id)}
+          onOpenTurnDiff={openTurnDiff}
+          onOpenTurnTable={openTurnTable}
           onSummarize={summarizeBackgroundWorkers}
         />
       </React.Fragment>
@@ -2374,21 +2559,14 @@ export const ChatStage: React.FC = () => {
         )}
         {orphanApprovals.length > 0 && (
           <div className="msg-row anim-in">
-            <div className="msg-assistant" style={{ gap: 10 }}>
-              <div style={{ fontSize: "var(--ui-font-sm)", fontWeight: 700, color: "var(--amber)" }}>
-                🛡️ 编排/子任务待确认审批（{orphanApprovals.length} 项）
-              </div>
-              {orphanApprovals.map((appr, idx) => (
-                <PendingApprovalCard
+            <div className="msg-assistant" style={{ gap: 8 }}>
+              {orphanApprovals.map(appr => (
+                <ApprovalHistoryAnchor
                   key={appr.approvalId}
-                  approval={appr}
-                  badgeText={
-                    orphanApprovals.length > 1
-                      ? `${appr.riskLevel} 待确认 ${idx + 1}/${orphanApprovals.length}`
-                      : `${appr.riskLevel} 等待确认`
-                  }
-                  submitting={Boolean(resolvingApprovalIds[appr.approvalId])}
-                  onResolveApproval={resolveApproval}
+                  approval={{ ...appr, status: "pending" }}
+                  activeInDock={dockApprovalIds.has(appr.approvalId)}
+                  positionText="编排/子任务申请 · 已移到下方统一确认"
+                  onLocateApproval={requestDockApprovalFocus}
                 />
               ))}
             </div>
@@ -2429,19 +2607,6 @@ export const ChatStage: React.FC = () => {
             </div>
           </div>
         )}
-        {activeSession?.id && !loadingSessionMessages && approvalLoadState !== "idle" && approvalLoadState !== "ready" && (
-          <div className="approval-sync-state" role="status" aria-live="polite">
-            {approvalLoadState === "error"
-              ? "审批状态暂时无法确认，发送、排队和处置审批仍受限。正在自动重试，也可手动重新检查。"
-              : "正在核对待审批操作，确认完成前不会放行发送或排队。"}
-            {approvalLoadState === "error" && (
-              <button type="button" className="approval-sync-retry" onClick={recheckApprovals}>
-                重新检查
-              </button>
-            )}
-          </div>
-        )}
-
         {isStreaming && !pendingApprovals.length && !chatEntries.some(e => e.role === "assistant" && e.isStreaming) && (
           <div className="msg-row"><LiveActivity label={isStopping ? "正在停止，等待当前操作收尾" : "正在执行"} /></div>
         )}
@@ -2457,6 +2622,82 @@ export const ChatStage: React.FC = () => {
         onDrop={handleComposerDrop}
       >
         <TaskReturn sessionId={activeSession?.id} />
+        <TaskSourceReturn sessionId={activeSession?.id} />
+
+        {/* 审批状态未就绪时：底部停靠区展示核对状态与重新检查，禁止提交，输入框草稿保留 */}
+        {activeSession?.id && !loadingSessionData && approvalLoadState !== "idle" && approvalLoadState !== "ready" && (
+          <div className="approval-dock-sync" role="status" aria-live="polite" data-approval-dock>
+            <div>
+              <strong>正在核对审批状态</strong>
+              <p>
+                {approvalLoadState === "error"
+                  ? "暂时无法确认服务端待确认列表。发送、排队和审批已暂停，输入草稿已保留。"
+                  : "确认完成前不会放行发送、排队或审批提交，输入草稿已保留。"}
+              </p>
+            </div>
+            <button className="approval-sync-retry" onClick={recheckApprovals} type="button">
+              重新检查
+            </button>
+          </div>
+        )}
+
+        {/* 单一审批停靠区：同一 approvalId 在整个应用中只挂载这一张可提交卡片 */}
+        {!sourceTask && !loadingSessionData && approvalLoadState === "ready" && currentDockApproval && (
+          <div
+            className="approval-dock-wrap"
+            ref={approvalDockRef}
+            data-approval-dock
+            role="region"
+            aria-label={`当前待确认操作，共 ${dockApprovals.length} 项`}
+          >
+            <span className="approval-live-region" role="status" aria-live="polite">{announcement}</span>
+            {dockApprovals.length > 1 && (
+              <div className="approval-dock-bar">
+                <span className="approval-dock-bar-title">共 {dockApprovals.length} 项操作待确认 · {dockPositionLabel}</span>
+                <div className="approval-dock-bar-nav">
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    aria-label="上一项待确认"
+                    disabled={dockApprovals.length <= 1}
+                    onClick={() => {
+                      const next = (safeDockIndex - 1 + dockApprovals.length) % dockApprovals.length;
+                      setDockIndex(next);
+                      focusDockApproval(dockApprovals[next].approvalId);
+                    }}
+                  >
+                    <ChevronUp size={13} aria-hidden="true" />上一项
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    aria-label="下一项待确认"
+                    disabled={dockApprovals.length <= 1}
+                    onClick={() => {
+                      const next = (safeDockIndex + 1) % dockApprovals.length;
+                      setDockIndex(next);
+                      focusDockApproval(dockApprovals[next].approvalId);
+                    }}
+                  >
+                    下一项<ChevronDown size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
+            <PendingApprovalCard
+              key={currentDockApproval.approvalId}
+              approval={currentDockApproval}
+              badgeText={
+                dockPositionLabel
+                  ? `${currentDockApproval.riskLevel} 待确认 · ${dockPositionLabel}`
+                  : `${currentDockApproval.riskLevel} 等待确认`
+              }
+              submitting={Boolean(currentDockApproval.submitting)}
+              scopeLabel={activeSession?.workspaceName}
+              onResolveApproval={handleResolveDockApproval}
+            />
+          </div>
+        )}
         {!sourceTask && historyJumps !== "hidden" && !loadingSessionData && !pendingApprovals.length && (
           <div className="history-jumps" role="group" aria-label="对话跳转">
             {historyJumps === "both" && (
@@ -2499,13 +2740,6 @@ export const ChatStage: React.FC = () => {
               ? `等待 ${backgroundWorkers.activeCount} 个后台子 Agent 结束后发送`
               : undefined}
             edit={editQueue} />
-        )}
-        {pendingApprovals.length > 0 && !loadingSessionData && (
-          <button className="pending-jump" onClick={() => {
-            chatScrollRef.current?.querySelector(".approval-card")?.scrollIntoView({ block: "center" });
-          }}>
-            <ShieldAlert size={15} /> {pendingApprovals.length} 项操作等待确认 · 查看
-          </button>
         )}
         {(missingDesktopPermission || readyPermissionKey) && !desktopState?.handoffRequired && !loadingSessionData && (() => {
           const isReady = !missingDesktopPermission && Boolean(readyPermissionKey);
@@ -3169,7 +3403,9 @@ export const ChatStage: React.FC = () => {
               className="composer-input"
               aria-label="任务指令"
               title={
-                isStreaming
+                composerDraftOnlyHint
+                  ? `${composerDraftOnlyHint.replace(/…$/u, "")}，不会自动发送或作为审批答复`
+                  : isStreaming
                   ? steeringSupported
                     ? guideShortcutLabel
                       ? `${guideShortcutLabel} 引导本轮；Enter 加入下一轮队列；Shift + Enter 换行`
@@ -3188,8 +3424,10 @@ export const ChatStage: React.FC = () => {
               onPointerDown={polish.onTextareaPointerDown}
               onPaste={handlePaste}
               placeholder={
-                orchestrateBarOpen
-                  ? "描述要交给多个 Agent 协作的任务…"
+                composerDraftOnlyHint && !loadingSessionData
+                  ? composerDraftOnlyHint
+                  : orchestrateBarOpen
+                    ? "描述要交给多个 Agent 协作的任务…"
                   : isStreaming
                     ? steeringSupported
                       ? guideShortcutLabel
@@ -4222,6 +4460,7 @@ export const ChatStage: React.FC = () => {
                   disabled={
                     runtimeStatus !== "online" ||
                     sessionInteractionBlocked ||
+                    composerDraftOnly ||
                     sending ||
                     orchestrating ||
                     hasUploadingAttachments ||

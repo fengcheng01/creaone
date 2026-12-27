@@ -28,6 +28,7 @@ import {
   type TableChartRange, type TableChartType, type TablePage
 } from "../../../common/table-view";
 import { mergeDiffTimeline, type UnifiedDiffFileItem, type UnifiedDiffTurnGroup } from "../utils/diffTimeline";
+import { findTurnTablePreviewIndex, selectDiffFocusGroups } from "../utils/turnEvidence";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import { browserReceiptText } from "../utils/browserUpdate";
 import {
@@ -97,6 +98,13 @@ export const RightPanel: React.FC = () => {
     deliverable,
     closeDeliverable,
     setRightTab,
+    diffFocusRequest,
+    clearDiffFocusRequest,
+    tableFocusRequest,
+    clearTableFocusRequest,
+    tablePreviewTurnIds,
+    tablePreviewEventIds,
+    pushToast,
     activeSession,
     plugins,
     openSettings,
@@ -151,6 +159,7 @@ export const RightPanel: React.FC = () => {
   const [submittingMiniGate, setSubmittingMiniGate] = useState(false);
 
   const [selectedDiffKey, setSelectedDiffKey] = useState<string | null>(null);
+  const [focusedTurnId, setFocusedTurnId] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
   const [conflictAction, setConflictAction] = useState<ConflictPendingAction | null>(null);
   const [draftTask, setDraftTask] = useState<{
@@ -211,6 +220,50 @@ export const RightPanel: React.FC = () => {
       setSelectedTableIndex(0);
     }
   }, [activeSession?.id, tablePreviews.length]);
+
+  // 消费本轮变更定位请求：只匹配当前会话的 turnId 分组，绝不回退选中最新一组。
+  useEffect(() => {
+    if (!diffFocusRequest || rightTab !== "diff") return;
+    if (!activeSession?.id || diffFocusRequest.sessionId !== activeSession.id) return;
+    const frame = window.requestAnimationFrame(() => {
+      const wantWorktree = diffFocusRequest.source === "worktree";
+      const matchingGroups = selectDiffFocusGroups(diffTimeline.groups, diffFocusRequest);
+      const firstGroup = matchingGroups[0];
+      if (firstGroup) {
+        const targetItem = firstGroup.items.find(item => !item.reverted) ?? firstGroup.items[0];
+        if (targetItem) setSelectedDiffKey(targetItem.key);
+        setFocusedTurnId(`${firstGroup.source}:${firstGroup.turnId}:${firstGroup.key}`);
+        window.requestAnimationFrame(() => {
+          document.querySelector<HTMLElement>(`[data-diff-group-key="${CSS.escape(firstGroup.key)}"]`)?.scrollIntoView({ block: "start" });
+        });
+      } else {
+        setFocusedTurnId(null);
+        setSelectedDiffKey(null);
+        pushToast(wantWorktree ? "未找到该隔离 Worktree 的变更记录，已打开变更面板" : "未找到本轮对应的变更记录，已打开变更面板", "info");
+      }
+      clearDiffFocusRequest();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [diffFocusRequest, rightTab, activeSession?.id, diffTimeline.groups, clearDiffFocusRequest, pushToast]);
+
+  // 消费本轮表格定位请求：只切换选中表格，保留 tableSearch 与 sortState。
+  useEffect(() => {
+    if (!tableFocusRequest || rightTab !== "table") return;
+    if (!activeSession?.id || tableFocusRequest.sessionId !== activeSession.id) return;
+    const index = findTurnTablePreviewIndex(
+      tablePreviewEventIds,
+      tablePreviewTurnIds,
+      tableFocusRequest.turnId,
+      tablePreviews
+    );
+    if (index >= 0 && index < tablePreviews.length) {
+      setSelectedTableIndex(index);
+      setLastExcelPath(null);
+    } else {
+      pushToast("未找到本轮对应的表格预览，已打开表格面板", "info");
+    }
+    clearTableFocusRequest();
+  }, [tableFocusRequest, rightTab, activeSession?.id, tablePreviews, tablePreviewEventIds, tablePreviewTurnIds, clearTableFocusRequest, pushToast]);
 
   useEffect(() => {
     if (reviewChecklists.length > 0) {
@@ -894,7 +947,9 @@ export const RightPanel: React.FC = () => {
                       return (
                         <div
                           key={grp.key}
-                          className={isWorktree ? "worktree-diff-group" : undefined}
+                          className={`${isWorktree ? "worktree-diff-group" : ""}${focusedTurnId === `${grp.source}:${grp.turnId}:${grp.key}` ? " is-turn-focused" : ""}`.trim() || undefined}
+                          data-diff-turn-id={grp.turnId}
+                          data-diff-group-key={grp.key}
                           style={{
                             border: "1px solid var(--border-hairline)",
                             borderRadius: "var(--radius-sm)",
