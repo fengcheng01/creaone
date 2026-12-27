@@ -4,11 +4,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import ExcelJS from 'exceljs';
-import { inspectDeliverable, resolveDeliverable, resolveDeliverableWithJobs } from '../src/runtime/deliverables.ts';
+import { DeliverableError, inspectDeliverable, resolveDeliverable, resolveDeliverableWithJobs } from '../src/runtime/deliverables.ts';
 import { deliverableFileRevision } from '../common/deliverable.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { indexFileSources, indexCheckpointPaths } from '../src/storage/file-sources.ts';
 import { replaceFile } from '../src/storage/file-state.ts';
+import { fileVersions, readVersion } from '../src/storage/file-versions.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
 import { lookupSessionFile } from '../src/storage/session-file-lookup.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -765,5 +766,74 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
   assert.deepEqual(
     extractMessageFileTargets('[查看](\n<E:\\A &amp; B\\demo.mp4>\n)，简称 `demo.mp4`', 'demo.mp4', true),
     { status: 'found', path: 'E:\\A & B\\demo.mp4' },
+  );
+});
+
+test('根路径导出 Excel 撤销删除后，产物列表携带 source=catalog 可定位历史版本并完整还原', async t => {
+  const { root, home, store, id } = fixture(t);
+  const snapshots = new Snapshots(store, home);
+  const fileName = '销售汇总表.xlsx';
+  const original = Buffer.from('excel-binary-content-v1');
+  const snap = snapshots.write(id, 'turn-export', root, fileName, original);
+  assert.ok(snap.id);
+  // 模拟在「变更」中撤销新建文件：物理文件被删除，但快照记录与内容副本仍保留。
+  const reverted = snapshots.revert(snap.id, false);
+  assert.equal(reverted.reverted, true);
+
+  const catalog = sessionFiles(store, home, id);
+  const deletedEntry = catalog.deleted.find(item => item.path === fileName);
+  assert.ok(deletedEntry, '撤销后的根目录 Excel 应出现在 deleted 列表且为裸文件名');
+
+  // 无 source=catalog 的聊天裸名引用仍保持原有 unresolved 行为，不放宽聊天引用校验。
+  assert.throws(
+    () => resolveDeliverable(store, home, id, fileName),
+    error => error instanceof DeliverableError && error.deliverableReason === 'unresolved',
+  );
+
+  // 来自产物列表的精确路径（含根目录裸文件名）应返回 missing + hasHistoryHint=true。
+  assert.throws(
+    () => resolveDeliverable(store, home, id, fileName, { source: 'catalog' }),
+    error => error instanceof DeliverableError
+      && error.code === 40401
+      && error.deliverableReason === 'missing'
+      && error.hasHistoryHint === true
+      && error.resolvedPath === fileName,
+  );
+  const jobs = new DatabaseJobs(home);
+  try {
+    await assert.rejects(
+      resolveDeliverableWithJobs(store, home, id, fileName, jobs, { source: 'catalog' }),
+      error => error instanceof DeliverableError
+        && error.code === 40401
+        && error.deliverableReason === 'missing'
+        && error.hasHistoryHint === true,
+    );
+  } finally {
+    await jobs.close();
+  }
+
+  // 确认历史版本列表可读且能完整还原原 Excel 字节。
+  const history = fileVersions(store, home, id, fileName);
+  assert.equal(history.missing, true);
+  const restorable = history.items.find(item => item.version);
+  assert.ok(restorable?.version, '已撤销导出的 Excel 应存在可找回的历史副本');
+  const restored = await readVersion(store, home, id, fileName, restorable.version);
+  assert.deepEqual(restored.bytes, original);
+
+  // 无工作区（exports/<sessionId> 根目录）场景同样应通过 source=catalog 正常返回 missing + hasHistoryHint=true。
+  const personalSession = store.createSession({ workspaceId: 'personal' });
+  const exportsDir = join(home, 'exports', personalSession.id);
+  mkdirSync(exportsDir, { recursive: true });
+  const personalSnapshots = new Snapshots(store, home);
+  const personalSnap = personalSnapshots.write(
+    personalSession.id, 'turn-export-p', null, fileName, original, undefined, false, undefined, { personalExport: true },
+  );
+  personalSnapshots.revert(personalSnap.id, false);
+  assert.throws(
+    () => resolveDeliverable(store, home, personalSession.id, fileName, { source: 'catalog' }),
+    error => error instanceof DeliverableError
+      && error.code === 40401
+      && error.deliverableReason === 'missing'
+      && error.hasHistoryHint === true,
   );
 });

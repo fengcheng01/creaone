@@ -325,4 +325,8 @@ test('流式输出不生成文件链接，目录与文件菜单、复制路径�
   assert.match(main, /action === 'openDirectory'/u);
   assert.match(main, /if \(file\.kind !== 'directory'\)/u);
   assert.match(main, /shell\.openPath\(file\.target\)/u);
+
+  const catalog = readFileSync(new URL('../src/components/FileCatalog.tsx', import.meta.url), 'utf8');
+  assert.match(catalog, /<FileLink path=\{path\} context=\{\{ source: "catalog" \}\} row>/u);
+  assert.match(main, /record\.source === 'catalog' \? 'catalog' as const : undefined/u);
 });

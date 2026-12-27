@@ -247,6 +247,8 @@ interface PreparedResolution {
   roots: SessionRoot[];
   effectiveInput: string;
   binding: MessageFileReferenceLookup;
+  /** 来自会话产物列表的精确相对路径（含根目录裸文件名），跳过聊天消息裸名检索。 */
+  explicitCatalogPath: boolean;
 }
 
 /** 仅信任本会话受管工作树记录，并再次按应用数据目录逐段校验软链接与边界。 */
@@ -394,13 +396,17 @@ function prepareResolution(
 ): PreparedResolution {
   const session = store.session(sessionId);
   const rootPath = store.workspace(session.workspaceId).rootPath;
+  const explicitCatalogPath = context?.source === 'catalog';
   return {
     rootPath,
     roots: sessionRoots(store, home, sessionId, rootPath, context),
     effectiveInput: input,
-    binding: context
-      ? lookupMessageFileReferenceContext(store, sessionId, context, input)
-      : { status: 'not_bare' },
+    binding: explicitCatalogPath
+      ? { status: 'not_bare' }
+      : context
+        ? lookupMessageFileReferenceContext(store, sessionId, context, input)
+        : { status: 'not_bare' },
+    explicitCatalogPath,
   };
 }
 
@@ -508,7 +514,7 @@ function resolveBeforeCatalog(
     throwAmbiguous(prepared.binding.candidates, '回复中存在多个同名文件，请选择具体路径');
   }
   const bare = isBareFileName(prepared.effectiveInput.trim());
-  if (!bare) {
+  if (!bare || prepared.explicitCatalogPath) {
     return {
       status: 'resolved',
       deliverable: resolveExplicitPath(prepared, store, home, sessionId),

@@ -140,7 +140,7 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
       const parts = path.split(/[\\/]/u);
       const name = parts.pop();
       return <div key={path} className="catalog-row">
-        <FileLink path={path} row>
+        <FileLink path={path} context={{ source: "catalog" }} row>
           <Icon size={19} aria-hidden />
           <span className="catalog-detail">
             <strong>{name}</strong>

@@ -4035,6 +4035,8 @@ export interface DeliverableContext {
   rawReference?: string;
   /** 外部单文件只读授权标识。 */
   grantId?: string;
+  /** 引用来源：catalog 表示来自会话产物列表的精确相对路径（含根路径裸文件名）。 */
+  source?: 'catalog';
 }
 
 export type DeliverableErrorReason =

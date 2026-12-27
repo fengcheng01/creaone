@@ -23,6 +23,7 @@ export const MemoryTab: React.FC = () => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editContent, setEditContent] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [busyMemoryId, setBusyMemoryId] = useState<string | null>(null);
 
   const handleCreateMemory = async (e: React.FormEvent) => {
@@ -63,14 +64,19 @@ export const MemoryTab: React.FC = () => {
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingId) return;
+    if (!editingId || savingEdit) return;
     if (!editTitle.trim() || !editContent.trim()) {
       pushToast("请填写记忆标题与具体内容", "error");
       return;
     }
-    if (await updateMemory(editingId, { title: editTitle.trim(), content: editContent.trim() })) {
-      setEditingId(null);
-      pushToast("记忆内容已更新");
+    setSavingEdit(true);
+    try {
+      if (await updateMemory(editingId, { title: editTitle.trim(), content: editContent.trim() })) {
+        setEditingId(null);
+        pushToast("记忆内容已更新");
+      }
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -173,6 +179,7 @@ export const MemoryTab: React.FC = () => {
         memories.map((mem) => {
           const editing = editingId === mem.id;
           const busy = busyMemoryId === mem.id;
+          const editFormId = `memory-edit-form-${mem.id}`;
           return (
             <div key={mem.id} className="ext-card" style={mem.enabled ? undefined : { opacity: 0.62 }}>
               <div className="ext-top">
@@ -186,7 +193,7 @@ export const MemoryTab: React.FC = () => {
                     <input
                       className="form-input"
                       style={{ maxWidth: 360 }}
-                      form="memory-edit-form"
+                      form={editFormId}
                       value={editTitle}
                       onChange={(e) => setEditTitle(e.target.value)}
                       aria-label="记忆标题"
@@ -199,13 +206,23 @@ export const MemoryTab: React.FC = () => {
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {editing ? (
                     <>
-                      <button type="submit" form="memory-edit-form" className="btn btn-accent" style={smallButtonStyle}>
-                        保存
+                      {/* 互异 key 阻止 React 复用「编辑」按钮 DOM 节点，避免点击进入编辑时原地变成 submit 并立即触发默认提交 */}
+                      <button
+                        key="save-edit"
+                        type="submit"
+                        form={editFormId}
+                        className="btn btn-accent"
+                        style={smallButtonStyle}
+                        disabled={savingEdit}
+                      >
+                        {savingEdit ? "保存中…" : "保存"}
                       </button>
                       <button
+                        key="cancel-edit"
                         type="button"
                         className="btn btn-subtle"
                         style={smallButtonStyle}
+                        disabled={savingEdit}
                         onClick={() => setEditingId(null)}
                       >
                         取消
@@ -214,6 +231,7 @@ export const MemoryTab: React.FC = () => {
                   ) : (
                     <>
                       <button
+                        key="start-edit"
                         type="button"
                         className="btn btn-subtle"
                         style={smallButtonStyle}
@@ -222,6 +240,7 @@ export const MemoryTab: React.FC = () => {
                         编辑
                       </button>
                       <button
+                        key="toggle-pinned"
                         type="button"
                         className="btn btn-subtle"
                         style={smallButtonStyle}
@@ -231,6 +250,7 @@ export const MemoryTab: React.FC = () => {
                         {mem.pinned ? "取消常驻" : "设为常驻"}
                       </button>
                       <button
+                        key="toggle-enabled"
                         type="button"
                         className="btn btn-subtle"
                         style={smallButtonStyle}
@@ -240,6 +260,7 @@ export const MemoryTab: React.FC = () => {
                         {mem.enabled ? "停用" : "启用"}
                       </button>
                       <button
+                        key="delete-memory"
                         type="button"
                         className="btn btn-subtle"
                         style={smallButtonStyle}
@@ -252,7 +273,7 @@ export const MemoryTab: React.FC = () => {
                 </div>
               </div>
               {editing ? (
-                <form id="memory-edit-form" className="form-grid" onSubmit={handleSaveEdit}>
+                <form id={editFormId} className="form-grid" onSubmit={handleSaveEdit}>
                   <label className="form-field">
                     <span className="form-label">记忆内容</span>
                     <textarea

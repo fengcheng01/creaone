@@ -640,12 +640,14 @@ function normalizeDeliverableContext(value: unknown): DeliverableContext | undef
   const turnId = safeStr(record.turnId, 256);
   const rawReference = safeStr(record.rawReference, 4096);
   const grantId = safeStr(record.grantId, 256);
-  if (!messageId && !turnId && !rawReference && !grantId) return undefined;
+  const source = record.source === 'catalog' ? 'catalog' as const : undefined;
+  if (!messageId && !turnId && !rawReference && !grantId && !source) return undefined;
   return {
     ...(messageId ? { messageId } : {}),
     ...(turnId ? { turnId } : {}),
     ...(rawReference ? { rawReference } : {}),
     ...(grantId ? { grantId } : {}),
+    ...(source ? { source } : {}),
   };
 }
 
