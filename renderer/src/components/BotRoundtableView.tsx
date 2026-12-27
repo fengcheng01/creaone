@@ -12,6 +12,7 @@ import type {
   BotRoundtableSummary,
   BotRoundtableTurn,
   RoundtableMode,
+  RoundtableTurnDeltaPayload,
 } from "../types/contract";
 import { copyTextToClipboard } from "../utils/chatUi";
 
@@ -116,12 +117,36 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
   const [sidebarOpen, setSidebarOpen] = useState(() => typeof window === "undefined" ? true : window.innerWidth > 790);
   const [inspectorOpen, setInspectorOpen] = useState(() => typeof window === "undefined" ? true : window.innerWidth > 1120);
 
-  // Composer 与结构化 @botId 绑定（严禁解析显示名）
-  const [draft, setDraft] = useState("");
-  const [mentionBotId, setMentionBotId] = useState<string | null>(null);
+  // 请求代次号与最新选中 ID：切换圆桌时阻止旧异步请求回写覆盖当前详情。
+  const selectedIdRef = useRef<string | null>(null);
+  const detailRequestSeqRef = useRef(0);
+  const listRequestSeqRef = useRef(0);
+
+  // Composer 与结构化 @botId 绑定：按 roundtableId 严格隔离草稿与定向成员（严禁解析显示名）。
+  const [draftsById, setDraftsById] = useState<Record<string, string>>({});
+  const [mentionById, setMentionById] = useState<Record<string, string | null>>({});
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
+  // 成员实时逐字流式缓存（按 turnId 存储，落盘终态后自动清理）
+  const [streamingByTurn, setStreamingByTurn] = useState<Record<string, { roundtableId: string; content: string }>>({});
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
+
+  const activeDraftKey = selectedId ?? "__none__";
+  const draft = draftsById[activeDraftKey] ?? "";
+  const mentionBotId = mentionById[activeDraftKey] ?? null;
+  const setDraft = useCallback((updater: string | ((prev: string) => string)) => {
+    const key = selectedIdRef.current ?? "__none__";
+    setDraftsById(prev => {
+      const current = prev[key] ?? "";
+      const next = typeof updater === "function" ? updater(current) : updater;
+      if (next === current) return prev;
+      return { ...prev, [key]: next };
+    });
+  }, []);
+  const setMentionBotId = useCallback((nextBotId: string | null) => {
+    const key = selectedIdRef.current ?? "__none__";
+    setMentionById(prev => (prev[key] === nextBotId ? prev : { ...prev, [key]: nextBotId }));
+  }, []);
 
   // 新建弹窗状态
   const [createOpen, setCreateOpen] = useState(false);
@@ -148,42 +173,77 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
     return info.capabilities?.enforcedReadOnly === true && info.capabilities?.writesBypassApproval !== true;
   }, [harnesses]);
 
-  const loadList = useCallback(async (keepId?: string | null) => {
-    setLoading(true);
-    try {
-      const items = await apiClient.botRoundtables({ includeArchived: showArchived });
-      setList(items);
-      const nextId = (keepId && items.some(item => item.id === keepId))
-        ? keepId
-        : (selectedId && items.some(item => item.id === selectedId))
-          ? selectedId
-          : (items[0]?.id ?? null);
-      setSelectedId(nextId);
-      if (nextId) {
-        const d = await apiClient.botRoundtable(nextId);
-        setDetail(d);
-      } else {
-        setDetail(null);
+  const applyDetailIfCurrent = useCallback((nextDetail: BotRoundtableDetail | null, expectedId: string | null, seq?: number) => {
+    if (seq !== undefined && seq !== detailRequestSeqRef.current) return false;
+    if (selectedIdRef.current !== expectedId) return false;
+    setDetail(nextDetail);
+    if (nextDetail) {
+      const settledTurnIds = new Set<string>();
+      for (const r of nextDetail.rounds) {
+        for (const t of r.turns) {
+          if (t.status !== "running" && t.status !== "queued") settledTurnIds.add(t.id);
+        }
       }
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : "加载圆桌列表失败", "error");
-    } finally {
-      setLoading(false);
+      if (settledTurnIds.size > 0) {
+        setStreamingByTurn(prev => {
+          let changed = false;
+          const next: Record<string, { roundtableId: string; content: string }> = {};
+          for (const [turnId, entry] of Object.entries(prev)) {
+            if (settledTurnIds.has(turnId)) { changed = true; continue; }
+            next[turnId] = entry;
+          }
+          return changed ? next : prev;
+        });
+      }
     }
-  }, [showArchived, selectedId, pushToast]);
+    return true;
+  }, []);
 
   const refreshDetail = useCallback(async (id: string) => {
+    const seq = ++detailRequestSeqRef.current;
     try {
       const d = await apiClient.botRoundtable(id);
-      setDetail(d);
+      applyDetailIfCurrent(d, id, seq);
     } catch {
       // 忽略局部刷新瞬态异常
     }
-  }, []);
+  }, [applyDetailIfCurrent]);
+
+  const loadList = useCallback(async (keepId?: string | null) => {
+    const listSeq = ++listRequestSeqRef.current;
+    setLoading(true);
+    try {
+      const items = await apiClient.botRoundtables({ includeArchived: showArchived });
+      if (listSeq !== listRequestSeqRef.current) return;
+      setList(items);
+      const currentSelected = selectedIdRef.current;
+      const nextId = (keepId && items.some(item => item.id === keepId))
+        ? keepId
+        : (currentSelected && items.some(item => item.id === currentSelected))
+          ? currentSelected
+          : (items[0]?.id ?? null);
+      selectedIdRef.current = nextId;
+      setSelectedId(nextId);
+      if (nextId) {
+        const detailSeq = ++detailRequestSeqRef.current;
+        const d = await apiClient.botRoundtable(nextId);
+        applyDetailIfCurrent(d, nextId, detailSeq);
+      } else {
+        ++detailRequestSeqRef.current;
+        setDetail(null);
+      }
+    } catch (error) {
+      if (listSeq === listRequestSeqRef.current) {
+        pushToast(error instanceof Error ? error.message : "加载圆桌列表失败", "error");
+      }
+    } finally {
+      if (listSeq === listRequestSeqRef.current) setLoading(false);
+    }
+  }, [showArchived, pushToast, applyDetailIfCurrent]);
 
   useEffect(() => {
     void loadList();
-  }, [showArchived]);
+  }, [loadList]);
 
   // 订阅现有全局 SSE project_control_updated（entity === 'roundtable'），不新建第二套通道。
   useEffect(() => {
@@ -193,9 +253,13 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
       if (payload?.entity !== "roundtable") return;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        void apiClient.botRoundtables({ includeArchived: showArchived }).then(setList).catch(() => {});
-        if (selectedId && (!payload.roundtableId || payload.roundtableId === selectedId || payload.id === "reconciled")) {
-          void refreshDetail(selectedId);
+        const listSeq = ++listRequestSeqRef.current;
+        void apiClient.botRoundtables({ includeArchived: showArchived })
+          .then(items => { if (listSeq === listRequestSeqRef.current) setList(items); })
+          .catch(() => {});
+        const currentId = selectedIdRef.current;
+        if (currentId && (!payload.roundtableId || payload.roundtableId === currentId || payload.id === "reconciled")) {
+          void refreshDetail(currentId);
         }
       }, 150);
     };
@@ -204,22 +268,65 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
       window.clearTimeout(timer);
       window.removeEventListener("creaone:project-control-updated", handler);
     };
-  }, [selectedId, showArchived, refreshDetail]);
+  }, [showArchived, refreshDetail]);
 
-  // 运行中兜底轻量轮询，确保即使极端环境丢失 SSE 也能同步进度
+  // 订阅圆桌成员逐字流式增量（复用全局 SSE 通道），实现运行中实时流式呈现。
+  useEffect(() => {
+    const onDelta = (event: Event) => {
+      const payload = (event as CustomEvent<RoundtableTurnDeltaPayload>).detail;
+      if (!payload?.turnId || !payload.roundtableId) return;
+      if (payload.done) {
+        setStreamingByTurn(prev => {
+          if (!(payload.turnId in prev)) return prev;
+          const next = { ...prev };
+          delete next[payload.turnId];
+          return next;
+        });
+        if (selectedIdRef.current === payload.roundtableId) {
+          void refreshDetail(payload.roundtableId);
+        }
+        return;
+      }
+      setStreamingByTurn(prev => {
+        const existing = prev[payload.turnId];
+        const nextContent = typeof payload.content === "string"
+          ? payload.content
+          : `${existing?.content ?? ""}${payload.delta ?? ""}`;
+        if (existing?.content === nextContent && existing?.roundtableId === payload.roundtableId) return prev;
+        return {
+          ...prev,
+          [payload.turnId]: { roundtableId: payload.roundtableId, content: nextContent },
+        };
+      });
+      if (selectedIdRef.current === payload.roundtableId && feedRef.current) {
+        const el = feedRef.current;
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+        if (nearBottom) el.scrollTop = el.scrollHeight;
+      }
+    };
+    window.addEventListener("creaone:roundtable-turn-delta", onDelta);
+    return () => {
+      window.removeEventListener("creaone:roundtable-turn-delta", onDelta);
+    };
+  }, [refreshDetail]);
+
+  // 运行中兜底轻量轮询，确保即使极端环境丢失 SSE 也能同步进度（流式正文已由 SSE 实时驱动）
   useEffect(() => {
     if (!detail || !["proposing", "reviewing", "synthesizing"].includes(detail.status)) return;
     const id = detail.id;
     const interval = window.setInterval(() => {
-      void refreshDetail(id);
-    }, 2000);
+      if (selectedIdRef.current === id) void refreshDetail(id);
+    }, 4000);
     return () => window.clearInterval(interval);
   }, [detail?.id, detail?.status, refreshDetail]);
 
   const selectRoundtable = async (id: string) => {
+    if (selectedIdRef.current === id && detail?.id === id) return;
+    selectedIdRef.current = id;
     setSelectedId(id);
-    setMentionBotId(null);
     setMentionMenuOpen(false);
+    setRenaming(false);
+    if (detail?.id !== id) setDetail(null);
     if (window.innerWidth <= 790) setSidebarOpen(false);
     await refreshDetail(id);
   };
@@ -293,8 +400,10 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
       });
       setCreateOpen(false);
       setShowArchived(false);
-      setDetail(created);
+      selectedIdRef.current = created.id;
+      ++detailRequestSeqRef.current;
       setSelectedId(created.id);
+      setDetail(created);
       await loadList(created.id);
       pushToast("圆桌讨论已创建");
     } catch (error) {
@@ -306,20 +415,26 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const handleSend = async () => {
     if (!detail || !draft.trim() || busy) return;
+    const targetId = detail.id;
+    const content = draft.trim();
+    const targetBotId = mentionBotId;
     setBusy(true);
     try {
-      const res = await apiClient.sendBotRoundtableMessage(detail.id, {
-        content: draft.trim(),
-        ...(mentionBotId ? { targetBotId: mentionBotId } : {}),
+      const res = await apiClient.sendBotRoundtableMessage(targetId, {
+        content,
+        ...(targetBotId ? { targetBotId } : {}),
         expectedRevision: detail.revision,
       });
-      setDraft("");
-      setMentionBotId(null);
+      setDraftsById(prev => ({ ...prev, [targetId]: "" }));
+      setMentionById(prev => ({ ...prev, [targetId]: null }));
       setMentionMenuOpen(false);
-      setDetail(res.roundtable);
-      window.setTimeout(() => {
-        if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
-      }, 50);
+      if (selectedIdRef.current === targetId) {
+        ++detailRequestSeqRef.current;
+        setDetail(res.roundtable);
+        window.setTimeout(() => {
+          if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
+        }, 50);
+      }
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "发送失败", "error");
     } finally {
@@ -329,14 +444,15 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const handleControl = async (action: "pause" | "resume" | "stop" | "finalize_now", hostBotId?: string) => {
     if (!detail || busy) return;
+    const targetId = detail.id;
     setBusy(true);
     try {
-      const next = await apiClient.controlBotRoundtable(detail.id, {
+      const next = await apiClient.controlBotRoundtable(targetId, {
         action,
         ...(hostBotId ? { hostBotId } : {}),
         expectedRevision: detail.revision,
       });
-      setDetail(next);
+      applyDetailIfCurrent(next, targetId);
       const tips: Record<typeof action, string> = {
         pause: "已软暂停：不再派发新成员，运行中调用将自然收尾",
         resume: "已恢复讨论进度",
@@ -359,15 +475,16 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const commitRename = async () => {
     if (!detail) { setRenaming(false); return; }
+    const targetId = detail.id;
     const next = renameDraft.trim();
     setRenaming(false);
     if (!next || next === detail.title) return;
     try {
-      const saved = await apiClient.updateBotRoundtable(detail.id, {
+      const saved = await apiClient.updateBotRoundtable(targetId, {
         title: next,
         expectedRevision: detail.revision,
       });
-      setDetail(saved);
+      applyDetailIfCurrent(saved, targetId);
       await loadList(saved.id);
       pushToast("圆桌已重命名");
     } catch (error) {
@@ -377,12 +494,13 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const handleArchiveToggle = async () => {
     if (!detail) return;
+    const targetId = detail.id;
     try {
-      const saved = await apiClient.updateBotRoundtable(detail.id, {
+      const saved = await apiClient.updateBotRoundtable(targetId, {
         archived: !detail.archivedAt,
         expectedRevision: detail.revision,
       });
-      setDetail(saved);
+      applyDetailIfCurrent(saved, targetId);
       await loadList(saved.id);
       pushToast(saved.archivedAt ? "圆桌已归档（讨论历史与方案版本已保留）" : "已取消归档");
     } catch (error) {
@@ -392,12 +510,13 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const handleSwitchHost = async (botId: string) => {
     if (!detail) return;
+    const targetId = detail.id;
     try {
-      const saved = await apiClient.updateBotRoundtable(detail.id, {
+      const saved = await apiClient.updateBotRoundtable(targetId, {
         hostBotId: botId,
         expectedRevision: detail.revision,
       });
-      setDetail(saved);
+      applyDetailIfCurrent(saved, targetId);
       pushToast("已切换主持 Bot");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "切换主持失败", "error");
@@ -406,10 +525,11 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const handleRetryTurn = async (turnId: string) => {
     if (!detail || busy) return;
+    const targetId = detail.id;
     setBusy(true);
     try {
-      const next = await apiClient.retryBotRoundtableTurn(detail.id, turnId);
-      setDetail(next);
+      const next = await apiClient.retryBotRoundtableTurn(targetId, turnId);
+      applyDetailIfCurrent(next, targetId);
       pushToast("已单独重试该成员");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "单成员重试失败", "error");
@@ -420,10 +540,11 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
 
   const handleSkipTurn = async (turnId: string) => {
     if (!detail || busy) return;
+    const targetId = detail.id;
     setBusy(true);
     try {
-      const next = await apiClient.skipBotRoundtableTurn(detail.id, turnId);
-      setDetail(next);
+      const next = await apiClient.skipBotRoundtableTurn(targetId, turnId);
+      applyDetailIfCurrent(next, targetId);
       pushToast("已跳过该成员");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "跳过失败", "error");
@@ -556,13 +677,33 @@ export function BotRoundtableView({ bots }: { bots: BotProfile[] }) {
         </div>
 
         {turn.status === "queued" && <p className="pc-muted">等待调度派发…</p>}
-        {turn.status === "running" && (
-          <p className="pc-muted">
-            正在通过 {harnessDisplay(turn.harnessId, turn.executionMode)} 执行只读分析…
-          </p>
-        )}
+        {turn.status === "running" && (() => {
+          const liveEntry = streamingByTurn[turn.id];
+          const liveText = liveEntry && liveEntry.roundtableId === detail.id ? liveEntry.content : "";
+          return liveText ? (
+            <div className="rt-stream-body">
+              <RoundtableMarkdown content={liveText} />
+              <div className="rt-stream-indicator">
+                <span className="rt-stream-dot" aria-hidden="true" />
+                <span>正在流式输出…</span>
+              </div>
+            </div>
+          ) : (
+            <p className="pc-muted">
+              正在通过 {harnessDisplay(turn.harnessId, turn.executionMode)} 执行只读分析…
+            </p>
+          );
+        })()}
         {(turn.status === "failed" || turn.status === "timed_out" || turn.status === "interrupted" || turn.status === "cancelled") && (
-          <p className="pc-error" style={{ margin: 0 }}>{turn.errorMessage || "执行异常中断"}</p>
+          <div className="rt-failed-block">
+            <p className="pc-error" style={{ margin: 0 }}>{turn.errorMessage || "执行异常中断"}</p>
+            {turn.contentMarkdown && (
+              <div className="rt-partial-box">
+                <div className="rt-partial-label">中断前已输出的部分内容（未完成，不会参与互评或定稿）</div>
+                <RoundtableMarkdown content={turn.contentMarkdown} />
+              </div>
+            )}
+          </div>
         )}
         {turn.status === "skipped" && <p className="pc-muted">已跳过该成员本阶段发言。</p>}
         {turn.status === "succeeded" && (

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { generateText } from 'ai';
+import { generateText, streamText } from 'ai';
 import { ApiError, apiError } from '../shared/errors.ts';
 import {
   extractArtifactSections,
@@ -21,9 +21,11 @@ import {
   type RoundtableMessageInput,
   type RoundtableMode,
   type RoundtablePausedFromStage,
+  type RoundtableTurnDeltaPayload,
   type RoundtableTurnStage,
   type UpdateRoundtableInput,
 } from '../shared/bot-roundtable.ts';
+import type { StreamEvents } from '../shared/contract.ts';
 import type { ProjectControlUpdatedPayload, ProjectTask } from '../shared/project-control.ts';
 import type { Store } from '../storage/db.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
@@ -45,6 +47,7 @@ const ACTIVE_ROUNDTABLE_STATUSES = new Set(['proposing', 'reviewing', 'synthesiz
 /** 在途成员调用的保守 Token 估算，用于在并发派发时保护定稿预留额度。 */
 const ESTIMATED_IN_FLIGHT_TOKENS_PER_CALL = 2_500;
 const LIGHT_CONSULT_MAX_OUTPUT_TOKENS = 1_536;
+const STREAM_DELTA_FLUSH_MS = 60;
 
 class RoundtableCancelledError extends Error {
   constructor(message = '调用已取消') {
@@ -64,16 +67,32 @@ export interface BotRoundtableServiceOptions {
   budget: BotBudgetController;
   signal: AbortSignal;
   broadcast?: (payload: ProjectControlUpdatedPayload) => void;
+  emitDelta?: (payload: RoundtableTurnDeltaPayload) => void;
 }
 
 type ActiveTurnExecution = {
   turnId: string;
   roundtableId: string;
   roundId: string;
+  botId: string;
+  stage: RoundtableTurnStage;
   memberSessionId: string;
   controller: AbortController;
   sessionTurnId?: string;
   promise: Promise<void>;
+};
+
+type TurnStreamState = {
+  roundtableId: string;
+  roundId: string;
+  turnId: string;
+  botId: string;
+  stage: RoundtableTurnStage;
+  sessionTurnId?: string;
+  pendingDelta: string;
+  fullText: string;
+  sentFirst: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 };
 
 export class BotRoundtableService {
@@ -88,7 +107,10 @@ export class BotRoundtableService {
   private readonly budget: BotBudgetController;
   private readonly signal: AbortSignal;
   private readonly broadcast?: (payload: ProjectControlUpdatedPayload) => void;
+  private readonly emitDelta?: (payload: RoundtableTurnDeltaPayload) => void;
   private readonly activeTurns = new Map<string, ActiveTurnExecution>();
+  private readonly streamByTurn = new Map<string, TurnStreamState>();
+  private readonly streamBySession = new Map<string, TurnStreamState>();
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
   private disposed = false;
@@ -104,6 +126,7 @@ export class BotRoundtableService {
     this.budget = options.budget;
     this.signal = options.signal;
     this.broadcast = options.broadcast;
+    this.emitDelta = options.emitDelta;
     this.repository = new BotRoundtableRepository(options.store);
   }
 
@@ -148,6 +171,92 @@ export class BotRoundtableService {
       active.controller.abort();
       if (active.sessionTurnId) {
         void this.agent.abort(active.memberSessionId, active.sessionTurnId).catch(() => {});
+      }
+    }
+    for (const state of this.streamByTurn.values()) {
+      if (state.timer) clearTimeout(state.timer);
+    }
+    this.streamByTurn.clear();
+    this.streamBySession.clear();
+  }
+
+  /** 接收底层会话事件流中的 text_delta，节流转发为圆桌成员逐字流式增量。 */
+  onSessionStreamEvent<K extends keyof StreamEvents>(type: K, data: StreamEvents[K]) {
+    if (this.disposed || type !== 'text_delta') return;
+    const payload = data as StreamEvents['text_delta'];
+    if (!payload?.sessionId || typeof payload.delta !== 'string' || !payload.delta) return;
+    const state = this.streamBySession.get(payload.sessionId);
+    if (!state) return;
+    if (state.sessionTurnId && payload.turnId && state.sessionTurnId !== payload.turnId) return;
+    this.pushTurnDelta(state.turnId, payload.delta);
+  }
+
+  private registerTurnStream(exec: ActiveTurnExecution) {
+    const state: TurnStreamState = {
+      roundtableId: exec.roundtableId,
+      roundId: exec.roundId,
+      turnId: exec.turnId,
+      botId: exec.botId,
+      stage: exec.stage,
+      pendingDelta: '',
+      fullText: '',
+      sentFirst: false,
+    };
+    this.streamByTurn.set(exec.turnId, state);
+    this.streamBySession.set(exec.memberSessionId, state);
+    return state;
+  }
+
+  private pushTurnDelta(turnId: string, delta: string) {
+    if (!delta || !this.emitDelta || this.disposed) return;
+    const state = this.streamByTurn.get(turnId);
+    if (!state) return;
+    state.pendingDelta += delta;
+    state.fullText += delta;
+    if (!state.sentFirst) {
+      state.sentFirst = true;
+      this.flushTurnDelta(turnId, false);
+      return;
+    }
+    if (!state.timer) {
+      state.timer = setTimeout(() => {
+        state.timer = undefined;
+        this.flushTurnDelta(turnId, false);
+      }, STREAM_DELTA_FLUSH_MS);
+      state.timer.unref?.();
+    }
+  }
+
+  private flushTurnDelta(turnId: string, done: boolean) {
+    const state = this.streamByTurn.get(turnId);
+    if (!state) return;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    if (this.emitDelta && (state.pendingDelta || done)) {
+      const delta = state.pendingDelta;
+      state.pendingDelta = '';
+      try {
+        this.emitDelta({
+          roundtableId: state.roundtableId,
+          roundId: state.roundId,
+          turnId: state.turnId,
+          botId: state.botId,
+          stage: state.stage,
+          delta,
+          content: state.fullText,
+          done,
+          at: now(),
+        });
+      } catch {
+        // 流式广播异常不得影响核心状态落盘。
+      }
+    }
+    if (done) {
+      this.streamByTurn.delete(turnId);
+      for (const [sessionId, mapped] of this.streamBySession) {
+        if (mapped.turnId === turnId) this.streamBySession.delete(sessionId);
       }
     }
   }
@@ -379,11 +488,16 @@ export class BotRoundtableService {
     const members = this.repository.members(id, false);
     if (members.length < 2) throw new ApiError(40001, '圆桌至少需要 2 名活跃成员');
 
-    // 定向 @指定 Bot 追问：严格按 targetBotId 路由，绝不解析显示名。
+    // 定向 @指定 Bot 追问：严格按 targetBotId 路由，绝不解析显示名；并统一执行预算预检。
     if (input.targetBotId) {
       const target = members.find(m => m.botId === input.targetBotId);
       if (!target) throw new ApiError(40001, '指定的 @ 成员不在当前活跃圆桌成员中');
       this.validateMemberEligibility(target.botId, current.workspaceId, current.mode);
+      const preDetail = this.repository.detail(id);
+      const budgetCheck = this.checkCallBudget(preDetail, target.botId, 'mention');
+      if (!budgetCheck.ok) {
+        throw new ApiError(40901, budgetCheck.reason || '本场圆桌预算已耗尽，无法继续追问');
+      }
       const roundId = newRoundtableId('rnd');
       const confirmedDecisions = this.collectConfirmedDecisions(id);
       const round = await this.write<BotRoundtableRound>({
@@ -427,7 +541,12 @@ export class BotRoundtableService {
       return { roundtable: this.repository.detail(id), round: this.repository.round(roundId) };
     }
 
-    // 普通群发 / 追加需求：开启新 Round，保留已确认决策，绝不覆盖旧方案。
+    // 普通群发 / 追加需求：先校验总讨论预算，避免已耗尽时创建空壳轮次。
+    const preDetail = this.repository.detail(id);
+    const totalRemaining = preDetail.usage.callBudget - this.effectiveUsedAndInFlightCalls(preDetail);
+    if (totalRemaining <= 0) {
+      throw new ApiError(40901, `本场圆桌调用预算已耗尽（${preDetail.usage.callsUsed}/${preDetail.usage.callBudget}）`);
+    }
     const plannedRounds = input.plannedRounds ?? current.plannedRounds;
     const plannedReviewPasses = Math.max(0, plannedRounds - 1);
     const roundId = newRoundtableId('rnd');
@@ -600,6 +719,12 @@ export class BotRoundtableService {
     const member = this.repository.members(roundtableId, false).find(m => m.botId === oldTurn.botId);
     if (!member) throw new ApiError(40001, '该成员已不在活跃成员列表中');
     this.validateMemberEligibility(member.botId, roundtable.workspaceId, roundtable.mode);
+    // 统一预算预检：防止通过单独重试绕过总调用预算、Token 预算或单 Bot 日预算。
+    const preDetail = this.repository.detail(roundtableId);
+    const budgetCheck = this.checkCallBudget(preDetail, member.botId, oldTurn.stage);
+    if (!budgetCheck.ok) {
+      throw new ApiError(40901, budgetCheck.reason || '预算已耗尽，无法重试该成员');
+    }
 
     const round = this.repository.round(oldTurn.roundId);
     const nextAttempt = oldTurn.attempt + 1;
@@ -790,37 +915,119 @@ export class BotRoundtableService {
     return [...byBot.values()];
   }
 
-  private canAffordDiscussionCall(detail: BotRoundtableDetail): boolean {
-    const u = detail.usage;
-    if (u.callsUsed + u.inFlightCalls >= u.discussionCallLimit) return false;
-    if (u.tokenBudget !== null) {
-      const discussionTokenLimit = Math.max(0, u.tokenBudget - u.synthesisTokenReserve);
-      const projected = u.knownTotalTokens + u.inFlightCalls * ESTIMATED_IN_FLIGHT_TOKENS_PER_CALL;
-      if (projected >= discussionTokenLimit) return false;
+  /**
+   * 统计本场圆桌「尚未终结的在途调用数」（合并 DB 中 running 与内存中尚未落定终态的 activeTurns），
+   * 既消除并发派发时 DB 尚未从 queued 切到 running 的竞态，又绝不对已计入 callsUsed 的终态 turn 重复计数。
+   */
+  private effectiveInFlightCalls(detail: BotRoundtableDetail): number {
+    const runningTurnIds = new Set<string>();
+    const settledTurnIds = new Set<string>();
+    for (const r of detail.rounds) {
+      for (const t of r.turns) {
+        if (t.status === 'running') runningTurnIds.add(t.id);
+        else if (t.status !== 'queued') settledTurnIds.add(t.id);
+      }
     }
-    return true;
+    for (const active of this.activeTurns.values()) {
+      if (active.roundtableId === detail.id && !settledTurnIds.has(active.turnId)) {
+        runningTurnIds.add(active.turnId);
+      }
+    }
+    return runningTurnIds.size;
   }
 
-  private canAffordSynthesisCall(detail: BotRoundtableDetail, hostBotId: string): { ok: boolean; reason?: string } {
+  private effectiveUsedAndInFlightCalls(detail: BotRoundtableDetail): number {
+    return detail.usage.callsUsed + this.effectiveInFlightCalls(detail);
+  }
+
+  /**
+   * 统一预算校验入口：覆盖普通讨论（保留定稿额度）、主持定稿、定向 @追问与单成员重试。
+   */
+  private checkCallBudget(
+    detail: BotRoundtableDetail,
+    botId: string | null,
+    stage: RoundtableTurnStage,
+  ): { ok: boolean; reason?: string } {
     const u = detail.usage;
-    if (u.callsUsed + u.inFlightCalls >= u.callBudget) {
-      return { ok: false, reason: `本场圆桌调用预算已耗尽（${u.callsUsed}/${u.callBudget}）` };
-    }
-    if (u.tokenBudget !== null) {
-      const projected = u.knownTotalTokens + u.inFlightCalls * ESTIMATED_IN_FLIGHT_TOKENS_PER_CALL;
-      if (projected >= u.tokenBudget) {
+    const inFlight = this.effectiveInFlightCalls(detail);
+    const projectedCalls = u.callsUsed + inFlight;
+    const projectedTokens = u.knownTotalTokens + inFlight * ESTIMATED_IN_FLIGHT_TOKENS_PER_CALL;
+
+    if (stage === 'proposing' || stage === 'reviewing') {
+      if (projectedCalls >= u.discussionCallLimit) {
+        return { ok: false, reason: `讨论非预留预算已达上限（${u.callsUsed}/${u.discussionCallLimit}），已保留定稿预留额度` };
+      }
+      if (u.tokenBudget !== null) {
+        const discussionTokenLimit = Math.max(0, u.tokenBudget - u.synthesisTokenReserve);
+        if (projectedTokens >= discussionTokenLimit) {
+          return { ok: false, reason: `讨论非预留 Token 预算已达上限（${u.knownTotalTokens}/${discussionTokenLimit}），已保留定稿预留额度` };
+        }
+      }
+    } else {
+      // synthesizing / mention：严守总调用预算与总 Token 预算，绝不突破限额。
+      if (projectedCalls >= u.callBudget) {
+        return { ok: false, reason: `本场圆桌调用预算已耗尽（${u.callsUsed}/${u.callBudget}）` };
+      }
+      if (u.tokenBudget !== null && projectedTokens >= u.tokenBudget) {
         return { ok: false, reason: `本场圆桌 Token 预算已耗尽（${u.knownTotalTokens}/${u.tokenBudget}）` };
       }
     }
-    try {
-      const botUsage = this.budget.usage(hostBotId);
-      if (botUsage.exceeded) {
-        return { ok: false, reason: `主持 Bot 今日预算已超限（${botUsage.day}，${botUsage.timezone}）` };
+
+    if (botId) {
+      try {
+        const botUsage = this.budget.usage(botId);
+        if (botUsage.exceeded) {
+          const role = stage === 'synthesizing' ? '主持 Bot' : '目标 Bot';
+          return { ok: false, reason: `${role}今日预算已超限（${botUsage.day}，${botUsage.timezone}）` };
+        }
+      } catch (error) {
+        return { ok: false, reason: apiError(error).message };
       }
-    } catch (error) {
-      return { ok: false, reason: apiError(error).message };
     }
     return { ok: true };
+  }
+
+  private canAffordDiscussionCall(detail: BotRoundtableDetail, botId: string | null = null): boolean {
+    return this.checkCallBudget(detail, botId, 'proposing').ok;
+  }
+
+  private canAffordSynthesisCall(detail: BotRoundtableDetail, hostBotId: string): { ok: boolean; reason?: string } {
+    return this.checkCallBudget(detail, hostBotId, 'synthesizing');
+  }
+
+  /**
+   * 幂等落盘已完成的主持定稿结果并推进轮次至 completed（不重复消耗 Token，不打破 paused 状态）。
+   */
+  private async finalizeSucceededSynthesis(
+    roundtableId: string,
+    roundId: string,
+    synthTurn: BotRoundtableTurn,
+  ): Promise<boolean> {
+    const latestDetail = this.repository.detail(roundtableId);
+    const latestRound = latestDetail.rounds.find(r => r.id === roundId);
+    if (!latestRound || latestRound.stage !== 'synthesizing' || latestDetail.status !== 'synthesizing') {
+      return false;
+    }
+    const sections = extractArtifactSections(synthTurn.contentMarkdown);
+    const nextVer = latestDetail.artifacts.length + 1;
+    const saved = await this.write<{ saved: boolean; artifact: BotRoundtableArtifact | null }>({
+      type: 'rtSaveArtifact',
+      id: newRoundtableId('art'),
+      roundtableId,
+      roundId,
+      expectedRoundRevision: latestRound.revision,
+      sourceTurnId: synthTurn.id,
+      title: `v${nextVer} · ${latestDetail.title}`,
+      markdown: synthTurn.contentMarkdown,
+      consensus: sections.consensus,
+      dissents: sections.dissents,
+      acceptanceCriteria: sections.acceptanceCriteria,
+    });
+    if (saved?.saved) {
+      this.notify('status_changed', roundtableId, { workspaceId: latestDetail.workspaceId, roundId });
+      return true;
+    }
+    return false;
   }
 
   private async pumpRound(roundtableId: string, roundId: string): Promise<void> {
@@ -843,14 +1050,15 @@ export class BotRoundtableService {
       let launchedAny = false;
       for (const turn of queued) {
         const refreshed = this.repository.detail(roundtableId);
-        if (!this.canAffordDiscussionCall(refreshed)) {
+        const discussionCheck = this.checkCallBudget(refreshed, turn.botId, stage);
+        if (!discussionCheck.ok) {
           await this.write({
             type: 'rtUpdateTurn',
             turnId: turn.id,
             expectedStatuses: ['queued'],
             patch: {
               status: 'skipped',
-              errorMessage: '讨论非预留预算已达上限，已保留定稿预留额度。',
+              errorMessage: discussionCheck.reason || '讨论非预留预算已达上限，已保留定稿预留额度。',
               finishedAt: now(),
             },
           });
@@ -965,7 +1173,12 @@ export class BotRoundtableService {
         this.notify('status_changed', roundtableId, { workspaceId: detail.workspaceId, roundId });
         return;
       }
-      if (synthTurns.some(t => t.status === 'succeeded')) return;
+      const succeededSynth = synthTurns.find(t => t.status === 'succeeded');
+      if (succeededSynth) {
+        // 主持定稿在暂停期间已完成：恢复时直接幂等落盘方案版本，不重复调用模型消耗 Token。
+        await this.finalizeSucceededSynthesis(roundtableId, roundId, succeededSynth);
+        return;
+      }
 
       // 首次进入定稿：先校验预留预算与主持日预算，绝不突破限额或伪称定稿成功。
       const hostMember = detail.members.find(m => m.botId === round.hostBotId) ?? detail.members[0];
@@ -1186,6 +1399,8 @@ export class BotRoundtableService {
       turnId,
       roundtableId,
       roundId,
+      botId: turn.botId,
+      stage: turn.stage,
       memberSessionId: turn.memberSessionId,
       controller,
       promise: Promise.resolve(),
@@ -1214,6 +1429,7 @@ export class BotRoundtableService {
     });
     if (!marked.updated) return;
 
+    const streamState = this.registerTurnStream(exec);
     const timeoutController = new AbortController();
     const timeoutId = setTimeout(() => {
       timeoutController.abort(new ApiError(50401, `成员调用超时（${Math.round(detail.memberTimeoutMs / 1000)}s）`));
@@ -1223,22 +1439,27 @@ export class BotRoundtableService {
     }, detail.memberTimeoutMs);
     const combinedSignal = AbortSignal.any([this.signal, exec.controller.signal, timeoutController.signal]);
 
+    // 将执行遥测与可能的部分正文提升到外层，失败/中断时也能忠实保留部分输出与错误上下文。
+    let contentMarkdown = '';
+    let harnessId = detail.mode === 'deep' ? (member.preferredHarnessId || 'creaone-native') : 'creaone-native';
+    let providerId = member.providerId || '';
+    let modelId = member.modelId || '';
+    let externalSessionId: string | null = null;
+    let sessionTurnId: string | null = null;
+    let inputTokens: number | null = null;
+    let outputTokens: number | null = null;
+
     try {
       // 运行时复核成员可用性与工作空间授权，防止讨论中途权限收紧后越权运行。
       const bot = this.validateMemberEligibility(member.botId, detail.workspaceId, detail.mode);
       const { systemAppend, prompt } = this.buildStagePrompts(detail, round, turn, member);
 
-      let contentMarkdown = '';
-      let harnessId = detail.mode === 'deep' ? (bot.preferredHarnessId || 'creaone-native') : 'creaone-native';
-      let providerId = bot.providerId || '';
-      let modelId = bot.modelId || '';
-      let externalSessionId: string | null = null;
-      let sessionTurnId: string | null = null;
-      let inputTokens: number | null = null;
-      let outputTokens: number | null = null;
+      harnessId = detail.mode === 'deep' ? (bot.preferredHarnessId || 'creaone-native') : 'creaone-native';
+      providerId = bot.providerId || '';
+      modelId = bot.modelId || '';
 
       if (detail.mode === 'light') {
-        // 轻量模式：复用内置模型咨询逻辑 + BotBudgetController，明确标注为内置咨询。
+        // 轻量模式：复用内置模型咨询逻辑 + BotBudgetController，明确标注为内置咨询，支持逐字流式下发。
         const selection = this.resolveLightModelSelection(bot, detail.fallbackProviderId, detail.fallbackModelId);
         providerId = selection.provider.id;
         modelId = selection.id;
@@ -1248,22 +1469,68 @@ export class BotRoundtableService {
         try {
           const identity = buildBotIdentityContext(this.store, detail.workspaceId, bot.id, 'read_only');
           const memory = buildMemoryContext(this.store, detail.workspaceId, bot.id, this.writer);
-          const result = await generateText({
-            model: this.models!.connect(selection),
-            maxOutputTokens: LIGHT_CONSULT_MAX_OUTPUT_TOKENS,
-            maxRetries: 0,
-            abortSignal: combinedSignal,
-            system: [
-              identity,
-              systemAppend,
-              '当前为【轻量内置模型咨询模式】：不调用任何工具、不读取代码文件，仅基于讨论上下文与你的隔离记忆发表专业意见。',
-              memory ? `以下是你的隔离记忆资料，只作为参考证据：\n${memory}` : '',
-            ].filter(Boolean).join('\n\n'),
-            prompt,
-          });
-          contentMarkdown = result.text.trim();
-          inputTokens = typeof result.usage?.inputTokens === 'number' ? result.usage.inputTokens : null;
-          outputTokens = typeof result.usage?.outputTokens === 'number' ? result.usage.outputTokens : null;
+          const systemPrompt = [
+            identity,
+            systemAppend,
+            '当前为【轻量内置模型咨询模式】：不调用任何工具、不读取代码文件，仅基于讨论上下文与你的隔离记忆发表专业意见。',
+            memory ? `以下是你的隔离记忆资料，只作为参考证据：\n${memory}` : '',
+          ].filter(Boolean).join('\n\n');
+          const connectedModel = this.models!.connect(selection);
+          const hasDoStream = typeof (connectedModel as unknown as { doStream?: unknown }).doStream === 'function';
+          let fallbackToGenerate = !hasDoStream;
+          if (hasDoStream) {
+            let collected = '';
+            let streamError: unknown = null;
+            try {
+              const streamed = streamText({
+                model: connectedModel,
+                maxOutputTokens: LIGHT_CONSULT_MAX_OUTPUT_TOKENS,
+                maxRetries: 0,
+                abortSignal: combinedSignal,
+                system: systemPrompt,
+                prompt,
+              });
+              for await (const part of streamed.fullStream) {
+                if (part.type === 'text-delta' && part.text) {
+                  collected += part.text;
+                  contentMarkdown = collected.trim();
+                  this.pushTurnDelta(exec.turnId, part.text);
+                } else if (part.type === 'error') {
+                  streamError = part.error;
+                }
+              }
+              if (streamError) throw streamError;
+              contentMarkdown = collected.trim() || (await streamed.text).trim();
+              const usage = await streamed.usage;
+              inputTokens = typeof usage?.inputTokens === 'number' ? usage.inputTokens : null;
+              outputTokens = typeof usage?.outputTokens === 'number' ? usage.outputTokens : null;
+            } catch (streamErr) {
+              const errMsg = [
+                streamErr instanceof Error ? streamErr.message : String(streamErr),
+                streamErr instanceof Error && streamErr.cause instanceof Error ? streamErr.cause.message : '',
+              ].join(' ');
+              // 仅在测试 mock 未实现 doStream 且尚未产出任何文本时回退 generateText。
+              if (!collected && !combinedSignal.aborted && /not implemented|doStream/iu.test(errMsg)) {
+                fallbackToGenerate = true;
+              } else {
+                throw streamErr;
+              }
+            }
+          }
+          if (fallbackToGenerate) {
+            const result = await generateText({
+              model: connectedModel,
+              maxOutputTokens: LIGHT_CONSULT_MAX_OUTPUT_TOKENS,
+              maxRetries: 0,
+              abortSignal: combinedSignal,
+              system: systemPrompt,
+              prompt,
+            });
+            contentMarkdown = result.text.trim();
+            if (contentMarkdown) this.pushTurnDelta(exec.turnId, contentMarkdown);
+            inputTokens = typeof result.usage?.inputTokens === 'number' ? result.usage.inputTokens : null;
+            outputTokens = typeof result.usage?.outputTokens === 'number' ? result.usage.outputTokens : null;
+          }
         } finally {
           this.budget.release(reservation);
         }
@@ -1298,6 +1565,7 @@ export class BotRoundtableService {
         );
         sessionTurnId = started.turnId;
         exec.sessionTurnId = started.turnId;
+        streamState.sessionTurnId = started.turnId;
         await this.write({
           type: 'rtUpdateTurn',
           turnId: exec.turnId,
@@ -1345,7 +1613,7 @@ export class BotRoundtableService {
             return typeof payload.content === 'string' ? payload.content : '';
           })
           .filter(Boolean);
-        contentMarkdown = assistantMessages.join('\n\n').trim();
+        contentMarkdown = assistantMessages.join('\n\n').trim() || streamState.fullText.trim();
 
         const binding = this.store.harnessBinding(member.memberSessionId, harnessId);
         externalSessionId = binding?.externalSessionId ?? (harnessId === 'creaone-native' ? member.memberSessionId : null);
@@ -1382,9 +1650,13 @@ export class BotRoundtableService {
         if (exec.controller.signal.aborted || this.signal.aborted) {
           throw new RoundtableCancelledError('调用已取消');
         }
-        if (errEv && !contentMarkdown) {
+        // 严格区分完整成功与中断后的部分内容：凡出现 turn_error 或未收到 turn_completed，绝不误判为 succeeded。
+        if (errEv) {
           const payload = errEv.payload as { message?: string };
           throw new ApiError(50001, payload.message || '成员引擎执行失败');
+        }
+        if (!completedEv) {
+          throw new ApiError(50001, '成员引擎异常退出，未收到完整完成信号');
         }
       }
 
@@ -1412,27 +1684,12 @@ export class BotRoundtableService {
       });
       if (!updated.updated) return;
 
-      // 主持定稿成功落盘为不可变方案版本（携带 round.revision 乐观锁防旧轮次覆盖新方案）
+      // 主持定稿成功落盘为不可变方案版本（携带 round.revision 乐观锁；暂停期间仅保存 turn，待继续时幂等落盘）
       if (turn.stage === 'synthesizing') {
-        const latestRound = this.repository.round(exec.roundId);
-        if (latestRound.stage === 'synthesizing') {
-          const sections = extractArtifactSections(contentMarkdown);
-          const nextVer = this.repository.artifacts(exec.roundtableId).length + 1;
-          await this.write({
-            type: 'rtSaveArtifact',
-            id: newRoundtableId('art'),
-            roundtableId: exec.roundtableId,
-            roundId: exec.roundId,
-            expectedRoundRevision: latestRound.revision,
-            sourceTurnId: exec.turnId,
-            title: `v${nextVer} · ${detail.title}`,
-            markdown: contentMarkdown,
-            consensus: sections.consensus,
-            dissents: sections.dissents,
-            acceptanceCriteria: sections.acceptanceCriteria,
-          });
+        const finalized = await this.finalizeSucceededSynthesis(exec.roundtableId, exec.roundId, updated.turn);
+        if (!finalized) {
+          this.notify('updated', exec.roundtableId, { workspaceId: detail.workspaceId, roundId: exec.roundId });
         }
-        this.notify('status_changed', exec.roundtableId, { workspaceId: detail.workspaceId, roundId: exec.roundId });
         return;
       }
 
@@ -1469,12 +1726,21 @@ export class BotRoundtableService {
         || error instanceof RoundtableCancelledError
       );
       const failure = apiError(error);
+      const partialContent = contentMarkdown || streamState.fullText.trim();
       await this.write({
         type: 'rtUpdateTurn',
         turnId: exec.turnId,
         expectedStatuses: ['running'],
         patch: {
           status: isTimeout ? 'timed_out' : isCancelled ? 'cancelled' : 'failed',
+          harnessId,
+          providerId,
+          modelId,
+          externalSessionId,
+          sessionTurnId,
+          ...(partialContent ? { contentMarkdown: partialContent } : {}),
+          inputTokens,
+          outputTokens,
           errorMessage: isTimeout
             ? `成员调用超时（${Math.round(detail.memberTimeoutMs / 1000)}s），可单独重试或跳过`
             : isCancelled
@@ -1484,6 +1750,20 @@ export class BotRoundtableService {
           finishedAt: now(),
         },
       });
+      if (turn.stage === 'mention') {
+        const latestRound = this.repository.round(exec.roundId);
+        if (latestRound.revision === launchRoundRevision) {
+          await this.write({
+            type: 'rtTransitionRound',
+            roundtableId: exec.roundtableId,
+            roundId: exec.roundId,
+            expectedRoundRevision: latestRound.revision,
+            roundStage: isCancelled ? 'stopped' : 'failed',
+            roundtableStatus: detail.status === 'idle' ? 'failed' : detail.status,
+            finishRound: true,
+          });
+        }
+      }
       this.notify('updated', exec.roundtableId, { workspaceId: detail.workspaceId, roundId: exec.roundId });
       if (!isCancelled && turn.stage !== 'mention') {
         const latestTable = this.repository.get(exec.roundtableId);
@@ -1493,6 +1773,7 @@ export class BotRoundtableService {
       }
     } finally {
       clearTimeout(timeoutId);
+      this.flushTurnDelta(exec.turnId, true);
     }
   }
 }

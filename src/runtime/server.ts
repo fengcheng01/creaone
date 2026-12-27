@@ -259,6 +259,9 @@ export async function startRuntime({
   let botRoundtable: BotRoundtableService | undefined;
   const publishAll: Publish = (type, data, replayTurnId, eventId, createdAt) => {
     streams.publish(type, data, replayTurnId, eventId, createdAt);
+    if (type === 'text_delta' && botRoundtable) {
+      botRoundtable.onSessionStreamEvent(type, data);
+    }
     let taskResult: TaskResultSignal | undefined;
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
       const approvalsChanged = type === 'dag_workflow_updated'
@@ -642,6 +645,7 @@ export async function startRuntime({
   botRoundtable = new BotRoundtableService({
     home, store, writer, agent, registry, models, projectControl, budget: botBudget, signal: shutdown.signal,
     broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
+    emitDelta: payload => streams.broadcastGlobal('roundtable_turn_delta', payload),
   });
   void botRoundtable.start().catch(() => {});
   const enqueueDag = async (

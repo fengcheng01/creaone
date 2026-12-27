@@ -1116,6 +1116,9 @@ export function BotsPage() {
         }
         refresh();
       },
+      onRoundtableTurnDelta: payload => {
+        window.dispatchEvent(new CustomEvent("creaone:roundtable-turn-delta", { detail: payload }));
+      },
     });
     return () => {
       unsubscribe();

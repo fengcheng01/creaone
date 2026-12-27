@@ -263,6 +263,19 @@ export interface BotRoundtableDetail extends BotRoundtableSummary {
   artifacts: BotRoundtableArtifact[];
 }
 
+/** 圆桌成员逐字流式增量载荷，经全局 SSE 通道下发，仅用于运行中实时展示，不持久化。 */
+export interface RoundtableTurnDeltaPayload {
+  roundtableId: string;
+  roundId: string;
+  turnId: string;
+  botId: string;
+  stage: RoundtableTurnStage;
+  delta: string;
+  content?: string;
+  done?: boolean;
+  at: string;
+}
+
 /** 确定性提取结构化提案/评审摘要，不额外调用 LLM，避免上下文膨胀。 */
 export function extractStructuredSummary(markdown: string, maxChars = 750): string {
   const normalized = markdown.replace(/\r\n?/gu, '\n').trim();

@@ -1047,21 +1047,30 @@ export class BotRoundtableRepository {
             return { saved: false, artifact: null };
           }
           const timestamp = now();
-          const prev = this.store.get<{ id: string; version: number }>(
-            'SELECT id, version FROM bot_roundtable_artifacts WHERE roundtable_id=? ORDER BY version DESC LIMIT 1',
-            op.roundtableId,
+          // 幂等保护：同一个主持定稿 turn 绝不重复创建方案版本（例如暂停后恢复或并发收尾）。
+          const existing = this.store.get<{ id: string }>(
+            'SELECT id FROM bot_roundtable_artifacts WHERE roundtable_id=? AND source_turn_id=? LIMIT 1',
+            op.roundtableId, op.sourceTurnId,
           );
-          const nextVersion = (prev?.version ?? 0) + 1;
-          this.store.run(
-            `INSERT INTO bot_roundtable_artifacts(
-               id, roundtable_id, round_id, source_turn_id, version, title, markdown,
-               consensus_json, dissents_json, acceptance_criteria_json,
-               confirmed_by_user, linked_task_id, supersedes_id, created_at
-             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
-            op.id, op.roundtableId, op.roundId, op.sourceTurnId, nextVersion, op.title, op.markdown,
-            JSON.stringify(op.consensus), JSON.stringify(op.dissents), JSON.stringify(op.acceptanceCriteria),
-            prev?.id ?? null, timestamp,
-          );
+          let artifactId = existing?.id;
+          if (!artifactId) {
+            const prev = this.store.get<{ id: string; version: number }>(
+              'SELECT id, version FROM bot_roundtable_artifacts WHERE roundtable_id=? ORDER BY version DESC LIMIT 1',
+              op.roundtableId,
+            );
+            const nextVersion = (prev?.version ?? 0) + 1;
+            artifactId = op.id;
+            this.store.run(
+              `INSERT INTO bot_roundtable_artifacts(
+                 id, roundtable_id, round_id, source_turn_id, version, title, markdown,
+                 consensus_json, dissents_json, acceptance_criteria_json,
+                 confirmed_by_user, linked_task_id, supersedes_id, created_at
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+              artifactId, op.roundtableId, op.roundId, op.sourceTurnId, nextVersion, op.title, op.markdown,
+              JSON.stringify(op.consensus), JSON.stringify(op.dissents), JSON.stringify(op.acceptanceCriteria),
+              prev?.id ?? null, timestamp,
+            );
+          }
           const durationMs = Math.max(0, Date.now() - Date.parse(round.startedAt));
           this.store.run(
             `UPDATE bot_roundtable_rounds SET stage='completed', paused_from_stage=NULL, finished_at=?, duration_ms=?, revision=revision+1
@@ -1071,9 +1080,9 @@ export class BotRoundtableRepository {
           this.store.run(
             `UPDATE bot_roundtables SET status='completed', latest_artifact_id=?, revision=revision+1, updated_at=?
              WHERE id=?`,
-            op.id, timestamp, op.roundtableId,
+            artifactId, timestamp, op.roundtableId,
           );
-          return { saved: true, artifact: this.artifact(op.id) };
+          return { saved: true, artifact: this.artifact(artifactId) };
         });
 
       case 'rtConfirmArtifact':

@@ -2185,6 +2185,7 @@ class CreaOneApiClient {
       onMcpServersUpdated?: () => void;
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onProjectControlUpdated?: (p: StreamEvents["project_control_updated"]) => void;
+      onRoundtableTurnDelta?: (p: StreamEvents["roundtable_turn_delta"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
@@ -2255,6 +2256,7 @@ class CreaOneApiClient {
     bind("mcp_servers_updated", handlers.onMcpServersUpdated);
     bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("project_control_updated", handlers.onProjectControlUpdated);
+    bind("roundtable_turn_delta", handlers.onRoundtableTurnDelta);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
     bind("task_usage", handlers.onTaskUsage);

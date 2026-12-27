@@ -875,3 +875,52 @@
     box-shadow: var(--shadow-lg);
   }
 }
+
+/* 成员实时流式输出与中断部分内容样式 */
+.rt-stream-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rt-stream-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ui-font-xs, 11.5px);
+  color: var(--accent);
+}
+
+.rt-stream-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rtPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes rtPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+.rt-failed-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rt-partial-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-shell);
+  opacity: 0.88;
+}
+
+.rt-partial-label {
+  font-size: var(--ui-font-xs, 11.5px);
+  color: var(--text-muted);
+  margin-bottom: 6px;
+  font-weight: 600;
+}

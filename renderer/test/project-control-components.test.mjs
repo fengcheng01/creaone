@@ -242,14 +242,38 @@ function makeTask(index, title = `任务 ${index}`) {
 
 function installWindow(t) {
   const previous = globalThis.window;
+  const listeners = new Map();
+  const intervals = new Set();
   globalThis.window = {
+    innerWidth: 1280,
     setTimeout: (...args) => setTimeout(...args),
     clearTimeout: (...args) => clearTimeout(...args),
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    dispatchEvent: () => true,
+    setInterval: (...args) => {
+      const id = setInterval(...args);
+      intervals.add(id);
+      return id;
+    },
+    clearInterval: id => {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+    addEventListener: (type, fn) => {
+      const set = listeners.get(type) ?? new Set();
+      set.add(fn);
+      listeners.set(type, set);
+    },
+    removeEventListener: (type, fn) => {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent: event => {
+      for (const fn of [...(listeners.get(event?.type) ?? [])]) fn(event);
+      return true;
+    },
   };
   t.after(() => {
+    for (const id of intervals) clearInterval(id);
+    intervals.clear();
+    listeners.clear();
     if (previous === undefined) delete globalThis.window;
     else globalThis.window = previous;
   });
@@ -460,4 +484,153 @@ test("真实 BotsPage：切换 Bot 关闭记忆弹窗，旧 Bot 的保存回调�
   assert.ok(rendered.includes("Bot B 已有记忆"), "Bot B 的正向状态应保持不变");
   assert.equal(rendered.includes("Bot A 迟到的记忆"), false,
     "Bot A 的旧保存回调不得写入当前 Bot B 的本地记忆列表");
+});
+
+test("真实 BotRoundtableView：切换圆桌时旧请求不覆盖当前详情、草稿与 @ 成员按圆桌隔离且支持逐字流式展示", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  const timestamp = "2026-12-27T00:00:00.000Z";
+  const makeUsage = () => ({
+    callsUsed: 0, inFlightCalls: 1, callBudget: 12, discussionCallLimit: 11, synthesisCallReserve: 1,
+    knownInputTokens: 0, knownOutputTokens: 0, knownTotalTokens: 0, hasUnknownUsage: false,
+    tokenBudget: null, synthesisTokenReserve: 8000, totalDurationMs: 0,
+  });
+  const makeMember = (botId, botName) => ({
+    roundtableId: "rt", botId, botName, botAvatar: botName.slice(0, 1), botPurpose: "",
+    preferredHarnessId: "codex", providerId: "", modelId: "gpt-5.4", role: "member",
+    memberSessionId: `sess-${botId}`, externalSessionId: null, isolatedStateDir: null,
+    joinedAt: timestamp, removedAt: null, totalDurationMs: 0, totalInputTokens: 0, totalOutputTokens: 0,
+  });
+  const makeSummary = (id, title) => ({
+    id, workspaceId: "ws", workspaceName: "工作空间", title, mode: "deep", plannedRounds: 2,
+    hostBotId: "bot-a", fallbackProviderId: "", fallbackModelId: "", status: "proposing",
+    archivedAt: null, maxConcurrency: 2, memberTimeoutMs: 60000, tokenBudget: null,
+    synthesisTokenReserve: 8000, callBudget: 12, synthesisCallReserve: 1, goalTaskId: null,
+    latestArtifactId: null, revision: 1, createdAt: timestamp, updatedAt: timestamp,
+    members: [makeMember("bot-a", "架构师"), makeMember("bot-b", "审查官")],
+    roundCount: 1, latestArtifactVersion: null, usage: makeUsage(),
+  });
+  const detailA = {
+    ...makeSummary("rt-a", "圆桌 A 架构讨论"),
+    rounds: [{
+      id: "rnd-a", roundtableId: "rt-a", roundIndex: 1, kind: "full", stage: "proposing",
+      pausedFromStage: null, reviewPass: 0, plannedReviewPasses: 1, hostBotId: "bot-a",
+      userPrompt: "圆桌 A 的问题", targetBotId: null, confirmedDecisions: [], disputeDigest: [],
+      revision: 1, startedAt: timestamp, finishedAt: null, durationMs: 0,
+      turns: [{
+        id: "trn-a1", roundtableId: "rt-a", roundId: "rnd-a", botId: "bot-a", botName: "架构师", botAvatar: "架",
+        memberSessionId: "sess-bot-a", stage: "proposing", reviewPass: 0, attempt: 1,
+        idempotencyKey: "k-a1", status: "succeeded", executionMode: "deep_harness",
+        harnessId: "codex", providerId: "", modelId: "gpt-5.4", externalSessionId: "ext-a1",
+        sessionTurnId: "st-a1", contentMarkdown: "圆桌 A 的正文内容", summaryText: "A 摘要",
+        errorMessage: null, inputTokens: 100, outputTokens: 50, durationMs: 500,
+        startedAt: timestamp, finishedAt: timestamp,
+      }],
+    }],
+    artifacts: [],
+  };
+  const detailB = {
+    ...makeSummary("rt-b", "圆桌 B 安全评审"),
+    rounds: [{
+      id: "rnd-b", roundtableId: "rt-b", roundIndex: 1, kind: "full", stage: "proposing",
+      pausedFromStage: null, reviewPass: 0, plannedReviewPasses: 1, hostBotId: "bot-a",
+      userPrompt: "圆桌 B 的问题", targetBotId: null, confirmedDecisions: [], disputeDigest: [],
+      revision: 1, startedAt: timestamp, finishedAt: null, durationMs: 0,
+      turns: [{
+        id: "trn-b1", roundtableId: "rt-b", roundId: "rnd-b", botId: "bot-a", botName: "架构师", botAvatar: "架",
+        memberSessionId: "sess-bot-a", stage: "proposing", reviewPass: 0, attempt: 1,
+        idempotencyKey: "k-b1", status: "running", executionMode: "deep_harness",
+        harnessId: "codex", providerId: "", modelId: "gpt-5.4", externalSessionId: null,
+        sessionTurnId: "st-b1", contentMarkdown: "", summaryText: "",
+        errorMessage: null, inputTokens: null, outputTokens: null, durationMs: 0,
+        startedAt: timestamp, finishedAt: null,
+      }],
+    }],
+    artifacts: [],
+  };
+
+  let resolveSlowA;
+  let fetchACount = 0;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws", name: "工作空间", kind: "coding" }],
+    activeWorkspace: { id: "ws", name: "工作空间", kind: "coding" },
+    harnesses: [],
+    pushToast: () => {},
+  };
+  globalThis.__projectControlApi = {
+    async botRoundtables() { return [makeSummary("rt-a", "圆桌 A 架构讨论"), makeSummary("rt-b", "圆桌 B 安全评审")]; },
+    async botRoundtable(id) {
+      if (id === "rt-a") {
+        fetchACount += 1;
+        if (fetchACount >= 2) {
+          return await new Promise(resolve => { resolveSlowA = () => resolve(detailA); });
+        }
+        return detailA;
+      }
+      return detailB;
+    },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "BotRoundtableView");
+  runtime.mount(mod.BotRoundtableView, { bots: [] });
+  await waitFor(() => textContent(runtime.tree).includes("圆桌 A 的问题"), "初始加载圆桌 A");
+
+  // 在圆桌 A 输入专属草稿
+  const textareaA = findElement(runtime.tree, node => node.type === "textarea");
+  assert.ok(textareaA, "应渲染输入区");
+  textareaA.props.onChange({ target: { value: "只属于圆桌 A 的草稿" } });
+  await waitFor(() => findElement(runtime.tree, node => node.type === "textarea")?.props?.value === "只属于圆桌 A 的草稿",
+    "圆桌 A 草稿已写入");
+
+  // 触发一次慢速刷新圆桌 A，然后在它返回前立即切换到圆桌 B
+  window.dispatchEvent(new CustomEvent("creaone:project-control-updated", { detail: { entity: "roundtable", roundtableId: "rt-a" } }));
+  await waitFor(() => typeof resolveSlowA === "function", "已发出慢速圆桌 A 刷新请求");
+
+  const btnB = findElement(runtime.tree, node =>
+    node.type === "button" && String(node.props?.className).includes("rt-list-item")
+      && textContent(node).includes("圆桌 B 安全评审"));
+  assert.ok(btnB, "应渲染圆桌 B 列表项");
+  btnB.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("圆桌 B 的问题"), "切换到圆桌 B 成功");
+
+  // 此时圆桌 A 的迟到响应返回，绝不能覆盖当前圆桌 B 的详情
+  resolveSlowA();
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(textContent(runtime.tree).includes("圆桌 B 的问题"), "迟到的圆桌 A 请求不得覆盖当前圆桌 B");
+  assert.equal(textContent(runtime.tree).includes("圆桌 A 的问题"), false, "圆桌 A 内容不得串入圆桌 B");
+
+  // 验证草稿严格按圆桌隔离：圆桌 B 输入框应为空，输入 B 草稿后切回 A 仍保留 A 草稿
+  const textareaB = findElement(runtime.tree, node => node.type === "textarea");
+  assert.equal(textareaB.props.value, "", "圆桌 B 不应复用圆桌 A 的草稿");
+  textareaB.props.onChange({ target: { value: "圆桌 B 专属草稿" } });
+
+  // 验证 P2-4：运行中的 turn 收到 roundtable_turn_delta 立即逐字流式展示（传入 RoundtableMarkdown 的 content）
+  window.dispatchEvent(new CustomEvent("creaone:roundtable-turn-delta", {
+    detail: {
+      roundtableId: "rt-b", roundId: "rnd-b", turnId: "trn-b1", botId: "bot-a",
+      stage: "proposing", delta: "正在流式生成的安全评审正文", content: "正在流式生成的安全评审正文",
+      done: false, at: timestamp,
+    },
+  }));
+  await waitFor(() => Boolean(findElement(runtime.tree, node =>
+    String(node.props?.content ?? "").includes("正在流式生成的安全评审正文"))),
+    "运行中卡片应实时展示流式正文而非等待完成");
+  assert.ok(textContent(runtime.tree).includes("正在流式输出"), "应显示流式输出状态指示");
+
+  // 切回圆桌 A（后续 fetch 立即返回），验证 A 的独立草稿完整保留
+  fetchACount = 0;
+  const btnA = findElement(runtime.tree, node =>
+    node.type === "button" && String(node.props?.className).includes("rt-list-item")
+      && textContent(node).includes("圆桌 A 架构讨论"));
+  btnA.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("圆桌 A 的问题"), "切回圆桌 A");
+  assert.equal(findElement(runtime.tree, node => node.type === "textarea")?.props?.value,
+    "只属于圆桌 A 的草稿", "切回圆桌 A 后应完整保留其专属草稿");
 });

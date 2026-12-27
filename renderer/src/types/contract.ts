@@ -13,7 +13,7 @@ export type {
   CreateRoundtableInput, RoundtableControlInput, RoundtableCreateTaskInput,
   RoundtableExecutionMode, RoundtableMemberAddInput, RoundtableMemberRemoveInput,
   RoundtableMessageInput, RoundtableMode, RoundtablePausedFromStage, RoundtableRoundStage,
-  RoundtableStatus, RoundtableTurnStage, RoundtableTurnStatus, UpdateRoundtableInput,
+  RoundtableStatus, RoundtableTurnDeltaPayload, RoundtableTurnStage, RoundtableTurnStatus, UpdateRoundtableInput,
 } from "../../../src/shared/bot-roundtable.ts";
 export type {
   AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation,

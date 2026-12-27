@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { MockLanguageModelV3 } from 'ai/test';
+import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
+import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
@@ -184,6 +185,8 @@ function setupRoundtableEnv(t, options = {}) {
   };
 
   const budget = new BotBudgetController({ store, writer });
+  const deltas = [];
+  let roundtableRef = null;
   const router = new SessionRouter({
     store,
     writer,
@@ -193,7 +196,9 @@ function setupRoundtableEnv(t, options = {}) {
     checkpoints: { captureBefore: async () => undefined, captureAfter: async () => undefined, coversPath: () => false },
     snapshots: { trackCheckpoint: () => () => {}, settleCheckpoint: () => {}, watchExternal: () => ({ dispose() {} }) },
     gate: { pending: () => false, wait: async () => true, hasPendingTurn: () => false },
-    publish: () => {},
+    publish: (type, data) => {
+      roundtableRef?.onSessionStreamEvent(type, data);
+    },
   });
 
   const lightModel = options.lightModel ?? new MockLanguageModelV3({
@@ -222,11 +227,13 @@ function setupRoundtableEnv(t, options = {}) {
     home, store, writer, agent: router, registry, models, projectControl, budget,
     signal: controller.signal,
     broadcast: p => broadcasts.push(p),
+    emitDelta: p => deltas.push(p),
   });
+  roundtableRef = roundtable;
 
   return {
     home, store, writer, workspace, otherWorkspace, codex, agy, unsafe,
-    budget, router, projectControl, roundtable, broadcasts,
+    budget, router, projectControl, roundtable, broadcasts, deltas,
   };
 }
 
@@ -439,9 +446,12 @@ test('软暂停自然收尾、继续断点恢复、预算定稿预留与重启�
   assert.equal(finished.usage.callsUsed, 3);
   assert.equal(finished.artifacts.length, 1);
 
-  // 预算已彻底耗尽后再开启新轮次：进入 budget_exhausted 或 failed，绝不突破限额伪定稿
-  await roundtable.sendMessage(rt.id, { content: '预算用尽后再次尝试' });
-  const exhausted = await roundtable.waitIdle(rt.id, 5_000);
+  // 预算已彻底耗尽后再开启新轮次：直接拦截拒绝，绝不突破限额伪定稿或创建空壳轮次
+  await assert.rejects(
+    () => roundtable.sendMessage(rt.id, { content: '预算用尽后再次尝试' }),
+    /预算已耗尽/,
+  );
+  const exhausted = roundtable.detail(rt.id);
   assert.equal(exhausted.usage.callsUsed, 3);
   assert.equal(exhausted.artifacts.length, 1);
 
@@ -556,4 +566,284 @@ test('8.1 Bot 独立身份注入、只读适配器参数（Antigravity --sandbox
   t.after(() => migratedStore.close());
   const tableDef = migratedStore.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='bot_sessions'");
   assert.ok(tableDef.sql.includes("'roundtable'"), '老库迁移后 bot_sessions 应允许 roundtable 类型');
+});
+
+test('P1-1：定向 @追问与单成员重试统一受总预算约束，耗尽后严禁突破 callBudget', async t => {
+  let failOnce = true;
+  const { workspace, codex, agy, projectControl, roundtable } = setupRoundtableEnv(t, {
+    codex: {
+      handler: async (request, callbacks) => {
+        if (failOnce && request.input.content.includes('触发重试预算测试')) {
+          failOnce = false;
+          throw new Error('模拟成员失败以校验重试预算');
+        }
+        callbacks.emit('text_delta', { delta: '## 核心方案摘要\n正常完成分析' });
+        callbacks.usage?.({ inputTokens: 100, outputTokens: 50 });
+        return { externalSessionId: request.externalSessionId || 'codex-budget-t1' };
+      },
+    },
+  });
+
+  const archBot = await projectControl.createBot({
+    kind: 'project', name: '架构师', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const revBot = await projectControl.createBot({
+    kind: 'project', name: '审查官', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+
+  // 场景 A：总调用预算 3 次（2 提案 + 1 定稿 = 3 次耗尽），随后定向 @追问必须被拦截，不能执行第 4 次
+  const rt = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '追问预算上限测试',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+    callBudget: 3,
+    synthesisCallReserve: 1,
+  });
+  await roundtable.sendMessage(rt.id, { content: '给出精简设计方案' });
+  const completed = await roundtable.waitIdle(rt.id, 10_000);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.usage.callsUsed, 3);
+  const callsBeforeMention = codex.calls.length + agy.calls.length;
+  assert.equal(callsBeforeMention, 3);
+
+  await assert.rejects(
+    () => roundtable.sendMessage(rt.id, { content: '追问一个细节', targetBotId: archBot.id }),
+    /预算已耗尽/,
+    '总预算耗尽后发起定向 @追问必须被统一预算门禁拦截',
+  );
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(codex.calls.length + agy.calls.length, 3, '绝不能实际执行第 4 次引擎调用');
+  assert.equal(roundtable.detail(rt.id).rounds.length, 1, '被拒追问不应残留多余轮次');
+
+  // 场景 B：单成员失败后若剩余预算已不足（discussionCallLimit=2，已用 2 次），单独重试必须被拦截
+  const rtRetry = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '重试预算上限测试',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+    callBudget: 3,
+    synthesisCallReserve: 1,
+  });
+  await roundtable.sendMessage(rtRetry.id, { content: '触发重试预算测试' });
+  await new Promise(r => setTimeout(r, 150));
+  const detailRetry = roundtable.detail(rtRetry.id);
+  const failedTurn = detailRetry.rounds[0].turns.find(item => item.botId === archBot.id && item.status === 'failed');
+  assert.ok(failedTurn, '架构师应进入 failed 状态');
+  await assert.rejects(
+    () => roundtable.retryTurn(rtRetry.id, failedTurn.id),
+    /预算已达上限|预算已耗尽/,
+    '讨论非预留预算耗尽后，单成员重试必须被拦截以保护定稿额度',
+  );
+});
+
+test('P1-2：主持定稿期间软暂停后恢复，直接幂等落盘已完成定稿且不重复消耗 Token', async t => {
+  let releaseSynth;
+  const synthStarted = new Promise(resolve => {
+    releaseSynth = resolve;
+  });
+  let finishSynth;
+  const allowSynthFinish = new Promise(resolve => {
+    finishSynth = resolve;
+  });
+
+  const { workspace, agy, projectControl, roundtable } = setupRoundtableEnv(t, {
+    agy: {
+      handler: async (request, callbacks) => {
+        const isSynth = request.systemAppend?.includes('阶段三：主持定稿');
+        if (isSynth) {
+          releaseSynth();
+          await allowSynthFinish;
+        }
+        callbacks.emit('text_delta', {
+          delta: isSynth
+            ? '## 推荐方案与选型理由\n采用暂停恢复幂等落盘方案。\n## 已达成共识\n- 暂停期间完成的定稿不重跑\n## 保留的有依据分歧\n- 无\n## 验收标准\n- 方案版本数严格为 1'
+            : '## 核心方案摘要\n审查官初始提案',
+        });
+        callbacks.usage?.({ inputTokens: 200, outputTokens: 100 });
+        return { externalSessionId: request.externalSessionId || 'agy-pause-synth' };
+      },
+    },
+  });
+
+  const archBot = await projectControl.createBot({
+    kind: 'project', name: '架构师', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const revBot = await projectControl.createBot({
+    kind: 'project', name: '审查官', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+
+  const rt = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '定稿暂停恢复幂等测试',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+  });
+  await roundtable.sendMessage(rt.id, { content: '测试定稿期间暂停与恢复' });
+  await synthStarted;
+
+  // 在主持定稿执行过程中触发软暂停
+  const paused = await roundtable.control(rt.id, { action: 'pause' });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.rounds[0].pausedFromStage, 'synthesizing');
+
+  // 放行主持完成定稿：软暂停期间允许自然收尾但不擅自退出暂停
+  finishSynth();
+  for (let i = 0; i < 40; i += 1) {
+    const cur = roundtable.detail(rt.id);
+    const synthTurn = cur.rounds[0].turns.find(item => item.stage === 'synthesizing');
+    if (synthTurn?.status === 'succeeded') break;
+    await new Promise(r => setTimeout(r, 30));
+  }
+  const stillPaused = roundtable.detail(rt.id);
+  assert.equal(stillPaused.status, 'paused', '暂停期间不应自动跳出 paused 状态');
+  assert.equal(stillPaused.artifacts.length, 0, '未点击继续前尚未落盘定稿版本');
+  const hostCallsBeforeResume = agy.calls.length;
+
+  // 点击继续：应直接幂等落盘已完成定稿并进入 completed，零重复引擎调用
+  await roundtable.control(rt.id, { action: 'resume' });
+  const resumed = await roundtable.waitIdle(rt.id, 10_000);
+  assert.equal(resumed.status, 'completed', '继续后必须顺利推进为 completed，不能卡在 synthesizing');
+  assert.equal(resumed.artifacts.length, 1, '方案版本数应为 1');
+  assert.ok(resumed.artifacts[0].markdown.includes('采用暂停恢复幂等落盘方案'));
+  assert.equal(agy.calls.length, hostCallsBeforeResume, '恢复时绝不能重复调用主持消耗 Token');
+});
+
+test('P1-3：外部引擎输出部分内容后异常退出必须判为 failed，保留部分内容与错误且阻止主持误定稿', async t => {
+  const { workspace, projectControl, roundtable } = setupRoundtableEnv(t, {
+    codex: {
+      handler: async (_request, callbacks) => {
+        callbacks.emit('text_delta', { delta: '## 核心方案摘要\n已输出半截分析内容，但尚未完成...' });
+        callbacks.usage?.({ inputTokens: 150, outputTokens: 45 });
+        throw new ApiError(50001, 'Codex CLI 进程异常退出（exit code 137）');
+      },
+    },
+  });
+
+  const archBot = await projectControl.createBot({
+    kind: 'project', name: '架构师', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const revBot = await projectControl.createBot({
+    kind: 'project', name: '审查官', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+
+  const rt = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '部分输出崩溃判定测试',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+  });
+  await roundtable.sendMessage(rt.id, { content: '分析数据库连接池配置' });
+
+  // 等待两个提案落定（审查官成功，架构师输出半截后崩溃）
+  for (let i = 0; i < 40; i += 1) {
+    const cur = roundtable.detail(rt.id);
+    const turns = cur.rounds[0]?.turns ?? [];
+    if (turns.length === 2 && turns.every(item => item.status !== 'queued' && item.status !== 'running')) break;
+    await new Promise(r => setTimeout(r, 30));
+  }
+  await new Promise(r => setTimeout(r, 80));
+
+  const detail = roundtable.detail(rt.id);
+  const archTurn = detail.rounds[0].turns.find(item => item.botId === archBot.id);
+  assert.equal(archTurn.status, 'failed', '输出部分内容后抛错绝不能被误判为 succeeded');
+  assert.ok(archTurn.errorMessage.includes('137'), '必须保留具体错误信息');
+  assert.ok(archTurn.contentMarkdown.includes('已输出半截分析内容'), '应保留中断前已输出的部分内容便于排查');
+  assert.equal(detail.artifacts.length, 0, '存在阻塞失败成员时主持绝不能擅自生成定稿');
+  assert.equal(detail.rounds[0].turns.some(item => item.stage === 'synthesizing'), false, '不应擅自推进到定稿阶段');
+});
+
+test('P2-4：圆桌成员逐字流式输出通过 roundtable_turn_delta 实时推送（深度与轻量）', async t => {
+  const { workspace, projectControl, roundtable, deltas } = setupRoundtableEnv(t, {
+    codex: {
+      handler: async (request, callbacks) => {
+        callbacks.emit('text_delta', { delta: '## 核心方案摘要\n第一段流式输出；' });
+        await new Promise(r => setTimeout(r, 75));
+        callbacks.emit('text_delta', { delta: '第二段流式输出。' });
+        callbacks.usage?.({ inputTokens: 80, outputTokens: 40 });
+        return { externalSessionId: request.externalSessionId || 'codex-stream-1' };
+      },
+    },
+  });
+
+  const archBot = await projectControl.createBot({
+    kind: 'project', name: '架构师', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const revBot = await projectControl.createBot({
+    kind: 'project', name: '审查官', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+
+  const rt = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '逐字流式推送测试',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+  });
+  await roundtable.sendMessage(rt.id, { content: '测试实时流式下发' });
+  const done = await roundtable.waitIdle(rt.id, 10_000);
+  assert.equal(done.status, 'completed');
+
+  const archTurn = done.rounds[0].turns.find(item => item.botId === archBot.id && item.stage === 'proposing');
+  const archDeltas = deltas.filter(d => d.turnId === archTurn.id);
+  assert.ok(archDeltas.some(d => !d.done && d.delta.includes('第一段流式输出')), '应实时发出首段流式增量');
+  assert.ok(archDeltas.some(d => d.content?.includes('第二段流式输出')), '应累计并推送后续流式增量');
+  assert.equal(archDeltas[archDeltas.length - 1].done, true, '结束时必须发出 done: true 通知前端收口');
+
+  // 同时验证轻量模式经 streamText 真实逐字推送 roundtable_turn_delta
+  const lightStreamModel = new MockLanguageModelV3({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: '## 核心方案摘要\n轻量流式片段A；' },
+          { type: 'text-delta', id: 't1', delta: '轻量流式片段B。' },
+          { type: 'text-end', id: 't1' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage: {
+              inputTokens: { total: 60, noCache: 60, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 30, text: 30, reasoning: 0 },
+            },
+          },
+        ],
+      }),
+    }),
+  });
+  const lightEnv = setupRoundtableEnv(t, { lightModel: lightStreamModel });
+  const lb1 = await lightEnv.projectControl.createBot({
+    kind: 'project', name: '轻量甲', workspaceId: lightEnv.workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const lb2 = await lightEnv.projectControl.createBot({
+    kind: 'project', name: '轻量乙', workspaceId: lightEnv.workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+  const lrt = await lightEnv.roundtable.create({
+    workspaceId: lightEnv.workspace.id, title: '轻量流式验证', mode: 'light', plannedRounds: 1,
+    memberBotIds: [lb1.id, lb2.id], hostBotId: lb2.id,
+  });
+  await lightEnv.roundtable.sendMessage(lrt.id, { content: '轻量流式输出测试' });
+  const ldone = await lightEnv.roundtable.waitIdle(lrt.id, 10_000);
+  assert.equal(ldone.status, 'completed');
+  assert.ok(lightEnv.deltas.some(d => !d.done && d.content?.includes('轻量流式片段A')), '轻量模式应实时发出逐字流式片段');
+  assert.ok(lightEnv.deltas.some(d => d.done && d.content?.includes('轻量流式片段B')), '轻量模式应在结束时发送完整流式收口');
 });
