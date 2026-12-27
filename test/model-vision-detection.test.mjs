@@ -500,30 +500,32 @@ test('连接级持久化隔离、配置变更失效、重启恢复与旧配置�
   store.close();
   const restartedStore = new Store(dbPath);
   const restartedModels = new Models(restartedStore, host);
-  t.after(() => restartedStore.close());
+  try {
+    const reloadedA = restartedStore.provider(pA.id);
+    const reloadedB = restartedStore.provider(pB.id);
+    assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: reloadedA }).support, 'supported');
+    assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: reloadedA }).source, 'verified');
+    assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: reloadedB }).support, 'unknown');
 
-  const reloadedA = restartedStore.provider(pA.id);
-  const reloadedB = restartedStore.provider(pB.id);
-  assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: reloadedA }).support, 'supported');
-  assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: reloadedA }).source, 'verified');
-  assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: reloadedB }).support, 'unknown');
+    // 更换供应商 A 的地址 -> 旧实测结果立即失效
+    const movedA = restartedStore.saveProvider({
+      id: pA.id,
+      name: pA.name,
+      apiType: pA.apiType,
+      baseUrl: 'https://a-new.example.com/v1',
+      models: pA.models,
+    }, host);
+    assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: movedA }).support, 'unknown');
+    assert.equal(Object.keys(restartedStore.modelVisionCapabilities()).length, 0);
 
-  // 更换供应商 A 的地址 -> 旧实测结果立即失效
-  const movedA = restartedStore.saveProvider({
-    id: pA.id,
-    name: pA.name,
-    apiType: pA.apiType,
-    baseUrl: 'https://a-new.example.com/v1',
-    models: pA.models,
-  }, host);
-  assert.equal(restartedModels.resolveVisionSupport({ id: 'same-model', provider: movedA }).support, 'unknown');
-  assert.equal(Object.keys(restartedStore.modelVisionCapabilities()).length, 0);
-
-  // 损坏 JSON 降级安全，不抛错
-  restartedStore.run(
-    "INSERT INTO app_settings VALUES ('model_vision_capabilities_v1','{broken') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-  );
-  assert.deepEqual(restartedStore.modelVisionCapabilities(), {});
+    // 损坏 JSON 降级安全，不抛错
+    restartedStore.run(
+      "INSERT INTO app_settings VALUES ('model_vision_capabilities_v1','{broken') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+    );
+    assert.deepEqual(restartedStore.modelVisionCapabilities(), {});
+  } finally {
+    restartedStore.close();
+  }
 });
 
 test('旧 model_connection_specs_v2 缺少 supportsVision 字段仍兼容加载，新写入完整持久化 supportsVision', t => {
