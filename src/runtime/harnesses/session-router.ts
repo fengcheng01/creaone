@@ -53,6 +53,7 @@ import type {
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
+import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 
@@ -177,6 +178,7 @@ export class SessionRouter {
   private readonly onSettled?: (id: string) => void;
   /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
   private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
+  private readonly botBudget: BotBudgetController;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -191,6 +193,7 @@ export class SessionRouter {
     onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
+    botBudget?: BotBudgetController;
   }) {
     this.onSettled = options.onSettled;
     this.onBackgroundStop = options.onBackgroundStop;
@@ -214,6 +217,7 @@ export class SessionRouter {
     });
     this.sharedModels = options.sharedModels;
     this.externalSessionContinuity = options.externalSessionContinuity;
+    this.botBudget = options.botBudget ?? new BotBudgetController({ store: options.store, writer: options.writer });
   }
 
   private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
@@ -623,18 +627,27 @@ export class SessionRouter {
        WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
        ORDER BY created_at DESC`, id);
     type BotGuardRow = {
-      botId: string; name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
+      botId: string; kind: 'project' | 'personal'; workspaceId: string; authorizedWorkspaceIdsJson: string;
+      name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
       allowedHarnessesJson: string; preferredHarnessId: string; providerId: string; modelId: string;
       modelSource: 'default' | 'native' | 'creaone'; reasoning: 'auto' | 'low' | 'medium' | 'high';
       skillIdsJson: string; collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number;
+      timezone: string; dailyTokenBudget: number | null; dailyCallBudget: number | null;
+      dailyDurationMsBudget: number | null; dailyCostBudgetUsd: number | null;
+      budgetExceededAction: 'block_new' | 'pause_schedules' | 'stop_active';
       revision: number; archivedAt: string | null;
     };
     const botContext = this.store.get<BotGuardRow>(
-      `SELECT bs.bot_id AS botId, bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
+      `SELECT bs.bot_id AS botId, bp.bot_kind AS kind, bp.workspace_id AS workspaceId,
+          bp.authorized_workspace_ids_json AS authorizedWorkspaceIdsJson,
+          bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
           bp.allowed_harnesses_json AS allowedHarnessesJson, bp.preferred_harness_id AS preferredHarnessId,
           bp.provider_id AS providerId, bp.model_id AS modelId, bp.model_source AS modelSource,
           bp.reasoning, bp.skill_ids_json AS skillIdsJson, bp.collaboration_mode AS collaborationMode,
           bp.max_concurrency AS maxConcurrency, bp.revision, bp.archived_at AS archivedAt
+          , bp.timezone, bp.daily_token_budget AS dailyTokenBudget, bp.daily_call_budget AS dailyCallBudget,
+          bp.daily_duration_ms_budget AS dailyDurationMsBudget, bp.daily_cost_budget_usd AS dailyCostBudgetUsd,
+          bp.budget_exceeded_action AS budgetExceededAction
         FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
       id, session.botId ?? null);
     if (session.botId && (!botContext || botContext.permissionCap !== session.botPermissionCap)) {
@@ -648,6 +661,17 @@ export class SessionRouter {
         return [];
       }
     };
+    if (botContext) {
+      const authorized = parseList(botContext.authorizedWorkspaceIdsJson);
+      const workspaceAllowed = botContext.kind === 'project'
+        ? session.workspaceId === botContext.workspaceId
+        : session.workspaceId === 'personal' || authorized.includes(session.workspaceId);
+      if (!workspaceAllowed) throw new ApiError(40301, '该 Bot 已无权访问当前会话工作空间');
+      const usage = this.botBudget.usage(botContext.botId);
+      if (usage.exceeded) {
+        throw new ApiError(42901, `Bot 今日用量已超过预算（${usage.day}，${usage.timezone}），已按策略阻止新执行`);
+      }
+    }
     // Bot 主对话默认模型 / 思考等级 / 技能继承：仅在本轮未显式覆盖时生效（与 routeIdentity 共用同一套计算）。
     input = withBotMessageDefaults(rawInput, botContext);
     target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
@@ -1153,6 +1177,7 @@ export class SessionRouter {
     let release: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
     let releaseExternalTurn: (() => void) | undefined;
+    let budgetReservation: BotBudgetReservation | undefined;
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
     let localUserEventId = '';
     const localTurn = () => ({
@@ -1236,6 +1261,9 @@ export class SessionRouter {
     const useAsyncUserCommit = Boolean(external && this.writer && !acceptQueued && !exactRun);
     let publishedSwitchInTask = false;
     try {
+      if (effectiveBotId) {
+        budgetReservation = this.botBudget.reserve(effectiveBotId, { sessionId: id, turnId });
+      }
       releaseWorkspace = workspaceKey
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
       if (importedSource) {
@@ -1357,6 +1385,7 @@ export class SessionRouter {
       releaseExternalTurn?.();
       release?.();
       releaseWorkspace?.();
+      this.botBudget.settle(budgetReservation);
       throw error;
     }
     const completion = task.catch(error => {
@@ -1373,6 +1402,7 @@ export class SessionRouter {
       release?.();
       releaseExternalTurn?.();
       releaseWorkspace?.();
+      this.botBudget.settle(budgetReservation);
       this.active.delete(id);
       this.onSettled?.(id);
     });
@@ -1416,7 +1446,7 @@ export class SessionRouter {
         ? workBrowserPreference(true)
         : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
+      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer),
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,

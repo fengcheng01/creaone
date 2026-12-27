@@ -4,9 +4,11 @@ import { useWorkbench } from "../stores/workbench";
 import type { RunFocus } from "../stores/workbenchTypes";
 import type { BotProfile } from "../types/contract";
 
-type BotTarget = Pick<BotProfile, "id" | "workspaceId" | "homeSessionId">;
+type BotTarget = Pick<BotProfile, "id" | "workspaceId" | "homeSessionId">
+  & Partial<Pick<BotProfile, "kind" | "authorizedWorkspaceIds">>;
 type SessionTarget =
-  | { kind: "home" | "extra"; bot: BotTarget }
+  | { kind: "home"; bot: BotTarget }
+  | { kind: "extra"; bot: BotTarget; workspaceId?: string }
   | { kind: "existing"; id: string; bot?: BotTarget; focus?: RunFocus };
 
 /** 仅允许发起请求的页面及选中项激活目标。离开时已创建的会话仍保留在历史中。 */
@@ -29,16 +31,21 @@ export function useOpenSession(scope: string | null) {
     try {
       const session = target.kind === "existing" ? await apiClient.getSession(target.id)
         : target.kind === "home" ? await apiClient.openBotChat(target.bot.id)
-        : await apiClient.newBotChat(target.bot.id);
+        : await apiClient.newBotChat(target.bot.id, target.workspaceId);
       const activate = ticket === request.current;
       if (!activate && target.kind === "existing") return;
       if (!session?.id || (target.kind === "existing" && session.id !== target.id)) {
         throw new Error("未找到指定会话");
       }
       const known = sessions.find(item => item.id === session.id);
-      if (target.bot && (session.botId !== target.bot.id || session.workspaceId !== target.bot.workspaceId
+      const workspaceAllowed = Boolean(target.bot && (target.bot.kind === "personal"
+        ? session.workspaceId === "personal" || target.bot.authorizedWorkspaceIds?.includes(session.workspaceId)
+        : session.workspaceId === target.bot.workspaceId));
+      const expectedExtraWorkspace = target.kind === "extra" ? target.workspaceId ?? target.bot.workspaceId : undefined;
+      if (target.bot && (session.botId !== target.bot.id || !workspaceAllowed
         || !["read_only", "standard"].includes(session.botPermissionCap ?? "")
         || (target.kind !== "existing" && session.botSessionKind !== target.kind)
+        || (target.kind === "extra" && session.workspaceId !== expectedExtraWorkspace)
         || (target.kind === "home" && target.bot.homeSessionId && session.id !== target.bot.homeSessionId)
         || (target.kind === "extra" && known)
         || (known && (known.botId !== session.botId || known.botSessionKind !== session.botSessionKind)))) {

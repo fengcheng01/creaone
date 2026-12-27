@@ -343,10 +343,15 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'bindBotSession':
     case 'createBotMemory':
     case 'updateBotMemory':
+    case 'deleteBotMemory':
+    case 'touchBotMemoryUsage':
+    case 'archiveBot':
     case 'createSchedule':
     case 'updateSchedule':
+    case 'deleteSchedule':
     case 'createProjectTask':
     case 'updateProjectTask':
+    case 'archiveProjectTask':
     case 'createExecution':
     case 'beginReassign':
     case 'abortReassign':
@@ -354,12 +359,19 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'claimOutbox':
     case 'finishOutbox':
     case 'finishRun':
+    case 'claimScheduleNotification':
+    case 'retryScheduleNotification':
+    case 'completeScheduleNotification':
+    case 'failScheduleNotification':
     case 'recordSkippedRun':
     case 'clearWorktree':
     case 'cancelIdleTask':
     case 'acceptTask':
     case 'reworkTask':
     case 'advanceSchedule':
+    case 'createConsultation':
+    case 'finishConsultation':
+    case 'recordBotUsage':
     case 'bindRunTurn':
     case 'cancelQueuedRun':
     case 'markSessionStopRequested':
@@ -376,6 +388,8 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
         return results;
       });
   }
+  const exhaustive: never = op;
+  throw new Error(`未处理的数据库写入操作：${(exhaustive as { type?: string }).type ?? 'unknown'}`);
 }
 
 port.on('message', async (request: { id: number; op: DatabaseWriteOp } | null) => {

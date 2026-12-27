@@ -8,6 +8,7 @@ export const MEMORY_HEADER = '会话记忆：';
 export const MEMORY_SEPARATOR_BYTES = 2;
 
 export interface MemoryBudgetEntry {
+  id?: string;
   label: string;
   title: string;
   content: string;
@@ -25,19 +26,22 @@ export interface MemoryBudgetInput {
 export interface MemoryBudgetComputation {
   text: string;
   snapshot: MemoryBudgetSnapshot;
+  selectedIds: string[];
 }
 
 function byteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
-function take(lines: string[], entries: MemoryBudgetEntry[], budget: number, separatorBytes: number) {
+function take(lines: string[], entries: MemoryBudgetEntry[], budget: number, separatorBytes: number,
+  selectedIds: string[]) {
   let used = 0;
   for (const entry of entries) {
     const room = budget - used - separatorBytes;
     if (room < 24) break;
     const line = clipContextText(entry.label + ' · ' + entry.title + '\n' + entry.content, room, true);
     lines.push(line);
+    if (entry.id) selectedIds.push(entry.id);
     // lines.join('\n\n') 只在条目之前产生分隔符；把该分隔符记到实际注入的条目上，
     // 最后一个条目不再被多算 2 字节，账面用量因此与真实注入文本严格一致。
     used += separatorBytes + byteLength(line);
@@ -51,6 +55,7 @@ export function buildMemoryBudgetContext(input: MemoryBudgetInput): MemoryBudget
   if (!hasEntries) {
     return {
       text: '',
+      selectedIds: [],
       snapshot: {
         totalBudget: MEMORY_CONTEXT_BUDGET,
         totalUsed: 0,
@@ -65,20 +70,22 @@ export function buildMemoryBudgetContext(input: MemoryBudgetInput): MemoryBudget
   const headerBytes = byteLength(MEMORY_HEADER);
   let userUsed = 0;
   let projectUsed = 0;
+  const selectedIds: string[] = [];
   if (input.botFirst) {
-    userUsed = take(lines, input.user, MEMORY_BUCKET_BUDGETS.user, MEMORY_SEPARATOR_BYTES);
-    projectUsed = take(lines, input.project, MEMORY_BUCKET_BUDGETS.project, MEMORY_SEPARATOR_BYTES);
+    userUsed = take(lines, input.user, MEMORY_BUCKET_BUDGETS.user, MEMORY_SEPARATOR_BYTES, selectedIds);
+    projectUsed = take(lines, input.project, MEMORY_BUCKET_BUDGETS.project, MEMORY_SEPARATOR_BYTES, selectedIds);
   } else {
-    projectUsed = take(lines, input.project, MEMORY_BUCKET_BUDGETS.project, MEMORY_SEPARATOR_BYTES);
-    userUsed = take(lines, input.user, MEMORY_BUCKET_BUDGETS.user, MEMORY_SEPARATOR_BYTES);
+    projectUsed = take(lines, input.project, MEMORY_BUCKET_BUDGETS.project, MEMORY_SEPARATOR_BYTES, selectedIds);
+    userUsed = take(lines, input.user, MEMORY_BUCKET_BUDGETS.user, MEMORY_SEPARATOR_BYTES, selectedIds);
   }
-  const ruleUsed = take(lines, input.botRules, MEMORY_BUCKET_BUDGETS.botRule, MEMORY_SEPARATOR_BYTES);
+  const ruleUsed = take(lines, input.botRules, MEMORY_BUCKET_BUDGETS.botRule, MEMORY_SEPARATOR_BYTES, selectedIds);
   const experienceBudget = Math.max(0, MEMORY_CONTEXT_BUDGET - headerBytes - userUsed - projectUsed - ruleUsed);
-  const experienceUsed = take(lines, input.botExperience, experienceBudget, MEMORY_SEPARATOR_BYTES);
+  const experienceUsed = take(lines, input.botExperience, experienceBudget, MEMORY_SEPARATOR_BYTES, selectedIds);
   const bucket = (used: number, cap: number): MemoryBudgetBucket => ({ used, cap });
   const totalUsed = headerBytes + userUsed + projectUsed + ruleUsed + experienceUsed;
   return {
     text: lines.join('\n\n'),
+    selectedIds,
     snapshot: {
       totalBudget: MEMORY_CONTEXT_BUDGET,
       totalUsed,
