@@ -7,6 +7,7 @@ import test from 'node:test';
 import { MockLanguageModelV3 } from 'ai/test';
 import { Store } from '../src/storage/db.ts';
 import { ProjectControlRepository } from '../src/storage/project-control-repository.ts';
+import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { ProjectControlService } from '../src/runtime/project-control.ts';
 import { BotProductivityController } from '../src/runtime/bot-productivity-tools.ts';
 import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
@@ -147,6 +148,42 @@ async function waitFor(check, message, timeoutMs = 2_000) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.fail(message);
+}
+
+async function pendingScheduleNotification(t) {
+  const { home, store, service, workspace } = setup(t);
+  const bot = await service.createBot({
+    name: '快照通知 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const origin = await service.openBotChat(bot.id);
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'general', enabled: true, prompt: '检查任务', timezone: 'Asia/Shanghai',
+    deliveryMode: 'origin_chat', originSessionId: origin.id, notifyPolicy: 'on_anomaly',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  const run = await service.runScheduleNow(schedule.id, bot.id);
+  appendScheduleResult(store, run, 'anomaly', '发现业务异常', ['job:42']);
+  const originalAppend = store.append.bind(store);
+  let failDelivery = true;
+  store.append = (sessionId, role, type, payload, eventId, createdAt) => {
+    if (failDelivery && type === 'bot_schedule_result') {
+      failDelivery = false;
+      throw new Error('模拟通知写入失败');
+    }
+    return originalAppend(sessionId, role, type, payload, eventId, createdAt);
+  };
+  service.observeEvent('turn_completed', {
+    sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop',
+  });
+  const outbox = await waitFor(() => {
+    const item = store.get(
+      `SELECT id, attempts, state FROM execution_outbox
+       WHERE run_id=? AND delivery_kind='schedule_notification'`, run.id,
+    );
+    return item?.attempts === 1 && item.state === 'pending' ? item : undefined;
+  }, '投递失败后应保留待重试的持久化 Outbox');
+  return { home, store, service, workspace, bot, origin, schedule, run, outbox };
 }
 
 test('旧 Bot 库迁移：类型与预算兼容，旧计划回填绑定空间且历史记录行为不退化', async t => {
@@ -891,6 +928,105 @@ test('定时通知投递失败后保留持久 Outbox，重启扫描可按确定�
   const completed = store.get('SELECT state, attempts FROM execution_outbox WHERE id=?', outbox.id);
   assert.deepEqual({ state: completed.state, attempts: completed.attempts }, { state: 'dispatched', attempts: 2 });
   service.dispose();
+});
+
+test('计划编辑或删除后，待重试通知按不可变快照完成投递', async t => {
+  const { store, service, bot, origin, schedule, run, outbox } = await pendingScheduleNotification(t);
+  const edited = await service.updateSchedule(schedule.id, {
+    prompt: '已修改的任务', notifyPolicy: 'always', deliveryMode: 'run_record', originSessionId: null,
+  }, bot.id);
+  assert.equal(edited.originSessionId, null);
+  await service.deleteSchedule(schedule.id, bot.id);
+  assert.equal(service.repository.run(run.id).scheduleId, null, '删除计划后历史 Run 的计划引用应为空');
+
+  store.run('UPDATE execution_outbox SET next_attempt_at=? WHERE id=?',
+    new Date(Date.now() - 1_000).toISOString(), outbox.id);
+  await service.start();
+  await waitFor(() => service.repository.run(run.id).notifyState === 'notified',
+    '计划编辑或删除不能阻止已冻结结果通知的投递');
+
+  const delivered = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_result'
+       AND json_extract(payload_json,'$.runId')=?`,
+    origin.id, run.id,
+  );
+  assert.ok(delivered);
+  const payload = JSON.parse(delivered.payloadJson);
+  assert.equal(payload.scheduleId, schedule.id, '通知应保留完成时的计划身份');
+  assert.equal(payload.notification, 'on_anomaly', '后续编辑不得改写已排队通知的汇报策略');
+  assert.match(payload.summary, /发现业务异常/u);
+  const completed = store.get('SELECT state FROM execution_outbox WHERE id=?', outbox.id);
+  assert.equal(completed.state, 'dispatched');
+});
+
+test('旧版只记录原对话的待重试通知在计划删除后仍可完成投递', async t => {
+  const { store, service, bot, origin, schedule, run, outbox } = await pendingScheduleNotification(t);
+  store.run('UPDATE execution_outbox SET payload_json=? WHERE id=?',
+    JSON.stringify({ scheduleId: schedule.id, originSessionId: origin.id }), outbox.id);
+  await service.deleteSchedule(schedule.id, bot.id);
+  assert.equal(service.repository.run(run.id).scheduleId, null);
+
+  store.run('UPDATE execution_outbox SET next_attempt_at=? WHERE id=?',
+    new Date(Date.now() - 1_000).toISOString(), outbox.id);
+  await service.start();
+  await waitFor(() => service.repository.run(run.id).notifyState === 'notified',
+    '升级前的待重试通知应使用其已记录的原对话继续投递');
+  const delivered = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_result'
+       AND json_extract(payload_json,'$.runId')=?`,
+    origin.id, run.id,
+  );
+  assert.ok(delivered);
+  assert.match(JSON.parse(delivered.payloadJson).summary, /发现业务异常/u);
+});
+
+test('原对话删除后待重试通知进入失败终态并保留原因', async t => {
+  const { store, service, origin, run, outbox } = await pendingScheduleNotification(t);
+  store.deleteSession(origin.id);
+  store.run('UPDATE execution_outbox SET next_attempt_at=? WHERE id=?',
+    new Date(Date.now() - 1_000).toISOString(), outbox.id);
+  await service.start();
+  const failed = await waitFor(() => {
+    const item = store.get(
+      'SELECT state, last_error AS lastError FROM execution_outbox WHERE id=?', outbox.id,
+    );
+    return item?.state === 'failed' ? item : undefined;
+  }, '原对话失效后通知必须进入明确失败终态，不能永久 pending');
+  assert.match(failed.lastError, /原对话已失效/u);
+  assert.equal(service.repository.run(run.id).notifyState, 'failed');
+});
+
+test('DatabaseWriter 分发定时通知领取、重试、完成与失败终态', { timeout: 15_000 }, async t => {
+  const { home, store, service, run, outbox } = await pendingScheduleNotification(t);
+  const writer = new DatabaseWriter(home);
+  try {
+    const claimed = await writer.run({ type: 'claimScheduleNotification', id: outbox.id });
+    assert.equal(claimed.state, 'dispatching');
+    assert.equal(claimed.attempts, 2);
+    const retried = await writer.run({
+      type: 'retryScheduleNotification', id: outbox.id, error: '模拟重试',
+      nextAttemptAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    assert.equal(retried.state, 'pending');
+    const completed = await writer.run({
+      type: 'completeScheduleNotification', id: outbox.id, runId: run.id,
+    });
+    assert.equal(completed.state, 'dispatched');
+    assert.equal(service.repository.run(run.id).notifyState, 'notified');
+
+    store.run("UPDATE execution_outbox SET state='pending' WHERE id=?", outbox.id);
+    store.run("UPDATE execution_runs SET notify_state='pending' WHERE id=?", run.id);
+    const failed = await writer.run({
+      type: 'failScheduleNotification', id: outbox.id, runId: run.id, error: '目标已失效',
+    });
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.lastError, '目标已失效');
+    assert.equal(service.repository.run(run.id).notifyState, 'failed');
+  } finally {
+    await writer.close();
+  }
 });
 
 test('后台运行会话不能借 Bot 工具创建计划、咨询或继续委派', async t => {

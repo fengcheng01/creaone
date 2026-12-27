@@ -67,6 +67,11 @@ type DeliveryPayload = {
   reasoning?: 'auto' | 'low' | 'medium' | 'high';
 };
 
+type ScheduleResultNotification = StreamEvents['bot_schedule_result'] & {
+  businessStatus?: BotScheduleResultReport['status'];
+  evidenceRefs?: string[];
+};
+
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const now = () => new Date().toISOString();
 const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -1208,10 +1213,22 @@ export class ProjectControlService {
             type: 'claimScheduleNotification', id: item.id,
           });
           const run = this.repository.run(claimed.runId);
-          const schedule = run.scheduleId ? this.repository.schedule(run.scheduleId) : undefined;
-          if (!schedule || !await this.deliverScheduleResult(schedule, run)) {
-            throw new Error('定时结果尚未写入原对话，等待下次重试');
+          const notification = this.scheduleNotificationSnapshot(claimed.payload, run);
+          if (!notification) {
+            await this.write({
+              type: 'failScheduleNotification', id: item.id, runId: run.id,
+              error: '通知快照缺少原对话或必要结果，无法投递',
+            });
+            continue;
           }
+          if (!this.store.get('SELECT 1 AS present FROM sessions WHERE id=? LIMIT 1', notification.sessionId)) {
+            await this.write({
+              type: 'failScheduleNotification', id: item.id, runId: run.id,
+              error: `原对话已失效，定时结果未投递（原会话 ${notification.sessionId}）`,
+            });
+            continue;
+          }
+          await this.deliverScheduleResult(notification);
           await this.write({ type: 'completeScheduleNotification', id: item.id, runId: run.id });
         } catch (error) {
           const current = this.repository.outbox(item.id);
@@ -1659,15 +1676,17 @@ export class ProjectControlService {
         allowCursorAdvance = false;
       }
     }
-    const notifyOrigin = Boolean(scheduled?.deliveryMode === 'origin_chat' && scheduled.originSessionId && shouldNotify);
+    const notification = scheduled && shouldNotify && scheduled.deliveryMode === 'origin_chat'
+      ? this.scheduleNotificationResult(scheduled, run, outcome, businessResult)
+      : undefined;
     await this.write({
       type: 'finishRun', runId: run.id, status: outcome, reason,
       allowCursorAdvance, expectedCursor,
-      notifyState: shouldNotify && notifyOrigin ? 'pending' : 'silent',
-      ...(notifyOrigin ? {
+      notifyState: notification ? 'pending' : 'silent',
+      ...(notification ? {
         scheduleNotification: {
           requestId: `schedule-notification:${run.id}`,
-          payload: { scheduleId: scheduled?.id, originSessionId: scheduled?.originSessionId },
+          payload: notification,
         },
       } : {}),
       eventMessage: outcome === 'succeeded' ? '执行已完成，等待用户验收'
@@ -1698,49 +1717,126 @@ export class ProjectControlService {
     }
   }
 
-  private async deliverScheduleResult(
-    schedule: BotSchedule, run: ExecutionRun,
-  ): Promise<boolean> {
-    if (!schedule.originSessionId) return false;
-    const duplicate = this.store.get(
-      `SELECT 1 AS present FROM events WHERE session_id=? AND type='bot_schedule_result'
-        AND json_extract(payload_json,'$.runId')=? LIMIT 1`,
-      schedule.originSessionId, run.id,
-    );
-    if (duplicate) return true;
-    const answer = run.sessionId
-      ? this.store.get<{ content: string }>(
-        `SELECT json_extract(payload_json,'$.content') AS content FROM events
-          WHERE session_id=? AND role='assistant' AND type='assistant_message'
-          ORDER BY seq DESC LIMIT 1`, run.sessionId,
-      )?.content
-      : undefined;
-    const outcome: 'succeeded' | 'cancelled' | 'failed' = run.status === 'succeeded' ? 'succeeded'
-      : run.status === 'cancelled' ? 'cancelled' : 'failed';
-    const report = outcome === 'succeeded' ? this.scheduleBusinessResult(run) : undefined;
+  private latestAssistantMessage(sessionId: string | null | undefined): string | undefined {
+    if (!sessionId) return undefined;
+    return this.store.get<{ content: string }>(
+      `SELECT json_extract(payload_json,'$.content') AS content FROM events
+        WHERE session_id=? AND role='assistant' AND type='assistant_message'
+        ORDER BY seq DESC LIMIT 1`, sessionId,
+    )?.content;
+  }
+
+  private scheduleNotificationSummary(
+    run: ExecutionRun,
+    outcome: ScheduleResultNotification['outcome'],
+    report: BotScheduleResultReport | undefined,
+    answer: string | undefined,
+  ) {
     const detail = report?.summary || answer || '';
-    const summary = outcome !== 'succeeded'
+    return outcome !== 'succeeded'
       ? `定时任务未成功：${run.reason ?? (outcome === 'cancelled' ? '已取消' : '未知错误')}`
       : report?.status === 'anomaly'
         ? `定时检查发现业务异常：${detail}${answer && answer !== detail ? `\n\n${answer}` : ''}`
         : report?.status === 'unknown' || !report
           ? `定时检查未获得可核验的业务结论，按未知结果通知：${detail || '执行日志未提供业务结论，请打开运行记录核对。'}${answer && answer !== detail ? `\n\n${answer}` : ''}`
           : detail || answer || '定时任务已完成，结果已保存在独立运行记录。';
-    const payload = {
+  }
+
+  /** 完成执行时冻结完整通知内容；重试不再读取可被编辑或删除的计划与执行会话。 */
+  private scheduleNotificationResult(
+    schedule: BotSchedule,
+    run: ExecutionRun,
+    outcome: ScheduleResultNotification['outcome'],
+    report?: BotScheduleResultReport,
+  ): ScheduleResultNotification | undefined {
+    if (!schedule.originSessionId) return undefined;
+    return {
       sessionId: schedule.originSessionId,
-      scheduleId: schedule.id, runId: run.id, outcome, summary,
-      runSessionId: run.sessionId, notification: schedule.notifyPolicy,
+      scheduleId: schedule.id,
+      runId: run.id,
+      outcome,
+      summary: this.scheduleNotificationSummary(run, outcome, report, this.latestAssistantMessage(run.sessionId)),
+      runSessionId: run.sessionId,
+      notification: schedule.notifyPolicy,
       businessStatus: report?.status ?? (outcome === 'succeeded' ? 'unknown' : undefined),
       evidenceRefs: report?.evidenceRefs ?? [],
     };
-    const eventId = createHash('sha256').update(`bot_schedule_result:${run.id}`).digest('hex');
+  }
+
+  private scheduleNotificationSnapshot(
+    payload: Record<string, unknown>,
+    run: ExecutionRun,
+  ): ScheduleResultNotification | undefined {
+    if (typeof payload.sessionId === 'string' && payload.sessionId
+        && payload.runId === run.id
+        && (payload.outcome === 'succeeded' || payload.outcome === 'failed' || payload.outcome === 'cancelled')
+        && typeof payload.summary === 'string'
+        && (payload.notification === 'always' || payload.notification === 'on_anomaly')) {
+      const businessStatus = payload.businessStatus === 'normal' || payload.businessStatus === 'anomaly'
+        || payload.businessStatus === 'unknown' ? payload.businessStatus : undefined;
+      return {
+        sessionId: payload.sessionId,
+        scheduleId: typeof payload.scheduleId === 'string' ? payload.scheduleId : (run.scheduleId ?? ''),
+        runId: run.id,
+        outcome: payload.outcome,
+        summary: payload.summary,
+        runSessionId: typeof payload.runSessionId === 'string' ? payload.runSessionId : null,
+        notification: payload.notification,
+        ...(businessStatus ? { businessStatus } : {}),
+        ...(Array.isArray(payload.evidenceRefs) ? {
+          evidenceRefs: payload.evidenceRefs.filter((value): value is string => typeof value === 'string'),
+        } : {}),
+      };
+    }
+    return this.legacyScheduleNotification(payload, run);
+  }
+
+  /** 兼容升级前仅记录 { scheduleId, originSessionId } 的待重试 Outbox 记录。 */
+  private legacyScheduleNotification(
+    payload: Record<string, unknown>,
+    run: ExecutionRun,
+  ): ScheduleResultNotification | undefined {
+    const originSessionId = typeof payload.originSessionId === 'string' && payload.originSessionId
+      ? payload.originSessionId : undefined;
+    if (!originSessionId) return undefined;
+    let notifyPolicy: BotSchedule['notifyPolicy'] = 'always';
+    if (run.scheduleId) {
+      try {
+        notifyPolicy = this.repository.schedule(run.scheduleId).notifyPolicy;
+      } catch {
+        // 旧记录已获准通知；计划删除后无法回溯原汇报策略，按每次汇报展示并继续投递。
+      }
+    }
+    const outcome: ScheduleResultNotification['outcome'] = run.status === 'succeeded' ? 'succeeded'
+      : run.status === 'cancelled' ? 'cancelled' : 'failed';
+    const report = outcome === 'succeeded' ? this.scheduleBusinessResult(run) : undefined;
+    return {
+      sessionId: originSessionId,
+      scheduleId: typeof payload.scheduleId === 'string' ? payload.scheduleId : (run.scheduleId ?? ''),
+      runId: run.id,
+      outcome,
+      summary: this.scheduleNotificationSummary(run, outcome, report, this.latestAssistantMessage(run.sessionId)),
+      runSessionId: run.sessionId,
+      notification: notifyPolicy,
+      businessStatus: report?.status ?? (outcome === 'succeeded' ? 'unknown' : undefined),
+      evidenceRefs: report?.evidenceRefs ?? [],
+    };
+  }
+
+  private async deliverScheduleResult(payload: ScheduleResultNotification): Promise<void> {
+    const duplicate = this.store.get(
+      `SELECT 1 AS present FROM events WHERE session_id=? AND type='bot_schedule_result'
+        AND json_extract(payload_json,'$.runId')=? LIMIT 1`,
+      payload.sessionId, payload.runId,
+    );
+    if (duplicate) return;
+    const eventId = createHash('sha256').update(`bot_schedule_result:${payload.runId}`).digest('hex');
     const createdAt = now();
     await this.write({
-      type: 'appendEvent', sessionId: schedule.originSessionId, role: 'system',
+      type: 'appendEvent', sessionId: payload.sessionId, role: 'system',
       eventType: 'bot_schedule_result', payload, eventId, createdAt,
     });
     this.publish('bot_schedule_result', payload, undefined, eventId, createdAt);
-    return true;
   }
 
   private scheduleNext() {

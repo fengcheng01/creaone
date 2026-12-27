@@ -570,7 +570,7 @@ export interface ExecutionRun {
   status: ExecutionRunStatus;
   reason: string | null;
   evidenceRefs: string[];
-  notifyState: 'pending' | 'notified' | 'silent';
+  notifyState: 'pending' | 'notified' | 'silent' | 'failed';
   startedAt: string | null;
   endedAt: string | null;
   createdAt: string;

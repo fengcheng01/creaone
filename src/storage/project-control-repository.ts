@@ -162,6 +162,7 @@ export type ProjectControlWriteOp =
   | { type: 'claimScheduleNotification'; id: string }
   | { type: 'retryScheduleNotification'; id: string; error: string; nextAttemptAt: string }
   | { type: 'completeScheduleNotification'; id: string; runId: string }
+  | { type: 'failScheduleNotification'; id: string; runId: string; error: string }
   | { type: 'bindRunTurn'; runId: string; turnId: string; sessionId: string; queueItemId?: string | null }
   | { type: 'cancelQueuedRun'; runId: string; reason: string }
   | { type: 'markSessionStopRequested'; sessionId: string; reason: string; turnId?: string }
@@ -213,6 +214,7 @@ export class ProjectControlRepository {
       case 'claimScheduleNotification': return this.claimScheduleNotification(op.id);
       case 'retryScheduleNotification': return this.retryScheduleNotification(op.id, op.error, op.nextAttemptAt);
       case 'completeScheduleNotification': return this.completeScheduleNotification(op.id, op.runId);
+      case 'failScheduleNotification': return this.failScheduleNotification(op.id, op.runId, op.error);
       case 'bindRunTurn': return this.bindRunTurn(op.runId, op.turnId, op.sessionId, op.queueItemId);
       case 'cancelQueuedRun': return this.cancelQueuedRun(op.runId, op.reason);
       case 'markSessionStopRequested': return this.markSessionStopRequested(op.sessionId, op.reason, op.turnId);
@@ -1244,6 +1246,24 @@ export class ProjectControlRepository {
       );
       this.store.run(
         `UPDATE execution_runs SET notify_state='notified', updated_at=?
+         WHERE id=? AND notify_state='pending'`,
+        timestamp, runId,
+      );
+    });
+    return this.outbox(id);
+  }
+
+  /** 目标失效或快照损坏时结束投递，保留失败原因，避免待通知记录被永久重试。 */
+  failScheduleNotification(id: string, runId: string, error: string): ExecutionOutboxItem {
+    const timestamp = now();
+    this.store.transaction(() => {
+      this.store.run(
+        `UPDATE execution_outbox SET state='failed', last_error=?, next_attempt_at=NULL, updated_at=?
+         WHERE id=? AND delivery_kind='schedule_notification' AND state IN ('pending','dispatching')`,
+        error, timestamp, id,
+      );
+      this.store.run(
+        `UPDATE execution_runs SET notify_state='failed', updated_at=?
          WHERE id=? AND notify_state='pending'`,
         timestamp, runId,
       );
