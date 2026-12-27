@@ -104,6 +104,8 @@ export interface HarnessExternalSessionSource {
 export interface HarnessTurnRequest {
   sessionId: string;
   turnId: string;
+  /** 消息在持久队列中的等待；直接发送或旧队列项缺省时不伪造。 */
+  queueWaitMs?: number;
   cwd: string;
   input: Input<'message'>;
   signal: AbortSignal;
@@ -207,6 +209,8 @@ export interface HarnessAdapter {
   probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo>;
   /** 只读发现和预览外部 Agent 原生会话，不启动模型轮次。 */
   externalSessions?: HarnessExternalSessionSource;
+  /** 会话显式常驻设置变化时通知可回收连接的适配器；不授予任何工具或权限。 */
+  setAgentKeepAlive?(sessionId: string, keepAlive: boolean): void;
   run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<HarnessTurnSourceEvidence | void>;
   close?(): Promise<void>;
 }

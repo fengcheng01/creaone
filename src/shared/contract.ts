@@ -1845,9 +1845,10 @@ export const schemas = {
   }),
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(),
     permissionMode: permissionModeSchema.optional(), preferWorkBrowser: z.boolean().optional(),
-    pinned: z.boolean().optional() })
+    pinned: z.boolean().optional(), agentKeepAlive: z.boolean().optional() })
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined ||
-      input.preferWorkBrowser !== undefined || input.pinned !== undefined, '至少提供一个待更新字段'),
+      input.preferWorkBrowser !== undefined || input.pinned !== undefined || input.agentKeepAlive !== undefined,
+    '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('supplement'), id, turnId: id }),
@@ -2070,6 +2071,8 @@ export interface Session {
   pinned?: boolean;
   /** 置顶时间戳（ISO 8601），取消置顶时为空。 */
   pinnedAt?: string | null;
+  /** 显式要求可恢复的外部 Agent 连接保持常驻；与侧边栏置顶语义独立。 */
+  agentKeepAlive?: boolean;
   compactedBeforeSeq?: number;
   activeHarness?: HarnessId;
   activeModel?: string;
@@ -2139,8 +2142,20 @@ export interface TurnTelemetryTokens {
 export interface TurnTelemetrySummary {
   taskTier: 'light' | 'standard' | 'complex';
   officeIntent?: 'create' | 'format_only' | 'polish' | 'data_analysis' | 'template';
+  /** 从消息进入排队到真正开始执行的等待；直接发送为 0，旧记录缺省。 */
+  queueWaitMs?: number;
+  /** 取得本轮模型请求名额前的调度等待；仅在运行时有可靠起点时记录。 */
+  providerWaitMs?: number;
+  /** 从用户发送/入队到本轮首个有效模型输出（正文、思考或工具参数）的端到端时间。 */
+  firstTokenLatencyMs?: number | null;
+  /** 排队等待加实际运行墙钟时间。 */
   totalElapsedMs: number;
   setupMs: number;
+  /** 准备耗时的可追溯分项；属于 setupMs 的子集，旧记录或外部引擎未处理的阶段缺省。 */
+  skillMatchMs?: number;
+  memoryQueryMs?: number;
+  toolBuildMs?: number;
+  contextAssemblyMs?: number;
   /** 各阶段按互斥墙钟时间计量。旧会话没有新增字段，不能按 0 解读。 */
   modelRequestMs?: number;
   retryMs?: number;
@@ -2152,7 +2167,11 @@ export interface TurnTelemetrySummary {
   approvalWaitMs: number;
   toolDurationMs: number;
   validationMs: number;
+  /** 实际运行墙钟中未被上述互斥阶段归类的等待，不含排队时间。 */
+  unclassifiedMs?: number;
   modelRequests: number;
+  /** false 表示外部引擎没有报告请求级指标；旧记录缺省。 */
+  modelRequestsReported?: boolean;
   toolCalls: number;
   toolFailures: number;
   retries: number;
@@ -3017,6 +3036,8 @@ export interface WriteRecovery {
 export interface MessageQueueMessageItem {
   id: string;
   kind: 'message';
+  /** 本地入队时间；仅用于排队耗时诊断，不参与授权或调度判断。 */
+  queuedAt?: string;
   /** 入队瞬间已冻结协同快照；队列文本编辑只改正文，不替换快照。 */
   input: MessageInput;
   targetTurnId?: string;
@@ -3520,6 +3541,15 @@ export interface StreamEvents {
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
+  bot_schedule_result: {
+    sessionId: string;
+    scheduleId: string;
+    runId: string;
+    outcome: 'succeeded' | 'failed' | 'cancelled';
+    summary: string;
+    runSessionId: string | null;
+    notification: 'always' | 'on_anomaly';
+  };
   /** 本轮显式选择的技能未能加载；由界面直接提示，不依赖模型转述。 */
   skill_unavailable: Turn & { skills: SkillUnavailableNotice[] };
   /** 本轮实际注入正文的技能清单（不含仅放进目录简介的候选技能）。 */

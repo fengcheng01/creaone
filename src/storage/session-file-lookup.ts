@@ -34,7 +34,7 @@ export function isSessionFileLookupInput(input: string): boolean {
 /**
  * 直接路径在 Windows 上可能因目录分隔符或大小写与产物记录不同而失败。
  * 先尝试规范化后的完整相对路径。裸文件名可按完整清单中的唯一文件名回退；
- * 带目录的引用只能匹配唯一目录后缀，不能退回任意同名文件。
+ * 带目录的引用只匹配该明确位置，不能退回其他目录里的同名或目录后缀文件。
  * 清单被截断时仍可接受精确路径命中，但不能用“只看到一个候选”猜测。
  */
 export function lookupSessionFileDetailed(
@@ -49,26 +49,22 @@ export function lookupSessionFileDetailed(
     return caseInsensitive ? normalizedValue.normalize('NFC').toLowerCase() : normalizedValue;
   };
   const targetKey = key(normalized);
+  const segments = normalized.split('/');
+  const fileSegments = (path: string) => key(path).split('/');
+  if (segments.length === 1) {
+    const matches = catalog.files.filter(file => fileSegments(file.path).at(-1) === targetKey);
+    const candidates = matches.slice(0, MAX_LOOKUP_CANDIDATES).map(file => file.path);
+    if (matches.length > 1) return { status: 'ambiguous', candidates };
+    if (catalog.limited) return candidates.length ? { status: 'incomplete', candidates } : { status: 'incomplete' };
+    return matches[0] ? { status: 'found', path: matches[0].path } : { status: 'missing' };
+  }
+
   const exact = catalog.files.filter(file => key(file.path) === targetKey);
   if (exact.length > 1) {
     return { status: 'ambiguous', candidates: exact.slice(0, MAX_LOOKUP_CANDIDATES).map(file => file.path) };
   }
   if (exact[0]) return { status: 'found', path: exact[0].path };
-
-  const segments = normalized.split('/');
-  const fileSegments = (path: string) => key(path).split('/');
-  const matches = segments.length === 1
-    ? catalog.files.filter(file => fileSegments(file.path).at(-1) === targetKey)
-    : catalog.files.filter(file => {
-      const candidate = fileSegments(file.path);
-      if (candidate.length < segments.length) return false;
-      const suffix = candidate.slice(candidate.length - segments.length);
-      return suffix.every((segment, index) => segment === key(segments[index]));
-    });
-  const candidates = matches.slice(0, MAX_LOOKUP_CANDIDATES).map(file => file.path);
-  if (matches.length > 1) return { status: 'ambiguous', candidates };
-  if (catalog.limited) return candidates.length ? { status: 'incomplete', candidates } : { status: 'incomplete' };
-  return matches[0] ? { status: 'found', path: matches[0].path } : { status: 'missing' };
+  return catalog.limited ? { status: 'incomplete' } : { status: 'missing' };
 }
 
 export function lookupSessionFile(

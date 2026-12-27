@@ -693,6 +693,31 @@ test('人工拒绝计入审批等待和失败次数，不计入工具执行耗�
   assert.ok(metrics.approvalWaitMs + metrics.toolDurationMs + metrics.modelRequestMs + metrics.setupMs <= metrics.totalElapsedMs);
 });
 
+test('成功轮次在收尾结束后记录总耗时，并把等待明确计入未归类时间', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: textResponse() });
+  const { agent, emitter, session } = setup(t, model);
+  const startedAt = performance.now();
+  let afterTurnFinishedAt = 0;
+  const terminal = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '完成一个带收尾工作的普通任务' }, {
+    afterTurn: async () => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      afterTurnFinishedAt = performance.now();
+    },
+  });
+  const [event] = await terminal;
+  assert.equal(event.type, 'turn_completed');
+  assert.ok(afterTurnFinishedAt - startedAt >= 280, '模拟收尾确实等待约 300ms');
+  const metrics = event.data.stats.lastTurnTelemetry;
+  assert.ok(metrics.totalElapsedMs >= afterTurnFinishedAt - startedAt - 10,
+    `总耗时应覆盖收尾：${metrics.totalElapsedMs}ms < ${afterTurnFinishedAt - startedAt}ms`);
+  assert.ok(metrics.unclassifiedMs >= 280, `收尾等待应记入未归类时间，实际 ${metrics.unclassifiedMs}ms`);
+  const categorizedMs = metrics.setupMs + metrics.modelRequestMs + metrics.retryMs + metrics.toolDurationMs +
+    metrics.approvalWaitMs + metrics.validationMs + metrics.handoffMs + metrics.providerWaitMs;
+  assert.equal((metrics.queueWaitMs ?? 0) + categorizedMs + metrics.unclassifiedMs, metrics.totalElapsedMs,
+    '排队、互斥阶段和未归类时间必须准确覆盖总墙钟时间');
+});
+
 test('后台 Worker 的审批等待只从自身回执扣除，不污染父轮次统计', { timeout: 10_000 }, async t => {
   let workerModelCalls = 0;
   const model = new MockLanguageModelV3({ doStream: async ({ prompt }) => {

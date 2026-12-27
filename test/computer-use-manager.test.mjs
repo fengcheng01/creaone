@@ -643,6 +643,31 @@ test('act 的 waitFor 已核实后复用同一份观察，保留新值并支持�
   assert.match(next.next, /无需重复观察/u);
 });
 
+test('act 的后置条件接口异常保留已派发回执，明确未核实且不自动重做动作', async t => {
+  const rig = await createDesktopRig(t, {
+    bridge: {
+      respond(method) {
+        if (method === 'window/wait') throw new Error('postcondition unavailable');
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const { observation, windowBindingId } = await rig.bind(scope);
+  const title = observation.elements.find(item => item.name === '标题');
+  const result = await rig.manager.act(scope, {
+    windowBindingId, observationId: observation.observationId,
+    action: { actionId: 'postcondition-error', kind: 'set_value', elementId: title.elementId, value: '007', purpose: '改标题' },
+    waitFor: { elementId: title.elementId, valueEquals: '007', timeoutMs: 200 },
+  });
+  assert.equal(result.receipts[0].state, 'verified', '动作自身的派发回执保持真实结果');
+  assert.deepEqual(result.postcondition, { status: 'unverified', reason: 'verification_error' });
+  assert.match(result.next, /重新 desktop_observe/u);
+  assert.match(result.next, /不要重复动作/u);
+  assert.equal(rig.sim.requests.filter(request => request.method === 'window/act').length, 1,
+    '后置验证异常不得触发动作重放');
+});
+
 test('wait 断言：命中返回新观察，超时让旧观察失效并让测试失败', { timeout: 20000 }, async t => {
   const rig = await createDesktopRig(t);
   const scope = userScope(rig.session.id);

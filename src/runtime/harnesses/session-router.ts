@@ -36,6 +36,7 @@ import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { operationFingerprint, pathKey, planAutonomousTurn, treePathKey } from '../autonomous-collaboration.ts';
 import type { AutonomousTurnPlan } from '../autonomous-collaboration.ts';
 import { ExternalMeter, switchStats } from '../telemetry.ts';
+import { classifyTaskProfile } from '../execution-policy.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { SessionTitleService } from '../session-title.ts';
@@ -53,6 +54,7 @@ import type {
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
+import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 
@@ -177,6 +179,7 @@ export class SessionRouter {
   private readonly onSettled?: (id: string) => void;
   /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
   private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
+  private readonly botBudget: BotBudgetController;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -191,6 +194,7 @@ export class SessionRouter {
     onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
+    botBudget?: BotBudgetController;
   }) {
     this.onSettled = options.onSettled;
     this.onBackgroundStop = options.onBackgroundStop;
@@ -214,6 +218,10 @@ export class SessionRouter {
     });
     this.sharedModels = options.sharedModels;
     this.externalSessionContinuity = options.externalSessionContinuity;
+    this.botBudget = options.botBudget ?? new BotBudgetController({ store: options.store, writer: options.writer });
+    for (const { id } of options.store.all<{ id: string }>(
+      'SELECT id FROM sessions WHERE agent_keep_alive=1',
+    )) this.setAgentKeepAlive(id, true);
   }
 
   private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
@@ -227,6 +235,12 @@ export class SessionRouter {
 
   activeTurnId(id: string) {
     return this.active.get(id)?.turnId;
+  }
+
+  setAgentKeepAlive(sessionId: string, keepAlive: boolean) {
+    for (const id of this.registry.ids()) {
+      this.registry.get(id).setAgentKeepAlive?.(sessionId, keepAlive);
+    }
   }
 
   /** 当前轮次对执行中改方向的能力；引导通道是否就绪以实际连接为准，不使用静态能力。 */
@@ -585,7 +599,10 @@ export class SessionRouter {
   }
 
   start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
-    expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string }) {
+    expectedRoute?: string, execution?: { executionRunId?: string; queueItemId?: string; queuedAt?: string }) {
+    const queuedAtMs = execution?.queuedAt ? Date.parse(execution.queuedAt) : NaN;
+    const queueWaitMs = Number.isFinite(queuedAtMs) ? Math.max(0, Date.now() - queuedAtMs) : undefined;
+    const executionStartedAt = performance.now();
     this.ensureIdle(id);
     const session = this.store.session(id);
     this.checkBotExpectation(session, rawInput);
@@ -623,18 +640,27 @@ export class SessionRouter {
        WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
        ORDER BY created_at DESC`, id);
     type BotGuardRow = {
-      botId: string; name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
+      botId: string; kind: 'project' | 'personal'; workspaceId: string; authorizedWorkspaceIdsJson: string;
+      name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
       allowedHarnessesJson: string; preferredHarnessId: string; providerId: string; modelId: string;
       modelSource: 'default' | 'native' | 'creaone'; reasoning: 'auto' | 'low' | 'medium' | 'high';
       skillIdsJson: string; collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number;
+      timezone: string; dailyTokenBudget: number | null; dailyCallBudget: number | null;
+      dailyDurationMsBudget: number | null; dailyCostBudgetUsd: number | null;
+      budgetExceededAction: 'block_new' | 'pause_schedules' | 'stop_active';
       revision: number; archivedAt: string | null;
     };
     const botContext = this.store.get<BotGuardRow>(
-      `SELECT bs.bot_id AS botId, bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
+      `SELECT bs.bot_id AS botId, bp.bot_kind AS kind, bp.workspace_id AS workspaceId,
+          bp.authorized_workspace_ids_json AS authorizedWorkspaceIdsJson,
+          bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
           bp.allowed_harnesses_json AS allowedHarnessesJson, bp.preferred_harness_id AS preferredHarnessId,
           bp.provider_id AS providerId, bp.model_id AS modelId, bp.model_source AS modelSource,
           bp.reasoning, bp.skill_ids_json AS skillIdsJson, bp.collaboration_mode AS collaborationMode,
           bp.max_concurrency AS maxConcurrency, bp.revision, bp.archived_at AS archivedAt
+          , bp.timezone, bp.daily_token_budget AS dailyTokenBudget, bp.daily_call_budget AS dailyCallBudget,
+          bp.daily_duration_ms_budget AS dailyDurationMsBudget, bp.daily_cost_budget_usd AS dailyCostBudgetUsd,
+          bp.budget_exceeded_action AS budgetExceededAction
         FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
       id, session.botId ?? null);
     if (session.botId && (!botContext || botContext.permissionCap !== session.botPermissionCap)) {
@@ -648,6 +674,17 @@ export class SessionRouter {
         return [];
       }
     };
+    if (botContext) {
+      const authorized = parseList(botContext.authorizedWorkspaceIdsJson);
+      const workspaceAllowed = botContext.kind === 'project'
+        ? session.workspaceId === botContext.workspaceId
+        : session.workspaceId === 'personal' || authorized.includes(session.workspaceId);
+      if (!workspaceAllowed) throw new ApiError(40301, '该 Bot 已无权访问当前会话工作空间');
+      const usage = this.botBudget.usage(botContext.botId);
+      if (usage.exceeded) {
+        throw new ApiError(42901, `Bot 今日用量已超过预算（${usage.day}，${usage.timezone}），已按策略阻止新执行`);
+      }
+    }
     // Bot 主对话默认模型 / 思考等级 / 技能继承：仅在本轮未显式覆盖时生效（与 routeIdentity 共用同一套计算）。
     input = withBotMessageDefaults(rawInput, botContext);
     target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
@@ -903,7 +940,8 @@ export class SessionRouter {
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap) : { text: undefined, unavailable: [], loaded: [] };
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap)
+      : { text: undefined, unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
@@ -1072,6 +1110,7 @@ export class SessionRouter {
     };
     const request: HarnessTurnRequest = {
       sessionId: id, turnId, cwd, input: turnInput,
+      ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
       providerId: providerId ?? undefined,
       ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
@@ -1153,6 +1192,7 @@ export class SessionRouter {
     let release: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
     let releaseExternalTurn: (() => void) | undefined;
+    let budgetReservation: BotBudgetReservation | undefined;
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
     let localUserEventId = '';
     const localTurn = () => ({
@@ -1163,6 +1203,7 @@ export class SessionRouter {
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
         onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
+        startedAt: executionStartedAt, systemTiming: externalPrompt.timing,
         skillUnavailable: externalPrompt.unavailable,
         skillsLoaded: externalPrompt.loaded,
         ...(contextFallback ? {
@@ -1236,6 +1277,9 @@ export class SessionRouter {
     const useAsyncUserCommit = Boolean(external && this.writer && !acceptQueued && !exactRun);
     let publishedSwitchInTask = false;
     try {
+      if (effectiveBotId) {
+        budgetReservation = this.botBudget.reserve(effectiveBotId, { sessionId: id, turnId });
+      }
       releaseWorkspace = workspaceKey
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
       if (importedSource) {
@@ -1320,6 +1364,8 @@ export class SessionRouter {
               emit: () => {},
             }, {
               controller, beforeTurn, afterTurn, history,
+              startedAt: executionStartedAt,
+              ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
               precommitted: { session: next, userEventId: localUserEventId },
               orchestration,
             });
@@ -1347,7 +1393,11 @@ export class SessionRouter {
           approve: () => false,
           emit: () => {},
         },
-          { controller, onAccept, beforeTurn, afterTurn, history, orchestration });
+          {
+            controller, onAccept, beforeTurn, afterTurn, history, orchestration,
+            startedAt: executionStartedAt,
+            ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+          });
         readiness.resolve();
       }
     } catch (error) {
@@ -1357,6 +1407,7 @@ export class SessionRouter {
       releaseExternalTurn?.();
       release?.();
       releaseWorkspace?.();
+      this.botBudget.settle(budgetReservation);
       throw error;
     }
     const completion = task.catch(error => {
@@ -1373,6 +1424,7 @@ export class SessionRouter {
       release?.();
       releaseExternalTurn?.();
       releaseWorkspace?.();
+      this.botBudget.settle(budgetReservation);
       this.active.delete(id);
       this.onSettled?.(id);
     });
@@ -1396,13 +1448,23 @@ export class SessionRouter {
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string,
     permissionCap?: 'read_only'):
-    { text: string | undefined; unavailable: SkillUnavailableNotice[]; loaded: LoadedSkillNotice[] } {
+    {
+      text: string | undefined;
+      unavailable: SkillUnavailableNotice[];
+      loaded: LoadedSkillNotice[];
+      timing: { skillMatchMs: number; memoryQueryMs: number };
+    } {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
+    const skillMatchStartedAt = performance.now();
     const skillPrompt = resolveSkillPrompt({
       skills, enabledPluginIds: ready, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
     });
+    const skillMatchMs = performance.now() - skillMatchStartedAt;
+    const memoryQueryStartedAt = performance.now();
+    const memoryContext = buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer);
+    const memoryQueryMs = performance.now() - memoryQueryStartedAt;
     // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
     const orchestration = depth !== 0 ? ''
@@ -1416,7 +1478,7 @@ export class SessionRouter {
         ? workBrowserPreference(true)
         : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
+      memoryContext,
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
@@ -1425,7 +1487,10 @@ export class SessionRouter {
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
-    return { text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included };
+    return {
+      text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included,
+      timing: { skillMatchMs, memoryQueryMs },
+    };
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
@@ -1439,6 +1504,8 @@ export class SessionRouter {
       contextFallback?: { reason: HandoffFallbackReason; message: string };
       /** 本轮与引擎线程的衔接方式，送达后据此报告上下文状态。 */
       contextMode?: HandoffMode;
+      startedAt: number;
+      systemTiming: { skillMatchMs: number; memoryQueryMs: number };
       /** 本轮按需加载的工具组：只影响 CreaOne 提供给引擎的 MCP 工具，引擎自带工具不受约束。 */
       toolGroups: readonly ToolGroupId[];
       /** 目标适配器确认收到本轮输入后，写入实际的 Agent 交接结果。 */
@@ -1468,7 +1535,22 @@ export class SessionRouter {
     let fallbackEmitted = false;
     let textGap = false;
     let answerStart = 0;
-    const meter = new ExternalMeter();
+    const taskProfile = classifyTaskProfile({
+      scene: session.scene,
+      userText: request.input.content,
+      attachmentNames: [
+        ...(request.input.attachedFiles ?? []),
+        ...(request.input.attachments ?? []).flatMap(item => 'path' in item ? [item.path] : []),
+      ],
+      hasWorkspace: Boolean(request.cwd),
+    });
+    const meter = new ExternalMeter({
+      startedAt: options.startedAt,
+      ...(request.queueWaitMs !== undefined ? { queueWaitMs: request.queueWaitMs } : {}),
+      taskTier: taskProfile.tier,
+      ...(taskProfile.officeIntent ? { officeIntent: taskProfile.officeIntent } : {}),
+      ...options.systemTiming,
+    });
     let lastMetricsAt = 0;
     const publishMetrics = (force = false) => {
       // 未确认送达的尝试属于可原样重试的临时会话，不能推进当前会话的模型与上下文遥测。
@@ -1524,8 +1606,21 @@ export class SessionRouter {
         text += delta;
       }
       if (type === 'tool_call' || type === 'tool_result') textGap = true;
-      if (type === 'tool_call' && 'callId' in data) meter.tool(String(data.callId));
-      if (type === 'tool_result' && 'callId' in data) meter.toolDone(String(data.callId));
+      if (type === 'text_delta' && 'delta' in data && String(data.delta ?? '').trim()) meter.markOutput();
+      if (type === 'reasoning_delta' && 'delta' in data && String(data.delta ?? '').trim()) meter.markOutput();
+      if (type === 'tool_call' && 'callId' in data) {
+        meter.markOutput();
+        meter.tool(String(data.callId));
+      }
+      if (type === 'tool_result' && 'callId' in data) {
+        const resultData = data as unknown as Omit<StreamEvents['tool_result'], 'sessionId' | 'turnId'>;
+        meter.toolDone(
+          String(resultData.callId),
+          Number(resultData.durationMs) || 0,
+          resultData.ok !== false,
+          resultData.toolName === 'office_verify_docx' || resultData.toolName === 'run_project_action',
+        );
+      }
       if (meter.hasActiveTools()) meter.phase('tool');
       else if (type === 'tool_result') meter.phase('waiting');
       if ('delta' in data) meter.append(String(data.delta));
@@ -1634,7 +1729,15 @@ export class SessionRouter {
       setSteer: updateSteering,
       approve: async (tool, toolSignal) => {
         const approvalSignal = AbortSignal.any([signal, approvals.signal, ...(toolSignal ? [toolSignal] : [])]);
-        if (!await this.approve(session, scope.turnId, request.cwd, tool, approvalSignal, request.permissionCap)) return false;
+        const approvalStartedAt = performance.now();
+        let approved = false;
+        try {
+          approved = await this.approve(
+            session, scope.turnId, request.cwd, tool, approvalSignal, request.permissionCap);
+        } finally {
+          meter.approvalWait(performance.now() - approvalStartedAt);
+        }
+        if (!approved) return false;
         approvalSignal.throwIfAborted();
         const root = this.store.workspace(session.workspaceId).rootPath;
         const toolCwd = resolve(request.cwd, tool.cwd || '.');
@@ -1656,7 +1759,12 @@ export class SessionRouter {
       this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
     }
     try {
-      request.handoffPrefix = await before();
+      const contextAssemblyStartedAt = performance.now();
+      try {
+        request.handoffPrefix = await before();
+      } finally {
+        meter.contextAssembly(performance.now() - contextAssemblyStartedAt);
+      }
       signal.throwIfAborted();
       const mcp = this.orchestratorMcp;
       if (request.depth === 0 && adapter.capabilities?.canBeMaster && mcp) {
@@ -1709,14 +1817,17 @@ export class SessionRouter {
             options.verifyRoute?.();
             // 经过本机 Relay 的请求具有真实发出/首增量时间，优先作为该路径的精确来源；
             // 未经过 Relay 的 Claude Code 等适配器则由各自原生事件补充。
+            const providerWaitStartedAt = performance.now();
             modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
               event => meter.metric(event));
+            meter.providerWait(performance.now() - providerWaitStartedAt);
             request.modelRoute = modelLease;
           }
           // 外部引擎收到引用上下文模板；本地事件与 UI 永远只保存纯净用户正文 + 结构化 replyTo。
           const adapterRequest = request.replyContext
             ? { ...request, input: { ...request.input, content: request.replyContext + request.input.content } }
             : request;
+          meter.markSetup();
           const completedSource = await adapter.run(adapterRequest, callbacks);
           if (completedSource) sourceEvidence = completedSource;
         } finally {
@@ -1748,6 +1859,7 @@ export class SessionRouter {
         }
       }
     }
+    meter.markSetup();
     if (signal.aborted) meter.phase('stopped');
     const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
@@ -2144,7 +2256,10 @@ export class SessionRouter {
         await this.checkpoints.cleanupSession(session.id, root);
       }
       remove();
-      for (const id of ids) this.native.loop.forget(id);
+      for (const id of ids) {
+        this.setAgentKeepAlive(id, false);
+        this.native.loop.forget(id);
+      }
     } finally {
       for (const id of ids) this.exclusive.delete(id);
     }

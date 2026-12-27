@@ -209,6 +209,62 @@ test('启用后内置 Agent 经审批绑定窗口、语义观察并执行可逆�
     assert.match(storedResults.find(event => event.toolName === 'desktop_read').output.text, /正文/u);
   });
 
+test('正常对话入口：后置验证异常记为失败，保留单次派发且模型不会自动重做动作',
+  { timeout: 60000 }, async t => {
+    const { bridge } = countedBridge({
+      respond(method) {
+        if (method === 'window/wait') throw new Error('postcondition unavailable');
+        return undefined;
+      },
+    });
+    const modelRequests = [];
+    const { api, session, run } = await setup(t, bridge, ({ body, toolCount, write }) => {
+      modelRequests.push(toolCount);
+      switch (toolCount) {
+        case 0: writeToolCalls(write, ['desktop_list_targets', {}]); break;
+        case 1: {
+          const { targets } = lastToolOutput(body);
+          writeToolCalls(write, ['desktop_observe', {
+            targetRef: targets.find(target => target.appId === 'com.example.notes').targetRef,
+            scope: { capabilities: ['read', 'act'] },
+          }]);
+          break;
+        }
+        case 2: {
+          const observation = lastToolOutput(body);
+          const title = observation.elements.find(element => element.name === '标题');
+          writeToolCalls(write, ['desktop_act', {
+            windowBindingId: observation.windowBindingId, observationId: observation.observationId,
+            action: { actionId: 'postcondition-error', kind: 'set_value', elementId: title.elementId, value: '007', purpose: '改标题' },
+            waitFor: { elementId: title.elementId, valueEquals: '007', timeoutMs: 200 },
+          }]);
+          break;
+        }
+        default: write({ content: '动作已派发，但结果尚未核实。' }, 'stop');
+      }
+      return true;
+    });
+    await api('/computer-use', 'PATCH', { enabled: true });
+    const sessionId = await session();
+    const events = await run(sessionId, '把记事本标题改为 007 并确认结果', async ({ type, data }) => {
+      if (type === 'approval_required') await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+    });
+    const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
+    const acts = results.filter(event => event.toolName === 'desktop_act');
+    assert.equal(acts.length, 1);
+    assert.equal(acts[0].ok, false, '后置验证异常不能统计为工具成功');
+    assert.match(acts[0].summary, /动作已派发.*后置条件未核实.*不要重复动作/u);
+    assert.equal(acts[0].output.receipts[0].state, 'verified', '动作自身回执仍是真实的已核实派发结果');
+    assert.deepEqual(acts[0].output.postcondition, { status: 'unverified', reason: 'verification_error' });
+    assert.equal(bridge.simulate.requests.filter(request => request.method === 'window/act').length, 1,
+      '验证异常后不得自动重复派发动作');
+    assert.equal(modelRequests.length, 4, '模型只收到一次失败回执并直接结束，没有追加动作');
+    const metrics = events.at(-1).data.stats.lastTurnTelemetry;
+    assert.equal(metrics.desktopActions, 1);
+    assert.equal(metrics.toolFailures, 1);
+    assert.equal(metrics.toolCalls, results.length);
+  });
+
 test('M3 截图：画面只进入紧随其后的那次模型请求，历史与工具事件只保留句柄', { timeout: 60000 }, async t => {
   const { bridge } = countedBridge();
   const requests = [];

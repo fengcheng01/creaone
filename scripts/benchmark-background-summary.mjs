@@ -65,7 +65,7 @@ async function runOne({ enabled, summaryMs, summaryUsage }) {
     select: () => selection,
     contextWindow: () => 128_000,
     maxOutputTokens: value => resolveDefaultMaxOutputTokens(value),
-    utility: value => value,
+    utility: () => selection,
     connect: () => model,
     acquireRequestSlot: (providerId, kind, signal) => limiter.acquire(providerId, kind, signal),
   };
@@ -80,6 +80,9 @@ async function runOne({ enabled, summaryMs, summaryUsage }) {
   try {
     if (enabled) await agent.backgroundSummaries.runNow(session.id, selection);
     const stats = agent.backgroundSummaries.getStats();
+    if (enabled && (summaryCalls < 1 || stats.completed < 1)) {
+      throw new Error("后台摘要候选路径未实际执行，拒绝输出失真基准");
+    }
     startedAt = performance.now();
     agent.start(session.id, { content: "继续" });
     const terminal = await done;
@@ -183,14 +186,21 @@ function parseArgs(argv) {
     summaryUsage: { inputTokens: { total: 12000 }, outputTokens: { total: 320 } },
     priceInputPerM: 0.6, priceOutputPerM: 2.4, json: false,
   };
+  const value = (arg, index) => {
+    const equals = arg.indexOf("=");
+    return equals >= 0 ? arg.slice(equals + 1) : argv[index + 1];
+  };
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
-    if (arg === "--app-root") result.appRoot = argv[++index];
-    else if (arg === "--iterations") result.iterations = Math.max(1, Number(argv[++index]));
-    else if (arg === "--summary-ms") result.summaryMs = Math.max(0, Number(argv[++index]));
-    else if (arg === "--price-input-per-m") result.priceInputPerM = Number(argv[++index]);
-    else if (arg === "--price-output-per-m") result.priceOutputPerM = Number(argv[++index]);
-    else if (arg === "--json") result.json = true;
+    const name = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    if (name === "--app-root") result.appRoot = value(arg, index);
+    else if (name === "--iterations") result.iterations = Math.max(1, Number(value(arg, index)));
+    else if (name === "--summary-ms") result.summaryMs = Math.max(0, Number(value(arg, index)));
+    else if (name === "--price-input-per-m") result.priceInputPerM = Number(value(arg, index));
+    else if (name === "--price-output-per-m") result.priceOutputPerM = Number(value(arg, index));
+    else if (name === "--json") result.json = true;
+    else continue;
+    if (name !== "--json" && !arg.includes("=")) index++;
   }
   return result;
 }

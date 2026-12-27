@@ -1,11 +1,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  BOT_TEMPLATES,
   botArchiveSchema,
+  botConsultSchema,
+  botDelegateSchema,
   botMemoryPatchSchema,
   botMemorySchema,
   botProfilePatchSchema,
   botProfileSchema,
   botSchedulePatchSchema,
+  botScheduleDraftRequestSchema,
   botScheduleSchema,
   projectTaskAcceptSchema,
   projectTaskArchiveSchema,
@@ -48,6 +52,10 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       send(res, await projectControl.createBot(await readBody(req, botProfileSchema)));
       return true;
     }
+    if (count === 2 && id === 'templates' && method === 'GET') {
+      send(res, BOT_TEMPLATES);
+      return true;
+    }
     if (count === 2 && id && method === 'GET') {
       send(res, projectControl.bot(id));
       return true;
@@ -69,9 +77,26 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       send(res, await projectControl.archiveBot(id, input.expectedRevision));
       return true;
     }
+    if (count === 3 && id && action === 'consult' && method === 'POST') {
+      send(res, await projectControl.consultBot(id, await readBody(req, botConsultSchema)));
+      return true;
+    }
+    if (count === 3 && id && action === 'delegate' && method === 'POST') {
+      send(res, await projectControl.delegateBotTask(id, await readBody(req, botDelegateSchema)));
+      return true;
+    }
+    if (count === 3 && id && action === 'usage' && method === 'GET') {
+      const rawDay = url.searchParams.get('day');
+      const date = rawDay ? new Date(`${rawDay}T12:00:00Z`) : new Date();
+      if (!Number.isFinite(date.getTime())) throw badRequest();
+      send(res, projectControl.botUsage(id, date));
+      return true;
+    }
     if (count === 4 && id && action === 'chat' && method === 'POST') {
       if (nested === 'open') send(res, await projectControl.openBotChat(id));
-      else if (nested === 'new') send(res, await projectControl.newBotChat(id));
+      else if (nested === 'new') send(res, await projectControl.newBotChat(
+        id, url.searchParams.get('title') || undefined, url.searchParams.get('workspaceId') || undefined,
+      ));
       else return false;
       return true;
     }
@@ -87,6 +112,10 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       }
       if (count === 4 && nested && method === 'PATCH') {
         send(res, await projectControl.updateBotMemory(nested, await readBody(req, botMemoryPatchSchema), id));
+        return true;
+      }
+      if (count === 4 && nested === 'suggestions' && method === 'GET') {
+        send(res, projectControl.botMemorySuggestions(id));
         return true;
       }
       if (count === 4 && nested && method === 'DELETE') {
@@ -109,6 +138,10 @@ export async function handleProjectControlRoutes(context: ProjectControlRouteCon
       }
       if (count === 4 && nested && method === 'DELETE') {
         send(res, await projectControl.deleteSchedule(nested, id));
+        return true;
+      }
+      if (count === 4 && nested === 'draft' && method === 'POST') {
+        send(res, await projectControl.draftSchedule(id, await readBody(req, botScheduleDraftRequestSchema)));
         return true;
       }
       if (count === 5 && nested && method === 'POST' && operation === 'run-now') {

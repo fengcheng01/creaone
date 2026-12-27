@@ -1,8 +1,9 @@
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import { gfmOptions } from "../../../common/markdown-gfm.ts";
 
-const parser = unified().use(remarkParse).use(remarkGfm);
+const parser = unified().use(remarkParse).use(remarkGfm, gfmOptions);
 type Block = { offset: number; text: string };
 export interface MarkdownFrame {
   source: string;

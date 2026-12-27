@@ -378,6 +378,11 @@ export interface DesktopActResult {
   observation?: DesktopObservation;
   /** 传 waitFor 时的等待结果。 */
   wait?: DesktopWaitResult;
+  /** 动作派发后的核验结论；核验异常或超时不会改写动作回执，也不会触发自动重放。 */
+  postcondition?: {
+    status: 'verified' | 'unverified';
+    reason?: 'timeout' | 'window_changed' | 'interrupted' | 'verification_error' | 'observation_error';
+  };
   /** 下一步说明。 */
   next: string;
 }

@@ -513,13 +513,13 @@ export async function verifySmoke() {
     });
     assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, stats);
     stage = '校验落盘、检索与快照回滚';
-    assert.equal(finishedTitle, '工作区冒烟验证');
+    assert.equal(finishedTitle, '请验证写入');
     assert.equal(readFileSync(join(project, 'demo.txt'), 'utf8'), '冒烟检索标记\n');
     const [snapshot] = await api('/sessions/' + id + '/snapshots');
     assert.equal(snapshot.id, snapshotId);
     assert.match(snapshot.diffText, /\+冒烟检索标记/u);
     assert.equal((await api('/sessions?q=' + encodeURIComponent('冒烟检索')))[0].id, id);
-    assert.equal((await api('/sessions?q=' + encodeURIComponent('冒烟验证')))[0].id, id);
+    assert.equal((await api('/sessions?q=' + encodeURIComponent('请验证写入')))[0].id, id);
     const events = await api('/sessions/' + id + '/events');
     assert.equal(events.at(-1).type, 'session_title_updated');
     assert.ok(events.some(event => event.type === 'assistant_message' && event.payload.content.includes('项目写入')));

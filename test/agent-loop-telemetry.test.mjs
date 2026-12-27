@@ -67,4 +67,9 @@ test('内置模型从取得名额后的实际请求起点计算 TTFT，包含上
   const model = terminal.payload.stats.throughput?.model;
   assert.ok(model?.ttftMs >= 1_400, `TTFT 应包含约 1.5 秒上游等待，实际为 ${model?.ttftMs}`);
   assert.ok(model.tokensPerSec > 0);
+  const diagnostics = terminal.payload.stats.lastTurnTelemetry;
+  assert.equal(diagnostics.queueWaitMs, 0);
+  assert.ok(Number.isInteger(diagnostics.providerWaitMs) && diagnostics.providerWaitMs >= 0);
+  assert.ok(diagnostics.firstTokenLatencyMs >= model.ttftMs,
+    `发送至首 Token 应包含模型等待，实际 ${diagnostics.firstTokenLatencyMs} < ${model.ttftMs}`);
 });

@@ -4,6 +4,7 @@ import {
   countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
 } from '../tools/fastsh-protocol.ts';
 import { createHash, randomUUID } from 'node:crypto';
+import type { z } from 'zod';
 import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
@@ -12,6 +13,7 @@ import { extname, join, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
+import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
   MessageReplyReference, ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta,
@@ -78,6 +80,11 @@ import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
 import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
+import {
+  botProductivityToolSpecs,
+  type BotProductivityController,
+  type BotProductivityContext,
+} from './bot-productivity-tools.ts';
 
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
@@ -191,6 +198,10 @@ interface ActiveTurn {
 export interface NativeTurnOptions {
   turnId?: string;
   controller?: AbortController;
+  /** 路由层受理本轮的单调时钟起点；含预检但不含此前持久排队。 */
+  startedAt?: number;
+  /** 消息在队列中的实际等待；仅用于诊断，直接发送时为 0。 */
+  queueWaitMs?: number;
   /** 路由层已投影的轻量历史，避免内置轮次再次读取完整工具日志。 */
   history?: HistoryEvent[];
   /** 路由层已通过写入 Worker 原子提交的会话与用户消息，跳过重复同步事务。 */
@@ -335,11 +346,13 @@ export class AgentLoop {
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
   private readonly desktop?: DesktopControlManager;
   private readonly removeTurnTempDir: (path: string) => Promise<void>;
+  private readonly botProductivity?: BotProductivityController;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
-    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>) {
+    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>,
+    botProductivity?: BotProductivityController) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -352,6 +365,7 @@ export class AgentLoop {
     this.browser = browser;
     this.desktop = desktop;
     this.removeTurnTempDir = removeTurnTempDir ?? removePathWhenReleased;
+    this.botProductivity = botProductivity;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -786,7 +800,7 @@ export class AgentLoop {
     const { session, turnId, controller, executionSignal: signal } = turn;
     const sessionId = session.id;
     const scope = { sessionId, turnId };
-    const turnStartedAt = performance.now();
+    const turnStartedAt = options.startedAt ?? performance.now();
     const turnPerformance = new TurnPerformanceMeter();
     const taskProfile = classifyTaskProfile({
       scene: session.scene,
@@ -798,6 +812,7 @@ export class AgentLoop {
     const progressGuard = new TurnProgressGuard();
     const readCache = new TurnReadCache();
     const diagnostics = new TurnDiagnosticsMeter(taskProfile.tier, taskProfile.officeIntent, turnStartedAt);
+    diagnostics.recordQueueWait(options.queueWaitMs ?? 0);
     turn.taskProfile = taskProfile;
     turn.progressGuard = progressGuard;
     turn.readCache = readCache;
@@ -805,6 +820,12 @@ export class AgentLoop {
     turn.pendingProgressNotices = [];
     turn.progressStopReason = undefined;
     let modelRequestSequence = 0;
+    let firstOutputAt: number | undefined;
+    let finishSetup: (() => void) | undefined;
+    const endSetup = () => {
+      finishSetup?.();
+      finishSetup = undefined;
+    };
     let text = '';
     let reasoning = '';
     // 文本在轮次结束时合并落库，工具位置只保存两个 UTF-16 偏移，供历史视图还原顺序。
@@ -838,7 +859,7 @@ export class AgentLoop {
       return stats;
     };
     try {
-      const finishSetup = diagnostics.begin('setupMs', turnStartedAt);
+      finishSetup = diagnostics.begin('setupMs', turnStartedAt);
       const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
       const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
       this.publish('turn_started', started, undefined, startedEventId);
@@ -883,6 +904,7 @@ export class AgentLoop {
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       // 按需加载的工具组只在本轮并入：工具定义照常经过同一套风险分级与审批，不放宽任何权限。
       for (const group of resolveToolGroups(extensions.plugins, input.toolGroups)) enabledPlugins.add(group);
+      const skillMatchStartedAt = performance.now();
       const skillPrompt = resolveSkillPrompt({
         skills: extensions.skills,
         enabledPluginIds: enabledPlugins,
@@ -891,6 +913,7 @@ export class AgentLoop {
         explicitSkillIds: input.skillIds ?? [],
         userText: content,
       });
+      diagnostics.recordSkillMatch(performance.now() - skillMatchStartedAt);
       if (skillPrompt.unavailable.length) {
         const unavailable = { ...scope, skills: skillPrompt.unavailable };
         const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
@@ -901,8 +924,15 @@ export class AgentLoop {
       let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
       const executedCallIds = new Set<string>();
-      let tools = await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
-        enabledPlugins.has('coding-essentials') ? files : undefined);
+      const toolBuildStartedAt = performance.now();
+      let tools = await (async () => {
+        try {
+          return await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
+            enabledPlugins.has('coding-essentials') ? files : undefined);
+        } finally {
+          diagnostics.recordToolBuild(performance.now() - toolBuildStartedAt);
+        }
+      })();
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
         name === 'emit_table_preview' || name === 'office_export_spreadsheet' ||
@@ -915,10 +945,9 @@ export class AgentLoop {
       }) ?? '' : '';
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
         turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
-        turn.permissionCap, turn.botId, taskProfile.guidance) +
+        turn.permissionCap, turn.botId, taskProfile.guidance, durationMs => diagnostics.recordMemoryQuery(durationMs)) +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
-      finishSetup();
       const messages: ModelMessage[] = [];
       // 电脑操作截图只进入紧随其后的那次模型请求：以一条临时的图片消息随请求发送，模型回应后立即移除。
       // 它不进入工具结果（部分供应商会把工具结果里的图像序列化成 Base64 文本），也不写入会话历史或工具事件。
@@ -938,6 +967,7 @@ export class AgentLoop {
           ] });
         }
       };
+      const contextAssemblyStartedAt = performance.now();
       const fullHistory = uncompressedMessages(past, cursor);
       const promptText = buildPromptText(modelContent, textBlocks, imageAttachments);
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
@@ -983,6 +1013,8 @@ export class AgentLoop {
           ? { role: 'user', content: [{ type: 'text', text: promptText }, ...imageParts] }
           : { role: 'user', content: promptText },
       );
+      diagnostics.recordContextAssembly(performance.now() - contextAssemblyStartedAt);
+      endSetup();
       let retries = 0;
       let lengthContinuations = 0;
       let nextSeparate = false;
@@ -1115,7 +1147,12 @@ export class AgentLoop {
             }, modelIdleTimeoutMs);
           };
           try {
-            releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'foreground', stepSignal);
+            const endProviderWait = diagnostics.begin('providerWaitMs');
+            try {
+              releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'foreground', stepSignal);
+            } finally {
+              endProviderWait();
+            }
             signal.throwIfAborted();
             releaseTurnSlot = () => releaseModelSlot();
             turn.releaseModelSlot = releaseTurnSlot;
@@ -1176,10 +1213,12 @@ export class AgentLoop {
                    (part.type === 'tool-input-delta' && part.delta))) {
                 const delta = part.type === 'tool-input-delta' ? part.delta : part.text;
                 if (part.type === 'tool-input-delta') toolArgumentDeltas.add(part.id);
+                firstOutputAt ??= performance.now();
                 turnPerformance.accept({ type: 'output', requestId: modelRequestId, delta });
               } else if (part.type === 'tool-call' && modelRequestId &&
                   !toolArgumentDeltas.has(part.toolCallId)) {
                 // 某些非流式工具协议只在终态给出完整参数；把它视为唯一一个有效参数增量。
+                firstOutputAt ??= performance.now();
                 turnPerformance.accept({ type: 'output', requestId: modelRequestId,
                   delta: JSON.stringify(part.input ?? {}) });
               }
@@ -1377,17 +1416,18 @@ export class AgentLoop {
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
       stats = applyTurnThroughput('complete');
+      stats = { ...stats, rounds: stats.rounds + 1 };
+      await afterTurn();
+      signal.throwIfAborted();
       stats = {
         ...stats,
-        rounds: stats.rounds + 1,
         lastTurnTelemetry: diagnostics.snapshot({
           progressInterventions: progressGuard.interventionCount,
           lastContextTokens: stats.lastContextTokens,
           model: stats.throughput?.model,
+          ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
         }),
       };
-      await afterTurn();
-      signal.throwIfAborted();
       if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
@@ -1403,6 +1443,7 @@ export class AgentLoop {
         });
       }
     } catch (error) {
+      endSetup();
       turn.executionController.abort();
       turn.subagentController.abort();
       await Promise.allSettled([...turn.inFlightTools, ...turn.subagents, ...turn.projectActions]);
@@ -1421,6 +1462,7 @@ export class AgentLoop {
             progressInterventions: progressGuard.interventionCount,
             lastContextTokens: stats.lastContextTokens,
             model: stats.throughput?.model,
+            ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
           }),
         };
         await this.finish(turn, text, reasoning, 'aborted', stats);
@@ -1431,6 +1473,7 @@ export class AgentLoop {
             progressInterventions: progressGuard.interventionCount,
             lastContextTokens: stats.lastContextTokens,
             model: stats.throughput?.model,
+            ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
           }),
         };
         const { code, message } = apiError(error);
@@ -1546,7 +1589,7 @@ export class AgentLoop {
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
     resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', botId?: string,
-    executionGuidance = '') {
+    executionGuidance = '', onMemoryQuery?: (durationMs: number) => void) {
     const skillText = resolvedSkillText ?? resolveSkillPrompt({
       skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
@@ -1556,6 +1599,9 @@ export class AgentLoop {
       : !root
         ? '当前为个人助手空间（未绑定固定项目目录），已挂载本机文件和终端工具（默认基准为用户主目录）。访问桌面等本机目录时，请直接调用对应工具并遵循当前会话的审批规则。'
         : '';
+    const memoryStartedAt = performance.now();
+    const memoryContext = buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer);
+    onMemoryQuery?.(performance.now() - memoryStartedAt);
     return [
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
       depth === 0 && (session.preferWorkBrowser
@@ -1571,7 +1617,7 @@ export class AgentLoop {
       executionGuidance,
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
+      memoryContext,
       skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
@@ -1906,15 +1952,23 @@ export class AgentLoop {
               ok = status.exitCode === 0 && !status.timedOut;
               summary = ok ? '操作完成' : '命令执行失败或超时';
             } else if (name === 'desktop_act') {
-              // 电脑操作回执：已发出或已核实均视为本步成功；结果未知不算成功，也不能当成失败去重试。
-              const actOutput = output as { receipts?: Array<{ state?: string; failureReason?: string }>; observation?: unknown; wait?: { matched: boolean } };
+              // 动作回执与后置条件分别判断。后置验证失败保留真实派发状态，但不能报成已核实成功。
+              const actOutput = output as {
+                receipts?: Array<{ state?: string; failureReason?: string }>;
+                observation?: unknown;
+                wait?: { matched: boolean };
+                postcondition?: { status?: string; reason?: string };
+              };
               const receipts = actOutput.receipts ?? [];
               const unknown = receipts.some(receipt => receipt.state === 'unknown');
+              const postconditionFailed = actOutput.postcondition?.status === 'unverified';
               const sent = receipts.filter(receipt => receipt.state === 'dispatched' || receipt.state === 'verified').length;
               const allVerified = receipts.length > 0 && receipts.every(receipt => receipt.state === 'verified');
-              ok = receipts.length > 0 && !unknown && sent === receipts.length && actOutput.wait?.matched !== false;
+              ok = receipts.length > 0 && !unknown && !postconditionFailed
+                && sent === receipts.length && actOutput.wait?.matched !== false;
               summary = unknown ? '动作可能已发出，结果未知；先重新观察，不要重复'
                 : sent === 0 ? `动作未发出：${receipts[0]?.failureReason ?? '原因未知'}`
+                  : postconditionFailed ? '动作已派发，但后置条件未核实；请先重新观察，不要重复动作'
                   : sent < receipts.length ? `本批 ${receipts.length} 步中 ${sent} 步已发出，其余未派发`
                     : actOutput.wait?.matched === false ? '动作已发出，但等待条件超时，需核实'
                       : allVerified ? '动作已核实完成'
@@ -1973,7 +2027,8 @@ export class AgentLoop {
         const failure = code === undefined ? {} : { code };
         const execution = outputExecution(output);
         if (!worker) {
-          const uncertainWrite = (name === 'desktop_act' && summary.includes('结果未知'))
+          const uncertainWrite = (name === 'desktop_act'
+            && (summary.includes('结果未知') || summary.includes('后置条件未核实')))
             || (name === 'browser_act' && summary.includes('结果未知'));
           const timedOut = name === 'run_shell' && Boolean((output as { timedOut?: boolean } | null)?.timedOut);
           const progressAction = turn.progressGuard?.record({
@@ -2068,6 +2123,25 @@ export class AgentLoop {
       execute: (input, { toolCallId }) => trackTool(toolCallId, 'read_session_history',
         async () => readSessionHistory(this.store, session.id, input, signal)),
     });
+    const botId = turn.botId ?? session.botId;
+    if (!worker && botId && this.botProductivity
+        && (session.botSessionKind === 'home' || session.botSessionKind === 'extra')) {
+      const productivityContext: BotProductivityContext = {
+        sessionId: session.id, turnId, botId, signal,
+      };
+      for (const [name, rawSpec] of Object.entries(botProductivityToolSpecs(this.botProductivity, productivityContext))) {
+        const spec = rawSpec as {
+          description: string;
+          schema: z.ZodType;
+          run: (input: unknown) => unknown | Promise<unknown>;
+        };
+        tools[name] = tool({
+          description: spec.description,
+          inputSchema: spec.schema as FlexibleSchema<unknown>,
+          execute: (input, { toolCallId }) => trackTool(toolCallId, name, () => Promise.resolve(spec.run(input))),
+        });
+      }
+    }
     const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
       enabledPlugins.has('coding-essentials') &&
       (!worker
@@ -2173,6 +2247,32 @@ export class AgentLoop {
     if (enabledPlugins.has('review-triage-kit')) {
       tools.emit_review_checklist = define('emit_review_checklist', '将按高危、中危、边界与测试分组的清单发送到右侧预览',
         officeInputs.emit_review_checklist, input => emit({ ...scope, kind: 'review', payload: { ...input, kind: 'review' } }), readOnlyRisk);
+    }
+    if (this.store.get(
+      `SELECT 1 AS present FROM execution_runs
+       WHERE session_id=? AND turn_id=? AND trigger='scheduled' LIMIT 1`, session.id, turnId,
+    )) {
+      tools.report_bot_schedule_result = define(
+        'report_bot_schedule_result',
+        '为本次定时检查记录结构化业务结论。normal 仅用于已核验无异常；发现业务异常用 anomaly；无法确认用 unknown。该工具不授予任何执行权限。',
+        botScheduleResultReportSchema,
+        async input => {
+          const payload = {
+            sessionId: session.id, turnId, ...input,
+            recordedAt: new Date().toISOString(),
+          };
+          if (this.writer) {
+            await this.writer.run({
+              type: 'appendEvent', sessionId: session.id, role: 'tool',
+              eventType: 'bot_schedule_check_result', payload, turnId,
+            });
+          } else {
+            this.store.append(session.id, 'tool', 'bot_schedule_check_result', payload);
+          }
+          return { recorded: true, status: input.status };
+        },
+        readOnlyRisk,
+      );
     }
     // 单 Agent 模式（含引擎池为空时的降级）：内置 spawn_subagent 与 5 个编排工具全部不注册。
     const singleAgent = !worker && turn.orchestration?.context.collaborationMode === 'single';
@@ -2346,6 +2446,12 @@ export class AgentLoop {
             toolName: remote.rawName,
           });
       }
+    }
+    // 轻量任务已由确定性策略要求直接执行，不再暴露会引导额外模型启动子任务的定义；
+    // 查询、等待、读取和停止现有后台任务的工具仍保留，审批与权限边界完全不变。
+    if (!worker && turn.taskProfile?.tier === 'light') {
+      delete tools.spawn_subagent;
+      delete tools.orchestrator_dispatch_task;
     }
     return tools;
   }

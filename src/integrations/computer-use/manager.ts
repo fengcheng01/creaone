@@ -1980,6 +1980,7 @@ export class DesktopControlManager {
         const receipts: DesktopActionReceipt[] = [];
         let wait: DesktopWaitResult | undefined;
         let observation: DesktopObservation | undefined;
+        let postcondition: DesktopActResult['postcondition'];
         let postActionNote: string | undefined;
         let settleError: string | null = null;
         try {
@@ -2009,9 +2010,18 @@ export class DesktopControlManager {
               if (wait.matched && context.latest?.observation.observationId === wait.observationId) {
                 observation = context.latest.observation;
               }
-            } catch {
+              postcondition = wait.matched
+                ? { status: 'verified' }
+                : { status: 'unverified', reason: 'timeout' };
+            } catch (error) {
               // 动作已经发出：不能让后置等待的异常冒泡到外层工具包装，避免已生效动作被误报为 not_dispatched。
-              postActionNote = '动作已发出，但等待后置条件时目标窗口变化或中断；请重新 desktop_observe 核对实际效果。';
+              const reason = scope.signal.aborted || failureReasonOf(error) === 'cancelled'
+                ? 'interrupted'
+                : ['window_changed', 'target_changed'].includes(failureReasonOf(error))
+                  ? 'window_changed'
+                  : 'verification_error';
+              postcondition = { status: 'unverified', reason };
+              postActionNote = '动作已发出，但后置条件未核实；请重新 desktop_observe 核对实际效果，不要重复动作。';
               context.latest = undefined;
               context.base = undefined;
               context.reads.clear();
@@ -2041,7 +2051,8 @@ export class DesktopControlManager {
               observation = next.observation;
             } catch {
               // 动作已经发出（例如点击关闭按钮）：刷新观察失败时保留真实回执，绝不伪装成未派发。
-              postActionNote = '动作已发出，但动作后刷新观察失败（目标窗口可能已关闭或变化）；请核对后再操作。';
+              postcondition ??= { status: 'unverified', reason: 'observation_error' };
+              postActionNote = '动作已发出，但动作后观察失败（目标窗口可能已关闭或变化）；请核对后再操作，不要重复动作。';
               context.latest = undefined;
               context.base = undefined;
               context.reads.clear();
@@ -2063,7 +2074,7 @@ export class DesktopControlManager {
           if (last.failureReason === 'unsupported_action' || receipts[failedAt]?.failureReason === 'unsupported_action') {
             next = '目标控件不支持此动作，不要重复尝试同一动作或变换无效参数。请说明能力限制。';
           } else if (wait?.timedOut) {
-            next = '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态。';
+            next = '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态，不要重复动作。';
           } else if (observation) {
             next = '请用附带的最新观察核对尚未确认的结果，继续操作时直接使用其 observationId，不重复观察。';
           }
@@ -2071,6 +2082,7 @@ export class DesktopControlManager {
         return {
           windowBindingId: binding.windowBindingId, appName: binding.identity.appName, title: binding.identity.title.slice(0, 256),
           receipts, ...(observation ? { observation } : {}), ...(wait ? { wait } : {}),
+          ...(postcondition ? { postcondition } : {}),
           next: plan.length > 1 && failedAt >= 0
             ? next + ` 本批 ${plan.length} 步中 ${sent} 步已发出，${plan.length - sent} 步没有派发；只继续尚未完成的步骤，不要重跑整批。`
             : next,
