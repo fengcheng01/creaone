@@ -553,8 +553,14 @@ test('8.1 Bot 独立身份注入、只读适配器参数（Antigravity --sandbox
 
   // 老库（不含 'roundtable' CHECK）升级迁移验证
   const legacyHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-legacy-rt-')));
-  t.after(() => rmSync(legacyHome, { recursive: true, force: true }));
-  const legacyDb = new DatabaseSync(join(legacyHome, 'creaone.db'));
+  let legacyDb;
+  let migratedStore;
+  t.after(() => {
+    try { migratedStore?.close(); } catch {}
+    try { legacyDb?.close(); } catch {}
+    rmSync(legacyHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  legacyDb = new DatabaseSync(join(legacyHome, 'creaone.db'));
   legacyDb.exec(`
     CREATE TABLE workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE sessions(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, scene TEXT NOT NULL, title TEXT NOT NULL, title_auto INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL);
@@ -562,8 +568,8 @@ test('8.1 Bot 独立身份注入、只读适配器参数（Antigravity --sandbox
     CREATE TABLE bot_sessions(bot_id TEXT NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra')), workspace_id TEXT NOT NULL, profile_revision INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(bot_id, session_id));
   `);
   legacyDb.close();
-  const migratedStore = new Store(legacyHome);
-  t.after(() => migratedStore.close());
+  legacyDb = undefined;
+  migratedStore = new Store(legacyHome);
   const tableDef = migratedStore.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='bot_sessions'");
   assert.ok(tableDef.sql.includes("'roundtable'"), '老库迁移后 bot_sessions 应允许 roundtable 类型');
 });
@@ -994,4 +1000,46 @@ test('复审 P1-2：旧定向追问尚在运行时发起新讨论，旧追问完
   assert.equal(done.status, 'completed');
   assert.equal(done.artifacts.length, 1, '新讨论轮必须成功产出定稿方案 v1，不能被旧追问覆盖状态导致无定稿');
   assert.ok(done.artifacts[0].markdown.includes('新轮讨论完整定稿'));
+});
+
+test('圆桌成员失败时隔离内部会话，不污染任务中心活动、历史统计与 CSV 导出', async t => {
+  const { store, workspace, projectControl, roundtable } = setupRoundtableEnv(t, {
+    codex: {
+      handler: async () => {
+        throw new Error('模拟圆桌成员引擎失败');
+      },
+    },
+  });
+  const archBot = await projectControl.createBot({
+    kind: 'project', name: '架构师', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const revBot = await projectControl.createBot({
+    kind: 'project', name: '审查官', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+  const rt = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '成员失败不泄漏任务中心',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+  });
+  await roundtable.sendMessage(rt.id, { content: '触发单成员失败验证' });
+  await roundtable.waitIdle(rt.id, 10_000);
+
+  const memberSessionIds = new Set(rt.members.map(m => m.memberSessionId));
+  assert.ok(memberSessionIds.size === 2);
+  for (const sessionId of memberSessionIds) {
+    assert.equal(store.isRoundtableSession(sessionId), true);
+  }
+  const activity = store.sessionActivity();
+  assert.equal(activity.some(row => memberSessionIds.has(row.sessionId)), false, '活动列表不得包含圆桌成员会话');
+  const history = store.taskHistory('7d');
+  assert.equal(history.records.some(row => memberSessionIds.has(row.sessionId)), false, '历史列表不得包含圆桌成员会话');
+  assert.equal(history.counts.all, 0, '历史统计不得计入圆桌成员会话');
+  const csv = store.taskHistoryCsv('7d');
+  assert.equal(csv.records, 0, 'CSV 导出记录数应与历史列表一致');
+  assert.equal(csv.total, 0, 'CSV 导出总数应与历史列表一致');
 });

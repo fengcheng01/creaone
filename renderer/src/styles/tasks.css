@@ -247,6 +247,7 @@
   font-size: var(--ui-font-sm);
 }
 .task-search input::placeholder { color: var(--text-muted); }
+.task-search input:focus-visible { outline: none; }
 .task-search input::-webkit-search-cancel-button { display: none; }
 .task-search [role=status] { flex: none; color: var(--text-secondary); font-size: var(--ui-font-xs); white-space: nowrap; }
 .task-search button {

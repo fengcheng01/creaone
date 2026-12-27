@@ -196,6 +196,7 @@ function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
 
 const ActivityContext = createContext<{
   bySession: Map<string, SessionActivity>;
+  visibleRows: SessionActivity[];
   dismissed: DismissedTaskAttention;
   stale: boolean;
   pendingItems: PendingAttentionItem[];
@@ -208,6 +209,7 @@ const ActivityContext = createContext<{
   page: React.ReactNode;
 }>({
   bySession: new Map(),
+  visibleRows: [],
   dismissed: {},
   stale: false,
   pendingItems: [],
@@ -277,13 +279,12 @@ export function TaskReturn({ sessionId }: { sessionId?: string }) {
 }
 
 export function TaskButton({ compact = false }: { compact?: boolean }) {
-  const { bySession, dismissed, stale, openFilter } = useContext(ActivityContext);
-  const rows = Array.from(bySession.values());
-  const counts = countAttentionBuckets(rows.filter((row) => needsTaskAttention(row, dismissed)));
+  const { visibleRows, dismissed, stale, openFilter } = useContext(ActivityContext);
+  const counts = countAttentionBuckets(visibleRows.filter((row) => needsTaskAttention(row, dismissed)));
   const attention = counts.pending + counts.failed + counts.verify + counts.interrupted;
   const summary = formatAttentionSummary(counts);
-  const paused = rows.filter((row) => row.queuePaused).length;
-  const running = rows.filter((row) => row.status === "running").length;
+  const paused = visibleRows.filter((row) => row.queuePaused).length;
+  const running = visibleRows.filter((row) => row.status === "running").length;
   return (
     <button className={compact ? "icon-btn task-compact" : "task-open"} onClick={() => openFilter("attention")}
       aria-label="任务中心" title="任务中心" aria-haspopup="dialog">
@@ -576,6 +577,11 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
   const sessionsById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  // 入口统计与列表统一只计入当前可见会话，避免残留或隔离会话产生不可处理的幽灵提醒。
+  const visibleRows = useMemo(
+    () => rows.filter((row) => sessionsById.has(row.sessionId)),
+    [rows, sessionsById],
+  );
   const pendingItems = useMemo(
     () => selectPendingAttentionItems(rows, sessionsById, attentionOrderRef.current),
     [rows, sessionsById]
@@ -774,13 +780,11 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     void loadQueueDetail(expandedQueue);
   }, [taskCenterOpen, expandedQueue, expandedRevision, queueDetail?.sessionId, queueDetail?.revision]);
 
-  const sorted = useMemo(() => {
-    const index = new Map(sessions.map((s) => [s.id, s]));
-    return Array.from(bySession.values()).flatMap((r) => {
-      const session = index.get(r.sessionId);
-      return session ? [{ ...r, session }] : [];
-    }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt));
-  }, [bySession, sessions]);
+  const sorted = useMemo(() => visibleRows.flatMap((r) => {
+    const session = sessionsById.get(r.sessionId);
+    return session ? [{ ...r, session }] : [];
+  }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt)),
+  [visibleRows, sessionsById]);
   const matchingHistory = useMemo(
     () => taskHistoryMatchesFilters(history, range, historyQuery, historyStatusFilter, historyIssueFilter)
       ? history
@@ -1777,6 +1781,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   );
   const activityContextValue = useMemo(() => ({
     bySession,
+    visibleRows,
     dismissed,
     stale: stale || !online,
     pendingItems,
@@ -1787,7 +1792,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     jumpPending,
     returnToSource,
     page,
-  }), [bySession, stale, online, pendingItems, returnSession, sourceSession, openTaskCenter, openTaskCenterFilter, jumpPending, returnToSource, page]);
+  }), [bySession, visibleRows, dismissed, stale, online, pendingItems, returnSession, sourceSession, openTaskCenter, openTaskCenterFilter, jumpPending, returnToSource, page]);
 
   return (
     <ActivityContext.Provider value={activityContextValue}>

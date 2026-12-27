@@ -107,6 +107,11 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   background: var(--bg-shell);
   border: 1px solid var(--border-hairline);
   color: var(--text-muted);
+  transition: border-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+.pc-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .pc-search input {
   flex: 1;
@@ -117,6 +122,7 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   font: inherit;
   outline: none;
 }
+.pc-search input:focus-visible { outline: none; }
 .pc-toolbar select,
 .pc-field input,
 .pc-field select,
@@ -574,7 +580,7 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
 .pc-schedule-actions button:hover { background: var(--bg-hover); }
 .pc-memory-list p { color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; }
 .pc-memory-list li.disabled { opacity: 0.55; }
-.pc-focus-banner, .run-focus-banner, .bot-chat-identity {
+.pc-focus-banner, .run-focus-banner {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -589,15 +595,6 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
 }
 .pc-focus-banner span, .run-focus-banner span { flex: 1; min-width: 0; }
 .pc-focus-banner button, .run-focus-banner button { font-size: var(--ui-font-sm); color: var(--accent, #3b6ef6); }
-.bot-chat-identity {
-  margin: 10px auto 0;
-  width: min(820px, calc(100% - 32px));
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-elevated);
-}
-.bot-chat-identity > div { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.bot-chat-identity strong { font-size: var(--ui-font-md); }
-.bot-chat-identity small { color: var(--text-muted); font-size: var(--ui-font-detail); }
 .run-focus-banner { margin: 8px auto 0; width: min(820px, calc(100% - 32px)); }
 .main-stage.bot-chat .telemetry-bar { display: none; }
 

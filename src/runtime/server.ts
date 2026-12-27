@@ -268,6 +268,10 @@ export async function startRuntime({
         ? syncDagPendingSignature((data as StreamEvents['dag_workflow_updated']).run)
         : type === 'approval_required' || type === 'approval_resolved';
       taskResult = taskResults.accept(type, data);
+      if (taskResult && store.isRoundtableSession(taskResult.sessionId)) {
+        // 圆桌成员内部会话在圆桌工作台内闭环管理，不向桌面任务中心发送无法定位的提醒。
+        taskResult = undefined;
+      }
       if (taskResult && projectControl) {
         const turnId = taskResult.key.startsWith('turn:') ? taskResult.key.slice(5) : undefined;
         const run = turnId ? projectControl.runForTurn(turnId) : undefined;

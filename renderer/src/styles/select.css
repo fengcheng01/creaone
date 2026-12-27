@@ -125,6 +125,10 @@
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
+.crea-select-search input:focus-visible {
+  outline: none;
+}
+
 .crea-select-menu > [role="listbox"] {
   min-height: 0;
   overflow-y: auto;

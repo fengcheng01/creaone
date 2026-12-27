@@ -2,29 +2,75 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { writeNodeCli } from './fixtures/node-cli.mjs';
 import { removePathWhenReleased, resolveCliExecutable, spawnCliProcess, terminateTree } from '../src/platform/process.ts';
 
 const windowsOnly = { skip: process.platform !== 'win32', timeout: 30_000 };
 
-function waitForFile(path, timeoutMs = 10_000) {
-  if (existsSync(path)) return Promise.resolve();
+function waitForJsonFile(path, timeoutMs = 10_000) {
+  const tryRead = () => {
+    if (!existsSync(path)) return { ready: false, retrySoon: false };
+    try {
+      const raw = readFileSync(path, 'utf8');
+      if (raw.trim() === '') return { ready: false, retrySoon: true };
+      return { ready: true, value: JSON.parse(raw) };
+    } catch (error) {
+      // Windows 下文件刚创建、重命名或被短暂占用时允许等待后续事件或短间隔重试
+      if (error instanceof SyntaxError || ['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) {
+        return { ready: false, retrySoon: true };
+      }
+      throw error;
+    }
+  };
+  const initial = tryRead();
+  if (initial.ready) return Promise.resolve(initial.value);
+  const targetName = basename(path).toLowerCase();
   return new Promise((resolve, reject) => {
-    const watcher = watch(join(path, '..'), (_event, name) => {
-      if (String(name) !== path.split(/[\\/]/u).at(-1) || !existsSync(path)) return;
-      cleanup();
-      resolve();
-    });
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error(`等待文件事件超时：${path}`));
-    }, timeoutMs);
+    let settled = false;
+    let retryTimer;
     const cleanup = () => {
       clearTimeout(timer);
+      if (retryTimer) clearTimeout(retryTimer);
       watcher.close();
     };
+    const check = () => {
+      if (settled) return;
+      let result;
+      try {
+        result = tryRead();
+      } catch (error) {
+        settled = true;
+        cleanup();
+        reject(error);
+        return;
+      }
+      if (result.ready) {
+        settled = true;
+        cleanup();
+        resolve(result.value);
+        return;
+      }
+      if (result.retrySoon && !retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          check();
+        }, 20);
+      }
+    };
+    const watcher = watch(dirname(path), (_event, name) => {
+      if (name != null && String(name).toLowerCase() !== targetName) return;
+      check();
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`等待完整 JSON 文件超时：${path}`));
+    }, timeoutMs);
+    // 建立监听后立即复检，消除 existsSync 与 watch 之间的竞态窗口
+    check();
   });
 }
 
@@ -48,13 +94,15 @@ test('Windows 子进程树退出、目录句柄释放后才清理，真实泄漏
   mkdirSync(work);
   const parentScript = join(root, 'tree.mjs');
   const pids = join(root, 'pids.json');
+  const pidsTmp = join(root, 'pids.json.tmp');
   writeFileSync(parentScript, `
     import { spawn } from 'node:child_process';
-    import { writeFileSync } from 'node:fs';
+    import { renameSync, writeFileSync } from 'node:fs';
     const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
       cwd: ${JSON.stringify(work)}, stdio: 'ignore',
     });
-    writeFileSync(${JSON.stringify(pids)}, JSON.stringify({ parent: process.pid, grand: grand.pid }));
+    writeFileSync(${JSON.stringify(pidsTmp)}, JSON.stringify({ parent: process.pid, grand: grand.pid }));
+    renameSync(${JSON.stringify(pidsTmp)}, ${JSON.stringify(pids)});
     setInterval(() => {}, 1000);
   `);
   const parent = spawn(process.execPath, [parentScript], { cwd: work, stdio: 'ignore', windowsHide: true });
@@ -62,8 +110,9 @@ test('Windows 子进程树退出、目录句柄释放后才清理，真实泄漏
     await terminateTree(parent.pid).catch(() => {});
     await removePathWhenReleased(root).catch(() => rmSync(root, { recursive: true, force: true }));
   });
-  await waitForFile(pids);
-  const ids = JSON.parse(readFileSync(pids, 'utf8'));
+  const ids = await waitForJsonFile(pids);
+  assert.equal(Number.isInteger(ids?.parent) && ids.parent > 0, true);
+  assert.equal(Number.isInteger(ids?.grand) && ids.grand > 0, true);
   await terminateTree(parent.pid);
   await waitUntilGone(ids.grand);
   await removePathWhenReleased(root, { attempts: 100 });

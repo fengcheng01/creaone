@@ -778,7 +778,8 @@ test("任务中心与左侧会话状态均已接入需处理忽略、恢复与�
   const css = read("../src/styles/tasks.css");
 
   assert.match(component, /isTaskAttentionDismissed\(activity, dismissed\)/);
-  assert.match(component, /rows\.filter\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
+  assert.match(component, /visibleRows\.filter\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
+  assert.match(component, /const visibleRows = useMemo\(/);
   assert.match(component, /searchedCurrent\.filter\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
   assert.match(component, /sorted\.some\(\(row\) => needsTaskAttention\(row, dismissed\)\)/);
   assert.match(component, /pruneDismissedTaskAttention\(current, next\)/);

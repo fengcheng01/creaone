@@ -61,6 +61,17 @@
   color: var(--text-secondary);
   font-size: var(--ui-font-md);
 }
+.ap-size {
+  transition: border-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+.ap-size:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.ap-size input:focus,
+.ap-size input:focus-visible {
+  outline: none;
+}
 .ap-segments button, .ap-size button {
   padding: 4px 14px;
   border-radius: 20px;
@@ -173,9 +184,30 @@ form.ap-font-toolbar { border-bottom: none; border-top: 1px solid var(--border-h
   font: inherit;
 }
 .ap-font-toolbar label, .ap-font-toolbar > input {
-  padding: 6px 9px;
+  padding: 5px 10px;
+  min-height: 32px;
+  border: 1px solid var(--border-hairline);
   border-radius: 8px;
   background: var(--bg-shell);
+  color: var(--text-primary);
+  transition: border-color 0.14s var(--ease), box-shadow 0.14s var(--ease), background 0.14s var(--ease);
+}
+.ap-font-toolbar label svg {
+  flex: none;
+  color: var(--text-muted);
+}
+.ap-font-toolbar input::placeholder {
+  color: var(--text-muted);
+}
+.ap-font-toolbar input:focus,
+.ap-font-toolbar input:focus-visible {
+  outline: none;
+}
+.ap-font-toolbar label:focus-within,
+.ap-font-toolbar > input:focus {
+  border-color: var(--accent);
+  background: var(--bg-panel);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .ap-font-toolbar button { padding: 4px 9px; font-size: var(--ui-font-sm); }
 .ap-font-menu > small, .ap-font-list > small { display: block; padding: 5px 12px; }

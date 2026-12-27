@@ -138,6 +138,9 @@ const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id '
   'LEFT JOIN bot_sessions bs ON bs.rowid=(SELECT b.rowid FROM bot_sessions b WHERE b.session_id=s.id ' +
   "ORDER BY CASE b.kind WHEN 'home' THEN 0 ELSE 1 END, b.created_at, b.rowid LIMIT 1) " +
   'LEFT JOIN bot_profiles bp ON bp.id=bs.bot_id';
+// 排除圆桌讨论内部成员会话，避免其泄漏到普通会话列表、任务活动与任务历史统计。
+const excludeRoundtableSessionSql =
+  "NOT EXISTS (SELECT 1 FROM bot_sessions rbs WHERE rbs.session_id=s.id AND rbs.kind='roundtable')";
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
 const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
@@ -539,8 +542,16 @@ export class Store extends DatabaseConnection {
     return this.getWorkspaceProjectActions(workspaceId);
   }
 
+  /** 判断会话是否属于圆桌讨论内部隔离会话。 */
+  isRoundtableSession(sessionId: string): boolean {
+    return Boolean(this.get<{ found: number }>(
+      "SELECT 1 AS found FROM bot_sessions WHERE session_id=? AND kind='roundtable' LIMIT 1",
+      sessionId,
+    ));
+  }
+
   sessions(workspaceId?: string, query?: string, check?: () => void) {
-    const filters: string[] = ["(bs.kind IS NULL OR bs.kind <> 'roundtable')"];
+    const filters: string[] = [excludeRoundtableSessionSql];
     const parameters: string[] = [];
     if (workspaceId) {
       filters.push('s.workspace_id=?');
@@ -2474,6 +2485,7 @@ export class Store extends DatabaseConnection {
         ORDER BY updated_at DESC,rowid DESC LIMIT 1)
       ${activeElapsed ? `LEFT JOIN task_usage tu ON tu.session_id=s.id AND tu.turn_id=(e.payload_json ->> 'turnId')
       LEFT JOIN task_usage wu ON wu.session_id=s.id AND wu.turn_id=w.turn_id` : ''}
+      WHERE ${excludeRoundtableSessionSql}
       ORDER BY s.updated_at DESC`, interruptedWorkflow);
     const result: SessionActivity[] = [];
     for (const row of rows) {
@@ -2637,6 +2649,7 @@ export class Store extends DatabaseConnection {
         LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
         WHERE w.status IN ('completed','halted','failed','cancelled')
           AND w.updated_at>=? AND w.updated_at<=?
+          AND ${excludeRoundtableSessionSql}
       ),
       dag_history AS (
         SELECT d.id AS id, d.session_id AS sessionId, s.title AS sessionTitle,
@@ -2657,6 +2670,7 @@ export class Store extends DatabaseConnection {
         LEFT JOIN task_usage tu ON tu.session_id=d.session_id AND tu.turn_id=d.turn_id
         WHERE d.status IN ('completed','blocked','failed','cancelled')
           AND d.updated_at>=? AND d.updated_at<=?
+          AND ${excludeRoundtableSessionSql}
       ),
       turn_candidates AS (
         SELECT e.session_id AS sessionId, s.title AS sessionTitle, ws.name AS workspaceName,
@@ -2696,6 +2710,7 @@ export class Store extends DatabaseConnection {
             SELECT 1 FROM dag_workflow_runs d WHERE d.session_id=e.session_id
               AND d.turn_id=json_extract(e.payload_json, '$.turnId')
           )
+          AND ${excludeRoundtableSessionSql}
       ),
       turn_history AS (
         SELECT recordId AS id, sessionId, sessionTitle, workspaceName, turnId, prompt,
