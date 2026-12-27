@@ -532,6 +532,7 @@ jobs:
           retention-days: 3
 
   merge-ready:
+    name: ${{ (inputs.scope == 'rehearsal-release' || inputs.scope == 'failure-fastsh' || inputs.scope == 'failure-ui-skill') && 'special-ci-policy' || 'merge-ready' }}
     if: always()
     needs: [plan, quick, platform]
     runs-on: ubuntu-latest
@@ -555,6 +556,11 @@ jobs:
         run: |
           node - <<'NODE'
           const failures = [];
+          const specialModes = new Set(['rehearsal-release', 'failure-fastsh', 'failure-ui-skill']);
+          if (specialModes.has(process.env.PLAN_MODE)) {
+            console.log(`专项模式 ${process.env.PLAN_MODE} 不产生 merge-ready 检查`);
+            process.exit(0);
+          }
           const allowedModes = new Set(['development', 'merge', 'windows', 'macos', 'both', 'full', 'nightly']);
           if (!allowedModes.has(process.env.PLAN_MODE)) {
             failures.push(`mode=${process.env.PLAN_MODE || 'missing'}`);
