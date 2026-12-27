@@ -3,7 +3,7 @@ import { createPublicKey } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const embeddedPath = join('electron', 'dist', 'update-public-key.pem');
 
@@ -70,6 +70,7 @@ export function afterPack({ packager, appOutDir }) {
   assert.equal(normalizeEd25519PublicPem(pem, embeddedPath), expected, '包内更新验签公钥与当前打包配置不匹配');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// macOS 临时目录常经 /var → /private/var，不能用未解析的 argv 路径判断 CLI 入口。
+if (import.meta.main) {
   embedKey(fileURLToPath(new URL('..', import.meta.url)), process.argv.includes('--require'));
 }

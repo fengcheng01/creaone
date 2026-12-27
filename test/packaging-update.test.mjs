@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -408,9 +408,12 @@ test('直接调用 electron-builder 也必须嵌入本次公钥，并核验最�
 test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公钥 Fail-Closed 且拒绝环境变量覆盖', async t => {
   const project = mkdtempSync(join(tmpdir(), 'creaone-embed-key-'));
   t.after(() => rmSync(project, { recursive: true, force: true }));
-  const script = join(project, 'scripts', 'embed-update-key.mjs');
-  mkdirSync(dirname(script));
-  writeFileSync(script, read('scripts/embed-update-key.mjs'));
+  const scripts = join(project, 'scripts');
+  mkdirSync(scripts);
+  writeFileSync(join(scripts, 'embed-update-key.mjs'), read('scripts/embed-update-key.mjs'));
+  // 通过目录别名运行，覆盖 macOS 临时目录的真实路径与启动路径不同的情况。
+  symlinkSync(scripts, join(project, 'alias'), 'junction');
+  const script = join(project, 'alias', 'embed-update-key.mjs');
   const embeddedPath = join(project, 'electron', 'dist', 'update-public-key.pem');
 
   const cleanEnv = { ...process.env };
