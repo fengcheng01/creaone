@@ -922,13 +922,58 @@ export async function resolveSameShaCiEvidence({
   return plan;
 }
 
+function linuxValidationManifest({
+  repository,
+  sha,
+  nodeVersion,
+  runId,
+  runAttempt,
+  plan,
+}) {
+  return {
+    schemaVersion: 1,
+    kind: 'creaone-ci-linux-validation',
+    sourceSha: sha,
+    repository,
+    workflow: '.github/workflows/ci.yml',
+    runId: Number(runId),
+    runAttempt: Number(runAttempt),
+    platform: 'linux',
+    arch: 'x64',
+    runnerImage: 'ubuntu-24.04',
+    nodeVersion,
+    docsOnly: Boolean(plan.docsOnly),
+    linuxFull: Boolean(plan.linuxFull ?? plan.full),
+    tests: [...new Set(plan.tests || [])].sort(),
+  };
+}
+
+function sameLinuxValidationScope(manifest, expected) {
+  return manifest?.docsOnly === expected.docsOnly
+    && manifest?.linuxFull === expected.linuxFull
+    && Array.isArray(manifest?.tests)
+    && JSON.stringify(manifest.tests) === JSON.stringify(expected.tests);
+}
+
 export async function resolveSameShaLinuxValidation({
   repository,
   sha,
+  nodeVersion,
+  downloadDir,
+  expectedPlan,
+  now = new Date(),
 }) {
-  if (!repository || !sha) {
-    throw new Error('解析同 SHA Linux 验证需要 repository 与 sha');
+  if (!repository || !sha || !nodeVersion || !downloadDir || !expectedPlan) {
+    throw new Error('解析同 SHA Linux 验证需要 repository、sha、node-version、download-dir 与 expected-plan');
   }
+  const expected = linuxValidationManifest({
+    repository,
+    sha,
+    nodeVersion,
+    runId: 0,
+    runAttempt: 0,
+    plan: expectedPlan,
+  });
   const runs = ghJson([
     'api',
     `repos/${repository}/actions/runs?head_sha=${sha}&per_page=100`,
@@ -942,17 +987,60 @@ export async function resolveSameShaLinuxValidation({
     .sort((left, right) =>
       (Date.parse(right.created_at) || 0) - (Date.parse(left.created_at) || 0)
       || Number(right.id) - Number(left.id));
-  for (const run of relevant) {
-    if (run.conclusion !== 'success') return false;
-    const jobs = ghJson([
-      'api',
-      `repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`,
-    ]).jobs || [];
-    if (jobs.some(job => job.name === 'quick' && job.conclusion === 'success')) {
-      return true;
+  const artifactRoot = join(downloadDir, 'linux-validation');
+  rmSync(artifactRoot, { recursive: true, force: true });
+  mkdirSync(artifactRoot, { recursive: true });
+  try {
+    for (const run of relevant) {
+      if (run.conclusion !== 'success') return false;
+      const jobs = ghJson([
+        'api',
+        `repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`,
+      ]).jobs || [];
+      if (!jobs.some(job => job.name === 'quick' && job.conclusion === 'success')) continue;
+      const artifacts = ghJson([
+        'api',
+        `repos/${repository}/actions/runs/${run.id}/artifacts?per_page=100`,
+      ]).artifacts || [];
+      const artifactName = `ci-linux-validation-${run.id}-${run.run_attempt}`;
+      const artifact = artifacts.find(item =>
+        item.name === artifactName
+        && item.expired === false
+        && /^[1-9]\d*$/u.test(String(item.id))
+        && Date.parse(item.expires_at) > now.getTime());
+      if (!artifact) continue;
+      try {
+        const directory = join(artifactRoot, String(run.id));
+        execFileSync('gh', [
+          'run', 'download', String(run.id),
+          '--repo', repository,
+          '--name', artifactName,
+          '--dir', directory,
+        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+        const manifest = JSON.parse(readFileSync(
+          join(directory, 'ci-linux-validation.json'),
+          'utf8',
+        ));
+        const identityMatches = manifest.schemaVersion === 1
+          && manifest.kind === expected.kind
+          && manifest.sourceSha === sha
+          && manifest.repository === repository
+          && manifest.workflow === expected.workflow
+          && Number(manifest.runId) === Number(run.id)
+          && Number(manifest.runAttempt) === Number(run.run_attempt)
+          && manifest.platform === expected.platform
+          && manifest.arch === expected.arch
+          && manifest.runnerImage === expected.runnerImage
+          && manifest.nodeVersion === expected.nodeVersion;
+        if (identityMatches && sameLinuxValidationScope(manifest, expected)) return true;
+      } catch {
+        continue;
+      }
     }
+    return false;
+  } finally {
+    rmSync(artifactRoot, { recursive: true, force: true });
   }
-  return false;
 }
 
 async function main() {
@@ -991,25 +1079,47 @@ async function main() {
     baseFingerprints = readFingerprints(values.base);
     headFingerprints = readFingerprints(values.head);
   }
-  let linuxValidated = false;
-  if (values['reuse-same-sha-linux'] === 'true') {
-    try {
-      linuxValidated = await resolveSameShaLinuxValidation({
-        repository: values.repository || process.env.GITHUB_REPOSITORY,
-        sha: values.sha,
-      });
-    } catch (error) {
-      console.error(`同 SHA Linux 验证不可复用，回退执行：${error.message}`);
-      linuxValidated = false;
-    }
-  }
-  const plan = planCi(String(paths).split(/\r?\n/u), {
+  const planOptions = {
     baseFingerprints,
     headFingerprints,
     mode: values.mode,
     evidencePlan,
-    linuxValidated,
-  });
+  };
+  const planPaths = String(paths).split(/\r?\n/u);
+  let plan = planCi(planPaths, planOptions);
+  if (values['reuse-same-sha-linux'] === 'true') {
+    let linuxValidated = false;
+    try {
+      if (plan.runLinux !== false) {
+        linuxValidated = await resolveSameShaLinuxValidation({
+          repository: values.repository || process.env.GITHUB_REPOSITORY,
+          sha: values.sha,
+          nodeVersion: values['node-version'] || process.env.NODE_VERSION,
+          downloadDir: values['download-dir'],
+          expectedPlan: plan,
+        });
+      }
+    } catch (error) {
+      console.error(`同 SHA Linux 验证不可复用，回退执行：${error.message}`);
+      linuxValidated = false;
+    }
+    if (linuxValidated) plan = planCi(planPaths, { ...planOptions, linuxValidated: true });
+  }
+  if (values['linux-manifest'] && plan.runLinux !== false) {
+    const manifest = linuxValidationManifest({
+      repository: process.env.GITHUB_REPOSITORY,
+      sha: process.env.CI_TESTED_SHA,
+      nodeVersion: process.env.NODE_VERSION,
+      runId: process.env.GITHUB_RUN_ID,
+      runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+      plan,
+    });
+    mkdirSync(dirname(resolve(values['linux-manifest'])), { recursive: true });
+    writeFileSync(
+      resolve(values['linux-manifest']),
+      JSON.stringify(manifest, null, 2) + '\n',
+    );
+  }
   const nodeTests = plan.tests.filter(path => !path.startsWith('renderer/'));
   const rendererTests = plan.tests.filter(path => path.startsWith('renderer/'));
   const stabilityByPlatform = formatStabilityTargets(plan.stabilityTargets);

@@ -275,16 +275,27 @@ jobs:
               --output qa-tmp/ci-evidence-plan.json
             evidence_args=(--evidence-plan qa-tmp/ci-evidence-plan.json)
           elif [[ "$EVENT_NAME" == "pull_request" ]]; then
-            linux_reuse_args=(--reuse-same-sha-linux true --repository "$REPOSITORY" --sha "$CI_TESTED_SHA")
+            linux_reuse_args=(--reuse-same-sha-linux true --repository "$REPOSITORY" --sha "$CI_TESTED_SHA" --node-version "$NODE_VERSION" --download-dir qa-tmp/ci-linux-reuse)
           fi
           if [[ -n "$base_rev" && -n "$head_rev" ]]; then
             node scripts/ci-plan.mjs changed.txt --base "$base_rev" --head "$head_rev" \
-              --mode "$execution" "${evidence_args[@]}" "${linux_reuse_args[@]}"
+              --mode "$execution" --linux-manifest qa-tmp/ci-linux-validation.json \
+              "${evidence_args[@]}" "${linux_reuse_args[@]}"
           else
-            node scripts/ci-plan.mjs changed.txt --mode "$execution" "${evidence_args[@]}" "${linux_reuse_args[@]}"
+            node scripts/ci-plan.mjs changed.txt --mode "$execution" \
+              --linux-manifest qa-tmp/ci-linux-validation.json \
+              "${evidence_args[@]}" "${linux_reuse_args[@]}"
           fi
           printf 'summary_job=%s\nmerge_gate=%s\n' "$summary_job" "$merge_gate" >> "$GITHUB_OUTPUT"
           cat changed.txt
+      - name: 保存 Linux 验证范围
+        if: steps.plan.outputs.run_linux == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-linux-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: qa-tmp/ci-linux-validation.json
 
   quick:
     needs: plan
