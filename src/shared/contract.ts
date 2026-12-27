@@ -2763,6 +2763,19 @@ export interface DesktopDriverInfo {
   };
 }
 
+export interface DesktopHostSigningInfo {
+  /** 签名模式：developer-id 为正式发行签名，adhoc 为本地临时签名，unknown 为无法探测。 */
+  mode: 'developer-id' | 'adhoc' | 'unknown';
+  /** 主应用签名 Identifier（如 com.creaone.workbench）。 */
+  appIdentifier: string | null;
+  /** helper 签名 Identifier（正式约定为 com.creaone.workbench.desktop-helper）。 */
+  helperIdentifier: string | null;
+  /** Apple Team Identifier；ad-hoc 或未设置时为 null。 */
+  teamId: string | null;
+  /** 是否具备跨版本覆盖升级保留系统授权的签名一致性基础。 */
+  stableAcrossUpdates: boolean;
+}
+
 export interface DesktopHostStatus {
   /** helper 是否随安装包提供并通过清单核验。 */
   available: boolean;
@@ -2778,6 +2791,8 @@ export interface DesktopHostStatus {
     screenRecording: boolean | null;
     inputObservation: boolean | null;
   };
+  /** 仅 macOS 提供的只读签名诊断信息；Windows / Linux 省略。 */
+  signing?: DesktopHostSigningInfo;
 }
 
 export type DesktopDriverEvent =
@@ -2851,6 +2866,12 @@ export interface DesktopPermissionRefreshResult {
   restarted: boolean;
   restartNeeded: boolean;
   restartBlockedReason: 'lease_active' | 'quarantined' | 'disabled' | 'host_unavailable' | null;
+  /** 需要重启的对象：helper 为原生辅助进程，app 为 CreaOne 主应用；无需重启时为 null。 */
+  restartTarget?: 'helper' | 'app' | null;
+  /** 本次权限探测结果：失败时不得沿用旧权限快照伪装为已授权。 */
+  probeStatus?: 'ok' | 'failed';
+  /** 探测失败原因（简短说明）。 */
+  probeError?: string | null;
 }
 
 /** 电脑操作设置页视图：能力开关、平台、驱动与系统权限状态、运行中的目标及视觉配置。 */

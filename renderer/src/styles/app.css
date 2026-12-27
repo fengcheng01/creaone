@@ -16316,7 +16316,7 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
 
 .orch-round-pill.tone-single.active { background: var(--text-muted); border-color: var(--text-muted); }
 
-/* 电脑操作设置卡片：沿用 IDEA 卡片的状态与说明样式，只补布局细节。 */
+/* 电脑操作设置卡片：沿用 IDEA 卡片的状态与说明样式，统一分组、设置行与窄窗排版。 */
 .computer-use-field {
   margin-top: 10px;
   max-width: 520px;
@@ -16326,7 +16326,10 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   margin-top: 6px;
 }
 
-.computer-use-vision {
+.computer-use-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   margin-top: 12px;
   padding: 12px;
   border: 1px solid var(--border-hairline);
@@ -16334,14 +16337,166 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
 }
 
-.computer-use-vision > label {
+.computer-use-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+.computer-use-section-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.computer-use-section-title strong {
+  font-size: var(--ui-font-control);
+  color: var(--text-primary);
+}
+
+.computer-use-section-desc {
+  font-size: var(--ui-font-detail);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.computer-use-vision .computer-use-field {
   margin-top: 0;
+  max-width: none;
+}
+
+.computer-use-collapsible {
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-panel) 72%, transparent);
+}
+
+.computer-use-collapsible > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.computer-use-collapsible > summary::-webkit-details-marker {
+  display: none;
+}
+
+.computer-use-collapsible > summary::after {
+  content: "⌄";
+  color: var(--text-muted);
+  transition: transform 140ms ease-out;
+  flex: none;
+}
+
+.computer-use-collapsible[open] > summary::after {
+  transform: rotate(180deg);
+}
+
+.computer-use-collapsible > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 9px;
+}
+
+.computer-use-collapsible > summary > span {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.computer-use-collapsible > summary strong {
+  font-size: var(--ui-font-control);
+  color: var(--text-primary);
+}
+
+.computer-use-collapsible > summary small {
+  font-size: var(--ui-font-detail);
+  color: var(--text-muted);
+}
+
+.computer-use-collapsible[open] > summary {
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.computer-use-toggle-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.computer-use-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 11px;
+}
+
+.computer-use-toggle-row + .computer-use-toggle-row {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.computer-use-toggle-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.computer-use-toggle-title {
+  font-size: var(--ui-font-control);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.computer-use-toggle-desc {
+  font-size: var(--ui-font-detail);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.computer-use-toggle-row > .u433-sw {
+  flex: none;
+  margin-top: 2px;
+}
+
+.computer-use-diagnostics {
+  margin-top: 12px;
+}
+
+.computer-use-diag-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  font-size: var(--ui-font-detail);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.computer-use-diag-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.computer-use-diag-tools {
+  overflow-wrap: anywhere;
 }
 
 .computer-use-setup-guide {
-  margin-top: 10px;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: 9px;
   border: 1px solid var(--border-hairline);
   background: color-mix(in srgb, var(--amber-soft) 72%, transparent);
 }
@@ -16362,11 +16517,14 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   color: var(--text-secondary);
 }
 
+.computer-use-signing-note {
+  color: var(--text-primary);
+}
+
 .computer-use-perm-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 12px;
 }
 
 .computer-use-perm-row {
@@ -16377,7 +16535,7 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   padding: 9px 11px;
   border-radius: 9px;
   border: 1px solid var(--border-hairline);
-  background: color-mix(in srgb, var(--bg-surface) 70%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 78%, transparent);
 }
 
 .computer-use-perm-main {
@@ -16418,6 +16576,12 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   color: var(--text-secondary);
 }
 
+.computer-use-perm-target {
+  font-size: var(--ui-font-xs);
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
 .computer-use-perm-side {
   display: flex;
   align-items: center;
@@ -16435,21 +16599,17 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   color: var(--green);
 }
 
-.computer-use-perm-status.is-denied {
+.computer-use-perm-status.is-denied,
+.computer-use-perm-status.is-needs_restart {
   color: var(--amber);
 }
 
-.computer-use-perm-status.is-unknown {
-  color: var(--text-muted);
+.computer-use-perm-status.is-failed {
+  color: var(--red, var(--amber));
 }
 
-.computer-use-perm-footnote {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 6px 12px;
-  font-size: var(--ui-font-xs);
-  line-height: 1.45;
+.computer-use-perm-status.is-checking,
+.computer-use-perm-status.is-unknown {
   color: var(--text-muted);
 }
 
@@ -16457,11 +16617,32 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  margin-top: 10px;
 }
 
 .computer-use-helper {
   color: var(--text-muted);
+}
+
+@media (max-width: 720px) {
+  .computer-use-section-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .computer-use-perm-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .computer-use-perm-side {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .computer-use-toggle-row {
+    gap: 10px;
+  }
 }
 
 .desktop-permission-banner {

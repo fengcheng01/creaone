@@ -2416,10 +2416,33 @@ export class DesktopControlManager {
   }
 
   /**
+   * 计算当前配置与会话实际需要的系统权限集合。
+   * 语义模式仅要求辅助功能，不强制要求屏幕录制和输入监控。
+   */
+  private requiredPermissionKeys(sessionId?: string): DesktopPermissionKey[] {
+    const keys = new Set<DesktopPermissionKey>(['accessibility']);
+    const config = this.config();
+    const needsVisionCapture = atLeast(config.stage, 'm3') && (
+      config.sessionImageProjection
+      || config.externalImageProjection
+      || Boolean(config.visionModel && config.visionServiceAllowed)
+    );
+    if (needsVisionCapture) keys.add('screenRecording');
+    const targets = sessionId
+      ? (this.contexts.has(sessionId) ? [this.contexts.get(sessionId)!] : [])
+      : [...this.contexts.values()];
+    for (const context of targets) {
+      if (context.missingPermission) keys.add(context.missingPermission);
+    }
+    return [...keys];
+  }
+
+  /**
    * 刷新系统权限并按需安全重启原生 helper：
    * - 不重启整个 CreaOne 应用；
    * - 未启用时不启动 helper；隔离或活跃租约期间禁止重启 helper；
-   * - 若先前被拦截的缺失权限已恢复，自动清除 blocking 状态并推送桌面状态更新。
+   * - 探测失败时清空旧权限快照并明确返回 probeStatus=failed，不伪装成已授权；
+   * - macOS 下仅对当前实际需要的权限判定是否提示重启（helper 或 CreaOne 主应用）。
    */
   async refreshPermissions(options: { restartHelper?: boolean; sessionId?: string } = {}): Promise<DesktopPermissionRefreshResult> {
     const unknown: DesktopHostStatus['permissions'] = { accessibility: null, screenRecording: null, inputObservation: null };
@@ -2430,6 +2453,9 @@ export class DesktopControlManager {
         restarted: false,
         restartNeeded: false,
         restartBlockedReason: 'disabled',
+        restartTarget: null,
+        probeStatus: 'ok',
+        probeError: null,
       };
     }
     if (!this.bridge) {
@@ -2439,6 +2465,9 @@ export class DesktopControlManager {
         restarted: false,
         restartNeeded: false,
         restartBlockedReason: 'host_unavailable',
+        restartTarget: null,
+        probeStatus: 'ok',
+        probeError: null,
       };
     }
     if (this.lock.quarantined) {
@@ -2448,6 +2477,9 @@ export class DesktopControlManager {
         restarted: false,
         restartNeeded: true,
         restartBlockedReason: 'quarantined',
+        restartTarget: 'helper',
+        probeStatus: 'ok',
+        probeError: null,
       };
     }
     const statusBefore = await this.bridge.status();
@@ -2458,6 +2490,9 @@ export class DesktopControlManager {
         restarted: false,
         restartNeeded: false,
         restartBlockedReason: 'host_unavailable',
+        restartTarget: null,
+        probeStatus: 'ok',
+        probeError: null,
       };
     }
     const wasRunning = this.helperRunning || statusBefore.running;
@@ -2471,13 +2506,29 @@ export class DesktopControlManager {
         restarted = true;
       }
     }
-    let permissions: DesktopHostStatus['permissions'] = this.lastPermissions ?? unknown;
+    let permissions: DesktopHostStatus['permissions'] = unknown;
+    let probeStatus: 'ok' | 'failed' = 'ok';
+    let probeError: string | null = null;
     try {
       await this.ensureDriver();
       permissions = wirePermissionsResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.permissions, {}));
       this.lastPermissions = permissions;
-    } catch {
-      // helper 启动或查询失败时保留未知/旧值，不把失败误判为已授权。
+    } catch (error) {
+      // 探测失败时清空旧权限快照，绝不把失败或过期缓存误报为已授权。
+      this.lastPermissions = null;
+      permissions = unknown;
+      probeStatus = 'failed';
+      probeError = error instanceof Error && error.message ? error.message : '无法探测系统权限';
+      return {
+        view: await this.view(),
+        permissions,
+        restarted,
+        restartNeeded: false,
+        restartBlockedReason,
+        restartTarget: null,
+        probeStatus,
+        probeError,
+      };
     }
     const targets = options.sessionId
       ? (this.contexts.has(options.sessionId) ? [this.contexts.get(options.sessionId)!] : [])
@@ -2491,16 +2542,33 @@ export class DesktopControlManager {
         }
       }
     }
-    const hasDenied = permissions.accessibility === false
-      || permissions.screenRecording === false
-      || permissions.inputObservation === false;
-    const restartNeeded = this.platform === 'darwin' && wasRunning && !restarted && hasDenied;
+    const requiredKeys = this.requiredPermissionKeys(options.sessionId);
+    const missingRequired = requiredKeys.filter(key => permissions[key] === false);
+    let restartNeeded = false;
+    let restartTarget: 'helper' | 'app' | null = null;
+    if (this.platform === 'darwin') {
+      if (restartBlockedReason === 'lease_active') {
+        restartNeeded = true;
+        restartTarget = 'helper';
+      } else if (missingRequired.length > 0) {
+        if (wasRunning && !restarted) {
+          restartNeeded = true;
+          restartTarget = 'helper';
+        } else if (restarted && missingRequired.includes('screenRecording')) {
+          restartNeeded = true;
+          restartTarget = 'app';
+        }
+      }
+    }
     return {
       view: await this.view(),
       permissions,
       restarted,
-      restartNeeded: restartNeeded || restartBlockedReason === 'lease_active',
+      restartNeeded,
       restartBlockedReason,
+      restartTarget,
+      probeStatus,
+      probeError,
     };
   }
 

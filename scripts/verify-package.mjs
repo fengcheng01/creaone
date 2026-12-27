@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { verifyMacPackageLayout } from './macos-package-verify.mjs';
+import { verifyMacCodeSignatures, verifyMacPackageLayout } from './macos-package-verify.mjs';
 
 const [resources] = process.argv.slice(2);
 if (!resources) throw new Error('请传入打包后的 Resources 目录');
@@ -64,6 +64,7 @@ if (process.platform === 'darwin' || process.platform === 'win32') {
 }
 if (process.platform === 'darwin') {
   const macos = verifyMacPackageLayout({ resources });
+  const signing = verifyMacCodeSignatures({ resources });
   const report = process.env.CREAONE_PACKAGE_VERIFY_REPORT?.trim();
   if (report) {
     mkdirSync(dirname(report), { recursive: true });
@@ -74,10 +75,13 @@ if (process.platform === 'darwin') {
       resources,
       status: 'passed',
       macos,
+      signing,
       checkedAt: new Date().toISOString(),
     }, null, 2) + '\n');
   }
   console.log(`macOS 包兼容性已校验：${macos.minimumSystemVersion}，${macos.expectedArch}`);
+  console.log(`macOS 签名已校验：mode=${signing.mode}，app=${signing.appIdentifier}，helper=${signing.helperIdentifier}` +
+    `${signing.teamId ? `，team=${signing.teamId}` : ''}，stableAcrossUpdates=${signing.stableAcrossUpdates}`);
 }
 
 // 直接从 app.asar 提取编译产物，验证正式包中的 updater.js 默认强验签且拒收无签名/篡改清单。

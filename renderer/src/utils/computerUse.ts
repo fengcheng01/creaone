@@ -1,13 +1,57 @@
 import type {
-  ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase, DesktopPermissionKey, DesktopPublicState,
+  ComputerUseConfig, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase, DesktopPermissionKey,
+  DesktopPublicState, UtilityModelCandidate,
 } from "../types/contract";
 
-/** 能力分阶段开放；阶段只决定哪些工具可注册，授权仍逐项由用户确认。 */
+/** 能力分阶段开放；常规设置页显示普通用户可理解的能力名称，M1/M2/M3 仅在高级诊断展示。 */
 export const COMPUTER_USE_STAGE_OPTIONS = [
-  { id: "m1", label: "M1 · 语义观察与操作", description: "观察、直读、状态断言、单步动作与人工接管" },
-  { id: "m2", label: "M2 · 差量与微批", description: "在 M1 之上开放差量观察与低风险微批" },
-  { id: "m3", label: "M3 · 按需视觉辅助（实验）", description: "实验功能：在 M2 之上开放按需截图、视觉定位与坐标键鼠，需单独授权图像去向" },
+  {
+    id: "m1",
+    technicalCode: "M1",
+    label: "基础窗口操作",
+    description: "查看已授权窗口中的界面元素并执行单步常规操作（默认推荐）",
+  },
+  {
+    id: "m2",
+    technicalCode: "M2",
+    label: "连续操作与翻页",
+    description: "支持增量感知界面变化、受控翻页读取与低风险连续操作",
+  },
+  {
+    id: "m3",
+    technicalCode: "M3",
+    label: "视觉辅助与坐标操作（实验）",
+    description: "实验功能：按需截图辅助定位界面控件与坐标键鼠操作，图像去向需单独授权",
+  },
 ] as const;
+
+export type ComputerUseVisionToggleKey =
+  | "sessionImageProjection"
+  | "externalImageProjection"
+  | "visionServiceAllowed";
+
+/** 高级视觉权限三项独立开关元数据：明确用途、图像去向与外部历史留存风险。 */
+export const COMPUTER_USE_VISION_TOGGLES: ReadonlyArray<{
+  key: ComputerUseVisionToggleKey;
+  title: string;
+  description: string;
+}> = [
+  {
+    key: "sessionImageProjection",
+    title: "会话模型读取截图",
+    description: "用途：在必要时向当前对话的内置模型临时提供目标窗口画面。图像去向：仅发送给当前会话模型服务，不写入本地磁盘。",
+  },
+  {
+    key: "externalImageProjection",
+    title: "外部 Agent 接收截图",
+    description: "用途：向外部 Agent 返回目标窗口画面。图像去向与风险：截图会交给外部 Agent 处理，可能被写入其自身对话历史或外部日志。",
+  },
+  {
+    key: "visionServiceAllowed",
+    title: "视觉定位模型服务接收截图",
+    description: "用途：将目标窗口画面交给所选视觉定位模型用于识别控件位置。图像去向：仅发送给上方选定的模型服务（本地或云端），不附带对话历史。",
+  },
+];
 
 export const COMPUTER_USE_PERMISSIONS: ReadonlyArray<{
   key: DesktopPermissionKey;
@@ -19,8 +63,22 @@ export const COMPUTER_USE_PERMISSIONS: ReadonlyArray<{
   { key: "inputObservation", label: "输入监控", purpose: "仅在真实键鼠模式下识别用户手动接管并立即让出控制权（语义模式不需要）" },
 ];
 
-export type DesktopPermissionStatus = "granted" | "denied" | "unknown";
+export type DesktopPermissionStatus =
+  | "checking"
+  | "granted"
+  | "denied"
+  | "needs_restart"
+  | "failed"
+  | "unknown";
 export type DesktopPermissionRequirement = "required" | "optional" | "on_demand";
+
+export interface DesktopPermissionProbeContext {
+  checking?: boolean;
+  failed?: boolean;
+  error?: string | null;
+  restartTarget?: "helper" | "app" | null;
+  returnedPane?: DesktopPermissionKey | null;
+}
 
 export interface DesktopPermissionRow {
   key: DesktopPermissionKey;
@@ -32,6 +90,8 @@ export interface DesktopPermissionRow {
   statusLabel: string;
   /** 仅 macOS 提供直达系统设置对应隐私页的操作按钮，Windows 不显示 macOS 专属权限向导。 */
   canOpenSystemSettings: boolean;
+  /** macOS 未授权时明确提示需要勾选的应用与辅助进程；Windows 为 null。 */
+  grantTargetHint: string | null;
 }
 
 /** 按权限键获取统一名称与用途说明，供设置页与对话区权限缺失引导共用。 */
@@ -44,15 +104,18 @@ export function desktopPermissionMeta(key: DesktopPermissionKey): {
 }
 
 export function permissionText(value: boolean | null | undefined) {
-  return value === true ? "已授权" : value === false ? "未授权" : "未知";
+  return value === true ? "已授权" : value === false ? "未授权" : "未检测";
 }
 
 export function permissionStatusOf(value: boolean | null | undefined): DesktopPermissionStatus {
   return value === true ? "granted" : value === false ? "denied" : "unknown";
 }
 
-/** 构造独立权限行模型：未知态绝不显示为已授权，语义模式不强制要求屏幕录制和输入监控。 */
-export function buildDesktopPermissionRows(view: ComputerUseView): DesktopPermissionRow[] {
+/** 构造独立权限行模型：区分检测中、已授权、未授权、需重启、检测失败与未检测，语义模式不强制要求屏幕录制和输入监控。 */
+export function buildDesktopPermissionRows(
+  view: ComputerUseView,
+  probe?: DesktopPermissionProbeContext,
+): DesktopPermissionRow[] {
   const isMac = view.platform === "darwin";
   const m3 = view.config.stage === "m3";
   const needsVisionCapture = m3 && (
@@ -82,7 +145,35 @@ export function buildDesktopPermissionRows(view: ComputerUseView): DesktopPermis
       requirementLabel = m3 ? "按需 · 真实键鼠模式" : "按需 · 语义模式不需要";
     }
     const raw = view.host?.permissions[item.key];
-    const status = permissionStatusOf(raw);
+    let status: DesktopPermissionStatus;
+    let statusLabel: string;
+    if (probe?.checking) {
+      status = "checking";
+      statusLabel = "检测中…";
+    } else if (probe?.failed) {
+      status = "failed";
+      statusLabel = "检测失败";
+    } else if (raw === true) {
+      status = "granted";
+      statusLabel = "已授权";
+    } else if (
+      raw === false
+      && isMac
+      && probe?.restartTarget
+      && (requirement === "required" || probe.returnedPane === item.key)
+    ) {
+      status = "needs_restart";
+      statusLabel = probe.restartTarget === "app" ? "需重启应用" : "需重启 helper";
+    } else if (raw === false) {
+      status = "denied";
+      statusLabel = "未授权";
+    } else {
+      status = "unknown";
+      statusLabel = "未检测";
+    }
+    const grantTargetHint = isMac && status !== "granted"
+      ? "请在系统设置中勾选 CreaOne（如列表中出现 creaone-desktop-helper 也请一并勾选）"
+      : null;
     return {
       key: item.key,
       label: item.label,
@@ -90,15 +181,19 @@ export function buildDesktopPermissionRows(view: ComputerUseView): DesktopPermis
       requirement,
       requirementLabel,
       status,
-      statusLabel: permissionText(raw),
+      statusLabel,
       canOpenSystemSettings: isMac,
+      grantTargetHint,
     };
   });
 }
 
-/** 返回当前配置下必需且尚未确认授权的权限行；未知态同样视作尚未通过。 */
-export function computerUseMissingRequiredPermissions(view: ComputerUseView): DesktopPermissionRow[] {
-  return buildDesktopPermissionRows(view).filter(row => row.requirement === "required" && row.status !== "granted");
+/** 返回当前配置下必需且尚未确认授权的权限行；未知/检测失败/需重启均视作尚未通过。 */
+export function computerUseMissingRequiredPermissions(
+  view: ComputerUseView,
+  probe?: DesktopPermissionProbeContext,
+): DesktopPermissionRow[] {
+  return buildDesktopPermissionRows(view, probe).filter(row => row.requirement === "required" && row.status !== "granted");
 }
 
 /** 设置卡片的一句话状态：隔离与不可用优先于「使用中」，避免把暂停的能力显示为正常。 */
@@ -106,20 +201,20 @@ export function computerUseAppearance(view: ComputerUseView): { label: string; t
   if (view.quarantined) {
     return {
       label: "已隔离", tone: "error",
-      detail: "上一次停止没有得到 helper 的确认，所有会话的电脑操作都已暂停。确认桌面状态后可解除隔离。",
+      detail: "上一次停止没有得到底层辅助进程的确认，所有会话的电脑操作都已暂停。确认桌面状态后可解除隔离。",
     };
   }
   if (!view.config.enabled) {
     return {
       label: "已关闭", tone: "muted",
-      detail: "关闭时不会启动 helper、不注册 desktop_* 工具，也不采集任何画面。",
+      detail: "关闭时不会启动底层辅助进程、不读取窗口内容，也不采集任何画面。",
     };
   }
   if (!view.host) {
-    return { label: "宿主未接入", tone: "warn", detail: "当前运行时没有桌面宿主，电脑操作工具不可用。" };
+    return { label: "宿主未接入", tone: "warn", detail: "当前运行时没有桌面宿主，电脑操作不可用。" };
   }
   if (!view.host.available) {
-    return { label: "不可用", tone: "error", detail: view.host.detail ?? "安装包内没有可用的电脑操作 helper。" };
+    return { label: "不可用", tone: "error", detail: view.host.detail ?? "安装包内没有可用的电脑操作组件。" };
   }
   if (view.lease) {
     return {
@@ -130,8 +225,8 @@ export function computerUseAppearance(view: ComputerUseView): { label: string; t
   return {
     label: "已开启", tone: "ok",
     detail: view.tools.length
-      ? `当前可注册 ${view.tools.length} 个工具；首次操作前会在对话中请你确认应用与窗口。`
-      : "当前阶段没有可注册的工具。",
+      ? "首次操作具体应用窗口前，都会在对话中请你确认应用、窗口与操作范围。"
+      : "当前能力阶段没有可用的操作能力。",
   };
 }
 
@@ -143,12 +238,29 @@ function phaseText(phase: DesktopActionPhase) {
   return labels[phase] ?? phase;
 }
 
-/** 视觉模型只用于定位建议；未选择或不可用时视觉工具不注册，不会换成别的模型。 */
-export function visionModelLabel(target: ComputerUseView["config"]["visionModel"], candidates: readonly unknown[] = []) {
-  if (!target) return "未选择（desktop_locate 不可用）";
-  const match = (candidates as Array<{ target?: { providerId: string; modelId: string }; providerName?: string }>).find(
-    item => item.target?.providerId === target.providerId && item.target?.modelId === target.modelId);
-  return `${match?.providerName ?? target.providerId} · ${target.modelId}`;
+/** 视觉模型选项统一为「模型名在前、厂商名在后」。 */
+export function formatVisionModelOption(candidate: UtilityModelCandidate): string {
+  return candidate.connectionName
+    ? `${candidate.target.modelId} · ${candidate.providerName}（${candidate.connectionName}）`
+    : `${candidate.target.modelId} · ${candidate.providerName}`;
+}
+
+/** 视觉模型只用于定位建议；统一为「模型名 · 厂商名」，未选择时明确说明视觉定位不可用。 */
+export function visionModelLabel(target: ComputerUseConfig["visionModel"], candidates: readonly unknown[] = []) {
+  if (!target) return "未选择（视觉定位不可用）";
+  const list = candidates as Array<{
+    target?: { providerId: string; modelId: string; connectionId?: string };
+    providerName?: string;
+    connectionName?: string;
+  }>;
+  const match = list.find(item =>
+    item.target?.providerId === target.providerId
+    && item.target?.modelId === target.modelId
+    && (target.connectionId ? item.target?.connectionId === target.connectionId : true));
+  const provider = match?.providerName ?? target.providerId;
+  return match?.connectionName
+    ? `${target.modelId} · ${provider}（${match.connectionName}）`
+    : `${target.modelId} · ${provider}`;
 }
 
 /** 自检结果的说明文字：只陈述走到了哪一步，不把未执行说成通过。 */

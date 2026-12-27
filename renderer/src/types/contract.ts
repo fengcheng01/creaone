@@ -4,7 +4,7 @@ export type {
 } from "../../../common/computer-use.ts";
 export type {
   ComputerUseConfig, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase,
-  DesktopPermissionRefreshResult, DesktopPublicState,
+  DesktopHostSigningInfo, DesktopPermissionRefreshResult, DesktopPublicState,
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";
 export type {

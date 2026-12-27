@@ -18,13 +18,58 @@ export const DESKTOP_HELPER = Object.freeze({
 });
 
 export const desktopHelperFileName = platform => platform === 'win32' ? 'creaone-desktop-helper.exe' : 'creaone-desktop-helper';
+/** macOS helper 独立且稳定的签名标识，避免 ad-hoc 默认按文件内容生成漂移标识。 */
+export const DESKTOP_HELPER_BUNDLE_IDENTIFIER = 'com.creaone.workbench.desktop-helper';
+
+function parseTeamIdFromIdentity(identity) {
+  const match = /\(([A-Z0-9]{10})\)\s*$/u.exec(String(identity ?? '').trim());
+  return match ? match[1] : null;
+}
+
+/**
+ * 解析 macOS helper 签名配置：
+ * - 显式提供 CREAONE_MAC_CODESIGN_IDENTITY（或 CSC_NAME，且不为 "-"）时启用 Developer ID 签名与 Hardened Runtime；
+ * - 未提供发行证书时保持 ad-hoc 签名，但始终固定稳定 identifier。
+ */
+export function resolveMacosSigningConfig(env = process.env) {
+  const rawIdentity = (env.CREAONE_MAC_CODESIGN_IDENTITY ?? env.CSC_NAME ?? '').trim();
+  const identity = rawIdentity && rawIdentity !== '-' ? rawIdentity : '';
+  if (identity) {
+    return {
+      mode: 'developer-id',
+      identity,
+      identifier: DESKTOP_HELPER_BUNDLE_IDENTIFIER,
+      teamId: env.CREAONE_MAC_TEAM_ID?.trim() || parseTeamIdFromIdentity(identity),
+      hardenedRuntime: true,
+      timestamp: true,
+    };
+  }
+  return {
+    mode: 'adhoc',
+    identity: '-',
+    identifier: DESKTOP_HELPER_BUNDLE_IDENTIFIER,
+    teamId: null,
+    hardenedRuntime: false,
+    timestamp: false,
+  };
+}
 
 export function macosHelperCompilerArgs(sources, output, arch, minimumSystemVersion = compatibility.macOS.minimumSystemVersion) {
   return ['-O', '-target', `${arch}-apple-macos${minimumSystemVersion}`, '-o', output, ...sources];
 }
 
-export function macosHelperSignArgs(output) {
-  return ['--force', '--sign', '-', output];
+export function macosHelperSignArgs(output, signing = resolveMacosSigningConfig({})) {
+  if (signing.mode === 'developer-id') {
+    return [
+      '--force',
+      '--identifier', signing.identifier,
+      '--options', 'runtime',
+      '--timestamp',
+      '--sign', signing.identity,
+      output,
+    ];
+  }
+  return ['--force', '--identifier', signing.identifier, '--sign', '-', output];
 }
 
 export function windowsHelperBuildArgs(target) {
@@ -96,14 +141,27 @@ export function buildDesktopHelper({
     const file = desktopHelperFileName(platform);
     const binary = join(directory, file);
     let toolchain;
+    let signingMeta = {};
     if (platform === 'darwin') {
       toolchain = 'swiftc ' + toolVersion('xcrun', ['swiftc', '--version']);
+      const signing = resolveMacosSigningConfig(process.env);
       const sources = readdirSync(macSources).filter(name => name.endsWith('.swift'))
         .sort().map(name => join(macSources, name));
       execFileSync('xcrun', ['swiftc', ...macosHelperCompilerArgs(sources, binary, arch === 'arm64' ? 'arm64' : 'x86_64')],
         { stdio: 'inherit' });
       chmodSync(binary, 0o755);
-      execFileSync('codesign', macosHelperSignArgs(binary), { stdio: 'inherit' });
+      // 必须在写出 manifest.json 之前完成签名，保证 SHA256 摘要覆盖最终签名后的 Mach-O。
+      execFileSync('codesign', macosHelperSignArgs(binary, signing), { stdio: 'inherit' });
+      signingMeta = {
+        signingMode: signing.mode,
+        signingIdentifier: signing.identifier,
+        signingTeamId: signing.teamId,
+      };
+      if (signing.mode === 'adhoc') {
+        log(`提示：未配置 CREAONE_MAC_CODESIGN_IDENTITY/CSC_NAME，helper 使用 ad-hoc 签名（identifier=${signing.identifier}）；覆盖升级后 macOS 可能无法继承旧授权。`);
+      } else {
+        log(`电脑操作 helper 使用正式签名：mode=${signing.mode} identifier=${signing.identifier}${signing.teamId ? ` team=${signing.teamId}` : ''}`);
+      }
     } else {
       toolchain = 'cargo ' + toolVersion('cargo', ['--version']);
       execFileSync('cargo', windowsHelperBuildArgs(DESKTOP_HELPER.windowsTarget), { cwd: windowsCrate, stdio: 'inherit' });
@@ -112,7 +170,7 @@ export function buildDesktopHelper({
     const size = statSync(binary).size;
     if (size <= 0) throw new Error('编译器没有生成可执行文件');
     const manifest = writeDesktopHelperManifest({ directory, file, platform, arch });
-    const status = { platform, arch, status: 'built', toolchain, sha256: manifest.sha256, bytes: size };
+    const status = { platform, arch, status: 'built', toolchain, sha256: manifest.sha256, bytes: size, ...signingMeta };
     writeStatus(outputDir, status);
     log(`电脑操作 helper 已构建：${label} ${manifest.version}（协议 ${manifest.protocolVersion}，${size} 字节）`);
     return status;

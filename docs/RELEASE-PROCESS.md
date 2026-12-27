@@ -98,6 +98,13 @@ npm run verify:computer-use-assets -- --resources "<候选包的 Resources 目�
 
 构建步骤是否改为严格模式（`CREAONE_REQUIRE_DESKTOP_HELPER=1`，需要改候选工作流的构建步骤）仍是治理决策，见 `docs/COMPUTER-USE.md`；现有工作流没有为此新增步骤。
 
+#### macOS helper 标识与稳定 Developer ID 签名路径
+
+- macOS helper 使用独立且稳定的签名标识 `com.creaone.workbench.desktop-helper`（主应用为 `com.creaone.workbench`），构建时严格保持「`swiftc` 编译 → `chmod` → `codesign` 签名 → 写出 `manifest.json` SHA256 摘要」顺序，且 `electron-builder.yml` 通过 `mac.signIgnore` 跳过对 helper 的二次签名，避免修改 Mach-O 破坏清单摘要。
+- 如需构建具备跨版本覆盖升级保留系统授权能力的正式签名包，请使用 `scripts/package-macos.mjs` 并显式提供 `CREAONE_MAC_CODESIGN_IDENTITY`（或 `CSC_LINK` + `CSC_KEY_PASSWORD`），同时构建 helper 与主应用；若已配置公证凭据（`APPLE_ID`/`APPLE_APP_SPECIFIC_PASSWORD`/`APPLE_TEAM_ID`、`APPLE_API_KEY`/`APPLE_API_KEY_ID`/`APPLE_API_ISSUER` 或 `APPLE_KEYCHAIN_PROFILE`），将自动开启 `notarize`。
+- `scripts/verify-package.mjs` 会调用 `verifyMacCodeSignatures` 校验主应用与 helper 的 `Identifier`、签名模式与 `TeamIdentifier` 一致性（设置 `CREAONE_REQUIRE_MAC_DEVELOPER_ID=1` 可在正式发行门禁中强制拒绝 ad-hoc 包）。
+- 当前仓库默认 CI 与无证书构建环境未配置正式 Apple Developer ID Application 证书与公证凭据，因此默认产物仍采用 ad-hoc 签名（`CSC_IDENTITY_AUTO_DISCOVERY=false`，不自动拾取本机开发证书）。**ad-hoc 安装包不承诺跨版本覆盖升级后永久保留 macOS 系统授权**；若用户在升级后遇到授权失效，需在「系统设置 → 隐私与安全性」重新确认或先移除旧条目再重新添加。
+
 同一 SHA 已有成功、未过期的候选 artifact 时，自动发布直接复用它。候选期中途失败后只能重跑失败/未完成作业；成功的平台构建、安装验收和签名输入会由 GitHub attempt 复用。新 SHA 必须重新构建，不能混用旧包。
 
 ## 正式发布

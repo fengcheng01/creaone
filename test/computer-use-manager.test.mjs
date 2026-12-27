@@ -1143,19 +1143,29 @@ test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授�
   assert.equal(blocked.blockingReason, 'permission_missing');
   assert.match(rig.manager.promptGuidance(rig.session.id), /缺少系统「辅助功能」权限/u);
 
-  // 模拟用户在系统设置中授予辅助功能并安全重启 helper 刷新，无需重启整个应用。
+  // 语义模式下辅助功能已授权时，屏幕录制与输入监控未授权不应误报需要重启 helper。
   const rigOk = await createDesktopRig(t, {
     manager: { platform: 'darwin' },
     bridge: { permissions: { accessibility: true, screenRecording: false, inputObservation: false } },
   });
   const refreshed = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
   assert.equal(refreshed.permissions.accessibility, true);
+  assert.equal(refreshed.probeStatus, 'ok');
   assert.equal(refreshed.restartNeeded, false);
+  assert.equal(refreshed.restartTarget, null);
   const afterSecond = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
-  assert.equal(afterSecond.restartNeeded, true, 'macOS 下 helper 运行中且存在未授权项时提示可安全重启 helper');
-  const restarted = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
-  assert.equal(restarted.restarted, true);
-  assert.equal(restarted.restartNeeded, false);
+  assert.equal(afterSecond.restartNeeded, false, '语义模式下辅助功能已授权时不应因可选权限误报需重启');
+
+  // M3 开启会话视觉投影后，屏幕录制变为必需权限；patchConfig 收紧阶段会先停 helper，因此重新启动后再测一次。
+  await rigOk.manager.patchConfig({ stage: 'm3', sessionImageProjection: true });
+  await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
+  const m3Running = await rigOk.manager.refreshPermissions({ restartHelper: false, sessionId: rigOk.session.id });
+  assert.equal(m3Running.restartNeeded, true);
+  assert.equal(m3Running.restartTarget, 'helper');
+  const m3Restarted = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
+  assert.equal(m3Restarted.restarted, true);
+  assert.equal(m3Restarted.restartNeeded, true);
+  assert.equal(m3Restarted.restartTarget, 'app');
 
   // 活跃租约期间禁止重启 helper，避免中断正在进行的窗口操作。
   const activeScope = userScope(rigOk.session.id);
@@ -1163,6 +1173,27 @@ test('refreshPermissions：活跃租约期间拒绝重启 helper，空闲且授�
   const duringLease = await rigOk.manager.refreshPermissions({ restartHelper: true, sessionId: rigOk.session.id });
   assert.equal(duringLease.restarted, false);
   assert.equal(duringLease.restartBlockedReason, 'lease_active');
+});
+
+test('refreshPermissions：探测失败时返回 probeStatus=failed 并清空旧权限快照', { timeout: 20000 }, async t => {
+  const rig = await createDesktopRig(t, {
+    manager: { platform: 'darwin' },
+    bridge: { permissions: { accessibility: true, screenRecording: true, inputObservation: true } },
+  });
+  const ok = await rig.manager.refreshPermissions({ restartHelper: false, sessionId: rig.session.id });
+  assert.equal(ok.probeStatus, 'ok');
+  assert.equal(ok.permissions.accessibility, true);
+
+  rig.bridge.request = async (method, params, opts) => {
+    if (method === 'permissions/get') throw new Error('模拟权限查询超时');
+    return await Object.getPrototypeOf(rig.bridge).request.call(rig.bridge, method, params, opts);
+  };
+  const failed = await rig.manager.refreshPermissions({ restartHelper: false, sessionId: rig.session.id });
+  assert.equal(failed.probeStatus, 'failed');
+  assert.match(failed.probeError ?? '', /模拟权限查询超时/u);
+  assert.deepEqual(failed.permissions, { accessibility: null, screenRecording: null, inputObservation: null });
+  assert.equal(failed.restartNeeded, false);
+  assert.equal(failed.restartTarget, null);
 });
 
 test('refreshPermissions：Windows 与 Linux 不套用 macOS helper 重启提示，显式重启仍可用', { timeout: 20000 }, async t => {

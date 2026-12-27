@@ -9,9 +9,14 @@ import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../c
 import { locateDesktopHelper } from '../src/integrations/computer-use/helper-assets.ts';
 import { planCi } from '../scripts/ci-plan.mjs';
 import {
-  DESKTOP_HELPER, buildDesktopHelper, desktopHelperFileName, macosHelperCompilerArgs, macosHelperSignArgs, windowsHelperBuildArgs,
+  DESKTOP_HELPER, DESKTOP_HELPER_BUNDLE_IDENTIFIER, buildDesktopHelper, desktopHelperFileName,
+  macosHelperCompilerArgs, macosHelperSignArgs, resolveMacosSigningConfig, windowsHelperBuildArgs,
   writeDesktopHelperManifest,
 } from '../scripts/build-desktop-helper.mjs';
+import {
+  MACOS_APP_BUNDLE_IDENTIFIER, MACOS_DESKTOP_HELPER_IDENTIFIER, parseCodesignDetails, verifyMacCodeSignatures,
+} from '../scripts/macos-package-verify.mjs';
+import { resolveMacosPackageConfig } from '../scripts/package-macos.mjs';
 
 const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
 
@@ -73,17 +78,87 @@ test('清单记录版本、协议、平台、架构与可执行文件摘要，�
   assert.equal(desktopHelperFileName('win32'), 'creaone-desktop-helper.exe');
 });
 
-test('编译参数固定目标平台、最低系统版本与锁定的依赖', () => {
+test('编译参数固定目标平台、最低系统版本、稳定签名标识与锁定的依赖', () => {
   const mac = macosHelperCompilerArgs(['/a/Sources/main.swift'], '/out/helper', 'arm64', '15.0');
   assert.deepEqual(mac, ['-O', '-target', 'arm64-apple-macos15.0', '-o', '/out/helper', '/a/Sources/main.swift']);
-  assert.deepEqual(macosHelperSignArgs('/out/helper'), ['--force', '--sign', '-', '/out/helper']);
+  assert.deepEqual(macosHelperSignArgs('/out/helper'), [
+    '--force', '--identifier', DESKTOP_HELPER_BUNDLE_IDENTIFIER, '--sign', '-', '/out/helper',
+  ]);
+  const devSigning = resolveMacosSigningConfig({
+    CREAONE_MAC_CODESIGN_IDENTITY: 'Developer ID Application: Example Inc (ABCDE12345)',
+  });
+  assert.equal(devSigning.mode, 'developer-id');
+  assert.equal(devSigning.teamId, 'ABCDE12345');
+  assert.deepEqual(macosHelperSignArgs('/out/helper', devSigning), [
+    '--force', '--identifier', DESKTOP_HELPER_BUNDLE_IDENTIFIER, '--options', 'runtime', '--timestamp',
+    '--sign', 'Developer ID Application: Example Inc (ABCDE12345)', '/out/helper',
+  ]);
   assert.deepEqual(windowsHelperBuildArgs('x86_64-pc-windows-msvc'),
     ['build', '--release', '--locked', '--target', 'x86_64-pc-windows-msvc']);
 });
 
+test('macOS 打包签名配置与 verifyMacCodeSignatures 校验主应用与 helper 一致性', () => {
+  const adhocPkg = resolveMacosPackageConfig({}, []);
+  assert.equal(adhocPkg.mode, 'adhoc');
+  assert.equal(adhocPkg.env.CSC_IDENTITY_AUTO_DISCOVERY, 'false');
+  assert.ok(adhocPkg.builderArgs.includes('-c.mac.identity=-'));
+
+  const devPkg = resolveMacosPackageConfig({
+    CREAONE_MAC_CODESIGN_IDENTITY: 'Developer ID Application: Example Inc (ABCDE12345)',
+    APPLE_KEYCHAIN_PROFILE: 'creaone-notary',
+  }, []);
+  assert.equal(devPkg.mode, 'developer-id');
+  assert.equal(devPkg.notarize, true);
+  assert.ok(devPkg.builderArgs.includes('-c.mac.hardenedRuntime=true'));
+  assert.ok(devPkg.builderArgs.includes('-c.mac.identity=Developer ID Application: Example Inc (ABCDE12345)'));
+
+  const parsedDev = parseCodesignDetails([
+    'Executable=/Applications/CreaOne.app/Contents/MacOS/CreaOne',
+    `Identifier=${MACOS_APP_BUNDLE_IDENTIFIER}`,
+    'Authority=Developer ID Application: Example Inc (ABCDE12345)',
+    'TeamIdentifier=ABCDE12345',
+  ].join('\n'));
+  assert.equal(parsedDev.mode, 'developer-id');
+  assert.equal(parsedDev.teamId, 'ABCDE12345');
+
+  const okDev = verifyMacCodeSignatures({
+    resources: '/tmp/CreaOne.app/Contents/Resources',
+    requireDeveloperId: true,
+    plistRun: () => MACOS_APP_BUNDLE_IDENTIFIER,
+    run: (_file, args) => args[1].endsWith('creaone-desktop-helper')
+      ? `Identifier=${MACOS_DESKTOP_HELPER_IDENTIFIER}\nAuthority=Developer ID Application: Example Inc (ABCDE12345)\nTeamIdentifier=ABCDE12345`
+      : `Identifier=${MACOS_APP_BUNDLE_IDENTIFIER}\nAuthority=Developer ID Application: Example Inc (ABCDE12345)\nTeamIdentifier=ABCDE12345`,
+  });
+  assert.equal(okDev.stableAcrossUpdates, true);
+
+  assert.throws(() => verifyMacCodeSignatures({
+    resources: '/tmp/CreaOne.app/Contents/Resources',
+    plistRun: () => MACOS_APP_BUNDLE_IDENTIFIER,
+    run: (_file, args) => args[1].endsWith('creaone-desktop-helper')
+      ? 'Identifier=creaone-desktop-helper-random\nSignature=adhoc\nTeamIdentifier=not set'
+      : `Identifier=${MACOS_APP_BUNDLE_IDENTIFIER}\nSignature=adhoc\nTeamIdentifier=not set`,
+  }), /helper 签名 Identifier/u);
+
+  assert.throws(() => verifyMacCodeSignatures({
+    resources: '/tmp/CreaOne.app/Contents/Resources',
+    plistRun: () => MACOS_APP_BUNDLE_IDENTIFIER,
+    run: (_file, args) => args[1].endsWith('creaone-desktop-helper')
+      ? `Identifier=${MACOS_DESKTOP_HELPER_IDENTIFIER}\nSignature=adhoc\nTeamIdentifier=not set`
+      : `Identifier=${MACOS_APP_BUNDLE_IDENTIFIER}\nAuthority=Developer ID Application: Example Inc (ABCDE12345)\nTeamIdentifier=ABCDE12345`,
+  }), /签名模式不一致/u);
+
+  assert.throws(() => verifyMacCodeSignatures({
+    resources: '/tmp/CreaOne.app/Contents/Resources',
+    plistRun: () => MACOS_APP_BUNDLE_IDENTIFIER,
+    run: (_file, args) => args[1].endsWith('creaone-desktop-helper')
+      ? `Identifier=${MACOS_DESKTOP_HELPER_IDENTIFIER}\nAuthority=Developer ID Application: Other (ZZZZZ99999)\nTeamIdentifier=ZZZZZ99999`
+      : `Identifier=${MACOS_APP_BUNDLE_IDENTIFIER}\nAuthority=Developer ID Application: Example Inc (ABCDE12345)\nTeamIdentifier=ABCDE12345`,
+  }), /TeamIdentifier 不一致/u);
+});
+
 test('macOS helper 在写清单前完成签名，避免候选包摘要与最终可执行文件不一致', () => {
   const script = read('scripts/build-desktop-helper.mjs');
-  const sign = script.indexOf('execFileSync(\'codesign\', macosHelperSignArgs(binary)');
+  const sign = script.indexOf('execFileSync(\'codesign\', macosHelperSignArgs(binary, signing)');
   const manifest = script.indexOf('const manifest = writeDesktopHelperManifest({ directory, file, platform, arch })');
   assert.ok(sign >= 0 && manifest > sign);
 });

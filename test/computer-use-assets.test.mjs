@@ -135,6 +135,9 @@ test('宿主桥经真实子进程完成握手、请求与权限回读，停止�
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(events.find(event => event.type === 'driver_stopped')?.reason, 'shutdown');
-  assert.equal((await desktop.status()).running, false);
+  const stoppedStatus = await desktop.status();
+  assert.equal(stoppedStatus.running, false);
+  assert.deepEqual(stoppedStatus.permissions, { accessibility: null, screenRecording: null, inputObservation: null },
+    'helper 停止后必须清空旧权限快照，避免 UI 展示陈旧状态');
   assert.ok(desktop.recentLog().some(line => line.includes('released held input')), 'helper 的诊断输出进入最近日志');
 });
