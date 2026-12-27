@@ -161,6 +161,8 @@ export type BotRoundtableWriteOp =
     hostBotId?: string;
     disputeDigest?: string[];
     finishRound?: boolean;
+    /** 为 false 时仅更新目标轮次自身，不改写圆桌当前状态；此外仓库层强制限制旧轮次不得改写最新轮的圆桌状态。 */
+    updateRoundtableStatus?: boolean;
     cancelStatuses?: RoundtableTurnStatus[];
     cancelReason?: string;
   }
@@ -1033,10 +1035,20 @@ export class BotRoundtableRepository {
             op.roundId, op.expectedRoundRevision,
           );
           if (Number(res.changes) === 0) return { transitioned: false, round: this.round(op.roundId) };
-          this.store.run(
-            'UPDATE bot_roundtables SET status=?, host_bot_id=?, revision=revision+1, updated_at=? WHERE id=?',
-            op.roundtableStatus, op.hostBotId ?? round.hostBotId, timestamp, op.roundtableId,
+          // 硬不变量：只有最新一轮才允许改写圆桌当前状态；旧轮（如滞后完成的旧追问）只能更新自身记录。
+          const latestRound = this.store.get<{ id: string }>(
+            'SELECT id FROM bot_roundtable_rounds WHERE roundtable_id=? ORDER BY round_index DESC LIMIT 1',
+            op.roundtableId,
           );
+          const isLatestRound = !latestRound || latestRound.id === op.roundId;
+          if (op.updateRoundtableStatus !== false && isLatestRound) {
+            this.store.run(
+              'UPDATE bot_roundtables SET status=?, host_bot_id=?, revision=revision+1, updated_at=? WHERE id=?',
+              op.roundtableStatus, op.hostBotId ?? round.hostBotId, timestamp, op.roundtableId,
+            );
+          } else {
+            this.store.run('UPDATE bot_roundtables SET updated_at=? WHERE id=?', timestamp, op.roundtableId);
+          }
           return { transitioned: true, round: this.round(op.roundId) };
         });
 
@@ -1044,6 +1056,13 @@ export class BotRoundtableRepository {
         return this.store.transaction(() => {
           const round = this.round(op.roundId);
           if (round.revision !== op.expectedRoundRevision) {
+            return { saved: false, artifact: null };
+          }
+          const latestRound = this.store.get<{ id: string }>(
+            'SELECT id FROM bot_roundtable_rounds WHERE roundtable_id=? ORDER BY round_index DESC LIMIT 1',
+            op.roundtableId,
+          );
+          if (latestRound && latestRound.id !== op.roundId) {
             return { saved: false, artifact: null };
           }
           const timestamp = now();

@@ -1465,7 +1465,12 @@ export class BotRoundtableService {
         modelId = selection.id;
         harnessId = 'creaone-native';
         let reservation: BotBudgetReservation | undefined;
-        reservation = this.budget.reserve(bot.id, { consultationId: `rt-${exec.turnId}` });
+        // 与 noteTaskUsage 共用 (sessionId, turnId) 键，保证在途预占与持久化用量去重、绝不重复计数。
+        reservation = this.budget.reserve(bot.id, {
+          sessionId: member.memberSessionId,
+          turnId: exec.turnId,
+        });
+        let invokedLightModel = false;
         try {
           const identity = buildBotIdentityContext(this.store, detail.workspaceId, bot.id, 'read_only');
           const memory = buildMemoryContext(this.store, detail.workspaceId, bot.id, this.writer);
@@ -1482,6 +1487,7 @@ export class BotRoundtableService {
             let collected = '';
             let streamError: unknown = null;
             try {
+              invokedLightModel = true;
               const streamed = streamText({
                 model: connectedModel,
                 maxOutputTokens: LIGHT_CONSULT_MAX_OUTPUT_TOKENS,
@@ -1511,6 +1517,7 @@ export class BotRoundtableService {
               ].join(' ');
               // 仅在测试 mock 未实现 doStream 且尚未产出任何文本时回退 generateText。
               if (!collected && !combinedSignal.aborted && /not implemented|doStream/iu.test(errMsg)) {
+                invokedLightModel = false;
                 fallbackToGenerate = true;
               } else {
                 throw streamErr;
@@ -1518,6 +1525,7 @@ export class BotRoundtableService {
             }
           }
           if (fallbackToGenerate) {
+            invokedLightModel = true;
             const result = await generateText({
               model: connectedModel,
               maxOutputTokens: LIGHT_CONSULT_MAX_OUTPUT_TOKENS,
@@ -1532,6 +1540,21 @@ export class BotRoundtableService {
             outputTokens = typeof result.usage?.outputTokens === 'number' ? result.usage.outputTokens : null;
           }
         } finally {
+          // 在释放预占前将轻量咨询实际用量持久化到统一日预算（bot_usage_turns），消除漏记与并发窗口。
+          if (invokedLightModel) {
+            await this.budget.noteTaskUsage({
+              botId: bot.id,
+              sessionId: member.memberSessionId,
+              turnId: exec.turnId,
+              revision: 1,
+              usage: {
+                calls: 1,
+                inputTokens: inputTokens ?? 0,
+                outputTokens: outputTokens ?? 0,
+                elapsedMs: Math.max(1, Math.round(performance.now() - startedPerf)),
+              },
+            });
+          }
           this.budget.release(reservation);
         }
       } else {
@@ -1696,13 +1719,15 @@ export class BotRoundtableService {
       if (turn.stage === 'mention') {
         const latestRound = this.repository.round(exec.roundId);
         if (latestRound.revision === launchRoundRevision) {
+          const currentTable = this.repository.get(exec.roundtableId);
           await this.write({
             type: 'rtTransitionRound',
             roundtableId: exec.roundtableId,
             roundId: exec.roundId,
             expectedRoundRevision: latestRound.revision,
             roundStage: 'completed',
-            roundtableStatus: detail.status === 'idle' ? 'completed' : detail.status,
+            roundtableStatus: currentTable.status === 'idle' ? 'completed' : currentTable.status,
+            updateRoundtableStatus: currentTable.status === 'idle',
             finishRound: true,
           });
         }
@@ -1753,13 +1778,15 @@ export class BotRoundtableService {
       if (turn.stage === 'mention') {
         const latestRound = this.repository.round(exec.roundId);
         if (latestRound.revision === launchRoundRevision) {
+          const currentTable = this.repository.get(exec.roundtableId);
           await this.write({
             type: 'rtTransitionRound',
             roundtableId: exec.roundtableId,
             roundId: exec.roundId,
             expectedRoundRevision: latestRound.revision,
             roundStage: isCancelled ? 'stopped' : 'failed',
-            roundtableStatus: detail.status === 'idle' ? 'failed' : detail.status,
+            roundtableStatus: currentTable.status === 'idle' ? 'failed' : currentTable.status,
+            updateRoundtableStatus: currentTable.status === 'idle',
             finishRound: true,
           });
         }

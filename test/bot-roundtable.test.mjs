@@ -847,3 +847,151 @@ test('P2-4：圆桌成员逐字流式输出通过 roundtable_turn_delta 实时�
   assert.ok(lightEnv.deltas.some(d => !d.done && d.content?.includes('轻量流式片段A')), '轻量模式应实时发出逐字流式片段');
   assert.ok(lightEnv.deltas.some(d => d.done && d.content?.includes('轻量流式片段B')), '轻量模式应在结束时发送完整流式收口');
 });
+
+test('复审 P1-1：轻量咨询实际用量持久化并纳入 Bot 统一日预算，每日限额 1 次立即生效且不重复计数', async t => {
+  const makeStreamModel = () => new MockLanguageModelV3({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: 'text-start', id: 's1' },
+          { type: 'text-delta', id: 's1', delta: '## 核心方案摘要\n轻量流式分析' },
+          { type: 'text-end', id: 's1' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage: {
+              inputTokens: { total: 60, noCache: 60, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 30, text: 30, reasoning: 0 },
+            },
+          },
+        ],
+      }),
+    }),
+  });
+
+  const { workspace, budget, projectControl, roundtable } = setupRoundtableEnv(t, {
+    useWriter: true,
+    lightModel: makeStreamModel(),
+  });
+
+  // 场景 A：Bot 每日调用上限 1 次，轻量模式完成 1 次提案后必须持久化用量，阻止该 Bot 继续参与定稿
+  const limitedBot = await projectControl.createBot({
+    kind: 'project', name: '限额主持', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+    dailyCallBudget: 1,
+  });
+  const peerBot = await projectControl.createBot({
+    kind: 'project', name: '成员乙', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+    dailyCallBudget: 5,
+  });
+
+  const rt1 = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '轻量日预算限额 1 次验证',
+    mode: 'light',
+    plannedRounds: 1,
+    memberBotIds: [limitedBot.id, peerBot.id],
+    hostBotId: limitedBot.id,
+  });
+  await roundtable.sendMessage(rt1.id, { content: '测试每日限额 1 次' });
+  const done1 = await roundtable.waitIdle(rt1.id, 10_000);
+  assert.equal(done1.status, 'budget_exhausted', '主持 Bot 每日限额 1 次已由提案用完，进入定稿必须被日预算阻断');
+  assert.equal(done1.artifacts.length, 0, '日预算超限时绝不伪称定稿成功');
+
+  const limitedUsage = budget.usage(limitedBot.id);
+  assert.equal(limitedUsage.calls, 1, '轻量咨询必须记入 Bot 每日调用次数（应为 1 次）');
+  assert.equal(limitedUsage.inputTokens + limitedUsage.outputTokens, 90, '轻量咨询必须记入精确 Token（60+30=90）');
+  assert.equal(limitedUsage.exceeded, true, '达到每日 1 次上限后 exceeded 必须为 true');
+
+  // 场景 B：限额充足时，2 次流式调用共 180 Token 必须精确累计为 2 次、180 Token（无漏记也无重复计数）
+  const rt2 = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '轻量日预算累加去重验证',
+    mode: 'light',
+    plannedRounds: 1,
+    memberBotIds: [peerBot.id, limitedBot.id],
+    hostBotId: peerBot.id,
+  });
+  // 让 peerBot 再跑 1 次提案 + 1 次定稿（此前在 rt1 已跑 1 次，此处用定向追问验证精确增量 1 次 -> 共 2 次 180 tok）
+  await roundtable.sendMessage(rt2.id, { content: '向成员乙发起一次轻量追问', targetBotId: peerBot.id });
+  await roundtable.waitIdle(rt2.id, 10_000);
+  const peerUsage = budget.usage(peerBot.id);
+  assert.equal(peerUsage.calls, 2, '成员乙 2 次轻量流式调用应精确统计为 2 次');
+  assert.equal(peerUsage.inputTokens + peerUsage.outputTokens, 180, '成员乙 2 次流式调用应精确统计为 180 Token，不重复计数');
+});
+
+test('复审 P1-2：旧定向追问尚在运行时发起新讨论，旧追问完成后绝不得覆盖新讨论状态并阻断定稿', async t => {
+  let markMentionStarted;
+  const mentionStarted = new Promise(resolve => { markMentionStarted = resolve; });
+  let releaseMention;
+  const allowMentionFinish = new Promise(resolve => { releaseMention = resolve; });
+
+  const { workspace, projectControl, roundtable } = setupRoundtableEnv(t, {
+    useWriter: true,
+    codex: {
+      handler: async (request, callbacks) => {
+        if (request.input.content.includes('慢速旧追问')) {
+          markMentionStarted();
+          await allowMentionFinish;
+          callbacks.emit('text_delta', { delta: '## 核心方案摘要\n旧追问延迟完成回复' });
+          callbacks.usage?.({ inputTokens: 80, outputTokens: 40 });
+          return { externalSessionId: request.externalSessionId || 'codex-old-mention' };
+        }
+        callbacks.emit('text_delta', { delta: '## 核心方案摘要\n架构师新讨论提案' });
+        callbacks.usage?.({ inputTokens: 120, outputTokens: 60 });
+        return { externalSessionId: request.externalSessionId || 'codex-new-round' };
+      },
+    },
+    agy: {
+      handler: async (request, callbacks) => {
+        const isSynth = request.systemAppend?.includes('阶段三：主持定稿');
+        callbacks.emit('text_delta', {
+          delta: isSynth
+            ? '## 推荐方案与选型理由\n新轮讨论完整定稿。\n## 已达成共识\n- 旧追问不污染新轮状态\n## 保留的有依据分歧\n- 无\n## 验收标准\n- 成功落盘 v1 方案'
+            : '## 核心方案摘要\n审查官新讨论提案',
+        });
+        callbacks.usage?.({ inputTokens: 120, outputTokens: 60 });
+        return { externalSessionId: request.externalSessionId || 'agy-new-round' };
+      },
+    },
+  });
+
+  const archBot = await projectControl.createBot({
+    kind: 'project', name: '架构师', workspaceId: workspace.id,
+    preferredHarnessId: 'codex', allowedHarnesses: ['codex'], permissionCap: 'read_only',
+  });
+  const revBot = await projectControl.createBot({
+    kind: 'project', name: '审查官', workspaceId: workspace.id,
+    preferredHarnessId: 'antigravity', allowedHarnesses: ['antigravity'], permissionCap: 'read_only',
+  });
+
+  const rt = await roundtable.create({
+    workspaceId: workspace.id,
+    title: '旧追问不覆盖新讨论状态验证',
+    mode: 'deep',
+    plannedRounds: 1,
+    memberBotIds: [archBot.id, revBot.id],
+    hostBotId: revBot.id,
+  });
+
+  // 1. 先发起一个慢速定向 @追问（Round 1）
+  await roundtable.sendMessage(rt.id, { content: '这是一条慢速旧追问', targetBotId: archBot.id });
+  await mentionStarted;
+
+  // 2. 在旧追问仍运行期间，发起新一轮全员讨论（Round 2）
+  await roundtable.sendMessage(rt.id, { content: '开启新一轮全员方案讨论' });
+  assert.equal(roundtable.detail(rt.id).status, 'proposing', '新轮讨论应处于 proposing 状态');
+
+  // 3. 放行旧追问完成：只更新 Round 1 自身，绝不得把整个圆桌改写为 completed 而阻断 Round 2 定稿
+  releaseMention();
+  const done = await roundtable.waitIdle(rt.id, 10_000);
+  assert.equal(done.rounds.length, 2);
+  assert.equal(done.rounds[0].kind, 'mention');
+  assert.equal(done.rounds[0].stage, 'completed', '旧追问自身轮次应正常收敛为 completed');
+  assert.equal(done.rounds[1].kind, 'full');
+  assert.equal(done.rounds[1].stage, 'completed', '新讨论轮次必须完整走完提案与定稿');
+  assert.equal(done.status, 'completed');
+  assert.equal(done.artifacts.length, 1, '新讨论轮必须成功产出定稿方案 v1，不能被旧追问覆盖状态导致无定稿');
+  assert.ok(done.artifacts[0].markdown.includes('新轮讨论完整定稿'));
+});
