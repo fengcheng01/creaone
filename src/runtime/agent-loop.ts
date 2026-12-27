@@ -4,6 +4,7 @@ import {
   countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
 } from '../tools/fastsh-protocol.ts';
 import { createHash, randomUUID } from 'node:crypto';
+import type { z } from 'zod';
 import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
@@ -12,6 +13,7 @@ import { extname, join, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
+import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
   MessageReplyReference, ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta,
@@ -78,6 +80,11 @@ import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
 import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
+import {
+  botProductivityToolSpecs,
+  type BotProductivityController,
+  type BotProductivityContext,
+} from './bot-productivity-tools.ts';
 
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
@@ -335,11 +342,13 @@ export class AgentLoop {
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
   private readonly desktop?: DesktopControlManager;
   private readonly removeTurnTempDir: (path: string) => Promise<void>;
+  private readonly botProductivity?: BotProductivityController;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
-    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>) {
+    desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>,
+    botProductivity?: BotProductivityController) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -352,6 +361,7 @@ export class AgentLoop {
     this.browser = browser;
     this.desktop = desktop;
     this.removeTurnTempDir = removeTurnTempDir ?? removePathWhenReleased;
+    this.botProductivity = botProductivity;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -1560,7 +1570,7 @@ export class AgentLoop {
       executionGuidance,
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
-      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId),
+      buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer),
       skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
       depth === 0 && dispatchAllowed && formatOrchestrationPrompt(this.store.orchestrationProfile()),
@@ -2054,6 +2064,25 @@ export class AgentLoop {
       execute: (input, { toolCallId }) => trackTool(toolCallId,
         async () => readSessionHistory(this.store, session.id, input, signal)),
     });
+    const botId = turn.botId ?? session.botId;
+    if (!worker && botId && this.botProductivity
+        && (session.botSessionKind === 'home' || session.botSessionKind === 'extra')) {
+      const productivityContext: BotProductivityContext = {
+        sessionId: session.id, turnId, botId, signal,
+      };
+      for (const [name, rawSpec] of Object.entries(botProductivityToolSpecs(this.botProductivity, productivityContext))) {
+        const spec = rawSpec as {
+          description: string;
+          schema: z.ZodType;
+          run: (input: unknown) => unknown | Promise<unknown>;
+        };
+        tools[name] = tool({
+          description: spec.description,
+          inputSchema: spec.schema as FlexibleSchema<unknown>,
+          execute: (input, { toolCallId }) => trackTool(toolCallId, () => Promise.resolve(spec.run(input))),
+        });
+      }
+    }
     const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
       enabledPlugins.has('coding-essentials') &&
       (!worker
@@ -2159,6 +2188,32 @@ export class AgentLoop {
     if (enabledPlugins.has('review-triage-kit')) {
       tools.emit_review_checklist = define('emit_review_checklist', '将按高危、中危、边界与测试分组的清单发送到右侧预览',
         officeInputs.emit_review_checklist, input => emit({ ...scope, kind: 'review', payload: { ...input, kind: 'review' } }), readOnlyRisk);
+    }
+    if (this.store.get(
+      `SELECT 1 AS present FROM execution_runs
+       WHERE session_id=? AND turn_id=? AND trigger='scheduled' LIMIT 1`, session.id, turnId,
+    )) {
+      tools.report_bot_schedule_result = define(
+        'report_bot_schedule_result',
+        '为本次定时检查记录结构化业务结论。normal 仅用于已核验无异常；发现业务异常用 anomaly；无法确认用 unknown。该工具不授予任何执行权限。',
+        botScheduleResultReportSchema,
+        async input => {
+          const payload = {
+            sessionId: session.id, turnId, ...input,
+            recordedAt: new Date().toISOString(),
+          };
+          if (this.writer) {
+            await this.writer.run({
+              type: 'appendEvent', sessionId: session.id, role: 'tool',
+              eventType: 'bot_schedule_check_result', payload, turnId,
+            });
+          } else {
+            this.store.append(session.id, 'tool', 'bot_schedule_check_result', payload);
+          }
+          return { recorded: true, status: input.status };
+        },
+        readOnlyRisk,
+      );
     }
     // 单 Agent 模式（含引擎池为空时的降级）：内置 spawn_subagent 与 5 个编排工具全部不注册。
     const singleAgent = !worker && turn.orchestration?.context.collaborationMode === 'single';

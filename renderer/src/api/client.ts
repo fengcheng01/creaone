@@ -175,7 +175,9 @@ import type {
   WorktreeReadyPayload
 } from "../types/contract";
 import type {
-  AcceptProjectTaskInput, AssignProjectTaskInput, BotMemory, BotProfile, BotSchedule, BotScheduleInput,
+  AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation, BotDelegateInput,
+  BotMemory, BotMemorySuggestion, BotProfile, BotSchedule, BotScheduleDraft,
+  BotScheduleDraftRequest, BotScheduleInput, BotTemplate, BotUsageSummary,
   CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, ExecutionRun, MemoryBudgetSnapshot, ProjectTask, UpdateBotInput,
 } from "../types/contract";
 import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
@@ -339,6 +341,9 @@ class CreaOneApiClient {
     const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
     return this.request<BotProfile[]>(`/bots${query}`);
   }
+  public async botTemplates(): Promise<BotTemplate[]> {
+    return this.request<BotTemplate[]>("/bots/templates");
+  }
 
   public async createBot(input: CreateBotInput): Promise<BotProfile> {
     return this.request<BotProfile>("/bots", { method: "POST", body: JSON.stringify(input) });
@@ -364,8 +369,9 @@ class CreaOneApiClient {
     return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/open`, { method: "POST" });
   }
 
-  public async newBotChat(id: string): Promise<Session> {
-    return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/new`, { method: "POST" });
+  public async newBotChat(id: string, workspaceId?: string): Promise<Session> {
+    const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
+    return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/new${query}`, { method: "POST" });
   }
 
   public async botMemories(id: string, workspaceId?: string, includeDisabled = false): Promise<BotMemory[]> {
@@ -398,8 +404,33 @@ class CreaOneApiClient {
     return this.request<MemoryBudgetSnapshot>(`/bots/${encodeURIComponent(id)}/memory-budget`);
   }
 
+  public async botMemorySuggestions(id: string): Promise<BotMemorySuggestion[]> {
+    return this.request<BotMemorySuggestion[]>(`/bots/${encodeURIComponent(id)}/memories/suggestions`);
+  }
+
+  public async consultBot(id: string, input: BotConsultInput): Promise<BotConsultation> {
+    return this.request<BotConsultation>(`/bots/${encodeURIComponent(id)}/consult`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async delegateBotTask(id: string, input: BotDelegateInput): Promise<ProjectTask> {
+    return this.request<ProjectTask>(`/bots/${encodeURIComponent(id)}/delegate`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
   public async botSchedules(id: string): Promise<BotSchedule[]> {
     return this.request<BotSchedule[]>(`/bots/${encodeURIComponent(id)}/schedules`);
+  }
+  public async draftBotSchedule(id: string, input: BotScheduleDraftRequest): Promise<BotScheduleDraft> {
+    return this.request<BotScheduleDraft>(`/bots/${encodeURIComponent(id)}/schedules/draft`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+  public async botUsage(id: string, day?: string): Promise<BotUsageSummary> {
+    const query = day ? `?day=${encodeURIComponent(day)}` : "";
+    return this.request<BotUsageSummary>(`/bots/${encodeURIComponent(id)}/usage${query}`);
   }
 
   public async createBotSchedule(id: string, input: BotScheduleInput): Promise<BotSchedule> {
@@ -2039,6 +2070,7 @@ class CreaOneApiClient {
       onApprovalResolved?: (p: SseApprovalResolvedPayload) => void;
       onSnapshotCreated?: (p: SseSnapshotCreatedPayload) => void;
       onSessionTitleUpdated?: (p: SseSessionTitleUpdatedPayload) => void;
+      onBotScheduleResult?: (p: StreamEvents["bot_schedule_result"]) => void;
       onMcpServersUpdated?: () => void;
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onProjectControlUpdated?: (p: StreamEvents["project_control_updated"]) => void;
@@ -2108,6 +2140,7 @@ class CreaOneApiClient {
     bind("approval_resolved", handlers.onApprovalResolved);
     bind("snapshot_created", handlers.onSnapshotCreated);
     bind("session_title_updated", handlers.onSessionTitleUpdated);
+    bind("bot_schedule_result", handlers.onBotScheduleResult);
     bind("mcp_servers_updated", handlers.onMcpServersUpdated);
     bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("project_control_updated", handlers.onProjectControlUpdated);
