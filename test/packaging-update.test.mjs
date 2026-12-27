@@ -1362,6 +1362,16 @@ function stalledRequest(chunks = [Buffer.from('partial')]) {
   return request;
 }
 
+async function waitForListener(getRequest, event, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const request = getRequest();
+    if (request?.listenerCount(event) > 0) return request;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
 test('下载取消立即结算并释放占用，旧任务不会删除重试的新安装包', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-update-cancel-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -1369,8 +1379,15 @@ test('下载取消立即结算并释放占用，旧任务不会删除重试的�
   const secondPayload = Buffer.from('second payload completed');
   const secondDigest = createHash('sha256').update(secondPayload).digest('hex');
   let requests = 0;
+  let firstRequest;
   const installer = createUpdateInstaller({
-    request: () => (++requests === 1 ? stalledRequest() : fakeRequest(secondPayload)),
+    request: () => {
+      if (++requests === 1) {
+        firstRequest = stalledRequest();
+        return firstRequest;
+      }
+      return fakeRequest(secondPayload);
+    },
     directory,
     quit: () => {},
   });
@@ -1378,7 +1395,7 @@ test('下载取消立即结算并释放占用，旧任务不会删除重试的�
     { fileName: 'CreaOne-9.9.9.exe', url: 'https://example.test/CreaOne.exe', sha256: 'a'.repeat(64) },
     () => {},
   );
-  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(await waitForListener(() => firstRequest, 'response'));
   await installer.cancel();
   const firstResult = await first;
   assert.equal(firstResult.ok, false);
@@ -1425,10 +1442,8 @@ test('取消下载后迟到的旧响应不会创建临时文件，也不影响�
   const first = installer.download(
     { fileName: 'CreaOne-late.exe', url: 'https://example.test/CreaOne.exe', sha256: 'a'.repeat(64) }, () => {},
   );
-  // 等 mkdir 完成、请求真正建立后再取消，模拟响应头之前取消。
-  await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(typeof lateRequest.listenerCount, 'function');
-  assert.ok(lateRequest.listenerCount('response') > 0);
+  assert.ok(await waitForListener(() => lateRequest, 'response'));
   const cancelled = await installer.cancel();
   assert.match((await first).error, /已取消下载/u);
   assert.deepEqual(readdirSync(directory).filter(name => name.includes('.part')), []);
