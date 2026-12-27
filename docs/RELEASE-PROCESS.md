@@ -84,6 +84,12 @@
 
 macOS 最低版本集中定义在 `release-compatibility.json`（当前 15.0）。继续只发布 Windows x64 与 macOS ARM64，不生成 Intel 或通用 `darwin` 更新项。
 
+### 更新公钥与缺钥客户端恢复
+
+所有使用仓库配置的打包入口（含直接调用 `electron-builder` 和目录包）都执行 `scripts/embed-update-key.mjs`。打包前从 `CREAONE_UPDATE_PUBLIC_KEY` 或 `build/update-public-key.pem` 读取 Ed25519 SPKI 公钥。两处同时提供时必须一致。缺少配置、误填私钥或仅有旧的 `electron/dist` 文件均中止打包。打包后从实际 `app.asar` 读取 `electron/dist/update-public-key.pem`，缺失、被解包到外部或与本次配置不符时中止。候选工作流仍独立运行 `verify-package.mjs`。演练使用一次性公钥，演练包不可用于日常更新。
+
+客户端提示缺少受信更新公钥时，先核对安装器 SHA-256 与[官方发布页](https://github.com/fengcheng01/creaone/releases)的对应资产。相同版本号可能来自不同构建。缺钥客户端无法自行建立信任。请使用独立可信的正式公钥核验官方更新清单签名，核对平台、架构和安装包 SHA-256，正常退出应用后在原目录覆盖安装，再到设置中检查更新。不要手动改写 ASAR，也不要用环境变量替代正式客户端的验签公钥。
+
 电脑操作原生 helper（`electron/dist/desktop-helper/<platform>-<arch>/`）随 `build:main` 一并构建，经 `extraResources` 放入 `Resources/desktop-helper`（不进入 asar），并附版本、协议、平台、架构与 SHA256 清单。构建 Runner 缺少 Swift 或 Cargo 工具链时构建步骤本身不失败，只让安装包内的这项能力显示为不可用；但 macOS 与 Windows 的候选包在已有的 package-verify 阶段会被 `scripts/verify-package.mjs` 拦下：候选包内缺少 helper，或清单、版本、协议、架构、SHA256 任一不符，整包不放行。其他平台不打包 helper，也不检查。手动核验实际候选包内的 helper（含真实进程握手）：
 
 ```bash

@@ -203,7 +203,7 @@ async function readManifest(response: UpdateManifestResponse, options?: CheckUpd
   const expectedKey = options?.publicKeyPem?.trim()
     || (options?.requireSignature ? embeddedKey : (envKey || embeddedKey));
   if (options?.requireSignature && !expectedKey) {
-    throw new ApiError(50201, '客户端未内置受信更新公钥，已拒绝未验签更新');
+    throw new ApiError(50201, '客户端未内置受信更新公钥或公钥已损坏，已拒绝未验签更新。请从官方发布页下载最新安装包并覆盖安装。');
   }
   if (expectedKey) {
     const signature = parsed.data.signature;
