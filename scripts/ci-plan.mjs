@@ -542,7 +542,19 @@ function buildExecutionPlan(risk, paths, options) {
   let docsOnly = risk.docsOnly;
   let reason = risk.reason;
 
-  if (mode === 'development') {
+  if (mode === 'deferred') {
+    runPlatforms = [];
+    coveredPlatforms = [];
+    runStabilityTargets = [];
+    coveredStabilityTargets = [];
+    platformTestsByPlatform = { win32: [], darwin: [] };
+    platformFullByPlatform = { win32: false, darwin: false };
+    linuxFull = false;
+    tests = [];
+    runLinux = false;
+    coveredLinux = false;
+    reason = `${risk.reason}；检测到开放 PR，由 PR synchronize 运行正式合入验证`;
+  } else if (mode === 'development') {
     runPlatforms = [];
     coveredPlatforms = [];
     runStabilityTargets = [];
@@ -589,6 +601,14 @@ function buildExecutionPlan(risk, paths, options) {
       : '手动全量验证：Linux、Windows、macOS 全量测试与双平台稳定性';
   } else if (mode !== 'merge') {
     throw new Error(`未知 CI 执行阶段：${mode}`);
+  }
+
+  if (options.linuxValidated === true && mode !== 'deferred') {
+    linuxFull = false;
+    tests = [];
+    runLinux = false;
+    coveredLinux = true;
+    reason = `${reason}；复用同 SHA 已成功的 Linux 验证`;
   }
 
   if (mode === 'merge' && options.evidencePlan?.gates) {
@@ -654,7 +674,8 @@ function buildExecutionPlan(risk, paths, options) {
   const coveredTargetSet = new Set(
     coveredStabilityTargets.map(target => `${target.platform}/${target.id}`),
   );
-  const coverageComplete = requiredPlatforms.every(platform => coveredPlatformSet.has(platform))
+  const coverageComplete = mode !== 'deferred'
+    && requiredPlatforms.every(platform => coveredPlatformSet.has(platform))
     && requiredStabilityTargets.every(target => coveredTargetSet.has(`${target.platform}/${target.id}`));
   return {
     ...risk,
@@ -901,6 +922,39 @@ export async function resolveSameShaCiEvidence({
   return plan;
 }
 
+export async function resolveSameShaLinuxValidation({
+  repository,
+  sha,
+}) {
+  if (!repository || !sha) {
+    throw new Error('解析同 SHA Linux 验证需要 repository 与 sha');
+  }
+  const runs = ghJson([
+    'api',
+    `repos/${repository}/actions/runs?head_sha=${sha}&per_page=100`,
+  ]).workflow_runs || [];
+  const relevant = runs
+    .filter(run =>
+      run.status === 'completed'
+      && run.head_sha === sha
+      && run.path === '.github/workflows/ci.yml'
+      && ['push', 'pull_request'].includes(run.event))
+    .sort((left, right) =>
+      (Date.parse(right.created_at) || 0) - (Date.parse(left.created_at) || 0)
+      || Number(right.id) - Number(left.id));
+  for (const run of relevant) {
+    if (run.conclusion !== 'success') return false;
+    const jobs = ghJson([
+      'api',
+      `repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`,
+    ]).jobs || [];
+    if (jobs.some(job => job.name === 'quick' && job.conclusion === 'success')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function main() {
   const [source, ...rest] = process.argv.slice(2);
   const values = options(rest);
@@ -937,11 +991,24 @@ async function main() {
     baseFingerprints = readFingerprints(values.base);
     headFingerprints = readFingerprints(values.head);
   }
+  let linuxValidated = false;
+  if (values['reuse-same-sha-linux'] === 'true') {
+    try {
+      linuxValidated = await resolveSameShaLinuxValidation({
+        repository: values.repository || process.env.GITHUB_REPOSITORY,
+        sha: values.sha,
+      });
+    } catch (error) {
+      console.error(`同 SHA Linux 验证不可复用，回退执行：${error.message}`);
+      linuxValidated = false;
+    }
+  }
   const plan = planCi(String(paths).split(/\r?\n/u), {
     baseFingerprints,
     headFingerprints,
     mode: values.mode,
     evidencePlan,
+    linuxValidated,
   });
   const nodeTests = plan.tests.filter(path => !path.startsWith('renderer/'));
   const rendererTests = plan.tests.filter(path => path.startsWith('renderer/'));

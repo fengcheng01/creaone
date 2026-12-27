@@ -5,7 +5,7 @@ on:
     branches: ['**']
   pull_request:
     branches: [main]
-    types: [opened, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '30 16 * * *'
   workflow_dispatch:
@@ -29,7 +29,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'schedule' && 'nightly' || 'branch' }}
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'workflow_dispatch' && inputs.scope || github.event_name == 'pull_request' && (github.event.pull_request.draft && 'draft' || 'merge') || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'merge' || 'development' }}
   cancel-in-progress: true
 
 env:
@@ -70,6 +70,8 @@ jobs:
       required_stability_targets: ${{ steps.plan.outputs.required_stability_targets }}
       covered_stability_targets: ${{ steps.plan.outputs.covered_stability_targets }}
       coverage_complete: ${{ steps.plan.outputs.coverage_complete }}
+      summary_job: ${{ steps.plan.outputs.summary_job }}
+      merge_gate: ${{ steps.plan.outputs.merge_gate }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -84,6 +86,10 @@ jobs:
           CI_SCOPE: ${{ inputs.scope || '' }}
           GH_TOKEN: ${{ github.token }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "schedule" ]] || [[ "$CI_SCOPE" == "nightly-stability" ]]; then
@@ -116,6 +122,8 @@ jobs:
               echo "required_stability_targets=[]"
               echo "covered_stability_targets=[]"
               echo "coverage_complete=true"
+              echo "summary_job=nightly-validation"
+              echo "merge_gate=false"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -154,6 +162,8 @@ jobs:
               echo "required_stability_targets=[]"
               echo "covered_stability_targets=[]"
               echo "coverage_complete=false"
+              echo "summary_job=special-ci-policy"
+              echo "merge_gate=false"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -188,20 +198,39 @@ jobs:
               echo "required_stability_targets=[]"
               echo "covered_stability_targets=[]"
               echo "coverage_complete=true"
+              echo "summary_job=special-ci-policy"
+              echo "merge_gate=false"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "scheduled=false" >> "$GITHUB_OUTPUT"
           execution="development"
+          summary_job="development-status"
+          merge_gate="false"
           if [[ "${{ github.event_name }}" == "pull_request" && "$PR_DRAFT" != "true" ]]; then
             execution="merge"
+            summary_job="merge-ready"
+            merge_gate="true"
           elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
             execution="merge"
+            summary_job="merge-ready"
+            merge_gate="true"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             case "$CI_SCOPE" in
               windows|macos|both|full) execution="$CI_SCOPE" ;;
               *) execution="full" ;;
             esac
+            summary_job="manual-validation"
+          fi
+          if [[ "$EVENT_NAME" == "push" && "$REF" != "refs/heads/main" ]]; then
+            mkdir -p qa-tmp
+            associated_prs=qa-tmp/associated-prs.json
+            if ! gh api "repos/$REPOSITORY/commits/$COMMIT_SHA/pulls" > "$associated_prs" 2>/dev/null; then
+              printf '[]\n' > "$associated_prs"
+            fi
+            if node -e 'const fs=require("node:fs");const prs=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.exit(prs.some(pr=>pr.state==="open"&&pr.base?.ref==="main"&&pr.head?.sha===process.argv[2])?0:1)' "$associated_prs" "$COMMIT_SHA"; then
+              execution="deferred"
+            fi
           fi
           base_rev=""
           head_rev=""
@@ -236,6 +265,7 @@ jobs:
             fi
           fi
           evidence_args=()
+          linux_reuse_args=()
           if [[ "$execution" == "merge" && "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
             node scripts/ci-plan.mjs --resolve-same-sha \
               --repository "${{ github.repository }}" \
@@ -244,13 +274,16 @@ jobs:
               --download-dir qa-tmp/ci-evidence-reuse \
               --output qa-tmp/ci-evidence-plan.json
             evidence_args=(--evidence-plan qa-tmp/ci-evidence-plan.json)
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            linux_reuse_args=(--reuse-same-sha-linux true --repository "$REPOSITORY" --sha "$CI_TESTED_SHA")
           fi
           if [[ -n "$base_rev" && -n "$head_rev" ]]; then
             node scripts/ci-plan.mjs changed.txt --base "$base_rev" --head "$head_rev" \
-              --mode "$execution" "${evidence_args[@]}"
+              --mode "$execution" "${evidence_args[@]}" "${linux_reuse_args[@]}"
           else
-            node scripts/ci-plan.mjs changed.txt --mode "$execution" "${evidence_args[@]}"
+            node scripts/ci-plan.mjs changed.txt --mode "$execution" "${evidence_args[@]}" "${linux_reuse_args[@]}"
           fi
+          printf 'summary_job=%s\nmerge_gate=%s\n' "$summary_job" "$merge_gate" >> "$GITHUB_OUTPUT"
           cat changed.txt
 
   quick:
@@ -532,7 +565,7 @@ jobs:
           retention-days: 3
 
   merge-ready:
-    name: ${{ (inputs.scope == 'rehearsal-release' || inputs.scope == 'failure-fastsh' || inputs.scope == 'failure-ui-skill') && 'special-ci-policy' || 'merge-ready' }}
+    name: ${{ needs.plan.outputs.summary_job || 'merge-ready' }}
     if: always()
     needs: [plan, quick, platform]
     runs-on: ubuntu-latest
@@ -543,6 +576,7 @@ jobs:
         env:
           PLAN_MODE: ${{ needs.plan.outputs.mode }}
           PLAN_RESULT: ${{ needs.plan.result }}
+          MERGE_GATE: ${{ needs.plan.outputs.merge_gate }}
           QUICK_RESULT: ${{ needs.quick.result }}
           PLATFORM_RESULT: ${{ needs.platform.result }}
           COVERAGE_COMPLETE: ${{ needs.plan.outputs.coverage_complete }}
@@ -556,26 +590,29 @@ jobs:
         run: |
           node - <<'NODE'
           const failures = [];
-          const specialModes = new Set(['rehearsal-release', 'failure-fastsh', 'failure-ui-skill']);
-          if (specialModes.has(process.env.PLAN_MODE)) {
-            console.log(`专项模式 ${process.env.PLAN_MODE} 不产生 merge-ready 检查`);
-            process.exit(0);
-          }
-          const allowedModes = new Set(['development', 'merge', 'windows', 'macos', 'both', 'full', 'nightly']);
-          if (!allowedModes.has(process.env.PLAN_MODE)) {
-            failures.push(`mode=${process.env.PLAN_MODE || 'missing'}`);
-          }
           if (process.env.PLAN_RESULT !== 'success') failures.push(`plan=${process.env.PLAN_RESULT}`);
-          if (process.env.COVERAGE_COMPLETE !== 'true') {
-            failures.push('最终验证覆盖不完整');
-          }
-          if (process.env.COVERED_LINUX !== 'true') failures.push('Linux 全量覆盖缺失');
           if (process.env.RUN_LINUX === 'true' && process.env.QUICK_RESULT !== 'success') {
             failures.push(`quick=${process.env.QUICK_RESULT}`);
           }
           if (process.env.RUN_PLATFORM === 'true' && process.env.PLATFORM_RESULT !== 'success') {
             failures.push(`platform=${process.env.PLATFORM_RESULT}`);
           }
+          if (failures.length) {
+            console.error(`验证未通过：${failures.join('；')}`);
+            process.exit(1);
+          }
+          if (process.env.MERGE_GATE !== 'true') {
+            console.log(`${process.env.PLAN_MODE} 验证结果独立汇总，不产生 merge-ready 检查`);
+            process.exit(0);
+          }
+          const allowedModes = new Set(['merge']);
+          if (!allowedModes.has(process.env.PLAN_MODE)) {
+            failures.push(`mode=${process.env.PLAN_MODE || 'missing'}`);
+          }
+          if (process.env.COVERAGE_COMPLETE !== 'true') {
+            failures.push('最终验证覆盖不完整');
+          }
+          if (process.env.COVERED_LINUX !== 'true') failures.push('Linux 全量覆盖缺失');
           const parse = (name, fallback = []) => {
             try {
               return JSON.parse(process.env[name] || JSON.stringify(fallback));
