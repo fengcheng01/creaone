@@ -1151,6 +1151,14 @@ rl.on('line', line => {
   assert.notEqual(resumed.pid, firstPid, '回收后的第一条消息应使用可恢复的新进程');
 });
 
+test('Codex 空闲回收默认关闭，只有显式配置预算才启用', async () => {
+  const adapter = new CodexAdapter(() => {
+    throw new Error('默认禁用回收时不得启动测试辅助进程');
+  });
+  assert.equal(adapter.idleTimeoutMs, 0, '后台任务与真实恢复尚未验证前不得默认回收连接');
+  await adapter.close();
+});
+
 test('Codex 会话显式常驻时不回收，取消常驻后在空闲时释放', { timeout: 30000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-keepalive-'));
   const log = join(directory, 'events.jsonl');

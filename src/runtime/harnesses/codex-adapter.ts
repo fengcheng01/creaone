@@ -706,7 +706,8 @@ export class CodexAdapter implements HarnessAdapter {
   constructor(spawn: CodexProcessFactory = (executable, options) =>
     spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], options), options: CodexAdapterOptions = {}) {
     this.spawn = spawn;
-    this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 5 * 60_000));
+    // 默认不回收：只有部署方明确启用，并完成后台任务与原生线程恢复验证后，才允许空闲连接回收。
+    this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 0));
     this.externalSessions = {
       harnessId: 'codex',
       list: async (_config, options, signal) => {

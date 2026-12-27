@@ -71,7 +71,7 @@ test('会话置顶与取消置顶持久化状态和时间戳，且不修改 upda
   assert.equal(store.session(session.id).pinned, undefined);
 });
 
-test('外部 Agent 常驻设置按会话持久化，取消后回到默认回收策略', async t => {
+test('外部 Agent 常驻设置按会话持久化，取消后仅清除显式常驻偏好', async t => {
   const { Store } = await import('../src/storage/db.ts');
   let store;
   store = new Store(fixture(t, () => store?.close()));
