@@ -6,6 +6,7 @@
  */
 
 import { TaskReturn } from "./TaskCenter";
+import "../styles/bot-roundtable.css";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -451,7 +452,24 @@ export const ChatStage: React.FC = () => {
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
   const { openSession, opening } = useOpenSession(activeDraftSessionId);
   const [botTask, setBotTask] = useState<{ sessionId: string; taskId: string } | null>(null);
-  const boundBot = activeSession?.botId ? { id: activeSession.botId, workspaceId: activeSession.workspaceId } : null;
+  const boundBot = activeSession?.botId ? {
+    id: activeSession.botId,
+    workspaceId: activeSession.workspaceId,
+    name: activeSession.botName ?? activeSession.botId,
+    avatar: activeSession.botAvatar,
+    purpose: activeSession.botPurpose,
+    kind: activeSession.botKind,
+  } : null;
+  const botAuthor = useMemo(
+    () => (boundBot ? { id: boundBot.id, name: boundBot.name, avatar: boundBot.avatar } : undefined),
+    [boundBot?.id, boundBot?.name, boundBot?.avatar],
+  );
+  const openBotPageTab = useCallback((tab?: "overview" | "chats" | "runs" | "memories" | "config") => {
+    if (!boundBot) return;
+    rememberBotFocus(boundBot.id, tab);
+    window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId: boundBot.id, tab } }));
+    setMainView("bots");
+  }, [boundBot?.id, setMainView]);
   const boundBotTaskId = botTask && botTask.sessionId === activeSession?.id ? botTask.taskId : null;
   const readOnlyBot = activeSession?.botPermissionCap === "read_only";
   const [replyTarget, setReplyTarget] = useState<{
@@ -2117,6 +2135,7 @@ export const ChatStage: React.FC = () => {
           onResolveApproval={resolveApproval}
           onCancelTask={cancelAgentTask}
           onViewDiff={handleOpenTaskDiffPanel}
+          botAuthor={botAuthor}
           onSummarize={summarizeBackgroundWorkers}
         />
       </React.Fragment>
@@ -2215,9 +2234,14 @@ export const ChatStage: React.FC = () => {
       )}
       {boundBot && (
         <div className="bot-chat-identity">
-          <span className="bot-avatar"><Bot size={16} /></span>
-          <div>
-            <strong>{activeSession?.botName ?? boundBot.id}</strong>
+          <span className="bot-avatar" aria-hidden="true">
+            {boundBot.avatar?.trim() ? boundBot.avatar.trim().slice(0, 2) : <Bot size={16} />}
+          </span>
+          <div className="bot-chat-identity-meta">
+            <div className="bot-chat-identity-title">
+              <strong>{boundBot.name}</strong>
+              <span className="bot-identity-tag">Bot</span>
+            </div>
             <small>
               {activeSession?.botEnabled === false ? "已停用 · " : "可用 · "}
               {readOnlyBot ? "只读保护" : activePermissionMode === "standard" ? "标准审批" : activePermMeta.label} · {activeSession?.workspaceName}
@@ -2225,24 +2249,23 @@ export const ChatStage: React.FC = () => {
                 : activeSession?.botSessionKind === "extra" ? " · 额外对话" : " · 执行会话"}
             </small>
           </div>
-          <button type="button" className="btn btn-subtle"
-            onClick={() => {
-              rememberBotFocus(boundBot.id);
-              window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId: boundBot.id } }));
-              setMainView("bots");
-            }}>Bot 详情</button>
-          <button type="button" className="btn btn-subtle" disabled={opening}
-            onClick={() => void openSession({ kind: "extra", bot: boundBot })}>新建 Bot 对话</button>
-          <button type="button" className="btn btn-subtle"
-            onClick={() => toggleRightPanel()}>{rightCollapsed ? "上下文" : "收起上下文"}</button>
-          {boundBotTaskId && (
-            <button type="button" className="btn btn-subtle"
-              onClick={() => {
-                rememberTaskFocus(boundBotTaskId);
-                window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: boundBotTaskId } }));
-                setMainView("tasks");
-              }}>关联任务</button>
-          )}
+          <div className="bot-chat-identity-actions">
+            <button type="button" className="btn btn-subtle bot-action-secondary" onClick={() => openBotPageTab("memories")}>记忆</button>
+            <button type="button" className="btn btn-subtle bot-action-secondary" onClick={() => openBotPageTab("overview")}>计划</button>
+            <button type="button" className="btn btn-subtle" onClick={() => openBotPageTab("config")}>Bot 详情</button>
+            <button type="button" className="btn btn-subtle" disabled={opening}
+              onClick={() => void openSession({ kind: "extra", bot: boundBot })}>新建 Bot 对话</button>
+            <button type="button" className="btn btn-subtle bot-action-secondary"
+              onClick={() => toggleRightPanel()}>{rightCollapsed ? "上下文" : "收起上下文"}</button>
+            {boundBotTaskId && (
+              <button type="button" className="btn btn-subtle"
+                onClick={() => {
+                  rememberTaskFocus(boundBotTaskId);
+                  window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: boundBotTaskId } }));
+                  setMainView("tasks");
+                }}>关联任务</button>
+            )}
+          </div>
         </div>
       )}
       {runFocus && (
@@ -2285,7 +2308,57 @@ export const ChatStage: React.FC = () => {
             <div className="chat-skeleton-bar chat-skeleton-user" style={{ width: "min(190px, 42%)" }} />
           </div>
         ) : empty ? (
-          welcome && (
+          boundBot ? (
+            <div className="bot-empty-stage anim-in">
+              <span className="bot-avatar bot-avatar-xl" aria-hidden="true">
+                {boundBot.avatar?.trim() ? boundBot.avatar.trim().slice(0, 2) : <Bot size={26} />}
+              </span>
+              <h1>{boundBot.name}</h1>
+              <p className="bot-empty-desc">
+                {boundBot.purpose?.trim() || "在授权工作空间内围绕你的目标提供持续分析、建议与协作。"}
+              </p>
+              <div className="bot-empty-meta">
+                由 {resolveHarnessDisplayMeta(activeHarness, harnesses).shortLabel} 提供能力 · {activeSession?.workspaceName ?? activeWorkspace?.name} · {readOnlyBot ? "只读保护" : "标准审批"}
+              </div>
+              <div className="bot-empty-suggestions">
+                {[
+                  {
+                    title: "先了解一下你的职责与边界",
+                    desc: "确认当前 Bot 身份、权限上限与可用能力",
+                    prompt: "你是谁，可以帮我干什么？",
+                  },
+                  {
+                    title: readOnlyBot ? "审查最新变更与潜在风险" : "梳理当前项目的核心改进项",
+                    desc: readOnlyBot ? "在只读边界内检查代码质量与回归风险" : "分析关键问题并按优先级列出建议",
+                    prompt: readOnlyBot
+                      ? "审查当前工作空间最新提交，按优先级列出潜在问题和回归风险。"
+                      : "检查当前项目的关键健康状况，给出优先级明确的改进建议。",
+                  },
+                  {
+                    title: "草拟定时巡检计划",
+                    desc: "先生成计划预览，经你确认后才启用",
+                    prompt: "帮我草拟一个每个工作日早上九点检查项目的定时计划，仅在发现异常时通知我。",
+                  },
+                ].map(item => (
+                  <button
+                    key={item.title}
+                    type="button"
+                    className="bot-empty-suggest-row"
+                    onClick={() => {
+                      handleInputChange(item.prompt);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <div>
+                      <strong>{item.title}</strong>
+                      <small>{item.desc}</small>
+                    </div>
+                    <span aria-hidden="true">↗</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : welcome && (
             <div className="empty-stage anim-in">
               <h1>
                 {activeWorkspace?.name && (
@@ -3173,7 +3246,9 @@ export const ChatStage: React.FC = () => {
                       : guideShortcutLabel
                         ? `当前引擎不支持中途引导；按 Enter 或 ${guideShortcutLabel} 加入下一轮队列…`
                         : "当前引擎不支持中途引导；按 Enter 加入下一轮队列…"
-                  : "输入任务，拖入文件，或按 / 选择命令"
+                  : boundBot
+                    ? `和 ${boundBot.name} 对话…`
+                    : "输入任务，拖入文件，或按 / 选择命令"
               }
             />
           </div>

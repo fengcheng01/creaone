@@ -31,6 +31,7 @@ const platformSuite = [
   'test/task-reminders.test.mjs',
   'test/project-control.test.mjs',
   'test/bot-v2-productivity.test.mjs',
+  'test/bot-roundtable.test.mjs',
   'test/session-router.test.mjs',
   'test/release-governance.test.mjs',
   'test/release-rehearsal.test.mjs',
@@ -57,12 +58,12 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|windows-stability|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|bot-roundtable|session-router|release-governance|release-rehearsal|acceptance-timeout|macos-compatibility|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|windows-stability|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|windows-stability|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control|bot-roundtable)\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
     stabilityFallback: true,
@@ -154,8 +155,19 @@ const rules = [
     stabilityFallback: true,
   },
   {
+    pattern: /^(?:src\/runtime\/bot-roundtable\.|src\/runtime\/routes\/bot-roundtable-routes\.|src\/storage\/bot-roundtable-repository\.|src\/shared\/bot-roundtable\.)/u,
+    tests: () => [
+      'test/bot-roundtable.test.mjs',
+      'test/project-control.test.mjs',
+      'test/bot-v2-productivity.test.mjs',
+      'test/database-writer.test.mjs',
+    ],
+    platform: true,
+    stabilityFallback: true,
+  },
+  {
     pattern: /^(?:common\/memory-budget\.|src\/runtime\/(?:bot-productivity-tools|bot-usage|memory-context)\.|src\/shared\/schedule-natural-language\.)/u,
-    tests: () => ['test/bot-v2-productivity.test.mjs', 'test/project-control.test.mjs'],
+    tests: () => ['test/bot-v2-productivity.test.mjs', 'test/bot-roundtable.test.mjs', 'test/project-control.test.mjs'],
     platform: true,
   },
   {

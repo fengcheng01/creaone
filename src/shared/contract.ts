@@ -2080,6 +2080,9 @@ export interface Session {
   botSessionKind?: BotSessionKind;
   botEnabled?: boolean;
   botName?: string;
+  botAvatar?: string;
+  botPurpose?: string;
+  botKind?: 'project' | 'personal';
   botPermissionCap?: 'read_only' | 'standard';
 }
 

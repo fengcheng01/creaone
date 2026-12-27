@@ -36,6 +36,8 @@ type RunnerOptions = {
   modelRoute?: HarnessTurnRequest['modelRoute'];
   mcpServers?: HarnessTurnRequest['mcpServers'];
   tools?: string[];
+  ephemeral?: boolean;
+  readOnly?: boolean;
   approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
 };
 
@@ -302,15 +304,19 @@ const readTools = ['Read', 'Glob', 'Grep', 'LS'];
 const writeTools = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const shellTools = ['Bash', 'PowerShell'];
 
-export function buildClaudePermissionRules(tools?: string[]) {
-  return { ask: (tools ?? [...shellTools, ...writeTools, 'Agent', 'Task']).filter(tool => !readTools.includes(tool)) };
+export function buildClaudePermissionRules(tools?: string[], readOnly = false) {
+  const denied = [...shellTools, ...writeTools, 'Agent', 'Task'];
+  if (readOnly) {
+    return { ask: [] as string[], deny: denied };
+  }
+  return { ask: (tools ?? denied).filter(tool => !readTools.includes(tool)) };
 }
 
-export function buildClaudeManagedSettings(tools?: string[]) {
+export function buildClaudeManagedSettings(tools?: string[], readOnly = false) {
   return {
     disableAllHooks: true,
     preferredNotifChannel: 'notifications_disabled',
-    permissions: buildClaudePermissionRules(tools),
+    permissions: buildClaudePermissionRules(tools, readOnly),
   };
 }
 
@@ -318,7 +324,7 @@ function permissionSettings(options: RunnerOptions, cli = false) {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-claude-'));
   const path = join(directory, 'settings.json');
   try {
-    writeFileSync(path, JSON.stringify(buildClaudeManagedSettings(options.tools)), { mode: 0o600 });
+    writeFileSync(path, JSON.stringify(buildClaudeManagedSettings(options.tools, options.readOnly)), { mode: 0o600 });
     if (cli && options.mcpServers && Object.keys(options.mcpServers).length) {
       writeFileSync(join(directory, 'mcp.json'), JSON.stringify({ mcpServers: options.mcpServers }), { mode: 0o600 });
     }
@@ -379,7 +385,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
       ...(options.effort ? { effort: options.effort } : {}),
       ...(options.modelRoute ? { settingSources: [] } : {}),
       mcpServers: options.mcpServers, tools: options.tools,
-      ...(options.tools && { persistSession: false }),
+      ...(options.ephemeral && { persistSession: false }),
       canUseTool: (name, input, context) => approvalResponse(
         () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input),
     } });
@@ -408,7 +414,8 @@ async function* runCli(executable: string, options: RunnerOptions) {
     if (effectiveModel) args.push('--model', effectiveModel);
     if (options.effort) args.push('--effort', options.effort);
     if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
-    if (options.tools) args.push('--tools', options.tools.join(','), '--no-session-persistence');
+    if (options.tools) args.push('--tools', options.tools.join(','));
+    if (options.ephemeral) args.push('--no-session-persistence');
     const running = child = spawnCliProcess(executable, args, {
       cwd: options.cwd, ...(options.modelRoute ? { env: buildClaudeSharedModelEnvironment(options.modelRoute) } : {}),
     });
@@ -482,7 +489,12 @@ async function* defaultRunner(executable: string, options: RunnerOptions) {
 export class ClaudeCodeAdapter implements HarnessAdapter {
   readonly id = 'claude-code';
   readonly name = 'Claude Code';
-  readonly capabilities = { ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true };
+  readonly capabilities = {
+    ...externalCapabilities,
+    canInjectMcp: true,
+    supportsOfficeAndBrowser: true,
+    enforcedReadOnly: true,
+  };
   readonly externalSessions: HarnessExternalSessionSource;
   private readonly runner: Runner;
 
@@ -598,18 +610,21 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     };
     const calls = new Map<string, { name: string; started: number }>();
     const worker = Boolean(request.worker) || (request.depth ?? 0) > 0;
-    const mcpServers = worker ? undefined : request.mcpServers;
-    const tools = worker ? (request.worker?.mode === 'workspace_write' ? [...readTools, ...writeTools, ...shellTools] : readTools) : undefined;
+    const readOnly = request.permissionCap === 'read_only' || (worker && request.worker?.mode !== 'workspace_write');
+    const mcpServers = worker || readOnly || request.disableOrchestration ? undefined : request.mcpServers;
+    const tools = readOnly ? readTools : worker ? [...readTools, ...writeTools, ...shellTools] : undefined;
     const explicitEffort = request.reasoning && request.reasoning !== 'auto' ? request.reasoning : undefined;
     const run = this.runner(request.executablePath, {
       cwd: request.cwd, prompt: turnPrompt(request), model: request.modelId && request.modelId !== 'default' ? request.modelId : undefined,
       ...(explicitEffort ? { effort: explicitEffort } : {}),
       modelRoute: request.modelRoute,
       signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
+      ephemeral: worker, readOnly,
       messageUuid: sourceUserMessageId,
       approve: async (name, input, callId, signal, blockedPath) => {
-        if (mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;
+        if (!readOnly && mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;
         if (tools && !tools.includes(name)) return false;
+        if (readOnly && (!readTools.includes(name) || Boolean(blockedPath))) return false;
         const shell = shellTools.includes(name);
         const read = readTools.includes(name);
         const writePath = writeTools.includes(name)

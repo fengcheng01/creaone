@@ -131,7 +131,8 @@ const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspace
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider, ' +
   's.active_model_source AS activeModelSource, ' +
-  'bs.bot_id AS botId, bs.kind AS botSessionKind, bp.name AS botName, bp.permission_cap AS botPermissionCap, ' +
+  'bs.bot_id AS botId, bs.kind AS botSessionKind, bp.name AS botName, bp.avatar AS botAvatar, ' +
+  'bp.purpose AS botPurpose, bp.bot_kind AS botKind, bp.permission_cap AS botPermissionCap, ' +
   '(bp.enabled=1 AND bp.archived_at IS NULL) AS botEnabled';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id ' +
   'LEFT JOIN bot_sessions bs ON bs.rowid=(SELECT b.rowid FROM bot_sessions b WHERE b.session_id=s.id ' +
@@ -537,7 +538,7 @@ export class Store extends DatabaseConnection {
   }
 
   sessions(workspaceId?: string, query?: string, check?: () => void) {
-    const filters: string[] = [];
+    const filters: string[] = ["(bs.kind IS NULL OR bs.kind <> 'roundtable')"];
     const parameters: string[] = [];
     if (workspaceId) {
       filters.push('s.workspace_id=?');

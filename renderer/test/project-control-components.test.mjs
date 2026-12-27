@@ -128,12 +128,17 @@ const Icon = () => null;
 export const AlertTriangle = Icon;
 export const Archive = Icon;
 export const Bot = Icon;
+export const Check = Icon;
 export const CheckCircle2 = Icon;
 export const ChevronDown = Icon;
 export const ChevronRight = Icon;
 export const CircleDashed = Icon;
 export const Clock3 = Icon;
+export const Copy = Icon;
+export const Download = Icon;
 export const History = Icon;
+export const PanelLeft = Icon;
+export const PanelRight = Icon;
 export const Pause = Icon;
 export const Pencil = Icon;
 export const Play = Icon;
@@ -146,6 +151,7 @@ export const Settings2 = Icon;
 export const ShieldCheck = Icon;
 export const Square = Icon;
 export const User = Icon;
+export const Users = Icon;
 export const X = Icon;
 `;
 
@@ -156,10 +162,12 @@ const VIRTUAL_MODULES = {
   "../api/client": "export const apiClient = globalThis.__projectControlApi;",
   "../stores/workbench": "export const useWorkbench = () => globalThis.__projectControlWorkbench;",
   "../utils/taskFocus": "export const peekTaskFocus = () => null; export const clearTaskFocus = () => {};",
-  "../utils/botFocus": "export const peekBotFocus = () => null; export const clearBotFocus = () => {}; export const rememberBotFocus = () => {};",
+  "../utils/botFocus": "export const peekBotFocus = () => null; export const peekBotFocusTab = () => null; export const clearBotFocus = () => {}; export const rememberBotFocus = () => {};",
+  "../utils/chatUi": "export const copyTextToClipboard = async () => true;",
   "../utils/appDialog": "export const confirmAction = async () => true; export const chooseOption = async () => 'keep';",
   "../utils/schedulePreview": "export const nextScheduleDuePreview = () => '预览';",
   "../styles/project-control.css": "",
+  "../styles/bot-roundtable.css": "",
 };
 
 async function bundleComponent(t, filename) {

@@ -523,7 +523,7 @@ test('跨工作空间修改记忆/活跃 Bot 被拦截，路由校验 Bot 父子
   await assert.rejects(() => service.runScheduleNow(sched.id, botB.id), /不存在/);
 });
 
-test('正向只读能力白名单：仅内置与 Codex 声明 enforcedReadOnly，只读 Bot 派单禁止未验证引擎', t => {
+test('正向只读能力白名单：仅通过真实只读验证的引擎声明 enforcedReadOnly，只读 Bot 派单禁止未验证引擎', t => {
   const { store, workspace } = setup(t);
   const nativeCap = new NativeAdapter({ loop: {}, store }).capabilities.enforcedReadOnly;
   const codexCap = new CodexAdapter().capabilities.enforcedReadOnly;
@@ -531,7 +531,7 @@ test('正向只读能力白名单：仅内置与 Codex 声明 enforcedReadOnly�
   const piCap = new PiAdapter().capabilities.enforcedReadOnly;
   assert.equal(nativeCap, true);
   assert.equal(codexCap, true);
-  assert.notEqual(claudeCap, true);
+  assert.equal(claudeCap, true);
   assert.notEqual(piCap, true);
 
   const engine = new OrchestratorEngine({
@@ -542,7 +542,7 @@ test('正向只读能力白名单：仅内置与 Codex 声明 enforcedReadOnly�
   });
   assert.throws(() => engine.dispatchTask({
     sessionId: 's', turnId: 't', masterHarness: 'codex', depth: 0, permissionCap: 'read_only',
-  }, { workerHarness: 'claude-code', role: 'r', taskPrompt: 'p', mode: 'workspace_write' }), /五维只读保护验证/);
+  }, { workerHarness: 'pi', role: 'r', taskPrompt: 'p', mode: 'workspace_write' }), /五维只读保护验证/);
 });
 
 test('triggerSchedule 在目标分支不存在时记录跳过并推进 nextDueAt，防止每秒死循环重试', async t => {

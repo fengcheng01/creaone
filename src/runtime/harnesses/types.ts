@@ -115,6 +115,10 @@ export interface HarnessTurnRequest {
   permissionMode?: PermissionMode;
   /** Bot 会话的权限上限；与普通权限、工作空间和引擎能力取更严交集。 */
   permissionCap?: 'read_only';
+  /** 圆桌成员等需要隔离外部 CLI 状态的持久目录（由调用方管理生命周期，Adapter 不在轮次结束时删除）。 */
+  isolatedStateDir?: string;
+  /** 仅服务端内部传入：显式禁止挂载编排 MCP 与派生后台 Worker（用于圆桌讨论等宿主统一编排场景）。 */
+  disableOrchestration?: boolean;
   /** 仅服务端内部传入：当前执行 Run 关联的 Bot ID，用于精准注入记忆而不依赖会话静态绑定。 */
   botId?: string;
   /** 冻结的审查工作树根目录（仅当需要覆盖工作空间默认根时传入；个人空间不得误传主目录）。 */

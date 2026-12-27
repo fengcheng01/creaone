@@ -215,6 +215,8 @@ export interface NativeTurnOptions {
   botId?: string;
   /** 冻结的隔离工作树目录（复验/定时审查）；省略时沿用工作空间根路径。 */
   cwd?: string;
+  /** 仅服务端内部传入：附加系统指引（例如圆桌讨论阶段规则），绝不写入用户消息正文。 */
+  systemAppend?: string;
   /** 本轮用户引用的历史消息，随 user_message 持久化用于 UI 引用条与后续回放。 */
   replyTo?: MessageReplyReference;
   /** 引用上下文模板，仅在本轮模型输入前前置，不写入事件正文。 */
@@ -924,6 +926,7 @@ export class AgentLoop {
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
         turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
         turn.permissionCap, turn.botId, taskProfile.guidance) +
+        (options.systemAppend ? '\n\n' + options.systemAppend : '') +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       diagnostics.recordSetup(performance.now() - setupStartedAt);
@@ -1569,7 +1572,7 @@ export class AgentLoop {
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       executionGuidance,
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId),
+      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId, permissionCap),
       buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer),
       skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。

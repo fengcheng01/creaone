@@ -17,6 +17,7 @@ import { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
+import { handleBotRoundtableRoutes } from './routes/bot-roundtable-routes.ts';
 export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
@@ -84,6 +85,7 @@ import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
 import { ProjectControlService } from './project-control.ts';
+import { BotRoundtableService } from './bot-roundtable.ts';
 import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
 import { WorkflowPipelineEngine } from './workflow-pipeline.ts';
@@ -254,6 +256,7 @@ export async function startRuntime({
     }
   };
   let projectControl: ProjectControlService | undefined;
+  let botRoundtable: BotRoundtableService | undefined;
   const publishAll: Publish = (type, data, replayTurnId, eventId, createdAt) => {
     streams.publish(type, data, replayTurnId, eventId, createdAt);
     let taskResult: TaskResultSignal | undefined;
@@ -636,6 +639,11 @@ export async function startRuntime({
     broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
   });
   void projectControl.start().catch(() => {});
+  botRoundtable = new BotRoundtableService({
+    home, store, writer, agent, registry, models, projectControl, budget: botBudget, signal: shutdown.signal,
+    broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
+  });
+  void botRoundtable.start().catch(() => {});
   const enqueueDag = async (
     sessionId: string,
     input: ReturnType<typeof startDagWorkflowSchema.parse>,
@@ -1019,6 +1027,10 @@ export async function startRuntime({
       req, res, url, method, resource, id, action, nested, operation, count, projectControl,
     })) return;
 
+    if (botRoundtable && await handleBotRoundtableRoutes({
+      req, res, url, method, resource, id, action, nested, operation, count, botRoundtable,
+    })) return;
+
     if (await handleOrchestrationRoutes({
       req, res, url, method, resource, id, action, nested, operation, count,
       store, writer, pipeline, dag, dagTriggersInFlight, enqueueDag,
@@ -1289,6 +1301,7 @@ export async function startRuntime({
       closing ??= (async () => {
         island.close();
         shutdown.abort();
+        botRoundtable?.dispose();
         projectControl?.dispose();
         clearTimeout(indexTimer);
         clearTimeout(storageTimer);

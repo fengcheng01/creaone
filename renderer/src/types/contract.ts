@@ -8,6 +8,14 @@ export type {
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";
 export type {
+  BotRoundtable, BotRoundtableArtifact, BotRoundtableDetail, BotRoundtableMember,
+  BotRoundtableRound, BotRoundtableSummary, BotRoundtableTurn, BotRoundtableUsageSummary,
+  CreateRoundtableInput, RoundtableControlInput, RoundtableCreateTaskInput,
+  RoundtableExecutionMode, RoundtableMemberAddInput, RoundtableMemberRemoveInput,
+  RoundtableMessageInput, RoundtableMode, RoundtablePausedFromStage, RoundtableRoundStage,
+  RoundtableStatus, RoundtableTurnStage, RoundtableTurnStatus, UpdateRoundtableInput,
+} from "../../../src/shared/bot-roundtable.ts";
+export type {
   AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation,
   BotDelegateInput, BotMemory, BotMemoryKind, BotMemorySuggestion, BotProfile,
   BotSchedule, BotScheduleDraft, BotScheduleDraftRequest, BotScheduleInput, BotSessionBinding, BotTemplate,

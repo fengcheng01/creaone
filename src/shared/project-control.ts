@@ -15,12 +15,15 @@ const ianaTimezone = text(80).refine(value => {
 
 /** 全局 SSE 轻量通知：仅带实体标识与动作，前端据此做防抖局部刷新，不携带配置正文。 */
 export interface ProjectControlUpdatedPayload {
-  entity: 'bot' | 'schedule' | 'memory' | 'task' | 'run';
+  entity: 'bot' | 'schedule' | 'memory' | 'task' | 'run' | 'roundtable';
   action: 'created' | 'updated' | 'archived' | 'deleted' | 'status_changed';
   id: string;
   workspaceId?: string;
   botId?: string;
   taskId?: string;
+  roundtableId?: string;
+  roundId?: string;
+  revision?: number;
   at: string;
 }
 
@@ -36,7 +39,7 @@ export type JobKind = z.infer<typeof jobKindSchema>;
 export const executionTriggerSchema = z.enum(['chat', 'task', 'manual', 'scheduled', 'review']);
 export type ExecutionTrigger = z.infer<typeof executionTriggerSchema>;
 
-export const botSessionKindSchema = z.enum(['home', 'task', 'run', 'extra']);
+export const botSessionKindSchema = z.enum(['home', 'task', 'run', 'extra', 'roundtable']);
 export type BotSessionKind = z.infer<typeof botSessionKindSchema>;
 
 export const projectTaskStatusSchema = z.enum([
