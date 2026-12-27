@@ -6,8 +6,8 @@ import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
   AgentModelAuthMode, AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelCheckReport,
-  ModelConnectionMetadata, ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
-  UtilityModelAvailability, UtilityModelCandidate, UtilityModelTarget,
+  ModelCheckTarget, ModelConnectionMetadata, ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
+  StoredVisionCapabilityRecord, UtilityModelAvailability, UtilityModelCandidate, UtilityModelTarget, VisionCheckReport,
 } from '../shared/contract.ts';
 import {
   DISCOVERED_CTX_TTL_MS, parseDiscoveredModelMetadata, resolveContextWindow as resolveContextWindowResolution,
@@ -22,6 +22,7 @@ import {
   checkSdkModel, endpointLabel, maskModelCheckSecret, modelCheckClients, modelCheckReport, providerWireProtocol,
   sharedHarnessesForProvider,
 } from './model-check.ts';
+import { buildVisionCheckReport, checkSdkVision, maskVisionCheckSecret } from './vision-check.ts';
 
 export function publicProvider({ keyCipher, ...provider }: ModelProvider): PublicModelProvider {
   return { ...provider, hasApiKey: Boolean(keyCipher), maskedKey: keyCipher ? '••••••••' : '' };
@@ -31,6 +32,7 @@ export function publicProvider({ keyCipher, ...provider }: ModelProvider): Publi
 export interface ModelTransportOverride {
   baseUrl: string;
   protocol: AgentModelProtocol;
+  upstreamProtocol?: AgentModelProtocol;
   authMode: AgentModelAuthMode;
   connectionId?: string;
   connectionRevision?: string;
@@ -542,8 +544,6 @@ export class Models {
     baseUrl: string;
     models: Record<string, ModelConnectionMetadata>;
   }>();
-  /** 运行时实测的视觉输入支持度（键为 providerId::modelId），优先于静态规格与型号族推断。 */
-  private readonly runtimeVisionSupport = new Map<string, boolean>();
   private readonly requestLimiter: ProviderRequestLimiter;
   private sharedUtilityResolver?: (
     connectionId: string,
@@ -652,6 +652,7 @@ export class Models {
         ...(model.routingKind ? { routingKind: model.routingKind } : {}),
         ...(model.routingCapacityConfidence
           ? { routingCapacityConfidence: model.routingCapacityConfidence } : {}),
+        ...(typeof model.supportsVision === 'boolean' ? { supportsVision: model.supportsVision } : {}),
       };
       return Object.keys(value).length ? [[model.id, value]] : [];
     }));
@@ -731,20 +732,76 @@ export class Models {
     return this.resolveContextWindow(selection).tokens;
   }
 
-  /** 记录供应商在真实调用中反馈的图片输入能力（如 unsupported_vision）。 */
-  markVisionSupport(providerId: string, modelId: string, supported: boolean): void {
-    if (!providerId || !modelId) return;
-    this.runtimeVisionSupport.set(`${providerId}::${modelId}`, supported);
+  visionCacheKeyForSelection({ provider, transport }: ModelSelection) {
+    const connectionId = transport?.connectionId ?? (provider.id === 'magpie-router' ? 'magpie-router' : 'provider');
+    const protocol = transport?.protocol ?? providerWireProtocol(provider.apiType);
+    const upstreamProtocol = transport?.upstreamProtocol ?? protocol;
+    const authMode = transport?.authMode ?? this.defaultAuthMode(provider.apiType);
+    const baseUrl = (transport?.baseUrl ?? provider.baseUrl).replace(/\/+$/u, '');
+    const revision = transport?.connectionRevision ?? 'provider';
+    const credential = this.credentialFingerprint(provider);
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      provider.id, connectionId, protocol, upstreamProtocol, authMode, baseUrl, credential, revision,
+    ])).digest('hex').slice(0, 32);
+    return `v1:${provider.id}:${connectionId}:${fingerprint}`;
   }
 
-  /** 统一解析单个模型是否支持图片输入：运行时实测 > /models 声明 > 官方规格 > 保守型号族 > unknown。 */
+  /** 将确定的视觉验证结论（supported/unsupported）持久化写入连接级隔离缓存。 */
+  recordVisionVerification(
+    selection: ModelSelection,
+    input: { support: 'supported' | 'unsupported'; source: 'verified_test' | 'runtime_feedback'; detail: string; verifiedAt?: string },
+  ): StoredVisionCapabilityRecord {
+    const protocol = selection.transport?.protocol ?? providerWireProtocol(selection.provider.apiType);
+    const upstreamProtocol = selection.transport?.upstreamProtocol;
+    const baseUrl = selection.transport?.baseUrl ?? selection.provider.baseUrl;
+    const record: StoredVisionCapabilityRecord = {
+      support: input.support,
+      source: input.source,
+      verifiedAt: input.verifiedAt ?? new Date().toISOString(),
+      protocol,
+      ...(upstreamProtocol && upstreamProtocol !== protocol ? { upstreamProtocol } : {}),
+      endpoint: endpointLabel(baseUrl),
+      detail: input.detail,
+    };
+    const key = this.visionCacheKeyForSelection(selection);
+    this.store.saveModelVisionCapability(key, baseUrl, selection.id, record);
+    return record;
+  }
+
+  /** 记录供应商在真实调用中反馈的图片输入能力（如 unsupported_vision），按连接级隔离持久化。 */
+  markVisionSupport(providerId: string, modelId: string, supported: boolean, selection?: ModelSelection): void {
+    if (!providerId || !modelId) return;
+    let resolved = selection;
+    if (!resolved) {
+      try {
+        resolved = { id: modelId, provider: this.store.provider(providerId) };
+      } catch {
+        return;
+      }
+    }
+    this.recordVisionVerification(resolved, {
+      support: supported ? 'supported' : 'unsupported',
+      source: 'runtime_feedback',
+      detail: supported ? '运行时已验证支持图片输入' : '供应商返回不支持图片输入',
+    });
+  }
+
+  /** 统一解析单个模型是否支持图片输入：有效真实验证结果 > /models 声明 > 官方规格 > 保守型号推断 > unknown。 */
   resolveVisionSupport(selection: ModelSelection): VisionSupportResolution {
-    const runtimeVerified = this.runtimeVisionSupport.get(`${selection.provider.id}::${selection.id}`);
+    const cacheKey = this.visionCacheKeyForSelection(selection);
+    const stored = this.store.modelVisionCapabilities()[cacheKey]?.models[selection.id];
     return resolveModelVisionSupport({
       modelId: selection.id,
       discovered: this.discoveredMetadata(selection),
       provider: { name: selection.provider.name, baseUrl: selection.transport?.baseUrl ?? selection.provider.baseUrl },
-      ...(runtimeVerified !== undefined ? { runtimeVerified } : {}),
+      ...(stored ? {
+        verified: {
+          support: stored.support,
+          source: stored.source,
+          verifiedAt: stored.verifiedAt,
+          detail: stored.detail,
+        },
+      } : {}),
     });
   }
 
@@ -852,6 +909,7 @@ export class Models {
           providerName: provider.name,
           kind: 'provider' as const,
           context: this.resolveContextWindow(selection),
+          vision: this.resolveVisionSupport(selection),
         };
       });
     });
@@ -864,7 +922,13 @@ export class Models {
     for (const provider of this.store.providers()) {
       const providerOverrides = overrides[provider.id] ?? {};
       for (const modelId of provider.models) {
-        items.push({ providerId: provider.id, modelId, ...this.resolveContextWindow({ id: modelId, provider }) });
+        const selection = { id: modelId, provider };
+        items.push({
+          providerId: provider.id,
+          modelId,
+          ...this.resolveContextWindow(selection),
+          vision: this.resolveVisionSupport(selection),
+        });
       }
       if (providerOverrides['*'] !== undefined) {
         items.push({ providerId: provider.id, modelId: '*', ...resolveContextWindowResolution({ modelId: '*', providerDefault: providerOverrides['*'] }) });
@@ -958,7 +1022,7 @@ export class Models {
     this.rememberContextWindows(baseUrl, apiType, models, { providerId: saved?.id, key });
     return { models: models.map(({
       id, displayName, ownedBy, isRoutingGroup, routingKind, contextWindow, maxInputTokens, maxOutputTokens,
-      theoreticalMaxContextWindow, routingCapacityConfidence,
+      theoreticalMaxContextWindow, routingCapacityConfidence, metadata,
     }) => ({
       id, displayName, ...(ownedBy && { ownedBy }), ...(isRoutingGroup && { isRoutingGroup }),
       ...(routingKind ? { routingKind } : {}), contextWindow,
@@ -966,6 +1030,7 @@ export class Models {
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       ...(theoreticalMaxContextWindow !== undefined ? { theoreticalMaxContextWindow } : {}),
       ...(routingCapacityConfidence ? { routingCapacityConfidence } : {}),
+      ...(typeof metadata?.supportsVision === 'boolean' ? { supportsVision: metadata.supportsVision } : {}),
     })) };
   }
 
@@ -1011,5 +1076,101 @@ export class Models {
       kind: 'provider', id: provider.id, protocol: providerWireProtocol(provider.apiType), modelId: selection.id,
       endpoint: endpointLabel(provider.baseUrl),
     }, modelCheckClients(sharedHarnessesForProvider(provider)));
+  }
+
+  private async testVisionSelection(
+    selection: ModelSelection,
+    target: ModelCheckTarget,
+    signal: AbortSignal,
+  ): Promise<VisionCheckReport> {
+    const { provider } = selection;
+    // 检测开始前冻结连接与凭据身份，避免检测期间更换密钥/地址/协议后把旧结果写入新缓存。
+    const initialCacheKey = this.visionCacheKeyForSelection(selection);
+    const initialSecret = provider.keyCipher ? this.host.decrypt(provider.keyCipher) : undefined;
+    const outcome = await checkSdkVision(this.connect(selection), signal);
+    const masked = maskVisionCheckSecret(outcome, initialSecret);
+
+    let latestSelection: ModelSelection | undefined;
+    if (selection.transport?.connectionId) {
+      const resolved = this.resolveUtilityTarget({
+        providerId: provider.id,
+        modelId: selection.id,
+        connectionId: selection.transport.connectionId,
+      });
+      if (resolved.selection && resolved.availability === 'ready') {
+        latestSelection = resolved.selection;
+      }
+    } else {
+      try {
+        latestSelection = this.select(provider.id, selection.id);
+      } catch {
+        latestSelection = undefined;
+      }
+    }
+    const latestCacheKey = latestSelection ? this.visionCacheKeyForSelection(latestSelection) : null;
+    if (latestCacheKey !== initialCacheKey) {
+      return buildVisionCheckReport({
+        status: 'unknown',
+        support: 'unknown',
+        message: '检测期间模型连接或密钥配置已变更，旧检测结果已丢弃，请重新检测',
+        latencyMs: masked.latencyMs,
+      }, target, false);
+    }
+
+    let persisted = false;
+    if (masked.status === 'supported' || masked.status === 'unsupported') {
+      this.recordVisionVerification(latestSelection!, {
+        support: masked.status,
+        source: 'verified_test',
+        detail: masked.message,
+      });
+      persisted = true;
+    }
+    return buildVisionCheckReport(masked, target, persisted);
+  }
+
+  /**
+   * 独立的图片理解能力检测：仅发送程序合成测试图，不读屏幕/本地文件/会话内容。
+   * 只有明确判定 supported 或 unsupported 时才持久化写入连接级缓存；
+   * 鉴权失败、限流、网络异常、超时等错误绝不写入不支持。
+   */
+  async testVision(providerId: string, modelId: string | undefined, signal: AbortSignal): Promise<VisionCheckReport> {
+    const selection = this.select(providerId, modelId);
+    const { provider } = selection;
+    return this.testVisionSelection(selection, {
+      kind: 'provider',
+      id: provider.id,
+      protocol: providerWireProtocol(provider.apiType),
+      modelId: selection.id,
+      endpoint: endpointLabel(provider.baseUrl),
+    }, signal);
+  }
+
+  /**
+   * 按全局辅助模型与 Computer Use 实际使用的直连 selection 执行合成图视觉检测，
+   * 确保写入的缓存身份与 resolveUtilityTarget / resolveVisionSupport 读取身份完全一致。
+   */
+  async testUtilityVision(target: UtilityModelTarget, signal: AbortSignal): Promise<VisionCheckReport> {
+    const resolved = this.resolveUtilityTarget(target);
+    if (!resolved.selection || resolved.availability !== 'ready') {
+      throw new ApiError(40001, resolved.detail);
+    }
+    const selection = resolved.selection;
+    const checkTarget: ModelCheckTarget = target.connectionId && selection.transport
+      ? {
+        kind: 'agent_connection',
+        id: target.connectionId,
+        protocol: selection.transport.protocol,
+        modelId: selection.id,
+        endpoint: endpointLabel(selection.transport.baseUrl),
+      }
+      : {
+        kind: 'provider',
+        id: selection.provider.id,
+        protocol: providerWireProtocol(selection.provider.apiType),
+        modelId: selection.id,
+        endpoint: endpointLabel(selection.provider.baseUrl),
+      };
+    return this.testVisionSelection(selection, checkTarget, signal);
   }
 }

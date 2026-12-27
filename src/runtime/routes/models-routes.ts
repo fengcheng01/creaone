@@ -53,6 +53,7 @@ function utilityModelState(ctx: ModelsRouteContext): UtilityModelState {
         connectionName: connection.name,
         kind: 'shared',
         context: models.resolveContextWindow(selection),
+        vision: models.resolveVisionSupport(selection),
       });
     }
   }
@@ -109,6 +110,11 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       }
       return true;
     }
+    if (count === 3 && id === 'utility' && action === 'test-vision' && method === 'POST') {
+      const target = await readBody(req, utilityModelTargetSchema);
+      send(res, await models.testUtilityVision(target, shutdownSignal));
+      return true;
+    }
     if (count === 2 && id === 'discover' && method === 'POST') {
       send(res, await models.discover(await readBody(req, schemas.modelDiscover), shutdownSignal));
       return true;
@@ -139,6 +145,11 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       send(res, await models.test(id, modelId, shutdownSignal));
       return true;
     }
+    if (count === 3 && id && action === 'test-vision' && method === 'POST') {
+      const { modelId } = await readBody(req, schemas.modelTest);
+      send(res, await models.testVision(id, modelId, shutdownSignal));
+      return true;
+    }
   }
 
   if (resource === 'agent-model-connections') {
@@ -165,6 +176,11 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
     if (count === 3 && id && action === 'test' && method === 'POST') {
       const { modelId } = await readBody(req, agentModelConnectionTestSchema);
       send(res, await sharedModels.test(id, modelId, shutdownSignal));
+      return true;
+    }
+    if (count === 3 && id && action === 'test-vision' && method === 'POST') {
+      const { modelId } = await readBody(req, agentModelConnectionTestSchema);
+      send(res, await sharedModels.testVision(id, modelId, shutdownSignal));
       return true;
     }
     if (count === 3 && id && action === 'discover' && method === 'POST') {

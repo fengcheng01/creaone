@@ -14,7 +14,7 @@
 
 官方规格只做小写精确型号匹配，不按 `Claude`、`MiMo`、`GLM-5`、`auto/*` 等宽泛前缀推断。`auto/*` 与 `group/*` 不再写死容量。
 
-官方规格库版本为 `2026.12.25.3`，核验日期 `2026-12-25`。每条规格包含来源 URL；同名型号存在厂商差异时按连接提供商的名称或地址匹配，例如 MiniMax 托管的 `DeepSeek-Flash` 为 1,000,000，DeepSeek 官方 API 的同名型号为 1,048,576；无法确认厂商的自定义网关别名不会套用其中任一官方规格。`gpt-5.4-mini` 按官方页修正为 400,000 总窗口、272,000 最大输入、128,000 最大输出。
+官方规格库版本为 `2026.12.27.1`，核验日期 `2026-12-27`。每条规格包含来源 URL；同名型号存在厂商差异时按连接提供商的名称或地址匹配，例如 MiniMax 托管的 `DeepSeek-Flash` 为 1,000,000（支持图片输入），DeepSeek 官方 API 的同名型号为 1,048,576（支持图片输入），`deepseek-v4-pro` 不支持图片输入；小米 `mimo-v2.6-pro`、`mimo-v2.6-flash`、`mimo-v2.6-pro-ultraspeed` 依据官方图像理解文档补充 `supportsVision: true`；无法确认厂商的自定义网关别名不会套用其中任一官方规格。`gpt-5.4-mini` 按官方页修正为 400,000 总窗口、272,000 最大输入、128,000 最大输出。
 
 主要来源：
 
@@ -22,7 +22,7 @@
 - Anthropic Models API 与模型总览：`https://platform.claude.com/docs/en/api/models/list.md`、`https://platform.claude.com/docs/en/models/overview`
 - DeepSeek List Models 与 Pricing：`https://api-docs.deepseek.com/api/list-models.md`、`https://api-docs.deepseek.com/quick_start/pricing.md`
 - OpenAI Models API 与模型页：`https://developers.openai.com/api/reference/resources/models/methods/list.md`、`https://developers.openai.com/api/docs/models.md`
-- MiMo：`https://mimo.mi.com/docs/quick-start/model`
+- MiMo：`https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/multimodal-understanding/image-understanding`
 - Qwen：Alibaba Model Studio 对应精确型号页
 - Kimi：`https://platform.kimi.ai/docs/pricing/chat`
 
@@ -110,6 +110,31 @@ API：
 设置页顶部提供唯一的全局辅助模型配置区（供应商/连接、具体模型、测试、保存、取消配置），供应商卡片仅保留测试模型选择与只读辅助标记。模型列表简洁展示窗口与来源，手动覆盖通过小型编辑入口完成。
 
 会话遥测、上下文占用百分比和 75%/90% 提醒与后端一样使用 `contextInputLimit`（实际有效输入预算）；只有缺少该字段的旧会话才回退到总窗口。手动覆盖或清除覆盖时会同步更新会话统计中的 `contextWindow` 与 `contextInputLimit`。
+
+## 视觉能力解析与合成图检测
+
+前后端统一通过 `common/model-specs.ts` 的 `resolveModelVisionSupport()` 解析模型图片输入能力，严格按以下 5 级优先级判定：
+
+1. 有效真实验证结果（`verified`：来自主动合成测试图检测 `verified_test` 或运行期拒绝反馈 `runtime_feedback`）
+2. 当前连接 `/models` 接口明确声明（`discovered`：`supports_vision`、`input_modalities`、`modalities.input`、`architecture.modality` 等）
+3. 可信官方规格（`official`：仅精确匹配，且跳过 `auto/*` 与 `group/*` 等动态路由模型）
+4. 保守型号推断（`heuristic`：同样跳过动态路由模型）
+5. 未知（`unknown`）
+
+### 统一合成图检测
+
+- 入口复用模型设置页「测试模型」旁、全局辅助模型卡片、共享连接卡片与 Computer Use 设置卡片（能力未知时出现快捷入口），均仅在用户主动点击后发起单次极短真实请求，可能消耗少量 Token。
+- 使用 `src/runtime/vision-check.ts` 纯内存生成的 `192×96` PNG 测试图（随机颜色 + 几何形状 + 两位清晰数字），绝不读取真实屏幕、本地文件或用户会话内容。
+- 严格校验颜色、形状、两位数字三项全中才判定为 `supported`；HTTP 200 但未准确识别判定为 `unknown`。
+- 明确区分 `supported`、`unsupported`、`unknown`、`unverified_protocol`、`auth_failed`、`rate_limited`、`model_not_found`、`timeout`、`network_error`、`server_error`、`invalid_response`。请求失败绝不等于模型不支持视觉。
+- 统一支持 OpenAI、OpenAI-compatible、Anthropic 以及经本机转发器桥接的共享连接（Anthropic Messages、OpenAI Responses、OpenAI Chat Completions）；不支持的协议返回 `unverified_protocol`。
+
+### 连接级视觉缓存与失效
+
+- 持久化键：`app_settings.model_vision_capabilities_v1`，键内容包含 `providerId`、`connectionId`、`protocol`、`upstreamProtocol`、`authMode`、规范化地址、凭据 SHA256 指纹与连接修订号，不保存明文密钥，30 天 TTL。
+- 仅 `supported` 与 `unsupported` 确定结果会写入持久化缓存；鉴权失败、超时、限流、网络异常与 `unknown` 均不写入且不覆盖既有有效记录。
+- 修改供应商协议/地址/密钥、删除模型、删除供应商、修改或删除共享连接路由时自动清理旧视觉结果，杜绝 Magpie 或共享模型路由错误继承规格。
+- `/models` 发现缓存 `model_connection_specs_v2` 现已同步保留 `supportsVision` 布尔声明，重启后完整恢复。
 
 ## 验证记录
 

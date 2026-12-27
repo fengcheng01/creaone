@@ -60,6 +60,8 @@ export type {
   ProcessMemoryDiagnostic,
   MergeTaskInput, MergeTaskResult, MessageInput, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
   ModelCheckPhaseResult, ModelCheckReport, ModelCheckTarget, ModelCheckVerdict, ModelContextWindowItem,
+  StoredVisionCapabilityRecord, VerifiedVisionCapability, VisionCheckChallengeSummary, VisionCheckReport, VisionCheckStatus,
+  VisionSupportResolution, VisionSupportSource,
   ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,

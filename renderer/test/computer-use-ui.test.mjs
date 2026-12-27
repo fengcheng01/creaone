@@ -194,7 +194,8 @@ test("入口只有一张设置卡片：电脑操作不新增独立页签，卡�
   const card = read("../src/components/settings/ComputerUseCard.tsx");
   const calls = [...card.matchAll(/apiClient\.(\w+)\(/gu)].map(match => match[1]).sort();
   assert.deepEqual([...new Set(calls)], ["acknowledgeComputerUseQuarantine", "clearComputerUseGrants", "getComputerUse",
-    "getUtilityModelState", "patchComputerUse", "refreshComputerUsePermissions", "runComputerUseDiagnostics", "stopComputerUse"]);
+    "getUtilityModelState", "patchComputerUse", "refreshComputerUsePermissions", "runComputerUseDiagnostics", "stopComputerUse",
+    "testModelVision", "testUtilityModelVision"]);
   assert.equal(/desktop_(?:observe|act|read|screenshot)/u.test(card), false, "设置页不直接读取窗口或执行动作");
   assert.equal(card.includes("COMPUTER_USE_STAGE_OPTIONS"), false, "用户设置页不再暴露 M1/M2/M3 档位选择");
   assert.equal(card.includes("电脑操作开放能力"), false, "移除开放能力下拉框");

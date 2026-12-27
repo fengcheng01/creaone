@@ -3,16 +3,18 @@ import { CircleAlert, ExternalLink, MonitorSmartphone, RefreshCw, ShieldCheck } 
 import { apiClient } from "../../api/client";
 import type {
   ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionKey, UtilityModelCandidate,
+  VisionCheckReport,
 } from "../../types/contract";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
+import { VisionCheckPanel } from "./VisionCheckPanel";
 import {
   COMPUTER_USE_VISION_TOGGLES, buildDesktopPermissionRows, computerUseAppearance,
   computerUseMissingRequiredPermissions, diagnosticsSummary, formatVisionModelOption,
   formatVisionStatusText, macOsUpgradePermissionHint, visionModelLabel,
 } from "../../utils/computerUse";
 
-type Busy = "load" | "patch" | "stop" | "clear" | "diagnose" | "ack" | "refresh" | null;
+type Busy = "load" | "patch" | "stop" | "clear" | "diagnose" | "ack" | "refresh" | "vision-test" | null;
 
 /**
  * 电脑操作设置卡片：总开关、自动视觉状态、系统权限分组、高级视觉设置与图像授权分组、高级诊断。
@@ -23,6 +25,7 @@ export const ComputerUseCard: React.FC = () => {
   const [view, setView] = useState<ComputerUseView | null>(null);
   const [candidates, setCandidates] = useState<UtilityModelCandidate[]>([]);
   const [diagnostics, setDiagnostics] = useState<ComputerUseDiagnostics | null>(null);
+  const [visionCheckReport, setVisionCheckReport] = useState<VisionCheckReport | null>(null);
   const [busy, setBusy] = useState<Busy>("load");
   const [actionError, setActionError] = useState("");
   const [probeChecking, setProbeChecking] = useState(false);
@@ -168,7 +171,26 @@ export const ComputerUseCard: React.FC = () => {
     }
   };
 
+  const handleQuickTestVision = async () => {
+    const target = viewRef.current?.visionStatus?.testTarget;
+    if (!target || busy) return;
+    setBusy("vision-test");
+    setActionError("");
+    try {
+      const report = target.connectionId
+        ? await apiClient.testUtilityModelVision(target)
+        : await apiClient.testModelVision(target.providerId, target.modelId);
+      setVisionCheckReport(report);
+      await refresh();
+    } catch (error) {
+      setActionError(error instanceof Error && error.message ? error.message : "图片能力检测失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const patch = (next: ComputerUseConfigPatchInput) => run("patch", async () => {
+    setVisionCheckReport(null);
     const updated = await apiClient.patchComputerUse(next);
     setView(updated);
     if (next.enabled === true) {
@@ -303,8 +325,32 @@ export const ComputerUseCard: React.FC = () => {
           {enabled && (
             <>
               <div className="computer-use-vision-auto" role="status">
-                <strong>视觉能力：</strong>
-                <span>{formatVisionStatusText(view)}</span>
+                <div className="computer-use-vision-auto-row">
+                  <div className="computer-use-vision-auto-text">
+                    <strong>视觉能力：</strong>
+                    <span>{formatVisionStatusText(view)}</span>
+                  </div>
+                  {view.visionStatus?.support === "unknown" && view.visionStatus.testTarget && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={visual}
+                      onClick={() => void handleQuickTestVision()}
+                      title="使用程序合成小图检测图片理解能力（不读取屏幕、本地文件或会话内容）；可能消耗少量 Token"
+                    >
+                      {busy === "vision-test" ? "检测图片中…" : "测试图片能力"}
+                    </button>
+                  )}
+                </div>
+                {view.visionStatus?.remediation && (
+                  <div className="computer-use-vision-remediation">
+                    {view.visionStatus.remediation}
+                    {view.visionStatus.support === "unknown" && view.visionStatus.testTarget
+                      ? "（检测会发送极短合成图请求，可能消耗少量 Token，不读取屏幕或会话内容）"
+                      : ""}
+                  </div>
+                )}
+                {visionCheckReport && <VisionCheckPanel report={visionCheckReport} />}
               </div>
 
               {/* 分组一：操作系统级权限（独立于下方视觉与图像去向授权） */}

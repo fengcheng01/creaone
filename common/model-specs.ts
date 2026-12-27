@@ -1,7 +1,7 @@
 export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
-export const MODEL_SPEC_LIBRARY_VERSION = '2026.12.25.3';
-export const OFFICIAL_MODEL_SPECS_VERIFIED_AT = '2026-12-25';
+export const MODEL_SPEC_LIBRARY_VERSION = '2026.12.27.1';
+export const OFFICIAL_MODEL_SPECS_VERIFIED_AT = '2026-12-27';
 
 export type ContextWindowSource = 'user' | 'discovered' | 'provider' | 'official' | 'fallback';
 export type ContextBudgetMode = 'total' | 'input';
@@ -106,62 +106,67 @@ const modelSpecSeeds: readonly OfficialSpecSeed[] = [
   },
   {
     ids: ['mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.6-pro-ultraspeed'],
-    provider: 'Xiaomi', totalContextWindow: 1_048_576, maxOutputTokens: 131_072,
-    sourceUrl: 'https://mimo.mi.com/docs/quick-start/model',
+    provider: 'Xiaomi', totalContextWindow: 1_048_576, maxOutputTokens: 131_072, supportsVision: true,
+    sourceUrl: 'https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/multimodal-understanding/image-understanding',
   },
   {
     ids: ['minimax-m4', 'minimax-m4-highspeed'],
-    provider: 'MiniMax', totalContextWindow: 1_000_000, maxOutputTokens: 262_144,
+    provider: 'MiniMax', totalContextWindow: 1_000_000, maxOutputTokens: 262_144, supportsVision: true,
     sourceUrl: 'https://platform.minimax.io/docs/guides/text-models-matrix.md',
   },
   {
     ids: ['minimax-m3.1-flash'],
-    provider: 'MiniMax', totalContextWindow: 1_000_000, maxOutputTokens: 524_288,
+    provider: 'MiniMax', totalContextWindow: 1_000_000, maxOutputTokens: 524_288, supportsVision: true,
     sourceUrl: 'https://platform.minimax.io/docs/guides/text-models-matrix.md',
   },
   {
     ids: ['minimax-m3'],
-    provider: 'MiniMax', totalContextWindow: 1_000_000, maxOutputTokens: 524_288,
+    provider: 'MiniMax', totalContextWindow: 1_000_000, maxOutputTokens: 524_288, supportsVision: true,
     sourceUrl: 'https://platform.minimax.io/docs/guides/text-models-matrix.md',
   },
   {
-    ids: ['deepseek-flash', 'deepseek-v4-pro'],
+    ids: ['deepseek-flash'],
+    provider: 'DeepSeek', totalContextWindow: 1_048_576, maxOutputTokens: 393_216, supportsVision: true,
+    sourceUrl: 'https://api-docs.deepseek.com/api/list-models.md',
+  },
+  {
+    ids: ['deepseek-v4-pro'],
     provider: 'DeepSeek', totalContextWindow: 1_048_576, maxOutputTokens: 393_216, supportsVision: false,
     sourceUrl: 'https://api-docs.deepseek.com/api/list-models.md',
   },
   {
     ids: ['deepseek-flash'],
-    provider: 'MiniMax', totalContextWindow: 1_000_000,
+    provider: 'MiniMax', totalContextWindow: 1_000_000, supportsVision: true,
     sourceUrl: 'https://platform.minimax.io/docs/guides/text-models-matrix.md',
   },
   {
     ids: ['glm-5'],
-    provider: 'Z.AI', totalContextWindow: 204_800, maxInputTokens: 204_800, maxOutputTokens: 131_072,
+    provider: 'Z.AI', totalContextWindow: 204_800, maxInputTokens: 204_800, maxOutputTokens: 131_072, supportsVision: false,
     sourceUrl: 'https://docs.z.ai/guides/llm/glm-5',
   },
   {
     ids: ['qwen3.5-27b'],
-    provider: 'Alibaba Cloud', totalContextWindow: 262_144, maxInputTokens: 260_096, maxOutputTokens: 65_536,
+    provider: 'Alibaba Cloud', totalContextWindow: 262_144, maxInputTokens: 260_096, maxOutputTokens: 65_536, supportsVision: true,
     sourceUrl: 'https://help.aliyun.com/en/model-studio/qwen3-5-27b',
   },
   {
     ids: ['qwen3.5-flash'],
-    provider: 'Alibaba Cloud', totalContextWindow: 1_000_000, maxInputTokens: 991_808, maxOutputTokens: 65_536,
+    provider: 'Alibaba Cloud', totalContextWindow: 1_000_000, maxInputTokens: 991_808, maxOutputTokens: 65_536, supportsVision: true,
     sourceUrl: 'https://help.aliyun.com/en/model-studio/qwen3-5-flash',
   },
   {
     ids: ['qwen3.5-plus'],
-    provider: 'Alibaba Cloud', totalContextWindow: 1_000_000, maxInputTokens: 991_808, maxOutputTokens: 65_536,
+    provider: 'Alibaba Cloud', totalContextWindow: 1_000_000, maxInputTokens: 991_808, maxOutputTokens: 65_536, supportsVision: true,
     sourceUrl: 'https://help.aliyun.com/en/model-studio/qwen3-5-plus',
   },
   {
     ids: ['qwen-max'],
-    provider: 'Alibaba Cloud', totalContextWindow: 32_768, maxInputTokens: 30_720, maxOutputTokens: 8_192,
+    provider: 'Alibaba Cloud', totalContextWindow: 32_768, maxInputTokens: 30_720, maxOutputTokens: 8_192, supportsVision: false,
     sourceUrl: 'https://help.aliyun.com/en/model-studio/qwen-max',
   },
   {
     ids: ['kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'],
-    provider: 'Moonshot AI', totalContextWindow: 1_048_576,
+    provider: 'Moonshot AI', totalContextWindow: 1_048_576, supportsVision: true,
     sourceUrl: 'https://platform.kimi.ai/docs/pricing/chat',
   },
 ];
@@ -198,7 +203,7 @@ const providerHostFragments: Record<string, readonly string[]> = {
   'deepseek': ['deepseek.com'],
   'openai': ['openai.com'],
   'anthropic': ['anthropic.com', 'claude.com'],
-  'xiaomi': ['mi.com'],
+  'xiaomi': ['mi.com', 'xiaomimimo.com'],
   'alibaba cloud': ['aliyun.com', 'dashscope'],
   'moonshot ai': ['moonshot.cn', 'kimi.ai', 'kimi.com'],
   'z.ai': ['z.ai', 'bigmodel.cn'],
@@ -396,6 +401,7 @@ function metadataFromInput(value: ResolveContextWindowInput['discovered']): Mode
   if (value.routingKind) normalized.routingKind = value.routingKind;
   if (value.routingCapacityConfidence) normalized.routingCapacityConfidence = value.routingCapacityConfidence;
   if (value.routingMemberCount !== undefined) normalized.routingMemberCount = value.routingMemberCount;
+  if (typeof value.supportsVision === 'boolean') normalized.supportsVision = value.supportsVision;
   return normalized;
 }
 
@@ -552,30 +558,77 @@ function parseDiscoveredVisionSupport(
 }
 
 const KNOWN_VISION_MODEL_PATTERN = /(?:^|[/:-])(?:gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3-5-sonnet|claude-3-7|claude-(?:opus|sonnet|haiku|fable)-(?:4|5)|gemini-(?:1\.5|2|3)|qwen[^/]*vl|qvq|glm-4[^/]*v|internvl|llava|pixtral|llama-3\.2-[^/]*vision|llama-4)/iu;
-const KNOWN_TEXT_ONLY_MODEL_PATTERN = /(?:^|[/:-])(?:deepseek-(?:chat|reasoner|r1|v3|v4-pro|flash|coder)|qwen[^/]*coder|codestral|o1-mini|o3-mini|claude-3-5-haiku)/iu;
+const KNOWN_TEXT_ONLY_MODEL_PATTERN = /(?:^|[/:-])(?:deepseek-(?:chat|reasoner|r1|v3|v4-pro|coder)|qwen[^/]*coder|codestral|o1-mini|o3-mini|claude-3-5-haiku)/iu;
+
+export type VisionSupportSource = 'verified' | 'discovered' | 'official' | 'heuristic' | 'unknown';
+
+export interface VerifiedVisionCapability {
+  support: 'supported' | 'unsupported';
+  source?: 'verified_test' | 'runtime_feedback';
+  verifiedAt?: string;
+  detail?: string;
+}
 
 export interface VisionSupportResolution {
   support: 'supported' | 'unsupported' | 'unknown';
-  source: 'runtime' | 'discovered' | 'official' | 'heuristic' | 'unknown';
+  source: VisionSupportSource;
   detail: string;
+  verifiedAt?: string;
+  verificationKind?: 'verified_test' | 'runtime_feedback';
+}
+
+function isDynamicRoutingModel(modelId: string, discovered?: ModelConnectionMetadata): boolean {
+  return modelId.startsWith('auto/')
+    || modelId.startsWith('group/')
+    || discovered?.routingKind === 'auto'
+    || discovered?.routingKind === 'group';
 }
 
 /**
  * 统一解析模型是否支持图片输入：
- * 优先级为 运行时实测 > /models 接口声明 > 官方规格库 > 保守型号族规则 > unknown。
+ * 优先级为 有效真实验证结果 > /models 接口明确声明 > 可信官方规格 > 保守型号推断 > unknown。
+ * 对 auto/*、group/* 等动态路由模型跳过官方规格和型号族推断，避免错继承固定型号能力。
  * 不确定时保持 unknown，绝不把未知模型误报为已支持。
  */
 export function resolveModelVisionSupport(input: {
   modelId: string;
   discovered?: ModelConnectionMetadata;
   provider?: { name?: string; baseUrl?: string };
+  verified?: VerifiedVisionCapability;
+  /** 向后兼容旧调用方的运行时反馈布尔值。 */
   runtimeVerified?: boolean;
 }): VisionSupportResolution {
-  if (input.runtimeVerified === true) {
-    return { support: 'supported', source: 'runtime', detail: '运行时已验证支持图片输入' };
+  const verified = input.verified ?? (
+    input.runtimeVerified !== undefined
+      ? {
+        support: input.runtimeVerified ? 'supported' : 'unsupported',
+        source: 'runtime_feedback' as const,
+      }
+      : undefined
+  );
+  if (verified?.support === 'supported') {
+    const kind = verified.source ?? 'verified_test';
+    return {
+      support: 'supported',
+      source: 'verified',
+      verificationKind: kind,
+      ...(verified.verifiedAt ? { verifiedAt: verified.verifiedAt } : {}),
+      detail: verified.detail || (kind === 'runtime_feedback'
+        ? '运行时已验证支持图片输入'
+        : '合成测试图实测支持图片理解'),
+    };
   }
-  if (input.runtimeVerified === false) {
-    return { support: 'unsupported', source: 'runtime', detail: '供应商返回不支持图片输入' };
+  if (verified?.support === 'unsupported') {
+    const kind = verified.source ?? 'runtime_feedback';
+    return {
+      support: 'unsupported',
+      source: 'verified',
+      verificationKind: kind,
+      ...(verified.verifiedAt ? { verifiedAt: verified.verifiedAt } : {}),
+      detail: verified.detail || (kind === 'runtime_feedback'
+        ? '供应商返回不支持图片输入'
+        : '合成测试图实测不支持图片输入'),
+    };
   }
   if (input.discovered?.supportsVision === true) {
     return { support: 'supported', source: 'discovered', detail: '接口声明支持图片输入（/models）' };
@@ -584,18 +637,25 @@ export function resolveModelVisionSupport(input: {
     return { support: 'unsupported', source: 'discovered', detail: '接口声明仅支持文本输入（/models）' };
   }
   const normalizedId = (input.modelId ?? '').trim().toLowerCase();
+  if (normalizedId && isDynamicRoutingModel(normalizedId, input.discovered)) {
+    return {
+      support: 'unknown',
+      source: 'unknown',
+      detail: '动态路由或路由组模型未声明且未验证图片能力，不继承固定型号规格',
+    };
+  }
   const official = normalizedId ? officialSpecFor(normalizedId, input.provider) : undefined;
   if (official?.supportsVision === true) {
-    return { support: 'supported', source: 'official', detail: `官方规格支持图片输入：${official.provider}` };
+    return { support: 'supported', source: 'official', detail: `官方规格支持图片输入：${official.provider}（${official.verifiedAt}）` };
   }
   if (official?.supportsVision === false) {
-    return { support: 'unsupported', source: 'official', detail: `官方规格不支持图片输入：${official.provider}` };
+    return { support: 'unsupported', source: 'official', detail: `官方规格不支持图片输入：${official.provider}（${official.verifiedAt}）` };
   }
   if (normalizedId && KNOWN_VISION_MODEL_PATTERN.test(normalizedId)) {
-    return { support: 'supported', source: 'heuristic', detail: '按型号族推断支持图片输入' };
+    return { support: 'supported', source: 'heuristic', detail: '按型号族保守推断支持图片输入' };
   }
   if (normalizedId && KNOWN_TEXT_ONLY_MODEL_PATTERN.test(normalizedId)) {
-    return { support: 'unsupported', source: 'heuristic', detail: '按型号族推断仅支持文本输入' };
+    return { support: 'unsupported', source: 'heuristic', detail: '按型号族保守推断仅支持文本输入' };
   }
   return { support: 'unknown', source: 'unknown', detail: '暂无法确认该模型是否支持图片输入' };
 }

@@ -16504,10 +16504,140 @@ html[data-theme="dark"] .agent-task-engine.tone-acp { background: rgba(96, 165, 
   font-size: var(--ui-font-detail);
   line-height: 1.45;
   color: var(--text-secondary);
+  display: grid;
+  gap: 6px;
 }
 
 .computer-use-vision-auto strong {
   color: var(--text-primary);
+}
+
+.computer-use-vision-auto-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.computer-use-vision-auto-text {
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+}
+
+.computer-use-vision-remediation {
+  font-size: var(--ui-font-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* 模型视觉能力小标签与检测结果面板 */
+.vision-cap-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--ui-font-caption);
+  line-height: 1.4;
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  white-space: nowrap;
+}
+
+.vision-cap-tag.is-ok {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 40%, var(--border-hairline));
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+
+.vision-cap-tag.is-unsupported {
+  color: var(--text-secondary);
+  border-color: color-mix(in srgb, var(--red) 30%, var(--border-hairline));
+}
+
+.vision-cap-tag.is-unknown {
+  color: var(--amber, var(--text-muted));
+  border-color: color-mix(in srgb, var(--amber, var(--border-strong)) 35%, var(--border-hairline));
+}
+
+.vision-check-panel {
+  display: grid;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  font-size: var(--ui-font-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.vision-check-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.vision-check-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+  border: 1px solid var(--border-hairline);
+}
+
+.vision-check-badge.is-ok {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 45%, var(--border-hairline));
+}
+
+.vision-check-badge.is-error {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border-hairline));
+}
+
+.vision-check-badge.is-warn {
+  color: var(--amber, var(--text-primary));
+  border-color: color-mix(in srgb, var(--amber, var(--border-strong)) 45%, var(--border-hairline));
+}
+
+.vision-check-badge.is-muted {
+  color: var(--text-secondary);
+}
+
+.vision-check-latency,
+.vision-check-persisted,
+.vision-check-time,
+.vision-check-note {
+  color: var(--text-muted);
+}
+
+.vision-check-message {
+  color: var(--text-primary);
+}
+
+.vision-check-challenge {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--text-secondary);
+}
+
+.vision-check-challenge .is-hit {
+  color: var(--green);
+}
+
+.vision-check-challenge .is-miss {
+  color: var(--red);
+}
+
+.vision-check-reply {
+  color: var(--text-secondary);
 }
 
 .computer-use-summary-strip {

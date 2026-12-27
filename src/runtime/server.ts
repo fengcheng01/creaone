@@ -331,6 +331,8 @@ export async function startRuntime({
     providerName: string;
     modelId: string;
     support: VisionCapabilitySupport;
+    source: string;
+    verifiedAt?: string;
     detail: string;
   } | null => {
     try {
@@ -349,6 +351,8 @@ export async function startRuntime({
           providerName: selection.provider.name,
           modelId: selection.id,
           support: vision.support,
+          source: vision.source,
+          ...(vision.verifiedAt ? { verifiedAt: vision.verifiedAt } : {}),
           detail: vision.detail,
         };
       }
@@ -360,6 +364,8 @@ export async function startRuntime({
         providerName: selection.provider.name,
         modelId: selection.id,
         support: vision.support,
+        source: vision.source,
+        ...(vision.verifiedAt ? { verifiedAt: vision.verifiedAt } : {}),
         detail: vision.detail,
       };
     } catch {
@@ -377,8 +383,19 @@ export async function startRuntime({
       modelId: utility.selection.id,
       ...(utility.target.connectionId ? { connectionId: utility.target.connectionId } : {}),
       support: vision.support,
+      source: vision.source,
+      ...(vision.verifiedAt ? { verifiedAt: vision.verifiedAt } : {}),
       detail: vision.detail,
     };
+  };
+  const visionSourceLabel = (source: string) => {
+    switch (source) {
+      case 'verified': return '实测已验证';
+      case 'discovered': return '接口声明';
+      case 'official': return '官方规格';
+      case 'heuristic': return '型号推断';
+      default: return '能力未知';
+    }
   };
   const computeVisionStatus = (sessionId?: string): ComputerUseVisionStatus => {
     const cuConfig = store.computerUseConfig();
@@ -390,12 +407,15 @@ export async function startRuntime({
         providerName: sessionModel.providerName,
         modelId: sessionModel.modelId,
         support: sessionModel.support,
+        source: sessionModel.source,
       } : null,
       utilityModel: utilityModel ? {
         providerId: utilityModel.providerId,
         providerName: utilityModel.providerName,
         modelId: utilityModel.modelId,
         support: utilityModel.support,
+        source: utilityModel.source,
+        ...(utilityModel.connectionId ? { connectionId: utilityModel.connectionId } : {}),
       } : null,
     };
     if (cuConfig.visionModel) {
@@ -404,71 +424,122 @@ export async function startRuntime({
       if (!resolved.selection || resolved.availability !== 'ready') {
         return {
           ...base, available: false, source: 'override', support: 'unknown',
-          locateModel: null, requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
+          capabilitySource: 'unknown',
+          locateModel: null, testTarget: null,
+          remediation: '请在高级设置中重新选择可用的视觉模型，或切回自动匹配；普通语义操作不受影响。',
+          requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
           summary: `高级设置指定的视觉模型不可用：${resolved.detail}。普通语义操作不受影响。`,
         };
       }
       const vision = models.resolveVisionSupport(resolved.selection);
       const providerName = resolved.providerName ?? target.providerId;
+      const targetInfo = {
+        providerId: target.providerId,
+        providerName,
+        modelId: target.modelId,
+        ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+      };
       if (vision.support === 'unsupported') {
         return {
           ...base, available: false, source: 'override', support: 'unsupported',
-          locateModel: {
-            providerId: target.providerId,
-            providerName,
-            modelId: target.modelId,
-            ...(target.connectionId ? { connectionId: target.connectionId } : {}),
-          },
+          capabilitySource: vision.source,
+          ...(vision.verifiedAt ? { verifiedAt: vision.verifiedAt } : {}),
+          locateModel: targetInfo,
+          testTarget: null,
+          remediation: '请在高级设置中更换支持图片的视觉模型，或清空覆盖以自动匹配；普通语义操作不受影响。',
           requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
           summary: `高级设置指定的模型「${target.modelId} · ${providerName}」不支持图片输入（${vision.detail}）。普通语义操作不受影响。`,
         };
       }
+      const isUnknown = vision.support === 'unknown';
       return {
         ...base, available: true, source: 'override', support: vision.support,
-        locateModel: {
-          providerId: target.providerId,
-          providerName,
-          modelId: target.modelId,
-          ...(target.connectionId ? { connectionId: target.connectionId } : {}),
-        },
+        capabilitySource: vision.source,
+        ...(vision.verifiedAt ? { verifiedAt: vision.verifiedAt } : {}),
+        locateModel: targetInfo,
+        testTarget: isUnknown ? targetInfo : null,
+        remediation: isUnknown ? '可点击「测试图片能力」确认该覆盖模型是否真正支持图片输入。' : null,
         requiresDestinationConfirm: !cuConfig.visionServiceAllowed,
-        summary: `已使用高级设置指定的视觉模型：${target.modelId} · ${providerName}${cuConfig.visionServiceAllowed ? '' : '（首次发送截图前会请你确认）'}`,
+        summary: isUnknown
+          ? `已指定视觉覆盖模型：${target.modelId} · ${providerName}（图片能力暂未确认）${cuConfig.visionServiceAllowed ? '' : '（首次发送截图前会请你确认）'}`
+          : `视觉能力可用：${target.modelId} · ${providerName}（${visionSourceLabel(vision.source)}，高级设置覆盖）${cuConfig.visionServiceAllowed ? '' : '（首次发送截图前会请你确认）'}`,
       };
     }
     if (sessionModel?.support === 'supported') {
       return {
         ...base, available: true, source: 'session', support: 'supported',
+        capabilitySource: sessionModel.source as ComputerUseVisionStatus['capabilitySource'],
+        ...(sessionModel.verifiedAt ? { verifiedAt: sessionModel.verifiedAt } : {}),
         locateModel: {
           providerId: sessionModel.providerId,
           providerName: sessionModel.providerName,
           modelId: sessionModel.modelId,
         },
+        testTarget: null,
+        remediation: null,
         requiresDestinationConfirm: !cuConfig.sessionImageProjection,
-        summary: `已自动检测到当前模型支持图片输入：${sessionModel.modelId} · ${sessionModel.providerName}${cuConfig.sessionImageProjection ? '' : '（首次发送截图前会请你确认）'}`,
+        summary: `视觉能力可用：${sessionModel.modelId} · ${sessionModel.providerName}（${visionSourceLabel(sessionModel.source)}，已自动匹配当前会话模型）${cuConfig.sessionImageProjection ? '' : '（首次发送截图前会请你确认）'}`,
       };
     }
     if (utilityModel?.support === 'supported') {
       return {
         ...base, available: true, source: 'utility', support: 'supported',
+        capabilitySource: utilityModel.source as ComputerUseVisionStatus['capabilitySource'],
+        ...(utilityModel.verifiedAt ? { verifiedAt: utilityModel.verifiedAt } : {}),
         locateModel: {
           providerId: utilityModel.providerId,
           providerName: utilityModel.providerName,
           modelId: utilityModel.modelId,
           ...(utilityModel.connectionId ? { connectionId: utilityModel.connectionId } : {}),
         },
+        testTarget: null,
+        remediation: null,
         // 自动匹配的辅助模型绝不继承对其他覆盖模型的预授权，首次发送前必须单独确认目的地。
         requiresDestinationConfirm: true,
-        summary: `当前会话模型不支持图片输入或能力未知，已自动匹配辅助模型：${utilityModel.modelId} · ${utilityModel.providerName}（首次发送截图前会请你确认）`,
+        summary: `视觉能力可用：${utilityModel.modelId} · ${utilityModel.providerName}（${visionSourceLabel(utilityModel.source)}，已自动匹配全局辅助模型；首次发送截图前会请你确认）`,
+      };
+    }
+    if (sessionModel?.support === 'unknown') {
+      return {
+        ...base, available: false, source: 'none', support: 'unknown',
+        capabilitySource: 'unknown',
+        locateModel: null,
+        testTarget: {
+          providerId: sessionModel.providerId,
+          providerName: sessionModel.providerName,
+          modelId: sessionModel.modelId,
+        },
+        remediation: '可点击「测试图片能力」用合成测试图验证当前模型，或在高级设置中指定支持图片的视觉模型；普通语义操作不受影响。',
+        requiresDestinationConfirm: true,
+        summary: `暂无法确认当前模型「${sessionModel.modelId} · ${sessionModel.providerName}」的图片能力；普通语义操作可直接使用。`,
+      };
+    }
+    if (utilityModel?.support === 'unknown') {
+      return {
+        ...base, available: false, source: 'none', support: 'unknown',
+        capabilitySource: 'unknown',
+        locateModel: null,
+        testTarget: {
+          providerId: utilityModel.providerId,
+          providerName: utilityModel.providerName,
+          modelId: utilityModel.modelId,
+          ...(utilityModel.connectionId ? { connectionId: utilityModel.connectionId } : {}),
+        },
+        remediation: '可点击「测试图片能力」验证全局辅助模型，或在高级设置中指定支持图片的视觉模型；普通语义操作不受影响。',
+        requiresDestinationConfirm: true,
+        summary: `${sessionModel ? `当前会话模型「${sessionModel.modelId} · ${sessionModel.providerName}」不支持图片输入，` : ''}暂无法确认全局辅助模型「${utilityModel.modelId} · ${utilityModel.providerName}」的图片能力；普通语义操作可直接使用。`,
       };
     }
     const reason = sessionModel
-      ? (sessionModel.support === 'unsupported'
-          ? `当前会话模型「${sessionModel.modelId} · ${sessionModel.providerName}」不支持图片输入`
-          : `暂无法确认当前模型「${sessionModel.modelId} · ${sessionModel.providerName}」的图片能力`)
+      ? `当前会话模型「${sessionModel.modelId} · ${sessionModel.providerName}」不支持图片输入`
       : '未检测到可用于视觉定位的会话模型';
     return {
       ...base, available: false, source: 'none', support: sessionModel?.support ?? 'unknown',
-      locateModel: null, requiresDestinationConfirm: true,
+      capabilitySource: sessionModel ? (sessionModel.source as ComputerUseVisionStatus['capabilitySource']) : 'unknown',
+      locateModel: null,
+      testTarget: null,
+      remediation: '请在模型服务中添加支持图片的模型，或在高级设置中指定视觉模型；普通语义操作可直接使用。',
+      requiresDestinationConfirm: true,
       summary: `${reason}，且未配置支持图片的辅助模型或覆盖模型；视觉定位暂不可用，但普通语义操作可直接使用。`,
     };
   };
@@ -501,7 +572,7 @@ export async function startRuntime({
           modelId: target.modelId,
           ...(target.connectionId ? { connectionId: target.connectionId } : {}),
           source: 'override',
-          onUnsupportedVision: () => models.markVisionSupport(target.providerId, target.modelId, false),
+          onUnsupportedVision: () => models.markVisionSupport(target.providerId, target.modelId, false, resolved.selection),
         };
       }
       const sessionModel = resolveSessionVisionModel(context?.sessionId);
@@ -512,7 +583,7 @@ export async function startRuntime({
           providerName: sessionModel.providerName,
           modelId: sessionModel.modelId,
           source: 'session',
-          onUnsupportedVision: () => models.markVisionSupport(sessionModel.providerId, sessionModel.modelId, false),
+          onUnsupportedVision: () => models.markVisionSupport(sessionModel.providerId, sessionModel.modelId, false, sessionModel.selection),
         };
       }
       const utilityModel = resolveUtilityVisionModel();
@@ -524,7 +595,7 @@ export async function startRuntime({
           modelId: utilityModel.modelId,
           ...(utilityModel.connectionId ? { connectionId: utilityModel.connectionId } : {}),
           source: 'utility',
-          onUnsupportedVision: () => models.markVisionSupport(utilityModel.providerId, utilityModel.modelId, false),
+          onUnsupportedVision: () => models.markVisionSupport(utilityModel.providerId, utilityModel.modelId, false, utilityModel.selection),
         };
       }
       return { error: computeVisionStatus(context?.sessionId).summary };

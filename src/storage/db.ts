@@ -18,6 +18,7 @@ import type {
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint, TaskUsage,
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
   UtilityModelTarget, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
+  StoredVisionCapabilityRecord, AgentModelProtocol,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { aggregateToolCallCapabilities } from '../shared/mcp-tool-meta.ts';
@@ -1737,13 +1738,18 @@ export class Store extends DatabaseConnection {
       ? connections.map(connection => connection.id === id ? next : connection)
       : [...connections, next];
     this.saveAgentModelConnections(saved);
+    if (previous && !sameRoute) {
+      this.invalidateModelVisionCapabilities(previous.providerId, { connectionId: previous.id });
+    }
     return next;
   }
 
   deleteAgentModelConnection(id: string) {
     const connections = this.agentModelConnections();
-    if (!connections.some(connection => connection.id === id)) throw new ApiError(40401, 'Agent 模型连接不存在');
+    const target = connections.find(connection => connection.id === id);
+    if (!target) throw new ApiError(40401, 'Agent 模型连接不存在');
     this.saveAgentModelConnections(connections.filter(connection => connection.id !== id));
+    this.invalidateModelVisionCapabilities(target.providerId, { connectionId: id });
   }
 
   private saveAgentModelConnections(connections: AgentModelConnection[]) {
@@ -3966,7 +3972,14 @@ export class Store extends DatabaseConnection {
       id, input.name, input.apiType, input.baseUrl, key, JSON.stringify(models), Number(isDefault), Number(isUtility),
       JSON.stringify(reasoningModels));
       const removedModels = old?.models.filter(modelId => !models.includes(modelId)) ?? [];
-      if (removedModels.length) this.invalidateModelConnectionSpecs(id, removedModels);
+      if (removedModels.length) {
+        this.invalidateModelConnectionSpecs(id, removedModels);
+        this.invalidateModelVisionCapabilities(id, { removedModels });
+      }
+      // 协议、地址或凭据变化时清理该供应商的全部旧视觉测试结果，防止错继承。
+      if (old && (old.apiType !== input.apiType || old.baseUrl !== input.baseUrl || old.keyCipher !== key)) {
+        this.invalidateModelVisionCapabilities(id);
+      }
     });
     return this.provider(id);
   }
@@ -4137,6 +4150,7 @@ export class Store extends DatabaseConnection {
         this.saveModelContextOverrides(overrides);
       }
       this.invalidateModelConnectionSpecs(id);
+      this.invalidateModelVisionCapabilities(id);
     });
   }
 
@@ -4224,6 +4238,9 @@ export class Store extends DatabaseConnection {
               raw.routingMemberCount >= 0) {
             metadata.routingMemberCount = raw.routingMemberCount;
           }
+          if (typeof raw.supportsVision === 'boolean') {
+            metadata.supportsVision = raw.supportsVision;
+          }
           if (Object.keys(metadata).length) models[modelId] = metadata;
         }
         if (Object.keys(models).length) {
@@ -4286,6 +4303,120 @@ export class Store extends DatabaseConnection {
     if (changed) {
       this.run(
         "INSERT INTO app_settings VALUES ('model_connection_specs_v2',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify(cache),
+      );
+    }
+  }
+
+  /**
+   * 视觉能力验证缓存（v1）：key 已包含供应商、连接 ID、协议、上游协议、认证方式、
+   * 规范化地址、凭据指纹与连接修订号，不保存明文 API Key。
+   */
+  modelVisionCapabilities(): Record<string, {
+    at: number;
+    baseUrl: string;
+    models: Record<string, StoredVisionCapabilityRecord>;
+  }> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='model_vision_capabilities_v1'");
+    const clean: Record<string, { at: number; baseUrl: string; models: Record<string, StoredVisionCapabilityRecord> }> = {};
+    if (!row) return clean;
+    const validProtocols = new Set<AgentModelProtocol>(['anthropic-messages', 'openai-responses', 'openai-chat-completions']);
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      const now = Date.now();
+      for (const [key, entry] of Object.entries(parsed)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const record = entry as { at?: unknown; baseUrl?: unknown; models?: unknown };
+        const at = typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : 0;
+        if (at <= 0 || now - at > DISCOVERED_CTX_TTL_MS || !record.models ||
+            typeof record.models !== 'object' || Array.isArray(record.models)) continue;
+        const models: Record<string, StoredVisionCapabilityRecord> = {};
+        for (const [modelId, value] of Object.entries(record.models as Record<string, unknown>)) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+          const raw = value as Record<string, unknown>;
+          if (raw.support !== 'supported' && raw.support !== 'unsupported') continue;
+          if (raw.source !== 'verified_test' && raw.source !== 'runtime_feedback') continue;
+          if (typeof raw.verifiedAt !== 'string' || !raw.verifiedAt) continue;
+          if (typeof raw.protocol !== 'string' || !validProtocols.has(raw.protocol as AgentModelProtocol)) continue;
+          const verifiedMs = Date.parse(raw.verifiedAt);
+          if (!Number.isFinite(verifiedMs) || now - verifiedMs > DISCOVERED_CTX_TTL_MS) continue;
+          const item: StoredVisionCapabilityRecord = {
+            support: raw.support,
+            source: raw.source,
+            verifiedAt: raw.verifiedAt,
+            protocol: raw.protocol as AgentModelProtocol,
+            endpoint: typeof raw.endpoint === 'string' ? raw.endpoint : '',
+            detail: typeof raw.detail === 'string' ? raw.detail : '',
+            ...(typeof raw.upstreamProtocol === 'string' && validProtocols.has(raw.upstreamProtocol as AgentModelProtocol)
+              ? { upstreamProtocol: raw.upstreamProtocol as AgentModelProtocol }
+              : {}),
+          };
+          models[modelId] = item;
+        }
+        if (Object.keys(models).length) {
+          clean[key] = {
+            at,
+            baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '',
+            models,
+          };
+        }
+      }
+    } catch {
+      return {};
+    }
+    return clean;
+  }
+
+  saveModelVisionCapability(
+    cacheKey: string,
+    baseUrl: string,
+    modelId: string,
+    record: StoredVisionCapabilityRecord,
+  ) {
+    return this.transaction(() => {
+      const cache = this.modelVisionCapabilities();
+      const existing = cache[cacheKey];
+      const nextModels = { ...(existing?.models ?? {}), [modelId]: structuredClone(record) };
+      cache[cacheKey] = { at: Date.now(), baseUrl, models: nextModels };
+      this.run(
+        "INSERT INTO app_settings VALUES ('model_vision_capabilities_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify(cache),
+      );
+      return cache;
+    });
+  }
+
+  invalidateModelVisionCapabilities(
+    providerId: string,
+    options: { removedModels?: readonly string[]; connectionId?: string } = {},
+  ) {
+    const cache = this.modelVisionCapabilities();
+    const prefix = options.connectionId
+      ? `v1:${providerId}:${options.connectionId}:`
+      : `v1:${providerId}:`;
+    const removed = new Set(options.removedModels ?? []);
+    let changed = false;
+    for (const [key, record] of Object.entries(cache)) {
+      if (!key.startsWith(prefix)) continue;
+      if (removed.size === 0) {
+        delete cache[key];
+        changed = true;
+        continue;
+      }
+      for (const modelId of removed) {
+        if (modelId in record.models) {
+          delete record.models[modelId];
+          changed = true;
+        }
+      }
+      if (!Object.keys(record.models).length) {
+        delete cache[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.run(
+        "INSERT INTO app_settings VALUES ('model_vision_capabilities_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
         JSON.stringify(cache),
       );
     }

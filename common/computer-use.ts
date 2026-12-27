@@ -31,10 +31,32 @@ export interface ComputerUseVisionStatus {
   source: VisionModelSource;
   support: VisionCapabilitySupport;
   locateModel: { providerId: string; providerName: string; modelId: string; connectionId?: string } | null;
-  sessionModel: { providerId: string; providerName: string; modelId: string; support: VisionCapabilitySupport } | null;
-  utilityModel: { providerId: string; providerName: string; modelId: string; support: VisionCapabilitySupport } | null;
+  sessionModel: {
+    providerId: string;
+    providerName: string;
+    modelId: string;
+    support: VisionCapabilitySupport;
+    source?: string;
+    connectionId?: string;
+  } | null;
+  utilityModel: {
+    providerId: string;
+    providerName: string;
+    modelId: string;
+    support: VisionCapabilitySupport;
+    source?: string;
+    connectionId?: string;
+  } | null;
   requiresDestinationConfirm: boolean;
   summary: string;
+  /** 视觉能力判断依据来源。 */
+  capabilitySource?: 'verified' | 'discovered' | 'official' | 'heuristic' | 'unknown';
+  /** 最近一次真实验证时间（ISO 字符串）。 */
+  verifiedAt?: string;
+  /** 当能力未知时，可直接触发合成图测试的目标模型。 */
+  testTarget?: { providerId: string; providerName: string; modelId: string; connectionId?: string } | null;
+  /** 能力未知或不支持时的简洁修复说明。 */
+  remediation?: string | null;
 }
 
 /** 电脑操作单步工具执行追踪元数据（不含窗口原文、输入正文或截图）。 */

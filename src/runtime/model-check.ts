@@ -5,6 +5,7 @@ import type {
   AgentModelProtocol, ApiType, HarnessId, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhaseResult,
   ModelCheckPhases, ModelCheckReport, ModelCheckTarget, ModelProvider,
 } from '../shared/contract.ts';
+import { classifyProviderError } from '../shared/errors.ts';
 
 /**
  * 模型验真：只由用户在设置里点「测试」时触发，不在启动或刷新时自动运行。
@@ -30,6 +31,8 @@ export interface ModelCheckFailure {
   beforeResponse?: true;
   /** 接口明确拒绝了工具调用参数。 */
   rejectsToolChoice?: true;
+  /** 接口在输入校验阶段明确拒绝了图片/视觉输入（不携带任何原始响应报文）。 */
+  rejectsVision?: true;
 }
 
 const failureMessages: Record<ModelCheckErrorKind, string> = {
@@ -78,6 +81,7 @@ const modelMissingText = new RegExp([
 ].join('|'), 'iu');
 const toolRejectedText = /tool[_ ]?choice|function[_ ]call|tools?\b|函数调用|工具/iu;
 const unsupportedText = /not support|unsupported|invalid|unknown|not allowed|不支持|无效|未知|不允许/iu;
+const visionUnsupportedZhText = /(?:不支持|无法处理|不接受|禁用).{0,12}(?:图片|图像|视觉|多模态)|仅支持文本/iu;
 const interruptedText = /other side closed|socket hang up|premature close|terminated/iu;
 
 /** HTTP 状态码加（可能存在的）响应正文，归入稳定类别。 */
@@ -94,6 +98,18 @@ export function httpFailure(status: number, body: string): Omit<ModelCheckFailur
     if ((status === 400 || status === 404 || status === 422) && modelMissingText.test(text)) return withStatus('model_not_found');
     if (authText.test(text)) return withStatus('auth');
     if (rateLimitText.test(text)) return withStatus('rate_limited');
+    // 在脱敏丢弃响应正文前保留明确的图片输入不支持分类标记，避免共享连接误判为响应异常。
+    const isInputStatus = status === 400 || status === 415 || status === 422;
+    const rejectsVision = isInputStatus && (
+      classifyProviderError({ statusCode: status, responseBody: text }) === 'unsupported_vision'
+      || visionUnsupportedZhText.test(text)
+    );
+    if (rejectsVision) {
+      return {
+        ...withStatus('protocol_incompatible', `模型服务返回 HTTP ${status}（不支持图片输入）`),
+        rejectsVision: true as const,
+      };
+    }
     const rejectsToolChoice = toolRejectedText.test(text) && unsupportedText.test(text);
     return {
       ...withStatus('protocol_incompatible', rejectsToolChoice ? `模型服务返回 HTTP ${status}（未接受工具调用参数）` : undefined),

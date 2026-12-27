@@ -16,7 +16,7 @@ const requestTimeoutMs = 30_000;
 const maxErrorBodyBytes = 16 * 1024;
 
 type SseEvent = { event: string; data: Record<string, unknown> };
-type Reply =
+export type SharedProbeReply =
   | { ok: true; events: SseEvent[]; headersAt: number; endedAt: number }
   /** headersAt：转发器应答的时间；请求没等到应答时缺省。 */
   | { ok: false; failure: ModelCheckFailure; headersAt?: number };
@@ -113,8 +113,8 @@ function forwardedFailure(status: number, body: string, relayFailure: string | n
   return { kind, message, ...(kind === 'network' ? { beforeResponse: true as const } : {}) };
 }
 
-async function post(lease: SharedModelLease, body: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
+export async function postSharedProbe(lease: SharedModelLease, body: Record<string, unknown>, signal: AbortSignal, timeoutMs = requestTimeoutMs): Promise<SharedProbeReply> {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   let response: Response;
   const endpoint = lease.protocol === 'anthropic-messages'
     ? '/v1/messages'
@@ -180,7 +180,7 @@ const chatCompletionsTool = {
   function: { name: modelCheckToolName, description: pingTool.description, parameters: pingSchema },
 };
 
-interface StreamView {
+export interface SharedStreamView {
   /** 流里出现过内容（文本、工具调用或内容块），而不是只有心跳与结束帧。 */
   content: boolean;
   /** 协议规定的正常结束事件。 */
@@ -190,8 +190,8 @@ interface StreamView {
   toolCall?: { id: string; argumentsText: string };
 }
 
-function anthropicView(events: SseEvent[]): StreamView {
-  const view: StreamView = { content: false, terminal: false, text: '' };
+export function anthropicStreamView(events: SseEvent[]): SharedStreamView {
+  const view: SharedStreamView = { content: false, terminal: false, text: '' };
   let argumentsText = '';
   for (const frame of events) {
     if (frame.event === 'error' || frame.data.type === 'error') {
@@ -212,8 +212,8 @@ function anthropicView(events: SseEvent[]): StreamView {
   return view;
 }
 
-function responsesView(events: SseEvent[]): StreamView {
-  const view: StreamView = { content: false, terminal: false, text: '' };
+export function responsesStreamView(events: SseEvent[]): SharedStreamView {
+  const view: SharedStreamView = { content: false, terminal: false, text: '' };
   const chunks: string[] = [];
   const contentText = (value: unknown) => {
     if (!Array.isArray(value)) return;
@@ -254,8 +254,8 @@ function responsesView(events: SseEvent[]): StreamView {
   return view;
 }
 
-function chatCompletionsView(events: SseEvent[]): StreamView {
-  const view: StreamView = { content: false, terminal: false, text: '' };
+export function chatCompletionsStreamView(events: SseEvent[]): SharedStreamView {
+  const view: SharedStreamView = { content: false, terminal: false, text: '' };
   let callId = '';
   let callName = '';
   let argumentsText = '';
@@ -360,19 +360,19 @@ export async function checkSharedModel(lease: SharedModelLease, signal: AbortSig
       ? 'OpenAI Responses'
       : 'OpenAI Chat Completions';
   const viewOf = lease.protocol === 'anthropic-messages'
-    ? anthropicView
+    ? anthropicStreamView
     : lease.protocol === 'openai-responses'
-      ? responsesView
-      : chatCompletionsView;
+      ? responsesStreamView
+      : chatCompletionsStreamView;
   const started = Date.now();
   const phases = emptyModelCheckPhases();
   const done = (reply: string): ModelCheckOutcome => {
     const preview = reply.trim().slice(0, 160);
     return { phases, latencyMs: Date.now() - started, ...(preview ? { replyPreview: preview } : {}) };
   };
-  const send = (body: Record<string, unknown>) => post(lease, { ...body, model: lease.modelId }, signal);
+  const send = (body: Record<string, unknown>) => postSharedProbe(lease, { ...body, model: lease.modelId }, signal);
   // 转发器应答的时间即这条链路的首字节时间；没等到应答时按发出时间计（会记在「连接可达」）。
-  const attempt = (reply: Extract<Reply, { ok: false }>, sentAt: number, sawContent = false) =>
+  const attempt = (reply: Extract<SharedProbeReply, { ok: false }>, sentAt: number, sawContent = false) =>
     ({ failure: reply.failure, firstByteAt: reply.headersAt ?? sentAt, sawContent });
 
   // 第一次请求：强制模型调用测试工具，验证流式响应与工具调用。

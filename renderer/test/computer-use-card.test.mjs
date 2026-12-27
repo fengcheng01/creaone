@@ -689,6 +689,100 @@ test("真实 ComputerUseCard：Windows 平台不显示 macOS 专属系统设置�
   assert.doesNotMatch(text, /重启 helper 并重新检测/u);
 });
 
+test("真实 ComputerUseCard：视觉能力未知时展示快捷测试按钮，实测支持后自动刷新为可用；支持状态无需手动选择", async t => {
+  const ComputerUseCard = await loadCardComponent(t);
+  const dom = installDomGlobals(t);
+  const runtime = createHookRuntime();
+  globalThis.__computerUseCardHooks = runtime;
+  let visionMode = "unknown";
+  let testVisionCalls = 0;
+  const makeVisionView = () => ({
+    ...makeView(),
+    visionStatus: visionMode === "unknown"
+      ? {
+        available: false,
+        source: "none",
+        support: "unknown",
+        capabilitySource: "unknown",
+        locateModel: null,
+        sessionModel: { providerId: "p-custom", providerName: "自定义网关", modelId: "mystery-v1", support: "unknown", source: "unknown" },
+        utilityModel: null,
+        requiresDestinationConfirm: true,
+        testTarget: { providerId: "p-custom", providerName: "自定义网关", modelId: "mystery-v1" },
+        remediation: "可点击「测试图片能力」用合成测试图验证当前模型。",
+        summary: "暂无法确认当前模型「mystery-v1 · 自定义网关」的图片能力；普通语义操作可直接使用。",
+      }
+      : {
+        available: true,
+        source: "session",
+        support: "supported",
+        capabilitySource: "verified",
+        locateModel: { providerId: "p-custom", providerName: "自定义网关", modelId: "mystery-v1" },
+        sessionModel: { providerId: "p-custom", providerName: "自定义网关", modelId: "mystery-v1", support: "supported", source: "verified" },
+        utilityModel: null,
+        requiresDestinationConfirm: true,
+        testTarget: null,
+        remediation: null,
+        summary: "视觉能力可用：mystery-v1 · 自定义网关（实测已验证，已自动匹配当前会话模型）",
+      },
+  });
+  globalThis.__computerUseCardApi = {
+    async getComputerUse() { return makeVisionView(); },
+    async getUtilityModelState() { return { candidates: [] }; },
+    async refreshComputerUsePermissions() {
+      return {
+        view: makeVisionView(),
+        permissions: { accessibility: true, screenRecording: false, inputObservation: false },
+        restarted: false,
+        restartNeeded: false,
+        restartBlockedReason: null,
+        restartTarget: null,
+        probeStatus: "ok",
+        probeError: null,
+      };
+    },
+    async testModelVision(providerId, modelId) {
+      testVisionCalls += 1;
+      assert.equal(providerId, "p-custom");
+      assert.equal(modelId, "mystery-v1");
+      visionMode = "supported";
+      return {
+        target: { kind: "provider", id: providerId, protocol: "openai-chat-completions", modelId, endpoint: "https://gw.example.com/v1" },
+        status: "supported",
+        support: "supported",
+        persisted: true,
+        message: "合成测试图识别全部正确",
+        latencyMs: 95,
+        checkedAt: "2026-12-27T12:00:00.000Z",
+        challenge: { expectedColor: "blue", expectedShape: "circle", expectedNumber: "42", matchedColor: true, matchedShape: true, matchedNumber: true },
+      };
+    },
+    async patchComputerUse(patch) { return { ...makeVisionView(), config: { ...makeVisionView().config, ...patch } }; },
+    async runComputerUseDiagnostics() { throw new Error("unused"); },
+    async stopComputerUse() { return {}; },
+    async clearComputerUseGrants() { return makeVisionView(); },
+    async acknowledgeComputerUseQuarantine() { return { acknowledged: true }; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    dom.cleanup();
+    delete globalThis.__computerUseCardHooks;
+    delete globalThis.__computerUseCardApi;
+  });
+
+  runtime.mount(ComputerUseCard, {});
+  await waitFor(() => textContent(expand(runtime.tree)).includes("测试图片能力"), "渲染未知视觉能力快捷测试按钮");
+  const root = expand(runtime.tree);
+  assert.match(textContent(root), /可能消耗少量 Token/u);
+  const testBtn = findAll(root, node => node.type === "button" && textContent(node).includes("测试图片能力"))[0];
+  assert.ok(testBtn);
+  testBtn.props.onClick();
+  await waitFor(() => testVisionCalls === 1 && textContent(expand(runtime.tree)).includes("视觉能力可用"), "检测通过后自动更新为可用状态");
+  const afterRoot = expand(runtime.tree);
+  assert.equal(findAll(afterRoot, node => node.type === "button" && textContent(node).includes("测试图片能力")).length, 0, "确认支持后不再显示多余快捷测试按钮");
+  assert.match(textContent(afterRoot), /支持图片/u);
+});
+
 test("窄窗与统一设置行 CSS 约束存在且不回退", () => {
   const css = readFileSync(new URL("../src/styles/app.css", import.meta.url), "utf8");
   assert.match(css, /\.computer-use-toggle-row\s*\{[^}]*display:\s*flex;[^}]*justify-content:\s*space-between;/u);

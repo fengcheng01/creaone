@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
   AgentModelAuthMode, AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, ModelProvider,
-  OrchestrationModelSource, PublicAgentModelConnection, WorkflowModelBinding,
+  OrchestrationModelSource, PublicAgentModelConnection, VisionCheckReport, WorkflowModelBinding,
 } from '../shared/contract.ts';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -16,6 +16,7 @@ import {
   isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
 } from './harnesses/acp-shared-model.ts';
 import { checkSharedModel } from './shared-model-probe.ts';
+import { buildVisionCheckReport, checkSharedVision, maskVisionCheckSecret } from './vision-check.ts';
 import type { ModelMetricEvent } from './telemetry.ts';
 
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
@@ -68,7 +69,7 @@ export class SharedModelRouter {
   private readonly host: HostBridge;
   private readonly relay: LocalModelRelay;
   private readonly modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> &
-    Partial<Pick<Models, 'discoverConnection'>>;
+    Partial<Pick<Models, 'discoverConnection' | 'recordVisionVerification' | 'visionCacheKeyForSelection'>>;
   private readonly harnessVersion?: (id: HarnessId) => string | null | undefined;
   private readonly leases = new Map<string, RelayLease>();
   private readonly leaseIds = new Map<string, string>();
@@ -78,7 +79,7 @@ export class SharedModelRouter {
     host: HostBridge,
     relay: LocalModelRelay,
     modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> &
-      Partial<Pick<Models, 'discoverConnection'>> = new Models(store, host),
+      Partial<Pick<Models, 'discoverConnection' | 'recordVisionVerification' | 'visionCacheKeyForSelection'>> = new Models(store, host),
     options: { harnessVersion?: (id: HarnessId) => string | null | undefined } = {},
   ) {
     this.store = store;
@@ -232,6 +233,43 @@ export class SharedModelRouter {
     return this.sharedProblem(harness, connectionId, modelId) === null;
   }
 
+  private buildDirectTransport(connection: ResolvedAgentModelConnection) {
+    return {
+      baseUrl: connection.baseUrl,
+      protocol: connection.upstreamProtocol,
+      upstreamProtocol: connection.upstreamProtocol,
+      authMode: connection.authMode,
+      connectionId: connection.id,
+      connectionRevision: connection.revision,
+    };
+  }
+
+  private visionTransportForConnection(connection: ResolvedAgentModelConnection) {
+    // 非桥接共享连接与 resolveDirectProvider/Computer Use 共享同一缓存身份；
+    // 桥接共享连接按桥接链路协议独立记录，避免污染直连链路或供应商默认缓存。
+    return connection.protocol === connection.upstreamProtocol
+      ? this.buildDirectTransport(connection)
+      : {
+        baseUrl: connection.baseUrl,
+        protocol: connection.protocol,
+        upstreamProtocol: connection.upstreamProtocol,
+        authMode: connection.authMode,
+        connectionId: connection.id,
+        connectionRevision: connection.revision,
+      };
+  }
+
+  private credentialDigest(provider: Pick<ModelProvider, 'keyCipher'>): string {
+    if (!provider.keyCipher) return 'no-key';
+    try {
+      return createHash('sha256').update(JSON.stringify(['credential', this.host.decrypt(provider.keyCipher)]))
+        .digest('hex').slice(0, 24);
+    } catch {
+      return createHash('sha256').update(JSON.stringify(['cipher', provider.keyCipher]))
+        .digest('hex').slice(0, 24);
+    }
+  }
+
   /**
    * 仅解析共享模型连接背后的实际直连传输参数、供应商与综合版本（用于提示词润色显式回退确认）。
    * - 严格使用连接自身配置的地址与实际协议，不回退成关联供应商地址；
@@ -250,6 +288,7 @@ export class SharedModelRouter {
     transport: {
       baseUrl: string;
       protocol: AgentModelProtocol;
+      upstreamProtocol?: AgentModelProtocol;
       authMode: AgentModelAuthMode;
       connectionId?: string;
       connectionRevision?: string;
@@ -303,13 +342,7 @@ export class SharedModelRouter {
       connectionId: connection.id,
       connectionName: connection.name,
       connectionRevision,
-      transport: {
-        baseUrl: connection.baseUrl,
-        protocol: effectiveProtocol,
-        authMode: connection.authMode,
-        connectionId: connection.id,
-        connectionRevision: connection.revision,
-      },
+      transport: this.buildDirectTransport(connection),
     };
   }
 
@@ -526,6 +559,100 @@ export class SharedModelRouter {
         ...(connection.upstreamProtocol !== connection.protocol ? { upstreamProtocol: connection.upstreamProtocol } : {}),
         modelId, endpoint: endpointLabel(connection.baseUrl),
       }, modelCheckClients(compatibleHarnesses(connection.protocol)));
+    } finally {
+      this.revoke(lease);
+    }
+  }
+
+  /**
+   * 共享连接独立图片理解检测：经本机转发器按实际协议发出合成测试图。
+   * 未知协议或不可桥接组合返回 unverified_protocol，不误判支持/不支持。
+   * 仅明确判定 supported/unsupported 时才按该连接完整身份持久化。
+   */
+  async testVision(connectionId: string, modelId: string, signal: AbortSignal): Promise<VisionCheckReport> {
+    const connection = this.resolveConnection(connectionId);
+    if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在');
+    const target = {
+      kind: 'agent_connection' as const,
+      id: connection.id,
+      protocol: connection.protocol,
+      ...(connection.upstreamProtocol !== connection.protocol ? { upstreamProtocol: connection.upstreamProtocol } : {}),
+      modelId,
+      endpoint: endpointLabel(connection.baseUrl),
+    };
+    const harness = connection.protocol === 'anthropic-messages' ? 'claude-code'
+      : connection.protocol === 'openai-responses' ? 'codex'
+        : connection.protocol === 'openai-chat-completions' ? 'mimo-code' : undefined;
+    if (!harness || !this.canBridge(connection)) {
+      return buildVisionCheckReport({
+        status: 'unverified_protocol',
+        support: 'unknown',
+        message: '当前协议暂未验证图片理解能力',
+        latencyMs: 0,
+      }, target, false);
+    }
+    const initialProvider = this.store.provider(connection.providerId);
+    const initialSecret = initialProvider.keyCipher ? this.host.decrypt(initialProvider.keyCipher) : undefined;
+    const initialCredentialDigest = this.credentialDigest(initialProvider);
+    const initialSelection = {
+      id: modelId,
+      provider: initialProvider,
+      transport: this.visionTransportForConnection(connection),
+    };
+    const initialCacheKey = this.modelLimits.visionCacheKeyForSelection?.(initialSelection);
+
+    const lease = await this.issue(harness, connectionId, modelId);
+    try {
+      const outcome = await checkSharedVision(lease, signal);
+      const masked = maskVisionCheckSecret(outcome, initialSecret);
+
+      // 返回后重新核对连接路由、模型列表及凭据指纹；任一变更则丢弃旧结果，绝不写入新配置缓存。
+      const latestConnection = this.resolveConnection(connectionId);
+      const sameConnection = Boolean(
+        latestConnection
+        && latestConnection.providerId === connection.providerId
+        && latestConnection.revision === connection.revision
+        && latestConnection.protocol === connection.protocol
+        && latestConnection.upstreamProtocol === connection.upstreamProtocol
+        && latestConnection.baseUrl === connection.baseUrl
+        && latestConnection.authMode === connection.authMode,
+      );
+      let latestProvider: ModelProvider | null = null;
+      if (latestConnection) {
+        try { latestProvider = this.store.provider(latestConnection.providerId); } catch { latestProvider = null; }
+      }
+      const sameCredential = Boolean(
+        latestProvider
+        && latestProvider.models.includes(modelId)
+        && this.credentialDigest(latestProvider) === initialCredentialDigest,
+      );
+      const latestSelection = latestConnection && latestProvider ? {
+        id: modelId,
+        provider: latestProvider,
+        transport: this.visionTransportForConnection(latestConnection),
+      } : null;
+      const latestCacheKey = latestSelection ? this.modelLimits.visionCacheKeyForSelection?.(latestSelection) : null;
+      const sameCacheKey = initialCacheKey === undefined || latestCacheKey === initialCacheKey;
+
+      if (!sameConnection || !sameCredential || !sameCacheKey || !latestSelection) {
+        return buildVisionCheckReport({
+          status: 'unknown',
+          support: 'unknown',
+          message: '检测期间连接或密钥配置已变更，旧检测结果已丢弃，请重新检测',
+          latencyMs: masked.latencyMs,
+        }, target, false);
+      }
+
+      let persisted = false;
+      if (masked.status === 'supported' || masked.status === 'unsupported') {
+        this.modelLimits.recordVisionVerification?.(latestSelection, {
+          support: masked.status,
+          source: 'verified_test',
+          detail: masked.message,
+        });
+        persisted = Boolean(this.modelLimits.recordVisionVerification);
+      }
+      return buildVisionCheckReport(masked, target, persisted);
     } finally {
       this.revoke(lease);
     }

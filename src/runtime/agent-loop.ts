@@ -1304,7 +1304,7 @@ export class AgentLoop {
             const failureKind = classifyProviderError(error);
             if (!imageFallbackApplied && imageParts.length > 0 && step === 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
-              this.models.markVisionSupport?.(selection.provider.id, selection.id, false);
+              this.models.markVisionSupport?.(selection.provider.id, selection.id, false, selection);
               retryRequest = true;
               imageFallbackApplied = true;
               messages[currentUserMessageIndex] = {
@@ -1319,7 +1319,7 @@ export class AgentLoop {
             }
             if (!desktopImageFallbackUsed && projectedFrames.length > 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
-              this.models.markVisionSupport?.(selection.provider.id, selection.id, false);
+              this.models.markVisionSupport?.(selection.provider.id, selection.id, false, selection);
               retryRequest = true;
               desktopImageFallbackUsed = true;
               releaseProjectedFrames();

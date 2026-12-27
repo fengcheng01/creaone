@@ -5,14 +5,16 @@ import { confirmAction } from "../../utils/appDialog";
 import { useWorkbench } from "../../stores/workbench";
 import type {
   AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, HarnessId, HarnessInfo,
-  ModelCheckReport, PublicAgentModelConnection
+  ModelCheckReport, PublicAgentModelConnection, VisionCheckReport
 } from "../../types/contract";
 import {
   isSupportedOpenCodeSharedModelVersion, openCodeSharedModelVersionError,
 } from "../../../../common/opencode-version.ts";
 import { ModelCheckPanel } from "./ModelCheckPanel";
+import { VisionCheckPanel } from "./VisionCheckPanel";
 import {
-  connectionCheckTarget, modelCheckKey, modelCheckPhaseLabels, modelCheckSummary, recordModelCheck
+  connectionCheckTarget, modelCheckKey, modelCheckPhaseLabels, modelCheckSummary,
+  recordModelCheck, recordVisionCheck, visionCheckStatusView
 } from "../../utils/modelCheck";
 
 const harnessProtocol: Partial<Record<HarnessId, AgentModelProtocol>> = {
@@ -36,15 +38,18 @@ type Binding = { connectionId: string; modelId: string };
 export function useAgentModelSharingState() {
   const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
   const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [testingVisionKey, setTestingVisionKey] = useState<string | null>(null);
   const [testModels, setTestModels] = useState<Record<string, string>>({});
   // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
   const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
+  const [visionTestResults, setVisionTestResults] = useState<Record<string, VisionCheckReport>>({});
   const [checkedFingerprint, setCheckedFingerprint] = useState("");
   const [bindings, setBindings] = useState<Record<string, Binding>>({});
   const [savingBinding, setSavingBinding] = useState<HarnessId | null>(null);
   const bindingBaselineRef = useRef<Record<string, string>>({});
   return {
-    connections, setConnections, testingKey, setTestingKey, testModels, setTestModels, testResults, setTestResults,
+    connections, setConnections, testingKey, setTestingKey, testingVisionKey, setTestingVisionKey,
+    testModels, setTestModels, testResults, setTestResults, visionTestResults, setVisionTestResults,
     checkedFingerprint, setCheckedFingerprint, bindings, setBindings, savingBinding, setSavingBinding,
     bindingBaselineRef,
   };
@@ -90,7 +95,8 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
   const localState = useAgentModelSharingState();
   const activeState = state ?? localState;
   const {
-    connections, setConnections, testingKey, setTestingKey, testModels, setTestModels, testResults, setTestResults,
+    connections, setConnections, testingKey, setTestingKey, testingVisionKey, setTestingVisionKey,
+    testModels, setTestModels, testResults, setTestResults, visionTestResults, setVisionTestResults,
     checkedFingerprint, setCheckedFingerprint, bindings, setBindings, savingBinding, setSavingBinding,
     bindingBaselineRef,
   } = activeState;
@@ -106,14 +112,18 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
   useEffect(() => { void load(); }, [refreshToken]);
   // 供应商或连接的配置变了（地址、协议、模型列表、被删除）：旧结果不再对应当前配置，清掉。
   const configFingerprint = JSON.stringify([
+    refreshToken,
     models.map(item => [item.id, item.apiType, item.baseUrl, item.hasApiKey, item.models]),
     connections.map(item => [item.id, item.revision, item.protocol, item.upstreamProtocol, item.baseUrl, item.models]),
   ]);
+  const configFingerprintRef = useRef(configFingerprint);
+  configFingerprintRef.current = configFingerprint;
   useEffect(() => {
     if (checkedFingerprint === configFingerprint) return;
     setCheckedFingerprint(configFingerprint);
     setTestResults({});
-  }, [checkedFingerprint, configFingerprint, setCheckedFingerprint, setTestResults]);
+    setVisionTestResults({});
+  }, [checkedFingerprint, configFingerprint, setCheckedFingerprint, setTestResults, setVisionTestResults]);
   useEffect(() => {
     const serverBindings = Object.fromEntries(
       harnesses.filter(item => harnessProtocol[item.id]).map(item => [item.id, bindingOf(item)]),
@@ -170,7 +180,10 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
     setSaving(true);
     try {
       const saved = await apiClient.saveAgentModelConnection(input, editingId || undefined);
-      if (savedId) setTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== savedId)));
+      if (savedId) {
+        setTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== savedId)));
+        setVisionTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== savedId)));
+      }
       resetForm();
       await load();
       pushToast("Agent 模型连接已保存", "info");
@@ -192,6 +205,8 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
     }))) return;
     try {
       await apiClient.deleteAgentModelConnection(connection.id);
+      setTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== connection.id)));
+      setVisionTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([, report]) => report.target.id !== connection.id)));
       await load();
       pushToast("模型连接已删除", "info");
     } catch (error) {
@@ -203,9 +218,11 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
   const testConnection = async (connection: PublicAgentModelConnection, modelId: string) => {
     if (!modelId) return;
     const key = modelCheckKey(connectionCheckTarget(connection, modelId));
+    const requestedFingerprint = configFingerprintRef.current;
     setTestingKey(key);
     try {
       const report = await apiClient.testAgentModelConnection(connection.id, modelId);
+      if (configFingerprintRef.current !== requestedFingerprint) return;
       // 结果只落在它自己的身份上：切换了连接或模型之后才回来的旧结果不会盖到新的选择上。
       setTestResults(prev => recordModelCheck(prev, key, report));
       const summary = modelCheckSummary(report);
@@ -215,9 +232,33 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
         pushToast(`${modelCheckPhaseLabels[summary.phase]}未通过：${summary.result.error?.message ?? "原因无法归类"}`, "error");
       }
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : "连接测试失败", "error");
+      if (configFingerprintRef.current === requestedFingerprint) {
+        pushToast(error instanceof Error ? error.message : "连接测试失败", "error");
+      }
     } finally {
       setTestingKey(null);
+    }
+  };
+
+  /** 用户点选后才发请求：使用程序合成小图检测共享连接图片理解能力，不读屏幕或会话内容。 */
+  const testConnectionVision = async (connection: PublicAgentModelConnection, modelId: string) => {
+    if (!modelId) return;
+    const key = modelCheckKey(connectionCheckTarget(connection, modelId));
+    const requestedFingerprint = configFingerprintRef.current;
+    setTestingVisionKey(key);
+    try {
+      const report = await apiClient.testAgentModelConnectionVision(connection.id, modelId);
+      // 检测期间若连接或供应商配置变化（如换密钥、改地址或改协议），丢弃迟到的旧报告。
+      if (configFingerprintRef.current !== requestedFingerprint) return;
+      setVisionTestResults(prev => recordVisionCheck(prev, key, report));
+      const statusView = visionCheckStatusView(report.status);
+      pushToast(`图片能力检测：${statusView.label}`, statusView.tone === "ok" ? "info" : "error");
+    } catch (error) {
+      if (configFingerprintRef.current === requestedFingerprint) {
+        pushToast(error instanceof Error ? error.message : "图片能力检测失败", "error");
+      }
+    } finally {
+      setTestingVisionKey(null);
     }
   };
 
@@ -351,6 +392,16 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
                     {testingKey === checkKey ? "测试中…" : "测试"}
                   </button>
                 )}
+                {selected && selection.modelId && (
+                  <button
+                    type="button" className="btn btn-subtle btn-compact"
+                    disabled={testingVisionKey !== null}
+                    onClick={() => void testConnectionVision(selected, selection.modelId)}
+                    title="点击后使用程序合成小图检测图片理解能力（不读屏幕或会话内容）；可能消耗少量 Token"
+                  >
+                    {testingVisionKey === checkKey ? "检测中…" : "测试图片"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`btn btn-compact ${dirty && !incomplete && !(openCodeVersionBlocked && selection.connectionId) ? "btn-accent" : "btn-subtle"}`}
@@ -373,6 +424,11 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
               {checkKey && testResults[checkKey] && (
                 <div className="agent-model-binding-check">
                   <ModelCheckPanel report={testResults[checkKey]} />
+                </div>
+              )}
+              {checkKey && visionTestResults[checkKey] && (
+                <div className="agent-model-binding-check">
+                  <VisionCheckPanel report={visionTestResults[checkKey]} />
                 </div>
               )}
             </div>
@@ -420,12 +476,25 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
                     >
                       {testingKey === checkKey ? "测试中…" : connection.supportedHarnesses.length ? "测试链路" : "暂不支持"}
                     </button>
+                    <button
+                      type="button" className="btn"
+                      disabled={testingVisionKey !== null || !testModelId || !connection.supportedHarnesses.length}
+                      onClick={() => void testConnectionVision(connection, testModelId)}
+                      title="点击后使用程序合成小图检测图片理解能力（不读屏幕或会话内容）；可能消耗少量 Token"
+                    >
+                      {testingVisionKey === checkKey ? "检测中…" : "测试图片"}
+                    </button>
                     <button type="button" className="btn" onClick={() => edit(connection)}>编辑</button>
                     <button type="button" className="btn btn-danger" onClick={() => void removeConnection(connection)}>删除</button>
                   </div>
                   {checkKey && testResults[checkKey] && (
                     <div className="agent-model-connection-check">
                       <ModelCheckPanel report={testResults[checkKey]} />
+                    </div>
+                  )}
+                  {checkKey && visionTestResults[checkKey] && (
+                    <div className="agent-model-connection-check">
+                      <VisionCheckPanel report={visionTestResults[checkKey]} />
                     </div>
                   )}
                 </div>

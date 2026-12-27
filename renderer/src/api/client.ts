@@ -81,6 +81,7 @@ import type {
   MergeTaskInput,
   MergeTaskResult,
   ModelCheckReport,
+  VisionCheckReport,
   ModelContextWindowItem,
   ModelProvider,
   ObserveBrowserInput,
@@ -1380,6 +1381,13 @@ class CreaOneApiClient {
     });
   }
 
+  /** 用户点选后才调用：使用程序合成小图检测图片理解能力，可能消耗少量 Token。 */
+  public testAgentModelConnectionVision(id: string, modelId: string): Promise<VisionCheckReport> {
+    return this.request(`/agent-model-connections/${encodeURIComponent(id)}/test-vision`, {
+      method: "POST", body: JSON.stringify({ modelId })
+    });
+  }
+
   public discoverAgentModelConnection(id: string): Promise<{ updated: boolean }> {
     return this.request(`/agent-model-connections/${encodeURIComponent(id)}/discover`, {
       method: "POST"
@@ -1468,6 +1476,14 @@ class CreaOneApiClient {
     });
   }
 
+  /** 用户点选后才调用：使用程序合成小图检测全局辅助模型图片理解能力，可能消耗少量 Token。 */
+  public testUtilityModelVision(target: UtilityModelTarget): Promise<VisionCheckReport> {
+    return this.request<VisionCheckReport>("/models/utility/test-vision", {
+      method: "POST",
+      body: JSON.stringify(target)
+    });
+  }
+
   public setModelReasoning(
     providerId: string,
     modelId: string,
@@ -1488,6 +1504,14 @@ class CreaOneApiClient {
   /** 用户点选后才调用：会向该模型发送最多三次极短的真实请求，可能产生少量 API 费用。 */
   public testModel(id: string, modelId?: string): Promise<ModelCheckReport> {
     return this.request<ModelCheckReport>(`/models/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: JSON.stringify(modelId ? { modelId } : {})
+    });
+  }
+
+  /** 用户点选后才调用：使用程序合成小图检测图片理解能力，不读屏幕或本地文件，可能消耗少量 Token。 */
+  public testModelVision(id: string, modelId?: string): Promise<VisionCheckReport> {
+    return this.request<VisionCheckReport>(`/models/${encodeURIComponent(id)}/test-vision`, {
       method: "POST",
       body: JSON.stringify(modelId ? { modelId } : {})
     });

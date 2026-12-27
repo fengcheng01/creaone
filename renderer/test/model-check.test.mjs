@@ -4,11 +4,18 @@ import test from "node:test";
 import {
   connectionCheckTarget,
   isModelCheckReport,
+  isVisionCheckReport,
+  matchesUtilityCheckTarget,
   modelCheckKey,
   modelCheckSummary,
   modelCheckViews,
   providerCheckTarget,
-  recordModelCheck
+  recordModelCheck,
+  recordUtilityModelCheck,
+  recordUtilityVisionCheck,
+  recordVisionCheck,
+  utilityTargetCheckKey,
+  visionCheckStatusView
 } from "../src/utils/modelCheck.ts";
 // 渲染层与运行时必须对同一个地址算出同一个身份，否则界面上的结果会“消失”。
 import { endpointLabel } from "../../src/runtime/model-check.ts";
@@ -145,12 +152,106 @@ test("测试只在用户点击后发起：不在挂载、刷新或选择变化�
   // 没有任何 effect 会发起测试；自动刷新（Magpie 状态、上下文窗口、连接列表）不触发模型请求。
   for (const source of [modelsTab, sharingTab]) {
     for (const effect of source.matchAll(/useEffect\(\(\) => \{[\s\S]*?\n  \}, \[[^\]]*\]\);/gu)) {
-      assert.doesNotMatch(effect[0], /testModel\(|testAgentModelConnection\(/u);
+      assert.doesNotMatch(effect[0], /testModel\(|testModelVision\(|testAgentModelConnection\(|testAgentModelConnectionVision\(|testUtilityModelVision\(/u);
     }
   }
-  assert.match(modelsTab, /可能产生少量 API 费用；不会自动运行/u);
+  assert.match(modelsTab, /可能产生少量 API 费用（Token）；不会自动运行/u);
   assert.match(modelsTab, /disabled=\{testingKey !== null \|\| !testModelId\}/u);
+  assert.match(modelsTab, /testModelVision\(/u);
+  assert.match(sharingTab, /testAgentModelConnectionVision\(/u);
   // 面板不把上游通过说成客户端通过。
   assert.match(panel, /上游链路通过不代表这些客户端已通过/u);
   assert.match(panel, /model-check-phase \$\{phase\.verdict\}/u);
+});
+
+test("视觉检测报告校验与状态隔离：身份不匹配丢弃，请求失败不标为不支持图片", () => {
+  const targetA = providerCheckTarget(providerA, "mimo-v2.6-pro");
+  const targetB = providerCheckTarget(providerB, "mimo-v2.6-pro");
+  const keyA = modelCheckKey(targetA);
+  const keyB = modelCheckKey(targetB);
+  const reportA = {
+    target: targetA,
+    status: "supported",
+    support: "supported",
+    persisted: true,
+    message: "合成测试图识别全部正确",
+    latencyMs: 120,
+    checkedAt: "2026-12-27T10:00:00.000Z"
+  };
+  assert.equal(isVisionCheckReport(reportA), true);
+  assert.equal(isVisionCheckReport({ ...reportA, status: "bogus" }), false);
+
+  let results = {};
+  results = recordVisionCheck(results, keyA, reportA);
+  assert.equal(results[keyA]?.status, "supported");
+  assert.equal(results[keyB], undefined);
+  assert.equal(recordVisionCheck(results, keyB, reportA), results);
+
+  // 请求失败（超时/鉴权/限流）均为 inconclusive，不标为不支持
+  for (const status of ["auth_failed", "rate_limited", "timeout", "network_error", "server_error"]) {
+    const view = visionCheckStatusView(status);
+    assert.equal(view.inconclusive, true, status);
+    assert.notEqual(view.label, "不支持图片");
+  }
+  assert.equal(visionCheckStatusView("unverified_protocol").label, "协议暂未验证");
+});
+
+test("P2 回归：辅助模型检测期间切换模型或连接，迟到旧结果按身份校验直接丢弃", () => {
+  const modelsTab = read("../src/components/settings/ModelsSecurityTab.tsx");
+  assert.match(modelsTab, /recordUtilityModelCheck\(/u);
+  assert.match(modelsTab, /recordUtilityVisionCheck\(/u);
+  assert.match(modelsTab, /currentUtilityKeyRef\.current/u);
+
+  const targetA = { providerId: "provider-a", modelId: "model-a" };
+  const targetB = { providerId: "provider-a", modelId: "model-b" };
+  const targetConn = { providerId: "provider-a", connectionId: "conn-1", modelId: "model-a" };
+
+  const keyA = utilityTargetCheckKey(targetA);
+  const keyB = utilityTargetCheckKey(targetB);
+  const keyConn = utilityTargetCheckKey(targetConn);
+  assert.notEqual(keyA, keyB);
+  assert.notEqual(keyA, keyConn);
+
+  const reportA = {
+    target: providerCheckTarget(providerA, "model-a"),
+    status: "supported",
+    support: "supported",
+    persisted: true,
+    message: "识别全部正确",
+    latencyMs: 80,
+    checkedAt: "2026-12-27T12:00:00.000Z"
+  };
+  assert.equal(matchesUtilityCheckTarget(targetA, reportA.target), true);
+  assert.equal(matchesUtilityCheckTarget(targetConn, reportA.target), false);
+  assert.equal(matchesUtilityCheckTarget(targetB, reportA.target), false);
+
+  // 检测 model-a 期间切到了 model-b：model-a 的迟到视觉报告必须被丢弃
+  const visionState = {};
+  assert.equal(recordUtilityVisionCheck(visionState, targetA, keyB, reportA), visionState);
+  // 切换回连接 conn-1：provider 直连报告同样不能落到共享连接上
+  assert.equal(recordUtilityVisionCheck(visionState, targetConn, keyConn, reportA), visionState);
+  // 未切换且身份匹配时正常记录
+  const updatedVision = recordUtilityVisionCheck(visionState, targetA, keyA, reportA);
+  assert.equal(updatedVision[keyA]?.status, "supported");
+  assert.equal(updatedVision[keyB], undefined);
+
+  // 同理验证辅助模型连接测试迟到结果丢弃
+  const connReportA = report(providerCheckTarget(providerA, "model-a"));
+  const checkState = {};
+  assert.equal(recordUtilityModelCheck(checkState, targetA, keyB, connReportA), checkState);
+  assert.equal(recordUtilityModelCheck(checkState, targetConn, keyConn, connReportA), checkState);
+  const updatedCheck = recordUtilityModelCheck(checkState, targetA, keyA, connReportA);
+  assert.equal(updatedCheck[keyA]?.target.modelId, "model-a");
+});
+
+test("P2 回归：配置或密钥变更时同步清理旧视觉报告并丢弃进行中的迟到响应", () => {
+  const sharingTab = read("../src/components/settings/AgentModelSharing.tsx");
+  const modelsTab = read("../src/components/settings/ModelsSecurityTab.tsx");
+  assert.match(sharingTab, /configFingerprintRef\.current/u);
+  assert.match(sharingTab, /setVisionTestResults\(\{\}\)/u);
+  assert.match(sharingTab, /if \(configFingerprintRef\.current !== requestedFingerprint\) return;/u);
+  assert.match(modelsTab, /providerConfigEpochRef\.current \+= 1;/u);
+  assert.match(modelsTab, /setUtilityTestResults\(\{\}\);/u);
+  assert.match(modelsTab, /setUtilityVisionResults\(\{\}\);/u);
+  assert.match(modelsTab, /if \(providerConfigEpochRef\.current !== requestedEpoch\) return;/u);
 });

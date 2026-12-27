@@ -4,7 +4,7 @@
 
 import { Circle, CircleAlert, CircleCheck, Folder, ShieldCheck, ShieldX } from "lucide-react";
 import { Select } from "../ui/Select";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApiType,
   DefaultPermissionMode,
@@ -15,13 +15,25 @@ import type {
   ModelProvider,
   ProcessMemoryDiagnostic,
   UtilityModelCandidate,
-  UtilityModelState
+  UtilityModelState,
+  VisionCheckReport
 } from "../../types/contract";
 import { apiClient } from "../../api/client";
 import { DatabaseStorage } from "./DatabaseStorage";
 import { confirmAction } from "../../utils/appDialog";
 import { ModelCheckPanel } from "./ModelCheckPanel";
-import { modelCheckKey, providerCheckTarget, recordModelCheck } from "../../utils/modelCheck";
+import { VisionCheckPanel } from "./VisionCheckPanel";
+import {
+  formatVisionCapabilityBadge,
+  modelCheckKey,
+  providerCheckTarget,
+  recordModelCheck,
+  recordUtilityModelCheck,
+  recordUtilityVisionCheck,
+  recordVisionCheck,
+  utilityTargetCheckKey,
+  visionCheckStatusView
+} from "../../utils/modelCheck";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
 import {
   DEFAULT_PERMISSION_MODE_OPTIONS,
@@ -243,8 +255,12 @@ export const ModelsSecurityTab: React.FC = () => {
   const [utilitySupplierKey, setUtilitySupplierKey] = useState("");
   const [utilityModelId, setUtilityModelId] = useState("");
   const [savingUtility, setSavingUtility] = useState(false);
-  const [testingUtility, setTestingUtility] = useState(false);
-  const [utilityTestReport, setUtilityTestReport] = useState<ModelCheckReport | null>(null);
+  const [testingUtilityKey, setTestingUtilityKey] = useState<string | null>(null);
+  const [testingUtilityVisionKey, setTestingUtilityVisionKey] = useState<string | null>(null);
+  const [utilityTestResults, setUtilityTestResults] = useState<Record<string, ModelCheckReport>>({});
+  const [utilityVisionResults, setUtilityVisionResults] = useState<Record<string, VisionCheckReport>>({});
+  const currentUtilityKeyRef = useRef("");
+  const providerConfigEpochRef = useRef(0);
 
   const [savingDefaultPerm, setSavingDefaultPerm] = useState(false);
   const currentDefaultPermission = normalizeDefaultPermissionMode(agentConfig.defaultPermissionMode);
@@ -357,7 +373,9 @@ export const ModelsSecurityTab: React.FC = () => {
   // 模型测试：结果按被测身份（连接、协议、模型、地址）存放，换一个选择就不会沿用旧结果
   const [testModels, setTestModels] = useState<Record<string, string>>({});
   const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
+  const [visionTestResults, setVisionTestResults] = useState<Record<string, VisionCheckReport>>({});
   const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [testingVisionKey, setTestingVisionKey] = useState<string | null>(null);
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
   const [cardDiscoveredMap, setCardDiscoveredMap] = useState<
     Record<string, { items: DiscoveredModelItem[]; selected: string[] }>
@@ -529,6 +547,14 @@ export const ModelsSecurityTab: React.FC = () => {
   const selectedUtilityCandidate = utilityModelOptions.find(
     candidate => candidate.target.modelId === utilityModelId
   );
+  const currentUtilityCheckKey = selectedUtilityCandidate
+    ? utilityTargetCheckKey(selectedUtilityCandidate.target)
+    : "";
+  currentUtilityKeyRef.current = currentUtilityCheckKey;
+  const utilityTestReport = currentUtilityCheckKey ? utilityTestResults[currentUtilityCheckKey] : undefined;
+  const utilityVisionReport = currentUtilityCheckKey ? utilityVisionResults[currentUtilityCheckKey] : undefined;
+  const testingUtility = Boolean(currentUtilityCheckKey && testingUtilityKey === currentUtilityCheckKey);
+  const testingUtilityVision = Boolean(currentUtilityCheckKey && testingUtilityVisionKey === currentUtilityCheckKey);
 
   const handleSaveUtilityModel = async () => {
     if (!selectedUtilityCandidate) {
@@ -562,14 +588,52 @@ export const ModelsSecurityTab: React.FC = () => {
 
   const handleTestUtilityModel = async () => {
     if (!selectedUtilityCandidate) return;
-    setTestingUtility(true);
+    const requestedTarget = selectedUtilityCandidate.target;
+    const requestedKey = utilityTargetCheckKey(requestedTarget);
+    const requestedEpoch = providerConfigEpochRef.current;
+    setTestingUtilityKey(requestedKey);
     try {
-      const report = await apiClient.testUtilityModel(selectedUtilityCandidate.target);
-      setUtilityTestReport(report);
-      const passed = Object.values(report.phases).every(phase => phase.verdict === "passed");
-      pushToast(passed ? "辅助模型连接测试通过" : "辅助模型连接测试未通过，请展开检查", passed ? undefined : "error");
+      const report = await apiClient.testUtilityModel(requestedTarget);
+      if (providerConfigEpochRef.current !== requestedEpoch) return;
+      // 切换模型或连接后才返回的旧结果会被丢弃，不覆盖新选择，也不弹出过时提示。
+      setUtilityTestResults(prev =>
+        recordUtilityModelCheck(prev, requestedTarget, currentUtilityKeyRef.current, report)
+      );
+      if (currentUtilityKeyRef.current === requestedKey) {
+        const passed = Object.values(report.phases).every(phase => phase.verdict === "passed");
+        pushToast(passed ? "辅助模型连接测试通过" : "辅助模型连接测试未通过，请展开检查", passed ? undefined : "error");
+      }
     } finally {
-      setTestingUtility(false);
+      setTestingUtilityKey(current => (current === requestedKey ? null : current));
+    }
+  };
+
+  const handleTestUtilityModelVision = async () => {
+    if (!selectedUtilityCandidate) return;
+    const requestedTarget = selectedUtilityCandidate.target;
+    const requestedKey = utilityTargetCheckKey(requestedTarget);
+    const requestedEpoch = providerConfigEpochRef.current;
+    setTestingUtilityVisionKey(requestedKey);
+    try {
+      const report = await apiClient.testUtilityModelVision(requestedTarget);
+      if (providerConfigEpochRef.current !== requestedEpoch) return;
+      setUtilityVisionResults(prev =>
+        recordUtilityVisionCheck(prev, requestedTarget, currentUtilityKeyRef.current, report)
+      );
+      if (currentUtilityKeyRef.current === requestedKey) {
+        const statusView = visionCheckStatusView(report.status);
+        pushToast(`辅助模型图片检测：${statusView.label}`, statusView.tone === "ok" ? undefined : "error");
+      }
+      if (report.persisted) {
+        void refreshModelContextWindows();
+        void apiClient.getUtilityModelState().then(setUtilityModelState).catch(() => {});
+      }
+    } catch (error) {
+      if (providerConfigEpochRef.current === requestedEpoch && currentUtilityKeyRef.current === requestedKey) {
+        pushToast(error instanceof Error ? error.message : "图片能力检测失败", "error");
+      }
+    } finally {
+      setTestingUtilityVisionKey(current => (current === requestedKey ? null : current));
     }
   };
 
@@ -777,8 +841,13 @@ export const ModelsSecurityTab: React.FC = () => {
       });
       if (ok) {
         setModelFormOpen(false);
-        // 供应商配置（地址、协议或密钥）可能变了：旧结果不再对应当前配置。
+        // 供应商配置（地址、协议或密钥）可能变了：递增配置版本并清理全部旧结果。
+        providerConfigEpochRef.current += 1;
         setTestResults({});
+        setVisionTestResults({});
+        setUtilityTestResults({});
+        setUtilityVisionResults({});
+        void refreshModelContextWindows();
       }
     } finally {
       setSavingModel(false);
@@ -788,13 +857,39 @@ export const ModelsSecurityTab: React.FC = () => {
   /* -------------------- 已保存供应商卡片操作 -------------------- */
   const handleTestProvider = async (provider: ModelProvider, modelId: string) => {
     const key = modelCheckKey(providerCheckTarget(provider, modelId));
+    const requestedEpoch = providerConfigEpochRef.current;
     setTestingKey(key);
     try {
       const res = await testModel(provider.id, modelId);
+      if (providerConfigEpochRef.current !== requestedEpoch) return;
       // 结果只落在它自己的身份上：切换了模型之后才回来的旧结果不会盖到新的选择上。
       if (res) setTestResults((prev) => recordModelCheck(prev, key, res));
     } finally {
       setTestingKey(null);
+    }
+  };
+
+  /** 用户主动触发的图片理解能力检测：使用程序合成小图，绝不读取屏幕或会话内容。 */
+  const handleTestProviderVision = async (provider: ModelProvider, modelId: string) => {
+    const key = modelCheckKey(providerCheckTarget(provider, modelId));
+    const requestedEpoch = providerConfigEpochRef.current;
+    setTestingVisionKey(key);
+    try {
+      const res = await apiClient.testModelVision(provider.id, modelId);
+      if (providerConfigEpochRef.current !== requestedEpoch) return;
+      setVisionTestResults((prev) => recordVisionCheck(prev, key, res));
+      const statusView = visionCheckStatusView(res.status);
+      pushToast(`图片能力检测：${statusView.label}`, statusView.tone === "ok" ? undefined : "error");
+      if (res.persisted) {
+        void refreshModelContextWindows();
+        void apiClient.getUtilityModelState().then(setUtilityModelState).catch(() => {});
+      }
+    } catch (error) {
+      if (providerConfigEpochRef.current === requestedEpoch) {
+        pushToast(error instanceof Error ? error.message : "图片能力检测失败", "error");
+      }
+    } finally {
+      setTestingVisionKey(null);
     }
   };
 
@@ -852,6 +947,11 @@ export const ModelsSecurityTab: React.FC = () => {
         isDefault: provider.isDefault
       });
       if (ok) {
+        providerConfigEpochRef.current += 1;
+        setTestResults({});
+        setVisionTestResults({});
+        setUtilityTestResults({});
+        setUtilityVisionResults({});
         setCardDiscoveredMap((prev) => {
           const next = { ...prev };
           delete next[provider.id];
@@ -1224,7 +1324,6 @@ export const ModelsSecurityTab: React.FC = () => {
               onChange={(event) => {
                 setUtilitySupplierKey(event.target.value);
                 setUtilityModelId("");
-                setUtilityTestReport(null);
               }}
               aria-label="全局辅助模型供应商"
             >
@@ -1243,7 +1342,6 @@ export const ModelsSecurityTab: React.FC = () => {
               value={utilityModelId}
               onChange={(event) => {
                 setUtilityModelId(event.target.value);
-                setUtilityTestReport(null);
               }}
               disabled={!utilitySupplierKey}
               aria-label="全局辅助模型"
@@ -1276,6 +1374,15 @@ export const ModelsSecurityTab: React.FC = () => {
           </button>
           <button
             type="button"
+            className="btn btn-subtle"
+            disabled={!selectedUtilityCandidate || testingUtilityVision}
+            onClick={() => void handleTestUtilityModelVision()}
+            title="使用程序合成小图检测图片理解能力（不读取屏幕或本地文件），可能消耗少量 Token"
+          >
+            {testingUtilityVision ? "检测图片中…" : "测试图片能力"}
+          </button>
+          <button
+            type="button"
             className="btn btn-accent"
             disabled={!selectedUtilityCandidate || savingUtility}
             onClick={() => void handleSaveUtilityModel()}
@@ -1297,6 +1404,7 @@ export const ModelsSecurityTab: React.FC = () => {
           </span>
         </div>
         {utilityTestReport && <ModelCheckPanel report={utilityTestReport} />}
+        {utilityVisionReport && <VisionCheckPanel report={utilityVisionReport} />}
       </div>
 
       {/* 上下文窗口解析优先级说明 */}
@@ -1454,7 +1562,9 @@ export const ModelsSecurityTab: React.FC = () => {
       ) : (
         models.map((m) => {
           const testModelId = testModels[m.id] ?? m.models[0] ?? "";
-          const testRes = testModelId ? testResults[modelCheckKey(providerCheckTarget(m, testModelId))] : undefined;
+          const testCheckKey = testModelId ? modelCheckKey(providerCheckTarget(m, testModelId)) : "";
+          const testRes = testCheckKey ? testResults[testCheckKey] : undefined;
+          const visionRes = testCheckKey ? visionTestResults[testCheckKey] : undefined;
           const discoveredEntry = cardDiscoveredMap[m.id];
           return (
             <div key={m.id} className="ext-card">
@@ -1485,6 +1595,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 {m.models.map((modelId) => {
                   const key = buildModelKey(m.id, modelId);
                   const { resolution, offlineEstimated } = resolveProviderModelContext(m.id, modelId);
+                  const visionBadge = formatVisionCapabilityBadge(modelContextWindows[key]?.vision);
                   const currentInputValue =
                     key in ctxOverrideDrafts
                       ? ctxOverrideDrafts[key]
@@ -1520,6 +1631,12 @@ export const ModelsSecurityTab: React.FC = () => {
                         >
                           {formatContextWindowSourceLabel(resolution.source)}
                           {offlineEstimated ? " · 离线估算" : ""}
+                        </span>
+                        <span
+                          className={`vision-cap-tag is-${visionBadge.tone}`}
+                          title={visionBadge.tooltip}
+                        >
+                          {visionBadge.label}
                         </span>
                         {resolution.conflict && (
                           <span className="model-ctx-conflict">
@@ -1659,6 +1776,7 @@ export const ModelsSecurityTab: React.FC = () => {
               </div>
 
               {testRes && <ModelCheckPanel report={testRes} />}
+              {visionRes && <VisionCheckPanel report={visionRes} />}
 
               {discoveredEntry && (
                 <DiscoveredModelPicker
@@ -1728,6 +1846,16 @@ export const ModelsSecurityTab: React.FC = () => {
                   type="button"
                   className="btn btn-subtle"
                   style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
+                  disabled={testingVisionKey !== null || !testModelId}
+                  onClick={() => void handleTestProviderVision(m, testModelId)}
+                  title="使用程序合成小图检测图片理解能力（不读取屏幕、本地文件或会话内容）；可能消耗少量 Token"
+                >
+                  {testingVisionKey === testCheckKey ? "检测图片中…" : "测试图片能力"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
                   disabled={refreshingProviderId === m.id}
                   onClick={() => void handleRefreshProviderModels(m)}
                 >
@@ -1745,12 +1873,21 @@ export const ModelsSecurityTab: React.FC = () => {
                   type="button"
                   className="btn btn-danger"
                   style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)", marginLeft: "auto" }}
-                  onClick={() => void deleteModel(m.id)}
+                  onClick={() => {
+                    providerConfigEpochRef.current += 1;
+                    setTestResults({});
+                    setVisionTestResults({});
+                    setUtilityTestResults({});
+                    setUtilityVisionResults({});
+                    void deleteModel(m.id);
+                  }}
                 >
                   删除
                 </button>
               </div>
-              <div className="model-check-hint">「测试模型」会发送真实的模型请求，可能产生少量 API 费用；不会自动运行。</div>
+              <div className="model-check-hint">
+                「测试模型」和「测试图片能力」仅在点击后发送极短真实请求，可能产生少量 API 费用（Token）；不会自动运行。图片能力检测使用程序合成小图，不读取屏幕、本地文件或会话内容。
+              </div>
             </div>
           );
         })

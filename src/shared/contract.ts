@@ -2370,6 +2370,62 @@ export interface ModelCheckReport extends ModelCheckOutcome {
   clients: ModelCheckClient[];
 }
 
+// ---------------- 视觉能力检测 ----------------
+export type {
+  VerifiedVisionCapability, VisionSupportResolution, VisionSupportSource,
+} from '../../common/model-specs.ts';
+
+/** 视觉能力主动检测的细粒度结果类别；非确定性错误绝不视作不支持视觉。 */
+export type VisionCheckStatus =
+  | 'supported'
+  | 'unsupported'
+  | 'unknown'
+  | 'unverified_protocol'
+  | 'auth_failed'
+  | 'rate_limited'
+  | 'model_not_found'
+  | 'timeout'
+  | 'network_error'
+  | 'server_error'
+  | 'invalid_response';
+
+/** 合成测试图的识别校验摘要（不含任何屏幕截图、本地文件或密钥）。 */
+export interface VisionCheckChallengeSummary {
+  expectedColor: string;
+  expectedShape: string;
+  expectedNumber: string;
+  matchedColor: boolean;
+  matchedShape: boolean;
+  matchedNumber: boolean;
+}
+
+/** 单次视觉能力主动检测报告：只对 target 这一份身份有效。 */
+export interface VisionCheckReport {
+  target: ModelCheckTarget;
+  status: VisionCheckStatus;
+  support: 'supported' | 'unsupported' | 'unknown';
+  /** 是否已作为确定结果持久化到连接级缓存（仅 supported/unsupported 为 true）。 */
+  persisted: boolean;
+  message: string;
+  latencyMs: number;
+  checkedAt: string;
+  /** 脱敏后的模型短回复预览。 */
+  replyPreview?: string;
+  /** 合成图识别逐项核对结果（发出请求并获得回复时提供）。 */
+  challenge?: VisionCheckChallengeSummary;
+}
+
+/** 持久化的单模型视觉能力验证记录（不含明文密钥）。 */
+export interface StoredVisionCapabilityRecord {
+  support: 'supported' | 'unsupported';
+  source: 'verified_test' | 'runtime_feedback';
+  verifiedAt: string;
+  protocol: AgentModelProtocol;
+  upstreamProtocol?: AgentModelProtocol;
+  endpoint: string;
+  detail: string;
+}
+
 export interface ModelDiscoverItem {
   id: string;
   displayName: string;
@@ -2381,6 +2437,7 @@ export interface ModelDiscoverItem {
   maxOutputTokens?: number;
   theoreticalMaxContextWindow?: number;
   routingCapacityConfidence?: RoutingCapacityConfidence;
+  supportsVision?: boolean;
   metadata?: ModelConnectionMetadata;
 }
 
@@ -2388,6 +2445,7 @@ export interface ModelDiscoverItem {
 export interface ModelContextWindowItem extends ContextWindowResolution {
   providerId: string;
   modelId: string;
+  vision?: import('../../common/model-specs.ts').VisionSupportResolution;
 }
 
 /** 获取模型上下文窗口列表响应 */
@@ -2424,6 +2482,7 @@ export interface UtilityModelCandidate {
   connectionName?: string;
   kind: 'provider' | 'shared';
   context: ContextWindowResolution;
+  vision?: import('../../common/model-specs.ts').VisionSupportResolution;
 }
 
 export interface UtilityModelState {

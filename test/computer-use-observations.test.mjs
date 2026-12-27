@@ -336,7 +336,10 @@ test('模型视觉能力自动判断：遵循 运行时实测 > /models 声明 >
   assert.equal(resolveModelVisionSupport({ modelId: 'custom-vision', discovered }).support, 'supported');
   assert.equal(resolveModelVisionSupport({ modelId: 'custom-vision', discovered, runtimeVerified: false }).support, 'unsupported');
   assert.equal(resolveModelVisionSupport({ modelId: 'gpt-4o' }).support, 'supported');
-  assert.equal(resolveModelVisionSupport({ modelId: 'deepseek-flash', provider: { name: 'DeepSeek' } }).support, 'unsupported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'mimo-v2.6-pro', provider: { name: 'Xiaomi', baseUrl: 'https://token-plan-cn.xiaomimimo.com/v1' } }).support, 'supported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'deepseek-flash', provider: { name: 'DeepSeek' } }).support, 'supported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'deepseek-v4-pro', provider: { name: 'DeepSeek' } }).support, 'unsupported');
+  assert.equal(resolveModelVisionSupport({ modelId: 'auto/gpt-4o', provider: { name: 'Magpie 本地路由' } }).support, 'unknown');
   assert.equal(resolveModelVisionSupport({ modelId: 'unknown-internal-model-v1' }).support, 'unknown');
   assert.equal(COMPUTER_USE_LIMITS.batchSteps, 8);
 });
