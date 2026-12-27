@@ -2,16 +2,26 @@ name: CreaOne CI
 
 on:
   push:
+    branches: ['**']
   pull_request:
     branches: [main]
+    types: [opened, reopened, ready_for_review]
   schedule:
     - cron: '30 16 * * *'
   workflow_dispatch:
     inputs:
       scope:
-        description: full、nightly-stability 或平台失败注入演练
+        description: 全量、Windows、macOS、双平台、夜间或治理演练
         type: choice
-        options: [full, nightly-stability, failure-fastsh, failure-ui-skill, rehearsal-release]
+        options:
+          - full
+          - windows
+          - macos
+          - both
+          - nightly-stability
+          - failure-fastsh
+          - failure-ui-skill
+          - rehearsal-release
         default: full
 
 permissions:
@@ -19,7 +29,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'push' }}
+  group: ci-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'schedule' && 'nightly' || 'branch' }}
   cancel-in-progress: true
 
 env:
@@ -30,9 +40,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      mode: ${{ steps.plan.outputs.mode }}
       docs_only: ${{ steps.plan.outputs.docs_only }}
       full: ${{ steps.plan.outputs.full }}
+      linux_full: ${{ steps.plan.outputs.linux_full }}
+      run_linux: ${{ steps.plan.outputs.run_linux }}
+      covered_linux: ${{ steps.plan.outputs.covered_linux }}
       platform: ${{ steps.plan.outputs.platform }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      platform_excludes: ${{ steps.plan.outputs.platform_excludes }}
+      platform_full_win32: ${{ steps.plan.outputs.platform_full_win32 }}
+      platform_full_darwin: ${{ steps.plan.outputs.platform_full_darwin }}
+      platform_tests_win32: ${{ steps.plan.outputs.platform_tests_win32 }}
+      platform_tests_darwin: ${{ steps.plan.outputs.platform_tests_darwin }}
+      platform_tests_by_platform: ${{ steps.plan.outputs.platform_tests_by_platform }}
       node_tests: ${{ steps.plan.outputs.node_tests }}
       renderer_tests: ${{ steps.plan.outputs.renderer_tests }}
       platform_tests: ${{ steps.plan.outputs.platform_tests }}
@@ -43,6 +64,10 @@ jobs:
       stability_targets_darwin: ${{ steps.plan.outputs.stability_targets_darwin }}
       changed_files: ${{ steps.plan.outputs.changed_files }}
       scheduled: ${{ steps.plan.outputs.scheduled }}
+      required_platforms: ${{ steps.plan.outputs.required_platforms }}
+      covered_platforms: ${{ steps.plan.outputs.covered_platforms }}
+      required_stability_targets: ${{ steps.plan.outputs.required_stability_targets }}
+      covered_stability_targets: ${{ steps.plan.outputs.covered_stability_targets }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -54,22 +79,38 @@ jobs:
         shell: bash
         env:
           CI_SCOPE: ${{ inputs.scope || '' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "schedule" ]] || [[ "$CI_SCOPE" == "nightly-stability" ]]; then
             {
+              echo "mode=nightly"
               echo "scheduled=true"
               echo "docs_only=false"
               echo "full=true"
+              echo "linux_full=true"
+              echo "run_linux=true"
+              echo "covered_linux=true"
               echo "stability=true"
               echo "stability_win32=true"
               echo "stability_mac=true"
               echo "stability_targets_win32=$(node --input-type=module -e 'import { stabilityTargetIds } from "./scripts/stability-evidence.mjs"; console.log(JSON.stringify(stabilityTargetIds("win32")))')"
               echo "stability_targets_darwin=$(node --input-type=module -e 'import { stabilityTargetIds } from "./scripts/stability-evidence.mjs"; console.log(JSON.stringify(stabilityTargetIds("darwin")))')"
               echo "platform=true"
+              echo "platforms=[\"win32\",\"darwin\"]"
+              echo "platform_excludes=[]"
+              echo "platform_full_win32=true"
+              echo "platform_full_darwin=true"
+              echo "platform_tests_win32=[]"
+              echo "platform_tests_darwin=[]"
+              echo "platform_tests_by_platform={\"win32\":[],\"darwin\":[]}"
               echo "platform_tests=[]"
               echo "node_tests=[]"
               echo "renderer_tests=[]"
+              echo "required_platforms=[\"win32\",\"darwin\"]"
+              echo "covered_platforms=[\"win32\",\"darwin\"]"
+              echo "required_stability_targets=[]"
+              echo "covered_stability_targets=[]"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -80,44 +121,87 @@ jobs:
               selected='["test/ui-design-skill.test.mjs"]'
             fi
             {
+              echo "mode=${CI_SCOPE}"
               echo "scheduled=false"
               echo "docs_only=false"
               echo "full=false"
+              echo "linux_full=false"
+              echo "run_linux=true"
+              echo "covered_linux=true"
               echo "stability=false"
               echo "stability_win32=false"
               echo "stability_mac=false"
               echo "stability_targets_win32=[]"
               echo "stability_targets_darwin=[]"
               echo "platform=true"
+              echo "platforms=[\"win32\"]"
+              echo 'platform_excludes=[{"os":"macos-15","key":"darwin-arm64","platform":"darwin","arch":"arm64","full_output":"platform_full_darwin","stability_output":"stability_mac","stability_targets_output":"stability_targets_darwin"}]'
+              echo "platform_full_win32=false"
+              echo "platform_full_darwin=false"
+              echo "platform_tests_win32=$selected"
+              echo "platform_tests_darwin=[]"
+              echo "platform_tests_by_platform={\"win32\":$selected,\"darwin\":[]}"
               echo "platform_tests=$selected"
               echo "node_tests=[]"
               echo "renderer_tests=[]"
+              echo "required_platforms=[\"win32\"]"
+              echo "covered_platforms=[\"win32\"]"
+              echo "required_stability_targets=[]"
+              echo "covered_stability_targets=[]"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "$CI_SCOPE" == "rehearsal-release" ]]; then
             {
+              echo "mode=rehearsal-release"
               echo "scheduled=false"
               echo "docs_only=true"
               echo "full=false"
+              echo "linux_full=false"
+              echo "run_linux=false"
+              echo "covered_linux=false"
               echo "stability=false"
               echo "stability_win32=false"
               echo "stability_mac=false"
               echo "stability_targets_win32=[]"
               echo "stability_targets_darwin=[]"
               echo "platform=false"
+              echo "platforms=[]"
+              echo "platform_excludes=[]"
+              echo "platform_full_win32=false"
+              echo "platform_full_darwin=false"
+              echo "platform_tests_win32=[]"
+              echo "platform_tests_darwin=[]"
+              echo "platform_tests_by_platform={\"win32\":[],\"darwin\":[]}"
               echo "platform_tests=[]"
               echo "node_tests=[]"
               echo "renderer_tests=[]"
               echo "changed_files=[]"
+              echo "required_platforms=[]"
+              echo "covered_platforms=[]"
+              echo "required_stability_targets=[]"
+              echo "covered_stability_targets=[]"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "scheduled=false" >> "$GITHUB_OUTPUT"
+          execution="development"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            execution="merge"
+          elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            execution="merge"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            case "$CI_SCOPE" in
+              windows|macos|both|full) execution="$CI_SCOPE" ;;
+              *) execution="full" ;;
+            esac
+          fi
           base_rev=""
           head_rev=""
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            : > changed.txt
+            base_rev="$(git merge-base origin/main HEAD)"
+            head_rev="$(git rev-parse HEAD)"
+            git diff --name-only "$base_rev" "$head_rev" > changed.txt
           elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
             git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > changed.txt
             base_rev="${{ github.event.pull_request.base.sha }}"
@@ -129,15 +213,27 @@ jobs:
           else
             git diff-tree --no-commit-id --name-only -r "${{ github.sha }}" > changed.txt
           fi
+          evidence_args=()
+          if [[ "$execution" == "merge" && "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            node scripts/ci-plan.mjs --resolve-same-sha \
+              --repository "${{ github.repository }}" \
+              --sha "${{ github.sha }}" \
+              --node-version "$NODE_VERSION" \
+              --download-dir qa-tmp/ci-evidence-reuse \
+              --output qa-tmp/ci-evidence-plan.json
+            evidence_args=(--evidence-plan qa-tmp/ci-evidence-plan.json)
+          fi
           if [[ -n "$base_rev" && -n "$head_rev" ]]; then
-            node scripts/ci-plan.mjs changed.txt --base "$base_rev" --head "$head_rev"
+            node scripts/ci-plan.mjs changed.txt --base "$base_rev" --head "$head_rev" \
+              --mode "$execution" "${evidence_args[@]}"
           else
-            node scripts/ci-plan.mjs changed.txt
+            node scripts/ci-plan.mjs changed.txt --mode "$execution" "${evidence_args[@]}"
           fi
           cat changed.txt
 
   quick:
     needs: plan
+    if: needs.plan.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -171,7 +267,7 @@ jobs:
         if: needs.plan.outputs.docs_only != 'true'
         run: node scripts/run-stage.mjs --stage typecheck --platform linux-x64 --report qa-tmp/reports/stage-typecheck-linux-x64.json -- npm run typecheck
       - name: 全量单元测试
-        if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.linux_full == 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage test --platform linux-x64 \
@@ -181,7 +277,7 @@ jobs:
           node scripts/run-stage.mjs --stage renderer-test --platform linux-renderer \
             --report qa-tmp/reports/stage-renderer-test.json -- npm run test:renderer
       - name: 受影响模块单元测试
-        if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.full != 'true'
+        if: needs.plan.outputs.docs_only != 'true' && needs.plan.outputs.linux_full != 'true'
         shell: bash
         run: |
           node_tests='${{ join(fromJSON(needs.plan.outputs.node_tests), ' ') }}'
@@ -196,7 +292,7 @@ jobs:
           fi
       - name: 生成可复用 Linux 全量证据
         id: linux_evidence
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.linux_full == 'true'
         shell: bash
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/ci.yml
@@ -223,7 +319,7 @@ jobs:
               --output evidence.json
           )
       - name: 保存可复用 Linux 全量证据
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.linux_full == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ci-evidence-linux-x64-full-${{ steps.linux_evidence.outputs.fingerprint_short }}
@@ -249,14 +345,17 @@ jobs:
             key: win32-x64
             platform: win32
             arch: x64
+            full_output: platform_full_win32
             stability_output: stability_win32
             stability_targets_output: stability_targets_win32
           - os: macos-15
             key: darwin-arm64
             platform: darwin
             arch: arm64
+            full_output: platform_full_darwin
             stability_output: stability_mac
             stability_targets_output: stability_targets_darwin
+        exclude: ${{ fromJSON(needs.plan.outputs.platform_excludes) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -275,7 +374,7 @@ jobs:
           node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-install-${{ matrix.key }}.json" -- npm ci
       - name: 安装 renderer 全量测试依赖
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs[matrix.full_output] == 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage install --platform "${{ matrix.key }}" \
@@ -285,17 +384,18 @@ jobs:
         shell: bash
         run: node scripts/check-powershell-syntax.mjs
       - name: Windows/macOS 专项测试
-        if: needs.plan.outputs.full != 'true'
+        if: needs.plan.outputs[matrix.full_output] != 'true'
         timeout-minutes: 15
         shell: bash
         env:
           PLATFORM_TESTS_JSON: ${{ needs.plan.outputs.platform_tests }}
+          PLATFORM_TESTS_BY_PLATFORM_JSON: ${{ needs.plan.outputs.platform_tests_by_platform }}
           CREAONE_PLATFORM_FAILURE_DRILL: ${{ runner.os == 'Windows' && inputs.scope || '' }}
         run: |
           tests=()
           while IFS= read -r test_file; do
             tests+=("$test_file")
-          done < <(node -e 'const tests = JSON.parse(process.env.PLATFORM_TESTS_JSON || "[]"); for (const test of tests) console.log(test);')
+          done < <(node -e 'const all = JSON.parse(process.env.PLATFORM_TESTS_JSON || "[]"); const scoped = JSON.parse(process.env.PLATFORM_TESTS_BY_PLATFORM_JSON || "{}"); const tests = scoped[process.argv[1]] ?? all; for (const test of tests) console.log(test);' "${{ matrix.platform }}")
           if [[ ${#tests[@]} -eq 0 ]]; then
             echo "变更计划未选择任何跨平台专项测试，拒绝把空测试集视为通过" >&2
             exit 1
@@ -303,19 +403,19 @@ jobs:
           node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- node --test "${tests[@]}"
       - name: Windows/macOS TypeScript
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs[matrix.full_output] == 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage typecheck --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-typecheck-${{ matrix.key }}.json" -- npm run typecheck
       - name: Windows/macOS Lint
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs[matrix.full_output] == 'true'
         shell: bash
         run: |
           node scripts/run-stage.mjs --stage lint --platform "${{ matrix.key }}" \
             --report "qa-tmp/reports/stage-lint-${{ matrix.key }}.json" -- npm run lint
       - name: Windows/macOS 全量测试
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs[matrix.full_output] == 'true'
         timeout-minutes: 30
         shell: bash
         run: |
@@ -337,7 +437,7 @@ jobs:
             node scripts/run-stability.mjs "qa-tmp/reports/stability-${{ matrix.key }}.json"
       - name: 生成可复用全量证据
         id: full_evidence
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs[matrix.full_output] == 'true'
         shell: bash
         env:
           CREAONE_EVIDENCE_WORKFLOW: .github/workflows/ci.yml
@@ -366,7 +466,7 @@ jobs:
               --output evidence.json
           )
       - name: 保存可复用全量证据
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs[matrix.full_output] == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ci-evidence-${{ matrix.key }}-full-${{ steps.full_evidence.outputs.fingerprint_short }}
@@ -404,6 +504,62 @@ jobs:
           path: qa-tmp/reports/*.json
           if-no-files-found: ignore
           retention-days: 3
+
+  merge-ready:
+    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.scope != 'rehearsal-release' && inputs.scope != 'failure-fastsh' && inputs.scope != 'failure-ui-skill' && inputs.scope != 'nightly-stability'))
+    needs: [plan, quick, platform]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 校验最终验证覆盖与真实结果
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          QUICK_RESULT: ${{ needs.quick.result }}
+          PLATFORM_RESULT: ${{ needs.platform.result }}
+          RUN_LINUX: ${{ needs.plan.outputs.run_linux }}
+          COVERED_LINUX: ${{ needs.plan.outputs.covered_linux }}
+          RUN_PLATFORM: ${{ needs.plan.outputs.platform }}
+          REQUIRED_PLATFORMS: ${{ needs.plan.outputs.required_platforms }}
+          COVERED_PLATFORMS: ${{ needs.plan.outputs.covered_platforms }}
+          REQUIRED_STABILITY_TARGETS: ${{ needs.plan.outputs.required_stability_targets }}
+          COVERED_STABILITY_TARGETS: ${{ needs.plan.outputs.covered_stability_targets }}
+        run: |
+          node - <<'NODE'
+          const failures = [];
+          if (process.env.PLAN_RESULT !== 'success') failures.push(`plan=${process.env.PLAN_RESULT}`);
+          if (process.env.COVERED_LINUX !== 'true') failures.push('Linux 全量覆盖缺失');
+          if (process.env.RUN_LINUX === 'true' && process.env.QUICK_RESULT !== 'success') {
+            failures.push(`quick=${process.env.QUICK_RESULT}`);
+          }
+          if (process.env.RUN_PLATFORM === 'true' && process.env.PLATFORM_RESULT !== 'success') {
+            failures.push(`platform=${process.env.PLATFORM_RESULT}`);
+          }
+          const parse = (name, fallback = []) => {
+            try {
+              return JSON.parse(process.env[name] || JSON.stringify(fallback));
+            } catch {
+              failures.push(`${name} JSON 无效`);
+              return fallback;
+            }
+          };
+          const requiredPlatforms = parse('REQUIRED_PLATFORMS');
+          const coveredPlatforms = new Set(parse('COVERED_PLATFORMS'));
+          for (const platform of requiredPlatforms) {
+            if (!coveredPlatforms.has(platform)) failures.push(`缺少平台覆盖：${platform}`);
+          }
+          const targetKeys = targets => targets.map(target => `${target.platform}/${target.id}`);
+          const requiredTargets = targetKeys(parse('REQUIRED_STABILITY_TARGETS'));
+          const coveredTargets = new Set(targetKeys(parse('COVERED_STABILITY_TARGETS')));
+          for (const target of requiredTargets) {
+            if (!coveredTargets.has(target)) failures.push(`缺少稳定性覆盖：${target}`);
+          }
+          if (failures.length) {
+            console.error(`最终验证不完整：${failures.join('；')}`);
+            process.exit(1);
+          }
+          console.log(`最终验证覆盖完整：平台 ${coveredPlatforms.size}，稳定性目标 ${coveredTargets.size}`);
+          NODE
 
   timing:
     if: always()
