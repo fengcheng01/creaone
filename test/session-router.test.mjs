@@ -1777,3 +1777,63 @@ test('模型请求性能按会话与轮次独立归因，整轮降级值不伪�
   assert.equal((await stats(second.id)).throughput.model.tokensPerSec, 33.3);
   assert.equal((await stats(third.id)).throughput.model.tokensPerSec, 60);
 });
+
+test('Codex 会话常驻设置经 API 持久化，并在运行时重启后恢复给适配器', { timeout: 20000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-keepalive-'));
+  const calls = [];
+  const fake = {
+    id: 'codex', name: 'Codex',
+    setAgentKeepAlive(sessionId, keepAlive) {
+      calls.push({ sessionId, keepAlive });
+    },
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      callbacks.bind('thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '完成' });
+    },
+  };
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const start = async () => {
+    runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+    const { baseUrl, token } = runtime.config;
+    const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+    })).json();
+    await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+    return api;
+  };
+
+  let api = await start();
+  const created = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'codex' });
+  assert.equal(created.code, 0, created.message);
+  const sessionId = created.data.id;
+  const enabled = await api(`/sessions/${sessionId}`, 'PATCH', { agentKeepAlive: true });
+  assert.equal(enabled.code, 0, enabled.message);
+  assert.equal(enabled.data.agentKeepAlive, true);
+  assert.equal(calls.at(-1)?.sessionId, sessionId);
+  assert.equal(calls.at(-1)?.keepAlive, true);
+
+  await runtime.close();
+  runtime = undefined;
+  calls.length = 0;
+  api = await start();
+  assert.deepEqual(calls.at(-1), { sessionId, keepAlive: true });
+  assert.equal((await api('/sessions')).data.find(item => item.id === sessionId)?.agentKeepAlive, true);
+
+  const disabled = await api(`/sessions/${sessionId}`, 'PATCH', { agentKeepAlive: false });
+  assert.equal(disabled.code, 0, disabled.message);
+  assert.equal(disabled.data.agentKeepAlive, undefined);
+  assert.deepEqual(calls.at(-1), { sessionId, keepAlive: false });
+
+  // 删除会话（包括工作空间级联删除走同一个 forget 路径）必须释放常驻标记，避免适配器长期保留连接。
+  await api(`/sessions/${sessionId}`, 'PATCH', { agentKeepAlive: true });
+  const removed = await api(`/sessions/${sessionId}`, 'DELETE');
+  assert.equal(removed.code, 0, removed.message);
+  assert.deepEqual(calls.at(-1), { sessionId, keepAlive: false });
+});
