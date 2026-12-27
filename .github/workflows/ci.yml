@@ -213,10 +213,17 @@ jobs:
             base_rev="$(git merge-base "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
             head_rev="${{ github.event.pull_request.head.sha }}"
             git diff --name-only "$base_rev" "$head_rev" > changed.txt
-          elif [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
-            git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" > changed.txt
+          elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
             base_rev="${{ github.event.before }}"
             head_rev="${{ github.sha }}"
+            if [[ "$base_rev" != "0000000000000000000000000000000000000000" ]] \
+              && git cat-file -e "$base_rev^{commit}" 2>/dev/null; then
+              git diff --name-only "$base_rev" "$head_rev" > changed.txt
+            else
+              base_rev=""
+              head_rev=""
+              : > changed.txt
+            fi
           else
             base_rev="$(git merge-base origin/main "${{ github.sha }}" || true)"
             head_rev="${{ github.sha }}"
