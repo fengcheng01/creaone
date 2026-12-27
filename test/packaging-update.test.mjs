@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -355,20 +356,71 @@ test('发布清单缺少签名私钥或公私钥不匹配时直接失败，不�
   assert.equal(existsSync(join(directory, 'latest.json')), false);
 });
 
-test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公钥 Fail-Closed 且拒绝环境变量覆盖', async t => {
-  const embeddedPath = new URL('../electron/dist/update-public-key.pem', import.meta.url);
-  const hadEmbedded = existsSync(embeddedPath);
-  const previousEmbedded = hadEmbedded ? readFileSync(embeddedPath) : null;
+test('直接调用 electron-builder 也必须嵌入本次公钥，并核验最终 ASAR', async t => {
+  const config = parse(read('electron-builder.yml').toString());
+  assert.equal(config.beforePack, './scripts/embed-update-key.mjs');
+  assert.equal(config.afterPack, './scripts/embed-update-key.mjs');
+  const { beforePack, afterPack } = await import('../scripts/embed-update-key.mjs');
+  const require = createRequire(import.meta.url);
+  const { createPackageWithOptions } = createRequire(require.resolve('app-builder-lib'))('@electron/asar');
+  const projectDir = mkdtempSync(join(tmpdir(), 'creaone-builder-key-'));
+  const previous = process.env.CREAONE_UPDATE_PUBLIC_KEY;
   t.after(() => {
-    if (hadEmbedded && previousEmbedded) writeFileSync(embeddedPath, previousEmbedded);
-    else rmSync(embeddedPath, { force: true });
+    if (previous === undefined) delete process.env.CREAONE_UPDATE_PUBLIC_KEY;
+    else process.env.CREAONE_UPDATE_PUBLIC_KEY = previous;
+    rmSync(projectDir, { recursive: true, force: true });
   });
+  delete process.env.CREAONE_UPDATE_PUBLIC_KEY;
+  const packager = { projectDir, getResourcesDir: dir => join(dir, 'resources') };
+  const pair = generateKeyPairSync('ed25519');
+  const pem = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const stale = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const embedded = join(projectDir, 'electron', 'dist', 'update-public-key.pem');
+  mkdirSync(dirname(embedded), { recursive: true });
+  writeFileSync(embedded, stale);
+  assert.throws(() => beforePack({ packager }), /必须内置/u);
+  mkdirSync(join(projectDir, 'build'));
+  writeFileSync(join(projectDir, 'build', 'update-public-key.pem'), pem);
+  process.env.CREAONE_UPDATE_PUBLIC_KEY = stale;
+  assert.throws(() => beforePack({ packager }), /不匹配/u);
+  delete process.env.CREAONE_UPDATE_PUBLIC_KEY;
+  beforePack({ packager });
+  assert.equal(readFileSync(embedded, 'utf8'), pem);
+
+  const source = join(projectDir, 'source');
+  const key = join(source, 'electron', 'dist', 'update-public-key.pem');
+  mkdirSync(dirname(key), { recursive: true });
+  writeFileSync(join(source, 'package.json'), '{}');
+  async function pack(name, content, options = {}) {
+    const appOutDir = join(projectDir, name);
+    if (content) writeFileSync(key, content);
+    const resources = packager.getResourcesDir(appOutDir);
+    mkdirSync(resources, { recursive: true });
+    await createPackageWithOptions(source, join(resources, 'app.asar'), options);
+    afterPack({ appOutDir, packager });
+  }
+  await assert.rejects(pack('missing'), /update-public-key/u);
+  await assert.rejects(pack('wrong', stale), /不匹配/u);
+  await assert.rejects(pack('unpacked', pem, { unpack: '*.pem' }), /app\.asar 内/u);
+  await pack('valid', pem);
+});
+
+test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公钥 Fail-Closed 且拒绝环境变量覆盖', async t => {
+  const project = mkdtempSync(join(tmpdir(), 'creaone-embed-key-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const scripts = join(project, 'scripts');
+  mkdirSync(scripts);
+  writeFileSync(join(scripts, 'embed-update-key.mjs'), read('scripts/embed-update-key.mjs'));
+  // 通过目录别名运行，覆盖 macOS 临时目录的真实路径与启动路径不同的情况。
+  symlinkSync(scripts, join(project, 'alias'), 'junction');
+  const script = join(project, 'alias', 'embed-update-key.mjs');
+  const embeddedPath = join(project, 'electron', 'dist', 'update-public-key.pem');
 
   const cleanEnv = { ...process.env };
   delete cleanEnv.CREAONE_UPDATE_SIGNING_PRIVATE_KEY;
   delete cleanEnv.CREAONE_UPDATE_PUBLIC_KEY;
   assert.throws(
-    () => execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], { env: cleanEnv, stdio: 'pipe' }),
+    () => execFileSync(process.execPath, [script, '--require'], { env: cleanEnv, stdio: 'pipe' }),
     /必须内置 Ed25519 更新验签公钥/u,
   );
 
@@ -379,14 +431,20 @@ test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公
   const pubB = pairB.publicKey.export({ type: 'spki', format: 'pem' }).toString();
   // 最小权限：仅提供签名私钥而未提供公钥时，打包脚本必须拒绝执行。
   assert.throws(
-    () => execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], {
+    () => execFileSync(process.execPath, [script, '--require'], {
       env: { ...cleanEnv, CREAONE_UPDATE_SIGNING_PRIVATE_KEY: privA },
       stdio: 'pipe',
     }),
     /不使用签名私钥/u,
   );
 
-  execFileSync(process.execPath, ['scripts/embed-update-key.mjs', '--require'], {
+  assert.throws(
+    () => execFileSync(process.execPath, [script, '--require'], {
+      env: { ...cleanEnv, CREAONE_UPDATE_PUBLIC_KEY: privA }, stdio: 'pipe',
+    }),
+    /公钥 PEM/u,
+  );
+  execFileSync(process.execPath, [script, '--require'], {
     env: { ...cleanEnv, CREAONE_UPDATE_PUBLIC_KEY: pubA },
     stdio: 'pipe',
   });
@@ -402,8 +460,6 @@ test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公
   });
   const signal = AbortSignal.timeout(5000);
   const makeFetcher = body => async url => ({ ok: true, status: 200, url, text: async () => JSON.stringify(body) });
-  // 临时删掉源码旁相对路径的公钥，验证 emptyApp + requireSignature:true 一定 Fail-Closed。
-  rmSync(embeddedPath, { force: true });
   const prevEnvPub = process.env.CREAONE_UPDATE_PUBLIC_KEY;
   process.env.CREAONE_UPDATE_PUBLIC_KEY = pubB;
   t.after(() => {
@@ -414,7 +470,7 @@ test('embed-update-key 仅消费公钥且拒绝私钥；正式模式缺内置公
     checkUpdate('https://example.test/latest.json', '1.0.0', signal,
       makeFetcher({ version: '2.0.0', notes: 'test' }),
       { appPath: emptyApp, requireSignature: true, allowEnvKeyOverride: false }),
-    /未内置受信更新公钥/u,
+    /未内置受信更新公钥.*官方.*安装/u,
   );
 
   // keyedApp 内置 pubA，环境变量注入 pubB 仍只按内置 pubA 验签。

@@ -4,6 +4,8 @@ directories:
   buildResources: build
   output: build/release
 asar: true
+beforePack: ./scripts/embed-update-key.mjs
+afterPack: ./scripts/embed-update-key.mjs
 electronFuses:
   enableCookieEncryption: true
   runAsNode: false
