@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from '../shared/errors.ts';
 import { nextScheduleDue } from '../shared/project-control.ts';
+import { scheduleNotifyPolicyFromText } from '../shared/schedule-natural-language.ts';
 import type {
   BotScheduleInput,
   ProjectTask,
@@ -317,11 +318,9 @@ export class BotProductivityController {
       const mentionsRunRecord = /(?:独立运行记录|仅保存到运行记录|不投递)/u.test(text);
       const deliveryMode = mentionsOrigin ? 'origin_chat' : mentionsRunRecord ? 'run_record' : existing.deliveryMode;
       const originSessionId = deliveryMode === 'origin_chat' ? session.id : null;
-      const notifyPolicy = input.notifyPolicy ?? (
-        /(?:仅(?:在)?异常|异常通知|有变化才|无变化不通知|only\s+(?:on\s+)?anomal)/iu.test(text)
-          ? 'on_anomaly'
-          : /(?:每次汇报|每次通知|都通知|always)/iu.test(text) ? 'always' : existing.notifyPolicy
-      );
+      const notifyPolicy = input.notifyPolicy
+        ?? scheduleNotifyPolicyFromText(text)
+        ?? existing.notifyPolicy;
       candidate = {
         ...candidate,
         prompt: input.prompt ?? candidate.prompt,

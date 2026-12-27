@@ -61,3 +61,16 @@ export function summarizeBotUsage(
     action: bot.budgetExceededAction,
   };
 }
+
+/** “停止当前运行”只在确实越过限额后触发；刚好用满是正常完成边界，不应误取消已产出结果的轮次。 */
+export function botUsageHardLimitExceeded(
+  bot: Pick<BotProfile, 'dailyTokenBudget' | 'dailyCallBudget' | 'dailyDurationMsBudget' | 'dailyCostBudgetUsd'>,
+  usage: BotUsageSummary,
+) {
+  const tokens = usage.inputTokens + usage.outputTokens;
+  return (bot.dailyTokenBudget !== undefined && tokens > bot.dailyTokenBudget)
+    || (bot.dailyCallBudget !== undefined && usage.calls > bot.dailyCallBudget)
+    || (bot.dailyDurationMsBudget !== undefined && usage.durationMs > bot.dailyDurationMsBudget)
+    || (bot.dailyCostBudgetUsd !== undefined
+      && usage.cost.amountUsd !== null && usage.cost.amountUsd > bot.dailyCostBudgetUsd);
+}

@@ -337,6 +337,7 @@ function BotEditor({ bot, onClose, onSaved }: {
               onChange={event => setBudgetAction(event.target.value as BotProfile["budgetExceededAction"])}>
               <option value="block_new">阻止新执行</option>
               <option value="pause_schedules">阻止并暂停定时计划</option>
+              <option value="stop_active">停止当前运行并阻止新执行</option>
             </select>
           </label>
         </div>

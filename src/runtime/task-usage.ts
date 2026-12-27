@@ -77,6 +77,13 @@ export class TaskUsageTracker {
     return state ? this.elapsed(state) : undefined;
   }
 
+  /** 预算入口只需要正在运行的实时快照，不扫描历史或触发延迟写入重试。 */
+  activeForSessions(sessionIds?: ReadonlySet<string>): TaskUsage[] {
+    return [...this.active.values()]
+      .filter(state => !sessionIds || sessionIds.has(state.usage.sessionId))
+      .map(state => ({ ...structuredClone(state.usage), elapsedMs: this.elapsed(state) }));
+  }
+
   list(sessionId: string, turnIds?: string[]): TaskUsage[] {
     this.retryDeferred();
     // 工作流独立于对话分页，运行页始终可以查看它的用量。

@@ -757,10 +757,12 @@ const schema = /* sql */ `
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
     request_id TEXT NOT NULL UNIQUE,
+    delivery_kind TEXT NOT NULL DEFAULT 'execution',
     payload_json TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    next_attempt_at TEXT,
     receipt_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -1026,6 +1028,10 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'execution_runs', {
       queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
       schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
+    });
+    addMissingColumns(db, 'execution_outbox', {
+      delivery_kind: "TEXT NOT NULL DEFAULT 'execution'",
+      next_attempt_at: 'TEXT',
     });
     addMissingColumns(db, 'bot_profiles', {
       bot_kind: "TEXT NOT NULL DEFAULT 'project'",

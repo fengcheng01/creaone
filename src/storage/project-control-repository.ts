@@ -157,7 +157,11 @@ export type ProjectControlWriteOp =
   | { type: 'finishRun'; runId: string; status: ExecutionRunStatus; reason?: string; evidenceRefs?: string[];
       turnId?: string; sessionId?: string; eventMessage?: string;
       allowCursorAdvance?: boolean; expectedCursor?: string | null;
-      notifyState?: ExecutionRun['notifyState'] }
+      notifyState?: ExecutionRun['notifyState'];
+      scheduleNotification?: { requestId: string; payload: Record<string, unknown> } }
+  | { type: 'claimScheduleNotification'; id: string }
+  | { type: 'retryScheduleNotification'; id: string; error: string; nextAttemptAt: string }
+  | { type: 'completeScheduleNotification'; id: string; runId: string }
   | { type: 'bindRunTurn'; runId: string; turnId: string; sessionId: string; queueItemId?: string | null }
   | { type: 'cancelQueuedRun'; runId: string; reason: string }
   | { type: 'markSessionStopRequested'; sessionId: string; reason: string; turnId?: string }
@@ -206,6 +210,9 @@ export class ProjectControlRepository {
       case 'claimOutbox': return this.claimOutbox(op.id, op.botId, op.maxConcurrency);
       case 'finishOutbox': return this.finishOutbox(op);
       case 'finishRun': return this.finishRun(op);
+      case 'claimScheduleNotification': return this.claimScheduleNotification(op.id);
+      case 'retryScheduleNotification': return this.retryScheduleNotification(op.id, op.error, op.nextAttemptAt);
+      case 'completeScheduleNotification': return this.completeScheduleNotification(op.id, op.runId);
       case 'bindRunTurn': return this.bindRunTurn(op.runId, op.turnId, op.sessionId, op.queueItemId);
       case 'cancelQueuedRun': return this.cancelQueuedRun(op.runId, op.reason);
       case 'markSessionStopRequested': return this.markSessionStopRequested(op.sessionId, op.reason, op.turnId);
@@ -1136,8 +1143,10 @@ export class ProjectControlRepository {
 
   outbox(id: string): ExecutionOutboxItem {
     const row = this.store.get<OutboxRow>(
-      `SELECT id, run_id AS runId, request_id AS requestId, payload_json AS payloadJson, state,
-        attempts, last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
+      `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
+        payload_json AS payloadJson, state, attempts, last_error AS lastError,
+        next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
+        created_at AS createdAt, updated_at AS updatedAt
        FROM execution_outbox WHERE id=?`, id,
     );
     if (!row) throw new ApiError(40401, '投递记录不存在');
@@ -1146,8 +1155,10 @@ export class ProjectControlRepository {
 
   outboxByRequest(requestId: string): ExecutionOutboxItem | undefined {
     const row = this.store.get<OutboxRow>(
-      `SELECT id, run_id AS runId, request_id AS requestId, payload_json AS payloadJson, state,
-        attempts, last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
+      `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
+        payload_json AS payloadJson, state, attempts, last_error AS lastError,
+        next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
+        created_at AS createdAt, updated_at AS updatedAt
        FROM execution_outbox WHERE request_id=?`, requestId,
     );
     return row ? outboxValue(row) : undefined;
@@ -1159,21 +1170,85 @@ export class ProjectControlRepository {
       ? [after.createdAt, after.createdAt, after.id, limit]
       : [limit];
     return this.store.all<OutboxRow>(
-      `SELECT id, run_id AS runId, request_id AS requestId, payload_json AS payloadJson, state,
-        attempts, last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
-       FROM execution_outbox WHERE state IN ('pending','dispatching')${cursor}
+      `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
+        payload_json AS payloadJson, state, attempts, last_error AS lastError,
+        next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
+        created_at AS createdAt, updated_at AS updatedAt
+       FROM execution_outbox WHERE delivery_kind='execution' AND state IN ('pending','dispatching')${cursor}
        ORDER BY created_at, id LIMIT ?`, ...values,
     ).map(outboxValue);
   }
 
   pendingOutboxByRun(runId: string): ExecutionOutboxItem | undefined {
     const row = this.store.get<OutboxRow>(
-      `SELECT id, run_id AS runId, request_id AS requestId, payload_json AS payloadJson, state,
-        attempts, last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
-       FROM execution_outbox WHERE run_id=? AND state IN ('pending','dispatching')
+      `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
+        payload_json AS payloadJson, state, attempts, last_error AS lastError,
+        next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
+        created_at AS createdAt, updated_at AS updatedAt
+       FROM execution_outbox WHERE run_id=? AND delivery_kind='execution'
+         AND state IN ('pending','dispatching')
        ORDER BY created_at, id LIMIT 1`, runId,
     );
     return row ? outboxValue(row) : undefined;
+  }
+
+  pendingScheduleNotifications(limit = 50, nowAt = now()): ExecutionOutboxItem[] {
+    return this.store.all<OutboxRow>(
+      `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
+        payload_json AS payloadJson, state, attempts, last_error AS lastError,
+        next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
+        created_at AS createdAt, updated_at AS updatedAt
+       FROM execution_outbox
+       WHERE delivery_kind='schedule_notification' AND state='pending'
+         AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+       ORDER BY created_at, id LIMIT ?`,
+      nowAt, limit,
+    ).map(outboxValue);
+  }
+
+  nextScheduleNotificationAt(): string | null {
+    return this.store.get<{ nextAt: string | null }>(
+      `SELECT min(coalesce(next_attempt_at, created_at)) AS nextAt FROM execution_outbox
+       WHERE delivery_kind='schedule_notification' AND state='pending'`,
+    )?.nextAt ?? null;
+  }
+
+  claimScheduleNotification(id: string): ExecutionOutboxItem {
+    const timestamp = now();
+    const result = this.store.run(
+      `UPDATE execution_outbox SET state='dispatching', attempts=attempts+1,
+        next_attempt_at=NULL, updated_at=?
+       WHERE id=? AND delivery_kind='schedule_notification' AND state='pending'`,
+      timestamp, id,
+    );
+    if (Number(result.changes) !== 1) throw new ApiError(40901, '通知投递记录已被领取');
+    return this.outbox(id);
+  }
+
+  retryScheduleNotification(id: string, error: string, nextAttemptAt: string): ExecutionOutboxItem {
+    this.store.run(
+      `UPDATE execution_outbox SET state='pending', last_error=?, next_attempt_at=?, updated_at=?
+       WHERE id=? AND delivery_kind='schedule_notification' AND state='dispatching'`,
+      error, nextAttemptAt, now(), id,
+    );
+    return this.outbox(id);
+  }
+
+  completeScheduleNotification(id: string, runId: string): ExecutionOutboxItem {
+    const timestamp = now();
+    this.store.transaction(() => {
+      this.store.run(
+        `UPDATE execution_outbox SET state='dispatched', last_error=NULL, next_attempt_at=NULL, updated_at=?
+         WHERE id=? AND delivery_kind='schedule_notification' AND state IN ('pending','dispatching')`,
+        timestamp, id,
+      );
+      this.store.run(
+        `UPDATE execution_runs SET notify_state='notified', updated_at=?
+         WHERE id=? AND notify_state='pending'`,
+        timestamp, runId,
+      );
+    });
+    return this.outbox(id);
   }
 
   /** 领取待投递记录；如绑定 Bot，在同一事务内预留并发额度（含尚未真正启动的 pending/queued Run）。 */
@@ -1182,7 +1257,8 @@ export class ProjectControlRepository {
     return this.store.transaction(() => {
       if (botId && maxConcurrency !== undefined) {
         const row = this.store.get<{ runId: string }>(
-          `SELECT run_id AS runId FROM execution_outbox WHERE id=? AND state='pending'`, id);
+          `SELECT run_id AS runId FROM execution_outbox
+           WHERE id=? AND delivery_kind='execution' AND state='pending'`, id);
         if (!row) throw new ApiError(40901, '投递记录已被领取');
         // 只统计已经预留（Outbox 已领取/投递中）或已经启动的执行；
         // 尚未领取的 pending Run 必须保持为等待者，否则多个等待者会互相计入额度导致永久卡死。
@@ -1197,7 +1273,7 @@ export class ProjectControlRepository {
         if (occupied >= maxConcurrency) throw new ApiError(42901, 'Bot 并发额度已满，等待空闲额度');
       }
       const result = this.store.run(`UPDATE execution_outbox SET state='dispatching', attempts=attempts+1, updated_at=?
-        WHERE id=? AND state='pending'`, timestamp, id);
+        WHERE id=? AND delivery_kind='execution' AND state='pending'`, timestamp, id);
       if (Number(result.changes) !== 1) throw new ApiError(40901, '投递记录已被领取');
       return this.outbox(id);
     });
@@ -1290,7 +1366,7 @@ export class ProjectControlRepository {
   recoverAmbiguousOutbox(): number {
     return this.store.transaction(() => {
       const rows = this.store.all<{ id: string; runId: string }>(
-        "SELECT id, run_id AS runId FROM execution_outbox WHERE state='dispatching'",
+        "SELECT id, run_id AS runId FROM execution_outbox WHERE delivery_kind='execution' AND state='dispatching'",
       );
       for (const row of rows) {
         this.finishOutbox({ type: 'finishOutbox', id: row.id, state: 'ambiguous',
@@ -1400,9 +1476,15 @@ export class ProjectControlRepository {
 
     return this.store.transaction(() => {
       const ambiguousRows = this.store.all<{ runId: string }>(
-        "SELECT run_id AS runId FROM execution_outbox WHERE state='dispatching'",
+        "SELECT run_id AS runId FROM execution_outbox WHERE delivery_kind='execution' AND state='dispatching'",
       );
       const ambiguousOutbox = this.recoverAmbiguousOutbox();
+      // 通知有确定性事件 ID，重启后可安全重放；不能像未知派发一样转人工后永久丢失。
+      this.store.run(
+        `UPDATE execution_outbox SET state='pending', next_attempt_at=NULL, updated_at=?
+         WHERE delivery_kind='schedule_notification' AND state='dispatching'`,
+        timestamp,
+      );
       for (const row of ambiguousRows) {
         try { collectWorktree(this.run(row.runId)); } catch { /* 忽略已删除记录 */ }
       }
@@ -1417,7 +1499,8 @@ export class ProjectControlRepository {
         let outcome: { status: ExecutionRunStatus; reason: string; eventMessage: string } | undefined;
         if (run.status === 'queued') {
           const outbox = this.store.get<{ state: string }>(
-            'SELECT state FROM execution_outbox WHERE run_id=? ORDER BY created_at DESC LIMIT 1', run.id,
+            `SELECT state FROM execution_outbox
+             WHERE run_id=? AND delivery_kind='execution' ORDER BY created_at DESC LIMIT 1`, run.id,
           );
           if (outbox?.state === 'pending') continue;
           if (outbox?.state === 'dispatched' && run.sessionId) {
@@ -1484,6 +1567,15 @@ export class ProjectControlRepository {
         columns.push('ended_at=?'); values.push(timestamp);
       }
       this.store.run(`UPDATE execution_runs SET ${columns.join(', ')} WHERE id=?`, ...values, op.runId);
+      if (op.scheduleNotification) {
+        this.store.run(
+          `INSERT OR IGNORE INTO execution_outbox(id,run_id,request_id,delivery_kind,payload_json,
+              state,attempts,receipt_json,created_at,updated_at)
+           VALUES(?,?,?,'schedule_notification',?,'pending',0,'{}',?,?)`,
+          randomUUID(), op.runId, op.scheduleNotification.requestId,
+          JSON.stringify(op.scheduleNotification.payload), timestamp, timestamp,
+        );
+      }
       if (current.taskId && current.trigger !== 'scheduled') {
         const taskStatus: ProjectTaskStatus | undefined = op.status === 'running' ? 'in_progress'
           : op.status === 'waiting_approval' ? 'waiting_approval'

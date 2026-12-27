@@ -14,13 +14,43 @@ function localDateParts(date: Date, timeZone: string) {
   return { year: value('year'), month: value('month'), day: value('day') };
 }
 
+const chineseDigits: Record<string, number> = {
+  零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+function parseNumber(value: string): number | null {
+  if (/^\d+$/u.test(value)) return Number(value);
+  if (value.includes('十')) {
+    const parts = value.split('十');
+    if (parts.length !== 2) return null;
+    const [tensRaw, onesRaw] = parts;
+    const tens = tensRaw ? chineseDigits[tensRaw] : 1;
+    const ones = onesRaw ? chineseDigits[onesRaw] : 0;
+    if (tens === undefined || tens < 1 || tens > 5 || ones === undefined) return null;
+    return tens * 10 + ones;
+  }
+  if (value.length === 1) return chineseDigits[value] ?? null;
+  let result = '';
+  for (const char of value) {
+    const digit = chineseDigits[char];
+    if (digit === undefined) return null;
+    result += String(digit);
+  }
+  return Number(result);
+}
+
 function parseClock(text: string): string | null {
-  const match = /(上午|下午|晚上)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{2})|点\s*(?:半|(\d{1,2})\s*分?)?)/u.exec(text);
+  const match = /(凌晨|早上|上午|中午|下午|晚上)?\s*(\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*(?:[:：]\s*(\d{1,2})|点\s*(?:半|(\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*分?)?)/u.exec(text);
   if (!match) return null;
-  let hour = Number(match[2]);
-  if (!Number.isInteger(hour) || hour > 23) return null;
+  let hour = parseNumber(match[2]);
+  if (hour === null) return null;
+  if (match[1] === '凌晨' && hour === 12) hour = 0;
   if ((match[1] === '下午' || match[1] === '晚上') && hour < 12) hour += 12;
-  const minute = match[3] ? Number(match[3]) : match[0].includes('半') ? 30 : Number(match[4] ?? 0);
+  if (match[1] === '中午' && hour > 0 && hour < 11) hour += 12;
+  if (!Number.isInteger(hour) || hour > 23) return null;
+  const minute = match[3] ? parseNumber(match[3]) : match[0].includes('半') ? 30
+    : match[4] ? parseNumber(match[4]) : 0;
+  if (minute === null) return null;
   if (!Number.isInteger(minute) || minute < 0 || minute > 59) return null;
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
@@ -62,6 +92,17 @@ function parseIsoOccurrence(text: string, timeZone: string): string | null {
 }
 
 /**
+ * 只解析明确的汇报策略，供创建与修改计划共用，避免两处规则漂移。
+ */
+export function scheduleNotifyPolicyFromText(text: string): 'always' | 'on_anomaly' | undefined {
+  const normalized = text.trim();
+  if (/(?:仅(?:在)?异常|只在异常|有异常才(?:通知|告诉我)|发现异常才|异常才通知|异常通知|有变化才|无变化不通知|only\s+(?:on\s+)?anomal)/iu
+    .test(normalized)) return 'on_anomaly';
+  if (/(?:每次汇报|每次通知|都通知|always)/iu.test(normalized)) return 'always';
+  return undefined;
+}
+
+/**
  * 仅识别明确的自然语言计划表达并生成待确认草稿；不调用模型，也不保存任何数据。
  * 无法确定时间时返回 null，由上层要求用户补充而不是猜测。
  */
@@ -97,10 +138,17 @@ export function draftScheduleFromText(
     }
   }
   if (!rule) {
+    const relative = /(?<!每)\s*(\d+|[零〇一二两三四五六七八九十]{1,3})\s*(分钟|小时|天)\s*(?:以)?后/u.exec(normalized);
+    const amount = relative ? parseNumber(relative[1]) : null;
+    const relativeMs = amount === null ? null
+      : relative?.[2] === '分钟' ? amount * 60_000
+        : relative?.[2] === '小时' ? amount * 60 * 60_000 : amount * 24 * 60 * 60_000;
     const once = /(今天|明天|后天)\s*(.*)/u.exec(normalized);
     const time = parseClock(once?.[2] ?? normalized);
     const iso = parseIsoOccurrence(normalized, timeZone);
-    if (once && time) {
+    if (relativeMs !== null && relativeMs > 0) {
+      rule = { scheduleType: 'once', runAt: new Date(now.getTime() + relativeMs).toISOString() };
+    } else if (once && time) {
       const offset = once[1] === '今天' ? 0 : once[1] === '明天' ? 1 : 2;
       const target = addLocalDays(localDateParts(now, timeZone), offset);
       rule = {
@@ -112,8 +160,7 @@ export function draftScheduleFromText(
     }
   }
   if (!rule) return null;
-  const notifyPolicy = /(?:仅(?:在)?异常|异常通知|有变化才|无变化不通知|only\s+(?:on\s+)?anomal)/iu.test(normalized)
-    ? 'on_anomaly' as const : 'always' as const;
+  const notifyPolicy = scheduleNotifyPolicyFromText(normalized) ?? 'always';
   const deliveryMode = /(?:回到|发到|投递到).{0,12}(?:原对话|原聊天|这个对话|当前会话)/u.test(normalized)
     ? 'origin_chat' as const : 'run_record' as const;
   const input = {

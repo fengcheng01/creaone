@@ -99,7 +99,7 @@ const botProfileFields = z.object({
   dailyCallBudget: z.number().int().min(1).max(1_000_000).nullable().optional(),
   dailyDurationMsBudget: z.number().int().min(1).max(86_400_000).nullable().optional(),
   dailyCostBudgetUsd: z.number().min(0.0001).max(1_000_000).nullable().optional(),
-  budgetExceededAction: z.enum(['block_new', 'pause_schedules']).default('block_new'),
+  budgetExceededAction: z.enum(['block_new', 'pause_schedules', 'stop_active']).default('block_new'),
   enabled: z.boolean().default(true),
 });
 export const botProfileSchema = botProfileFields.superRefine((value, ctx) => {
@@ -143,7 +143,7 @@ export const botProfilePatchSchema = z.object({
   dailyCallBudget: z.number().int().min(1).max(1_000_000).nullable().optional(),
   dailyDurationMsBudget: z.number().int().min(1).max(86_400_000).nullable().optional(),
   dailyCostBudgetUsd: z.number().min(0.0001).max(1_000_000).nullable().optional(),
-  budgetExceededAction: z.enum(['block_new', 'pause_schedules']).optional(),
+  budgetExceededAction: z.enum(['block_new', 'pause_schedules', 'stop_active']).optional(),
   enabled: z.boolean().optional(),
 }).refine(
   value => Object.values(value).some(item => item !== undefined),
@@ -454,7 +454,7 @@ export interface BotProfile {
   dailyCallBudget?: number;
   dailyDurationMsBudget?: number;
   dailyCostBudgetUsd?: number;
-  budgetExceededAction: 'block_new' | 'pause_schedules';
+  budgetExceededAction: 'block_new' | 'pause_schedules' | 'stop_active';
   enabled: boolean;
   revision: number;
   homeSessionId?: string;
@@ -618,10 +618,12 @@ export interface ExecutionOutboxItem {
   id: string;
   runId: string;
   requestId: string;
+  kind: 'execution' | 'schedule_notification';
   payload: Record<string, unknown>;
   state: 'pending' | 'dispatching' | 'dispatched' | 'failed' | 'ambiguous';
   attempts: number;
   lastError: string | null;
+  nextAttemptAt: string | null;
   receipt: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;

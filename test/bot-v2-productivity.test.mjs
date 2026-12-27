@@ -10,6 +10,7 @@ import { ProjectControlRepository } from '../src/storage/project-control-reposit
 import { ProjectControlService } from '../src/runtime/project-control.ts';
 import { BotProductivityController } from '../src/runtime/bot-productivity-tools.ts';
 import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
+import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { buildBotIdentityContext, buildMemoryContext } from '../src/runtime/memory-context.ts';
 import { botUsageDay, summarizeBotUsage } from '../src/runtime/bot-usage.ts';
 import { draftScheduleFromText } from '../src/shared/schedule-natural-language.ts';
@@ -50,6 +51,28 @@ function fakeModels(model) {
   return { select: () => selection, connect: () => model };
 }
 
+function botRouter(store, native, budget) {
+  const registry = {
+    has: id => id === 'creaone-native',
+    ids: () => ['creaone-native'],
+    get: id => {
+      if (id !== 'creaone-native') throw new Error('unknown harness');
+      return native;
+    },
+    cachedInfo: id => id === 'creaone-native'
+      ? { id, name: id, available: true, authenticated: true, defaultModel: 'mock-model', capabilities: native.capabilities }
+      : undefined,
+    modelContextWindow: () => ({ modelId: 'mock-model', tokens: 32_000 }),
+  };
+  return new SessionRouter({
+    store, native, registry, botBudget: budget,
+    checkpoints: { captureBefore: async () => undefined, captureAfter: async () => undefined, coversPath: () => false },
+    snapshots: { trackCheckpoint: () => () => {}, settleCheckpoint: () => {}, watchExternal: () => ({ dispose() {} }) },
+    gate: { pending: () => false, wait: async () => true },
+    publish: () => {},
+  });
+}
+
 function setup(t, options = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bot-v2-')));
   const store = new Store(home);
@@ -61,6 +84,7 @@ function setup(t, options = {}) {
   });
   const workspace = store.createWorkspace({ name: 'project', kind: 'coding', rootPath: home });
   const turns = [];
+  const aborts = [];
   let active = false;
   let busy = false;
   let service;
@@ -75,7 +99,7 @@ function setup(t, options = {}) {
     agent: {
       isActive: () => active,
       hasBackgroundTasks: () => false,
-      abort: async () => { active = false; },
+      abort: async (sessionId, turnId) => { active = false; aborts.push({ sessionId, turnId }); },
       start: (sessionId, message) => {
         const turnId = `turn-${turns.length + 1}`;
         turns.push({ sessionId, turnId, message });
@@ -90,10 +114,17 @@ function setup(t, options = {}) {
     signal: controller.signal,
   });
   return {
-    home, store, workspace, service, turns,
+    home, store, workspace, service, turns, aborts,
     setActive: value => { active = value; },
     setBusy: value => { busy = value; },
   };
+}
+
+function appendScheduleResult(store, run, status, summary, evidenceRefs = []) {
+  return store.append(run.sessionId, 'tool', 'bot_schedule_check_result', {
+    sessionId: run.sessionId, turnId: run.turnId, status, summary, evidenceRefs,
+    recordedAt: new Date().toISOString(),
+  });
 }
 
 function appendUser(store, sessionId, content, turnId = `user-${crypto.randomUUID()}`) {
@@ -338,6 +369,22 @@ test('自然语言计划先预览后确认；修改、暂停、恢复、取消�
   assert.equal(service.schedules(bot.id).length, 0);
 });
 
+test('自然语言计划补齐中文时刻、相对提醒和“有异常才通知我”典型表达', () => {
+  const now = new Date('2026-12-27T01:02:03.000Z');
+  const daily = draftScheduleFromText(
+    '每天早上九点检查待办，有异常才通知我，发到这个对话', 'Asia/Shanghai', now,
+  );
+  assert.deepEqual(daily?.input.rule, { scheduleType: 'daily', time: '09:00' });
+  assert.equal(daily?.input.notifyPolicy, 'on_anomaly');
+  assert.equal(daily?.input.deliveryMode, 'origin_chat');
+
+  const later = draftScheduleFromText('20分钟后提醒我复核发布状态', 'Asia/Shanghai', now);
+  assert.deepEqual(later?.input.rule, {
+    scheduleType: 'once', runAt: '2026-12-27T01:22:03.000Z',
+  });
+  assert.equal(later?.preview.nextDueAt, '2026-12-27T01:22:03.000Z');
+});
+
 test('一次性、间隔与夏令时计划使用确定时间；错过后按策略推进且不会重复唤醒', async t => {
   const once = nextScheduleDue(
     { scheduleType: 'once', runAt: '2026-12-28T01:00:00.000Z' },
@@ -475,6 +522,84 @@ test('每日预算覆盖 Token、调用、时长与未知费用，并按策略�
   });
   await assert.rejects(() => service.consultBot(consultBudgeted.id, { question: '还能调用吗？' }),
     /用量已超过预算|费用无法确认/u);
+});
+
+test('普通对话与咨询共享同一预算，并发预占和运行中用量均不能绕过限额', async t => {
+  const release = Promise.withResolvers();
+  let started = 0;
+  const model = new MockLanguageModelV3({
+    doGenerate: async () => {
+      started += 1;
+      await release.promise;
+      return textResponse('已给出咨询意见', 40, 10);
+    },
+  });
+  const { store, service, workspace } = setup(t, { models: fakeModels(model) });
+  const bot = await service.createBot({
+    name: '并发预算 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+    dailyCallBudget: 1, dailyTokenBudget: 100,
+  });
+  const chat = await service.openBotChat(bot.id);
+
+  const first = service.consultBot(bot.id, { question: '第一次咨询' });
+  await waitFor(() => started === 1, '第一条咨询应进入模型调用');
+  await assert.rejects(() => service.consultBot(bot.id, { question: '并发咨询' }),
+    /用量已超过预算|费用无法确认/u);
+  assert.throws(() => service.budget.reserve(bot.id, { sessionId: chat.id, turnId: 'parallel-turn' }),
+    /用量已超过预算|费用无法确认/u,
+    '同一协调器下普通轮次也必须被进行中的咨询预占阻止');
+  release.resolve();
+  assert.equal((await first).status, 'succeeded');
+
+  const nativeCalls = [];
+  const native = {
+    id: 'creaone-native',
+    capabilities: { enforcedReadOnly: true, canBeMaster: true, canInjectMcp: true, supportsSteering: true },
+    loop: { isActive: () => false, usage: undefined },
+    select: () => ({ id: 'mock-model', provider: { id: 'mock-provider', apiType: 'openai-compatible', baseUrl: 'http://localhost' } }),
+    contextWindow: () => 32_000,
+    run: async () => { nativeCalls.push('unexpected'); },
+  };
+  const router = botRouter(store, native, service.budget);
+  assert.throws(() => router.start(chat.id, { content: '普通对话不能绕过咨询用量' }),
+    /用量已超过预算|费用无法确认/u);
+  assert.equal(nativeCalls.length, 0, '预算阻止必须发生在模型和工具开始前');
+
+  const runningBot = await service.createBot({
+    name: '运行中预算 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only', dailyTokenBudget: 100,
+  });
+  const runningChat = await service.openBotChat(runningBot.id);
+  await service.budget.noteTaskUsage({
+    botId: runningBot.id, sessionId: runningChat.id, turnId: 'still-running',
+    usage: { calls: 1, inputTokens: 70, outputTokens: 30, elapsedMs: 20 }, revision: 1,
+  });
+  assert.equal(service.botUsage(runningBot.id).exceeded, true);
+  assert.throws(() => router.start(runningChat.id, { content: '运行中已达上限还不能继续' }),
+    /用量已超过预算|费用无法确认/u);
+});
+
+test('预算“停止当前运行”在越过硬限额后中止对应 Bot 轮次，而不是取消刚好用满的正常结果', async t => {
+  const { service, workspace, aborts } = setup(t);
+  const bot = await service.createBot({
+    name: '停止运行 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], dailyTokenBudget: 10, budgetExceededAction: 'stop_active',
+  });
+  const chat = await service.openBotChat(bot.id);
+  service.observeEvent('task_usage', {
+    sessionId: chat.id, turnId: 'at-limit', running: true, revision: 1,
+    calls: 1, inputTokens: 10, outputTokens: 0, elapsedMs: 10,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(aborts.length, 0, '刚好用满限额不得误取消已正常结束的末次模型调用');
+
+  service.observeEvent('task_usage', {
+    sessionId: chat.id, turnId: 'over-limit', running: true, revision: 2,
+    calls: 1, inputTokens: 11, outputTokens: 0, elapsedMs: 10,
+  });
+  await waitFor(() => aborts.some(item => item.turnId === 'over-limit'),
+    '越过硬限额后应按策略中止对应当前轮次');
 });
 
 test('记忆归档、恢复与最近使用沿用原分桶；整理建议只提示不删除', async t => {
@@ -669,6 +794,7 @@ test('定时结果经单写通道和 SSE 投递原对话，并按“每次/仅�
     && item.data.scheduleId === always.id));
 
   const runAbnormal = await service.runScheduleNow(abnormalOnly.id, bot.id);
+  appendScheduleResult(store, runAbnormal, 'normal', '检查完成，未发现异常', ['tests:ok']);
   service.observeEvent('turn_completed', {
     sessionId: runAbnormal.sessionId, turnId: runAbnormal.turnId, finishReason: 'stop',
   });
@@ -680,6 +806,91 @@ test('定时结果经单写通道和 SSE 投递原对话，并按“每次/仅�
   ).count;
   assert.equal(count, 1, '仅异常通知的成功计划不得打扰原对话');
   assert.equal(service.repository.run(runAbnormal.id).notifyState, 'silent');
+
+  const runAnomaly = await service.runScheduleNow(abnormalOnly.id, bot.id);
+  appendScheduleResult(store, runAnomaly, 'anomaly', '支付重试任务出现持续积压', ['queue:42']);
+  service.observeEvent('turn_completed', {
+    sessionId: runAnomaly.sessionId, turnId: runAnomaly.turnId, finishReason: 'stop',
+  });
+  await waitFor(() => service.repository.run(runAnomaly.id).status === 'succeeded'
+    && service.repository.run(runAnomaly.id).notifyState === 'notified',
+  'Agent 正常完成但业务异常时必须按仅异常策略通知');
+  const anomalyEvent = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_result'
+       AND json_extract(payload_json,'$.runId')=?`,
+    origin.id, runAnomaly.id,
+  );
+  assert.match(JSON.parse(anomalyEvent.payloadJson).summary, /业务异常.*支付重试任务/u);
+  assert.equal(JSON.parse(anomalyEvent.payloadJson).businessStatus, 'anomaly');
+
+  const runUnknown = await service.runScheduleNow(abnormalOnly.id, bot.id);
+  service.observeEvent('turn_completed', {
+    sessionId: runUnknown.sessionId, turnId: runUnknown.turnId, finishReason: 'stop',
+  });
+  await waitFor(() => service.repository.run(runUnknown.id).status === 'succeeded'
+    && service.repository.run(runUnknown.id).notifyState === 'notified',
+  '缺少结构化业务结论时必须按未知结果通知，不能默认静默');
+  const unknownEvent = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_result'
+       AND json_extract(payload_json,'$.runId')=?`,
+    origin.id, runUnknown.id,
+  );
+  assert.match(JSON.parse(unknownEvent.payloadJson).summary, /未知结果/u);
+  assert.equal(JSON.parse(unknownEvent.payloadJson).businessStatus, 'unknown');
+});
+
+test('定时通知投递失败后保留持久 Outbox，重启扫描可按确定性事件重试且不丢状态', async t => {
+  const { store, service, workspace } = setup(t);
+  const bot = await service.createBot({
+    name: '恢复 Bot', workspaceId: workspace.id, preferredHarnessId: 'creaone-native',
+    allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const origin = await service.openBotChat(bot.id);
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'general', enabled: true, prompt: '检查任务', timezone: 'Asia/Shanghai',
+    deliveryMode: 'origin_chat', originSessionId: origin.id, notifyPolicy: 'always',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  const run = await service.runScheduleNow(schedule.id, bot.id);
+  const originalAppend = store.append.bind(store);
+  let failDelivery = true;
+  store.append = (sessionId, role, type, payload, eventId, createdAt) => {
+    if (failDelivery && type === 'bot_schedule_result') {
+      failDelivery = false;
+      throw new Error('模拟通知写入失败');
+    }
+    return originalAppend(sessionId, role, type, payload, eventId, createdAt);
+  };
+  service.observeEvent('turn_completed', {
+    sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop',
+  });
+  const outbox = await waitFor(() => {
+    const item = store.get(
+      `SELECT id, attempts, state, last_error AS lastError FROM execution_outbox
+       WHERE run_id=? AND delivery_kind='schedule_notification'`, run.id,
+    );
+    return item?.attempts === 1 && item.state === 'pending' ? item : undefined;
+  }, '投递失败后应保留待重试的持久化 Outbox');
+  assert.match(outbox.lastError, /模拟通知写入失败/u);
+  assert.equal(service.repository.run(run.id).notifyState, 'pending');
+  store.run('UPDATE execution_outbox SET next_attempt_at=? WHERE id=?',
+    new Date(Date.now() - 1_000).toISOString(), outbox.id);
+
+  await service.start();
+  await waitFor(() => service.repository.run(run.id).notifyState === 'notified',
+    '重启扫描应完成持久化通知重试');
+  const delivered = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_result'
+       AND json_extract(payload_json,'$.runId')=?`,
+    origin.id, run.id,
+  );
+  assert.ok(delivered);
+  const completed = store.get('SELECT state, attempts FROM execution_outbox WHERE id=?', outbox.id);
+  assert.deepEqual({ state: completed.state, attempts: completed.attempts }, { state: 'dispatched', attempts: 2 });
+  service.dispose();
 });
 
 test('后台运行会话不能借 Bot 工具创建计划、咨询或继续委派', async t => {
@@ -731,4 +942,22 @@ test('外部 Agent 只在 Bot 主对话或独立对话获得生产力工具，�
   });
   const runNames = hostTools.tools(context(run.id)).map(tool => tool.name);
   assert.deepEqual(runNames.filter(name => name.startsWith('creaone_bot_')), []);
+
+  const schedule = await service.createSchedule(bot.id, {
+    jobKind: 'general', enabled: true, prompt: '检查异常', timezone: 'Asia/Shanghai',
+    rule: { scheduleType: 'daily', time: '09:00' },
+  });
+  const scheduledRun = await service.runScheduleNow(schedule.id, bot.id);
+  store.run(`UPDATE execution_runs SET turn_id='scheduled-turn' WHERE id=?`, scheduledRun.id);
+  const scheduledContext = {
+    ...context(scheduledRun.sessionId), turnId: 'scheduled-turn',
+  };
+  const report = hostTools.tools(scheduledContext).find(tool => tool.name === 'report_bot_schedule_result');
+  assert.ok(report, '定时运行必须向外部 Agent 暴露结构化业务结论工具');
+  await report.run({ status: 'anomaly', summary: '发现业务异常', evidenceRefs: ['job:42'] });
+  const recorded = store.get(
+    `SELECT payload_json AS payloadJson FROM events
+     WHERE session_id=? AND type='bot_schedule_check_result'`, scheduledRun.sessionId,
+  );
+  assert.equal(JSON.parse(recorded.payloadJson).status, 'anomaly');
 });

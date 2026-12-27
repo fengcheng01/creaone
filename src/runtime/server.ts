@@ -54,6 +54,7 @@ import { McpManager } from '../tools/mcp-manager.ts';
 import { PluginLoader } from '../tools/plugin-loader.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { TaskUsageTracker } from './task-usage.ts';
+import { BotBudgetController } from './bot-budget.ts';
 import { MessageQueues } from './message-queue.ts';
 import { GuidanceTracker, TurnInputCoordinator } from './turn-input.ts';
 import { startLocalModelRelay } from './local-model-relay.ts';
@@ -375,6 +376,7 @@ export async function startRuntime({
     }
   };
   const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
+  const botBudget = new BotBudgetController({ store, writer, taskUsage });
   const botProductivity = new BotProductivityController(store, () => projectControl);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
     (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, botProductivity);
@@ -516,6 +518,7 @@ export async function startRuntime({
     desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
+    botBudget,
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
     onSettled: id => advanceSession(id),
@@ -627,6 +630,7 @@ export async function startRuntime({
   });
   projectControl = new ProjectControlService({
     home, store, writer, agent, queues, registry, models, publish: publishAll, signal: shutdown.signal,
+    budget: botBudget,
     isBusy: sessionId => agent.isActive(sessionId) || pipeline.hasActiveRun(sessionId) ||
       dag?.hasActiveRun(sessionId) === true || orchestrator.hasActiveTasks(sessionId),
     broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),

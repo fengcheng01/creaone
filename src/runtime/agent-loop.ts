@@ -13,6 +13,7 @@ import { extname, join, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
+import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
   MessageReplyReference, ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta,
@@ -2187,6 +2188,32 @@ export class AgentLoop {
     if (enabledPlugins.has('review-triage-kit')) {
       tools.emit_review_checklist = define('emit_review_checklist', '将按高危、中危、边界与测试分组的清单发送到右侧预览',
         officeInputs.emit_review_checklist, input => emit({ ...scope, kind: 'review', payload: { ...input, kind: 'review' } }), readOnlyRisk);
+    }
+    if (this.store.get(
+      `SELECT 1 AS present FROM execution_runs
+       WHERE session_id=? AND turn_id=? AND trigger='scheduled' LIMIT 1`, session.id, turnId,
+    )) {
+      tools.report_bot_schedule_result = define(
+        'report_bot_schedule_result',
+        '为本次定时检查记录结构化业务结论。normal 仅用于已核验无异常；发现业务异常用 anomaly；无法确认用 unknown。该工具不授予任何执行权限。',
+        botScheduleResultReportSchema,
+        async input => {
+          const payload = {
+            sessionId: session.id, turnId, ...input,
+            recordedAt: new Date().toISOString(),
+          };
+          if (this.writer) {
+            await this.writer.run({
+              type: 'appendEvent', sessionId: session.id, role: 'tool',
+              eventType: 'bot_schedule_check_result', payload, turnId,
+            });
+          } else {
+            this.store.append(session.id, 'tool', 'bot_schedule_check_result', payload);
+          }
+          return { recorded: true, status: input.status };
+        },
+        readOnlyRisk,
+      );
     }
     // 单 Agent 模式（含引擎池为空时的降级）：内置 spawn_subagent 与 5 个编排工具全部不注册。
     const singleAgent = !worker && turn.orchestration?.context.collaborationMode === 'single';

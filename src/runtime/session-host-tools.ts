@@ -26,6 +26,7 @@ import { desktopToolSpecs } from '../tools/desktop-tools.ts';
 import type { DesktopToolSpec } from '../tools/desktop-tools.ts';
 import type { ComputerUseToolName } from '../../common/computer-use.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
+import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
 import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
 import {
@@ -603,6 +604,32 @@ export class SessionHostTools {
         tools.push(hostTool(name, spec.description, spec.schema as z.ZodType<object>,
           input => Promise.resolve(spec.run(input))));
       }
+    }
+    if (context.depth === 0 && context.turnId && this.store.get(
+      `SELECT 1 AS present FROM execution_runs
+       WHERE session_id=? AND turn_id=? AND trigger='scheduled' LIMIT 1`,
+      context.sessionId, context.turnId,
+    )) {
+      tools.push(hostTool(
+        'report_bot_schedule_result',
+        '为本次定时检查记录结构化业务结论。normal 仅用于已核验无异常；发现业务异常用 anomaly；无法确认用 unknown。该工具不授予任何执行权限。',
+        botScheduleResultReportSchema,
+        async input => {
+          const payload = {
+            sessionId: context.sessionId, turnId: context.turnId, ...input,
+            recordedAt: new Date().toISOString(),
+          };
+          if (this.writer) {
+            await this.writer.run({
+              type: 'appendEvent', sessionId: context.sessionId, role: 'tool',
+              eventType: 'bot_schedule_check_result', payload, turnId: context.turnId,
+            });
+          } else {
+            this.store.append(context.sessionId, 'tool', 'bot_schedule_check_result', payload);
+          }
+          return { recorded: true, status: input.status };
+        },
+      ));
     }
     return tools;
   }
