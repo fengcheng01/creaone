@@ -171,7 +171,7 @@ export function isHttpUrl(value: unknown): value is string {
 
 export const httpUrl = z.string().trim().max(8192).refine(isHttpUrl, '请输入 HTTP 或 HTTPS 地址');
 const browserMode = z.enum(['work', 'ephemeral']);
-const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload', 'fill_form']);
+const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload', 'fill_form', 'wait']);
 const browserFormFieldKind = z.enum(['type', 'select', 'check', 'uncheck']);
 export const browserFormFieldSchema = z.object({
   targetId: id,
@@ -217,6 +217,21 @@ export const browserObserveSchema = z.object({
   includeScreenshot: z.boolean().optional(),
   /** 可选：限定只观察某个 frameId 的元素。 */
   frameId: z.string().trim().min(1).max(256).optional(),
+  /** 可选：按名称或角色关键词筛选相关控件，精简上下文。 */
+  query: z.string().trim().min(1).max(120).optional(),
+  /** 可选：限定返回的控件角色列表。 */
+  roles: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional(),
+  /** 可选：仅返回可交互控件（默认 true，过滤 row/gridcell/columnheader 噪音）。 */
+  interactiveOnly: z.boolean().optional(),
+  /** 可选：返回元素上限（默认 80，最大 150）。 */
+  maxElements: z.number().int().min(1).max(150).optional(),
+}).strict();
+export const browserScreenshotSchema = z.object({
+  mode: browserMode.optional(),
+  /** 是否截取整页（仅限当前隔离工作浏览器页面，不采集无关桌面窗口）。 */
+  fullPage: z.boolean().optional(),
+  /** 截图用途简述，用于审批与审计展示。 */
+  label: z.string().trim().min(1).max(120).optional(),
 }).strict();
 export const browserReadSchema = z.object({
   snapshotId: id.optional(),
@@ -229,8 +244,16 @@ export const browserReadSchema = z.object({
   frameId: z.string().trim().min(1).max(256).optional(),
   /** 可选：读取前等待页面加载骨架收敛。 */
   waitUntilStable: z.boolean().optional(),
+  /** 可选：读取前先等待特定状态条件成立。 */
+  waitFor: browserWaitSchema.optional(),
   /** 可选：仅返回指定下标的结构化表格数据。 */
   tableIndex: z.number().int().min(0).max(100).optional(),
+  /** 可选：自动翻页或滚动虚拟表格容器并合并全部页行数据。 */
+  paginate: z.boolean().optional(),
+  /** 可选：自动分页上限（默认 10，最大 20）。 */
+  maxPages: z.number().int().min(1).max(20).optional(),
+  /** 可选：返回格式；tables_only 仅返回结构化表格与摘要，避免重复占 Token。 */
+  format: z.enum(['full', 'tables_only', 'compact']).optional(),
 }).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
   '继续读取正文需要提供第一次读取返回的 snapshotId')
   .refine(input => input.matchOffset === undefined || input.query !== undefined,
@@ -263,6 +286,7 @@ export const browserActSchema = z.object({
     return seen.size === input.fields.length;
   }
   if (input.fields !== undefined) return false;
+  if (input.action === 'wait') return input.waitFor !== undefined;
   if (input.action === 'click') return input.targetId !== undefined;
   if (input.action === 'type' || input.action === 'select') return input.targetId !== undefined && input.text !== undefined;
   if (input.action === 'press') return input.key !== undefined;
@@ -300,6 +324,10 @@ export const desktopObserveSchema = z.object({
   baseObservationId: id.optional(),
   /** 确实需要输入框、未提交草稿等字段值时显式为 true；redactions 列出本次排除的类别。 */
   includeValues: z.boolean().optional(),
+  /** 可选：仅保留可交互控件或按关键词/角色过滤，精简返回上下文。 */
+  interactiveOnly: z.boolean().optional(),
+  query: z.string().trim().min(1).max(120).optional(),
+  roles: z.array(desktopRole).min(1).max(16).optional(),
   scope: desktopScopeSchema.optional(),
 }).strict();
 export const desktopSelectorSchema = z.object({
@@ -457,6 +485,9 @@ export function desktopObserveSchemaForStage(stage: ComputerUseStage) {
     mode: z.enum(['full', 'delta']).optional(),
     baseObservationId: id.optional(),
     includeValues: z.boolean().optional(),
+    interactiveOnly: z.boolean().optional(),
+    query: z.string().trim().min(1).max(120).optional(),
+    roles: z.array(desktopRole).min(1).max(16).optional(),
     scope: scope.optional(),
   }).strict();
 }
@@ -2823,6 +2854,24 @@ export interface BrowserPageTable {
   visibleStartRow?: number;
   virtualized?: boolean;
   pagination?: string;
+  /** 自动分页合并读取时已读取的页数。 */
+  pagesRead?: number;
+  /** 表格数据完整性：complete 表示已确认总数与末页一致；partial 表示触发上限或中断；unknown 表示无法确认总量。 */
+  completeness?: 'complete' | 'partial' | 'unknown';
+  /** 是否对虚拟滚动重叠行执行了连续切片去重。 */
+  deduped?: boolean;
+}
+
+export interface BrowserScreenshotResult {
+  url: string;
+  title: string;
+  fullPage: boolean;
+  width: number | null;
+  height: number | null;
+  mimeType: 'image/jpeg';
+  bytes: number;
+  capturedAt: string;
+  targetVerified: boolean;
 }
 
 export interface BrowserScrollContainerInfo {
@@ -2884,12 +2933,26 @@ export interface BrowserHostBridge {
   observe(
     sessionId: string,
     mode: BrowserMode,
-    options?: { includeScreenshot?: boolean; frameId?: string },
+    options?: {
+      includeScreenshot?: boolean;
+      frameId?: string;
+      query?: string;
+      roles?: string[];
+      interactiveOnly?: boolean;
+      maxElements?: number;
+    },
   ): Promise<BrowserSessionState>;
   read(sessionId: string, mode: BrowserMode, options?: {
     snapshotId?: string; offset?: number; maxChars?: number; query?: string; matchOffset?: number;
     includeValues?: boolean; frameId?: string; waitUntilStable?: boolean; tableIndex?: number;
+    waitFor?: BrowserWaitCondition; paginate?: boolean; maxPages?: number;
+    format?: 'full' | 'tables_only' | 'compact';
   }): Promise<BrowserPageContent>;
+  screenshot?(
+    sessionId: string,
+    mode: BrowserMode,
+    options?: { fullPage?: boolean; label?: string },
+  ): Promise<BrowserScreenshotResult>;
   scrollTo(sessionId: string, mode: BrowserMode, options: { snapshotId: string; offset: number }): Promise<BrowserSessionState>;
   act(sessionId: string, mode: BrowserMode, action: BrowserAction, signal?: AbortSignal): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;

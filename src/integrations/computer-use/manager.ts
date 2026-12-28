@@ -23,6 +23,7 @@ import type {
 import { buildComputerUseGuidance } from '../../tools/desktop-tools.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { OperationDenials } from '../../runtime/worker-approval.ts';
+import { checkDesktopBrowserTargetAllowed, type TaskBrowserRoute } from '../../runtime/browser-route.ts';
 import { operationFingerprint } from '../../runtime/autonomous-collaboration.ts';
 import type { ToolTiming } from '../../runtime/telemetry.ts';
 import type { PermissionGate } from '../../runtime/permission-gate.ts';
@@ -69,6 +70,8 @@ export interface DesktopScope {
   active: () => boolean;
   /** 调用通道：内置会话模型或外部 Agent 编排 MCP，用于准确报告截图投影去向。 */
   channel?: 'session' | 'external';
+  /** 本轮冻结的任务级浏览器路由；绑定真实桌面浏览器时强制校验目标一致性。 */
+  browserRoute?: TaskBrowserRoute;
   timing?: Pick<ToolTiming, 'onPending' | 'onValidation' | 'onHandoff' | 'onAction' | 'onScreenshot'>;
 }
 
@@ -1358,6 +1361,9 @@ export class DesktopControlManager {
     } else {
       throw desktopError('not_bound');
     }
+    // 任务级浏览器路由硬校验：锁定工作浏览器或特定本机浏览器品牌时，禁止擅自切换。
+    const routeBlock = checkDesktopBrowserTargetAllowed(scope.browserRoute, identity);
+    if (routeBlock) throw desktopError('action_blocked', routeBlock);
     // 同轮工作浏览器操作被拒后，禁止改用真实桌面浏览器继续执行。
     if (isDesktopBrowserApp(identity.appId) &&
         this.denials?.wasDeniedInTurn(scope.sessionId, scope.turnId, operationFingerprint('browser_denied', 'web'))) {
@@ -1710,16 +1716,42 @@ export class DesktopControlManager {
         };
         context.latest = { built: next.built, observation: enriched };
         context.base = context.latest;
-        if (input.mode !== 'delta') return enriched;
+        const interactiveOnly = input.interactiveOnly === true;
+        const queryLower = input.query?.trim().toLowerCase();
+        const roleSet = input.roles?.length ? new Set(input.roles) : undefined;
+        const filterElements = (elements: DesktopElementInfo[]) => elements.filter(el => {
+          if (interactiveOnly && el.actions.length === 0) return false;
+          if (roleSet && !roleSet.has(el.role)) return false;
+          if (queryLower && !(el.name ?? '').toLowerCase().includes(queryLower) && !el.role.toLowerCase().includes(queryLower)) {
+            return false;
+          }
+          return true;
+        });
+        if (input.mode !== 'delta') {
+          return (interactiveOnly || queryLower || roleSet)
+            ? { ...enriched, elements: filterElements(enriched.elements) }
+            : enriched;
+        }
         // 基准不匹配、过期、截断或变化无法可靠追踪：返回完整观察并明确告知 fullRequired。
-        if (!baseOk) return { ...enriched, fullRequired: true };
+        if (!baseOk) {
+          return (interactiveOnly || queryLower || roleSet)
+            ? { ...enriched, elements: filterElements(enriched.elements), fullRequired: true }
+            : { ...enriched, fullRequired: true };
+        }
         const { delta, unreliable } = computeDelta(base!.built, next.built);
-        if (unreliable || delta.unreliable) return { ...enriched, fullRequired: true };
+        if (unreliable || delta.unreliable) {
+          return (interactiveOnly || queryLower || roleSet)
+            ? { ...enriched, elements: filterElements(enriched.elements), fullRequired: true }
+            : { ...enriched, fullRequired: true };
+        }
         return {
           ...enriched, elements: [], mode: 'delta',
           delta: {
             baseObservationId: base!.observation.observationId, baseRevision: base!.observation.revision,
-            added: delta.added, removed: delta.removed, changed: delta.changed, unreliable: false,
+            added: (interactiveOnly || queryLower || roleSet) ? filterElements(delta.added) : delta.added,
+            removed: delta.removed,
+            changed: delta.changed,
+            unreliable: false,
           },
         };
       });
@@ -2789,7 +2821,8 @@ export class DesktopControlManager {
             '缺少系统「屏幕录制」权限，无法截取目标窗口；请在系统设置中授权后重试',
           );
         }
-        // 视觉观察期：只在这一刻捕获目标窗口；语义模式从不走到这里。
+        // 视觉观察期：截图前再次核验目标窗口身份，确保只采集用户授权的正确窗口。
+        await this.verifyWindow(binding.identity, scope.signal, context);
         const captured = performance.now();
         const result = wireCaptureResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.capture, {
           window: binding.identity, roi: input.roi ?? null, maxLongEdge: COMPUTER_USE_LIMITS.frame.maxLongEdge,
@@ -2810,6 +2843,9 @@ export class DesktopControlManager {
           mimeType: frame.handle.mimeType, frameRevision: frame.handle.frameRevision, capturedAt: frame.handle.capturedAt,
           expiresAt: frame.handle.expiresAt, window: { width: result.windowWidth, height: result.windowHeight, scale: result.scale },
           roi: result.roi, projection,
+          targetAppName: binding.identity.appName,
+          targetTitle: binding.identity.title.slice(0, 120),
+          targetVerified: true,
           ...(result.redactions?.length ? { redactions: result.redactions } : {}),
         };
       });

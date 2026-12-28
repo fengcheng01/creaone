@@ -350,12 +350,21 @@ export async function collectTargets(
   return targets;
 }
 
-export async function captureScreenshot(send: SendCommand) {
+export async function captureScreenshot(
+  send: SendCommand,
+  options: { fullPage?: boolean } = {},
+) {
+  const captureBeyondViewport = options.fullPage === true;
   for (const quality of [86, 64, 44]) {
-    const { data } = await send<{ data: string }>('Page.captureScreenshot', { format: 'jpeg', quality, captureBeyondViewport: false });
-    if (data.length <= 1_500_000) return 'data:image/jpeg;base64,' + data;
+    const { data } = await send<{ data: string }>('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality,
+      captureBeyondViewport,
+      ...(captureBeyondViewport ? { fromSurface: true } : {}),
+    });
+    if (data.length <= 2_000_000) return 'data:image/jpeg;base64,' + data;
   }
-  throw new ApiError(50001, '工作浏览器页面截图过大，请缩小窗口后重试');
+  throw new ApiError(50001, '工作浏览器页面截图过大，请缩小窗口或改用视口截图后重试');
 }
 
 function attribute(node: DomNode, name: string) {
@@ -931,6 +940,182 @@ export async function collectPageSnapshot(
   };
 }
 
+/** 合并虚拟滚动或分页表格的重叠切片：仅去重上一页末尾与本页开头的连续重叠行，绝不误删合法重复业务行。 */
+export function mergePaginatedTableRows(
+  existing: string[][],
+  incoming: string[][],
+): { rows: string[][]; deduped: boolean } {
+  if (!existing.length) return { rows: incoming.map(r => [...r]), deduped: false };
+  if (!incoming.length) return { rows: existing, deduped: false };
+  const rowKey = (row: string[]) => JSON.stringify(row);
+  const maxOverlap = Math.min(existing.length, incoming.length);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matched = true;
+    for (let i = 0; i < overlap; i++) {
+      if (rowKey(existing[existing.length - overlap + i]) !== rowKey(incoming[i])) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return {
+        rows: [...existing, ...incoming.slice(overlap).map(r => [...r])],
+        deduped: true,
+      };
+    }
+  }
+  return {
+    rows: [...existing, ...incoming.map(r => [...r])],
+    deduped: false,
+  };
+}
+
+/** 固定静态函数：点击页面内的“下一页”按钮或滚动虚拟容器以推进分页。 */
+async function advanceTablePagination(send: SendCommand): Promise<'clicked_next' | 'scrolled' | 'end'> {
+  try {
+    const { result } = await send<{ result?: { value?: 'clicked_next' | 'scrolled' | 'end' } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const isVisible = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+          const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+          if (!style) return true;
+          return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+        };
+        const isDisabled = (el) => el.disabled === true
+          || el.getAttribute('aria-disabled') === 'true'
+          || el.classList?.contains('disabled')
+          || el.getAttribute('disabled') !== null;
+        const candidates = Array.from(document.querySelectorAll(
+          'button, a[href], [role="button"], [rel="next"], [data-page="next"]'
+        ));
+        const nextBtn = candidates.find(el => {
+          if (!isVisible(el) || isDisabled(el)) return false;
+          const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+          const rel = (el.getAttribute('rel') || '').toLowerCase();
+          const dataPage = (el.getAttribute('data-page') || '').toLowerCase();
+          return rel === 'next' || dataPage === 'next' || /^(?:下一页|下页|next(?:\\s+page)?|[>›»])$/iu.test(label)
+            || /下一页|next\\s*page/iu.test(label);
+        });
+        if (nextBtn) {
+          nextBtn.click();
+          return 'clicked_next';
+        }
+        const scrollCandidates = Array.from(document.querySelectorAll('[role="grid"], [role="table"], [role="list"], .virtual-list, [style*="overflow"]'));
+        for (const el of scrollCandidates) {
+          if (!isVisible(el)) continue;
+          if (el.scrollHeight > el.clientHeight + 8 && el.scrollTop + el.clientHeight < el.scrollHeight - 4) {
+            el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + Math.max(120, Math.floor(el.clientHeight * 0.85)));
+            return 'scrolled';
+          }
+        }
+        return 'end';
+      })()`,
+    });
+    return result?.value ?? 'end';
+  } catch {
+    return 'end';
+  }
+}
+
+/**
+ * 在浏览器内部自动翻页或滚动虚拟容器读取完整表格：
+ * - 单次工具调用即可拉齐多页表格数据，显著减少模型往返次数与 Token；
+ * - 有界预算：默认最多 10 页（上限 20）、2000 行、总耗时 15s；
+ * - 每页核验是否触发登录/验证码挑战；无法推进或连续两页内容完全相同时立即收敛。
+ */
+export async function collectPaginatedTables(
+  send: SendCommand,
+  page: { url: string; title: string },
+  options: { maxPages?: number; tableIndex?: number; timeoutMs?: number; includeValues?: boolean; frameId?: string } = {},
+): Promise<CollectedPageSnapshot> {
+  const maxPages = Math.min(20, Math.max(1, Math.trunc(options.maxPages ?? 10)));
+  const maxTotalRows = 2_000;
+  const deadline = Date.now() + Math.min(15_000, Math.max(1_000, options.timeoutMs ?? 15_000));
+  const first = await collectPageSnapshot(send, page, { includeValues: options.includeValues, frameId: options.frameId });
+  const targetIndex = options.tableIndex ?? 0;
+  const baseTable = first.tables?.find(t => t.index === targetIndex) ?? first.tables?.[0];
+  if (!baseTable) return first;
+
+  let mergedRows = baseTable.rows.map(r => [...r]);
+  let deduped = false;
+  let pagesRead = 1;
+  let lastPageSig = JSON.stringify(baseTable.rows);
+  let lastPagination = baseTable.pagination;
+  let stoppedReason: 'end' | 'budget' | 'unchanged' = 'end';
+  let totalRowsHint = baseTable.totalRowsHint;
+
+  while (pagesRead < maxPages && mergedRows.length < maxTotalRows && Date.now() < deadline) {
+    const step = await advanceTablePagination(send);
+    if (step === 'end') {
+      stoppedReason = 'end';
+      break;
+    }
+    // 等待异步翻页/渲染完成
+    let changed = false;
+    let nextSnap: CollectedPageSnapshot | undefined;
+    const waitEnd = Math.min(deadline, Date.now() + 2_500);
+    while (Date.now() < waitEnd) {
+      await new Promise<void>(resolve => setTimeout(resolve, 90));
+      const candidate = await collectPageSnapshot(send, page, { includeValues: options.includeValues, frameId: options.frameId });
+      const tbl = candidate.tables?.find(t => t.index === baseTable.index) ?? candidate.tables?.[0];
+      if (!tbl) continue;
+      const sig = JSON.stringify(tbl.rows);
+      if (sig !== lastPageSig || (tbl.pagination && tbl.pagination !== lastPagination)) {
+        if (!candidate.loading) {
+          nextSnap = candidate;
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed || !nextSnap) {
+      stoppedReason = 'unchanged';
+      break;
+    }
+    const nextTable = nextSnap.tables?.find(t => t.index === baseTable.index) ?? nextSnap.tables?.[0];
+    if (!nextTable) break;
+    const nextSig = JSON.stringify(nextTable.rows);
+    if (nextSig === lastPageSig) {
+      stoppedReason = 'unchanged';
+      break;
+    }
+    pagesRead += 1;
+    lastPageSig = nextSig;
+    lastPagination = nextTable.pagination ?? lastPagination;
+    if (nextTable.totalRowsHint !== null && nextTable.totalRowsHint > (totalRowsHint ?? 0)) {
+      totalRowsHint = nextTable.totalRowsHint;
+    }
+    const merged = mergePaginatedTableRows(mergedRows, nextTable.rows);
+    mergedRows = merged.rows.slice(0, maxTotalRows);
+    deduped = deduped || merged.deduped;
+  }
+
+  if (pagesRead >= maxPages || mergedRows.length >= maxTotalRows || Date.now() >= deadline) {
+    stoppedReason = totalRowsHint !== null && mergedRows.length >= totalRowsHint ? 'end' : 'budget';
+  }
+
+  const completeness: BrowserPageTable['completeness'] =
+    stoppedReason === 'budget'
+      ? 'partial'
+      : totalRowsHint !== null
+        ? (mergedRows.length >= totalRowsHint ? 'complete' : 'partial')
+        : 'unknown';
+
+  const updatedTable: BrowserPageTable = {
+    ...baseTable,
+    rows: mergedRows,
+    totalRowsHint,
+    pagesRead,
+    completeness,
+    ...(deduped ? { deduped: true } : {}),
+    ...(lastPagination ? { pagination: lastPagination } : {}),
+  };
+  const updatedTables = (first.tables ?? [baseTable]).map(t => (t.index === baseTable.index ? updatedTable : t));
+  return { ...first, tables: updatedTables };
+}
+
 export async function scrollSnapshotIntoView(
   send: SendCommand,
   snapshot: Pick<CollectedPageSnapshot, 'text' | 'anchors'>,
@@ -953,11 +1138,20 @@ export async function scrollSnapshotIntoView(
 
 export function pageContentFromSnapshot(
   snapshot: CollectedPageSnapshot,
-  options: { offset?: number; maxChars?: number; query?: string; matchOffset?: number; includeValues?: boolean; tableIndex?: number } = {},
+  options: {
+    offset?: number;
+    maxChars?: number;
+    query?: string;
+    matchOffset?: number;
+    includeValues?: boolean;
+    tableIndex?: number;
+    format?: 'full' | 'tables_only' | 'compact';
+  } = {},
   snapshotId?: string,
 ): BrowserPageContent {
+  const format = options.format ?? 'full';
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
-  const maxChars = clampPageRead(options.maxChars, 8_000, 500, 16_000);
+  const maxChars = clampPageRead(options.maxChars, format === 'compact' ? 3_000 : 8_000, 500, 16_000);
   const codePoints = Array.from(snapshot.text);
   const start = Math.min(offset, codePoints.length);
   const end = Math.min(start + maxChars, codePoints.length);
@@ -987,22 +1181,26 @@ export function pageContentFromSnapshot(
         ? snapshot.tables.filter(t => t.index === options.tableIndex)
         : snapshot.tables)
     : undefined;
+  const tablesOnly = format === 'tables_only' && Boolean(tables?.length);
+  const compactSummary = tablesOnly
+    ? tables!.map(t => `表格#${t.index}：${t.headers.join(' | ')}（共 ${t.rows.length} 行${t.pagesRead ? `，已读 ${t.pagesRead} 页` : ''}${t.completeness ? `，${t.completeness}` : ''}）`).join('\n')
+    : '';
   return {
     url: snapshot.url,
     title: snapshot.title,
-    text: codePoints.slice(start, end).join(''),
-    viewportText: firstPage ? snapshot.viewportText : '',
-    viewportOffset: firstPage ? snapshot.viewportOffset : null,
+    text: tablesOnly ? compactSummary : codePoints.slice(start, end).join(''),
+    viewportText: tablesOnly ? '' : (firstPage ? (format === 'compact' ? snapshot.viewportText.slice(0, 1_500) : snapshot.viewportText) : ''),
+    viewportOffset: tablesOnly ? null : (firstPage ? snapshot.viewportOffset : null),
     ...(snapshotId ? { snapshotId } : {}),
     capturedAt: snapshot.capturedAt,
     includesValues: snapshot.includesValues,
     redactions: [...snapshot.redactions],
-    offset: start,
+    offset: tablesOnly ? 0 : start,
     totalChars: snapshot.totalChars,
-    nextOffset: end < codePoints.length ? end : null,
+    nextOffset: tablesOnly ? null : (end < codePoints.length ? end : null),
     sourceTruncated: snapshot.sourceTruncated,
-    headings: firstPage ? snapshot.headings.map(item => ({ ...item })) : [],
-    links: firstPage ? snapshot.links.map(item => ({ ...item })) : [],
+    headings: tablesOnly ? [] : (firstPage ? snapshot.headings.map(item => ({ ...item })) : []),
+    links: tablesOnly ? [] : (firstPage ? snapshot.links.map(item => ({ ...item })) : []),
     ...(firstPage && tables?.length ? { tables: tables.map(t => ({ ...t, headers: [...t.headers], rows: t.rows.map(r => [...r]) })) } : {}),
     ...(firstPage && snapshot.frames?.length ? { frames: snapshot.frames.map(f => ({ ...f })) } : {}),
     ...(firstPage && snapshot.loading !== undefined ? { loading: snapshot.loading } : {}),
@@ -2124,6 +2322,7 @@ export async function dispatchBrowserAction(
     contents.navigationHistory.goBack();
     return { state: 'dispatched' };
   }
+  if (action.action === 'wait') return { state: 'dispatched' };
   if (action.action === 'reload') { contents.reload(); return { state: 'dispatched' }; }
   if (action.action === 'scroll') {
     const deltaX = action.deltaX ?? 0;

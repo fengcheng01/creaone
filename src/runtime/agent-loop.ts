@@ -46,6 +46,9 @@ import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from './browser-preference.ts';
+import {
+  checkWorkBrowserToolAllowed, formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute, type TaskBrowserRoute,
+} from './browser-route.ts';
 import type { AttachmentStore } from './attachments.ts';
 import {
   buildImageParts, buildPromptText, defaultAttachmentPrompt, normalizeAttachments, pathAttachment, unsupportedImagePrompt,
@@ -172,6 +175,8 @@ interface Turn {
   desktopScreenshots?: string[];
   /** 本轮任务分级与办公子意图（纯确定性判定，零额外模型请求）。 */
   taskProfile?: TaskProfile;
+  /** 本轮冻结的任务级浏览器路由。 */
+  browserRoute?: TaskBrowserRoute;
   /** 本轮无进展循环/失败收敛守卫与只读缓存。 */
   progressGuard?: TurnProgressGuard;
   readCache?: TurnReadCache;
@@ -812,11 +817,17 @@ export class AgentLoop {
         .concat(resolvedAttachments.imageAttachments.map(item => item.meta.name)),
       hasWorkspace: Boolean(root),
     });
+    const browserRoute = resolveTaskBrowserRoute({
+      userText: content,
+      preferWorkBrowser: session.preferWorkBrowser,
+    });
     const progressGuard = new TurnProgressGuard();
+    progressGuard.setBrowserRoute(browserRoute);
     const readCache = new TurnReadCache();
     const diagnostics = new TurnDiagnosticsMeter(taskProfile.tier, taskProfile.officeIntent, turnStartedAt);
     diagnostics.recordQueueWait(options.queueWaitMs ?? 0);
     turn.taskProfile = taskProfile;
+    turn.browserRoute = browserRoute;
     turn.progressGuard = progressGuard;
     turn.readCache = readCache;
     turn.diagnostics = diagnostics;
@@ -1610,9 +1621,14 @@ export class AgentLoop {
     onMemoryQuery?.(performance.now() - memoryStartedAt);
     return [
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
-      depth === 0 && (session.preferWorkBrowser
-        ? workBrowserPreference(true)
-        : defaultWorkBrowserGuidance(enabledPlugins.has('work-browser') && Boolean(this.browser?.get(session.id).supported))),
+      depth === 0 && (() => {
+        const route = resolveTaskBrowserRoute({ userText, preferWorkBrowser: session.preferWorkBrowser });
+        const workAvailable = enabledPlugins.has('work-browser') && Boolean(this.browser?.get(session.id).supported);
+        if (route.mode !== 'auto') return formatTaskBrowserRouteGuidance(route, workAvailable);
+        return session.preferWorkBrowser
+          ? workBrowserPreference(true)
+          : defaultWorkBrowserGuidance(workAvailable);
+      })(),
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
@@ -1704,6 +1720,10 @@ export class AgentLoop {
           if (blockedReason) throw new ApiError(40301, blockedReason);
           if (normalizedInput) executionInput = normalizedInput as I;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
+          if (name.startsWith('browser_')) {
+            const routeBlock = checkWorkBrowserToolAllowed(turn.browserRoute);
+            if (routeBlock) throw new ApiError(40301, routeBlock);
+          }
           const uncertainBlock = !worker ? turn.progressGuard?.checkBeforeExecute(name, input) : undefined;
           if (uncertainBlock) throw new ApiError(40901, uncertainBlock);
           if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
@@ -2183,7 +2203,8 @@ export class AgentLoop {
     if (desktop) {
       turn.desktopScreenshots ??= [];
       Object.assign(tools, desktopTools(define, desktop, {
-        sessionId: session.id, turnId, signal, applicant: 'user_turn', channel: 'session', active: () => !signal.aborted,
+        sessionId: session.id, turnId, signal, applicant: 'user_turn', channel: 'session',
+        browserRoute: turn.browserRoute, active: () => !signal.aborted,
       }, { onScreenshot: screenshotId => turn.desktopScreenshots!.push(screenshotId) }));
     }
     const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,

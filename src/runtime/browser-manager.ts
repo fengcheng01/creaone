@@ -20,6 +20,8 @@ type SessionBrowser = {
    * 输入、按键都不会覆盖它们：同一个动作在调用方显式重试之前不会再次发出。
    */
   unreplayed?: Map<string, BrowserActionReceipt>;
+  /** 本轮连续同类失败计数，用于无进展收敛保护（内置与外部 Agent 共用）。 */
+  turnFailures?: Map<string, number>;
 };
 
 /**
@@ -147,7 +149,14 @@ export class BrowserManager {
     id: string,
     mode?: BrowserMode,
     scope?: BrowserToolScope,
-    options?: { includeScreenshot?: boolean; frameId?: string },
+    options?: {
+      includeScreenshot?: boolean;
+      frameId?: string;
+      query?: string;
+      roles?: string[];
+      interactiveOnly?: boolean;
+      maxElements?: number;
+    },
   ) {
     return this.run(id, async context => {
       this.ensureAvailable(context);
@@ -162,6 +171,8 @@ export class BrowserManager {
   async read(id: string, scope: BrowserToolScope, options: {
     snapshotId?: string; offset?: number; maxChars?: number; query?: string; matchOffset?: number;
     includeValues?: boolean; frameId?: string; waitUntilStable?: boolean; tableIndex?: number;
+    waitFor?: BrowserAction['waitFor']; paginate?: boolean; maxPages?: number;
+    format?: 'full' | 'tables_only' | 'compact';
   } = {}) {
     const handoffReason = this.context(id).state.handoffReason;
     if (handoffReason) await this.handoff(scope, handoffReason);
@@ -171,11 +182,66 @@ export class BrowserManager {
       return this.host().read(id, context.state.mode, options);
     });
     try {
-      return await read();
+      const res = await read();
+      this.clearTurnFailures(id, scope.turnId);
+      return res;
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 40302) {
+        this.noteTurnFailure(id, scope.turnId, 'browser_read', error);
+        throw error;
+      }
+      await this.handoff(scope, error.message);
+      return read();
+    }
+  }
+
+  async screenshot(id: string, scope: BrowserToolScope, options: { fullPage?: boolean; label?: string; mode?: BrowserMode } = {}) {
+    const handoffReason = this.context(id).state.handoffReason;
+    if (handoffReason) await this.handoff(scope, handoffReason);
+    const capture = () => this.run(id, async context => {
+      scope.signal.throwIfAborted();
+      this.ensureAvailable(context);
+      const host = this.host();
+      if (!host.screenshot) throw new ApiError(50001, '当前工作浏览器宿主不支持独立完整截图能力');
+      const nextMode = options.mode ?? context.state.mode;
+      return host.screenshot(id, nextMode, { fullPage: options.fullPage, label: options.label });
+    });
+    try {
+      return await capture();
     } catch (error) {
       if (!(error instanceof ApiError) || error.code !== 40302) throw error;
       await this.handoff(scope, error.message);
-      return read();
+      return capture();
+    }
+  }
+
+  private noteTurnFailure(sessionId: string, turnId: string | undefined, tool: string, error: unknown) {
+    if (!turnId) return;
+    const context = this.sessions.get(sessionId);
+    if (!context) return;
+    context.turnFailures ??= new Map();
+    const code = error instanceof ApiError ? error.code : 'err';
+    const key = `${turnId}:${tool}:${code}`;
+    const count = (context.turnFailures.get(key) ?? 0) + 1;
+    context.turnFailures.set(key, count);
+    if (context.turnFailures.size > 64) {
+      context.turnFailures.delete(context.turnFailures.keys().next().value!);
+    }
+    if (count >= 3 && error instanceof ApiError && !error.message.includes('连续失败')) {
+      throw new ApiError(
+        error.code,
+        `${error.message}（同类操作已连续失败 ${count} 次，请停止重复尝试，改用人工接管或如实反馈阻塞原因，不要盲目切换到其他工具）`,
+      );
+    }
+  }
+
+  private clearTurnFailures(sessionId: string, turnId: string | undefined) {
+    if (!turnId) return;
+    const context = this.sessions.get(sessionId);
+    if (!context?.turnFailures?.size) return;
+    const prefix = `${turnId}:`;
+    for (const key of [...context.turnFailures.keys()]) {
+      if (key.startsWith(prefix)) context.turnFailures.delete(key);
     }
   }
 

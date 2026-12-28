@@ -7,8 +7,8 @@ import type {
 } from '../src/shared/contract.ts';
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
 import {
-  captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction, markDispatch,
-  pageContentFromSnapshot, pageMatchesWaitCondition, scrollSnapshotIntoView, urlChallenge, waitForPageStable,
+  captureScreenshot, collectPageSnapshot, collectPaginatedTables, collectTargets, detectChallenge, dispatchBrowserAction,
+  markDispatch, pageContentFromSnapshot, pageMatchesWaitCondition, scrollSnapshotIntoView, urlChallenge, waitForPageStable,
 } from './browser-cdp.ts';
 import type { BrowserDispatchReceipt, BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 import {
@@ -389,16 +389,16 @@ export function createBrowserHost(options: {
     if (revision === entry.revision) entry.reason = reason;
   }
 
-  async function screenshot(entry: BrowserEntry, send: SendCommand) {
+  async function screenshot(entry: BrowserEntry, send: SendCommand, options: { fullPage?: boolean } = {}) {
     const { window } = entry;
-    if (window.isVisible() || !['win32', 'darwin'].includes(process.platform)) return captureScreenshot(send);
+    if (window.isVisible() || !['win32', 'darwin'].includes(process.platform)) return captureScreenshot(send, options);
     // Chromium 在 Windows 隐藏窗口上可能没有用于 CDP 截图的绘制表面。
     window.setOpacity(0);
     window.setSkipTaskbar(true);
     window.setIgnoreMouseEvents(true);
     try {
       window.showInactive();
-      return await captureScreenshot(send);
+      return await captureScreenshot(send, options);
     } finally {
       if (!window.isDestroyed()) {
         window.hide();
@@ -411,7 +411,14 @@ export function createBrowserHost(options: {
 
   async function collectFreshObservation(
     entry: BrowserEntry,
-    options: { includeScreenshot?: boolean; frameId?: string } = {},
+    options: {
+      includeScreenshot?: boolean;
+      frameId?: string;
+      query?: string;
+      roles?: string[];
+      interactiveOnly?: boolean;
+      maxElements?: number;
+    } = {},
   ) {
     invalidate(entry);
     entry.error = null;
@@ -421,14 +428,27 @@ export function createBrowserHost(options: {
     if (entry.reason) return false;
     const observationId = randomUUID();
     const wantScreenshot = options.includeScreenshot === true;
-    const [targets, screenshotDataUrl] = await Promise.all([
+    const [rawTargets, screenshotDataUrl] = await Promise.all([
       collectTargets(send, observationId, options.frameId ? { frameId: options.frameId } : undefined),
       wantScreenshot ? screenshot(entry, send) : Promise.resolve(''),
     ]);
     if (entry.revision !== revision) throw staleObservation();
     const lateBlocked = takeBlockedWindow(entry);
     if (lateBlocked) throw lateBlocked;
-    entry.observation = { id: observationId, targets, screenshotDataUrl };
+    const interactiveOnly = options.interactiveOnly !== false;
+    const queryLower = options.query?.trim().toLowerCase();
+    const roleSet = options.roles?.length ? new Set(options.roles) : undefined;
+    const maxElements = Math.min(150, Math.max(1, options.maxElements ?? 80));
+    const filteredTargets = new Map<string, BrowserTarget>();
+    for (const [id, target] of rawTargets) {
+      if (filteredTargets.size >= maxElements) break;
+      const el = target.element;
+      if (interactiveOnly && ['row', 'gridcell', 'columnheader'].includes(el.role)) continue;
+      if (roleSet && !roleSet.has(el.role)) continue;
+      if (queryLower && !el.name.toLowerCase().includes(queryLower) && !el.role.toLowerCase().includes(queryLower)) continue;
+      filteredTargets.set(id, target);
+    }
+    entry.observation = { id: observationId, targets: filteredTargets, screenshotDataUrl };
     return true;
   }
 
@@ -559,20 +579,65 @@ export function createBrowserHost(options: {
         }
         const revision = entry.revision;
         const send = command(entry);
-        if (options?.waitUntilStable !== false && !options?.snapshotId) {
+        if (options?.waitFor) {
+          await waitForCondition(entry, options.waitFor, '');
+        } else if (options?.waitUntilStable !== false && !options?.snapshotId) {
           await waitForPageStable(send, { timeoutMs: options?.waitUntilStable ? 3_000 : 1_200 }).catch(() => {});
         }
         await challenge(entry, send);
         if (entry.reason) throw new ApiError(40302, entry.reason);
-        const snapshot = await collectPageSnapshot(send, {
-          url, title: entry.window.webContents.getTitle().slice(0, 1024),
-        }, { includeValues: options?.includeValues === true, frameId: options?.frameId });
+        const pageMeta = { url, title: entry.window.webContents.getTitle().slice(0, 1024) };
+        const snapshot = options?.paginate
+          ? await collectPaginatedTables(send, pageMeta, {
+              maxPages: options.maxPages,
+              tableIndex: options.tableIndex,
+              includeValues: options.includeValues === true,
+              frameId: options.frameId,
+            })
+          : await collectPageSnapshot(send, pageMeta, {
+              includeValues: options?.includeValues === true,
+              frameId: options?.frameId,
+            });
         if (entry.revision !== revision) throw new ApiError(40901, '页面已变化，请从 offset 0 重新读取');
         const lateBlocked = takeBlockedWindow(entry);
         if (lateBlocked) throw lateBlocked;
         const snapshotId = randomUUID();
         entry.readSnapshot = { id: snapshotId, createdAt: Date.now(), value: snapshot };
         return pageContentFromSnapshot(snapshot, options, snapshotId);
+      });
+    },
+    async screenshot(id, mode, options) {
+      const entry = windows.get(id)?.get(mode);
+      const url = entry ? pageUrl(entry) : '';
+      if (!entry || !url) throw new ApiError(40001, '请先打开工作浏览器网页');
+      return operate(entry, async () => {
+        const blocked = takeBlockedWindow(entry);
+        if (blocked) throw blocked;
+        const send = command(entry);
+        await challenge(entry, send);
+        if (entry.reason) throw new ApiError(40302, entry.reason);
+        const fullPage = options?.fullPage === true;
+        const dataUrl = await screenshot(entry, send, { fullPage });
+        if (entry.observation) {
+          entry.observation = { ...entry.observation, screenshotDataUrl: dataUrl };
+        }
+        const metrics = await send<{ cssVisualViewport?: { clientWidth?: number; clientHeight?: number }; cssContentSize?: { width?: number; height?: number } }>('Page.getLayoutMetrics').catch(() => undefined);
+        const width = fullPage ? (metrics?.cssContentSize?.width ?? metrics?.cssVisualViewport?.clientWidth ?? null) : (metrics?.cssVisualViewport?.clientWidth ?? null);
+        const height = fullPage ? (metrics?.cssContentSize?.height ?? metrics?.cssVisualViewport?.clientHeight ?? null) : (metrics?.cssVisualViewport?.clientHeight ?? null);
+        const base64Len = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1).length : dataUrl.length;
+        const bytes = Math.floor(base64Len * 0.75);
+        emit(entry);
+        return {
+          url,
+          title: entry.window.webContents.getTitle().slice(0, 1024),
+          fullPage,
+          width: typeof width === 'number' ? Math.round(width) : null,
+          height: typeof height === 'number' ? Math.round(height) : null,
+          mimeType: 'image/jpeg' as const,
+          bytes,
+          capturedAt: new Date().toISOString(),
+          targetVerified: true,
+        };
       });
     },
     async scrollTo(id, mode, options) {

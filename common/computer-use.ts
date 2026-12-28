@@ -452,6 +452,10 @@ export interface DesktopScreenshotResult {
   frameRevision: number;
   capturedAt: string;
   expiresAt: string;
+  /** 核验后的目标窗口标识，确保截图来自预期授权窗口而非无关窗口。 */
+  targetAppName?: string;
+  targetTitle?: string;
+  targetVerified?: boolean;
   /** 目标窗口的逻辑尺寸与缩放。 */
   window: { width: number; height: number; scale: number };
   roi: DesktopBox | null;

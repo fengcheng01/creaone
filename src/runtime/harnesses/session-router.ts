@@ -54,6 +54,7 @@ import type {
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
+import { formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute } from '../browser-route.ts';
 import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
@@ -1499,9 +1500,14 @@ export class SessionRouter {
       : orchestrated && orchestrationInstructions;
     const text = [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      depth === 0 && (session.preferWorkBrowser
-        ? workBrowserPreference(true)
-        : (orchestrated && defaultWorkBrowserGuidance(ready.has('work-browser')))),
+      depth === 0 && (() => {
+        const route = resolveTaskBrowserRoute({ userText, preferWorkBrowser: session.preferWorkBrowser });
+        const workAvailable = ready.has('work-browser');
+        if (route.mode !== 'auto') return formatTaskBrowserRouteGuidance(route, workAvailable);
+        return session.preferWorkBrowser
+          ? workBrowserPreference(true)
+          : (orchestrated && defaultWorkBrowserGuidance(workAvailable));
+      })(),
       buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId, permissionCap),
       memoryContext,
       extraSystemAppend,
@@ -1795,12 +1801,17 @@ export class SessionRouter {
       }
       signal.throwIfAborted();
       const mcp = this.orchestratorMcp;
+      const browserRoute = resolveTaskBrowserRoute({
+        userText: request.input.content,
+        preferWorkBrowser: session.preferWorkBrowser,
+      });
       if (request.depth === 0 && !request.disableOrchestration && adapter.capabilities?.canBeMaster && mcp) {
         const { autonomy, autonomyPrompt: guidance } = options;
         const enableMcp = () => {
           token = mcp.issueSessionToken({
             ...scope, masterHarness: adapter.id, depth: 0, signal,
             autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode,
+            browserRoute,
             ...(request.permissionCap ? { permissionCap: request.permissionCap } : {}),
             ...(request.botId ? { botId: request.botId } : {}),
             ...(options.toolGroups.length && { toolGroups: options.toolGroups }),
@@ -1812,12 +1823,15 @@ export class SessionRouter {
         const appendHostGuidance = () => {
           const allowFastsh = request.permissionCap !== 'read_only';
           const allowDesktop = allowFastsh && !(request.botId ?? session.botId);
-          const workBrowserReady = !session.preferWorkBrowser && this.store.extensions().plugins.some(
+          const workBrowserReady = this.store.extensions().plugins.some(
             plugin => plugin.id === 'work-browser' && plugin.enabled && plugin.status === 'ready');
+          const routeNote = browserRoute.mode !== 'auto'
+            ? formatTaskBrowserRouteGuidance(browserRoute, workBrowserReady)
+            : (!session.preferWorkBrowser && workBrowserReady ? defaultWorkBrowserGuidance(true) : '');
           request.systemAppend = [
             request.systemAppend,
             guidance,
-            workBrowserReady && defaultWorkBrowserGuidance(true),
+            routeNote,
             allowFastsh && this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
             allowDesktop && this.desktopGuidance?.({ sessionId, turnId: request.turnId }),
           ].filter(Boolean).join('\n\n');

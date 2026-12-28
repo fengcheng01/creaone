@@ -315,6 +315,50 @@ function failureReasonOf(code: string): DesktopFailureReason {
  * 审批、租约与回执都在 DesktopControlManager 内完成，这里的 assess 只用于事件展示。
  * onScreenshot 只上报截图句柄：画面由调用方在模型请求边界按授权临时投影，工具结果本身只含句柄。
  */
+/**
+ * 精简发往模型的桌面观察结果：
+ * - 大观察（超过 30 个元素）省略纯展示无动作且无名称的冗余节点；
+ * - 坐标取整，去除无意义浮点小数位；
+ * - 不修改 manager.ts 内部保存的完整观察快照，保证定位与测试 100% 精确。
+ */
+function compactDesktopResult(toolName: ComputerUseToolName, result: unknown): unknown {
+  if (!result || typeof result !== 'object') return result;
+  if (toolName !== 'desktop_observe' && toolName !== 'desktop_act' && toolName !== 'desktop_wait') return result;
+  const record = result as Record<string, unknown>;
+  const slimElement = (el: Record<string, unknown>) => {
+    const box = el.box as { x: number; y: number; width: number; height: number } | undefined;
+    if (!box) return el;
+    return {
+      ...el,
+      box: { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) },
+    };
+  };
+  const slimObservation = (obs: unknown) => {
+    if (!obs || typeof obs !== 'object') return obs;
+    const o = obs as { elements?: Array<Record<string, unknown>>; delta?: { added?: Array<Record<string, unknown>> } };
+    const elements = Array.isArray(o.elements) ? o.elements : undefined;
+    if (elements && elements.length > 30) {
+      const filtered = elements.filter(el => {
+        const actions = Array.isArray(el.actions) ? el.actions : [];
+        const hasName = typeof el.name === 'string' && el.name.trim().length > 0;
+        const hasValue = typeof el.value === 'string' && el.value.trim().length > 0;
+        return actions.length > 0 || hasName || hasValue || el.redacted !== undefined;
+      });
+      return { ...o, elements: filtered.map(slimElement) };
+    }
+    return {
+      ...o,
+      ...(elements ? { elements: elements.map(slimElement) } : {}),
+      ...(o.delta?.added ? { delta: { ...o.delta, added: o.delta.added.map(slimElement) } } : {}),
+    };
+  };
+  if (toolName === 'desktop_observe') return slimObservation(record);
+  if ('observation' in record && record.observation) {
+    return { ...record, observation: slimObservation(record.observation) };
+  }
+  return result;
+}
+
 export function desktopTools(
   define: DefineTool, manager: DesktopControlManager, scope: DesktopScope,
   options: { onScreenshot?: (screenshotId: string) => void } = {},
@@ -329,7 +373,7 @@ export function desktopTools(
       const result = await spec.run(input, { ...scope, timing });
       const screenshotId = (result as { screenshotId?: string } | null)?.screenshotId;
       if (screenshotId && manager.canProjectFrame(scope, screenshotId, 'session')) options.onScreenshot?.(screenshotId);
-      return result;
+      return compactDesktopResult(name, result);
     }, spec.assess, spec.redact, undefined, {
       source: 'computer_use', serverId: 'creaone-computer-use', serverName: 'CreaOne 电脑操作', toolName: name,
     });

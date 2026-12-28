@@ -168,6 +168,12 @@ function approvalCopy(request: Request, allowSession: boolean) {
       detail: '将在内置工作浏览器内滚动到指定正文位置，不会操作真实桌面或修改本地文件。',
     };
   }
+  if (request.toolName === 'browser_screenshot') {
+    return {
+      title: 'CreaOne 工作浏览器：允许截取当前页面完整画面？',
+      detail: '仅截取当前隔离的工作浏览器页面内容，不会采集你的真实桌面或其他无关窗口。',
+    };
+  }
   if (request.toolName === 'browser_act') {
     return {
       title: 'CreaOne 工作浏览器：允许操作页面？',

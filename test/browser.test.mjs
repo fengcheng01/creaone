@@ -248,7 +248,8 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   assert.match(actions[1].output.next, /重新 browser_observe/u);
   assert.equal(actions[1].code, undefined);
   const browserNames = body => body.tools?.map(item => item.function.name).filter(name => name.startsWith('browser_')) ?? [];
-  assert.equal(browserNames(fake.contexts[0]).length, 6);
+  assert.equal(browserNames(fake.contexts[0]).length, 7);
+  assert.ok(browserNames(fake.contexts[0]).includes('browser_screenshot'), '应包含独立授权截图工具 browser_screenshot');
   const child = fake.contexts.find(isSubagent);
   assert.ok(child);
   assert.deepEqual(browserNames(child), []);
