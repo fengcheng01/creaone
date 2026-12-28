@@ -1914,10 +1914,81 @@ export class SessionRouter {
       }
       const taskUsage = this.native.loop.usage;
       let finalDecision: ReturnType<typeof evaluateTurnSettlement> | undefined;
+      let currentAttemptId = 0;
       const run = async () => {
         meter.begin(turnPrompt(request), request.externalSessionId ? session.stats.lastContextTokens : 0);
         publishMetrics(true);
         const executeOnce = async () => {
+          const attemptId = ++currentAttemptId;
+          let attemptActive = true;
+          const isStaleAttempt = () =>
+            settled || !attemptActive || attemptId !== currentAttemptId || this.active.get(sessionId) !== active;
+          const dropLateAttempt = () => {
+            if (!isStaleAttempt()) return false;
+            lateEventsDropped += 1;
+            return true;
+          };
+          const attemptToolCalls = new Map<string, { toolName: string; sideEffect: boolean; settled: boolean; ok?: boolean; cancelled?: boolean }>();
+          let textAfterLastTool = '';
+          let dispatched = false;
+          const attemptCallbacks: HarnessTurnCallbacks = {
+            ...callbacks,
+            emit(type, data) {
+              if (dropLateAttempt()) return;
+              if (type === 'tool_call') {
+                const callData = data as Omit<StreamEvents['tool_call'], 'sessionId' | 'turnId'>;
+                attemptToolCalls.set(callData.callId, {
+                  toolName: callData.toolName,
+                  sideEffect: isSideEffectToolName(callData.toolName),
+                  settled: false,
+                });
+                textAfterLastTool = '';
+              } else if (type === 'tool_result') {
+                const resultData = data as Omit<StreamEvents['tool_result'], 'sessionId' | 'turnId'>;
+                const ok = resultData.ok !== false;
+                const outputText = typeof resultData.output === 'string'
+                  ? resultData.output
+                  : (() => { try { return JSON.stringify(resultData.output ?? ''); } catch { return ''; } })();
+                const cancelledTool = !ok && /cancelled|canceled|aborted|已取消|已中止/iu.test(`${resultData.summary ?? ''}\n${outputText}`);
+                const existing = attemptToolCalls.get(resultData.callId);
+                if (existing) {
+                  existing.settled = true;
+                  existing.ok = ok;
+                  existing.cancelled = cancelledTool;
+                } else {
+                  attemptToolCalls.set(resultData.callId, {
+                    toolName: resultData.toolName,
+                    sideEffect: isSideEffectToolName(resultData.toolName),
+                    settled: true,
+                    ok,
+                    cancelled: cancelledTool,
+                  });
+                }
+                textAfterLastTool = '';
+              } else if (type === 'text_delta' && 'delta' in data) {
+                const delta = String(data.delta ?? '');
+                if (delta.trim() && attemptToolCalls.size > 0) {
+                  const hasUnsettled = [...attemptToolCalls.values()].some(item => !item.settled);
+                  if (!hasUnsettled) textAfterLastTool += delta;
+                }
+              }
+              callbacks.emit(type, data);
+            },
+            startAnswer: () => { if (!dropLateAttempt()) callbacks.startAnswer?.(); },
+            usage: snapshot => { if (!dropLateAttempt()) callbacks.usage?.(snapshot); },
+            metric: event => { if (!dropLateAttempt()) callbacks.metric?.(event); },
+            resumeFallback: () => { if (!dropLateAttempt()) callbacks.resumeFallback?.(); },
+            bind: externalSessionId => { if (!dropLateAttempt()) callbacks.bind(externalSessionId); },
+            delivered: () => { if (!dropLateAttempt()) callbacks.delivered?.(); },
+            sourceEvidence: evidence => { if (!dropLateAttempt()) callbacks.sourceEvidence?.(evidence); },
+            reportOutcome: evidence => { if (!dropLateAttempt()) callbacks.reportOutcome?.(evidence); },
+            setSteer: handler => { if (!dropLateAttempt()) callbacks.setSteer?.(handler); },
+            approve: (tool, toolSignal) => {
+              if (dropLateAttempt()) return false;
+              return callbacks.approve(tool, toolSignal);
+            },
+          };
+
           let modelLease: SharedModelLease | undefined;
           let adapterError: unknown;
           try {
@@ -1928,6 +1999,7 @@ export class SessionRouter {
               const providerWaitStartedAt = performance.now();
               modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
                 event => {
+                  if (dropLateAttempt()) return;
                   meter.metric(event);
                   publishMetrics(event.type === 'usage' || event.type === 'finish');
                 });
@@ -1939,11 +2011,13 @@ export class SessionRouter {
               ? { ...request, input: { ...request.input, content: request.replyContext + request.input.content } }
               : request;
             meter.markSetup();
-            const completedSource = await adapter.run(adapterRequest, callbacks);
+            dispatched = true;
+            const completedSource = await adapter.run(adapterRequest, attemptCallbacks);
             if (completedSource) sourceEvidence = completedSource;
           } catch (error) {
             adapterError = error;
           } finally {
+            attemptActive = false;
             if (modelLease) this.sharedModels?.revoke(modelLease);
             delete request.modelRoute;
             // 任务用量仅计入引擎实际报告的数据，估计值只用于会话状态栏。
@@ -1952,15 +2026,28 @@ export class SessionRouter {
           }
           const unfinishedCount = signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0;
           const dispatchedTaskCount = this.store.agentTasks(sessionId).filter(task => task.parentTurnId === scope.turnId).length;
+          const unsettledToolCallIds: string[] = [];
+          const failedToolCallIds: string[] = [];
+          const cancelledToolCallIds: string[] = [];
+          for (const [id, item] of attemptToolCalls) {
+            if (!item.settled) unsettledToolCallIds.push(id);
+            else if (item.cancelled) cancelledToolCallIds.push(id);
+            else if (item.ok === false) failedToolCallIds.push(id);
+          }
           const decision = evaluateTurnSettlement({
             hasUserTask,
+            dispatched,
             cancelled: signal.aborted,
             delivered,
             effectiveTextLength: text.trim().length,
             effectiveReasoningLength: reasoning.trim().length,
-            toolCallCount: Math.max(toolCallCount, dispatchedTaskCount),
+            toolCallCount: Math.max(toolCallCount, attemptToolCalls.size, dispatchedTaskCount),
             toolResultCount: Math.max(toolResultCount, dispatchedTaskCount),
             sideEffectToolCount,
+            unsettledToolCallIds,
+            failedToolCallIds,
+            cancelledToolCallIds,
+            hasFinalTextAfterLastTool: attemptToolCalls.size === 0 ? text.trim().length > 0 : textAfterLastTool.trim().length > 0,
             activeBackgroundTaskCount: unfinishedCount,
             adapterError,
             adapterOutcome,

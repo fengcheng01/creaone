@@ -616,7 +616,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     assert.equal(requests[3].externalSessionId, 'claude-code-thread');
     assert.match(requests[3].handoffPrefix, /上轮已中止/u);
     assert.match(requests[3].handoffPrefix, /第三问/u);
-    assert.equal(await turn('claude-code', '运行时报错', false, true), 'error:运行时或模型请求失败');
+    assert.match(await turn('claude-code', '运行时报错', false, true), /^error:运行时或模型请求失败/u);
     assert.equal(await turn('claude-code', '异常后的核对'), 'stop');
     assert.equal(requests[5].externalSessionId, 'claude-code-thread');
     assert.match(requests[5].handoffPrefix, /上轮异常/u);

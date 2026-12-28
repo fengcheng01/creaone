@@ -118,3 +118,76 @@ test('多消息与工具调用前后切换互不污染且去重', () => {
   );
   assert.equal(dupM1.length, 0);
 });
+
+test('P1-3A 先输出过程正文“开始处理”，随后只有最终 result 时不得丢失最终回复', () => {
+  const merger = new ClaudeStreamMerger();
+  merger.startMessage('m-proc');
+  const d1 = merger.applyStreamDelta({ index: 0, delta: { type: 'text_delta', text: '开始处理' } });
+  assert.equal(d1?.delta, '开始处理');
+  // 模拟工具或换消息活动后，最终轮没有任何 assistant 文本，仅返回终态 result
+  merger.markIntermediateActivity();
+  const finalDelta = merger.applyResult({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: '最终完整结论：已修复全部 3 个问题。',
+  });
+  assert.equal(finalDelta?.delta, '最终完整结论：已修复全部 3 个问题。');
+  assert.equal(finalDelta?.fromResultFallback, true);
+  assert.equal(merger.resultFallbackUsed, true);
+
+  // 即使没有显式 markIntermediateActivity，未收到完整终态快照且 result 与过程正文不同也补发
+  const merger2 = new ClaudeStreamMerger();
+  merger2.startMessage('m-proc-2');
+  merger2.applyStreamDelta({ index: 0, delta: { type: 'text_delta', text: '开始处理' } });
+  const finalDelta2 = merger2.applyResult({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: '最终完整结论：完成',
+  });
+  assert.equal(finalDelta2?.delta, '最终完整结论：完成');
+});
+
+test('P1-3B 同一消息包含两个相同文本块时两块均完整保留，不被错误去重', () => {
+  const merger = new ClaudeStreamMerger();
+  const filled = merger.applyAssistantSnapshot(
+    { type: 'assistant', message: { id: 'm-dup-blocks' } },
+    [
+      { type: 'text', text: 'OK' },
+      { type: 'text', text: 'OK' },
+    ],
+  );
+  assert.equal(filled.length, 2);
+  assert.deepEqual(filled.map(item => [item.blockIndex, item.delta]), [
+    [0, 'OK'],
+    [1, 'OK'],
+  ]);
+  assert.equal(merger.effectiveTextLength, 4);
+
+  // 再次收到同一快照时不重复发射
+  const repeat = merger.applyAssistantSnapshot(
+    { type: 'assistant', message: { id: 'm-dup-blocks' } },
+    [
+      { type: 'text', text: 'OK' },
+      { type: 'text', text: 'OK' },
+    ],
+  );
+  assert.equal(repeat.length, 0);
+
+  // 流式先发出 index 0 的 "OK"，快照包含 index 0 和 index 1 两个 "OK"：只补发 index 1
+  const mergerStream = new ClaudeStreamMerger();
+  mergerStream.startMessage('m-stream-dup');
+  mergerStream.startBlock(0, 'text');
+  mergerStream.applyStreamDelta({ index: 0, delta: { type: 'text_delta', text: 'OK' } });
+  const rest = mergerStream.applyAssistantSnapshot(
+    { type: 'assistant', message: { id: 'm-stream-dup' } },
+    [
+      { type: 'text', text: 'OK' },
+      { type: 'text', text: 'OK' },
+    ],
+  );
+  assert.equal(rest.length, 1);
+  assert.equal(rest[0].blockIndex, 1);
+  assert.equal(rest[0].delta, 'OK');
+});

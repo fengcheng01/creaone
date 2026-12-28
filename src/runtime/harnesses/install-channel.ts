@@ -4,9 +4,12 @@
  * - 拒绝 1078 字节占位文本与错误架构/格式的伪二进制（防止 Windows/macOS ENOEXEC）；
  * - 仅对经过来源校验的官方 @anthropic-ai/claude-code 包执行最小范围 install.cjs，不全局移除 --ignore-scripts。
  */
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import {
+  chmodSync, closeSync, copyFileSync, existsSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync,
+  statSync,
+} from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
-import { cliCandidateEntries, runProcess } from '../../platform/process.ts';
+import { cliCandidateEntries } from '../../platform/process.ts';
 import type { HarnessInfo } from '../../shared/contract.ts';
 import { within } from '../../platform/paths.ts';
 
@@ -438,67 +441,135 @@ export function verifyExecutableBinary(
 }
 
 /**
- * 供应链安全最小范围执行官方 @anthropic-ai/claude-code 的 install.cjs：
- * 1. 校验 package.json 的 name 严格等于 '@anthropic-ai/claude-code'；
- * 2. 校验 install.cjs 真实路径严格位于 packageDir 内部；
- * 3. 确认当前平台可选依赖包存在；
- * 4. 仅用当前 Node 执行 install.cjs，不执行任何其他包的脚本。
+ * 零脚本、受控物化官方 @anthropic-ai/claude-code 平台原生二进制（绝不执行包内 install.cjs 或任意生命周期脚本）：
+ * 1. 严格校验 wrapper package.json 的 name、合法 SemVer version 与 optionalDependencies[platformPkg] 版本一致；
+ * 2. 可选校验 expectedVersion 与官方 registry 目标版本一致；
+ * 3. 严格校验平台包 package.json 的 name、version、os、cpu 匹配当前环境；
+ * 4. 校验源原生二进制 realpath 位于平台包目录内（防符号链接逃逸），且二进制魔数与架构严格匹配；
+ * 5. 通过同目录临时文件 + chmod 0o755 + renameSync 原子替换 bin/claude.exe 并二次核验。
  */
-export async function runOfficialClaudePostinstall(
+export function materializeOfficialClaudeNativeBinary(
   packageDir: string,
-  signal: AbortSignal,
-  options: { platform?: NodeJS.Platform; arch?: NodeJS.Architecture; timeoutMs?: number } = {},
-): Promise<{ ran: boolean; output: string; reason?: string }> {
-  const pkgJsonPath = join(packageDir, 'package.json');
-  if (!existsSync(pkgJsonPath)) {
-    return { ran: false, output: '', reason: '未找到 @anthropic-ai/claude-code 的 package.json' };
-  }
-  let pkgName = '';
-  try {
-    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { name?: unknown };
-    pkgName = typeof pkg.name === 'string' ? pkg.name : '';
-  } catch {
-    return { ran: false, output: '', reason: '无法解析 @anthropic-ai/claude-code 的 package.json' };
-  }
-  if (pkgName !== '@anthropic-ai/claude-code') {
-    return { ran: false, output: '', reason: `包名来源不匹配（预期 @anthropic-ai/claude-code，实际 ${pkgName || '空'}）` };
-  }
-  const installScript = join(packageDir, 'install.cjs');
-  if (!existsSync(installScript)) {
-    return { ran: false, output: '', reason: '官方包缺少 install.cjs 安装脚本' };
-  }
-  const realPkgDir = safeRealPath(packageDir);
-  const realScript = safeRealPath(installScript);
-  if (!within(realPkgDir, realScript)) {
-    return { ran: false, output: '', reason: '安全校验失败：install.cjs 指向包目录之外' };
-  }
+  options: {
+    platform?: NodeJS.Platform;
+    arch?: NodeJS.Architecture;
+    expectedVersion?: string | null;
+  } = {},
+): { materialized: boolean; sourcePath?: string; targetPath?: string; reason?: string } {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const platformPkgSuffix = `${platform}-${arch}`;
-  const nestedOptDir = join(packageDir, 'node_modules', '@anthropic-ai', `claude-code-${platformPkgSuffix}`);
-  const siblingOptDir = join(dirname(packageDir), `claude-code-${platformPkgSuffix}`);
-  if (!existsSync(nestedOptDir) && !existsSync(siblingOptDir)) {
+  const expectedPlatformPkg = `@anthropic-ai/claude-code-${platform}-${arch}`;
+  const binaryFileName = platform === 'win32' ? 'claude.exe' : 'claude';
+
+  const pkgJsonPath = join(packageDir, 'package.json');
+  if (!existsSync(pkgJsonPath)) {
+    return { materialized: false, reason: '未找到 @anthropic-ai/claude-code 的 package.json' };
+  }
+  let wrapperPkg: { name?: unknown; version?: unknown; optionalDependencies?: Record<string, unknown> };
+  try {
+    wrapperPkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+  } catch {
+    return { materialized: false, reason: '无法解析 @anthropic-ai/claude-code 的 package.json' };
+  }
+  if (wrapperPkg.name !== '@anthropic-ai/claude-code') {
     return {
-      ran: false,
-      output: '',
-      reason: `未下载当前平台可选依赖包 @anthropic-ai/claude-code-${platformPkgSuffix}，请检查网络或 npm optionalDependencies 设置`,
+      materialized: false,
+      reason: `包名来源不匹配（预期 @anthropic-ai/claude-code，实际 ${String(wrapperPkg.name ?? '空')}）`,
     };
   }
-  const result = await runProcess(
-    process.execPath,
-    [realScript],
-    realPkgDir,
-    signal,
-    options.timeoutMs ?? 60_000,
-    process.env,
-    { outputPolicy: 'head_tail' },
-  );
-  const output = (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim().slice(-800);
-  if (result.timedOut) {
-    return { ran: true, output, reason: '执行官方 Claude Code install.cjs 超时' };
+  const wrapperVersion = typeof wrapperPkg.version === 'string' ? wrapperPkg.version.trim() : '';
+  if (!wrapperVersion || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(wrapperVersion)) {
+    return { materialized: false, reason: `Claude Code 包版本无效：${wrapperVersion || '空'}` };
   }
-  if (result.exitCode !== 0) {
-    return { ran: true, output, reason: `官方 Claude Code install.cjs 退出码 ${result.exitCode}` };
+  if (options.expectedVersion && wrapperVersion !== options.expectedVersion.trim()) {
+    return {
+      materialized: false,
+      reason: `包版本与目标来源不一致（预期 ${options.expectedVersion}，实际 ${wrapperVersion}）`,
+    };
   }
-  return { ran: true, output };
+  const expectedOptVersion = wrapperPkg.optionalDependencies?.[expectedPlatformPkg];
+  if (expectedOptVersion !== wrapperVersion) {
+    return {
+      materialized: false,
+      reason: `清单缺少匹配的平台可选依赖声明（${expectedPlatformPkg}@${wrapperVersion}）`,
+    };
+  }
+
+  const nestedOptDir = join(packageDir, 'node_modules', '@anthropic-ai', `claude-code-${platform}-${arch}`);
+  const siblingOptDir = join(dirname(packageDir), `claude-code-${platform}-${arch}`);
+  const platformPkgDir = existsSync(nestedOptDir) ? nestedOptDir : existsSync(siblingOptDir) ? siblingOptDir : '';
+  if (!platformPkgDir) {
+    return {
+      materialized: false,
+      reason: `未下载当前平台可选依赖包 ${expectedPlatformPkg}，请检查网络或 npm optionalDependencies 设置（或改用官方原生安装器）`,
+    };
+  }
+
+  const optPkgJsonPath = join(platformPkgDir, 'package.json');
+  if (!existsSync(optPkgJsonPath)) {
+    return { materialized: false, reason: `平台可选依赖包缺少 package.json：${expectedPlatformPkg}` };
+  }
+  let optPkg: { name?: unknown; version?: unknown; os?: unknown; cpu?: unknown };
+  try {
+    optPkg = JSON.parse(readFileSync(optPkgJsonPath, 'utf8'));
+  } catch {
+    return { materialized: false, reason: `无法解析平台可选依赖包 package.json：${expectedPlatformPkg}` };
+  }
+  if (optPkg.name !== expectedPlatformPkg || optPkg.version !== wrapperVersion) {
+    return {
+      materialized: false,
+      reason: `平台可选依赖包清单不匹配（预期 ${expectedPlatformPkg}@${wrapperVersion}，实际 ${String(optPkg.name ?? '')}@${String(optPkg.version ?? '')}）`,
+    };
+  }
+  if (Array.isArray(optPkg.os) && optPkg.os.length > 0 && !optPkg.os.includes(platform)) {
+    return { materialized: false, reason: `平台可选依赖包 os 不匹配当前系统 ${platform}` };
+  }
+  if (Array.isArray(optPkg.cpu) && optPkg.cpu.length > 0 && !optPkg.cpu.includes(arch)) {
+    return { materialized: false, reason: `平台可选依赖包 cpu 不匹配当前架构 ${arch}` };
+  }
+
+  const realOptDir = safeRealPath(platformPkgDir);
+  const candidateBinary = join(platformPkgDir, binaryFileName);
+  if (!existsSync(candidateBinary)) {
+    return { materialized: false, reason: `平台可选依赖包缺少原生二进制 ${binaryFileName}` };
+  }
+  const realSourceBinary = safeRealPath(candidateBinary);
+  if (!within(realOptDir, realSourceBinary)) {
+    return { materialized: false, reason: '安全校验失败：平台原生二进制指向包目录之外' };
+  }
+  const sourceCheck = verifyExecutableBinary(realSourceBinary, { platform, arch });
+  if (!sourceCheck.valid || sourceCheck.format === 'script' || sourceCheck.format === 'text' || sourceCheck.isPlaceholder) {
+    return {
+      materialized: false,
+      reason: `平台原生二进制格式校验未通过：${sourceCheck.reason || sourceCheck.format}`,
+    };
+  }
+
+  const realWrapperDir = safeRealPath(packageDir);
+  const binDir = join(realWrapperDir, 'bin');
+  const targetPath = join(binDir, 'claude.exe');
+  if (!within(realWrapperDir, binDir) || !existsSync(binDir)) {
+    return { materialized: false, reason: '目标 bin 目录异常，已拒绝写入' };
+  }
+  const tempPath = join(binDir, `.claude.exe.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  try {
+    copyFileSync(realSourceBinary, tempPath);
+    if (platform !== 'win32') chmodSync(tempPath, 0o755);
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      // 忽略临时文件清理失败。
+    }
+    return {
+      materialized: false,
+      reason: `写入原生二进制失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const finalCheck = verifyExecutableBinary(targetPath, { platform, arch });
+  if (!finalCheck.valid) {
+    return { materialized: false, reason: `替换后原生二进制复核失败：${finalCheck.reason || finalCheck.format}` };
+  }
+  return { materialized: true, sourcePath: realSourceBinary, targetPath };
 }

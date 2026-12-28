@@ -658,6 +658,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     let messageSequence = 0;
     const merger = new ClaudeStreamMerger();
     const eventCounts: Record<string, number> = {};
+    const parentToolCalls = new Map<string, { settled: boolean; failed: boolean; sideEffect: boolean }>();
     let toolCallCount = 0;
     let toolResultCount = 0;
     let sideEffectToolCount = 0;
@@ -672,14 +673,29 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       eventCounts[key] = (eventCounts[key] ?? 0) + 1;
     };
     const emitOutcome = () => {
+      const unsettledToolCallIds: string[] = [];
+      const failedToolCallIds: string[] = [];
+      for (const [id, state] of parentToolCalls) {
+        if (!state.settled) unsettledToolCallIds.push(id);
+        else if (state.failed) failedToolCallIds.push(id);
+      }
+      const engineConfirmedZeroExecution =
+        resultNumTurns === 0 &&
+        merger.effectiveTextLength === 0 &&
+        merger.effectiveReasoningLength === 0 &&
+        toolCallCount === 0 &&
+        toolResultCount === 0;
       callbacks.reportOutcome?.({
         confirmedStarted: delivered,
+        ...(engineConfirmedZeroExecution ? { engineConfirmedZeroExecution: true } : {}),
         eventCounts: { ...eventCounts },
         effectiveTextLength: merger.effectiveTextLength,
         effectiveReasoningLength: merger.effectiveReasoningLength,
         toolCallCount,
         toolResultCount,
         sideEffectToolCount,
+        ...(unsettledToolCallIds.length ? { unsettledToolCallIds } : {}),
+        ...(failedToolCallIds.length ? { failedToolCallIds } : {}),
         ...(resultSubtype !== undefined ? { subtype: resultSubtype } : {}),
         ...(resultStopReason !== undefined ? { stopReason: resultStopReason } : {}),
         ...(resultNumTurns !== undefined ? { numTurns: resultNumTurns } : {}),
@@ -841,7 +857,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           }
         } else if (stream.type === 'content_block_start') {
           const contentBlock = object(stream.content_block);
-          merger.startBlock(stream.index, contentBlock.type, isSubagent);
+          merger.startBlock(stream.index, contentBlock.type, isSubagent, string(contentBlock.id));
         } else if (stream.type === 'message_delta') {
           const deltaUsage = object(stream.usage);
           const deltaStopReason = string(object(stream.delta).stop_reason);
@@ -936,6 +952,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           for (const item of filled) {
             callbacks.emit(item.kind, { delta: item.delta });
           }
+          if (!content.some(b => object(b).type === 'tool_use') && string(message.stop_reason) === 'end_turn') {
+            merger.markFinalMessageComplete();
+          }
         }
         for (const value of content) {
           const block = object(value);
@@ -944,8 +963,11 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             const toolName = string(block.name);
             calls.set(callId, { name: toolName, started: Date.now() });
             if (!isSubagent) {
+              const sideEffect = isSideEffectToolName(toolName);
               toolCallCount += 1;
-              if (isSideEffectToolName(toolName)) sideEffectToolCount += 1;
+              if (sideEffect) sideEffectToolCount += 1;
+              parentToolCalls.set(callId, { settled: false, failed: false, sideEffect });
+              merger.markIntermediateActivity();
             }
             callbacks.emit('tool_call', { callId, toolName, args: object(block.input), riskLevel: 'L2' });
           }
@@ -953,7 +975,15 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             const callId = string(block.tool_use_id);
             const call = calls.get(callId);
             const ok = block.is_error !== true;
-            if (!isSubagent) toolResultCount += 1;
+            if (!isSubagent) {
+              toolResultCount += 1;
+              const tracked = parentToolCalls.get(callId);
+              if (tracked) {
+                tracked.settled = true;
+                tracked.failed = !ok;
+              }
+              merger.markIntermediateActivity();
+            }
             callbacks.emit('tool_result', { callId, toolName: call?.name ?? 'Claude Code', ok,
               summary: ok ? '工具执行完成' : '工具执行未完成', output: block.content, durationMs: call ? Date.now() - call.started : 0 });
           }

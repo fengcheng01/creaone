@@ -10,7 +10,7 @@ import {
 import type { HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion } from './cli-version.ts';
-import { runOfficialClaudePostinstall, verifyExecutableBinary } from './install-channel.ts';
+import { materializeOfficialClaudeNativeBinary, verifyExecutableBinary } from './install-channel.ts';
 
 type InstallSpec = { packages: string[]; bin: string; label: string; ignoreScripts?: boolean };
 
@@ -186,15 +186,15 @@ export async function installHarness(
       commandOutput(prefixResult.stdout, prefixResult.stderr, '空输出'));
   }
   rememberAgentNpmPrefix(prefix);
-  // Claude Code 官方 npm 安装在 --ignore-scripts 后仍需安全执行其官方 install.cjs 以就绪原生二进制。
+  // Claude Code 官方 npm 安装在严格 --ignore-scripts 后，使用零脚本受控物化完成原生二进制就位。
   if (id === 'claude-code') {
     const modulesBase = process.platform === 'win32' ? win32.join(prefix, 'node_modules') : posix.join(prefix, 'lib', 'node_modules');
     const pkgDir = process.platform === 'win32'
       ? win32.join(modulesBase, '@anthropic-ai', 'claude-code')
       : posix.join(modulesBase, '@anthropic-ai', 'claude-code');
-    const postinstall = await runOfficialClaudePostinstall(pkgDir, signal);
-    if (postinstall.reason) {
-      throw new ApiError(50001, `Claude Code 原生二进制准备失败：${postinstall.reason}`);
+    const materialized = materializeOfficialClaudeNativeBinary(pkgDir);
+    if (!materialized.materialized) {
+      throw new ApiError(50001, `Claude Code 原生二进制准备失败：${materialized.reason || '未知原因'}`);
     }
   }
   const candidates = npmGlobalExecutableCandidates(prefix, spec.bin);

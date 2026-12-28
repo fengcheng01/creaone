@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { accessSync, constants, cpSync, existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { agentCliEnvironment, cliCandidateEntries, resolveCliExecutable, runProcess } from '../../platform/process.ts';
@@ -10,7 +10,7 @@ import { classifyCliLaunchFailure, cliLaunchFailureDescription, forgetCliLaunchF
 import { cliVersion } from './cli-version.ts';
 import { agentPackage } from './install.ts';
 import {
-  inspectHarnessInstallation, runOfficialClaudePostinstall, verifyExecutableBinary,
+  inspectHarnessInstallation, materializeOfficialClaudeNativeBinary, verifyExecutableBinary,
   type HarnessInstallChannel,
 } from './install-channel.ts';
 
@@ -136,7 +136,8 @@ function sameUpgradeChannel(
     if (npmRoot) {
       const root = npmRoot.replaceAll('\\', '/').replace(/\/$/u, '');
       if (process.platform === 'win32' && /\.cmd$/iu.test(verified)) {
-        return verified.startsWith(root + '/') && !verified.slice(root.length + 1).includes('/');
+        return verified.toLowerCase().startsWith(root.toLowerCase() + '/') &&
+          !verified.slice(root.length + 1).includes('/');
       }
       return verified.startsWith(root + '/') && verified.includes('/node_modules/' + packageName + '/');
     }
@@ -205,6 +206,22 @@ async function fetchLatestVersion(url: string, signal: AbortSignal) {
   return typeof latest === 'string' && cliVersion(latest) === latest ? latest : null;
 }
 
+function formatTargetedNpmCommand(packageName: string, targetPrefix?: string | null): string {
+  if (targetPrefix) {
+    return `npm install -g --prefix "${targetPrefix}" ${packageName}@latest`;
+  }
+  return `npm install -g ${packageName}@latest`;
+}
+
+function isWritableDirectory(dirPath: string): boolean {
+  try {
+    accessSync(dirPath, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: AbortSignal): Promise<HarnessUpgradeInfo[]> {
   const sources = new Map<string, Promise<string | null>>();
   const results: Promise<HarnessUpgradeInfo>[] = [];
@@ -217,6 +234,9 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
     const plan = detectHarnessUpgradePlan(h, packageName);
     const channel: HarnessInstallChannel = inspected?.channel ?? 'unknown';
     const conflictPaths = inspected?.conflictPaths ?? [];
+    const displayCommand = plan?.method === 'npm' && packageName && plan.npmPrefix && conflictPaths.length > 0
+      ? formatTargetedNpmCommand(packageName, plan.npmPrefix)
+      : plan?.command ?? null;
     const base = {
       id: h.id, name: h.name, currentVersion, packageName, hasUpdate: false, canUpgrade: false,
       latestVersion: null, upgradeCommand: null,
@@ -225,6 +245,32 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
     };
     if (!currentVersion || id === 'zcode') {
       const missing = !currentVersion && !h.executablePath;
+      // P2：对已安装但损坏（如 1078 字节占位文件/ENOEXEC）导致无法读取版本的入口，
+      // 主动给出原渠道一键修复入口，而不是永远卡在“版本未知”。
+      if (!missing && id !== 'zcode' && h.executablePath && plan) {
+        const binaryCheck = verifyExecutableBinary(h.executablePath, { packageName });
+        if (!binaryCheck.valid) {
+          const url = plan.url ?? releaseUrl(packageName);
+          if (!sources.has(url)) sources.set(url, fetchLatestVersion(url, signal).catch(() => null));
+          const repairCommand = plan.method === 'npm' && packageName && plan.npmPrefix
+            ? formatTargetedNpmCommand(packageName, plan.npmPrefix)
+            : plan.command;
+          results.push(sources.get(url)!.then((latestVersion): HarnessUpgradeInfo => {
+            signal.throwIfAborted();
+            return {
+              ...base,
+              latestVersion,
+              status: 'update-available',
+              hasUpdate: true,
+              canUpgrade: true,
+              repairRequired: true,
+              upgradeCommand: repairCommand,
+              note: `检测到当前安装不完整（${binaryCheck.reason || '二进制不可用'}），可使用原渠道（${plan.method}）一键修复`,
+            };
+          }));
+          continue;
+        }
+      }
       results.push(Promise.resolve({ ...base, status: missing ? 'missing' : !currentVersion ? 'unknown' : 'manual',
         note: id === 'zcode' ? 'ZCode CLI 由官方安装渠道更新，ACP 桥接单独安装'
           : missing ? '未安装' : '无法读取 Agent 版本，请检查可执行路径' }));
@@ -238,7 +284,7 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
       const status = !latestVersion ? 'unknown' : hasUpdate ? 'update-available' : 'latest';
       const conflictHint = conflictPaths.length ? `（检测到 ${conflictPaths.length} 份其他同名安装，请留意实际路径）` : '';
       return { ...base, latestVersion, status, hasUpdate, canUpgrade: hasUpdate && !!plan,
-        upgradeCommand: plan?.command ?? null,
+        upgradeCommand: displayCommand,
         note: !latestVersion
           ? '无法获取最新版本，请稍后重试'
           : hasUpdate && !plan
@@ -249,9 +295,9 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
   return Promise.all(results);
 }
 
-// 需要 postinstall 才能就绪的官方白名单包（其他 npm 包仍严格携带 --ignore-scripts）。
-const officialPostinstallPackages = new Set(['@anthropic-ai/claude-code']);
-const npmFullScriptsWhitelist = new Set(['@qoder-ai/qodercli', '@qodercn-ai/qoderclicn']);
+// 供应链安全（P1-5）：严禁放行第三方 npm 完整生命周期脚本。
+// 仅对经过清单/版本/架构严格校验的官方 @anthropic-ai/claude-code 使用零脚本受控原生二进制物化。
+const officialNativeMaterializePackages = new Set(['@anthropic-ai/claude-code']);
 
 function resolveUpgradeTargetExecutable(bin: string, method: HarnessUpgradePlan['method'], currentPath: string): string | null {
   if (method === 'native') return currentPath;
@@ -274,7 +320,10 @@ interface NpmBackupSnapshot {
   shimBackupPath?: string;
 }
 
-/** 升级前备份原 npm 包与入口 shim（不触碰用户 ~/.claude 等配置/认证目录），供失败时安全回滚。 */
+/**
+ * 升级前创建并验证原 npm 包与入口 shim 的备份（绝不触碰用户 ~/.claude 等配置/认证目录）。
+ * 返回 null 表示无法创建可验证备份；健康原安装必须据此中止破坏性更新。
+ */
 function backupNpmInstallation(npmRoot: string, packageName: string, entryPath: string): NpmBackupSnapshot | null {
   const modulesBase = process.platform === 'win32' ? join(npmRoot, 'node_modules') : join(npmRoot, 'lib', 'node_modules');
   const packageDir = join(modulesBase, ...packageName.split('/'));
@@ -291,9 +340,22 @@ function backupNpmInstallation(npmRoot: string, packageName: string, entryPath: 
       shimBackupPath = join(backupRoot, 'entry-shim');
       cpSync(entryPath, shimBackupPath, { verbatimSymlinks: true });
     }
+    // 验证备份确实可用（包目录与入口均已完整落盘）。
+    if (!existsSync(packageBackupDir)) {
+      rmSync(backupRoot, { recursive: true, force: true });
+      return null;
+    }
+    if (shimPath && (!shimBackupPath || !existsSync(shimBackupPath))) {
+      rmSync(backupRoot, { recursive: true, force: true });
+      return null;
+    }
     return { backupRoot, packageDir, packageBackupDir, shimPath, shimBackupPath };
   } catch {
-    rmSync(backupRoot, { recursive: true, force: true });
+    try {
+      rmSync(backupRoot, { recursive: true, force: true });
+    } catch {
+      // 忽略临时备份清理异常。
+    }
     return null;
   }
 }
@@ -322,6 +384,56 @@ function cleanupNpmBackup(snapshot: NpmBackupSnapshot | null) {
   }
 }
 
+/**
+ * 统一回滚并复核旧版本可执行性（使用独立超时信号，不受已被取消的外层 signal 影响）。
+ * 只有确认恢复成功且旧版本通过校验后，才清理备份目录；否则保留备份并报告路径。
+ */
+async function rollbackAndVerifyBackup(
+  backup: NpmBackupSnapshot | null,
+  originalEntryPath: string,
+  packageName: string | null,
+  requireExecutableVerify: boolean,
+): Promise<{ rolledBack: boolean; verified: boolean; retainedBackupPath?: string }> {
+  if (!backup) return { rolledBack: false, verified: false };
+  const restored = restoreNpmBackup(backup);
+  if (!restored) {
+    return { rolledBack: false, verified: false, retainedBackupPath: backup.backupRoot };
+  }
+  if (!requireExecutableVerify) {
+    cleanupNpmBackup(backup);
+    return { rolledBack: true, verified: true };
+  }
+  const binaryCheck = verifyExecutableBinary(originalEntryPath, { packageName });
+  if (!binaryCheck.valid) {
+    return { rolledBack: true, verified: false, retainedBackupPath: backup.backupRoot };
+  }
+  try {
+    const versionCheck = await runProcess(
+      originalEntryPath,
+      ['--version'],
+      homedir(),
+      AbortSignal.timeout(5_000),
+      5_000,
+      agentCliEnvironment(process.env),
+    );
+    if (versionCheck.exitCode === 0) {
+      cleanupNpmBackup(backup);
+      return { rolledBack: true, verified: true };
+    }
+  } catch {
+    // 回滚后的旧版本无法启动，保留备份目录供人工排查。
+  }
+  return { rolledBack: true, verified: false, retainedBackupPath: backup.backupRoot };
+}
+
+function formatRollbackSuffix(rb: { rolledBack: boolean; verified: boolean; retainedBackupPath?: string }): string {
+  if (rb.rolledBack && rb.verified) return '（已安全恢复原可用版本）';
+  if (rb.retainedBackupPath) {
+    return `（未能自动验证原版本恢复，备份已保留在：${rb.retainedBackupPath}）`;
+  }
+  return '';
+}
+
 // 升级时重新判定安装渠道，命令及参数只从本地固定清单产生，不接受客户端命令或远端版本作为参数。
 export async function upgradeHarness(
   h: HarnessInfo,
@@ -333,6 +445,7 @@ export async function upgradeHarness(
 ) {
   const [info] = await checkHarnessUpdates([h], signal);
   const plan = info && detectHarnessUpgradePlan(h, info.packageName);
+  const isRepair = Boolean(info?.repairRequired);
   const recordDiag = (patch: Partial<HarnessUpdateDiagnosticRecord> & { succeeded: boolean }) => {
     options.onDiagnostic?.({
       harnessId: h.id,
@@ -347,7 +460,7 @@ export async function upgradeHarness(
       ...patch,
     });
   };
-  if (!info?.canUpgrade || !plan || !info.latestVersion || !h.executablePath) {
+  if (!info?.canUpgrade || !plan || !h.executablePath || (!info.latestVersion && !isRepair)) {
     const message = info?.note || '当前没有可一键升级的版本，请重新检查';
     recordDiag({ succeeded: false, failureStage: 'precheck', errorSummary: message });
     throw new ApiError(40001, message);
@@ -359,216 +472,223 @@ export async function upgradeHarness(
     recordDiag({ succeeded: false, failureStage: 'resolve_tool', errorSummary: message });
     throw new ApiError(40001, message);
   }
+
   let npmRoot: string | null = null;
+  let useExplicitPrefix = false;
   let backup: NpmBackupSnapshot | null = null;
   let postinstallRan = false;
+  const existingHealthy = !isRepair && verifyExecutableBinary(h.executablePath, { packageName: info.packageName }).valid;
+
   if (plan.method === 'npm') {
     const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
       agentCliEnvironment(process.env));
-    const root = prefix.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).at(-1) ?? '';
-    const expected = join(root, process.platform === 'win32' ? '' : 'lib', 'node_modules', info.packageName!);
+    const defaultRoot = prefix.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).at(-1) ?? '';
     const binName = h.command || (h.id === 'claude-code' ? 'claude' : h.id);
-    let matches = false;
-    if (process.platform === 'win32') {
-      matches = h.executablePath.toLowerCase() === join(root, binName + '.cmd').toLowerCase();
+    const matchesPrefix = (root: string) => {
+      if (!root) return false;
+      const expected = join(root, process.platform === 'win32' ? '' : 'lib', 'node_modules', info.packageName!);
+      if (process.platform === 'win32') {
+        return h.executablePath!.toLowerCase() === join(root, binName + '.cmd').toLowerCase();
+      }
+      if (h.executablePath!.startsWith(expected + sep)) return true;
+      try {
+        const realExecutable = realpathSync.native(h.executablePath!);
+        const realExpected = realpathSync.native(expected);
+        return realExecutable.startsWith(realExpected + sep);
+      } catch {
+        return false;
+      }
+    };
+
+    if (prefix.exitCode === 0 && matchesPrefix(defaultRoot)) {
+      npmRoot = defaultRoot;
+    } else if (
+      plan.npmPrefix &&
+      existsSync(plan.npmPrefix) &&
+      isWritableDirectory(plan.npmPrefix) &&
+      matchesPrefix(plan.npmPrefix)
+    ) {
+      // P2：Windows/macOS 存在多个 npm 全局目录时，显式携带 --prefix 精准更新当前运行实例，绝不覆盖另一个 prefix。
+      npmRoot = plan.npmPrefix;
+      useExplicitPrefix = true;
     } else {
-      matches = h.executablePath.startsWith(expected + sep);
-      if (!matches && root) {
-        try {
-          const realExecutable = realpathSync.native(h.executablePath);
-          const realExpected = realpathSync.native(expected);
-          matches = realExecutable.startsWith(realExpected + sep);
-        } catch {
-          matches = false;
+      const targetHint = plan.npmPrefix
+        ? `（当前运行实例位于 ${plan.npmPrefix}，默认全局目录为 ${defaultRoot || '未知'}；请使用原渠道命令：${formatTargetedNpmCommand(info.packageName!, plan.npmPrefix)}）`
+        : '';
+      const message = `当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道${targetHint}`;
+      recordDiag({ succeeded: false, failureStage: 'prefix_mismatch', npmPrefix: plan.npmPrefix ?? defaultRoot, errorSummary: message });
+      throw new ApiError(40001, message);
+    }
+
+    // P1-4：健康原安装必须先完成可验证备份，备份失败立即中止，绝不进行破坏性更新。
+    backup = backupNpmInstallation(npmRoot, info.packageName!, h.executablePath);
+    if (existingHealthy && !backup) {
+      const message = '升级前备份原可用版本失败，已中止更新以避免破坏现有安装';
+      recordDiag({ succeeded: false, failureStage: 'backup_failed', npmPrefix: npmRoot, errorSummary: message });
+      throw new ApiError(50001, message);
+    }
+  }
+
+  // 供应链安全（P1-5）：所有 npm 更新统一强制 --ignore-scripts，不放行第三方完整生命周期脚本。
+  const execArgs = plan.method === 'npm'
+    ? [...args, ...(useExplicitPrefix && npmRoot ? ['--prefix', npmRoot] : []), '--ignore-scripts']
+    : args;
+
+  let failureStage = 'execute_upgrade';
+  try {
+    let result;
+    try {
+      result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
+        agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
+    } catch (error) {
+      if (signal.aborted) {
+        failureStage = 'cancelled';
+        throw error;
+      }
+      const failure = classifyCliLaunchFailure({ error }) ?? {
+        kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
+      };
+      throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
+    }
+    const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
+    if (signal.aborted) {
+      failureStage = 'cancelled';
+      throw signal.reason ?? new Error('升级已取消');
+    }
+    if (result.timedOut || result.exitCode !== 0) {
+      failureStage = result.timedOut ? 'upgrade_timeout' : 'upgrade_exit_nonzero';
+      const failure = result.timedOut ? null : classifyCliLaunchFailure(result);
+      const message = result.timedOut
+        ? '升级超时，请重新检查版本'
+        : failure && failure.kind !== 'unknown'
+          ? '升级失败：' + cliLaunchFailureDescription(failure)
+          : '升级失败：' + (output || result.exitCode);
+      throw new ApiError(50001, message);
+    }
+
+    if (plan.method === 'npm') {
+      if (!useExplicitPrefix) {
+        const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
+          agentCliEnvironment(process.env));
+        if (prefix.exitCode === 0) {
+          npmRoot = prefix.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).at(-1) ?? npmRoot;
+        }
+      }
+      // 官方 @anthropic-ai/claude-code：零脚本校验清单/版本/架构并原子物化平台原生二进制。
+      if (npmRoot && info.packageName && officialNativeMaterializePackages.has(info.packageName)) {
+        failureStage = 'materialize_native_binary';
+        const modulesBase = process.platform === 'win32' ? join(npmRoot, 'node_modules') : join(npmRoot, 'lib', 'node_modules');
+        const pkgDir = join(modulesBase, ...info.packageName.split('/'));
+        const materialized = materializeOfficialClaudeNativeBinary(pkgDir, {
+          expectedVersion: info.latestVersion,
+        });
+        postinstallRan = materialized.materialized;
+        if (!materialized.materialized) {
+          throw new ApiError(50001, '升级后 Claude Code 原生二进制准备失败：' + (materialized.reason || '未知原因'));
         }
       }
     }
-    if (prefix.exitCode !== 0 || !root || !matches) {
-      const hint = plan.npmPrefix && root && plan.npmPrefix !== root
-        ? `（当前运行实例位于 ${plan.npmPrefix}，而 npm 默认全局目录为 ${root}；如需更新原实例可执行：npm install -g --prefix "${plan.npmPrefix}" ${info.packageName}@latest）`
-        : '';
-      const message = `当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道${hint}`;
-      recordDiag({ succeeded: false, failureStage: 'prefix_mismatch', npmPrefix: plan.npmPrefix ?? root, errorSummary: message });
-      throw new ApiError(40001, message);
+
+    if (signal.aborted) {
+      failureStage = 'cancelled';
+      throw signal.reason ?? new Error('升级已取消');
     }
-    npmRoot = root;
-    backup = backupNpmInstallation(npmRoot, info.packageName!, h.executablePath);
-  }
-  // 供应链安全：默认严格保留 --ignore-scripts；仅对官方白名单包执行最小范围后续步骤。
-  const usesFullScriptsWhitelist = plan.method === 'npm' && Boolean(info.packageName && npmFullScriptsWhitelist.has(info.packageName));
-  const execArgs = plan.method === 'npm'
-    ? (usesFullScriptsWhitelist ? [...args] : [...args, '--ignore-scripts'])
-    : args;
-  let result;
-  try {
-    result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
-      agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
-  } catch (error) {
-    signal.throwIfAborted();
-    const rolledBack = restoreNpmBackup(backup);
-    cleanupNpmBackup(backup);
-    const failure = classifyCliLaunchFailure({ error }) ?? {
-      kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
-    };
-    const message = '升级失败：' + cliLaunchFailureDescription(failure) + (rolledBack ? '（已安全恢复原可用版本）' : '');
-    recordDiag({ succeeded: false, failureStage: 'execute_upgrade', rolledBack, errorSummary: message });
-    throw new ApiError(50001, message);
-  }
-  const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
-  if (result.timedOut || result.exitCode !== 0) {
-    const rolledBack = restoreNpmBackup(backup);
-    cleanupNpmBackup(backup);
-    const failure = result.timedOut ? null : classifyCliLaunchFailure(result);
-    const message = result.timedOut
-      ? '升级超时，请重新检查版本' + (rolledBack ? '（已安全恢复原可用版本）' : '')
-      : failure && failure.kind !== 'unknown'
-        ? '升级失败：' + cliLaunchFailureDescription(failure) + (rolledBack ? '（已安全恢复原可用版本）' : '')
-        : '升级失败：' + (output || result.exitCode) + (rolledBack ? '（已安全恢复原可用版本）' : '');
-    recordDiag({
-      succeeded: false,
-      failureStage: result.timedOut ? 'upgrade_timeout' : 'upgrade_exit_nonzero',
-      rolledBack,
-      errorSummary: message,
-    });
-    throw new ApiError(50001, message);
-  }
-  if (plan.method === 'npm') {
-    const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
-      agentCliEnvironment(process.env));
-    npmRoot = prefix.exitCode === 0
-      ? prefix.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).at(-1) ?? npmRoot
-      : npmRoot;
-    // 官方 @anthropic-ai/claude-code：在严格核验包来源与脚本边界后，仅执行其 install.cjs 完成原生二进制就位。
-    if (npmRoot && info.packageName && officialPostinstallPackages.has(info.packageName)) {
-      const modulesBase = process.platform === 'win32' ? join(npmRoot, 'node_modules') : join(npmRoot, 'lib', 'node_modules');
-      const pkgDir = join(modulesBase, ...info.packageName.split('/'));
-      const postinstall = await runOfficialClaudePostinstall(pkgDir, signal);
-      postinstallRan = postinstall.ran;
-      if (postinstall.reason) {
-        const rolledBack = restoreNpmBackup(backup);
-        cleanupNpmBackup(backup);
-        const message = '升级后 Claude Code 原生二进制准备失败：' + postinstall.reason +
-          (rolledBack ? '（已安全恢复原可用版本）' : '');
-        recordDiag({
-          succeeded: false,
-          failureStage: 'postinstall',
-          postinstallRan,
-          rolledBack,
-          errorSummary: message,
-        });
-        throw new ApiError(50001, message);
+
+    // 清理历史启动失败缓存，避免刚修复的入口被旧失败记录拦截。
+    forgetCliLaunchFailure(h.executablePath);
+    failureStage = 'reprobe';
+    let harness: HarnessInfo;
+    try {
+      harness = await reprobe();
+    } catch (error) {
+      if (signal.aborted) {
+        failureStage = 'cancelled';
+        throw error;
       }
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new ApiError(50001, '升级命令已完成，但升级后启动检查失败：' + detail);
     }
-  }
-  // 清理历史启动失败缓存，避免刚修复的入口被旧失败记录拦截。
-  forgetCliLaunchFailure(h.executablePath);
-  let harness: HarnessInfo;
-  try {
-    harness = await reprobe();
-  } catch (error) {
-    signal.throwIfAborted();
-    const rolledBack = restoreNpmBackup(backup);
+
+    const sameChannel = Boolean(harness.executablePath) &&
+      sameUpgradeChannel(h.executablePath, harness.executablePath!, plan, info.packageName, npmRoot);
+    const healthyFallback = harness.available && Boolean(harness.executablePath) &&
+      !sameChannel && harness.executablePath !== h.executablePath;
+    const fallbackNote = healthyFallback
+      ? `原渠道升级未生效，但另一入口仍可用：${harness.executablePath}` +
+        (harness.version ? `（${harness.version}）` : '')
+      : '';
+
+    if (harness.available !== false && !sameChannel) {
+      failureStage = 'channel_mismatch';
+      throw new ApiError(50001, fallbackNote || '升级后运行了另一份安装入口，无法确认原渠道升级成功');
+    }
+
+    failureStage = 'binary_verify';
+    const verifyTarget = harness.executablePath || h.executablePath;
+    const binaryCheck = verifyExecutableBinary(verifyTarget, { packageName: info.packageName });
+    if (!binaryCheck.valid) {
+      throw new ApiError(50001, '升级后二进制校验失败：' + (binaryCheck.reason || '可执行文件格式无效'));
+    }
+
+    if (harness.available === false) {
+      failureStage = 'availability_verify';
+      throw new ApiError(50001, '升级后启动检查失败（原渠道）：' +
+        (harness.reason || '升级后的入口无法启动') +
+        (healthyFallback ? `。${fallbackNote}` : ''));
+    }
+
+    const version = cliVersion(harness.version);
+    if (!version || (info.latestVersion && compareVersions(version, info.latestVersion) < 0)) {
+      failureStage = 'version_verify';
+      throw new ApiError(50001,
+        (info.latestVersion ? '升级后原渠道仍未检测到目标版本 ' + info.latestVersion : '修复后仍无法读取有效版本') +
+        (harness.version ? '（实际启动版本 ' + harness.version + '）' : '') +
+        '，入口为 ' + (harness.executablePath || h.executablePath) +
+        (healthyFallback ? `；${fallbackNote}` : ''));
+    }
+
     cleanupNpmBackup(backup);
-    const detail = error instanceof Error ? error.message : String(error);
-    const message = '升级命令已完成，但升级后启动检查失败：' + detail + (rolledBack ? '（已安全恢复原可用版本）' : '');
-    recordDiag({ succeeded: false, failureStage: 'reprobe', postinstallRan, rolledBack, errorSummary: message });
-    throw new ApiError(50001, message);
-  }
-  const sameChannel = Boolean(harness.executablePath) &&
-    sameUpgradeChannel(h.executablePath, harness.executablePath!, plan, info.packageName, npmRoot);
-  const healthyFallback = harness.available && Boolean(harness.executablePath) &&
-    !sameChannel && harness.executablePath !== h.executablePath;
-  const fallbackNote = healthyFallback
-    ? `原渠道升级未生效，但另一入口仍可用：${harness.executablePath}` +
-      (harness.version ? `（${harness.version}）` : '')
-    : '';
-  // 当升级后实际命中了不同渠道入口时，优先给出“原渠道升级未生效”说明；
-  // 只有确认仍处于同一渠道或原渠道可用性核验需要时，才对原渠道产物执行硬二进制校验。
-  if (harness.available !== false && !sameChannel) {
-    const rolledBack = restoreNpmBackup(backup);
-    cleanupNpmBackup(backup);
-    const message = (fallbackNote || '升级后运行了另一份安装入口，无法确认原渠道升级成功') +
-      (rolledBack ? '（已安全恢复原可用版本）' : '');
     recordDiag({
-      succeeded: false,
-      failureStage: 'channel_mismatch',
-      postinstallRan,
-      rolledBack,
-      errorSummary: message,
-    });
-    throw new ApiError(50001, message);
-  }
-  // 硬校验升级后的二进制格式、占位文本与平台架构（杜绝 1078 字节占位文件/ENOEXEC 被误判成功）。
-  const verifyTarget = harness.executablePath || h.executablePath;
-  const binaryCheck = verifyExecutableBinary(verifyTarget, { packageName: info.packageName });
-  if (!binaryCheck.valid) {
-    const rolledBack = restoreNpmBackup(backup);
-    cleanupNpmBackup(backup);
-    const message = '升级后二进制校验失败：' + (binaryCheck.reason || '可执行文件格式无效') +
-      (rolledBack ? '（已安全恢复原可用版本）' : '');
-    recordDiag({
-      succeeded: false,
-      failureStage: 'binary_verify',
-      binaryValid: false,
-      binaryFormat: binaryCheck.format,
-      postinstallRan,
-      rolledBack,
-      errorSummary: message,
-    });
-    throw new ApiError(50001, message);
-  }
-  if (harness.available === false) {
-    const rolledBack = restoreNpmBackup(backup);
-    cleanupNpmBackup(backup);
-    const message = '升级后启动检查失败（原渠道）：' +
-      (harness.reason || '升级后的入口无法启动') +
-      (healthyFallback ? `。${fallbackNote}` : '') +
-      (rolledBack ? '（已安全恢复原可用版本）' : '');
-    recordDiag({
-      succeeded: false,
-      failureStage: 'availability_verify',
-      binaryValid: binaryCheck.valid,
-      binaryFormat: binaryCheck.format,
-      postinstallRan,
-      rolledBack,
-      errorSummary: message,
-    });
-    throw new ApiError(50001, message);
-  }
-  const version = cliVersion(harness.version);
-  if (!version || compareVersions(version, info.latestVersion) < 0) {
-    const rolledBack = restoreNpmBackup(backup);
-    cleanupNpmBackup(backup);
-    const message = '升级后原渠道仍未检测到目标版本 ' + info.latestVersion +
-      (harness.version ? '（实际启动版本 ' + harness.version + '）' : '') +
-      '，入口为 ' + (harness.executablePath || h.executablePath) +
-      (healthyFallback ? `；${fallbackNote}` : '') +
-      (rolledBack ? '（已安全恢复原可用版本）' : '');
-    recordDiag({
-      succeeded: false,
-      failureStage: 'version_verify',
+      succeeded: true,
       actualVersion: version,
       binaryValid: binaryCheck.valid,
       binaryFormat: binaryCheck.format,
       postinstallRan,
-      rolledBack,
-      errorSummary: message,
+      rolledBack: false,
+      npmPrefix: npmRoot ?? plan.npmPrefix,
     });
-    throw new ApiError(50001, message);
+    const commandLabel = useExplicitPrefix && npmRoot && info.packageName
+      ? formatTargetedNpmCommand(info.packageName, npmRoot)
+      : plan.command;
+    const installed: HarnessInstallResult = {
+      installed: true,
+      command: commandLabel,
+      output,
+      executablePath: harness.executablePath,
+    };
+    return {
+      result: installed,
+      harness,
+      configuredExecutablePath: stableUpgradeExecutablePath(harness, plan),
+    };
+  } catch (error) {
+    // P1-4：无论取消、超时、非零退出还是校验失败，统一执行回滚并复核旧版本可执行性后才清理备份。
+    const rollback = await rollbackAndVerifyBackup(backup, h.executablePath, info.packageName, existingHealthy);
+    const suffix = formatRollbackSuffix(rollback);
+    const baseMessage = error instanceof ApiError
+      ? error.message
+      : error instanceof Error ? error.message : String(error);
+    recordDiag({
+      succeeded: false,
+      failureStage: signal.aborted ? 'cancelled' : failureStage,
+      npmPrefix: npmRoot ?? plan.npmPrefix,
+      postinstallRan,
+      rolledBack: rollback.rolledBack,
+      errorSummary: baseMessage + suffix,
+    });
+    if (signal.aborted) {
+      throw error;
+    }
+    throw new ApiError(error instanceof ApiError ? error.code : 50001, baseMessage + suffix);
   }
-  cleanupNpmBackup(backup);
-  recordDiag({
-    succeeded: true,
-    actualVersion: version,
-    binaryValid: binaryCheck.valid,
-    binaryFormat: binaryCheck.format,
-    postinstallRan,
-    rolledBack: false,
-  });
-  const installed: HarnessInstallResult = { installed: true, command: plan.command, output, executablePath: harness.executablePath };
-  return {
-    result: installed,
-    harness,
-    configuredExecutablePath: stableUpgradeExecutablePath(harness, plan),
-  };
 }

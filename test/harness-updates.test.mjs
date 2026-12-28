@@ -390,30 +390,194 @@ test('inspectHarnessInstallation 精确识别 npmPrefix、WinGet 与安装目录
   }
 });
 
-test('runOfficialClaudePostinstall 校验官方包名与可选依赖，拒绝非官方包与路径穿越', async () => {
-  const { runOfficialClaudePostinstall } = await import('../src/runtime/harnesses/install-channel.ts');
-  const dir = mkdtempSync(join(tmpdir(), 'creaone-postinstall-'));
+test('materializeOfficialClaudeNativeBinary 零脚本校验来源/版本/架构并拒绝占位文本与路径穿越', async () => {
+  const { materializeOfficialClaudeNativeBinary, verifyExecutableBinary } = await import('../src/runtime/harnesses/install-channel.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-materialize-'));
   try {
-    // 非官方包拒绝执行
+    // 1. 非官方包拒绝
     const fakePkg = join(dir, 'fake');
-    mkdirSync(fakePkg, { recursive: true });
-    writeFileSync(join(fakePkg, 'package.json'), JSON.stringify({ name: 'evil-pkg' }));
-    writeFileSync(join(fakePkg, 'install.cjs'), 'process.exit(0);');
-    const fakeRes = await runOfficialClaudePostinstall(fakePkg, AbortSignal.timeout(5000));
-    assert.equal(fakeRes.ran, false);
+    mkdirSync(join(fakePkg, 'bin'), { recursive: true });
+    writeFileSync(join(fakePkg, 'package.json'), JSON.stringify({ name: 'evil-pkg', version: '2.1.358' }));
+    const fakeRes = materializeOfficialClaudeNativeBinary(fakePkg);
+    assert.equal(fakeRes.materialized, false);
     assert.match(fakeRes.reason, /包名来源不匹配/u);
 
-    // 缺少平台可选依赖时拒绝执行
+    // 2. 缺少平台可选依赖声明拒绝
     const realPkg = join(dir, 'claude-code');
-    mkdirSync(realPkg, { recursive: true });
-    writeFileSync(join(realPkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code' }));
-    writeFileSync(join(realPkg, 'install.cjs'), 'process.exit(0);');
-    const missingOpt = await runOfficialClaudePostinstall(realPkg, AbortSignal.timeout(5000));
-    assert.equal(missingOpt.ran, false);
-    assert.match(missingOpt.reason, /可选依赖/u);
+    mkdirSync(join(realPkg, 'bin'), { recursive: true });
+    writeFileSync(join(realPkg, 'bin', 'claude.exe'), 'echo "Error: claude native binary not installed."\n');
+    writeFileSync(join(realPkg, 'package.json'), JSON.stringify({
+      name: '@anthropic-ai/claude-code',
+      version: '2.1.358',
+      optionalDependencies: {},
+    }));
+    const missingDecl = materializeOfficialClaudeNativeBinary(realPkg, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(missingDecl.materialized, false);
+    assert.match(missingDecl.reason, /可选依赖声明/u);
+
+    // 3. 平台包版本不匹配拒绝
+    const optPkg = join(realPkg, 'node_modules', '@anthropic-ai', 'claude-code-darwin-arm64');
+    mkdirSync(optPkg, { recursive: true });
+    writeFileSync(join(realPkg, 'package.json'), JSON.stringify({
+      name: '@anthropic-ai/claude-code',
+      version: '2.1.358',
+      optionalDependencies: { '@anthropic-ai/claude-code-darwin-arm64': '2.1.358' },
+    }));
+    writeFileSync(join(optPkg, 'package.json'), JSON.stringify({
+      name: '@anthropic-ai/claude-code-darwin-arm64',
+      version: '2.1.357',
+      os: ['darwin'],
+      cpu: ['arm64'],
+    }));
+    const machArm64 = Buffer.alloc(32);
+    machArm64.writeUInt32LE(0xfeedfacf, 0);
+    machArm64.writeUInt32LE(0x0100000c, 4);
+    writeFileSync(join(optPkg, 'claude'), machArm64, { mode: 0o755 });
+    const verMismatch = materializeOfficialClaudeNativeBinary(realPkg, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(verMismatch.materialized, false);
+    assert.match(verMismatch.reason, /不匹配/u);
+
+    // 4. 源二进制是占位文本拒绝
+    writeFileSync(join(optPkg, 'package.json'), JSON.stringify({
+      name: '@anthropic-ai/claude-code-darwin-arm64',
+      version: '2.1.358',
+      os: ['darwin'],
+      cpu: ['arm64'],
+    }));
+    writeFileSync(join(optPkg, 'claude'), 'echo "Error: claude native binary not installed."\n');
+    const stubSource = materializeOfficialClaudeNativeBinary(realPkg, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(stubSource.materialized, false);
+    assert.match(stubSource.reason, /未通过/u);
+
+    // 5. 合法官方平台包原生二进制原子物化成功（不执行任何包脚本）
+    writeFileSync(join(optPkg, 'claude'), machArm64, { mode: 0o755 });
+    const ok = materializeOfficialClaudeNativeBinary(realPkg, {
+      platform: 'darwin', arch: 'arm64', expectedVersion: '2.1.358',
+    });
+    assert.equal(ok.materialized, true);
+    assert.equal(verifyExecutableBinary(join(realPkg, 'bin', 'claude.exe'), { platform: 'darwin', arch: 'arm64' }).valid, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('P1-4 升级取消仍回滚验证旧版后才清理备份；P1-5 Qoder 严格保留 --ignore-scripts', { skip: process.platform === 'win32' }, async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-cancel-rollback-')));
+  const key = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH');
+  const old = process.env[key];
+  t.after(() => { process.env[key] = old; rmSync(dir, { recursive: true, force: true }); });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '2.0.0' }));
+  const pkgDir = join(dir, 'lib/node_modules/@qoder-ai/qodercli');
+  mkdirSync(join(pkgDir, 'bin'), { recursive: true });
+  const binPath = join(pkgDir, 'bin/qoder');
+  writeFileSync(binPath, '#!/bin/sh\necho "qoder 1.0.0"\n', { mode: 0o755 });
+  const argsFile = join(dir, 'npm-args.txt');
+  process.env[key] = dir;
+  const controller = new AbortController();
+  const npm = join(dir, 'npm');
+  const startedFile = join(dir, 'npm-started.txt');
+  writeFileSync(npm, `#!/bin/sh
+if [ "$1" = prefix ]; then echo "${dir}"; exit 0; fi
+echo "$*" > "${argsFile}"
+echo "corrupted" > "${binPath}"
+echo "started" > "${startedFile}"
+sleep 5
+exit 0
+`, { mode: 0o755 });
+  const diags = [];
+  const harness = { id: 'qoder', executablePath: binPath, version: '1.0.0' };
+  const upgrading = upgradeHarness(harness, controller.signal, async () => ({ ...harness, version: '2.0.0', available: true }), {
+    onDiagnostic: record => diags.push(record),
+  });
+  const { existsSync, readFileSync } = await import('node:fs');
+  for (let i = 0; i < 100 && !existsSync(startedFile); i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(startedFile), true);
+  controller.abort(new Error('用户取消升级'));
+  await assert.rejects(upgrading);
+  // P1-5：Qoder 仍严格带 --ignore-scripts
+  assert.match(readFileSync(argsFile, 'utf8'), /--ignore-scripts/u);
+  // P1-4：取消后旧可用版本已被回滚恢复
+  assert.match(readFileSync(binPath, 'utf8'), /qoder 1\.0\.0/u);
+  assert.equal(diags.at(-1)?.failureStage, 'cancelled');
+  assert.equal(diags.at(-1)?.rolledBack, true);
+
+  // P1-4 补测：备份失败（目录不可写/无包目录）时绝不执行破坏性更新
+  const { dirname } = await import('node:path');
+  const noBackupDir = join(dir, 'no-backup-prefix');
+  const noBackupBin = join(noBackupDir, 'lib/node_modules/@openai/codex/bin/codex.js');
+  mkdirSync(dirname(noBackupBin), { recursive: true });
+  writeFileSync(noBackupBin, '#!/bin/sh\necho "codex 1.0.0"\n', { mode: 0o755 });
+  const { chmodSync } = await import('node:fs');
+  chmodSync(noBackupDir, 0o555);
+  try {
+    await assert.rejects(
+      upgradeHarness(
+        { id: 'codex', executablePath: noBackupBin, version: '1.0.0' },
+        AbortSignal.timeout(5_000),
+        async () => ({ id: 'codex', executablePath: noBackupBin, version: '2.0.0', available: true }),
+      ),
+      /安装位置不一致|备份/u,
+    );
+  } finally {
+    chmodSync(noBackupDir, 0o755);
+  }
+  assert.equal(existsSync(noBackupBin), true);
+});
+
+test('P2 多 npm prefix 定向 --prefix 更新当前实例，且损坏占位文件暴露一键修复入口', { skip: process.platform === 'win32' }, async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-multi-prefix-')));
+  const key = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH');
+  const old = process.env[key];
+  t.after(() => { process.env[key] = old; rmSync(dir, { recursive: true, force: true }); });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '2.0.0' }));
+
+  const prefixA = join(dir, 'prefixA');
+  const prefixB = join(dir, 'prefixB');
+  const binA = join(prefixA, 'lib/node_modules/@openai/codex/bin/codex.js');
+  const binB = join(prefixB, 'lib/node_modules/@openai/codex/bin/codex.js');
+  mkdirSync(join(prefixA, 'lib/node_modules/@openai/codex/bin'), { recursive: true });
+  mkdirSync(join(prefixB, 'lib/node_modules/@openai/codex/bin'), { recursive: true });
+  writeFileSync(binA, '#!/bin/sh\necho "codex 1.0.0"\n', { mode: 0o755 });
+  writeFileSync(binB, '#!/bin/sh\necho "codex 9.9.9"\n', { mode: 0o755 });
+
+  const argsFile = join(dir, 'npm-args.txt');
+  process.env[key] = dir;
+  const npm = join(dir, 'npm');
+  // npm prefix -g 指向 prefixB，但实际运行实例位于 prefixA
+  writeFileSync(npm, `#!/bin/sh
+if [ "$1" = prefix ]; then echo "${prefixB}"; exit 0; fi
+echo "$*" > "${argsFile}"
+echo '#!/bin/sh' > "${binA}"
+echo 'echo "codex 2.0.0"' >> "${binA}"
+chmod +x "${binA}"
+exit 0
+`, { mode: 0o755 });
+
+  const upgraded = await upgradeHarness(
+    { id: 'codex', executablePath: binA, version: '1.0.0' },
+    AbortSignal.timeout(10_000),
+    async () => ({ id: 'codex', executablePath: binA, version: '2.0.0', available: true }),
+  );
+  assert.equal(upgraded.harness.version, '2.0.0');
+  const { readFileSync } = await import('node:fs');
+  assert.match(readFileSync(argsFile, 'utf8'), new RegExp(`--prefix ${prefixA}`, 'u'));
+  assert.match(readFileSync(argsFile, 'utf8'), /--ignore-scripts/u);
+  // prefixB 绝未被修改
+  assert.match(readFileSync(binB, 'utf8'), /codex 9\.9\.9/u);
+
+  // 损坏的占位 Claude Code（version: null）在 checkHarnessUpdates 中暴露 repairRequired 一键修复入口
+  const brokenClaude = join(prefixA, 'lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe');
+  mkdirSync(join(prefixA, 'lib/node_modules/@anthropic-ai/claude-code/bin'), { recursive: true });
+  writeFileSync(brokenClaude, 'echo "Error: claude native binary not installed." >&2\nexit 126\n', { mode: 0o755 });
+  const [repairInfo] = await checkHarnessUpdates(
+    [{ id: 'claude-code', name: 'Claude Code', executablePath: brokenClaude, version: null, available: false }],
+    AbortSignal.timeout(10_000),
+  );
+  assert.equal(repairInfo.repairRequired, true);
+  assert.equal(repairInfo.canUpgrade, true);
+  assert.match(repairInfo.upgradeCommand ?? '', new RegExp(`--prefix "${prefixA}"`, 'u'));
 });
 
 test('upgradeHarness 校验失败时自动回滚恢复原可用 npm 版本且记录诊断', { skip: process.platform === 'win32' }, async t => {

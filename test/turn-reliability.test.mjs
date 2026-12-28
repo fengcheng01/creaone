@@ -14,6 +14,7 @@ test('evaluateTurnSettlement 正确裁决空终态、结果未知、工具型任
   // 1. 空 success + num_turns=0 => 确认零执行，标 failed，允许一次自动重试
   const zero = evaluateTurnSettlement({
     hasUserTask: true,
+    dispatched: true,
     cancelled: false,
     delivered: false,
     effectiveTextLength: 0,
@@ -28,6 +29,43 @@ test('evaluateTurnSettlement 正确裁决空终态、结果未知、工具型任
   assert.equal(zero.errorCategory, 'empty_result');
   assert.equal(zero.confirmedZeroExecution, true);
   assert.equal(zero.canAutoRetry, true);
+
+  // 1b. P1-1：请求已派发、连接中断且未收到开始确认 => 绝不判定零执行，禁止自动重试
+  const dispatchedDrop = evaluateTurnSettlement({
+    hasUserTask: true,
+    dispatched: true,
+    cancelled: false,
+    delivered: false,
+    effectiveTextLength: 0,
+    effectiveReasoningLength: 0,
+    toolCallCount: 0,
+    toolResultCount: 0,
+    sideEffectToolCount: 0,
+    activeBackgroundTaskCount: 0,
+    adapterError: new ApiError(50001, 'socket hang up'),
+  });
+  assert.equal(dispatchedDrop.lifecycle, 'outcome_unknown');
+  assert.equal(dispatchedDrop.confirmedZeroExecution, false);
+  assert.equal(dispatchedDrop.canAutoRetry, false);
+  assert.equal(dispatchedDrop.recoveryMode, 'resume_or_inspect');
+
+  // 1c. 明确尚未派发时遇到网络错误 => 确认零执行，允许一次自动重试
+  const preDispatchErr = evaluateTurnSettlement({
+    hasUserTask: true,
+    dispatched: false,
+    cancelled: false,
+    delivered: false,
+    effectiveTextLength: 0,
+    effectiveReasoningLength: 0,
+    toolCallCount: 0,
+    toolResultCount: 0,
+    sideEffectToolCount: 0,
+    activeBackgroundTaskCount: 0,
+    adapterError: new ApiError(50001, 'ECONNREFUSED fetch failed'),
+  });
+  assert.equal(preDispatchErr.lifecycle, 'failed');
+  assert.equal(preDispatchErr.confirmedZeroExecution, true);
+  assert.equal(preDispatchErr.canAutoRetry, true);
 
   // 2. 已确认开始（如收到 message_start/思考）但终态零正文零工具 => 结果未知，禁止自动重试
   const startedEmpty = evaluateTurnSettlement({
@@ -44,6 +82,77 @@ test('evaluateTurnSettlement 正确裁决空终态、结果未知、工具型任
   assert.equal(startedEmpty.lifecycle, 'outcome_unknown');
   assert.equal(startedEmpty.recoveryMode, 'resume_or_inspect');
   assert.equal(startedEmpty.canAutoRetry, false);
+
+  // 2b. P1-2：两个工具调用只返回一个结果，即便已有前言正文也不能判 completed
+  const partialToolsWithIntro = evaluateTurnSettlement({
+    hasUserTask: true,
+    dispatched: true,
+    cancelled: false,
+    delivered: true,
+    effectiveTextLength: 10,
+    effectiveReasoningLength: 0,
+    toolCallCount: 2,
+    toolResultCount: 1,
+    sideEffectToolCount: 1,
+    unsettledToolCallIds: ['call-2'],
+    hasFinalTextAfterLastTool: false,
+    activeBackgroundTaskCount: 0,
+  });
+  assert.equal(partialToolsWithIntro.lifecycle, 'outcome_unknown');
+  assert.equal(partialToolsWithIntro.canAutoRetry, false);
+  assert.equal(partialToolsWithIntro.recoveryMode, 'resume_or_inspect');
+
+  // 2c. P1-2：工具失败或取消且无后续说明 => 不得判 completed
+  const failedToolNoReply = evaluateTurnSettlement({
+    hasUserTask: true,
+    dispatched: true,
+    cancelled: false,
+    delivered: true,
+    effectiveTextLength: 6,
+    effectiveReasoningLength: 0,
+    toolCallCount: 1,
+    toolResultCount: 1,
+    sideEffectToolCount: 1,
+    failedToolCallIds: ['call-1'],
+    hasFinalTextAfterLastTool: false,
+    activeBackgroundTaskCount: 0,
+  });
+  assert.equal(failedToolNoReply.lifecycle, 'failed');
+  assert.equal(failedToolNoReply.canAutoRetry, false);
+
+  const cancelledToolNoReply = evaluateTurnSettlement({
+    hasUserTask: true,
+    dispatched: true,
+    cancelled: false,
+    delivered: true,
+    effectiveTextLength: 6,
+    effectiveReasoningLength: 0,
+    toolCallCount: 1,
+    toolResultCount: 1,
+    sideEffectToolCount: 1,
+    cancelledToolCallIds: ['call-1'],
+    hasFinalTextAfterLastTool: false,
+    activeBackgroundTaskCount: 0,
+  });
+  assert.equal(cancelledToolNoReply.lifecycle, 'failed');
+  assert.equal(cancelledToolNoReply.canAutoRetry, false);
+
+  // 工具失败后模型给出了后续最终说明 => 合法 completed
+  const failedToolWithResolution = evaluateTurnSettlement({
+    hasUserTask: true,
+    dispatched: true,
+    cancelled: false,
+    delivered: true,
+    effectiveTextLength: 20,
+    effectiveReasoningLength: 0,
+    toolCallCount: 1,
+    toolResultCount: 1,
+    sideEffectToolCount: 1,
+    failedToolCallIds: ['call-1'],
+    hasFinalTextAfterLastTool: true,
+    activeBackgroundTaskCount: 0,
+  });
+  assert.equal(failedToolWithResolution.lifecycle, 'completed');
 
   // 3. 合法纯工具型任务（有调用且有结果）=> completed
   const toolOnly = evaluateTurnSettlement({
@@ -255,10 +364,13 @@ test('SessionRouter 端到端：空 success 有限自动重试 1 次、副作用
       if (mode === 'retry-then-ok') {
         if (calls === 1) {
           callbacks.reportOutcome?.({
-            confirmedStarted: false, numTurns: 0, subtype: 'success', isError: false, effectiveTextLength: 0,
+            confirmedStarted: false, engineConfirmedZeroExecution: true, numTurns: 0, subtype: 'success', isError: false, effectiveTextLength: 0,
           });
+          // 模拟第 1 次 attempt 的迟到事件：必须在退出时被 attempt 隔离闸门丢弃，绝不污染第 2 次 attempt
+          setTimeout(() => callbacks.emit('text_delta', { delta: '旧attempt迟到文本' }), 5);
           return;
         }
+        await new Promise(resolve => setTimeout(resolve, 25));
         callbacks.delivered?.();
         callbacks.bind('s-ok');
         callbacks.emit('text_delta', { delta: '重试后成功回复' });
@@ -267,6 +379,9 @@ test('SessionRouter 端到端：空 success 有限自动重试 1 次、副作用
           confirmedStarted: true, numTurns: 1, subtype: 'success', isError: false, effectiveTextLength: 7,
         });
         return;
+      }
+      if (mode === 'dispatched-drop-no-confirm') {
+        throw new ApiError(50001, 'socket hang up');
       }
       if (mode === 'always-empty') {
         callbacks.reportOutcome?.({
@@ -324,6 +439,7 @@ test('SessionRouter 端到端：空 success 有限自动重试 1 次、副作用
   assert.equal(h1.filter(e => e.type === 'user_message').length, 1);
   const assistantMsg = h1.find(e => e.type === 'assistant_message');
   assert.equal(assistantMsg.payload.content, '重试后成功回复');
+  assert.doesNotMatch(assistantMsg.payload.content, /旧attempt迟到文本|迟到垃圾文本/u);
 
   // 2. 连续 2 次均空 num_turns=0 => 最多重试 1 次，最终落库 turn_error，compact 历史/活动/任务历史均保持失败
   mode = 'always-empty'; calls = 0;
@@ -378,6 +494,16 @@ test('SessionRouter 端到端：空 success 有限自动重试 1 次、副作用
   assert.equal(w5.terminal.type, 'turn_error');
   assert.equal(w5.terminal.payload.errorCategory, 'auth');
   assert.equal(w5.terminal.payload.recoveryMode, 'fix_config');
+
+  // 5b. P1-1：已派发且未收到开始确认即断流 => 严格只调用 1 次（禁止自动重放），标记 outcome_unknown
+  mode = 'dispatched-drop-no-confirm'; calls = 0;
+  const s5b = (await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID })).data;
+  const r5b = await api(`/sessions/${s5b.id}/messages`, 'POST', { content: '派发后断流无确认', harnessId: 'claude-code' });
+  const w5b = await waitTerminal(s5b.id, r5b.data.turnId);
+  assert.equal(calls, 1);
+  assert.equal(w5b.terminal.type, 'turn_error');
+  assert.equal(w5b.terminal.payload.outcomeStatus, 'outcome_unknown');
+  assert.equal(w5b.terminal.payload.confirmedZeroExecution, false);
 
   // 6. 验证脱敏诊断报告查询与导出端点
   const diagRes = await api('/app/diagnostics/runtime');

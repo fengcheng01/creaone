@@ -829,7 +829,9 @@ export const HarnessesTab: React.FC = () => {
                     <span className="harness-list-title">
                       <strong>{item.name}</strong>
                       {current && <span className="source-tag local">当前会话</span>}
-                      {update?.hasUpdate && <span className="harness-update-mark">可更新</span>}
+                      {update?.hasUpdate && (
+                        <span className="harness-update-mark">{update.repairRequired ? "需修复" : "可更新"}</span>
+                      )}
                     </span>
                     <span className="harness-list-meta">
                       <code>{item.id === "creaone-native" ? "内置" : item.version ? `v${item.version.replace(/^v/iu, "")}` : item.executablePath ? "版本未知" : "未检测到"}</code>
@@ -895,7 +897,9 @@ export const HarnessesTab: React.FC = () => {
                       disabled={checkingUpdates || installingId !== null || probingHarnessId === selectedHarness.id || deletingId === selectedHarness.id || savingId === selectedHarness.id}
                       onClick={() => void handleInstall(selectedHarness.id, true)}
                     >
-                      {installingId === selectedHarness.id ? "升级中…" : "一键升级"}
+                      {installingId === selectedHarness.id
+                        ? (selectedUpdate.repairRequired ? "修复中…" : "升级中…")
+                        : (selectedUpdate.repairRequired ? "一键修复" : "一键升级")}
                     </button>
                   )}
                   <button

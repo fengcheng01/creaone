@@ -42,6 +42,7 @@ type ActiveTurn = {
   toolCallCount: number;
   toolResultCount: number;
   sideEffectToolCount: number;
+  toolStates: Map<string, { settled: boolean; failed: boolean }>;
   eventCounts: Record<string, number>;
   snapshotFilled: boolean;
   usage?: HarnessUsage;
@@ -484,6 +485,7 @@ class CodexConnection {
       toolCallCount: 0,
       toolResultCount: 0,
       sideEffectToolCount: 0,
+      toolStates: new Map(),
       eventCounts: {},
       snapshotFilled: false,
       pauseTimeout: () => deadline.pause(), resumeTimeout: () => deadline.resume(),
@@ -555,6 +557,12 @@ class CodexConnection {
       const [outcome] = await Promise.all([completed.promise, start]);
       signal.throwIfAborted();
       const outcomeStatus = string(outcome.status) || undefined;
+      const unsettledToolCallIds: string[] = [];
+      const failedToolCallIds: string[] = [];
+      for (const [id, st] of turn.toolStates) {
+        if (!st.settled) unsettledToolCallIds.push(id);
+        else if (st.failed) failedToolCallIds.push(id);
+      }
       callbacks.reportOutcome?.({
         confirmedStarted: true,
         eventCounts: { ...turn.eventCounts },
@@ -563,6 +571,8 @@ class CodexConnection {
         toolCallCount: turn.toolCallCount,
         toolResultCount: turn.toolResultCount,
         sideEffectToolCount: turn.sideEffectToolCount,
+        ...(unsettledToolCallIds.length ? { unsettledToolCallIds } : {}),
+        ...(failedToolCallIds.length ? { failedToolCallIds } : {}),
         stopReason: outcomeStatus,
         isError: outcomeStatus !== 'completed',
         snapshotFilled: turn.snapshotFilled,
@@ -765,6 +775,7 @@ class CodexConnection {
           turn.items.set(callId, item);
           turn.toolCallCount += 1;
           if (isSideEffectToolName(toolName)) turn.sideEffectToolCount += 1;
+          turn.toolStates.set(callId, { settled: false, failed: false });
           callbacks.emit('tool_call', { callId, toolName, args: item, riskLevel: 'L3' });
         }
         if (method === 'item/completed') {
@@ -772,6 +783,7 @@ class CodexConnection {
           const ok = (item.status === 'completed' || item.status === undefined) &&
             (exitCode === undefined || exitCode === 0);
           turn.toolResultCount += 1;
+          turn.toolStates.set(callId, { settled: true, failed: !ok });
           callbacks.emit('tool_result', { callId, toolName, ok, summary: ok ? '工具执行完成' : '工具执行未完成',
             output: codexToolOutput(kind, item), durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0 });
         }

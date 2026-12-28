@@ -941,6 +941,8 @@ export interface HarnessUpgradeInfo {
   channel?: 'npm' | 'brew' | 'winget' | 'native' | 'unknown';
   /** 检测到的多份冲突安装入口（去重后的不同实体）。 */
   conflictPaths?: string[];
+  /** true 表示当前入口因占位文件或损坏二进制无法运行，需按原渠道修复而非普通升级。 */
+  repairRequired?: boolean;
 }
 
 /** Magpie 路由模型条目（接口组 14） */
