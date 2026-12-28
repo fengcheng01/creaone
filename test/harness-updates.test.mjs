@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { cliVersion, zcodeVersion } from '../src/runtime/harnesses/cli-version.ts';
 import {
   HarnessRegistry, probeCli, resolveHarnessExecutableCandidatesAsync,
@@ -367,10 +367,14 @@ test('inspectHarnessInstallation 精确识别 npmPrefix、WinGet 与安装目录
     const p2 = join(dir, 'prefix2');
     mkdirSync(join(p1, 'bin'), { recursive: true });
     mkdirSync(join(p2, 'bin'), { recursive: true });
-    const c1 = join(p1, 'bin', 'claude');
-    const c2 = join(p2, 'bin', 'claude');
-    writeFileSync(c1, '#!/bin/sh\necho 2.1.332\n', { mode: 0o755 });
-    writeFileSync(c2, '#!/bin/sh\necho 2.1.358\n', { mode: 0o755 });
+    const win = process.platform === 'win32';
+    const binFile = win ? 'claude.cmd' : 'claude';
+    const c1 = join(p1, 'bin', binFile);
+    const c2 = join(p2, 'bin', binFile);
+    const shim1 = win ? '@echo off\r\necho 2.1.332\r\n' : '#!/bin/sh\necho 2.1.332\n';
+    const shim2 = win ? '@echo off\r\necho 2.1.358\r\n' : '#!/bin/sh\necho 2.1.358\n';
+    writeFileSync(c1, shim1, { mode: 0o755 });
+    writeFileSync(c2, shim2, { mode: 0o755 });
     const winget = inspectHarnessInstallation(
       { id: 'claude-code', executablePath: 'C:\\Users\\demo\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Anthropic.ClaudeCode\\claude.exe' },
       '@anthropic-ai/claude-code',
@@ -382,7 +386,7 @@ test('inspectHarnessInstallation 精确识别 npmPrefix、WinGet 与安装目录
     const conflict = inspectHarnessInstallation(
       { id: 'claude-code', executablePath: c1, command: 'claude' },
       '@anthropic-ai/claude-code',
-      { platform: 'darwin', env: { PATH: `${join(p1, 'bin')}:${join(p2, 'bin')}` } },
+      { platform: process.platform, env: { PATH: [join(p1, 'bin'), join(p2, 'bin')].join(delimiter) } },
     );
     assert.ok(conflict?.conflictPaths.includes(c2));
   } finally {

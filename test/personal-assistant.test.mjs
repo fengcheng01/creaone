@@ -14,6 +14,11 @@ function makeTempDir() {
   return mkdtempSync(join(tmpdir(), 'creaone-pa-v2-'));
 }
 
+/** 清理临时目录，对 Windows 上句柄刚关闭后的瞬态 EPERM/EBUSY 做有界重试（不替代显式 close）。 */
+function removeTempDir(dir) {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
 function seedWorkspace(store, id, name = id) {
   const now = new Date().toISOString();
   store.run(
@@ -99,7 +104,7 @@ test('老库 V2.1 切库：生成完整私有备份、解除旧外键、保留�
     assert.equal(profile.name, '小一');
     store.close();
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   }
 });
 
@@ -184,7 +189,7 @@ test('P1-1 持久化确认卡：单事务幂等闭环、双击不重复、过期
 
     store.close();
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   }
 });
 
@@ -244,7 +249,7 @@ test('P1-1 条件守望命中原子事务：同事务创建 execution_runs + out
 
     store.close();
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   }
 });
 
@@ -358,7 +363,7 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
 
     store.close();
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   }
 });
 
@@ -405,8 +410,8 @@ test('P1-1 真实守望调度、文件/Git 探针、补偿策略、到期停用�
   t.after(() => {
     ac.abort();
     try { store.close(); } catch { /* 已关闭 */ }
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   let assistant = makeSvc(store);
@@ -538,8 +543,8 @@ test('P1-2 助手交办任务在目标授权项目创建独立执行会话、按
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   const startCalls = [];
@@ -629,8 +634,8 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   const normalSession = store.createSession({ workspaceId: ws.id, title: '普通对话' });
   t.after(() => {
     try { store.close(); } catch { /* 已关闭 */ }
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   let assistant = new PersonalAssistantService({ store, now });
@@ -732,8 +737,8 @@ test('P1-4 授权撤销严格隔离无关普通项目任务，并在派发前实
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   const started = [];
@@ -852,12 +857,14 @@ test('真实 startRuntime 装配 fullTurnRunner：区分 normal/anomaly/不可�
       return true;
     },
   });
+  let db;
   let runtime;
   t.after(async () => {
+    try { db?.close(); } catch { /* 已关闭 */ }
     await runtime?.close();
     await fake.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   runtime = await startRuntime({ host: createKeychain(), home });
@@ -889,8 +896,7 @@ test('真实 startRuntime 装配 fullTurnRunner：区分 normal/anomaly/不可�
     defaultHarnessId: 'creaone-native', defaultModelId: 'primary',
   });
 
-  const db = new DatabaseSync(join(home, 'creaone.sqlite'));
-  t.after(() => { try { db.close(); } catch { /* 已关闭 */ } });
+  db = new DatabaseSync(join(home, 'creaone.sqlite'));
   const waitFor = async (predicate, label, timeoutMs = 15_000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -991,7 +997,7 @@ test('真实 startRuntime 自动记忆整理：定期触发、有界、可暂停
   let runtime;
   t.after(async () => {
     await runtime?.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   });
 
   runtime = await startRuntime({
@@ -1094,10 +1100,10 @@ test('守望并发安全重检（编辑/暂停/删除/截止/撤权）与探针�
   t.after(async () => {
     await new Promise(resolve => httpServer.close(resolve));
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsAuthRoot, { recursive: true, force: true });
-    rmSync(wsUnauthRoot, { recursive: true, force: true });
-    rmSync(outsideDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsAuthRoot);
+    removeTempDir(wsUnauthRoot);
+    removeTempDir(outsideDir);
   });
 
   // 1. 并发安全重检：检查挂起期间分别执行编辑、暂停、删除、过期、撤权 -> 0 误通知、0 覆盖。
@@ -1219,8 +1225,8 @@ test('真实 startRuntime 下普通项目任务独立性、记忆与双态底座
   let runtime;
   t.after(async () => {
     await runtime?.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   runtime = await startRuntime({ host: createKeychain(), home });
@@ -1271,7 +1277,19 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
   const now = () => new Date(fakeNow.getTime());
 
   // 1. 先验证工具推导与规则冲突校验（纯提醒不拉模型、重复提醒不首次即停）。
-  const store = new Store(home);
+  let store;
+  let db;
+  let fake;
+  let runtime;
+  t.after(async () => {
+    try { db?.close(); } catch { /* 已关闭 */ }
+    try { store?.close(); } catch { /* 已关闭 */ }
+    await runtime?.close();
+    await fake?.close();
+    removeTempDir(home);
+    removeTempDir(wsRoot);
+  });
+  store = new Store(home);
   const ws = store.createWorkspace({ name: '提醒项目', kind: 'coding', rootPath: wsRoot });
   const svc = new PersonalAssistantService({
     store, now,
@@ -1342,18 +1360,11 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
   store.close();
 
   // 2. 真实 startRuntime 验证 normal + always 必通知，而 normal + on_anomaly 静默。
-  const fake = await startFakeModel({
+  fake = await startFakeModel({
     respond: async ({ write }) => {
       write({ content: '```json\n{"status":"normal","summary":"今日全部指标正常"}\n```' }, 'stop');
       return true;
     },
-  });
-  let runtime;
-  t.after(async () => {
-    await runtime?.close();
-    await fake.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
   });
   runtime = await startRuntime({ host: createKeychain(), home });
   const api = async (path, method = 'GET', body) => {
@@ -1384,8 +1395,7 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
     stopPolicy: 'manual', checkMode: 'full_turn', notifyPolicy: 'always',
     idempotencyKey: 'ft-normal-always',
   });
-  const db = new DatabaseSync(join(home, 'creaone.sqlite'));
-  t.after(() => { try { db.close(); } catch { /* 已关闭 */ } });
+  db = new DatabaseSync(join(home, 'creaone.sqlite'));
   db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?')
     .run(new Date(Date.now() - 5_000).toISOString(), alwaysCheck.watch.id);
   await runtime.close();
@@ -1418,9 +1428,9 @@ test('A08 完整链路：工具创建草案 → 原话题内确认 → 独立项
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsARoot, { recursive: true, force: true });
-    rmSync(wsBRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsARoot);
+    removeTempDir(wsBRoot);
   });
 
   const started = [];
@@ -1545,8 +1555,8 @@ test('P1 单一权威底座路由：带旧 composer 参数的 A → B → 恢复
     await runtime?.close();
     await fakeA.close();
     await fakeB.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   runtime = await startRuntime({ host: createKeychain(), home });
@@ -1731,7 +1741,7 @@ test('P0-01 含圆桌发言/产物外键、dispatching outbox、active_run_id �
 
   // 样本 A：带真实圆桌发言外键引用、产物、dispatching outbox 与旧任务 active_run_id。
   const homeA = makeTempDir();
-  t.after(() => rmSync(homeA, { recursive: true, force: true }));
+  t.after(() => removeTempDir(homeA));
   const rawA = new DatabaseSync(join(homeA, 'creaone.sqlite'));
   rawA.exec(`
     PRAGMA journal_mode = WAL;
@@ -1790,7 +1800,7 @@ test('P0-01 含圆桌发言/产物外键、dispatching outbox、active_run_id �
 
   // 样本 B：仅剩 bot_memories 残余旧表时仍须触发一致备份与清理。
   const homeB = makeTempDir();
-  t.after(() => rmSync(homeB, { recursive: true, force: true }));
+  t.after(() => removeTempDir(homeB));
   const rawB = new DatabaseSync(join(homeB, 'creaone.sqlite'));
   rawB.exec('CREATE TABLE bot_memories (id TEXT PRIMARY KEY, content TEXT NOT NULL); INSERT INTO bot_memories VALUES (\'m1\', \'old\');');
   rawB.close();
@@ -1801,7 +1811,7 @@ test('P0-01 含圆桌发言/产物外键、dispatching outbox、active_run_id �
 
   // 样本 C：注入 backups 路径为文件（阻止建目录/备份）时必须立即中止切库，原旧表不被修改。
   const homeC = makeTempDir();
-  t.after(() => rmSync(homeC, { recursive: true, force: true }));
+  t.after(() => removeTempDir(homeC));
   const rawC = new DatabaseSync(join(homeC, 'creaone.sqlite'));
   rawC.exec('CREATE TABLE bot_profiles (id TEXT PRIMARY KEY); INSERT INTO bot_profiles VALUES (\'keep-me\');');
   rawC.close();
@@ -1826,9 +1836,11 @@ test('P0-02 助手交办 Git 任务使用独立可写工作树隔离执行（保
 
   const home = makeTempDir();
   const repoDir = makeTempDir();
+  let store;
   t.after(() => {
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    try { store?.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
 
   // 初始化真实 Git 仓库，含初始提交、AGENTS.md 与未提交本地修改。
@@ -1841,8 +1853,7 @@ test('P0-02 助手交办 Git 任务使用独立可写工作树隔离执行（保
   execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
   writeFileSync(join(repoDir, 'app.txt'), 'dirty-local\n');
 
-  const store = new Store(home);
-  t.after(() => store.close());
+  store = new Store(home);
   const ws = store.createWorkspace({ name: '隔离仓库', kind: 'coding', rootPath: repoDir });
   const assistant = new PersonalAssistantService({ store });
   assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
@@ -1924,9 +1935,9 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
     assistantRef?.dispose();
     batchSvcRef?.dispose();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsARoot, { recursive: true, force: true });
-    rmSync(wsBRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsARoot);
+    removeTempDir(wsBRoot);
   });
   const wsA = store.createWorkspace({ name: '项目A', kind: 'coding', rootPath: wsARoot });
   const wsB = store.createWorkspace({ name: '项目B', kind: 'coding', rootPath: wsBRoot });
@@ -2121,7 +2132,7 @@ test('R01：Git 严格探测失败（无效 .git 文件 / 超时）在新建与�
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, badGitDir, timeoutDir, goodGitDir, plainDir]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, badGitDir, timeoutDir, goodGitDir, plainDir]) removeTempDir(d);
   });
 
   // 1. 格式无效的 .git 文件（Git 退出码 128：fatal: invalid gitfile format）
@@ -2226,7 +2237,7 @@ test('R02：守望改绑 B 后撤销 A、删守望、投递期间撤权与重启
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, wsARoot, wsBRoot]) removeTempDir(d);
   });
 
   const liveMessages = [];
@@ -2301,7 +2312,7 @@ test('R03/R04/R05/R07/R10：守望幂等冲突与 activeNow、草案摘要指纹
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, wsARoot, wsBRoot]) removeTempDir(d);
   });
 
   const fixedNow = new Date('2026-12-28T12:00:00.000Z');
@@ -2449,7 +2460,7 @@ test('R06：全局关闭 proactiveEnabled 时 reschedule 不再空转 tickWatche
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   });
   const fixedNow = new Date('2026-12-28T12:00:00.000Z');
   const assistant = new PersonalAssistantService({ store, signal: ac.signal, now: () => fixedNow });
@@ -2486,7 +2497,7 @@ test('R08：createPrivatePreCutoverBackup 唯一随机命名且冲突时绝不�
   const { createPrivatePreCutoverBackup } = await import('../src/storage/database-connection.ts');
 
   const home = makeTempDir();
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => removeTempDir(home));
   const dbPath = join(home, 'creaone.sqlite');
   const db = new DatabaseSync(dbPath);
   db.exec('CREATE TABLE sample(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO sample VALUES (1, \'ok\');');
@@ -2529,8 +2540,8 @@ test('T01：助手待办 autoStart=false 重启后手动启动恢复助手语义
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
 
   writeFileSync(join(repoDir, 'README.md'), 'hello\n');
@@ -2673,7 +2684,7 @@ test('T02：主仓库移动导致 Git 工作树失联时（根目录与子目录
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, base, plainDir]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, base, plainDir]) removeTempDir(d);
   });
 
   mkdirSync(mainRepo, { recursive: true });
@@ -2766,7 +2777,7 @@ test('T03：待确认草案分离界面提示与任务执行正文（仅标题/�
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, wsARoot, wsBRoot]) removeTempDir(d);
   });
 
   const assistant = new PersonalAssistantService({ store, signal: ac.signal });
@@ -2812,7 +2823,7 @@ test('T03：待确认草案分离界面提示与任务执行正文（仅标题/�
 
   // 6. 未授权项目补授权后确认
   const unauthRoot = makeTempDir();
-  t.after(() => rmSync(unauthRoot, { recursive: true, force: true }));
+  t.after(() => removeTempDir(unauthRoot));
   const wsC = store.createWorkspace({ name: 'Gamma', kind: 'coding', rootPath: unauthRoot });
   const d6 = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't03-6' }, { title: '补授权检查', workspaceId: wsC.id });
   assert.match(d6.draft.summary, /未获授权/);
@@ -2836,8 +2847,8 @@ test('T04：异步探测期间撤权/取消（含已绑忙碌会话）不留孤�
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
 
   writeFileSync(join(repoDir, 'a.txt'), 'hi\n');
@@ -2936,8 +2947,8 @@ test('T06：兼容 64880c9 旧版 v1 非空指纹并安全升级为 v2，篡改�
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
   const assistant = new PersonalAssistantService({ store, signal: ac.signal });
   const homeTopic = assistant.ensureHomeTopic();
@@ -3020,8 +3031,8 @@ test('T07：file_mtime / git_head / git_tag 守望建立基线及重启后等价
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
 
   writeFileSync(join(repoDir, 'watch.txt'), 'v1');
@@ -3087,8 +3098,8 @@ test('T08：通知事务提交后广播抛错不得回退 outbox 或重复投递
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   let publishCalls = 0;
@@ -3149,8 +3160,8 @@ test('F01：助手任务转派保留 assistant 来源、隔离工作树与原话
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
 
   writeFileSync(join(repoDir, 'README.md'), 'init\n');
@@ -3264,8 +3275,8 @@ test('F02/F08：回执丢失（已启动/已排队）保留工作树产物与队
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
 
   writeFileSync(join(repoDir, 'README.md'), 'init\n');
@@ -3376,7 +3387,7 @@ test('F03/F04：兼容 e6deadd 无前缀指纹与默认键（零重复建单）�
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, wsARoot, wsBRoot]) removeTempDir(d);
   });
   const assistant = new PersonalAssistantService({ store, signal: ac.signal });
   const tools = new AssistantToolController(() => assistant);
@@ -3457,8 +3468,8 @@ test('F05：复用已有会话时失败/取消回流通知不得夹带上一轮�
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   const active = new Set();
@@ -3529,7 +3540,7 @@ test('F06：守望改绑 B 并编辑后，从 A 原样重放创建请求必须�
   t.after(() => {
     ac.abort();
     store.close();
-    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+    for (const d of [home, wsARoot, wsBRoot]) removeTempDir(d);
   });
   const assistant = new PersonalAssistantService({ store, signal: ac.signal });
   const homeTopic = assistant.ensureHomeTopic();
@@ -3567,8 +3578,8 @@ test('G01：started.ready 后 finishOutbox 写入前异常时保留运行占用�
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
   writeFileSync(join(repoDir, 'a.txt'), 'init\n');
   execFileSync('git', ['-C', repoDir, 'init', '-q']);
@@ -3676,8 +3687,8 @@ test('G02：转派未指定关联会话时清空旧 linkedSessionId 并绑定新
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   const busy = new Set();
@@ -3743,8 +3754,8 @@ test('G03 & G04：已选项目确认的旧卡升级重放不新建待确认卡�
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsARoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsARoot);
   });
 
   const assistant = new PersonalAssistantService({ store, signal: ac.signal });
@@ -3839,8 +3850,8 @@ test('G05：派发前短暂读取 outbox 失败后自动退回 pending 并恢复
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   let startCount = 0;
@@ -3913,8 +3924,8 @@ test('G06：启动前产生被 .gitignore 忽略的产物时保留工作树；�
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(repoDir);
   });
   writeFileSync(join(repoDir, '.gitignore'), '*.ignored\n');
   writeFileSync(join(repoDir, 'a.txt'), 'init\n');
@@ -4001,8 +4012,8 @@ test('G08 & G09：失败通知不夹带无 turnId 的导入历史回答；无话
   t.after(() => {
     ac.abort();
     store.close();
-    rmSync(home, { recursive: true, force: true });
-    rmSync(wsRoot, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(wsRoot);
   });
 
   const active = new Set();

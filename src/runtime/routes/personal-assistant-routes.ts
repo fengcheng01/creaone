@@ -49,8 +49,8 @@ export async function handlePersonalAssistantRoutes(ctx: PersonalAssistantRouteC
   // 当日预算与频率统计：GET /api/assistant/usage
   if (id === 'usage' && count === 2 && method === 'GET') {
     const rawDay = url.searchParams.get('day');
-    const date = rawDay ? new Date(`${rawDay}T12:00:00Z`) : new Date();
-    if (!Number.isFinite(date.getTime())) throw badRequest();
+    const date = rawDay ? new Date(`${rawDay}T12:00:00Z`) : undefined;
+    if (date && !Number.isFinite(date.getTime())) throw badRequest();
     send(res, assistant.getUsage(date));
     return true;
   }
