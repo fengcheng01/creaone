@@ -8,6 +8,7 @@ import {
   formatVisionModelOption, formatVisionStatusText, macOsUpgradePermissionHint,
   permissionText, summarizeComputerUseTurn, visionModelLabel,
 } from "../src/utils/computerUse.ts";
+import { buildDesktopStatusPillModel, isSameDesktopPublicState } from "../src/utils/desktopStatusPill.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const host = { available: true, helperVersion: "0.1.0", protocolVersion: 1, arch: "arm64", running: false,
@@ -304,4 +305,107 @@ test("独立权限行模型：区分检测中、失败、需重启与未检测�
   assert.match(macOsUpgradePermissionHint("darwin", { accessibility: false, screenRecording: null, inputObservation: null }), /覆盖升级/u);
   assert.equal(macOsUpgradePermissionHint("win32", { accessibility: false, screenRecording: false, inputObservation: false }), null);
   assert.match(formatVisionStatusText(base), /普通语义操作可直接正常使用/u);
+});
+
+test("紧凑桌面状态胶囊与等值比较：优先级清晰、状态未变不重渲染、浮层不占空间且无模糊滤镜", () => {
+  const sampleBinding = {
+    windowBindingId: "wb-1",
+    appName: "Microsoft Edge",
+    title: "非常长的财务季度汇总动态报表窗口标题用于验证省略显示效果",
+    appId: "msedge.exe",
+    mode: "background",
+    capabilities: ["read", "act"],
+    grantedAt: "2026-12-28T02:00:00.000Z",
+    expiresAt: "2026-12-28T02:30:00.000Z",
+    grantScope: "session",
+    taskScope: { summary: "核对表格", allowedActions: ["read", "navigate"] },
+  };
+  const stateA = {
+    sessionId: "s-1",
+    supported: true,
+    enabled: true,
+    stage: "m3",
+    binding: sampleBinding,
+    leaseBusy: false,
+    handoffRequired: false,
+    handoffReason: null,
+    actionPhase: "idle",
+    blockingReason: null,
+    missingPermission: null,
+    driverGeneration: 1,
+    error: null,
+    platform: "win32",
+    permissions: { accessibility: true, screenRecording: false, inputObservation: false },
+  };
+  const stateB = {
+    ...stateA,
+    binding: { ...sampleBinding, capabilities: ["read", "act"], taskScope: { summary: "核对表格", allowedActions: ["read", "navigate"] } },
+    permissions: { ...stateA.permissions },
+  };
+  assert.equal(isSameDesktopPublicState(stateA, stateB), true);
+  assert.equal(isSameDesktopPublicState(stateA, { ...stateB, actionPhase: "dispatching" }), false);
+  assert.equal(isSameDesktopPublicState(stateA, { ...stateB, binding: { ...sampleBinding, title: "另一个标题" } }), false);
+  assert.equal(isSameDesktopPublicState(stateA, { ...stateB, permissions: { ...stateA.permissions, accessibility: false } }), false);
+
+  const hidden = buildDesktopStatusPillModel({
+    desktopState: { ...stateA, binding: null },
+    missingDesktopPermission: null,
+    readyPermissionKey: null,
+    loadingSessionData: false,
+  });
+  assert.equal(hidden.visible, false);
+
+  const active = buildDesktopStatusPillModel({
+    desktopState: stateA,
+    missingDesktopPermission: null,
+    readyPermissionKey: null,
+    loadingSessionData: false,
+  });
+  assert.equal(active.visible, true);
+  assert.equal(active.tone, "active");
+  assert.equal(active.badge, "已授权");
+  assert.equal(active.running, false);
+
+  const running = buildDesktopStatusPillModel({
+    desktopState: { ...stateA, actionPhase: "reading" },
+    missingDesktopPermission: null,
+    readyPermissionKey: null,
+    loadingSessionData: false,
+  });
+  assert.equal(running.tone, "running");
+  assert.equal(running.badge, "读取中");
+  assert.equal(running.running, true);
+
+  const missingPerm = buildDesktopStatusPillModel({
+    desktopState: stateA,
+    missingDesktopPermission: "accessibility",
+    readyPermissionKey: null,
+    loadingSessionData: false,
+  });
+  assert.equal(missingPerm.tone, "warn");
+  assert.equal(missingPerm.badge, "待授权");
+
+  const handoff = buildDesktopStatusPillModel({
+    desktopState: { ...stateA, handoffRequired: true },
+    missingDesktopPermission: "accessibility",
+    readyPermissionKey: "accessibility",
+    loadingSessionData: false,
+  });
+  assert.equal(handoff.tone, "warn");
+  assert.equal(handoff.badge, "需接管");
+
+  const stage = read("../src/components/ChatStage.tsx");
+  const css = read("../src/styles/app.css");
+  const historyCss = read("../src/styles/history.css");
+  assert.match(stage, /className="composer-tools-row"[\s\S]*desktop-grant-bar/u);
+  assert.match(stage, /createPortal\([\s\S]*desktop-status-popover/u);
+  assert.match(css, /\.desktop-grant-bar\s*\{[^}]*height:\s*28px;[^}]*max-width:\s*min\(240px,\s*100%\);/u);
+  assert.match(css, /\.desktop-grant-target\s*\{[^}]*text-overflow:\s*ellipsis;/u);
+  assert.match(css, /\.composer-tools-row\s*\{[^}]*height:\s*30px;/u);
+  const popoverCss = css.slice(css.indexOf(".desktop-status-popover {"), css.indexOf("}", css.indexOf(".desktop-status-popover {")) + 1);
+  assert.match(popoverCss, /position:\s*fixed;/u);
+  assert.doesNotMatch(popoverCss, /backdrop-filter/u);
+  const jumpsCss = historyCss.slice(historyCss.indexOf(".history-jumps {"), historyCss.indexOf("}", historyCss.indexOf(".history-jumps {")) + 1);
+  assert.match(jumpsCss, /position:\s*absolute;/u);
+  assert.doesNotMatch(historyCss.slice(historyCss.indexOf(".history-jumps button {")), /backdrop-filter/u);
 });

@@ -10,7 +10,9 @@ import {
   SessionTurnRuntimeState
 } from "../src/utils/sessionMessages.ts";
 import {
+  computeBottomScrollTarget,
   resolveFollowOnNewContent,
+  resolveScrollEventState,
   shouldCaptureChatScroll,
   shouldFollowChatBottom
 } from "../src/utils/chatScroll.ts";
@@ -261,8 +263,36 @@ test("上滚阅读时不跳底，原本贴底时才跟随新输出，且加载�
   assert.equal(shouldCaptureChatScroll(true), false);
   assert.equal(shouldCaptureChatScroll(false), true);
   assert.equal(shouldFollowChatBottom(1), true);
+  assert.equal(shouldFollowChatBottom(1.5), true);
   assert.equal(shouldFollowChatBottom(40), false);
   assert.equal(shouldFollowChatBottom(240), false);
+  assert.equal(computeBottomScrollTarget(1200, 600, 600), null);
+  assert.equal(computeBottomScrollTarget(1200, 600, 599.2), null);
+  assert.equal(computeBottomScrollTarget(1200, 600, 520), 600);
+  // 编程式贴底滚动在 Windows 125%/150% 缩放亚像素偏差下不误判离底
+  assert.deepEqual(
+    resolveScrollEventState({
+      prevScrollTop: 580,
+      nextScrollTop: 598.6,
+      scrollHeight: 1200,
+      clientHeight: 600,
+      expectedProgrammaticTop: 600,
+      prevStickToBottom: true,
+    }),
+    { stickToBottom: true, historyJumps: "hidden", consumedProgrammatic: true },
+  );
+  // 用户主动上滚时立即关闭贴底跟随，不被拉回底部
+  assert.deepEqual(
+    resolveScrollEventState({
+      prevScrollTop: 600,
+      nextScrollTop: 560,
+      scrollHeight: 1200,
+      clientHeight: 600,
+      expectedProgrammaticTop: null,
+      prevStickToBottom: true,
+    }),
+    { stickToBottom: false, historyJumps: "latest", consumedProgrammatic: false },
+  );
   assert.equal(
     resolveFollowOnNewContent({ sessionChanged: false, loadingSessionMessages: false, stickToBottom: false }),
     "preserve-position"
