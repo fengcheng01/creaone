@@ -47,8 +47,8 @@ import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts
 import type { BrowserManager } from './browser-manager.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from './browser-preference.ts';
 import {
-  checkWorkBrowserToolAllowed, formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute,
-  SessionBrowserRouteStore, type TaskBrowserRoute,
+  checkWorkBrowserToolAllowed, formatTaskBrowserRouteGuidance, hasTaskBrowserRouteConstraint,
+  resolveTaskBrowserRoute, SessionBrowserRouteStore, type TaskBrowserRoute,
 } from './browser-route.ts';
 import type { AttachmentStore } from './attachments.ts';
 import {
@@ -1631,7 +1631,7 @@ export class AgentLoop {
           previousRoute: this.browserRoutes.get(session.id),
         });
         const workAvailable = enabledPlugins.has('work-browser') && Boolean(this.browser?.get(session.id).supported);
-        if (route.mode !== 'auto') return formatTaskBrowserRouteGuidance(route, workAvailable);
+        if (hasTaskBrowserRouteConstraint(route)) return formatTaskBrowserRouteGuidance(route, workAvailable);
         return session.preferWorkBrowser
           ? workBrowserPreference(true)
           : defaultWorkBrowserGuidance(workAvailable);

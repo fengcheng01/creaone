@@ -1202,23 +1202,29 @@ export async function collectPageSnapshot(
   };
 }
 
-function hasReliableMeta(meta: TableRowIdentity[] | undefined, length: number): meta is TableRowIdentity[] {
+function hasReliableMeta(
+  meta: TableRowIdentity[] | undefined,
+  length: number,
+  allowRowIndex = true,
+): meta is TableRowIdentity[] {
   if (!meta || meta.length !== length || length === 0) return false;
   return meta.every(item => (typeof item?.rowKey === 'string' && item.rowKey.length > 0)
-    || (typeof item?.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0));
+    || (allowRowIndex && typeof item?.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0));
 }
 
-function rowIdentityToken(item: TableRowIdentity | undefined): string | undefined {
+function rowIdentityToken(item: TableRowIdentity | undefined, allowRowIndex = true): string | undefined {
   if (!item) return undefined;
   if (typeof item.rowKey === 'string' && item.rowKey.length > 0) return `k:${item.rowKey}`;
-  if (typeof item.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0) return `i:${item.rowIndex}`;
+  if (allowRowIndex && typeof item.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0) {
+    return `i:${item.rowIndex}`;
+  }
   return undefined;
 }
 
 /**
  * 合并分页或虚拟滚动表格数据：
- * - mode === 'pagination'（真实分页）：严禁仅凭文本去重，仅在具备可靠 rowKey/rowIndex 且标识与内容一致时去重，防止跨页相同内容合法记录丢失；
- * - mode === 'virtual_scroll'（虚拟滚动，默认兼容）：优先按可靠行标识精准去重；无可靠标识时仅在连续重叠 >= 2 行时合并重叠，避免单行巧合误删。
+ * - mode === 'pagination'（真实分页）：严禁仅凭文本或页内 aria-rowindex 去重，仅在两页均具备全局唯一 rowKey（且首键未重置）并且键值与内容一致时去重，防止跨页相同内容或每页从 1 计数的合法记录丢失；
+ * - mode === 'virtual_scroll'（虚拟滚动，默认兼容）：优先按可靠 rowKey/rowIndex 精准去重；无可靠标识时仅在连续重叠 >= 2 行时合并重叠，避免单行巧合误删。
  */
 export function mergePaginatedTableRows(
   existing: string[][],
@@ -1226,14 +1232,15 @@ export function mergePaginatedTableRows(
   options: MergePaginatedRowsOptions = {},
 ): { rows: string[][]; deduped: boolean; meta: TableRowIdentity[]; identityReliable: boolean } {
   const mode = options.mode ?? 'virtual_scroll';
-  const existingMeta = options.existingMeta ?? existing.map(() => ({}));
-  const incomingMeta = options.incomingMeta ?? incoming.map(() => ({}));
+  const allowRowIndex = mode !== 'pagination';
+  const existingMeta: TableRowIdentity[] = options.existingMeta ?? existing.map(() => ({}));
+  const incomingMeta: TableRowIdentity[] = options.incomingMeta ?? incoming.map(() => ({}));
   if (!existing.length) {
     return {
       rows: incoming.map(r => [...r]),
       deduped: false,
       meta: incomingMeta.map(m => ({ ...m })),
-      identityReliable: hasReliableMeta(options.incomingMeta, incoming.length),
+      identityReliable: hasReliableMeta(options.incomingMeta, incoming.length, allowRowIndex),
     };
   }
   if (!incoming.length) {
@@ -1241,25 +1248,33 @@ export function mergePaginatedTableRows(
       rows: existing,
       deduped: false,
       meta: existingMeta.map(m => ({ ...m })),
-      identityReliable: hasReliableMeta(options.existingMeta, existing.length),
+      identityReliable: hasReliableMeta(options.existingMeta, existing.length, allowRowIndex),
     };
   }
 
   const rowTextSig = (row: string[]) => JSON.stringify(row);
-  const reliableBoth = hasReliableMeta(options.existingMeta, existing.length)
-    && hasReliableMeta(options.incomingMeta, incoming.length);
+  // 真实分页仅信任非页内重置的显式 rowKey；若两页多行且首行 rowKey 相同，视作页内局部编号而非全局主键。
+  const pageLocalRowKeyReset = mode === 'pagination'
+    && existing.length > 1
+    && incoming.length > 1
+    && typeof existingMeta[0]?.rowKey === 'string'
+    && existingMeta[0].rowKey.length > 0
+    && existingMeta[0].rowKey === incomingMeta[0]?.rowKey;
+  const reliableBoth = !pageLocalRowKeyReset
+    && hasReliableMeta(options.existingMeta, existing.length, allowRowIndex)
+    && hasReliableMeta(options.incomingMeta, incoming.length, allowRowIndex);
 
   if (reliableBoth) {
     const seen = new Map<string, string>();
     for (let i = 0; i < existing.length; i++) {
-      const token = rowIdentityToken(existingMeta[i]);
+      const token = rowIdentityToken(existingMeta[i], allowRowIndex);
       if (token) seen.set(token, rowTextSig(existing[i]));
     }
     const nextRows = existing.map(r => [...r]);
     const nextMeta = existingMeta.map(m => ({ ...m }));
     let deduped = false;
     for (let i = 0; i < incoming.length; i++) {
-      const token = rowIdentityToken(incomingMeta[i]);
+      const token = rowIdentityToken(incomingMeta[i], allowRowIndex);
       const sig = rowTextSig(incoming[i]);
       if (token && seen.has(token) && seen.get(token) === sig) {
         deduped = true;

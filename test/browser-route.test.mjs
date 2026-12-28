@@ -4,6 +4,7 @@ import {
   checkDesktopBrowserTargetAllowed,
   checkWorkBrowserToolAllowed,
   formatTaskBrowserRouteGuidance,
+  hasTaskBrowserRouteConstraint,
   matchesDesktopBrowserBrand,
   resolveTaskBrowserRoute,
   SessionBrowserRouteStore,
@@ -81,9 +82,31 @@ test('P1-1：常用中文表达、否定语境切换与续发任务目标继承'
   assert.equal(localEdge.mode, 'desktop_browser');
   assert.equal(localEdge.desktopBrowser, 'edge');
 
-  // 否定工作浏览器且无其他正向目标时，不回退会话偏好
+  // 否定工作浏览器且无其他正向目标时，不得重新选回工作浏览器
   const negPref = resolveTaskBrowserRoute({ userText: '不要用工作浏览器', preferWorkBrowser: true });
   assert.equal(negPref.mode, 'auto');
+  assert.equal(negPref.excludedWorkBrowser, true);
+  assert.equal(hasTaskBrowserRouteConstraint(negPref), true);
+  assert.ok(checkWorkBrowserToolAllowed(negPref));
+
+  // 复审边界用例：单独说「不要使用工作浏览器，帮我查下资料」必须遵守排除约束，不得回落优先工作浏览器
+  const negOnly = resolveTaskBrowserRoute({ userText: '不要使用工作浏览器，帮我查下资料' });
+  assert.equal(negOnly.mode, 'auto');
+  assert.equal(negOnly.excludedWorkBrowser, true);
+  assert.doesNotMatch(negOnly.targetLabel, /优先.*CreaOne\s*工作浏览器/u);
+  assert.equal(hasTaskBrowserRouteConstraint(negOnly), true);
+  assert.ok(checkWorkBrowserToolAllowed(negOnly));
+  const negOnlyGuidance = formatTaskBrowserRouteGuidance(negOnly, true);
+  assert.match(negOnlyGuidance, /禁止调用 CreaOne 工作浏览器/u);
+  assert.doesNotMatch(negOnlyGuidance, /优先使用 CreaOne 工作浏览器/u);
+
+  // 对称用例：单独排除本机 Edge 浏览器时禁止绑定 Edge 窗口
+  const negEdgeOnly = resolveTaskBrowserRoute({ userText: '不要用 Edge 浏览器，帮我查下资料' });
+  assert.equal(negEdgeOnly.mode, 'auto');
+  assert.deepEqual(negEdgeOnly.excludedDesktopBrowsers, ['edge']);
+  assert.equal(hasTaskBrowserRouteConstraint(negEdgeOnly), true);
+  assert.ok(checkDesktopBrowserTargetAllowed(negEdgeOnly, { appId: 'msedge.exe', appName: 'Microsoft Edge' }));
+  assert.equal(checkDesktopBrowserTargetAllowed(negEdgeOnly, { appId: 'chrome.exe', appName: 'Google Chrome' }), undefined);
 
   // 同会话续发任务目标继承与切换
   const store = new SessionBrowserRouteStore();

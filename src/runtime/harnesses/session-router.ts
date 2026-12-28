@@ -55,7 +55,7 @@ import type {
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
 import {
-  formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute, SessionBrowserRouteStore,
+  formatTaskBrowserRouteGuidance, hasTaskBrowserRouteConstraint, resolveTaskBrowserRoute, SessionBrowserRouteStore,
 } from '../browser-route.ts';
 import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
@@ -1510,7 +1510,7 @@ export class SessionRouter {
           previousRoute: this.browserRoutes.get(session.id),
         });
         const workAvailable = ready.has('work-browser');
-        if (route.mode !== 'auto') return formatTaskBrowserRouteGuidance(route, workAvailable);
+        if (hasTaskBrowserRouteConstraint(route)) return formatTaskBrowserRouteGuidance(route, workAvailable);
         return session.preferWorkBrowser
           ? workBrowserPreference(true)
           : (orchestrated && defaultWorkBrowserGuidance(workAvailable));
@@ -1832,7 +1832,7 @@ export class SessionRouter {
           const allowDesktop = allowFastsh && !(request.botId ?? session.botId);
           const workBrowserReady = this.store.extensions().plugins.some(
             plugin => plugin.id === 'work-browser' && plugin.enabled && plugin.status === 'ready');
-          const routeNote = browserRoute.mode !== 'auto'
+          const routeNote = hasTaskBrowserRouteConstraint(browserRoute)
             ? formatTaskBrowserRouteGuidance(browserRoute, workBrowserReady)
             : (!session.preferWorkBrowser && workBrowserReady ? defaultWorkBrowserGuidance(true) : '');
           request.systemAppend = [

@@ -1968,6 +1968,77 @@ test('P1-2：真实分页跨页相同内容合法记录不丢失，虚拟滚动�
   assert.equal(snap.tables[0].pagesRead, 2);
   assert.equal(snap.tables[0].completeness, 'complete');
   assert.equal(snap.tables[0].deduped, undefined);
+
+  // 复审边界用例：真实分页每页 aria-rowindex 从 1 重新计数时，绝不得把页内索引当全局标识去重
+  const resetRowIndexMerged = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '100']],
+    [['华南', '100'], ['华北', '200']],
+    {
+      mode: 'pagination',
+      existingMeta: [{ rowIndex: 1 }, { rowIndex: 2 }],
+      incomingMeta: [{ rowIndex: 1 }, { rowIndex: 2 }],
+    },
+  );
+  assert.equal(resetRowIndexMerged.deduped, false);
+  assert.equal(resetRowIndexMerged.rows.length, 4);
+
+  // 复审边界用例：真实分页每页局部 rowKey 从相同前缀重置时（如每页 row-1/row-2），同样保留全部 4 条
+  const resetRowKeyMerged = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '100']],
+    [['华南', '100'], ['华北', '200']],
+    {
+      mode: 'pagination',
+      existingMeta: [{ rowKey: 'row-1' }, { rowKey: 'row-2' }],
+      incomingMeta: [{ rowKey: 'row-1' }, { rowKey: 'row-2' }],
+    },
+  );
+  assert.equal(resetRowKeyMerged.deduped, false);
+  assert.equal(resetRowKeyMerged.rows.length, 4);
+
+  // collectPaginatedTables 端到端 mock：每页 rowIndex 从 1 重新计数，跨页首尾同内容 -> 必须保留 4 条
+  let resetPageNo = 1;
+  const resetIndexSend = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes: [] };
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: 'https://example.test/' }, childFrames: [] } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'Runtime.evaluate') {
+      const expr = params.expression || '';
+      if (expr.includes('const framePath =')) {
+        if (resetPageNo < 2) { resetPageNo = 2; return { result: { value: 'clicked_next' } }; }
+        return { result: { value: 'end' } };
+      }
+      return {
+        result: {
+          value: {
+            loading: false,
+            tables: [{
+              index: 0,
+              headers: ['区域', '金额'],
+              rows: resetPageNo === 1 ? [['华东', '100'], ['华南', '100']] : [['华南', '100'], ['华北', '200']],
+              totalRowsHint: 4,
+              pagination: `第 ${resetPageNo}/2 页`,
+            }],
+            tableBindings: [{
+              index: 0,
+              framePath: [],
+              docTableIndex: 0,
+              paginationBinding: resetPageNo === 1 ? 'bound_next' : 'end_bound',
+              rowIdentities: [{ rowIndex: 1 }, { rowIndex: 2 }],
+            }],
+            scrollContainers: [],
+            iframeSections: [],
+            visibleTextFallback: '',
+          },
+        },
+      };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const resetSnap = await collectPaginatedTables(resetIndexSend, { url: 'https://example.test/', title: '页内索引重置' }, { maxPages: 5 });
+  assert.equal(resetSnap.tables[0].rows.length, 4);
+  assert.equal(resetSnap.tables[0].pagesRead, 2);
+  assert.equal(resetSnap.tables[0].completeness, 'complete');
+  assert.equal(resetSnap.tables[0].deduped, undefined);
 });
 
 test('P1-3：多表格与同源 iframe 绑定推进，分页归属歧义时返回 partial 不猜测', async () => {

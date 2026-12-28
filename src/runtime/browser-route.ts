@@ -23,6 +23,17 @@ export interface TaskBrowserRoute {
   desktopBrowser?: DesktopBrowserBrand;
   targetLabel: string;
   source: 'user_prompt' | 'inherited' | 'session_preference' | 'auto';
+  /** 用户本轮明确排除了 CreaOne 工作浏览器时为 true，宿主层不得重新选回工作浏览器。 */
+  excludedWorkBrowser?: boolean;
+  /** 用户本轮明确排除了一个或多个本机真实浏览器时记录在此。 */
+  excludedDesktopBrowsers?: DesktopBrowserBrand[];
+}
+
+/** 判断路由是否带有需要宿主/提示词严格遵守的正向锁定或排除约束。 */
+export function hasTaskBrowserRouteConstraint(route: TaskBrowserRoute | undefined): boolean {
+  return Boolean(
+    route && (route.mode !== 'auto' || route.excludedWorkBrowser || (route.excludedDesktopBrowsers?.length ?? 0) > 0),
+  );
 }
 
 const brandLabels: Readonly<Record<DesktopBrowserBrand, string>> = Object.freeze({
@@ -229,6 +240,21 @@ export function resolveTaskBrowserRoute(input: {
       source: 'session_preference',
     };
   }
+  const excludedDesktopBrowsers: DesktopBrowserBrand[] = negated.anyDesktopBrowser
+    ? ['any_desktop_browser']
+    : [...negated.brands];
+  if (negated.workBrowser || excludedDesktopBrowsers.length > 0) {
+    const excludedLabels: string[] = [];
+    if (negated.workBrowser) excludedLabels.push('CreaOne 工作浏览器');
+    for (const brand of excludedDesktopBrowsers) excludedLabels.push(brandLabels[brand]);
+    return {
+      mode: 'auto',
+      targetLabel: `自动选择（已排除 ${excludedLabels.join('、')}）`,
+      source: 'user_prompt',
+      ...(negated.workBrowser ? { excludedWorkBrowser: true } : {}),
+      ...(excludedDesktopBrowsers.length > 0 ? { excludedDesktopBrowsers } : {}),
+    };
+  }
   return {
     mode: 'auto',
     targetLabel: '自动选择（常规网页优先 CreaOne 工作浏览器）',
@@ -288,7 +314,11 @@ export function matchesDesktopBrowserBrand(
 
 /** 宿主层硬校验：本轮是否允许调用 CreaOne 工作浏览器工具（browser_*）。 */
 export function checkWorkBrowserToolAllowed(route: TaskBrowserRoute | undefined): string | undefined {
-  if (!route || route.mode !== 'desktop_browser') return undefined;
+  if (!route) return undefined;
+  if (route.excludedWorkBrowser) {
+    return '本轮用户已明确排除「CreaOne 工作浏览器」，禁止重新选回工作浏览器工具；请如实反馈并按用户指定的其他方式处理，或等待用户确认。';
+  }
+  if (route.mode !== 'desktop_browser') return undefined;
   return `本轮任务已明确指定使用「${route.targetLabel}」，禁止擅自切换到 CreaOne 工作浏览器；`
     + `请继续使用桌面操作绑定该浏览器窗口。若「${route.targetLabel}」不可用或未获授权，请如实告知用户并等待指示。`;
 }
@@ -298,8 +328,15 @@ export function checkDesktopBrowserTargetAllowed(
   route: TaskBrowserRoute | undefined,
   identity: { appId: string; appName: string },
 ): string | undefined {
-  if (!route || route.mode === 'auto') return undefined;
+  if (!route) return undefined;
   if (!isDesktopBrowserApp(identity.appId)) return undefined;
+  if (route.excludedDesktopBrowsers?.length) {
+    const blocked = route.excludedDesktopBrowsers.find(brand => matchesDesktopBrowserBrand(identity.appId, identity.appName, brand));
+    if (blocked) {
+      return `本轮用户已明确排除「${brandLabels[blocked]}」，禁止绑定或重新选回浏览器窗口「${identity.appName}」；请如实反馈并等待用户指示。`;
+    }
+  }
+  if (route.mode === 'auto') return undefined;
   if (route.mode === 'work_browser') {
     return '本轮任务已锁定使用「CreaOne 工作浏览器」，禁止擅自改用本机真实桌面浏览器；'
       + '若工作浏览器不可用或被拒绝，请如实告知用户并等待指示。';
@@ -332,6 +369,18 @@ export function formatTaskBrowserRouteGuidance(
         : '任务浏览器路由（已锁定）：本轮明确指定优先使用 CreaOne 工作浏览器。')
       + '网页任务请优先并仅使用 browser_* 工具；不要擅自改用本机真实浏览器或终端脚本。'
       + (workBrowserAvailable ? '' : '当前工作浏览器不可用，请如实告知用户并等待指示。');
+  }
+  if (route.excludedWorkBrowser || route.excludedDesktopBrowsers?.length) {
+    const excludedParts: string[] = [];
+    if (route.excludedWorkBrowser) {
+      excludedParts.push('禁止调用 CreaOne 工作浏览器（browser_*），不得重新选回工作浏览器');
+    }
+    if (route.excludedDesktopBrowsers?.length) {
+      const names = route.excludedDesktopBrowsers.map(brand => brandLabels[brand]).join('、');
+      excludedParts.push(`禁止使用被排除的本机浏览器：${names}`);
+    }
+    return `任务浏览器路由（排除约束）：用户本轮已明确指定排除范围——${excludedParts.join('；')}。`
+      + '若当前没有符合要求且已获授权的可用浏览途径，请如实告知用户并等待确认，不得绕过排除约束或擅自切换工具。';
   }
   if (!workBrowserAvailable) return '';
   return '任务浏览器路由（自动）：未指定浏览器时，常规网页搜索、浏览、表格读取、分页与导航优先使用 CreaOne 工作浏览器（browser_*）；'
