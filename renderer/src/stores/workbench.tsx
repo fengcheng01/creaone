@@ -4,7 +4,7 @@ import { createTaskProgress } from "./taskProgress";
 import { activityPoint } from "../utils/turnActivity";
 import { isSameDesktopPublicState } from "../utils/desktopStatusPill";
 import { UsageContext, useUsageFeed } from "./usage";
-import { clearLocalStreamRate, setLocalStreamRate, setSessionTelemetry } from "./streamRate";
+import { clearLocalStreamRate, markSessionTurnWaiting, setLocalStreamRate, setSessionTelemetry } from "./streamRate";
 import { tokenWeight } from "../../../common/token-estimate.ts";
 import { chooseOption, confirmAction } from "../utils/appDialog";
 import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../types/contract";
@@ -2250,15 +2250,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnStarted: (p) => {
         if (activeSessionIdRef.current !== sid) return;
+        // 终态优先：已结束轮次忽略迟到的 turn_started，不能清掉当前轮实时遥测。
+        if (!sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId)) return;
+        markSessionTurnWaiting(p.sessionId);
         streamFirstDeltaAtRef.current = null;
         // 新一轮开始后，上一轮的衔接结论不再代表当前上下文。
         setContextStatusMap((prev) => clearContextStatus(prev, p.sessionId));
         streamSamplesRef.current = [];
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
-        clearLocalStreamRate(p.sessionId);
-        // 终态优先：已结束轮次忽略迟到的 turn_started，避免重新标记为运行中。
-        if (!sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId)) return;
         setStreamingTurnId(p.turnId);
         // 新轮次开始后，旧轮次「主 Agent 提前退出、待汇总」的标记随之失效。
         if (chatEntriesRef.current.some((e) => e.awaitingWorkers)) {

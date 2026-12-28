@@ -94,6 +94,43 @@ function throughputSourceLabel(throughput: SessionThroughputStats | undefined): 
   return "尚无模型级数据";
 }
 
+export interface ResolvedSessionRateTelemetry {
+  throughput?: SessionThroughputStats;
+  serverTokensPerSec: number;
+  rateEstimated: boolean;
+}
+
+/**
+ * 运行中只读取当前轮实时快照；快照尚未到达时保持等待态，不回退到已落定的上一轮速度。
+ * 非运行状态才使用会话统计中的最终速度，累计用量始终由调用方单独读取。
+ */
+export function resolveSessionRateTelemetry({
+  isStreaming,
+  live,
+  fallback
+}: {
+  isStreaming: boolean;
+  live?: {
+    throughput?: SessionThroughputStats;
+    stats?: Pick<SessionStats, "tokensPerSec" | "rateEstimated">;
+  };
+  fallback: Pick<SessionStats, "tokensPerSec" | "rateEstimated" | "throughput">;
+}): ResolvedSessionRateTelemetry {
+  if (isStreaming) {
+    return {
+      ...(live?.throughput ? { throughput: live.throughput } : {}),
+      // 结构化实时数据存在时不再混用旧版 tokensPerSec，避免详情里残留上一轮平均。
+      serverTokensPerSec: live?.throughput ? 0 : live?.stats?.tokensPerSec ?? 0,
+      rateEstimated: live?.throughput ? false : live?.stats?.rateEstimated ?? false
+    };
+  }
+  return {
+    ...(fallback.throughput ? { throughput: fallback.throughput } : {}),
+    serverTokensPerSec: fallback.tokensPerSec || 0,
+    rateEstimated: fallback.rateEstimated === true
+  };
+}
+
 /** 生成底栏紧凑读数和悬浮/点击详情；模型 TPS/TTFT 与整轮墙钟平均始终分开展示。 */
 export function describeStreamRate({
   throughput,

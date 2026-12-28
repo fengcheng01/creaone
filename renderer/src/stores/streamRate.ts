@@ -90,6 +90,22 @@ export function clearLocalStreamRate(sessionId?: string): void {
   if (deleted) emit();
 }
 
+/** 新一轮开始时立即进入等待态，保留已累计的会话统计，并允许首个实时指标立刻发布。 */
+export function markSessionTurnWaiting(sessionId: string): void {
+  if (!sessionId) return;
+  const previous = snapshots.get(sessionId);
+  const throughput: SessionThroughputStats = { phase: "waiting" };
+  const next: SessionTelemetrySnapshot = {
+    throughput,
+    ...(previous?.stats ? { stats: previous.stats } : {}),
+    updatedAt: Date.now()
+  };
+  lastPublishedAt.delete(sessionId);
+  if (sameThroughput(previous?.throughput, next.throughput) && previous?.stats === next.stats) return;
+  snapshots.set(sessionId, next);
+  emit();
+}
+
 /** 仅用于测试与诊断，返回当前不可变快照引用。 */
 export function getSessionTelemetry(sessionId: string): SessionTelemetrySnapshot | undefined {
   return snapshots.get(sessionId);

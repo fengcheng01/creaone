@@ -216,7 +216,16 @@ window.runAttentionUxScenarios = async () => {
   document.body.appendChild(probe);
   const telemetry = createRoot(probe);
   const stats = { ...workbench.sessionStats, rounds: 2, steps: 7, totalTokens: 12000 };
-  telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming fallbackStats={stats} harness="creaone-native" />);
+  const staleStats = {
+    ...stats,
+    tokensPerSec: 198,
+    throughput: { phase: "complete", model: { tokensPerSec: 198, estimated: false, phase: "complete" } }
+  };
+  clearLocalStreamRate("probe");
+  telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming fallbackStats={staleStats} harness="creaone-native" />);
+  await waitFor(() => probe.querySelector("summary")?.textContent.includes("等待首字"), "新一轮尚无实时数据时显示等待首字");
+  check(!probe.querySelector("summary")?.textContent.includes("198"), "新一轮空窗不显示上一轮速度");
+  check(probe.querySelector(".telemetry-usage").textContent.includes("12K tok"), "新一轮等待态保留累计用量");
   for (const rate of [131, 158]) {
     setSessionTelemetry("probe", { phase: "decoding", model: { tokensPerSec: rate, estimated: true } }, { force: true });
     await waitFor(() => probe.querySelector("summary")?.textContent.includes(`≈${rate} tok/s`), "实时速度更新");

@@ -36,7 +36,7 @@ import {
   canAllowSessionForApproval,
   resolveSessionGrantLabel
 } from "../../utils/permissions";
-import { describeStreamRate, formatCompactTokens } from "../../utils/telemetry";
+import { describeStreamRate, formatCompactTokens, resolveSessionRateTelemetry } from "../../utils/telemetry";
 import {
   copyTextToClipboard,
   replyEndTime,
@@ -109,6 +109,7 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
 }) {
   const live = useSessionTelemetry(isStreaming ? sessionId : null);
   const stats = live?.stats ?? fallbackStats;
+  const rateTelemetry = resolveSessionRateTelemetry({ isStreaming, live, fallback: stats });
   const cacheHitPercent = Math.max(0, Math.min(100, Math.round(stats.cacheHitRate)));
   const cacheReported = harness === "creaone-native"
     ? stats.cachedInputTokens > 0
@@ -121,10 +122,10 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
         <StreamRateReadout
           isStreaming={isStreaming}
           isStopping={isStopping}
-          serverTokensPerSec={stats.tokensPerSec}
-          rateEstimated={stats.rateEstimated}
+          serverTokensPerSec={rateTelemetry.serverTokensPerSec}
+          rateEstimated={rateTelemetry.rateEstimated}
           usageDetail={`${stats.rounds} 轮 · ${stats.steps} 步 · 累计输入 ${stats.inputTokens.toLocaleString()} · 累计输出 ${stats.outputTokens.toLocaleString()}`}
-          throughput={live?.throughput ?? stats.throughput}
+          throughput={rateTelemetry.throughput}
         />
       </div>
 

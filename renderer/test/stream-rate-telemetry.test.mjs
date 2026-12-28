@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { describeStreamRate } from "../src/utils/telemetry.ts";
+import { describeStreamRate, resolveSessionRateTelemetry } from "../src/utils/telemetry.ts";
 import {
   clearLocalStreamRate,
   getSessionTelemetry,
+  markSessionTurnWaiting,
   setSessionTelemetry
 } from "../src/stores/streamRate.ts";
 
@@ -77,6 +78,55 @@ test("等待首 Token、工具执行、停止状态如实呈现", () => {
   }).compact, "正在停止…");
 });
 
+test("新一轮实时数据未到达时显示等待首字，不回退到上一轮速度或污染详情", () => {
+  const fallback = { tokensPerSec: 198, rateEstimated: false, throughput: exact, totalTokens: 12_000 };
+  const waiting = resolveSessionRateTelemetry({ isStreaming: true, fallback });
+  const waitingShown = describeStreamRate({ ...waiting, isStreaming: true });
+  assert.equal(waitingShown.compact, "等待首字…");
+  assert.doesNotMatch(waitingShown.detail, /198|87|6\.2/u);
+  assert.equal(fallback.totalTokens, 12_000);
+
+  const current = resolveSessionRateTelemetry({
+    isStreaming: true,
+    live: { throughput: { phase: "decoding", model: { tokensPerSec: 131, estimated: true, phase: "decoding", source: "mixed" } } },
+    fallback
+  });
+  assert.equal(describeStreamRate({ ...current, isStreaming: true }).compact, "≈131 tok/s");
+
+  const measured = resolveSessionRateTelemetry({
+    isStreaming: true,
+    live: { throughput: exact, stats: { tokensPerSec: 198, rateEstimated: false } },
+    fallback
+  });
+  assert.equal(measured.serverTokensPerSec, 0);
+  assert.match(describeStreamRate({ ...measured, isStreaming: true }).compact, /^87 tok\/s/u);
+
+  const completed = resolveSessionRateTelemetry({ isStreaming: false, fallback });
+  assert.equal(describeStreamRate({ ...completed, isStreaming: false }).compact, "87 tok/s · 首字 3.2s");
+});
+
+test("新一轮等待态保留累计统计，并允许紧随其后的实时指标立即发布", () => {
+  clearLocalStreamRate();
+  const originalNow = Date.now;
+  Date.now = () => 20_000;
+  try {
+    const cumulative = { totalTokens: 12_000, tokensPerSec: 198, rounds: 2, steps: 7 };
+    setSessionTelemetry("turn-wait", exact, { stats: cumulative, force: true });
+    markSessionTurnWaiting("turn-wait");
+    assert.deepEqual(getSessionTelemetry("turn-wait").throughput, { phase: "waiting" });
+    assert.equal(getSessionTelemetry("turn-wait").stats, cumulative);
+    setSessionTelemetry("turn-wait", {
+      phase: "decoding",
+      model: { tokensPerSec: 131, estimated: true, phase: "decoding", source: "mixed" }
+    });
+    assert.equal(getSessionTelemetry("turn-wait").throughput.model.tokensPerSec, 131);
+    assert.equal(getSessionTelemetry("turn-wait").stats.totalTokens, 12_000);
+  } finally {
+    Date.now = originalNow;
+    clearLocalStreamRate();
+  }
+});
+
 test("遥测 store 按会话隔离并限制到 250ms 一次，终态可强制校正", () => {
   clearLocalStreamRate();
   const originalNow = Date.now;
@@ -122,6 +172,9 @@ test("ChatStage 不把瞬时指标写回全局会话 Map，窄窗口隐藏次要
   const metricsHandler = workbench.slice(workbench.indexOf("onTurnMetrics:"));
   assert.match(metricsHandler.slice(0, 800), /setSessionTelemetry/u);
   assert.doesNotMatch(metricsHandler.slice(0, 800), /setSessionStatsMap/u);
+  const startedHandler = workbench.slice(workbench.indexOf("onTurnStarted:"));
+  assert.match(startedHandler.slice(0, 900), /markTurnStarted\(sid, p\.turnId\)\) return;[\s\S]*markSessionTurnWaiting\(p\.sessionId\)/u);
+  assert.doesNotMatch(cards, /throughput=\{live\?\.throughput \?\? stats\.throughput\}/u);
   assert.match(cards, /telemetry-rate-detail-panel/u);
   assert.match(css, /@container composer \(max-width: 680px\)[\s\S]*telemetry-cache \{ display: none/u);
   assert.match(css, /telemetry-rate-detail-panel/u);
