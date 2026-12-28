@@ -417,9 +417,20 @@ export function PersonalAssistantPage() {
   const [newTopicWorkspaceId, setNewTopicWorkspaceId] = useState("");
   const [selectedDraftWorkspace, setSelectedDraftWorkspace] = useState<Record<string, string>>({});
   const refreshTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const loadAllSeqRef = useRef(0);
+  const taskVersionByIdRef = useRef<Record<string, number>>({});
+  const trackedTaskIdsRef = useRef<Set<string>>(new Set());
   const memorySearchSeqRef = useRef(0);
   const memoryQueryRef = useRef(memoryQuery);
   memoryQueryRef.current = memoryQuery;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const workspaceMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces]);
 
@@ -427,15 +438,81 @@ export function PersonalAssistantPage() {
     const seq = ++memorySearchSeqRef.current;
     try {
       const ms = await apiClient.assistantMemories(query ? { q: query } : {});
-      if (seq !== memorySearchSeqRef.current) return;
+      if (!mountedRef.current || seq !== memorySearchSeqRef.current) return;
       setMemories(ms);
     } catch (error) {
-      if (seq !== memorySearchSeqRef.current) return;
+      if (!mountedRef.current || seq !== memorySearchSeqRef.current) return;
       pushToast(error instanceof Error ? error.message : "检索记忆失败", "error");
     }
   }, [pushToast]);
 
+  // F07：有界并发读取关联任务详情（最多 24 条、并发 <= 4）并按版本号拒绝旧响应回滚。
+  const fetchTaskDetailsBounded = useCallback(async (taskIds: string[], batchSeq: number, maxConcurrency = 4) => {
+    if (typeof apiClient.projectTask !== "function") return;
+    const bounded = taskIds.slice(0, 24);
+    if (bounded.length === 0) {
+      if (mountedRef.current && batchSeq === loadAllSeqRef.current) {
+        setTaskById({});
+        setTaskErrorById({});
+      }
+      return;
+    }
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < bounded.length) {
+        const id = bounded[cursor++];
+        const prevVer = taskVersionByIdRef.current[id] ?? 0;
+        if (batchSeq < prevVer) continue;
+        taskVersionByIdRef.current[id] = batchSeq;
+        try {
+          const detail = await apiClient.projectTask(id);
+          if (!mountedRef.current || batchSeq < (taskVersionByIdRef.current[id] ?? 0)) continue;
+          if (detail) {
+            setTaskById((prev) => ({ ...prev, [id]: detail }));
+            setTaskErrorById((prev) => {
+              if (!prev[id]) return prev;
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            });
+          } else {
+            setTaskErrorById((prev) => ({ ...prev, [id]: true }));
+          }
+        } catch {
+          if (!mountedRef.current || batchSeq < (taskVersionByIdRef.current[id] ?? 0)) continue;
+          setTaskErrorById((prev) => ({ ...prev, [id]: true }));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(maxConcurrency, bounded.length) }, worker));
+  }, []);
+
+  const refreshSingleTask = useCallback(async (taskId: string) => {
+    if (!taskId || typeof apiClient.projectTask !== "function") return;
+    const seq = ++loadAllSeqRef.current;
+    taskVersionByIdRef.current[taskId] = seq;
+    try {
+      const detail = await apiClient.projectTask(taskId);
+      if (!mountedRef.current || seq < (taskVersionByIdRef.current[taskId] ?? 0)) return;
+      if (detail) {
+        setTaskById((prev) => ({ ...prev, [taskId]: detail }));
+        setTaskErrorById((prev) => {
+          if (!prev[taskId]) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+      } else {
+        setTaskErrorById((prev) => ({ ...prev, [taskId]: true }));
+      }
+    } catch {
+      if (!mountedRef.current || seq < (taskVersionByIdRef.current[taskId] ?? 0)) return;
+      setTaskErrorById((prev) => ({ ...prev, [taskId]: true }));
+    }
+  }, []);
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadAllSeqRef.current;
     try {
       const [p, u, ts, ms, ws, ds] = await Promise.all([
         apiClient.assistantProfile(),
@@ -445,37 +522,26 @@ export function PersonalAssistantPage() {
         apiClient.assistantWatches(),
         apiClient.assistantDrafts(),
       ]);
+      if (!mountedRef.current || seq !== loadAllSeqRef.current) return;
       setProfile(p);
       setUsage(u);
       setTopics(ts);
       setMemories(ms);
       setWatches(ws);
       setDrafts(ds);
-      // T09：按关联任务的真实服务端状态渲染活动页徽标，不再按 outboxId 推断状态。
+      // T09/F07：按关联任务的真实服务端状态渲染活动页徽标，有界并发拉取且防止旧响应覆盖。
       const taskIds = [...new Set(
         ds
           .filter((d) => d.status === "confirmed" && d.resultEntityKind === "project_task" && d.resultEntityId)
           .map((d) => d.resultEntityId!),
       )];
-      if (taskIds.length > 0 && typeof apiClient.projectTask === "function") {
-        const fetched = await Promise.allSettled(taskIds.map((id) => apiClient.projectTask(id)));
-        const nextMap: Record<string, ProjectTask> = {};
-        const nextErrors: Record<string, boolean> = {};
-        fetched.forEach((item, index) => {
-          const id = taskIds[index];
-          if (item.status === "fulfilled" && item.value) nextMap[id] = item.value;
-          else nextErrors[id] = true;
-        });
-        setTaskById(nextMap);
-        setTaskErrorById(nextErrors);
-      } else {
-        setTaskById({});
-        setTaskErrorById({});
-      }
+      trackedTaskIdsRef.current = new Set(taskIds);
+      await fetchTaskDetailsBounded(taskIds, seq, 4);
     } catch (error) {
+      if (!mountedRef.current || seq !== loadAllSeqRef.current) return;
       pushToast(error instanceof Error ? error.message : "读取个人助手数据失败", "error");
     }
-  }, [pushToast]);
+  }, [pushToast, fetchTaskDetailsBounded]);
 
   useEffect(() => {
     void loadAll();
@@ -519,12 +585,19 @@ export function PersonalAssistantPage() {
           void loadAll();
         }, 180);
       },
+      // F07：订阅关联项目任务事件，仅对当前已跟踪的任务 ID 精准刷新，不重拉全套助手数据。
+      onProjectControlUpdated: (event) => {
+        const targetTaskId = event?.taskId || (event?.entity === "task" ? event.id : "");
+        if (targetTaskId && trackedTaskIdsRef.current.has(targetTaskId)) {
+          void refreshSingleTask(targetTaskId);
+        }
+      },
     });
     return () => {
       unsubscribe();
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
     };
-  }, [loadAll]);
+  }, [loadAll, refreshSingleTask]);
 
   const openTopic = async (sessionId: string) => {
     await selectSession(sessionId);

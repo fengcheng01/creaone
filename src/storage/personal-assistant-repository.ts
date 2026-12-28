@@ -42,7 +42,14 @@ function stableJson(value: unknown): string {
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
 }
 
-/** 解析项目任务草案/直接执行的有效描述（优先级：非空 payload.description → 非空 summary → title）。 */
+/** F04：已知旧版个人助手工具生成的界面引导提示，严禁在确认时误作任务指令发给引擎。 */
+const LEGACY_TOOL_CONFIRMATION_HINTS = new Set([
+  '请选择要执行的目标已授权项目（系统不会默认选第一个项目）',
+  '当前权限上限为只读保护，请调整权限后再确认执行',
+  '目标项目未获授权，请先核对授权范围',
+]);
+
+/** 解析项目任务草案/直接执行的有效描述（优先级：非空 payload.description → 非旧版 UI 提示的非空 summary → title）。 */
 function resolveEffectiveProjectTaskDescription(
   payload: Record<string, unknown>,
   summary: string,
@@ -51,8 +58,19 @@ function resolveEffectiveProjectTaskDescription(
   if (typeof payload.description === 'string' && payload.description.trim().length > 0) {
     return payload.description;
   }
-  if (summary.trim().length > 0) return truncateSummary(summary);
+  const trimmedSummary = summary.trim();
+  if (trimmedSummary.length > 0 && !LEGACY_TOOL_CONFIRMATION_HINTS.has(trimmedSummary)) {
+    return truncateSummary(summary);
+  }
   return title;
+}
+
+/** e6deadd 版本的旧版有效描述算法（仅用于只读核验 e6deadd 存量无前缀指纹）。 */
+function resolveEffectiveProjectTaskDescriptionE6deadd(payload: Record<string, unknown>, summary: string): string {
+  if (typeof payload.description === 'string' && payload.description.trim().length > 0) {
+    return payload.description;
+  }
+  return truncateSummary(summary);
 }
 
 /** 计算 64880c9 版本的旧版 v1 草案指纹（无前缀 hex，仅用于安全兼容验证旧库记录）。 */
@@ -70,6 +88,33 @@ export function computeAssistantDraftFingerprintV1(input: {
     draftKind: input.draftKind,
     workspaceId: input.workspaceId ?? null,
     title: input.title,
+    directExecute: input.directExecute === true,
+    payload,
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** 计算 e6deadd 版本的旧版无前缀草案指纹（含 summary 与旧版 effectiveDescription，仅用于升级核验）。 */
+export function computeAssistantDraftFingerprintE6deadd(input: {
+  topicId?: string | null;
+  draftKind: 'watch' | 'periodic' | 'project_task';
+  workspaceId?: string | null;
+  title: string;
+  summary?: string;
+  payload?: Record<string, unknown>;
+  directExecute?: boolean;
+}): string {
+  const payload = input.payload ?? {};
+  const normalizedSummary = truncateSummary(input.summary ?? '');
+  const canonical = stableJson({
+    topicId: input.topicId ?? null,
+    draftKind: input.draftKind,
+    workspaceId: input.workspaceId ?? null,
+    title: input.title,
+    summary: normalizedSummary,
+    ...(input.draftKind === 'project_task'
+      ? { effectiveDescription: resolveEffectiveProjectTaskDescriptionE6deadd(payload, normalizedSummary) }
+      : {}),
     directExecute: input.directExecute === true,
     payload,
   });
@@ -1288,7 +1333,7 @@ export class PersonalAssistantRepository {
         );
         if (existing) {
           const mapped = mapWatch(existing);
-          // T07：优先使用不可变的创建指纹；无指纹旧行按剥离运行期基线后的字段重算并回填。
+          // T07/F06：同时核验不可变创建指纹与现行归属/现行条件，改绑至其他项目或修改条件后严禁带回新对象。
           const storedFp = existing.requestFingerprint ?? computeWatchCreateFingerprint({
             kind: mapped.kind,
             title: mapped.title,
@@ -1305,6 +1350,29 @@ export class PersonalAssistantRepository {
           });
           if (storedFp !== requestFp) {
             throw new ApiError(40901, '相同请求键已被不同条件的守望或计划占用，请使用新的请求键');
+          }
+          if ((mapped.workspaceId ?? null) !== (input.workspaceId ?? null)) {
+            throw new ApiError(40901, '该请求键对应的守望已改绑至其他项目，请使用新的请求键');
+          }
+          if ((mapped.originTopicId ?? null) !== (input.originTopicId ?? null)) {
+            throw new ApiError(40901, '该请求键对应的守望归属其他话题，请使用新的请求键');
+          }
+          const currentFp = computeWatchCreateFingerprint({
+            kind: mapped.kind,
+            title: mapped.title,
+            prompt: mapped.prompt,
+            workspaceId: mapped.workspaceId ?? null,
+            originTopicId: mapped.originTopicId ?? null,
+            rule: mapped.rule,
+            timezone: mapped.timezone,
+            stopPolicy: mapped.stopPolicy,
+            watchCondition: mapped.watchCondition,
+            checkMode: mapped.checkMode,
+            notifyPolicy: mapped.notifyPolicy,
+            catchUpPolicy: mapped.catchUpPolicy,
+          });
+          if (currentFp !== requestFp) {
+            throw new ApiError(40901, '该请求键对应的守望条件已被修改，请使用新的请求键');
           }
           if (!existing.requestFingerprint) {
             this.store.run('UPDATE assistant_watches SET request_fingerprint=? WHERE id=?', storedFp, mapped.id);
@@ -1619,12 +1687,17 @@ export class PersonalAssistantRepository {
     return row ? mapDraft(row) : null;
   }
 
+  getDraftByIdempotencyKey(idempotencyKey: string): AssistantActionDraft | null {
+    const row = this.store.get<DraftRow>(`${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, idempotencyKey);
+    return row ? mapDraft(row) : null;
+  }
+
   /**
-   * T06：版本化草案指纹核验与安全升级（兼容 64880c9 的旧版 v1 非空指纹及 NULL 老行）。
+   * T06/F03：版本化草案指纹核验与安全升级（同时兼容 64880c9 v1 与 e6deadd 无前缀指纹及 NULL 老行）。
    * - 已是 v2: 指纹 → 精确对比；
    * - NULL 老行 → 用当前记录重算 v2 并比对，一致则升级存储；
-   * - 旧版 v1 非空指纹 → 必须先验证当前记录仍能还原旧 v1 指纹（排除确认时被覆写参数的记录），
-   *   再验证完整 v2 指纹（含 summary / 有效描述），双匹配才允许放行并升级为 v2。
+   * - 无前缀历史指纹 → 先验证当前记录仍能还原 64880c9 v1 或 e6deadd 旧算法（拦截确认后被覆写参数的记录），
+   *   再验证完整 v2 等价性（含明确的 e6deadd 标题型直连旧行空描述过渡），通过后升级为 v2。
    */
   private verifyAndUpgradeDraftFingerprint(
     existing: DraftRow,
@@ -1632,6 +1705,14 @@ export class PersonalAssistantRepository {
     requestV2: string,
     directExecute: boolean,
     conflictMessage: string,
+    incoming?: {
+      topicId: string | null;
+      draftKind: 'watch' | 'periodic' | 'project_task';
+      workspaceId: string | null;
+      title: string;
+      summary: string;
+      payload: Record<string, unknown>;
+    },
   ): void {
     const stored = existing.requestFingerprint;
     if (stored && stored.startsWith('v2:')) {
@@ -1647,8 +1728,8 @@ export class PersonalAssistantRepository {
       payload: mapped.payload,
       directExecute,
     });
+    let matchedLegacyE6 = false;
     if (stored) {
-      // 旧版 v1 非空指纹：若当前记录无法还原旧 v1（例如确认后被改写过 workspaceId/payload），严禁放行。
       const storedV1 = computeAssistantDraftFingerprintV1({
         topicId: mapped.topicId,
         draftKind: mapped.draftKind,
@@ -1657,12 +1738,38 @@ export class PersonalAssistantRepository {
         payload: mapped.payload,
         directExecute,
       });
-      if (storedV1 !== stored) {
+      const storedE6 = computeAssistantDraftFingerprintE6deadd({
+        topicId: mapped.topicId,
+        draftKind: mapped.draftKind,
+        workspaceId: mapped.workspaceId,
+        title: mapped.title,
+        summary: mapped.summary,
+        payload: mapped.payload,
+        directExecute,
+      });
+      matchedLegacyE6 = storedE6 === stored;
+      if (storedV1 !== stored && !matchedLegacyE6) {
         throw new ApiError(40901, conflictMessage);
       }
     }
     if (storedV2 !== requestV2) {
-      throw new ApiError(40901, conflictMessage);
+      // F03：兼容 e6deadd 标题型旧记录（payload.description 为空、summary 为标题或已知 UI 提示）对新版显式填入 title 的等价重放。
+      const isEquivalentLegacyTitleTransition = Boolean(
+        incoming
+        && (matchedLegacyE6 || !stored)
+        && mapped.draftKind === 'project_task'
+        && incoming.draftKind === 'project_task'
+        && (mapped.topicId ?? null) === incoming.topicId
+        && (mapped.workspaceId ?? null) === incoming.workspaceId
+        && mapped.title === incoming.title
+        && (mapped.summary === incoming.summary || mapped.summary === mapped.title || LEGACY_TOOL_CONFIRMATION_HINTS.has(mapped.summary.trim()))
+        && (typeof mapped.payload.description !== 'string' || mapped.payload.description.trim() === '')
+        && incoming.payload.description === incoming.title
+        && stableJson({ ...mapped.payload, description: incoming.title }) === stableJson(incoming.payload),
+      );
+      if (!isEquivalentLegacyTitleTransition) {
+        throw new ApiError(40901, conflictMessage);
+      }
     }
     this.store.run('UPDATE assistant_action_drafts SET request_fingerprint=? WHERE id=?', requestV2, mapped.id);
   }
@@ -1692,6 +1799,14 @@ export class PersonalAssistantRepository {
           fingerprint,
           input.payload.directExecute === true,
           '相同请求键已被不同内容的请求占用，请使用新的请求键',
+          {
+            topicId: input.topicId ?? null,
+            draftKind: input.draftKind,
+            workspaceId: input.workspaceId ?? null,
+            title: input.title,
+            summary: normalizedSummary,
+            payload: input.payload,
+          },
         );
         return { draft: mapped, duplicate: true };
       }
@@ -2003,6 +2118,14 @@ export class PersonalAssistantRepository {
           fingerprint,
           true,
           '相同请求键已被不同内容的任务请求占用，请使用新的请求键',
+          {
+            topicId: input.topicId ?? null,
+            draftKind: 'project_task',
+            workspaceId: input.workspaceId,
+            title: input.title,
+            summary: normalizedSummary,
+            payload,
+          },
         );
         if (mapped.status === 'confirmed') {
           return {

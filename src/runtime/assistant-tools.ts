@@ -308,18 +308,42 @@ export class AssistantToolController {
     );
     // T03：分离面向用户的界面提示与任务执行正文；未填描述或纯空格时使用任务标题。
     const effectiveTaskPrompt = input.description.trim() ? input.description.trim() : input.title.trim();
-    // P0-03：默认请求键绑定轮次、模式、目标项目、标题、完整有效描述与引擎参数，防止同轮同名跨项目碰撞。
-    const idempotencyKey = input.idempotencyKey ?? `proj:${context.turnId}:${isDirect ? 'direct' : 'confirm'}:${stableDigest({
+    const buildDefaultKey = (descValue: string) => `proj:${context.turnId}:${isDirect ? 'direct' : 'confirm'}:${stableDigest({
       topicId: context.sessionId,
       workspaceId: explicitWorkspaceId,
       title: input.title,
-      description: effectiveTaskPrompt,
+      description: descValue,
       harnessId: input.harnessId ?? null,
       providerId: input.providerId ?? null,
       modelId: input.modelId ?? null,
       modelSource: input.modelSource ?? null,
       reasoning: input.reasoning ?? null,
     })}`;
+    // P0-03/F03：默认请求键优先检查紧邻版本 e6deadd 的旧默认键（缺描述时传空串），仅完全核实等价时复用原记录避免重复建单。
+    const newKey = buildDefaultKey(effectiveTaskPrompt);
+    let idempotencyKey = input.idempotencyKey ?? newKey;
+    if (!input.idempotencyKey && input.description.trim() === '') {
+      const legacyKey = buildDefaultKey(input.description);
+      if (legacyKey !== newKey) {
+        const legacyRecord = svc.repository.getDraftByIdempotencyKey(legacyKey);
+        if (
+          legacyRecord
+          && legacyRecord.draftKind === 'project_task'
+          && (legacyRecord.topicId ?? null) === context.sessionId
+          && (legacyRecord.payload.directExecute === true) === isDirect
+          && (legacyRecord.workspaceId ?? null) === (explicitWorkspaceId && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile) ? explicitWorkspaceId : null)
+          && legacyRecord.title === input.title
+          && (typeof legacyRecord.payload.description !== 'string' || legacyRecord.payload.description.trim() === '' || legacyRecord.payload.description === effectiveTaskPrompt)
+          && (legacyRecord.payload.harnessId ?? undefined) === (input.harnessId ?? undefined)
+          && (legacyRecord.payload.providerId ?? undefined) === (input.providerId ?? undefined)
+          && (legacyRecord.payload.modelId ?? undefined) === (input.modelId ?? undefined)
+          && (legacyRecord.payload.modelSource ?? undefined) === (input.modelSource ?? undefined)
+          && (legacyRecord.payload.reasoning ?? undefined) === (input.reasoning ?? undefined)
+        ) {
+          idempotencyKey = legacyKey;
+        }
+      }
+    }
 
     // 多授权项目且未明确指定目标时：生成持久化待确认草案供用户在卡片内显式选定，严禁盲猜第一个项目。
     if (!isDirect || !explicitWorkspaceId) {

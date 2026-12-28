@@ -1443,3 +1443,103 @@ test("T09：PersonalAssistantPage 活动页按真实关联任务状态显示徽�
   assert.ok(txt.includes("状态未知 · v2"));
   assert.ok(!txt.includes("已排队/执行"), "不再使用 outboxId 推断任务状态");
 });
+
+test("F07：PersonalAssistantPage 订阅项目任务事件按 ID 刷新、防反序回滚且并发受控", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "CreaOne 内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    assistantActiveTab: "drafts",
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast() {},
+  };
+
+  let sseHandlers = null;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let taskStatusCalls = 0;
+  const resolvers = [];
+  const drafts30 = Array.from({ length: 30 }, (_, idx) => ({
+    id: `d-${idx}`, topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+    title: `任务${idx}`, summary: "s", payload: {}, status: "confirmed", revision: 1,
+    idempotencyKey: `k-${idx}`, resultEntityKind: "project_task", resultEntityId: `task-${idx}`,
+    executionRunId: null, outboxId: null, expiresAt: "2026-12-29T00:00:00.000Z",
+    createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: "2026-12-28T00:01:00.000Z",
+  }));
+  let releaseRace = false;
+
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return {
+        id: "default", name: "小一", avatar: "", stylePrompt: "",
+        defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "", defaultModelSource: "default",
+        defaultReasoning: "auto", permissionCap: "standard", authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+        dailyTokenBudget: null, dailyCallBudget: null, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+        budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+        ambientMemoryEnabled: true, proactiveEnabled: true, memoryUpkeepEnabled: false,
+        lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 1,
+        createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      };
+    },
+    async assistantUsage() {
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: 0, knownCostUsd: 0, costIncomplete: false,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantMemories() { return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() { return drafts30; },
+    async projectTask(id) {
+      taskStatusCalls += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (id === "task-0" && releaseRace) {
+          return await new Promise((resolve) => { resolvers.push(resolve); });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { id, status: id === "task-0" ? "todo" : "done" };
+      } finally {
+        inFlight -= 1;
+      }
+    },
+    subscribeSessionStream(_sid, handlers) {
+      sseHandlers = handlers;
+      return () => {};
+    },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("待办 · v1"), "首屏加载完成");
+  assert.ok(taskStatusCalls <= 24, `首屏关联任务拉取条数应受限于 24，实际 ${taskStatusCalls}`);
+  assert.ok(maxInFlight <= 4, `并发任务详情请求不得超过 4，实际 ${maxInFlight}`);
+
+  // 仅触发 project_control_updated 两次并故意让第一次（执行中）比第二次（已完成）晚返回。
+  releaseRace = true;
+  sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: "task-0", taskId: "task-0" });
+  sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: "task-0", taskId: "task-0" });
+  await waitFor(() => resolvers.length === 2, "两次单任务刷新请求均已发出");
+  resolvers[1]({ id: "task-0", status: "done" });
+  await waitFor(() => {
+    const t0 = textContent(runtime.tree);
+    return t0.includes("任务0") && t0.includes("已完成 · v1");
+  }, "较新响应先到后显示已完成");
+  resolvers[0]({ id: "task-0", status: "in_progress" });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(!textContent(runtime.tree).includes("执行中 · v1"), "较旧响应迟到不得回滚已显示的已完成状态");
+});
