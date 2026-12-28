@@ -20,7 +20,7 @@ import {
 } from "../utils/modelContext";
 import {
   COMPOSER_ATTACHMENTS_STORAGE_KEY,
-  parseAttachmentDrafts,
+  loadAtomicDraftSnapshot,
   serializeAttachmentDrafts,
   type AttachmentDraftMap
 } from "../utils/composerDraft";
@@ -170,10 +170,10 @@ export function saveDiscoveredContextCacheV2(cache: Record<string, DiscoveredCon
   }
 }
 
-/** 读取已持久化的就绪附件草稿元数据 */
+/** 读取已持久化的附件草稿元数据（P2：优先读取 v2 原子快照，不存在时兼容旧双键） */
 export function loadSavedAttachmentDrafts(): AttachmentDraftMap {
   try {
-    return parseAttachmentDrafts(localStorage.getItem(COMPOSER_ATTACHMENTS_STORAGE_KEY));
+    return loadAtomicDraftSnapshot(localStorage).attachments;
   } catch {
     return {};
   }

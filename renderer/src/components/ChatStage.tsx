@@ -85,9 +85,12 @@ import {
   revokeAttachmentPreviewUrl
 } from "../utils/attachments";
 import {
+  appendEditCopyAttachments,
   closeMessageEditCopy,
+  createEditInstanceId,
   createLongTextConvertRegistry,
   openMessageEditCopy,
+  settleEditCopyAttachment,
   updateMessageEditCopy,
   type MessageEditCopy,
   type MessageEditCopyMap,
@@ -479,10 +482,17 @@ export const ChatStage: React.FC = () => {
   activeSessionIdRef.current = activeDraftSessionId;
   const visibleSession = useRef(activeDraftSessionId);
   visibleSession.current = activeDraftSessionId;
-  // H03：历史消息编辑副本按会话键独立存储，原普通草稿正文、引用、附件、技能与截断锁全程不受影响。
+  // H03/P1：历史消息编辑副本按会话键独立存储，editCopiesRef 作为同步权威来源，
+  // 禁止在渲染期覆盖，确保异步附件上传的 isItemActive/结算检查与发送检查始终读到最新副本。
   const [editCopiesBySession, setEditCopiesBySession] = useState<MessageEditCopyMap>({});
   const editCopiesRef = useRef<MessageEditCopyMap>(editCopiesBySession);
-  editCopiesRef.current = editCopiesBySession;
+  const commitEditCopies = useCallback((updater: (prev: MessageEditCopyMap) => MessageEditCopyMap) => {
+    const prev = editCopiesRef.current;
+    const next = updater(prev);
+    if (next === prev) return;
+    editCopiesRef.current = next;
+    setEditCopiesBySession(next);
+  }, []);
   const activeEditCopy = editCopiesBySession[activeDraftKey] ?? null;
   const editingMessageMeta = activeEditCopy
     ? { entryId: activeEditCopy.entryId, preview: activeEditCopy.preview }
@@ -499,29 +509,29 @@ export const ChatStage: React.FC = () => {
     (next: string) => {
       const key = draftKeyForSession(activeSessionIdRef.current);
       if (editCopiesRef.current[key]) {
-        setEditCopiesBySession((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, text: next })));
+        commitEditCopies((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, text: next })));
         return;
       }
       setRawInputText(next);
     },
-    [setRawInputText],
+    [commitEditCopies, setRawInputText],
   );
   const setSelectedSkillId = useCallback(
     (skillId: string | null) => {
       const key = draftKeyForSession(activeSessionIdRef.current);
       if (editCopiesRef.current[key]) {
-        setEditCopiesBySession((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, skillId })));
+        commitEditCopies((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, skillId })));
         return;
       }
       rawSetSelectedSkillId(skillId);
     },
-    [rawSetSelectedSkillId],
+    [commitEditCopies, rawSetSelectedSkillId],
   );
   const removeAttachment = useCallback(
     (id: string) => {
       const key = draftKeyForSession(activeSessionIdRef.current);
       if (editCopiesRef.current[key]) {
-        setEditCopiesBySession((prev) =>
+        commitEditCopies((prev) =>
           updateMessageEditCopy(prev, key, (copy) => {
             const target = copy.attachments.find((att) => att.id === id);
             if (target?.previewUrl) revokeAttachmentPreviewUrl(target.previewUrl);
@@ -532,7 +542,7 @@ export const ChatStage: React.FC = () => {
       }
       rawRemoveAttachment(id);
     },
-    [rawRemoveAttachment],
+    [commitEditCopies, rawRemoveAttachment],
   );
   const retryAttachment = useCallback(
     async (id: string) => {
@@ -545,11 +555,11 @@ export const ChatStage: React.FC = () => {
   const clearQuotesForActiveView = useCallback(() => {
     const key = draftKeyForSession(activeSessionIdRef.current);
     if (editCopiesRef.current[key]) {
-      setEditCopiesBySession((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, quotes: [] })));
+      commitEditCopies((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, quotes: [] })));
       return;
     }
     composerTextStore.setQuotes(key, []);
-  }, []);
+  }, [commitEditCopies]);
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
   const composerBudget = useMemo(
@@ -1099,7 +1109,7 @@ export const ChatStage: React.FC = () => {
       truncated: fit.truncated
     };
     if (activeCopy) {
-      setEditCopiesBySession((prev) =>
+      commitEditCopies((prev) =>
         updateMessageEditCopy(prev, key, (copy) => ({ ...copy, quotes: [...copy.quotes, newQuote] })),
       );
     } else if (!composerTextStore.addQuote(key, newQuote)) {
@@ -1124,7 +1134,7 @@ export const ChatStage: React.FC = () => {
   const removeReplyQuote = useCallback((quoteId: string) => {
     const key = draftKeyForSession(activeDraftSessionId);
     if (editCopiesRef.current[key]) {
-      setEditCopiesBySession((prev) =>
+      commitEditCopies((prev) =>
         updateMessageEditCopy(prev, key, (copy) => ({
           ...copy,
           quotes: copy.quotes.filter((quote) => quote.id !== quoteId),
@@ -1136,7 +1146,7 @@ export const ChatStage: React.FC = () => {
     if (composerTextStore.removeQuote(key, quoteId)) {
       window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     }
-  }, [activeDraftSessionId]);
+  }, [activeDraftSessionId, commitEditCopies]);
 
   /** H03：切换会话时保留各会话的历史消息编辑副本与取消入口，不再清空原稿备份。 */
   useEffect(() => {
@@ -1692,7 +1702,7 @@ export const ChatStage: React.FC = () => {
       setPreflightBlocker(null);
       setOrchestrateBarOpen(false);
       if (editCopiesRef.current[draftKey]) {
-        setEditCopiesBySession((prev) => closeMessageEditCopy(prev, draftKey));
+        commitEditCopies((prev) => closeMessageEditCopy(prev, draftKey));
       } else {
         composerTextStore.clear(draftKey);
         // 清空已随编排提交的普通附件草稿
@@ -1992,7 +2002,7 @@ export const ChatStage: React.FC = () => {
     const content = composeMessageWithQuotes(inputText, restoredQuotes);
     const prevEditCopy = editCopiesRef.current[draftKey] ?? null;
     if (prevEditCopy) {
-      setEditCopiesBySession((prev) => closeMessageEditCopy(prev, draftKey));
+      commitEditCopies((prev) => closeMessageEditCopy(prev, draftKey));
     } else {
       composerTextStore.clear(draftKey);
     }
@@ -2023,7 +2033,7 @@ export const ChatStage: React.FC = () => {
     }
     if (!ok && prevEditCopy) {
       // H03：编辑副本发送失败时按原会话键恢复独立副本，绝不污染原普通草稿。
-      setEditCopiesBySession((prev) => openMessageEditCopy(prev, draftKey, prevEditCopy));
+      commitEditCopies((prev) => openMessageEditCopy(prev, draftKey, prevEditCopy));
     }
     setSending(false);
   };
@@ -2087,6 +2097,7 @@ export const ChatStage: React.FC = () => {
       }));
     }
     const copy: MessageEditCopy = {
+      editInstanceId: createEditInstanceId(),
       entryId: entry.id,
       preview: summarizeEditTargetPreview(entry.content),
       text: parsed.body,
@@ -2098,7 +2109,7 @@ export const ChatStage: React.FC = () => {
       attachments: restoredAttachments,
       skillId: entry.skillIds?.[0] ?? null,
     };
-    setEditCopiesBySession((prev) => openMessageEditCopy(prev, draftKey, copy));
+    commitEditCopies((prev) => openMessageEditCopy(prev, draftKey, copy));
     setSlashSubView(null);
     setSlashManualOpen(false);
     setSlashDismissed(true);
@@ -2121,7 +2132,7 @@ export const ChatStage: React.FC = () => {
     for (const att of activeCopy.attachments) {
       if (att.previewUrl?.startsWith("blob:")) revokeAttachmentPreviewUrl(att.previewUrl);
     }
-    setEditCopiesBySession((prev) => closeMessageEditCopy(prev, draftKey));
+    commitEditCopies((prev) => closeMessageEditCopy(prev, draftKey));
     setSlashDismissed(false);
     textareaRef.current?.focus();
   };
@@ -2185,17 +2196,36 @@ export const ChatStage: React.FC = () => {
   };
 
   const attachFilesToActiveView = (files: File[]) => {
-    const key = draftKeyForSession(activeSessionIdRef.current);
-    const copy = editCopiesRef.current[key];
+    const capturedSessionId = activeSessionIdRef.current;
+    const capturedKey = draftKeyForSession(capturedSessionId);
+    const copy = editCopiesRef.current[capturedKey];
     if (copy) {
-      void uploadStandaloneAttachmentFiles(files, copy.attachments.length).then((res) => {
-        if (res.ready.length === 0 && res.failed.length === 0) return;
-        setEditCopiesBySession((prev) =>
-          updateMessageEditCopy(prev, key, (current) => ({
-            ...current,
-            attachments: [...current.attachments, ...res.ready, ...res.failed].slice(0, MAX_ATTACHMENTS_PER_MESSAGE),
-          })),
-        );
+      const capturedInstanceId = copy.editInstanceId;
+      void uploadStandaloneAttachmentFiles(files, {
+        sessionId: capturedSessionId,
+        existingCount: copy.attachments.length,
+        onPlaceholdersAdded: (items) => {
+          commitEditCopies((prev) =>
+            appendEditCopyAttachments(prev, capturedKey, capturedInstanceId, items),
+          );
+        },
+        isItemActive: (localId) => {
+          const liveCopy = editCopiesRef.current[capturedKey];
+          return Boolean(
+            liveCopy &&
+            liveCopy.editInstanceId === capturedInstanceId &&
+            liveCopy.attachments.some((att) => att.id === localId),
+          );
+        },
+        onItemSettled: (localId, patch) => {
+          let applied = false;
+          commitEditCopies((prev) => {
+            const settled = settleEditCopyAttachment(prev, capturedKey, capturedInstanceId, localId, patch);
+            applied = settled.applied;
+            return settled.next;
+          });
+          return applied;
+        },
       });
       return;
     }

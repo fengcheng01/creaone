@@ -4,10 +4,12 @@
  */
 
 import type { DraftAttachment } from "../types/contract.ts";
+import { MAX_ATTACHMENTS_PER_MESSAGE } from "./attachments.ts";
 import type { ComposerReplyQuote } from "./composerDraft.ts";
 
-/** 历史消息独立编辑副本：按会话键隔离，全程不读写普通草稿正文、附件、引用、技能与截断锁。 */
+/** 历史消息独立编辑副本：按会话键隔离，并通过 editInstanceId 区分每次打开，防止异步附件串归属。 */
 export interface MessageEditCopy {
+  editInstanceId: string;
   entryId: string;
   preview: string;
   text: string;
@@ -17,6 +19,14 @@ export interface MessageEditCopy {
 }
 
 export type MessageEditCopyMap = Record<string, MessageEditCopy>;
+
+/** 生成单次历史消息编辑的唯一实例 ID（区分取消后重开或切换编辑另一条消息）。 */
+export function createEditInstanceId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `edit-${globalThis.crypto.randomUUID()}`;
+  }
+  return `edit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 /** 在指定会话打开或替换历史消息独立编辑副本，原普通草稿保持原样。 */
 export function openMessageEditCopy(
@@ -57,6 +67,59 @@ export function closeMessageEditCopy(
   const next = { ...map };
   delete next[draftKey];
   return next;
+}
+
+/** P1：仅当会话仍处于同一 editInstanceId 时追加附件占位项/直引项，并自动去重与限额。 */
+export function appendEditCopyAttachments(
+  map: MessageEditCopyMap,
+  draftKey: string,
+  editInstanceId: string,
+  items: readonly DraftAttachment[],
+  maxCount = MAX_ATTACHMENTS_PER_MESSAGE,
+): MessageEditCopyMap {
+  if (items.length === 0) return map;
+  const current = map[draftKey];
+  if (!current || current.editInstanceId !== editInstanceId) return map;
+  const nextList = [...current.attachments];
+  let changed = false;
+  for (const item of items) {
+    if (nextList.length >= maxCount) break;
+    const dup = nextList.some(
+      (existing) =>
+        existing.id === item.id ||
+        (item.kind === "file" && item.path && existing.kind === "file" && existing.path === item.path),
+    );
+    if (dup) continue;
+    nextList.push({ ...item });
+    changed = true;
+  }
+  if (!changed) return map;
+  return { ...map, [draftKey]: { ...current, attachments: nextList } };
+}
+
+/** P1：仅当同一 editInstanceId 且目标 localId 仍存在于副本列表（未被用户移除）时原地结算上传结果。 */
+export function settleEditCopyAttachment(
+  map: MessageEditCopyMap,
+  draftKey: string,
+  editInstanceId: string,
+  localId: string,
+  patch: Partial<DraftAttachment>,
+): { next: MessageEditCopyMap; applied: boolean } {
+  const current = map[draftKey];
+  if (!current || current.editInstanceId !== editInstanceId) {
+    return { next: map, applied: false };
+  }
+  let applied = false;
+  const nextList = current.attachments.map((att) => {
+    if (att.id !== localId) return att;
+    applied = true;
+    return { ...att, ...patch };
+  });
+  if (!applied) return { next: map, applied: false };
+  return {
+    next: { ...map, [draftKey]: { ...current, attachments: nextList } },
+    applied: true,
+  };
 }
 
 /** 已上传就绪但尚未替换正文的长文转附件记录（H05）。 */

@@ -10,9 +10,22 @@ export interface EnqueueAttachmentFilesResult {
   ok: boolean;
 }
 
+export interface StandaloneUploadOptions {
+  /** 发起上传时锁定的目标会话 ID，防止切换会话后上传到错误会话。 */
+  sessionId: string | null;
+  existingCount: number;
+  /** 发出任何网络请求前同步写入直引项与 uploading 占位项。 */
+  onPlaceholdersAdded: (items: DraftAttachment[]) => void;
+  /** 单个占位项上传结束（ready / failed）后原地结算。 */
+  onItemSettled: (localId: string, patch: Partial<DraftAttachment>) => boolean;
+  /** 校验该占位项在当前编辑副本实例中是否仍存活且未被用户移除。 */
+  isItemActive: (localId: string) => boolean;
+}
+
 export interface StandaloneUploadResult {
-  ready: DraftAttachment[];
-  failed: DraftAttachment[];
+  readyIds: string[];
+  failedCount: number;
+  discardedCount: number;
   rejectedByLimit: number;
 }
 
@@ -261,7 +274,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   removeAttachment: (id: string) => void;
   retryAttachment: (id: string) => Promise<void>;
   enqueueAttachmentFiles: (files: File[]) => Promise<EnqueueAttachmentFilesResult>;
-  uploadStandaloneAttachmentFiles: (files: File[], existingCount: number) => Promise<StandaloneUploadResult>;
+  uploadStandaloneAttachmentFiles: (files: File[], options: StandaloneUploadOptions) => Promise<StandaloneUploadResult>;
   clearAllDrafts: () => void;
   selectedSkillId: string | null;
   setSelectedSkillId: (skillId: string | null) => void;

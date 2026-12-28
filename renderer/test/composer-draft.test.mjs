@@ -5,6 +5,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  COMPOSER_ATTACHMENTS_STORAGE_KEY,
+  COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY,
   COMPOSER_TEXT_STORAGE_KEY,
   MAX_COMPOSER_REPLY_QUOTES,
   MAX_DRAFT_QUOTE_CHARS,
@@ -17,6 +19,7 @@ import {
   createComposerTextStore,
   draftKeyForSession,
   draftsToCheckableAttachmentInputs,
+  loadAtomicDraftSnapshot,
   parseAttachmentDrafts,
   parseTextDrafts,
   partitionRestoredAttachments,
@@ -757,4 +760,88 @@ test("H04 截断草稿粘贴到等长/超长再撤销后，仍保持未核对锁
   restarted.acknowledgeTruncation("A");
   assert.equal(restarted.getTruncatedFromLength("A"), null);
   assert.equal(evaluateComposerBudget(restarted.getText("A"), [], undefined, restarted.getTruncatedFromLength("A")).sendBlocked, false);
+});
+
+test("P2 单快照原子持久化：单次 setItem 提交正文与附件，物理消除双键写入间隙并兼容旧双键迁移", () => {
+  const db = new Map();
+  let setItemCount = 0;
+  let maxLen = 18_500;
+  const seenIntermediateStates = [];
+  const storage = {
+    getItem: key => db.get(key) ?? null,
+    setItem(key, val) {
+      setItemCount += 1;
+      assert.equal(key, COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY, "原子模式下只允许写入单个 v2 快照键");
+      if (val.length > maxLen) throw new Error("QuotaExceededError");
+      db.set(key, val);
+      seenIntermediateStates.push(loadAtomicDraftSnapshot(storage));
+    },
+    removeItem: key => db.delete(key),
+  };
+
+  let attState = {
+    A: [{ id: "wsfile-cur", kind: "file", path: "current.csv", name: "current.csv", mime: "text/csv", size: 10, status: "ready" }],
+  };
+  const attUpdatedAt = { A: 100 };
+  const store = createComposerTextStore({ storage });
+  store.setRetainedKeysResolver(ts => selectRetainedDraftKeys(ts, attUpdatedAt));
+  store.setAttachmentSnapshotProvider(() => ({ map: attState, updatedAtByKey: attUpdatedAt }));
+
+  // 首次保存：16,000 字 + current.csv，严格只有 1 次 setItem
+  store.setText("A", "a".repeat(16_000));
+  const res1 = store.flush();
+  assert.equal(res1.ok, true);
+  assert.equal(setItemCount, 1);
+  const snap1 = loadAtomicDraftSnapshot(storage);
+  assert.equal(snap1.source, "v2");
+  assert.equal(snap1.commitId, 1);
+  assert.equal(snap1.texts.A?.text.length, 16_000);
+  assert.equal(snap1.attachments.A?.[0]?.name, "current.csv");
+
+  // 改为 19,000 字 + new.csv，超过 18,500 配额：仅尝试 1 次 setItem 并失败，旧 v2 快照完全不变
+  setItemCount = 0;
+  attState = {
+    A: [{ id: "wsfile-new", kind: "file", path: "new.csv", name: "new.csv", mime: "text/csv", size: 10, status: "ready" }],
+  };
+  store.setText("A", "b".repeat(19_000));
+  const resFail = store.flush();
+  assert.equal(resFail.ok, false);
+  assert.equal(setItemCount, 1, "配额失败时不写其他键，也不做双键撕裂写入");
+  const afterFail = loadAtomicDraftSnapshot(storage);
+  assert.equal(afterFail.commitId, 1);
+  assert.equal(afterFail.texts.A?.text.length, 16_000);
+  assert.equal(afterFail.attachments.A?.[0]?.name, "current.csv");
+
+  // 放开配额再次提交：单次 setItem 同时推进正文与附件到 commitId=2，无任何中间不一致态
+  setItemCount = 0;
+  maxLen = 50_000;
+  seenIntermediateStates.length = 0;
+  const res2 = store.flush();
+  assert.equal(res2.ok, true);
+  assert.equal(setItemCount, 1);
+  assert.equal(seenIntermediateStates.length, 1);
+  assert.equal(seenIntermediateStates[0].commitId, 2);
+  assert.equal(seenIntermediateStates[0].texts.A?.text.length, 19_000);
+  assert.equal(seenIntermediateStates[0].attachments.A?.[0]?.name, "new.csv");
+
+  // 清空后不复活旧双键
+  db.set(COMPOSER_TEXT_STORAGE_KEY, JSON.stringify({ legacy: { text: "old", updatedAt: 1 } }));
+  db.set(COMPOSER_ATTACHMENTS_STORAGE_KEY, JSON.stringify({ legacy: attState.A }));
+  store.clearAll();
+  assert.equal(loadAtomicDraftSnapshot(storage).source, "empty");
+
+  // 无 v2 时自动从旧双键兼容迁移读取
+  const legacyDb = new Map([
+    [COMPOSER_TEXT_STORAGE_KEY, JSON.stringify({ S: { text: "旧正文", updatedAt: 5 } })],
+    [COMPOSER_ATTACHMENTS_STORAGE_KEY, JSON.stringify({ S: [{ id: "wsfile-old", kind: "file", path: "old.csv", name: "old.csv", mime: "text/csv", size: 1, status: "ready" }] })],
+  ]);
+  const legacyStorage = {
+    getItem: key => legacyDb.get(key) ?? null,
+    setItem: (key, val) => legacyDb.set(key, val),
+    removeItem: key => legacyDb.delete(key),
+  };
+  const migrated = loadAtomicDraftSnapshot(legacyStorage);
+  assert.equal(migrated.source, "legacy");
+  assert.equal(migrated.texts.S?.text, "旧正文");
+  assert.equal(migrated.attachments.S?.[0]?.name, "old.csv");
 });

@@ -12,8 +12,11 @@ export const NEW_SESSION_DRAFT_KEY = "__new__";
 /** 文本草稿 localStorage 存储键 */
 export const COMPOSER_TEXT_STORAGE_KEY = "creaone.composerTextDrafts.v1";
 
-/** 附件草稿元数据 localStorage 存储键 */
+/** 附件草稿元数据 localStorage 存储键（旧版兼容） */
 export const COMPOSER_ATTACHMENTS_STORAGE_KEY = "creaone.composerAttachmentDrafts.v1";
+
+/** P2：正文与附件合并为单条快照的原子持久化键（单次 setItem 提交，物理消除双键写入间隙） */
+export const COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY = "creaone.composerDraftSnapshot.v2";
 
 /** 最大持久化会话草稿数 */
 export const MAX_DRAFT_SESSIONS = 30;
@@ -66,6 +69,20 @@ export interface ComposerPersistResult {
   persistedKeys: ReadonlySet<string>;
   unsavedKeys: string[];
 }
+
+/** P2：正文、引用、截断锁与附件共享同一版本的原子单快照结构 */
+export interface ComposerDraftAtomicSnapshot {
+  version: 2;
+  commitId: number;
+  texts: Record<string, ComposerTextDraft>;
+  attachments: Record<string, StoredDraftAttachment[]>;
+}
+
+/** P2：由工作台提供的附件快照读取器，使正文与附件在单次 setItem 中原子提交 */
+export type AttachmentSnapshotProvider = () => {
+  map: AttachmentDraftMap;
+  updatedAtByKey: Readonly<Record<string, number>>;
+};
 
 /** 仅存储可重建的附件元数据（绝不含 previewUrl / File 字节 / 密钥；失效项保留 unavailable 标记） */
 export interface StoredDraftAttachment {
@@ -617,6 +634,98 @@ export function parseAttachmentDrafts(raw: string | null): AttachmentDraftMap {
   }
 }
 
+/** P2：按同一份 retainedKeys 将正文与附件打包为单条 v2 原子快照 JSON */
+export function serializeAtomicDraftSnapshot(
+  texts: Record<string, ComposerTextDraft>,
+  attachments: AttachmentDraftMap,
+  options?: {
+    commitId?: number;
+    retainedKeys?: ReadonlySet<string>;
+    maxTextLength?: number;
+    updatedAtByKey?: Readonly<Record<string, number>>;
+  },
+): { serialized: string | null; textKeys: string[]; normalizedTexts: Record<string, ComposerTextDraft> } {
+  const normalizedTexts = normalizeTextDraftMap(
+    texts,
+    options?.retainedKeys,
+    options?.maxTextLength ?? MAX_PERSIST_DRAFT_TEXT_LENGTH,
+  );
+  const serializedAtt = serializeAttachmentDrafts(attachments, {
+    retainedKeys: options?.retainedKeys,
+    updatedAtByKey: options?.updatedAtByKey,
+  });
+  const parsedAttStored = JSON.parse(serializedAtt) as Record<string, StoredDraftAttachment[]>;
+  const textKeys = Object.keys(normalizedTexts);
+  if (textKeys.length === 0 && Object.keys(parsedAttStored).length === 0) {
+    return { serialized: null, textKeys, normalizedTexts };
+  }
+  const snapshot: ComposerDraftAtomicSnapshot = {
+    version: 2,
+    commitId: typeof options?.commitId === "number" && Number.isFinite(options.commitId) && options.commitId >= 1
+      ? Math.floor(options.commitId)
+      : 1,
+    texts: normalizedTexts,
+    attachments: parsedAttStored,
+  };
+  return { serialized: JSON.stringify(snapshot), textKeys, normalizedTexts };
+}
+
+/** P2：解析并校验单条 v2 原子快照（非法版本或损坏 JSON 返回 null） */
+export function parseAtomicDraftSnapshot(raw: string | null): {
+  commitId: number;
+  texts: Record<string, ComposerTextDraft>;
+  attachments: AttachmentDraftMap;
+} | null {
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.version !== 2) return null;
+    if (!obj.texts || typeof obj.texts !== "object" || Array.isArray(obj.texts)) return null;
+    if (!obj.attachments || typeof obj.attachments !== "object" || Array.isArray(obj.attachments)) return null;
+    const commitId =
+      typeof obj.commitId === "number" && Number.isFinite(obj.commitId) && obj.commitId >= 0
+        ? Math.floor(obj.commitId)
+        : 0;
+    const texts = parseTextDrafts(JSON.stringify(obj.texts));
+    const attachments = parseAttachmentDrafts(JSON.stringify(obj.attachments));
+    return { commitId, texts, attachments };
+  } catch {
+    return null;
+  }
+}
+
+/** P2：加载草稿原子快照（优先读 v2 单快照键；不存在或无效时自动回退旧双键兼容迁移） */
+export function loadAtomicDraftSnapshot(storage: DraftStorageLike | null): {
+  source: "v2" | "legacy" | "empty";
+  commitId: number;
+  texts: Record<string, ComposerTextDraft>;
+  attachments: AttachmentDraftMap;
+} {
+  if (!storage) {
+    return { source: "empty", commitId: 0, texts: {}, attachments: {} };
+  }
+  try {
+    const v2 = parseAtomicDraftSnapshot(storage.getItem(COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY));
+    if (v2) {
+      return { source: "v2", ...v2 };
+    }
+  } catch {
+    // 忽略读取异常并尝试回退旧键
+  }
+  try {
+    const texts = parseTextDrafts(storage.getItem(COMPOSER_TEXT_STORAGE_KEY));
+    const attachments = parseAttachmentDrafts(storage.getItem(COMPOSER_ATTACHMENTS_STORAGE_KEY));
+    if (Object.keys(texts).length === 0 && Object.keys(attachments).length === 0) {
+      return { source: "empty", commitId: 0, texts: {}, attachments: {} };
+    }
+    return { source: "legacy", commitId: 0, texts, attachments };
+  } catch {
+    return { source: "empty", commitId: 0, texts: {}, attachments: {} };
+  }
+}
+
 export interface DraftStorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -639,6 +748,7 @@ export interface ComposerTextStoreInstance {
   getUpdatedAtMap(): Record<string, number>;
   isOverPersistLimit(key: string): boolean;
   setRetainedKeysResolver(resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null): void;
+  setAttachmentSnapshotProvider(provider: AttachmentSnapshotProvider | null): void;
   setAttachmentPersister(persister: ((retainedKeys: ReadonlySet<string>) => { ok: boolean }) | null): void;
   setAfterPersistListener(listener: ((retainedKeys: ReadonlySet<string>) => void) | null): void;
   setPersistStatusListener(listener: ((result: ComposerPersistResult) => void) | null): void;
@@ -679,16 +789,20 @@ export function createComposerTextStore(options?: {
   const debounceMs = options?.debounceMs ?? DEFAULT_PERSIST_DEBOUNCE_MS;
 
   let drafts: Record<string, ComposerTextDraft> = {};
+  let commitId = 0;
   try {
-    const raw = storage ? storage.getItem(COMPOSER_TEXT_STORAGE_KEY) : null;
-    drafts = parseTextDrafts(raw);
+    const loaded = loadAtomicDraftSnapshot(storage);
+    drafts = loaded.texts;
+    commitId = loaded.commitId;
   } catch {
     drafts = {};
+    commitId = 0;
   }
 
   const listeners = new Map<string, Set<() => void>>();
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let retainedKeysResolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null = null;
+  let attachmentSnapshotProvider: AttachmentSnapshotProvider | null = null;
   let attachmentPersister: ((retainedKeys: ReadonlySet<string>) => { ok: boolean }) | null = null;
   let afterPersistListener: ((retainedKeys: ReadonlySet<string>) => void) | null = null;
   let persistStatusListener: ((result: ComposerPersistResult) => void) | null = null;
@@ -772,6 +886,113 @@ export function createComposerTextStore(options?: {
       (key) => (!retainedKeys || retainedKeys.has(key)) && (drafts[key]?.text.length ?? 0) > MAX_DRAFT_TEXT_LENGTH,
     );
 
+    const buildDegradedMap = (dirtyOverSendLimitKeys: string[]): Record<string, ComposerTextDraft> => {
+      const degradedMap: Record<string, ComposerTextDraft> = {};
+      const dirtyOverSet = new Set(dirtyOverSendLimitKeys);
+      const candidateKeys = new Set<string>([...Object.keys(drafts), ...Object.keys(persistedDrafts)]);
+      for (const key of candidateKeys) {
+        if (retainedKeys && !retainedKeys.has(key)) continue;
+        if (!dirtyKeys.has(key)) {
+          // 未编辑会话严格保留已成功落盘的完整快照（含 30k+ 长稿末句），一字不删。
+          const saved = persistedDrafts[key] ?? drafts[key];
+          if (saved) degradedMap[key] = saved;
+          continue;
+        }
+        const current = drafts[key];
+        if (!current) continue;
+        if (dirtyOverSet.has(key) && current.text.length > MAX_DRAFT_TEXT_LENGTH) {
+          const prevState = resolveTruncationState(
+            current.truncatedFromLength,
+            current.truncationUnverified,
+            current.text.length,
+          );
+          degradedMap[key] = {
+            ...current,
+            text: safeQuoteSlice(current.text, MAX_DRAFT_TEXT_LENGTH),
+            truncatedFromLength: Math.max(current.text.length, prevState.truncatedFromLength ?? 0),
+            truncationUnverified: true,
+          };
+        } else {
+          degradedMap[key] = current;
+        }
+      }
+      return degradedMap;
+    };
+
+    // P2：当接入附件快照提供者时，将正文与附件合并为单次 setItem 原子提交，物理消除双键撕裂窗口。
+    if (attachmentSnapshotProvider) {
+      const { map: attMap, updatedAtByKey } = attachmentSnapshotProvider();
+      const nextCommitId = commitId + 1;
+      const writeAtomic = (payloadMap: Record<string, ComposerTextDraft>) => {
+        const packed = serializeAtomicDraftSnapshot(payloadMap, attMap, {
+          commitId: nextCommitId,
+          retainedKeys,
+          maxTextLength: MAX_PERSIST_DRAFT_TEXT_LENGTH,
+          updatedAtByKey,
+        });
+        if (packed.serialized === null) {
+          storage.removeItem(COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY);
+          try {
+            storage.removeItem(COMPOSER_TEXT_STORAGE_KEY);
+            storage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
+          } catch {
+            // 旧键清理失败不影响 v2 权威状态
+          }
+        } else {
+          storage.setItem(COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY, packed.serialized);
+        }
+        return packed;
+      };
+
+      let ok = false;
+      let degradedTruncation = false;
+      let writtenKeys: string[] = [];
+      let writtenNormalized: Record<string, ComposerTextDraft> = {};
+      try {
+        const packed = writeAtomic(drafts);
+        writtenKeys = packed.textKeys;
+        writtenNormalized = packed.normalizedTexts;
+        ok = true;
+      } catch {
+        if (dirtyOverSendLimitKeys.length > 0) {
+          try {
+            const packed = writeAtomic(buildDegradedMap(dirtyOverSendLimitKeys));
+            writtenKeys = packed.textKeys;
+            writtenNormalized = packed.normalizedTexts;
+            ok = true;
+            degradedTruncation = true;
+          } catch {
+            ok = false;
+          }
+        }
+      }
+
+      if (ok) {
+        commitId = nextCommitId;
+        persistedDrafts = cloneDraftMap(writtenNormalized);
+        lastPersistedKeys.clear();
+        for (const key of writtenKeys) lastPersistedKeys.add(key);
+        dirtyKeys.clear();
+        unsavedKeys = [];
+        if (afterPersistListener) {
+          afterPersistListener(effectiveRetainedKeys);
+        }
+      } else {
+        unsavedKeys = [...dirtyKeys];
+      }
+
+      const result: ComposerPersistResult = {
+        ok,
+        degradedTruncation,
+        persistedKeys: new Set(lastPersistedKeys),
+        unsavedKeys: [...unsavedKeys],
+      };
+      if (persistStatusListener) {
+        persistStatusListener(result);
+      }
+      return result;
+    }
+
     let prevTextRaw: string | null = null;
     try {
       prevTextRaw = storage.getItem(COMPOSER_TEXT_STORAGE_KEY);
@@ -791,37 +1012,8 @@ export function createComposerTextStore(options?: {
     } catch {
       if (dirtyOverSendLimitKeys.length > 0) {
         try {
-          const degradedMap: Record<string, ComposerTextDraft> = {};
-          const dirtyOverSet = new Set(dirtyOverSendLimitKeys);
-          const candidateKeys = new Set<string>([...Object.keys(drafts), ...Object.keys(persistedDrafts)]);
-          for (const key of candidateKeys) {
-            if (retainedKeys && !retainedKeys.has(key)) continue;
-            if (!dirtyKeys.has(key)) {
-              // 未编辑会话严格保留已成功落盘的完整快照（含 30k+ 长稿末句），一字不删。
-              const saved = persistedDrafts[key] ?? drafts[key];
-              if (saved) degradedMap[key] = saved;
-              continue;
-            }
-            const current = drafts[key];
-            if (!current) continue;
-            if (dirtyOverSet.has(key) && current.text.length > MAX_DRAFT_TEXT_LENGTH) {
-              const prevState = resolveTruncationState(
-                current.truncatedFromLength,
-                current.truncationUnverified,
-                current.text.length,
-              );
-              degradedMap[key] = {
-                ...current,
-                text: safeQuoteSlice(current.text, MAX_DRAFT_TEXT_LENGTH),
-                truncatedFromLength: Math.max(current.text.length, prevState.truncatedFromLength ?? 0),
-                truncationUnverified: true,
-              };
-            } else {
-              degradedMap[key] = current;
-            }
-          }
           // 传入 MAX_PERSIST_DRAFT_TEXT_LENGTH，避免二次裁切未编辑的旧长稿。
-          const wrote = writeToStorage(degradedMap, retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
+          const wrote = writeToStorage(buildDegradedMap(dirtyOverSendLimitKeys), retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
           writtenKeys = wrote.keys;
           writtenNormalized = wrote.normalized;
           textOk = true;
@@ -961,6 +1153,10 @@ export function createComposerTextStore(options?: {
     resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null,
   ): void => {
     retainedKeysResolver = resolver;
+  };
+
+  const setAttachmentSnapshotProvider = (provider: AttachmentSnapshotProvider | null): void => {
+    attachmentSnapshotProvider = provider;
   };
 
   const setAttachmentPersister = (
@@ -1125,7 +1321,9 @@ export function createComposerTextStore(options?: {
     }
     if (storage) {
       try {
+        storage.removeItem(COMPOSER_DRAFT_SNAPSHOT_STORAGE_KEY);
         storage.removeItem(COMPOSER_TEXT_STORAGE_KEY);
+        storage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
       } catch {
         // 忽略清理异常
       }
@@ -1183,6 +1381,7 @@ export function createComposerTextStore(options?: {
     getUpdatedAtMap,
     isOverPersistLimit,
     setRetainedKeysResolver,
+    setAttachmentSnapshotProvider,
     setAttachmentPersister,
     setAfterPersistListener,
     setPersistStatusListener,
