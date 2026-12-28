@@ -2533,3 +2533,206 @@ test('会话模型临时授权绑定精确模型：切换会话模型后必须�
   rig.gate.resolve(app2.approvalId, 'reject');
   await assert.rejects(shot2P, error => code(error) === 'vision_unavailable');
 });
+
+test('已授权浏览器窗口：地址栏语义 submit 导航与常规链接免切 drive/免 L3，高后果与下载链接仍强制 L3', { timeout: 20000 }, async t => {
+  let title = 'Edge 首页 - Microsoft Edge';
+  const apps = [{
+    pid: 5100,
+    processStartTime: 1000,
+    appId: 'msedge.exe',
+    appName: 'Microsoft Edge',
+    windows: [{
+      nativeWindowId: 'edge-1',
+      windowEpoch: 1,
+      title,
+      onScreen: true,
+      elements: [
+        { path: [1], role: 'combobox', name: '地址和搜索栏', value: 'https://home.test/', enabled: true, actions: ['set_value', 'focus'] },
+        { path: [2], role: 'link', name: '季度销售报表', enabled: true, actions: ['click'] },
+        { path: [3], role: 'link', name: '下载导出表格', enabled: true, actions: ['click'] },
+        { path: [4], role: 'button', name: '删除记录', enabled: true, actions: ['click'] },
+      ],
+    }],
+  }];
+  let receivedSubmit = false;
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm3' },
+    permissionMode: 'full',
+    bridge: {
+      apps,
+      respond(method, params) {
+        if (method === DESKTOP_RPC_METHODS.verifyWindow) {
+          return {
+            ok: true,
+            window: {
+              pid: 5100, processStartTime: 1000, appId: 'msedge.exe',
+              nativeWindowId: 'edge-1', windowEpoch: 1, title, appName: 'Microsoft Edge',
+            },
+          };
+        }
+        if (method === DESKTOP_RPC_METHODS.act && params?.action?.kind === 'set_value' && params?.action?.submit === true) {
+          receivedSubmit = true;
+          title = '报表中心 - Microsoft Edge';
+          return { state: 'verified' };
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const targetRef = (await rig.manager.listTargets(scope, { query: 'Edge' })).targets[0].windows[0].targetRef;
+  const bindP = rig.manager.observe(scope, {
+    targetRef,
+    scope: { capabilities: ['read', 'act'], taskSummary: '在 Edge 导航查看报表', allowedActions: ['read', 'form_edit', 'navigate'] },
+  });
+  const bindA = await rig.nextApproval();
+  rig.gate.resolve(bindA.approvalId, 'allow_session');
+  const obs1 = await bindP;
+
+  // 1. 地址栏 set_value + submit: true 在 background 模式下直接免 L3 完成并同步新窗口标题
+  const addrBar = obs1.elements.find(el => el.name === '地址和搜索栏');
+  const navRes = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: obs1.observationId,
+    observeAfter: true,
+    action: { actionId: 'addr-nav', kind: 'set_value', elementId: addrBar.elementId, value: 'https://reports.test/', submit: true, purpose: '输入地址并导航' },
+  });
+  assert.equal(receivedSubmit, true, '必须向 helper 透传 submit: true');
+  assert.equal(navRes.receipts[0].state, 'verified');
+  assert.equal(navRes.title, '报表中心 - Microsoft Edge', '应同步页面跳转后的窗口标题');
+  assert.equal(rig.approvals.length, 1, '已授权浏览器地址栏语义导航不应弹额外 L3 确认');
+
+  // 2. 常规站内链接免 L3
+  const normalLink = navRes.observation.elements.find(el => el.name === '季度销售报表');
+  const linkRes = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: navRes.observation.observationId,
+    observeAfter: true,
+    action: { actionId: 'open-report', kind: 'click', elementId: normalLink.elementId, purpose: '打开季度销售报表' },
+  });
+  assert.equal(linkRes.receipts[0].state, 'dispatched');
+  assert.equal(rig.approvals.length, 1, '已授权浏览器窗口常规链接不应弹额外 L3 确认');
+
+  // 3. 下载类链接与删除按钮仍强制 L3 并明确说明原因
+  const dlLink = linkRes.observation.elements.find(el => el.name === '下载导出表格');
+  const dlP = rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: linkRes.observation.observationId,
+    action: { actionId: 'dl-link', kind: 'click', elementId: dlLink.elementId, purpose: '下载导出表格' },
+  });
+  const dlApproval = await rig.nextApproval();
+  assert.equal(dlApproval.riskLevel, 'L3');
+  assert.match(dlApproval.detail, /需要确认的原因：/u);
+  assert.match(dlApproval.guardrailReason, /下载|高后果/u);
+  rig.gate.resolve(dlApproval.approvalId, 'reject');
+  await assert.rejects(dlP, error => code(error) === 'approval_denied');
+
+  const freshBeforeDel = await rig.manager.observe(scope, { windowBindingId: obs1.windowBindingId });
+  const delBtn = freshBeforeDel.elements.find(el => el.name === '删除记录');
+  const delP = rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: freshBeforeDel.observationId,
+    action: { actionId: 'del-btn', kind: 'click', elementId: delBtn.elementId, purpose: '删除记录' },
+  });
+  const delApproval = await rig.nextApproval();
+  assert.equal(delApproval.riskLevel, 'L3');
+  assert.match(delApproval.detail, /需要确认的原因：/u);
+  rig.gate.resolve(delApproval.approvalId, 'reject');
+  await assert.rejects(delP, error => code(error) === 'approval_denied');
+});
+
+test('页面重绘控件路径偏移：同窗口安全重定位免报 target_changed；无法唯一重定位归一化为 stale_observation', { timeout: 20000 }, async t => {
+  let shifted = false;
+  let duplicate = false;
+  const baseElements = () => {
+    if (!shifted) {
+      return [
+        { path: [1], role: 'button', name: '筛选华东区', enabled: true, actions: ['click'] },
+      ];
+    }
+    if (duplicate) {
+      return [
+        { path: [1], role: 'static_text', name: '提示', enabled: true, actions: [] },
+        { path: [2], role: 'button', name: '筛选华东区', enabled: true, actions: ['click'] },
+        { path: [3], role: 'button', name: '筛选华东区', enabled: true, actions: ['click'] },
+      ];
+    }
+    return [
+      { path: [1], role: 'static_text', name: '提示', enabled: true, actions: [] },
+      { path: [2], role: 'button', name: '筛选华东区', enabled: true, actions: ['click'] },
+    ];
+  };
+  const apps = [{
+    pid: 5200,
+    processStartTime: 1000,
+    appId: 'msedge.exe',
+    appName: 'Microsoft Edge',
+    windows: [{ nativeWindowId: 'edge-2', windowEpoch: 1, title: '看板 - Edge', onScreen: true, elements: baseElements() }],
+  }];
+  let sentPath = null;
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm3' },
+    permissionMode: 'full',
+    bridge: {
+      apps,
+      respond(method, params) {
+        if (method === DESKTOP_RPC_METHODS.observe) {
+          const focus = params?.focus;
+          const all = baseElements();
+          const elements = focus
+            ? all.filter(item => item.path.join('/') === focus.path.join('/'))
+            : all;
+          return {
+            capturedAt: new Date().toISOString(),
+            dataVersion: null,
+            completeness: 'complete',
+            truncatedReason: null,
+            redactions: [],
+            elements,
+            window: {
+              pid: 5200, processStartTime: 1000, appId: 'msedge.exe',
+              nativeWindowId: 'edge-2', windowEpoch: 1, title: '看板 - Edge', appName: 'Microsoft Edge',
+            },
+          };
+        }
+        if (method === DESKTOP_RPC_METHODS.act) {
+          sentPath = params?.element?.path;
+          return { state: 'verified' };
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const ref = (await rig.manager.listTargets(scope, { query: 'Edge' })).targets[0].windows[0].targetRef;
+  const bindP = rig.manager.observe(scope, { targetRef: ref, scope: { capabilities: ['read', 'act'] } });
+  rig.gate.resolve((await rig.nextApproval()).approvalId, 'allow_session');
+  const obs1 = await bindP;
+
+  // 1. 控件从 [1] 移至 [2]（唯一匹配）：自动重定位并成功派发到 [2]
+  shifted = true;
+  const btn = obs1.elements.find(el => el.name === '筛选华东区');
+  const res1 = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: obs1.observationId,
+    observeAfter: true,
+    action: { actionId: 'filter-1', kind: 'click', elementId: btn.elementId, purpose: '筛选华东区' },
+  });
+  assert.equal(res1.receipts[0].state, 'verified');
+  assert.deepEqual(sentPath, [2], '应自动重定位至新路径 [2]');
+
+  // 2. 控件出现多个同名歧义且旧路径不再匹配：不猜测、不误报 target_changed，返回 stale_observation 且保留绑定
+  shifted = false;
+  const obs2 = await rig.manager.observe(scope, { windowBindingId: obs1.windowBindingId });
+  const btn2 = obs2.elements.find(el => el.name === '筛选华东区');
+  shifted = true;
+  duplicate = true;
+  const res2 = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: obs2.observationId,
+    action: { actionId: 'filter-2', kind: 'click', elementId: btn2.elementId, purpose: '筛选华东区' },
+  });
+  assert.equal(res2.receipts[0].state, 'not_dispatched');
+  assert.equal(res2.receipts[0].failureReason, 'stale_observation');
+  assert.ok(rig.manager.publicState(rig.session.id).binding, '窗口本身未变时应保留 windowBindingId');
+});

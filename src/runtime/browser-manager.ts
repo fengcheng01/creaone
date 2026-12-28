@@ -125,7 +125,13 @@ export class BrowserManager {
     if (context.pending) throw new ApiError(40301, '请先完成工作浏览器的人工接管');
   }
 
-  open(id: string, url: string, mode?: BrowserMode, scope?: BrowserToolScope) {
+  open(
+    id: string,
+    url: string,
+    mode?: BrowserMode,
+    scope?: BrowserToolScope,
+    options?: { waitFor?: BrowserAction['waitFor']; waitMs?: number },
+  ) {
     if (!isHttpUrl(url)) throw new ApiError(40001, '工作浏览器仅允许 HTTP 或 HTTPS 地址');
     return this.run(id, async context => {
       this.ensureAvailable(context);
@@ -133,24 +139,29 @@ export class BrowserManager {
       const host = this.host();
       const nextMode = mode ?? context.state.mode;
       if (context.state.lastObservationId) this.update(context, withoutObservation(context.state), scope?.turnId);
-      return this.update(context, await host.open(id, nextMode, url), scope?.turnId);
+      return this.update(context, await host.open(id, nextMode, url, options), scope?.turnId);
     });
   }
 
-  observe(id: string, mode?: BrowserMode, scope?: BrowserToolScope) {
+  observe(
+    id: string,
+    mode?: BrowserMode,
+    scope?: BrowserToolScope,
+    options?: { includeScreenshot?: boolean; frameId?: string },
+  ) {
     return this.run(id, async context => {
       this.ensureAvailable(context);
       scope?.signal.throwIfAborted();
       const host = this.host();
       const nextMode = mode ?? context.state.mode;
       if (context.state.lastObservationId) this.update(context, withoutObservation(context.state), scope?.turnId);
-      return this.update(context, await host.observe(id, nextMode), scope?.turnId);
+      return this.update(context, await host.observe(id, nextMode, options), scope?.turnId);
     });
   }
 
   async read(id: string, scope: BrowserToolScope, options: {
     snapshotId?: string; offset?: number; maxChars?: number; query?: string; matchOffset?: number;
-    includeValues?: boolean;
+    includeValues?: boolean; frameId?: string; waitUntilStable?: boolean; tableIndex?: number;
   } = {}) {
     const handoffReason = this.context(id).state.handoffReason;
     if (handoffReason) await this.handoff(scope, handoffReason);

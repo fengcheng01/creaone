@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   COMPUTER_USE_LIMITS, classifyDesktopActionForGrant, classifyDesktopTaskActionCategory, desktopActGuidance,
-  desktopCapabilityLabels, desktopModeLabels, formatDesktopTaskActions,
+  desktopCapabilityLabels, desktopModeLabels, explainDesktopConfirmationReason, formatDesktopTaskActions,
   isDesktopBrowserApp, isDesktopSensitiveApp, isDesktopSensitiveElement, normalizeDesktopTaskScope,
   sameVisionModelTarget, sortDesktopTaskActions,
   type ComputerUseConfig, type ComputerUseStage, type ComputerUseToolName, type ComputerUseVisionStatus,
@@ -461,7 +461,9 @@ export class DesktopControlManager {
 
   /** 记录本轮某类连续失败并限制无进展重试；成功推进时重置。 */
   private noteTurnFailure(context: SessionContext, turnId: string, tool: string, error: unknown): void {
-    const code = error instanceof DesktopError ? error.desktopCode : undefined;
+    const code = error instanceof DesktopError
+      ? error.desktopCode
+      : (typeof error === 'string' ? error as DesktopErrorCode : undefined);
     const key = `${tool}:${code ?? 'unknown'}`;
     const recoverable = code === 'stale_observation' || code === 'timeout' || code === 'driver_unavailable';
     let counts = context.turnFailureCounts.get(turnId);
@@ -472,10 +474,14 @@ export class DesktopControlManager {
     const next = (counts.get(key) ?? 0) + 1;
     counts.set(key, next);
     const limit = recoverable ? 3 : 2;
-    if (next >= limit && error instanceof DesktopError && code) {
+    if (next >= limit && code) {
       const hint = desktopRecoveryHint(code, failureReasonOf(error));
-      if (!error.message.includes('不要无进展')) {
-        throw desktopError(code, `同类错误已连续出现 ${next} 次，请停止无进展重试并向用户说明。${hint}`);
+      const msg = error instanceof DesktopError ? error.message : '';
+      if (!msg.includes('不要无进展')) {
+        throw desktopError(
+          code,
+          `同类错误已连续出现 ${next} 次，请停止无效重试并向用户说明原因。可执行恢复方案：${hint}`,
+        );
       }
     }
   }
@@ -1218,14 +1224,26 @@ export class DesktopControlManager {
     this.emit(context);
   }
 
-  /** 请求 helper 确认目标窗口此刻仍然是同一个窗口。 */
-  private async verifyWindow(identity: DesktopWindowIdentity, signal?: AbortSignal): Promise<void> {
+  /** 请求 helper 确认目标窗口此刻仍然是同一个窗口，并在身份一致时同步最新窗口标题（适应页面正常跳转）。 */
+  private async verifyWindow(
+    identity: DesktopWindowIdentity,
+    signal?: AbortSignal,
+    context?: SessionContext,
+  ): Promise<DesktopWindowIdentity> {
     const result = wireVerifyWindowResultSchema.parse(
       await this.call(DESKTOP_RPC_METHODS.verifyWindow, { window: identity }, { signal }));
     if (!result.ok || !result.window) {
       throw desktopError(result.reason === 'not_found' ? 'target_not_found' : 'target_changed');
     }
     if (!sameWindow(result.window, identity)) throw desktopError('target_changed');
+    // 同步页面导航后的最新窗口标题，避免旧标题残留。
+    if (result.window.title && result.window.title !== identity.title) {
+      identity.title = result.window.title;
+      if (context?.sessionGrant && sameWindow(context.sessionGrant.identity, identity)) {
+        context.sessionGrant.identity.title = result.window.title;
+      }
+    }
+    return result.window;
   }
 
   /**
@@ -1246,7 +1264,8 @@ export class DesktopControlManager {
       throw desktopError('not_bound');
     }
     const requestedActions = input.requested?.allowedActions;
-    const requestedSummary = input.requested?.taskSummary?.trim().slice(0, 200) || undefined;
+    const rawSummary = input.requested?.taskSummary?.trim().replace(/\s+/gu, ' ').slice(0, 200);
+    const requestedSummary = rawSummary || undefined;
     const impliedCapabilities: DesktopCapability[] = [];
     if (requestedActions?.includes('paginate')) impliedCapabilities.push('paginate');
     if (requestedActions?.some(action => action === 'form_edit' || action === 'navigate' || action === 'save')) {
@@ -1255,7 +1274,8 @@ export class DesktopControlManager {
     const requested = [...new Set([...(input.requested?.capabilities ?? []), ...impliedCapabilities, ...input.needs, 'read' as const])];
     const mode: DesktopMode = input.requested?.mode ?? existing?.mode ?? savedGrant?.mode ?? 'background';
     const sameTurn = Boolean(existing && existing.turnId === scope.turnId && existing.sessionId === scope.sessionId);
-    const sameTurnTaskChanged = Boolean(sameTurn && existing && requestedSummary && requestedSummary !== existing.taskScope.summary);
+    const existingNormalizedSummary = existing?.taskScope.summary.trim().replace(/\s+/gu, ' ').slice(0, 200);
+    const sameTurnTaskChanged = Boolean(sameTurn && existing && requestedSummary && requestedSummary !== existingNormalizedSummary);
     const covered = sameTurn && !sameTurnTaskChanged && !bindingExpired(existing!) &&
       requested.every(capability => existing!.capabilities.includes(capability)) &&
       mode === existing!.mode &&
@@ -1735,6 +1755,13 @@ export class DesktopControlManager {
         };
         const matches = findElements(latest.observation.elements, selector);
         const unique = matches.length === 1 ? matches[0] : undefined;
+        if (matches.length === 0) {
+          this.noteTurnFailure(context, scope.turnId, 'desktop_find', desktopError('target_not_found'));
+        } else if (matches.length > 1) {
+          this.noteTurnFailure(context, scope.turnId, 'desktop_find', desktopError('ambiguous_target'));
+        } else {
+          this.clearTurnFailures(context, scope.turnId);
+        }
         return {
           matched: matches.length > 0, ambiguous: matches.length > 1,
           ...(unique ? { element: unique } : {}), candidates: matches.slice(0, 8),
@@ -2037,14 +2064,48 @@ export class DesktopControlManager {
     const category = classifyDesktopTaskActionCategory({
       kind: step.kind, role: element?.info.role, declared: step.risk,
       name: element?.info.name, purpose: step.purpose,
+      appId: binding.identity.appId, submit: step.submit,
     });
     return {
       step, element, category, risk: classifyDesktopActionForGrant(this.effectiveActionGrant(binding), {
         kind: step.kind, role: element?.info.role, declared: step.risk,
         name: element?.info.name, purpose: step.purpose,
+        appId: binding.identity.appId, submit: step.submit,
       }),
       fingerprint: actionFingerprint(element, step),
     };
+  }
+
+  /** 在当前已验证的同一窗口内安全重定位控件：仅当非空名称 + 同角色严格唯一且非敏感、启用时返回。 */
+  private async relocateUniqueInWindow(
+    binding: DesktopBinding,
+    element: BuiltElement,
+    signal?: AbortSignal,
+  ): Promise<WireElement | undefined> {
+    const targetName = element.wire.name?.trim();
+    if (!targetName) return undefined;
+    try {
+      const result = wireObserveResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.observe, {
+        window: binding.identity,
+        limits: {
+          maxDepth: COMPUTER_USE_LIMITS.observation.maxDepth,
+          maxNodes: COMPUTER_USE_LIMITS.observation.maxNodes,
+          maxStringChars: COMPUTER_USE_LIMITS.observation.maxStringChars,
+        },
+        includeValues: false,
+      }, { signal, timeoutMs: 4000 }));
+      if (!sameWindow(result.window, binding.identity)) return undefined;
+      const matches = result.elements.filter(item =>
+        item.role === element.wire.role &&
+        item.name?.trim() === targetName &&
+        !item.secure &&
+        item.role !== 'secure_text_field' &&
+        item.enabled,
+      );
+      return matches.length === 1 ? matches[0] : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** 派发前重新解析目标：读回该控件此刻的状态，核对唯一性与可操作性。 */
@@ -2092,20 +2153,37 @@ export class DesktopControlManager {
     if (context.actions >= maxActionsPerBinding) return this.refused(item, index, 'budget_exceeded', 'budget_exceeded');
     // 派发前获取新鲜状态：核对窗口身份与唯一目标。
     let fresh: WireElement | undefined;
+    let targetPath: number[] | undefined = element?.wire.path;
+    let targetRole: string | undefined = element?.wire.role;
+    let targetName: string | undefined = element?.wire.name;
     try {
-      await this.verifyWindow(binding.identity, scope.signal);
+      await this.verifyWindow(binding.identity, scope.signal, context);
       if (element) fresh = await this.freshElement(binding, element, scope.signal);
     } catch (error) {
       return this.receiptFor(item, index, { failureReason: failureReasonOf(error), error: errorText(error) });
     }
     if (element) {
-      if (!fresh) return this.refused(item, index, 'target_changed', 'target_changed');
-      if (fresh.role !== element.wire.role || (element.wire.name !== undefined && fresh.name !== element.wire.name)) {
-        return this.refused(item, index, 'target_changed', 'target_changed');
+      const pathStale = !fresh
+        || fresh.role !== element.wire.role
+        || (element.wire.name !== undefined && fresh.name !== element.wire.name);
+      if (pathStale) {
+        // 窗口本身已通过 verifyWindow 校验：仅因页面重绘导致的路径偏移优先在同一窗口唯一重定位，
+        // 无法唯一重定位时返回 stale_observation（复用 windowBindingId 重观察），不再误报 target_changed！
+        const relocated = await this.relocateUniqueInWindow(binding, element, scope.signal);
+        if (!relocated) {
+          return this.refused(
+            item, index, 'stale_observation', 'stale_observation',
+            '页面重绘或控件位置已变，当前窗口绑定仍然有效；请直接复用 windowBindingId 重新 desktop_observe，无需重新绑定窗口',
+          );
+        }
+        fresh = relocated;
+        targetPath = relocated.path;
+        targetRole = relocated.role;
+        targetName = relocated.name;
       }
-      if (fresh.secure || fresh.role === 'secure_text_field') return this.refused(item, index, 'sensitive_target', 'sensitive_target');
-      if (!fresh.enabled) return this.refused(item, index, 'action_blocked', 'not_enabled', '目标控件当前不可操作');
-      if (step.kind !== 'focus' && step.kind !== 'scroll' && !fresh.actions.includes(step.kind)) {
+      if (fresh!.secure || fresh!.role === 'secure_text_field') return this.refused(item, index, 'sensitive_target', 'sensitive_target');
+      if (!fresh!.enabled) return this.refused(item, index, 'action_blocked', 'not_enabled', '目标控件当前不可操作');
+      if (step.kind !== 'focus' && step.kind !== 'scroll' && !fresh!.actions.includes(step.kind)) {
         return this.refused(item, index, 'capability_insufficient', 'unsupported_action');
       }
     }
@@ -2118,12 +2196,13 @@ export class DesktopControlManager {
     try {
       const result = wireActResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.act, {
         window: binding.identity,
-        element: element
-          ? { path: element.wire.path, role: element.wire.role, ...(element.wire.name !== undefined ? { name: element.wire.name.slice(0, 256) } : {}) }
+        element: element && targetPath && targetRole
+          ? { path: targetPath, role: targetRole, ...(targetName !== undefined ? { name: targetName.slice(0, 256) } : {}) }
           : null,
         action: {
           kind: step.kind,
           ...(step.value !== undefined ? { value: step.value } : {}),
+          ...(step.submit === true ? { submit: true } : {}),
           ...(step.option !== undefined ? { option: step.option } : {}),
           ...(step.key !== undefined ? { key: step.key } : {}),
           ...(step.point ? { point: step.point } : {}),
@@ -2131,9 +2210,23 @@ export class DesktopControlManager {
         },
         mode: binding.mode,
       }, { signal: scope.signal, timeoutMs: 8000 }));
+      let normalizedReason = result.reason;
+      let normalizedError: string | undefined;
+      if (result.state === 'not_dispatched' && result.reason === 'target_changed') {
+        // helper 报控件层 target_changed 时再核验窗口本身：若窗口完好则归一化为 stale_observation，防止误解绑。
+        const stillSame = await this.verifyWindow(binding.identity, scope.signal, context).then(() => true).catch(() => false);
+        if (stillSame) {
+          normalizedReason = 'stale_observation';
+          normalizedError = '页面重绘或控件位置已变，当前窗口绑定仍然有效；请直接复用 windowBindingId 重新 desktop_observe，无需重新绑定窗口';
+        }
+      }
+      if (step.kind === 'set_value' && step.submit === true && (result.state === 'dispatched' || result.state === 'verified')) {
+        await this.verifyWindow(binding.identity, scope.signal, context).catch(() => undefined);
+      }
       return this.receiptFor(item, index, {
         state: result.state, verified: result.state === 'verified',
-        ...(result.reason ? { failureReason: result.reason } : {}),
+        ...(normalizedReason ? { failureReason: normalizedReason } : {}),
+        ...(normalizedError ? { error: normalizedError } : {}),
         elapsedMs: Math.round(performance.now() - started), at: new Date().toISOString(),
       });
     } catch (error) {
@@ -2260,15 +2353,25 @@ export class DesktopControlManager {
           const extra = item.step.kind === 'click_point' && item.step.point
             ? `（坐标 ${Math.round(item.step.point.x)}, ${Math.round(item.step.point.y)}）`
             : item.step.kind === 'press' && item.step.key ? `（按键 ${item.step.key}）` : '';
+          const reasonText = explainDesktopConfirmationReason({
+            grantLevel: effectiveGrant,
+            kind: item.step.kind,
+            role: item.element?.info.role,
+            declared: item.step.risk,
+            name: item.element?.info.name,
+            purpose: item.step.purpose,
+            appId: binding.identity.appId,
+            submit: item.step.submit,
+          });
           const target = `${binding.identity.appName} · ${item.step.purpose}${extra}`;
           await this.approve(scope, context, {
             toolName: 'desktop_act', commandOrPath: target, title: '允许执行该电脑操作？',
-            detail: `将在「${binding.identity.appName} · ${binding.identity.title.slice(0, 120)}」上执行有后果的操作：`
-              + `${item.step.purpose}${extra}。该动作每次都需要单独确认，不会记住。`,
-            guardrailReason: '有后果的电脑操作，需要单独确认',
+            detail: `将在「${binding.identity.appName} · ${binding.identity.title.slice(0, 120)}」上执行需要额外确认的操作：`
+              + `${item.step.purpose}${extra}。\n需要确认的原因：${reasonText}。该动作每次都需要单独确认，不会记住。`,
+            guardrailReason: reasonText,
           });
           // 审批后重新核验：窗口还是同一个，观察仍然是最新。
-          await this.verifyWindow(binding.identity, scope.signal);
+          await this.verifyWindow(binding.identity, scope.signal, context);
           if (context.latest?.observation.observationId !== input.observationId) throw desktopError('stale_observation');
         } else if (effectiveGrant === 'window_once') {
           const missingCategories = [...new Set(
@@ -2312,6 +2415,25 @@ export class DesktopControlManager {
                   at: Date.now(), observationId: input.observationId,
                   reason: receipt.failureReason, tool: 'desktop_act',
                 };
+              }
+              const failCode: DesktopErrorCode = receipt.failureReason === 'stale_observation'
+                ? 'stale_observation'
+                : receipt.failureReason === 'target_changed'
+                  ? 'target_changed'
+                  : receipt.failureReason === 'unsupported_action'
+                    ? 'capability_insufficient'
+                    : receipt.failureReason === 'driver_unavailable'
+                      ? 'driver_unavailable'
+                      : 'action_blocked';
+              const key = `desktop_act:${failCode}`;
+              const counts = context.turnFailureCounts.get(scope.turnId) ?? new Map<string, number>();
+              context.turnFailureCounts.set(scope.turnId, counts);
+              const consecutive = (counts.get(key) ?? 0) + 1;
+              counts.set(key, consecutive);
+              const limit = failCode === 'stale_observation' || failCode === 'driver_unavailable' ? 3 : 2;
+              if (consecutive >= limit) {
+                const hint = desktopRecoveryHint(failCode, receipt.failureReason);
+                postActionNote = `同类失败已连续出现 ${consecutive} 次，已停止无效重试。${hint}`;
               }
             }
             this.trackReplay(context, item, receipt);
@@ -2406,12 +2528,15 @@ export class DesktopControlManager {
         const failedAt = receipts.findIndex(receipt => receipt.state === 'not_dispatched');
         const sent = receipts.filter(receipt => receipt.state !== 'not_dispatched').length;
         let next = desktopActGuidance[last.state];
+        const submittedStep = plan.find(item => item.step.kind === 'set_value' && item.step.submit === true);
         if (postActionNote) next = postActionNote;
         else if (last.state !== 'unknown') {
           if (last.failureReason === 'unsupported_action' || receipts[failedAt]?.failureReason === 'unsupported_action') {
             next = '目标控件不支持此动作，不要重复尝试同一动作或变换无效参数。请说明能力限制。';
           } else if (wait?.timedOut) {
             next = '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态，不要重复动作。';
+          } else if (submittedStep && (last.state === 'verified' || last.state === 'dispatched')) {
+            next = `已语义输入并提交（当前窗口标题：${binding.identity.title.slice(0, 120)}）。${observation ? '已附带最新观察，可直接使用其 observationId 继续。' : '如需继续操作请重新 desktop_observe。'}`;
           } else if (observation) {
             next = '已附带最新观察，继续操作时直接使用其 observationId，无需重复观察。';
           }
@@ -2445,6 +2570,11 @@ export class DesktopControlManager {
         const started = performance.now();
         const result = await this.waitOnce(scope, context, binding, input.condition);
         clocks.appResponseMs = performance.now() - started;
+        if (result.timedOut) {
+          this.noteTurnFailure(context, scope.turnId, 'desktop_wait', desktopError('timeout'));
+        } else {
+          this.clearTurnFailures(context, scope.turnId);
+        }
         return result;
       });
     });

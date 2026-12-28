@@ -1716,3 +1716,150 @@ test('fill_form 聚焦后取消会阻止当前下拉与勾选控件派发', asyn
   assert.equal(checkEnv.state.get(1).checked, false);
   assert.equal(checkEnv.events.length, 0);
 });
+
+test('collectTargets 采集子 iframe 目标并保留 frameId 与唯一 locator 指纹', async () => {
+  const send = async (method, params) => {
+    if (method === 'Page.getFrameTree') {
+      return {
+        frameTree: {
+          frame: { id: 'main', name: '', url: 'https://example.test/' },
+          childFrames: [{ frame: { id: 'sub-1', name: '明细表', url: 'https://example.test/iframe' } }],
+        },
+      };
+    }
+    if (method === 'Accessibility.getFullAXTree') {
+      if (params?.frameId === 'sub-1') {
+        return { nodes: [{ backendDOMNodeId: 20, ignored: false, role: { value: 'button' }, name: { value: '刷新子表' } }] };
+      }
+      return { nodes: [{ backendDOMNodeId: 10, ignored: false, role: { value: 'button' }, name: { value: '主按钮' } }] };
+    }
+    if (method === 'DOM.describeNode') return { node: { localName: 'button' } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, 20, 100, 32) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const targets = await collectTargets(send, 'obs-frame');
+  const list = [...targets.values()];
+  assert.equal(list.length, 2);
+  const sub = list.find(item => item.element.name === '刷新子表');
+  assert.ok(sub);
+  assert.equal(sub.element.frameId, 'sub-1');
+  assert.equal(sub.element.frameName, '明细表');
+  assert.deepEqual(sub.locator, { frameId: 'sub-1', role: 'button', name: '刷新子表', tag: 'button' });
+});
+
+test('collectPageSnapshot 融合 DOM 结构化表格、同源 iframe 内容与滚动容器', async () => {
+  const send = async (method, params) => {
+    if (method === 'Page.getFrameTree') {
+      return {
+        frameTree: {
+          frame: { id: 'main', url: 'https://example.test/' },
+          childFrames: [{ frame: { id: 'sub-1', name: '子框架', url: 'https://example.test/sub' } }],
+        },
+      };
+    }
+    if (method === 'Accessibility.getFullAXTree') {
+      if (params?.frameId === 'sub-1') return { nodes: [] };
+      return { nodes: [{ nodeId: '1', backendDOMNodeId: 1, ignored: false, role: { value: 'heading' }, name: { value: '运营看板' }, properties: [{ name: 'level', value: { value: 1 } }] }] };
+    }
+    if (method === 'Runtime.evaluate') {
+      return {
+        result: {
+          value: {
+            loading: false,
+            tables: [{
+              index: 0,
+              headers: ['订单号', '区域', '金额'],
+              rows: [['ORD-001', '华东', '12,000'], ['ORD-002', '华南', '8,500']],
+              totalRowsHint: 20,
+              virtualized: true,
+              pagination: '第 1 页 / 共 10 页',
+            }],
+            scrollContainers: [{ name: '虚拟日志列表', scrollTop: 0, scrollHeight: 1200, clientHeight: 200 }],
+            iframeSections: [{ name: '子框架', url: '/sub', text: '子框架明细表 128,000' }],
+            visibleTextFallback: '运营看板',
+          },
+        },
+      };
+    }
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOMSnapshot.captureSnapshot') return { documents: [], strings: [] };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(0, 0, 200, 30) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snap = await collectPageSnapshot(send, { url: 'https://example.test/', title: '运营看板' });
+  const content = pageContentFromSnapshot(snap, { tableIndex: 0 });
+  assert.equal(content.tables?.length, 1);
+  assert.equal(content.tables[0].virtualized, true);
+  assert.match(content.text, /ORD-001 \| 华东 \| 12,000/u);
+  assert.match(content.text, /子框架明细表 128,000/u);
+  assert.equal(content.scrollContainers?.length, 1);
+  assert.equal(content.frames?.length, 1);
+});
+
+test('dispatchBrowserAction 支持元素失效后的唯一重定位与多候选拒绝重定位', async () => {
+  const events = [];
+  const makeSend = (axMatches) => async (method, params) => {
+    if (method === 'DOM.describeNode') {
+      if (params.backendNodeId === 10) throw new Error('No node with given id found');
+      return { node: { localName: 'button', attributes: [] } };
+    }
+    if (method === 'Accessibility.getFullAXTree') return { nodes: axMatches };
+    if (method === 'DOM.scrollIntoViewIfNeeded') return {};
+    if (method === 'DOM.getBoxModel') return { model: { border: border(100, 100, 120, 40) } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-' + params.backendNodeId } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
+    if (method === 'Runtime.releaseObject') return {};
+    if (method === 'Input.dispatchMouseEvent') events.push(params);
+    return {};
+  };
+  const staleTarget = {
+    nodeId: 10,
+    element: { targetId: 'obs:1', role: 'button', name: '下一页', tag: 'button' },
+    locator: { role: 'button', name: '下一页', tag: 'button' },
+  };
+  // 唯一匹配 -> 自动重定位并标记 relocated: true
+  const uniqueRes = await dispatchBrowserAction(
+    contents(),
+    makeSend([{ backendDOMNodeId: 99, ignored: false, role: { value: 'button' }, name: { value: '下一页' } }]),
+    { observationId: 'obs', action: 'click', targetId: 'obs:1' },
+    staleTarget,
+  );
+  assert.equal(uniqueRes.state, 'dispatched');
+  assert.equal(uniqueRes.relocated, true);
+  assert.equal(events.length, 2);
+
+  // 多候选歧义 -> 绝不猜测，返回 not_dispatched
+  events.length = 0;
+  const dupRes = await dispatchBrowserAction(
+    contents(),
+    makeSend([
+      { backendDOMNodeId: 99, ignored: false, role: { value: 'button' }, name: { value: '下一页' } },
+      { backendDOMNodeId: 100, ignored: false, role: { value: 'button' }, name: { value: '下一页' } },
+    ]),
+    { observationId: 'obs', action: 'click', targetId: 'obs:1' },
+    staleTarget,
+  );
+  assert.equal(dupRes.state, 'not_dispatched');
+  assert.equal(events.length, 0);
+});
+
+test('dispatchBrowserAction 支持按 targetId 滚动虚拟列表容器', async () => {
+  const calls = [];
+  const send = async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'scroll-1' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: { ok: true, scrollTop: 300, scrollHeight: 1200, clientHeight: 200 } } };
+    if (method === 'Runtime.releaseObject') return {};
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const receipt = await dispatchBrowserAction(
+    contents(),
+    send,
+    { observationId: 'obs', action: 'scroll', targetId: 'obs:list', deltaY: 300 },
+    { nodeId: 42, element: { targetId: 'obs:list', role: 'list', name: '虚拟列表', tag: 'div' } },
+  );
+  assert.equal(receipt.state, 'dispatched');
+  assert.equal(calls.some(c => c.method === 'Runtime.callFunctionOn'), true);
+});

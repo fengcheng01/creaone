@@ -1263,28 +1263,23 @@ html[data-theme="dark"] .turn-cap-pill.skill {
   cursor: default;
 }
 .turn-cap-tooltip {
-  display: none;
-  position: absolute;
-  left: 0;
-  top: calc(100% + 6px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  position: fixed;
   min-width: 220px;
   max-width: min(340px, 78vw);
   padding: 9px 11px;
   border-radius: 10px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-elevated) 98%, transparent);
+  background: var(--bg-elevated);
   box-shadow: var(--shadow-md);
   color: var(--text-secondary);
   font-size: var(--ui-font-xs);
   line-height: 1.5;
-  z-index: 42;
+  z-index: 600;
   pointer-events: none;
-  backdrop-filter: blur(10px);
-}
-.turn-cap-pill:is(:hover, :focus-within) .turn-cap-tooltip {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  overflow-y: auto;
 }
 .turn-cap-tt-head {
   display: flex;

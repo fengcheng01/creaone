@@ -190,7 +190,10 @@ async function verifyBrowserHost() {
   stage = '第一次观察';
   let observed = await host.observe('one', 'work');
   assert.equal(observed.isVisible, false);
-  assert.match(observed.screenshotDataUrl, /^data:image\/jpeg;base64,/u);
+  assert.equal(observed.screenshotDataUrl, '', '默认 observe 优先 DOM 与可访问性语义，不主动截图');
+  const withShot = await host.observe('one', 'work', { includeScreenshot: true });
+  assert.match(withShot.screenshotDataUrl, /^data:image\/jpeg;base64,/u);
+  observed = withShot;
   const input = observed.elements.find(element => element.role === 'textbox');
   assert.ok(input?.box, JSON.stringify(observed.elements));
   stage = '输入文本';

@@ -2,7 +2,8 @@ import type { WebContents } from 'electron';
 import { isHttpUrl } from '../src/shared/contract.ts';
 import type {
   BrowserAction, BrowserElementInfo, BrowserFormField, BrowserFormFieldReceipt, BrowserPageContent,
-  BrowserPageHeading, BrowserPageLink, BrowserPageMatch, BrowserPageRedaction,
+  BrowserPageFrameInfo, BrowserPageHeading, BrowserPageLink, BrowserPageMatch, BrowserPageRedaction,
+  BrowserPageTable, BrowserScrollContainerInfo, BrowserWaitCondition,
 } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 
@@ -18,7 +19,17 @@ type AxNode = {
   properties?: { name: string; value: { value?: unknown } }[];
 };
 type DomNode = { localName: string; attributes?: string[] };
-export type BrowserTarget = { nodeId: number; element: BrowserElementInfo };
+export type BrowserTarget = {
+  nodeId: number;
+  element: BrowserElementInfo;
+  /** 可选：用于元素因动态重绘失效后的唯一语义重定位。 */
+  locator?: {
+    frameId?: string;
+    role: string;
+    name: string;
+    tag: string;
+  };
+};
 export type SendCommand = <T>(method: string, params?: object) => Promise<T>;
 type Box = NonNullable<BrowserElementInfo['box']>;
 type Viewport = { clientWidth: number; clientHeight: number; pageX?: number; pageY?: number };
@@ -63,12 +74,18 @@ function snapshotBoxInViewport(absolute: Box, metrics: LayoutMetrics): Box {
 }
 
 const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox',
-  'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
+  'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem',
+  'columnheader', 'row', 'gridcell']);
 const controlLabels: Record<string, string> = {
   button: '按钮', checkbox: '复选框', radio: '单选框', switch: '开关', tab: '标签页', menuitem: '菜单项',
   option: '选项', textbox: '输入框', searchbox: '搜索框', combobox: '下拉框', spinbutton: '数字输入框', slider: '滑块',
 };
 const semanticContentRoles = new Set(['heading', 'link', ...Object.keys(controlLabels)]);
+const maxChildFrames = 8;
+const maxTableCount = 20;
+const maxTableRows = 120;
+const maxTableCols = 24;
+const maxScrollContainers = 12;
 const pageCaptureChars = 200_000;
 const viewportCaptureChars = 4_000;
 const pageMatchLimit = 20;
@@ -88,6 +105,74 @@ export function urlChallenge(url: string) {
   return null;
 }
 
+type FrameTreeNode = {
+  frame: { id: string; name?: string; url?: string };
+  childFrames?: FrameTreeNode[];
+};
+
+function flattenChildFrames(tree: FrameTreeNode | undefined): Array<{ frameId: string; name: string; url: string }> {
+  if (!tree) return [];
+  const result: Array<{ frameId: string; name: string; url: string }> = [];
+  const visit = (node: FrameTreeNode) => {
+    for (const child of node.childFrames ?? []) {
+      if (result.length >= maxChildFrames) return;
+      const rawUrl = String(child.frame?.url ?? '');
+      const allowedFrame = !rawUrl || rawUrl === 'about:blank' || rawUrl.startsWith('about:srcdoc') || isHttpUrl(rawUrl);
+      if (!allowedFrame) continue;
+      result.push({
+        frameId: child.frame.id,
+        name: (child.frame.name ?? '').slice(0, 120),
+        url: rawUrl.slice(0, 512),
+      });
+      visit(child);
+    }
+  };
+  visit(tree);
+  return result;
+}
+
+async function listChildFrames(send: SendCommand): Promise<Array<{ frameId: string; name: string; url: string }>> {
+  try {
+    const res = await send<{ frameTree?: FrameTreeNode }>('Page.getFrameTree');
+    return flattenChildFrames(res?.frameTree);
+  } catch {
+    return [];
+  }
+}
+
+async function inspectDomChallengeInFrames(send: SendCommand): Promise<string | null> {
+  try {
+    const { result } = await send<{ result?: { value?: string | null } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const visited = new Set();
+        const checkDoc = (doc) => {
+          if (!doc || visited.has(doc)) return null;
+          visited.add(doc);
+          if (doc.querySelector('input[autocomplete="one-time-code" i]:not([hidden])')) return 'otp';
+          if (doc.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], iframe[title*="captcha" i]')) return 'captcha';
+          if (doc.querySelector('input[type="password" i]:not([hidden])')) return 'password';
+          for (const frame of doc.querySelectorAll('iframe, frame')) {
+            try {
+              const found = checkDoc(frame.contentDocument);
+              if (found) return found;
+            } catch {}
+          }
+          return null;
+        };
+        return checkDoc(document);
+      })()`,
+    });
+    const kind = result?.value;
+    return kind === 'otp' ? '页面需要人工完成双重认证'
+      : kind === 'captcha' ? '页面需要人工完成验证码'
+      : kind === 'password' ? '页面需要人工登录'
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function detectChallenge(send: SendCommand, url: string) {
   const fromUrl = urlChallenge(url);
   if (fromUrl) return fromUrl;
@@ -98,7 +183,9 @@ export async function detectChallenge(send: SendCommand, url: string) {
     matches('input[autocomplete="one-time-code" i]:not([hidden])'),
     matches('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], iframe[title*="captcha" i]'),
   ]);
-  return code ? '页面需要人工完成双重认证' : captcha ? '页面需要人工完成验证码' : password ? '页面需要人工登录' : null;
+  const direct = code ? '页面需要人工完成双重认证' : captcha ? '页面需要人工完成验证码' : password ? '页面需要人工登录' : null;
+  if (direct) return direct;
+  return await inspectDomChallengeInFrames(send);
 }
 
 async function bounds(send: SendCommand, backendNodeId: number) {
@@ -163,9 +250,49 @@ async function snapshotLayoutData(send: SendCommand) {
   }
 }
 
-export async function collectTargets(send: SendCommand, observationId: string) {
-  const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
-  const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? ''));
+type CollectedAxCandidate = {
+  ax: AxNode;
+  backendNodeId: number;
+  frameId?: string;
+  frameName?: string;
+};
+
+function axBoolProp(node: AxNode, name: string): boolean | undefined {
+  const value = node.properties?.find(property => property.name === name)?.value.value;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  return undefined;
+}
+
+export async function collectTargets(
+  send: SendCommand,
+  observationId: string,
+  options: { frameId?: string } = {},
+) {
+  const { nodes: mainNodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
+  const childFrames = await listChildFrames(send);
+  const allCandidates: CollectedAxCandidate[] = [];
+  const seenBackendIds = new Set<number>();
+  const pushNodes = (nodes: AxNode[], frameId?: string, frameName?: string) => {
+    if (options.frameId && frameId !== options.frameId) return;
+    for (const ax of nodes) {
+      if (ax.ignored || !ax.backendDOMNodeId || !interactive.has(ax.role?.value ?? '')) continue;
+      if (seenBackendIds.has(ax.backendDOMNodeId)) continue;
+      seenBackendIds.add(ax.backendDOMNodeId);
+      allCandidates.push({ ax, backendNodeId: ax.backendDOMNodeId, frameId, frameName });
+    }
+  };
+  pushNodes(mainNodes);
+  // 收集 HTTP(S) 子帧中的可交互元素（模拟环境或无权限子帧出错时跳过，不影响主流程）
+  for (const frame of childFrames) {
+    if (options.frameId && frame.frameId !== options.frameId) continue;
+    const childTree = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree', { frameId: frame.frameId })
+      .catch(() => undefined);
+    if (childTree?.nodes) {
+      pushNodes(childTree.nodes, frame.frameId, frame.name || frame.url);
+    }
+  }
+
   const [metrics, snapshotData] = await Promise.all([
     send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
     snapshotLayoutData(send),
@@ -173,21 +300,26 @@ export async function collectTargets(send: SendCommand, observationId: string) {
   const layoutBoxes = snapshotData?.boxes;
   const snapshotTags = snapshotData?.tags;
   const measured = metrics && layoutBoxes
-    ? candidates.map(ax => {
-      const backendNodeId = ax.backendDOMNodeId!;
+    ? allCandidates.map(item => {
+      const { backendNodeId } = item;
       const absolute = layoutBoxes.get(backendNodeId);
       const box = absolute ? snapshotBoxInViewport(absolute, metrics) : undefined;
-      return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
+      return { ...item, box, visible: inViewport(box, metrics.cssVisualViewport) };
     })
     : metrics
-      ? await mapInBatches(candidates, 24, async ax => {
-      const backendNodeId = ax.backendDOMNodeId!;
+      ? await mapInBatches(allCandidates, 24, async item => {
+      const { backendNodeId } = item;
       const box = await bounds(send, backendNodeId).catch(() => undefined);
-      return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
+      return { ...item, box, visible: inViewport(box, metrics.cssVisualViewport) };
     })
-      : candidates.map(ax => ({ ax, backendNodeId: ax.backendDOMNodeId!, box: undefined, visible: false }));
-  const ordered = [...measured.filter(item => item.visible), ...measured.filter(item => !item.visible)].slice(0, 150);
-  const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box }, index) => {
+      : allCandidates.map(item => ({ ...item, box: undefined, visible: false }));
+  const priorityScore = (item: { visible: boolean; frameId?: string; ax: AxNode }) => {
+    const role = item.ax.role?.value ?? '';
+    const isStrongControl = !['row', 'gridcell', 'columnheader'].includes(role);
+    return (item.visible ? 4 : 0) + (isStrongControl ? 2 : 0) + (item.frameId ? 1 : 0);
+  };
+  const ordered = [...measured].sort((a, b) => priorityScore(b) - priorityScore(a)).slice(0, 150);
+  const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box, frameId, frameName }, index) => {
     try {
       const cachedTag = snapshotTags?.get(backendNodeId);
       const [localName, finalBox] = await Promise.all([
@@ -197,10 +329,18 @@ export async function collectTargets(send: SendCommand, observationId: string) {
         box ? Promise.resolve(box) : bounds(send, backendNodeId).catch(() => undefined),
       ]);
       const targetId = observationId + ':' + (index + 1);
-      const element: BrowserElementInfo = { targetId, role: ax.role!.value!, name: (ax.name?.value ?? '').slice(0, 256), tag: localName };
-      if (ax.properties?.some(property => property.name === 'disabled' && property.value.value === true)) element.disabled = true;
+      const role = ax.role!.value!;
+      const name = (ax.name?.value ?? '').slice(0, 256);
+      const element: BrowserElementInfo = { targetId, role, name, tag: localName };
+      if (axBoolProp(ax, 'disabled') === true) element.disabled = true;
+      const checked = axBoolProp(ax, 'checked');
+      if (checked !== undefined) element.checked = checked;
+      const selected = axBoolProp(ax, 'selected');
+      if (selected !== undefined) element.selected = selected;
+      if (frameId) element.frameId = frameId;
+      if (frameName) element.frameName = frameName;
       if (finalBox) element.box = finalBox;
-      return { nodeId: backendNodeId, element };
+      return { nodeId: backendNodeId, element, locator: { frameId, role, name, tag: localName } };
     } catch {
       return undefined;
     }
@@ -278,6 +418,10 @@ export type CollectedPageSnapshot = {
   sourceTruncated: boolean;
   headings: BrowserPageHeading[];
   links: BrowserPageLink[];
+  tables?: BrowserPageTable[];
+  frames?: BrowserPageFrameInfo[];
+  loading?: boolean;
+  scrollContainers?: BrowserScrollContainerInfo[];
 };
 
 function controlStates(node: AxNode) {
@@ -416,19 +560,275 @@ async function resolvedHref(send: SendCommand, backendNodeId: number) {
   }
 }
 
+type DomSupplementalData = {
+  loading: boolean;
+  tables: BrowserPageTable[];
+  scrollContainers: BrowserScrollContainerInfo[];
+  iframeSections: Array<{ name: string; url: string; text: string }>;
+  visibleTextFallback: string;
+};
+
+/** 固定静态只读函数：采集主文档与同源 iframe 内的结构化表格、分页提示、加载状态与可滚动容器，绝不读取密码框或执行页面脚本。 */
+async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementalData | undefined> {
+  try {
+    const { result } = await send<{ result?: { value?: DomSupplementalData } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const MAX_TABLES = ${maxTableCount};
+        const MAX_ROWS = ${maxTableRows};
+        const MAX_COLS = ${maxTableCols};
+        const MAX_SCROLLS = ${maxScrollContainers};
+        const clean = (s) => String(s || '').replace(/\\u00a0/gu, ' ').replace(/\\s+/gu, ' ').trim();
+        const isVisible = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+          const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+          if (!style) return true;
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+          return true;
+        };
+        const isLoadingDoc = (doc) => {
+          if (!doc) return false;
+          if (doc.readyState === 'loading') return true;
+          const busy = doc.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
+          return Boolean(busy && isVisible(busy));
+        };
+        const safeCellText = (cell) => {
+          if (!cell) return '';
+          if (cell.querySelector && cell.querySelector('input[type="password" i], input[autocomplete="one-time-code" i]')) return '[敏感字段已隐藏]';
+          return clean(cell.innerText || cell.textContent || '').slice(0, 300);
+        };
+        const findPagination = (table) => {
+          const scope = table.parentElement || table.ownerDocument?.body;
+          if (!scope) return '';
+          const candidate = scope.querySelector('.pagination, [role="navigation"][aria-label*="page" i], [aria-label*="分页"]');
+          return candidate ? clean(candidate.innerText || candidate.textContent || '').slice(0, 160) : '';
+        };
+        const tables = [];
+        const scrollContainers = [];
+        const iframeSections = [];
+        const visitedDocs = new Set();
+        let loading = false;
+
+        const scanDoc = (doc, frameName, frameUrl) => {
+          if (!doc || visitedDocs.has(doc)) return;
+          visitedDocs.add(doc);
+          if (isLoadingDoc(doc)) loading = true;
+
+          // 1. 原生 table 与 ARIA table/grid/treegrid
+          const tableNodes = doc.querySelectorAll('table, [role="table"], [role="grid"], [role="treegrid"]');
+          for (const node of tableNodes) {
+            if (tables.length >= MAX_TABLES) break;
+            if (!isVisible(node)) continue;
+            const tag = (node.tagName || '').toLowerCase();
+            let headers = [];
+            let rows = [];
+            let caption = '';
+            let virtualized = false;
+            let totalRowsHint = null;
+            const rowCountAttr = Number(node.getAttribute?.('aria-rowcount'));
+            if (Number.isFinite(rowCountAttr) && rowCountAttr > 0) totalRowsHint = Math.trunc(rowCountAttr);
+
+            if (tag === 'table') {
+              caption = clean(node.querySelector('caption')?.textContent || '').slice(0, 120);
+              const theadRows = node.querySelectorAll('thead tr');
+              if (theadRows.length > 0) {
+                headers = Array.from(theadRows[theadRows.length - 1].querySelectorAll('th, td'))
+                  .slice(0, MAX_COLS).map(safeCellText);
+              }
+              const bodyRows = Array.from(node.querySelectorAll('tbody tr'));
+              const fallbackRows = bodyRows.length > 0 ? bodyRows : Array.from(node.querySelectorAll('tr'));
+              for (const tr of fallbackRows) {
+                if (rows.length >= MAX_ROWS) break;
+                if (!isVisible(tr)) continue;
+                const thCells = Array.from(tr.querySelectorAll('th'));
+                const tdCells = Array.from(tr.querySelectorAll('td'));
+                if (!headers.length && thCells.length > 0 && tdCells.length === 0) {
+                  headers = thCells.slice(0, MAX_COLS).map(safeCellText);
+                  continue;
+                }
+                const cells = Array.from(tr.querySelectorAll('th, td')).slice(0, MAX_COLS).map(safeCellText);
+                if (cells.some(Boolean)) rows.push(cells);
+              }
+            } else {
+              const allRows = Array.from(node.querySelectorAll('[role="row"]')).filter(isVisible);
+              for (const r of allRows) {
+                if (rows.length >= MAX_ROWS) break;
+                const colHeaders = Array.from(r.querySelectorAll('[role="columnheader"]'));
+                if (colHeaders.length > 0 && !headers.length) {
+                  headers = colHeaders.slice(0, MAX_COLS).map(safeCellText);
+                  continue;
+                }
+                const cells = Array.from(r.querySelectorAll('[role="gridcell"], [role="cell"], [role="rowheader"]'))
+                  .slice(0, MAX_COLS).map(safeCellText);
+                if (cells.some(Boolean)) rows.push(cells);
+              }
+            }
+
+            if (totalRowsHint !== null && totalRowsHint > rows.length) virtualized = true;
+            if (headers.length > 0 || rows.length > 0) {
+              const pagination = findPagination(node);
+              tables.push({
+                index: tables.length,
+                ...(frameName ? { frameName } : {}),
+                ...(caption ? { caption } : {}),
+                headers,
+                rows,
+                totalRowsHint,
+                ...(virtualized ? { virtualized: true } : {}),
+                ...(pagination ? { pagination } : {}),
+              });
+            }
+          }
+
+          // 2. 可滚动容器（虚拟列表/长表格）
+          if (scrollContainers.length < MAX_SCROLLS) {
+            const candidates = doc.querySelectorAll('[role="list"], [role="grid"], [role="table"], [style*="overflow"], .virtual-list');
+            for (const el of candidates) {
+              if (scrollContainers.length >= MAX_SCROLLS) break;
+              if (!isVisible(el)) continue;
+              if (el.scrollHeight > el.clientHeight + 8) {
+                const name = clean(el.getAttribute('aria-label') || el.id || el.className || el.tagName || 'scroll-container').slice(0, 80);
+                scrollContainers.push({
+                  ...(frameName ? { frameId: frameName } : {}),
+                  name,
+                  scrollTop: Math.round(el.scrollTop || 0),
+                  scrollHeight: Math.round(el.scrollHeight || 0),
+                  clientHeight: Math.round(el.clientHeight || 0),
+                });
+              }
+            }
+          }
+
+          // 3. 递归扫描同源 iframe
+          for (const frame of doc.querySelectorAll('iframe, frame')) {
+            const name = clean(frame.getAttribute('title') || frame.getAttribute('name') || 'iframe').slice(0, 100);
+            const url = String(frame.getAttribute('src') || '').slice(0, 300);
+            try {
+              const childDoc = frame.contentDocument;
+              if (!childDoc || !childDoc.body) continue;
+              const bodyText = clean(childDoc.body.innerText || childDoc.body.textContent || '').slice(0, 8000);
+              if (bodyText) iframeSections.push({ name, url, text: bodyText });
+              scanDoc(childDoc, name || url, url);
+            } catch {
+              // 跨域 iframe 遵守同源策略，后续仅通过 CDP AXTree 做只读提取
+            }
+          }
+        };
+
+        scanDoc(document, '', '');
+        const visibleTextFallback = clean(document.body?.innerText || '').slice(0, 8000);
+        return { loading, tables, scrollContainers, iframeSections, visibleTextFallback };
+      })()`,
+    });
+    return result?.value;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function collectPageSnapshot(
   send: SendCommand,
   page: { url: string; title: string },
-  options: { includeValues?: boolean } = {},
+  options: { includeValues?: boolean; frameId?: string } = {},
 ): Promise<CollectedPageSnapshot> {
-  const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
-  const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+  const { nodes: mainNodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
+  const childFrames = await listChildFrames(send);
+  const frameInfos: BrowserPageFrameInfo[] = [];
+  const childFrameNodes: Array<{ frame: { frameId: string; name: string; url: string }; nodes: AxNode[] }> = [];
+  for (const frame of childFrames) {
+    if (options.frameId && frame.frameId !== options.frameId) continue;
+    const childTree = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree', { frameId: frame.frameId })
+      .catch(() => undefined);
+    frameInfos.push({
+      frameId: frame.frameId,
+      name: frame.name,
+      url: frame.url,
+      accessible: Boolean(childTree?.nodes?.length),
+    });
+    if (childTree?.nodes?.length) childFrameNodes.push({ frame, nodes: childTree.nodes });
+  }
+
   const includeValues = options.includeValues === true;
-  const orderedNodes = documentOrderedNodes(nodes);
-  const blocks = orderedNodes
-    .map((node, order) => contentBlock(node, order, parents, includeValues))
-    .filter((block): block is ContentBlock => Boolean(block));
-  const redactions = includeValues ? [] : pageRedactions(orderedNodes, parents);
+  const domSupplemental = await collectDomSupplemental(send);
+  const buildBlocksFromAx = (nodes: AxNode[]) => {
+    const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+    const orderedNodes = documentOrderedNodes(nodes);
+    const list = orderedNodes
+      .map((node, order) => contentBlock(node, order, parents, includeValues))
+      .filter((block): block is ContentBlock => Boolean(block));
+    const red = includeValues ? [] : pageRedactions(orderedNodes, parents);
+    return { list, red };
+  };
+
+  const mainResult = options.frameId
+    ? { list: [] as ContentBlock[], red: [] as BrowserPageRedaction[] }
+    : buildBlocksFromAx(mainNodes);
+  const blocks: ContentBlock[] = [...mainResult.list];
+  const redactionSet = new Set<BrowserPageRedaction>(mainResult.red);
+
+  // 合入子帧 AXTree 文本
+  for (const { frame, nodes } of childFrameNodes) {
+    const childResult = buildBlocksFromAx(nodes);
+    for (const r of childResult.red) redactionSet.add(r);
+    if (childResult.list.length > 0) {
+      blocks.push({
+        kind: 'heading',
+        text: `[iframe: ${frame.name || frame.url || frame.frameId}]`,
+        role: 'heading',
+        order: blocks.length,
+        level: 3,
+      });
+      blocks.push(...childResult.list);
+    }
+  }
+  const redactions = [...redactionSet];
+
+  // 把结构化表格文本和同源 iframe 补充文本融合到正文，解决“只能看到骨架、看不到动态表格/子帧”的问题
+  const existingJoined = blocks.map(b => b.text).join('\n');
+  const tables = domSupplemental?.tables ?? [];
+  for (const table of tables) {
+    const sampleCell = table.rows[0]?.find(cell => cell.length >= 2 && cell !== '[敏感字段已隐藏]');
+    const alreadyPresent = sampleCell ? existingJoined.includes(sampleCell) : false;
+    if (!alreadyPresent) {
+      const title = table.caption || (table.frameName ? `表格（${table.frameName}）` : `表格 ${table.index + 1}`);
+      blocks.push({ kind: 'heading', text: `[${title}]`, role: 'heading', order: blocks.length, level: 3 });
+      if (table.headers.length > 0) {
+        blocks.push({ kind: 'text', text: table.headers.join(' | '), role: 'StaticText', order: blocks.length, level: null });
+      }
+      for (const row of table.rows) {
+        blocks.push({ kind: 'text', text: row.join(' | '), role: 'StaticText', order: blocks.length, level: null });
+      }
+      if (table.pagination) {
+        blocks.push({ kind: 'text', text: `[分页] ${table.pagination}`, role: 'StaticText', order: blocks.length, level: null });
+      }
+    }
+  }
+  // 补充同源 iframe 文本（防止子帧未通过 AXTree 暴露全部文本）
+  for (const section of domSupplemental?.iframeSections ?? []) {
+    const snippet = section.text.slice(0, 60);
+    if (snippet && !existingJoined.includes(snippet) && !blocks.some(b => b.text.includes(snippet))) {
+      blocks.push({
+        kind: 'heading',
+        text: `[iframe: ${section.name || section.url}]`,
+        role: 'heading',
+        order: blocks.length,
+        level: 3,
+      });
+      blocks.push({ kind: 'text', text: section.text, role: 'StaticText', order: blocks.length, level: null });
+    }
+  }
+  // AXTree 几乎为空但 DOM 有可见正文时，用可见正文兜底
+  if (blocks.length === 0 && domSupplemental?.visibleTextFallback) {
+    blocks.push({
+      kind: 'text',
+      text: domSupplemental.visibleTextFallback,
+      role: 'StaticText',
+      order: 0,
+      level: null,
+    });
+  }
+
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
   const [layoutMetrics, snapshotData] = await Promise.all([
     send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
@@ -524,6 +924,10 @@ export async function collectPageSnapshot(
     sourceTruncated: totalChars > capturedChars,
     headings,
     links,
+    ...(tables.length > 0 ? { tables } : {}),
+    ...(frameInfos.length > 0 ? { frames: frameInfos } : {}),
+    ...(domSupplemental ? { loading: domSupplemental.loading } : {}),
+    ...(domSupplemental?.scrollContainers?.length ? { scrollContainers: domSupplemental.scrollContainers } : {}),
   };
 }
 
@@ -549,7 +953,7 @@ export async function scrollSnapshotIntoView(
 
 export function pageContentFromSnapshot(
   snapshot: CollectedPageSnapshot,
-  options: { offset?: number; maxChars?: number; query?: string; matchOffset?: number; includeValues?: boolean } = {},
+  options: { offset?: number; maxChars?: number; query?: string; matchOffset?: number; includeValues?: boolean; tableIndex?: number } = {},
   snapshotId?: string,
 ): BrowserPageContent {
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
@@ -578,6 +982,11 @@ export function pageContentFromSnapshot(
     }
     matchCount = seen;
   }
+  const tables = firstPage && snapshot.tables?.length
+    ? (options.tableIndex !== undefined
+        ? snapshot.tables.filter(t => t.index === options.tableIndex)
+        : snapshot.tables)
+    : undefined;
   return {
     url: snapshot.url,
     title: snapshot.title,
@@ -594,6 +1003,10 @@ export function pageContentFromSnapshot(
     sourceTruncated: snapshot.sourceTruncated,
     headings: firstPage ? snapshot.headings.map(item => ({ ...item })) : [],
     links: firstPage ? snapshot.links.map(item => ({ ...item })) : [],
+    ...(firstPage && tables?.length ? { tables: tables.map(t => ({ ...t, headers: [...t.headers], rows: t.rows.map(r => [...r]) })) } : {}),
+    ...(firstPage && snapshot.frames?.length ? { frames: snapshot.frames.map(f => ({ ...f })) } : {}),
+    ...(firstPage && snapshot.loading !== undefined ? { loading: snapshot.loading } : {}),
+    ...(firstPage && snapshot.scrollContainers?.length ? { scrollContainers: snapshot.scrollContainers.map(c => ({ ...c })) } : {}),
     ...(matchCount !== undefined ? {
       matches, matchCount,
       nextMatchOffset: matchOffset + matches.length < matchCount ? matchOffset + matches.length : null,
@@ -628,8 +1041,8 @@ function keyEvents(key: string): Array<[string, object]> {
  * 发出前的检查失败仍然抛错（页面没有收到任何输入）；一旦开始发送输入事件，就只返回回执，不再抛“动作失败”。
  */
 export type BrowserDispatchReceipt =
-  | { state: 'dispatched'; fields?: BrowserFormFieldReceipt[] }
-  | { state: 'not_dispatched' | 'unknown'; error: string; fields?: BrowserFormFieldReceipt[] };
+  | { state: 'dispatched'; fields?: BrowserFormFieldReceipt[]; relocated?: boolean }
+  | { state: 'not_dispatched' | 'unknown'; error: string; fields?: BrowserFormFieldReceipt[]; relocated?: boolean };
 
 const dispatchOutcome = 'browserDispatchOutcome';
 
@@ -1022,6 +1435,199 @@ async function readElementChecked(
     };
   } finally {
     await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
+/** 检查当前页面（含同源 iframe）是否命中指定等待条件，所有条件参数仅作为 CDP 数据传递。 */
+export async function pageMatchesWaitCondition(
+  send: SendCommand,
+  condition: Pick<BrowserWaitCondition, 'text' | 'textGone' | 'selector'>,
+): Promise<{ textOk: boolean; textGoneOk: boolean; selectorOk: boolean; loading: boolean }> {
+  const { result } = await send<{ result?: { value?: { textOk: boolean; textGoneOk: boolean; selectorOk: boolean; loading: boolean } } }>('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `((text, textGone, selector) => {
+      const visited = new Set();
+      let combinedText = '';
+      let selectorFound = !selector;
+      let loading = false;
+      const isVisible = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+        const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+        if (!style) return true;
+        return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+      };
+      const scan = (doc) => {
+        if (!doc || visited.has(doc)) return;
+        visited.add(doc);
+        if (doc.readyState === 'loading') loading = true;
+        const busy = doc.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
+        if (busy && isVisible(busy)) loading = true;
+        combinedText += '\\n' + (doc.body?.innerText ?? doc.body?.textContent ?? '');
+        if (!selectorFound && selector) {
+          try {
+            const matched = doc.querySelector(selector);
+            if (matched && isVisible(matched)) selectorFound = true;
+          } catch {}
+        }
+        for (const frame of doc.querySelectorAll('iframe, frame')) {
+          try { scan(frame.contentDocument); } catch {}
+        }
+      };
+      scan(document);
+      return {
+        textOk: !text || combinedText.includes(text),
+        textGoneOk: !textGone || !combinedText.includes(textGone),
+        selectorOk: selectorFound,
+        loading,
+      };
+    })(${JSON.stringify(condition.text ?? '')}, ${JSON.stringify(condition.textGone ?? '')}, ${JSON.stringify(condition.selector ?? '')})`,
+  }).catch(() => ({ result: { value: undefined } }));
+  if (result?.value) return result.value;
+  // 兼容只支持 DOM.getDocument + Runtime.callFunctionOn 的模拟环境
+  const textOk = !condition.text || await pageContainsText(send, condition.text);
+  const textGoneOk = !condition.textGone || !(await pageContainsText(send, condition.textGone));
+  return { textOk, textGoneOk, selectorOk: !condition.selector, loading: false };
+}
+
+/**
+ * 轻量等待页面加载与异步表格/骨架屏稳定：
+ * - 已静态就绪且无加载指示的页面 <150ms 立即返回；
+ * - 发现 [aria-busy="true"]/.skeleton/.loading 或 readyState==='loading' 时持续等待至收敛或超时。
+ */
+export async function waitForPageStable(
+  send: SendCommand,
+  options: { timeoutMs?: number; stableMs?: number } = {},
+): Promise<{ settled: boolean; elapsedMs: number; loading: boolean }> {
+  const timeoutMs = Math.min(15_000, Math.max(0, options.timeoutMs ?? 2_000));
+  const stableMs = Math.min(2_000, Math.max(50, options.stableMs ?? 120));
+  const startedAt = Date.now();
+  if (timeoutMs === 0) return { settled: true, elapsedMs: 0, loading: false };
+  let lastDigest = '';
+  let stableSince = 0;
+  let lastLoading = false;
+  for (;;) {
+    const snap = await send<{ result?: { value?: { ready: string; loading: boolean; digest: string } } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const isVisible = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+          const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+          if (!style) return true;
+          return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+        };
+        const busy = document.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
+        const loading = document.readyState === 'loading' || Boolean(busy && isVisible(busy));
+        const textLen = (document.body?.innerText || '').length;
+        const rowCount = document.querySelectorAll('tr, [role="row"]').length;
+        let iframeCount = 0;
+        let iframeReady = true;
+        for (const f of document.querySelectorAll('iframe, frame')) {
+          iframeCount++;
+          try {
+            if (f.contentDocument && f.contentDocument.readyState === 'loading') iframeReady = false;
+          } catch {}
+        }
+        return {
+          ready: document.readyState,
+          loading: loading || !iframeReady,
+          digest: document.readyState + ':' + textLen + ':' + rowCount + ':' + iframeCount,
+        };
+      })()`,
+    }).catch(() => undefined);
+    const value = snap?.result?.value;
+    if (!value) return { settled: true, elapsedMs: Date.now() - startedAt, loading: false };
+    lastLoading = value.loading;
+    const now = Date.now();
+    if (!value.loading && value.ready !== 'loading') {
+      if (value.digest === lastDigest) {
+        if (stableSince && now - stableSince >= stableMs) {
+          return { settled: true, elapsedMs: now - startedAt, loading: false };
+        }
+      } else {
+        lastDigest = value.digest;
+        stableSince = now;
+      }
+    } else {
+      lastDigest = value.digest;
+      stableSince = 0;
+    }
+    const remaining = timeoutMs - (now - startedAt);
+    if (remaining <= 0) return { settled: !lastLoading, elapsedMs: now - startedAt, loading: lastLoading };
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(60, remaining)));
+  }
+}
+
+/**
+ * 元素失效后的安全重定位：仅当同一 frame、同一 role、非空 name 与同一 tag 的启用非敏感元素
+ * 在当前页面严格唯一时返回新 backendNodeId；若 0 个或多个匹配则返回 undefined（绝不猜测）。
+ */
+async function relocateUniqueTarget(send: SendCommand, target: BrowserTarget): Promise<number | undefined> {
+  const locator = target.locator;
+  if (!locator || !locator.name || !locator.role) return undefined;
+  try {
+    const { nodes } = await send<{ nodes: AxNode[] }>(
+      'Accessibility.getFullAXTree',
+      locator.frameId ? { frameId: locator.frameId } : undefined,
+    );
+    const matches = nodes.filter(ax =>
+      !ax.ignored &&
+      ax.backendDOMNodeId &&
+      ax.role?.value === locator.role &&
+      (ax.name?.value ?? '').slice(0, 256) === locator.name &&
+      axBoolProp(ax, 'disabled') !== true,
+    );
+    if (matches.length !== 1) return undefined;
+    const candidateId = matches[0].backendDOMNodeId!;
+    const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: candidateId });
+    if (locator.tag && node.localName !== locator.tag) return undefined;
+    if (attribute(node, 'type')?.toLowerCase() === 'password'
+      || attribute(node, 'autocomplete')?.toLowerCase() === 'one-time-code') {
+      return undefined;
+    }
+    return candidateId;
+  } catch {
+    return undefined;
+  }
+}
+
+// 删除未使用的 isElementConnected 辅助函数，避免 ESLint no-unused-vars 报错。
+/** 滚动指定的可滚动容器（用于虚拟列表或内嵌表格分页）。 */
+async function scrollContainerElement(
+  send: SendCommand,
+  backendNodeId: number,
+  deltaX: number,
+  deltaY: number,
+): Promise<BrowserDispatchReceipt> {
+  let objectId: string | undefined;
+  try {
+    const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+    objectId = object.objectId;
+    if (!objectId) return { state: 'not_dispatched', error: '滚动容器已失效，未执行滚动' };
+    const { result } = await send<{ result?: { value?: { ok: boolean; scrollTop?: number; scrollHeight?: number; clientHeight?: number } } }>('Runtime.callFunctionOn', {
+      objectId,
+      arguments: [{ value: deltaX }, { value: deltaY }],
+      returnByValue: true,
+      functionDeclaration: `function (dx, dy) {
+        if (!this.isConnected) return { ok: false };
+        let el = this;
+        while (el && el.nodeType === 1) {
+          if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) break;
+          el = el.parentElement;
+        }
+        if (!el || el.nodeType !== 1) return { ok: false };
+        if (typeof el.scrollBy === 'function') el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        else { el.scrollLeft += dx; el.scrollTop += dy; }
+        return { ok: true, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+      }`,
+    });
+    if (result?.value?.ok === true) return { state: 'dispatched' };
+    return { state: 'not_dispatched', error: '目标元素及其祖先不是可滚动容器' };
+  } catch (error) {
+    return dispatchFailure(error, false);
+  } finally {
+    if (objectId) await send('Runtime.releaseObject', { objectId }).catch(() => {});
   }
 }
 
@@ -1510,7 +2116,8 @@ export async function dispatchBrowserAction(
   if (action.action === 'fill_form') {
     return dispatchFormFill(send, action.fields ?? [], targets ?? new Map(), shouldContinue);
   }
-  const { nodeId: backendNodeId, element } = target ?? {};
+  let backendNodeId = target?.nodeId;
+  const element = target?.element;
   if (action.targetId && (!backendNodeId || element?.disabled)) throw new ApiError(40001, '观察中没有可操作的目标元素');
   if (action.action === 'back') {
     if (!contents.navigationHistory.canGoBack()) return { state: 'not_dispatched', error: '没有可以返回的历史页面' };
@@ -1519,10 +2126,15 @@ export async function dispatchBrowserAction(
   }
   if (action.action === 'reload') { contents.reload(); return { state: 'dispatched' }; }
   if (action.action === 'scroll') {
+    const deltaX = action.deltaX ?? 0;
+    const deltaY = action.deltaY ?? 0;
+    if (backendNodeId) {
+      return scrollContainerElement(send, backendNodeId, deltaX, deltaY);
+    }
     const { cssVisualViewport } = await send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>('Page.getLayoutMetrics');
     return sendInput(send, [['Input.dispatchMouseEvent', {
       type: 'mouseWheel', x: cssVisualViewport.clientWidth / 2, y: cssVisualViewport.clientHeight / 2,
-      deltaX: 0, deltaY: action.deltaY,
+      deltaX, deltaY,
     }]]);
   }
   if (action.action === 'press') {
@@ -1531,29 +2143,46 @@ export async function dispatchBrowserAction(
     return sendInput(send, events);
   }
   if (!backendNodeId) throw new ApiError(40001, '该动作需要有效的目标元素');
+
+  // 目标元素因动态表格刷新或重绘脱离 DOM 时，仅在存在严格唯一语义匹配时自动重定位
+  let relocated = false;
+  let describeRes = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }).catch(() => undefined);
+  if (!describeRes) {
+    const nextNodeId = target ? await relocateUniqueTarget(send, target) : undefined;
+    if (!nextNodeId) {
+      return { state: 'not_dispatched', error: '目标元素已因页面重绘失效且无法唯一重定位，请重新 browser_observe' };
+    }
+    describeRes = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: nextNodeId });
+    backendNodeId = nextNodeId;
+    relocated = true;
+  }
+  const { node } = describeRes;
+
   if (action.action === 'click') {
-    const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
     if (['a', 'area'].includes(node.localName) && attribute(node, 'href') !== undefined) {
       const href = await resolvedHref(send, backendNodeId);
       if (!href || !isHttpUrl(href)) throw new ApiError(40001, '目标链接必须使用 HTTP 或 HTTPS');
     }
     const clicked = await clickElement(send, backendNodeId);
-    return clicked.state === 'stopped'
+    const receipt: BrowserDispatchReceipt = clicked.state === 'stopped'
       ? { state: 'not_dispatched', error: clicked.error }
       : clicked;
+    return relocated ? { ...receipt, relocated: true } : receipt;
   }
-  const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
   if (action.action === 'type') {
     if (!isTypeableTarget(element!, node)) {
       throw new ApiError(40001, '目标元素不支持自动输入，请使用人工接管');
     }
     await send('DOM.focus', { backendNodeId });
-    return sendInput(send, [['Input.insertText', { text: action.text }]]);
+    const receipt = await sendInput(send, [['Input.insertText', { text: action.text }]]);
+    return relocated ? { ...receipt, relocated: true } : receipt;
   }
   if (node.localName !== 'select') throw new ApiError(40001, 'select 动作需要原生下拉选择元素');
   const selected = await selectOption(send, backendNodeId, action.text!);
-  if (selected.state === 'stopped') return { state: 'not_dispatched', error: selected.error };
-  return selected.state === 'unknown'
-    ? { state: 'unknown', error: selected.error }
-    : selected;
+  const receipt: BrowserDispatchReceipt = selected.state === 'stopped'
+    ? { state: 'not_dispatched', error: selected.error }
+    : selected.state === 'unknown'
+      ? { state: 'unknown', error: selected.error }
+      : selected;
+  return relocated ? { ...receipt, relocated: true } : receipt;
 }

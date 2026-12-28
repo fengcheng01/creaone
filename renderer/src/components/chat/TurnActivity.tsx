@@ -7,6 +7,7 @@ import { ToolDetail } from "../ArtifactDetail";
 import { FileLink } from "../Deliverable";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { Elapsed } from "./Elapsed";
+import { FloatingTooltip } from "../ui/FloatingTooltip";
 import { useHistoryState } from "./HistoryState";
 import { ReasoningText } from "./ReasoningText";
 import { apiClient } from "../../api/client";
@@ -311,7 +312,6 @@ export const TurnActivity = memo(function TurnActivity({
         <div className="turn-capabilities" aria-label="本轮使用的 MCP 与技能">
           {capabilities.mcps.map(mcp => {
             const sourceText = describeMcpCapabilitySource(mcp.source);
-            const summary = mcp.tools.map(t => `${t.name} ×${t.count}`).join("、");
             const pillKind = mcp.kind ?? "mcp";
             const pillLabel = pillKind === "computer_use"
               ? "CreaOne 电脑操作"
@@ -322,52 +322,68 @@ export const TurnActivity = memo(function TurnActivity({
                   : `MCP · ${mcp.server}`;
             const PillIcon = pillKind === "computer_use" ? MonitorSmartphone : pillKind === "work_browser" ? Globe : Plug;
             return (
-              <span
+              <FloatingTooltip
                 key={`mcp:${mcp.key}`}
-                className={`turn-cap-pill ${pillKind}${mcp.active && live ? " is-active" : ""}`}
-                title={`${sourceText}：${mcp.server}（共 ${mcp.totalCount} 次）· ${summary}`}
-              >
-                <PillIcon size={11} aria-hidden="true" />
-                <span>{pillLabel}</span>
-                {mcp.totalCount > 1 && <span className="turn-cap-count">×{mcp.totalCount}</span>}
-                <span className="turn-cap-tooltip" role="tooltip">
-                  <span className="turn-cap-tt-head">
-                    <span>{mcp.server}</span>
-                    <span>共 {mcp.totalCount} 次</span>
-                  </span>
-                  <span className="turn-cap-tt-desc">{sourceText}</span>
-                  {mcp.tools.map(tool => (
-                    <span className="turn-cap-tt-row" key={tool.name}>
-                      <span className="mono">{tool.name}</span>
-                      <span>×{tool.count}</span>
+                content={
+                  <>
+                    <span className="turn-cap-tt-head">
+                      <span>{mcp.server}</span>
+                      <span>共 {mcp.totalCount} 次</span>
                     </span>
-                  ))}
-                </span>
-              </span>
+                    <span className="turn-cap-tt-desc">{sourceText}</span>
+                    {mcp.tools.map(tool => (
+                      <span className="turn-cap-tt-row" key={tool.name}>
+                        <span className="mono">{tool.name}</span>
+                        <span>×{tool.count}</span>
+                      </span>
+                    ))}
+                  </>
+                }
+              >
+                {triggerProps => (
+                  <span
+                    {...triggerProps}
+                    tabIndex={0}
+                    className={`turn-cap-pill ${pillKind}${mcp.active && live ? " is-active" : ""}`}
+                  >
+                    <PillIcon size={11} aria-hidden="true" />
+                    <span>{pillLabel}</span>
+                    {mcp.totalCount > 1 && <span className="turn-cap-count">×{mcp.totalCount}</span>}
+                  </span>
+                )}
+              </FloatingTooltip>
             );
           })}
           {capabilities.skills.map(skill => {
             const originText = describeSkillCapabilityOrigin(skill);
             return (
-              <span
+              <FloatingTooltip
                 key={skill.key}
-                className={`turn-cap-pill skill${skill.active && live ? " is-active" : ""}`}
-                title={`Skill：${skill.name}${skill.id ? ` (${skill.id})` : ""} · ${originText}`}
+                content={
+                  <>
+                    <span className="turn-cap-tt-head">
+                      <span>{skill.name}</span>
+                      <span>{skill.origin === "creaone" ? "CreaOne" : "外部引擎"}</span>
+                    </span>
+                    <span className="turn-cap-tt-desc">{originText}</span>
+                    {skill.id && <span className="turn-cap-tt-desc mono">ID: {skill.id}</span>}
+                  </>
+                }
               >
-                <Zap size={11} aria-hidden="true" />
-                <span>Skill · {skill.name}</span>
-                {skill.disambiguator && <span className="turn-cap-id">#{skill.disambiguator}</span>}
-                {skill.status === "prepared" && <span className="turn-cap-count">已准备</span>}
-                {skill.count > 1 && <span className="turn-cap-count">×{skill.count}</span>}
-                <span className="turn-cap-tooltip" role="tooltip">
-                  <span className="turn-cap-tt-head">
-                    <span>{skill.name}</span>
-                    <span>{skill.origin === "creaone" ? "CreaOne" : "外部引擎"}</span>
+                {triggerProps => (
+                  <span
+                    {...triggerProps}
+                    tabIndex={0}
+                    className={`turn-cap-pill skill${skill.active && live ? " is-active" : ""}`}
+                  >
+                    <Zap size={11} aria-hidden="true" />
+                    <span>Skill · {skill.name}</span>
+                    {skill.disambiguator && <span className="turn-cap-id">#{skill.disambiguator}</span>}
+                    {skill.status === "prepared" && <span className="turn-cap-count">已准备</span>}
+                    {skill.count > 1 && <span className="turn-cap-count">×{skill.count}</span>}
                   </span>
-                  <span className="turn-cap-tt-desc">{originText}</span>
-                  {skill.id && <span className="turn-cap-tt-desc mono">ID: {skill.id}</span>}
-                </span>
-              </span>
+                )}
+              </FloatingTooltip>
             );
           })}
           {showPartialCapabilitiesHint && (
