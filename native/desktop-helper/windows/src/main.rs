@@ -66,6 +66,7 @@ const FIELD_ROLES: &[&str] = &["text_field", "textarea", "search_field", "combob
 // UI Automation 控件类型（UIA_*ControlTypeId）。
 const BUTTON: i32 = 50000;
 const LIST_ITEM: i32 = 50007;
+const SCROLL_BAR: i32 = 50014;
 const LIST: i32 = 50008;
 const TREE: i32 = 50023;
 const TREE_ITEM: i32 = 50024;
@@ -1041,6 +1042,11 @@ fn finish_paged(
     object.insert("truncatedReason".into(), if limit_hit { json!("node_limit") } else { Value::Null });
 }
 
+/// 判断列表容器下的直接子控件是否属于表头或滚动条等非数据装饰控件。
+fn is_list_chrome_control(control_type: i32) -> bool {
+    matches!(control_type, HEADER | HEADER_ITEM | SCROLL_BAR)
+}
+
 fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
     let win = resolve(identity)?;
@@ -1184,10 +1190,15 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 let direct = children(walker, &container, max_rows + 64);
                 let mut items: Vec<IUIAutomationElement> = direct
                     .iter()
-                    .filter(|row| mode == "list" || matches!(control_of(row), LIST_ITEM | TREE_ITEM | DATA_ITEM))
+                    .filter(|row| matches!(control_of(row), LIST_ITEM | TREE_ITEM | DATA_ITEM))
                     .cloned()
                     .collect();
-                if mode == "table" && items.is_empty() {
+                if mode == "list" && items.is_empty() {
+                    items = direct
+                        .into_iter()
+                        .filter(|row| !is_list_chrome_control(control_of(row)))
+                        .collect();
+                } else if mode == "table" && items.is_empty() {
                     items = direct
                         .into_iter()
                         .filter(|row| is_custom_table_row(walker, row))
@@ -1798,5 +1809,15 @@ mod tests {
         assert_eq!((up >> 16) & 0xFF, 0x1C);
         assert_ne!(up & (1 << 30), 0);
         assert_ne!(up & (1 << 31), 0);
+    }
+
+    #[test]
+    fn list_chrome_control_excludes_header_and_scrollbar() {
+        assert!(is_list_chrome_control(HEADER));
+        assert!(is_list_chrome_control(HEADER_ITEM));
+        assert!(is_list_chrome_control(SCROLL_BAR));
+        assert!(!is_list_chrome_control(LIST_ITEM));
+        assert!(!is_list_chrome_control(DATA_ITEM));
+        assert!(!is_list_chrome_control(TREE_ITEM));
     }
 }

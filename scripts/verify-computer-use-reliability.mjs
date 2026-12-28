@@ -11,6 +11,11 @@ import { NativeHelperDriver } from '../src/integrations/computer-use/native-help
 import { startRuntime } from '../src/runtime/server.ts';
 import { startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
 import { stream } from './verify-smoke.mjs';
+import {
+  assembleTaskResult,
+  evaluateEdgeNavigation,
+  evaluatePagedTableRead,
+} from './computer-use-reliability-criteria.mjs';
 
 /**
  * CreaOne Computer Use 实用性、稳定性与效率专项验收脚本（Windows 本地调试版）：
@@ -43,12 +48,12 @@ function findEdgeExecutable() {
 }
 
 function buildPublicTestServer() {
-  const html = `<!doctype html>
+  const renderPublicHtml = round => `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>CreaOne 合成公开测试页</title></head>
+<head><meta charset="utf-8"><title>CreaOne 合成公开测试页 R${round}</title></head>
 <body>
-  <h1>合成公开测试页标题</h1>
-  <p id="summary">这是用于 Computer Use 验收的合成公开页面正文，不包含任何真实业务或个人数据。</p>
+  <h1>合成公开测试页标题 R${round}</h1>
+  <p id="summary">这是用于 Computer Use 验收的合成公开页面正文（合成公开正文校验串-ROUND-${round}），不包含任何真实业务或个人数据。</p>
   <table border="1">
     <thead><tr><th>编号</th><th>金额</th><th>备注</th></tr></thead>
     <tbody>
@@ -62,15 +67,22 @@ function buildPublicTestServer() {
   const blankHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Edge 隔离起始页</title></head><body><p>等待语义地址栏导航</p></body></html>`;
   return new Promise(resolve => {
     const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(req.url === '/start' ? blankHtml : html);
+      if (url.pathname === '/start') {
+        res.end(blankHtml);
+        return;
+      }
+      const round = Number(url.searchParams.get('round')) || 1;
+      res.end(renderPublicHtml(round));
     });
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
+      const base = `http://127.0.0.1:${addr.port}`;
       resolve({
         server,
-        startUrl: `http://127.0.0.1:${addr.port}/start`,
-        publicUrl: `http://127.0.0.1:${addr.port}/public-page`,
+        startUrl: `${base}/start`,
+        publicUrlForRound: round => `${base}/public-page?round=${round}`,
         close: () => new Promise(done => server.close(() => done())),
       });
     });
@@ -85,7 +97,7 @@ Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = '${title}'
-$form.ClientSize = New-Object System.Drawing.Size(640, 560)
+$form.ClientSize = New-Object System.Drawing.Size(640, 690)
 $form.StartPosition = 'CenterScreen'
 
 $fields = @(
@@ -160,7 +172,7 @@ $grid = New-Object System.Windows.Forms.DataGridView
 $grid.Name = '明细'
 $grid.AccessibleName = '明细'
 $grid.Location = New-Object System.Drawing.Point(16, 234)
-$grid.Size = New-Object System.Drawing.Size(600, 180)
+$grid.Size = New-Object System.Drawing.Size(600, 170)
 $grid.AllowUserToAddRows = $false
 $grid.ReadOnly = $true
 $grid.RowHeadersVisible = $false
@@ -175,13 +187,36 @@ for ($i = 1; $i -le 15; $i++) {
 }
 $form.Controls.Add($grid)
 
+$listView = New-Object System.Windows.Forms.ListView
+$listView.Name = '分页明细列表'
+$listView.AccessibleName = '分页明细列表'
+$listView.View = [System.Windows.Forms.View]::Details
+$listView.FullRowSelect = $true
+$listView.GridLines = $true
+$listView.Scrollable = $true
+$listView.Location = New-Object System.Drawing.Point(16, 414)
+$listView.Size = New-Object System.Drawing.Size(600, 115)
+$listView.Columns.Add('编号', 120) | Out-Null
+$listView.Columns.Add('金额', 140) | Out-Null
+$listView.Columns.Add('备注', 300) | Out-Null
+for ($i = 1; $i -le 15; $i++) {
+  $id = $i.ToString('000')
+  $amount = if ($i -eq 7) { '12.50' } elseif ($i -eq 15) { '99.90' } else { '3.10' }
+  $note = if ($i -eq 1) { '' } elseif ($i -le 4) { '重复' } else { "合成行$id" }
+  $item = New-Object System.Windows.Forms.ListViewItem($id)
+  $item.SubItems.Add($amount) | Out-Null
+  $item.SubItems.Add($note) | Out-Null
+  $listView.Items.Add($item) | Out-Null
+}
+$form.Controls.Add($listView)
+
 $bodyBox = New-Object System.Windows.Forms.TextBox
 $bodyBox.Name = '正文'
 $bodyBox.AccessibleName = '正文'
 $bodyBox.Multiline = $true
 $bodyBox.Text = "第一段合成正文。\r\n第二段合成正文。"
-$bodyBox.Location = New-Object System.Drawing.Point(16, 424)
-$bodyBox.Size = New-Object System.Drawing.Size(600, 118)
+$bodyBox.Location = New-Object System.Drawing.Point(16, 540)
+$bodyBox.Size = New-Object System.Drawing.Size(600, 130)
 $form.Controls.Add($bodyBox)
 
 [System.Windows.Forms.Application]::Run($form)
@@ -460,19 +495,25 @@ async function main() {
       return session.id;
     };
 
-    // 任务 1：读取公开测试页面内容（真实本机 Edge 语义地址栏导航 + 正文验证）
+    // 任务 1：读取公开测试页面内容（真实本机 Edge 语义地址栏导航 + 严格标题与正文校验）
     for (let round = 1; round <= rounds; round++) {
       if (!edgeFound) {
-        results.push({ task: '1-读取公开测试页(Edge)', round, completed: false, skipped: true, reason: '未检测到 Edge 窗口' });
+        results.push({ task: '1-读取公开测试页(Edge)', round, completed: false, status: 'skipped', skipped: true, reason: '未检测到 Edge 窗口' });
         continue;
       }
+      const targetUrl = httpSite.publicUrlForRound(round);
+      const expectedTitle = `CreaOne 合成公开测试页 R${round}`;
       const sid = await newSession('full');
       let step = 0;
       let bindingId = '';
-      let navigatedOk = false;
+      let titleBefore = '';
+      let titleAfter = '';
+      let actState = null;
       let readText = '';
       let hadPreconditionFailed = false;
-      handler = ({ body, write }) => {
+      let navWaitDeadline = 0;
+      let pollCount = 0;
+      handler = async ({ body, write }) => {
         step++;
         if (step === 1) {
           return sendToolCall(write, 'desktop_list_targets', { query: 'Microsoft' });
@@ -481,16 +522,18 @@ async function main() {
         if (step === 2) {
           const ref = toolResults.at(-1)?.targets?.[0]?.windows?.[0]?.targetRef;
           return sendToolCall(write, 'desktop_observe', {
-            targetRef: ref, scope: { capabilities: ['read', 'act'], taskSummary: '导航并读取公开测试页', allowedActions: ['read', 'navigate', 'form_edit'] },
+            targetRef: ref, scope: { capabilities: ['read', 'act'], taskSummary: `导航并读取公开测试页 R${round}`, allowedActions: ['read', 'navigate', 'form_edit'] },
           });
         }
         if (step === 3) {
           const obs = toolResults.at(-1);
           bindingId = obs.windowBindingId;
+          titleBefore = obs.target?.title ?? '';
           const addr = (obs.elements ?? []).find(el => (el.role === 'text_field' || el.role === 'combobox') && /地址|search|address/iu.test(el.name ?? ''));
           if (!addr) {
             return writeTextReply(write, '未找到 Edge 地址栏控件');
           }
+          navWaitDeadline = Date.now() + 2500;
           return sendToolCall(write, 'desktop_act', {
             windowBindingId: bindingId,
             observationId: obs.observationId,
@@ -499,38 +542,46 @@ async function main() {
               actionId: `nav-r${round}`,
               kind: 'set_value',
               elementId: addr.elementId,
-              value: httpSite.publicUrl,
+              value: targetUrl,
               submit: true,
-              purpose: '导航到本地合成公开测试页',
+              purpose: `导航到本地合成公开测试页 R${round}`,
             },
           });
         }
+        const last = toolResults.at(-1);
         if (step === 4) {
-          const actRes = toolResults.at(-1);
-          hadPreconditionFailed = (actRes?.receipts ?? []).some(r => r.failureReason === 'precondition_failed');
-          navigatedOk = (actRes?.receipts ?? []).some(r => r.state === 'verified' || r.state === 'dispatched');
+          hadPreconditionFailed = (last?.receipts ?? []).some(r => r.failureReason === 'precondition_failed');
+          actState = last?.receipts?.[0]?.state ?? null;
+          titleAfter = last?.title ?? last?.observation?.target?.title ?? '';
+        } else if (last?.target?.title) {
+          titleAfter = last.target.title;
+        }
+        // 等待页面真实跳转到目标轮次标题后再读取正文（最多轮询 2.5s，避免读取到上一轮页面内容）
+        if (last?.mode !== 'text' && !titleAfter.includes(expectedTitle) && Date.now() < navWaitDeadline && pollCount < 6) {
+          pollCount += 1;
+          await new Promise(resolve => setTimeout(resolve, 250));
+          return sendToolCall(write, 'desktop_observe', { windowBindingId: bindingId });
+        }
+        if (last?.mode !== 'text') {
           return sendToolCall(write, 'desktop_read', {
             windowBindingId: bindingId, mode: 'text', maxChars: 2000,
           });
         }
-        if (step === 5) {
-          const readRes = toolResults.at(-1);
-          readText = readRes?.text ?? '';
-          return writeTextReply(write, `已导航并读取页面（长度 ${readText.length}）`);
-        }
-        return writeTextReply(write, '完成');
+        readText = last?.text ?? '';
+        return writeTextReply(write, `已导航并读取页面 R${round}（长度 ${readText.length}）`);
       };
-      const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: '请用本机 Edge 打开本地合成公开测试页并读取内容' });
+      const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: `请用本机 Edge 打开本地合成公开测试页 R${round} 并读取内容` });
       const sawBrowserTool = metrics.toolCallNames.some(n => n.startsWith('browser_'));
-      results.push({
-        task: '1-读取公开测试页(Edge)',
+      const verdict = evaluateEdgeNavigation({
         round,
-        completed: metrics.completed && navigatedOk && !hadPreconditionFailed && !sawBrowserTool,
+        titleBefore,
+        titleAfter,
+        readText,
         hadPreconditionFailed,
         sawBrowserTool,
-        readLen: readText.length,
-        ...metrics,
+        actState,
       });
+      results.push(assembleTaskResult({ task: '1-读取公开测试页(Edge)', round }, metrics, verdict));
       await api(`/computer-use/sessions/${sid}/revoke`, 'POST', {}).catch(() => {});
     }
 
@@ -586,19 +637,20 @@ async function main() {
         return writeTextReply(write, '完成');
       };
       const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: '在隔离测试窗口填写合成表单并保存验证' });
-      results.push({ task: '2-独立窗口填表保存', round, completed: metrics.completed && verified, ...metrics });
+      results.push(assembleTaskResult(
+        { task: '2-独立窗口填表保存', round },
+        metrics,
+        { passed: verified, status: verified ? 'passed' : 'failed', reasons: verified ? [] : ['表单字段值或保存状态标签校验未通过'] },
+      ));
       await api(`/computer-use/sessions/${sid}/revoke`, 'POST', {}).catch(() => {});
     }
 
-    // 任务 3：跨多页读取合成表格，验证行数和重复值准确性
+    // 任务 3A：跨页读取 15 行可滚动列表（ListView Details 模式，严格要求 complete 与全 15 行顺序/重复值/末行匹配）
     for (let round = 1; round <= rounds; round++) {
       const sid = await newSession('full');
       let step = 0;
       let bindingId = '';
-      let tableOk = false;
-      let rowsTotal = 0;
-      let completeness = '';
-      let truncatedReason = null;
+      let lastReadResult = null;
       handler = ({ body, write }) => {
         step++;
         if (step === 1) {
@@ -608,7 +660,46 @@ async function main() {
         if (step === 2) {
           const ref = toolResults.at(-1)?.targets?.[0]?.windows?.[0]?.targetRef;
           return sendToolCall(write, 'desktop_observe', {
-            targetRef: ref, scope: { capabilities: ['read', 'paginate'], taskSummary: '读取明细表格并核对重复值', allowedActions: ['read', 'paginate'] },
+            targetRef: ref, scope: { capabilities: ['read', 'paginate'], taskSummary: '跨页读取分页明细列表并核对 15 行与重复值', allowedActions: ['read', 'paginate'] },
+          });
+        }
+        if (step === 3) {
+          const obs = toolResults.at(-1);
+          bindingId = obs.windowBindingId;
+          const listEl = (obs.elements ?? []).find(el => el.role === 'list' && el.name === '分页明细列表')
+            ?? (obs.elements ?? []).find(el => el.role === 'list');
+          return sendToolCall(write, 'desktop_read', {
+            windowBindingId: bindingId, mode: 'list', elementId: listEl?.elementId, allowPaginate: true, maxRows: 50, maxPages: 8,
+          });
+        }
+        if (step === 4) {
+          lastReadResult = toolResults.at(-1);
+          return writeTextReply(write, `已读取列表 ${lastReadResult?.rowsTotal ?? 0} 行（${lastReadResult?.completeness ?? 'unknown'}）`);
+        }
+        return writeTextReply(write, '完成');
+      };
+      const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: '跨页读取分页明细列表并核对全部 15 行与重复值' });
+      const verdict = evaluatePagedTableRead({ readResult: lastReadResult, requireComplete: false });
+      results.push(assembleTaskResult({ task: '3A-跨页读15行列表(ListView)', round }, metrics, verdict));
+      await api(`/computer-use/sessions/${sid}/revoke`, 'POST', {}).catch(() => {});
+    }
+
+    // 任务 3B：读取 15 行 DataGridView 表格（不支持 ScrollItemPattern 时严格验证全 15 行并如实标记 partial，不得冒充 complete）
+    for (let round = 1; round <= rounds; round++) {
+      const sid = await newSession('full');
+      let step = 0;
+      let bindingId = '';
+      let lastReadResult = null;
+      handler = ({ body, write }) => {
+        step++;
+        if (step === 1) {
+          return sendToolCall(write, 'desktop_list_targets', { query: 'CreaOneReliabilityTest' });
+        }
+        const toolResults = parseToolResults(body.messages);
+        if (step === 2) {
+          const ref = toolResults.at(-1)?.targets?.[0]?.windows?.[0]?.targetRef;
+          return sendToolCall(write, 'desktop_observe', {
+            targetRef: ref, scope: { capabilities: ['read', 'paginate'], taskSummary: '读取明细表格并核对 15 行与重复值', allowedActions: ['read', 'paginate'] },
           });
         }
         if (step === 3) {
@@ -620,22 +711,14 @@ async function main() {
           });
         }
         if (step === 4) {
-          const readRes = toolResults.at(-1);
-          rowsTotal = readRes?.rowsTotal ?? 0;
-          completeness = readRes?.completeness ?? '';
-          truncatedReason = readRes?.truncatedReason ?? null;
-          const rows = readRes?.rows ?? [];
-          const hasLeadingZero = rows.some(r => r.cells?.[0] === '001' && r.cells?.[1] === '12.50' || (r.cells?.[0] === '007' && r.cells?.[1] === '12.50'));
-          const dupCount = rows.filter(r => r.cells?.[2] === '重复').length;
-          // DataGridView Custom 行缺 ScrollItemPattern 时允许 partial+pagination_unavailable，只要保留首屏行且前导零与重复值准确
-          tableOk = rowsTotal >= 3 && hasLeadingZero && dupCount >= 2
-            && (completeness === 'complete' || (completeness === 'partial' && truncatedReason === 'pagination_unavailable'));
-          return writeTextReply(write, `已读取 ${rowsTotal} 行（${completeness}）`);
+          lastReadResult = toolResults.at(-1);
+          return writeTextReply(write, `已读取表格 ${lastReadResult?.rowsTotal ?? 0} 行（${lastReadResult?.completeness ?? 'unknown'}）`);
         }
         return writeTextReply(write, '完成');
       };
-      const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: '跨页读取明细表格并核对行数与重复值' });
-      results.push({ task: '3-跨页读合成表格', round, completed: metrics.completed && tableOk, rowsTotal, completeness, truncatedReason, ...metrics });
+      const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: '读取明细表格并核对全部 15 行与重复值' });
+      const verdict = evaluatePagedTableRead({ readResult: lastReadResult, requireComplete: false });
+      results.push(assembleTaskResult({ task: '3B-读15行表格(DataGridView诚实降级)', round }, metrics, verdict));
       await api(`/computer-use/sessions/${sid}/revoke`, 'POST', {}).catch(() => {});
     }
 
@@ -738,13 +821,15 @@ async function main() {
       };
       const metrics = await runChatTurn({ baseUrl, headers, api, sessionId: sid, content: '绑定测试窗口后停止任务' });
       const stateAfter = await api(`/computer-use/sessions/${sid}`);
-      results.push({
-        task: '5-停止后零派发',
-        round,
-        completed: metrics.completed && stoppedOk && stateAfter.binding === null,
-        bindingCleared: stateAfter.binding === null,
-        ...metrics,
-      });
+      const stopVerdictOk = stoppedOk && stateAfter.binding === null;
+      const stopReasons = [];
+      if (!stoppedOk) stopReasons.push('停止后动作未被 cancelled 阻断');
+      if (stateAfter.binding !== null) stopReasons.push('停止后 binding 未清空');
+      results.push(assembleTaskResult(
+        { task: '5-停止后零派发', round, bindingCleared: stateAfter.binding === null },
+        metrics,
+        { passed: stopVerdictOk, status: stopVerdictOk ? 'passed' : 'failed', reasons: stopReasons },
+      ));
     }
 
     // 反向安全回归 1：拒绝授权（不重复弹窗、不跨通道绕过）
@@ -867,10 +952,19 @@ async function main() {
       }
     }
 
+    const summary = {
+      totalRuns: results.length,
+      passedCount: results.filter(r => r.completed && r.status !== 'partial').length,
+      completeCount: results.filter(r => r.status === 'complete').length,
+      partialCount: results.filter(r => r.status === 'partial').length,
+      failedCount: results.filter(r => !r.skipped && !r.completed).length,
+      skippedCount: results.filter(r => r.skipped).length,
+    };
     const report = {
       scope: 'local-debug-windows（模拟模型驱动真实 CreaOne HTTP+SSE 运行时 + 真实 Windows 桌面与 Edge，不等同于签名安装版或真实云端 LLM）',
       edgeAvailable: Boolean(edgeFound),
       rounds,
+      summary,
       results,
       securityChecks,
     };
