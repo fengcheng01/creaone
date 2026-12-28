@@ -28,7 +28,7 @@ import { ExternalFileGrantStore } from './external-file-grants.ts';
 import { isLoopbackHostHeader, listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
-  maxAttachmentFileBytes, NATIVE_HARNESS, zipBytesLimit,
+  maxAttachmentFileBytes, NATIVE_HARNESS, PERSONAL_WORKSPACE_ID, zipBytesLimit,
 } from '../shared/contract.ts';
 import { VERSION } from '../shared/contract.ts';
 import type {
@@ -112,6 +112,45 @@ export interface RuntimeOptions {
   updatePublicKeyPem?: string;
   onUpdateChecked?: (result: UpdateCheckResult | null) => void;
   onUpdateConfigChanged?: () => void;
+  /** 可选个人助手时钟注入（缺省使用系统时钟，仅用于可控时间测试）。 */
+  assistantNow?: () => Date;
+  /** 可选自动记忆整理触发间隔毫秒数（缺省 6 小时）。 */
+  memoryUpkeepIntervalMs?: number;
+}
+
+/** 严格解析完整轮次守望检查输出的结构化 JSON 结论，无法解析则返回 null（严禁伪装结果）。 */
+export function parseFullTurnWatchResult(rawText: string): { status: 'normal' | 'anomaly'; summary: string } | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const candidates: string[] = [];
+  const fenced = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/giu)];
+  for (let i = fenced.length - 1; i >= 0; i -= 1) {
+    const inner = fenced[i]?.[1]?.trim();
+    if (inner) candidates.push(inner);
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidates.push(trimmed);
+  }
+  const lastBraceStart = trimmed.lastIndexOf('{');
+  const lastBraceEnd = trimmed.lastIndexOf('}');
+  if (lastBraceStart >= 0 && lastBraceEnd > lastBraceStart) {
+    candidates.push(trimmed.slice(lastBraceStart, lastBraceEnd + 1));
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        const status = parsed.status;
+        const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+        if ((status === 'normal' || status === 'anomaly') && summary.length > 0) {
+          return { status, summary };
+        }
+      }
+    } catch {
+      // 继续尝试下一个候选 JSON 片段。
+    }
+  }
+  return null;
 }
 
 export interface Runtime {
@@ -166,7 +205,7 @@ function subdirectories(path: string): string[] {
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
   updateFetch, requireUpdateSignature, updatePublicKeyPem, onUpdateChecked, onUpdateConfigChanged,
-  externalHarnesses,
+  externalHarnesses, assistantNow, memoryUpkeepIntervalMs,
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
@@ -258,8 +297,31 @@ export async function startRuntime({
   };
   let projectControl: ProjectControlService | undefined;
   let personalAssistant: PersonalAssistantService | undefined;
+  const watchTurnWaiters = new Map<string, {
+    text: string;
+    resolve: (ev: { type: 'turn_completed' | 'turn_error' | 'aborted'; data: Record<string, unknown>; text: string }) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   const publishAll: Publish = (type, data, replayTurnId, eventId, createdAt) => {
     streams.publish(type, data, replayTurnId, eventId, createdAt);
+    if (data && typeof data === 'object') {
+      const record = data as Record<string, unknown>;
+      const turnId = typeof record.turnId === 'string' ? record.turnId : '';
+      const waiter = turnId ? watchTurnWaiters.get(turnId) : undefined;
+      if (waiter) {
+        if (type === 'text_delta' && typeof record.delta === 'string') {
+          waiter.text += record.delta;
+        } else if (type === 'turn_completed') {
+          clearTimeout(waiter.timer);
+          watchTurnWaiters.delete(turnId);
+          waiter.resolve({ type: 'turn_completed', data: record, text: waiter.text });
+        } else if (type === 'turn_error' && record.recoverable !== true) {
+          clearTimeout(waiter.timer);
+          watchTurnWaiters.delete(turnId);
+          waiter.resolve({ type: 'turn_error', data: record, text: waiter.text });
+        }
+      }
+    }
     let taskResult: TaskResultSignal | undefined;
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
       const approvalsChanged = type === 'dag_workflow_updated'
@@ -894,6 +956,8 @@ export async function startRuntime({
   });
   personalAssistant = new PersonalAssistantService({
     store,
+    now: assistantNow,
+    memoryUpkeepIntervalMs,
     signal: shutdown.signal,
     broadcast: payload => streams.broadcastGlobal('assistant_updated', payload),
     onOutboxCreated: () => {
@@ -904,6 +968,175 @@ export async function startRuntime({
         if (run.sessionId) {
           queues.removeExecutionRun(run.sessionId, run.runId, run.queueItemId);
         }
+      }
+    },
+    // 真实完整轮次检查执行器：直连受限只读、已授权的 Agent 执行链路，严禁伪装用户 prompt 为结果。
+    fullTurnRunner: async (watch, ctx) => {
+      const pa = personalAssistant!;
+      const profile = pa.getProfile();
+      if (watch.workspaceId && !pa.repository.isWorkspaceAuthorized(watch.workspaceId, profile)) {
+        return {
+          status: 'failed', matched: false, anomaly: false,
+          error: '守望关联项目授权已被撤销，拒绝执行完整轮次检查',
+          summary: '项目授权已撤销',
+          usageTrackedByRuntime: true,
+        };
+      }
+      const workspaceId = watch.workspaceId ?? PERSONAL_WORKSPACE_ID;
+      const condHarness = typeof watch.watchCondition.harnessId === 'string' && watch.watchCondition.harnessId.trim()
+        ? watch.watchCondition.harnessId.trim() : '';
+      const harnessId = condHarness || profile.defaultHarnessId || NATIVE_HARNESS;
+      if (!registry.has(harnessId)) {
+        return {
+          status: 'failed', matched: false, anomaly: false,
+          error: `所选检查引擎不存在：${harnessId}`,
+          summary: '检查引擎不可用',
+          usageTrackedByRuntime: true,
+        };
+      }
+      const checkSession = await writer.run<{ id: string }>({
+        type: 'createSession',
+        input: {
+          workspaceId,
+          title: `守望检查 · ${watch.title}`,
+          harnessId,
+          permissionMode: 'standard',
+        },
+      });
+      pa.registerWatchCheckSession(checkSession.id);
+      const checkPrompt = [
+        `你正在执行一项受限只读的定时/守望检查任务（scheduledFor: ${ctx.scheduledFor}）。`,
+        `任务标题：${watch.title}`,
+        `检查要求：${watch.prompt}`,
+        '请严格基于实际检查结果，仅输出一个 JSON 对象作为最终结论（不要虚构事实，不要输出多余说明）：',
+        '```json',
+        '{"status":"normal 或 anomaly","summary":"简洁且可核验的真实检查结论"}',
+        '```',
+      ].join('\n');
+      let turnId = '';
+      try {
+        const started = agent.start(
+          checkSession.id,
+          {
+            content: checkPrompt,
+            harnessId,
+            ...(profile.defaultModelId ? { modelId: profile.defaultModelId } : {}),
+            ...(profile.defaultProviderId ? { providerId: profile.defaultProviderId } : {}),
+            ...(profile.defaultModelSource && profile.defaultModelSource !== 'default'
+              ? { modelSource: profile.defaultModelSource } : {}),
+          },
+          undefined,
+          undefined,
+          undefined,
+          { forceReadOnly: true, disableOrchestration: true },
+        );
+        turnId = started.turnId;
+        const settled = await new Promise<{
+          type: 'turn_completed' | 'turn_error' | 'aborted';
+          data: Record<string, unknown>;
+          text: string;
+        }>(resolve => {
+          const timer = setTimeout(() => {
+            watchTurnWaiters.delete(turnId);
+            void agent.abort(checkSession.id, turnId).catch(() => {});
+            resolve({ type: 'aborted', data: { message: '完整轮次检查超时（120s）' }, text: '' });
+          }, 120_000);
+          timer.unref?.();
+          watchTurnWaiters.set(turnId, { text: '', resolve, timer });
+          void started.ready.catch(error => {
+            const existing = watchTurnWaiters.get(turnId);
+            if (!existing) return;
+            clearTimeout(existing.timer);
+            watchTurnWaiters.delete(turnId);
+            resolve({
+              type: 'turn_error',
+              data: { message: error instanceof Error ? error.message : String(error) },
+              text: existing.text,
+            });
+          });
+        });
+        if (settled.type === 'aborted') {
+          const msg = typeof settled.data.message === 'string' ? settled.data.message : '检查被中止';
+          return {
+            status: 'failed', matched: false, anomaly: false,
+            error: msg, summary: msg,
+            evidence: { sessionId: checkSession.id, turnId, harnessId },
+            usageTrackedByRuntime: true,
+          };
+        }
+        if (settled.type === 'turn_error') {
+          const msg = typeof settled.data.message === 'string' && settled.data.message.trim()
+            ? settled.data.message.trim() : '完整轮次检查执行失败';
+          return {
+            status: 'failed', matched: false, anomaly: false,
+            error: msg, summary: `检查失败：${msg}`,
+            evidence: { sessionId: checkSession.id, turnId, harnessId },
+            usageTrackedByRuntime: true,
+          };
+        }
+        if (settled.data.finishReason === 'aborted') {
+          return {
+            status: 'failed', matched: false, anomaly: false,
+            error: '完整轮次检查被取消', summary: '检查已取消',
+            evidence: { sessionId: checkSession.id, turnId, harnessId },
+            usageTrackedByRuntime: true,
+          };
+        }
+        if (settled.data.stepLimitReached === true) {
+          return {
+            status: 'failed', matched: false, anomaly: false,
+            error: '检查轮次达到最大步数上限，未得出结论', summary: '检查达到步数上限',
+            evidence: { sessionId: checkSession.id, turnId, harnessId },
+            usageTrackedByRuntime: true,
+          };
+        }
+        const persistedMsg = store.get<{ payloadJson: string }>(
+          `SELECT payload_json AS payloadJson FROM events
+           WHERE session_id=? AND type='assistant_message' ORDER BY seq DESC LIMIT 1`,
+          checkSession.id,
+        );
+        let rawContent = settled.text;
+        if (persistedMsg?.payloadJson) {
+          try {
+            const p = JSON.parse(persistedMsg.payloadJson) as Record<string, unknown>;
+            if (typeof p.content === 'string' && p.content.trim()) rawContent = p.content;
+          } catch { /* 保留流式累计文本 */ }
+        }
+        const parsed = parseFullTurnWatchResult(rawContent);
+        if (!parsed) {
+          return {
+            status: 'failed', matched: false, anomaly: false,
+            error: '检查轮次未返回可核验的结构化结论（status/summary）',
+            summary: '检查输出不可解析，请核对执行会话',
+            evidence: { sessionId: checkSession.id, turnId, harnessId },
+            usageTrackedByRuntime: true,
+          };
+        }
+        return {
+          status: parsed.status,
+          matched: parsed.status === 'anomaly',
+          anomaly: parsed.status === 'anomaly',
+          summary: parsed.summary,
+          evidence: { sessionId: checkSession.id, turnId, harnessId, status: parsed.status },
+          usageTrackedByRuntime: true,
+        };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return {
+          status: 'failed', matched: false, anomaly: false,
+          error: msg, summary: `检查启动失败：${msg}`,
+          evidence: { sessionId: checkSession.id, ...(turnId ? { turnId } : {}), harnessId },
+          usageTrackedByRuntime: true,
+        };
+      } finally {
+        if (turnId) {
+          const leftover = watchTurnWaiters.get(turnId);
+          if (leftover) {
+            clearTimeout(leftover.timer);
+            watchTurnWaiters.delete(turnId);
+          }
+        }
+        pa.unregisterWatchCheckSession(checkSession.id);
       }
     },
   });
@@ -1578,6 +1811,11 @@ export async function startRuntime({
       closing ??= (async () => {
         island.close();
         shutdown.abort();
+        for (const [turnId, waiter] of watchTurnWaiters) {
+          clearTimeout(waiter.timer);
+          watchTurnWaiters.delete(turnId);
+          waiter.resolve({ type: 'aborted', data: { message: '运行时关闭' }, text: waiter.text });
+        }
         personalAssistant?.dispose();
         projectControl?.dispose();
         clearTimeout(indexTimer);

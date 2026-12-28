@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { ApiError } from '../shared/errors.ts';
 import type {
   AssistantActionDraft,
@@ -27,13 +27,24 @@ import type { Store } from '../storage/db.ts';
 import { detectGitRepo, git } from '../storage/git-checkpoints.ts';
 import { PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
 
+/** 后台文件探针最大有界读取字节数（256KB）。 */
+const MAX_FILE_PROBE_BYTES = 256 * 1024;
+/** 后台网络探针最大有界响应字节数（64KB）。 */
+const MAX_HTTP_PROBE_BYTES = 64 * 1024;
+/** 自动记忆整理默认周期（6 小时）。 */
+export const DEFAULT_MEMORY_UPKEEP_INTERVAL_MS = 6 * 60 * 60_000;
+
 /** 条件探针或检查轮次的结构化输出。 */
 export interface WatchProbeOutcome {
+  status?: 'normal' | 'anomaly' | 'reminder' | 'failed';
   matched: boolean;
   anomaly?: boolean;
   summary: string;
+  error?: string;
   evidence?: Record<string, unknown>;
   newCondition?: Record<string, unknown>;
+  /** 若该轮次用量已由运行时 TaskUsageTracker 真实上报，避免调度器重复记账。 */
+  usageTrackedByRuntime?: boolean;
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -54,6 +65,8 @@ export interface PersonalAssistantServiceOptions {
   store: Store;
   /** 可选时钟注入（默认系统时钟），便于假时钟精准测试调度/补偿/跨日重置。 */
   now?: () => Date;
+  /** 可选自动记忆整理触发间隔（毫秒，默认 6 小时）。 */
+  memoryUpkeepIntervalMs?: number;
   /** 停机中止信号。 */
   signal?: AbortSignal;
   /** 全局 SSE 轻量通知广播（仅携带实体 ID 与动作，不含正文或密钥）。 */
@@ -70,23 +83,74 @@ export interface PersonalAssistantServiceOptions {
     watch: AssistantWatch,
     ctx: { now: Date; scheduledFor: string; workspaceRootPath: string | null },
   ) => Promise<WatchProbeOutcome>;
-  /** 可选 full_turn 检查执行器（供 checkMode === 'full_turn' 使用）。 */
+  /** 受限完整轮次检查执行器（由 server.ts 真实装配至 Agent 引擎链路）。 */
   fullTurnRunner?: (
     watch: AssistantWatch,
     ctx: { now: Date; scheduledFor: string; workspaceRootPath: string | null },
   ) => Promise<WatchProbeOutcome>;
 }
 
-/** 安全解析守望目标文件路径：工作区内禁止 .. 越界。 */
-function resolveProbeFilePath(rawPath: string, workspaceRootPath: string | null): string | null {
+/** 校验目标路径严格位于指定根目录内部（禁止逃逸）。 */
+function isStrictlyWithinRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * 安全解析守望目标文件路径：
+ * 彻底禁止绝对路径与 `..` 逃逸；必须绑定已授权工作区根，且解析符号链接后仍严格位于工作区内。
+ */
+function resolveAuthorizedProbeFile(rawPath: string, workspaceRootPath: string | null): string | null {
   const trimmed = rawPath.trim();
-  if (!trimmed) return null;
-  if (isAbsolute(trimmed)) return trimmed;
-  if (!workspaceRootPath) return null;
-  const full = resolve(workspaceRootPath, trimmed);
-  const rel = relative(workspaceRootPath, full);
-  if (rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (!trimmed || !workspaceRootPath) return null;
+  if (isAbsolute(trimmed)) return null;
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync.native(workspaceRootPath);
+  } catch {
+    return null;
+  }
+  const full = resolve(canonicalRoot, trimmed);
+  if (!isStrictlyWithinRoot(canonicalRoot, full)) return null;
+  if (existsSync(full)) {
+    try {
+      const canonicalFile = realpathSync.native(full);
+      return isStrictlyWithinRoot(canonicalRoot, canonicalFile) ? canonicalFile : null;
+    } catch {
+      return null;
+    }
+  }
+  // 目标文件尚不存在时，仍校验最近存在的父目录真实路径没有符号链接逃逸。
+  let cursor = dirname(full);
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+  try {
+    const canonicalParent = realpathSync.native(cursor);
+    if (canonicalParent !== canonicalRoot && !isStrictlyWithinRoot(canonicalRoot, canonicalParent)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
   return full;
+}
+
+/** 有界读取 UTF-8 文件内容（超过上限抛错，避免 OOM）。 */
+function readFileBounded(filePath: string, maxBytes: number): string {
+  const stat = statSync(filePath);
+  if (!stat.isFile()) throw new Error('目标路径不是常规文件');
+  if (stat.size > maxBytes) throw new Error(`文件体积超过有界读取上限（${Math.round(maxBytes / 1024)}KB）`);
+  const fd = openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(stat.size);
+    const bytesRead = readSync(fd, buffer, 0, stat.size, 0);
+    return buffer.subarray(0, bytesRead).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** 安全读取嵌套 JSON 路径（如 "data.version"）。 */
@@ -99,21 +163,130 @@ function readJsonPath(value: unknown, path: string): unknown {
   return cursor;
 }
 
+function isLocalhostHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1';
+}
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === '0.0.0.0'
+    || lower.startsWith('169.254.')
+    || lower.startsWith('fe80:')
+    || lower.startsWith('[fe80:');
+}
+
+/** 校验网络探针 URL 是否处于明确授权的目标列表中并满足协议与 SSRF 护栏。 */
+function validateHttpProbeTarget(rawUrl: string, condition: Record<string, unknown>): {
+  ok: true; url: URL;
+} | {
+  ok: false; reason: string;
+} {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'HTTP 探针 URL 格式无效' };
+  }
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    return { ok: false, reason: 'HTTP 探针禁止访问链路本地或元数据地址' };
+  }
+  const allowInsecureLocalhost = condition.allowInsecureLocalhost === true;
+  if (parsed.protocol === 'http:') {
+    if (!allowInsecureLocalhost || !isLocalhostHostname(parsed.hostname)) {
+      return { ok: false, reason: 'HTTP 探针默认仅允许 HTTPS 目标（仅显式允许的本地回环地址可使用 HTTP）' };
+    }
+  } else if (parsed.protocol !== 'https:') {
+    return { ok: false, reason: `HTTP 探针不支持协议：${parsed.protocol}` };
+  }
+  const allowedHost = typeof condition.allowedHost === 'string' && condition.allowedHost.trim()
+    ? condition.allowedHost.trim().toLowerCase()
+    : '';
+  const allowedOrigins = Array.isArray(condition.allowedOrigins)
+    ? condition.allowedOrigins
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map(v => v.trim().toLowerCase().replace(/\/+$/u, ''))
+    : [];
+  if (!allowedHost && allowedOrigins.length === 0) {
+    return { ok: false, reason: 'HTTP 探针缺少明确授权的目标（allowedHost 或 allowedOrigins）' };
+  }
+  const hostMatch = allowedHost ? parsed.host.toLowerCase() === allowedHost || parsed.hostname.toLowerCase() === allowedHost : false;
+  const originMatch = allowedOrigins.includes(parsed.origin.toLowerCase());
+  if (!hostMatch && !originMatch) {
+    return { ok: false, reason: `目标 ${parsed.origin} 不在守望显式授权目标列表内` };
+  }
+  return { ok: true, url: parsed };
+}
+
+/** 流式有界读取 HTTP 响应体，超过上限立即取消流。 */
+async function readResponseBounded(res: Response, maxBytes: number): Promise<{
+  ok: true; text: string;
+} | {
+  ok: false; reason: string;
+}> {
+  const contentLength = Number(res.headers.get('content-length') ?? '');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    return { ok: false, reason: `响应体声明长度（${contentLength}B）超过有界上限（${maxBytes}B）` };
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return { ok: false, reason: `响应体超过有界上限（${maxBytes}B）` };
+    }
+    return { ok: true, text };
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: `响应体超过有界上限（${maxBytes}B），已中止读取` };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { ok: true, text: Buffer.concat(chunks, total).toString('utf8') };
+}
+
+function localDay(date: Date, timeZone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(date);
+    const get = (type: Intl.DateTimeFormatPartTypes) => parts.find(p => p.type === type)?.value ?? '01';
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
 /**
  * V2.1 全局唯一长期个人助手领域服务。
  * 统一负责免打扰分级执行、单事务幂等确认、预算/频率门禁、
- * 真实守望/周期调度与条件探针、原子通知投递、记忆整理与授权撤销联动。
+ * 真实守望/周期调度与条件探针、并发安全原子通知投递、自动定期记忆整理与授权撤销联动。
  */
 export class PersonalAssistantService {
   readonly store: Store;
   readonly repository: PersonalAssistantRepository;
   private readonly now: () => Date;
+  private readonly memoryUpkeepIntervalMs: number;
   private readonly signal?: AbortSignal;
   private readonly broadcast?: (payload: AssistantUpdatedPayload) => void;
   private readonly onOutboxCreated?: () => void;
   private readonly onWorkspaceRevoked?: PersonalAssistantServiceOptions['onWorkspaceRevoked'];
   private readonly probeRunner?: PersonalAssistantServiceOptions['probeRunner'];
   private readonly fullTurnRunner?: PersonalAssistantServiceOptions['fullTurnRunner'];
+  /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
+  private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private ticking = false;
   private tickAgain = false;
@@ -123,6 +296,7 @@ export class PersonalAssistantService {
     this.store = options.store;
     this.repository = new PersonalAssistantRepository(options.store);
     this.now = options.now ?? (() => new Date());
+    this.memoryUpkeepIntervalMs = Math.max(1_000, options.memoryUpkeepIntervalMs ?? DEFAULT_MEMORY_UPKEEP_INTERVAL_MS);
     this.signal = options.signal;
     this.broadcast = options.broadcast;
     this.onOutboxCreated = options.onOutboxCreated;
@@ -131,14 +305,25 @@ export class PersonalAssistantService {
     this.fullTurnRunner = options.fullTurnRunner;
   }
 
+  /** 注册正在执行完整轮次守望检查的隔离会话 ID。 */
+  registerWatchCheckSession(sessionId: string): void {
+    this.watchCheckSessions.add(sessionId);
+  }
+
+  /** 注销完整轮次守望检查会话 ID。 */
+  unregisterWatchCheckSession(sessionId: string): void {
+    this.watchCheckSessions.delete(sessionId);
+  }
+
   private emit(payload: Omit<AssistantUpdatedPayload, 'at'>) {
     this.broadcast?.({ ...payload, at: this.now().toISOString() });
   }
 
-  /** 启动守望与周期调度器：立即扫描一次到期项并安排下次唤醒。 */
+  /** 启动守望与自动记忆整理调度器：立即扫描一次到期项并安排下次唤醒。 */
   async start(): Promise<void> {
     if (this.disposed || this.signal?.aborted) return;
     await this.tickWatches();
+    this.tickMemoryUpkeep();
     this.reschedule();
   }
 
@@ -149,22 +334,34 @@ export class PersonalAssistantService {
     this.timer = undefined;
   }
 
-  /** 根据库内最早到期守望重排定时器。 */
+  /** 根据库内最早到期守望与自动记忆整理槽位重排定时器。 */
   reschedule(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     if (this.disposed || this.signal?.aborted) return;
-    const nextDue = this.repository.nextWatchDueAt();
-    if (!nextDue) return;
-    const dueMs = Date.parse(nextDue);
-    if (!Number.isFinite(dueMs)) return;
-    const waitMs = Math.max(50, Math.min(60_000, dueMs - this.now().getTime()));
+    const candidates: number[] = [];
+    const nextWatch = this.repository.nextWatchDueAt();
+    if (nextWatch) {
+      const ms = Date.parse(nextWatch);
+      if (Number.isFinite(ms)) candidates.push(ms);
+    }
+    const profile = this.getProfile();
+    if (profile.memoryUpkeepEnabled && profile.nextMemoryUpkeepAt) {
+      const ms = Date.parse(profile.nextMemoryUpkeepAt);
+      if (Number.isFinite(ms)) candidates.push(ms);
+    }
+    if (!candidates.length) return;
+    const earliestMs = Math.min(...candidates);
+    const waitMs = Math.max(50, Math.min(60_000, earliestMs - this.now().getTime()));
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (this.disposed || this.signal?.aborted) return;
       void this.tickWatches()
         .catch(() => {})
-        .finally(() => this.reschedule());
+        .finally(() => {
+          try { this.tickMemoryUpkeep(); } catch { /* 整理异常不影响下次调度 */ }
+          this.reschedule();
+        });
     }, waitMs);
     this.timer.unref?.();
   }
@@ -174,7 +371,7 @@ export class PersonalAssistantService {
   }
 
   updateProfile(patch: AssistantProfilePatch): AssistantProfile {
-    const result = this.repository.updateProfile(patch);
+    const result = this.repository.updateProfile(patch, this.now(), this.memoryUpkeepIntervalMs);
     if (result.revokedWorkspaceIds.length > 0 || result.permissionDowngraded) {
       const invalidated = this.repository.invalidateRevokedWorkspaceAccess(
         result.revokedWorkspaceIds,
@@ -198,6 +395,7 @@ export class PersonalAssistantService {
         id: result.profile.id,
         revision: result.profile.revision,
       });
+      this.reschedule();
     }
     return result.profile;
   }
@@ -225,7 +423,7 @@ export class PersonalAssistantService {
   }
 
   /**
-   * 消费运行时真实 `task_usage` 事件流，仅将个人助手话题、守望和助手交办任务的用量写入 `assistant_usage_turns`。
+   * 消费运行时真实 `task_usage` 事件流，仅将个人助手话题、守望检查会话和助手交办任务的用量写入 `assistant_usage_turns`。
    * 普通项目会话与普通项目任务绝不混入助手预算统计。
    */
   observeTaskUsage(data: unknown): { recorded: boolean; kind?: 'chat' | 'watch' | 'proactive'; exceeded?: boolean } {
@@ -236,7 +434,9 @@ export class PersonalAssistantService {
     if (!sessionId || !turnId) return { recorded: false };
 
     let kind: 'chat' | 'watch' | 'proactive' | undefined;
-    if (this.repository.getTopic(sessionId)) {
+    if (this.watchCheckSessions.has(sessionId)) {
+      kind = 'watch';
+    } else if (this.repository.getTopic(sessionId)) {
       kind = 'chat';
     } else {
       const runRow = this.store.get<{ trigger: string }>(
@@ -261,7 +461,50 @@ export class PersonalAssistantService {
     return { recorded: true, kind, exceeded: summary.exceeded };
   }
 
-  /** 执行一次受预算与频率上限管控的记忆整理（真实清理过期与冗余记忆并记账）。 */
+  /**
+   * 定期自动记忆整理触发入口（有界、可暂停、幂等、跨重启保持状态）：
+   * 仅当 memoryUpkeepEnabled === true 且已到达持久化 next_memory_upkeep_at 时执行。
+   */
+  tickMemoryUpkeep(): {
+    ran: boolean;
+    reason?: string;
+    duplicate?: boolean;
+    expiredDeleted?: number;
+    deduplicated?: number;
+  } {
+    if (this.disposed || this.signal?.aborted) return { ran: false, reason: 'disposed' };
+    const profile = this.getProfile();
+    if (!profile.memoryUpkeepEnabled) return { ran: false, reason: 'disabled' };
+    const now = this.now();
+    const nextSlot = profile.nextMemoryUpkeepAt;
+    if (!nextSlot) {
+      const scheduled = new Date(now.getTime() + this.memoryUpkeepIntervalMs).toISOString();
+      this.repository.setMemoryUpkeepSchedule({ nextAt: scheduled }, now);
+      return { ran: false, reason: 'scheduled' };
+    }
+    const dueMs = Date.parse(nextSlot);
+    if (!Number.isFinite(dueMs) || now.getTime() < dueMs) {
+      return { ran: false, reason: 'not_due' };
+    }
+    const nextFutureAt = new Date(now.getTime() + this.memoryUpkeepIntervalMs).toISOString();
+    const slotKey = `upkeep:${localDay(now, profile.timezone)}:${nextSlot}`;
+    const existing = this.store.get<{ turnId: string }>(
+      'SELECT turn_id AS turnId FROM assistant_usage_turns WHERE turn_id=? LIMIT 1',
+      slotKey,
+    );
+    if (existing) {
+      this.repository.setMemoryUpkeepSchedule({ nextAt: nextFutureAt }, now);
+      return { ran: false, duplicate: true, reason: 'already_ran_for_slot' };
+    }
+    const gate = this.canRunProactive('memory_upkeep', now);
+    if (!gate.allowed) {
+      this.repository.setMemoryUpkeepSchedule({ nextAt: nextFutureAt }, now);
+      return { ran: false, reason: gate.reason };
+    }
+    return this.executeMemoryUpkeep(now, slotKey, nextFutureAt);
+  }
+
+  /** 手动/即时执行一次受预算与频率上限管控的有界记忆整理。 */
   runMemoryUpkeep(): {
     ran: boolean;
     reason?: string;
@@ -277,13 +520,18 @@ export class PersonalAssistantService {
     if (!gate.allowed) {
       return { ran: false, reason: gate.reason };
     }
+    const nextFutureAt = new Date(now.getTime() + this.memoryUpkeepIntervalMs).toISOString();
+    return this.executeMemoryUpkeep(now, `upkeep:${randomUUID()}`, nextFutureAt);
+  }
+
+  private executeMemoryUpkeep(now: Date, turnId: string, nextAt: string) {
     const startedAt = Date.now();
-    const result = this.repository.runMemoryUpkeepAtomic(now);
+    const result = this.repository.runMemoryUpkeepAtomic(now, { maxBatch: 200, nextAt });
     const durationMs = Math.max(0, Date.now() - startedAt);
     const home = this.ensureHomeTopic();
     this.repository.recordUsageTurn({
       sessionId: home.sessionId,
-      turnId: `upkeep:${randomUUID()}`,
+      turnId,
       kind: 'memory_upkeep',
       usage: { calls: 1, durationMs },
     }, now);
@@ -406,6 +654,7 @@ export class PersonalAssistantService {
   /** 原子触发条件守望命中（同事务生成 execution_runs + outbox + 推进游标 + 停用）。 */
   triggerWatch(watchId: string, input: {
     occurrenceKey: string;
+    expectedRevision?: number;
     scheduledFor?: string;
     summary: string;
     evidence?: Record<string, unknown>;
@@ -421,12 +670,21 @@ export class PersonalAssistantService {
     return result;
   }
 
-  /** 执行内置真实条件探针或周期提醒检查。 */
+  /** 执行内置真实条件探针或纯提醒检查（严格区分纯提醒与实际检查，严禁伪装失败或异常）。 */
   private async evaluateWatch(
     watch: AssistantWatch,
     ctx: { now: Date; scheduledFor: string; workspaceRootPath: string | null },
   ): Promise<WatchProbeOutcome> {
-    if (watch.checkMode === 'full_turn' && this.fullTurnRunner) {
+    if (watch.checkMode === 'full_turn') {
+      if (!this.fullTurnRunner) {
+        return {
+          status: 'failed',
+          matched: false,
+          anomaly: false,
+          error: '当前运行时未接入受限完整轮次执行器',
+          summary: '无法执行完整轮次检查，请核对运行时配置',
+        };
+      }
       return this.fullTurnRunner(watch, ctx);
     }
     if (this.probeRunner) {
@@ -435,25 +693,39 @@ export class PersonalAssistantService {
     const condition = watch.watchCondition ?? {};
     const probeType = typeof condition.probeType === 'string' ? condition.probeType : '';
 
-    // 纯周期提醒（未配置条件探针）：按计划时间生成提醒结论。
+    // 区分纯定时提醒与需要真实判定异常的周期检查。
     if (!probeType && watch.kind === 'periodic') {
+      if (watch.notifyPolicy === 'always' || condition.reminderOnly === true) {
+        return {
+          status: 'reminder',
+          matched: true,
+          anomaly: false,
+          summary: watch.prompt,
+          evidence: { kind: 'reminder', scheduledFor: ctx.scheduledFor },
+        };
+      }
       return {
-        matched: true,
-        anomaly: true,
-        summary: watch.prompt,
-        evidence: { kind: 'periodic', scheduledFor: ctx.scheduledFor },
+        status: 'failed',
+        matched: false,
+        anomaly: false,
+        error: '周期计划设为“仅异常通知”，但未配置条件探针或完整轮次检查',
+        summary: '配置缺失，无法判定是否存在异常',
       };
     }
 
-    // 文件存在探针。
+    // 文件存在探针：严格限定在已授权工作区内部，禁止绝对路径与逃逸。
     if (probeType === 'file_exists') {
+      if (!watch.workspaceId || !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
+        return { status: 'failed', matched: false, anomaly: false, error: '文件探针必须绑定已授权工作区', summary: '未授权工作区' };
+      }
       const target = typeof condition.path === 'string' ? condition.path : '';
-      const resolved = resolveProbeFilePath(target, ctx.workspaceRootPath);
+      const resolved = resolveAuthorizedProbeFile(target, ctx.workspaceRootPath);
       if (!resolved) {
-        return { matched: false, summary: '文件探针路径无效或越出授权项目目录' };
+        return { status: 'failed', matched: false, anomaly: false, error: '文件探针仅允许授权工作区内的相对路径', summary: '路径非法或越界' };
       }
       const exists = existsSync(resolved);
       return {
+        status: exists ? 'anomaly' : 'normal',
         matched: exists,
         anomaly: exists,
         summary: exists ? `检测到目标文件已出现：${target}` : `目标文件尚未出现：${target}`,
@@ -461,22 +733,26 @@ export class PersonalAssistantService {
       };
     }
 
-    // 文件内容匹配探针。
+    // 文件内容匹配探针：有界读取（256KB），严格限定已授权工作区。
     if (probeType === 'file_contains') {
+      if (!watch.workspaceId || !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
+        return { status: 'failed', matched: false, anomaly: false, error: '文件探针必须绑定已授权工作区', summary: '未授权工作区' };
+      }
       const target = typeof condition.path === 'string' ? condition.path : '';
       const needle = typeof condition.pattern === 'string' ? condition.pattern : '';
-      const resolved = resolveProbeFilePath(target, ctx.workspaceRootPath);
+      const resolved = resolveAuthorizedProbeFile(target, ctx.workspaceRootPath);
       if (!resolved || !needle) {
-        return { matched: false, summary: '文件内容探针参数不完整或路径越界' };
+        return { status: 'failed', matched: false, anomaly: false, error: '文件内容探针参数不完整或路径越界', summary: '探针参数无效' };
       }
       if (!existsSync(resolved)) {
-        return { matched: false, summary: `目标文件不存在：${target}` };
+        return { status: 'normal', matched: false, anomaly: false, summary: `目标文件不存在：${target}` };
       }
-      const content = readFileSync(resolved, 'utf8');
+      const content = readFileBounded(resolved, MAX_FILE_PROBE_BYTES);
       const matched = condition.isRegex === true
         ? new RegExp(needle, 'u').test(content)
         : content.includes(needle);
       return {
+        status: matched ? 'anomaly' : 'normal',
         matched,
         anomaly: matched,
         summary: matched ? `文件 ${target} 已命中条件「${needle}」` : `文件 ${target} 尚未命中条件`,
@@ -484,25 +760,33 @@ export class PersonalAssistantService {
       };
     }
 
-    // 文件修改时间变化探针。
+    // 文件修改时间变化探针：严格限定已授权工作区。
     if (probeType === 'file_mtime') {
+      if (!watch.workspaceId || !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
+        return { status: 'failed', matched: false, anomaly: false, error: '文件探针必须绑定已授权工作区', summary: '未授权工作区' };
+      }
       const target = typeof condition.path === 'string' ? condition.path : '';
-      const resolved = resolveProbeFilePath(target, ctx.workspaceRootPath);
-      if (!resolved || !existsSync(resolved)) {
-        return { matched: false, summary: `目标文件不存在或路径越界：${target}` };
+      const resolved = resolveAuthorizedProbeFile(target, ctx.workspaceRootPath);
+      if (!resolved) {
+        return { status: 'failed', matched: false, anomaly: false, error: '文件探针仅允许授权工作区内的相对路径', summary: '路径非法或越界' };
+      }
+      if (!existsSync(resolved)) {
+        return { status: 'normal', matched: false, anomaly: false, summary: `目标文件不存在：${target}` };
       }
       const mtimeMs = Math.floor(statSync(resolved).mtimeMs);
       const baseline = typeof condition.baselineMtimeMs === 'number' ? condition.baselineMtimeMs : null;
       if (baseline === null) {
-        // 首次记录基线，不误报。
         return {
+          status: 'normal',
           matched: false,
+          anomaly: false,
           summary: `已建立文件修改时间基线：${target}`,
           newCondition: { ...condition, baselineMtimeMs: mtimeMs },
         };
       }
       const changed = mtimeMs > baseline;
       return {
+        status: changed ? 'anomaly' : 'normal',
         matched: changed,
         anomaly: changed,
         summary: changed ? `检测到文件 ${target} 已更新` : `文件 ${target} 未发生变化`,
@@ -511,25 +795,28 @@ export class PersonalAssistantService {
       };
     }
 
-    // Git 分支/HEAD 变化探针。
+    // Git 分支/HEAD 变化探针：严格限定已授权工作区。
     if (probeType === 'git_head') {
-      if (!ctx.workspaceRootPath) {
-        return { matched: false, summary: 'Git 探针缺少授权项目根目录' };
+      if (!watch.workspaceId || !this.repository.isWorkspaceAuthorized(watch.workspaceId) || !ctx.workspaceRootPath) {
+        return { status: 'failed', matched: false, anomaly: false, error: 'Git 探针缺少已授权项目根目录', summary: '未授权工作区' };
       }
       const repo = detectGitRepo(ctx.workspaceRootPath);
-      if (!repo) return { matched: false, summary: '目标目录不是有效的 Git 仓库' };
+      if (!repo) return { status: 'failed', matched: false, anomaly: false, error: '目标目录不是有效的 Git 仓库', summary: '无效 Git 仓库' };
       const ref = typeof condition.ref === 'string' && condition.ref.trim() ? condition.ref.trim() : 'HEAD';
       const sha = (await git(repo, ['rev-parse', '--verify', ref])).toString('utf8').trim();
       const lastSha = typeof condition.lastSha === 'string' ? condition.lastSha : null;
       if (!lastSha) {
         return {
+          status: 'normal',
           matched: false,
+          anomaly: false,
           summary: `已记录 ${ref} 基线提交 ${sha.slice(0, 8)}`,
           newCondition: { ...condition, lastSha: sha },
         };
       }
       const changed = sha !== lastSha;
       return {
+        status: changed ? 'anomaly' : 'normal',
         matched: changed,
         anomaly: changed,
         summary: changed ? `检测到 ${ref} 提交更新：${lastSha.slice(0, 8)} → ${sha.slice(0, 8)}` : `${ref} 无新提交`,
@@ -540,11 +827,11 @@ export class PersonalAssistantService {
 
     // Git Tag 变化探针（按版本号倒序并支持 knownTags 集合，避免同秒创建的轻量标签排序并列）。
     if (probeType === 'git_tag') {
-      if (!ctx.workspaceRootPath) {
-        return { matched: false, summary: 'Git Tag 探针缺少授权项目根目录' };
+      if (!watch.workspaceId || !this.repository.isWorkspaceAuthorized(watch.workspaceId) || !ctx.workspaceRootPath) {
+        return { status: 'failed', matched: false, anomaly: false, error: 'Git Tag 探针缺少已授权项目根目录', summary: '未授权工作区' };
       }
       const repo = detectGitRepo(ctx.workspaceRootPath);
-      if (!repo) return { matched: false, summary: '目标目录不是有效的 Git 仓库' };
+      if (!repo) return { status: 'failed', matched: false, anomaly: false, error: '目标目录不是有效的 Git 仓库', summary: '无效 Git 仓库' };
       const rawTags = (await git(repo, ['tag', '--sort=-creatordate', '--sort=-v:refname'])).toString('utf8').trim();
       const tags = rawTags ? rawTags.split(/\r?\n/u).map(t => t.trim()).filter(Boolean) : [];
       const latestTag = tags[0] ?? '';
@@ -554,7 +841,9 @@ export class PersonalAssistantService {
         : (lastTag ? [lastTag] : null);
       if (knownTags === null) {
         return {
+          status: 'normal',
           matched: false,
+          anomaly: false,
           summary: latestTag ? `已记录最新标签 ${latestTag}` : '暂无标签，已建立空基线',
           newCondition: { ...condition, lastTag: latestTag, knownTags: tags },
         };
@@ -563,6 +852,7 @@ export class PersonalAssistantService {
       const newTags = tags.filter(t => !knownSet.has(t));
       const changed = newTags.length > 0;
       return {
+        status: changed ? 'anomaly' : 'normal',
         matched: changed,
         anomaly: changed,
         summary: changed ? `检测到新发布标签：${newTags.join(', ')}` : '暂无新发布标签',
@@ -571,61 +861,78 @@ export class PersonalAssistantService {
       };
     }
 
-    // HTTP 状态码 / JSON 字段探针。
+    // HTTP 状态码 / JSON 字段探针：显式授权目标 + 禁止元数据/重定向逃逸 + 64KB 流式有界读取。
     if (probeType === 'http_status' || probeType === 'http_json') {
-      const url = typeof condition.url === 'string' ? condition.url.trim() : '';
-      if (!/^https?:\/\//iu.test(url)) {
-        return { matched: false, summary: 'HTTP 探针 URL 无效' };
+      const rawUrl = typeof condition.url === 'string' ? condition.url : '';
+      const validated = validateHttpProbeTarget(rawUrl, condition);
+      if (!validated.ok) {
+        return { status: 'failed', matched: false, anomaly: false, error: validated.reason, summary: validated.reason };
       }
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), Math.min(15_000, Number(condition.timeoutMs ?? 8_000)));
+      const timeout = setTimeout(() => controller.abort(), Math.min(15_000, Math.max(500, Number(condition.timeoutMs ?? 8_000))));
       try {
-        const res = await fetch(url, { signal: controller.signal });
+        const res = await fetch(validated.url, { signal: controller.signal, redirect: 'error' });
         if (probeType === 'http_status') {
+          await res.body?.cancel().catch(() => {});
           const expected = typeof condition.expectedStatus === 'number' ? condition.expectedStatus : 200;
           const matched = condition.matchOnMismatch === true ? res.status !== expected : res.status === expected;
           return {
+            status: matched ? 'anomaly' : 'normal',
             matched,
             anomaly: matched,
-            summary: matched ? `接口 ${url} 返回状态 ${res.status}（符合守望条件）` : `接口 ${url} 状态 ${res.status}`,
-            evidence: { probeType, url, status: res.status, expectedStatus: expected },
+            summary: matched ? `接口 ${validated.url.toString()} 返回状态 ${res.status}（符合守望条件）` : `接口 ${validated.url.toString()} 状态 ${res.status}`,
+            evidence: { probeType, url: validated.url.toString(), status: res.status, expectedStatus: expected },
           };
         }
-        const body = await res.json();
+        const bounded = await readResponseBounded(res, MAX_HTTP_PROBE_BYTES);
+        if (!bounded.ok) {
+          return { status: 'failed', matched: false, anomaly: false, error: bounded.reason, summary: bounded.reason };
+        }
+        let body: unknown;
+        try {
+          body = JSON.parse(bounded.text);
+        } catch {
+          return { status: 'failed', matched: false, anomaly: false, error: 'HTTP 响应体不是有效 JSON', summary: 'JSON 解析失败' };
+        }
         const jsonPath = typeof condition.jsonPath === 'string' ? condition.jsonPath : '';
         const actual = jsonPath ? readJsonPath(body, jsonPath) : body;
         const expected = condition.expectedValue;
-        const matched = expected !== undefined
-          ? actual === expected
-          : Boolean(actual);
+        const matched = expected !== undefined ? actual === expected : Boolean(actual);
         return {
+          status: matched ? 'anomaly' : 'normal',
           matched,
           anomaly: matched,
-          summary: matched ? `接口 ${url} 字段 ${jsonPath || '$'} 命中条件` : `接口 ${url} 字段未命中条件`,
-          evidence: { probeType, url, jsonPath, actual, expected },
+          summary: matched ? `接口 ${validated.url.toString()} 字段 ${jsonPath || '$'} 命中条件` : `接口 ${validated.url.toString()} 字段未命中条件`,
+          evidence: { probeType, url: validated.url.toString(), jsonPath, actual, expected },
         };
       } finally {
         clearTimeout(timeout);
       }
     }
 
-    // 项目任务状态探针。
+    // 项目任务状态探针：无论 watch.workspaceId 是否为空，目标任务所在工作区均必须处于当前授权白名单。
     if (probeType === 'workspace_task_status') {
       const taskId = typeof condition.taskId === 'string' ? condition.taskId : '';
       const statuses = Array.isArray(condition.statuses)
         ? condition.statuses.filter((s): s is string => typeof s === 'string')
         : ['done', 'failed', 'pending_acceptance'];
-      if (!taskId) return { matched: false, summary: '任务状态探针缺少 taskId' };
+      if (!taskId) {
+        return { status: 'failed', matched: false, anomaly: false, error: '任务状态探针缺少 taskId', summary: '探针参数无效' };
+      }
       const row = this.store.get<{ status: string; title: string; workspaceId: string }>(
         'SELECT status, title, workspace_id AS workspaceId FROM project_tasks WHERE id=? LIMIT 1',
         taskId,
       );
-      if (!row) return { matched: false, summary: `任务不存在：${taskId}` };
+      if (!row) return { status: 'failed', matched: false, anomaly: false, error: `任务不存在：${taskId}`, summary: '目标任务不存在' };
+      if (!this.repository.isWorkspaceAuthorized(row.workspaceId)) {
+        return { status: 'failed', matched: false, anomaly: false, error: '目标任务所在项目未获授权', summary: '未授权项目任务' };
+      }
       if (watch.workspaceId && row.workspaceId !== watch.workspaceId) {
-        return { matched: false, summary: '目标任务不属于守望绑定项目' };
+        return { status: 'failed', matched: false, anomaly: false, error: '目标任务不属于守望绑定项目', summary: '跨项目越界拒绝' };
       }
       const matched = statuses.includes(row.status);
       return {
+        status: matched ? 'anomaly' : 'normal',
         matched,
         anomaly: matched,
         summary: matched ? `任务「${row.title}」已进入状态：${row.status}` : `任务「${row.title}」当前状态：${row.status}`,
@@ -634,28 +941,32 @@ export class PersonalAssistantService {
     }
 
     return {
+      status: 'failed',
       matched: false,
-      summary: probeType ? `不支持的探针类型：${probeType}` : '守望尚未配置可执行的条件探针',
+      anomaly: false,
+      error: probeType ? `不支持的探针类型：${probeType}` : '守望尚未配置可执行的条件探针',
+      summary: probeType ? `不支持的探针类型：${probeType}` : '配置缺失',
     };
   }
 
   /**
    * 到期守望/周期计划调度主循环：
    * 处理截止停用、授权撤销、主动开关、补偿策略（skip/latest 最多 1 次）、
-   * 预算与频率门禁、重启幂等防重、探针执行、真实用量记账及原子通知入队。
+   * 预算与频率门禁、重启幂等防重、并发安全重检（版本/启用态/截止/授权）与显式失败落库。
    */
-  async tickWatches(): Promise<{ checked: number; triggered: number; skipped: number }> {
+  async tickWatches(): Promise<{ checked: number; triggered: number; skipped: number; failed: number }> {
     if (this.disposed || this.signal?.aborted) {
-      return { checked: 0, triggered: 0, skipped: 0 };
+      return { checked: 0, triggered: 0, skipped: 0, failed: 0 };
     }
     if (this.ticking) {
       this.tickAgain = true;
-      return { checked: 0, triggered: 0, skipped: 0 };
+      return { checked: 0, triggered: 0, skipped: 0, failed: 0 };
     }
     this.ticking = true;
     let checked = 0;
     let triggered = 0;
     let skipped = 0;
+    let failed = 0;
     try {
       do {
         this.tickAgain = false;
@@ -673,14 +984,16 @@ export class PersonalAssistantService {
             const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
             const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
             if (Number.isFinite(untilMs) && now.getTime() >= untilMs) {
-              const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                enabled: false,
-                nextDueAt: null,
-                lastResult: { at: now.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
-                nowDate: now,
-              });
-              this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+              try {
+                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  enabled: false,
+                  nextDueAt: null,
+                  lastResult: { at: now.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
+                  nowDate: now,
+                });
+                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+              } catch { /* 并发已变更则放弃 */ }
               skipped += 1;
               continue;
             }
@@ -688,15 +1001,17 @@ export class PersonalAssistantService {
 
           // 2. 实时复核授权：撤销后立即停用并记录 skipped。
           if (watch.workspaceId && !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
-            const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-              expectedRevision: watch.revision,
-              enabled: false,
-              nextDueAt: null,
-              lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
-              nowDate: now,
-              skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
-            });
-            this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+            try {
+              const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                expectedRevision: watch.revision,
+                enabled: false,
+                nextDueAt: null,
+                lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
+                nowDate: now,
+                skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
+              });
+              this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+            } catch { /* 并发已变更则放弃 */ }
             skipped += 1;
             continue;
           }
@@ -704,12 +1019,15 @@ export class PersonalAssistantService {
           // 3. 主动开关关闭：推进到未来避免空转。
           const profile = this.getProfile();
           if (!profile.proactiveEnabled) {
-            this.repository.advanceWatchAfterCheck(watch.id, {
-              expectedRevision: watch.revision,
-              nextDueAt: nextFutureDue,
-              lastResult: { at: now.toISOString(), status: 'paused_global', summary: '全局主动提醒已暂停' },
-              nowDate: now,
-            });
+            try {
+              this.repository.advanceWatchAfterCheck(watch.id, {
+                expectedRevision: watch.revision,
+                requireEnabled: true,
+                nextDueAt: nextFutureDue,
+                lastResult: { at: now.toISOString(), status: 'paused_global', summary: '全局主动提醒已暂停' },
+                nowDate: now,
+              });
+            } catch { /* 并发已变更则放弃 */ }
             skipped += 1;
             continue;
           }
@@ -718,31 +1036,37 @@ export class PersonalAssistantService {
           const nextAfterScheduled = nextScheduleDue(watch.rule, watch.timezone, new Date(scheduledFor));
           const missedMultiple = Boolean(nextAfterScheduled && Date.parse(nextAfterScheduled) <= now.getTime());
           if (watch.catchUpPolicy === 'skip' && missedMultiple) {
-            this.repository.advanceWatchAfterCheck(watch.id, {
-              expectedRevision: watch.revision,
-              nextDueAt: nextFutureDue,
-              lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
-              nowDate: now,
-              skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
-            });
+            try {
+              this.repository.advanceWatchAfterCheck(watch.id, {
+                expectedRevision: watch.revision,
+                requireEnabled: true,
+                nextDueAt: nextFutureDue,
+                lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
+                nowDate: now,
+                skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
+              });
+            } catch { /* 并发已变更则放弃 */ }
             skipped += 1;
             continue;
           }
 
-          // 5. 重启幂等检查：相同 occurrenceKey 若已触发过则仅推进 next_due_at，绝不重复触发或重复通知。
+          // 5. 重启幂等检查：相同 occurrenceKey 若已执行过则仅推进 next_due_at，绝不重复触发或重复通知。
           const existingRun = this.store.get<{ id: string }>(
             'SELECT id FROM execution_runs WHERE idempotency_key=? LIMIT 1',
             occurrenceKey,
           );
           if (existingRun) {
             const shouldStop = watch.stopPolicy === 'once_on_trigger';
-            this.repository.advanceWatchAfterCheck(watch.id, {
-              expectedRevision: watch.revision,
-              enabled: shouldStop ? false : watch.enabled,
-              nextDueAt: shouldStop ? null : nextFutureDue,
-              lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
-              nowDate: now,
-            });
+            try {
+              this.repository.advanceWatchAfterCheck(watch.id, {
+                expectedRevision: watch.revision,
+                requireEnabled: true,
+                enabled: shouldStop ? false : watch.enabled,
+                nextDueAt: shouldStop ? null : nextFutureDue,
+                lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
+                nowDate: now,
+              });
+            } catch { /* 并发已变更则放弃 */ }
             skipped += 1;
             continue;
           }
@@ -750,18 +1074,21 @@ export class PersonalAssistantService {
           // 6. 预算与频率门禁检查。
           const gate = this.canRunProactive('watch', now);
           if (!gate.allowed) {
-            this.repository.advanceWatchAfterCheck(watch.id, {
-              expectedRevision: watch.revision,
-              nextDueAt: nextFutureDue,
-              lastResult: { at: now.toISOString(), status: 'budget_blocked', summary: gate.reason ?? '预算或频率受限' },
-              nowDate: now,
-              skipRun: { occurrenceKey, scheduledFor, reason: gate.reason ?? 'budget_blocked' },
-            });
+            try {
+              this.repository.advanceWatchAfterCheck(watch.id, {
+                expectedRevision: watch.revision,
+                requireEnabled: true,
+                nextDueAt: nextFutureDue,
+                lastResult: { at: now.toISOString(), status: 'budget_blocked', summary: gate.reason ?? '预算或频率受限' },
+                nowDate: now,
+                skipRun: { occurrenceKey, scheduledFor, reason: gate.reason ?? 'budget_blocked' },
+              });
+            } catch { /* 并发已变更则放弃 */ }
             skipped += 1;
             continue;
           }
 
-          // 7. 执行真实探针或受限检查轮次，并记录真实耗时与调用次数。
+          // 7. 执行真实探针或受限完整轮次检查，并按真实耗时与调用次数记账。
           const wsRow = watch.workspaceId
             ? this.store.get<{ rootPath: string | null }>('SELECT root_path AS rootPath FROM workspaces WHERE id=? LIMIT 1', watch.workspaceId)
             : undefined;
@@ -774,41 +1101,68 @@ export class PersonalAssistantService {
               workspaceRootPath: wsRow?.rootPath ?? null,
             });
           } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
             outcome = {
+              status: 'failed',
               matched: false,
-              summary: `探针执行异常：${error instanceof Error ? error.message : String(error)}`,
+              anomaly: false,
+              error: message,
+              summary: `检查执行异常：${message}`,
             };
           }
           const durationMs = Math.max(0, Date.now() - startedAt);
-          const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
-          this.repository.recordUsageTurn({
-            sessionId: usageTopicId,
-            turnId: occurrenceKey,
-            kind: 'watch',
-            usage: {
-              calls: outcome.usage?.calls ?? 1,
-              inputTokens: outcome.usage?.inputTokens ?? 0,
-              outputTokens: outcome.usage?.outputTokens ?? 0,
-              durationMs: outcome.usage?.durationMs ?? durationMs,
-              ...(outcome.usage?.costUsd !== undefined ? { costUsd: outcome.usage.costUsd } : {}),
-            },
-          }, now);
+          if (!outcome.usageTrackedByRuntime) {
+            const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
+            this.repository.recordUsageTurn({
+              sessionId: usageTopicId,
+              turnId: occurrenceKey,
+              kind: 'watch',
+              usage: {
+                calls: outcome.usage?.calls ?? 1,
+                inputTokens: outcome.usage?.inputTokens ?? 0,
+                outputTokens: outcome.usage?.outputTokens ?? 0,
+                durationMs: outcome.usage?.durationMs ?? durationMs,
+                ...(outcome.usage?.costUsd !== undefined ? { costUsd: outcome.usage.costUsd } : {}),
+              },
+            }, this.now());
+          }
 
-          // 8. 命中判定与原子通知落库（或未命中推进游标与基线）。
-          const shouldNotify = outcome.matched && (
-            watch.notifyPolicy === 'always'
-            || outcome.anomaly === true
-            || watch.kind === 'watch'
-          );
+          // 8. 以检查结束时刻为准并发重检（版本/启用态/截止/授权），绝不发送过期通知或覆盖用户新配置。
+          const settleNow = this.now();
+          const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
+          if (outcome.status === 'failed') {
+            const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
+              expectedRevision: watch.revision,
+              occurrenceKey,
+              scheduledFor,
+              error: outcome.error || outcome.summary,
+              summary: outcome.summary,
+              evidence: outcome.evidence,
+              nextDueAt: settleNextDue,
+              nowDate: settleNow,
+            });
+            if (failRes.recorded && failRes.watch) {
+              failed += 1;
+              this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
+            } else {
+              skipped += 1;
+            }
+            continue;
+          }
+
+          const shouldNotify = outcome.status === 'reminder'
+            || outcome.status === 'anomaly'
+            || (outcome.matched && (watch.notifyPolicy === 'always' || outcome.anomaly === true || watch.kind === 'watch'));
           if (shouldNotify) {
             const res = this.repository.triggerWatchAtomic(watch.id, {
+              expectedRevision: watch.revision,
               occurrenceKey,
               scheduledFor,
               summary: outcome.summary,
               evidence: outcome.evidence,
               newCondition: outcome.newCondition,
-            }, now);
-            if (res.triggered) {
+            }, settleNow);
+            if (res.triggered && res.watch) {
               triggered += 1;
               this.emit({ entity: 'watch', action: 'triggered', id: res.watch.id, revision: res.watch.revision });
               this.onOutboxCreated?.();
@@ -819,29 +1173,35 @@ export class PersonalAssistantService {
             const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
             const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
             const pastUntil = watch.stopPolicy === 'until_at' && Number.isFinite(untilMs)
-              && (now.getTime() >= untilMs || (nextFutureDue ? Date.parse(nextFutureDue) > untilMs : true));
-            const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-              expectedRevision: watch.revision,
-              enabled: pastUntil ? false : watch.enabled,
-              nextDueAt: pastUntil ? null : nextFutureDue,
-              newCondition: outcome.newCondition,
-              lastResult: {
-                at: now.toISOString(),
-                status: 'checked',
-                matched: outcome.matched,
-                summary: outcome.summary,
-                evidence: outcome.evidence ?? null,
-              },
-              nowDate: now,
-            });
-            this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+              && (settleNow.getTime() >= untilMs || (settleNextDue ? Date.parse(settleNextDue) > untilMs : true));
+            try {
+              const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                expectedRevision: watch.revision,
+                requireEnabled: true,
+                enabled: pastUntil ? false : watch.enabled,
+                nextDueAt: pastUntil ? null : settleNextDue,
+                newCondition: outcome.newCondition,
+                lastResult: {
+                  at: settleNow.toISOString(),
+                  status: 'checked',
+                  matched: outcome.matched,
+                  summary: outcome.summary,
+                  evidence: outcome.evidence ?? null,
+                },
+                nowDate: settleNow,
+              });
+              this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+            } catch {
+              // 检查期间用户编辑、暂停或删除了守望，安全放弃旧结果。
+              skipped += 1;
+            }
           }
         }
       } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
     } finally {
       this.ticking = false;
     }
-    return { checked, triggered, skipped };
+    return { checked, triggered, skipped, failed };
   }
 
   listDrafts(topicId?: string): AssistantActionDraft[] {

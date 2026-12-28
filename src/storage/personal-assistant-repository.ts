@@ -101,6 +101,8 @@ type ProfileRow = {
   ambientMemoryEnabled: number;
   proactiveEnabled: number;
   memoryUpkeepEnabled: number;
+  lastMemoryUpkeepAt: string | null;
+  nextMemoryUpkeepAt: string | null;
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -206,6 +208,8 @@ function mapProfile(row: ProfileRow): AssistantProfile {
     ambientMemoryEnabled: Boolean(row.ambientMemoryEnabled),
     proactiveEnabled: Boolean(row.proactiveEnabled),
     memoryUpkeepEnabled: Boolean(row.memoryUpkeepEnabled),
+    lastMemoryUpkeepAt: row.lastMemoryUpkeepAt ?? null,
+    nextMemoryUpkeepAt: row.nextMemoryUpkeepAt ?? null,
     revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -313,7 +317,9 @@ const PROFILE_SELECT = `SELECT
   budget_exceeded_action AS budgetExceededAction,
   proactive_daily_cap AS proactiveDailyCap, memory_upkeep_daily_cap AS memoryUpkeepDailyCap,
   ambient_memory_enabled AS ambientMemoryEnabled, proactive_enabled AS proactiveEnabled,
-  memory_upkeep_enabled AS memoryUpkeepEnabled, revision,
+  memory_upkeep_enabled AS memoryUpkeepEnabled,
+  last_memory_upkeep_at AS lastMemoryUpkeepAt, next_memory_upkeep_at AS nextMemoryUpkeepAt,
+  revision,
   created_at AS createdAt, updated_at AS updatedAt
   FROM assistant_profile WHERE id='default'`;
 
@@ -385,7 +391,11 @@ export class PersonalAssistantRepository {
   }
 
   /** 更新助手单例配置（CAS），并返回被撤销的项目列表和是否发生权限降级。 */
-  updateProfile(raw: AssistantProfilePatch): {
+  updateProfile(
+    raw: AssistantProfilePatch,
+    nowDate = new Date(),
+    upkeepIntervalMs = 6 * 60 * 60_000,
+  ): {
     profile: AssistantProfile;
     revokedWorkspaceIds: string[];
     permissionDowngraded: boolean;
@@ -413,7 +423,13 @@ export class PersonalAssistantRepository {
       const revokedWorkspaceIds = current.authorizedWorkspaceIds.filter(id => !nextAuthorized.includes(id));
       const nextPermissionCap = input.permissionCap ?? current.permissionCap;
       const permissionDowngraded = current.permissionCap === 'standard' && nextPermissionCap === 'read_only';
-      const now = nowIso();
+      const nextUpkeepEnabled = input.memoryUpkeepEnabled ?? current.memoryUpkeepEnabled;
+      const nextUpkeepAt = !nextUpkeepEnabled
+        ? null
+        : current.nextMemoryUpkeepAt
+          ? current.nextMemoryUpkeepAt
+          : new Date(nowDate.getTime() + Math.max(1_000, upkeepIntervalMs)).toISOString();
+      const now = nowDate.toISOString();
       this.store.run(
         `UPDATE assistant_profile SET
           name=?, avatar=?, style_prompt=?,
@@ -422,6 +438,7 @@ export class PersonalAssistantRepository {
           daily_token_budget=?, daily_call_budget=?, daily_duration_ms_budget=?, daily_cost_budget_usd=?,
           budget_exceeded_action=?, proactive_daily_cap=?, memory_upkeep_daily_cap=?,
           ambient_memory_enabled=?, proactive_enabled=?, memory_upkeep_enabled=?,
+          next_memory_upkeep_at=?,
           revision=revision+1, updated_at=?
         WHERE id='default' AND revision=?`,
         input.name ?? current.name,
@@ -444,7 +461,8 @@ export class PersonalAssistantRepository {
         input.memoryUpkeepDailyCap ?? current.memoryUpkeepDailyCap,
         (input.ambientMemoryEnabled ?? current.ambientMemoryEnabled) ? 1 : 0,
         (input.proactiveEnabled ?? current.proactiveEnabled) ? 1 : 0,
-        (input.memoryUpkeepEnabled ?? current.memoryUpkeepEnabled) ? 1 : 0,
+        nextUpkeepEnabled ? 1 : 0,
+        nextUpkeepAt,
         now,
         current.revision,
       );
@@ -454,6 +472,22 @@ export class PersonalAssistantRepository {
         permissionDowngraded,
       };
     });
+  }
+
+  /** 单独推进自动记忆整理调度时间戳，不扰动用户配置乐观锁修订号。 */
+  setMemoryUpkeepSchedule(input: { lastAt?: string | null; nextAt: string | null }, nowDate = new Date()): void {
+    this.ensureProfileRow();
+    if (input.lastAt !== undefined) {
+      this.store.run(
+        `UPDATE assistant_profile SET last_memory_upkeep_at=?, next_memory_upkeep_at=?, updated_at=? WHERE id='default'`,
+        input.lastAt, input.nextAt, nowDate.toISOString(),
+      );
+    } else {
+      this.store.run(
+        `UPDATE assistant_profile SET next_memory_upkeep_at=?, updated_at=? WHERE id='default'`,
+        input.nextAt, nowDate.toISOString(),
+      );
+    }
   }
 
   /** 判断指定工作空间当前是否在白名单内。 */
@@ -864,6 +898,7 @@ export class PersonalAssistantRepository {
   /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行。 */
   advanceWatchAfterCheck(watchId: string, input: {
     expectedRevision: number;
+    requireEnabled?: boolean;
     nextDueAt: string | null;
     enabled?: boolean;
     lastResult: Record<string, unknown>;
@@ -876,6 +911,9 @@ export class PersonalAssistantRepository {
       if (!existing) throw new ApiError(40401, '守望或计划不存在');
       if (existing.revision !== input.expectedRevision) {
         throw new ApiError(40901, '该守望或计划已变更，请刷新后重试');
+      }
+      if (input.requireEnabled && !existing.enabled) {
+        throw new ApiError(40901, '该守望或计划已暂停，放弃写回旧检查结果');
       }
       const now = (input.nowDate ?? new Date()).toISOString();
       const nextEnabled = input.enabled !== undefined ? input.enabled : existing.enabled;
@@ -899,32 +937,104 @@ export class PersonalAssistantRepository {
           now, now, now, now,
         );
       }
-      this.store.run(
+      const info = this.store.run(
         `UPDATE assistant_watches SET
           enabled=?, next_due_at=?, watch_condition_json=?, last_result_json=?,
           revision=revision+1, updated_at=?
-         WHERE id=? AND revision=?`,
+         WHERE id=? AND revision=? ${input.requireEnabled ? 'AND enabled=1' : ''}`,
         nextEnabled ? 1 : 0,
         nextEnabled ? input.nextDueAt : null,
         JSON.stringify(nextCondition),
         JSON.stringify(input.lastResult),
         now, existing.id, existing.revision,
       );
+      if (Number(info.changes) !== 1) {
+        throw new ApiError(40901, '该守望或计划已变更，放弃写回旧检查结果');
+      }
       return this.getWatch(existing.id)!;
     });
   }
 
-  /** 执行一次真实记忆整理：清理过期记忆并去除同 scope+title 的低优先级旧重复条目。 */
-  runMemoryUpkeepAtomic(nowDate = new Date()): { expiredDeleted: number; deduplicated: number } {
+  /** 原子记录一次守望/检查失败（并发重检版本、启用态与存在性，绝不覆盖新配置或伪装成功）。 */
+  recordFailedWatchRunAtomic(watchId: string, input: {
+    expectedRevision: number;
+    occurrenceKey: string;
+    scheduledFor: string;
+    error: string;
+    summary?: string;
+    evidence?: Record<string, unknown>;
+    nextDueAt: string | null;
+    nowDate?: Date;
+  }): { recorded: boolean; stale: boolean; watch: AssistantWatch | null; runId?: string } {
+    return this.store.transaction(() => {
+      const existing = this.getWatch(watchId);
+      if (!existing) return { recorded: false, stale: true, watch: null };
+      if (existing.revision !== input.expectedRevision || !existing.enabled) {
+        return { recorded: false, stale: true, watch: existing };
+      }
+      const nowDate = input.nowDate ?? new Date();
+      const now = nowDate.toISOString();
+      const untilRaw = typeof existing.watchCondition.untilAt === 'string' ? existing.watchCondition.untilAt : '';
+      const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
+      const expired = existing.stopPolicy === 'until_at' && Number.isFinite(untilMs)
+        && (nowDate.getTime() >= untilMs || (input.nextDueAt ? Date.parse(input.nextDueAt) > untilMs : true));
+      const dup = this.store.get<{ id: string }>(
+        'SELECT id FROM execution_runs WHERE idempotency_key=? LIMIT 1', input.occurrenceKey,
+      );
+      const runId = dup?.id ?? `run-watch-fail-${randomUUID()}`;
+      if (!dup) {
+        this.store.run(
+          `INSERT INTO execution_runs(
+            id, task_id, watch_id, scheduled_for, trigger, job_kind, idempotency_key,
+            assignment_revision, config_snapshot_json, workspace_id, session_id,
+            status, reason, evidence_refs_json, notify_state, started_at, ended_at, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, 'watch', 'watch_check', ?, ?, ?, ?, ?, 'failed', ?, ?, 'silent', ?, ?, ?, ?)`,
+          runId, existing.id, input.scheduledFor, input.occurrenceKey, existing.revision,
+          JSON.stringify({ checkMode: existing.checkMode, stopPolicy: existing.stopPolicy }),
+          existing.workspaceId ?? PERSONAL_WORKSPACE_ID, existing.originTopicId,
+          input.error, JSON.stringify(input.evidence ? [input.evidence] : []),
+          now, now, now, now,
+        );
+      }
+      const lastResult = {
+        at: now, status: 'failed', error: input.error,
+        summary: input.summary ?? input.error, runId,
+        evidence: input.evidence ?? null,
+      };
+      const info = this.store.run(
+        `UPDATE assistant_watches SET
+          enabled=?, next_due_at=?, last_result_json=?, revision=revision+1, updated_at=?
+         WHERE id=? AND revision=? AND enabled=1`,
+        expired ? 0 : 1,
+        expired ? null : input.nextDueAt,
+        JSON.stringify(lastResult),
+        now, existing.id, existing.revision,
+      );
+      if (Number(info.changes) !== 1) return { recorded: false, stale: true, watch: this.getWatch(watchId) };
+      return { recorded: true, stale: false, watch: this.getWatch(watchId), runId };
+    });
+  }
+
+  /** 执行一次有界、可持久化的真实记忆整理：单批上限控制，清理过期记忆与同 scope+title 低优先级旧重复条目。 */
+  runMemoryUpkeepAtomic(
+    nowDate = new Date(),
+    options?: { maxBatch?: number; nextAt?: string | null },
+  ): { expiredDeleted: number; deduplicated: number } {
     return this.store.transaction(() => {
       const now = nowDate.toISOString();
-      const expired = this.store.run(
-        'DELETE FROM assistant_memories WHERE expires_at IS NOT NULL AND expires_at <= ?',
-        now,
+      const maxBatch = Math.max(1, Math.min(500, options?.maxBatch ?? 200));
+      const expiredIds = this.store.all<{ id: string }>(
+        'SELECT id FROM assistant_memories WHERE expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at ASC LIMIT ?',
+        now, maxBatch,
       );
+      let expiredDeleted = 0;
+      for (const row of expiredIds) {
+        expiredDeleted += Number(this.store.run('DELETE FROM assistant_memories WHERE id=?', row.id).changes);
+      }
       const dupGroups = this.store.all<{ scope: string; title: string; cnt: number }>(
         `SELECT scope, title, COUNT(*) AS cnt FROM assistant_memories
-         GROUP BY scope, title HAVING COUNT(*) > 1`,
+         GROUP BY scope, title HAVING COUNT(*) > 1 LIMIT ?`,
+        maxBatch,
       );
       let deduplicated = 0;
       for (const group of dupGroups) {
@@ -934,11 +1044,24 @@ export class PersonalAssistantRepository {
           group.scope, group.title,
         );
         for (const stale of rows.slice(1)) {
-          this.store.run('DELETE FROM assistant_memories WHERE id=?', stale.id);
-          deduplicated += 1;
+          if (deduplicated >= maxBatch) break;
+          deduplicated += Number(this.store.run('DELETE FROM assistant_memories WHERE id=?', stale.id).changes);
         }
+        if (deduplicated >= maxBatch) break;
       }
-      return { expiredDeleted: Number(expired.changes), deduplicated };
+      this.ensureProfileRow();
+      if (options && 'nextAt' in options) {
+        this.store.run(
+          `UPDATE assistant_profile SET last_memory_upkeep_at=?, next_memory_upkeep_at=?, updated_at=? WHERE id='default'`,
+          now, options.nextAt ?? null, now,
+        );
+      } else {
+        this.store.run(
+          `UPDATE assistant_profile SET last_memory_upkeep_at=?, updated_at=? WHERE id='default'`,
+          now, now,
+        );
+      }
+      return { expiredDeleted, deduplicated };
     });
   }
 
@@ -1028,6 +1151,7 @@ export class PersonalAssistantRepository {
    */
   triggerWatchAtomic(watchId: string, input: {
     occurrenceKey: string;
+    expectedRevision?: number;
     scheduledFor?: string;
     summary: string;
     evidence?: Record<string, unknown>;
@@ -1035,15 +1159,75 @@ export class PersonalAssistantRepository {
     notifyPayload?: Record<string, unknown>;
   }, nowDate = new Date()): AssistantWatchTriggerResult {
     return this.store.transaction(() => {
+      const isScheduled = input.expectedRevision !== undefined;
       const watch = this.getWatch(watchId);
-      if (!watch) throw new ApiError(40401, '守望或计划不存在');
+      if (!watch) {
+        if (isScheduled) {
+          return {
+            watch: null as unknown as AssistantWatch,
+            triggered: false,
+            duplicate: false,
+            stale: true,
+            stopped: true,
+            reason: 'watch_deleted',
+          };
+        }
+        throw new ApiError(40401, '守望或计划不存在');
+      }
       const now = nowDate.toISOString();
+      // 并发安全重检：异步检查期间若被编辑、暂停、截止过期或撤销授权，绝不落库或发通知。
+      if (isScheduled && watch.revision !== input.expectedRevision) {
+        return {
+          watch,
+          triggered: false,
+          duplicate: false,
+          stale: true,
+          stopped: !watch.enabled,
+          reason: 'watch_revision_changed',
+        };
+      }
+      if (isScheduled && !watch.enabled) {
+        return {
+          watch,
+          triggered: false,
+          duplicate: false,
+          stale: true,
+          stopped: true,
+          reason: 'watch_paused',
+        };
+      }
+      const currentUntilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
+      const currentUntilMs = currentUntilRaw ? Date.parse(currentUntilRaw) : NaN;
+      if (isScheduled && watch.stopPolicy === 'until_at' && Number.isFinite(currentUntilMs) && nowDate.getTime() >= currentUntilMs) {
+        this.store.run(
+          'UPDATE assistant_watches SET enabled=0, next_due_at=NULL, revision=revision+1, updated_at=? WHERE id=? AND revision=?',
+          now, watch.id, watch.revision,
+        );
+        return {
+          watch: this.getWatch(watch.id)!,
+          triggered: false,
+          duplicate: false,
+          stale: true,
+          stopped: true,
+          reason: 'watch_expired',
+        };
+      }
       // 授权实时重检。
       if (watch.workspaceId && !this.isWorkspaceAuthorized(watch.workspaceId)) {
         this.store.run(
           'UPDATE assistant_watches SET enabled=0, next_due_at=NULL, revision=revision+1, updated_at=? WHERE id=?',
           now, watch.id,
         );
+        if (isScheduled) {
+          return {
+            watch: this.getWatch(watch.id)!,
+            triggered: false,
+            duplicate: false,
+            stale: true,
+            stopped: true,
+            reason: 'workspace_authorization_revoked',
+          };
+        }
         throw new ApiError(40301, '守望关联项目授权已被撤销，已自动暂停');
       }
       // 幂等检查：相同 occurrenceKey 已生成过运行记录则直接跳过，不重复通知。
@@ -1114,17 +1298,20 @@ export class PersonalAssistantRepository {
       const nextEnabled = shouldStop ? false : watch.enabled;
       const nextDueAt = nextEnabled ? candidateNextDue : null;
       const lastResult = { at: now, summary: input.summary, runId, outboxId, evidence: input.evidence ?? null };
-      this.store.run(
+      const info = this.store.run(
         `UPDATE assistant_watches SET
           enabled=?, next_due_at=?, watch_condition_json=?, cursor_generation=cursor_generation+1,
           last_result_json=?, revision=revision+1, updated_at=?
-         WHERE id=?`,
+         WHERE id=? AND revision=? ${isScheduled ? 'AND enabled=1' : ''}`,
         nextEnabled ? 1 : 0,
         nextDueAt,
         JSON.stringify(nextCondition),
         JSON.stringify(lastResult),
-        now, watch.id,
+        now, watch.id, watch.revision,
       );
+      if (Number(info.changes) !== 1) {
+        throw new ApiError(40901, '守望状态在提交期间发生并发变更');
+      }
       return {
         watch: this.getWatch(watch.id)!,
         triggered: true,

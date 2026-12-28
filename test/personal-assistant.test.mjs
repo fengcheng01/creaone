@@ -821,3 +821,429 @@ test('P1-4 授权撤销严格隔离无关普通项目任务，并在派发前实
   assert.equal(normalAssigned2.status, 'in_progress');
   assert.equal(started.length, 2, '助手降级只读不得影响普通项目任务正常派发');
 });
+
+test('真实 startRuntime 装配 fullTurnRunner：区分 normal/anomaly/不可解析失败与未配探针周期计划（不注入假执行器）', { timeout: 60_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startFakeModel } = await import('./fixtures/fake-model.mjs');
+
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  let mode = 'normal';
+  const fake = await startFakeModel({
+    respond: async ({ write }) => {
+      if (mode === 'normal') {
+        write({ content: '```json\n{"status":"normal","summary":"构建与单测全部正常"}\n```' }, 'stop');
+      } else if (mode === 'anomaly') {
+        write({ content: '```json\n{"status":"anomaly","summary":"发现接口延迟激增 3 倍"}\n```' }, 'stop');
+      } else {
+        write({ content: '这是一段无法解析为结构化结论的自由文本' }, 'stop');
+      }
+      return true;
+    },
+  });
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    await fake.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  runtime = await startRuntime({ host: createKeychain(), home });
+  const raw = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, {
+      method,
+      headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    return res.json();
+  };
+  const api = async (path, method = 'GET', body) => {
+    const result = await raw(path, method, body);
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  };
+
+  // 配置默认模拟模型与已授权项目，开启主动执行。
+  await api('/models', 'POST', {
+    apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret',
+    name: '测试模型', models: ['primary'], isDefault: true,
+  });
+  const ws = await api('/workspaces', 'POST', { name: '检查项目', kind: 'coding', rootPath: wsRoot });
+  const topics = await api('/assistant/topics');
+  const homeTopicId = topics.find(item => item.topicKind === 'home').sessionId;
+  await api('/assistant/profile', 'PATCH', {
+    authorizedWorkspaceIds: [ws.id], proactiveEnabled: true, proactiveDailyCap: 20,
+    defaultHarnessId: 'creaone-native', defaultModelId: 'primary',
+  });
+
+  const db = new DatabaseSync(join(home, 'creaone.sqlite'));
+  t.after(() => { try { db.close(); } catch { /* 已关闭 */ } });
+  const waitFor = async (predicate, label, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    assert.fail(`等待超时：${label}`);
+  };
+
+  // 场景 A：normal + on_anomaly -> 经真实 server.ts fullTurnRunner -> 0 误通知且真实记录摘要与用量。
+  mode = 'normal';
+  const createdA = await api('/assistant/watches', 'POST', {
+    kind: 'watch', title: '正常健康检查', prompt: '请检查服务状态',
+    workspaceId: ws.id, originTopicId: homeTopicId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+    stopPolicy: 'manual', checkMode: 'full_turn', notifyPolicy: 'on_anomaly',
+    idempotencyKey: 'rt-ft-normal',
+  });
+  // 将 next_due_at 设为过去以触发真实调度器（重开 runtime 或直接 PATCH + 定时器触发）。
+  db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?')
+    .run(new Date(Date.now() - 5_000).toISOString(), createdA.watch.id);
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home });
+
+  await waitFor(() => {
+    const row = db.prepare('SELECT last_result_json FROM assistant_watches WHERE id=?').get(createdA.watch.id);
+    return Boolean(row?.last_result_json && String(row.last_result_json).includes('构建与单测全部正常'));
+  }, '场景 A 正常结论落盘');
+  const watchA = (await api('/assistant/watches')).find(w => w.id === createdA.watch.id);
+  assert.equal(watchA.lastResult.status, 'checked');
+  assert.equal(watchA.enabled, true);
+  assert.equal(
+    db.prepare("SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind='notification'").get().c,
+    0, 'normal 结果 + on_anomaly 绝不能发送误通知',
+  );
+  const usageAfterA = await api('/assistant/usage');
+  assert.ok(usageAfterA.calls >= 1 && usageAfterA.totalTokens > 0, '真实 full_turn 轮次必须汇总到 assistant_usage_turns');
+
+  // 场景 B：anomaly + on_anomaly + once_on_trigger -> 原子停用并投递真实异常结论回发起话题。
+  mode = 'anomaly';
+  const createdB = await api('/assistant/watches', 'POST', {
+    kind: 'watch', title: '异常延迟检查', prompt: '请检查接口延迟',
+    workspaceId: ws.id, originTopicId: homeTopicId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+    stopPolicy: 'once_on_trigger', checkMode: 'full_turn', notifyPolicy: 'on_anomaly',
+    idempotencyKey: 'rt-ft-anomaly',
+  });
+  db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?')
+    .run(new Date(Date.now() - 5_000).toISOString(), createdB.watch.id);
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home });
+
+  await waitFor(() => {
+    const msgs = db.prepare("SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'").all(homeTopicId);
+    return msgs.some(m => String(m.payload_json).includes('发现接口延迟激增 3 倍'));
+  }, '场景 B 真实异常通知投递');
+  const watchB = (await api('/assistant/watches')).find(w => w.id === createdB.watch.id);
+  assert.equal(watchB.enabled, false, 'once_on_trigger 异常命中应停用');
+
+  // 场景 C：不可解析输出与未配探针的 on_anomaly 周期计划 -> 显式标 failed，绝不把原 prompt 伪装成结果。
+  mode = 'unparseable';
+  const createdC = await api('/assistant/watches', 'POST', {
+    kind: 'watch', title: '不可解析输出测试', prompt: '原任务文字绝不能冒充结果',
+    workspaceId: ws.id, originTopicId: homeTopicId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+    stopPolicy: 'manual', checkMode: 'full_turn', notifyPolicy: 'on_anomaly',
+    idempotencyKey: 'rt-ft-bad',
+  });
+  const createdD = await api('/assistant/watches', 'POST', {
+    kind: 'periodic', title: '未配探针异常检查', prompt: '原周期文字绝不能冒充异常',
+    workspaceId: ws.id, originTopicId: homeTopicId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+    stopPolicy: 'manual', checkMode: 'lightweight_probe', notifyPolicy: 'on_anomaly',
+    idempotencyKey: 'rt-lp-missing',
+  });
+  db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id IN (?, ?)')
+    .run(new Date(Date.now() - 5_000).toISOString(), createdC.watch.id, createdD.watch.id);
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home });
+
+  await waitFor(() => {
+    const rC = db.prepare("SELECT status FROM execution_runs WHERE watch_id=? AND status='failed'").get(createdC.watch.id);
+    const rD = db.prepare("SELECT status FROM execution_runs WHERE watch_id=? AND status='failed'").get(createdD.watch.id);
+    return Boolean(rC && rD);
+  }, '场景 C 显式失败落盘');
+  const msgsAfterC = db.prepare("SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'").all(homeTopicId);
+  assert.ok(!msgsAfterC.some(m => String(m.payload_json).includes('原任务文字绝不能冒充结果')));
+  assert.ok(!msgsAfterC.some(m => String(m.payload_json).includes('原周期文字绝不能冒充异常')));
+});
+
+test('真实 startRuntime 自动记忆整理：定期触发、有界、可暂停、预算受控与重启保持', { timeout: 30_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { startRuntime } = await import('../src/runtime/server.ts');
+
+  const home = makeTempDir();
+  let fakeNow = new Date('2026-12-28T10:00:00.000Z');
+  const now = () => new Date(fakeNow.getTime());
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  runtime = await startRuntime({
+    host: createKeychain(), home, assistantNow: now, memoryUpkeepIntervalMs: 60_000,
+  });
+  const api = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, {
+      method,
+      headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const json = await res.json();
+    assert.equal(json.code, 0, json.message);
+    return json.data;
+  };
+
+  // 写入过期记忆与重复记忆，开启自动整理。
+  await api('/assistant/memories', 'POST', {
+    kind: 'fact', scope: 'personal', title: '过期事实', content: 'old',
+    expiresAt: '2026-12-27T00:00:00.000Z',
+  });
+  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: 'v1', pinned: false });
+  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: 'v2', pinned: true });
+  const enabledProfile = await api('/assistant/profile', 'PATCH', {
+    memoryUpkeepEnabled: true, memoryUpkeepDailyCap: 1,
+  });
+  assert.ok(enabledProfile.nextMemoryUpkeepAt, '开启自动整理后应持久化下次整理槽位');
+
+  // 推进时钟越过槽位并重启 runtime：自动触发有界整理，清理过期与重复记忆。
+  fakeNow = new Date('2026-12-28T10:02:00.000Z');
+  await runtime.close();
+  runtime = await startRuntime({
+    host: createKeychain(), home, assistantNow: now, memoryUpkeepIntervalMs: 60_000,
+  });
+  const memories = await api('/assistant/memories?includeExpired=1');
+  assert.equal(memories.length, 1, '过期与重复低优先级记忆应已被自动整理清理');
+  assert.equal(memories[0].content, 'v2');
+
+  const afterUpkeep = await api('/assistant/profile');
+  assert.equal(afterUpkeep.lastMemoryUpkeepAt, fakeNow.toISOString());
+  assert.ok(Date.parse(afterUpkeep.nextMemoryUpkeepAt) > fakeNow.getTime());
+  assert.equal((await api('/assistant/usage')).memoryUpkeepRuns, 1);
+
+  // 未到下一槽位再次重启：不得重复整理。
+  await runtime.close();
+  runtime = await startRuntime({
+    host: createKeychain(), home, assistantNow: now, memoryUpkeepIntervalMs: 60_000,
+  });
+  assert.equal((await api('/assistant/usage')).memoryUpkeepRuns, 1);
+
+  // 关闭自动整理后，nextMemoryUpkeepAt 应清空且推进时间不再触发。
+  const disabled = await api('/assistant/profile', 'PATCH', { memoryUpkeepEnabled: false });
+  assert.equal(disabled.nextMemoryUpkeepAt, null);
+  fakeNow = new Date('2026-12-28T12:00:00.000Z');
+  await runtime.close();
+  runtime = await startRuntime({
+    host: createKeychain(), home, assistantNow: now, memoryUpkeepIntervalMs: 60_000,
+  });
+  assert.equal((await api('/assistant/usage')).memoryUpkeepRuns, 1);
+});
+
+test('守望并发安全重检（编辑/暂停/删除/截止/撤权）与探针严格授权边界及 64KB 有界读取', { timeout: 30_000 }, async t => {
+  const { createServer } = await import('node:http');
+  const { writeFileSync } = await import('node:fs');
+  const home = makeTempDir();
+  const wsAuthRoot = makeTempDir();
+  const wsUnauthRoot = makeTempDir();
+  const outsideDir = makeTempDir();
+  writeFileSync(join(outsideDir, 'secret.txt'), 'TOP_SECRET');
+  writeFileSync(join(wsAuthRoot, 'ok.txt'), 'hello world');
+
+  // 合成超大响应体本地 HTTP 服务器（100KB > 64KB 上限）。
+  const httpServer = createServer((req, res) => {
+    if (req.url === '/big') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: 'x'.repeat(100 * 1024) }));
+      return;
+    }
+    if (req.url === '/redirect') {
+      res.writeHead(302, { Location: 'https://example.com/' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => httpServer.listen(0, '127.0.0.1', resolve));
+  const httpPort = httpServer.address().port;
+  const httpOrigin = `http://127.0.0.1:${httpPort}`;
+
+  const store = new Store(home);
+  const wsAuth = store.createWorkspace({ name: '已授权项目', kind: 'coding', rootPath: wsAuthRoot });
+  const wsUnauth = store.createWorkspace({ name: '未授权项目', kind: 'coding', rootPath: wsUnauthRoot });
+  const pcRepo = new ProjectControlRepository(store);
+  const unauthTask = pcRepo.createProjectTask('unauth-t1', { workspaceId: wsUnauth.id, title: '机密任务' });
+
+  t.after(async () => {
+    await new Promise(resolve => httpServer.close(resolve));
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsAuthRoot, { recursive: true, force: true });
+    rmSync(wsUnauthRoot, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  // 1. 并发安全重检：检查挂起期间分别执行编辑、暂停、删除、过期、撤权 -> 0 误通知、0 覆盖。
+  let fakeNow = new Date('2026-12-28T10:00:00.000Z');
+  let releaseGate;
+  let gateStarted;
+  const svc = new PersonalAssistantService({
+    store,
+    now: () => new Date(fakeNow.getTime()),
+    probeRunner: async () => {
+      gateStarted?.();
+      await new Promise(resolve => { releaseGate = resolve; });
+      return { status: 'anomaly', matched: true, anomaly: true, summary: '旧检查结果', newCondition: { stale: true } };
+    },
+  });
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ authorizedWorkspaceIds: [wsAuth.id], proactiveEnabled: true, proactiveDailyCap: 20 });
+
+  for (const scenario of ['edit', 'pause', 'delete', 'expire', 'revoke']) {
+    fakeNow = new Date('2026-12-28T10:00:00.000Z');
+    svc.updateProfile({ authorizedWorkspaceIds: [wsAuth.id] });
+    const { watch } = svc.createWatch({
+      kind: 'watch', title: `并发-${scenario}`, prompt: 'check',
+      workspaceId: wsAuth.id, originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 },
+      stopPolicy: scenario === 'expire' ? 'until_at' : 'once_on_trigger',
+      watchCondition: scenario === 'expire' ? { untilAt: '2026-12-28T10:15:00.000Z' } : { marker: 'new-v1' },
+      idempotencyKey: `conc-${scenario}`,
+    });
+    fakeNow = new Date('2026-12-28T10:10:00.000Z');
+    const startedPromise = new Promise(resolve => { gateStarted = resolve; });
+    const tickPromise = svc.tickWatches();
+    await startedPromise;
+
+    if (scenario === 'edit') {
+      svc.updateWatch(watch.id, { watchCondition: { marker: 'user-edited' } });
+    } else if (scenario === 'pause') {
+      svc.updateWatch(watch.id, { enabled: false });
+    } else if (scenario === 'delete') {
+      svc.deleteWatch(watch.id);
+    } else if (scenario === 'expire') {
+      fakeNow = new Date('2026-12-28T10:20:00.000Z');
+    } else if (scenario === 'revoke') {
+      svc.updateProfile({ authorizedWorkspaceIds: [] });
+    }
+    releaseGate();
+    await tickPromise;
+
+    assert.equal(
+      store.get('SELECT count(*) AS c FROM execution_outbox WHERE run_id IN (SELECT id FROM execution_runs WHERE watch_id=?)', watch.id).c,
+      0, `并发场景 ${scenario} 不得写入误通知`,
+    );
+    if (scenario === 'edit') {
+      assert.equal(svc.repository.getWatch(watch.id).watchCondition.marker, 'user-edited', '旧检查不得覆盖用户新条件');
+    }
+  }
+
+  // 2. 探针严格授权边界与 64KB 有界读取。
+  svc.updateProfile({ authorizedWorkspaceIds: [wsAuth.id], proactiveEnabled: true, proactiveDailyCap: 50 });
+  const secSvc = new PersonalAssistantService({ store, now: () => new Date(fakeNow.getTime()) });
+  const checkFailure = async (watchInput, expectedPattern) => {
+    const { watch } = secSvc.createWatch({
+      kind: 'watch', title: '边界检查', prompt: 'check',
+      originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 },
+      ...watchInput,
+    });
+    fakeNow = new Date(Date.parse(watch.nextDueAt) + 1000);
+    await secSvc.tickWatches();
+    const latest = secSvc.repository.getWatch(watch.id);
+    assert.equal(latest.lastResult?.status, 'failed', `应显式失败：${watchInput.idempotencyKey}`);
+    assert.match(String(latest.lastResult?.error ?? ''), expectedPattern);
+    // 校验完立即暂停本条边界用例守望，避免干扰后续用例。
+    secSvc.updateWatch(watch.id, { enabled: false });
+  };
+
+  // 文件探针：拒绝绝对路径与 ../ 越界逃逸。
+  await checkFailure({
+    workspaceId: wsAuth.id, idempotencyKey: 'sec-abs',
+    watchCondition: { probeType: 'file_exists', path: join(outsideDir, 'secret.txt') },
+  }, /相对路径|越界/);
+  await checkFailure({
+    workspaceId: wsAuth.id, idempotencyKey: 'sec-dotdot',
+    watchCondition: { probeType: 'file_contains', path: '../outside/secret.txt', pattern: 'SECRET' },
+  }, /越界|相对路径|无效/);
+
+  // 任务探针：即使 watch.workspaceId === null 也必须拒绝未授权项目任务。
+  await checkFailure({
+    workspaceId: null, idempotencyKey: 'sec-task-unauth',
+    watchCondition: { probeType: 'workspace_task_status', taskId: unauthTask.id },
+  }, /未获授权/);
+
+  // HTTP 探针：拒绝无授权目标、拒绝重定向跳出、超过 64KB 有界中止。
+  await checkFailure({
+    workspaceId: wsAuth.id, idempotencyKey: 'sec-http-no-allow',
+    watchCondition: { probeType: 'http_json', url: `${httpOrigin}/`, allowInsecureLocalhost: true },
+  }, /缺少明确授权/);
+  await checkFailure({
+    workspaceId: wsAuth.id, idempotencyKey: 'sec-http-big',
+    watchCondition: {
+      probeType: 'http_json', url: `${httpOrigin}/big`,
+      allowedOrigins: [httpOrigin], allowInsecureLocalhost: true, jsonPath: 'data',
+    },
+  }, /有界上限|65536/);
+  await checkFailure({
+    workspaceId: wsAuth.id, idempotencyKey: 'sec-http-redirect',
+    watchCondition: {
+      probeType: 'http_status', url: `${httpOrigin}/redirect`,
+      allowedOrigins: [httpOrigin], allowInsecureLocalhost: true,
+    },
+  }, /redirect|重定向|fetch/i);
+});
+
+test('真实 startRuntime 下普通项目任务独立性、记忆与双态底座状态完整', { timeout: 30_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { startRuntime } = await import('../src/runtime/server.ts');
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  runtime = await startRuntime({ host: createKeychain(), home });
+  const api = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, {
+      method,
+      headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const json = await res.json();
+    assert.equal(json.code, 0, json.message);
+    return json.data;
+  };
+
+  const ws = await api('/workspaces', 'POST', { name: '独立项目', kind: 'coding', rootPath: wsRoot });
+  const projMem = await api('/memories', 'POST', { scope: 'project', workspaceId: ws.id, title: '项目规范', content: '保持单测绿灯' });
+  const normalTask = await api('/project-tasks', 'POST', { workspaceId: ws.id, title: '普通项目任务', description: '保持独立' });
+  await api('/assistant/profile', 'PATCH', { authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+  const topic = await api('/assistant/topics', 'POST', { title: '独立测试话题', workspaceId: ws.id });
+  const engineRes = await api(`/assistant/topics/${topic.sessionId}/engine`, 'POST', {
+    scope: 'topic', engine: { harnessId: 'claude-code', providerId: '', modelId: 'sonnet', modelSource: 'native' },
+  });
+  assert.equal(engineRes.topic.queuedEngine.harnessId, 'claude-code');
+
+  // 撤销助手授权并降级为只读。
+  await api('/assistant/profile', 'PATCH', { authorizedWorkspaceIds: [], permissionCap: 'read_only' });
+
+  // 普通项目记忆、任务及助手话题待生效底座切换状态均完整无损。
+  const mems = await api('/memories?workspaceId=' + encodeURIComponent(ws.id));
+  assert.ok(mems.some(m => m.id === projMem.id && m.content === '保持单测绿灯'));
+  const fetchedTask = await api(`/project-tasks/${normalTask.id}`);
+  assert.equal(fetchedTask.status, 'todo');
+  assert.equal(fetchedTask.title, '普通项目任务');
+  const topics = await api('/assistant/topics');
+  const fetchedTopic = topics.find(item => item.sessionId === topic.sessionId);
+  assert.equal(fetchedTopic.queuedEngine.harnessId, 'claude-code');
+});

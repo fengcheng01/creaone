@@ -606,6 +606,8 @@ const schema = /* sql */ `
     ambient_memory_enabled INTEGER NOT NULL DEFAULT 1,
     proactive_enabled INTEGER NOT NULL DEFAULT 0,
     memory_upkeep_enabled INTEGER NOT NULL DEFAULT 0,
+    last_memory_upkeep_at TEXT,
+    next_memory_upkeep_at TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -1108,6 +1110,11 @@ export function migrate(db: DatabaseSync): void {
       });
     }
     db.exec(schema);
+    // 已有库若缺自动记忆整理调度列则按需补齐。
+    addMissingColumns(db, 'assistant_profile', {
+      last_memory_upkeep_at: 'TEXT',
+      next_memory_upkeep_at: 'TEXT',
+    });
     db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;`);
     db.prepare(`INSERT OR IGNORE INTO assistant_profile(
       id,name,avatar,style_prompt,default_harness_id,default_provider_id,default_model_id,default_model_source,

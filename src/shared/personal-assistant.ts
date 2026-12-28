@@ -222,6 +222,8 @@ export interface AssistantProfile {
   ambientMemoryEnabled: boolean;
   proactiveEnabled: boolean;
   memoryUpkeepEnabled: boolean;
+  lastMemoryUpkeepAt: string | null;
+  nextMemoryUpkeepAt: string | null;
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -319,6 +321,8 @@ export interface AssistantWatchTriggerResult {
   watch: AssistantWatch;
   triggered: boolean;
   duplicate: boolean;
+  stale?: boolean;
+  reason?: string;
   runId?: string;
   outboxId?: string;
   stopped: boolean;
